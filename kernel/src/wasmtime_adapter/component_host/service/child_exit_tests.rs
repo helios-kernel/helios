@@ -255,9 +255,9 @@ impl WasixJoinHarness {
             )
             .expect("test CPU has entropy"),
         ));
-        let executor = crate::Executor::isolated(
+        let executor = crate::Executor::new(
+            crate::ExecutorGroup::new(crate::test_support::single_node_pool(1)),
             ProgressCounter::new(),
-            crate::test_support::single_node_pool(1),
             ProcessorId::new(0),
         );
         let registry = crate::InstanceRegistry::new();
@@ -1239,9 +1239,9 @@ mod linux_tests {
             )
             .expect("entropy"),
         ));
-        let executor = crate::Executor::isolated(
+        let executor = crate::Executor::new(
+            crate::ExecutorGroup::new(crate::test_support::single_node_pool(1)),
             ProgressCounter::new(),
-            crate::test_support::single_node_pool(1),
             ProcessorId::new(0),
         );
         let registry = crate::InstanceRegistry::new();
@@ -1706,9 +1706,9 @@ mod linux_tests {
             )
             .expect("entropy"),
         ));
-        let executor = crate::Executor::isolated(
+        let executor = crate::Executor::new(
+            crate::ExecutorGroup::new(crate::test_support::single_node_pool(1)),
             ProgressCounter::new(),
-            crate::test_support::single_node_pool(1),
             ProcessorId::new(0),
         );
         let registry = crate::InstanceRegistry::new();
@@ -2299,9 +2299,9 @@ mod linux_tests {
             )
             .expect("entropy"),
         ));
-        let executor = crate::Executor::isolated(
+        let executor = crate::Executor::new(
+            crate::ExecutorGroup::new(crate::test_support::single_node_pool(1)),
             ProgressCounter::new(),
-            crate::test_support::single_node_pool(1),
             ProcessorId::new(0),
         );
         let registry = crate::InstanceRegistry::new();
@@ -3416,9 +3416,9 @@ mod linux_tests {
                             GuestIsa::for_build_target(cpu.native_feature_probe()),
                         );
                         runtime_state.install_root_entropy(entropy);
-                        let executor = crate::Executor::isolated(
+                        let executor = crate::Executor::new(
+                            crate::ExecutorGroup::new(crate::test_support::single_node_pool(1)),
                             ProgressCounter::new(),
-                            crate::test_support::single_node_pool(1),
                             ProcessorId::new(0),
                         );
                         let registry = crate::InstanceRegistry::new();
@@ -4103,9 +4103,9 @@ mod linux_tests {
             )
             .expect("entropy"),
         ));
-        let executor = crate::Executor::isolated(
+        let executor = crate::Executor::new(
+            crate::ExecutorGroup::new(crate::test_support::single_node_pool(1)),
             ProgressCounter::new(),
-            crate::test_support::single_node_pool(1),
             ProcessorId::new(0),
         );
         let registry = crate::InstanceRegistry::new();
@@ -4321,9 +4321,9 @@ mod linux_tests {
         }
 
         let cpu = TestCpu::with_entropy(0x33);
-        let vsock_executor = crate::Executor::isolated(
+        let vsock_executor = crate::Executor::new(
+            crate::ExecutorGroup::new(crate::test_support::single_node_pool(1)),
             ProgressCounter::new(),
-            crate::test_support::single_node_pool(1),
             ProcessorId::new(0),
         );
         let timer = vsock_executor.timer(cpu);
@@ -4556,9 +4556,9 @@ mod linux_tests {
             )
             .expect("entropy"),
         ));
-        let executor = crate::Executor::isolated(
+        let executor = crate::Executor::new(
+            crate::ExecutorGroup::new(crate::test_support::single_node_pool(1)),
             ProgressCounter::new(),
-            crate::test_support::single_node_pool(1),
             ProcessorId::new(0),
         );
         let registry = crate::InstanceRegistry::new();
@@ -5157,9 +5157,9 @@ mod linux_tests {
                     GuestIsa::for_build_target(cpu.native_feature_probe()),
                 );
             runtime_state.install_root_entropy(entropy);
-            let executor = crate::Executor::isolated(
+            let executor = crate::Executor::new(
+                crate::ExecutorGroup::new(crate::test_support::single_node_pool(1)),
                 ProgressCounter::new(),
-                crate::test_support::single_node_pool(1),
                 ProcessorId::new(0),
             );
             let registry = crate::InstanceRegistry::new();

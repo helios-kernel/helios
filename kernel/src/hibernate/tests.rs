@@ -896,7 +896,10 @@ fn atomic_snapshot_reservation_exhaustion_thaws_and_releases_frames() {
         timebase: Timebase::new(1_000_000),
         resume_mode: false,
     };
-    let kernel = crate::init(Platform::new(SinkConsole, cpu).with_boot_memory(boot_memory));
+    let kernel = crate::init(
+        Platform::new(SinkConsole, cpu).with_boot_memory(boot_memory),
+        crate::ExecutorGroup::new(pool),
+    );
     let key = auth_key(0xc9);
     let identity = sample_identity();
 

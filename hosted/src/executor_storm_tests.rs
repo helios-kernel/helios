@@ -13,7 +13,7 @@ use std::thread::{self, JoinHandle};
 
 use helios_hal::cpu::{Cpu, ProcessorId};
 use helios_hal::watchdog::ProgressCounter;
-use helios_kernel::{Executor, InstanceRegistry, TaskFunding, Timer, UserMemoryPool};
+use helios_kernel::{Executor, ExecutorGroup, InstanceRegistry, TaskFunding, Timer};
 
 use crate::config::DEFAULT_HEAP_BYTES;
 use crate::cpu::HostedCpu;
@@ -47,7 +47,7 @@ fn drive(executor: &Executor, timer: &Timer<HostedCpu>, done: &AtomicUsize) {
 /// machine's one-node pool, which both processors' executors share.
 fn processor_thread(
     machine: Arc<HostedMachine>,
-    pool: &'static UserMemoryPool,
+    group: ExecutorGroup,
     processor: ProcessorId,
     both_up: Arc<Barrier>,
     done: Arc<AtomicUsize>,
@@ -58,7 +58,7 @@ fn processor_thread(
         .spawn(move || {
             machine.register_thread(processor, thread::current());
             let cpu = HostedCpu::new(processor, machine.clone());
-            let executor = Executor::new(ProgressCounter::new(), pool, processor);
+            let executor = Executor::new(group, ProgressCounter::new(), processor);
             let timer = executor.timer(cpu.clone());
             // A deadline the executor arms fires its interrupt step on
             // this thread, so the timer is installed as boot installs it.
@@ -94,11 +94,12 @@ fn two_processors_drain_a_global_spawn_storm_larger_than_the_old_queue() {
     let both_up = Arc::new(Barrier::new(2));
     let done = Arc::new(AtomicUsize::new(0));
     let pool = crate::test_pool::single_node_pool(machine.processor_count());
+    let group = ExecutorGroup::new(pool);
 
     let processors = [
         processor_thread(
             machine.clone(),
-            pool,
+            group,
             ProcessorId::new(0),
             both_up.clone(),
             done.clone(),
@@ -106,7 +107,7 @@ fn two_processors_drain_a_global_spawn_storm_larger_than_the_old_queue() {
         ),
         processor_thread(
             machine.clone(),
-            pool,
+            group,
             ProcessorId::new(1),
             both_up.clone(),
             done.clone(),

@@ -34,15 +34,11 @@ pub use compaction::{
     CompactionBudget, CompactionPolicy, CompactionReport, CompactionTarget, Compactor,
     PressureLevel,
 };
-#[cfg(test)]
-pub(crate) use executor::executor_test_guard;
 pub use executor::{
-    Executor, ExecutorRunStats, InstanceSpawner, JoinHandle, LocalJoinHandle, PinnedSpawnError,
-    PinnedTasks, READY_BATCH_TASKS, Spawner, TaskCapacityError, TaskFunding,
+    Executor, ExecutorGroup, ExecutorRunStats, InstanceSpawner, JoinHandle, LocalJoinHandle,
+    PinnedSpawnError, PinnedTasks, READY_BATCH_TASKS, Spawner, TaskCapacityError, TaskFunding,
 };
-pub(crate) use executor::{
-    ProcessorBusySampler, TaskHome, machine_processor_activity_totals, task_arena_bytes,
-};
+pub(crate) use executor::{ProcessorBusySampler, TaskHome, task_arena_bytes};
 pub(crate) use freeze::FreezeHandle;
 pub use freeze::{FreezeError, FrozenMachine};
 pub use idle::IdleOutcome;
@@ -50,7 +46,6 @@ pub use in_flight::InFlight;
 pub(crate) use lifecycle::ProcessorStep;
 pub use lifecycle::{
     OfflineError, OfflineRefusal, OnlineError, OnlineSet, ProcessorControl, ProcessorLifecycle,
-    online_processor_count,
 };
 pub use observer::{
     DEFAULT_PERF_METRIC_CAPACITY, DEFAULT_PROFILE_STACK_CAPACITY, DEFAULT_TRACE_HISTORY_CAPACITY,

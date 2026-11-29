@@ -6,17 +6,21 @@
 //! for a bounded, adaptive window before it parks; a wake that lands
 //! inside the window costs neither an IPI nor a halt exit. A scheduler
 //! that queues work for another processor sends `wake_processor` only
-//! when that processor has published [`IdleState::Parked`] — a
-//! `Polling` or `Running` one observes the ready count itself.
+//! when it transitions that processor from [`IdleState::Parked`] to
+//! [`IdleState::Waking`] — a `Polling` or `Running` one observes the
+//! ready count itself, and a `Waking` one already has an IPI in flight.
 //!
-//! Correctness: the parker stores `Parked` then loads the ready count;
-//! the sender increments the ready count then loads the state; all
-//! four are `SeqCst`. In the single total order, if the parker's load
-//! saw zero it precedes the sender's increment, so the parker's store
-//! precedes the sender's load and the sender sees `Parked` and sends
-//! the IPI. If the sender saw `Polling` or `Running`, its increment
-//! precedes the parker's store, so the parker's re-test sees the
-//! count. No wake is lost. The backend's own `wake_pending` latch
+//! Correctness: the parker increments `parked_count`, stores `Parked`,
+//! then loads the ready count; the sender increments the ready count,
+//! checks `parked_count`, then CASes `Parked -> Waking` and decrements
+//! `parked_count`; all accesses are `SeqCst`. In the single total order,
+//! if the parker's load saw zero it precedes the sender's increment, so
+//! the parker's `parked_count` increment and `Parked` store precede the
+//! sender's loads and either this sender claims `Parked -> Waking` and
+//! sends the IPI or another sender already did. If the sender saw zero
+//! parked processors or failed the CAS on `Polling`/`Running`, its
+//! increment precedes the parker's store, so the parker's re-test sees
+//! the count. No wake is lost. The backend's own `wake_pending` latch
 //! (`x86/src/smp.rs`, `aarch64/src/lib.rs`) still covers the
 //! interrupt-masked window inside `park_current`.
 
@@ -52,6 +56,10 @@ pub(crate) enum IdleState {
     Polling = 1,
     /// Inside `park_current`; only an interrupt or a wake IPI frees it.
     Parked = 2,
+    /// A sender has claimed the wake for this parked processor and is
+    /// sending its IPI; later senders skip it until the owner returns to
+    /// `Running`.
+    Waking = 3,
 }
 
 impl IdleState {
@@ -60,14 +68,16 @@ impl IdleState {
             0 => Self::Running,
             1 => Self::Polling,
             2 => Self::Parked,
+            3 => Self::Waking,
             _ => panic!("idle state {value} was never published"),
         }
     }
 }
 
-/// One processor's idle state, read by every processor that queues
-/// work for it and written only by the owner. Lives in its own cache
-/// line inside `ExecutorGroup` (`CachePadded`).
+/// One processor's idle state, read by every processor that queues work
+/// for it, written by the owner on idle transitions, and CASed from
+/// `Parked` to `Waking` by the one sender that claims its wake. Lives in
+/// its own cache line inside `ExecutorGroup` (`CachePadded`).
 pub(crate) struct ProcessorIdle {
     state: AtomicU8,
     /// The owner's adaptive poll window in timer ticks; zero means
@@ -94,6 +104,27 @@ impl ProcessorIdle {
     /// parker half of the handshake in the module docs. Owner-only.
     pub(crate) fn store(&self, state: IdleState) {
         self.state.store(state as u8, Ordering::SeqCst);
+    }
+
+    /// Claims a wake IPI for this processor if it is currently [`IdleState::Parked`],
+    /// transitioning it to [`IdleState::Waking`] so at most one sender emits
+    /// the IPI per park.
+    pub(crate) fn claim_wake(&self) -> bool {
+        self.state
+            .compare_exchange(
+                IdleState::Parked as u8,
+                IdleState::Waking as u8,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
+    /// Returns this processor to [`IdleState::Running`] on leaving a park,
+    /// reporting whether it was still [`IdleState::Parked`] (no sender had
+    /// claimed its wake).
+    pub(crate) fn leave_park(&self) -> bool {
+        self.state.swap(IdleState::Running as u8, Ordering::SeqCst) == IdleState::Parked as u8
     }
 
     /// The owner's current poll window in timer ticks.

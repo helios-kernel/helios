@@ -565,6 +565,9 @@ pub(crate) struct X86PlatformState {
     /// Platform device inventory discovered on the bootstrap processor before
     /// any secondary processor starts.
     devices: Once<DeviceInventory>,
+    /// Shared executor group built once on the bootstrap processor and passed
+    /// explicitly to every processor's kernel initialization.
+    executor_group: helios_kernel::ExecutorGroup,
 }
 
 struct ProcessorSlot {
@@ -647,7 +650,7 @@ pub(crate) fn build_boot_context(
     debug_state: debug_state::RuntimeState,
     xcr0: Xcr0,
     user_isolation: UserIsolation,
-    pool: &UserMemoryPool,
+    pool: &'static UserMemoryPool,
 ) -> &'static BootContext {
     let tsc_hz = handler.timebase.frequency();
     // SAFETY: `rsdp_address` is the RSDP physical address from Limine, and
@@ -752,6 +755,8 @@ pub(crate) fn build_boot_context(
     };
     publish_anchor_identities(&processors);
     let tlb_shootdown = TlbShootdown::new(processors.len());
+    let executor_group = helios_kernel::ExecutorGroup::new(pool);
+    debug_state.install_executor_group(executor_group);
     let platform = Arc::new(X86PlatformState {
         user_isolation,
         tsc_base: AtomicU64::new(handler.tsc_base),
@@ -768,6 +773,7 @@ pub(crate) fn build_boot_context(
         wakeup_lock: spin::Mutex::new(()),
         acpi_s5: spin::Once::new(),
         devices: Once::new(),
+        executor_group,
     });
     if let Some(wakeup_page) = platform.wakeup_page.as_ref() {
         prepare_wakeup_page(&platform, wakeup_page);
@@ -1378,6 +1384,10 @@ impl X86PlatformState {
 
     pub(crate) fn watchdog(&self) -> X86Watchdog {
         self.watchdog.clone()
+    }
+
+    pub(crate) fn executor_group(&self) -> helios_kernel::ExecutorGroup {
+        self.executor_group
     }
 
     /// The size of the possible set: every slot built, present or not.

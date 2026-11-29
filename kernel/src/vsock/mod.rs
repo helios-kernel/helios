@@ -888,9 +888,10 @@ mod tests {
             sent: sent.clone(),
         };
         let cpu = crate::test_support::TestCpu::without_entropy();
-        let executor = crate::Executor::isolated(
+        let group = crate::ExecutorGroup::new(crate::test_support::single_node_pool(1));
+        let executor = crate::Executor::new(
+            group,
             crate::ProgressCounter::new(),
-            crate::test_support::single_node_pool(1),
             helios_hal::cpu::ProcessorId::new(0),
         );
         let timer = executor.timer(cpu);

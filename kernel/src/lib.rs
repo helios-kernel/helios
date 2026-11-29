@@ -125,8 +125,8 @@ pub use embedded::{BootPayload, EmbeddedComponent, EmbeddedInit};
 pub use exec::{
     CompactionBudget, CompactionPolicy, CompactionReport, CompactionTarget, Compactor,
     DEFAULT_PERF_METRIC_CAPACITY, DEFAULT_PROFILE_STACK_CAPACITY, DEFAULT_TRACE_HISTORY_CAPACITY,
-    Executor, ExecutorRunStats, FoldedProfileSample, FreezeError, FrozenMachine, GUEST_TIME_SLICE,
-    IdleOutcome, InstanceSpawner, JoinHandle, KernelClock, LocalJoinHandle,
+    Executor, ExecutorGroup, ExecutorRunStats, FoldedProfileSample, FreezeError, FrozenMachine,
+    GUEST_TIME_SLICE, IdleOutcome, InstanceSpawner, JoinHandle, KernelClock, LocalJoinHandle,
     MAX_FILTER_PREFIX_BYTES, MAX_FILTER_PREFIXES, MachineObservation, Mutex, MutexGuard,
     NoObservation, Notified, Notify, NotifyWaiter, ObservationScope, OfflineError, OfflineRefusal,
     OnlineError, OnlineSet, OwnInstance, OwnedRawMutexLease, OwnedRawRwLockReadLease,
@@ -139,8 +139,7 @@ pub use exec::{
     TaskFunding, Timeline, TimelineError, TimelinePoint, TimelineSource, Timer, TraceEvent,
     TraceField, TraceFilter, TraceHistory, TraceLevel, TraceLog, TraceValue, UptimeClock, YieldNow,
     elapsed_millis, matches_perf_metric_filter, matches_profile_filter, matches_trace_filter,
-    monotonic_nanos, online_processor_count, parse_console_text, wait_timelines,
-    wall_clock_offset_nanos, yield_now,
+    monotonic_nanos, parse_console_text, wait_timelines, wall_clock_offset_nanos, yield_now,
 };
 pub use gpu::{
     BlobCreate, BlobHold, BlobMapping, CompletionSignal, Gpu3dOwnership, Gpu3dService,
@@ -1067,6 +1066,11 @@ impl<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog + Clone, MeasuredBootImpl: Mea
         self.executor.spawner(self.cpu.clone())
     }
 
+    /// The shared executor group this processor belongs to.
+    pub fn executor_group(&self) -> ExecutorGroup {
+        self.executor.group()
+    }
+
     pub fn timer(&self) -> Timer<CpuImpl> {
         self.timer.clone()
     }
@@ -1297,8 +1301,9 @@ impl<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog + Clone, MeasuredBootImpl: Mea
     }
 
     /// Spawns this processor's watchdog pet when the watchdog is
-    /// enabled: a silent local task that pets the watchdog whenever the
-    /// executor records progress, at most once per check interval.
+    /// enabled: a silent local task that sleeps for the check interval,
+    /// samples the progress counter, and pets the watchdog whenever
+    /// progress advanced since the previous sample.
     fn spawn_watchdog_pet(&self) -> Option<LocalJoinHandle<()>> {
         if !self.watchdog.is_enabled() {
             return None;
@@ -1316,26 +1321,23 @@ impl<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog + Clone, MeasuredBootImpl: Mea
             interval > Duration::ZERO,
             "watchdog check interval computed as zero for timeout {timeout:?}"
         );
-
-        let min_pet_ticks = self.cpu.timebase().duration_to_ticks(interval);
         assert!(
-            min_pet_ticks != 0,
+            self.cpu.timebase().duration_to_ticks(interval) != 0,
             "watchdog pet interval {interval:?} converted to zero timer ticks"
         );
 
-        let cpu = self.cpu.clone();
+        let timer = self.timer();
         let watchdog = self.watchdog.clone();
-        let progress_notify = self.spawner().progress_notify();
+        let progress = self.spawner().progress_counter();
         Some(self.spawner().spawn_local_silent(async move {
-            let mut last_pet_at = cpu.now();
+            let mut last_progress = progress.snapshot();
             loop {
-                progress_notify.notified().await;
-                let now = cpu.now();
-                if now.ticks().saturating_sub(last_pet_at.ticks()) < min_pet_ticks {
-                    continue;
+                timer.sleep_for(interval).await;
+                let current_progress = progress.snapshot();
+                if current_progress != last_progress {
+                    watchdog.pet();
+                    last_progress = current_progress;
                 }
-                watchdog.pet();
-                last_pet_at = now;
             }
         }))
     }
@@ -1434,17 +1436,19 @@ impl<CpuImpl: Cpu + Clone> Wake for LocalFutureParker<CpuImpl> {
 /// that one call, not through the platform.
 pub fn init<Console, CpuImpl, MeasuredBootImpl>(
     platform: Platform<Console, CpuImpl, NoWatchdog, MeasuredBootImpl>,
+    executor_group: ExecutorGroup,
 ) -> Kernel<CpuImpl, NoWatchdog, MeasuredBootImpl>
 where
     Console: core::fmt::Write + Send + 'static,
     CpuImpl: Cpu + Clone,
     MeasuredBootImpl: MeasuredBoot,
 {
-    init_with_watchdog(platform)
+    init_with_watchdog(platform, executor_group)
 }
 
 pub fn init_with_watchdog<Console, CpuImpl, WatchdogImpl, MeasuredBootImpl>(
     platform: Platform<Console, CpuImpl, WatchdogImpl, MeasuredBootImpl>,
+    executor_group: ExecutorGroup,
 ) -> Kernel<CpuImpl, WatchdogImpl, MeasuredBootImpl>
 where
     Console: core::fmt::Write + Send + 'static,
@@ -1485,6 +1489,12 @@ where
         cpu.processor_count()
     );
     assert!(
+        executor_group.possible_processors() == topology.configured_processors,
+        "executor group has {} processors but platform topology has {}",
+        executor_group.possible_processors(),
+        topology.configured_processors
+    );
+    assert!(
         cpu.timebase().frequency() == timer_frequency_hz,
         "platform timer frequency {} does not match CPU timer frequency {}",
         timer_frequency_hz,
@@ -1521,9 +1531,7 @@ where
     } else {
         ProgressCounter::new()
     };
-    // The bootstrap processor asserted above that the locality names
-    // `topology.configured_processors`; secondaries start only after.
-    let executor = Executor::new(progress, memory::user_memory_pool(), current_processor);
+    let executor = Executor::new(executor_group, progress, current_processor);
     if current_processor == topology.bootstrap_processor {
         // Logged here and not with the memory policy: the task arenas,
         // which are nearly all of it, exist only once the executor does.
@@ -2288,6 +2296,131 @@ mod tests {
         assert_eq!(stats.reallocation_count, 1);
         assert_eq!(stats.deallocation_count, 1);
         assert_eq!(stats.requested_live_bytes, 0);
+    }
+
+    #[derive(Clone)]
+    struct RecordingWatchdog {
+        timeout: Duration,
+        progress: ProgressCounter,
+        pets: Arc<core::sync::atomic::AtomicUsize>,
+    }
+
+    impl Watchdog for RecordingWatchdog {
+        fn progress(&self) -> ProgressCounter {
+            self.progress.clone()
+        }
+
+        fn is_enabled(&self) -> bool {
+            true
+        }
+
+        fn timeout(&self) -> Duration {
+            self.timeout
+        }
+
+        fn arm(&self) {}
+
+        fn pet(&self) {
+            self.pets.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn disarm(&self) {}
+    }
+
+    /// Issue #617: scheduling tasks raises zero watchdog notifications; the
+    /// watchdog supervisor samples the progress counter at its pet interval,
+    /// pets only when progress advanced, does not feed itself when stalled,
+    /// and stops immediately when cancelled.
+    #[test]
+    fn watchdog_supervisor_samples_progress_at_pet_interval_without_per_schedule_notifications() {
+        let p0 = ProcessorId::new(0);
+        test_processor_identity::set(p0);
+        let cpu = test_support::ManualClockCpu::new();
+        let pets = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let progress = ProgressCounter::new();
+        let watchdog = RecordingWatchdog {
+            timeout: Duration::from_millis(40),
+            progress: progress.clone(),
+            pets: pets.clone(),
+        };
+        let group = ExecutorGroup::new(test_support::single_node_pool(1));
+        let executor = Executor::new(group, progress.clone(), p0);
+        let timer = executor.timer(cpu.clone());
+        let kernel = Kernel {
+            cpu: cpu.clone(),
+            executor,
+            timer: timer.clone(),
+            watchdog,
+            watchdog_pet: core::cell::RefCell::new(None),
+            measured_boot: spin::Mutex::new(None::<NoMeasuredBoot>),
+            topology: ProcessorTopology::start_all_secondaries(p0, 1),
+            dma_model: DmaModel::Translated,
+            devices: DeviceInventory::new(),
+            boot_memory: None,
+            native_spaces: NativeSpaceRegistry::new(),
+        };
+
+        let pet_handle = kernel
+            .spawn_watchdog_pet()
+            .expect("enabled watchdog spawns a supervisor");
+
+        // Initial poll arms the first interval sleep (timeout / 4 = 10 ms).
+        let initial = kernel.executor.run_until_stalled_with_stats(&timer);
+        assert_eq!(initial.local_runnable_count(), 1);
+        assert_eq!(timer.registered_sleeps(), 1);
+        assert_eq!(pets.load(Ordering::SeqCst), 0);
+
+        // Scheduling many global and local tasks before the pet interval
+        // elapses must not wake the watchdog task or pet the watchdog.
+        let spawner = kernel.spawner();
+        for _ in 0..100 {
+            spawner.spawn_detached(async {});
+            spawner.spawn_local_detached(async {});
+        }
+        let burst = kernel.executor.run_until_stalled_with_stats(&timer);
+        assert_eq!(burst.global_runnable_count(), 100);
+        assert_eq!(
+            burst.local_runnable_count(),
+            100,
+            "watchdog supervisor must not wake on per-schedule progress"
+        );
+        assert_eq!(pets.load(Ordering::SeqCst), 0);
+
+        // Advancing one pet interval (10 ms) wakes the supervisor once and
+        // pets because progress advanced.
+        const INTERVAL_NANOS: u64 = 10_000_000;
+        cpu.advance(INTERVAL_NANOS);
+        let sampled = kernel.executor.run_until_stalled_with_stats(&timer);
+        assert_eq!(sampled.local_runnable_count(), 1);
+        assert_eq!(pets.load(Ordering::SeqCst), 1);
+
+        // With progress stalled, subsequent intervals wake the silent
+        // supervisor without advancing progress and without petting.
+        let stalled_epoch = progress.snapshot();
+        for _ in 0..3 {
+            cpu.advance(INTERVAL_NANOS);
+            let tick = kernel.executor.run_until_stalled_with_stats(&timer);
+            assert_eq!(tick.local_runnable_count(), 1);
+            assert_eq!(progress.snapshot(), stalled_epoch);
+            assert_eq!(pets.load(Ordering::SeqCst), 1);
+        }
+
+        // New progress is picked up on the next interval sample.
+        progress.record_progress();
+        cpu.advance(INTERVAL_NANOS);
+        let resumed = kernel.executor.run_until_stalled_with_stats(&timer);
+        assert_eq!(resumed.local_runnable_count(), 1);
+        assert_eq!(pets.load(Ordering::SeqCst), 2);
+
+        // Cancelling the supervisor stops it immediately and unlinks its sleep.
+        drop(pet_handle);
+        kernel.executor.run_until_stalled_with_stats(&timer);
+        assert_eq!(timer.registered_sleeps(), 0);
+        progress.record_progress();
+        cpu.advance(INTERVAL_NANOS);
+        let after_stop = kernel.executor.run_until_stalled_with_stats(&timer);
+        assert_eq!(after_stop.runnable_count(), 0);
+        assert_eq!(pets.load(Ordering::SeqCst), 2);
     }
 }
 

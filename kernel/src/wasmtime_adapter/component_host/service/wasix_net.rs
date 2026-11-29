@@ -3392,9 +3392,10 @@ mod tests {
         );
         runtime_state.install_root_entropy(crate::test_support::test_root_entropy());
         runtime_state.install_network_service(service);
+        let group = crate::ExecutorGroup::new(crate::test_support::single_node_pool(1));
         let executor = crate::Executor::new(
+            group,
             crate::ProgressCounter::new(),
-            crate::test_support::single_node_pool(1),
             helios_hal::cpu::ProcessorId::new(0),
         );
         let registry = crate::InstanceRegistry::new();

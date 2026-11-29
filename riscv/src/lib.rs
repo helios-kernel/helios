@@ -285,6 +285,7 @@ struct SecondaryBootState {
     cpu: RiscvCpu,
     watchdog: watchdog::RiscvWatchdog,
     debug_state: debug_state::RuntimeState,
+    executor_group: helios_kernel::ExecutorGroup,
     mirror_to_uart: bool,
     devices: DeviceInventory,
     dma_model: DmaModel,
@@ -1143,6 +1144,7 @@ extern "C" fn riscv_kernel_main() -> ! {
         unsafe { usable_node_regions(region, &reserved_ranges, hhdm_offset, &numa) }
     });
     let pool = helios_kernel::prime_bootstrap_allocator(memory_regions, &numa, bootstrap_processor);
+    let executor_group = helios_kernel::ExecutorGroup::new(pool);
 
     let payload = helios_kernel::BootPayload::from_boot_modules(&handoff.modules);
     let debug_state = debug_state::RuntimeState::new(
@@ -1153,6 +1155,7 @@ extern "C" fn riscv_kernel_main() -> ! {
         // The RISC-V `Cpu` answers no feature probe (`native_feature_probe`).
         helios_kernel::GuestIsa::for_build_target(None),
     );
+    debug_state.install_executor_group(executor_group);
     let has_debug_transport = publish_debug_transport(DebugTransport::discover(&fdt));
     let watchdog = watchdog::discover(&fdt);
     let pci = pci::PciHostController::discover(&fdt);
@@ -1209,6 +1212,7 @@ extern "C" fn riscv_kernel_main() -> ! {
             .with_devices(devices)
             .with_measured_boot(measured_boot)
             .with_boot_memory(boot_memory.clone()),
+        executor_group,
     );
     if measured_boot_discovery.is_refusal() {
         tracing::warn!("{measured_boot_discovery}");
@@ -1446,6 +1450,7 @@ extern "C" fn riscv_kernel_main() -> ! {
         cpu: cpu.clone(),
         watchdog: watchdog.clone(),
         debug_state: debug_state.clone(),
+        executor_group,
         mirror_to_uart,
         devices,
         dma_model,
@@ -1531,6 +1536,7 @@ extern "C" fn riscv_secondary_main(mp_info: &'static MpInfo) -> ! {
             .with_dma_model(state.dma_model)
             .with_devices(state.devices)
             .with_boot_memory(state.boot_memory.clone()),
+        state.executor_group,
     );
     let hart_runtime = HartRuntime {
         trap_stack: trap::allocate_trap_stack(),

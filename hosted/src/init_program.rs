@@ -241,11 +241,12 @@ mod tests {
         machine.register_thread(bootstrap, std::thread::current());
         let cpu = HostedCpu::new(bootstrap, machine.clone());
 
-        helios_kernel::prime_bootstrap_allocator(
+        let pool = helios_kernel::prime_bootstrap_allocator(
             machine.bootstrap_memory_regions(),
             &SingleNode::new(1),
             bootstrap,
         );
+        let group = helios_kernel::ExecutorGroup::new(pool);
         let platform = Platform::new(HostedConsole::new(), cpu.clone())
             .with_topology(
                 ProcessorTopology::start_all_secondaries(bootstrap, 1)
@@ -253,7 +254,7 @@ mod tests {
             )
             .with_dma_model(DmaModel::Translated)
             .with_devices(DeviceInventory::new().with_debug_serial());
-        let kernel = helios_kernel::init(platform);
+        let kernel = helios_kernel::init(platform, group);
         cpu.install_timer(kernel.timer());
 
         let payload = test_payload();

@@ -104,7 +104,8 @@ fn bench_executor() -> Executor {
         ProcessorId::new(0),
         &runs,
     )));
-    Executor::new(ProgressCounter::new(), pool, ProcessorId::new(0))
+    let group = helios_kernel::ExecutorGroup::new(pool);
+    Executor::new(group, ProgressCounter::new(), ProcessorId::new(0))
 }
 
 #[divan::bench(args = [16usize, 64, 256])]

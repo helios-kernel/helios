@@ -757,11 +757,8 @@ mod tests {
             )
             .expect("the fixture CPU has an entropy source"),
         ));
-        let executor = Executor::new(
-            ProgressCounter::new(),
-            crate::test_support::single_node_pool(1),
-            ProcessorId::new(0),
-        );
+        let group = crate::ExecutorGroup::new(crate::test_support::single_node_pool(1));
+        let executor = Executor::new(group, ProgressCounter::new(), ProcessorId::new(0));
         let registry = InstanceRegistry::new();
         let instance = registry.register("hv-store", 0);
         ComponentStoreData::new(

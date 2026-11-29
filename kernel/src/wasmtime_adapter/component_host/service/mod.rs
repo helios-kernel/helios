@@ -1143,6 +1143,7 @@ where
     WatchdogImpl: Watchdog + Clone,
     MeasuredBootImpl: MeasuredBoot,
 {
+    debug_state.install_executor_group(kernel.executor_group());
     if let Some(service) = debug_state.program_service() {
         // The service and its key exist already; a device still held
         // here would never be measured into or read.

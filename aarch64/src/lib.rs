@@ -519,6 +519,9 @@ struct Aarch64PlatformState {
     /// The bootstrap processor's kernel isolation, which every processor
     /// enables and matches (`isolation`). Immutable.
     user_isolation: isolation::UserIsolation,
+    /// Shared executor group built once on the bootstrap processor and passed
+    /// explicitly to every processor's kernel initialization.
+    executor_group: helios_kernel::ExecutorGroup,
 }
 
 /// What `detect_aarch64_native_feature` answers for every ISA level feature
@@ -538,7 +541,7 @@ impl Aarch64PlatformState {
     fn from_limine_mp(
         timebase: Timebase,
         physical_memory_offset: usize,
-        pool: &UserMemoryPool,
+        pool: &'static UserMemoryPool,
         psci: Option<platform::PsciConduit>,
         memory_tagging: MemoryTagging,
     ) -> &'static Self {
@@ -547,6 +550,7 @@ impl Aarch64PlatformState {
             limine_processors().count(),
             "the NUMA locality and Limine's MP response disagree on the processor count"
         );
+        let executor_group = helios_kernel::ExecutorGroup::new(pool);
         let processors = PerProcessor::new(pool, |processor, _| {
             let index = usize::from(processor.id());
             Aarch64ProcessorSlot {
@@ -575,7 +579,12 @@ impl Aarch64PlatformState {
             hv_test: hv::self_test::Remote::new(),
             isa_answers: probe_isa_answers(),
             user_isolation: isolation::UserIsolation::probe(),
+            executor_group,
         }))
+    }
+
+    fn executor_group(&self) -> helios_kernel::ExecutorGroup {
+        self.executor_group
     }
 
     fn install_debug_state(&self, debug_state: debug_state::RuntimeState) {
@@ -899,6 +908,7 @@ extern "C" fn aarch64_kernel_main() -> ! {
         payload,
         helios_kernel::GuestIsa::for_build_target(cpu.native_feature_probe()),
     );
+    debug_state.install_executor_group(platform_state.executor_group());
     platform_state.install_debug_state(debug_state.clone());
     let console = helios_kernel::RecordingConsole::new(
         debug_state.clone(),
@@ -960,6 +970,7 @@ extern "C" fn aarch64_kernel_main() -> ! {
             .with_devices(devices)
             .with_measured_boot(measured_boot)
             .with_boot_memory(boot_memory),
+        platform_state.executor_group(),
     );
     if !has_display {
         tracing::info!("no virtio-gpu device discovered; this machine has no display");
@@ -1949,6 +1960,7 @@ unsafe extern "C" fn aarch64_secondary_main(mp_info: &MpInfo) -> ! {
             .with_timer_frequency_hz(cpu.timebase().frequency())
             .with_dma_model(DmaModel::Translated)
             .with_devices(DeviceInventory::new().with_debug_serial()),
+        state.executor_group(),
     );
     let runtime = current_processor_runtime();
     runtime.install_timer(kernel.timer());

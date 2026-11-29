@@ -379,6 +379,7 @@ fn x86_kernel_main() -> ! {
             .with_devices(devices)
             .with_measured_boot(measured_boot)
             .with_boot_memory(boot_memory),
+        cpu.platform_state().executor_group(),
     );
     smp::current_runtime().install_timer(kernel.timer());
     // The first line the logger can carry. The bootloader decides where
@@ -1781,6 +1782,7 @@ extern "C" fn secondary_start_rust(
     let kernel = helios_kernel::init_with_watchdog(
         Platform::with_watchdog(console, cpu.clone(), cpu.watchdog())
             .with_devices(cpu.platform_state().devices()),
+        boot.platform().executor_group(),
     );
     smp::current_runtime().install_timer(kernel.timer());
     smp::join_shootdown_targets();

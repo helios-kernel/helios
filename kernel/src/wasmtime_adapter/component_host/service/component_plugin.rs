@@ -472,13 +472,14 @@ mod tests {
         let p0 = ProcessorId::new(0);
         let p1 = ProcessorId::new(1);
         let cpu0 = RecordingSmpCpu::new(0, 2);
-        let executor0 = Executor::isolated(ProgressCounter::new(), pool, p0);
-        executor0.group().bring_processor_online(p0);
+        let group = crate::ExecutorGroup::new(pool);
+        let executor0 = Executor::new(group, ProgressCounter::new(), p0);
+        group.bring_processor_online(p0);
 
         crate::test_processor_identity::set(p1);
         let cpu1 = RecordingSmpCpu::new(1, 2);
-        let executor1 = executor0.sibling(ProgressCounter::new(), p1);
-        executor0.group().bring_processor_online(p1);
+        let executor1 = Executor::new(group, ProgressCounter::new(), p1);
+        group.bring_processor_online(p1);
 
         let runtime_state: HostRuntimeState<
             RecordingSmpCpu,

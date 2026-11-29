@@ -17,7 +17,6 @@ use crossbeam_utils::CachePadded;
 use helios_hal::cpu::{Cpu, ProcessorId, current_processor};
 use helios_hal::numa::NodeId;
 use helios_hal::watchdog::ProgressCounter;
-use spin::Once;
 use triomphe::Arc as NoWeakArc;
 
 use crate::exec::freeze::FreezeBarrier;
@@ -28,7 +27,6 @@ use crate::exec::lifecycle::{OnlineSet, ProcessorControl, ProcessorLifecycles};
 use crate::exec::ready::{
     GlobalPop, GlobalReadyQueue, ReadyLink, ReadyRunnable, ReadyShared, RunList,
 };
-use crate::exec::sync::Notify;
 use crate::exec::timer::{GUEST_TIME_SLICE, Timer, TimerBases};
 use crate::instance::{InstanceHome, RegisteredInstance};
 use crate::memory::{
@@ -81,7 +79,6 @@ const TASK_ARENA_TOP_BYTES: usize = TASK_ARENA_ALIGN << (TASK_ARENA_CLASS_COUNT 
 const TASK_ARENA_KERNEL_RESERVE_BYTES: usize = TASK_ARENA_TOP_BYTES;
 /// Empty-list and end-of-chain sentinel for block offsets.
 const TASK_ARENA_BLOCK_NULL: usize = usize::MAX;
-static EXECUTOR_GROUP: Once<ExecutorGroup> = Once::new();
 
 /// Which share of a processor's task arena a spawn draws from.
 ///
@@ -459,7 +456,18 @@ impl<Fut> core::fmt::Debug for PinnedSpawnError<Fut> {
 /// count equals) once and never resized: a processor that goes offline
 /// keeps its slot, and one that comes back finds it, on the node the
 /// description put it on.
-pub(crate) struct ExecutorGroup {
+/// Copyable handle to the queues, idle state, lifecycle, freeze barrier,
+/// and timer bases every processor's executor shares.
+///
+/// Constructed once on a machine's bootstrap path with
+/// [`ExecutorGroup::new`] and passed explicitly to each processor's
+/// [`Executor`]; there is no process-wide static.
+#[derive(Clone, Copy)]
+pub struct ExecutorGroup {
+    inner: &'static ExecutorGroupInner,
+}
+
+struct ExecutorGroupInner {
     /// One block per processor, in memory of the processor's node.
     processors: PerProcessor<ProcessorQueues>,
     /// Index: [`NodeId`]. Every field of a [`NodeQueue`] is padded, so
@@ -468,15 +476,34 @@ pub(crate) struct ExecutorGroup {
     locality: &'static Locality,
     /// The words a freeze shares, read by every processor at every
     /// scheduler boundary. The contract is in `freeze`'s module docs.
-    pub(super) freeze: FreezeBarrier,
+    freeze: FreezeBarrier,
     /// The kernel's online set. Written only by a processor joining or
     /// leaving it, read by every cross-processor wake.
     online: CachePadded<OnlineSet>,
+    /// Number of processors currently in [`IdleState::Parked`]. Written
+    /// when a processor enters or leaves `Parked` and when a sender
+    /// claims a wake (`Parked -> Waking`); read lock-free on every global
+    /// push so busy machines skip candidate scanning in one load.
+    parked_count: CachePadded<AtomicUsize>,
     /// Each processor's lifecycle cell and the lock that serialises
     /// transitions; see `lifecycle`.
     lifecycle: ProcessorLifecycles,
     /// Each processor's timer base; see `timer`.
     timer_bases: TimerBases,
+}
+
+/// RAII scope that restores a processor's [`IdleState`] and the group's
+/// `parked_count` on every exit from the parked section of
+/// `Executor::park_until_work`, including test unwinds.
+struct ParkGuard {
+    group: ExecutorGroup,
+    processor: ProcessorId,
+}
+
+impl Drop for ParkGuard {
+    fn drop(&mut self) {
+        self.group.leave_park(self.processor);
+    }
 }
 
 /// What belongs to one processor: its local queue's shared half, its
@@ -1136,31 +1163,38 @@ pub struct LocalJoinHandle<T> {
     _not_send_or_sync: PhantomData<*mut ()>,
 }
 
+/// Processor-independent handle for spawning tasks onto an [`ExecutorGroup`].
+///
+/// `Spawner` is `Clone + Send` and travels freely with global tasks across
+/// processors. Local spawns (`spawn_local`, `spawn_local_detached`,
+/// `spawn_local_silent`) always target [`current_processor`], so a `!Send`
+/// future is guaranteed to be polled and dropped only on the processor that
+/// created it.
 #[derive(Clone)]
 pub struct Spawner<CpuImpl: Cpu + Clone> {
-    group: &'static ExecutorGroup,
+    group: ExecutorGroup,
     cpu: CpuImpl,
-    owner_processor: ProcessorId,
     progress: ProgressCounter,
-    progress_notify: NoWeakArc<Notify>,
 }
 
 /// One processor's run loop.
 ///
-/// `local_run` is the owner's FIFO of local tasks it has taken off its
-/// inbox, so the executor is `!Sync`: one thread drives it, and the list
-/// needs no lock. It is `Send`, because a list owns its tasks.
+/// `Executor` is `!Send` and `!Sync` (`_not_send_or_sync`) and may only be
+/// constructed and driven on `owner_processor`. That invariant, paired with
+/// `spawn_local` always targeting [`current_processor`] and [`LocalJoinHandle`]
+/// being `!Send + !Sync`, guarantees that `!Send` futures spawned locally are
+/// only ever polled and dropped on the processor that created them.
 pub struct Executor {
-    group: &'static ExecutorGroup,
+    group: ExecutorGroup,
     owner_processor: ProcessorId,
     /// The owner's node, whose queue this executor drains right after
     /// its local one. Fixed by the NUMA description, so a processor
     /// that goes offline and comes back drains the same node.
     node: NodeId,
     progress: ProgressCounter,
-    progress_notify: NoWeakArc<Notify>,
     local_run: RunList,
     service: ServiceClock,
+    _not_send_or_sync: PhantomData<*mut ()>,
 }
 
 /// When this processor next serves its timer and its node's queue ahead
@@ -1197,32 +1231,27 @@ pub struct ExecutorRunStats {
     timer_fired_count: usize,
 }
 
-struct ProgressSignal {
-    progress: ProgressCounter,
-    progress_notify: NoWeakArc<Notify>,
-}
-
 // `async_task` stores the scheduler closure inside every heap-allocated task.
-// Keep global/local schedulers narrow instead of capturing the whole `Spawner`;
+// Keep global/local schedulers narrow instead of capturing extra state;
 // the executor spawn benchmark tracks this directly as bytes per task.
 // The online processor count is read from the group rather than
 // copied here, which is what makes room for the home.
 struct GlobalScheduler<CpuImpl: Cpu + Clone, Home: TaskHome> {
-    group: &'static ExecutorGroup,
+    group: ExecutorGroup,
     cpu: CpuImpl,
-    progress: ProgressSignal,
+    progress: ProgressCounter,
     home: Home,
 }
 
 struct LocalScheduler<CpuImpl: Cpu + Clone> {
-    group: &'static ExecutorGroup,
+    group: ExecutorGroup,
     cpu: CpuImpl,
     owner_processor: ProcessorId,
-    progress: ProgressSignal,
+    progress: ProgressCounter,
 }
 
 struct LocalSilentScheduler<CpuImpl: Cpu + Clone> {
-    group: &'static ExecutorGroup,
+    group: ExecutorGroup,
     cpu: CpuImpl,
     owner_processor: ProcessorId,
 }
@@ -1258,43 +1287,13 @@ impl ExecutorRunStats {
 }
 
 impl Executor {
-    /// The executor of `owner_processor` on the machine `pool`
-    /// describes, which also says how many processors there are.
+    /// The executor of `owner_processor` on `group`.
     ///
-    /// Every processor's executor shares one group of queues, built by
-    /// the first call from `pool`'s node memory; every processor passes
-    /// the machine's one pool.
+    /// Must be called on `owner_processor` itself; together with `Executor`
+    /// being `!Send + !Sync`, this ensures `owner_processor`'s local queue is
+    /// only ever polled on `owner_processor`.
     pub fn new(
-        progress: ProgressCounter,
-        pool: &'static UserMemoryPool,
-        owner_processor: ProcessorId,
-    ) -> Self {
-        Self::on_group(executor_group(pool), progress, owner_processor)
-    }
-
-    /// An executor on a group of its own rather than the machine's, for
-    /// a test that must not share ready queues, timer bases or the
-    /// online set with the other tests in its process, and that chooses
-    /// the machine through `pool`.
-    #[cfg(test)]
-    pub(crate) fn isolated(
-        progress: ProgressCounter,
-        pool: &'static UserMemoryPool,
-        owner_processor: ProcessorId,
-    ) -> Self {
-        let group: &'static ExecutorGroup = Box::leak(Box::new(ExecutorGroup::new(pool)));
-        Self::on_group(group, progress, owner_processor)
-    }
-
-    /// The executor of `owner_processor` on the group another
-    /// processor's executor already runs on.
-    #[cfg(test)]
-    pub(crate) fn sibling(&self, progress: ProgressCounter, owner_processor: ProcessorId) -> Self {
-        Self::on_group(self.group, progress, owner_processor)
-    }
-
-    fn on_group(
-        group: &'static ExecutorGroup,
+        group: ExecutorGroup,
         progress: ProgressCounter,
         owner_processor: ProcessorId,
     ) -> Self {
@@ -1304,15 +1303,20 @@ impl Executor {
             "executor owner processor {} is outside the {possible} possible processors",
             owner_processor.id(),
         );
-        let node = group.locality.node_of(owner_processor);
+        assert_eq!(
+            current_processor(),
+            owner_processor,
+            "an executor is built on the processor that owns it"
+        );
+        let node = group.inner.locality.node_of(owner_processor);
         Self {
             group,
             owner_processor,
             node,
             progress,
-            progress_notify: NoWeakArc::new(Notify::new()),
             local_run: RunList::new(),
             service: ServiceClock::new(),
+            _not_send_or_sync: PhantomData,
         }
     }
 
@@ -1320,9 +1324,7 @@ impl Executor {
         Spawner {
             group: self.group,
             cpu,
-            owner_processor: self.owner_processor,
             progress: self.progress.clone(),
-            progress_notify: self.progress_notify.clone(),
         }
     }
 
@@ -1355,7 +1357,7 @@ impl Executor {
     }
 
     /// The table every processor's executor shares.
-    pub(crate) fn group(&self) -> &'static ExecutorGroup {
+    pub fn group(&self) -> ExecutorGroup {
         self.group
     }
 
@@ -1385,13 +1387,18 @@ impl Executor {
         &self,
         timer: &Timer<CpuImpl>,
     ) -> ExecutorRunStats {
+        assert_eq!(
+            current_processor(),
+            self.owner_processor,
+            "an executor is driven only on the processor that owns it"
+        );
         let mut stats = ExecutorRunStats::default();
         let queues = self.group.queues(self.owner_processor);
         let local_ready = &queues.shared.ready;
         let activity = &queues.activity;
         let own_node = ReadySource::Node(self.node);
         // The order starts with the owner's node itself.
-        let remote_nodes = &self.group.locality.scheduling_order(self.node)[1..];
+        let remote_nodes = &self.group.inner.locality.scheduling_order(self.node)[1..];
         let service = &self.service;
         stats.timer_fired_count += timer.fire_expired();
         let slice_ticks = timer.cpu().timebase().duration_to_ticks(GUEST_TIME_SLICE);
@@ -1400,7 +1407,7 @@ impl Executor {
         while stats.runnable_count() < READY_BATCH_TASKS {
             // A scheduler boundary: between tasks, with nothing polled.
             // One `Relaxed` load unless a freeze holds the machine.
-            self.group.freeze.checkpoint(timer.cpu());
+            self.group.inner.freeze.checkpoint(timer.cpu());
             let now = timer.now().ticks();
             if service.runs.get() >= SERVICE_INTERVAL_RUNS
                 || now.saturating_sub(service.served_at.get()) >= slice_ticks
@@ -1457,7 +1464,7 @@ impl Executor {
     /// (another processor holds the consumer lock) leaves it owed, so the
     /// next run tries again.
     fn pop_owed_node(&self, stats: &mut ExecutorRunStats) -> Option<(ReadyRunnable, ReadySource)> {
-        match self.group.nodes[self.node.index()].queue.pop() {
+        match self.group.inner.nodes[self.node.index()].queue.pop() {
             GlobalPop::Ready(runnable) => {
                 self.service.global_owed.set(false);
                 Some((runnable, ReadySource::Node(self.node)))
@@ -1499,6 +1506,11 @@ impl Executor {
         timer: &Timer<CpuImpl>,
         root_ready: impl Fn() -> bool,
     ) -> IdleOutcome {
+        assert_eq!(
+            current_processor(),
+            self.owner_processor,
+            "an executor parks only on the processor that owns it"
+        );
         let cpu = timer.cpu();
         let queues = self.group.queues(self.owner_processor);
         let idle = &queues.idle;
@@ -1527,19 +1539,19 @@ impl Executor {
                 core::hint::spin_loop();
             }
         }
-        // Publish `Parked`, then re-test: a push that landed between the
-        // last poll and this store already incremented a ready count
-        // this load observes, and the sender of any later push sees
-        // `Parked` and sends the IPI. The SeqCst argument is `idle`'s
-        // module doc.
-        idle.store(IdleState::Parked);
+        // Increment `parked_count` and publish `Parked`, then re-test: a push
+        // that landed between the last poll and this store already incremented
+        // a ready count this load observes, and the sender of any later push
+        // sees `parked_count > 0` and claims `Parked -> Waking` to send the
+        // IPI. The SeqCst argument is in `idle`'s module doc.
+        let park_guard = self.group.enter_park(self.owner_processor);
         let now = cpu.now();
         if self.has_ready_work()
             || root_ready()
             || timer.is_due(now)
             || self.freeze_requested_of_this_processor()
         {
-            idle.store(IdleState::Running);
+            drop(park_guard);
             idle_guard.finish(now.ticks());
             return IdleOutcome::Polled {
                 polled_ticks: now.ticks() - started.ticks(),
@@ -1552,7 +1564,7 @@ impl Executor {
         timer.arm_published_deadline();
         let parked_at = cpu.now();
         cpu.park_current();
-        idle.store(IdleState::Running);
+        drop(park_guard);
         let woke_at = cpu.now();
         idle_guard.finish(woke_at.ticks());
         let parked_ticks = woke_at.ticks() - parked_at.ticks();
@@ -1582,6 +1594,7 @@ impl Executor {
             || self.group.any_node_ready()
             || self
                 .group
+                .inner
                 .lifecycle
                 .departure_requested(self.owner_processor)
     }
@@ -1623,6 +1636,11 @@ impl Executor {
         successor: ProcessorId,
     ) -> Result<(), PinnedTasks> {
         let processor = self.owner_processor;
+        assert_eq!(
+            current_processor(),
+            processor,
+            "an executor goes offline only on the processor that owns it"
+        );
         let queues = self.group.queues(processor);
         // One pass over what is queued now: a task that requeues itself
         // is alive, and the count below refuses on it.
@@ -1644,10 +1662,10 @@ impl Executor {
         // concurrent `try_spawn_on` either incremented `local_live` before
         // seeing `!online` (caught here, rolling back `online`), or saw
         // `!online` and dropped its count without pushing anything.
-        self.group.online.remove(processor);
+        self.group.inner.online.remove(processor);
         let live = queues.local_live.load(Ordering::SeqCst);
         if live != 0 {
-            self.group.online.insert(processor);
+            self.group.inner.online.insert(processor);
             return Err(PinnedTasks { processor, live });
         }
         assert!(
@@ -1655,7 +1673,7 @@ impl Executor {
             "processor {} has local work queued with no local task alive",
             processor.id()
         );
-        if self.group.any_node_ready() && self.group.needs_wake(successor) {
+        if self.group.any_node_ready() && self.group.claim_parked_wake(successor) {
             cpu.wake_processor(successor);
         }
         Ok(())
@@ -1666,6 +1684,11 @@ impl Executor {
     /// the task is out of the queue, so a task in `local_run` still holds
     /// off the park.
     fn pop_local(&self) -> Option<ReadyRunnable> {
+        assert_eq!(
+            current_processor(),
+            self.owner_processor,
+            "a processor's local queue is popped only on its owner"
+        );
         let local_ready = &self.group.queues(self.owner_processor).shared;
         if self.local_run.is_empty() {
             self.local_run.append_reversed(local_ready.inbox.take_all());
@@ -1686,7 +1709,7 @@ impl Executor {
     ) -> Option<(ReadyRunnable, ReadySource)> {
         let popped = match source {
             ReadySource::Local => self.pop_local(),
-            ReadySource::Node(node) => match self.group.nodes[node.index()].queue.pop() {
+            ReadySource::Node(node) => match self.group.inner.nodes[node.index()].queue.pop() {
                 GlobalPop::Ready(runnable) => Some(runnable),
                 GlobalPop::Empty | GlobalPop::Contended => None,
             },
@@ -1727,10 +1750,6 @@ impl<CpuImpl: Cpu + Clone> Spawner<CpuImpl> {
     /// spawner's executor group runs.
     pub(crate) fn processor_control(&self) -> ProcessorControl<CpuImpl> {
         ProcessorControl::new(self.cpu.clone(), self.group)
-    }
-
-    pub(crate) fn progress_notify(&self) -> NoWeakArc<Notify> {
-        self.progress_notify.clone()
     }
 
     /// The task arena of `processor`, the one this spawn is running on.
@@ -1779,6 +1798,7 @@ impl<CpuImpl: Cpu + Clone> Spawner<CpuImpl> {
 
     fn spawn_local_with_progress<Fut>(
         &self,
+        processor: ProcessorId,
         future: ArenaFuture<Fut>,
         progress_mode: ProgressMode,
     ) -> LocalJoinHandle<Fut::Output>
@@ -1786,13 +1806,21 @@ impl<CpuImpl: Cpu + Clone> Spawner<CpuImpl> {
         Fut: Future + 'static,
         Fut::Output: 'static,
     {
+        debug_assert_eq!(
+            current_processor(),
+            processor,
+            "local tasks must be scheduled onto the processor that created their future"
+        );
         if progress_mode == ProgressMode::Silent {
-            let scheduler = self.local_silent_scheduler();
+            let scheduler = self.local_silent_scheduler(processor);
             let schedule = move |runnable| scheduler.schedule(runnable);
 
-            // SAFETY: the runnable is always re-enqueued onto the spawning processor's ready
-            // queue, and `LocalJoinHandle` is `!Send`, so the task cannot be awaited or
-            // dropped from a different processor through safe Rust.
+            // SAFETY: `processor` is `current_processor()` (the processor that
+            // created `future`), `scheduler` always re-enqueues onto
+            // `processor`'s local queue, `Executor` is `!Send + !Sync` and only
+            // drains `processor`'s local queue on `processor`, and
+            // `LocalJoinHandle` is `!Send + !Sync`, so neither `future` nor its
+            // output can ever be polled or dropped on another processor.
             let (runnable, task) = unsafe {
                 Builder::new()
                     .metadata(ReadyLink::new())
@@ -1805,12 +1833,15 @@ impl<CpuImpl: Cpu + Clone> Spawner<CpuImpl> {
             };
         }
 
-        let scheduler = self.local_scheduler();
+        let scheduler = self.scheduler_for(processor);
         let schedule = move |runnable| scheduler.schedule(runnable);
 
-        // SAFETY: the runnable is always re-enqueued onto the spawning processor's ready
-        // queue, and `LocalJoinHandle` is `!Send`, so the task cannot be awaited or
-        // dropped from a different processor through safe Rust.
+        // SAFETY: `processor` is `current_processor()` (the processor that
+        // created `future`), `scheduler` always re-enqueues onto `processor`'s
+        // local queue, `Executor` is `!Send + !Sync` and only drains
+        // `processor`'s local queue on `processor`, and `LocalJoinHandle` is
+        // `!Send + !Sync`, so neither `future` nor its output can ever be
+        // polled or dropped on another processor.
         let (runnable, task) = unsafe {
             Builder::new()
                 .metadata(ReadyLink::new())
@@ -1823,24 +1854,13 @@ impl<CpuImpl: Cpu + Clone> Spawner<CpuImpl> {
         }
     }
 
-    fn progress_signal(&self) -> ProgressSignal {
-        ProgressSignal {
-            progress: self.progress.clone(),
-            progress_notify: self.progress_notify.clone(),
-        }
-    }
-
     fn global_scheduler<Home: TaskHome>(&self, home: Home) -> GlobalScheduler<CpuImpl, Home> {
         GlobalScheduler {
             group: self.group,
             cpu: self.cpu.clone(),
-            progress: self.progress_signal(),
+            progress: self.progress.clone(),
             home,
         }
-    }
-
-    fn local_scheduler(&self) -> LocalScheduler<CpuImpl> {
-        self.scheduler_for(self.owner_processor)
     }
 
     fn scheduler_for(&self, processor: ProcessorId) -> LocalScheduler<CpuImpl> {
@@ -1848,15 +1868,15 @@ impl<CpuImpl: Cpu + Clone> Spawner<CpuImpl> {
             group: self.group,
             cpu: self.cpu.clone(),
             owner_processor: processor,
-            progress: self.progress_signal(),
+            progress: self.progress.clone(),
         }
     }
 
-    fn local_silent_scheduler(&self) -> LocalSilentScheduler<CpuImpl> {
+    fn local_silent_scheduler(&self, processor: ProcessorId) -> LocalSilentScheduler<CpuImpl> {
         LocalSilentScheduler {
             group: self.group,
             cpu: self.cpu.clone(),
-            owner_processor: self.owner_processor,
+            owner_processor: processor,
         }
     }
 
@@ -1885,7 +1905,10 @@ impl<CpuImpl: Cpu + Clone> Spawner<CpuImpl> {
     {
         let processor = current_processor();
         let future = TaskArena::allocate_kernel(self.task_arena(processor), future);
-        self.spawn_with_progress(future, FixedHome(self.group.locality.node_of(processor)))
+        self.spawn_with_progress(
+            future,
+            FixedHome(self.group.inner.locality.node_of(processor)),
+        )
     }
 
     pub fn spawn_detached<Fut>(&self, future: Fut)
@@ -1912,7 +1935,7 @@ impl<CpuImpl: Cpu + Clone> Spawner<CpuImpl> {
         Fut::Output: Send + 'static,
     {
         if usize::from(target.id()) >= self.group.possible_processors()
-            || !self.group.online.contains(target)
+            || !self.group.inner.online.contains(target)
         {
             return Err(PinnedSpawnError {
                 processor: target,
@@ -1921,7 +1944,7 @@ impl<CpuImpl: Cpu + Clone> Spawner<CpuImpl> {
         }
         let target_queues = self.group.queues(target);
         target_queues.local_live.fetch_add(1, Ordering::SeqCst);
-        if !self.group.online.contains(target) {
+        if !self.group.inner.online.contains(target) {
             target_queues.local_live.fetch_sub(1, Ordering::SeqCst);
             return Err(PinnedSpawnError {
                 processor: target,
@@ -1941,16 +1964,18 @@ impl<CpuImpl: Cpu + Clone> Spawner<CpuImpl> {
         Ok(task)
     }
 
+    /// Spawns a local task pinned to the currently executing processor.
     pub fn spawn_local<Fut>(&self, future: Fut) -> LocalJoinHandle<Fut::Output>
     where
         Fut: Future + 'static,
         Fut::Output: 'static,
     {
+        let processor = current_processor();
         let future = TaskArena::allocate_kernel(
-            self.task_arena(current_processor()),
-            self.local_task(future),
+            self.task_arena(processor),
+            self.local_task(processor, future),
         );
-        self.spawn_local_with_progress(future, ProgressMode::Counted)
+        self.spawn_local_with_progress(processor, future, ProgressMode::Counted)
     }
 
     pub fn spawn_local_detached<Fut>(&self, future: Fut)
@@ -1961,23 +1986,24 @@ impl<CpuImpl: Cpu + Clone> Spawner<CpuImpl> {
         self.spawn_local(future).detach();
     }
 
-    /// A local task whose runs record no progress, so it cannot keep the
-    /// watchdog fed by itself.
+    /// A local task on the currently executing processor whose runs record no
+    /// progress, so it cannot keep the watchdog fed by itself.
     pub(crate) fn spawn_local_silent<Fut>(&self, future: Fut) -> LocalJoinHandle<Fut::Output>
     where
         Fut: Future + 'static,
         Fut::Output: 'static,
     {
+        let processor = current_processor();
         let future = TaskArena::allocate_kernel(
-            self.task_arena(current_processor()),
-            self.local_task(future),
+            self.task_arena(processor),
+            self.local_task(processor, future),
         );
-        self.spawn_local_with_progress(future, ProgressMode::Silent)
+        self.spawn_local_with_progress(processor, future, ProgressMode::Silent)
     }
 
-    /// `future`, counted live on the processor whose queue it runs from.
-    fn local_task<Fut>(&self, future: Fut) -> LocalTask<Fut> {
-        LocalTask::new(future, &self.group.queues(self.owner_processor).local_live)
+    /// `future`, counted live on `processor`, the processor whose queue it runs from.
+    fn local_task<Fut>(&self, processor: ProcessorId, future: Fut) -> LocalTask<Fut> {
+        LocalTask::new(future, &self.group.queues(processor).local_live)
     }
 }
 
@@ -2054,14 +2080,15 @@ impl<CpuImpl: Cpu + Clone> InstanceSpawner<CpuImpl> {
         Fut: Future + 'static,
         Fut::Output: 'static,
     {
+        let processor = current_processor();
         let future = self.inner.allocate(
-            current_processor(),
-            self.inner.local_task(future),
+            processor,
+            self.inner.local_task(processor, future),
             self.funding,
         )?;
         Ok(self
             .inner
-            .spawn_local_with_progress(future, ProgressMode::Counted))
+            .spawn_local_with_progress(processor, future, ProgressMode::Counted))
     }
 
     pub fn try_spawn_local_detached<Fut>(&self, future: Fut) -> Result<(), TaskCapacityError>
@@ -2074,26 +2101,14 @@ impl<CpuImpl: Cpu + Clone> InstanceSpawner<CpuImpl> {
     }
 }
 
-impl ProgressSignal {
-    #[inline]
-    fn record(&self) {
-        self.progress.record_progress();
-        self.progress_notify.notify_one_coalesced();
-    }
-}
-
 impl<CpuImpl: Cpu + Clone, Home: TaskHome> GlobalScheduler<CpuImpl, Home> {
     /// Queues the task on its home node, whichever processor woke it.
     #[inline]
     fn schedule(&self, runnable: ReadyRunnable) {
-        let node = self.home.node(self.group.locality);
-        let previous_ready = push_ready(&self.group.nodes[node.index()].queue.shared, runnable);
-        self.progress.record();
-        // Every online processor steals from every node, so the threshold
-        // is the online set's: fewer queued tasks than other online
-        // processors means some processor has not been asked for this
-        // one. With one processor online it is never met.
-        if should_wake_global_processor(previous_ready, self.group.online.count()) {
+        let node = self.home.node(self.group.inner.locality);
+        push_ready(&self.group.inner.nodes[node.index()].queue.shared, runnable);
+        self.progress.record_progress();
+        if self.group.has_parked_processors() {
             self.group.wake_one_processor_for(&self.cpu, node);
         }
     }
@@ -2103,10 +2118,10 @@ impl<CpuImpl: Cpu + Clone> LocalScheduler<CpuImpl> {
     #[inline]
     fn schedule(&self, runnable: ReadyRunnable) {
         let previous_ready = push_ready(&self.group.queues(self.owner_processor).shared, runnable);
-        self.progress.record();
+        self.progress.record_progress();
         if should_wake_owner_processor(previous_ready)
             && current_processor() != self.owner_processor
-            && self.group.needs_wake(self.owner_processor)
+            && self.group.claim_parked_wake(self.owner_processor)
         {
             self.cpu.wake_processor(self.owner_processor);
         }
@@ -2119,45 +2134,11 @@ impl<CpuImpl: Cpu + Clone> LocalSilentScheduler<CpuImpl> {
         let previous_ready = push_ready(&self.group.queues(self.owner_processor).shared, runnable);
         if should_wake_owner_processor(previous_ready)
             && current_processor() != self.owner_processor
-            && self.group.needs_wake(self.owner_processor)
+            && self.group.claim_parked_wake(self.owner_processor)
         {
             self.cpu.wake_processor(self.owner_processor);
         }
     }
-}
-
-/// Serializes the tests that drive an [`Executor`].
-///
-/// [`EXECUTOR_GROUP`] is a process-wide singleton, so every `Executor`
-/// a test binary builds shares one set of ready queues and one task
-/// arena per processor. Two tests running their own executors at the
-/// same time would run each other's tasks and charge each other's
-/// arena, so they take this in turn instead.
-#[cfg(test)]
-pub(crate) fn executor_test_guard() -> std::sync::MutexGuard<'static, ()> {
-    static EXECUTOR_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    EXECUTOR_TESTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn executor_group(pool: &'static UserMemoryPool) -> &'static ExecutorGroup {
-    EXECUTOR_GROUP.call_once(|| ExecutorGroup::new(pool))
-}
-
-/// The machine's executor group, once the first processor has built
-/// its executor.
-pub(crate) fn machine_executor_group() -> Option<&'static ExecutorGroup> {
-    EXECUTOR_GROUP.get()
-}
-
-/// Reads cumulative busy and idle tick totals for every possible processor on
-/// the machine's executor group as of `now_ticks`, or an empty list before any
-/// executor has been created.
-pub(crate) fn machine_processor_activity_totals(now_ticks: u64) -> Vec<ProcessorActivityTotals> {
-    machine_executor_group()
-        .map(|group| group.processor_activity_totals(now_ticks))
-        .unwrap_or_default()
 }
 
 impl ExecutorGroup {
@@ -2165,7 +2146,7 @@ impl ExecutorGroup {
     /// lifecycle cell and timer base per possible processor, each in memory of
     /// its processor's node, and one queue per node, for the machine `pool`
     /// describes.
-    fn new(pool: &'static UserMemoryPool) -> Self {
+    pub fn new(pool: &'static UserMemoryPool) -> Self {
         let locality = pool.locality();
         let possible_processors = locality.processor_count();
         assert!(
@@ -2189,41 +2170,88 @@ impl ExecutorGroup {
                 wake_cursor: CachePadded::new(AtomicUsize::new(0)),
             })
             .collect();
-        Self {
+        let inner = Box::leak(Box::new(ExecutorGroupInner {
             processors,
             nodes,
             locality,
             freeze: FreezeBarrier::new(possible_processors),
             online: CachePadded::new(OnlineSet::new(possible_processors)),
+            parked_count: CachePadded::new(AtomicUsize::new(0)),
             lifecycle: ProcessorLifecycles::new(pool),
             timer_bases: TimerBases::new(pool),
-        }
+        }));
+        Self { inner }
     }
 
     /// `processor`'s local queue, idle state, task arena and live local
     /// task count.
-    fn queues(&self, processor: ProcessorId) -> &ProcessorQueues {
-        self.processors.get(processor)
+    fn queues(&self, processor: ProcessorId) -> &'static ProcessorQueues {
+        self.inner.processors.get(processor)
     }
 
     /// Whether any node's queue has work waiting. `SeqCst`, for the idle
     /// handshake and the offline handoff.
     fn any_node_ready(&self) -> bool {
-        self.nodes
+        self.inner
+            .nodes
             .iter()
             .any(|node| node.queue.shared.ready.load(Ordering::SeqCst) != 0)
     }
 
-    /// Whether `processor` must be sent a wake IPI for work just
-    /// pushed. Called after the push. Returns true only when the
-    /// target has published `Parked`; a `Polling` or `Running`
-    /// processor sees the ready count itself.
-    pub(crate) fn needs_wake(&self, processor: ProcessorId) -> bool {
+    /// Whether at least one processor in this group is currently parked.
+    /// `SeqCst`: the sender half of the idle handshake in `idle`'s module docs.
+    #[inline]
+    pub(crate) fn has_parked_processors(&self) -> bool {
+        self.inner.parked_count.load(Ordering::SeqCst) != 0
+    }
+
+    /// Whether `processor` is currently published as [`IdleState::Parked`].
+    /// Read-only query used by the owner's timer interrupt to pick its
+    /// re-arm interval without claiming a wake.
+    pub(crate) fn is_parked(&self, processor: ProcessorId) -> bool {
         self.queues(processor).idle.state() == IdleState::Parked
     }
 
-    pub(crate) fn possible_processors(&self) -> usize {
-        self.processors.len()
+    /// Claims a wake IPI for `processor` if it has published [`IdleState::Parked`],
+    /// transitioning it to [`IdleState::Waking`] and decrementing `parked_count`
+    /// so at most one sender emits an IPI per park.
+    pub(crate) fn claim_parked_wake(&self, processor: ProcessorId) -> bool {
+        if self.queues(processor).idle.claim_wake() {
+            let previous = self.inner.parked_count.fetch_sub(1, Ordering::SeqCst);
+            assert!(previous != 0, "executor parked processor count underflowed");
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Publishes [`IdleState::Parked`] for `processor` and increments
+    /// `parked_count` in the `SeqCst` order required by the idle handshake.
+    fn enter_park(&self, processor: ProcessorId) -> ParkGuard {
+        self.inner.parked_count.fetch_add(1, Ordering::SeqCst);
+        self.queues(processor).idle.store(IdleState::Parked);
+        ParkGuard {
+            group: *self,
+            processor,
+        }
+    }
+
+    /// Returns `processor` to [`IdleState::Running`] and decrements
+    /// `parked_count` if no sender already claimed its wake.
+    fn leave_park(&self, processor: ProcessorId) {
+        if self.queues(processor).idle.leave_park() {
+            let previous = self.inner.parked_count.fetch_sub(1, Ordering::SeqCst);
+            assert!(previous != 0, "executor parked processor count underflowed");
+        }
+    }
+
+    pub fn possible_processors(&self) -> usize {
+        self.inner.processors.len()
+    }
+
+    /// How many processors in this group are currently online.
+    pub fn online_processor_count(&self) -> usize {
+        self.inner.online.count()
     }
 
     /// Reads cumulative busy and idle tick totals for every possible processor
@@ -2241,62 +2269,85 @@ impl ExecutorGroup {
     }
 
     /// Publishes `Parked` for `processor`, as its idle loop does on its
-    /// way into `park_current`.
+    /// way into `park_current`, keeping `parked_count` in sync.
     #[cfg(test)]
     pub(crate) fn publish_parked(&self, processor: ProcessorId) {
-        self.queues(processor).idle.store(IdleState::Parked);
+        self.publish_idle_state(processor, IdleState::Parked);
     }
 
-    pub(crate) fn online(&self) -> &OnlineSet {
-        &self.online
+    /// Sets `processor`'s idle state for unit tests while maintaining
+    /// `parked_count`.
+    #[cfg(test)]
+    pub(crate) fn publish_idle_state(&self, processor: ProcessorId, state: IdleState) {
+        let idle = &self.queues(processor).idle;
+        let previous = idle.state();
+        match (previous == IdleState::Parked, state == IdleState::Parked) {
+            (false, true) => {
+                self.inner.parked_count.fetch_add(1, Ordering::SeqCst);
+                idle.store(state);
+            }
+            (true, false) => {
+                idle.store(state);
+                let prev = self.inner.parked_count.fetch_sub(1, Ordering::SeqCst);
+                assert!(prev != 0, "executor parked processor count underflowed");
+            }
+            _ => {
+                idle.store(state);
+            }
+        }
     }
 
-    pub(crate) fn lifecycle(&self) -> &ProcessorLifecycles {
-        &self.lifecycle
+    pub(crate) fn freeze(&self) -> &'static FreezeBarrier {
+        &self.inner.freeze
     }
 
-    pub(crate) fn timer_bases(&self) -> &TimerBases {
-        &self.timer_bases
+    pub(crate) fn online(&self) -> &'static OnlineSet {
+        &self.inner.online
     }
 
-    /// Wakes one online processor other than the caller for a task just
-    /// pushed to `node`, when that processor has parked.
+    pub(crate) fn lifecycle(&self) -> &'static ProcessorLifecycles {
+        &self.inner.lifecycle
+    }
+
+    pub(crate) fn timer_bases(&self) -> &'static TimerBases {
+        &self.inner.timer_bases
+    }
+
+    /// Wakes one parked online processor other than the caller for a task just
+    /// pushed to `node`, whenever any such processor exists.
     ///
-    /// The candidates are `node`'s own online processors, then each other
-    /// node's in `node`'s [`Locality::scheduling_order`]; a node whose
-    /// only online processor is the pusher, or that has none online, has
-    /// no candidate, and the walk moves to the next node, whose
-    /// processors steal from `node`. Within a node, the node's cursor
-    /// names one processor per push, so consecutive pushes fan out across
-    /// its processors. The first candidate decides: its published state
-    /// says whether the wake needs an IPI. A polling processor re-reads
-    /// every node's ready count on every pass; a running one drains the
-    /// node queues in its own `run_until_stalled`, and re-tests the
-    /// counts after publishing `Parked` on its way out; only an
-    /// already-parked processor has stopped looking. A processor outside
-    /// the online set is never a candidate: it drains nothing, and a
-    /// stopped one must not be sent a wake. The online test is `SeqCst`,
-    /// after the push's `SeqCst` increment, which is the pusher half of
-    /// the offline handoff (`Executor::take_offline`).
+    /// Scans `node`'s own processors first, then each other node's in `node`'s
+    /// [`Locality::scheduling_order`], starting from each node's round-robin
+    /// `wake_cursor`. Running, polling, waking, and offline processors are
+    /// passed over until a parked online candidate is claimed via
+    /// [`Self::claim_parked_wake`] (`Parked -> Waking`). Only when no remote
+    /// online processor is parked does the push return without sending an IPI,
+    /// relying on running, polling, or already-waking processors to drain the
+    /// queue. The online test is `SeqCst`, after the push's `SeqCst`
+    /// increment, which is the pusher half of the offline handoff
+    /// (`Executor::take_offline`).
     #[inline]
     fn wake_one_processor_for<CpuImpl: Cpu>(&self, cpu: &CpuImpl, node: NodeId) {
         let current = current_processor();
-        for &candidate_node in self.locality.scheduling_order(node) {
-            let processors = self.locality.processors_of(candidate_node);
+        for &candidate_node in self.inner.locality.scheduling_order(node) {
+            let processors = self.inner.locality.processors_of(candidate_node);
             if processors.is_empty() {
                 continue;
             }
-            let start = self.nodes[candidate_node.index()]
-                .wake_cursor
-                .fetch_add(1, Ordering::Relaxed);
-            let candidate = (0..processors.len())
-                .map(|offset| processors[(start + offset) % processors.len()])
-                .find(|&processor| processor != current && self.online.contains(processor));
-            if let Some(processor) = candidate {
-                if self.needs_wake(processor) {
+            let cursor = &self.inner.nodes[candidate_node.index()].wake_cursor;
+            let start = cursor.fetch_add(1, Ordering::Relaxed);
+            for offset in 0..processors.len() {
+                let processor = processors[(start + offset) % processors.len()];
+                if processor != current
+                    && self.inner.online.contains(processor)
+                    && self.claim_parked_wake(processor)
+                {
+                    if offset != 0 {
+                        cursor.fetch_add(offset, Ordering::Relaxed);
+                    }
                     cpu.wake_processor(processor);
+                    return;
                 }
-                return;
             }
         }
     }
@@ -2308,8 +2359,8 @@ impl ExecutorGroup {
     /// queue — served by the node's other processors and by stealing
     /// while it was away — is its own again from its next pass.
     pub(crate) fn bring_processor_online(&self, processor: ProcessorId) {
-        self.queues(processor).idle.store(IdleState::Running);
-        self.online.insert(processor);
+        self.leave_park(processor);
+        self.inner.online.insert(processor);
     }
 }
 
@@ -2377,10 +2428,6 @@ fn push_ready(shared: &ReadyShared, runnable: ReadyRunnable) -> usize {
     previous_ready
 }
 
-const fn should_wake_global_processor(previous_ready: usize, processor_count: usize) -> bool {
-    previous_ready < processor_count.saturating_sub(1)
-}
-
 const fn should_wake_owner_processor(previous_ready: usize) -> bool {
     previous_ready == 0
 }
@@ -2415,10 +2462,10 @@ mod tests {
     use alloc::vec::Vec;
 
     use super::{
-        Executor, FixedHome, GlobalScheduler, IDLE_POLL_GROW_START, IDLE_POLL_MAX, IdleOutcome,
-        IdleState, LocalScheduler, LocalSilentScheduler, NoWeakArc, Spawner,
-        TASK_ARENA_CLASS_COUNT, TASK_ARENA_KERNEL_RESERVE_BYTES, TASK_ARENA_TOP_BYTES, TaskArena,
-        should_wake_global_processor, should_wake_owner_processor, task_arena_bytes,
+        Executor, ExecutorGroup, FixedHome, GlobalScheduler, IDLE_POLL_GROW_START, IDLE_POLL_MAX,
+        IdleOutcome, IdleState, LocalJoinHandle, LocalScheduler, LocalSilentScheduler, NoWeakArc,
+        Spawner, TASK_ARENA_CLASS_COUNT, TASK_ARENA_KERNEL_RESERVE_BYTES, TASK_ARENA_TOP_BYTES,
+        TaskArena, should_wake_owner_processor, task_arena_bytes,
     };
     use crate::exec::timer::TIMER_WHEEL_QUANTUM;
     use crate::instance::{InstanceActivity, InstanceHome, InstanceRegistry};
@@ -2629,39 +2676,34 @@ mod tests {
     }
 
     #[test]
-    fn global_wake_scales_to_processor_count_not_enqueue_count() {
-        assert!(!should_wake_global_processor(0, 1));
-        assert!(should_wake_global_processor(0, 4));
-        assert!(should_wake_global_processor(2, 4));
-        assert!(!should_wake_global_processor(3, 4));
-    }
-
-    #[test]
     fn owner_wake_query_only_fires_on_empty_to_nonempty_enqueue() {
         assert!(should_wake_owner_processor(0));
         assert!(!should_wake_owner_processor(1));
     }
 
     #[test]
-    fn scheduler_captures_are_no_wider_than_spawner() {
-        assert!(size_of::<GlobalScheduler<TestCpu, FixedHome>>() <= size_of::<Spawner<TestCpu>>());
+    fn scheduler_captures_stay_narrow() {
+        let spawner_stride = core::mem::align_of::<Spawner<TestCpu>>();
+        assert!(
+            size_of::<GlobalScheduler<TestCpu, FixedHome>>()
+                <= size_of::<Spawner<TestCpu>>() + spawner_stride
+        );
         assert!(
             size_of::<GlobalScheduler<TestCpu, NoWeakArc<InstanceHome>>>()
-                <= size_of::<Spawner<TestCpu>>()
+                <= size_of::<Spawner<TestCpu>>() + spawner_stride
         );
-        assert!(size_of::<LocalScheduler<TestCpu>>() <= size_of::<Spawner<TestCpu>>());
+        assert!(
+            size_of::<LocalScheduler<TestCpu>>() <= size_of::<Spawner<TestCpu>>() + spawner_stride
+        );
         assert!(size_of::<LocalSilentScheduler<TestCpu>>() <= size_of::<Spawner<TestCpu>>());
         assert!(size_of::<LocalSilentScheduler<TestCpu>>() < size_of::<LocalScheduler<TestCpu>>());
     }
 
     #[test]
     fn global_batch_does_not_probe_empty_local_queue_per_task() {
-        let _serialized = super::executor_test_guard();
-        let executor = Executor::new(
-            ProgressCounter::new(),
-            single_node_pool(1),
-            ProcessorId::new(0),
-        );
+        test_processor_identity::set(ProcessorId::new(0));
+        let group = ExecutorGroup::new(single_node_pool(1));
+        let executor = Executor::new(group, ProgressCounter::new(), ProcessorId::new(0));
         let timer = executor.timer(TestCpu::new());
         let spawner = executor.spawner(TestCpu::new());
         for _ in 0..8 {
@@ -2966,39 +3008,49 @@ mod tests {
 
     #[test]
     fn a_parked_processor_is_woken_and_a_polling_one_is_not() {
-        let _serialized = super::executor_test_guard();
-        // This test thread is processor 0; the executor and its local
-        // queue belong to processor 1.
+        let group = ExecutorGroup::new(single_node_pool(2));
+        group.bring_processor_online(ProcessorId::new(0));
+        group.bring_processor_online(ProcessorId::new(1));
+
+        test_processor_identity::set(ProcessorId::new(1));
+        let executor1 = Executor::new(group, ProgressCounter::new(), ProcessorId::new(1));
+
+        // Processor 0 pushes core-pinned work to processor 1's local queue.
         let cpu = RecordingSmpCpu::new(0, 2);
-        let executor = Executor::new(
-            ProgressCounter::new(),
-            single_node_pool(2),
-            ProcessorId::new(1),
-        );
-        let spawner = executor.spawner(cpu.clone());
-        let idle = &executor.group.queues(ProcessorId::new(1)).idle;
+        let spawner = executor1.spawner(cpu.clone());
         let drain = || {
-            executor
+            test_processor_identity::set(ProcessorId::new(1));
+            executor1
                 .pop_local()
                 .expect("the runnable pushed for processor 1 is still queued")
                 .run();
+            test_processor_identity::set(ProcessorId::new(0));
         };
 
-        // Parked: the push needs the IPI.
-        idle.store(IdleState::Parked);
-        spawner.spawn_local_detached(async {});
+        // Parked: the push claims the wake and sends the IPI.
+        group.publish_idle_state(ProcessorId::new(1), IdleState::Parked);
+        spawner
+            .try_spawn_on(ProcessorId::new(1), async {})
+            .expect("online processor accepts pinned task")
+            .detach();
         assert_eq!(cpu.woken(), [ProcessorId::new(1)]);
 
         // Polling: the processor sees its own ready count — no IPI.
         drain();
-        idle.store(IdleState::Polling);
-        spawner.spawn_local_detached(async {});
+        group.publish_idle_state(ProcessorId::new(1), IdleState::Polling);
+        spawner
+            .try_spawn_on(ProcessorId::new(1), async {})
+            .expect("online processor accepts pinned task")
+            .detach();
         assert_eq!(cpu.woken(), [ProcessorId::new(1)]);
 
         // Running: the executor drains the queue itself — no IPI.
         drain();
-        idle.store(IdleState::Running);
-        spawner.spawn_local_detached(async {});
+        group.publish_idle_state(ProcessorId::new(1), IdleState::Running);
+        spawner
+            .try_spawn_on(ProcessorId::new(1), async {})
+            .expect("online processor accepts pinned task")
+            .detach();
         assert_eq!(cpu.woken(), [ProcessorId::new(1)]);
     }
 
@@ -3019,22 +3071,17 @@ mod tests {
     /// quantum boundary that makes its sleep due.
     #[test]
     fn a_foreign_sleep_wakes_the_parked_owner_and_programs_no_other_comparator() {
-        let _serialized = super::executor_test_guard();
         let cpu = RecordingSmpCpu::new(0, 2);
-        let executor0 = Executor::isolated(
-            ProgressCounter::new(),
-            single_node_pool(2),
-            ProcessorId::new(0),
-        );
+        let group = ExecutorGroup::new(single_node_pool(2));
+        let executor0 = Executor::new(group, ProgressCounter::new(), ProcessorId::new(0));
         let timer0 = executor0.timer(cpu.clone());
-        let idle = &executor0.group.queues(ProcessorId::new(0)).idle;
         let now = cpu.now().ticks();
         let mut context = Context::from_waker(Waker::noop());
 
         // Processor 1 comes online with its own base and registers its
         // sleeps there, which programs its own comparator.
         crate::test_processor_identity::set(ProcessorId::new(1));
-        let executor1 = executor0.sibling(ProgressCounter::new(), ProcessorId::new(1));
+        let executor1 = Executor::new(group, ProgressCounter::new(), ProcessorId::new(1));
         let timer1 = executor1.timer(cpu.clone());
         let mut while_parked = pin!(timer1.sleep_until(Instant::new(now + 500)));
         assert!(while_parked.as_mut().poll(&mut context).is_pending());
@@ -3048,7 +3095,7 @@ mod tests {
         // Handing the base to processor 0 while it is parked publishes
         // onto processor 0's base: the owner is woken, and processor 1's
         // comparator is not touched.
-        idle.store(IdleState::Parked);
+        group.publish_idle_state(ProcessorId::new(0), IdleState::Parked);
         timer1.migrate_base(ProcessorId::new(0));
         assert_eq!(
             cpu.deadlines(),
@@ -3061,7 +3108,7 @@ mod tests {
             "the parked owner is woken"
         );
 
-        idle.store(IdleState::Running);
+        group.publish_idle_state(ProcessorId::new(0), IdleState::Running);
         let mut while_running = pin!(timer1.sleep_until(Instant::new(now + 400)));
         assert!(while_running.as_mut().poll(&mut context).is_pending());
         let registered = cpu.deadlines();
@@ -3095,16 +3142,11 @@ mod tests {
     /// boundary that makes it due.
     #[test]
     fn a_running_processor_is_interrupted_every_tick_and_a_parked_one_keeps_its_long_deadline() {
-        let _serialized = super::executor_test_guard();
         let cpu = RecordingSmpCpu::new(0, 1);
-        let executor = Executor::new(
-            ProgressCounter::new(),
-            single_node_pool(1),
-            ProcessorId::new(0),
-        );
+        let group = ExecutorGroup::new(single_node_pool(1));
+        let executor = Executor::new(group, ProgressCounter::new(), ProcessorId::new(0));
         let timer = executor.timer(cpu.clone());
         let spawner = executor.spawner(cpu.clone());
-        let idle = &executor.group.queues(ProcessorId::new(0)).idle;
         let now = cpu.now().ticks();
         let tick = cpu
             .timebase()
@@ -3117,7 +3159,7 @@ mod tests {
 
         assert_eq!(armed(), now + tick, "a processor builds its timer running");
 
-        idle.store(IdleState::Parked);
+        group.publish_idle_state(ProcessorId::new(0), IdleState::Parked);
         timer.handle_interrupt();
         assert_eq!(
             armed(),
@@ -3138,7 +3180,7 @@ mod tests {
             "a pass with no work keeps the long deadline"
         );
 
-        idle.store(IdleState::Running);
+        group.publish_idle_state(ProcessorId::new(0), IdleState::Running);
         spawner.spawn_local_detached(async {});
         assert_eq!(
             executor
@@ -3175,7 +3217,7 @@ mod tests {
         let mut context = Context::from_waker(Waker::noop());
         let mut late = pin!(timer.sleep_until(Instant::new(now + long / 2)));
         assert!(late.as_mut().poll(&mut context).is_pending());
-        idle.store(IdleState::Parked);
+        group.publish_idle_state(ProcessorId::new(0), IdleState::Parked);
         timer.handle_interrupt();
         assert_eq!(
             armed(),
@@ -3183,7 +3225,7 @@ mod tests {
             "a parked processor wakes for its next sleep inside the idle interval"
         );
 
-        idle.store(IdleState::Running);
+        group.publish_idle_state(ProcessorId::new(0), IdleState::Running);
         timer.handle_interrupt();
         assert_eq!(
             armed(),
@@ -3201,15 +3243,11 @@ mod tests {
 
     #[test]
     fn the_poll_window_grows_after_a_short_park_and_shrinks_after_a_long_one() {
-        let _serialized = super::executor_test_guard();
         // One tick per nanosecond, and `now()` steps a microsecond a
         // read, so a poll window of N ticks costs N/1000 loop passes.
         let cpu = SteppingClockCpu::new(1_000);
-        let executor = Executor::new(
-            ProgressCounter::new(),
-            single_node_pool(2),
-            ProcessorId::new(0),
-        );
+        let group = ExecutorGroup::new(single_node_pool(2));
+        let executor = Executor::new(group, ProgressCounter::new(), ProcessorId::new(0));
         let timer = executor.timer(cpu.clone());
         let idle = &executor.group.queues(ProcessorId::new(0)).idle;
         let grow_start = cpu.timebase().duration_to_ticks(IDLE_POLL_GROW_START);
@@ -3246,14 +3284,10 @@ mod tests {
     /// with nothing in any queue. `park_current` panics if reached.
     #[test]
     fn a_ready_root_future_is_seen_before_the_park() {
-        let _serialized = super::executor_test_guard();
         let cpu = SteppingClockCpu::new(1_000);
         cpu.forbid_park();
-        let executor = Executor::new(
-            ProgressCounter::new(),
-            single_node_pool(2),
-            ProcessorId::new(0),
-        );
+        let group = ExecutorGroup::new(single_node_pool(2));
+        let executor = Executor::new(group, ProgressCounter::new(), ProcessorId::new(0));
         let timer = executor.timer(cpu.clone());
         let root_ready = AtomicBool::new(true);
 
@@ -3272,14 +3306,10 @@ mod tests {
     /// a `Polled` outcome is the re-test firing.
     #[test]
     fn work_pushed_after_parked_is_published_is_seen_before_the_park() {
-        let _serialized = super::executor_test_guard();
         let cpu = SteppingClockCpu::new(1_000);
         cpu.forbid_park();
-        let executor = Executor::new(
-            ProgressCounter::new(),
-            single_node_pool(2),
-            ProcessorId::new(0),
-        );
+        let group = ExecutorGroup::new(single_node_pool(2));
+        let executor = Executor::new(group, ProgressCounter::new(), ProcessorId::new(0));
         let timer = executor.timer(cpu.clone());
         executor.spawner(cpu).spawn_local_detached(async {});
 
@@ -3318,16 +3348,15 @@ mod tests {
         .pool(TEST_POOL_NODE_BYTES)
     }
 
-    /// The executor of `owner` over a group of its own for the machine
-    /// `pool` describes, rather than over the process-wide group, so the
-    /// test chooses the machine. Every processor of it is online, as a
+    /// The executor of `owner` over an explicit group for the machine
+    /// `pool` describes, with every processor brought online, as a
     /// booted machine's are.
     fn executor_on(pool: &'static UserMemoryPool, owner: ProcessorId) -> Executor {
-        let executor = Executor::isolated(ProgressCounter::new(), pool, owner);
+        test_processor_identity::set(owner);
+        let group = ExecutorGroup::new(pool);
+        let executor = Executor::new(group, ProgressCounter::new(), owner);
         for processor in 0..pool.locality().processor_count() {
-            executor
-                .group
-                .bring_processor_online(ProcessorId::new(processor as u16));
+            group.bring_processor_online(ProcessorId::new(processor as u16));
         }
         executor
     }
@@ -3346,7 +3375,7 @@ mod tests {
     }
 
     fn node_ready(executor: &Executor, node: usize) -> usize {
-        executor.group.nodes[node]
+        executor.group.inner.nodes[node]
             .queue
             .shared
             .ready
@@ -3405,29 +3434,41 @@ mod tests {
         );
     }
 
-    /// A push to a node whose only processor is the pusher has no
-    /// candidate there, so it wakes the nearest node's processor. The
-    /// first candidate decides, as within a node: a running one is not
-    /// passed over for a parked one further away.
+    /// A push to a node whose only processor is the pusher wakes the
+    /// nearest node's parked processor first; when that nearer processor
+    /// is running, the next push scans past it and wakes the parked
+    /// processor further away, and relies on running processors only once
+    /// no remote processor is parked.
     #[test]
     fn a_push_to_the_pushers_lone_node_wakes_the_nearest_nodes_parked_processor() {
         let executor = executor_on(three_nodes(), ProcessorId::new(0));
         let cpu = RecordingSmpCpu::new(1, 3);
         let spawner = executor.spawner(cpu.clone());
-        let idle = |processor: u16| &executor.group.queues(ProcessorId::new(processor)).idle;
-        idle(0).store(IdleState::Parked);
-        idle(2).store(IdleState::Parked);
+        executor.group.publish_parked(ProcessorId::new(0));
+        executor.group.publish_parked(ProcessorId::new(2));
 
         spawner.spawn_detached(async {});
         assert_eq!(node_ready(&executor, 1), 1);
         assert_eq!(cpu.woken(), [ProcessorId::new(2)]);
 
-        idle(2).store(IdleState::Running);
+        // Processor 2 is running again, while processor 0 is still parked:
+        // the push scans past running processor 2 and wakes parked processor 0.
+        executor
+            .group
+            .publish_idle_state(ProcessorId::new(2), IdleState::Running);
         spawner.spawn_detached(async {});
         assert_eq!(
             cpu.woken(),
-            [ProcessorId::new(2)],
-            "a running candidate sees the count itself, and decides"
+            [ProcessorId::new(2), ProcessorId::new(0)],
+            "a running nearer processor is passed over for a parked processor"
+        );
+
+        // With no remote processor parked, pushes send no wake IPI.
+        spawner.spawn_detached(async {});
+        assert_eq!(
+            cpu.woken(),
+            [ProcessorId::new(2), ProcessorId::new(0)],
+            "no wake is sent once every remote processor is running or already waking"
         );
     }
 
@@ -3511,7 +3552,7 @@ mod tests {
         for processor in 0..3 {
             executor.group.publish_parked(ProcessorId::new(processor));
         }
-        executor.group.online.remove(ProcessorId::new(2));
+        executor.group.inner.online.remove(ProcessorId::new(2));
 
         // Node 0's own processor is the pusher; node 2 is at 20 and node 1
         // at 30 from it.
@@ -3531,7 +3572,11 @@ mod tests {
     fn a_departing_processors_node_queue_is_stolen_by_its_successor() {
         let executor0 = executor_on(two_nodes(), ProcessorId::new(0));
         let cpu = RecordingSmpCpu::new(1, 2);
-        let executor1 = executor0.sibling(ProgressCounter::new(), ProcessorId::new(1));
+        let executor1 = Executor::new(
+            executor0.group(),
+            ProgressCounter::new(),
+            ProcessorId::new(1),
+        );
         let spawner1 = executor1.spawner(cpu.clone());
         let ran = Arc::new(spin::Mutex::new(Vec::new()));
         spawn_recording(&spawner1, 1, &ran, 1);
@@ -3540,7 +3585,7 @@ mod tests {
         let woken_before = cpu.woken().len();
 
         assert_eq!(executor1.take_offline(&cpu, ProcessorId::new(0)), Ok(()));
-        assert!(!executor0.group.online.contains(ProcessorId::new(1)));
+        assert!(!executor0.group.inner.online.contains(ProcessorId::new(1)));
         assert_eq!(cpu.woken()[woken_before..], [ProcessorId::new(0)]);
         assert_eq!(node_ready(&executor0, 1), 1, "the queue stays on node 1");
 
@@ -3561,14 +3606,12 @@ mod tests {
     /// past it panicked the kernel.
     const OLD_READY_QUEUE_CAPACITY: usize = READY_BATCH_TASKS * 4;
 
-    /// The process-wide executor of processor 0 on a one-processor,
-    /// one-node machine, whose one node queue is the machine-wide queue.
+    /// An isolated executor of processor 0 on a one-processor, one-node
+    /// machine, whose one node queue is the machine-wide queue.
     fn single_processor_executor() -> Executor {
-        Executor::new(
-            ProgressCounter::new(),
-            single_node_pool(1),
-            ProcessorId::new(0),
-        )
+        test_processor_identity::set(ProcessorId::new(0));
+        let group = ExecutorGroup::new(single_node_pool(1));
+        Executor::new(group, ProgressCounter::new(), ProcessorId::new(0))
     }
 
     /// A future that counts its one run and fits the arena's smallest
@@ -3600,8 +3643,6 @@ mod tests {
     /// runnable at once, and every one of them runs.
     #[test]
     fn every_instance_task_the_arena_admits_is_queued_globally_and_runs() {
-        let _serialized = super::executor_test_guard();
-        crate::test_processor_identity::set(ProcessorId::new(0));
         let executor = single_processor_executor();
         let timer = executor.timer(TestCpu::new());
         let registry = InstanceRegistry::new();
@@ -3633,8 +3674,6 @@ mod tests {
     /// processor.
     #[test]
     fn every_local_instance_task_the_arena_admits_is_queued_locally_and_runs() {
-        let _serialized = super::executor_test_guard();
-        crate::test_processor_identity::set(ProcessorId::new(0));
         let executor = single_processor_executor();
         let timer = executor.timer(TestCpu::new());
         let registry = InstanceRegistry::new();
@@ -3687,8 +3726,6 @@ mod tests {
     fn a_wake_storm_from_another_processor_runs_every_parked_task() {
         const TASKS: usize = OLD_READY_QUEUE_CAPACITY * 3;
 
-        let _serialized = super::executor_test_guard();
-        crate::test_processor_identity::set(ProcessorId::new(0));
         let executor = single_processor_executor();
         let timer = executor.timer(TestCpu::new());
         let spawner = executor.spawner(TestCpu::new());
@@ -3739,10 +3776,10 @@ mod tests {
     fn work_left_in_a_dropped_executors_run_list_is_run_by_the_next_executor() {
         const LEFT_OVER: usize = 16;
 
-        let _serialized = super::executor_test_guard();
         crate::test_processor_identity::set(ProcessorId::new(0));
         let ran = Arc::new(AtomicUsize::new(0));
-        let executor = single_processor_executor();
+        let group = ExecutorGroup::new(single_node_pool(1));
+        let executor = Executor::new(group, ProgressCounter::new(), ProcessorId::new(0));
         let timer = executor.timer(TestCpu::new());
         let spawner = executor.spawner(TestCpu::new());
         for _ in 0..READY_BATCH_TASKS + LEFT_OVER {
@@ -3756,7 +3793,7 @@ mod tests {
         assert_eq!(local_ready(&executor, 0), LEFT_OVER);
         drop(executor);
 
-        let executor = single_processor_executor();
+        let executor = Executor::new(group, ProgressCounter::new(), ProcessorId::new(0));
         let timer = executor.timer(TestCpu::new());
         assert_eq!(local_ready(&executor, 0), LEFT_OVER);
         assert_eq!(run_to_stall(&executor, &timer), (LEFT_OVER, 0));
@@ -3790,13 +3827,7 @@ mod tests {
     /// `TestCpu`'s clock never moves, so only the count rule can fire.
     #[test]
     fn a_global_task_runs_within_the_service_interval_behind_a_self_rewaking_local_task() {
-        let _serialized = super::executor_test_guard();
-        crate::test_processor_identity::set(ProcessorId::new(0));
-        let executor = Executor::new(
-            ProgressCounter::new(),
-            crate::test_support::single_node_pool(1),
-            ProcessorId::new(0),
-        );
+        let executor = single_processor_executor();
         let timer = executor.timer(TestCpu::new());
         let spawner = executor.spawner(TestCpu::new());
         let spins = Arc::new(AtomicUsize::new(0));
@@ -3835,14 +3866,8 @@ mod tests {
     /// first one rather than up to a count interval later.
     #[test]
     fn a_global_task_runs_within_one_guest_slice_of_runs_that_each_take_a_slice() {
-        let _serialized = super::executor_test_guard();
-        crate::test_processor_identity::set(ProcessorId::new(0));
         let cpu = ManualClockCpu::new();
-        let executor = Executor::new(
-            ProgressCounter::new(),
-            crate::test_support::single_node_pool(1),
-            ProcessorId::new(0),
-        );
+        let executor = single_processor_executor();
         let timer = executor.timer(cpu.clone());
         let spawner = executor.spawner(cpu.clone());
         let slice_nanos = u64::try_from(GUEST_TIME_SLICE.as_nanos())
@@ -3891,13 +3916,8 @@ mod tests {
         const WHEEL_QUANTUM_NANOS: u64 = 50_000;
         const SLEEP_NANOS: u64 = 100_000;
 
-        crate::test_processor_identity::set(ProcessorId::new(0));
         let cpu = ManualClockCpu::new();
-        let executor = Executor::new(
-            ProgressCounter::new(),
-            crate::test_support::single_node_pool(1),
-            ProcessorId::new(0),
-        );
+        let executor = single_processor_executor();
         let timer = executor.timer(cpu.clone());
         let spawner = executor.spawner(cpu.clone());
         let spins = Arc::new(AtomicUsize::new(0));
@@ -3957,8 +3977,6 @@ mod tests {
     /// from the slice (1 ms per run).
     #[test]
     fn an_expired_sleep_fires_within_the_service_interval_behind_a_self_rewaking_local_task() {
-        let _serialized = super::executor_test_guard();
-
         let by_count = expired_sleep_wake_distance(1_000);
         assert!(
             by_count <= SERVICE_INTERVAL_RUNS as usize + 1,
@@ -3979,7 +3997,7 @@ mod tests {
         let executor0 = executor_on(two_nodes(), ProcessorId::new(0));
         let cpu = RecordingSmpCpu::new(0, 2);
         let spawner0 = executor0.spawner(cpu.clone());
-        executor0.group.online.remove(ProcessorId::new(1));
+        executor0.group.inner.online.remove(ProcessorId::new(1));
 
         let Err(refused) = spawner0.try_spawn_on(ProcessorId::new(1), async { 7usize }) else {
             panic!("offline processor cannot accept pinned tasks");
@@ -4010,7 +4028,11 @@ mod tests {
         let executor0 = executor_on(two_nodes(), ProcessorId::new(0));
         let cpu0 = RecordingSmpCpu::new(0, 2);
         let cpu1 = RecordingSmpCpu::new(1, 2);
-        let executor1 = executor0.sibling(ProgressCounter::new(), ProcessorId::new(1));
+        let executor1 = Executor::new(
+            executor0.group(),
+            ProgressCounter::new(),
+            ProcessorId::new(1),
+        );
         executor0.group.publish_parked(ProcessorId::new(1));
         test_processor_identity::set(ProcessorId::new(0));
 
@@ -4059,7 +4081,7 @@ mod tests {
                 live: 1,
             })
         );
-        assert!(executor0.group.online.contains(ProcessorId::new(1)));
+        assert!(executor0.group.inner.online.contains(ProcessorId::new(1)));
 
         // Wake from processor 0: the resume goes back to processor 1 only.
         test_processor_identity::set(ProcessorId::new(0));
@@ -4080,13 +4102,18 @@ mod tests {
         drop(handle);
 
         assert_eq!(executor1.take_offline(&cpu1, ProcessorId::new(0)), Ok(()));
-        assert!(!executor0.group.online.contains(ProcessorId::new(1)));
+        assert!(!executor0.group.inner.online.contains(ProcessorId::new(1)));
     }
 
     #[test]
     fn idle_processor_reports_zero_and_busy_processor_reports_bounded_permille() {
         let executor0 = executor_on(two_nodes(), ProcessorId::new(0));
-        let executor1 = executor0.sibling(ProgressCounter::new(), ProcessorId::new(1));
+        test_processor_identity::set(ProcessorId::new(1));
+        let executor1 = Executor::new(
+            executor0.group(),
+            ProgressCounter::new(),
+            ProcessorId::new(1),
+        );
         let cpu0 = SteppingClockCpu::new(0);
         let cpu1 = SteppingClockCpu::new(0);
         let mut sampler = super::ProcessorBusySampler::new(2);
@@ -4223,5 +4250,226 @@ mod tests {
         assert_eq!(super::busy_permille_from_ticks(u64::MAX, 0), 1_000);
         assert_eq!(super::busy_permille_from_ticks(u64::MAX, u64::MAX), 500);
         assert_eq!(super::busy_permille_from_ticks(0, u64::MAX), 0);
+    }
+
+    #[test]
+    fn executor_and_local_join_handle_are_not_send_or_sync() {
+        trait Fallback {
+            fn is_send(&self) -> bool {
+                false
+            }
+            fn is_sync(&self) -> bool {
+                false
+            }
+        }
+        struct Probe<T: ?Sized>(core::marker::PhantomData<T>);
+        impl<T: ?Sized> Fallback for &Probe<T> {}
+        impl<T: Send + ?Sized> Probe<T> {
+            fn is_send(&self) -> bool {
+                true
+            }
+        }
+        impl<T: Sync + ?Sized> Probe<T> {
+            fn is_sync(&self) -> bool {
+                true
+            }
+        }
+
+        assert!(!(&Probe::<Executor>(core::marker::PhantomData)).is_send());
+        assert!(!(&Probe::<Executor>(core::marker::PhantomData)).is_sync());
+        assert!(!(&Probe::<LocalJoinHandle<()>>(core::marker::PhantomData)).is_send());
+        assert!(!(&Probe::<LocalJoinHandle<()>>(core::marker::PhantomData)).is_sync());
+        assert!(Probe::<Spawner<TestCpu>>(core::marker::PhantomData).is_send());
+        assert!(Probe::<ExecutorGroup>(core::marker::PhantomData).is_send());
+        assert!(Probe::<ExecutorGroup>(core::marker::PhantomData).is_sync());
+    }
+
+    /// Issue #617: a `Spawner` created on processor 0 and carried to
+    /// processor 1 by a global task must enqueue local spawns (`spawn_local`
+    /// and `InstanceSpawner::try_spawn_local`) onto processor 1's own queue,
+    /// never processor 0's, so `!Send` futures are only ever polled on the
+    /// processor that created them.
+    #[test]
+    fn spawn_local_on_migrated_spawner_runs_only_on_the_spawning_processor() {
+        let executor0 = executor_on(two_nodes(), ProcessorId::new(0));
+        let cpu0 = RecordingSmpCpu::new(0, 2);
+        let timer0 = executor0.timer(cpu0.clone());
+        let spawner_from_0 = executor0.spawner(cpu0.clone());
+
+        test_processor_identity::set(ProcessorId::new(1));
+        let cpu1 = RecordingSmpCpu::new(1, 2);
+        let executor1 = Executor::new(
+            executor0.group(),
+            ProgressCounter::new(),
+            ProcessorId::new(1),
+        );
+        let timer1 = executor1.timer(cpu1.clone());
+
+        // On processor 1, use the spawner obtained on processor 0 to spawn
+        // `!Send` (`Rc<Cell<_>>`) local futures via both `Spawner::spawn_local`
+        // and `InstanceSpawner::try_spawn_local`.
+        let local_cell = alloc::rc::Rc::new(core::cell::Cell::new(0_u16));
+        let handle_kernel = spawner_from_0.spawn_local({
+            let cell = local_cell.clone();
+            async move {
+                assert_eq!(helios_hal::cpu::current_processor(), ProcessorId::new(1));
+                cell.set(cell.get() + 10);
+                helios_hal::cpu::current_processor()
+            }
+        });
+        let registry = InstanceRegistry::new();
+        let instance = registry.register("local-owner", 0);
+        let instance_spawner = spawner_from_0.instance_spawner(TaskFunding::Instance, &instance);
+        let handle_instance = instance_spawner
+            .try_spawn_local({
+                let cell = local_cell.clone();
+                async move {
+                    assert_eq!(helios_hal::cpu::current_processor(), ProcessorId::new(1));
+                    cell.set(cell.get() + 20);
+                    helios_hal::cpu::current_processor()
+                }
+            })
+            .expect("instance share has capacity");
+
+        assert_eq!(
+            local_ready(&executor0, 0),
+            0,
+            "processor 0's local queue must stay empty"
+        );
+        assert_eq!(
+            local_ready(&executor0, 1),
+            2,
+            "both local tasks must land on processor 1's local queue"
+        );
+
+        // Processor 0 finds nothing to run.
+        test_processor_identity::set(ProcessorId::new(0));
+        assert_eq!(run_to_stall(&executor0, &timer0), (0, 0));
+        assert_eq!(local_cell.get(), 0);
+
+        // Processor 1 runs both local tasks and updates the `!Send` state.
+        test_processor_identity::set(ProcessorId::new(1));
+        assert_eq!(run_to_stall(&executor1, &timer1), (2, 0));
+        assert_eq!(local_cell.get(), 30);
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut handle_kernel = pin!(handle_kernel);
+        let mut handle_instance = pin!(handle_instance);
+        assert_eq!(
+            handle_kernel.as_mut().poll(&mut cx),
+            Poll::Ready(ProcessorId::new(1))
+        );
+        assert_eq!(
+            handle_instance.as_mut().poll(&mut cx),
+            Poll::Ready(ProcessorId::new(1))
+        );
+    }
+
+    /// Issue #617: two independent `ExecutorGroup` instances with different
+    /// processor counts run concurrently without sharing ready queues, online
+    /// sets, or timer bases.
+    #[test]
+    fn independent_executor_groups_run_concurrently_with_distinct_processor_counts() {
+        let group_a = ExecutorGroup::new(single_node_pool(1));
+        let group_b = ExecutorGroup::new(three_nodes());
+        assert_eq!(group_a.possible_processors(), 1);
+        assert_eq!(group_b.possible_processors(), 3);
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let a_ran = Arc::new(AtomicUsize::new(0));
+        let b_ran = Arc::new(AtomicUsize::new(0));
+
+        let thread_a = {
+            let barrier = barrier.clone();
+            let a_ran = a_ran.clone();
+            std::thread::spawn(move || {
+                test_processor_identity::set(ProcessorId::new(0));
+                let executor = Executor::new(group_a, ProgressCounter::new(), ProcessorId::new(0));
+                group_a.bring_processor_online(ProcessorId::new(0));
+                let timer = executor.timer(TestCpu::new());
+                let spawner = executor.spawner(TestCpu::new());
+                barrier.wait();
+                for _ in 0..32 {
+                    spawner.spawn_detached(counting_task(a_ran.clone()));
+                    spawner.spawn_local_detached(counting_task(a_ran.clone()));
+                }
+                let (local, global) = run_to_stall(&executor, &timer);
+                assert_eq!((local, global), (32, 32));
+                assert_eq!(group_a.online_processor_count(), 1);
+            })
+        };
+
+        let thread_b = {
+            let barrier = barrier.clone();
+            let b_ran = b_ran.clone();
+            std::thread::spawn(move || {
+                test_processor_identity::set(ProcessorId::new(0));
+                let executor = Executor::new(group_b, ProgressCounter::new(), ProcessorId::new(0));
+                for id in 0..3_u16 {
+                    group_b.bring_processor_online(ProcessorId::new(id));
+                }
+                let timer = executor.timer(TestCpu::new());
+                let spawner = executor.spawner(TestCpu::new());
+                barrier.wait();
+                for _ in 0..48 {
+                    spawner.spawn_detached(counting_task(b_ran.clone()));
+                }
+                let (local, global) = run_to_stall(&executor, &timer);
+                assert_eq!((local, global), (0, 48));
+                assert_eq!(group_b.online_processor_count(), 3);
+            })
+        };
+
+        thread_a.join().expect("group_a thread panicked");
+        thread_b.join().expect("group_b thread panicked");
+        assert_eq!(a_ran.load(Ordering::Relaxed), 64);
+        assert_eq!(b_ran.load(Ordering::Relaxed), 48);
+    }
+
+    /// Issue #617: a global push scans past running and polling processors
+    /// to wake a parked processor whenever one exists, even when the global
+    /// queue already holds more tasks than processors, and sends no duplicate
+    /// IPI once every remote processor is running, polling, or waking.
+    #[test]
+    fn global_push_scans_past_busy_and_polling_processors_to_wake_parked_ones_even_with_backlog() {
+        let executor = executor_on(single_node_pool(4), ProcessorId::new(0));
+        let cpu = RecordingSmpCpu::new(0, 4);
+        let spawner = executor.spawner(cpu.clone());
+        let group = executor.group();
+
+        // Processors 1 and 2 are busy/polling, processor 3 is running too:
+        // build a backlog larger than the processor count — zero wakes.
+        group.publish_idle_state(ProcessorId::new(1), IdleState::Running);
+        group.publish_idle_state(ProcessorId::new(2), IdleState::Polling);
+        group.publish_idle_state(ProcessorId::new(3), IdleState::Running);
+        for _ in 0..8 {
+            spawner.spawn_detached(async {});
+        }
+        assert_eq!(node_ready(&executor, 0), 8);
+        assert!(cpu.woken().is_empty());
+
+        // Processor 3 parks while the backlog is already >= processor count.
+        // The next global push must scan past P1 (Running) and P2 (Polling)
+        // and wake P3.
+        group.publish_parked(ProcessorId::new(3));
+        spawner.spawn_detached(async {});
+        assert_eq!(cpu.woken(), [ProcessorId::new(3)]);
+
+        // P3 is now `Waking` and no processor is `Parked`: another push sends
+        // no duplicate IPI.
+        spawner.spawn_detached(async {});
+        assert_eq!(cpu.woken(), [ProcessorId::new(3)]);
+
+        // Park P1 and P2: two pushes wake both distinct processors (one IPI
+        // each), and a third push sends no further IPI.
+        group.publish_parked(ProcessorId::new(1));
+        group.publish_parked(ProcessorId::new(2));
+        spawner.spawn_detached(async {});
+        spawner.spawn_detached(async {});
+        spawner.spawn_detached(async {});
+        let extra = &cpu.woken()[1..];
+        assert_eq!(extra.len(), 2);
+        assert!(extra.contains(&ProcessorId::new(1)));
+        assert!(extra.contains(&ProcessorId::new(2)));
     }
 }

@@ -84,7 +84,8 @@ fn bench_timer() -> Timer<BenchCpu> {
         ProcessorId::new(0),
         &runs,
     )));
-    Executor::new(ProgressCounter::new(), pool, ProcessorId::new(0)).timer(BenchCpu::new())
+    let group = helios_kernel::ExecutorGroup::new(pool);
+    Executor::new(group, ProgressCounter::new(), ProcessorId::new(0)).timer(BenchCpu::new())
 }
 
 #[derive(Clone)]

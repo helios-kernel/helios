@@ -4452,11 +4452,8 @@ mod spawn_descriptor_tests {
                 )
                 .expect("fixture CPU has entropy"),
             ));
-            let executor = crate::Executor::new(
-                ProgressCounter::new(),
-                crate::test_support::single_node_pool(1),
-                ProcessorId::new(0),
-            );
+            let group = crate::ExecutorGroup::new(crate::test_support::single_node_pool(1));
+            let executor = crate::Executor::new(group, ProgressCounter::new(), ProcessorId::new(0));
             let registry = crate::InstanceRegistry::new();
             let parent_instance = registry.register("spawn-fixture", 0);
             let spawner = executor

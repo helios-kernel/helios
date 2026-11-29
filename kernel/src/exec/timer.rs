@@ -264,7 +264,7 @@ const TIMER_HAND_OVER_BATCH: usize = TIMER_WAKE_BATCH;
 #[derive(Clone)]
 pub struct Timer<CpuImpl: Cpu + Clone> {
     cpu: CpuImpl,
-    group: &'static ExecutorGroup,
+    group: ExecutorGroup,
 }
 
 /// A future that completes at a deadline.
@@ -438,7 +438,7 @@ impl<CpuImpl: Cpu + Clone> Timer<CpuImpl> {
     /// A handle on the timers of `group`'s processors. Building it
     /// brings no base online: [`Self::bring_base_online`] does that, on
     /// the processor whose base it is.
-    pub(crate) fn new(cpu: CpuImpl, group: &'static ExecutorGroup) -> Self {
+    pub(crate) fn new(cpu: CpuImpl, group: ExecutorGroup) -> Self {
         Self { cpu, group }
     }
 
@@ -657,7 +657,7 @@ impl<CpuImpl: Cpu + Clone> Timer<CpuImpl> {
     pub fn handle_interrupt(&self) -> usize {
         let base = self.base();
         let now = self.now();
-        let interval = if self.group.needs_wake(base.processor) {
+        let interval = if self.group.is_parked(base.processor) {
             base.idle_interval_ticks
         } else {
             base.tick_ticks
@@ -704,7 +704,7 @@ impl<CpuImpl: Cpu + Clone> Timer<CpuImpl> {
         if current_processor() == owner {
             self.arm_earlier(base, deadline);
         } else if CpuImpl::TIMER_INTERRUPT == TimerInterrupt::Deadline
-            && self.group.needs_wake(owner)
+            && self.group.claim_parked_wake(owner)
         {
             self.cpu.wake_processor(owner);
         }
@@ -1239,15 +1239,12 @@ mod tests {
         const P1: ProcessorId = ProcessorId::new(1);
 
         let clock = ManualClockCpu::new();
+        let group = super::ExecutorGroup::new(crate::test_support::single_node_pool(2));
         test_processor_identity::set(P0);
-        let executor0 = Executor::isolated(
-            ProgressCounter::new(),
-            crate::test_support::single_node_pool(2),
-            P0,
-        );
+        let executor0 = Executor::new(group, ProgressCounter::new(), P0);
         let timer0 = executor0.timer(clock.clone());
         test_processor_identity::set(P1);
-        let executor1 = executor0.sibling(ProgressCounter::new(), P1);
+        let executor1 = Executor::new(group, ProgressCounter::new(), P1);
         let timer1 = executor1.timer(clock.clone());
         let stop = AtomicBool::new(false);
         let fired_but_pending = AtomicUsize::new(0);

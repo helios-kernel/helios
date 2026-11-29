@@ -57,11 +57,8 @@ impl SignalHarness {
             )
             .expect("test CPU has entropy"),
         ));
-        let executor = Executor::isolated(
-            ProgressCounter::new(),
-            crate::test_support::single_node_pool(1),
-            ProcessorId::new(0),
-        );
+        let group = crate::ExecutorGroup::new(crate::test_support::single_node_pool(1));
+        let executor = Executor::new(group, ProgressCounter::new(), ProcessorId::new(0));
         let registry = InstanceRegistry::new();
         let host_instance = registry.register("wasix-signal-harness", 0);
         let spawner = executor

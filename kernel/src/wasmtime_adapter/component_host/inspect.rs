@@ -567,12 +567,12 @@ mod tests {
 
     #[test]
     fn host_inspect_snapshot_reports_executor_processor_busy_without_unrelated_prefix_drift() {
-        let _serialized = crate::exec::executor_test_guard();
         crate::test_processor_identity::set(helios_hal::cpu::ProcessorId::new(0));
         let cpu = crate::test_support::ManualClockCpu::new();
+        let group = crate::ExecutorGroup::new(crate::test_support::single_node_pool(1));
         let executor = crate::Executor::new(
+            group,
             helios_hal::watchdog::ProgressCounter::new(),
-            crate::test_support::single_node_pool(1),
             helios_hal::cpu::ProcessorId::new(0),
         );
         let timer = executor.timer(cpu.clone());
@@ -580,7 +580,7 @@ mod tests {
 
         let mut auth = ProcessAuthority::empty();
         auth.grant_inspect_read(AuthorityScope::Machine);
-        let mut store = store_data_authorized(auth, |_| {});
+        let mut store = store_data_authorized(auth, |state| state.install_executor_group(group));
 
         // Establish the sampler's baseline before running the measured workload.
         let _baseline = store

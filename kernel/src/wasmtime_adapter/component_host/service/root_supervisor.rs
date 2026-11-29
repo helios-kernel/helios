@@ -2469,7 +2469,12 @@ mod tests {
         };
         let bootstrap = ProcessorId::new(0);
         crate::test_processor_identity::set(bootstrap);
-        crate::prime_bootstrap_allocator(core::iter::once(region), &SingleNode::new(1), bootstrap);
+        let pool = crate::prime_bootstrap_allocator(
+            core::iter::once(region),
+            &SingleNode::new(1),
+            bootstrap,
+        );
+        let group = crate::ExecutorGroup::new(pool);
 
         let cpu = TestCpu::with_entropy(0x55);
         #[derive(Default)]
@@ -2486,7 +2491,7 @@ mod tests {
             )
             .with_dma_model(DmaModel::Translated)
             .with_devices(DeviceInventory::new());
-        let kernel = crate::init(platform);
+        let kernel = crate::init(platform, group);
         let state: HostRuntimeState<TestCpu, TestNetworkService, UnsupportedStorage> =
             crate::RuntimeState::new(
                 cpu.timebase(),
@@ -2677,9 +2682,10 @@ mod tests {
                 inner: TestCpu::with_entropy(0x77),
                 action: action_flag.clone(),
             };
-            let executor = crate::Executor::isolated(
+            let group = crate::ExecutorGroup::new(crate::test_support::single_node_pool(1));
+            let executor = crate::Executor::new(
+                group,
                 helios_hal::watchdog::ProgressCounter::new(),
-                crate::test_support::single_node_pool(1),
                 bootstrap,
             );
             let timer = executor.timer(cpu.clone());
@@ -2919,7 +2925,12 @@ mod tests {
         };
         let bootstrap = ProcessorId::new(0);
         crate::test_processor_identity::set(bootstrap);
-        crate::prime_bootstrap_allocator(core::iter::once(region), &SingleNode::new(1), bootstrap);
+        let pool = crate::prime_bootstrap_allocator(
+            core::iter::once(region),
+            &SingleNode::new(1),
+            bootstrap,
+        );
+        let group = crate::ExecutorGroup::new(pool);
 
         let cpu = TestCpu::with_entropy(0x91);
         #[derive(Default)]
@@ -2936,7 +2947,7 @@ mod tests {
             )
             .with_dma_model(DmaModel::Translated)
             .with_devices(DeviceInventory::new());
-        let kernel = crate::init(platform);
+        let kernel = crate::init(platform, group);
         let state: HostRuntimeState<TestCpu, TestNetworkService, UnsupportedStorage> =
             crate::RuntimeState::new(
                 cpu.timebase(),
@@ -3015,7 +3026,12 @@ mod tests {
         };
         let bootstrap = ProcessorId::new(0);
         crate::test_processor_identity::set(bootstrap);
-        crate::prime_bootstrap_allocator(core::iter::once(region), &SingleNode::new(1), bootstrap);
+        let pool = crate::prime_bootstrap_allocator(
+            core::iter::once(region),
+            &SingleNode::new(1),
+            bootstrap,
+        );
+        let group = crate::ExecutorGroup::new(pool);
 
         let cpu = TestCpu::with_entropy(0x92);
         #[derive(Default)]
@@ -3032,7 +3048,7 @@ mod tests {
             )
             .with_dma_model(DmaModel::Translated)
             .with_devices(DeviceInventory::new());
-        let kernel = crate::init(platform);
+        let kernel = crate::init(platform, group);
         let state: HostRuntimeState<TestCpu, TestNetworkService, UnsupportedStorage> =
             crate::RuntimeState::new(
                 cpu.timebase(),
@@ -3324,7 +3340,12 @@ mod tests {
         };
         let bootstrap = ProcessorId::new(0);
         crate::test_processor_identity::set(bootstrap);
-        crate::prime_bootstrap_allocator(core::iter::once(region), &SingleNode::new(1), bootstrap);
+        let pool = crate::prime_bootstrap_allocator(
+            core::iter::once(region),
+            &SingleNode::new(1),
+            bootstrap,
+        );
+        let group = crate::ExecutorGroup::new(pool);
 
         let cpu = TestCpu::with_entropy(0x93);
         #[derive(Default)]
@@ -3341,7 +3362,7 @@ mod tests {
             )
             .with_dma_model(DmaModel::Translated)
             .with_devices(DeviceInventory::new());
-        let kernel = crate::init(platform);
+        let kernel = crate::init(platform, group);
         let state: HostRuntimeState<TestCpu, TestNetworkService, UnsupportedStorage> =
             crate::RuntimeState::new(
                 cpu.timebase(),

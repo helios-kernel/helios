@@ -176,9 +176,10 @@ pub(crate) fn test_root_entropy() -> crate::RootEntropyHandle {
 /// stands for, as [`crate::Executor::timer`] brings one online on every
 /// processor, on a group of its own so no other test's sleeps share it.
 pub(crate) fn test_timer<CpuImpl: Cpu + Clone>(cpu: CpuImpl) -> crate::Timer<CpuImpl> {
-    crate::Executor::isolated(
+    let group = crate::ExecutorGroup::new(single_node_pool(cpu.processor_count()));
+    crate::Executor::new(
+        group,
         helios_hal::watchdog::ProgressCounter::new(),
-        single_node_pool(cpu.processor_count()),
         helios_hal::cpu::current_processor(),
     )
     .timer(cpu)

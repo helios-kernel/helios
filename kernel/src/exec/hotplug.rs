@@ -173,8 +173,9 @@ mod tests {
     fn an_eject_releases_a_never_started_processor_and_refuses_the_bootstrap() {
         test_processor_identity::set(P0);
         let cpu = RecordingSmpCpu::new(0, 2);
-        let executor = Executor::isolated(ProgressCounter::new(), single_node_pool(2), P0);
-        executor.group().bring_processor_online(P0);
+        let group = crate::ExecutorGroup::new(single_node_pool(2));
+        let executor = Executor::new(group, ProgressCounter::new(), P0);
+        group.bring_processor_online(P0);
         let control = ProcessorControl::new(cpu, executor.group());
         let mut firmware = RecordingFirmware::default();
 
