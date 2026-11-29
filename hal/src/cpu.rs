@@ -905,13 +905,32 @@ pub trait Cpu: Send + Sync + 'static {
     /// logger setup; all other processors wait until that work is complete.
     fn bootstrap_processor(&self) -> ProcessorId;
 
-    /// Parks the current processor until some external event makes forward progress
-    /// possible again.
+    /// Parks the current processor until an interrupt or wake makes forward
+    /// progress possible again, consuming the [`LocalInterruptsMasked`] guard
+    /// the caller acquired before its final readiness test.
     ///
-    /// Typical implementations are `wfi` on bare metal and `thread::park()` in
-    /// hosted mode. The contract is only "stop burning CPU until woken", not any
-    /// stronger fairness guarantee.
-    fn park_current(&self);
+    /// # Contract
+    ///
+    /// * The caller masks local interrupts with
+    ///   [`crate::critical_section::LocalInterruptsMasked::new`] before testing
+    ///   for ready work or arming its timer deadline, then hands that guard
+    ///   here. Because interrupts stay masked from before the test until the
+    ///   halt, no local interrupt handler (device completion, timer expiry,
+    ///   wake IPI) can run in that gap and leave queued work unobserved.
+    /// * Any interrupt raised after the mask stays pending in the interrupt
+    ///   controller and ends the halt: on x86-64 `sti; hlt` atomically
+    ///   re-enables interrupts and halts (returning immediately on a pending
+    ///   interrupt); on AArch64 and RISC-V `wfi` completes on any pending
+    ///   enabled interrupt even while `PSTATE.I` or `sstatus.SIE` masks it.
+    /// * Each bare-metal backend pairs [`Cpu::wake_processor`] with a
+    ///   per-processor `wake_pending` latch set before signalling the IPI;
+    ///   `park_current` tests and clears that latch while interrupts are still
+    ///   masked and skips the halt when set.
+    /// * The call consumes `masked` and restores the interrupt state it
+    ///   replaced before returning, delivering any interrupt that ended the
+    ///   halt. On bare-metal backends, entering under an outer interrupt mask
+    ///   (`!masked.was_enabled()`) is a contract violation and panics.
+    fn park_current(&self, masked: crate::critical_section::LocalInterruptsMasked);
 
     /// What [`Cpu::mask_to_wake_only`] answers: the narrowed mask, put
     /// back when the value drops. It is the calling processor's own

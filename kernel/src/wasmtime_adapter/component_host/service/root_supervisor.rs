@@ -2617,8 +2617,8 @@ mod tests {
         fn set_deadline(&self, deadline: Instant) {
             self.inner.set_deadline(deadline);
         }
-        fn park_current(&self) {
-            self.inner.park_current();
+        fn park_current(&self, masked: helios_hal::critical_section::LocalInterruptsMasked) {
+            self.inner.park_current(masked);
         }
         fn mask_to_wake_only(&self) -> Self::WakeOnlyMask {
             self.inner.mask_to_wake_only()

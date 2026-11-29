@@ -827,7 +827,7 @@ fn atomic_snapshot_reservation_exhaustion_thaws_and_releases_frames() {
         fn bootstrap_processor(&self) -> ProcessorId {
             ProcessorId::new(0)
         }
-        fn park_current(&self) {}
+        fn park_current(&self, _masked: helios_hal::critical_section::LocalInterruptsMasked) {}
         type WakeOnlyMask = ();
         fn mask_to_wake_only(&self) {}
         fn park_wake_only(&self, _: &AtomicU8, _: u8) {}
@@ -1978,7 +1978,7 @@ fn hibernate_to_disk_keeps_capture_frame_live_across_encode_write_error_and_resu
         fn bootstrap_processor(&self) -> ProcessorId {
             ProcessorId::new(0)
         }
-        fn park_current(&self) {}
+        fn park_current(&self, _masked: helios_hal::critical_section::LocalInterruptsMasked) {}
         type WakeOnlyMask = ();
         fn mask_to_wake_only(&self) {}
         fn park_wake_only(&self, _: &AtomicU8, _: u8) {}

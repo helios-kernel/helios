@@ -8566,7 +8566,7 @@ mod tests {
         fn bootstrap_processor(&self) -> helios_hal::cpu::ProcessorId {
             helios_hal::cpu::ProcessorId::new(0)
         }
-        fn park_current(&self) {}
+        fn park_current(&self, _masked: helios_hal::critical_section::LocalInterruptsMasked) {}
         type WakeOnlyMask = ();
         fn mask_to_wake_only(&self) {}
         fn park_wake_only(&self, _: &core::sync::atomic::AtomicU8, _: u8) {}

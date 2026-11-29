@@ -27,7 +27,7 @@ use helios_hal::cpu::{
     ResumeHandoffWire, SnapshotPoint, SnapshotUnsupported, Timebase, TimerInterrupt,
     current_processor,
 };
-use helios_hal::critical_section::ProcessorIdentity;
+use helios_hal::critical_section::{LocalInterruptsMasked, ProcessorIdentity};
 use helios_hal::entropy::{EntropyQuality, EntropyUnavailable};
 use helios_hal::numa::NumaTopology;
 use helios_hal::pmm::PhysFrame;
@@ -1490,25 +1490,32 @@ impl Cpu for Aarch64Cpu {
         ProcessorId::new(0)
     }
 
-    fn park_current(&self) {
+    fn park_current(&self, masked: LocalInterruptsMasked) {
         let runtime = current_processor_runtime();
-        let daif = read_daif();
-        // Masking IRQ around the check and the wait is what makes the
-        // pair race-free: a wake SGI that arrives after the flag test
-        // stays pending rather than being taken and forgotten, and WFI
-        // completes on a pending interrupt even while PSTATE.I masks
-        // it. Restoring DAIF afterwards then delivers it. WFE is not an
-        // option here: under HVF it returns immediately and the park
-        // becomes a spin that burns a whole host core per processor.
-        mask_irq();
+        assert!(
+            read_daif() & DAIF_IRQ_MASKED != 0,
+            "AArch64 park_current was entered with IRQ unmasked"
+        );
+        assert!(
+            masked.was_enabled(),
+            "AArch64 park_current was entered under an outer interrupt mask"
+        );
+        // The caller masked IRQ before its final ready-work re-test and
+        // hands the guard here: no local interrupt handler can run between
+        // the re-test and the halt. Any interrupt (device SPI, timer PPI,
+        // wake SGI) raised after masking stays pending rather than being
+        // taken and forgotten, and WFI completes on a pending interrupt even
+        // while PSTATE.I masks it. Dropping `masked` afterwards unmasks IRQ
+        // and delivers it. WFE is not an option here: under HVF it returns
+        // immediately and the park becomes a spin that burns a whole host
+        // core per processor.
         if !runtime.wake_pending.swap(false, Ordering::AcqRel) {
             // SAFETY: `wfi` has no operands and touches no memory.
             unsafe {
                 asm!("wfi", options(nomem, nostack, preserves_flags));
             }
         }
-        // SAFETY: restores exactly the mask state the caller had.
-        unsafe { write_daif(daif) };
+        drop(masked);
     }
 
     type WakeOnlyMask = Aarch64WakeOnlyMask;
@@ -1596,9 +1603,9 @@ impl Cpu for Aarch64Cpu {
 
     fn wake_processor(&self, processor: ProcessorId) {
         let slot = self.state.processor_slot(processor);
-        // Publish before signalling: `park_current` masks interrupts
-        // around its own test, so a target that is on its way into
-        // `wfi` either sees this store or takes the pending SGI.
+        // Publish before signalling: `park_current` runs under masked
+        // interrupts, so a target that is on its way into `wfi` either
+        // sees this store or takes the pending SGI.
         slot.runtime.wake_pending.store(true, Ordering::Release);
         gic::send_wake(slot.mp_info.mpidr);
     }

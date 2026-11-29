@@ -114,7 +114,7 @@ impl Cpu for BenchCpu {
         ProcessorId::new(0)
     }
 
-    fn park_current(&self) {}
+    fn park_current(&self, _masked: helios_hal::critical_section::LocalInterruptsMasked) {}
 
     type WakeOnlyMask = ();
 
