@@ -1443,15 +1443,16 @@ def run_helios_once(
         env["HELIOS_WORKLOAD_BENCH_INSTRUCTION_PROFILE_OUTPUT"] = str(profile)
     runtime_dir = env.get("HELIOS_WORKLOAD_BENCH_RUNTIME_DIR")
     if runtime_dir:
-        # One runtime directory per boot. Each unit is its own VM, and a
-        # shared directory means the second one's QEMU log, guest console
-        # and raw debug-serial capture overwrite the first's — so a
-        # failure in the earlier boot leaves no evidence. The image's own
-        # name is part of the path because a paired run boots the same
-        # unit twice, and its profile boot is a third.
-        env["HELIOS_WORKLOAD_BENCH_RUNTIME_DIR"] = str(
-            Path(runtime_dir) / image.name / (log.stem if profile_for is None else f"{log.stem}-profile")
-        )
+        # One runtime directory per boot. `workload-bench.sh` already puts
+        # each invocation under `$(basename "${log%.jsonl}")`, so the driver
+        # scopes by image name (a paired run boots the same unit under more
+        # than one image) and puts profile boots under `profile-boot/` so
+        # they do not share a directory with the timed boot whose log name
+        # they match.
+        base = Path(runtime_dir) / image.name
+        if profile_for is not None:
+            base = base / PROFILE_BOOT_DIR
+        env["HELIOS_WORKLOAD_BENCH_RUNTIME_DIR"] = str(base)
     if classes:
         env["HELIOS_WORKLOAD_BENCH_CLASSES"] = ",".join(classes)
     if names:
