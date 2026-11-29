@@ -73,6 +73,59 @@ fn kernel_tree_publishes_machine_generation() {
 }
 
 #[test]
+fn kernel_tree_publishes_processor_busy_permille() {
+    let mut snapshot = minimal_kernel_snapshot();
+    snapshot.configured_processors = 3;
+    snapshot.online_processors = 2;
+    snapshot.processor_busy_permille = vec![0, 742, 1_500];
+    let filters = PrefixSet::from_prefixes(["/kernel/processors"]).unwrap();
+    let mut entries = Vec::new();
+    emit_kernel_entries(&snapshot, &filters, &mut entries);
+
+    let find = |path: &str| {
+        entries
+            .iter()
+            .find(|entry| entry.path == path)
+            .map(|entry| &entry.value)
+    };
+    assert_eq!(
+        find("/kernel/processors/0/busy-permille"),
+        Some(&InspectValue::Unsigned64(0))
+    );
+    assert_eq!(
+        find("/kernel/processors/1/busy-permille"),
+        Some(&InspectValue::Unsigned64(742))
+    );
+    assert_eq!(
+        find("/kernel/processors/2/busy-permille"),
+        Some(&InspectValue::Unsigned64(1_000))
+    );
+
+    // Missing entries default to 0 rather than panicking.
+    snapshot.processor_busy_permille = vec![250];
+    entries.clear();
+    emit_kernel_entries(&snapshot, &filters, &mut entries);
+    let find = |path: &str| {
+        entries
+            .iter()
+            .find(|entry| entry.path == path)
+            .map(|entry| &entry.value)
+    };
+    assert_eq!(
+        find("/kernel/processors/0/busy-permille"),
+        Some(&InspectValue::Unsigned64(250))
+    );
+    assert_eq!(
+        find("/kernel/processors/1/busy-permille"),
+        Some(&InspectValue::Unsigned64(0))
+    );
+    assert_eq!(
+        find("/kernel/processors/2/busy-permille"),
+        Some(&InspectValue::Unsigned64(0))
+    );
+}
+
+#[test]
 fn publication_name_and_relative_path_validation_enforce_bounds() {
     assert!(is_valid_publication_name("vmm"));
     assert!(is_valid_publication_name("http_client-0.1"));
@@ -833,6 +886,7 @@ fn minimal_kernel_snapshot() -> KernelTelemetrySnapshot {
         machine_generation: 1,
         configured_processors: 2,
         online_processors: 2,
+        processor_busy_permille: Vec::new(),
         guest_isa_level: "x86-64-v3",
         guest_isa_extras: vec!["avx2"],
         memory_total_bytes: 1024 * 1024,

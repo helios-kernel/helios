@@ -8,9 +8,9 @@ use helios_hal::fs::{FileSystemRights, NodeKind, WritePosition};
 
 use super::{
     FsDescriptor, FsNodeKind, Granted, Kind, RegularFile, Right, Write, create_directory_at,
-    fs_types, link_at, metadata_hash, open_at, read, read_directory, read_program_file,
-    read_stream_target, readlink_at, remove_directory_at, rename_at, set_size, set_times,
-    set_times_at, stat_at, stat_path, symlink_at, unlink_file_at, write_program_file,
+    directory_entry, fs_types, link_at, metadata_hash, open_at, read, read_directory,
+    read_program_file, read_stream_target, readlink_at, remove_directory_at, rename_at, set_size,
+    set_times, set_times_at, stat_at, stat_path, symlink_at, unlink_file_at, write_program_file,
     write_stream_target,
 };
 use crate::test_support::{UnsupportedHostFileSystem, UnsupportedStorage};
@@ -1548,7 +1548,13 @@ fn list(
     namespace: &TestNamespace,
     directory: &FsDescriptor,
 ) -> Result<alloc::vec::Vec<fs_types::DirectoryEntry>, fs_types::ErrorCode> {
-    block_on(async { read_directory(namespace, directory.grant()?).await })
+    block_on(async {
+        Ok(read_directory(namespace, directory.grant()?)
+            .await?
+            .into_iter()
+            .map(directory_entry)
+            .collect())
+    })
 }
 
 fn missing(namespace: &TestNamespace, path: &str) -> bool {
@@ -2143,6 +2149,7 @@ impl crate::HostFileSystem for MemoryHostFileSystem {
             .map(|entry| crate::HostDirEntry {
                 name: entry.name,
                 kind: Some(entry.kind),
+                inode: entry.inode,
             })
             .collect())
     }

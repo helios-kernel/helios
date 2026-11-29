@@ -1,12 +1,12 @@
 use std::io;
 use std::pin::Pin;
-use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use futures_io::AsyncRead;
 use futures_lite::io::{AsyncReadExt, Cursor};
 use helios_inspector_protocol::auth::{AuthError, ClientIdentity, TransportKind, client_handshake};
+use helios_inspector_protocol::wire::ConsoleLineSink;
 use helios_wit_rpc::RpcError;
 use helios_wit_rpc::inspector::helios::system::inspect;
 
@@ -74,8 +74,21 @@ pub(crate) enum BootError {
         #[source]
         source: RpcError,
     },
+    #[error("{var} is not valid UTF-8: {value:?}")]
+    BootSyncTimeoutNotUtf8 {
+        var: &'static str,
+        value: std::ffi::OsString,
+    },
+    #[error("invalid {var} value {value:?}: {source}")]
+    InvalidBootSyncTimeout {
+        var: &'static str,
+        value: String,
+        #[source]
+        source: core::num::ParseIntError,
+    },
 }
 
+const BOOT_SYNC_TIMEOUT_ENV: &str = "HELIOS_BOOT_SYNC_TIMEOUT_SECS";
 const BOOT_SYNC_TIMEOUT: Duration = Duration::from_secs(900);
 const READY_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const PANIC_TRAILER_QUIET_PERIOD: Duration = Duration::from_secs(2);
@@ -104,12 +117,28 @@ const SERIAL_READ_CHUNK_BYTES: usize = 64 * 1024;
 /// Boot-marker deadline. Firmware loading a release kernel image under
 /// pure TCG can legitimately take longer than the default 15 minutes,
 /// so slow hosts may widen it via HELIOS_BOOT_SYNC_TIMEOUT_SECS.
-fn boot_sync_timeout() -> Duration {
-    std::env::var("HELIOS_BOOT_SYNC_TIMEOUT_SECS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(Duration::from_secs)
-        .unwrap_or(BOOT_SYNC_TIMEOUT)
+fn boot_sync_timeout() -> Result<Duration, BootError> {
+    parse_boot_sync_timeout(std::env::var_os(BOOT_SYNC_TIMEOUT_ENV))
+}
+
+fn parse_boot_sync_timeout(raw: Option<std::ffi::OsString>) -> Result<Duration, BootError> {
+    let Some(raw) = raw else {
+        return Ok(BOOT_SYNC_TIMEOUT);
+    };
+    let value = raw
+        .into_string()
+        .map_err(|value| BootError::BootSyncTimeoutNotUtf8 {
+            var: BOOT_SYNC_TIMEOUT_ENV,
+            value,
+        })?;
+    let seconds = value
+        .parse::<u64>()
+        .map_err(|source| BootError::InvalidBootSyncTimeout {
+            var: BOOT_SYNC_TIMEOUT_ENV,
+            value,
+            source,
+        })?;
+    Ok(Duration::from_secs(seconds))
 }
 
 pub(crate) async fn connect_after_boot_with_expectation(
@@ -162,10 +191,11 @@ pub(crate) async fn wait_for_boot_with_expectation(
     read: RpcReader,
     expectation: BootExpectation,
 ) -> Result<RpcReader, BootError> {
+    let timeout = boot_sync_timeout()?;
     let echo = ConsoleEcho::new();
     let mut lines = SerialLines::new(read);
     runtime::timeout(
-        boot_sync_timeout(),
+        timeout,
         wait_for_debugger_stage(&mut lines, &echo, expectation),
     )
     .await
@@ -483,17 +513,33 @@ fn stage_detail(stage: &str) -> &str {
 /// that waits on the far end of that pipe is time the serial socket is
 /// not being read — which costs guest bytes, not just ordering. Lines
 /// are queued here and rendered in the order they were framed.
-struct ConsoleEcho {
-    lines: Option<mpsc::Sender<String>>,
+pub(crate) struct ConsoleEcho {
+    lines: Option<async_channel::Sender<String>>,
     render: Option<JoinHandle<()>>,
 }
 
 impl ConsoleEcho {
-    fn new() -> Self {
-        let (lines, queued) = mpsc::channel::<String>();
+    pub(crate) fn new() -> Self {
+        Self::spawn_with_prefix("")
+    }
+
+    /// Creates a console renderer paired with a non-blocking [`ConsoleLineSink`]
+    /// for interleaved guest console lines seen between RPC frames.
+    pub(crate) fn remote_serial() -> (Self, ConsoleLineSink) {
+        let echo = Self::spawn_with_prefix("helios-inspector: remote serial: ");
+        let sender = echo
+            .lines
+            .as_ref()
+            .expect("the console echo queue is open on creation")
+            .clone();
+        (echo, ConsoleLineSink::new(sender))
+    }
+
+    fn spawn_with_prefix(prefix: &'static str) -> Self {
+        let (lines, queued) = async_channel::unbounded::<String>();
         let render = std::thread::spawn(move || {
-            for line in queued {
-                eprintln!("{line}");
+            while let Ok(line) = queued.recv_blocking() {
+                eprintln!("{prefix}{line}");
             }
         });
         Self {
@@ -514,7 +560,7 @@ impl ConsoleEcho {
         let Some(lines) = &self.lines else {
             unreachable!("the console echo queue outlives every line sent through it");
         };
-        if lines.send(line).is_err() {
+        if lines.try_send(line).is_err() {
             unreachable!("the console echo renderer outlives the queue it drains");
         }
     }
@@ -522,10 +568,12 @@ impl ConsoleEcho {
 
 impl Drop for ConsoleEcho {
     fn drop(&mut self) {
-        // Closing the queue is what ends the renderer's loop, so it has
-        // to happen before the join, and the join is what keeps the
-        // last framed lines from disappearing with the session.
-        drop(self.lines.take());
+        // Closing the queue ends the renderer's loop even if a cloned
+        // `ConsoleLineSink` outlives this guard, while draining every line
+        // already queued before the join returns.
+        if let Some(lines) = self.lines.take() {
+            lines.close();
+        }
         let Some(render) = self.render.take() else {
             unreachable!("the console echo renderer is joined exactly once");
         };
@@ -897,5 +945,54 @@ mod tests {
         assert_eq!(client.server_public_key(), Some(expected_machine_pk));
         drop(client);
         server.join().expect("server thread");
+    }
+
+    #[test]
+    fn boot_sync_timeout_uses_default_when_unset_and_parses_valid_seconds() {
+        assert_eq!(
+            parse_boot_sync_timeout(None).expect("unset env uses default"),
+            BOOT_SYNC_TIMEOUT
+        );
+        assert_eq!(
+            parse_boot_sync_timeout(Some(std::ffi::OsString::from("120")))
+                .expect("valid integer parses"),
+            Duration::from_secs(120)
+        );
+    }
+
+    #[test]
+    fn boot_sync_timeout_rejects_unparseable_and_non_utf8_values() {
+        for bad in ["", "abc", "-5", "18446744073709551616"] {
+            let err = parse_boot_sync_timeout(Some(std::ffi::OsString::from(bad)))
+                .expect_err("unparseable timeout must fail");
+            assert!(
+                matches!(
+                    &err,
+                    BootError::InvalidBootSyncTimeout { var, value, .. }
+                        if *var == BOOT_SYNC_TIMEOUT_ENV && value == bad
+                ),
+                "unexpected error for {bad:?}: {err}"
+            );
+            let rendered = err.to_string();
+            assert!(rendered.contains(BOOT_SYNC_TIMEOUT_ENV), "{rendered}");
+            assert!(rendered.contains(bad), "{rendered}");
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            let non_utf8 = std::ffi::OsString::from_vec(vec![0xff, b'1', b'2']);
+            let err =
+                parse_boot_sync_timeout(Some(non_utf8)).expect_err("non-UTF-8 timeout must fail");
+            assert!(
+                matches!(
+                    &err,
+                    BootError::BootSyncTimeoutNotUtf8 { var, .. }
+                        if *var == BOOT_SYNC_TIMEOUT_ENV
+                ),
+                "unexpected error for non-UTF-8: {err}"
+            );
+            assert!(err.to_string().contains(BOOT_SYNC_TIMEOUT_ENV));
+        }
     }
 }
