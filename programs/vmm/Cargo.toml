@@ -2,6 +2,7 @@
 name = "helios-vmm-program"
 version = "0.1.0"
 edition.workspace = true
+publish = false
 autobins = false
 
 [package.metadata.helios]

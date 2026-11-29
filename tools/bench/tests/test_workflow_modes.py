@@ -863,6 +863,7 @@ def test_release_classify_distinguishes_regular_merges_from_release_prs(
         assert any(step.get("uses") == "./helios/.github/actions/checkout-wasmtime" for step in steps)
         plz = next(step for step in steps if step.get("uses") == "release-plz/action@v0.5")
         assert plz["with"]["command"] == command
+        assert plz["with"]["config"] == "helios/release-plz.toml"
         assert plz["with"]["manifest_path"] == "helios/Cargo.toml"
 
     bin_dir = tmp_path / "bin"

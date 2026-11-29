@@ -2,6 +2,7 @@
 name = "helios-compositor-render"
 version = "0.1.0"
 edition.workspace = true
+publish = false
 
 [dependencies]
 helios-api = { path = "../../../api", default-features = false, features = [
