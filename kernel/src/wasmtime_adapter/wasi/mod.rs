@@ -207,7 +207,8 @@ pub(crate) fn output_is_terminal(
                 ComponentOutputRoute::Serial => true,
                 ComponentOutputRoute::Trace
                 | ComponentOutputRoute::Child(_)
-                | ComponentOutputRoute::Discard => false,
+                | ComponentOutputRoute::Discard
+                | ComponentOutputRoute::File(_) => false,
             }
         }
     }

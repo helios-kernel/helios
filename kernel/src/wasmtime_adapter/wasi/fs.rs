@@ -8,10 +8,8 @@
 //! and preview1 (`component_host::service`) call them and only translate
 //! types.
 
-#[cfg(test)]
-use helios_hal::fs::Landed;
 use helios_hal::fs::{
-    DirEntry, FileSystem, FilledWrite, FsError as VfsError, FsResult, Metadata, NodeKind,
+    DirEntry, FileSystem, FilledWrite, FsError as VfsError, FsResult, Landed, Metadata, NodeKind,
     OpenFlags, Opened, PreparedWrite, RenameMode, WritePosition, WriteProgress,
 };
 use pin_project_lite::pin_project;
@@ -803,7 +801,6 @@ where
 /// from offset `at`. It runs between awaits, never across one, once per
 /// destination region; what it reads must stay valid for the whole call,
 /// which guest memory does for the host call that holds it.
-#[cfg(test)]
 pub(crate) async fn write_resolved_with<StorageImpl, S>(
     resolved: &Resolved<'_, StorageImpl>,
     position: WritePosition,
@@ -1635,6 +1632,294 @@ where
                 complete_file_transfer(this.result, Err(error));
                 Poll::Ready(Ok(StreamResult::Dropped))
             }
+        }
+    }
+}
+
+async fn read_open_file_stdio_chunk<StorageImpl>(
+    open: helios_unix::OpenFile<FsDescriptor>,
+    held: HeldPath<StorageImpl>,
+    max_bytes: usize,
+) -> ChunkReadResult
+where
+    StorageImpl: crate::Storage,
+{
+    let mut position = open.lock_position().await;
+    let offset = position.get();
+    let bytes = read_held(held, offset, max_bytes).await?;
+    let next = offset
+        .checked_add(bytes.len() as u64)
+        .ok_or(fs_types::ErrorCode::Overflow)?;
+    position.set(next);
+    Ok(bytes)
+}
+
+pin_project! {
+    /// The `wasi:cli/stdin` source when fd 0 is backed by a regular file.
+    ///
+    /// # Concurrency contract
+    ///
+    /// Each chunk read acquires [`helios_unix::OpenFile::lock_position`] across
+    /// reading the current shared offset, performing the filesystem read, and
+    /// advancing the shared offset by the bytes read. The lock is an async
+    /// `RawMutex`; no spinlock is held across `.await`, and at most one
+    /// bounded chunk is in flight at a time.
+    pub(super) struct FileStdioReadProducer<StorageImpl: crate::Storage, Fut> {
+        open: helios_unix::OpenFile<FsDescriptor>,
+        held: HeldPath<StorageImpl>,
+        chunk_bytes: usize,
+        start: fn(helios_unix::OpenFile<FsDescriptor>, HeldPath<StorageImpl>, usize) -> Fut,
+        #[pin]
+        pending: Option<Fut>,
+        result: Option<oneshot::Sender<FsOpResult<()>>>,
+    }
+
+    impl<StorageImpl: crate::Storage, Fut> PinnedDrop for FileStdioReadProducer<StorageImpl, Fut> {
+        fn drop(this: Pin<&mut Self>) {
+            complete_file_transfer(this.project().result, Ok(()));
+        }
+    }
+}
+
+/// The `wasi:cli/stdin` stream producer for an open regular file description.
+pub(super) fn file_stdio_read_producer<StorageImpl>(
+    open: helios_unix::OpenFile<FsDescriptor>,
+    held: HeldPath<StorageImpl>,
+    chunk_bytes: usize,
+    result: oneshot::Sender<FsOpResult<()>>,
+) -> FileStdioReadProducer<StorageImpl, impl core::future::Future<Output = ChunkReadResult> + Send>
+where
+    StorageImpl: crate::Storage,
+{
+    FileStdioReadProducer {
+        open,
+        held,
+        chunk_bytes,
+        start: read_open_file_stdio_chunk::<StorageImpl>,
+        pending: None,
+        result: Some(result),
+    }
+}
+
+impl<T: 'static, StorageImpl, Fut> StreamProducer<T> for FileStdioReadProducer<StorageImpl, Fut>
+where
+    StorageImpl: crate::Storage,
+    Fut: core::future::Future<Output = ChunkReadResult> + Send + 'static,
+{
+    type Item = u8;
+    type Buffer = BytesStreamBuffer;
+
+    fn poll_produce<'a>(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        mut store: wasmtime::StoreContextMut<'_, T>,
+        mut destination: Destination<'a, Self::Item, Self::Buffer>,
+        finish: bool,
+    ) -> Poll<wasmtime::Result<StreamResult>> {
+        let mut this = self.project();
+        if finish {
+            this.pending.set(None);
+            return Poll::Ready(Ok(StreamResult::Cancelled));
+        }
+        if this.pending.is_none() {
+            let capacity = destination.remaining(&mut store)?;
+            if capacity == Some(0) {
+                return Poll::Ready(Ok(StreamResult::Completed));
+            }
+            let request = capacity.unwrap_or(*this.chunk_bytes).min(*this.chunk_bytes);
+            let read = (*this.start)(this.open.clone(), this.held.clone(), request);
+            this.pending.set(Some(read));
+        }
+        let bytes = match this.pending.as_mut().as_pin_mut() {
+            Some(pending) => match pending.poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(result) => result,
+            },
+            None => unreachable!("a read future was started above"),
+        };
+        this.pending.set(None);
+        match bytes {
+            Ok(bytes) if bytes.is_empty() => {
+                complete_file_transfer(this.result, Ok(()));
+                Poll::Ready(Ok(StreamResult::Dropped))
+            }
+            Ok(bytes) => {
+                destination.set_buffer(BytesStreamBuffer::new(bytes));
+                Poll::Ready(Ok(StreamResult::Completed))
+            }
+            Err(error) => {
+                complete_file_transfer(this.result, Err(error));
+                Poll::Ready(Ok(StreamResult::Dropped))
+            }
+        }
+    }
+}
+
+async fn write_open_file_stdio_chunk<StorageImpl>(
+    file: crate::ComponentFileOutput,
+    held: HeldPath<StorageImpl>,
+    bytes: Bytes,
+    now: u64,
+    payer: crate::StoragePayer,
+) -> FsOpResult<()>
+where
+    StorageImpl: crate::Storage,
+{
+    let mut position = file.open().lock_position().await;
+    let write_position = if file.is_append() {
+        WritePosition::End
+    } else {
+        WritePosition::At(position.get())
+    };
+    let resolved = held.resolved();
+    let landed = write_resolved_with(
+        &resolved,
+        write_position,
+        bytes.len(),
+        now,
+        &payer,
+        |at, destination| {
+            destination.copy_from_slice(&bytes[at..at + destination.len()]);
+        },
+    )
+    .await?;
+    let end = landed.end().ok_or(fs_types::ErrorCode::Overflow)?;
+    position.set(end);
+    if landed.len != bytes.len() {
+        return Err(fs_types::ErrorCode::InsufficientSpace);
+    }
+    Ok(())
+}
+
+pin_project! {
+    /// The `wasi:cli/stdout` and `wasi:cli/stderr` sink when fd 1 or fd 2 is
+    /// backed by a regular file.
+    ///
+    /// # Concurrency contract
+    ///
+    /// Drains guest writes in bounded [`GUEST_IO_CHUNK_BYTES`] chunks so kernel
+    /// memory never grows with a guest write's length. Each chunk acquires
+    /// [`helios_unix::OpenFile::lock_position`] across reading the current
+    /// offset (or appending at `WritePosition::End` when `O_APPEND` is set),
+    /// landing the bytes, and storing the resulting end offset so concurrent
+    /// stdout/stderr or parent/child writes on the same open description
+    /// serialise without overwriting one another.
+    pub(super) struct FileStdioWriteConsumer<T, CpuImpl, Net, StorageImpl, Fut>
+    where
+        CpuImpl: Cpu,
+        CpuImpl: Clone,
+        Net: ComponentHostNetwork,
+        StorageImpl: crate::Storage,
+    {
+        getter: fn(&mut T) -> &mut StoreData<CpuImpl, Net, StorageImpl>,
+        file: crate::ComponentFileOutput,
+        held: HeldPath<StorageImpl>,
+        payer: crate::StoragePayer,
+        start: fn(
+            crate::ComponentFileOutput,
+            HeldPath<StorageImpl>,
+            Bytes,
+            u64,
+            crate::StoragePayer,
+        ) -> Fut,
+        #[pin]
+        pending: Option<Fut>,
+        result: Option<oneshot::Sender<FsOpResult<()>>>,
+    }
+
+    impl<T, CpuImpl, Net, StorageImpl, Fut> PinnedDrop
+        for FileStdioWriteConsumer<T, CpuImpl, Net, StorageImpl, Fut>
+    where
+        CpuImpl: Cpu,
+        CpuImpl: Clone,
+        Net: ComponentHostNetwork,
+        StorageImpl: crate::Storage,
+    {
+        fn drop(this: Pin<&mut Self>) {
+            complete_file_transfer(this.project().result, Ok(()));
+        }
+    }
+}
+
+/// The `wasi:cli/stdout` and `wasi:cli/stderr` stream consumer for an open
+/// regular file description.
+pub(super) fn file_stdio_write_consumer<T, CpuImpl, Net, StorageImpl>(
+    getter: fn(&mut T) -> &mut StoreData<CpuImpl, Net, StorageImpl>,
+    file: crate::ComponentFileOutput,
+    held: HeldPath<StorageImpl>,
+    payer: crate::StoragePayer,
+    result: oneshot::Sender<FsOpResult<()>>,
+) -> impl StreamConsumer<T, Item = u8>
+where
+    T: 'static,
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+{
+    FileStdioWriteConsumer {
+        getter,
+        file,
+        held,
+        payer,
+        start: write_open_file_stdio_chunk::<StorageImpl>,
+        pending: None,
+        result: Some(result),
+    }
+}
+
+impl<T: 'static, CpuImpl, Net, StorageImpl, Fut> StreamConsumer<T>
+    for FileStdioWriteConsumer<T, CpuImpl, Net, StorageImpl, Fut>
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    Fut: core::future::Future<Output = FsOpResult<()>> + Send + 'static,
+{
+    type Item = u8;
+
+    fn poll_consume(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        mut store: wasmtime::StoreContextMut<'_, T>,
+        mut source: Source<'_, Self::Item>,
+        finish: bool,
+    ) -> Poll<Result<StreamResult>> {
+        let mut this = self.project();
+        loop {
+            if let Some(pending) = this.pending.as_mut().as_pin_mut() {
+                let result = match pending.poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(result) => result,
+                };
+                this.pending.set(None);
+                match result {
+                    Ok(()) => {
+                        if finish {
+                            return Poll::Ready(Ok(StreamResult::Completed));
+                        }
+                    }
+                    Err(error) => {
+                        complete_file_transfer(this.result, Err(error));
+                        return Poll::Ready(Ok(StreamResult::Dropped));
+                    }
+                }
+            }
+            if finish {
+                return Poll::Ready(Ok(StreamResult::Cancelled));
+            }
+            let bytes = read_bounded_chunk(&mut source, &mut store, GUEST_IO_CHUNK_BYTES)?;
+            if bytes.is_empty() {
+                return Poll::Ready(Ok(StreamResult::Completed));
+            }
+            let now = (*this.getter)(store.data_mut()).now_nanos();
+            let future = (*this.start)(
+                this.file.clone(),
+                this.held.clone(),
+                Bytes::from(bytes),
+                now,
+                this.payer.clone(),
+            );
+            this.pending.set(Some(future));
         }
     }
 }

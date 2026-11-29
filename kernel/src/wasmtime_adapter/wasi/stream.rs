@@ -164,7 +164,7 @@ where
                     state.serial_writer(),
                     state.serial_trace_mirror(self.stream),
                 )),
-                crate::ComponentOutputSink::Child(_) => None,
+                crate::ComponentOutputSink::Child(_) | crate::ComponentOutputSink::File(_) => None,
             }
         };
         if let Some((sink, cpu, runtime, writer, line_mirror)) = local_output {
@@ -1263,6 +1263,598 @@ mod direct_output_tests {
         owner.join().expect("port owner completed");
         assert_eq!(reads.skipped.load(Ordering::Relaxed), bytes.len());
         assert_eq!(reads.moved.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[cfg(test)]
+mod file_stdio_tests {
+    use super::*;
+    use crate::ProcessAuthority;
+    use crate::wasmtime_adapter::component_host::service::test_store::{
+        TestStoreData, store_data_routed,
+    };
+    use futures_lite::future::block_on;
+
+    fn async_engine() -> wasmtime::Engine {
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model(true);
+        config.wasm_component_model_async(true);
+        wasmtime::Engine::new(&config).expect("an engine with the component model async enabled")
+    }
+
+    fn long_guest_write() -> Vec<u8> {
+        (0..3 * GUEST_IO_CHUNK_BYTES + 17)
+            .map(|index| (index % 251) as u8)
+            .collect()
+    }
+
+    struct CaptureCliFuture {
+        tx: Option<oneshot::Sender<core::result::Result<(), cli_types::ErrorCode>>>,
+    }
+
+    impl<T: 'static> FutureConsumer<T> for CaptureCliFuture {
+        type Item = core::result::Result<(), cli_types::ErrorCode>;
+
+        fn poll_consume(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            mut store: wasmtime::StoreContextMut<'_, T>,
+            mut source: Source<'_, Self::Item>,
+            _: bool,
+        ) -> Poll<Result<()>> {
+            let mut item = None;
+            source.read(&mut store, &mut item)?;
+            if let Some(value) = item
+                && let Some(tx) = self.tx.take()
+            {
+                let _ = tx.send(value);
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct CollectBytesConsumer {
+        max_bytes: Option<usize>,
+        collected: Vec<u8>,
+        done: Option<oneshot::Sender<Vec<u8>>>,
+    }
+
+    impl Drop for CollectBytesConsumer {
+        fn drop(&mut self) {
+            if let Some(tx) = self.done.take() {
+                let _ = tx.send(core::mem::take(&mut self.collected));
+            }
+        }
+    }
+
+    impl<T: 'static> StreamConsumer<T> for CollectBytesConsumer {
+        type Item = u8;
+
+        fn poll_consume(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            mut store: wasmtime::StoreContextMut<'_, T>,
+            mut source: Source<'_, Self::Item>,
+            _: bool,
+        ) -> Poll<Result<StreamResult>> {
+            let remaining = source.remaining(&mut store)?;
+            let take = match self.max_bytes {
+                Some(limit) => remaining.min(limit.saturating_sub(self.collected.len())),
+                None => remaining,
+            };
+            if take != 0 {
+                let mut chunk = Vec::with_capacity(take);
+                source.read(&mut store, &mut chunk)?;
+                self.collected.extend_from_slice(&chunk);
+            }
+            if let Some(limit) = self.max_bytes
+                && self.collected.len() >= limit
+            {
+                if let Some(tx) = self.done.take() {
+                    let _ = tx.send(core::mem::take(&mut self.collected));
+                }
+                return Poll::Ready(Ok(StreamResult::Dropped));
+            }
+            Poll::Ready(Ok(StreamResult::Completed))
+        }
+    }
+
+    fn open_test_file(
+        store: &TestStoreData,
+        path: &str,
+        initial: Option<&[u8]>,
+        flags: FsDescriptorFlags,
+    ) -> helios_unix::OpenFile<FsDescriptor> {
+        let payer = crate::StoragePayer::for_test();
+        let namespace = store.filesystem().clone();
+        if let Some(bytes) = initial {
+            block_on(super::super::write_program_file(
+                &namespace, path, bytes, 1, &payer,
+            ))
+            .expect("seed test file");
+        }
+        let root = FsDescriptor {
+            path: alloc::string::String::from("/"),
+            kind: FsNodeKind::Directory,
+            flags: FsDescriptorFlags::READ
+                | FsDescriptorFlags::WRITE
+                | FsDescriptorFlags::MUTATE_DIRECTORY,
+            identity: None,
+            mount: None,
+            open: None,
+        };
+        let open_flags = if initial.is_some() {
+            fs_types::OpenFlags::empty()
+        } else {
+            fs_types::OpenFlags::CREATE
+        };
+        let rel = path.strip_prefix('/').unwrap_or(path);
+        let descriptor = block_on(super::super::open_at(
+            &namespace,
+            root.grant().expect("root grant"),
+            fs_types::PathFlags::empty(),
+            rel,
+            open_flags,
+            flags,
+            2,
+            &payer,
+        ))
+        .expect("open test file");
+        helios_unix::OpenFile::new(descriptor)
+    }
+
+    fn read_test_file(store: &TestStoreData, path: &str) -> Vec<u8> {
+        let namespace = store.filesystem().clone();
+        let resolved = namespace.resolve(path).expect("resolve test file");
+        block_on(super::super::read_resolved(&resolved, 0, 1024 * 1024))
+            .expect("read test file")
+            .to_vec()
+    }
+
+    fn file_output_route(
+        open: helios_unix::OpenFile<FsDescriptor>,
+        append: bool,
+    ) -> crate::ComponentOutputRoute {
+        let description = helios_unix::OpenDescription::new();
+        if append {
+            description.set_fdflags(helios_unix::FDFLAG_APPEND);
+        }
+        crate::ComponentOutputRoute::File(crate::ComponentFileOutput::new(open, description))
+    }
+
+    fn cli_write_stream(
+        store: &mut wasmtime::Store<TestStoreData>,
+        stream_kind: OutputStreamKind,
+        payload: Vec<u8>,
+    ) -> core::result::Result<(), cli_types::ErrorCode> {
+        block_on(store.run_concurrent(async move |accessor| {
+            let (tx, rx) = oneshot::channel();
+            let data = accessor
+                .with(|mut access| StreamReader::new(&mut access, payload))
+                .expect("create payload stream");
+            let future = accessor
+                .with(|access| match stream_kind {
+                    OutputStreamKind::Stdout => {
+                        <HasSelf<TestStoreData> as wasi::cli::stdout::HostWithStore<
+                            TestStoreData,
+                        >>::write_via_stream(access, data)
+                    }
+                    OutputStreamKind::Stderr => {
+                        <HasSelf<TestStoreData> as wasi::cli::stderr::HostWithStore<
+                            TestStoreData,
+                        >>::write_via_stream(access, data)
+                    }
+                })
+                .expect("start cli write-via-stream");
+            accessor
+                .with(|mut access| future.pipe(&mut access, CaptureCliFuture { tx: Some(tx) }))
+                .expect("pipe cli write future");
+            rx.await.expect("cli write future resolved")
+        }))
+        .expect("concurrent cli write")
+    }
+
+    #[test]
+    fn component_stdin_from_file_reads_respects_and_advances_shared_offset() {
+        let engine = async_engine();
+        let seed = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::Serial,
+            |_| {},
+        );
+        let payload = "prefix:中文-日本語-한국어:tail".as_bytes();
+        let open = open_test_file(&seed, "/in.txt", Some(payload), FsDescriptorFlags::READ);
+        let prefix_len = b"prefix:".len() as u64;
+        block_on(open.lock_position()).set(prefix_len);
+        let namespace = seed.filesystem().clone();
+
+        let mut data = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::RoutedChild {
+                stdin: crate::ComponentInputRoute::File(open.clone()),
+                stdout: crate::ComponentOutputRoute::Discard,
+                stderr: crate::ComponentOutputRoute::Discard,
+            },
+            |_| {},
+        );
+        *data.filesystem_mut() = namespace;
+
+        let mut store = wasmtime::Store::new(&engine, data);
+
+        // Partial read of 6 bytes (one bounded chunk) leaves the shared offset
+        // at `prefix_len + 6`.
+        let held = super::super::read_stream_target(
+            store.data().filesystem(),
+            open.node().grant().expect("readable file"),
+        )
+        .expect("resolve read target");
+        let (partial, partial_status) = block_on(store.run_concurrent(async |accessor| {
+            let (bytes_tx, bytes_rx) = oneshot::channel();
+            let (status_tx, status_rx) = oneshot::channel();
+            accessor
+                .with(|mut access| -> Result<()> {
+                    let stream = StreamReader::new(
+                        &mut access,
+                        super::super::file_stdio_read_producer(open.clone(), held, 6, status_tx),
+                    )?;
+                    stream.pipe(
+                        &mut access,
+                        CollectBytesConsumer {
+                            max_bytes: Some(6),
+                            collected: Vec::new(),
+                            done: Some(bytes_tx),
+                        },
+                    )
+                })
+                .expect("start partial file stdin read");
+            let bytes = bytes_rx.await.expect("partial bytes");
+            let status = status_rx.await.expect("partial status");
+            (bytes, status)
+        }))
+        .expect("partial concurrent run");
+        partial_status.expect("partial read succeeds");
+        assert_eq!(
+            partial,
+            &payload[prefix_len as usize..prefix_len as usize + 6]
+        );
+        assert_eq!(block_on(open.lock_position()).get(), prefix_len + 6);
+
+        // Reading the rest through `wasi:cli/stdin.read-via-stream` resumes at
+        // the updated shared offset and advances it to EOF.
+        let (rest, outcome) = block_on(store.run_concurrent(async |accessor| {
+            let (bytes_tx, bytes_rx) = oneshot::channel();
+            let (status_tx, status_rx) = oneshot::channel();
+            let (stream, future) = accessor
+                .with(|access| {
+                    <HasSelf<TestStoreData> as wasi::cli::stdin::HostWithStore<
+                        TestStoreData,
+                    >>::read_via_stream(access)
+                })
+                .expect("start cli stdin read-via-stream");
+            accessor
+                .with(|mut access| -> Result<()> {
+                    stream.pipe(
+                        &mut access,
+                        CollectBytesConsumer {
+                            max_bytes: None,
+                            collected: Vec::new(),
+                            done: Some(bytes_tx),
+                        },
+                    )?;
+                    future.pipe(
+                        &mut access,
+                        CaptureCliFuture {
+                            tx: Some(status_tx),
+                        },
+                    )
+                })
+                .expect("pipe cli stdin stream and future");
+            let bytes = bytes_rx.await.expect("stdin bytes");
+            let status = status_rx.await.expect("stdin status");
+            (bytes, status)
+        }))
+        .expect("stdin concurrent run");
+        outcome.expect("stdin stream succeeds");
+        assert_eq!(rest, &payload[prefix_len as usize + 6..]);
+        assert_eq!(block_on(open.lock_position()).get(), payload.len() as u64);
+    }
+
+    #[test]
+    fn component_stdin_from_write_only_file_fails_without_reading_or_advancing_offset() {
+        let engine = async_engine();
+        let mut data = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::Serial,
+            |_| {},
+        );
+        let open = open_test_file(&data, "/wo.txt", Some(b"secret"), FsDescriptorFlags::WRITE);
+        block_on(open.lock_position()).set(2);
+        let namespace = data.filesystem().clone();
+        data = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::RoutedChild {
+                stdin: crate::ComponentInputRoute::File(open.clone()),
+                stdout: crate::ComponentOutputRoute::Discard,
+                stderr: crate::ComponentOutputRoute::Discard,
+            },
+            |_| {},
+        );
+        *data.filesystem_mut() = namespace;
+
+        let mut store = wasmtime::Store::new(&engine, data);
+        let (bytes, outcome) = block_on(store.run_concurrent(async |accessor| {
+            let (bytes_tx, bytes_rx) = oneshot::channel();
+            let (status_tx, status_rx) = oneshot::channel();
+            let (stream, future) = accessor
+                .with(|access| {
+                    <HasSelf<TestStoreData> as wasi::cli::stdin::HostWithStore<
+                        TestStoreData,
+                    >>::read_via_stream(access)
+                })
+                .expect("start cli stdin read-via-stream");
+            accessor
+                .with(|mut access| -> Result<()> {
+                    stream.pipe(
+                        &mut access,
+                        CollectBytesConsumer {
+                            max_bytes: None,
+                            collected: Vec::new(),
+                            done: Some(bytes_tx),
+                        },
+                    )?;
+                    future.pipe(
+                        &mut access,
+                        CaptureCliFuture {
+                            tx: Some(status_tx),
+                        },
+                    )
+                })
+                .expect("pipe cli stdin stream and future");
+            let bytes = bytes_rx.await.expect("stdin bytes");
+            let status = status_rx.await.expect("stdin status");
+            (bytes, status)
+        }))
+        .expect("concurrent run");
+        assert!(bytes.is_empty());
+        assert_eq!(outcome, Err(cli_types::ErrorCode::Io));
+        assert_eq!(block_on(open.lock_position()).get(), 2);
+    }
+
+    #[test]
+    fn component_stdout_to_file_writes_respects_and_advances_shared_offset() {
+        let engine = async_engine();
+        let seed = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::Serial,
+            |_| {},
+        );
+        let open = open_test_file(
+            &seed,
+            "/out.txt",
+            Some(b"0123456789"),
+            FsDescriptorFlags::WRITE,
+        );
+        block_on(open.lock_position()).set(4);
+        let namespace = seed.filesystem().clone();
+        let mut data = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::RoutedChild {
+                stdin: crate::ComponentInputRoute::Closed,
+                stdout: file_output_route(open.clone(), false),
+                stderr: crate::ComponentOutputRoute::Discard,
+            },
+            |_| {},
+        );
+        *data.filesystem_mut() = namespace;
+
+        let mut store = wasmtime::Store::new(&engine, data);
+        cli_write_stream(&mut store, OutputStreamKind::Stdout, b"AB".to_vec())
+            .expect("first stdout write succeeds");
+        assert_eq!(block_on(open.lock_position()).get(), 6);
+        cli_write_stream(&mut store, OutputStreamKind::Stdout, b"CD".to_vec())
+            .expect("second stdout write succeeds");
+        assert_eq!(block_on(open.lock_position()).get(), 8);
+        assert_eq!(read_test_file(store.data(), "/out.txt"), b"0123ABCD89");
+    }
+
+    #[test]
+    fn component_stdout_to_file_multi_chunk_write_lands_all_bytes_in_order() {
+        let engine = async_engine();
+        let seed = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::Serial,
+            |_| {},
+        );
+        let open = open_test_file(&seed, "/big.txt", None, FsDescriptorFlags::WRITE);
+        let namespace = seed.filesystem().clone();
+        let mut data = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::RoutedChild {
+                stdin: crate::ComponentInputRoute::Closed,
+                stdout: file_output_route(open.clone(), false),
+                stderr: crate::ComponentOutputRoute::Discard,
+            },
+            |_| {},
+        );
+        *data.filesystem_mut() = namespace;
+
+        let payload = long_guest_write();
+        let mut store = wasmtime::Store::new(&engine, data);
+        cli_write_stream(&mut store, OutputStreamKind::Stdout, payload.clone())
+            .expect("multi-chunk stdout write succeeds");
+        assert_eq!(block_on(open.lock_position()).get(), payload.len() as u64);
+        assert_eq!(read_test_file(store.data(), "/big.txt"), payload);
+    }
+
+    #[test]
+    fn component_stdout_append_to_file_appends_at_eof_and_updates_shared_offset() {
+        let engine = async_engine();
+        let seed = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::Serial,
+            |_| {},
+        );
+        let open = open_test_file(
+            &seed,
+            "/append.txt",
+            Some(b"first\n"),
+            FsDescriptorFlags::WRITE,
+        );
+        assert_eq!(block_on(open.lock_position()).get(), 0);
+        let namespace = seed.filesystem().clone();
+        let mut data = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::RoutedChild {
+                stdin: crate::ComponentInputRoute::Closed,
+                stdout: file_output_route(open.clone(), true),
+                stderr: crate::ComponentOutputRoute::Discard,
+            },
+            |_| {},
+        );
+        *data.filesystem_mut() = namespace;
+
+        let mut store = wasmtime::Store::new(&engine, data);
+        cli_write_stream(&mut store, OutputStreamKind::Stdout, b"second\n".to_vec())
+            .expect("first append write succeeds");
+        assert_eq!(
+            read_test_file(store.data(), "/append.txt"),
+            b"first\nsecond\n"
+        );
+        assert_eq!(block_on(open.lock_position()).get(), 13);
+
+        // Another writer appends concurrently while this descriptor's stored
+        // offset is still 13; `O_APPEND` must land after the external write.
+        {
+            let resolved = store
+                .data()
+                .filesystem()
+                .resolve("/append.txt")
+                .expect("resolve append file");
+            let payer = crate::StoragePayer::for_test();
+            block_on(super::super::write_resolved(
+                &resolved,
+                helios_hal::fs::WritePosition::End,
+                b"external\n",
+                3,
+                &payer,
+            ))
+            .expect("external append");
+        }
+
+        let cjk = "中文-日本語-한국어\n".as_bytes();
+        cli_write_stream(&mut store, OutputStreamKind::Stdout, cjk.to_vec())
+            .expect("second append write succeeds");
+        let mut expected = b"first\nsecond\nexternal\n".to_vec();
+        expected.extend_from_slice(cjk);
+        assert_eq!(read_test_file(store.data(), "/append.txt"), expected);
+        assert_eq!(block_on(open.lock_position()).get(), expected.len() as u64);
+    }
+
+    #[test]
+    fn component_stderr_to_file_and_merged_stdout_stderr_share_offset() {
+        let engine = async_engine();
+        let seed = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::Serial,
+            |_| {},
+        );
+        let err_open = open_test_file(&seed, "/err.txt", None, FsDescriptorFlags::WRITE);
+        let merged_open = open_test_file(&seed, "/merged.txt", None, FsDescriptorFlags::WRITE);
+        let namespace = seed.filesystem().clone();
+
+        // Separate `2> /err.txt`.
+        let mut err_data = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::RoutedChild {
+                stdin: crate::ComponentInputRoute::Closed,
+                stdout: crate::ComponentOutputRoute::Discard,
+                stderr: file_output_route(err_open.clone(), false),
+            },
+            |_| {},
+        );
+        *err_data.filesystem_mut() = namespace.clone();
+        let mut err_store = wasmtime::Store::new(&engine, err_data);
+        cli_write_stream(
+            &mut err_store,
+            OutputStreamKind::Stderr,
+            b"err-line\n".to_vec(),
+        )
+        .expect("stderr file write succeeds");
+        assert_eq!(read_test_file(err_store.data(), "/err.txt"), b"err-line\n");
+        assert_eq!(block_on(err_open.lock_position()).get(), 9);
+
+        // Merged `> /merged.txt 2>&1`: stdout and stderr share one open file description.
+        let shared_route = file_output_route(merged_open.clone(), false);
+        let mut merged_data = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::RoutedChild {
+                stdin: crate::ComponentInputRoute::Closed,
+                stdout: shared_route.clone(),
+                stderr: shared_route,
+            },
+            |_| {},
+        );
+        *merged_data.filesystem_mut() = namespace;
+        let mut merged_store = wasmtime::Store::new(&engine, merged_data);
+        cli_write_stream(
+            &mut merged_store,
+            OutputStreamKind::Stdout,
+            b"out1\n".to_vec(),
+        )
+        .expect("stdout write 1");
+        cli_write_stream(
+            &mut merged_store,
+            OutputStreamKind::Stderr,
+            b"err1\n".to_vec(),
+        )
+        .expect("stderr write");
+        cli_write_stream(
+            &mut merged_store,
+            OutputStreamKind::Stdout,
+            b"out2\n".to_vec(),
+        )
+        .expect("stdout write 2");
+        assert_eq!(
+            read_test_file(merged_store.data(), "/merged.txt"),
+            b"out1\nerr1\nout2\n"
+        );
+        assert_eq!(block_on(merged_open.lock_position()).get(), 15);
+    }
+
+    #[test]
+    fn component_output_to_read_only_file_fails_without_writing_or_advancing_offset() {
+        let engine = async_engine();
+        let seed = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::Serial,
+            |_| {},
+        );
+        let open = open_test_file(&seed, "/ro.txt", Some(b"keep"), FsDescriptorFlags::READ);
+        block_on(open.lock_position()).set(1);
+        let namespace = seed.filesystem().clone();
+        let route = file_output_route(open.clone(), false);
+        let mut data = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::RoutedChild {
+                stdin: crate::ComponentInputRoute::Closed,
+                stdout: route.clone(),
+                stderr: route,
+            },
+            |_| {},
+        );
+        *data.filesystem_mut() = namespace;
+
+        let mut store = wasmtime::Store::new(&engine, data);
+        assert_eq!(
+            cli_write_stream(&mut store, OutputStreamKind::Stdout, b"overwrite".to_vec()),
+            Err(cli_types::ErrorCode::Io)
+        );
+        assert_eq!(
+            cli_write_stream(&mut store, OutputStreamKind::Stderr, b"overwrite".to_vec()),
+            Err(cli_types::ErrorCode::Io)
+        );
+        assert_eq!(read_test_file(store.data(), "/ro.txt"), b"keep");
+        assert_eq!(block_on(open.lock_position()).get(), 1);
     }
 }
 
