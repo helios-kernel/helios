@@ -85,9 +85,7 @@ where
     )?;
     let service = helios_kernel::install_vsock_device(kernel, cpu, vsock.device.device.clone());
     let guest_cid = service.guest_cid();
-    debug_state.install_vsock_service(helios_kernel::ComponentHostVsockService::from_service(
-        service,
-    ));
+    debug_state.install_vsock_service(service);
     tracing::info!(
         guest_cid,
         interrupt = ?vsock.interrupt,

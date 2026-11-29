@@ -547,9 +547,10 @@ pub fn settle_boot_signing_keys<
     ProgramService,
     NetworkService,
     StorageImpl,
+    VsockImpl,
 >(
     kernel: &crate::Kernel<CpuImpl, WatchdogImpl, MeasuredBootImpl>,
-    runtime_state: &crate::RuntimeState<ProgramService, NetworkService, StorageImpl>,
+    runtime_state: &crate::RuntimeState<ProgramService, NetworkService, StorageImpl, VsockImpl>,
 ) where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     WatchdogImpl: helios_hal::watchdog::Watchdog + Clone,
@@ -557,6 +558,7 @@ pub fn settle_boot_signing_keys<
     ProgramService: Clone,
     NetworkService: Clone,
     StorageImpl: crate::Storage,
+    VsockImpl: Clone,
 {
     let mut measured_boot = kernel.take_measured_boot();
     let settled = settle_signing_key_at_bring_up(

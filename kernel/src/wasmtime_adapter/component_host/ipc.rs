@@ -20,17 +20,19 @@ use super::{StoreData, lower_bytes_to_vec};
 
 const IPC_INSTANCE: &str = "helios:system/ipc@0.1.0";
 
-pub(super) fn add_ipc_to_linker<CpuImpl, Net, StorageImpl>(
-    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl>>,
+pub(super) fn add_ipc_to_linker<CpuImpl, Net, StorageImpl, VsockImpl>(
+    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> wasmtime::Result<()>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    ipc_wit::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>(linker, |state| {
-        state
-    })?;
+    ipc_wit::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>(
+        linker,
+        |state| state,
+    )?;
     // Shadow `[method]endpoint.write` with a zero-copy `WasmList<u8>` view and
     // copy at most `IPC_MAX_CHUNK_BYTES` at a time from guest linear memory so
     // an arbitrary-sized guest slice cannot force an unbounded kernel-heap
@@ -38,7 +40,7 @@ where
     let mut instance = linker.instance(IPC_INSTANCE)?;
     instance.func_wrap_concurrent(
         "[method]endpoint.write",
-        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl>>,
+        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (endpoint, bytes): (Resource<crate::IpcEndpoint>, WasmList<u8>)| {
             Box::pin(async move {
                 let shared = accessor.with(|mut access| {
@@ -73,11 +75,13 @@ where
     Ok(())
 }
 
-impl<CpuImpl, Net, StorageImpl> ipc_wit::Host for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> ipc_wit::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn channel(
         &mut self,
@@ -96,11 +100,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> ipc_wit::HostEndpoint for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> ipc_wit::HostEndpoint
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn close_write(&mut self, endpoint: Resource<crate::IpcEndpoint>) -> wasmtime::Result<()> {
         self.table.get(&endpoint)?.close_write();
@@ -113,13 +119,14 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, U> ipc_wit::HostEndpointWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> ipc_wit::HostEndpointWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     U: 'static,
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     async fn read(
         accessor: &Accessor<U, Self>,

@@ -58,15 +58,18 @@ pub(super) enum CompileOutput {
 
 /// Cached runtime of the compiler kernel plugin (`SharedMemory` + `InstancePre`
 /// + main-thread TLS block).
-pub(super) struct CompilerPluginRuntime<CpuImpl, Net, StorageImpl>
+pub(super) struct CompilerPluginRuntime<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     pub(super) generation: u64,
-    pub(super) instance_pre: Arc<InstancePre<CompilerCoreStore<CpuImpl, Net, StorageImpl>>>,
-    pub(super) shared: Arc<SharedMemoryCoreShared<CompilerCoreStore<CpuImpl, Net, StorageImpl>>>,
+    pub(super) instance_pre:
+        Arc<InstancePre<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>>,
+    pub(super) shared:
+        Arc<SharedMemoryCoreShared<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     /// The linker-reserved main-thread TLS block, initialised once by the
     /// instance that wins the memory-init flag; every per-compile instance
     /// adopts it because later instances skip that init and see `__tls_base == 0`.
@@ -85,15 +88,16 @@ pub(super) struct CompilerExports {
 }
 
 /// The bytes the plugin counts as owned across the interface right now.
-pub(super) async fn compiler_outstanding_bytes<CpuImpl, Net, StorageImpl>(
+pub(super) async fn compiler_outstanding_bytes<CpuImpl, Net, StorageImpl, VsockImpl>(
     drive: &CompilerStoreDrive<CpuImpl>,
-    store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+    store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     outstanding: &wasmtime::TypedFunc<(), i32>,
 ) -> Result<u32, ProgramExecError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     drive
         .call(store, outstanding, ())
@@ -182,10 +186,10 @@ impl CompilerAllocations {
 
     /// Allocates a request buffer through the plugin and records it. A
     /// zero-length buffer is pointer 0 and is not allocated.
-    pub(super) async fn alloc<CpuImpl, Net, StorageImpl>(
+    pub(super) async fn alloc<CpuImpl, Net, StorageImpl, VsockImpl>(
         &mut self,
         drive: &CompilerStoreDrive<CpuImpl>,
-        store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+        store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
         alloc: &wasmtime::TypedFunc<(i32, i32), i32>,
         len: usize,
         align: usize,
@@ -194,6 +198,7 @@ impl CompilerAllocations {
         CpuImpl: Cpu + Clone,
         Net: ComponentHostNetwork,
         StorageImpl: crate::Storage,
+        VsockImpl: crate::ComponentVsockService,
     {
         if len == 0 {
             return Ok(0);
@@ -229,16 +234,17 @@ impl CompilerAllocations {
     }
 
     /// Returns every recorded buffer to the plugin.
-    pub(super) async fn release<CpuImpl, Net, StorageImpl>(
+    pub(super) async fn release<CpuImpl, Net, StorageImpl, VsockImpl>(
         self,
         drive: &CompilerStoreDrive<CpuImpl>,
-        store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+        store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
         free: &wasmtime::TypedFunc<(i32, i32, i32), ()>,
     ) -> Result<(), ProgramExecError>
     where
         CpuImpl: Cpu + Clone,
         Net: ComponentHostNetwork,
         StorageImpl: crate::Storage,
+        VsockImpl: crate::ComponentVsockService,
     {
         for buffer in self.buffers {
             drive
@@ -254,30 +260,34 @@ impl CompilerAllocations {
 /// compile's instance and the plugin runtime's shared state. A worker store
 /// is built from a clone of its parent's context.
 #[derive(Clone)]
-pub(super) struct CompilerCompileContext<CpuImpl, Net, StorageImpl>
+pub(super) struct CompilerCompileContext<CpuImpl, Net, StorageImpl, VsockImpl = crate::NoVsock>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     pub(super) cpu: CpuImpl,
     pub(super) spawner: crate::Spawner<CpuImpl>,
-    pub(super) runtime_state: HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    pub(super) runtime_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     pub(super) instance: crate::RegisteredInstance,
     /// The registry `instance` lives in, which a condemnation goes through.
     pub(super) registry: crate::InstanceRegistry,
-    pub(super) shared: Arc<SharedMemoryCoreShared<CompilerCoreStore<CpuImpl, Net, StorageImpl>>>,
+    pub(super) shared:
+        Arc<SharedMemoryCoreShared<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     /// Core-affinity plan for every thread of this compile session.
     pub(super) affinity_plan: CoreAffinityPlan,
     pub(super) write_serial: crate::DebugSerialWriter,
     pub(super) _marker: core::marker::PhantomData<fn() -> StorageImpl>,
 }
 
-impl<CpuImpl, Net, StorageImpl> CompilerCompileContext<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl>
+    CompilerCompileContext<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     /// Condemns the compile's instance for `reason` and interrupts every
     /// store of it.
@@ -355,13 +365,14 @@ pub(super) fn first_trap_wins<T>(
 /// plugin's memory belongs to the cached runtime, not to the compile's
 /// instance or to the requester, and the kernel reads it without a
 /// pre-fault, so it is never the swap policy's to evict.
-pub(super) struct CompilerCoreStore<CpuImpl, Net, StorageImpl>
+pub(super) struct CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl = crate::NoVsock>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    pub(super) context: CompilerCompileContext<CpuImpl, Net, StorageImpl>,
+    pub(super) context: CompilerCompileContext<CpuImpl, Net, StorageImpl, VsockImpl>,
     pub(super) preview1_descriptors: CompilerPreview1Descriptors,
     activity: crate::InstanceActivity,
 }
@@ -402,15 +413,18 @@ impl CompilerPreview1Descriptors {
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> CompilerCoreStore<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     /// A store of `context`'s compile, with its own accounting over the
     /// compile's instance.
-    pub(super) fn new(context: CompilerCompileContext<CpuImpl, Net, StorageImpl>) -> Self {
+    pub(super) fn new(
+        context: CompilerCompileContext<CpuImpl, Net, StorageImpl, VsockImpl>,
+    ) -> Self {
         let activity = crate::InstanceActivity::without_memory_owner(
             context.instance.clone(),
             crate::store_kernel_heap_bytes(size_of::<Self>()),
@@ -431,8 +445,11 @@ where
     /// see [`crate::component::GuestTurns::drive`].
     pub(super) fn guest_turns(
         &self,
-    ) -> crate::component::GuestTurns<CpuImpl, HostRuntimeState<CpuImpl, Net, StorageImpl>, ()>
-    {
+    ) -> crate::component::GuestTurns<
+        CpuImpl,
+        HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
+        (),
+    > {
         crate::component::GuestTurns::new(
             self.activity.turns(),
             self.context.cpu.clone(),
@@ -469,14 +486,15 @@ pub(super) fn define_compiler_shared_memory<T>(
     define_imported_shared_memory(linker, store, module, memory)
 }
 
-pub(super) fn add_compiler_core_imports<CpuImpl, Net, StorageImpl>(
-    linker: &mut CoreLinker<CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn add_compiler_core_imports<CpuImpl, Net, StorageImpl, VsockImpl>(
+    linker: &mut CoreLinker<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     memory: SharedMemory,
 ) -> Result<(), ProgramExecError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     add_wasi_p1_imports(linker)?;
     add_wasi_thread_spawn(linker)?;
@@ -488,8 +506,8 @@ pub(super) fn compiler_rayon_env_len(thread_count: u32) -> u32 {
     RAYON_NUM_THREADS_ENV.len() as u32 + decimal_len(thread_count) + 1
 }
 
-pub(super) fn compiler_environ_get<CpuImpl, Net, StorageImpl>(
-    caller: Caller<'_, CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn compiler_environ_get<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: Caller<'_, CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     environ: u32,
     buf: u32,
 ) -> i32
@@ -497,6 +515,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let thread_count = caller.data().context.shared.worker_threads();
     let memory = caller.data().memory();
@@ -567,15 +586,16 @@ pub(super) struct CompilerStoreDrive<CpuImpl: Cpu> {
 
 impl<CpuImpl: Cpu + Clone> CompilerStoreDrive<CpuImpl> {
     /// Calls `func` on `store` under the drive.
-    pub(super) async fn call<Net, StorageImpl, Params, Results>(
+    pub(super) async fn call<Net, StorageImpl, VsockImpl, Params, Results>(
         &self,
-        store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+        store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
         func: &wasmtime::TypedFunc<Params, Results>,
         params: Params,
     ) -> wasmtime::Result<Results>
     where
         Net: ComponentHostNetwork,
         StorageImpl: crate::Storage,
+        VsockImpl: crate::ComponentVsockService,
         Params: wasmtime::WasmParams + Sync,
         Results: wasmtime::WasmResults + Sync,
     {
@@ -586,14 +606,15 @@ impl<CpuImpl: Cpu + Clone> CompilerStoreDrive<CpuImpl> {
     }
 
     /// Instantiates `instance_pre` on `store` under the drive.
-    pub(super) async fn instantiate<Net, StorageImpl>(
+    pub(super) async fn instantiate<Net, StorageImpl, VsockImpl>(
         &self,
-        store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
-        instance_pre: &InstancePre<CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+        store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
+        instance_pre: &InstancePre<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     ) -> wasmtime::Result<wasmtime::Instance>
     where
         Net: ComponentHostNetwork,
         StorageImpl: crate::Storage,
+        VsockImpl: crate::ComponentVsockService,
     {
         let turns = store.data().guest_turns();
         self.interrupts
@@ -604,13 +625,14 @@ impl<CpuImpl: Cpu + Clone> CompilerStoreDrive<CpuImpl> {
 
 /// Installs the compiler store's interrupt callback and registers the
 /// store for kills, for as long as the returned drive lives.
-pub(super) fn configure_compiler_core_store<CpuImpl, Net, StorageImpl>(
-    store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn configure_compiler_core_store<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> CompilerStoreDrive<CpuImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     store.interrupt_callback(|caller| caller.data().on_interrupt());
     // The compiler's store has no OOM-kill route: a stack reserve the
@@ -624,14 +646,15 @@ where
     }
 }
 
-pub(super) fn compiler_tls_base<CpuImpl, Net, StorageImpl>(
-    store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn compiler_tls_base<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     instance: &wasmtime::Instance,
 ) -> Result<u32, ProgramExecError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let global = instance
         .get_global(&mut *store, "__tls_base")
@@ -651,8 +674,8 @@ where
     }
 }
 
-pub(super) fn set_compiler_tls_base<CpuImpl, Net, StorageImpl>(
-    store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn set_compiler_tls_base<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     instance: &wasmtime::Instance,
     tls_base: u32,
 ) -> Result<(), ProgramExecError>
@@ -660,6 +683,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let global = instance
         .get_global(&mut *store, "__tls_base")
@@ -672,9 +696,9 @@ where
         .map_err(map_program_runtime_error)
 }
 
-pub(super) async fn compiler_alloc<CpuImpl, Net, StorageImpl>(
+pub(super) async fn compiler_alloc<CpuImpl, Net, StorageImpl, VsockImpl>(
     drive: &CompilerStoreDrive<CpuImpl>,
-    store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+    store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     alloc: &wasmtime::TypedFunc<(i32, i32), i32>,
     len: i32,
     align: i32,
@@ -683,6 +707,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let ptr = drive
         .call(store, alloc, (len, align))
@@ -801,8 +826,8 @@ struct PluginSlice {
 /// Signs the compiled artifact directly inside plugin linear memory and
 /// streams `[payload || trailer]` straight into `destination` via
 /// [`PreparedWrite`], avoiding any whole-artifact copy on the kernel heap.
-async fn write_signed_artifact_from_plugin_memory<CpuImpl, Net, StorageImpl>(
-    store: &CompilerCoreStore<CpuImpl, Net, StorageImpl>,
+async fn write_signed_artifact_from_plugin_memory<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>,
     memory: &Preview1AsyncMemory,
     precompiled: PluginSlice,
     destination: AotDestination<StorageImpl>,
@@ -814,6 +839,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let precompiled_ptr = precompiled.ptr;
     let precompiled_len = precompiled.len;
@@ -937,8 +963,8 @@ where
     Ok(total_len)
 }
 
-pub(super) async fn accept_compiler_response<CpuImpl, Net, StorageImpl>(
-    store: &CompilerCoreStore<CpuImpl, Net, StorageImpl>,
+pub(super) async fn accept_compiler_response<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>,
     allocations: &mut CompilerAllocations,
     response_ptr: u32,
     profile: bool,
@@ -950,6 +976,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let memory = Preview1AsyncMemory::of_shared(store.memory());
     let header = in_guest_turn(
@@ -1037,8 +1064,8 @@ where
     Ok(output)
 }
 
-pub(super) fn compiler_fd_fdstat_get<CpuImpl, Net, StorageImpl>(
-    caller: Caller<'_, CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn compiler_fd_fdstat_get<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: Caller<'_, CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     stat: u32,
 ) -> i32
@@ -1046,6 +1073,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let descriptor = match fd {
         1 if caller.data().preview1_descriptors.stdout_open => Preview1Descriptor::<Net>::Stdout,
@@ -1057,8 +1085,8 @@ where
         .map_or(p1::errno::FAULT, |_| p1::errno::SUCCESS)
 }
 
-pub(super) fn fd_write<CpuImpl, Net, StorageImpl>(
-    caller: Caller<'_, CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn fd_write<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: Caller<'_, CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     iovs: u32,
     iovs_len: u32,
@@ -1068,6 +1096,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if !caller.data().preview1_descriptors.can_write(fd) {
         return p1::errno::BADF;

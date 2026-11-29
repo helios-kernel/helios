@@ -138,13 +138,14 @@ impl Preview1AsyncMemory {
 
     /// The linear memory `store`'s guest exports, or the shared memory its
     /// store imported when it exports none.
-    pub(super) fn of_store<CpuImpl, Net, StorageImpl>(
-        store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+    pub(super) fn of_store<CpuImpl, Net, StorageImpl, VsockImpl>(
+        store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     ) -> Result<Self, ProgramExecError>
     where
         CpuImpl: Cpu + Clone,
         Net: ComponentHostNetwork,
         StorageImpl: crate::Storage,
+        VsockImpl: crate::ComponentVsockService,
     {
         p1_memory_from_store(store)
             .map(Self::new)
@@ -466,13 +467,14 @@ pub(super) fn cjk_bytes(len: usize) -> Vec<u8> {
 }
 
 /// The caller's linear memory, as an async host function reaches it.
-pub(super) fn p1_async_memory<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn p1_async_memory<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> Option<Preview1AsyncMemory>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     p1_memory(caller).map(Preview1AsyncMemory::new)
 }
@@ -571,8 +573,8 @@ pub(super) fn nul_terminated_list_size<'a>(
     })
 }
 
-pub(super) fn p1_write_string_array<'a, CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn p1_write_string_array<'a, CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     pointers: GuestAddress,
     buffer: GuestAddress,
     values: impl Iterator<Item = &'a str>,
@@ -581,6 +583,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_memory(caller) else {
         return p1::errno::FAULT;
@@ -603,13 +606,14 @@ where
     status
 }
 
-pub(super) fn p1_memory<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn p1_memory<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> Option<Preview1Memory>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if let Some(memory) = p1_caller_export(caller, "memory").and_then(|export| export.into_memory())
     {
@@ -627,13 +631,14 @@ where
     })
 }
 
-pub(super) fn p1_memory_from_store<CpuImpl, Net, StorageImpl>(
-    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn p1_memory_from_store<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> Option<Preview1Memory>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if let Some(memory) = p1_store_export(store, "memory").and_then(|export| export.into_memory()) {
         let data = memory.data(&mut *store);
