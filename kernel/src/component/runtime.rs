@@ -803,6 +803,12 @@ pub trait ComponentRuntimeState: Clone + Send + 'static {
     /// a socket resource cannot do it itself.
     fn retire_network_handles(&self, retired: &super::SocketRetirementQueue);
 
+    /// Machine-wide retirement sink for handles whose owner drops after
+    /// their store has already torn down.
+    fn orphaned_socket_retirement(&self) -> Option<super::RuntimeSocketRetirement> {
+        None
+    }
+
     /// Reopens the host-share snapshot gate when a dying store still held an
     /// active `snapshot-hold` resource identified by `token`.
     fn release_snapshot_hold(&self, token: u64);

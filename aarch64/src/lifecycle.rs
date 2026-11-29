@@ -158,6 +158,9 @@ const _: () = {
     assert!(offset_of!(ResumeContext, mte_enabled) == 336);
     assert!(offset_of!(ResumeContext, gcr) == 344);
     assert!(offset_of!(ResumeContext, rgsr) == 352);
+    // ARM DEN0022D §5.1.10 (`SYSTEM_OFF`) and §5.1.11 (`SYSTEM_RESET`).
+    assert!(psci::PSCI_SYSTEM_OFF == 0x8400_0008);
+    assert!(psci::PSCI_SYSTEM_RESET == 0x8400_0009);
 };
 
 impl ResumeContext {
@@ -246,10 +249,51 @@ impl Psci {
         }
     }
 
-    pub(crate) fn system_off(self) -> Result<(), psci::Error> {
-        match self.conduit {
+    /// Powers the machine off through PSCI `SYSTEM_OFF` (`0x8400_0008`,
+    /// ARM DEN0022D §5.1.10).
+    ///
+    /// `SYSTEM_OFF` does not return on success; returning at all is a firmware
+    /// failure.
+    pub(crate) fn system_off(self) -> ! {
+        let result = match self.conduit {
             PsciConduit::Hvc => psci::system_off::<Hvc>(),
             PsciConduit::Smc => psci::system_off::<Smc>(),
+        };
+        match result {
+            Ok(()) => panic!(
+                "PSCI SYSTEM_OFF ({:#x}) via {:?} returned success, which ARM DEN0022D forbids",
+                psci::PSCI_SYSTEM_OFF,
+                self.conduit
+            ),
+            Err(error) => panic!(
+                "PSCI SYSTEM_OFF ({:#x}) via {:?} failed: {error}",
+                psci::PSCI_SYSTEM_OFF,
+                self.conduit
+            ),
+        }
+    }
+
+    /// Reboots the machine through PSCI `SYSTEM_RESET` (`0x8400_0009`,
+    /// ARM DEN0022D §5.1.11).
+    ///
+    /// `SYSTEM_RESET` does not return on success; returning at all is a
+    /// firmware failure.
+    pub(crate) fn system_reset(self) -> ! {
+        let result = match self.conduit {
+            PsciConduit::Hvc => psci::system_reset::<Hvc>(),
+            PsciConduit::Smc => psci::system_reset::<Smc>(),
+        };
+        match result {
+            Ok(()) => panic!(
+                "PSCI SYSTEM_RESET ({:#x}) via {:?} returned success, which ARM DEN0022D forbids",
+                psci::PSCI_SYSTEM_RESET,
+                self.conduit
+            ),
+            Err(error) => panic!(
+                "PSCI SYSTEM_RESET ({:#x}) via {:?} failed: {error}",
+                psci::PSCI_SYSTEM_RESET,
+                self.conduit
+            ),
         }
     }
 }

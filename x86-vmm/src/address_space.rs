@@ -535,14 +535,20 @@ impl<M: Machine> X86UserAddressSpace<M> {
         });
     }
 
+    /// Rewrites the permissions of every present leaf in `virt`, leaving
+    /// swap leaves untouched, and returns the span of leaves rewritten.
+    ///
+    /// A swap leaf carries only its token: the page's flags live in the
+    /// reservation tracker's swap entry, which `record_protect` updates,
+    /// and swap-in maps the page with them.
     fn protect_pages(
         &self,
         virt: VirtRange,
         flags: PageTableFlags,
-    ) -> Result<(), AddressSpaceError> {
+    ) -> Result<Option<VirtRange>, AddressSpaceError> {
         let new_perms = flags.bits();
         let mut old_perms = Vec::new();
-        for offset in (0..virt.byte_len).step_by(PAGE) {
+        'pages: for offset in (0..virt.byte_len).step_by(PAGE) {
             let virt_addr = virt.start.raw() + offset;
             let Some(leaf_ptr) = self.leaf_entry(virt_addr) else {
                 self.rollback_partial_protect(&old_perms);
@@ -554,6 +560,9 @@ impl<M: Machine> X86UserAddressSpace<M> {
             let mut raw = leaf.load(Ordering::Acquire);
             let previous_perms = loop {
                 if raw & PageTableFlags::PRESENT.bits() == 0 {
+                    if swap_entry_token(raw).is_some() {
+                        continue 'pages;
+                    }
                     self.rollback_partial_protect(&old_perms);
                     return Err(AddressSpaceError::NotCommitted);
                 }
@@ -578,7 +587,12 @@ impl<M: Machine> X86UserAddressSpace<M> {
                 .invalidate_local(VirtRange::new(VirtAddr::new(virt_addr), PAGE));
             old_perms.push((virt_addr, leaf_ptr, previous_perms));
         }
-        Ok(())
+        Ok(match (old_perms.first(), old_perms.last()) {
+            (Some(&(first, _, _)), Some(&(last, _, _))) => {
+                Some(VirtRange::new(VirtAddr::new(first), last - first + PAGE))
+            }
+            _ => None,
+        })
     }
 
     /// Restores the permission bits a failed `protect_pages` had already
@@ -861,8 +875,9 @@ impl<M: Machine> X86UserAddressSpace<M> {
     ) -> Result<(), AddressSpaceError> {
         let pt_flags = page_flags_to_pt(flags)?;
         state.ensure_committed(virt)?;
-        self.protect_pages(virt, pt_flags)?;
-        self.machine.shootdown(virt);
+        if let Some(span) = self.protect_pages(virt, pt_flags)? {
+            self.machine.shootdown(span);
+        }
         state.record_protect(virt, flags)?;
         Ok(())
     }

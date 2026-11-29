@@ -21,6 +21,7 @@ use acpi::sdt::fadt::Fadt;
 use acpi::{Handle, Handler, PciAddress, RawPhysicalMapping};
 use helios_acpi::gpe::{Gpe, GpeMethods, GpeRegisters, GpeTrigger};
 use helios_acpi::namespace::{interpreter, load_definition_block};
+use helios_acpi::power::{AcpiReset, AcpiS5Error, AcpiS5Shutdown, discover_reset, discover_s5};
 use helios_acpi::processor::{
     InterruptControllerEntry, LocalApicId, ProcessorError, ProcessorObjects, decode_mat,
 };
@@ -616,4 +617,55 @@ fn a_mat_of_only_non_processor_structures_names_no_processor() {
     let tail = &madt[44 + 6 * 8..];
     assert_eq!(tail[0], 1, "the I/O APIC structure follows the processors");
     assert_eq!(decode_mat::<LocalApicId>(tail), None);
+}
+
+#[test]
+fn q35_fadt_and_dsdt_decode_acpi_s5_soft_off_and_reset() {
+    let q35 = Q35::booted_with(2);
+    let facp = fadt();
+
+    let s5 = discover_s5(&facp, &q35.interpreter)
+        .expect("QEMU q35 FADT and DSDT must provide ACPI S5 soft-off");
+    assert_eq!(
+        s5,
+        AcpiS5Shutdown {
+            pm1a_cnt_port: 0x0604,
+            pm1b_cnt_port: None,
+            slp_typ_a: 0,
+            slp_typ_b: 0,
+        }
+    );
+    assert_eq!(s5.pm1a_value(), AcpiS5Shutdown::SLP_EN);
+
+    let reset =
+        discover_reset(&facp).expect("QEMU q35 FADT must advertise RESET_REG on ICH9 port 0xcf9");
+    assert_eq!(
+        reset,
+        AcpiReset::SystemIo {
+            port: 0x0cf9,
+            value: 0x0f,
+        }
+    );
+}
+
+#[test]
+fn discover_s5_fails_fast_when_s5_or_pm1a_is_missing() {
+    let q35 = Q35::booted_with(1);
+    let facp = fadt();
+    let empty_namespace = interpreter(&facp, 1, NotifyRecorder::new(q35.model.clone()))
+        .expect("empty interpreter should initialize from q35 FADT");
+    assert!(matches!(
+        discover_s5(&facp, &empty_namespace),
+        Err(AcpiS5Error::MissingS5)
+    ));
+
+    let mut no_pm1a = *facp;
+    no_pm1a.pm1a_control_block = 0;
+    // SAFETY: `ExtendedField<RawGenericAddress, 2>` is a plain-data packed
+    // ACPI field for which an all-zero bit pattern is valid.
+    no_pm1a.x_pm1a_control_block = unsafe { core::mem::zeroed() };
+    assert!(matches!(
+        discover_s5(&no_pm1a, &q35.interpreter),
+        Err(AcpiS5Error::UnsupportedPm1aControlBlock { address: 0, .. })
+    ));
 }

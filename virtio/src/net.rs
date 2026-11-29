@@ -552,6 +552,18 @@ struct RxChainHead {
     used_len: usize,
 }
 
+/// What one attempt to take a frame off a receive ring produced.
+enum RxStep {
+    /// A valid frame ready to lend to the caller's sink.
+    Frame(RxFrame),
+    /// A frame taken off the ring and discarded without faulting the
+    /// device (for example, one longer than an unnegotiated MTU).
+    Dropped,
+    /// Nothing ready on the ring, or the reassembly pool is full so the
+    /// drain must pause until the stack releases earlier frames.
+    Empty,
+}
+
 struct NetRxState<T: VirtioTransport> {
     rx_queue: VirtQueue<T>,
     /// Receive slots currently owned by the device, indexed by slot.
@@ -737,13 +749,12 @@ impl<T: VirtioTransport> NetQueuePair<T> {
     ///
     /// Called by a receive drain right after it releases the ring. A
     /// drain that was turned away from the held ring parked on this
-    /// pair's channel, and an interrupt that arrived during the hold
-    /// found the ring held and raised nothing, so the completions the
-    /// holder leaves behind have no other announcement: with
-    /// `VIRTIO_RING_F_EVENT_IDX` the device raises no further interrupt
-    /// for entries already past the used event. Only the waiters are
-    /// released; the pair's interrupt count is the device's own and is
-    /// not touched.
+    /// pair's channel, so completions the holder leaves behind (for
+    /// instance when its poll budget ran out, or when the device
+    /// published more entries without a new interrupt under
+    /// `VIRTIO_RING_F_EVENT_IDX`) still wake waiters. Only the waiters
+    /// are released; the pair's interrupt count is the device's own and
+    /// is not touched.
     ///
     /// The ring is examined after the release, not before it, so a
     /// completion the device publishes while the holder is letting go
@@ -760,23 +771,27 @@ impl<T: VirtioTransport> NetQueuePair<T> {
         }
     }
 
-    /// Whether either ring of this pair has a completion nobody has
-    /// taken yet.
+    /// Whether either ring of this pair has — or may have — a
+    /// completion nobody has taken yet.
     ///
-    /// A pair another processor currently holds is reported as idle:
-    /// that processor is draining it and wakes the pair's waiters when
-    /// it lets go with completions left ([`Self::wake_for_rx_backlog`]),
-    /// and an interrupt handler must not wait for a lock in any case.
+    /// An interrupt handler must not spin on a ring lock. When another
+    /// processor holds `rx_state` or `tx_state`, this pair cannot be
+    /// proven idle — a completion may have landed after the holder's
+    /// last empty pop — so lock contention is treated as possibly
+    /// pending. Raising an extra wake costs one empty poll, whereas
+    /// reporting a contended pair as idle can drop the wake for its
+    /// processor.
     fn has_pending_completions(&self) -> bool {
         let receive = self
             .rx_state
             .try_lock()
-            .is_some_and(|state| state.rx_queue.has_pending_used());
-        let transmit = self
-            .tx_state
+            .is_none_or(|state| state.rx_queue.has_pending_used());
+        if receive {
+            return true;
+        }
+        self.tx_state
             .try_lock()
-            .is_some_and(|state| state.tx_queue.has_pending_used());
-        receive || transmit
+            .is_none_or(|state| state.tx_queue.has_pending_used())
     }
 }
 
@@ -805,6 +820,9 @@ struct NetQueuePair<T: VirtioTransport> {
     /// Times receive on this queue pair had to pause because every
     /// reassembly buffer was checked out.
     rx_pool_stalls: AtomicU64,
+    /// Received frames dropped on this queue pair because they exceeded
+    /// `max_receive_frame_len` without violating a device-promised limit.
+    rx_length_errors: AtomicU64,
     /// Progress on this pair alone.
     ///
     /// A per-CPU queue layout wants a per-queue wake: a waiter whose
@@ -827,7 +845,7 @@ struct NetQueuePair<T: VirtioTransport> {
 unsafe impl<T: VirtioTransport> Send for NetQueuePair<T> {}
 // SAFETY: as above; every mutable field is guarded by `AsyncMutex` or
 // `SpinMutex`, or uses atomics (`interrupt_count`, `interrupt_owner`,
-// `rx_pool_stalls`) and `Notify`.
+// `rx_pool_stalls`, `rx_length_errors`) and `Notify`.
 unsafe impl<T: VirtioTransport> Sync for NetQueuePair<T> {}
 
 struct DescriptorBitSet {
@@ -858,6 +876,14 @@ pub struct VirtioNetDevice<T: VirtioTransport> {
     /// unless receive segmentation offload is negotiated, in which case
     /// the device may coalesce several wire segments into one frame.
     max_receive_frame_len: usize,
+    /// Whether the device promised not to exceed `max_receive_frame_len`:
+    /// true when receive segmentation offload caps frames at
+    /// `MAX_LARGE_RECEIVE_FRAME_BYTES` or when `VIRTIO_NET_F_MTU` was
+    /// negotiated with a nonzero MTU. False when the limit comes only
+    /// from the driver's `DEFAULT_IP_MTU` fallback, where a longer frame
+    /// is dropped and counted as a length error rather than a device
+    /// fault.
+    receive_limit_promised: bool,
     header_len: usize,
     /// VIRTIO_NET_F_CSUM was negotiated: frames may carry partial
     /// checksums for the device to finish.
@@ -1189,8 +1215,11 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
         })?;
 
         let mac_address = read_mac_address(&transport);
-        let WireConfig { max_frame_len, rss } =
-            read_wire_config(&transport, features).ok_or(IoError::DeviceFault)?;
+        let WireConfig {
+            max_frame_len,
+            mtu_negotiated,
+            rss,
+        } = read_wire_config(&transport, features).ok_or(IoError::DeviceFault)?;
         if features.device(NET_FEATURE_RSS) && rss.is_none() {
             tracing::warn!(
                 "virtio-net offered RSS but cannot hold a {RSS_INDIRECTION_ENTRIES}-entry table with a {RSS_KEY_BYTES}-byte key over the four-tuple hash types; receives stay unsteered"
@@ -1215,6 +1244,7 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
         } else {
             max_frame_len
         };
+        let receive_limit_promised = large_receive || mtu_negotiated;
         // Receive slots are page-granular. Mergeable buffers make one
         // page the whole slot: a frame larger than a page arrives as a
         // chain. Without merging the device has no way to split a frame,
@@ -1404,6 +1434,7 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
                 interrupt_count: AtomicU64::new(0),
                 interrupt_owner: AtomicU16::new(pair_idx),
                 rx_pool_stalls: AtomicU64::new(0),
+                rx_length_errors: AtomicU64::new(0),
                 interrupts: Notify::new(),
                 rx_state: AsyncMutex::new(NetRxState {
                     rx_queue,
@@ -1510,6 +1541,7 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
             mac_address,
             max_frame_len,
             max_receive_frame_len,
+            receive_limit_promised,
             header_len,
             tx_checksum_negotiated: features.device(NET_FEATURE_CSUM),
             tso_v4_negotiated: features.device(NET_FEATURE_HOST_TSO4),
@@ -1918,11 +1950,12 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
     /// Handles an interrupt that names no queue, which is what every
     /// transport with a single interrupt line delivers.
     ///
-    /// Returns the queue pairs that actually have completions waiting,
-    /// so the backend — which owns the `Cpu` and therefore the IPI —
-    /// can wake exactly those pairs' processors instead of every parked
-    /// one. A pair another processor currently holds is left out: that
-    /// processor is draining it and needs no wake.
+    /// Returns the queue pairs that have — or may have — completions
+    /// waiting, so the backend — which owns the `Cpu` and therefore the
+    /// IPI — can wake those pairs' processors instead of every parked
+    /// one. A pair whose ring lock another processor currently holds is
+    /// included as possibly pending so a completion published during the
+    /// hold never loses its wake.
     pub fn handle_interrupt(&self) -> QueuePairProgress {
         let status = self.transport.ack_interrupt();
         if status.config_change {
@@ -1986,6 +2019,15 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
             .get(self.normalize_pair_idx(pair_idx))
             .and_then(|pair| pair.rx_reassembly.as_ref())
             .map_or(0, |pool| pool.free_count() as u32)
+    }
+
+    /// Received frames dropped on this queue pair because they exceeded
+    /// `max_receive_frame_len` when the device had not promised that
+    /// limit (`VIRTIO_NET_F_MTU` not negotiated).
+    pub fn rx_length_errors(&self, pair_idx: usize) -> u64 {
+        self.queue_pairs
+            .get(self.normalize_pair_idx(pair_idx))
+            .map_or(0, |pair| pair.rx_length_errors.load(Ordering::Relaxed))
     }
 
     /// Handles an interrupt raised by the configuration-change vector.
@@ -2070,7 +2112,12 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
             return Err(changed("the hardware address"));
         }
         let wire = read_wire_config(&self.transport, self.features);
-        if wire.map(|wire| wire.max_frame_len) != Some(self.max_frame_len) {
+        let large_receive = self.guest_tso_v4_negotiated
+            || self.guest_tso_v6_negotiated
+            || self.guest_ufo_negotiated;
+        if wire.map(|wire| (wire.max_frame_len, large_receive || wire.mtu_negotiated))
+            != Some((self.max_frame_len, self.receive_limit_promised))
+        {
             return Err(changed("the MTU"));
         }
         if wire.and_then(|wire| wire.rss) != self.rss {
@@ -2287,8 +2334,9 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
     /// Releasing the pair with completions still on the ring — the
     /// budget ran out, or the device completed more while `sink` ran —
     /// wakes the pair's waiters, because whoever tried the pair in the
-    /// meantime was turned away and parked, and an interrupt raised
-    /// during the hold found the pair held and woke nobody.
+    /// meantime was turned away and parked, and with
+    /// `VIRTIO_RING_F_EVENT_IDX` the device may not raise another
+    /// interrupt for completions already past the used event.
     ///
     /// One pair per call: the caller owns the sweep across pairs,
     /// because only it knows which pair its processor should look at
@@ -2319,8 +2367,9 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
     }
 
     /// One held pass over a receive ring: returned slots back to the
-    /// device, up to `budget` frames through `sink`, and the slots those
-    /// frames freed back to the device again.
+    /// device, up to `budget` frames off the ring (handing valid ones to
+    /// `sink` and counting dropped ones against the budget too), and the
+    /// slots those frames freed back to the device again.
     fn drain_rx_ring<Sink>(
         &self,
         pair_idx: usize,
@@ -2335,18 +2384,23 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
             return RxDrain::refused(0, error);
         }
         let mut received = 0usize;
+        let mut consumed = 0usize;
         let mut refusal = None;
-        while received < budget {
+        while consumed < budget {
             match self.receive_next_frame(pair_idx, state) {
-                Ok(Some(frame)) => {
+                Ok(RxStep::Frame(frame)) => {
                     sink(&frame);
                     // The loan ends here: dropping the frame puts its
                     // slot on the pair's returned list, which the
                     // repost below hands back to the device.
                     drop(frame);
                     received += 1;
+                    consumed += 1;
                 }
-                Ok(None) => break,
+                Ok(RxStep::Dropped) => {
+                    consumed += 1;
+                }
+                Ok(RxStep::Empty) => break,
                 Err(error) => {
                     refusal = Some(error);
                     break;
@@ -2362,24 +2416,21 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
     /// Takes the next completed frame off a receive ring, assembling a
     /// mergeable chain when the device split one across buffers.
     ///
-    /// `Ok(None)` means the ring has nothing ready — or, when a chain
-    /// would need a reassembly buffer and none is free, that the caller
-    /// should come back after releasing the frames it already holds. The
-    /// used entries stay in the ring either way, so nothing is dropped.
-    fn receive_next_frame(
-        &self,
-        pair_idx: usize,
-        state: &mut NetRxState<T>,
-    ) -> IoResult<Option<RxFrame>> {
+    /// [`RxStep::Empty`] means the ring has nothing ready — or, when a
+    /// chain would need a reassembly buffer and none is free, that the
+    /// caller should come back after releasing the frames it already
+    /// holds. The used entries stay in the ring either way, so nothing
+    /// is dropped.
+    fn receive_next_frame(&self, pair_idx: usize, state: &mut NetRxState<T>) -> IoResult<RxStep> {
         let reassembly = self.queue_pairs[pair_idx].rx_reassembly.as_ref();
         if reassembly.is_some_and(|pool| !pool.has_free()) {
             self.queue_pairs[pair_idx]
                 .rx_pool_stalls
                 .fetch_add(1, Ordering::Relaxed);
-            return Ok(None);
+            return Ok(RxStep::Empty);
         }
         let Some((token, used_len)) = state.rx_queue.pop_used_with_len()? else {
-            return Ok(None);
+            return Ok(RxStep::Empty);
         };
         let (slot_index, position) = Self::complete_rx_slot(state, token);
         let used_len = used_len as usize;
@@ -2404,14 +2455,6 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
             self.repost_rx_buffer(pair_idx, state, slot_index)?;
             return Err(IoError::DeviceFault);
         }
-        // A chain is copied into a reassembly buffer of
-        // `max_receive_frame_len` bytes, so its head is bounded by that
-        // limit like every tail is. A one-buffer frame stays in its
-        // slot, whose size already bounded it above.
-        if buffers > 1 && !self.frame_bytes_fit(0, used_len - self.header_len) {
-            self.refuse_rx_chain(pair_idx, state, slot_index, buffers - 1)?;
-            return Err(IoError::DeviceFault);
-        }
         let offload = match self.rx_offload(header) {
             Ok(offload) => offload,
             Err(error) => {
@@ -2419,11 +2462,16 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
                 return Err(error);
             }
         };
+        // Enforce `max_receive_frame_len` with one rule on both
+        // single-buffer frames and mergeable chains.
+        if !self.frame_bytes_fit(0, used_len - self.header_len) {
+            return self.reject_oversized_frame(pair_idx, state, slot_index, buffers - 1);
+        }
         if buffers == 1 {
             // The frame stays in the receive slot it landed in: the
             // handle keeps that slot out of the free list until the
             // last reader drops the frame.
-            return Ok(Some(RxFrame::with_offload(
+            return Ok(RxStep::Frame(RxFrame::with_offload(
                 Bytes::from_owner(RxFrameOwner {
                     slot: slot.clone(),
                     range: self.header_len..used_len,
@@ -2433,9 +2481,9 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
         }
         let pool = reassembly.ok_or(IoError::DeviceFault)?;
         // The checkout is the frame's owner from here on, so every exit
-        // out of the assembly returns the reassembly buffer: the `?`
-        // below drops the owner, which is the same return a delivered
-        // frame makes when the stack drops it.
+        // out of the assembly returns the reassembly buffer: dropping
+        // `owner` on either a fault or an oversized drop returns it the
+        // same way a delivered frame does when the stack drops it.
         let mut owner = pool.take().ok_or(IoError::DeviceFault)?;
         let head = RxChainHead {
             slot: slot_index,
@@ -2443,18 +2491,23 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
             used_len,
         };
         // Every receive slot of the chain goes back to the device
-        // whether the assembly succeeded or not; the head slot is
-        // released by the assembly itself.
-        let assembled = self.assemble_rx_chain(pair_idx, state, head, buffers, &owner.slot)?;
+        // whether the assembly succeeded, dropped an oversized frame, or
+        // faulted; the head slot is released by the assembly itself.
+        let Some(assembled) =
+            self.assemble_rx_chain(pair_idx, state, head, buffers, &owner.slot)?
+        else {
+            return Ok(RxStep::Dropped);
+        };
         owner.range = 0..assembled;
-        Ok(Some(RxFrame::with_offload(
+        Ok(RxStep::Frame(RxFrame::with_offload(
             Bytes::from_owner(owner),
             offload,
         )))
     }
 
     /// Copies a mergeable receive chain into `target` and returns the
-    /// assembled frame length.
+    /// assembled frame length, or `Ok(None)` when the chain exceeded an
+    /// unnegotiated frame limit and was dropped as a length error.
     ///
     /// The device fills a chain out of consecutively available buffers
     /// and publishes the whole group before the driver can see any of
@@ -2470,7 +2523,7 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
         head: RxChainHead,
         buffers: usize,
         target: &Arc<RxBufferSlot<HeapStorage>>,
-    ) -> IoResult<usize> {
+    ) -> IoResult<Option<usize>> {
         let head_slot = &self.queue_pairs[pair_idx].rx_slots[usize::from(head.slot)];
         let mut assembled = head.used_len - self.header_len;
         // SAFETY: `target` was taken out of the reassembly pool's free
@@ -2489,15 +2542,19 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
             };
             let (slot_index, position) = Self::complete_rx_slot(state, token);
             let used_len = used_len as usize;
-            let slot = &self.queue_pairs[pair_idx].rx_slots[usize::from(slot_index)];
-            let fits = used_len <= self.rx_buffer_len && self.frame_bytes_fit(assembled, used_len);
-            if position != expected_position || !fits {
+            let remaining_tails = buffers - 1 - index;
+            if position != expected_position || used_len > self.rx_buffer_len {
                 // The chain is refused whole: this buffer goes back
-                // together with the `buffers - 1 - index` tails still
+                // together with the `remaining_tails` tails still
                 // sitting behind it in the used ring.
-                self.refuse_rx_chain(pair_idx, state, slot_index, buffers - 1 - index)?;
+                self.refuse_rx_chain(pair_idx, state, slot_index, remaining_tails)?;
                 return Err(IoError::DeviceFault);
             }
+            if !self.frame_bytes_fit(assembled, used_len) {
+                self.reject_oversized_frame(pair_idx, state, slot_index, remaining_tails)?;
+                return Ok(None);
+            }
+            let slot = &self.queue_pairs[pair_idx].rx_slots[usize::from(slot_index)];
             // Only the head buffer of a mergeable chain carries the
             // virtio-net header; the rest are frame bytes end to end.
             assembly[assembled..assembled + used_len].copy_from_slice(&slot.buffer()[..used_len]);
@@ -2506,15 +2563,41 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
         }
         state.rx_queue.publish();
         state.rx_queue.notify(&self.transport);
-        Ok(assembled)
+        Ok(Some(assembled))
     }
 
     /// Whether `added` more payload bytes keep a frame of `assembled`
-    /// bytes within the reassembly buffer, `max_receive_frame_len`.
+    /// bytes within `max_receive_frame_len`.
     fn frame_bytes_fit(&self, assembled: usize, added: usize) -> bool {
         assembled
             .checked_add(added)
             .is_some_and(|end| end <= self.max_receive_frame_len)
+    }
+
+    /// Returns an oversized frame's buffers to the device and decides
+    /// whether the violation is a device fault or a length error.
+    ///
+    /// When the device promised `max_receive_frame_len` (through
+    /// `VIRTIO_NET_F_MTU` or receive segmentation offload), or when the
+    /// chain was truncated short of `num_buffers`, the violation faults
+    /// the device. Otherwise the limit is only this driver's
+    /// `DEFAULT_IP_MTU` assumption, so the frame is dropped and counted
+    /// in `rx_length_errors`.
+    fn reject_oversized_frame(
+        &self,
+        pair_idx: usize,
+        state: &mut NetRxState<T>,
+        slot_index: u16,
+        remaining_tails: usize,
+    ) -> IoResult<RxStep> {
+        let complete = self.refuse_rx_chain(pair_idx, state, slot_index, remaining_tails)?;
+        if self.receive_limit_promised || !complete {
+            return Err(IoError::DeviceFault);
+        }
+        self.queue_pairs[pair_idx]
+            .rx_length_errors
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(RxStep::Dropped)
     }
 
     /// Gives a refused mergeable chain back to the device whole: the
@@ -2535,20 +2618,23 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
     /// leaves the next drain looking at a real head.
     ///
     /// The tails go back unread: the frame is already lost, and the
-    /// only thing left to get right is the ring. A tail the device has
-    /// not published yet ends the walk — the device still owns that
-    /// buffer, so there is nothing to hand back and nothing this drain
-    /// can do about it.
+    /// only thing left to get right is the ring. Returns `true` when
+    /// every claimed tail was present in the used ring, or `false` when
+    /// a tail the device had not published yet ended the walk — the
+    /// device still owns that buffer, so there is nothing to hand back
+    /// and nothing this drain can do about it.
     fn refuse_rx_chain(
         &self,
         pair_idx: usize,
         state: &mut NetRxState<T>,
         refused_slot: u16,
         tails: usize,
-    ) -> IoResult<()> {
+    ) -> IoResult<bool> {
         self.repost_rx_buffer_deferred(pair_idx, state, refused_slot)?;
+        let mut complete = true;
         for _ in 0..tails {
             let Some((token, _)) = state.rx_queue.pop_used_with_len()? else {
+                complete = false;
                 break;
             };
             let (slot_index, _) = Self::complete_rx_slot(state, token);
@@ -2556,7 +2642,7 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
         }
         state.rx_queue.publish();
         state.rx_queue.notify(&self.transport);
-        Ok(())
+        Ok(complete)
     }
 
     /// Translates the device's per-frame receive header into the
@@ -3081,6 +3167,10 @@ fn read_link_up<T: VirtioTransport>(transport: &T, features: NegotiatedFeatures)
 struct WireConfig {
     /// The largest Ethernet frame: the device's MTU and the link header.
     max_frame_len: usize,
+    /// Whether `max_frame_len` came from a negotiated `VIRTIO_NET_F_MTU`
+    /// with a nonzero configuration value, rather than falling back to
+    /// `DEFAULT_IP_MTU`.
+    mtu_negotiated: bool,
     /// The receive-side scaling limits the device reported, present only
     /// when `VIRTIO_NET_F_RSS` was negotiated *and* the device can hold
     /// the table and key this driver's demux is defined in terms of.
@@ -3093,26 +3183,31 @@ fn read_wire_config<T: VirtioTransport>(
     transport: &T,
     features: NegotiatedFeatures,
 ) -> Option<WireConfig> {
-    let max_frame_len = read_mtu(transport, features).checked_add(ETH_HEADER_LEN)?;
+    let (mtu, mtu_negotiated) = read_mtu(transport, features);
+    let max_frame_len = mtu.checked_add(ETH_HEADER_LEN)?;
     // A device that cannot hold the table and key this driver's demux is
     // defined in terms of is left unsteered rather than half-programmed.
     let rss = features
         .device(NET_FEATURE_RSS)
         .then(|| read_rss_limits(transport))
         .filter(|limits| limits.accepts_our_table());
-    Some(WireConfig { max_frame_len, rss })
+    Some(WireConfig {
+        max_frame_len,
+        mtu_negotiated,
+        rss,
+    })
 }
 
-fn read_mtu<T: VirtioTransport>(transport: &T, features: NegotiatedFeatures) -> usize {
+fn read_mtu<T: VirtioTransport>(transport: &T, features: NegotiatedFeatures) -> (usize, bool) {
     if !features.device(NET_FEATURE_MTU) {
-        return DEFAULT_IP_MTU;
+        return (DEFAULT_IP_MTU, false);
     }
 
     let mtu = usize::from(transport.read_config_u16(NET_CONFIG_MTU_OFFSET));
     if mtu == 0 {
-        return DEFAULT_IP_MTU;
+        return (DEFAULT_IP_MTU, false);
     }
-    mtu
+    (mtu, true)
 }
 
 /// The transmit slot a descriptor identifier owns, out of the slab that
@@ -3203,11 +3298,11 @@ mod tests {
         NET_CONFIG_MTU_OFFSET, NET_CONFIG_STATUS_OFFSET, NET_FEATURE_CSUM, NET_FEATURE_CTRL_VQ,
         NET_FEATURE_GUEST_CSUM, NET_FEATURE_GUEST_ECN, NET_FEATURE_GUEST_TSO4,
         NET_FEATURE_GUEST_TSO6, NET_FEATURE_GUEST_UFO, NET_FEATURE_HOST_ECN, NET_FEATURE_HOST_TSO4,
-        NET_FEATURE_HOST_TSO6, NET_FEATURE_MQ, NET_FEATURE_MRG_RXBUF, NET_FEATURE_STATUS,
-        NET_STATUS_LINK_UP, QueuePairBudget, RX_PAGE_BYTES, RxFrame, RxReassemblyPool,
-        TxChecksumMeta, TxGsoMeta, VIRTIO_NET_HDR_F_DATA_VALID, VIRTIO_NET_HDR_F_NEEDS_CSUM,
-        VIRTIO_NET_HDR_GSO_TCPV4, VirtioNetDevice, VirtioNetHeader, read_max_virtqueue_pairs,
-        write_tx_payload,
+        NET_FEATURE_HOST_TSO6, NET_FEATURE_MQ, NET_FEATURE_MRG_RXBUF, NET_FEATURE_MTU,
+        NET_FEATURE_STATUS, NET_STATUS_LINK_UP, QueuePairBudget, RX_PAGE_BYTES, RxFrame,
+        RxReassemblyPool, TxChecksumMeta, TxGsoMeta, VIRTIO_NET_HDR_F_DATA_VALID,
+        VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_TCPV4, VirtioNetDevice, VirtioNetHeader,
+        read_max_virtqueue_pairs, write_tx_payload,
     };
     use crate::features::RenegotiateError;
     use crate::resume::{DeviceReset, QuiesceError, ReinitError};
@@ -4055,32 +4150,259 @@ mod tests {
         assert_eq!(&frame.bytes[head.len()..], &tail[..]);
     }
 
-    /// A head whose payload alone exceeds the frame limit is refused as
-    /// a device fault, like an oversized tail, instead of indexing past
-    /// the reassembly buffer; its tails go back with it.
+    /// Builds a harness with `features`, negotiating `VIRTIO_NET_F_MTU`
+    /// at 1500 bytes when `negotiate_mtu` is set.
+    fn mtu_harness(features: u64, negotiate_mtu: bool) -> NetHarness {
+        if negotiate_mtu {
+            NetHarness::with_config(features | NET_FEATURE_MTU, |transport| {
+                transport.set_config_u16(NET_CONFIG_MTU_OFFSET, 1500);
+            })
+        } else {
+            NetHarness::new(features)
+        }
+    }
+
+    /// A head whose payload alone exceeds the frame limit returns its
+    /// whole chain instead of indexing past the reassembly buffer: it
+    /// faults the device when `VIRTIO_NET_F_MTU` promised the limit,
+    /// and is dropped and counted as a length error when it did not.
     #[test]
     fn an_oversized_head_is_refused_and_its_chain_returned() {
-        let harness = NetHarness::new(NET_FEATURE_MRG_RXBUF);
+        for negotiate_mtu in [true, false] {
+            let harness = mtu_harness(NET_FEATURE_MRG_RXBUF, negotiate_mtu);
+            let limit = harness.device.max_receive_frame_len();
+            // One mergeable page is 4096 bytes, so a head can carry more
+            // than the frame limit without exceeding its slot.
+            let oversized_head = vec![0x91_u8; limit + 1];
+            assert!(oversized_head.len() + harness.device.header_len <= RX_PAGE_BYTES);
+            let tail = vec![0x92_u8; 100];
+
+            let result =
+                harness.deliver_chain(0, RxDeviceHeader::default(), &[&oversized_head, &tail]);
+            if negotiate_mtu {
+                expect_device_fault(result);
+                assert_eq!(harness.device.rx_length_errors(0), 0);
+            } else {
+                assert!(
+                    result
+                        .expect("an unnegotiated MTU limit does not fault the device")
+                        .is_none(),
+                    "an oversized frame above the fallback limit must be dropped"
+                );
+                assert_eq!(harness.device.rx_length_errors(0), 1);
+            }
+
+            let head = vec![0x93_u8; 1000];
+            harness.complete_chain(2, RxDeviceHeader::default(), &[&head, &tail]);
+            let frame = harness
+                .receive()
+                .expect("the rejected chain left a real head at the front of the used ring")
+                .expect("the well-formed chain behind it is delivered");
+            assert_eq!(frame.bytes.len(), head.len() + tail.len());
+        }
+    }
+
+    /// One-buffer frames enforce `max_receive_frame_len` with the same
+    /// rule as chains, whether or not `VIRTIO_NET_F_MRG_RXBUF` is
+    /// negotiated: a frame at the limit is delivered, while a frame one
+    /// byte over the limit faults the device when `VIRTIO_NET_F_MTU`
+    /// promised it and is dropped and counted as a length error when
+    /// the limit came from `DEFAULT_IP_MTU`.
+    #[test]
+    fn a_one_buffer_frame_one_byte_over_the_limit_obeys_the_mtu_contract() {
+        for features in [0, NET_FEATURE_MRG_RXBUF] {
+            for negotiate_mtu in [true, false] {
+                let harness = mtu_harness(features, negotiate_mtu);
+                let limit = harness.device.max_receive_frame_len();
+                assert!(
+                    limit + 1 + harness.device.header_len <= harness.device.rx_buffer_len,
+                    "a frame one byte over the limit still fits its receive slot"
+                );
+
+                // A frame right at the limit is accepted on both paths.
+                let exact = vec![0xa1_u8; limit];
+                let delivered = harness
+                    .deliver_chain(0, RxDeviceHeader::default(), &[&exact])
+                    .expect("a frame at the limit is accepted")
+                    .expect("a frame at the limit is delivered");
+                assert_eq!(delivered.bytes.len(), limit);
+                assert_eq!(harness.device.rx_length_errors(0), 0);
+                drop(delivered);
+
+                // One byte over the limit is rejected identically to a
+                // chain: faulted when promised, dropped and counted
+                // when assumed.
+                let oversized = vec![0xa2_u8; limit + 1];
+                let result = harness.deliver_chain(1, RxDeviceHeader::default(), &[&oversized]);
+                if negotiate_mtu {
+                    expect_device_fault(result);
+                    assert_eq!(harness.device.rx_length_errors(0), 0);
+                } else {
+                    assert!(
+                        result
+                            .expect("an unnegotiated MTU limit does not fault the device")
+                            .is_none(),
+                        "an oversized one-buffer frame must be dropped"
+                    );
+                    assert_eq!(harness.device.rx_length_errors(0), 1);
+                }
+
+                // The slot was returned to the device and the next
+                // frame arrives cleanly.
+                let follow_up = vec![0xa3_u8; 64];
+                let next = harness
+                    .deliver_chain(2, RxDeviceHeader::default(), &[&follow_up])
+                    .expect("a valid frame behind an oversized one is accepted")
+                    .expect("the valid frame is delivered");
+                assert_eq!(next.bytes.as_ref(), follow_up.as_slice());
+                drop(next);
+                harness.receive().expect("an empty ring is not an error");
+
+                let state = harness.device.queue_pairs[0]
+                    .rx_state
+                    .try_lock()
+                    .expect("test receive state is uncontended");
+                assert_eq!(
+                    state.rx_queue.available_descriptors(),
+                    0,
+                    "every receive slot must be back in the device's hands"
+                );
+            }
+        }
+    }
+
+    /// A two-buffer mergeable frame whose head fits and whose tail
+    /// pushes the assembled length one byte past `max_receive_frame_len`
+    /// obeys the same MTU rule as a one-buffer frame, returns both
+    /// receive slots and its reassembly buffer, and leaves the ring
+    /// aligned on the next frame.
+    #[test]
+    fn a_two_buffer_frame_one_byte_over_the_limit_obeys_the_mtu_contract() {
+        for negotiate_mtu in [true, false] {
+            let harness = mtu_harness(NET_FEATURE_MRG_RXBUF, negotiate_mtu);
+            let limit = harness.device.max_receive_frame_len();
+            let pool_len = harness.reassembly_pool().buffers.len();
+
+            // Exact limit across two buffers is accepted and assembled.
+            let head = vec![0xb1_u8; 1000];
+            let exact_tail = vec![0xb2_u8; limit - head.len()];
+            let delivered = harness
+                .deliver_chain(0, RxDeviceHeader::default(), &[&head, &exact_tail])
+                .expect("a two-buffer frame at the limit is accepted")
+                .expect("the two-buffer frame is delivered");
+            assert_eq!(delivered.bytes.len(), limit);
+            assert_eq!(harness.device.rx_length_errors(0), 0);
+            drop(delivered);
+            assert_eq!(harness.free_reassembly_buffers(), pool_len);
+
+            // One byte past the limit on the tail buffer.
+            let oversized_tail = vec![0xb3_u8; limit - head.len() + 1];
+            let result =
+                harness.deliver_chain(2, RxDeviceHeader::default(), &[&head, &oversized_tail]);
+            if negotiate_mtu {
+                expect_device_fault(result);
+                assert_eq!(harness.device.rx_length_errors(0), 0);
+            } else {
+                assert!(
+                    result
+                        .expect("an unnegotiated MTU limit does not fault the device")
+                        .is_none(),
+                    "an oversized two-buffer frame must be dropped"
+                );
+                assert_eq!(harness.device.rx_length_errors(0), 1);
+            }
+            assert_eq!(
+                harness.free_reassembly_buffers(),
+                pool_len,
+                "dropping or refusing an oversized chain must return its reassembly buffer"
+            );
+
+            // A valid chain behind it arrives cleanly and no receive
+            // slots were leaked.
+            let follow_head = vec![0xb4_u8; 800];
+            let follow_tail = vec![0xb5_u8; 400];
+            let next = harness
+                .deliver_chain(4, RxDeviceHeader::default(), &[&follow_head, &follow_tail])
+                .expect("a valid chain behind an oversized one is accepted")
+                .expect("the valid chain is delivered");
+            assert_eq!(next.bytes.len(), follow_head.len() + follow_tail.len());
+            assert_eq!(&next.bytes[..follow_head.len()], follow_head.as_slice());
+            assert_eq!(&next.bytes[follow_head.len()..], follow_tail.as_slice());
+            drop(next);
+            harness.receive().expect("an empty ring is not an error");
+
+            let state = harness.device.queue_pairs[0]
+                .rx_state
+                .try_lock()
+                .expect("test receive state is uncontended");
+            assert_eq!(
+                state.rx_queue.available_descriptors(),
+                0,
+                "every receive slot must be back in the device's hands"
+            );
+        }
+    }
+
+    /// Dropping a frame above an unnegotiated MTU inside a multi-frame
+    /// drain does not abort the drain: frames behind it are delivered
+    /// in the same pass while the dropped frame still counts against
+    /// the drain budget.
+    #[test]
+    fn an_unnegotiated_oversized_frame_does_not_abort_a_batch_drain() {
+        let harness = mtu_harness(NET_FEATURE_MRG_RXBUF, false);
         let limit = harness.device.max_receive_frame_len();
-        // One mergeable page is 4096 bytes, so a head can carry more
-        // than the frame limit without exceeding its slot.
-        let oversized_head = vec![0x91_u8; limit + 1];
-        assert!(oversized_head.len() + harness.device.header_len <= RX_PAGE_BYTES);
-        let tail = vec![0x92_u8; 100];
+        let oversized = vec![0xc1_u8; limit + 1];
+        let good = vec![0xc2_u8; 128];
+
+        harness.complete_chain(0, RxDeviceHeader::default(), &[&oversized]);
+        harness.complete_chain(1, RxDeviceHeader::default(), &[&good]);
+
+        let mut delivered = Vec::new();
+        let drain = harness
+            .device
+            .try_receive_frames_immediate_on_pair(0, 8, |frame| {
+                delivered.push(frame.bytes.to_vec());
+            })
+            .expect("the receive ring is uncontended");
+        assert_eq!(drain.received, 1);
+        assert!(drain.refusal.is_none());
+        assert_eq!(harness.device.rx_length_errors(0), 1);
+        assert_eq!(delivered, [good]);
+    }
+
+    /// Protocol violations — contradictory offload flags or a truncated
+    /// mergeable chain — still fault the device even when the frame is
+    /// also longer than an unnegotiated fallback MTU.
+    #[test]
+    fn protocol_violations_still_fault_without_negotiated_mtu() {
+        let harness = mtu_harness(NET_FEATURE_MRG_RXBUF | NET_FEATURE_GUEST_CSUM, false);
+        let limit = harness.device.max_receive_frame_len();
+        let oversized = vec![0xd1_u8; limit + 1];
 
         expect_device_fault(harness.deliver_chain(
             0,
-            RxDeviceHeader::default(),
-            &[&oversized_head, &tail],
+            RxDeviceHeader {
+                flags: VIRTIO_NET_HDR_F_NEEDS_CSUM | VIRTIO_NET_HDR_F_DATA_VALID,
+                ..RxDeviceHeader::default()
+            },
+            &[&oversized],
         ));
+        assert_eq!(harness.device.rx_length_errors(0), 0);
 
-        let head = vec![0x93_u8; 1000];
-        harness.complete_chain(2, RxDeviceHeader::default(), &[&head, &tail]);
-        let frame = harness
-            .receive()
-            .expect("the refused chain left a real head at the front of the used ring")
-            .expect("the well-formed chain behind them is delivered");
-        assert_eq!(frame.bytes.len(), head.len() + tail.len());
+        // Head claims two buffers, exceeds the unnegotiated limit, and
+        // the device never published the tail buffer.
+        harness.complete_rx(
+            1,
+            DeviceRxBuffer {
+                header: Some(RxDeviceHeader {
+                    num_buffers: 2,
+                    ..RxDeviceHeader::default()
+                }),
+                payload: &oversized,
+            },
+        );
+        expect_device_fault(harness.receive());
+        assert_eq!(harness.device.rx_length_errors(0), 0);
     }
 
     /// The per-frame checksum report is what the stack decides trust
@@ -4266,6 +4588,48 @@ mod tests {
             Some(harness.device.interrupts.generation()),
             "the device-wide channel is for events that belong to no pair"
         );
+    }
+
+    /// On the single-interrupt path, a queue pair whose receive or
+    /// transmit lock is held when the interrupt lands cannot be proven
+    /// idle — a completion may have arrived right after the holder's
+    /// last empty pop — so the handler must still record the pair and
+    /// raise its wake rather than dropping it.
+    #[test]
+    fn a_contended_pair_still_gets_its_wake_on_the_single_interrupt_path() {
+        let harness = NetHarness::new(0);
+
+        // Hold `rx_state` to simulate another processor draining the ring.
+        let mark = harness.device.interrupt_mark(0);
+        let rx_guard = harness.device.queue_pairs[0]
+            .rx_state
+            .try_lock()
+            .expect("rx_state should be unlocked");
+        let progress = harness.device.handle_interrupt();
+        drop(rx_guard);
+        assert_eq!(progress.iter().collect::<alloc::vec::Vec<_>>(), [0]);
+        assert_eq!(
+            harness.device.queue_pairs[0].interrupts.generation(),
+            mark.queue + 1,
+            "a contended rx_state must still wake its queue pair"
+        );
+        assert_eq!(harness.device.queue_interrupts(0), 1);
+
+        // Hold `tx_state` to simulate another processor submitting/draining TX.
+        let mark = harness.device.interrupt_mark(0);
+        let tx_guard = harness.device.queue_pairs[0]
+            .tx_state
+            .try_lock()
+            .expect("tx_state should be unlocked");
+        let progress = harness.device.handle_interrupt();
+        drop(tx_guard);
+        assert_eq!(progress.iter().collect::<alloc::vec::Vec<_>>(), [0]);
+        assert_eq!(
+            harness.device.queue_pairs[0].interrupts.generation(),
+            mark.queue + 1,
+            "a contended tx_state must still wake its queue pair"
+        );
+        assert_eq!(harness.device.queue_interrupts(0), 2);
     }
 
     #[test]
