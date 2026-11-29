@@ -2,6 +2,7 @@
 name = "i6300esb"
 version = "0.1.0"
 edition.workspace = true
+publish = false
 
 [dependencies]
 critical-section = "1.2.0"

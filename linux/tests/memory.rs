@@ -4,6 +4,10 @@
 //! mm/mprotect.c, mm/mremap.c, mm/madvise.c).
 
 use core::future::Future;
+
+helios_hal::critical_section::set_local_interrupt_mask_impl!(
+    helios_hal::critical_section::NoopInterruptMask
+);
 use core::ops::ControlFlow;
 use core::task::{Context, Poll, Waker};
 use std::collections::BTreeMap;

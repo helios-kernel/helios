@@ -17,11 +17,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fuser::{
     Errno, FileAttr, FileHandle, FileType, Generation, INodeNo, OpenAccMode, OpenFlags, TimeOrNow,
+    WriteFlags,
 };
 use futures_lite::future::block_on;
 use helios_btrfs::write::{
     AllocateMode, Attributes, Compressor, DEFAULT_DIRTY_METADATA_LIMIT, InodeHandle, Name,
-    RootUuids, Special, WriteError, Writer, XattrMode, default_dirty_data_limit,
+    RootUuids, Special, WriteError, WriteTransaction, Writer, XattrMode, default_dirty_data_limit,
 };
 use helios_btrfs::{
     BlockSink, BlockSource, DirBound, DirPosition, EntryTarget, Error, FileKind, Filesystem, Inode,
@@ -30,6 +31,7 @@ use helios_btrfs::{
 use helios_hal::fs::RenameMode;
 
 use super::OpenError;
+use super::caller::Caller;
 use super::device::{Claim, Device};
 use super::errno::{read_errno, write_errno};
 use super::inodes::{Identity, Inodes};
@@ -47,6 +49,21 @@ const DOT_COOKIES: u64 = 2;
 
 /// `S_IALLUGO`: the permission, sticky and set-id bits of a mode.
 const PERMISSION_BITS: u32 = 0o7777;
+/// `S_ISUID`, `S_ISGID` and `S_IXGRP` mode bits.
+const S_ISUID: u32 = 0o4000;
+const S_ISGID: u32 = 0o2000;
+const S_IXGRP: u32 = 0o0010;
+
+/// The xattr `cap_inode_killpriv` (`security/commoncap.c`) removes.
+const CAPABILITY: &[u8] = b"security.capability";
+
+/// `XATTR_NAME_POSIX_ACL_ACCESS` (`include/uapi/linux/xattr.h`).
+const POSIX_ACL_ACCESS: &[u8] = b"system.posix_acl_access";
+
+/// `sizeof(struct posix_acl_xattr_header)` (`include/uapi/linux/posix_acl_xattr.h`):
+/// a payload no longer than this carries zero entries and removes the ACL
+/// rather than setting one.
+const POSIX_ACL_HEADER_BYTES: usize = 4;
 
 type Snapshot<S> = Filesystem<Arc<S>>;
 
@@ -78,6 +95,8 @@ pub struct Setattr {
     pub size: Option<u64>,
     pub access: Option<TimeOrNow>,
     pub modified: Option<TimeOrNow>,
+    /// `FATTR_KILL_SUIDGID` under `FUSE_HANDLE_KILLPRIV_V2`.
+    pub kill_suid_gid: bool,
 }
 
 /// What a creation makes.
@@ -534,13 +553,22 @@ impl<S: BlockSink, B> State<S, B> {
     /// Records a file open and retains the inode on the writer so unlinking
     /// its last directory entry keeps an orphan alive until [`Self::release_file`].
     /// Writable opens (`O_WRONLY` or `O_RDWR`) fail with `EROFS` on a read-only
-    /// mount.
-    pub async fn open_file(&mut self, ino: INodeNo, flags: OpenFlags) -> Result<FileHandle, Errno> {
+    /// mount. When `O_TRUNC` or `FUSE_OPEN_KILL_SUIDGID` is set, truncates and
+    /// strips privileges per `FUSE_HANDLE_KILLPRIV_V2`.
+    pub async fn open_file(
+        &mut self,
+        ino: INodeNo,
+        flags: OpenFlags,
+        kill_suid_gid: bool,
+        caller: &mut Caller,
+        now: Timestamp,
+    ) -> Result<FileHandle, Errno> {
+        let truncating = (flags.0 & libc::O_TRUNC) != 0;
         let writable = matches!(
             flags.acc_mode(),
             OpenAccMode::O_WRONLY | OpenAccMode::O_RDWR
         );
-        if writable {
+        if writable || truncating || kill_suid_gid {
             self.writable()?;
         }
         let (identity, _) = self.inodes.identity(ino)?;
@@ -549,6 +577,15 @@ impl<S: BlockSink, B> State<S, B> {
             Storage::Writable(writer) => {
                 let handle = self.inodes.handle(ino)?;
                 let mut transaction = writer.join().await.map_err(|error| write_errno(&error))?;
+                if truncating {
+                    transaction
+                        .truncate_file(&handle, 0, now)
+                        .await
+                        .map_err(|error| write_errno(&error))?;
+                    strip_privileges(&mut transaction, &handle, kill_suid_gid, caller, now).await?;
+                } else if kill_suid_gid {
+                    strip_suid_sgid(&mut transaction, &handle, caller, now).await?;
+                }
                 transaction
                     .open_inode(&handle)
                     .await
@@ -556,6 +593,9 @@ impl<S: BlockSink, B> State<S, B> {
                 Some(handle)
             }
         };
+        if truncating || kill_suid_gid {
+            self.settle().await?;
+        }
         let id = self.next_fh;
         self.next_fh += 1;
         self.open_files.insert(
@@ -913,6 +953,7 @@ impl<S: BlockSink, B> State<S, B> {
         &mut self,
         ino: INodeNo,
         change: Setattr,
+        caller: &mut Caller,
         now: Timestamp,
     ) -> Result<FileAttr, Errno> {
         let Setattr {
@@ -922,6 +963,7 @@ impl<S: BlockSink, B> State<S, B> {
             size,
             access,
             modified,
+            kill_suid_gid,
         } = change;
         if mode.is_none()
             && uid.is_none()
@@ -929,6 +971,7 @@ impl<S: BlockSink, B> State<S, B> {
             && size.is_none()
             && access.is_none()
             && modified.is_none()
+            && !kill_suid_gid
         {
             return self.getattr(ino).await;
         }
@@ -941,7 +984,8 @@ impl<S: BlockSink, B> State<S, B> {
             .map_err(|error| write_errno(&error))?;
         // Linux applies a new owner before a new mode in one `notify_change`,
         // so a mode sent with it is the one that stays.
-        if uid.is_some() || gid.is_some() {
+        let owner_changed = uid.is_some() || gid.is_some();
+        if owner_changed {
             transaction
                 .set_owner(&file, uid, gid, now)
                 .await
@@ -960,6 +1004,13 @@ impl<S: BlockSink, B> State<S, B> {
                 .truncate_file(&file, size, now)
                 .await
                 .map_err(|error| write_errno(&error))?;
+            // Under `FUSE_HANDLE_KILLPRIV_V2` (`SB_NOSEC`), truncate always
+            // clears `security.capability` and clears `S_ISUID`/`S_ISGID` when
+            // `FATTR_KILL_SUIDGID` is set (caller lacks `CAP_FSETID`).
+            let drop_suid_gid = kill_suid_gid && mode.is_none();
+            strip_privileges(&mut transaction, &file, drop_suid_gid, caller, now).await?;
+        } else if kill_suid_gid && mode.is_none() && !owner_changed {
+            strip_suid_sgid(&mut transaction, &file, caller, now).await?;
         }
         if access.is_some() || modified.is_some() {
             let resolve = |time: TimeOrNow| match time {
@@ -1168,6 +1219,8 @@ impl<S: BlockSink, B> State<S, B> {
         ino: INodeNo,
         offset: u64,
         data: &[u8],
+        write_flags: WriteFlags,
+        caller: &mut Caller,
         now: Timestamp,
     ) -> Result<u32, Errno> {
         self.writable()?;
@@ -1181,6 +1234,10 @@ impl<S: BlockSink, B> State<S, B> {
             .write_file(&file, offset, data, now)
             .await
             .map_err(|error| write_errno(&error))?;
+        if written > 0 {
+            let kill_suid_gid = write_flags.contains(WriteFlags::FUSE_WRITE_KILL_SUIDGID);
+            strip_privileges(&mut transaction, &file, kill_suid_gid, caller, now).await?;
+        }
         self.settle().await?;
         Ok(u32::try_from(written)
             .expect("a write is never longer than the request that asked for it"))
@@ -1192,6 +1249,7 @@ impl<S: BlockSink, B> State<S, B> {
         offset: u64,
         length: u64,
         mode: AllocateMode,
+        caller: &mut Caller,
         now: Timestamp,
     ) -> Result<(), Errno> {
         self.writable()?;
@@ -1205,6 +1263,20 @@ impl<S: BlockSink, B> State<S, B> {
             .fallocate(&file, offset, length, mode, now)
             .await
             .map_err(|error| write_errno(&error))?;
+        // Linux's `fuse_file_fallocate` calls `file_modified` before sending
+        // `FUSE_FALLOCATE`, but with `FUSE_HANDLE_KILLPRIV_V2` negotiated
+        // `fuse_setattr` strips `ATTR_KILL_SUID | ATTR_KILL_SGID | ATTR_MODE`
+        // and `SB_NOSEC` can skip `security_inode_killpriv`, while
+        // `fuse_fallocate_in` carries no kill flag. Evaluate
+        // `file_remove_privs` here using the caller's credentials.
+        let kill_suid_gid = {
+            let meta = transaction
+                .metadata(&file)
+                .await
+                .map_err(|error| write_errno(&error))?;
+            (meta.permissions & (S_ISUID | S_ISGID) != 0) && !caller.has_cap_fsetid()
+        };
+        strip_privileges(&mut transaction, &file, kill_suid_gid, caller, now).await?;
         self.settle().await
     }
 
@@ -1499,6 +1571,7 @@ impl<S: BlockSink, B> State<S, B> {
         name: &OsStr,
         value: &[u8],
         flags: i32,
+        caller: &mut Caller,
         now: Timestamp,
     ) -> Result<(), Errno> {
         let mode = match flags {
@@ -1514,10 +1587,29 @@ impl<S: BlockSink, B> State<S, B> {
             .join()
             .await
             .map_err(|error| write_errno(&error))?;
+        let name_bytes = name.as_bytes();
         transaction
-            .set_xattr(&file, name.as_bytes(), value, mode, now)
+            .set_xattr(&file, name_bytes, value, mode, now)
             .await
             .map_err(|error| write_errno(&error))?;
+        // Linux's `posix_acl_update_mode` (`fs/posix_acl.c`) clears `S_ISGID`
+        // when setting a non-empty access ACL if the caller is neither in the
+        // inode's group nor holds `CAP_FSETID`. `fuse_set_acl` (`fs/fuse/acl.c`)
+        // carries that via `FUSE_SETXATTR_ACL_KILL_SGID` only under
+        // `FUSE_SETXATTR_EXT`, which `fuser 0.19.0` does not forward to
+        // `Filesystem::setxattr`, so check the caller's credentials directly.
+        if name_bytes == POSIX_ACL_ACCESS && value.len() > POSIX_ACL_HEADER_BYTES {
+            let meta = transaction
+                .metadata(&file)
+                .await
+                .map_err(|error| write_errno(&error))?;
+            if meta.permissions & S_ISGID != 0 && !caller.in_group_or_capable(meta.gid) {
+                transaction
+                    .set_permissions(&file, meta.permissions & !S_ISGID, now)
+                    .await
+                    .map_err(|error| write_errno(&error))?;
+            }
+        }
         self.settle().await
     }
 
@@ -1556,6 +1648,86 @@ impl<S: BlockSink, B> State<S, B> {
             .map_err(|error| read_errno(&error))?;
         Ok(names)
     }
+}
+
+/// Set-id bits to clear on a regular-file modification by a caller lacking
+/// `CAP_FSETID`, matching Linux's `setattr_should_drop_suidgid` and
+/// `setattr_should_drop_sgid` (`fs/attr.c`).
+fn suid_sgid_to_drop(permissions: u32, file_gid: u32, caller: &mut Caller) -> u32 {
+    let mut drop = 0;
+    if permissions & S_ISUID != 0 {
+        drop |= S_ISUID;
+    }
+    if permissions & S_ISGID != 0 && (permissions & S_IXGRP != 0 || !caller.in_group(file_gid)) {
+        drop |= S_ISGID;
+    }
+    drop
+}
+
+/// Drops `S_ISUID` / `S_ISGID` on a regular file according to
+/// `setattr_should_drop_suidgid` (`fs/attr.c`), for a caller lacking
+/// `CAP_FSETID`.
+async fn strip_suid_sgid<S: BlockSink>(
+    transaction: &mut WriteTransaction<'_, S, RandomUuids>,
+    file: &InodeHandle,
+    caller: &mut Caller,
+    now: Timestamp,
+) -> Result<(), Errno> {
+    let meta = transaction
+        .metadata(file)
+        .await
+        .map_err(|error| write_errno(&error))?;
+    if meta.kind != FileKind::Regular {
+        return Ok(());
+    }
+    let drop_bits = suid_sgid_to_drop(meta.permissions, meta.gid, caller);
+    if drop_bits != 0 {
+        transaction
+            .set_permissions(file, meta.permissions & !drop_bits, now)
+            .await
+            .map_err(|error| write_errno(&error))?;
+    }
+    Ok(())
+}
+
+/// Drops `security.capability` on a regular file unconditionally (matching
+/// `cap_inode_killpriv` under `FUSE_HANDLE_KILLPRIV_V2` / `SB_NOSEC`) and,
+/// when `kill_suid_gid` is set, strips `S_ISUID` / `S_ISGID` per
+/// `setattr_should_drop_suidgid`.
+async fn strip_privileges<S: BlockSink>(
+    transaction: &mut WriteTransaction<'_, S, RandomUuids>,
+    file: &InodeHandle,
+    kill_suid_gid: bool,
+    caller: &mut Caller,
+    now: Timestamp,
+) -> Result<(), Errno> {
+    let meta = transaction
+        .metadata(file)
+        .await
+        .map_err(|error| write_errno(&error))?;
+    if meta.kind != FileKind::Regular {
+        return Ok(());
+    }
+    match transaction.xattr(file, CAPABILITY, &mut []).await {
+        Ok(_) => {
+            transaction
+                .remove_xattr(file, CAPABILITY, now)
+                .await
+                .map_err(|error| write_errno(&error))?;
+        }
+        Err(WriteError::XattrMissing { .. }) => {}
+        Err(error) => return Err(write_errno(&error)),
+    }
+    if kill_suid_gid {
+        let drop_bits = suid_sgid_to_drop(meta.permissions, meta.gid, caller);
+        if drop_bits != 0 {
+            transaction
+                .set_permissions(file, meta.permissions & !drop_bits, now)
+                .await
+                .map_err(|error| write_errno(&error))?;
+        }
+    }
+    Ok(())
 }
 
 /// A directory entry name as bytes.
@@ -1781,7 +1953,14 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 state
-                    .write(file_attr.ino, 0, b"hello", test_time())
+                    .write(
+                        file_attr.ino,
+                        0,
+                        b"hello",
+                        WriteFlags::empty(),
+                        &mut Caller::root(),
+                        test_time()
+                    )
                     .await
                     .unwrap(),
                 5
@@ -1802,7 +1981,14 @@ mod tests {
             // Writer handle was refreshed by lookup(".", ...), so mutations work.
             assert_eq!(
                 state
-                    .write(file_attr.ino, 5, b"-world", test_time())
+                    .write(
+                        file_attr.ino,
+                        5,
+                        b"-world",
+                        WriteFlags::empty(),
+                        &mut Caller::root(),
+                        test_time()
+                    )
                     .await
                     .unwrap(),
                 6
@@ -1833,7 +2019,14 @@ mod tests {
             );
             assert_eq!(
                 remounted
-                    .write(file_attr.ino, 11, b"!", test_time())
+                    .write(
+                        file_attr.ino,
+                        11,
+                        b"!",
+                        WriteFlags::empty(),
+                        &mut Caller::root(),
+                        test_time()
+                    )
                     .await
                     .unwrap(),
                 1
@@ -2270,20 +2463,25 @@ mod tests {
         .expect("create alloc");
         let ino = attr.ino;
 
-        block_on(state.fallocate(ino, 0, 16384, AllocateMode::Allocate, WHEN)).expect("allocate");
+        let mut root = Caller::root();
+        block_on(state.fallocate(ino, 0, 16384, AllocateMode::Allocate, &mut root, WHEN))
+            .expect("allocate");
         assert_eq!(block_on(state.getattr(ino)).unwrap().size, 16384);
         assert_eq!(block_on(state.read(ino, 0, 16384)).unwrap(), vec![0; 16384]);
 
-        block_on(state.write(ino, 0, &[0x55; 16384], WHEN)).expect("write");
-        block_on(state.fallocate(ino, 4096, 4096, AllocateMode::PunchHole, WHEN)).expect("punch");
-        block_on(state.fallocate(ino, 12288, 4096, AllocateMode::ZeroRange, WHEN)).expect("zero");
+        block_on(state.write(ino, 0, &[0x55; 16384], WriteFlags::empty(), &mut root, WHEN))
+            .expect("write");
+        block_on(state.fallocate(ino, 4096, 4096, AllocateMode::PunchHole, &mut root, WHEN))
+            .expect("punch");
+        block_on(state.fallocate(ino, 12288, 4096, AllocateMode::ZeroRange, &mut root, WHEN))
+            .expect("zero");
         let mut expected = vec![0x55; 16384];
         expected[4096..8192].fill(0);
         expected[12288..16384].fill(0);
         assert_eq!(block_on(state.read(ino, 0, 16384)).unwrap(), expected);
 
         assert_eq!(
-            block_on(state.fallocate(ino, 0, 0, AllocateMode::Allocate, WHEN)),
+            block_on(state.fallocate(ino, 0, 0, AllocateMode::Allocate, &mut root, WHEN)),
             Err(Errno::EINVAL)
         );
     }
@@ -2305,16 +2503,36 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            let mut root = Caller::root();
             let fh1 = state
-                .open_file(file.ino, OpenFlags(libc::O_RDWR))
+                .open_file(
+                    file.ino,
+                    OpenFlags(libc::O_RDWR),
+                    false,
+                    &mut root,
+                    test_time(),
+                )
                 .await
                 .unwrap();
             let fh2 = state
-                .open_file(file.ino, OpenFlags(libc::O_RDONLY))
+                .open_file(
+                    file.ino,
+                    OpenFlags(libc::O_RDONLY),
+                    false,
+                    &mut root,
+                    test_time(),
+                )
                 .await
                 .unwrap();
             state
-                .write(file.ino, 0, b"before-unlink", test_time())
+                .write(
+                    file.ino,
+                    0,
+                    b"before-unlink",
+                    WriteFlags::empty(),
+                    &mut root,
+                    test_time(),
+                )
                 .await
                 .unwrap();
 
@@ -2337,7 +2555,14 @@ mod tests {
             assert_eq!(dot_gen, file_gen);
             assert_eq!(state.read(file.ino, 0, 32).await.unwrap(), b"before-unlink");
             state
-                .write(file.ino, 13, b"-after", test_time())
+                .write(
+                    file.ino,
+                    13,
+                    b"-after",
+                    WriteFlags::empty(),
+                    &mut root,
+                    test_time(),
+                )
                 .await
                 .unwrap();
             assert_eq!(
@@ -2463,8 +2688,16 @@ mod tests {
                 .unwrap();
             assert_eq!(tmp.nlink, 0);
             assert!(state.has_open_orphans());
+            let mut root = Caller::root();
             state
-                .write(tmp.ino, 0, b"staged", test_time())
+                .write(
+                    tmp.ino,
+                    0,
+                    b"staged",
+                    WriteFlags::empty(),
+                    &mut root,
+                    test_time(),
+                )
                 .await
                 .unwrap();
 
@@ -2510,7 +2743,14 @@ mod tests {
                 .await
                 .unwrap();
             state
-                .write(crashed.ino, 0, b"lost-on-crash", test_time())
+                .write(
+                    crashed.ino,
+                    0,
+                    b"lost-on-crash",
+                    WriteFlags::empty(),
+                    &mut root,
+                    test_time(),
+                )
                 .await
                 .unwrap();
             state.sync().await.unwrap();
@@ -2527,6 +2767,619 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(recovered.read(kept.ino, 0, 16).await.unwrap(), b"staged");
+        });
+    }
+
+    /// A version 2 `security.capability` granting `CAP_NET_RAW` (bit 13).
+    const VFS_CAP_V2: [u8; 20] = [
+        0x01, 0x00, 0x00, 0x02, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+
+    fn encode_acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+        let mut bytes = 2_u32.to_le_bytes().to_vec();
+        for &(tag, perm, id) in entries {
+            bytes.extend_from_slice(&tag.to_le_bytes());
+            bytes.extend_from_slice(&perm.to_le_bytes());
+            bytes.extend_from_slice(&id.to_le_bytes());
+        }
+        bytes
+    }
+
+    async fn create_privileged_file<S: BlockSink, B>(
+        state: &mut State<S, B>,
+        name: &str,
+        owner: Owner,
+        mode: u32,
+        with_capability: bool,
+    ) -> INodeNo {
+        let (attr, _) = state
+            .create(
+                INodeNo::ROOT,
+                OsStr::new(name),
+                Node::File,
+                mode,
+                owner,
+                test_time(),
+            )
+            .await
+            .unwrap();
+        let mut root = Caller::root();
+        state
+            .write(
+                attr.ino,
+                0,
+                &[0x58; 16384],
+                WriteFlags::empty(),
+                &mut root,
+                test_time(),
+            )
+            .await
+            .unwrap();
+        if with_capability {
+            state
+                .setxattr(
+                    attr.ino,
+                    OsStr::new("security.capability"),
+                    &VFS_CAP_V2,
+                    0,
+                    &mut root,
+                    test_time(),
+                )
+                .await
+                .unwrap();
+        }
+        attr.ino
+    }
+
+    #[test]
+    fn write_strips_suid_sgid_and_capabilities_under_killpriv_v2() {
+        block_on(async {
+            let (disk, _backing) = empty_image();
+            let mut state = open_state(disk);
+            let root_owner = Owner {
+                uid: 0,
+                gid: 0,
+                umask: 0,
+            };
+            let user_owner = Owner {
+                uid: 1000,
+                gid: 1000,
+                umask: 0,
+            };
+
+            // Unprivileged caller outside file's group on non-group-exec 06666
+            // clears BOTH S_ISUID and S_ISGID plus security.capability.
+            let ino = create_privileged_file(&mut state, "outside", root_owner, 0o6666, true).await;
+            let mut outsider = Caller::explicit(Some(1000), Vec::new(), false);
+            state
+                .write(
+                    ino,
+                    0,
+                    b"x",
+                    WriteFlags::FUSE_WRITE_KILL_SUIDGID,
+                    &mut outsider,
+                    test_time(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(state.getattr(ino).await.unwrap().perm, 0o0666);
+            assert_eq!(
+                state
+                    .getxattr(ino, OsStr::new("security.capability"), 0)
+                    .await,
+                Err(Errno::NO_XATTR)
+            );
+
+            // Unprivileged caller IN file's primary group on non-group-exec 06644
+            // clears S_ISUID and security.capability, but keeps S_ISGID (generic/355).
+            let ino =
+                create_privileged_file(&mut state, "in-primary-group", user_owner, 0o6644, true)
+                    .await;
+            let mut primary = Caller::explicit(Some(1000), Vec::new(), false);
+            state
+                .write(
+                    ino,
+                    0,
+                    b"x",
+                    WriteFlags::FUSE_WRITE_KILL_SUIDGID,
+                    &mut primary,
+                    test_time(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(state.getattr(ino).await.unwrap().perm, 0o2644);
+            assert_eq!(
+                state
+                    .getxattr(ino, OsStr::new("security.capability"), 0)
+                    .await,
+                Err(Errno::NO_XATTR)
+            );
+
+            // Unprivileged caller IN file's supplementary group on non-group-exec
+            // 06644 also keeps S_ISGID.
+            let ino =
+                create_privileged_file(&mut state, "in-supp-group", user_owner, 0o6644, false)
+                    .await;
+            let mut supp = Caller::explicit(Some(2000), vec![1000], false);
+            state
+                .write(
+                    ino,
+                    0,
+                    b"x",
+                    WriteFlags::FUSE_WRITE_KILL_SUIDGID,
+                    &mut supp,
+                    test_time(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(state.getattr(ino).await.unwrap().perm, 0o2644);
+
+            // Group-executable 06654 drops S_ISGID even when caller is in group.
+            let ino =
+                create_privileged_file(&mut state, "group-exec", user_owner, 0o6654, false).await;
+            state
+                .write(
+                    ino,
+                    0,
+                    b"x",
+                    WriteFlags::FUSE_WRITE_KILL_SUIDGID,
+                    &mut primary,
+                    test_time(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(state.getattr(ino).await.unwrap().perm, 0o0654);
+
+            // Privileged write (no FUSE_WRITE_KILL_SUIDGID) keeps S_ISUID/S_ISGID
+            // while still clearing security.capability.
+            let ino = create_privileged_file(&mut state, "root", root_owner, 0o6666, true).await;
+            let mut root = Caller::root();
+            state
+                .write(ino, 0, b"x", WriteFlags::empty(), &mut root, test_time())
+                .await
+                .unwrap();
+            assert_eq!(state.getattr(ino).await.unwrap().perm, 0o6666);
+            assert_eq!(
+                state
+                    .getxattr(ino, OsStr::new("security.capability"), 0)
+                    .await,
+                Err(Errno::NO_XATTR)
+            );
+
+            // Zero-length write leaves set-id bits and security.capability intact.
+            let ino = create_privileged_file(&mut state, "empty", root_owner, 0o6666, true).await;
+            assert_eq!(
+                state
+                    .write(
+                        ino,
+                        0,
+                        b"",
+                        WriteFlags::FUSE_WRITE_KILL_SUIDGID,
+                        &mut outsider,
+                        test_time(),
+                    )
+                    .await
+                    .unwrap(),
+                0
+            );
+            assert_eq!(state.getattr(ino).await.unwrap().perm, 0o6666);
+            assert_eq!(
+                state
+                    .getxattr(ino, OsStr::new("security.capability"), 0)
+                    .await
+                    .unwrap()
+                    .0,
+                VFS_CAP_V2.len()
+            );
+        });
+    }
+
+    #[test]
+    fn setattr_and_open_trunc_strip_privileges_under_killpriv_v2() {
+        block_on(async {
+            let (disk, _backing) = empty_image();
+            let mut state = open_state(disk);
+            let root_owner = Owner {
+                uid: 0,
+                gid: 0,
+                umask: 0,
+            };
+            let user_owner = Owner {
+                uid: 1000,
+                gid: 1000,
+                umask: 0,
+            };
+            let mut outsider = Caller::explicit(Some(1000), Vec::new(), false);
+            let mut member = Caller::explicit(Some(1000), Vec::new(), false);
+            let mut root = Caller::root();
+
+            // Truncate via setattr with kill_suid_gid by outsider on 06666 -> 0666.
+            let ino =
+                create_privileged_file(&mut state, "trunc-outside", root_owner, 0o6666, true).await;
+            let attr = state
+                .setattr(
+                    ino,
+                    Setattr {
+                        size: Some(4096),
+                        kill_suid_gid: true,
+                        ..Setattr::default()
+                    },
+                    &mut outsider,
+                    test_time(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(attr.perm, 0o0666);
+            assert_eq!(
+                state
+                    .getxattr(ino, OsStr::new("security.capability"), 0)
+                    .await,
+                Err(Errno::NO_XATTR)
+            );
+
+            // Truncate via setattr with kill_suid_gid by group member on 06666 -> 02666.
+            let ino =
+                create_privileged_file(&mut state, "trunc-member", user_owner, 0o6666, true).await;
+            let attr = state
+                .setattr(
+                    ino,
+                    Setattr {
+                        size: Some(0),
+                        kill_suid_gid: true,
+                        ..Setattr::default()
+                    },
+                    &mut member,
+                    test_time(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(attr.perm, 0o2666);
+            assert_eq!(
+                state
+                    .getxattr(ino, OsStr::new("security.capability"), 0)
+                    .await,
+                Err(Errno::NO_XATTR)
+            );
+
+            // Truncate via setattr without kill_suid_gid (root) keeps 06666 and
+            // clears security.capability.
+            let ino =
+                create_privileged_file(&mut state, "trunc-root", root_owner, 0o6666, true).await;
+            let attr = state
+                .setattr(
+                    ino,
+                    Setattr {
+                        size: Some(0),
+                        kill_suid_gid: false,
+                        ..Setattr::default()
+                    },
+                    &mut root,
+                    test_time(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(attr.perm, 0o6666);
+            assert_eq!(
+                state
+                    .getxattr(ino, OsStr::new("security.capability"), 0)
+                    .await,
+                Err(Errno::NO_XATTR)
+            );
+
+            // Open with O_TRUNC + kill_suid_gid clears S_ISUID/S_ISGID and cap;
+            // non-truncating open leaves both intact.
+            let ino =
+                create_privileged_file(&mut state, "open-trunc", root_owner, 0o6666, true).await;
+            let fh_keep = state
+                .open_file(
+                    ino,
+                    OpenFlags(libc::O_RDWR),
+                    false,
+                    &mut outsider,
+                    test_time(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(state.getattr(ino).await.unwrap().perm, 0o6666);
+            state.release_file(fh_keep).await;
+
+            let fh_trunc = state
+                .open_file(
+                    ino,
+                    OpenFlags(libc::O_RDWR | libc::O_TRUNC),
+                    true,
+                    &mut outsider,
+                    test_time(),
+                )
+                .await
+                .unwrap();
+            let after = state.getattr(ino).await.unwrap();
+            assert_eq!(after.size, 0);
+            assert_eq!(after.perm, 0o0666);
+            assert_eq!(
+                state
+                    .getxattr(ino, OsStr::new("security.capability"), 0)
+                    .await,
+                Err(Errno::NO_XATTR)
+            );
+            state.release_file(fh_trunc).await;
+        });
+    }
+
+    #[test]
+    fn fallocate_strips_suid_sgid_and_capabilities_across_modes() {
+        block_on(async {
+            let (disk, _backing) = empty_image();
+            let mut state = open_state(disk);
+            let root_owner = Owner {
+                uid: 0,
+                gid: 0,
+                umask: 0,
+            };
+            let user_owner = Owner {
+                uid: 1000,
+                gid: 1000,
+                umask: 0,
+            };
+            let mut outsider = Caller::explicit(Some(1000), Vec::new(), false);
+            let mut member = Caller::explicit(Some(1000), Vec::new(), false);
+            let mut root = Caller::root();
+
+            // Mirrors generic/683 (Allocate), generic/684 (PunchHole),
+            // generic/685 (ZeroRange) and generic/688 (security.capability).
+            for (label, mode) in [
+                ("falloc", AllocateMode::Allocate),
+                ("fpunch", AllocateMode::PunchHole),
+                ("fzero", AllocateMode::ZeroRange),
+            ] {
+                // Unprivileged outsider on non-exec 06666 -> 0666 + no capability.
+                let ino = create_privileged_file(
+                    &mut state,
+                    &format!("{label}-outsider"),
+                    root_owner,
+                    0o6666,
+                    true,
+                )
+                .await;
+                state
+                    .fallocate(ino, 4096, 4096, mode, &mut outsider, test_time())
+                    .await
+                    .unwrap();
+                assert_eq!(state.getattr(ino).await.unwrap().perm, 0o0666, "{label}");
+                assert_eq!(
+                    state
+                        .getxattr(ino, OsStr::new("security.capability"), 0)
+                        .await,
+                    Err(Errno::NO_XATTR),
+                    "{label}"
+                );
+
+                // Unprivileged group member on non-exec 06666 keeps S_ISGID (02666),
+                // and on group-exec 06676 drops both (0676).
+                let ino = create_privileged_file(
+                    &mut state,
+                    &format!("{label}-member-noexec"),
+                    user_owner,
+                    0o6666,
+                    false,
+                )
+                .await;
+                state
+                    .fallocate(ino, 4096, 4096, mode, &mut member, test_time())
+                    .await
+                    .unwrap();
+                assert_eq!(state.getattr(ino).await.unwrap().perm, 0o2666, "{label}");
+
+                let ino = create_privileged_file(
+                    &mut state,
+                    &format!("{label}-member-gexec"),
+                    user_owner,
+                    0o6676,
+                    false,
+                )
+                .await;
+                state
+                    .fallocate(ino, 4096, 4096, mode, &mut member, test_time())
+                    .await
+                    .unwrap();
+                assert_eq!(state.getattr(ino).await.unwrap().perm, 0o0676, "{label}");
+
+                // Root (CAP_FSETID) leaves 06666 intact while still dropping
+                // security.capability (generic/683..685 Tests 5-8 & generic/688 Test 2).
+                let ino = create_privileged_file(
+                    &mut state,
+                    &format!("{label}-root"),
+                    root_owner,
+                    0o6666,
+                    true,
+                )
+                .await;
+                state
+                    .fallocate(ino, 4096, 4096, mode, &mut root, test_time())
+                    .await
+                    .unwrap();
+                assert_eq!(state.getattr(ino).await.unwrap().perm, 0o6666, "{label}");
+                assert_eq!(
+                    state
+                        .getxattr(ino, OsStr::new("security.capability"), 0)
+                        .await,
+                    Err(Errno::NO_XATTR),
+                    "{label}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn setxattr_posix_acl_access_clears_sgid_outside_group() {
+        block_on(async {
+            let (disk, _backing) = empty_image();
+            let mut state = open_state(disk);
+            let owner = Owner {
+                uid: 100,
+                gid: 100,
+                umask: 0,
+            };
+            let acl_rwx = encode_acl(&[
+                (0x01, 7, u32::MAX),
+                (0x04, 7, u32::MAX),
+                (0x20, 7, u32::MAX),
+            ]);
+            let acl_named = encode_acl(&[
+                (0x01, 7, u32::MAX),
+                (0x02, 5, 200),
+                (0x04, 7, u32::MAX),
+                (0x10, 7, u32::MAX),
+                (0x20, 7, u32::MAX),
+            ]);
+            let mut in_primary = Caller::explicit(Some(100), Vec::new(), false);
+            let mut in_supp = Caller::explicit(Some(101), vec![100], false);
+            let mut outsider = Caller::explicit(Some(101), Vec::new(), false);
+            let mut cap_fsetid = Caller::explicit(Some(101), Vec::new(), true);
+
+            // Mirrors generic/375 for both regular files and directories.
+            for (name, node) in [("file", Node::File), ("dir", Node::Directory)] {
+                let (attr, _) = state
+                    .create(
+                        INodeNo::ROOT,
+                        OsStr::new(name),
+                        node,
+                        0o2755,
+                        owner,
+                        test_time(),
+                    )
+                    .await
+                    .unwrap();
+                let ino = attr.ino;
+
+                // Caller in primary group keeps S_ISGID.
+                state
+                    .setxattr(
+                        ino,
+                        OsStr::new("system.posix_acl_access"),
+                        &acl_rwx,
+                        0,
+                        &mut in_primary,
+                        test_time(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(state.getattr(ino).await.unwrap().perm, 0o2777, "{name}");
+
+                // Caller in supplementary group keeps S_ISGID.
+                state
+                    .setxattr(
+                        ino,
+                        OsStr::new("system.posix_acl_access"),
+                        &acl_rwx,
+                        0,
+                        &mut in_supp,
+                        test_time(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(state.getattr(ino).await.unwrap().perm, 0o2777, "{name}");
+
+                // Caller with CAP_FSETID keeps S_ISGID.
+                state
+                    .setxattr(
+                        ino,
+                        OsStr::new("system.posix_acl_access"),
+                        &acl_rwx,
+                        0,
+                        &mut cap_fsetid,
+                        test_time(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(state.getattr(ino).await.unwrap().perm, 0o2777, "{name}");
+
+                // Caller outside group without CAP_FSETID clears S_ISGID.
+                state
+                    .setxattr(
+                        ino,
+                        OsStr::new("system.posix_acl_access"),
+                        &acl_rwx,
+                        0,
+                        &mut outsider,
+                        test_time(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(state.getattr(ino).await.unwrap().perm, 0o0777, "{name}");
+
+                // Re-arm S_ISGID and set an extended ACL as outsider: S_ISGID is
+                // cleared while the named ACL entries remain stored.
+                state
+                    .setattr(
+                        ino,
+                        Setattr {
+                            mode: Some(0o2755),
+                            ..Setattr::default()
+                        },
+                        &mut cap_fsetid,
+                        test_time(),
+                    )
+                    .await
+                    .unwrap();
+                state
+                    .setxattr(
+                        ino,
+                        OsStr::new("system.posix_acl_access"),
+                        &acl_named,
+                        0,
+                        &mut outsider,
+                        test_time(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(state.getattr(ino).await.unwrap().perm, 0o0777, "{name}");
+                let (_, stored) = state
+                    .getxattr(ino, OsStr::new("system.posix_acl_access"), 256)
+                    .await
+                    .unwrap();
+                assert_eq!(stored, acl_named, "{name}");
+            }
+
+            // Setting a default ACL on a directory or removing an access ACL
+            // via an empty payload does not clear S_ISGID.
+            let (dir, _) = state
+                .create(
+                    INodeNo::ROOT,
+                    OsStr::new("default-acl-dir"),
+                    Node::Directory,
+                    0o2755,
+                    owner,
+                    test_time(),
+                )
+                .await
+                .unwrap();
+            state
+                .setxattr(
+                    dir.ino,
+                    OsStr::new("system.posix_acl_default"),
+                    &acl_rwx,
+                    0,
+                    &mut outsider,
+                    test_time(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(state.getattr(dir.ino).await.unwrap().perm, 0o2755);
+
+            state
+                .setxattr(
+                    dir.ino,
+                    OsStr::new("system.posix_acl_access"),
+                    &2_u32.to_le_bytes(),
+                    0,
+                    &mut outsider,
+                    test_time(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(state.getattr(dir.ino).await.unwrap().perm, 0o2755);
         });
     }
 }

@@ -2,6 +2,7 @@
 name = "helios-acpi"
 version = "0.1.0"
 edition.workspace = true
+publish = false
 
 [dependencies]
 acpi = { workspace = true, features = ["aml"] }

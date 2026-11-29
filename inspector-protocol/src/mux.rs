@@ -11,6 +11,8 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::io;
+#[cfg(feature = "host")]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::Poll;
@@ -28,7 +30,7 @@ use crate::transport::{
 #[cfg(not(feature = "host"))]
 use crate::wire::read_frame;
 #[cfg(feature = "host")]
-use crate::wire::read_frame_with_echo;
+use crate::wire::{ConsoleLineSink, read_frame_with_echo};
 use crate::wire::{Frame, write_frame};
 
 /// Default per-stream item credit window granted to a remote `stream<T>`
@@ -150,6 +152,8 @@ struct MuxShared {
     shutdown: AtomicBool,
     #[cfg(feature = "host")]
     echo_remote_serial: AtomicBool,
+    #[cfg(feature = "host")]
+    remote_serial_sink: OnceLock<ConsoleLineSink>,
     next_invocation: AtomicU32,
     outbound: Mutex<HashMap<u32, Weak<CallCore>>>,
     /// Keeps `CallCore` alive while pre-buffered outbound streams/futures
@@ -1283,6 +1287,16 @@ impl PeerHandle {
         self.state.echo_remote_serial.swap(echo, Ordering::AcqRel)
     }
 
+    /// Installs the non-blocking sink that receives interleaved guest console
+    /// lines seen between RPC frames when remote-serial echoing is enabled.
+    ///
+    /// Returns `true` if the sink was installed, or `false` if one was already
+    /// installed on this connection.
+    #[cfg(feature = "host")]
+    pub fn set_remote_serial_sink(&self, sink: ConsoleLineSink) -> bool {
+        self.state.remote_serial_sink.set(sink).is_ok()
+    }
+
     pub async fn closed_error(&self) -> TransportError {
         if let Some(report) = self.state.guest_panic.lock().await.clone() {
             TransportError::GuestPanicked { report }
@@ -1395,6 +1409,8 @@ pub fn create_mux(config: MuxConfig) -> (PeerHandle, MuxDriverChannels) {
         shutdown: AtomicBool::new(false),
         #[cfg(feature = "host")]
         echo_remote_serial: AtomicBool::new(true),
+        #[cfg(feature = "host")]
+        remote_serial_sink: OnceLock::new(),
         next_invocation: AtomicU32::new(1),
         outbound: Mutex::new(HashMap::new()),
         buffered_keepalive: Mutex::new(HashMap::new()),
@@ -1715,7 +1731,12 @@ async fn read_next_frame_owned<R: AsyncRead + Unpin>(
     shared: Arc<MuxShared>,
 ) -> (R, io::Result<Option<Frame>>) {
     #[cfg(feature = "host")]
-    let res = read_frame_with_echo(&mut read, &shared.echo_remote_serial).await;
+    let res = read_frame_with_echo(
+        &mut read,
+        &shared.echo_remote_serial,
+        shared.remote_serial_sink.get(),
+    )
+    .await;
     #[cfg(not(feature = "host"))]
     let res = {
         let _ = &shared;
