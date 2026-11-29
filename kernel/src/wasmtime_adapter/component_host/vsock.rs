@@ -248,28 +248,24 @@ where
     VsockImpl: ComponentVsockService,
 {
     let mut instance = linker.instance(VSOCK_INSTANCE)?;
-    instance.resource_concurrent(
+    instance.resource_async(
         "vsock-stream",
         ResourceType::host::<ComponentVsockStream>(),
-        |accessor, rep| {
-            Box::pin(async move {
-                let (service, stream_id) = accessor.with(|mut access| {
-                    let resource = Resource::<ComponentVsockStream>::new_own(rep);
-                    let mut stream = access.get().table.delete(resource)?;
-                    Ok::<_, wasmtime::Error>((
-                        access.get().runtime_state.vsock_service(),
-                        stream.take(),
-                    ))
-                })?;
+        |mut caller, rep| {
+            let resource = Resource::<ComponentVsockStream>::new_own(rep);
+            let service = caller.data().runtime_state.vsock_service();
+            let deleted = caller.data_mut().table.delete(resource);
+            Box::new(async move {
+                let mut stream = deleted?;
                 // A dropped handle is a closed connection; the peer is
                 // told rather than left waiting on a stream nothing will
                 // ever read again.
-                if let (Some(service), Some(id)) = (service, stream_id)
+                if let (Some(service), Some(id)) = (service, stream.take())
                     && let Err(error) = service.close(id).await
                 {
                     tracing::debug!(%error, "dropped vsock stream could not be closed cleanly");
                 }
-                Ok::<_, wasmtime::Error>(())
+                Ok(())
             })
         },
     )?;

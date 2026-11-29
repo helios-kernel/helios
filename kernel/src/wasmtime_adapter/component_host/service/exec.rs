@@ -397,44 +397,44 @@ impl From<ProgramExecError> for AsyncifyError {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct ProgramExecTask<CpuImpl, Net, StorageImpl, VsockImpl>
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
+{
+    pub(super) exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
+    pub(super) argv: ProgramArgv,
+    pub(super) env: Vec<(String, String)>,
+    pub(super) authority: ProcessAuthority,
+    pub(super) ipc_grants: crate::IpcEndpointGrants,
+    pub(super) default_linux_image: Option<crate::DefaultLinuxImage<StorageImpl>>,
+    pub(super) inherited_sockets: crate::InheritedSockets,
+    pub(super) cwd: Option<String>,
+    pub(super) filesystem: Option<Namespace<StorageImpl>>,
+    pub(super) descriptors: DescriptorOrigin<Net, VsockImpl>,
+    pub(super) signal_state: WasixSignalState,
+    pub(super) signal_dispositions: Vec<WasixSignalDisposition>,
+    #[cfg(feature = "linux")]
+    pub(super) container: Option<LinuxContainerLaunch<StorageImpl>>,
+    pub(super) spawner: crate::InstanceSpawner<CpuImpl>,
+    pub(super) progress: helios_hal::watchdog::ProgressCounter,
+    pub(super) executable: ProgramExecutable<CpuImpl, Net, StorageImpl, VsockImpl>,
+    pub(super) engine: crate::wasmtime_adapter::WasmtimeEngine,
+    pub(super) runtime: crate::wasmtime_adapter::WasmtimeComponentRuntime<CpuImpl>,
+    pub(super) preview1_core_linker:
+        CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
+    pub(super) shared_memory_pool: Arc<Mutex<SharedMemoryPool>>,
+    pub(super) core_module_instance_pre_cache:
+        CoreModuleInstancePreCache<CpuImpl, Net, StorageImpl, VsockImpl>,
+    pub(super) launched_instance: crate::RegisteredInstance,
+    pub(super) output_mode: OutputMode,
+    pub(super) timeline: phases::Timeline,
+}
+
 pub(super) async fn run_program_executable<CpuImpl, Net, StorageImpl, VsockImpl>(
-    exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
-    argv: ProgramArgv,
-    env: Vec<(String, String)>,
-    authority: ProcessAuthority,
-    ipc_grants: crate::IpcEndpointGrants,
-    default_linux_image: Option<crate::DefaultLinuxImage<StorageImpl>>,
-    inherited_sockets: crate::InheritedSockets,
-    #[cfg_attr(
-        not(feature = "linux"),
-        expect(
-            unused_variables,
-            reason = "initial cwd is forwarded into native Linux process startup when the linux feature is enabled"
-        )
-    )]
-    cwd: Option<String>,
-    filesystem: Option<Namespace<StorageImpl>>,
-    descriptors: DescriptorOrigin<Net, VsockImpl>,
-    signal_state: WasixSignalState,
-    signal_dispositions: Vec<WasixSignalDisposition>,
-    #[cfg(feature = "linux")] container: Option<LinuxContainerLaunch<StorageImpl>>,
-    spawner: crate::InstanceSpawner<CpuImpl>,
-    progress: helios_hal::watchdog::ProgressCounter,
-    executable: ProgramExecutable<CpuImpl, Net, StorageImpl, VsockImpl>,
-    engine: &crate::wasmtime_adapter::WasmtimeEngine,
-    runtime: &crate::wasmtime_adapter::WasmtimeComponentRuntime<CpuImpl>,
-    preview1_core_linker: CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
-    shared_memory_pool: Arc<Mutex<SharedMemoryPool>>,
-    core_module_instance_pre_cache: CoreModuleInstancePreCache<
-        CpuImpl,
-        Net,
-        StorageImpl,
-        VsockImpl,
-    >,
-    launched_instance: crate::RegisteredInstance,
-    output_mode: OutputMode,
-    timeline: phases::Timeline,
+    task: Box<ProgramExecTask<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> Result<ChildExit, ProgramExecError>
 where
     CpuImpl: Cpu + Clone,
@@ -442,15 +442,47 @@ where
     StorageImpl: crate::Storage,
     VsockImpl: crate::ComponentVsockService,
 {
+    let ProgramExecTask {
+        exec_context,
+        argv,
+        env,
+        authority,
+        ipc_grants,
+        default_linux_image,
+        inherited_sockets,
+        #[cfg_attr(
+            not(feature = "linux"),
+            expect(
+                unused_variables,
+                reason = "initial cwd is forwarded into native Linux process startup when the linux feature is enabled"
+            )
+        )]
+        cwd,
+        filesystem,
+        descriptors,
+        signal_state,
+        signal_dispositions,
+        #[cfg(feature = "linux")]
+        container,
+        spawner,
+        progress,
+        executable,
+        engine,
+        runtime,
+        preview1_core_linker,
+        shared_memory_pool,
+        core_module_instance_pre_cache,
+        launched_instance,
+        output_mode,
+        timeline,
+    } = *task;
     // The line's owner: marks the run's terminal and emits when this
     // run ends — on any exit — but only when the caller marked the
     // handle `for_task`.
     let task_trace = timeline.task_guard(exec_context.cpu.clone());
-    // Box each execution branch so `run_program_executable`'s future (which
-    // `spawn_loaded_with_output_mode` constructs on the caller's fiber stack
-    // before handing to `try_spawn_local_detached`) stays well within
-    // `FIBER_STACK_HOST_RESERVE` instead of embedding the largest ~33 KiB
-    // runtime state machine inline.
+    // Box and outline each execution branch so fat LTO neither embeds the
+    // branch state machines in `run_program_executable`'s future nor merges
+    // their construction temporaries and poll frames onto one stack.
     let outcome = match executable {
         // A component has no descriptor table of its own: the table a
         // WASIX parent hands down becomes its stdio, and is dropped here
@@ -464,25 +496,27 @@ where
             };
             match stdio {
                 Ok(output_mode) => {
-                    Box::pin(run_program_component(
-                        exec_context,
-                        argv,
-                        env,
-                        authority,
-                        ipc_grants,
-                        default_linux_image,
-                        inherited_sockets,
-                        filesystem,
-                        signal_state,
-                        spawner,
-                        progress,
-                        compiled,
-                        engine,
-                        runtime,
-                        launched_instance,
-                        output_mode,
-                        &timeline,
-                    ))
+                    crate::exec::box_outlined(|| {
+                        run_program_component(
+                            exec_context,
+                            argv,
+                            env,
+                            authority,
+                            ipc_grants,
+                            default_linux_image,
+                            inherited_sockets,
+                            filesystem,
+                            signal_state,
+                            spawner,
+                            progress,
+                            compiled,
+                            &engine,
+                            &runtime,
+                            launched_instance,
+                            output_mode,
+                            &timeline,
+                        )
+                    })
                     .await
                 }
                 Err(refusal) => Err(ProgramExecError {
@@ -492,29 +526,31 @@ where
             }
         }
         ProgramExecutable::CoreModule(compiled) => {
-            Box::pin(run_program_core_module(
-                exec_context,
-                argv,
-                env,
-                authority,
-                default_linux_image,
-                inherited_sockets,
-                filesystem,
-                descriptors,
-                signal_state,
-                signal_dispositions,
-                spawner,
-                progress,
-                compiled,
-                engine,
-                runtime,
-                preview1_core_linker,
-                shared_memory_pool,
-                core_module_instance_pre_cache,
-                launched_instance,
-                output_mode,
-                &timeline,
-            ))
+            crate::exec::box_outlined(|| {
+                run_program_core_module(
+                    exec_context,
+                    argv,
+                    env,
+                    authority,
+                    default_linux_image,
+                    inherited_sockets,
+                    filesystem,
+                    descriptors,
+                    signal_state,
+                    signal_dispositions,
+                    spawner,
+                    progress,
+                    compiled,
+                    &engine,
+                    &runtime,
+                    preview1_core_linker,
+                    shared_memory_pool,
+                    core_module_instance_pre_cache,
+                    launched_instance,
+                    output_mode,
+                    &timeline,
+                )
+            })
             .await
         }
         // A Linux process holds the descriptor table it is handed as its
@@ -541,46 +577,50 @@ where
                     core_module_instance_pre_cache,
                 }),
             };
-            Box::pin(run_linux_process(
-                exec_runtime,
-                argv,
-                env,
-                launch.container,
-                launch.credentials,
-                cwd,
-                inherited_sockets,
-                descriptors,
-                signal_state,
-                spawner,
-                launched_instance,
-                output_mode,
-                executable,
-                &timeline,
-            ))
+            crate::exec::box_outlined(|| {
+                run_linux_process(
+                    exec_runtime,
+                    argv,
+                    env,
+                    launch.container,
+                    launch.credentials,
+                    cwd,
+                    inherited_sockets,
+                    descriptors,
+                    signal_state,
+                    spawner,
+                    launched_instance,
+                    output_mode,
+                    executable,
+                    &timeline,
+                )
+            })
             .await
         }
         ProgramExecutable::ForkedCoreModule { compiled, restore } => {
-            Box::pin(run_program_core_module_with_restore(
-                exec_context,
-                argv,
-                env,
-                authority,
-                default_linux_image,
-                filesystem,
-                signal_state,
-                spawner,
-                progress,
-                compiled,
-                restore,
-                engine,
-                runtime,
-                preview1_core_linker,
-                shared_memory_pool,
-                core_module_instance_pre_cache,
-                launched_instance,
-                output_mode,
-                &timeline,
-            ))
+            crate::exec::box_outlined(|| {
+                run_program_core_module_with_restore(
+                    exec_context,
+                    argv,
+                    env,
+                    authority,
+                    default_linux_image,
+                    filesystem,
+                    signal_state,
+                    spawner,
+                    progress,
+                    compiled,
+                    restore,
+                    &engine,
+                    &runtime,
+                    preview1_core_linker,
+                    shared_memory_pool,
+                    core_module_instance_pre_cache,
+                    launched_instance,
+                    output_mode,
+                    &timeline,
+                )
+            })
             .await
         }
     };
@@ -1384,34 +1424,34 @@ where
                 } else {
                     None
                 };
-            Box::pin(run_program_executable(
-                replacement_state.exec_context,
-                replacement.argv,
-                replacement.env,
-                replacement.authority,
-                crate::IpcEndpointGrants::new(),
-                None,
-                crate::InheritedSockets::new(),
-                None,
-                replacement.filesystem,
-                replacement.descriptors,
-                replacement.signal_state,
-                replacement.signal_dispositions,
+            let task = Box::new(ProgramExecTask {
+                exec_context: replacement_state.exec_context,
+                argv: replacement.argv,
+                env: replacement.env,
+                authority: replacement.authority,
+                ipc_grants: crate::IpcEndpointGrants::new(),
+                default_linux_image: None,
+                inherited_sockets: crate::InheritedSockets::new(),
+                cwd: None,
+                filesystem: replacement.filesystem,
+                descriptors: replacement.descriptors,
+                signal_state: replacement.signal_state,
+                signal_dispositions: replacement.signal_dispositions,
                 #[cfg(feature = "linux")]
-                replacement_container,
+                container: replacement_container,
                 spawner,
                 progress,
-                replacement.executable,
-                engine,
-                runtime,
-                replacement_state.core_linker,
+                executable: replacement.executable,
+                engine: engine.clone(),
+                runtime: runtime.clone(),
+                preview1_core_linker: replacement_state.core_linker,
                 shared_memory_pool,
                 core_module_instance_pre_cache,
-                replacement_state.instance,
-                replacement_state.output_mode,
-                replacement.timeline,
-            ))
-            .await
+                launched_instance: replacement_state.instance,
+                output_mode: replacement_state.output_mode,
+                timeline: replacement.timeline,
+            });
+            crate::exec::box_outlined(|| run_program_executable(task)).await
         }
     };
     timeline.record(run_cpu, LaunchPhase::Completion);
@@ -2655,12 +2695,16 @@ pub(super) fn trusted_bootfs_payload(bytes: &BootfsBytes) -> Bytes {
 }
 
 pub(super) fn trusted_signed_payload(
-    bytes: &Bytes,
+    mut bytes: Bytes,
     signer: &crate::CwasmSigningKey,
 ) -> Result<Bytes, ProgramExecError> {
-    let trusted = cwasm::verify_signed_artifact(UntrustedCwasm::new(bytes), signer)
-        .map_err(map_artifact_trust_error)?;
-    Ok(bytes.slice(..trusted.payload().len()))
+    let payload_len = {
+        let trusted = cwasm::verify_signed_artifact(UntrustedCwasm::new(&bytes), signer)
+            .map_err(map_artifact_trust_error)?;
+        trusted.payload().len()
+    };
+    bytes.truncate(payload_len);
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -2966,5 +3010,49 @@ mod tests {
             held,
             "inheriting checkpoints across fork commits no extra pages"
         );
+    }
+
+    #[test]
+    fn trusted_signed_payload_preserves_uniqueness_for_cache_release() {
+        let signer = crate::signing_key::CwasmSigningKey::from_seed(
+            &helios_hal::measured_boot::SealedSecret::new(
+                [0x5A; helios_hal::measured_boot::SealedSecret::LEN],
+            ),
+        );
+        let raw_payload = b"signed-component-cwasm-payload";
+        let signed_bytes =
+            cwasm::sign_artifact_payload(raw_payload, &signer).expect("sign test cwasm payload");
+
+        let mut cache = ComponentCache::new(1024);
+        let first = trusted_signed_payload(Bytes::from(signed_bytes.clone()), &signer)
+            .expect("first signed payload verifies");
+        assert!(
+            first.is_unique(),
+            "truncating an owned fresh signed buffer must not add a second handle"
+        );
+        assert_eq!(first.as_ref(), raw_payload);
+        let inserted = cache.insert_if_missing(first, Arc::new(1_u32));
+
+        for _ in 0..16 {
+            let fresh = trusted_signed_payload(Bytes::from(signed_bytes.clone()), &signer)
+                .expect("fresh signed payload verifies");
+            assert!(fresh.is_unique());
+            let CacheLookup::Hit(hit) = cache.get_owned(fresh) else {
+                panic!("fresh signed buffer should hit the cached entry");
+            };
+            assert!(Arc::ptr_eq(&inserted, &hit));
+        }
+
+        let shared_outer = Bytes::from(signed_bytes);
+        let shared =
+            trusted_signed_payload(shared_outer.clone(), &signer).expect("shared payload verifies");
+        assert!(
+            !shared.is_unique(),
+            "a signed buffer with an outside owner stays non-unique"
+        );
+        let CacheLookup::Hit(hit) = cache.get_owned(shared) else {
+            panic!("shared signed buffer should hit");
+        };
+        assert!(Arc::ptr_eq(&inserted, &hit));
     }
 }

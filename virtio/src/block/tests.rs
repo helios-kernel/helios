@@ -2273,3 +2273,88 @@ fn polled_io_reports_validation_errors_and_timeouts() {
         Err(PolledBlockError::TimedOut)
     );
 }
+
+#[test]
+fn configuration_change_interrupt_refreshes_capacity_for_grow_and_shrink() {
+    let device = device_with(0, |_| {});
+    let initial = usize::try_from(TEST_CAPACITY_SECTORS).unwrap();
+    assert_eq!(device.geometry().capacity_blocks, initial);
+
+    // Updating the capacity register without a configuration-change
+    // interrupt (bit 0 only) does not change cached geometry.
+    let grown = TEST_CAPACITY_SECTORS * 2;
+    device
+        .object()
+        .transport
+        .set_config_u32(CFG_CAPACITY_LOW, grown);
+    device.object().transport.bump_config_generation();
+    device.object().transport.raise_interrupt(1);
+    device.handle_interrupt();
+    assert_eq!(device.geometry().capacity_blocks, initial);
+
+    // Raising the configuration-change bit (bit 1) refreshes capacity so
+    // previously out-of-bounds blocks become addressable.
+    device.object().transport.raise_interrupt(2);
+    device.handle_interrupt();
+    assert_eq!(device.geometry().capacity_blocks, initial * 2);
+
+    let token = next_token(&device);
+    let mut read = core::pin::pin!(block_on(
+        device.submit_read(initial, TestBuffer::host(SECTOR_SIZE)),
+    ));
+    assert!(block_on(poll_once(read.as_mut())).is_none());
+    complete(&device, token, &read_response(0x5a, SECTOR_SIZE));
+    let (result, buffer) =
+        answered(block_on(poll_once(read.as_mut())).expect("grown block read completed"));
+    assert_eq!(result, Ok(()));
+    assert_eq!(buffer.bytes(), &[0x5a; SECTOR_SIZE]);
+
+    // Shrinking the disk with both interrupt bits set (as a shared MSI-X
+    // vector delivers) updates capacity and rejects blocks past the new end.
+    let shrunk = TEST_CAPACITY_SECTORS / 2;
+    device
+        .object()
+        .transport
+        .set_config_u32(CFG_CAPACITY_LOW, shrunk);
+    device.object().transport.bump_config_generation();
+    device.object().transport.raise_interrupt(3);
+    device.handle_interrupt();
+    assert_eq!(device.geometry().capacity_blocks, initial / 2);
+
+    let (result, _) = answered(block_on(
+        device.read(initial / 2, TestBuffer::host(SECTOR_SIZE)),
+    ));
+    assert_eq!(result, Err(IoError::OutOfBounds));
+}
+
+#[test]
+fn configuration_change_retries_torn_64_bit_capacity_read() {
+    let device = device_with(0, |_| {});
+    let transport = &device.object().transport;
+
+    // Publish generation 1 with (low = 0x10, high = 1), and arm a one-shot
+    // concurrent resize to (low = 0x20, high = 2, gen = 2) right after the
+    // driver reads CFG_CAPACITY_LOW. Without the generation check the driver
+    // would observe the torn value (2 << 32) | 0x10 instead of (2 << 32) | 0x20.
+    transport.set_config_u32(CFG_CAPACITY_LOW, 0x10);
+    transport.set_config_u32(CFG_CAPACITY_HIGH, 1);
+    let next_gen = transport.bump_config_generation();
+    transport.arm_config_tear(
+        CFG_CAPACITY_LOW,
+        CFG_CAPACITY_LOW,
+        0x20,
+        CFG_CAPACITY_HIGH,
+        2,
+        next_gen.wrapping_add(1),
+    );
+    transport.raise_interrupt(2);
+
+    device.handle_interrupt();
+
+    let expected = usize::try_from((2_u64 << 32) | 0x20).unwrap();
+    assert_eq!(
+        device.geometry().capacity_blocks,
+        expected,
+        "a mid-read generation change must retry instead of observing a torn 64-bit capacity"
+    );
+}

@@ -3222,7 +3222,7 @@ const P1_DIRENT_BYTES: usize = 24;
 /// `buf` must be filled, truncating the `dirent` header itself when fewer than
 /// `P1_DIRENT_BYTES` remain.
 pub(super) fn p1_fd_readdir_records(
-    entries: &[fs_types::DirectoryEntry],
+    entries: &[helios_hal::fs::DirEntry],
     buf_len: u32,
     cookie: u64,
 ) -> Result<Vec<u8>, i32> {
@@ -3239,10 +3239,12 @@ pub(super) fn p1_fd_readdir_records(
         // The header is `d_next`, `d_ino`, `d_namlen`, `d_type` and 3 padding bytes.
         let mut header = [0_u8; P1_DIRENT_BYTES];
         header[0..8].copy_from_slice(&next.to_le_bytes());
-        header[8..16].copy_from_slice(&next.to_le_bytes());
+        header[8..16].copy_from_slice(&entry.inode.to_le_bytes());
         header[16..20]
             .copy_from_slice(&u32::try_from(name.len()).unwrap_or(u32::MAX).to_le_bytes());
-        header[20] = p1_filetype_from_descriptor_type(entry.type_.clone());
+        header[20] = p1_filetype_from_descriptor_type(wasi_fs::descriptor_type_from_node_kind(
+            wasi_fs::node_kind(entry.kind),
+        ));
         let header_copied = (capacity - used).min(P1_DIRENT_BYTES);
         records.extend_from_slice(&header[..header_copied]);
         if header_copied < P1_DIRENT_BYTES {
@@ -4893,7 +4895,17 @@ where
     p1_record_optional_kernel_profile(caller.data(), "sock_recv_tcp_read", service_started);
     let received = match received? {
         Ok(received) => received,
-        Err(error) => return Ok(p1_errno_from_tcp_error_for_fdflags(error, fdflags)),
+        Err(error) => {
+            let errno = p1_errno_from_tcp_error_for_fdflags(error, fdflags);
+            if errno == p1::errno::AGAIN {
+                caller.data().descriptors.with(|descriptors| {
+                    if let Some(Preview1Descriptor::Socket(socket)) = descriptors.get(fd) {
+                        socket.note_read_drained();
+                    }
+                });
+            }
+            return Ok(errno);
+        }
     };
     let write_started = p1_kernel_profile_start(caller.data());
     memory.write_u32(ro_datalen, received).await?;
@@ -5660,23 +5672,41 @@ pub(super) fn p1_grant<K: wasi_fs::Kind, R: wasi_fs::Right>(
 pub(super) fn p1_errno_from_fs(error: fs_types::ErrorCode) -> i32 {
     match error {
         fs_types::ErrorCode::Access => p1::errno::ACCES,
-        fs_types::ErrorCode::Already => p1::errno::EXIST,
+        fs_types::ErrorCode::Already => p1::errno::ALREADY,
+        fs_types::ErrorCode::BadDescriptor => p1::errno::BADF,
+        fs_types::ErrorCode::Busy => p1::errno::BUSY,
+        fs_types::ErrorCode::Deadlock => p1::errno::DEADLK,
+        fs_types::ErrorCode::Quota => p1::errno::DQUOT,
+        fs_types::ErrorCode::Exist => p1::errno::EXIST,
+        fs_types::ErrorCode::FileTooLarge => p1::errno::FBIG,
+        fs_types::ErrorCode::IllegalByteSequence => p1::errno::ILSEQ,
+        fs_types::ErrorCode::InProgress => p1::errno::INPROGRESS,
+        fs_types::ErrorCode::Interrupted => p1::errno::INTR,
         fs_types::ErrorCode::Invalid => p1::errno::INVAL,
-        fs_types::ErrorCode::Io => p1::errno::IO,
+        fs_types::ErrorCode::Io | fs_types::ErrorCode::Other(_) => p1::errno::IO,
         fs_types::ErrorCode::IsDirectory => p1::errno::ISDIR,
         fs_types::ErrorCode::Loop => p1::errno::LOOP,
+        fs_types::ErrorCode::TooManyLinks => p1::errno::MLINK,
+        fs_types::ErrorCode::MessageSize => p1::errno::MSGSIZE,
         fs_types::ErrorCode::NameTooLong => p1::errno::NAMETOOLONG,
+        fs_types::ErrorCode::NoDevice => p1::errno::NODEV,
         fs_types::ErrorCode::NoEntry => p1::errno::NOENT,
+        fs_types::ErrorCode::NoLock => p1::errno::NOLCK,
+        fs_types::ErrorCode::InsufficientMemory => p1::errno::NOMEM,
+        fs_types::ErrorCode::InsufficientSpace => p1::errno::NOSPC,
         fs_types::ErrorCode::NotDirectory => p1::errno::NOTDIR,
         fs_types::ErrorCode::NotEmpty => p1::errno::NOTEMPTY,
+        fs_types::ErrorCode::NotRecoverable => p1::errno::NOTRECOVERABLE,
         fs_types::ErrorCode::Unsupported => p1::errno::NOTSUP,
+        fs_types::ErrorCode::NoTty => p1::errno::NOTTY,
+        fs_types::ErrorCode::NoSuchDevice => p1::errno::NXIO,
         fs_types::ErrorCode::Overflow => p1::errno::OVERFLOW,
         fs_types::ErrorCode::NotPermitted => p1::errno::PERM,
+        fs_types::ErrorCode::Pipe => p1::errno::PIPE,
         fs_types::ErrorCode::ReadOnly => p1::errno::ROFS,
+        fs_types::ErrorCode::InvalidSeek => p1::errno::SPIPE,
+        fs_types::ErrorCode::TextFileBusy => p1::errno::TXTBSY,
         fs_types::ErrorCode::CrossDevice => p1::errno::XDEV,
-        fs_types::ErrorCode::InsufficientSpace => p1::errno::NOSPC,
-        fs_types::ErrorCode::InsufficientMemory => p1::errno::NOMEM,
-        _ => p1::errno::IO,
     }
 }
 
@@ -7481,14 +7511,20 @@ mod tests {
 
     #[test]
     fn readdir_truncates_trailing_header_so_partial_buffer_never_signals_eof_early() {
+        use helios_hal::fs::{DirCookie, DirEntry, NodeKind};
+
         let entries = [
-            fs_types::DirectoryEntry {
-                type_: fs_types::DescriptorType::RegularFile,
+            DirEntry {
+                kind: NodeKind::File,
                 name: "alpha".into(),
+                inode: 41,
+                next: DirCookie::new(1),
             },
-            fs_types::DirectoryEntry {
-                type_: fs_types::DescriptorType::RegularFile,
+            DirEntry {
+                kind: NodeKind::File,
                 name: "utf_8.py".into(),
+                inode: 99,
+                next: DirCookie::new(2),
             },
         ];
         // `"alpha"` takes 24 + 5 = 29 bytes, leaving 7 bytes (< P1_DIRENT_BYTES)
@@ -7498,6 +7534,7 @@ mod tests {
         let first = p1_fd_readdir_records(&entries, 36, 0).expect("first readdir pass");
         assert_eq!(first.len(), 36);
         assert_eq!(u64::from_le_bytes(first[0..8].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(first[8..16].try_into().unwrap()), 41);
         assert_eq!(&first[24..29], b"alpha");
         assert_eq!(&first[29..36], &2_u64.to_le_bytes()[..7]);
 
@@ -7506,7 +7543,289 @@ mod tests {
         let second = p1_fd_readdir_records(&entries, 36, 1).expect("second readdir pass");
         assert_eq!(second.len(), 32);
         assert_eq!(u64::from_le_bytes(second[0..8].try_into().unwrap()), 2);
+        assert_eq!(u64::from_le_bytes(second[8..16].try_into().unwrap()), 99);
         assert_eq!(&second[24..32], b"utf_8.py");
+    }
+
+    #[test]
+    fn readdir_reports_real_inodes_matching_stat_across_buffer_sizes_and_hard_links() {
+        use alloc::collections::BTreeMap;
+        use alloc::string::String;
+        use futures_lite::future::block_on;
+        use helios_hal::fs::FileSystemRights;
+
+        let namespace: crate::Namespace<crate::test_support::UnsupportedStorage> =
+            crate::Namespace::new(crate::MountTable::new(
+                crate::BootFs::new(crate::EmbeddedBootFs::new(&[], &[]), crate::BOOT_DEVICE),
+                1,
+            ));
+        let mounted = crate::MemoryFs::new(helios_hal::fs::DeviceId::new(0x42));
+        namespace
+            .table()
+            .mount(
+                "/mounted",
+                crate::MountedFs::Memory(mounted),
+                crate::MountGrant {
+                    rights: FileSystemRights::READ | FileSystemRights::WRITE,
+                    sharing: crate::MountSharing::Shared,
+                },
+            )
+            .expect("mounts memory fs");
+
+        let root = FsDescriptor {
+            path: "/".into(),
+            kind: FsNodeKind::Directory,
+            flags: FsDescriptorFlags::READ
+                | FsDescriptorFlags::WRITE
+                | FsDescriptorFlags::MUTATE_DIRECTORY,
+            identity: None,
+            mount: None,
+            open: None,
+        };
+        let payer = crate::StoragePayer::for_test();
+        block_on(wasi_fs::create_directory_at(
+            &namespace,
+            root.grant().expect("root grant"),
+            "work",
+            1,
+            &payer,
+        ))
+        .expect("creates /work");
+
+        let work = block_on(wasi_fs::open_at(
+            &namespace,
+            root.grant().expect("root grant"),
+            fs_types::PathFlags::empty(),
+            "work",
+            fs_types::OpenFlags::DIRECTORY,
+            FsDescriptorFlags::READ
+                | FsDescriptorFlags::WRITE
+                | FsDescriptorFlags::MUTATE_DIRECTORY,
+            1,
+            &payer,
+        ))
+        .expect("opens /work");
+
+        // Allocate and unlink earlier nodes so remaining entries have inode
+        // numbers well past their 1-based directory cookies.
+        for scratch in ["tmp-a", "tmp-b", "tmp-c", "tmp-d"] {
+            block_on(wasi_fs::open_at(
+                &namespace,
+                work.grant().expect("work grant"),
+                fs_types::PathFlags::empty(),
+                scratch,
+                fs_types::OpenFlags::CREATE,
+                FsDescriptorFlags::READ | FsDescriptorFlags::WRITE,
+                1,
+                &payer,
+            ))
+            .expect("creates scratch file");
+            block_on(wasi_fs::unlink_file_at(
+                &namespace,
+                work.grant().expect("work grant"),
+                scratch,
+                1,
+                &payer,
+            ))
+            .expect("unlinks scratch file");
+        }
+
+        block_on(wasi_fs::create_directory_at(
+            &namespace,
+            work.grant().expect("work grant"),
+            "subdir",
+            1,
+            &payer,
+        ))
+        .expect("creates subdir");
+        for name in ["alpha.txt", "beta-longer-name.rs", "gamma.bin", "zeta"] {
+            block_on(wasi_fs::open_at(
+                &namespace,
+                work.grant().expect("work grant"),
+                fs_types::PathFlags::empty(),
+                name,
+                fs_types::OpenFlags::CREATE,
+                FsDescriptorFlags::READ | FsDescriptorFlags::WRITE,
+                1,
+                &payer,
+            ))
+            .expect("creates file");
+        }
+        let link_grant = work
+            .grant()
+            .expect("work grant")
+            .alias_into(work.grant().expect("work grant"))
+            .expect("alias grant");
+        block_on(wasi_fs::link_at(
+            &namespace,
+            link_grant,
+            "alpha.txt",
+            "alpha-hardlink.txt",
+            1,
+            &payer,
+        ))
+        .expect("creates hard link");
+        block_on(wasi_fs::symlink_at(
+            &namespace,
+            work.grant().expect("work grant"),
+            "alpha.txt",
+            "link-to-alpha",
+            1,
+            &payer,
+        ))
+        .expect("creates symlink");
+
+        let entries = block_on(wasi_fs::read_directory(
+            &namespace,
+            work.grant().expect("work read grant"),
+        ))
+        .expect("reads /work");
+        assert_eq!(entries.len(), 7);
+
+        let expected_names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        let mut expected_inodes: BTreeMap<String, u64> = BTreeMap::new();
+        for entry in &entries {
+            let path_stat = block_on(wasi_fs::stat_at(
+                &namespace,
+                work.grant().expect("work read grant"),
+                fs_types::PathFlags::empty(),
+                &entry.name,
+            ))
+            .expect("path_filestat_get succeeds");
+            let path_ino = crate::object_identity(&path_stat).local();
+            assert_eq!(
+                entry.inode, path_ino,
+                "DirEntry::inode must match path_filestat_get for {}",
+                entry.name
+            );
+            if entry.kind != helios_hal::fs::NodeKind::Symlink {
+                let open_flags = if entry.kind == helios_hal::fs::NodeKind::Directory {
+                    fs_types::OpenFlags::DIRECTORY
+                } else {
+                    fs_types::OpenFlags::empty()
+                };
+                let opened = block_on(wasi_fs::open_at(
+                    &namespace,
+                    work.grant().expect("work read grant"),
+                    fs_types::PathFlags::empty(),
+                    &entry.name,
+                    open_flags,
+                    FsDescriptorFlags::READ,
+                    1,
+                    &payer,
+                ))
+                .expect("opens entry");
+                let fd_stat = block_on(wasi_fs::stat_descriptor(&namespace, &opened))
+                    .expect("fd_filestat_get succeeds");
+                assert_eq!(
+                    crate::object_identity(&fd_stat).local(),
+                    path_ino,
+                    "fd_filestat_get must match path_filestat_get for {}",
+                    entry.name
+                );
+            }
+            expected_inodes.insert(entry.name.clone(), path_ino);
+        }
+
+        // Parse the preview1 dirent stream the same way `wasi-libc` `readdir`
+        // does, across buffer sizes that land inside trailing headers, on exact
+        // header boundaries, mid-name, and past the whole listing.
+        for buf_len in [44_u32, 48, 55, 64, 72, 96, 128, 512] {
+            let mut cookie = 0_u64;
+            let mut seen: Vec<(String, u64, u64)> = Vec::new();
+            let mut passes = 0_usize;
+            loop {
+                passes += 1;
+                assert!(
+                    passes <= entries.len() + 2,
+                    "buf_len={buf_len} failed to make forward progress"
+                );
+                let records =
+                    p1_fd_readdir_records(&entries, buf_len, cookie).expect("readdir succeeds");
+                let mut offset = 0_usize;
+                while offset + P1_DIRENT_BYTES <= records.len() {
+                    let d_next =
+                        u64::from_le_bytes(records[offset..offset + 8].try_into().unwrap());
+                    let d_ino =
+                        u64::from_le_bytes(records[offset + 8..offset + 16].try_into().unwrap());
+                    let namlen =
+                        u32::from_le_bytes(records[offset + 16..offset + 20].try_into().unwrap())
+                            as usize;
+                    let name_start = offset + P1_DIRENT_BYTES;
+                    let Some(name_end) = name_start.checked_add(namlen) else {
+                        break;
+                    };
+                    if name_end > records.len() {
+                        break;
+                    }
+                    let name = core::str::from_utf8(&records[name_start..name_end])
+                        .expect("utf-8 entry name")
+                        .into();
+                    seen.push((name, d_next, d_ino));
+                    cookie = d_next;
+                    offset = name_end;
+                }
+                if records.len() < buf_len as usize {
+                    break;
+                }
+            }
+
+            let seen_names: Vec<&str> = seen.iter().map(|(name, _, _)| name.as_str()).collect();
+            assert_eq!(
+                seen_names, expected_names,
+                "buf_len={buf_len} must return every entry exactly once"
+            );
+            for (name, d_next, d_ino) in &seen {
+                assert_eq!(
+                    *d_ino, expected_inodes[name],
+                    "buf_len={buf_len}: d_ino must match stat st_ino for {name}"
+                );
+                assert_ne!(
+                    *d_ino, *d_next,
+                    "buf_len={buf_len}: d_ino must not equal the d_next cookie for {name}"
+                );
+            }
+
+            let (_, alpha_next, alpha_ino) = seen
+                .iter()
+                .find(|(name, _, _)| name == "alpha.txt")
+                .expect("alpha.txt listed");
+            let (_, link_next, link_ino) = seen
+                .iter()
+                .find(|(name, _, _)| name == "alpha-hardlink.txt")
+                .expect("alpha-hardlink.txt listed");
+            assert_eq!(
+                alpha_ino, link_ino,
+                "buf_len={buf_len}: hard links must share d_ino"
+            );
+            assert_ne!(
+                alpha_next, link_next,
+                "buf_len={buf_len}: hard links must keep distinct d_next cookies"
+            );
+        }
+
+        // A mount point listed in `/` also carries the mounted root's inode.
+        let root_entries = block_on(wasi_fs::read_directory(
+            &namespace,
+            root.grant().expect("root read grant"),
+        ))
+        .expect("reads /");
+        let mounted_entry = root_entries
+            .iter()
+            .find(|entry| entry.name == "mounted")
+            .expect("/mounted listed in /");
+        let mounted_stat = block_on(wasi_fs::stat_at(
+            &namespace,
+            root.grant().expect("root read grant"),
+            fs_types::PathFlags::empty(),
+            "mounted",
+        ))
+        .expect("stats /mounted");
+        assert_eq!(
+            mounted_entry.inode,
+            crate::object_identity(&mounted_stat).local()
+        );
+        assert_ne!(mounted_entry.inode, 0);
     }
 }
 
@@ -7819,6 +8138,316 @@ mod open_file_offset_tests {
         assert_eq!(
             p1_errno_from_fs(fs_types::ErrorCode::InsufficientMemory),
             p1::errno::NOMEM
+        );
+    }
+
+    #[test]
+    fn host_fs_linux_errnos_round_trip_through_vfs_p3_and_preview1() {
+        use crate::{HostFsError, HostFsErrorKind};
+        use helios_hal::fs::FsError;
+        use helios_hal::io::IoError;
+
+        let cases = [
+            (
+                1,
+                HostFsErrorKind::NotPermitted,
+                FsError::NotPermitted,
+                fs_types::ErrorCode::NotPermitted,
+                p1::errno::PERM,
+            ),
+            (
+                2,
+                HostFsErrorKind::NoEntry,
+                FsError::NoEntry,
+                fs_types::ErrorCode::NoEntry,
+                p1::errno::NOENT,
+            ),
+            (
+                4,
+                HostFsErrorKind::Interrupted,
+                FsError::Interrupted,
+                fs_types::ErrorCode::Interrupted,
+                p1::errno::INTR,
+            ),
+            (
+                5,
+                HostFsErrorKind::Io,
+                FsError::Io,
+                fs_types::ErrorCode::Io,
+                p1::errno::IO,
+            ),
+            (
+                6,
+                HostFsErrorKind::NoSuchDevice,
+                FsError::NoSuchDevice,
+                fs_types::ErrorCode::NoSuchDevice,
+                p1::errno::NXIO,
+            ),
+            (
+                9,
+                HostFsErrorKind::BadDescriptor,
+                FsError::BadDescriptor,
+                fs_types::ErrorCode::BadDescriptor,
+                p1::errno::BADF,
+            ),
+            (
+                12,
+                HostFsErrorKind::OutOfMemory,
+                FsError::OutOfMemory,
+                fs_types::ErrorCode::InsufficientMemory,
+                p1::errno::NOMEM,
+            ),
+            (
+                13,
+                HostFsErrorKind::Access,
+                FsError::Access,
+                fs_types::ErrorCode::Access,
+                p1::errno::ACCES,
+            ),
+            (
+                16,
+                HostFsErrorKind::Busy,
+                FsError::Busy,
+                fs_types::ErrorCode::Busy,
+                p1::errno::BUSY,
+            ),
+            (
+                17,
+                HostFsErrorKind::Exist,
+                FsError::Exists,
+                fs_types::ErrorCode::Exist,
+                p1::errno::EXIST,
+            ),
+            (
+                18,
+                HostFsErrorKind::CrossDevice,
+                FsError::CrossDevice,
+                fs_types::ErrorCode::CrossDevice,
+                p1::errno::XDEV,
+            ),
+            (
+                19,
+                HostFsErrorKind::NoDevice,
+                FsError::NoDevice,
+                fs_types::ErrorCode::NoDevice,
+                p1::errno::NODEV,
+            ),
+            (
+                20,
+                HostFsErrorKind::NotDirectory,
+                FsError::NotDirectory,
+                fs_types::ErrorCode::NotDirectory,
+                p1::errno::NOTDIR,
+            ),
+            (
+                21,
+                HostFsErrorKind::IsDirectory,
+                FsError::IsDirectory,
+                fs_types::ErrorCode::IsDirectory,
+                p1::errno::ISDIR,
+            ),
+            (
+                22,
+                HostFsErrorKind::Invalid,
+                FsError::Invalid,
+                fs_types::ErrorCode::Invalid,
+                p1::errno::INVAL,
+            ),
+            (
+                25,
+                HostFsErrorKind::NoTty,
+                FsError::NoTty,
+                fs_types::ErrorCode::NoTty,
+                p1::errno::NOTTY,
+            ),
+            (
+                26,
+                HostFsErrorKind::TextFileBusy,
+                FsError::TextFileBusy,
+                fs_types::ErrorCode::TextFileBusy,
+                p1::errno::TXTBSY,
+            ),
+            (
+                27,
+                HostFsErrorKind::FileTooLarge,
+                FsError::FileTooLarge,
+                fs_types::ErrorCode::FileTooLarge,
+                p1::errno::FBIG,
+            ),
+            (
+                28,
+                HostFsErrorKind::NoSpace,
+                FsError::NoSpace,
+                fs_types::ErrorCode::InsufficientSpace,
+                p1::errno::NOSPC,
+            ),
+            (
+                29,
+                HostFsErrorKind::InvalidSeek,
+                FsError::InvalidSeek,
+                fs_types::ErrorCode::InvalidSeek,
+                p1::errno::SPIPE,
+            ),
+            (
+                30,
+                HostFsErrorKind::ReadOnly,
+                FsError::ReadOnly,
+                fs_types::ErrorCode::ReadOnly,
+                p1::errno::ROFS,
+            ),
+            (
+                31,
+                HostFsErrorKind::TooManyLinks,
+                FsError::TooManyLinks,
+                fs_types::ErrorCode::TooManyLinks,
+                p1::errno::MLINK,
+            ),
+            (
+                32,
+                HostFsErrorKind::Pipe,
+                FsError::Pipe,
+                fs_types::ErrorCode::Pipe,
+                p1::errno::PIPE,
+            ),
+            (
+                35,
+                HostFsErrorKind::Deadlock,
+                FsError::Deadlock,
+                fs_types::ErrorCode::Deadlock,
+                p1::errno::DEADLK,
+            ),
+            (
+                36,
+                HostFsErrorKind::NameTooLong,
+                FsError::NameTooLong,
+                fs_types::ErrorCode::NameTooLong,
+                p1::errno::NAMETOOLONG,
+            ),
+            (
+                37,
+                HostFsErrorKind::NoLock,
+                FsError::NoLock,
+                fs_types::ErrorCode::NoLock,
+                p1::errno::NOLCK,
+            ),
+            (
+                38,
+                HostFsErrorKind::Unsupported,
+                FsError::Unsupported,
+                fs_types::ErrorCode::Unsupported,
+                p1::errno::NOTSUP,
+            ),
+            (
+                39,
+                HostFsErrorKind::NotEmpty,
+                FsError::NotEmpty,
+                fs_types::ErrorCode::NotEmpty,
+                p1::errno::NOTEMPTY,
+            ),
+            (
+                40,
+                HostFsErrorKind::Loop,
+                FsError::Loop,
+                fs_types::ErrorCode::Loop,
+                p1::errno::LOOP,
+            ),
+            (
+                75,
+                HostFsErrorKind::Overflow,
+                FsError::Overflow,
+                fs_types::ErrorCode::Overflow,
+                p1::errno::OVERFLOW,
+            ),
+            (
+                84,
+                HostFsErrorKind::IllegalByteSequence,
+                FsError::IllegalByteSequence,
+                fs_types::ErrorCode::IllegalByteSequence,
+                p1::errno::ILSEQ,
+            ),
+            (
+                90,
+                HostFsErrorKind::MessageSize,
+                FsError::MessageSize,
+                fs_types::ErrorCode::MessageSize,
+                p1::errno::MSGSIZE,
+            ),
+            (
+                95,
+                HostFsErrorKind::Unsupported,
+                FsError::Unsupported,
+                fs_types::ErrorCode::Unsupported,
+                p1::errno::NOTSUP,
+            ),
+            (
+                114,
+                HostFsErrorKind::Already,
+                FsError::Already,
+                fs_types::ErrorCode::Already,
+                p1::errno::ALREADY,
+            ),
+            (
+                115,
+                HostFsErrorKind::InProgress,
+                FsError::InProgress,
+                fs_types::ErrorCode::InProgress,
+                p1::errno::INPROGRESS,
+            ),
+            (
+                116,
+                HostFsErrorKind::Stale,
+                FsError::Stale,
+                fs_types::ErrorCode::NoEntry,
+                p1::errno::NOENT,
+            ),
+            (
+                122,
+                HostFsErrorKind::Quota,
+                FsError::Quota,
+                fs_types::ErrorCode::Quota,
+                p1::errno::DQUOT,
+            ),
+            (
+                131,
+                HostFsErrorKind::NotRecoverable,
+                FsError::NotRecoverable,
+                fs_types::ErrorCode::NotRecoverable,
+                p1::errno::NOTRECOVERABLE,
+            ),
+            (
+                999,
+                HostFsErrorKind::Io,
+                FsError::Io,
+                fs_types::ErrorCode::Io,
+                p1::errno::IO,
+            ),
+        ];
+
+        for (errno, expected_kind, expected_fs, expected_p3, expected_p1) in cases {
+            let host = HostFsError::Server(errno);
+            assert_eq!(host.kind(), expected_kind, "linux errno {errno}");
+            let vfs = crate::vfs::fs_error_from_host(host);
+            assert_eq!(vfs, expected_fs, "linux errno {errno}");
+            let p3 = wasi_fs::fs_error_code(vfs);
+            assert_eq!(
+                core::mem::discriminant(&p3),
+                core::mem::discriminant(&expected_p3),
+                "linux errno {errno}: got {p3:?}, expected {expected_p3:?}"
+            );
+            assert_eq!(p1_errno_from_fs(p3), expected_p1, "linux errno {errno}");
+        }
+
+        assert_eq!(
+            HostFsError::Transport(IoError::PermissionDenied).kind(),
+            HostFsErrorKind::NotPermitted
+        );
+        assert_eq!(
+            HostFsError::Transport(IoError::ReadOnly).kind(),
+            HostFsErrorKind::ReadOnly
+        );
+        assert_eq!(
+            HostFsError::Utf8.kind(),
+            HostFsErrorKind::IllegalByteSequence
         );
     }
 }

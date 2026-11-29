@@ -130,7 +130,10 @@ where
 
     let kernel_telemetry = (scope == Some(AuthorityScope::Machine)
         && prefixes.may_match_subtree("/kernel"))
-    .then(|| data.runtime_state.kernel_telemetry_snapshot(ticks));
+    .then(|| {
+        data.runtime_state
+            .kernel_telemetry_snapshot_for_prefixes(ticks, prefixes)
+    });
 
     let residency = crate::memory::GuestResidency::installed();
 
@@ -565,6 +568,84 @@ mod tests {
                 .entries
                 .iter()
                 .all(|e| e.path.starts_with("/components/plugins/"))
+        );
+    }
+
+    #[test]
+    fn host_inspect_snapshot_reports_executor_processor_busy_without_unrelated_prefix_drift() {
+        let _serialized = crate::exec::executor_test_guard();
+        crate::test_processor_identity::set(helios_hal::cpu::ProcessorId::new(0));
+        let cpu = crate::test_support::ManualClockCpu::new();
+        let executor = crate::Executor::new(
+            helios_hal::watchdog::ProgressCounter::new(),
+            crate::test_support::single_node_pool(1),
+            helios_hal::cpu::ProcessorId::new(0),
+        );
+        let timer = executor.timer(cpu.clone());
+        let spawner = executor.spawner(cpu.clone());
+
+        let mut auth = ProcessAuthority::empty();
+        auth.grant_inspect_read(AuthorityScope::Machine);
+        let mut store = store_data_authorized(auth, |_| {});
+
+        // Establish the sampler's baseline before running the measured workload.
+        let _baseline = store
+            .snapshot(
+                inspect_wit::Query {
+                    prefixes: vec![String::from("/kernel/processors/")],
+                },
+                0,
+            )
+            .unwrap()
+            .unwrap();
+
+        spawner.spawn_local_detached({
+            let cpu = cpu.clone();
+            async move {
+                cpu.advance(10_000);
+            }
+        });
+        assert_eq!(
+            executor
+                .run_until_stalled_with_stats(&timer)
+                .local_runnable_count(),
+            1
+        );
+
+        // Querying an unrelated `/kernel/*` subtree must not advance the
+        // processor busy sampling window.
+        let _mem = store
+            .snapshot(
+                inspect_wit::Query {
+                    prefixes: vec![String::from("/kernel/memory/")],
+                },
+                0,
+            )
+            .unwrap()
+            .unwrap();
+
+        let snap = store
+            .snapshot(
+                inspect_wit::Query {
+                    prefixes: vec![String::from("/kernel/processors/")],
+                },
+                0,
+            )
+            .unwrap()
+            .unwrap();
+        let busy = snap
+            .entries
+            .iter()
+            .find_map(|entry| {
+                (entry.path == "/kernel/processors/0/busy-permille").then_some(match entry.value {
+                    inspect_wit::Value::Unsigned64(value) => value,
+                    _ => panic!("busy-permille must be unsigned64"),
+                })
+            })
+            .expect("/kernel/processors/0/busy-permille must be published");
+        assert!(
+            busy > 0 && busy <= 1_000,
+            "unexpected busy-permille: {busy}"
         );
     }
 }

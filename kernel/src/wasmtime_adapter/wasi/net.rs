@@ -154,10 +154,7 @@ impl AcceptedConnection {
         local_address: WasiTcpSocketAddress,
         accepted: crate::TcpAccepted<Stream>,
     ) -> Self {
-        let remote_address = match accepted.address {
-            crate::NetworkIpAddress::Ipv4(address) => WasiTcpIpAddress::Ipv4(address),
-            crate::NetworkIpAddress::Ipv6(address) => WasiTcpIpAddress::Ipv6(address),
-        };
+        let remote_address = WasiTcpIpAddress::from_network_address(accepted.address);
         assert_eq!(
             remote_address.family(),
             family,
@@ -238,6 +235,17 @@ fn in_flight(marker: &mut Option<InFlight>) -> bool {
     marker.as_mut().is_some_and(InFlight::is_live)
 }
 
+/// The lifecycle state of a `wasi:sockets` TCP socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TcpSocketState {
+    Unbound,
+    Bound,
+    Connecting,
+    Connected,
+    Listening,
+    Closed,
+}
+
 /// A `wasi:sockets` TCP socket.
 ///
 /// # Ownership and concurrency
@@ -269,7 +277,10 @@ pub struct TcpSocket {
     /// A `listen`'s answer, which the socket takes in on arrival; the
     /// listen stream, which has its own copy of the answer, reports a
     /// failure.
-    pub(super) pending_listen: Option<TcpAnswer<Arc<OwnedTcpListener>>>,
+    pub(super) pending_listen: Option<PendingListen>,
+    /// Set after a failed `connect` or `listen`, transitioning the
+    /// socket to the terminal `closed` state.
+    pub(super) closed: bool,
     pub(super) listen_backlog: u16,
     pub(super) keep_alive_enabled: bool,
     pub(super) keep_alive_idle_time: u64,
@@ -280,11 +291,18 @@ pub struct TcpSocket {
     pub(super) send_buffer_size: u64,
 }
 
+/// What a completed p3 `connect` hands back to [`TcpSocket::finish_p3_connect`].
+pub(super) struct ConnectedTcp {
+    connection: TcpConnection,
+    local_address: WasiTcpSocketAddress,
+}
+
 /// A p3 `connect` the socket admitted, carried across the await that
 /// runs it.
 pub(super) struct P3Connect {
     guard: InFlightGuard,
     retire: SocketRetirementSender,
+    family: WasiTcpSocketFamily,
     local_port: u16,
     hop_limit: u8,
 }
@@ -298,15 +316,16 @@ impl P3Connect {
         remote_address: WasiTcpSocketAddress,
     ) -> (
         InFlightGuard,
-        core::result::Result<TcpConnection, socket_types::ErrorCode>,
+        core::result::Result<ConnectedTcp, socket_types::ErrorCode>,
     ) {
         let Self {
             guard,
             retire,
+            family,
             local_port,
             hop_limit,
         } = self;
-        let outcome = service
+        let outcome = match service
             .tcp_connect_address(
                 remote_address.address.network_address(),
                 remote_address.port,
@@ -315,56 +334,73 @@ impl P3Connect {
                 u64::MAX,
             )
             .await
-            .map(|stream| TcpConnection::new(retire, stream.into_raw()))
-            .map_err(map_p3_tcp_error);
+        {
+            Ok(stream) => {
+                // Own the stream immediately so any failure below retires it.
+                let connection = TcpConnection::new(retire, stream.into_raw());
+                match service.tcp_local_endpoint(stream) {
+                    Ok(Some((address, port))) => {
+                        let address = WasiTcpIpAddress::from_network_address(address);
+                        if address.family() == family {
+                            Ok(ConnectedTcp {
+                                connection,
+                                local_address: WasiTcpSocketAddress { address, port },
+                            })
+                        } else {
+                            debug_assert!(
+                                false,
+                                "tcp connect returned a local endpoint for the wrong socket family"
+                            );
+                            tracing::error!(
+                                target: "helios_kernel::program",
+                                "tcp connect returned a local endpoint for the wrong socket family"
+                            );
+                            Err(socket_types::ErrorCode::Other(None))
+                        }
+                    }
+                    Ok(None) => {
+                        debug_assert!(false, "connected tcp stream has no local endpoint");
+                        tracing::error!(
+                            target: "helios_kernel::program",
+                            "connected tcp stream has no local endpoint"
+                        );
+                        Err(socket_types::ErrorCode::Other(None))
+                    }
+                    Err(error) => Err(map_p3_tcp_error(error)),
+                }
+            }
+            Err(error) => Err(map_p3_tcp_error(error)),
+        };
         (guard, outcome)
+    }
+
+    #[cfg(test)]
+    pub(super) fn into_guard(self) -> InFlightGuard {
+        self.guard
     }
 }
 
-/// Runs one accept on a detached task and answers through the returned
-/// receiver.
+/// One accept on a listener, as a future the listen stream producer owns
+/// by value.
 ///
-/// The task holds the listener, so the listener stays open until the
-/// accept has answered, and it builds the [`AcceptedConnection`]
-/// itself: the answer owns its stream whether the receiver adopts it
-/// or has gone (#225).
-///
-/// The service comes from the host call that starts the accept, not
-/// from the socket: a socket resource holds none. The task therefore
-/// carries a clone of the concrete service and calls it directly, with
-/// no erased handle anywhere on the path.
-pub(super) fn spawn_accept<CpuImpl, Net>(
-    spawner: &crate::InstanceSpawner<CpuImpl>,
+/// Owning the accept future inside [`TcpListenStreamProducer`] ties its
+/// lifetime directly to the listen stream: cancelling the read (`finish`),
+/// dropping the stream, or tearing down the store drops this future
+/// synchronously, cancelling `tcp_accept` and releasing its
+/// [`OwnedTcpListener`] reference immediately. The answer still builds
+/// [`AcceptedConnection`] as soon as `tcp_accept` succeeds so a stream
+/// returned just before drop is retired rather than leaked (#225).
+pub(super) async fn accept_socket<Net: ComponentHostNetwork>(
     service: Net,
     retire: SocketRetirementSender,
     listener: Arc<OwnedTcpListener>,
     family: WasiTcpSocketFamily,
     local_address: WasiTcpSocketAddress,
-) -> core::result::Result<TcpAnswer<AcceptedConnection>, crate::TaskCapacityError>
-where
-    CpuImpl: Cpu + Clone,
-    Net: ComponentHostNetwork,
-{
-    let (answer, receiver) = oneshot::channel();
-    let spawned = spawner.try_spawn_detached(async move {
-        let accepted = service
-            .tcp_accept(NetworkHandle::from_raw(listener.raw()), u64::MAX)
-            .await
-            .map(|accepted| AcceptedConnection::new(retire, family, local_address, accepted));
-        // A receiver that has gone drops the connection, which retires
-        // it.
-        let _ = answer.send(accepted);
-        drop(listener);
-    });
-    if let Err(error) = spawned {
-        tracing::warn!(
-            target: "helios_kernel::program",
-            %error,
-            "refused a tcp accept task: the executor's instance share is full"
-        );
-        return Err(error);
-    }
-    Ok(receiver)
+) -> core::result::Result<AcceptedConnection, crate::TcpError> {
+    service
+        .tcp_accept(NetworkHandle::from_raw(listener.raw()), u64::MAX)
+        .await
+        .map(|accepted| AcceptedConnection::new(retire, family, local_address, accepted))
 }
 
 /// What a listen task opens a listener with.
@@ -375,22 +411,58 @@ pub(super) struct ListenRequest {
     pub(super) hop_limit: u8,
 }
 
-/// Opens a listener on a detached task and answers through the
-/// returned receiver, and through `stream` as well: the listen stream
-/// waits for the same listener.
+/// One side's end of a pending `listen` task.
+///
+/// Both the socket and its listen stream hold a handle sharing the
+/// `JoinHandle<()>`: dropping both before `tcp_listen` completes cancels
+/// the task immediately instead of leaving a detached task running.
+pub(super) struct PendingListen {
+    answer: TcpAnswer<Arc<OwnedTcpListener>>,
+    _task: Option<Arc<crate::JoinHandle<()>>>,
+}
+
+impl PendingListen {
+    pub(super) fn new(
+        answer: TcpAnswer<Arc<OwnedTcpListener>>,
+        task: Arc<crate::JoinHandle<()>>,
+    ) -> Self {
+        Self {
+            answer,
+            _task: Some(task),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_answer(answer: TcpAnswer<Arc<OwnedTcpListener>>) -> Self {
+        Self {
+            answer,
+            _task: None,
+        }
+    }
+
+    pub(super) fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<core::result::Result<Arc<OwnedTcpListener>, crate::TcpError>> {
+        poll_answer(&mut self.answer, cx, "listen")
+    }
+}
+
+/// Opens a listener on a cancellable task and answers both the socket
+/// and its listen stream.
 pub(super) fn spawn_listen<CpuImpl, Net>(
     spawner: &crate::InstanceSpawner<CpuImpl>,
     service: Net,
     retire: SocketRetirementSender,
     request: ListenRequest,
-    stream: oneshot::Sender<core::result::Result<Arc<OwnedTcpListener>, crate::TcpError>>,
-) -> core::result::Result<TcpAnswer<Arc<OwnedTcpListener>>, crate::TaskCapacityError>
+) -> core::result::Result<(PendingListen, PendingListen), crate::TaskCapacityError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
 {
-    let (answer, receiver) = oneshot::channel();
-    let spawned = spawner.try_spawn_detached(async move {
+    let (socket_tx, socket_rx) = oneshot::channel();
+    let (stream_tx, stream_rx) = oneshot::channel();
+    let task = match spawner.try_spawn(async move {
         let result = service
             .tcp_listen(
                 request.local_address.address.network_address(),
@@ -408,18 +480,23 @@ where
                     },
                 ))
             });
-        let _ = stream.send(result.clone());
-        let _ = answer.send(result);
-    });
-    if let Err(error) = spawned {
-        tracing::warn!(
-            target: "helios_kernel::program",
-            %error,
-            "refused a tcp listen task: the executor's instance share is full"
-        );
-        return Err(error);
-    }
-    Ok(receiver)
+        let _ = stream_tx.send(result.clone());
+        let _ = socket_tx.send(result);
+    }) {
+        Ok(task) => Arc::new(task),
+        Err(error) => {
+            tracing::warn!(
+                target: "helios_kernel::program",
+                %error,
+                "refused a tcp listen task: the executor's instance share is full"
+            );
+            return Err(error);
+        }
+    };
+    Ok((
+        PendingListen::new(socket_rx, task.clone()),
+        PendingListen::new(stream_rx, task),
+    ))
 }
 
 /// One read on a connection, as a future the producer can own by
@@ -486,6 +563,7 @@ pin_project! {
     {
         pub(super) connection: Option<Arc<TcpConnection>>,
         pub(super) service: Net,
+        pub(super) retirement: crate::SocketRetirementQueue,
         pub(super) start: fn(Option<Arc<TcpConnection>>, Net, u32) -> Fut,
         #[pin]
         pub(super) pending: Option<Fut>,
@@ -498,7 +576,11 @@ pin_project! {
         Net: ComponentHostNetwork,
     {
         fn drop(this: Pin<&mut Self>) {
-            complete_socket_transfer(this.project().completion, Ok(()));
+            let mut this = this.project();
+            this.pending.set(None);
+            *this.connection = None;
+            complete_socket_transfer(this.completion, Ok(()));
+            crate::retire_queued_handles(this.retirement, this.service);
         }
     }
 }
@@ -512,6 +594,7 @@ pin_project! {
     {
         pub(super) connection: Option<Arc<TcpConnection>>,
         pub(super) service: Net,
+        pub(super) retirement: crate::SocketRetirementQueue,
         pub(super) start: fn(Option<Arc<TcpConnection>>, Net, Bytes) -> Fut,
         #[pin]
         pub(super) pending: Option<Fut>,
@@ -524,7 +607,11 @@ pin_project! {
         Net: ComponentHostNetwork,
     {
         fn drop(this: Pin<&mut Self>) {
-            complete_socket_transfer(this.project().completion, Ok(()));
+            let mut this = this.project();
+            this.pending.set(None);
+            *this.connection = None;
+            complete_socket_transfer(this.completion, Ok(()));
+            crate::retire_queued_handles(this.retirement, this.service);
         }
     }
 }
@@ -541,43 +628,78 @@ fn complete_socket_transfer(
     }
 }
 
-/// The p3 `listen` stream.
-///
-/// # Ownership and concurrency
-///
-/// The stream holds no socket. It waits for the listener on its own
-/// copy of the listen task's answer, shares the [`OwnedTcpListener`]
-/// with the socket once it has arrived, and keeps each accept's answer
-/// itself, so it goes on accepting after the guest dropped the socket
-/// resource, and its accept dies with it when the guest drops the
-/// stream. Everything it reads from the socket was copied when the
-/// listen began; the socket cannot be rebound while it listens.
-pub(super) struct TcpListenStreamProducer<T, CpuImpl, Net, StorageImpl, VsockImpl>
-where
-    CpuImpl: Cpu + Clone,
-    Net: ComponentHostNetwork,
-    StorageImpl: crate::Storage,
-    VsockImpl: crate::ComponentVsockService,
-{
-    /// The service every accept this stream starts runs on, taken from
-    /// the store when the listen began.
-    pub(super) service: Net,
-    pub(super) get_store_data:
-        for<'a> fn(&'a mut T) -> &'a mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
-    pub(super) spawner: crate::InstanceSpawner<CpuImpl>,
-    /// Where the accepted sockets' handles go when they die.
-    pub(super) retire: SocketRetirementSender,
-    pub(super) family: WasiTcpSocketFamily,
-    /// The socket's own address when the listen began, if it was bound.
-    pub(super) bound_address: Option<WasiTcpSocketAddress>,
-    pub(super) listen: P3ListenState,
-    pub(super) accept: Option<TcpAnswer<AcceptedConnection>>,
+pin_project! {
+    /// The p3 `listen` stream.
+    ///
+    /// # Ownership and concurrency
+    ///
+    /// The stream holds no socket. It waits for the listener on its own
+    /// copy of the listen task's answer, shares the [`OwnedTcpListener`]
+    /// with the socket once it has arrived, and owns its in-flight accept
+    /// future directly by value, so it goes on accepting after the guest
+    /// dropped the socket resource, and dropping the stream — or tearing
+    /// down the store — cancels any pending accept and retires the listener
+    /// immediately if this stream held the last reference. Everything it
+    /// reads from the socket was copied when the listen began; the socket
+    /// cannot be rebound while it listens.
+    pub(super) struct TcpListenStreamProducer<T, CpuImpl, Net, StorageImpl, VsockImpl, Fut>
+    where
+        CpuImpl: Cpu,
+        CpuImpl: Clone,
+        Net: ComponentHostNetwork,
+        StorageImpl: crate::Storage,
+        VsockImpl: crate::ComponentVsockService,
+    {
+        // The service every accept this stream starts runs on, taken from
+        // the store when the listen began.
+        pub(super) service: Net,
+        pub(super) get_store_data:
+            for<'a> fn(&'a mut T) -> &'a mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
+        // The store's retirement queue (with runtime fallback), drained on
+        // drop so dropping the last listener handle retires it immediately.
+        pub(super) retirement: crate::SocketRetirementQueue,
+        // Where the accepted sockets' handles go when they die.
+        pub(super) retire: SocketRetirementSender,
+        pub(super) family: WasiTcpSocketFamily,
+        // The socket's own address when the listen began, if it was bound.
+        pub(super) bound_address: Option<WasiTcpSocketAddress>,
+        pub(super) listen: P3ListenState,
+        pub(super) start: fn(
+            Net,
+            SocketRetirementSender,
+            Arc<OwnedTcpListener>,
+            WasiTcpSocketFamily,
+            WasiTcpSocketAddress,
+        ) -> Fut,
+        #[pin]
+        pub(super) accept: Option<Fut>,
+    }
+
+    impl<T, CpuImpl, Net, StorageImpl, VsockImpl, Fut> PinnedDrop
+        for TcpListenStreamProducer<T, CpuImpl, Net, StorageImpl, VsockImpl, Fut>
+    where
+        CpuImpl: Cpu,
+        CpuImpl: Clone,
+        Net: ComponentHostNetwork,
+        StorageImpl: crate::Storage,
+        VsockImpl: crate::ComponentVsockService,
+    {
+        fn drop(this: Pin<&mut Self>) {
+            let mut this = this.project();
+            // Drop any in-flight accept future before releasing the stream's
+            // own listener handle so its `Arc<OwnedTcpListener>` is gone when
+            // we retire queued handles.
+            this.accept.set(None);
+            *this.listen = P3ListenState::Failed;
+            crate::retire_queued_handles(this.retirement, this.service);
+        }
+    }
 }
 
 /// Where a p3 listen stream's listener is.
 pub(super) enum P3ListenState {
     /// The listen task has not answered.
-    Opening(TcpAnswer<Arc<OwnedTcpListener>>),
+    Opening(PendingListen),
     Listening {
         listener: Arc<OwnedTcpListener>,
         /// The address every accepted socket reports as its own.
@@ -587,24 +709,11 @@ pub(super) enum P3ListenState {
     Failed,
 }
 
-impl<T, CpuImpl, Net, StorageImpl, VsockImpl> Unpin
-    for TcpListenStreamProducer<T, CpuImpl, Net, StorageImpl, VsockImpl>
-where
-    CpuImpl: Cpu + Clone,
-    Net: ComponentHostNetwork,
-    StorageImpl: crate::Storage,
-    VsockImpl: crate::ComponentVsockService,
-{
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum P3TcpListenStreamOperation {
     Listen,
     Accept,
     InvalidState,
-    /// The executor had no task left for this instance to run the
-    /// accept on.
-    TaskCapacity,
 }
 
 #[derive(Clone, Debug, Error)]
@@ -643,6 +752,13 @@ impl WasiTcpSocketFamily {
 }
 
 impl WasiTcpIpAddress {
+    pub(super) const fn from_network_address(address: crate::NetworkIpAddress) -> Self {
+        match address {
+            crate::NetworkIpAddress::Ipv4(address) => Self::Ipv4(address),
+            crate::NetworkIpAddress::Ipv6(address) => Self::Ipv6(address),
+        }
+    }
+
     pub(super) const fn family(self) -> WasiTcpSocketFamily {
         match self {
             Self::Ipv4(_) => WasiTcpSocketFamily::Ipv4,
@@ -658,6 +774,35 @@ impl WasiTcpIpAddress {
     }
 }
 
+pub(super) fn validate_tcp_local_address<Net: ComponentHostNetwork>(
+    family: WasiTcpSocketFamily,
+    service: &Net,
+    local_address: WasiTcpSocketAddress,
+) -> core::result::Result<(), socket_types::ErrorCode> {
+    if local_address.address.family() != family {
+        return Err(socket_types::ErrorCode::NotSupported);
+    }
+    match local_address.address {
+        WasiTcpIpAddress::Ipv4(address) => {
+            let addr = core::net::Ipv4Addr::from(address.octets());
+            if addr.is_multicast() || addr.is_broadcast() {
+                return Err(socket_types::ErrorCode::InvalidArgument);
+            }
+        }
+        WasiTcpIpAddress::Ipv6(address) => {
+            let addr = core::net::Ipv6Addr::from(address.octets());
+            if addr.is_multicast() || addr.to_ipv4_mapped().is_some() {
+                return Err(socket_types::ErrorCode::InvalidArgument);
+            }
+        }
+    }
+    let network_address = local_address.address.network_address();
+    if !network_address.is_unspecified() && !service.owns_ip_address(network_address) {
+        return Err(socket_types::ErrorCode::AddressNotBindable);
+    }
+    Ok(())
+}
+
 impl TcpSocket {
     pub(super) fn new(retire: SocketRetirementSender, family: WasiTcpSocketFamily) -> Self {
         Self {
@@ -669,6 +814,7 @@ impl TcpSocket {
             remote_address: None,
             p3_connect: None,
             pending_listen: None,
+            closed: false,
             listen_backlog: DEFAULT_WASI_TCP_LISTEN_BACKLOG,
             keep_alive_enabled: false,
             keep_alive_idle_time: DEFAULT_WASI_TCP_KEEP_ALIVE_IDLE_NANOS,
@@ -700,25 +846,45 @@ impl TcpSocket {
     /// A receiver that answered leaves its slot, so the answer is taken
     /// in exactly once.
     pub(super) fn settle(&mut self) {
-        if let Some(answer) = &mut self.pending_listen
-            && let Poll::Ready(answer) =
-                poll_answer(answer, &mut Context::from_waker(Waker::noop()), "listen")
+        if let Some(pending) = &mut self.pending_listen
+            && let Poll::Ready(answer) = pending.poll(&mut Context::from_waker(Waker::noop()))
         {
             self.pending_listen = None;
-            if let Ok(listener) = answer {
-                self.adopt_listener(listener);
+            match answer {
+                Ok(listener) => self.adopt_listener(listener),
+                Err(_) => self.closed = true,
             }
         }
     }
 
     /// Makes a listener that opened this socket's own.
     pub(super) fn adopt_listener(&mut self, listener: Arc<OwnedTcpListener>) {
+        let address = self
+            .local_address
+            .map_or_else(|| self.family.unspecified_address(), |bound| bound.address);
         let local_address = WasiTcpSocketAddress {
-            address: self.family.unspecified_address(),
+            address,
             port: listener.local_port,
         };
         self.listener = Some(listener);
-        self.local_address.get_or_insert(local_address);
+        self.local_address = Some(local_address);
+    }
+
+    fn state(&mut self) -> TcpSocketState {
+        self.settle();
+        if self.closed {
+            TcpSocketState::Closed
+        } else if self.connection.is_some() {
+            TcpSocketState::Connected
+        } else if self.listener.is_some() || self.pending_listen.is_some() {
+            TcpSocketState::Listening
+        } else if in_flight(&mut self.p3_connect) {
+            TcpSocketState::Connecting
+        } else if self.local_address.is_some() {
+            TcpSocketState::Bound
+        } else {
+            TcpSocketState::Unbound
+        }
     }
 
     pub(super) fn family(&self) -> WasiTcpSocketFamily {
@@ -735,7 +901,9 @@ impl TcpSocket {
     pub(super) fn remote_address(
         &mut self,
     ) -> core::result::Result<WasiTcpSocketAddress, socket_types::ErrorCode> {
-        self.settle();
+        if self.state() != TcpSocketState::Connected {
+            return Err(socket_types::ErrorCode::InvalidState);
+        }
         self.remote_address
             .ok_or(socket_types::ErrorCode::InvalidState)
     }
@@ -743,26 +911,34 @@ impl TcpSocket {
     pub(super) fn local_address(
         &mut self,
     ) -> core::result::Result<WasiTcpSocketAddress, socket_types::ErrorCode> {
-        self.settle();
-        self.local_address
-            .ok_or(socket_types::ErrorCode::InvalidState)
+        match self.state() {
+            TcpSocketState::Unbound | TcpSocketState::Closed => {
+                Err(socket_types::ErrorCode::InvalidState)
+            }
+            TcpSocketState::Bound
+            | TcpSocketState::Connecting
+            | TcpSocketState::Connected
+            | TcpSocketState::Listening => self
+                .local_address
+                .ok_or(socket_types::ErrorCode::InvalidState),
+        }
     }
 
-    pub(super) fn bind_local(
+    pub(super) fn bind_local<Net: ComponentHostNetwork>(
         &mut self,
+        service: &Net,
         local_address: WasiTcpSocketAddress,
     ) -> core::result::Result<(), socket_types::ErrorCode> {
-        self.settle();
-        if self.connection.is_some() || self.listener.is_some() || self.pending_listen.is_some() {
+        if self.state() != TcpSocketState::Unbound {
             return Err(socket_types::ErrorCode::InvalidState);
         }
+        validate_tcp_local_address(self.family, service, local_address)?;
         self.local_address = Some(local_address);
         Ok(())
     }
 
     pub(super) fn is_listening(&mut self) -> bool {
-        self.settle();
-        self.listener.is_some()
+        self.state() == TcpSocketState::Listening
     }
 
     #[cfg(test)]
@@ -778,18 +954,24 @@ impl TcpSocket {
         if backlog == 0 {
             return Err(socket_types::ErrorCode::InvalidArgument);
         }
-        self.settle();
-        if self.connection.is_some() || self.listener.is_some() || self.pending_listen.is_some() {
-            return Err(socket_types::ErrorCode::InvalidState);
+        match self.state() {
+            TcpSocketState::Unbound | TcpSocketState::Bound => {
+                self.listen_backlog = backlog;
+                Ok(())
+            }
+            TcpSocketState::Connecting
+            | TcpSocketState::Connected
+            | TcpSocketState::Listening
+            | TcpSocketState::Closed => Err(socket_types::ErrorCode::InvalidState),
         }
-        self.listen_backlog = backlog;
-        Ok(())
     }
 
     /// Whether a `listen` may begin.
     pub(super) fn may_listen(&mut self) -> bool {
-        self.settle();
-        !(self.connection.is_some() || self.listener.is_some() || self.pending_listen.is_some())
+        matches!(
+            self.state(),
+            TcpSocketState::Unbound | TcpSocketState::Bound
+        )
     }
 
     /// What a listen on this socket opens its listener with: the bound
@@ -946,24 +1128,25 @@ impl TcpSocket {
 
     /// Admits a p3 `connect`, which then runs with the socket released.
     ///
-    /// A second `connect` while one is still running answers
-    /// `invalid-state`, which `wasi:sockets` documents for "The socket
-    /// is already in the `connecting` state. (EALREADY)". Before the
-    /// socket kept a mark of the running connect, the second one went
-    /// ahead and the later of the two to finish overwrote the other's
-    /// stream.
+    /// A `connect` is admitted only from `unbound` or `bound`; calling
+    /// it while connecting, connected, listening or closed answers
+    /// `invalid-state`, matching `wasi:sockets`.
     pub(super) fn start_p3_connect(
         &mut self,
     ) -> core::result::Result<P3Connect, socket_types::ErrorCode> {
-        self.settle();
-        if self.connection.is_some() || in_flight(&mut self.p3_connect) {
-            return Err(socket_types::ErrorCode::InvalidState);
+        match self.state() {
+            TcpSocketState::Unbound | TcpSocketState::Bound => {}
+            TcpSocketState::Connecting
+            | TcpSocketState::Connected
+            | TcpSocketState::Listening
+            | TcpSocketState::Closed => return Err(socket_types::ErrorCode::InvalidState),
         }
         let (marker, guard) = InFlight::start();
         self.p3_connect = Some(marker);
         Ok(P3Connect {
             guard,
             retire: self.retire.clone(),
+            family: self.family,
             local_port: self.local_address.map_or(0, |address| address.port),
             hop_limit: self.hop_limit,
         })
@@ -974,16 +1157,25 @@ impl TcpSocket {
     ///
     /// The admission's mark is this call's own: no other connect is
     /// admitted while it lives, and a cancelled connect never gets
-    /// here.
+    /// here. A failed connect transitions the socket to `closed`, as
+    /// `wasi:sockets` requires.
     pub(super) fn finish_p3_connect(
         &mut self,
         guard: InFlightGuard,
         remote_address: WasiTcpSocketAddress,
-        outcome: core::result::Result<TcpConnection, socket_types::ErrorCode>,
+        outcome: core::result::Result<ConnectedTcp, socket_types::ErrorCode>,
     ) -> core::result::Result<(), socket_types::ErrorCode> {
         drop(guard);
         self.p3_connect = None;
-        self.connection = Some(Arc::new(outcome?));
+        let connected = match outcome {
+            Ok(connected) => connected,
+            Err(error) => {
+                self.closed = true;
+                return Err(error);
+            }
+        };
+        self.connection = Some(Arc::new(connected.connection));
+        self.local_address = Some(connected.local_address);
         self.remote_address = Some(remote_address);
         Ok(())
     }
@@ -1006,36 +1198,42 @@ impl TcpSocket {
     }
 }
 
-impl<T, CpuImpl, Net, StorageImpl, VsockImpl>
-    TcpListenStreamProducer<T, CpuImpl, Net, StorageImpl, VsockImpl>
+/// The p3 `listen` stream for one socket, with the accept future's type
+/// inferred here and carried by the producer.
+pub(super) fn tcp_listen_producer<T, CpuImpl, Net, StorageImpl, VsockImpl>(
+    socket: &TcpSocket,
+    listen: PendingListen,
+    service: Net,
+    get_store_data: for<'a> fn(
+        &'a mut T,
+    ) -> &'a mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
+    retirement: crate::SocketRetirementQueue,
+) -> TcpListenStreamProducer<
+    T,
+    CpuImpl,
+    Net,
+    StorageImpl,
+    VsockImpl,
+    impl core::future::Future<Output = core::result::Result<AcceptedConnection, crate::TcpError>>
+    + Send
+    + use<T, CpuImpl, Net, StorageImpl, VsockImpl>,
+>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
     VsockImpl: crate::ComponentVsockService,
 {
-    /// A listen stream on `socket`, waiting on `listen` for the
-    /// listener the listen task opens.
-    pub(super) fn new(
-        socket: &TcpSocket,
-        listen: TcpAnswer<Arc<OwnedTcpListener>>,
-        service: Net,
-        get_store_data: for<'a> fn(
-            &'a mut T,
-        )
-            -> &'a mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
-        spawner: crate::InstanceSpawner<CpuImpl>,
-    ) -> Self {
-        Self {
-            service,
-            get_store_data,
-            spawner,
-            retire: socket.retire.clone(),
-            family: socket.family,
-            bound_address: socket.local_address,
-            listen: P3ListenState::Opening(listen),
-            accept: None,
-        }
+    TcpListenStreamProducer {
+        service,
+        get_store_data,
+        retirement,
+        retire: socket.retire.clone(),
+        family: socket.family,
+        bound_address: socket.local_address,
+        listen: P3ListenState::Opening(listen),
+        start: accept_socket::<Net>,
+        accept: None,
     }
 }
 
@@ -1047,50 +1245,60 @@ fn listen_stream_error(
     wasmtime::Error::new(P3TcpListenStreamError { operation, source })
 }
 
-impl<T, CpuImpl, Net, StorageImpl, VsockImpl> StreamProducer<T>
-    for TcpListenStreamProducer<T, CpuImpl, Net, StorageImpl, VsockImpl>
+impl<T, CpuImpl, Net, StorageImpl, VsockImpl, Fut> StreamProducer<T>
+    for TcpListenStreamProducer<T, CpuImpl, Net, StorageImpl, VsockImpl, Fut>
 where
     T: 'static,
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
     VsockImpl: crate::ComponentVsockService,
+    Fut: core::future::Future<Output = core::result::Result<AcceptedConnection, crate::TcpError>>
+        + Send
+        + 'static,
 {
     type Item = Resource<TcpSocket>;
     type Buffer = Option<Self::Item>;
 
     fn poll_produce<'a>(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         mut store: StoreContextMut<'a, T>,
         mut destination: Destination<'a, Self::Item, Self::Buffer>,
         finish: bool,
     ) -> Poll<Result<StreamResult>> {
+        let mut this = self.project();
         if finish {
+            // Cancel any accept currently in flight so no background operation
+            // remains running after returning `Cancelled`.
+            this.accept.set(None);
             return Poll::Ready(Ok(StreamResult::Cancelled));
         }
         if destination.remaining(&mut store)? == Some(0) {
             return Poll::Ready(Ok(StreamResult::Completed));
         }
-        let this = self.as_mut().get_mut();
 
         loop {
-            let (listener, local_address) = match &mut this.listen {
-                P3ListenState::Opening(answer) => match poll_answer(answer, cx, "listen") {
+            let (listener, local_address) = match this.listen {
+                P3ListenState::Opening(pending) => match pending.poll(cx) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Ok(listener)) => {
-                        let local_address = this.bound_address.unwrap_or(WasiTcpSocketAddress {
-                            address: this.family.unspecified_address(),
+                        let address = this.bound_address.map_or_else(
+                            || this.family.unspecified_address(),
+                            |bound| bound.address,
+                        );
+                        let local_address = WasiTcpSocketAddress {
+                            address,
                             port: listener.local_port,
-                        });
-                        this.listen = P3ListenState::Listening {
+                        };
+                        *this.listen = P3ListenState::Listening {
                             listener,
                             local_address,
                         };
                         continue;
                     }
                     Poll::Ready(Err(error)) => {
-                        this.listen = P3ListenState::Failed;
+                        *this.listen = P3ListenState::Failed;
                         return Poll::Ready(Err(listen_stream_error(
                             P3TcpListenStreamOperation::Listen,
                             Some(error),
@@ -1109,34 +1317,28 @@ where
                 }
             };
 
-            let Some(answer) = &mut this.accept else {
-                match spawn_accept(
-                    &this.spawner,
+            if this.accept.is_none() {
+                let accept = (*this.start)(
                     this.service.clone(),
                     this.retire.clone(),
                     listener.clone(),
-                    this.family,
+                    *this.family,
                     local_address,
-                ) {
-                    Ok(answer) => this.accept = Some(answer),
-                    Err(_) => {
-                        return Poll::Ready(Err(listen_stream_error(
-                            P3TcpListenStreamOperation::TaskCapacity,
-                            None,
-                        )));
-                    }
-                }
-                continue;
+                );
+                this.accept.set(Some(accept));
+            }
+            let accepted = match this.accept.as_mut().as_pin_mut() {
+                Some(pending) => match pending.poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(accepted) => accepted,
+                },
+                None => unreachable!("tcp accept future must be present before polling"),
             };
-            let accepted = match poll_answer(answer, cx, "accept") {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(accepted) => accepted,
-            };
-            this.accept = None;
+            this.accept.set(None);
             let accepted = accepted.map_err(|error| {
                 listen_stream_error(P3TcpListenStreamOperation::Accept, Some(error))
             })?;
-            let (socket, _) = TcpSocket::accepted(this.retire.clone(), this.family, accepted);
+            let (socket, _) = TcpSocket::accepted(this.retire.clone(), *this.family, accepted);
             let store_data = (this.get_store_data)(store.data_mut());
             let resource = store_data.table.push(socket)?;
             destination.set_buffer(Some(resource));
@@ -1150,11 +1352,13 @@ where
 pub(super) fn tcp_read_producer<Net: ComponentHostNetwork>(
     connection: Option<Arc<TcpConnection>>,
     service: Net,
+    retirement: crate::SocketRetirementQueue,
     completion: oneshot::Sender<core::result::Result<(), socket_types::ErrorCode>>,
 ) -> TcpReadStreamProducer<Net, impl core::future::Future<Output = TcpReadResult> + Send> {
     TcpReadStreamProducer {
         connection,
         service,
+        retirement,
         start: read_socket::<Net>,
         pending: None,
         completion: Some(completion),
@@ -1179,6 +1383,7 @@ where
     ) -> Poll<Result<StreamResult>> {
         let mut this = self.project();
         if finish {
+            this.pending.set(None);
             complete_socket_transfer(this.completion, Ok(()));
             return Poll::Ready(Ok(StreamResult::Cancelled));
         }
@@ -1227,11 +1432,13 @@ where
 pub(super) fn tcp_write_consumer<Net: ComponentHostNetwork>(
     connection: Option<Arc<TcpConnection>>,
     service: Net,
+    retirement: crate::SocketRetirementQueue,
     completion: oneshot::Sender<core::result::Result<(), socket_types::ErrorCode>>,
 ) -> TcpWriteConsumer<Net, impl core::future::Future<Output = TcpWriteResult> + Send> {
     TcpWriteConsumer {
         connection,
         service,
+        retirement,
         start: write_socket::<Net>,
         pending: None,
         completion: Some(completion),
@@ -1878,7 +2085,13 @@ where
         ) {
             return Ok(Err(socket_types::ErrorCode::AccessDenied));
         }
-        Ok(self.table.get_mut(&socket)?.bind_local(local_address))
+        let Some(service) = self.runtime_state.network_service() else {
+            return Ok(Err(socket_types::ErrorCode::Other(None)));
+        };
+        Ok(self
+            .table
+            .get_mut(&socket)?
+            .bind_local(&service, local_address))
     }
 
     fn create(
@@ -2345,22 +2558,25 @@ where
         };
         let spawner = access.get().spawner().clone();
         let getter = access.getter();
-        // The listen task answers the socket, which adopts the listener
-        // on arrival, and the stream, which accepts on it.
-        let (stream_answer, stream_listen) = oneshot::channel();
-        let producer = TcpListenStreamProducer::new(
-            access.get().table.get(&socket_resource)?,
-            stream_listen,
-            service.clone(),
-            getter,
-            spawner.clone(),
-        );
-        let stream = StreamReader::new(&mut access, producer)?;
+        let retirement = access.get().retirement.turn_queue();
         let retire = access.get().table.get(&socket_resource)?.retire.clone();
-        let Ok(answer) = spawn_listen(&spawner, service, retire, request, stream_answer) else {
+        // The listen task answers the socket, which adopts the listener
+        // on arrival, and the stream, which accepts on it. Both hold a
+        // reference to the task handle so dropping both cancels it.
+        let Ok((socket_listen, stream_listen)) =
+            spawn_listen(&spawner, service.clone(), retire, request)
+        else {
             return Ok(Err(socket_types::ErrorCode::OutOfMemory));
         };
-        access.get().table.get_mut(&socket_resource)?.pending_listen = Some(answer);
+        let producer = tcp_listen_producer(
+            access.get().table.get(&socket_resource)?,
+            stream_listen,
+            service,
+            getter,
+            retirement,
+        );
+        let stream = StreamReader::new(&mut access, producer)?;
+        access.get().table.get_mut(&socket_resource)?.pending_listen = Some(socket_listen);
         Ok(Ok(stream))
     }
 
@@ -2389,8 +2605,12 @@ where
                 ))
             });
         };
+        let retirement = access.get().retirement.turn_queue();
         let (tx, rx) = oneshot::channel();
-        bytes.pipe(&mut access, tcp_write_consumer(connection, service, tx))?;
+        bytes.pipe(
+            &mut access,
+            tcp_write_consumer(connection, service, retirement, tx),
+        )?;
         FutureReader::new(&mut access, async move {
             match rx.await {
                 Ok(result) => Ok::<_, wasmtime::Error>(result),
@@ -2428,8 +2648,12 @@ where
             })?;
             return Ok((stream, future));
         };
+        let retirement = access.get().retirement.turn_queue();
         let (tx, rx) = oneshot::channel();
-        let stream = StreamReader::new(&mut access, tcp_read_producer(connection, service, tx))?;
+        let stream = StreamReader::new(
+            &mut access,
+            tcp_read_producer(connection, service, retirement, tx),
+        )?;
         let future = FutureReader::new(&mut access, async move {
             match rx.await {
                 Ok(result) => Ok::<_, wasmtime::Error>(result),
@@ -2641,6 +2865,25 @@ pub(super) fn format_p3_tcp_socket_address(
 }
 
 pub(super) fn map_p3_tcp_error(error: crate::TcpError) -> socket_types::ErrorCode {
+    match error.detail {
+        crate::NetworkErrorDetail::AddressNotAvailable => {
+            return socket_types::ErrorCode::AddressNotBindable;
+        }
+        crate::NetworkErrorDetail::TcpRemotePortUnreachable
+        | crate::NetworkErrorDetail::TcpClosedDuringConnect => {
+            return socket_types::ErrorCode::ConnectionRefused;
+        }
+        crate::NetworkErrorDetail::TcpRemoteCommunicationProhibited => {
+            return socket_types::ErrorCode::AccessDenied;
+        }
+        crate::NetworkErrorDetail::TcpListenStartFailed => {
+            return socket_types::ErrorCode::AddressInUse;
+        }
+        crate::NetworkErrorDetail::TcpNoLongerWritable => {
+            return socket_types::ErrorCode::ConnectionBroken;
+        }
+        _ => {}
+    }
     match error.kind {
         crate::TcpErrorKind::UnresolvedHost | crate::TcpErrorKind::Unavailable => {
             socket_types::ErrorCode::RemoteUnreachable
@@ -2758,12 +3001,48 @@ pub(super) fn map_p3_udp_socket_error(error: WasiUdpSocketError) -> socket_types
         WasiUdpSocketError::InvalidState => socket_types::ErrorCode::InvalidState,
         WasiUdpSocketError::AddressNotBindable => socket_types::ErrorCode::AddressNotBindable,
         WasiUdpSocketError::DatagramTooLarge => socket_types::ErrorCode::DatagramTooLarge,
-        WasiUdpSocketError::WouldBlock
-        | WasiUdpSocketError::Backend(crate::UdpError {
-            kind: crate::UdpErrorKind::Timeout,
-            ..
-        }) => socket_types::ErrorCode::Timeout,
-        WasiUdpSocketError::Backend(_) => socket_types::ErrorCode::Other(None),
+        WasiUdpSocketError::WouldBlock => socket_types::ErrorCode::Timeout,
+        WasiUdpSocketError::Backend(error) => {
+            match error.detail {
+                crate::NetworkErrorDetail::AddressNotAvailable
+                | crate::NetworkErrorDetail::UdpMulticastInterfaceUnavailable => {
+                    return socket_types::ErrorCode::AddressNotBindable;
+                }
+                crate::NetworkErrorDetail::UdpPortInUse => {
+                    return socket_types::ErrorCode::AddressInUse;
+                }
+                crate::NetworkErrorDetail::UdpDatagramTooLarge => {
+                    return socket_types::ErrorCode::DatagramTooLarge;
+                }
+                crate::NetworkErrorDetail::UdpRemotePortUnreachable => {
+                    return socket_types::ErrorCode::ConnectionRefused;
+                }
+                crate::NetworkErrorDetail::UdpRemoteNetworkUnreachable
+                | crate::NetworkErrorDetail::UdpRemoteHostUnreachable => {
+                    return socket_types::ErrorCode::RemoteUnreachable;
+                }
+                crate::NetworkErrorDetail::UdpRemoteCommunicationProhibited => {
+                    return socket_types::ErrorCode::AccessDenied;
+                }
+                crate::NetworkErrorDetail::UnsupportedAddressFamily => {
+                    return socket_types::ErrorCode::NotSupported;
+                }
+                crate::NetworkErrorDetail::UdpMulticastJoinFailed
+                | crate::NetworkErrorDetail::UdpMulticastLeaveFailed => {
+                    return socket_types::ErrorCode::InvalidArgument;
+                }
+                _ => {}
+            }
+            match error.kind {
+                crate::UdpErrorKind::UnresolvedHost | crate::UdpErrorKind::Unavailable => {
+                    socket_types::ErrorCode::RemoteUnreachable
+                }
+                crate::UdpErrorKind::Unsupported => socket_types::ErrorCode::NotSupported,
+                crate::UdpErrorKind::Timeout => socket_types::ErrorCode::Timeout,
+                crate::UdpErrorKind::PermissionDenied => socket_types::ErrorCode::AccessDenied,
+                crate::UdpErrorKind::Internal => socket_types::ErrorCode::Other(None),
+            }
+        }
     }
 }
 

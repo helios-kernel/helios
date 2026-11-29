@@ -66,23 +66,38 @@ fn wit_error(error: &BtrfsManagementError) -> wit::BtrfsError {
         BtrfsManagementError::DiskUnavailable { .. } => Kind::DeviceNotFound,
         BtrfsManagementError::Volume(err) => match err {
             VolumeManagementError::Fs(fs) => match fs {
-                FsError::NoEntry => Kind::NotFound,
+                FsError::NoEntry | FsError::Stale => Kind::NotFound,
                 FsError::Exists => Kind::AlreadyExists,
                 FsError::ReadOnly => Kind::ReadOnlyFilesystem,
                 FsError::NotDirectory => Kind::NotDirectory,
                 FsError::IsDirectory => Kind::IsDirectory,
                 FsError::NotEmpty => Kind::NotEmpty,
-                FsError::NoSpace => Kind::NoSpace,
-                FsError::NotPermitted => Kind::PermissionDenied,
+                FsError::NoSpace | FsError::Quota | FsError::FileTooLarge => Kind::NoSpace,
+                FsError::NotPermitted | FsError::Access => Kind::PermissionDenied,
                 FsError::CrossDevice => Kind::CrossDevice,
-                FsError::Busy => Kind::Busy,
+                FsError::Busy | FsError::TextFileBusy => Kind::Busy,
                 FsError::Invalid
                 | FsError::NameTooLong
                 | FsError::IllegalByteSequence
                 | FsError::Overflow
                 | FsError::Loop
-                | FsError::Unsupported => Kind::InvalidArgument,
-                FsError::Io | FsError::OutOfMemory => Kind::Io,
+                | FsError::Unsupported
+                | FsError::BadDescriptor
+                | FsError::InvalidSeek
+                | FsError::NoTty
+                | FsError::MessageSize
+                | FsError::TooManyLinks => Kind::InvalidArgument,
+                FsError::Io
+                | FsError::OutOfMemory
+                | FsError::Already
+                | FsError::Deadlock
+                | FsError::InProgress
+                | FsError::Interrupted
+                | FsError::NoDevice
+                | FsError::NoLock
+                | FsError::NotRecoverable
+                | FsError::NoSuchDevice
+                | FsError::Pipe => Kind::Io,
             },
             VolumeManagementError::NotSubvolume => Kind::NotSubvolume,
             VolumeManagementError::ReadOnlySubvolume => Kind::ReadOnlySubvolume,

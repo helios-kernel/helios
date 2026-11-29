@@ -2152,7 +2152,6 @@ mod linux_tests {
                 preview1_core_linker,
                 shared_memory_pool: Arc::new(Mutex::new(SharedMemoryPool::new(1 << 20))),
                 component_cache: Mutex::new(ComponentCache::new(1 << 20)),
-                component_instance_pre_cache: Mutex::new(ComponentCache::new(1 << 20)),
                 core_module_cache: Mutex::new(ComponentCache::new(1 << 20)),
                 core_module_instance_pre_cache: Arc::new(Mutex::new(ComponentCache::new(1 << 20))),
                 next_provider_generation: core::sync::atomic::AtomicU64::new(1),

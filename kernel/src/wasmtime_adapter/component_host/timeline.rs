@@ -164,20 +164,22 @@ where
     StorageImpl: crate::Storage,
     VsockImpl: crate::ComponentVsockService,
 {
-    instance.resource_concurrent("timeline", ResourceType::host::<SharedTimeline>(), |accessor, rep| {
-        Box::pin(async move { accessor.with(|access| <HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>> as HostTimelineWithStore<_>>::drop(access, Resource::new_own(rep))) })
-    })?;
-    instance.resource_concurrent(
+    instance.resource(
+        "timeline",
+        ResourceType::host::<SharedTimeline>(),
+        |mut caller, rep| {
+            let resource = Resource::<SharedTimeline>::new_own(rep);
+            let _ = caller.data_mut().table.delete(resource)?;
+            Ok(())
+        },
+    )?;
+    instance.resource(
         "signal-source",
         ResourceType::host::<TimelineSource>(),
-        |accessor, rep| {
-            Box::pin(async move {
-                accessor.with(|access| {
-                    <HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>> as HostSignalSourceWithStore<
-                        _,
-                    >>::drop(access, Resource::new_own(rep))
-                })
-            })
+        |mut caller, rep| {
+            let resource = Resource::<TimelineSource>::new_own(rep);
+            let _ = caller.data_mut().table.delete(resource)?;
+            Ok(())
         },
     )?;
     instance.func_wrap(

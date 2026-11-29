@@ -796,6 +796,12 @@ pub(super) enum EpollWaitTarget {
         reader: crate::ByteReader,
         wait: crate::ByteReadWait,
     },
+    /// Edge-triggered pipe/socketpair read wait: parks until new bytes or EOF
+    /// advance the channel generation even while unread bytes remain buffered.
+    ByteReaderChanged {
+        reader: crate::ByteReader,
+        wait: crate::ByteReadWait,
+    },
     /// A pipe/socketpair write end whose channel is at capacity. The
     /// waiter sleeps until the peer drains, exactly like the read side
     /// sleeps until bytes arrive.
@@ -803,7 +809,19 @@ pub(super) enum EpollWaitTarget {
         writer: crate::ByteWriter,
         wait: crate::ByteWriteWait,
     },
+    /// Edge-triggered pipe/socketpair write wait: parks until the writable
+    /// signal advances even while the channel is already writable.
+    ByteWriterChanged {
+        writer: crate::ByteWriter,
+        wait: crate::ByteWriteWait,
+    },
     Event {
+        event: EventFd,
+        wait: crate::NotifyWaiter,
+    },
+    /// Edge-triggered eventfd wait: parks until the counter changes even while
+    /// it is already non-zero.
+    EventChanged {
         event: EventFd,
         wait: crate::NotifyWaiter,
     },
@@ -819,8 +837,11 @@ impl EpollWaitTarget {
     pub(super) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         match self {
             Self::ByteReader { reader, wait } => reader.poll_readable(cx, wait),
+            Self::ByteReaderChanged { reader, wait } => reader.poll_changed(cx, wait),
             Self::ByteWriter { writer, wait } => writer.poll_writable(cx, wait),
+            Self::ByteWriterChanged { writer, wait } => writer.poll_changed(cx, wait),
             Self::Event { event, wait } => event.poll_readable(cx, wait),
+            Self::EventChanged { event, wait } => event.poll_changed(cx, wait),
             Self::SerialInput { serial, wait } => serial.poll_debug_serial_input(cx, wait),
         }
     }
@@ -961,63 +982,122 @@ pub(super) fn p1_add_wait_target<CpuImpl, Net, StorageImpl, VsockImpl>(
     StorageImpl: crate::Storage,
     VsockImpl: crate::ComponentVsockService,
 {
+    p1_add_epoll_wait_target(store, fd, event_type, false, wait);
+}
+
+/// Register whatever wakes `fd` into `wait`, using change-only waits when
+/// `edge_triggered` is set so an undrained level-high descriptor parks instead
+/// of immediately completing the wait.
+pub(super) fn p1_add_epoll_wait_target<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>,
+    fd: i32,
+    event_type: u8,
+    edge_triggered: bool,
+    wait: &mut P1WaitSet,
+) where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
+{
     store
         .descriptors
         .with(|descriptors| match descriptors.get(fd) {
             Some(Preview1Descriptor::PipeRead { reader, .. })
                 if event_type == P1_EVENTTYPE_FD_READ =>
             {
-                wait.notified.push(EpollWaitTarget::ByteReader {
-                    reader: reader.clone(),
-                    wait: reader.wait_state(),
-                });
+                let target = if edge_triggered {
+                    EpollWaitTarget::ByteReaderChanged {
+                        reader: reader.clone(),
+                        wait: reader.wait_state(),
+                    }
+                } else {
+                    EpollWaitTarget::ByteReader {
+                        reader: reader.clone(),
+                        wait: reader.wait_state(),
+                    }
+                };
+                wait.notified.push(target);
             }
             Some(Preview1Descriptor::Socket(socket)) => {
                 if let Some((reader, carry_len)) = socket.pair_read_probe() {
-                    if event_type == P1_EVENTTYPE_FD_READ && carry_len == 0 {
-                        wait.notified.push(EpollWaitTarget::ByteReader {
-                            reader: reader.clone(),
-                            wait: reader.wait_state(),
-                        });
+                    if event_type == P1_EVENTTYPE_FD_READ {
+                        if edge_triggered {
+                            wait.notified.push(EpollWaitTarget::ByteReaderChanged {
+                                reader: reader.clone(),
+                                wait: reader.wait_state(),
+                            });
+                        } else if carry_len == 0 {
+                            wait.notified.push(EpollWaitTarget::ByteReader {
+                                reader: reader.clone(),
+                                wait: reader.wait_state(),
+                            });
+                        }
                     } else if event_type == P1_EVENTTYPE_FD_WRITE
                         && let Some(writer) = socket.pair_writer()
-                        && !writer.is_writable()
                     {
-                        wait.notified.push(EpollWaitTarget::ByteWriter {
-                            writer: writer.clone(),
-                            wait: writer.wait_state(),
-                        });
+                        if edge_triggered {
+                            wait.notified.push(EpollWaitTarget::ByteWriterChanged {
+                                writer: writer.clone(),
+                                wait: writer.wait_state(),
+                            });
+                        } else if !writer.is_writable() {
+                            wait.notified.push(EpollWaitTarget::ByteWriter {
+                                writer: writer.clone(),
+                                wait: writer.wait_state(),
+                            });
+                        }
                     }
                 } else if socket.handle().is_some() {
                     wait.repoll = true;
                 }
             }
             Some(Preview1Descriptor::PipeWrite { writer, .. })
-                if event_type == P1_EVENTTYPE_FD_WRITE && !writer.is_writable() =>
+                if event_type == P1_EVENTTYPE_FD_WRITE =>
             {
-                wait.notified.push(EpollWaitTarget::ByteWriter {
-                    writer: writer.clone(),
-                    wait: writer.wait_state(),
-                });
+                if edge_triggered {
+                    wait.notified.push(EpollWaitTarget::ByteWriterChanged {
+                        writer: writer.clone(),
+                        wait: writer.wait_state(),
+                    });
+                } else if !writer.is_writable() {
+                    wait.notified.push(EpollWaitTarget::ByteWriter {
+                        writer: writer.clone(),
+                        wait: writer.wait_state(),
+                    });
+                }
             }
-            Some(Preview1Descriptor::Event(event))
-                if event_type == P1_EVENTTYPE_FD_READ && !event.is_readable() =>
-            {
-                wait.notified.push(EpollWaitTarget::Event {
-                    event: event.clone(),
-                    wait: event.wait_state(),
-                });
+            Some(Preview1Descriptor::Event(event)) => {
+                if edge_triggered {
+                    wait.notified.push(EpollWaitTarget::EventChanged {
+                        event: event.clone(),
+                        wait: event.wait_state(),
+                    });
+                } else if event_type == P1_EVENTTYPE_FD_READ && !event.is_readable() {
+                    wait.notified.push(EpollWaitTarget::Event {
+                        event: event.clone(),
+                        wait: event.wait_state(),
+                    });
+                }
             }
             Some(Preview1Descriptor::Stdin { carry })
-                if carry.is_empty() && event_type == P1_EVENTTYPE_FD_READ =>
+                if (edge_triggered || carry.is_empty()) && event_type == P1_EVENTTYPE_FD_READ =>
             {
                 match store.output_mode.stdin_route() {
                     // A child's stdin is a byte channel, so it can wake us.
                     crate::ComponentInputRoute::Child(stdin_rx) => {
-                        wait.notified.push(EpollWaitTarget::ByteReader {
-                            wait: stdin_rx.wait_state(),
-                            reader: stdin_rx,
-                        });
+                        let target = if edge_triggered {
+                            EpollWaitTarget::ByteReaderChanged {
+                                wait: stdin_rx.wait_state(),
+                                reader: stdin_rx,
+                            }
+                        } else {
+                            EpollWaitTarget::ByteReader {
+                                wait: stdin_rx.wait_state(),
+                                reader: stdin_rx,
+                            }
+                        };
+                        wait.notified.push(target);
                     }
                     // The serial console's receive signal is the wakeup
                     // source, parked on the same way a channel's is.

@@ -24,11 +24,12 @@ use crate::{
     TerminalAuthorityRights,
 };
 use crate::{
-    ComponentCache, ComponentOutputMode, ComponentOutputRoute, ComponentOutputStreamKind,
-    ComponentStoreData, ExecResult, InstanceId, ProgramExecError, ProgramExecErrorDetail,
-    ProgramExecErrorKind, RawMutex, RawMutexGuardResource, RawMutexResource, RawRwLock,
-    RawRwLockReadGuardResource, RawRwLockResource, RawRwLockWriteGuardResource, SerialPortResource,
-    elapsed_millis, largest_servable_user_bytes, monotonic_nanos, user_heap_stats,
+    CacheLookup, ComponentCache, ComponentOutputMode, ComponentOutputRoute,
+    ComponentOutputStreamKind, ComponentStoreData, ExecResult, InstanceId, ProgramExecError,
+    ProgramExecErrorDetail, ProgramExecErrorKind, RawMutex, RawMutexGuardResource,
+    RawMutexResource, RawRwLock, RawRwLockReadGuardResource, RawRwLockResource,
+    RawRwLockWriteGuardResource, SerialPortResource, elapsed_millis, largest_servable_user_bytes,
+    monotonic_nanos, user_heap_stats,
 };
 use helios_hal::cpu::Cpu;
 use smallvec::SmallVec;
@@ -521,8 +522,8 @@ macro_rules! impl_program_bindings {
                                 return Ok(Err($convert_error(error)));
                             }
                         };
-                        let spawned = match service
-                            .spawn_in_container(
+                        let spawned = match crate::exec::box_outlined(|| {
+                            service.spawn_in_container(
                                 context,
                                 &path,
                                 service::ProgramLaunch::in_container(
@@ -535,7 +536,8 @@ macro_rules! impl_program_bindings {
                                 .with_inherited_sockets(inherited_sockets)
                                 .with_timeline(launch.timeline().for_task()),
                             )
-                            .await
+                        })
+                        .await
                         {
                             Ok(child) => {
                                 launch.set_instance(child.instance_id);
@@ -650,8 +652,8 @@ macro_rules! impl_program_bindings {
                                 return Ok(Err($convert_error(error)));
                             }
                         };
-                        let executed = service
-                            .exec_in_container(
+                        let executed = crate::exec::box_outlined(|| {
+                            service.exec_in_container(
                                 context,
                                 &request.path,
                                 request.stdin,
@@ -664,7 +666,8 @@ macro_rules! impl_program_bindings {
                                 .with_cwd(request.cwd)
                                 .with_timeline(launch.timeline().clone()),
                             )
-                            .await;
+                        })
+                        .await;
                         match &executed {
                             Ok(result) => launch.set_instance(result.instance_id),
                             Err(error) => launch.exit_error(error),
@@ -812,6 +815,18 @@ macro_rules! impl_program_bindings {
                             .to_owned(),
                     })),
                 }
+            }
+
+            fn resident_bytes(
+                mut access: Access<'_, U, Self>,
+                child: wasmtime::component::Resource<ChildHandle>,
+            ) -> wasmtime::Result<u64> {
+                let handle = access
+                    .get()
+                    .table
+                    .get(&child)
+                    .map_err(wasmtime::Error::from)?;
+                Ok(super::store::child_resident_bytes(handle))
             }
 
             fn stdin(
@@ -1445,7 +1460,10 @@ macro_rules! impl_program_bindings {
                             return Ok(Err($convert_error(error)));
                         }
                     };
-                    let host_read = read_program_source(accessor, &path, &caller_authority).await;
+                    let host_read = crate::exec::box_outlined(|| {
+                        read_program_source(accessor, &path, &caller_authority)
+                    })
+                    .await;
                     #[cfg_attr(
                         not(feature = "linux"),
                         expect(
@@ -1487,8 +1505,8 @@ macro_rules! impl_program_bindings {
                             access.get().runtime_state.register_container(&container);
                         });
                         let merged_env = service::merge_default_image_env(&default_image.env, env);
-                        match service
-                            .spawn_in_overlay_container(
+                        match crate::exec::box_outlined(|| {
+                            service.spawn_in_overlay_container(
                                 context,
                                 &path,
                                 fallback_bytes,
@@ -1500,7 +1518,8 @@ macro_rules! impl_program_bindings {
                                     .with_cwd(cwd)
                                     .with_timeline(launch.timeline().for_task()),
                             )
-                            .await
+                        })
+                        .await
                         {
                             Ok(child) => {
                                 launch.set_instance(child.instance_id);
@@ -1521,7 +1540,11 @@ macro_rules! impl_program_bindings {
                         }
                     } else {
                         let resolved_cwd =
-                            match apply_requested_cwd(&mut child_authority, &namespace, cwd.as_deref()).await {
+                            match crate::exec::box_outlined(|| {
+                                apply_requested_cwd(&mut child_authority, &namespace, cwd.as_deref())
+                            })
+                            .await
+                            {
                                 Ok(resolved_cwd) => resolved_cwd,
                                 Err(error) => {
                                     launch.refused(error.kind);
@@ -1543,14 +1566,16 @@ macro_rules! impl_program_bindings {
                                 return Ok(Err($convert_error(error)));
                             }
                         };
-                        let source = match resolve_host_shebang_source(
-                            accessor,
-                            &path,
-                            &caller_authority,
-                            initial_source,
-                            &mut argv,
-                            ProgramHostOperation::ReadSpawnSource,
-                        )
+                        let source = match crate::exec::box_outlined(|| {
+                            resolve_host_shebang_source(
+                                accessor,
+                                &path,
+                                &caller_authority,
+                                initial_source,
+                                &mut argv,
+                                ProgramHostOperation::ReadSpawnSource,
+                            )
+                        })
                         .await
                         {
                             Ok(source) => source,
@@ -1561,8 +1586,8 @@ macro_rules! impl_program_bindings {
                         };
                         launch.record(LaunchPhase::SourceRead);
                         launch.record_source_bytes(source.payload_len());
-                        match service
-                            .spawn(
+                        match crate::exec::box_outlined(|| {
+                            service.spawn(
                                 &compile_authority,
                                 context,
                                 source,
@@ -1580,7 +1605,8 @@ macro_rules! impl_program_bindings {
                                 .with_cwd(resolved_cwd)
                                 .with_timeline(launch.timeline().for_task()),
                             )
-                            .await
+                        })
+                        .await
                         {
                             Ok(child) => {
                                 launch.set_instance(child.instance_id);
@@ -1604,7 +1630,11 @@ macro_rules! impl_program_bindings {
                     let spawned = {
                         let _ = use_default_overlay;
                         let resolved_cwd =
-                            match apply_requested_cwd(&mut child_authority, &namespace, cwd.as_deref()).await {
+                            match crate::exec::box_outlined(|| {
+                                apply_requested_cwd(&mut child_authority, &namespace, cwd.as_deref())
+                            })
+                            .await
+                            {
                                 Ok(resolved_cwd) => resolved_cwd,
                                 Err(error) => {
                                     launch.refused(error.kind);
@@ -1628,8 +1658,8 @@ macro_rules! impl_program_bindings {
                         };
                         launch.record(LaunchPhase::SourceRead);
                         launch.record_source_bytes(source.payload_len());
-                        match service
-                            .spawn(
+                        match crate::exec::box_outlined(|| {
+                            service.spawn(
                                 &compile_authority,
                                 context,
                                 source,
@@ -1647,7 +1677,8 @@ macro_rules! impl_program_bindings {
                                 .with_cwd(resolved_cwd)
                                 .with_timeline(launch.timeline().for_task()),
                             )
-                            .await
+                        })
+                        .await
                         {
                             Ok(child) => {
                                 launch.set_instance(child.instance_id);
@@ -1773,7 +1804,10 @@ macro_rules! impl_program_bindings {
                             return Ok(Err($convert_error(error)));
                         }
                     };
-                    let host_read = read_program_source(accessor, &path, &caller_authority).await;
+                    let host_read = crate::exec::box_outlined(|| {
+                        read_program_source(accessor, &path, &caller_authority)
+                    })
+                    .await;
                     #[cfg_attr(
                         not(feature = "linux"),
                         expect(
@@ -1811,8 +1845,8 @@ macro_rules! impl_program_bindings {
                                 });
                                 let merged_env =
                                     service::merge_default_image_env(&default_image.env, env);
-                                service
-                                    .exec_in_overlay_container(
+                                crate::exec::box_outlined(|| {
+                                    service.exec_in_overlay_container(
                                         context,
                                         &path,
                                         fallback_bytes,
@@ -1826,13 +1860,18 @@ macro_rules! impl_program_bindings {
                                         .with_cwd(cwd)
                                         .with_timeline(launch.timeline().clone()),
                                     )
-                                    .await
+                                })
+                                .await
                             }
                             Err(error) => Err(error),
                         }
                     } else {
                         let resolved_cwd =
-                            match apply_requested_cwd(&mut child_authority, &namespace, cwd.as_deref()).await {
+                            match crate::exec::box_outlined(|| {
+                                apply_requested_cwd(&mut child_authority, &namespace, cwd.as_deref())
+                            })
+                            .await
+                            {
                                 Ok(resolved_cwd) => resolved_cwd,
                                 Err(error) => {
                                     launch.refused(error.kind);
@@ -1854,14 +1893,16 @@ macro_rules! impl_program_bindings {
                                 return Ok(Err($convert_error(error)));
                             }
                         };
-                        let source = match resolve_host_shebang_source(
-                            accessor,
-                            &path,
-                            &caller_authority,
-                            initial_source,
-                            &mut argv,
-                            ProgramHostOperation::ReadExecSource,
-                        )
+                        let source = match crate::exec::box_outlined(|| {
+                            resolve_host_shebang_source(
+                                accessor,
+                                &path,
+                                &caller_authority,
+                                initial_source,
+                                &mut argv,
+                                ProgramHostOperation::ReadExecSource,
+                            )
+                        })
                         .await
                         {
                             Ok(source) => source,
@@ -1872,8 +1913,8 @@ macro_rules! impl_program_bindings {
                         };
                         launch.record(LaunchPhase::SourceRead);
                         launch.record_source_bytes(source.payload_len());
-                        service
-                            .exec_buffered(
+                        crate::exec::box_outlined(|| {
+                            service.exec_buffered(
                                 &compile_authority,
                                 context,
                                 source,
@@ -1891,13 +1932,18 @@ macro_rules! impl_program_bindings {
                                 .with_cwd(resolved_cwd)
                                 .with_timeline(launch.timeline().clone()),
                             )
-                            .await
+                        })
+                        .await
                     };
                     #[cfg(not(feature = "linux"))]
                     let executed = {
                         let _ = use_default_overlay;
                         let resolved_cwd =
-                            match apply_requested_cwd(&mut child_authority, &namespace, cwd.as_deref()).await {
+                            match crate::exec::box_outlined(|| {
+                                apply_requested_cwd(&mut child_authority, &namespace, cwd.as_deref())
+                            })
+                            .await
+                            {
                                 Ok(resolved_cwd) => resolved_cwd,
                                 Err(error) => {
                                     launch.refused(error.kind);
@@ -1921,8 +1967,8 @@ macro_rules! impl_program_bindings {
                         };
                         launch.record(LaunchPhase::SourceRead);
                         launch.record_source_bytes(source.payload_len());
-                        service
-                            .exec_buffered(
+                        crate::exec::box_outlined(|| {
+                            service.exec_buffered(
                                 &compile_authority,
                                 context,
                                 source,
@@ -1940,7 +1986,8 @@ macro_rules! impl_program_bindings {
                                 .with_cwd(resolved_cwd)
                                 .with_timeline(launch.timeline().clone()),
                             )
-                            .await
+                        })
+                        .await
                     };
                     match &executed {
                         Ok(result) => launch.set_instance(result.instance_id),
@@ -5357,6 +5404,28 @@ where
                 })
                 .map_err(program_wit::filters::FilterError::from);
             Ok((events,))
+        },
+    )?;
+    instance.func_wrap(
+        "after",
+        |mut caller, (filter, after, limit): (TraceFilterView, Option<u64>, u32)| {
+            let page = filter
+                .lift(&mut caller)?
+                .map(|filter| {
+                    let page = observation::events_after(caller.data(), &filter, after, limit);
+                    program_wit::tracing::CursorPage {
+                        events: page
+                            .events
+                            .into_iter()
+                            .map(|event| convert_program_event(&event))
+                            .collect(),
+                        next_cursor: page.next_cursor,
+                        dropped: page.dropped,
+                        has_more: page.has_more,
+                    }
+                })
+                .map_err(program_wit::filters::FilterError::from);
+            Ok((page,))
         },
     )?;
     instance.func_wrap("subscribe", |mut caller, (filter,): (TraceFilterView,)| {

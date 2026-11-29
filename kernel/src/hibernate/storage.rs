@@ -33,7 +33,7 @@
 use alloc::vec;
 use core::time::Duration;
 
-use helios_hal::cpu::{BspSnapshotContext, Cpu, Instant, ResumeHandoff, SnapshotPoint};
+use helios_hal::cpu::{Cpu, Instant, ResumeHandoff, SnapshotPoint};
 use helios_hal::fs::{BlockBuffer, BlockDevice};
 use helios_hal::io::IoError;
 use helios_hal::measured_boot::MeasuredBoot;
@@ -553,7 +553,7 @@ fn complete_resume_continuation<CpuImpl, WatchdogImpl, Storage, Devices, ReseedW
     storage: &mut Storage,
     devices: &mut Devices,
     writer: ReservationWriter<'_>,
-    encode_scratch: SnapshotEncodeScratch,
+    encode_scratch: Option<SnapshotEncodeScratch>,
     frozen: crate::FrozenMachine<CpuImpl, WatchdogImpl>,
 ) -> Result<HibernateOutcome, HibernateError>
 where
@@ -701,7 +701,7 @@ where
     //    LZ4 encoding scratch BEFORE the double-return snapshot point so
     //    neither `user_pool` nor the kernel heap mutates after
     //    `capture_bsp_state`.
-    let (frame_runs, mut encode_scratch) = match collect_snapshot_runs_and_scratch(
+    let (frame_runs, encode_scratch) = match collect_snapshot_runs_and_scratch(
         user_pool,
         boot_memory,
         balloon,
@@ -723,20 +723,88 @@ where
     // 6. Double-return BSP snapshot point. Record `pre_hibernate_now` right
     //    before capture so the resumed continuation can advance the monotonic
     //    timebase strictly above it.
+    //
+    //    Snapshot encoding, IOMMU reinitialization, disk writes, and power-off
+    //    all run inside the capture callback strictly below the saved BSP
+    //    stack pointer so the capture frame and every caller frame at or above
+    //    it remain live and untouched in the snapshotted RAM image.
     let pre_hibernate_now = cpu.now();
-    let mut bsp_context = BspSnapshotContext::empty();
-    let point = match cpu.capture_bsp_state(&mut bsp_context) {
-        Ok(point) => point,
+    let mut encode_scratch = Some(encode_scratch);
+    let mut power_off = Some(power_off);
+    let capture_result =
+        cpu.capture_bsp_state(|bsp_context| -> Result<HibernateOutcome, HibernateError> {
+            // 7. Compress all reachable live frames into reserved user memory
+            //    using `lz4_flex` with strictly zero kernel-heap allocations or
+            //    deallocations.
+            let heap_before = crate::heap_stats();
+            let header_result = encode_snapshot_with_scratch(
+                EncodeParams {
+                    auth_key: Some(auth_key),
+                    identity,
+                    machine_max_frames,
+                    bsp_context,
+                    config,
+                },
+                &frame_runs,
+                encode_scratch
+                    .as_mut()
+                    .expect("encode scratch live during snapshot encoding"),
+                &mut writer,
+                |phys_frame, dst| {
+                    let direct_addr = (phys_frame as usize) * PhysFrame::SIZE + direct_offset;
+                    // SAFETY: `phys_frame` came from `collect_snapshot_physical_runs`
+                    // while the machine is frozen (`FrozenMachine`) and all devices are
+                    // quiesced, and every live RAM frame is mapped readable at
+                    // `phys + physical_memory_offset`.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            core::ptr::with_exposed_provenance::<u8>(direct_addr),
+                            dst.as_mut_ptr(),
+                            PhysFrame::SIZE,
+                        );
+                    }
+                },
+                || frozen.pet_watchdog(),
+            );
+            debug_assert_eq!(
+                crate::heap_stats(),
+                heap_before,
+                "hibernate snapshot encoding must perform zero kernel-heap allocations or deallocations"
+            );
+            drop(encode_scratch.take());
+            let header = header_result?;
+
+            // 8. Reinitialize `virtio-iommu` (when present) before bringing up
+            //    the hibernate disk so confined DMA domains are active, then
+            //    write compressed chunks + table, flush, write sector 0 header,
+            //    and flush again.
+            devices.reinitialize_iommu()?;
+            let written_bytes = write_image_to_storage(&header, &writer, storage, || {
+                frozen.pet_watchdog();
+            })?;
+
+            // 9. Final flush succeeded: power off while the machine is still frozen.
+            if let Some(power_off) = power_off.take() {
+                power_off();
+            }
+
+            // Reached only when a test supplies a returning `power_off` hook.
+            Ok(HibernateOutcome::PoweredOff {
+                image_bytes: header.total_image_bytes,
+                written_bytes,
+                chunk_count: header.chunk_count,
+            })
+        });
+
+    match capture_result {
         Err(error) => {
             drop(encode_scratch);
             drop(writer);
             recover_devices_after_abort(devices);
             frozen.thaw();
-            return Err(error.into());
+            Err(error.into())
         }
-    };
-    if let SnapshotPoint::Resumed(handoff) = point {
-        return complete_resume_continuation(
+        Ok(SnapshotPoint::Resumed(handoff)) => complete_resume_continuation(
             cpu,
             pre_hibernate_now,
             handoff,
@@ -746,89 +814,24 @@ where
             writer,
             encode_scratch,
             frozen,
-        );
-    }
-
-    // 7. Compress all reachable live frames into reserved user memory using
-    //    `lz4_flex` with strictly zero kernel-heap allocations or deallocations.
-    let heap_before = crate::heap_stats();
-    let header_result = encode_snapshot_with_scratch(
-        EncodeParams {
-            auth_key: Some(auth_key),
-            identity,
-            machine_max_frames,
-            bsp_context,
-            config,
-        },
-        &frame_runs,
-        &mut encode_scratch,
-        &mut writer,
-        |phys_frame, dst| {
-            let direct_addr = (phys_frame as usize) * PhysFrame::SIZE + direct_offset;
-            // SAFETY: `phys_frame` came from `collect_snapshot_physical_runs`
-            // while the machine is frozen (`FrozenMachine`) and all devices are
-            // quiesced, and every live RAM frame is mapped readable at
-            // `phys + physical_memory_offset`.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    core::ptr::with_exposed_provenance::<u8>(direct_addr),
-                    dst.as_mut_ptr(),
-                    PhysFrame::SIZE,
-                );
-            }
-        },
-        || frozen.pet_watchdog(),
-    );
-    debug_assert_eq!(
-        crate::heap_stats(),
-        heap_before,
-        "hibernate snapshot encoding must perform zero kernel-heap allocations or deallocations"
-    );
-    drop(encode_scratch);
-    let header = match header_result {
-        Ok(header) => header,
-        Err(error) => {
+        ),
+        Ok(SnapshotPoint::Captured(Ok(outcome))) => {
+            // Reached only when a test supplies a returning `power_off` hook.
+            drop(encode_scratch);
+            drop(writer);
+            frozen.thaw();
+            Ok(outcome)
+        }
+        Ok(SnapshotPoint::Captured(Err(error))) => {
+            // On ANY failure before power-off, drop scratch and reservation,
+            // reinitialize all devices, thaw, and return the error.
+            drop(encode_scratch);
             drop(writer);
             recover_devices_after_abort(devices);
             frozen.thaw();
-            return Err(error);
+            Err(error)
         }
-    };
-
-    // 7. Reinitialize `virtio-iommu` (when present) before bringing up the
-    //    hibernate disk so confined DMA domains are active, then write
-    //    compressed chunks + table, flush, write sector 0 header, flush again.
-    //    On ANY failure, drop the reservation, reinitialize all devices, thaw,
-    //    and return the error.
-    if let Err(error) = devices.reinitialize_iommu() {
-        drop(writer);
-        recover_devices_after_abort(devices);
-        frozen.thaw();
-        return Err(error.into());
     }
-    let written_bytes = match write_image_to_storage(&header, &writer, storage, || {
-        frozen.pet_watchdog();
-    }) {
-        Ok(written_bytes) => written_bytes,
-        Err(error) => {
-            drop(writer);
-            recover_devices_after_abort(devices);
-            frozen.thaw();
-            return Err(error);
-        }
-    };
-
-    // 8. Final flush succeeded: power off while the machine is still frozen.
-    power_off();
-
-    // Reached only when a test supplies a returning `power_off` hook.
-    drop(writer);
-    frozen.thaw();
-    Ok(HibernateOutcome::PoweredOff {
-        image_bytes: header.total_image_bytes,
-        written_bytes,
-        chunk_count: header.chunk_count,
-    })
 }
 
 /// Orchestrates the complete hibernate-to-disk workflow and invokes `power_off`

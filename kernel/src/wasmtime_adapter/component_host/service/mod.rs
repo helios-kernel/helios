@@ -149,8 +149,6 @@ const DEFAULT_WASIX_EXEC_SEARCH_PATHS: &[&str] = &["/usr/local/bin", "/bin", "/u
 type Preview1Iovs = SmallVec<[(u32, u32); 8]>;
 type CompilerThreadTasks = SmallVec<[crate::JoinHandle<SharedMemoryThreadReport>; 8]>;
 type CompilerThreadReports = SmallVec<[SharedMemoryThreadReport; 8]>;
-type ComponentInstancePreCache<CpuImpl, Net, StorageImpl, VsockImpl> =
-    ComponentCache<ComponentInstancePre<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>;
 type HttpProviderHandle<CpuImpl, Net, StorageImpl, VsockImpl> =
     Arc<HttpProviderRegistration<CpuImpl, Net, StorageImpl, VsockImpl>>;
 type CompilerPluginHandle<CpuImpl, Net, StorageImpl, VsockImpl> =
@@ -478,9 +476,7 @@ where
     engine: crate::wasmtime_adapter::WasmtimeEngine,
     preview1_core_linker: CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     shared_memory_pool: Arc<Mutex<SharedMemoryPool>>,
-    component_cache: Mutex<ComponentCache<ProgramComponent>>,
-    component_instance_pre_cache:
-        Mutex<ComponentInstancePreCache<CpuImpl, Net, StorageImpl, VsockImpl>>,
+    component_cache: Mutex<ComponentCache<ProgramComponent<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     core_module_cache: Mutex<ComponentCache<WasmtimeCompiledCoreModule>>,
     // Release AArch64/HVF quickjs-loop evidence: caching the Preview1 core
     // InstancePre moved the median from 53 ms to 50-51 ms. Cache only modules
@@ -537,31 +533,18 @@ where
     _marker: core::marker::PhantomData<fn() -> StorageImpl>,
 }
 
-/// A program component as the cache holds it: the compiled artifact and
-/// the entry that names its code to the instruction sampler while it lives.
-struct ProgramComponent {
-    compiled: WasmtimeCompiledComponent,
-    _code: CodeRegistration,
-}
-
-struct ProgramSpawnRequest<
+/// A program component as the cache holds it: the pre-linked instance
+/// template and the entry that names its code to the instruction sampler
+/// while it lives.
+struct ProgramComponent<CpuImpl, Net, StorageImpl, VsockImpl>
+where
+    CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
-    VsockImpl: crate::ComponentVsockService = crate::NoVsock,
-> {
-    argv: ProgramArgv,
-    env: Vec<(String, String)>,
-    authority: ProcessAuthority,
-    ipc_grants: crate::IpcEndpointGrants,
-    default_linux_image: Option<crate::DefaultLinuxImage<StorageImpl>>,
-    inherited_sockets: crate::InheritedSockets,
-    cwd: Option<String>,
-    filesystem: Option<Namespace<StorageImpl>>,
-    descriptors: DescriptorOrigin<Net, VsockImpl>,
-    signal_state: WasixSignalState,
-    signal_dispositions: Vec<WasixSignalDisposition>,
-    #[cfg(feature = "linux")]
-    container: Option<LinuxContainerLaunch<StorageImpl>>,
+    VsockImpl: crate::ComponentVsockService,
+{
+    instance_pre: PreparedComponent<CpuImpl, Net, StorageImpl, VsockImpl>,
+    _code: CodeRegistration,
 }
 
 /// Maximum `#!` interpreter indirections (`fs/binfmt_script.c` recursion cap).
@@ -986,6 +969,14 @@ impl ChildHandle {
         self.exit.take()
     }
 
+    /// Bytes of the child's user memory a frame currently backs,
+    /// through the address space `hooks` name: the account the OOM
+    /// killer ranks owners by. A child that has exited owns nothing, so
+    /// it answers 0.
+    pub fn resident_bytes(&self, hooks: &crate::ResidencyVmHooks) -> u64 {
+        hooks.bytes_of_owner(crate::MemoryOwner::new(self.instance_id.raw()))
+    }
+
     /// Await child exit. Consumes the handle.
     pub async fn wait(mut self) -> Result<ChildExit, ProgramExecError> {
         match self.exit.take() {
@@ -1258,7 +1249,6 @@ where
                 shared_memory_pool_budget,
             ))),
             component_cache: Mutex::new(ComponentCache::new(cache_budget)),
-            component_instance_pre_cache: Mutex::new(ComponentCache::new(cache_budget)),
             core_module_cache: Mutex::new(ComponentCache::new(cache_budget)),
             core_module_instance_pre_cache: Arc::new(Mutex::new(ComponentCache::new(cache_budget))),
             next_provider_generation: core::sync::atomic::AtomicU64::new(1),
@@ -2453,16 +2443,17 @@ where
         launch: ProgramLaunch<Net, StorageImpl, VsockImpl>,
     ) -> Result<ChildHandle, ProgramExecError> {
         super::emit_program_stage_marker(exec_context.write_serial, "program:spawn-begin");
-        let executable = self
-            .load_executable(
+        let executable = crate::exec::box_outlined(|| {
+            self.load_executable(
                 compile,
                 &exec_context,
                 launch.argv.program_name(),
-                &source,
+                source,
                 hint,
                 &launch.timeline,
             )
-            .await?;
+        })
+        .await?;
         self.spawn_loaded(exec_context, executable, launch)
     }
 
@@ -2481,16 +2472,17 @@ where
         stdio: ChildStdio,
     ) -> Result<ChildHandle, ProgramExecError> {
         super::emit_program_stage_marker(exec_context.write_serial, "program:spawn-begin");
-        let executable = self
-            .load_executable(
+        let executable = crate::exec::box_outlined(|| {
+            self.load_executable(
                 compile,
                 &exec_context,
                 launch.argv.program_name(),
-                &source,
+                source,
                 None,
                 &launch.timeline,
             )
-            .await?;
+        })
+        .await?;
         if matches!(executable, ProgramExecutable::Component(_)) {
             launch.descriptors = DescriptorOrigin::Fresh;
         }
@@ -2523,6 +2515,7 @@ where
         )
     }
 
+    #[inline(never)]
     fn spawn_loaded_with_output_mode(
         &self,
         exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
@@ -2595,21 +2588,6 @@ where
         }
         let env = env.into_process_env(instance_id);
         let signal_state = WasixSignalState::new();
-        let request = ProgramSpawnRequest {
-            argv,
-            env,
-            authority,
-            ipc_grants,
-            default_linux_image,
-            inherited_sockets,
-            cwd,
-            filesystem,
-            descriptors,
-            signal_state: signal_state.clone(),
-            signal_dispositions,
-            #[cfg(feature = "linux")]
-            container,
-        };
 
         let (exit_tx, exit_rx) = futures::channel::oneshot::channel();
         let runtime = self.inner.runtime.clone();
@@ -2627,36 +2605,40 @@ where
         );
         let run_spawner = spawner.clone();
         let progress = spawner.progress_counter();
+        let task = Box::new(ProgramExecTask {
+            exec_context,
+            argv,
+            env,
+            authority,
+            ipc_grants,
+            default_linux_image,
+            inherited_sockets,
+            cwd,
+            filesystem,
+            descriptors,
+            signal_state: signal_state.clone(),
+            signal_dispositions,
+            #[cfg(feature = "linux")]
+            container,
+            spawner: run_spawner,
+            progress,
+            executable,
+            engine,
+            runtime,
+            preview1_core_linker,
+            shared_memory_pool,
+            core_module_instance_pre_cache,
+            launched_instance,
+            output_mode,
+            timeline,
+        });
 
+        // Keep the future passed by value into `try_spawn_local_detached` tiny
+        // (`Box<ProgramExecTask>` + `oneshot::Sender` + pointer-sized
+        // `OutlinedFuture`) so spawning on a caller's fiber stack never builds
+        // `run_program_executable`'s state machine on that stack.
         let launched = spawner.try_spawn_local_detached(async move {
-            let result = run_program_executable(
-                exec_context,
-                request.argv,
-                request.env,
-                request.authority,
-                request.ipc_grants,
-                request.default_linux_image,
-                request.inherited_sockets,
-                request.cwd,
-                request.filesystem,
-                request.descriptors,
-                request.signal_state,
-                request.signal_dispositions,
-                #[cfg(feature = "linux")]
-                request.container,
-                run_spawner,
-                progress,
-                executable,
-                &engine,
-                &runtime,
-                preview1_core_linker,
-                shared_memory_pool,
-                core_module_instance_pre_cache,
-                launched_instance,
-                output_mode,
-                timeline,
-            )
-            .await;
+            let result = crate::exec::box_outlined(|| run_program_executable(task)).await;
             let _ = exit_tx.send(result);
         });
         if let Err(error) = launched {
@@ -2714,18 +2696,21 @@ where
         stdin: Vec<u8>,
         launch: ProgramLaunch<Net, StorageImpl, VsockImpl>,
     ) -> Result<(ExecResult, Option<MemoryFs>), ProgramExecError> {
-        let executable = self
-            .load_executable(
+        let executable = crate::exec::box_outlined(|| {
+            self.load_executable(
                 compile,
                 &exec_context,
                 launch.argv.program_name(),
-                &source,
+                source,
                 hint,
                 &launch.timeline,
             )
-            .await?;
-        self.exec_loaded_buffered(exec_context, executable, stdin, launch)
-            .await
+        })
+        .await?;
+        crate::exec::box_outlined(|| {
+            self.exec_loaded_buffered(exec_context, executable, stdin, launch)
+        })
+        .await
     }
 
     async fn exec_loaded_buffered(
@@ -2753,13 +2738,15 @@ where
             drop(writer);
         }
 
-        drain_child_output_bounded(
-            child,
-            max_output_bytes,
-            &runtime_state,
-            &instance_registry,
-            &cpu,
-        )
+        crate::exec::box_outlined(|| {
+            drain_child_output_bounded(
+                child,
+                max_output_bytes,
+                &runtime_state,
+                &instance_registry,
+                &cpu,
+            )
+        })
         .await
     }
 
@@ -2796,7 +2783,7 @@ where
         compile: &CompileAuthority,
         exec_context: &ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
         program: &str,
-        source: &ProgramSource,
+        source: ProgramSource,
         hint: Option<AotCompileHint>,
         timeline: &phases::Timeline,
     ) -> Result<ProgramExecutable<CpuImpl, Net, StorageImpl, VsockImpl>, ProgramExecError> {
@@ -2812,8 +2799,8 @@ where
                         detail: ProgramExecErrorDetail::HintNotAllowedForPrecompiledArtifact,
                     });
                 }
-                let loaded = LinuxExecutable::load(&exec_context.cpu, image.clone())
-                    .map(ProgramExecutable::Linux);
+                let loaded =
+                    LinuxExecutable::load(&exec_context.cpu, image).map(ProgramExecutable::Linux);
                 timeline.record(&self.inner.clock_cpu, LaunchPhase::LoadComplete);
                 return loaded;
             }
@@ -2833,17 +2820,17 @@ where
                         detail: ProgramExecErrorDetail::HintNotAllowedForPrecompiledArtifact,
                     });
                 }
-                trusted_bootfs_payload(bytes)
+                trusted_bootfs_payload(&bytes)
             }
             ProgramSource::RawWasm(wasm) => {
-                let _profile = artifact_profile::classify_raw_wasm(wasm)
+                let _profile = artifact_profile::classify_raw_wasm(&wasm)
                     .map_err(map_artifact_profile_error)?;
                 let hint = hint.unwrap_or(AotCompileHint::Performance);
                 let (output, _) = self
                     .compile_raw_component(
                         compile,
                         exec_context,
-                        wasm,
+                        &wasm,
                         hint,
                         false,
                         CompileOutputSink::ReturnPayload,
@@ -2894,100 +2881,94 @@ where
         started_at: u64,
         timeline: &phases::Timeline,
     ) -> Result<PreparedComponent<CpuImpl, Net, StorageImpl, VsockImpl>, ProgramExecError> {
-        let cached = self.inner.component_cache.lock().get(&payload);
-        timeline.record_hit(
-            &self.inner.clock_cpu,
-            LaunchPhase::CacheLookup,
-            cached.is_some(),
-        );
-        let component = if let Some(component) = cached {
-            super::emit_program_stage_marker(write_serial, "program:deserialize-cache-hit");
-            let now = monotonic_nanos(&self.inner.clock_cpu);
-            tracing::debug!(
-                target: "helios_component_host::program_host",
-                phase = "deserialize-component",
-                cache = "hit",
-                cwasm_bytes = payload.len(),
-                elapsed_ms = elapsed_millis(started_at, now),
-                "program component deserialization cache hit"
-            );
-            component
-        } else {
-            super::emit_program_stage_marker(write_serial, "program:deserialize-begin");
-            tracing::debug!(
-                target: "helios_component_host::program_host",
-                phase = "deserialize-component",
-                cache = "miss",
-                cwasm_bytes = payload.len(),
-                "program component deserialization started"
-            );
-            match WasmtimePrecompiledKind::detect(&payload) {
-                Some(WasmtimePrecompiledKind::Component) => {}
-                Some(WasmtimePrecompiledKind::CoreModule) => {
-                    return Err(ProgramExecError {
-                        kind: ProgramExecErrorKind::InvalidBinary,
-                        detail: ProgramExecErrorDetail::InvalidRuntimeArtifact,
-                    });
-                }
-                None => {
-                    return Err(ProgramExecError {
-                        kind: ProgramExecErrorKind::InvalidBinary,
-                        detail: ProgramExecErrorDetail::InvalidRuntimeArtifact,
-                    });
-                }
+        let payload_len = payload.len();
+        let payload = match self.inner.component_cache.lock().get_owned(payload) {
+            CacheLookup::Hit(component) => {
+                timeline.record_hit(&self.inner.clock_cpu, LaunchPhase::CacheLookup, true);
+                super::emit_program_stage_marker(write_serial, "program:deserialize-cache-hit");
+                let now = monotonic_nanos(&self.inner.clock_cpu);
+                tracing::debug!(
+                    target: "helios_component_host::program_host",
+                    phase = "deserialize-component",
+                    cache = "hit",
+                    cwasm_bytes = payload_len,
+                    elapsed_ms = elapsed_millis(started_at, now),
+                    "program component deserialization cache hit"
+                );
+                super::emit_program_stage_marker(write_serial, "program:instantiate-pre-cache-hit");
+                timeline.record_hit(&self.inner.clock_cpu, LaunchPhase::InstantiatePre, true);
+                return Ok(component.instance_pre.clone());
             }
-            let compiled = self.deserialize_component(&payload)?;
-            timeline.record(&self.inner.clock_cpu, LaunchPhase::Deserialize);
-            super::emit_program_stage_marker(write_serial, "program:deserialize-end");
-            let code = self
-                .inner
-                .code_map
-                .register_component(program, &compiled.component);
-            let component = Arc::new(ProgramComponent {
-                compiled,
-                _code: code,
-            });
-            let now = monotonic_nanos(&self.inner.clock_cpu);
-            tracing::debug!(
-                target: "helios_component_host::program_host",
-                phase = "deserialize-component",
-                cache = "miss",
-                cwasm_bytes = payload.len(),
-                elapsed_ms = elapsed_millis(started_at, now),
-                "program component deserialized"
-            );
-            self.inner
-                .component_cache
-                .lock()
-                .insert_if_missing(payload.clone(), component)
+            CacheLookup::Miss(payload) => {
+                timeline.record_hit(&self.inner.clock_cpu, LaunchPhase::CacheLookup, false);
+                payload
+            }
         };
 
-        let cached_pre = self.inner.component_instance_pre_cache.lock().get(&payload);
-        let hit = cached_pre.is_some();
-        let instance_pre = if let Some(instance_pre) = cached_pre {
-            super::emit_program_stage_marker(write_serial, "program:instantiate-pre-cache-hit");
-            instance_pre
-        } else {
-            super::emit_program_stage_marker(write_serial, "program:instantiate-pre-begin");
-            let linker = super::component_linker(
-                self.inner.engine.raw(),
-                ComponentBindingSet::Program,
-                &component.compiled.component,
-            )
-            .map_err(map_program_runtime_error)?;
-            let instance_pre = Arc::new(
-                linker
-                    .instantiate_pre(&component.compiled.component)
-                    .map_err(map_program_runtime_error)?,
-            );
-            super::emit_program_stage_marker(write_serial, "program:instantiate-pre-end");
-            self.inner
-                .component_instance_pre_cache
-                .lock()
-                .insert_if_missing(payload, instance_pre)
-        };
-        timeline.record_hit(&self.inner.clock_cpu, LaunchPhase::InstantiatePre, hit);
-        Ok(instance_pre)
+        super::emit_program_stage_marker(write_serial, "program:deserialize-begin");
+        tracing::debug!(
+            target: "helios_component_host::program_host",
+            phase = "deserialize-component",
+            cache = "miss",
+            cwasm_bytes = payload.len(),
+            "program component deserialization started"
+        );
+        match WasmtimePrecompiledKind::detect(&payload) {
+            Some(WasmtimePrecompiledKind::Component) => {}
+            Some(WasmtimePrecompiledKind::CoreModule) => {
+                return Err(ProgramExecError {
+                    kind: ProgramExecErrorKind::InvalidBinary,
+                    detail: ProgramExecErrorDetail::InvalidRuntimeArtifact,
+                });
+            }
+            None => {
+                return Err(ProgramExecError {
+                    kind: ProgramExecErrorKind::InvalidBinary,
+                    detail: ProgramExecErrorDetail::InvalidRuntimeArtifact,
+                });
+            }
+        }
+        let compiled = self.deserialize_component(&payload)?;
+        timeline.record(&self.inner.clock_cpu, LaunchPhase::Deserialize);
+        super::emit_program_stage_marker(write_serial, "program:deserialize-end");
+        let code = self
+            .inner
+            .code_map
+            .register_component(program, &compiled.component);
+        let now = monotonic_nanos(&self.inner.clock_cpu);
+        tracing::debug!(
+            target: "helios_component_host::program_host",
+            phase = "deserialize-component",
+            cache = "miss",
+            cwasm_bytes = payload.len(),
+            elapsed_ms = elapsed_millis(started_at, now),
+            "program component deserialized"
+        );
+
+        super::emit_program_stage_marker(write_serial, "program:instantiate-pre-begin");
+        let linker = super::component_linker(
+            self.inner.engine.raw(),
+            ComponentBindingSet::Program,
+            &compiled.component,
+        )
+        .map_err(map_program_runtime_error)?;
+        let instance_pre = Arc::new(
+            linker
+                .instantiate_pre(&compiled.component)
+                .map_err(map_program_runtime_error)?,
+        );
+        super::emit_program_stage_marker(write_serial, "program:instantiate-pre-end");
+        timeline.record_hit(&self.inner.clock_cpu, LaunchPhase::InstantiatePre, false);
+        let component = Arc::new(ProgramComponent {
+            instance_pre,
+            _code: code,
+        });
+        let cached = self
+            .inner
+            .component_cache
+            .lock()
+            .insert_if_missing(payload, component);
+        Ok(cached.instance_pre.clone())
     }
 
     fn load_precompiled_core_module(
@@ -2998,25 +2979,30 @@ where
         started_at: u64,
         timeline: &phases::Timeline,
     ) -> Result<Arc<WasmtimeCompiledCoreModule>, ProgramExecError> {
-        let cached = self.inner.core_module_cache.lock().get(&payload);
-        timeline.record_hit(
-            &self.inner.clock_cpu,
-            LaunchPhase::CacheLookup,
-            cached.is_some(),
-        );
-        if let Some(module) = cached {
-            super::emit_program_stage_marker(write_serial, "program:deserialize-core-cache-hit");
-            let now = monotonic_nanos(&self.inner.clock_cpu);
-            tracing::debug!(
-                target: "helios_component_host::program_host",
-                phase = "deserialize-core-module",
-                cache = "hit",
-                cwasm_bytes = payload.len(),
-                elapsed_ms = elapsed_millis(started_at, now),
-                "program core module deserialization cache hit"
-            );
-            return Ok(module);
-        }
+        let payload_len = payload.len();
+        let payload = match self.inner.core_module_cache.lock().get_owned(payload) {
+            CacheLookup::Hit(module) => {
+                timeline.record_hit(&self.inner.clock_cpu, LaunchPhase::CacheLookup, true);
+                super::emit_program_stage_marker(
+                    write_serial,
+                    "program:deserialize-core-cache-hit",
+                );
+                let now = monotonic_nanos(&self.inner.clock_cpu);
+                tracing::debug!(
+                    target: "helios_component_host::program_host",
+                    phase = "deserialize-core-module",
+                    cache = "hit",
+                    cwasm_bytes = payload_len,
+                    elapsed_ms = elapsed_millis(started_at, now),
+                    "program core module deserialization cache hit"
+                );
+                return Ok(module);
+            }
+            CacheLookup::Miss(payload) => {
+                timeline.record_hit(&self.inner.clock_cpu, LaunchPhase::CacheLookup, false);
+                payload
+            }
+        };
 
         super::emit_program_stage_marker(write_serial, "program:deserialize-core-begin");
         // SAFETY: `payload` comes from bootfs, a signature-verified `cwasm`, or the in-kernel
@@ -3947,6 +3933,7 @@ const WASIX_EPOLL_TYPE_EPOLLIN: u32 = 1 << 0;
 const WASIX_EPOLL_TYPE_EPOLLOUT: u32 = 1 << 1;
 const WASIX_EPOLL_TYPE_EPOLLERR: u32 = 1 << 4;
 const WASIX_EPOLL_TYPE_EPOLLHUP: u32 = 1 << 5;
+const WASIX_EPOLL_TYPE_EPOLLET: u32 = 1 << 6;
 const WASIX_EPOLL_TYPE_EPOLLONESHOT: u32 = 1 << 7;
 const WASIX_EPOLL_CTL_ADD: i32 = 0;
 const WASIX_EPOLL_CTL_MOD: i32 = 1;
@@ -4045,6 +4032,30 @@ mod tests {
     type TestDescriptorTable = Preview1DescriptorTable<TestNet>;
     type TestSpawnFdSnapshot = WasixSpawnFdSnapshot<TestNet>;
     type TestSocketDescriptor = UnixSocket<TestNet>;
+
+    /// A hook table whose only live entry reports `owner` pages of 4 KiB,
+    /// so the figure shows which owner the handle asked about.
+    const OWNER_SCALED_HOOKS: crate::ResidencyVmHooks = crate::ResidencyVmHooks {
+        user_residency: || unreachable!("resident-bytes never walks every owner"),
+        owner_resident_bytes: |owner| owner * 4096,
+    };
+
+    fn test_child(instance: u64) -> ChildHandle {
+        ChildHandle {
+            instance_id: crate::InstanceId::from_raw(instance),
+            signal_state: WasixSignalState::new(),
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            exit: None,
+        }
+    }
+
+    #[test]
+    fn a_child_reports_the_resident_bytes_of_its_own_instance() {
+        assert_eq!(test_child(7).resident_bytes(&OWNER_SCALED_HOOKS), 7 * 4096);
+        assert_eq!(test_child(0).resident_bytes(&OWNER_SCALED_HOOKS), 0);
+    }
 
     #[test]
     fn preview1_program_linked_imports_match_manifest() {
@@ -5564,7 +5575,7 @@ mod tests {
     /// Ready mask for a descriptor whose readiness needs no network service.
     fn local_epoll_mask(descriptor: Option<&TestDescriptor>, interest: u32) -> u32 {
         if descriptor.is_none() {
-            return WASIX_EPOLL_TYPE_EPOLLERR | WASIX_EPOLL_TYPE_EPOLLHUP;
+            return 0;
         }
         let event_type = if interest & WASIX_EPOLL_TYPE_EPOLLOUT != 0 {
             P1_EVENTTYPE_FD_WRITE
@@ -5629,10 +5640,7 @@ mod tests {
             WASIX_EPOLL_TYPE_EPOLLIN
         );
 
-        assert_eq!(
-            local_epoll_mask(None, WASIX_EPOLL_TYPE_EPOLLIN),
-            WASIX_EPOLL_TYPE_EPOLLERR | WASIX_EPOLL_TYPE_EPOLLHUP
-        );
+        assert_eq!(local_epoll_mask(None, WASIX_EPOLL_TYPE_EPOLLIN), 0);
     }
 
     #[test]

@@ -21,6 +21,7 @@ pub struct KernelTelemetrySnapshot {
     pub machine_generation: u64,
     pub configured_processors: u32,
     pub online_processors: u32,
+    pub processor_busy_permille: Vec<u16>,
     pub guest_isa_level: &'static str,
     pub guest_isa_extras: Vec<&'static str>,
     pub memory_total_bytes: u64,
@@ -133,11 +134,17 @@ pub fn emit_kernel_entries(
             );
         }
         for id in 0..snapshot.configured_processors {
+            let busy = snapshot
+                .processor_busy_permille
+                .get(id as usize)
+                .copied()
+                .unwrap_or(0)
+                .min(1_000);
             push_if_admitted(
                 prefixes,
                 out,
                 format!("/kernel/processors/{id}/busy-permille"),
-                InspectValue::Unsigned64(0),
+                InspectValue::Unsigned64(u64::from(busy)),
             );
         }
     }
@@ -465,12 +472,13 @@ pub fn emit_kernel_entries(
             if !prefixes.may_match_subtree(&base) {
                 continue;
             }
-            let pairs: [(&str, u64); 26] = [
+            let pairs: [(&str, u64); 27] = [
                 ("rx-frames", queue.rx_frames),
                 ("tx-frames", queue.tx_frames),
                 ("interrupts", queue.interrupts),
                 ("rx-refused-frames", queue.rx_refused_frames),
                 ("rx-device-refusals", queue.rx_device_refusals),
+                ("rx-length-errors", queue.rx_length_errors),
                 ("tcp-acks-sent", queue.tcp_acks_sent),
                 ("tcp-window-updates-sent", queue.tcp_window_updates_sent),
                 ("tcp-retransmits-sent", queue.tcp_retransmits_sent),

@@ -17,7 +17,7 @@
 //!   `profiling.start-instruction-sampling`) require
 //!   [`crate::DiagnosticsControlCap`] and emit a non-suppressible
 //!   `helios_kernel::audit` event.
-//! - Trace reads (`tracing.recent`, `tracing.subscribe`) inspect
+//! - Trace reads (`tracing.recent`, `tracing.after`, `tracing.subscribe`) inspect
 //!   [`crate::TraceReadCap`] (`None`, `Own`, `Subtree`, `Machine`).
 //! - Attributed profile reads (`profiling.folded`, `profiling.metrics`)
 //!   inspect [`crate::ProfileReadCap`] (`None`, `Own`, `Subtree`, `Machine`).
@@ -35,7 +35,8 @@ use crate::{
     AuthorityScope, ComponentHostNetwork, ComponentSamplingSession, DiagnosticsControlCap,
     FoldedProfileSample, InstructionProfile, InstructionProfileError, KernelLlvmProfile,
     LlvmProfile, LlvmProfileError, MachineObservation, NoObservation, OwnInstance,
-    PerfMetricFilter, PerfMetricSample, ProfileFilter, SubtreeObservation, TraceEvent, TraceFilter,
+    PerfMetricFilter, PerfMetricSample, ProfileFilter, SubtreeObservation, TraceCursorPage,
+    TraceEvent, TraceFilter,
 };
 
 use super::StoreData;
@@ -208,6 +209,38 @@ where
         Visibility::Own(scope) => data.runtime_state.recent(&scope, filter, limit),
         Visibility::Subtree(scope) => data.runtime_state.recent(&scope, filter, limit),
         Visibility::Machine(scope) => data.runtime_state.recent(&scope, filter, limit),
+    }
+}
+
+/// `tracing.after`, after the filter is lifted.
+pub(super) fn events_after<CpuImpl, Net, StorageImpl, VsockImpl>(
+    data: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
+    filter: &TraceFilter,
+    after: Option<u64>,
+    limit: u32,
+) -> TraceCursorPage
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
+{
+    match Visibility::trace_of(data) {
+        Visibility::None(_) => TraceCursorPage {
+            events: Vec::new(),
+            next_cursor: after.unwrap_or(0),
+            dropped: 0,
+            has_more: false,
+        },
+        Visibility::Own(scope) => data
+            .runtime_state
+            .events_after(&scope, filter, after, limit),
+        Visibility::Subtree(scope) => data
+            .runtime_state
+            .events_after(&scope, filter, after, limit),
+        Visibility::Machine(scope) => data
+            .runtime_state
+            .events_after(&scope, filter, after, limit),
     }
 }
 
@@ -815,5 +848,43 @@ mod observation_authority_tests {
         assert!(sampler.sampling());
         drop(next);
         assert!(!sampler.sampling());
+    }
+
+    #[test]
+    fn events_after_respects_visibility_and_never_leaks_counts_without_capability() {
+        let none = unprivileged();
+        record_events(&none);
+        let anchored = events_after(&none, &any_trace(), None, 16);
+        assert!(anchored.events.is_empty());
+        assert_eq!(anchored.next_cursor, 0);
+        assert_eq!(anchored.dropped, 0);
+        assert!(!anchored.has_more);
+
+        let polled = events_after(&none, &any_trace(), Some(0), 16);
+        assert!(polled.events.is_empty());
+        assert_eq!(polled.next_cursor, 0);
+        assert_eq!(polled.dropped, 0);
+        assert!(!polled.has_more);
+
+        let own = own_reader();
+        record_events(&own);
+        let own_page = events_after(&own, &any_trace(), Some(0), 16);
+        assert_eq!(origins(&own_page.events), [Some(own.instance().id())]);
+        assert_eq!(own_page.dropped, 0);
+        assert!(!own_page.has_more);
+
+        let holder = full_observer();
+        record_events(&holder);
+        let anchor = events_after(&holder, &any_trace(), None, 16);
+        assert!(anchor.events.is_empty());
+        assert_eq!(anchor.next_cursor, 3);
+        holder
+            .runtime_state
+            .record_console_text(4, None, "INFO [kernel] after-anchor\n");
+        let next = events_after(&holder, &any_trace(), Some(anchor.next_cursor), 16);
+        assert_eq!(next.events.len(), 1);
+        assert_eq!(next.next_cursor, 4);
+        assert_eq!(next.dropped, 0);
+        assert!(!next.has_more);
     }
 }

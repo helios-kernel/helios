@@ -671,12 +671,12 @@ impl WasiResponse {
 // `wasi:http/types`
 // ---------------------------------------------------------------------------
 
-fn header_trap(error: impl Into<wasmtime::Error>) -> HttpHeaderTrapError {
-    TrappableError::trap(error)
+fn header_trap(error: wasmtime::component::ResourceTableError) -> HttpHeaderTrapError {
+    TrappableError::trap(error.into())
 }
 
-fn options_trap(error: impl Into<wasmtime::Error>) -> HttpRequestOptionsTrapError {
-    TrappableError::trap(error)
+fn options_trap(error: wasmtime::component::ResourceTableError) -> HttpRequestOptionsTrapError {
+    TrappableError::trap(error.into())
 }
 
 /// The error a caller sees when the plugin that was serving its exchange went
@@ -1156,7 +1156,7 @@ where
                 .get()
                 .table
                 .delete(request)
-                .map_err(TrappableError::trap)?;
+                .map_err(|error| TrappableError::trap(error.into()))?;
             let body = body.into_host(&mut access).map_err(TrappableError::trap)?;
             let (response, response_rx) = oneshot::channel();
             let runtime_state = access.get().runtime_state.clone();
@@ -1195,7 +1195,7 @@ where
                 .get()
                 .table
                 .push(WasiResponse::from_host(head, body))
-                .map_err(TrappableError::trap)
+                .map_err(|error| TrappableError::trap(error.into()))
         })
     }
 }

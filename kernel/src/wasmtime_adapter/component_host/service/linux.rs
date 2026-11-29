@@ -5249,13 +5249,13 @@ use super::parse_shebang;
 fn map_fs_error_to_exec(error: helios_hal::fs::FsError) -> ExecError {
     use helios_hal::fs::FsError;
     match error {
-        FsError::NoEntry => ExecError::NoEntry,
-        FsError::NotPermitted => ExecError::Access,
+        FsError::NoEntry | FsError::Stale => ExecError::NoEntry,
+        FsError::NotPermitted | FsError::Access => ExecError::Access,
         FsError::NotDirectory => ExecError::NotDir,
         FsError::IsDirectory => ExecError::IsDir,
         FsError::Loop => ExecError::Loop,
         FsError::NameTooLong => ExecError::NameTooLong,
-        FsError::NoSpace => ExecError::OutOfMemory,
+        FsError::NoSpace | FsError::OutOfMemory => ExecError::OutOfMemory,
         _ => ExecError::Io,
     }
 }
@@ -5540,7 +5540,7 @@ where
                         &compile,
                         &shared.exec_runtime.exec_context,
                         program_argv.program_name(),
-                        &other,
+                        other,
                         None,
                         &timeline,
                     )
@@ -7572,33 +7572,34 @@ where
             external_signal_state,
         } = handoff;
         let wasm_signal_state = WasixSignalState::new();
-        let mut wasm_run = Box::pin(run_program_executable(
+        let wasm_task = Box::new(ProgramExecTask {
             exec_context,
             argv,
             env,
             authority,
-            crate::IpcEndpointGrants::new(),
-            None,
-            crate::InheritedSockets::new(),
-            None,
-            wasm_runtime.filesystem,
+            ipc_grants: crate::IpcEndpointGrants::new(),
+            default_linux_image: None,
+            inherited_sockets: crate::InheritedSockets::new(),
+            cwd: None,
+            filesystem: wasm_runtime.filesystem,
             // Exec keeps the process, so it keeps the process's limit.
-            DescriptorOrigin::SameProcess(descriptors),
-            wasm_signal_state.clone(),
+            descriptors: DescriptorOrigin::SameProcess(descriptors),
+            signal_state: wasm_signal_state.clone(),
             signal_dispositions,
-            None,
+            container: None,
             spawner,
-            wasm_runtime.progress,
+            progress: wasm_runtime.progress,
             executable,
-            &wasm_runtime.engine,
-            &wasm_runtime.runtime,
-            wasm_runtime.preview1_core_linker,
-            wasm_runtime.shared_memory_pool,
-            wasm_runtime.core_module_instance_pre_cache,
+            engine: wasm_runtime.engine,
+            runtime: wasm_runtime.runtime,
+            preview1_core_linker: wasm_runtime.preview1_core_linker,
+            shared_memory_pool: wasm_runtime.shared_memory_pool,
+            core_module_instance_pre_cache: wasm_runtime.core_module_instance_pre_cache,
             launched_instance,
             output_mode,
             timeline,
-        ));
+        });
+        let mut wasm_run = crate::exec::box_outlined(|| run_program_executable(wasm_task));
         // Bridge container Linux signals (`kill(pid, sig)` / `kill(-pgid, sig)`)
         // and parent external signals into the replacement Wasm/WASIX process
         // while it runs.
@@ -7611,7 +7612,7 @@ where
             while let Some(sig) = external_signal_state.take_pending() {
                 wasm_signal_state.raise(sig);
             }
-            if let Poll::Ready(result) = wasm_run.as_mut().poll(cx) {
+            if let Poll::Ready(result) = Pin::new(&mut wasm_run).poll(cx) {
                 return Poll::Ready(result);
             }
             if thread_signals
