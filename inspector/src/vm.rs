@@ -4983,7 +4983,7 @@ fn run_gui_session(client: RpcClient, runtime: &mut VmRuntime) -> Result<(), VmS
     );
     eprintln!("  {}          VT1 system log", theme.bold("Alt+F1"));
     eprintln!("  {} / close window to stop", theme.bold("Ctrl+C"));
-    crate::run_interruptible(async move {
+    crate::run_interactive_interruptible(async move {
         let mut broker = console_auth::ConsoleAuthBroker::new();
         loop {
             if runtime

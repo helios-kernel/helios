@@ -987,11 +987,17 @@ extern "C" fn aarch64_kernel_main() -> ! {
         tracing::info!("{measured_boot_discovery}");
     }
     tracing::info!(
-        "platform described by {} console={:#x} gicd={:#x} gicr={:#x} virtio-slots={} rtc={}",
+        "platform described by {} console={:#x} gicd={:#x} gicr={:#x} gicr-regions={} virtio-slots={} rtc={}",
         platform.source,
         platform.console.region.base,
         platform.gic.distributor.base,
-        platform.gic.redistributor.base,
+        platform
+            .gic
+            .redistributor_regions
+            .iter()
+            .next()
+            .map_or(0, |region| region.base),
+        platform.gic.redistributor_regions.len(),
         platform.virtio.len(),
         platform.rtc.is_some(),
     );
@@ -2598,25 +2604,30 @@ fn timebase() -> Timebase {
 }
 
 /// Makes bytes written through the data side visible to instruction fetch on
-/// every processor: clean the data cache to the point of unification, then
-/// invalidate the instruction cache over the range, as the Arm ARM requires
-/// before newly written code runs. Shared by code publication and by swap
-/// reinstating an executable page.
+/// every processor: clean the data cache to the point of unification (striding
+/// by `CTR_EL0.DminLine`), then invalidate the instruction cache over the range
+/// (striding by `CTR_EL0.IminLine`), as the Arm ARM requires before newly
+/// written code runs. Shared by code publication and by swap reinstating an
+/// executable page.
 pub(crate) fn make_instructions_coherent(ptr: *const u8, len: usize) {
     let start = ptr as usize;
     let end = start
         .checked_add(len)
         .unwrap_or_else(|| panic!("AArch64 executable publish range overflow"));
-    let mut address = start & !(cache_line_bytes() - 1);
+    let ctr_el0 = read_ctr_el0();
+    let d_line = dmin_line_bytes(ctr_el0);
+    let i_line = imin_line_bytes(ctr_el0);
+
+    let mut address = start & !(d_line - 1);
     while address < end {
         // SAFETY: `address` lies within the caller's `[ptr, ptr + len)`
-        // cache-line range and `dc cvau` cleans that line to PoU without
+        // data-cache-line range and `dc cvau` cleans that line to PoU without
         // mutating architectural state.
         unsafe {
             asm!("dc cvau, {addr}", addr = in(reg) address, options(nostack, preserves_flags));
         }
         address = address
-            .checked_add(cache_line_bytes())
+            .checked_add(d_line)
             .unwrap_or_else(|| panic!("AArch64 data-cache clean iteration overflow"));
     }
     // SAFETY: `dsb ish` ensures all `dc cvau` operations complete in the inner
@@ -2624,16 +2635,16 @@ pub(crate) fn make_instructions_coherent(ptr: *const u8, len: usize) {
     unsafe {
         asm!("dsb ish", options(nostack, preserves_flags));
     }
-    let mut address = start & !(cache_line_bytes() - 1);
+    let mut address = start & !(i_line - 1);
     while address < end {
         // SAFETY: `address` lies within the caller's `[ptr, ptr + len)`
-        // cache-line range and `ic ivau` invalidates that line to PoU across
-        // the inner shareable domain.
+        // instruction-cache-line range and `ic ivau` invalidates that line to
+        // PoU across the inner shareable domain.
         unsafe {
             asm!("ic ivau, {addr}", addr = in(reg) address, options(nostack, preserves_flags));
         }
         address = address
-            .checked_add(cache_line_bytes())
+            .checked_add(i_line)
             .unwrap_or_else(|| panic!("AArch64 instruction-cache invalidate iteration overflow"));
     }
     // SAFETY: `dsb ish` waits for all `ic ivau` invalidations across the inner
@@ -2648,27 +2659,64 @@ pub(crate) fn make_instructions_coherent(ptr: *const u8, len: usize) {
     }
 }
 
-fn cache_line_bytes() -> usize {
+fn read_ctr_el0() -> u64 {
     let ctr_el0: u64;
     // SAFETY: reading `CTR_EL0` at EL1 has no side effects.
     unsafe {
         asm!("mrs {ctr_el0}, ctr_el0", ctr_el0 = out(reg) ctr_el0, options(nomem, nostack, preserves_flags));
     }
-    let log2_words = ((ctr_el0 >> 16) & 0xf) as usize;
-    4 << log2_words
+    ctr_el0
+}
+
+/// Decodes `CTR_EL0.DminLine` (bits `[19:16]`, Arm ARM D19.2 `CTR_EL0`):
+/// `4 << DminLine` bytes in the smallest data or unified cache line.
+const fn dmin_line_bytes(ctr_el0: u64) -> usize {
+    4 << (((ctr_el0 >> 16) & 0xf) as usize)
+}
+
+/// Decodes `CTR_EL0.IminLine` (bits `[3:0]`, Arm ARM D19.2 `CTR_EL0`):
+/// `4 << IminLine` bytes in the smallest instruction cache line.
+const fn imin_line_bytes(ctr_el0: u64) -> usize {
+    4 << ((ctr_el0 & 0xf) as usize)
+}
+
+/// Decodes `CTR_EL0.CWG` (bits `[27:24]`, Arm ARM D19.2 `CTR_EL0`), falling
+/// back to the architectural 2048-byte maximum when `CWG` reads zero.
+const fn cwg_bytes(ctr_el0: u64) -> usize {
+    let cwg = ((ctr_el0 >> 24) & 0xf) as usize;
+    let granule = if cwg == 0 { 2048 } else { 4 << cwg };
+    let dmin = dmin_line_bytes(ctr_el0);
+    if granule > dmin { granule } else { dmin }
+}
+
+const _: () = {
+    // Asymmetric IminLine (3 -> 32B) vs DminLine (4 -> 64B), CWG = 4 (64B).
+    let asymmetric = (4_u64 << 24) | (4_u64 << 16) | 3_u64;
+    assert!(imin_line_bytes(asymmetric) == 32);
+    assert!(dmin_line_bytes(asymmetric) == 64);
+    assert!(cwg_bytes(asymmetric) == 64);
+
+    // Minimum architectural encodings (0 -> 4B), CWG = 0 -> 2048B maximum.
+    let minimum = 0_u64;
+    assert!(imin_line_bytes(minimum) == 4);
+    assert!(dmin_line_bytes(minimum) == 4);
+    assert!(cwg_bytes(minimum) == 2048);
+
+    // Independent bitfields: IminLine = 5 (128B), DminLine = 3 (32B), CWG = 4 (64B).
+    let wide_icache = (4_u64 << 24) | (3_u64 << 16) | 5_u64;
+    assert!(imin_line_bytes(wide_icache) == 128);
+    assert!(dmin_line_bytes(wide_icache) == 32);
+    assert!(cwg_bytes(wide_icache) == 64);
+};
+
+fn cache_line_bytes() -> usize {
+    dmin_line_bytes(read_ctr_el0())
 }
 
 /// Cache writeback granule from `CTR_EL0.CWG` (Arm ARM D19.2 `CTR_EL0`), or
 /// the architectural 2048-byte maximum when `CWG` reads zero.
 pub(crate) fn cache_writeback_granule_bytes() -> usize {
-    let ctr_el0: u64;
-    // SAFETY: reading `CTR_EL0` at EL1 has no side effects.
-    unsafe {
-        asm!("mrs {ctr_el0}, ctr_el0", ctr_el0 = out(reg) ctr_el0, options(nomem, nostack, preserves_flags));
-    }
-    let cwg = ((ctr_el0 >> 24) & 0xf) as usize;
-    let cwg_bytes = if cwg == 0 { 2048 } else { 4 << cwg };
-    cwg_bytes.max(cache_line_bytes())
+    cwg_bytes(read_ctr_el0())
 }
 
 fn kernel_virtual_to_physical(virtual_address: usize, handoff: &LimineBootHandoff) -> usize {
