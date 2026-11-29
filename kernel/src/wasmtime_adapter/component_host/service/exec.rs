@@ -635,6 +635,12 @@ where
     );
     timeline.record(&run_cpu, LaunchPhase::SharedMemory);
     let recycle = imported_memory_spec.zip(imported_memory.clone());
+    // Count an imported shared memory once for the process rather than once
+    // per worker thread; the charge releases when this image exits or is
+    // replaced by `exec`.
+    let _shared_memory_charge = imported_memory
+        .as_ref()
+        .map(|memory| launched_instance.charge_linear_memory(memory.data_size() as u64));
     let threads = WasixProcessThreads::new();
     let image = async {
         let store_prepare_profile = start_program_kernel_profile(&profile_runtime_state, &run_cpu);
@@ -909,6 +915,8 @@ where
         core_linker: preview1_core_linker.clone(),
     });
     let recycle = Some((restore.memory_spec, restore.memory.clone()));
+    let _shared_memory_charge =
+        launched_instance.charge_linear_memory(restore.memory.data_size() as u64);
     let threads = WasixProcessThreads::new();
     let image = async {
         let store_prepare_profile = start_program_kernel_profile(&profile_runtime_state, &run_cpu);

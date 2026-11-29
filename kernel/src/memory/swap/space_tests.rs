@@ -747,7 +747,10 @@ fn substituting_a_swapped_page_queues_its_token_and_keeps_the_new_leaf() {
 
     space.discard(
         &format,
-        tracker.record_substitute(substituted).expect("substitute"),
+        tracker
+            .record_substitute(substituted)
+            .expect("substitute")
+            .swapped,
     );
 
     assert!(

@@ -1997,6 +1997,20 @@ unsafe fn configure_interrupts() {
 /// trap stack for good, or into a panic.
 fn handle_exception(exception: Exception, tf: &TrapFrame) {
     let stval = riscv::register::stval::read();
+    if trap_origin(tf) == TrapOrigin::Kernel && exception == Exception::StorePageFault {
+        match vmm::classify_write_fault(stval) {
+            helios_kernel::WriteFaultAction::StaleTlb => {
+                vmm::invalidate_local_page(stval);
+                return;
+            }
+            helios_kernel::WriteFaultAction::CopyOnWrite => {
+                if matches!(vmm::resolve_cow_fault(stval), Ok(true)) {
+                    return;
+                }
+            }
+            helios_kernel::WriteFaultAction::Unhandled => {}
+        }
+    }
     // Fiber stacks commit ahead of the guest through the stack-reserve
     // callback; a fault on an uncommitted page inside one fails fast here,
     // and the guard page below one stays a stack-overflow fault.

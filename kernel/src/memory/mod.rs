@@ -21,6 +21,7 @@
 
 mod balloon;
 mod compressed;
+mod cow;
 mod entropy;
 mod fiber_stack;
 mod frame_pool;
@@ -44,6 +45,7 @@ pub use compressed::{
     COMPRESSED_PAGE_BYTES, CompressRefusal, CompressedPage, CompressedPool, CompressedPoolError,
     CompressedPoolStats, DEFAULT_COMPRESSION_LEVEL, DEFAULT_POOL_PERCENT, INCOMPRESSIBLE_BYTES,
 };
+pub use cow::{CowImageTable, WriteFaultAction};
 pub use entropy::{
     ENTROPY_RESEED_INTERVAL, EntropyPool, EntropySources, HardwareEntropySource,
     NoCryptographicEntropy, NoEntropyDevice, ROOT_ENTROPY_MATERIAL_BYTES, RandomBytesLimitSetting,
@@ -79,8 +81,9 @@ pub use policy::{
     USER_POOL_MIN_REGION_BYTES, kernel_reserve_for, task_arena_bytes_for,
 };
 pub use reservations::{
-    AccessibilityPlan, CommittedRegion, CommittedRemoval, Decommitted, ReleasedReservation,
-    ReservationLookup, ReservationTracker, SwapEntry, VaCursor, ranges_outside, validate_range,
+    AccessibilityPlan, CommittedRegion, CommittedRemoval, CowMapReplaced, Decommitted,
+    ReleasedReservation, ReservationLookup, ReservationTracker, Substituted, SwapEntry, VaCursor,
+    ranges_outside, validate_range,
 };
 pub use residency::{ResidencyVmHooks, UserResidency, install_residency_hooks, residency_vm_hooks};
 #[cfg(all(test, feature = "linux"))]

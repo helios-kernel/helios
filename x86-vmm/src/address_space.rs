@@ -14,6 +14,7 @@
 //! processor through [`Machine::shootdown`] before an old frame goes back
 //! to its pool.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::alloc::Layout;
 use core::mem::{align_of, size_of};
@@ -24,12 +25,12 @@ use helios_hal::device::{DeviceRegion, DmaPlacement};
 use helios_hal::iommu::PhysicalRange;
 use helios_hal::pmm::PhysFrame;
 use helios_hal::vmm::{
-    AddressSpace, AddressSpaceError, PageAge, PageFlags, SwapToken, Translation, VirtAddr,
-    VirtRange,
+    AddressSpace, AddressSpaceError, CowImageId, PageAge, PageFlags, SwapToken, Translation,
+    VirtAddr, VirtRange,
 };
 use helios_kernel::{
-    InstalledAddressSpace, MemoryOwner, ReservationLookup, ReservationTracker, SwapLeafFormat,
-    SwapSpace, VaCursor, validate_range,
+    CowImageTable, InstalledAddressSpace, MemoryOwner, ReservationLookup, ReservationTracker,
+    SwapLeafFormat, SwapSpace, VaCursor, WriteFaultAction, validate_range,
 };
 use spin::Mutex;
 use x86_64::VirtAddr as X86VirtAddr;
@@ -74,6 +75,13 @@ const RETIRED: PageTableFlags = PageTableFlags::BIT_9;
 const SWAP_MARKER: u64 = PageTableFlags::BIT_10.bits();
 const SWAP_TOKEN_SHIFT: u32 = 12;
 
+/// Software marker identifying a present read-only leaf backed by a shared
+/// copy-on-write image frame.
+///
+/// Disjoint from `PRESENT`, `WRITABLE`, hardware `ACCESSED`/`DIRTY`,
+/// [`RETIRED`] (bit 9), [`SWAP_MARKER`] (bit 10), and `ENTRY_ADDR_MASK`.
+const COW_BIT: u64 = PageTableFlags::BIT_11.bits();
+
 /// Bits of a present leaf preserved across a permission-only `protect`:
 /// physical address, PAT/PCD/PWT memory type, and hardware accessed/dirty bits.
 const PROTECT_PRESERVED_MASK: u64 = ENTRY_ADDR_MASK
@@ -89,6 +97,13 @@ const _: () = {
     assert!(SWAP_MARKER & PageTableFlags::DIRTY.bits() == 0);
     assert!(SWAP_MARKER & RETIRED.bits() == 0);
     assert!(SWAP_MARKER & ENTRY_ADDR_MASK == 0);
+    assert!(COW_BIT & PageTableFlags::PRESENT.bits() == 0);
+    assert!(COW_BIT & PageTableFlags::WRITABLE.bits() == 0);
+    assert!(COW_BIT & PageTableFlags::ACCESSED.bits() == 0);
+    assert!(COW_BIT & PageTableFlags::DIRTY.bits() == 0);
+    assert!(COW_BIT & RETIRED.bits() == 0);
+    assert!(COW_BIT & SWAP_MARKER == 0);
+    assert!(COW_BIT & ENTRY_ADDR_MASK == 0);
 };
 
 const fn swap_leaf_entry(token: SwapToken) -> u64 {
@@ -142,6 +157,20 @@ fn swap_entry_token(entry: u64) -> Option<SwapToken> {
 /// demand-commit region that only its fiber faults on; and `allocate_run`
 /// and `free_run`, which change no translation. `translate` holds `state`
 /// across both its tracker lookup and its table walk.
+struct AddressSpaceState {
+    reservations: ReservationTracker,
+    cow_images: CowImageTable,
+}
+
+impl AddressSpaceState {
+    const fn new() -> Self {
+        Self {
+            reservations: ReservationTracker::new(),
+            cow_images: CowImageTable::new(),
+        }
+    }
+}
+
 pub struct X86UserAddressSpace<M> {
     machine: M,
     processor_count: usize,
@@ -152,7 +181,7 @@ pub struct X86UserAddressSpace<M> {
     /// pattern that the runtime drives, while the free list catches
     /// tight reservation churn.
     va_cursor: VaCursor,
-    state: Mutex<ReservationTracker>,
+    state: Mutex<AddressSpaceState>,
     /// Shared swap bookkeeping: swap-out ordering, frame lifecycle,
     /// rollback, orphan queue, and ageing walk. This backend supplies the
     /// x86-64 leaf encoding and TLB invalidation via [`SwapLeafFormat`].
@@ -174,9 +203,48 @@ impl<M: Machine> X86UserAddressSpace<M> {
             machine,
             processor_count,
             va_cursor: VaCursor::new(USER_VA_BASE, USER_VA_END),
-            state: Mutex::new(ReservationTracker::new()),
+            state: Mutex::new(AddressSpaceState::new()),
             swap: SwapSpace::new(),
         }
+    }
+
+    fn free_cow_batches(&self, batches: Vec<Box<[PhysFrame]>>) {
+        for frames in batches {
+            for frame in frames.iter() {
+                self.machine.free_frame(frame.phys_addr());
+            }
+        }
+    }
+
+    /// Lock-free classification of a present write fault on a user address,
+    /// safe to call from exception/IST context with interrupts masked.
+    pub fn classify_write_fault(&self, addr: VirtAddr) -> WriteFaultAction {
+        let virt = addr.page_floor().raw();
+        if !(USER_VA_BASE..USER_VA_END).contains(&virt) {
+            return WriteFaultAction::Unhandled;
+        }
+        let Some(entry_ptr) = self.leaf_entry(virt) else {
+            return WriteFaultAction::Unhandled;
+        };
+        // SAFETY: `leaf_entry` walked live tables that are never freed while
+        // the address space lives to an aligned 8-byte leaf slot.
+        let raw = unsafe { &*entry_ptr }.load(Ordering::Acquire);
+        if raw & PageTableFlags::PRESENT.bits() == 0 {
+            return WriteFaultAction::Unhandled;
+        }
+        if raw & COW_BIT != 0 {
+            return WriteFaultAction::CopyOnWrite;
+        }
+        if raw & PageTableFlags::WRITABLE.bits() != 0 {
+            return WriteFaultAction::StaleTlb;
+        }
+        WriteFaultAction::Unhandled
+    }
+
+    /// Flushes this processor's local TLB entry for the page containing `addr`.
+    pub fn invalidate_local_page(&self, addr: VirtAddr) {
+        self.machine
+            .invalidate_local(VirtRange::new(addr.page_floor(), PAGE));
     }
 
     /// Where `frame` appears in the kernel's own map.
@@ -216,6 +284,7 @@ impl<M: Machine> X86UserAddressSpace<M> {
     fn carve_reservation(&self, byte_len: usize) -> Option<VirtRange> {
         self.state
             .lock()
+            .reservations
             .reuse_free_range(byte_len)
             .or_else(|| self.va_cursor.carve(byte_len))
     }
@@ -434,8 +503,17 @@ impl<M: Machine> X86UserAddressSpace<M> {
                 raw & PageTableFlags::PRESENT.bits() != 0,
                 "x86 user page {virt_addr:#x} was not present during unmap (raw={raw:#x})"
             );
-            let retired_raw = (raw & !PageTableFlags::PRESENT.bits()) | RETIRED.bits();
-            entry.store(retired_raw, Ordering::Release);
+            if raw & COW_BIT != 0 {
+                // Unbroken copy-on-write leaves point into a shared image
+                // frame owned by `cow_images`, never a private user-pool
+                // frame: clear the leaf directly while keeping it in the
+                // shootdown span so the image frames cannot be freed while
+                // another processor still translates them.
+                entry.store(0, Ordering::Release);
+            } else {
+                let retired_raw = (raw & !PageTableFlags::PRESENT.bits()) | RETIRED.bits();
+                entry.store(retired_raw, Ordering::Release);
+            }
             if first_retired.is_none() {
                 first_retired = Some(virt_addr);
             }
@@ -481,8 +559,15 @@ impl<M: Machine> X86UserAddressSpace<M> {
                 }
                 // Preserve physical address, PAT/PCD/PWT memory type (for
                 // substituted device regions), and concurrent hardware A/D
-                // updates via compare-exchange.
-                let updated = (raw & PROTECT_PRESERVED_MASK) | new_perms;
+                // updates via compare-exchange. A copy-on-write leaf must
+                // stay read-only in hardware even when `flags` includes
+                // `WRITE`, so the first store still triggers CoW.
+                let effective_perms = if raw & COW_BIT != 0 {
+                    (new_perms & !PageTableFlags::WRITABLE.bits()) | COW_BIT
+                } else {
+                    new_perms
+                };
+                let updated = (raw & PROTECT_PRESERVED_MASK) | effective_perms;
                 match leaf.compare_exchange_weak(raw, updated, Ordering::AcqRel, Ordering::Acquire)
                 {
                     Ok(_) => break raw & !PROTECT_PRESERVED_MASK,
@@ -557,6 +642,9 @@ impl<M: Machine> X86UserAddressSpace<M> {
                     self.machine.free_frame(page.new_phys);
                 }
                 return Err(AddressSpaceError::NotCommitted);
+            }
+            if raw & COW_BIT != 0 {
+                continue;
             }
             let old_phys = (raw & ENTRY_ADDR_MASK) as usize;
             let old_flags = raw & !ENTRY_ADDR_MASK;
@@ -667,9 +755,10 @@ impl<M: Machine> X86UserAddressSpace<M> {
         pt_flags: PageTableFlags,
     ) -> Result<(), AddressSpaceError> {
         let mut state = self.state.lock();
-        state.check_substitutable(virt)?;
+        state.reservations.check_substitutable(virt)?;
         let leaves = self.substitutable_leaves(virt)?;
         let mut replaced = Vec::with_capacity(leaves.len());
+        let mut had_present = false;
         let flag_bits = (pt_flags | PageTableFlags::ACCESSED).bits();
         for (index, leaf) in leaves.into_iter().enumerate() {
             // SAFETY: `substitutable_leaves` walked live tables for this
@@ -677,22 +766,31 @@ impl<M: Machine> X86UserAddressSpace<M> {
             let entry = unsafe { &*leaf };
             let old = entry.load(Ordering::Acquire);
             if old & PageTableFlags::PRESENT.bits() != 0 {
-                replaced.push((old & ENTRY_ADDR_MASK) as usize);
+                had_present = true;
+                if old & COW_BIT == 0 {
+                    replaced.push((old & ENTRY_ADDR_MASK) as usize);
+                }
             }
             let new_phys = (phys + index * PAGE) as u64;
             entry.store((new_phys & ENTRY_ADDR_MASK) | flag_bits, Ordering::Release);
         }
-        if replaced.is_empty() {
-            self.machine.invalidate_local(virt);
-        } else {
+        if had_present {
             self.invalidate_everywhere(virt);
-            for old in replaced {
-                self.machine.free_frame(old);
-            }
+        } else {
+            self.machine.invalidate_local(virt);
+        }
+        for old in replaced {
+            self.machine.free_frame(old);
         }
         // Swapped-out leaves now carry the substitution's present entries,
         // which `discard` leaves alone; it only queues their tokens.
-        self.swap.discard(self, state.record_substitute(virt)?);
+        let substituted = state.reservations.record_substitute(virt)?;
+        self.swap.discard(self, substituted.swapped);
+        let retired = state
+            .cow_images
+            .release_mapped_pages(&substituted.cow_pages);
+        drop(state);
+        self.free_cow_batches(retired);
         Ok(())
     }
 
@@ -780,12 +878,16 @@ impl<M: Machine> X86UserAddressSpace<M> {
         self.assert_smp_safe();
         validate_range(range)?;
         let mut state = self.state.lock();
-        self.swap.discard(self, state.take_swap_entries_in(range));
-        let removal = state.take_committed_intersections(range)?;
+        self.swap
+            .discard(self, state.reservations.take_swap_entries_in(range));
+        let removal = state.reservations.take_committed_intersections(range)?;
         self.drop_substituted_parts(&removal.substituted);
         for subrange in removal.ranges {
             self.unmap_range(subrange);
         }
+        let retired = state.cow_images.release_mapped_pages(&removal.cow_pages);
+        drop(state);
+        self.free_cow_batches(retired);
         Ok(())
     }
 
@@ -799,12 +901,12 @@ impl<M: Machine> X86UserAddressSpace<M> {
         self.assert_smp_safe();
         validate_range(range)?;
         let mut state = self.state.lock();
-        let plan = state.accessibility_plan(range)?;
+        let plan = state.reservations.accessibility_plan(range)?;
         for subrange in plan.protect {
-            self.protect_locked(&mut state, subrange, flags)?;
+            self.protect_locked(&mut state.reservations, subrange, flags)?;
         }
         for subrange in plan.commit {
-            self.commit_locked(&mut state, subrange, flags)?;
+            self.commit_locked(&mut state.reservations, subrange, flags)?;
         }
         Ok(())
     }
@@ -845,6 +947,9 @@ impl<M: Machine> SwapLeafFormat for X86UserAddressSpace<M> {
         let raw = entry.load(Ordering::Acquire);
         if raw & PageTableFlags::PRESENT.bits() == 0 {
             return Err(AddressSpaceError::NotCommitted);
+        }
+        if raw & COW_BIT != 0 {
+            return Err(AddressSpaceError::Substituted);
         }
         let phys = (raw & ENTRY_ADDR_MASK) as usize;
         entry.store(swap_leaf_entry(token), Ordering::Release);
@@ -904,7 +1009,7 @@ impl<M: Machine> SwapLeafFormat for X86UserAddressSpace<M> {
         // SAFETY: `leaf_entry` walked live tables and the caller holds `state`.
         let entry = unsafe { &*entry_ptr };
         let current = entry.load(Ordering::Acquire);
-        if current & PageTableFlags::PRESENT.bits() == 0 {
+        if current & PageTableFlags::PRESENT.bits() == 0 || current & COW_BIT != 0 {
             return None;
         }
         // The caller holds `state`, so no other software writer can replace
@@ -938,7 +1043,7 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
         let range = self
             .carve_reservation(byte_len)
             .ok_or(AddressSpaceError::OutOfFrames)?;
-        self.state.lock().reserve(range);
+        self.state.lock().reservations.reserve(range);
         Ok(range)
     }
 
@@ -949,7 +1054,8 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
         // `commit` of the range cannot map it between the record and the
         // unmap, and `reserve` cannot reuse it before its leaves are gone.
         let mut state = self.state.lock();
-        let released = state.release(virt)?;
+        let released = state.reservations.release(virt)?;
+        let cow_pages = released.cow_pages();
         self.swap.discard(self, released.swapped);
         for region in &released.committed {
             if region.substituted {
@@ -958,7 +1064,10 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
                 self.unmap_range(region.range);
             }
         }
-        state.push_free_range(virt);
+        state.reservations.push_free_range(virt);
+        let retired = state.cow_images.release_mapped_pages(&cow_pages);
+        drop(state);
+        self.free_cow_batches(retired);
         Ok(())
     }
 
@@ -966,7 +1075,7 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
         self.assert_smp_safe();
         validate_range(virt)?;
         let mut state = self.state.lock();
-        self.commit_locked(&mut state, virt, flags)
+        self.commit_locked(&mut state.reservations, virt, flags)
     }
 
     /// One allocation out of the user pool, taken on the executing
@@ -1066,7 +1175,7 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
         self.assert_smp_safe();
         validate_range(virt)?;
         let mut state = self.state.lock();
-        let regions = state.substituted_regions(virt)?;
+        let regions = state.reservations.substituted_regions(virt)?;
         let mut page_flags = Vec::with_capacity(virt.byte_len / PAGE);
         for region in &regions {
             let pt_flags = (page_flags_to_pt(region.flags)? | PageTableFlags::ACCESSED).bits();
@@ -1096,7 +1205,7 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
         // What was shown here is not ours to free; the shootdown is so
         // that no processor keeps reading it through the old leaf.
         self.invalidate_everywhere(virt);
-        state.record_restore(virt)
+        state.reservations.record_restore(virt)
     }
 
     /// The reservation lock is held across the leaf removal, the
@@ -1105,9 +1214,9 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
         self.assert_smp_safe();
         validate_range(virt)?;
         let mut state = self.state.lock();
-        state.substituted_regions(virt)?;
+        state.reservations.substituted_regions(virt)?;
         self.drop_substituted_leaves(virt);
-        state.record_withdraw(virt)
+        state.reservations.record_withdraw(virt)
     }
 
     fn decommit(&self, virt: VirtRange) -> Result<(), AddressSpaceError> {
@@ -1117,10 +1226,13 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
         // in `release`: a concurrent `commit` of `virt` waits for the
         // unmap instead of interleaving with it.
         let mut state = self.state.lock();
-        let removed = state.record_decommit(virt)?;
+        let removed = state.reservations.record_decommit(virt)?;
         self.swap.discard(self, removed.swapped);
         self.drop_substituted_parts(&removed.substituted);
         self.unmap_range(virt);
+        let retired = state.cow_images.release_mapped_pages(&removed.cow_pages);
+        drop(state);
+        self.free_cow_batches(retired);
         Ok(())
     }
 
@@ -1128,7 +1240,7 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
         self.assert_smp_safe();
         validate_range(virt)?;
         let mut state = self.state.lock();
-        self.protect_locked(&mut state, virt, flags)
+        self.protect_locked(&mut state.reservations, virt, flags)
     }
 
     fn prepare_demand_commit(
@@ -1142,8 +1254,9 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
         // a fault-time commit has no way to report a bad combination.
         let _ = page_flags_to_pt(flags)?;
         let mut state = self.state.lock();
-        state.precheck_commit(virt)?;
-        self.swap.discard(self, state.take_swap_entries_in(virt));
+        state.reservations.precheck_commit(virt)?;
+        self.swap
+            .discard(self, state.reservations.take_swap_entries_in(virt));
         // One walk per level-1 table, not per page: every page of a
         // block shares the table the walk builds, and this runs under
         // the reservation lock on every store creation.
@@ -1159,8 +1272,12 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
         // see this region: its pages are not resident until something
         // faults on them, and ageing one would offer the swap policy the
         // stack its own fault handler is standing on.
-        self.swap
-            .discard(self, state.record_commit(virt, flags, MemoryOwner::NONE)?);
+        self.swap.discard(
+            self,
+            state
+                .reservations
+                .record_commit(virt, flags, MemoryOwner::NONE)?,
+        );
         Ok(())
     }
 
@@ -1215,10 +1332,12 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
         }
         // Held through the unmap, as in `decommit`.
         let mut state = self.state.lock();
-        let removed = state.record_decommit(virt)?;
+        let removed = state.reservations.record_decommit(virt)?;
         debug_assert!(
-            removed.swapped.is_empty() && removed.substituted.is_empty(),
-            "a demand-commit region is never offered to the swap policy or substituted"
+            removed.swapped.is_empty()
+                && removed.substituted.is_empty()
+                && removed.cow_pages.is_empty(),
+            "a demand-commit region is never offered to the swap policy, substituted, or cow-mapped"
         );
         self.swap.discard(self, removed.swapped);
         self.unmap_demand_pages(mapped);
@@ -1232,7 +1351,7 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
         // Hold `state` across both the tracker lookup and the leaf read so
         // the answer is consistent with concurrent mutations.
         let state = self.state.lock();
-        let committed = match state.lookup(addr) {
+        let committed = match state.reservations.lookup(addr) {
             ReservationLookup::Unreserved => return Translation::Unmapped,
             ReservationLookup::Reserved => return Translation::Reserved,
             ReservationLookup::Committed(region) => region,
@@ -1256,9 +1375,9 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
         self.assert_smp_safe();
         validate_range(virt)?;
         let state = self.state.lock();
-        state.ensure_committed(virt)?;
+        state.reservations.ensure_committed(virt)?;
         // A substitution has no pool frames to copy and free.
-        state.ensure_unsubstituted(virt)?;
+        state.reservations.ensure_unsubstituted(virt)?;
 
         let pages = self.build_relocation_plan(virt)?;
         for page in &pages {
@@ -1272,7 +1391,9 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
             self.machine
                 .invalidate_local(VirtRange::new(VirtAddr::new(page.virt), PAGE));
         }
-        self.machine.shootdown(virt);
+        if !pages.is_empty() {
+            self.machine.shootdown(virt);
+        }
         for page in &pages {
             self.machine.free_frame(page.old_phys);
         }
@@ -1287,12 +1408,12 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
     ) -> Result<PageFlags, AddressSpaceError> {
         self.assert_smp_safe();
         self.swap
-            .swap_out_page(&mut self.state.lock(), self, addr, token, out)
+            .swap_out_page(&mut self.state.lock().reservations, self, addr, token, out)
     }
 
     fn swap_in_page(&self, addr: VirtAddr, bytes: &[u8]) -> Result<SwapToken, AddressSpaceError> {
         self.swap
-            .swap_in_page(&mut self.state.lock(), self, addr, bytes)
+            .swap_in_page(&mut self.state.lock().reservations, self, addr, bytes)
     }
 
     fn swapped_token(&self, addr: VirtAddr) -> Option<SwapToken> {
@@ -1305,12 +1426,13 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
     {
         self.assert_smp_safe();
         self.swap
-            .scan_committed_pages(&self.state.lock(), self, owner, visit)
+            .scan_committed_pages(&self.state.lock().reservations, self, owner, visit)
     }
 
     fn owned_resident_bytes(&self, owner: u64) -> u64 {
         self.state
             .lock()
+            .reservations
             .owned_resident_bytes(MemoryOwner::new(owner))
     }
 
@@ -1320,6 +1442,7 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
     {
         self.state
             .lock()
+            .reservations
             .visit_owned_resident_bytes(|owner, bytes| visit(owner.raw(), bytes));
     }
 
@@ -1328,6 +1451,207 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
         Visit: FnMut(SwapToken),
     {
         self.swap.drain_orphaned_swap_tokens(visit)
+    }
+
+    fn create_cow_image(&self, data: &[u8]) -> Result<CowImageId, AddressSpaceError> {
+        if data.is_empty() {
+            return Err(AddressSpaceError::EmptyRange);
+        }
+        if !data.len().is_multiple_of(PAGE) {
+            return Err(AddressSpaceError::Misaligned);
+        }
+        let page_count = data.len() / PAGE;
+        let mut frames: Vec<PhysFrame> = Vec::with_capacity(page_count);
+        for chunk in data.as_chunks::<PAGE>().0 {
+            let phys = match self.machine.allocate_frame() {
+                Ok(phys) => phys,
+                Err(error) => {
+                    for frame in frames {
+                        self.machine.free_frame(frame.phys_addr());
+                    }
+                    return Err(error);
+                }
+            };
+            if !phys.is_multiple_of(PAGE) || (phys as u64) & !ENTRY_ADDR_MASK != 0 {
+                self.machine.free_frame(phys);
+                for frame in frames {
+                    self.machine.free_frame(frame.phys_addr());
+                }
+                return Err(AddressSpaceError::Misaligned);
+            }
+            let dst = self.machine.frame_pointer(phys);
+            // SAFETY: `dst` points to a freshly allocated, exclusive 4 KiB
+            // frame reachable through the machine's window, disjoint from
+            // `chunk`.
+            unsafe {
+                ptr::copy_nonoverlapping(chunk.as_ptr(), dst, PAGE);
+            }
+            frames.push(PhysFrame::from_phys_addr(phys));
+        }
+        Ok(self
+            .state
+            .lock()
+            .cow_images
+            .insert(frames.into_boxed_slice()))
+    }
+
+    fn release_cow_image(&self, image: CowImageId) -> Result<(), AddressSpaceError> {
+        let frames = self.state.lock().cow_images.release_handle(image)?;
+        if let Some(frames) = frames {
+            for frame in frames.iter() {
+                self.machine.free_frame(frame.phys_addr());
+            }
+        }
+        Ok(())
+    }
+
+    fn map_cow_image(
+        &self,
+        virt: VirtRange,
+        image: CowImageId,
+        flags: PageFlags,
+    ) -> Result<(), AddressSpaceError> {
+        self.assert_smp_safe();
+        validate_range(virt)?;
+        if !flags.contains(PageFlags::READ) {
+            return Err(AddressSpaceError::InvalidFlags);
+        }
+        let pt_flags = page_flags_to_pt(flags)?;
+        let cow_flag_bits =
+            ((pt_flags & !PageTableFlags::WRITABLE) | PageTableFlags::ACCESSED).bits() | COW_BIT;
+
+        let mut state = self.state.lock();
+        let page_count = {
+            let frames = state.cow_images.frames_if_live(image)?;
+            if frames.len() * PAGE != virt.byte_len {
+                return Err(AddressSpaceError::CowImageLengthMismatch);
+            }
+            frames.len()
+        };
+        state.reservations.precheck_cow_map(virt)?;
+
+        // Ensure every leaf slot exists before writing any leaf so a
+        // page-table allocation failure leaves existing mappings untouched.
+        let mut leaves = Vec::with_capacity(page_count);
+        for offset in (0..virt.byte_len).step_by(PAGE) {
+            leaves.push(self.ensure_leaf_entry(virt.start.raw() + offset)?);
+        }
+
+        let frames = state
+            .cow_images
+            .frames_if_live(image)
+            .expect("image stayed live under the reservation lock");
+        let mut old_private = Vec::new();
+        let mut had_present = false;
+        for (leaf, frame) in leaves.into_iter().zip(frames.iter().copied()) {
+            // SAFETY: `ensure_leaf_entry` returned a live 8-byte leaf slot
+            // and `state` is held.
+            let entry = unsafe { &*leaf };
+            let old = entry.load(Ordering::Acquire);
+            if old & PageTableFlags::PRESENT.bits() != 0 {
+                had_present = true;
+                if old & COW_BIT == 0 {
+                    old_private.push((old & ENTRY_ADDR_MASK) as usize);
+                }
+            }
+            entry.store(
+                ((frame.phys_addr() as u64) & ENTRY_ADDR_MASK) | cow_flag_bits,
+                Ordering::Release,
+            );
+        }
+        if had_present {
+            self.invalidate_everywhere(virt);
+        } else {
+            self.machine.invalidate_local(virt);
+        }
+
+        // Increment before releasing displaced pages so re-mapping an image
+        // onto itself never drops its mapped-page count to zero.
+        state.cow_images.add_mapped_pages(image, page_count);
+        let owner = self.machine.current_owner();
+        let replaced = state
+            .reservations
+            .record_cow_map(virt, flags, owner, image)?;
+        self.swap.discard(self, replaced.swapped);
+        let retired = state
+            .cow_images
+            .release_mapped_pages(&replaced.displaced_cow_pages);
+        drop(state);
+
+        for phys in old_private {
+            self.machine.free_frame(phys);
+        }
+        self.free_cow_batches(retired);
+        Ok(())
+    }
+
+    fn resolve_cow_fault(&self, addr: VirtAddr) -> Result<bool, AddressSpaceError> {
+        self.assert_smp_safe();
+        let page_va = addr.page_floor();
+        if !(USER_VA_BASE..USER_VA_END).contains(&page_va.raw()) {
+            return Ok(false);
+        }
+        let mut state = self.state.lock();
+        let region = match state.reservations.lookup(page_va) {
+            ReservationLookup::Committed(region)
+                if !region.substituted && region.flags.contains(PageFlags::WRITE) =>
+            {
+                region
+            }
+            _ => return Ok(false),
+        };
+        let Some(leaf_ptr) = self.leaf_entry(page_va.raw()) else {
+            return Ok(false);
+        };
+        // SAFETY: `leaf_entry` walked live tables and `state` is held.
+        let entry = unsafe { &*leaf_ptr };
+        let old = entry.load(Ordering::Acquire);
+        if old & PageTableFlags::PRESENT.bits() == 0 {
+            return Ok(false);
+        }
+        if old & COW_BIT == 0 {
+            if old & PageTableFlags::WRITABLE.bits() != 0 {
+                // Another processor already resolved this CoW fault.
+                self.machine.invalidate_local(VirtRange::new(page_va, PAGE));
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if region.cow_image.is_none() {
+            return Ok(false);
+        }
+
+        let src_phys = (old & ENTRY_ADDR_MASK) as usize;
+        let dst_phys = self.machine.allocate_frame_beside(src_phys)?;
+        if !dst_phys.is_multiple_of(PAGE) || (dst_phys as u64) & !ENTRY_ADDR_MASK != 0 {
+            self.machine.free_frame(dst_phys);
+            return Err(AddressSpaceError::Misaligned);
+        }
+        // SAFETY: `src_phys` is a live shared image frame kept alive under
+        // `state`, and `dst_phys` is a freshly allocated exclusive frame, both
+        // reachable through the machine's window.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                self.machine.frame_pointer(src_phys) as *const u8,
+                self.machine.frame_pointer(dst_phys),
+                PAGE,
+            );
+        }
+
+        let new_flags =
+            (page_flags_to_pt(region.flags)? | PageTableFlags::ACCESSED | PageTableFlags::DIRTY)
+                .bits();
+        entry.store(
+            ((dst_phys as u64) & ENTRY_ADDR_MASK) | new_flags,
+            Ordering::Release,
+        );
+        self.invalidate_everywhere(VirtRange::new(page_va, PAGE));
+
+        let image = state.reservations.record_cow_break(page_va)?;
+        let retired = state.cow_images.release_mapped_pages(&[(image, 1)]);
+        drop(state);
+        self.free_cow_batches(retired);
+        Ok(true)
     }
 }
 

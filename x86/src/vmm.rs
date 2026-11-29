@@ -17,15 +17,15 @@ use core::ptr::NonNull;
 
 use helios_hal::vmm::{AddressSpace, AddressSpaceError, PageFlags, VirtAddr, VirtRange};
 use helios_kernel::runtime_memory::{
-    self, RuntimeMemoryHooks, default_memory_image_free, default_memory_image_map_at,
-    default_memory_image_new, default_page_size,
+    self, RuntimeMemoryHooks, address_space_memory_image_free, address_space_memory_image_map_at,
+    address_space_memory_image_new, default_page_size,
 };
 use helios_kernel::{
     AllocationTagHooks, FiberStackVmHooks, MemoryOwner, ResidencyVmHooks, SwapVmHooks,
-    allocate_user_frame_uninit_on_node, allocate_user_frame_zeroed_on, allocate_user_run_zeroed_on,
-    current_user_memory_owner, deallocate_user_frame_on, deallocate_user_run_on,
-    install_fiber_stack_hooks, install_residency_hooks, install_swap_hooks, residency_vm_hooks,
-    swap_vm_hooks, user_frame_node,
+    WriteFaultAction, allocate_user_frame_uninit_on_node, allocate_user_frame_zeroed_on,
+    allocate_user_run_zeroed_on, current_user_memory_owner, deallocate_user_frame_on,
+    deallocate_user_run_on, install_fiber_stack_hooks, install_residency_hooks, install_swap_hooks,
+    residency_vm_hooks, swap_vm_hooks, user_frame_node,
 };
 use helios_x86_vmm::{InstalledMachine, Machine};
 use spin::Once;
@@ -392,28 +392,52 @@ extern "C" fn x86_mprotect(ptr: *mut u8, size: usize, prot_flags: u32) -> c_int 
 }
 
 /// Runtime custom-virtual-memory hook table for the x86 backend.
-/// Address-space mutations route through the singleton
-/// `X86UserAddressSpace`; COW image creation is opted out of
-/// (`default_memory_image_new` returns `NULL`), so the runtime falls back to
-/// per-instance memcpy initialization.
+/// Address-space mutations and copy-on-write memory images route through the
+/// singleton `X86UserAddressSpace`.
 pub static X86_VMM_HOOKS: RuntimeMemoryHooks = RuntimeMemoryHooks {
     mmap_new: x86_mmap_new,
     mmap_remap: x86_mmap_remap,
     munmap: x86_munmap,
     mprotect: x86_mprotect,
     page_size: default_page_size,
-    memory_image_new: default_memory_image_new,
-    memory_image_free: default_memory_image_free,
-    memory_image_map_at: default_memory_image_map_at,
+    memory_image_new: address_space_memory_image_new::<X86UserAddressSpace>,
+    memory_image_free: address_space_memory_image_free::<X86UserAddressSpace>,
+    memory_image_map_at: address_space_memory_image_map_at::<X86UserAddressSpace>,
 };
 
 const _: () = {
     // Pin the C ABI so a runtime ABI revision that changes the
     // `RuntimeMemoryImage` opaque ptr type fails the build instead of
     // mismatching at link time.
-    let _: extern "C" fn(*const u8, usize, &mut *mut runtime_memory::RuntimeMemoryImage) -> c_int =
-        default_memory_image_new;
+    let _: unsafe extern "C" fn(
+        *const u8,
+        usize,
+        &mut *mut runtime_memory::RuntimeMemoryImage,
+    ) -> c_int = address_space_memory_image_new::<X86UserAddressSpace>;
 };
+
+/// Lock-free classification of a present write fault in the user address space.
+pub(crate) fn classify_write_fault(addr: usize) -> WriteFaultAction {
+    let Some(space) = USER_AS.get() else {
+        return WriteFaultAction::Unhandled;
+    };
+    space.classify_write_fault(VirtAddr::new(addr))
+}
+
+/// Flushes this processor's local TLB entry for the page containing `addr`.
+pub(crate) fn invalidate_local_page(addr: usize) {
+    if let Some(space) = USER_AS.get() {
+        space.invalidate_local_page(VirtAddr::new(addr));
+    }
+}
+
+/// Resolves a copy-on-write write fault on the faulting fiber's stack.
+pub(crate) fn resolve_cow_fault(addr: usize) -> Result<bool, AddressSpaceError> {
+    let Some(space) = USER_AS.get() else {
+        return Ok(false);
+    };
+    space.resolve_cow_fault(VirtAddr::new(addr))
+}
 
 /// The arena's address-space surface for this backend.
 ///

@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use helios_hal::pmm::PhysFrame;
-use helios_hal::vmm::{AddressSpaceError, PageFlags, SwapToken, VirtAddr, VirtRange};
+use helios_hal::vmm::{AddressSpaceError, CowImageId, PageFlags, SwapToken, VirtAddr, VirtRange};
 
 use super::owner::MemoryOwner;
 
@@ -38,6 +38,10 @@ pub struct CommittedRegion {
     pub flags: PageFlags,
     pub owner: MemoryOwner,
     pub substituted: bool,
+    /// When `Some`, every page in `range` is mapped copy-on-write to the
+    /// shared image identified by this handle rather than owning private
+    /// user-pool frames.
+    pub cow_image: Option<CowImageId>,
 }
 
 /// What [`ReservationTracker::record_decommit`] took out of the
@@ -52,6 +56,9 @@ pub struct Decommitted {
     /// those mappings and shoots them down without freeing a frame,
     /// before it frees the rest of the range.
     pub substituted: Vec<VirtRange>,
+    /// Copy-on-write page counts removed from the range, to release in the
+    /// backend's [`CowImageTable`](super::CowImageTable) after shootdown.
+    pub cow_pages: Vec<(CowImageId, usize)>,
 }
 
 /// What [`ReservationTracker::take_committed_intersections`] took out of
@@ -64,6 +71,28 @@ pub struct CommittedRemoval {
     /// The substituted parts of those, coalesced and ascending: see
     /// [`Decommitted::substituted`].
     pub substituted: Vec<VirtRange>,
+    /// Copy-on-write page counts removed, to release after shootdown.
+    pub cow_pages: Vec<(CowImageId, usize)>,
+}
+
+/// What [`ReservationTracker::record_substitute`] displaced.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Substituted {
+    /// Swapped pages inside the range, whose tokens the caller must release.
+    pub swapped: Vec<SwapEntry>,
+    /// Copy-on-write page counts displaced by the substitution, to release
+    /// after shootdown.
+    pub cow_pages: Vec<(CowImageId, usize)>,
+}
+
+/// What [`ReservationTracker::record_cow_map`] displaced.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CowMapReplaced {
+    /// Swapped pages inside the range, whose tokens the caller must release.
+    pub swapped: Vec<SwapEntry>,
+    /// Copy-on-write page counts from any earlier image in the range, to
+    /// release after shootdown.
+    pub displaced_cow_pages: Vec<(CowImageId, usize)>,
 }
 
 /// One page whose contents live in a swap backend instead of memory.
@@ -92,6 +121,20 @@ pub struct SwapEntry {
 pub struct ReleasedReservation {
     pub committed: Vec<CommittedRegion>,
     pub swapped: Vec<SwapEntry>,
+}
+
+impl ReleasedReservation {
+    /// Copy-on-write page counts held by the released reservation's
+    /// committed regions, to release after shootdown.
+    pub fn cow_pages(&self) -> Vec<(CowImageId, usize)> {
+        let mut counts: Vec<(CowImageId, usize)> = Vec::new();
+        for region in &self.committed {
+            if let Some(id) = region.cow_image {
+                add_cow_page_count(&mut counts, id, region.range.byte_len / PhysFrame::SIZE);
+            }
+        }
+        counts
+    }
 }
 
 struct Reservation {
@@ -192,6 +235,7 @@ impl ReservationTracker {
             flags,
             owner,
             substituted: false,
+            cow_image: None,
         });
         Ok(orphaned)
     }
@@ -214,10 +258,12 @@ impl ReservationTracker {
         self.ensure_committed(virt)?;
         let reservation = self.find_mut(virt)?;
         let substituted = substituted_parts(&reservation.committed, virt);
+        let cow_pages = cow_page_counts(&reservation.committed, virt);
         remove_committed_range(&mut reservation.committed, virt);
         Ok(Decommitted {
             swapped: take_swapped_range(&mut reservation.swapped, virt),
             substituted,
+            cow_pages,
         })
     }
 
@@ -294,12 +340,10 @@ impl ReservationTracker {
     /// carried, so ending the substitution gives it back as it was. Its
     /// entry is returned: the caller releases the token like one a
     /// commit orphaned, and has no pool frame to free for that page.
-    pub fn record_substitute(
-        &mut self,
-        virt: VirtRange,
-    ) -> Result<Vec<SwapEntry>, AddressSpaceError> {
+    pub fn record_substitute(&mut self, virt: VirtRange) -> Result<Substituted, AddressSpaceError> {
         self.check_substitutable(virt)?;
         let reservation = self.find_mut(virt)?;
+        let cow_pages = cow_page_counts(&reservation.committed, virt);
         let mut pieces = clipped_regions(&reservation.committed, virt);
         remove_committed_range(&mut reservation.committed, virt);
         let swapped = take_swapped_range(&mut reservation.swapped, virt);
@@ -308,14 +352,81 @@ impl ReservationTracker {
             flags: entry.flags,
             owner: entry.owner,
             substituted: false,
+            cow_image: None,
         }));
         for piece in pieces {
             reservation.committed.push(CommittedRegion {
                 substituted: true,
+                cow_image: None,
                 ..piece
             });
         }
-        Ok(swapped)
+        Ok(Substituted { swapped, cow_pages })
+    }
+
+    /// Validates that `virt` lies inside an existing reservation and does
+    /// not overlap any substituted region.
+    pub fn precheck_cow_map(&self, virt: VirtRange) -> Result<(), AddressSpaceError> {
+        self.ensure_unsubstituted(virt)
+    }
+
+    /// Replaces any committed or swapped pages inside `virt` with a
+    /// copy-on-write mapping backed by `image`.
+    pub fn record_cow_map(
+        &mut self,
+        virt: VirtRange,
+        flags: PageFlags,
+        owner: MemoryOwner,
+        image: CowImageId,
+    ) -> Result<CowMapReplaced, AddressSpaceError> {
+        self.precheck_cow_map(virt)?;
+        let reservation = self.find_mut(virt)?;
+        let displaced_cow_pages = cow_page_counts(&reservation.committed, virt);
+        remove_committed_range(&mut reservation.committed, virt);
+        let swapped = take_swapped_range(&mut reservation.swapped, virt);
+        reservation.committed.push(CommittedRegion {
+            range: virt,
+            flags,
+            owner,
+            substituted: false,
+            cow_image: Some(image),
+        });
+        Ok(CowMapReplaced {
+            swapped,
+            displaced_cow_pages,
+        })
+    }
+
+    /// Transitions the single page at `page_addr` from copy-on-write to a
+    /// private committed page, returning the image handle whose mapped-page
+    /// count should be decremented by one after shootdown.
+    pub fn record_cow_break(
+        &mut self,
+        page_addr: VirtAddr,
+    ) -> Result<CowImageId, AddressSpaceError> {
+        let page = VirtRange::new(page_addr, PhysFrame::SIZE);
+        let reservation = self.find_mut(page)?;
+        let region = reservation
+            .committed
+            .iter()
+            .find(|region| region.range.contains(page_addr))
+            .copied()
+            .ok_or(AddressSpaceError::NotCommitted)?;
+        let Some(image) = region.cow_image else {
+            return Err(AddressSpaceError::NotCommitted);
+        };
+        if !region.flags.contains(PageFlags::WRITE) {
+            return Err(AddressSpaceError::InvalidFlags);
+        }
+        remove_committed_range(&mut reservation.committed, page);
+        reservation.committed.push(CommittedRegion {
+            range: page,
+            flags: region.flags,
+            owner: region.owner,
+            substituted: false,
+            cow_image: None,
+        });
+        Ok(image)
     }
 
     /// The regions that make up `virt`, clipped to it, when every page
@@ -432,12 +543,14 @@ impl ReservationTracker {
             .filter_map(|region| range_intersection(region.range, virt))
             .collect();
         let substituted = substituted_parts(&reservation.committed, virt);
+        let cow_pages = cow_page_counts(&reservation.committed, virt);
         for subrange in &ranges {
             remove_committed_range(&mut reservation.committed, *subrange);
         }
         Ok(CommittedRemoval {
             ranges,
             substituted,
+            cow_pages,
         })
     }
 
@@ -526,7 +639,7 @@ impl ReservationTracker {
             .find(|region| region.range.contains(addr))
             .copied()
             .ok_or(AddressSpaceError::NotCommitted)?;
-        if region.substituted {
+        if region.substituted || region.cow_image.is_some() {
             return Err(AddressSpaceError::Substituted);
         }
         remove_committed_range(&mut reservation.committed, page);
@@ -559,6 +672,7 @@ impl ReservationTracker {
             flags: entry.flags,
             owner: entry.owner,
             substituted: false,
+            cow_image: None,
         });
         Ok(entry)
     }
@@ -574,20 +688,22 @@ impl ReservationTracker {
             .copied()
     }
 
-    /// Bytes committed for `owner` across every reservation. A
-    /// substituted region is not counted: its frames are not `owner`'s
-    /// resident memory.
+    /// Bytes committed for `owner` across every reservation. Substituted
+    /// and unbroken copy-on-write regions are not counted: their frames
+    /// are not `owner`'s private resident memory.
     pub fn owned_resident_bytes(&self, owner: MemoryOwner) -> u64 {
         self.reservations
             .iter()
             .flat_map(|reservation| reservation.committed.iter())
-            .filter(|region| region.owner == owner && !region.substituted)
+            .filter(|region| {
+                region.owner == owner && !region.substituted && region.cow_image.is_none()
+            })
             .map(|region| region.range.byte_len as u64)
             .sum()
     }
 
-    /// Every committed, unsubstituted region with a real owner, as
-    /// `(owner, bytes)`: [`Self::owned_resident_bytes`] for every owner
+    /// Every committed, unsubstituted, private region with a real owner,
+    /// as `(owner, bytes)`: [`Self::owned_resident_bytes`] for every owner
     /// in one walk, the caller summing. Allocates nothing.
     pub fn visit_owned_resident_bytes<Visit>(&self, mut visit: Visit)
     where
@@ -596,7 +712,9 @@ impl ReservationTracker {
         self.reservations
             .iter()
             .flat_map(|reservation| reservation.committed.iter())
-            .filter(|region| !region.owner.is_none() && !region.substituted)
+            .filter(|region| {
+                !region.owner.is_none() && !region.substituted && region.cow_image.is_none()
+            })
             .for_each(|region| visit(region.owner, region.range.byte_len as u64));
     }
 
@@ -619,8 +737,9 @@ impl ReservationTracker {
 
     /// Visits `owner`'s committed regions, largest first, until `visit`
     /// returns `false`. Largest first because a swap-out pass wants the
-    /// fewest scans for the most reclaimed pages. Substituted regions
-    /// are skipped: their frames are not the pool's to age or evict.
+    /// fewest scans for the most reclaimed pages. Substituted and unbroken
+    /// copy-on-write regions are skipped: their frames are not private
+    /// user-pool pages to age or evict.
     pub fn owned_committed_regions<Visit>(&self, owner: MemoryOwner, mut visit: Visit)
     where
         Visit: FnMut(CommittedRegion) -> bool,
@@ -629,7 +748,9 @@ impl ReservationTracker {
             .reservations
             .iter()
             .flat_map(|reservation| reservation.committed.iter())
-            .filter(|region| region.owner == owner && !region.substituted)
+            .filter(|region| {
+                region.owner == owner && !region.substituted && region.cow_image.is_none()
+            })
             .copied()
             .collect();
         regions.sort_by_key(|region| core::cmp::Reverse(region.range.byte_len));
@@ -640,14 +761,14 @@ impl ReservationTracker {
         }
     }
 
-    /// Every owner that currently has resident (unsubstituted)
+    /// Every owner that currently has resident (unsubstituted, private)
     /// committed pages.
     pub fn owners(&self) -> Vec<MemoryOwner> {
         let mut owners: Vec<MemoryOwner> = self
             .reservations
             .iter()
             .flat_map(|reservation| reservation.committed.iter())
-            .filter(|region| !region.substituted)
+            .filter(|region| !region.substituted && region.cow_image.is_none())
             .map(|region| region.owner)
             .filter(|owner| !owner.is_none())
             .collect();
@@ -843,6 +964,28 @@ fn substituted_parts(regions: &[CommittedRegion], range: VirtRange) -> Vec<VirtR
     parts
 }
 
+/// Page counts of each copy-on-write image intersecting `range`.
+fn cow_page_counts(regions: &[CommittedRegion], range: VirtRange) -> Vec<(CowImageId, usize)> {
+    let mut counts: Vec<(CowImageId, usize)> = Vec::new();
+    for region in clipped_regions(regions, range) {
+        if let Some(id) = region.cow_image {
+            add_cow_page_count(&mut counts, id, region.range.byte_len / PhysFrame::SIZE);
+        }
+    }
+    counts
+}
+
+fn add_cow_page_count(counts: &mut Vec<(CowImageId, usize)>, id: CowImageId, pages: usize) {
+    if pages == 0 {
+        return;
+    }
+    if let Some((_, total)) = counts.iter_mut().find(|(existing, _)| *existing == id) {
+        *total += pages;
+    } else {
+        counts.push((id, pages));
+    }
+}
+
 /// Removes and returns every swap entry inside `range`.
 fn take_swapped_range(entries: &mut Vec<SwapEntry>, range: VirtRange) -> Vec<SwapEntry> {
     let mut taken = Vec::new();
@@ -876,6 +1019,7 @@ fn remove_committed_range(regions: &mut Vec<CommittedRegion>, range: VirtRange) 
                 flags: region.flags,
                 owner: region.owner,
                 substituted: region.substituted,
+                cow_image: region.cow_image,
             });
         }
         if range.end().raw() < region.range.end().raw() {
@@ -884,6 +1028,7 @@ fn remove_committed_range(regions: &mut Vec<CommittedRegion>, range: VirtRange) 
                 flags: region.flags,
                 owner: region.owner,
                 substituted: region.substituted,
+                cow_image: region.cow_image,
             });
         }
     }
@@ -1102,12 +1247,14 @@ mod tests {
                     flags: RW,
                     owner: owner(7),
                     substituted: true,
+                    cow_image: None,
                 },
                 CommittedRegion {
                     range: range(0x1_2000, 1),
                     flags: PageFlags::READ,
                     owner: owner(8),
                     substituted: true,
+                    cow_image: None,
                 },
             ]
         );
@@ -1280,9 +1427,10 @@ mod tests {
             .record_swap_out(VirtAddr::new(0x1_2000), token_b)
             .unwrap();
         tracker.check_substitutable(range(0x1_0000, 4)).unwrap();
-        let swapped = tracker.record_substitute(range(0x1_0000, 4)).unwrap();
+        let substituted = tracker.record_substitute(range(0x1_0000, 4)).unwrap();
+        assert!(substituted.cow_pages.is_empty());
         assert_eq!(
-            swapped,
+            substituted.swapped,
             [
                 SwapEntry {
                     addr: VirtAddr::new(0x1_1000),
@@ -1388,5 +1536,50 @@ mod tests {
         assert_eq!(cursor.carve(3 * PAGE), Some(range(0x1_0000, 3)));
         assert_eq!(cursor.carve(2 * PAGE), None);
         assert_eq!(cursor.carve(PAGE), Some(range(0x1_3000, 1)));
+    }
+
+    #[test]
+    fn cow_map_and_break_track_mapped_pages_and_private_residency() {
+        let mut tracker = tracker_with_reservation(0x1_0000, 4);
+        let img = CowImageId::new(1).unwrap();
+        let replaced = tracker
+            .record_cow_map(range(0x1_0000, 4), RW, owner(7), img)
+            .unwrap();
+        assert!(replaced.swapped.is_empty());
+        assert!(replaced.displaced_cow_pages.is_empty());
+        // Unbroken CoW pages belong to the shared image, not private owner bytes.
+        assert_eq!(tracker.owned_resident_bytes(owner(7)), 0);
+        assert_eq!(
+            tracker.record_swap_out(VirtAddr::new(0x1_1000), SwapToken::new(1).unwrap()),
+            Err(AddressSpaceError::Substituted)
+        );
+
+        // Breaking page 1 turns that single page into private resident memory.
+        assert_eq!(tracker.record_cow_break(VirtAddr::new(0x1_1000)), Ok(img));
+        assert_eq!(tracker.owned_resident_bytes(owner(7)), PAGE as u64);
+        assert!(matches!(
+            tracker.lookup(VirtAddr::new(0x1_1000)),
+            ReservationLookup::Committed(CommittedRegion {
+                cow_image: None,
+                ..
+            })
+        ));
+        assert!(matches!(
+            tracker.lookup(VirtAddr::new(0x1_0000)),
+            ReservationLookup::Committed(CommittedRegion {
+                cow_image: Some(id),
+                ..
+            }) if id == img
+        ));
+
+        // Partial decommit across pages 0..3 reports 2 unbroken CoW pages
+        // (pages 0 and 2); page 1 was already broken.
+        let removed = tracker.record_decommit(range(0x1_0000, 3)).unwrap();
+        assert_eq!(removed.cow_pages, [(img, 2)]);
+        assert_eq!(tracker.owned_resident_bytes(owner(7)), 0);
+
+        // Releasing the reservation reports the 1 remaining CoW page (page 3).
+        let released = tracker.release(range(0x1_0000, 4)).unwrap();
+        assert_eq!(released.cow_pages(), [(img, 1)]);
     }
 }

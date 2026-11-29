@@ -11,7 +11,7 @@ pub mod bindings;
 pub(crate) mod code_map;
 pub(crate) mod component_host;
 pub mod config;
-#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
+#[cfg(any(test, all(target_os = "none", feature = "wasmtime-bare-metal")))]
 pub mod custom_vm;
 pub(crate) mod cwasm;
 pub mod engine;

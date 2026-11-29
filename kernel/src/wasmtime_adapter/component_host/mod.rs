@@ -3890,11 +3890,10 @@ where
 /// entry or loop header, and one in host code or suspended meets it the
 /// moment it is back in wasm.
 ///
-/// Programs and kernel plugins run on the program service's engine, and
-/// so does every store a kill can interrupt; before that service is
-/// installed there is none. A system component runs on an engine of its
-/// own, which nothing interrupts: it meets a condemnation where its call
-/// completes.
+/// Programs, kernel plugins, and the root supervisor all share the program
+/// service's engine, so every live store is reachable through its interrupt
+/// table once that service is installed; before it is installed there is
+/// none.
 pub(crate) fn deliver_kill<CpuImpl, Net, StorageImpl>(
     runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl>,
     victim: InstanceId,

@@ -69,9 +69,9 @@ pub mod runtime_memory {
     //! so bare-metal backends can install their `RuntimeMemoryHooks`
     //! tables without reaching into kernel-private modules.
     pub use crate::wasmtime_adapter::custom_vm::{
-        RuntimeMemoryHooks, RuntimeMemoryImage, default_memory_image_free,
-        default_memory_image_map_at, default_memory_image_new, default_page_size, install_hooks,
-        publish_code_memory, unpublish_code_memory,
+        RuntimeMemoryHooks, RuntimeMemoryImage, address_space_memory_image_free,
+        address_space_memory_image_map_at, address_space_memory_image_new, default_page_size,
+        install_hooks, publish_code_memory, unpublish_code_memory,
     };
 }
 pub use audio::{
@@ -175,10 +175,10 @@ pub use inspect::{
 };
 pub use instance::{
     CondemnedMemory, InspectReadPin, InstanceActivity, InstanceId, InstanceProfileTotal,
-    InstanceRegistry, InstanceSnapshot, KernelHeapCharge, KillOutcome, KillReason, MemoryPool,
-    OOM_RECLAIM_GRACE, OffProcessor, OffProcessorRefused, OomKillDecision, OomKillOutcome,
-    OomPolicy, OomVictim, ProcessorTurn, RegisteredInstance, StoragePayer, StorageShare,
-    StoreTurns, UserMemoryCharge, allow_instance_resource_growth,
+    InstanceRegistry, InstanceSnapshot, KernelHeapCharge, KillOutcome, KillReason,
+    LinearMemoryCharge, MemoryPool, OOM_RECLAIM_GRACE, OffProcessor, OffProcessorRefused,
+    OomKillDecision, OomKillOutcome, OomPolicy, OomVictim, ProcessorTurn, RegisteredInstance,
+    StoragePayer, StorageShare, StoreTurns, UserMemoryCharge, allow_instance_resource_growth,
 };
 pub use io::{
     ArenaBuffer, ArenaStats, BlockCache, BlockCacheError, BlockCacheLimits, BlockInstallError,
@@ -223,8 +223,8 @@ pub use memory::{
     AGE_BATCH_PAGES, AccessibilityPlan, AllocationTagHooks, BalloonHandle, BalloonStats,
     BootMemoryPlan, BootRegionSplitter, COMPRESSED_PAGE_BYTES, CommittedRegion, CommittedRemoval,
     CompressRefusal, CompressedPage, CompressedPool, CompressedPoolError, CompressedPoolStats,
-    DEFAULT_COMPRESSION_LEVEL, DEFAULT_POOL_PERCENT, Decommitted, DetachedPages,
-    ENTROPY_RESEED_INTERVAL, EntropyPool, EntropySources, FIBER_STACK_GUARD_BYTES,
+    CowImageTable, CowMapReplaced, DEFAULT_COMPRESSION_LEVEL, DEFAULT_POOL_PERCENT, Decommitted,
+    DetachedPages, ENTROPY_RESEED_INTERVAL, EntropyPool, EntropySources, FIBER_STACK_GUARD_BYTES,
     FREE_PAGE_REPORT_INTERVAL, FiberStack, FiberStackArenaStats, FiberStackError,
     FiberStackVmHooks, FrameReservation, FrameShortage, HardwareEntropySource,
     HibernateReservation, IDLE_SWAP_AFTER, INCOMPRESSIBLE_BYTES, InstalledAddressSpace,
@@ -235,22 +235,22 @@ pub use memory::{
     NodeRun, PagedBytes, PerProcessor, ROOT_ENTROPY_MATERIAL_BYTES, RandomBytesLimitSetting,
     RegionShares, RegisteredNativeSpace, ReleasedReservation, ReservationLookup,
     ReservationTracker, ResidencyVmHooks, RootEntropy, RootEntropyHandle, SWAP_BATCH_BYTES,
-    SWAP_TICK, SharedPageObject, StackFault, StackReserveError, SwapDisabled, SwapEntry,
-    SwapFaultError, SwapFaultIn, SwapHandle, SwapLeafFormat, SwapSpace, SwapStats, SwapVmHooks,
-    TASK_ARENA_FRACTION, TASK_ARENA_MIN_BYTES, USER_POOL_MIN_REGION_BYTES, UserHeapStats,
-    UserMemoryOwnerScope, UserMemoryOwners, UserMemoryPool, UserPoolChunks, UserResidency,
-    UserTranslation, VaCursor, WeakSharedPageObject, allocate_user_frame_uninit_on,
-    allocate_user_frame_uninit_on_node, allocate_user_frame_zeroed, allocate_user_frame_zeroed_on,
-    allocate_user_run_zeroed_on, claim_fiber_stack, classify_stack_fault,
-    commit_fiber_stack_reserve, configure_user_memory_owner_processors, current_user_memory_owner,
-    deallocate_user_frame, deallocate_user_frame_on, deallocate_user_run_on, disable_swap,
-    enter_user_memory_owner, fiber_stack_arena_stats, fiber_stack_reserve_commits_on,
-    install_entropy_device, install_fiber_stack_arena, install_fiber_stack_hooks,
-    install_memory_balloon, install_residency_hooks, install_swap, install_swap_hooks,
-    install_user_memory_pool, installed_swap_handle, installed_swap_hooks, kernel_reserve_for,
-    largest_servable_user_bytes, ranges_outside, residency_vm_hooks, seed_root_entropy,
-    swap_vm_hooks, swapped_token, task_arena_bytes_for, user_frame_node, user_heap_stats,
-    user_mapping_kernel_heap_bytes, user_node_stats, validate_range,
+    SWAP_TICK, SharedPageObject, StackFault, StackReserveError, Substituted, SwapDisabled,
+    SwapEntry, SwapFaultError, SwapFaultIn, SwapHandle, SwapLeafFormat, SwapSpace, SwapStats,
+    SwapVmHooks, TASK_ARENA_FRACTION, TASK_ARENA_MIN_BYTES, USER_POOL_MIN_REGION_BYTES,
+    UserHeapStats, UserMemoryOwnerScope, UserMemoryOwners, UserMemoryPool, UserPoolChunks,
+    UserResidency, UserTranslation, VaCursor, WeakSharedPageObject, WriteFaultAction,
+    allocate_user_frame_uninit_on, allocate_user_frame_uninit_on_node, allocate_user_frame_zeroed,
+    allocate_user_frame_zeroed_on, allocate_user_run_zeroed_on, claim_fiber_stack,
+    classify_stack_fault, commit_fiber_stack_reserve, configure_user_memory_owner_processors,
+    current_user_memory_owner, deallocate_user_frame, deallocate_user_frame_on,
+    deallocate_user_run_on, disable_swap, enter_user_memory_owner, fiber_stack_arena_stats,
+    fiber_stack_reserve_commits_on, install_entropy_device, install_fiber_stack_arena,
+    install_fiber_stack_hooks, install_memory_balloon, install_residency_hooks, install_swap,
+    install_swap_hooks, install_user_memory_pool, installed_swap_handle, installed_swap_hooks,
+    kernel_reserve_for, largest_servable_user_bytes, ranges_outside, residency_vm_hooks,
+    seed_root_entropy, swap_vm_hooks, swapped_token, task_arena_bytes_for, user_frame_node,
+    user_heap_stats, user_mapping_kernel_heap_bytes, user_node_stats, validate_range,
 };
 pub use network::{
     HTTP_FORBIDDEN_FIELD_NAMES, HTTP_MAX_FIELD_SECTION_BYTES, HTTP_MAX_FIELD_VALUE_BYTES, HttpBody,
