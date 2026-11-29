@@ -21,7 +21,6 @@ use core::cmp::Reverse;
 use bytes::Bytes;
 
 use crate::congestion::BbrState;
-use crate::tcp::TCP_MIN_RTO_NANOS;
 use crate::{
     BbrV3, CongestionControl, Cubic, IpAddress, Ipv4Address, TcpEndpoint, TcpFlags, TcpOptions,
     TcpPacket, TcpSegmentBudget, TcpSocket, TcpState, TcpTransmitSegment,
@@ -971,12 +970,13 @@ fn bbr_repairs_each_run_a_coalesced_burst_loses_to_the_bottleneck_buffer() {
     // Every round trip here is at most `full_rtt`. Fast recovery ends at
     // the latest when the retransmission timer fires: one RTO after the
     // first partial ACK, which comes a round trip after the fast
-    // retransmission, or, when the fast retransmission is itself lost,
-    // that segment's own timer, which the socket backs off once per
-    // resend (`backed_off_timeout_nanos`): `2 * rto` covers both. After a
-    // timeout, go-back-N repairs at least the front hole every round
-    // trip. So an episode lasts at most `2 * rto` plus a round trip per
-    // segment the buffer dropped since the episode before it ended.
+    // retransmission (`rto + full_rtt`), or, when the fast retransmission
+    // is itself lost, that segment's own unbacked-off timer (`rto`).
+    // After a timeout, go-back-N repairs at least the front hole every
+    // round trip. Everything sent before the previous episode opened was
+    // acknowledged before it ended, so every hole this episode can face
+    // was dropped after `previous_start`. So an episode lasts at most
+    // `rto + full_rtt` plus a round trip per segment dropped since then.
     let full_rtt = path.bottleneck.full_queue_rtt_nanos(path.rtt_nanos);
     let holes_in = |from: u64, to: u64| {
         let count = sim
@@ -986,16 +986,16 @@ fn bbr_repairs_each_run_a_coalesced_burst_loses_to_the_bottleneck_buffer() {
             .count();
         u64::try_from(count).expect("a drop count fits")
     };
-    let mut previous_end = 0;
+    let mut previous_start = 0;
     for (start, end) in recovery_episodes(&observations) {
-        let holes = holes_in(previous_end, end);
-        let bound = 2 * rto + holes * full_rtt;
+        let holes = holes_in(previous_start, end);
+        let bound = rto + full_rtt + holes * full_rtt;
         assert!(
             end - start <= bound,
             "the episode from {start} ns lasted {} ns, over the {bound} ns that {holes} holes allow",
             end - start
         );
-        previous_end = end;
+        previous_start = start;
     }
     // One hole a round trip: each segment the buffer drops costs the flow
     // at most one longest round trip of the bottleneck's time, so over
@@ -1055,10 +1055,10 @@ fn the_window_recovers_after_a_retransmission_timeout() {
     let timeout: BbrObservation = at_timeout
         .get()
         .expect("the retransmission timer resent the segment");
-    assert!(
-        timeout.now - fast_retransmitted_at >= TCP_MIN_RTO_NANOS,
-        "the second resend came {} ns after the first, sooner than any timeout",
-        timeout.now - fast_retransmitted_at
+    assert_eq!(
+        timeout.now - fast_retransmitted_at,
+        timeout.retransmission_timeout_nanos,
+        "a lost fast retransmission times out after one unbacked-off RTO",
     );
     let before = observations
         .iter()
