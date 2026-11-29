@@ -22,7 +22,7 @@ use helios_hal::boot::{
     FirmwareKind, KernelImageSections, KernelSectionRange, usable_node_regions,
 };
 use helios_hal::cpu::{
-    Aarch64SnapshotContext, BspSnapshotContext, ControlFlowIntegrity, Cpu,
+    Aarch64SnapshotContext, BspSnapshotContext, BspSuspendSlot, ControlFlowIntegrity, Cpu,
     GUEST_STACK_LIMIT_OFFSET, HardwarePerfCounters, Instant, ProcessorId, ResumeHandoff,
     ResumeHandoffWire, SnapshotPoint, SnapshotUnsupported, Timebase, TimerInterrupt,
 };
@@ -141,8 +141,11 @@ unsafe extern "C" {
     static __helios_data_end: u8;
     static __helios_bss_start: u8;
     static __helios_bss_end: u8;
-    fn __helios_aarch64_capture_bsp_state(ctx: *mut Aarch64SnapshotContext)
-    -> Aarch64CaptureResult;
+    fn __helios_aarch64_capture_and_suspend(
+        ctx: *mut Aarch64SnapshotContext,
+        callback: extern "C" fn(*const Aarch64SnapshotContext, *mut core::ffi::c_void),
+        opaque: *mut core::ffi::c_void,
+    ) -> Aarch64CaptureResult;
     /// Returns to a context saved by the synchronous-exception entry,
     /// from kernel code running on the interrupted stack.
     ///
@@ -152,6 +155,20 @@ unsafe extern "C" {
     /// exactly `SYNC_FRAME_BYTES` below the SP it recorded, and the
     /// caller must be running on that same stack. Diverges.
     fn __helios_aarch64_swap_fault_resume(frame: *mut SyncTrapFrame) -> !;
+}
+
+extern "C" fn aarch64_suspend_trampoline<F, T>(
+    raw: *const Aarch64SnapshotContext,
+    opaque: *mut core::ffi::c_void,
+) where
+    F: FnOnce(BspSnapshotContext) -> T,
+{
+    // SAFETY: `__helios_aarch64_capture_and_suspend` populates `raw` before
+    // invoking this trampoline strictly below `raw.sp`.
+    let context = unsafe { BspSnapshotContext::from_aarch64(&*raw) };
+    // SAFETY: `opaque` is the unique live `BspSuspendSlot<F, T>` owned by
+    // `Aarch64Cpu::capture_bsp_state`, invoked once on the initial capture path.
+    unsafe { BspSuspendSlot::<F, T>::invoke(opaque, context) };
 }
 
 macro_rules! read_aarch64_sysreg {
@@ -1637,10 +1654,13 @@ impl Cpu for Aarch64Cpu {
         Ok(EntropyQuality::Cryptographic)
     }
 
-    fn capture_bsp_state(
+    fn capture_bsp_state<T, F>(
         &self,
-        context: &mut BspSnapshotContext,
-    ) -> Result<SnapshotPoint, SnapshotUnsupported> {
+        on_captured: F,
+    ) -> Result<SnapshotPoint<T>, SnapshotUnsupported>
+    where
+        F: FnOnce(BspSnapshotContext) -> T,
+    {
         let (mte_enabled, gcr_el1, rgsr_el1) = tagging::save_registers();
         let mut raw = Aarch64SnapshotContext {
             tpidr_el1: read_aarch64_sysreg!("tpidr_el1"),
@@ -1660,13 +1680,21 @@ impl Cpu for Aarch64Cpu {
             rgsr_el1,
             ..Aarch64SnapshotContext::default()
         };
+        let mut slot = BspSuspendSlot::new(on_captured);
 
         // SAFETY: `&raw mut raw` is a valid, aligned `Aarch64SnapshotContext`
-        // matching the field offsets pinned for `__helios_aarch64_capture_bsp_state`.
-        let result = unsafe { __helios_aarch64_capture_bsp_state(&raw mut raw) };
+        // matching the field offsets pinned for
+        // `__helios_aarch64_capture_and_suspend`, and `&raw mut slot` stays
+        // live on this frame across the callback.
+        let result = unsafe {
+            __helios_aarch64_capture_and_suspend(
+                &raw mut raw,
+                aarch64_suspend_trampoline::<F, T>,
+                (&raw mut slot).cast(),
+            )
+        };
         if result.status == 0 {
-            *context = BspSnapshotContext::from_aarch64(&raw);
-            Ok(SnapshotPoint::Captured)
+            Ok(SnapshotPoint::Captured(slot.take_output()))
         } else {
             let handoff_virt = (result.handoff_phys as usize)
                 .checked_add(self.state.physical_memory_offset)

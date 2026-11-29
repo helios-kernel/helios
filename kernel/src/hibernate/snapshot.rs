@@ -852,7 +852,7 @@ where
     // Drain frame slabs, enumerate live physical runs, and pre-allocate all
     // LZ4 encoding scratch BEFORE `capture_bsp_state` so neither `user_pool`
     // nor the kernel heap mutates after the snapshot point.
-    let (frame_runs, mut encode_scratch) = collect_snapshot_runs_and_scratch(
+    let (frame_runs, encode_scratch) = collect_snapshot_runs_and_scratch(
         user_pool,
         boot_memory,
         balloon,
@@ -863,56 +863,64 @@ where
     let machine_max_frames = max_phys.div_ceil(PhysFrame::SIZE as u64);
     let direct_offset = boot_memory.physical_memory_offset;
 
-    // Double-return snapshot point on the BSP.
-    let mut bsp_context = BspSnapshotContext::empty();
-    match cpu.capture_bsp_state(&mut bsp_context)? {
+    // Double-return snapshot point on the BSP: snapshot encoding runs inside
+    // the callback strictly below the saved stack pointer so the capture frame
+    // stays live while RAM is read.
+    let mut encode_scratch = Some(encode_scratch);
+    let capture_result =
+        cpu.capture_bsp_state(|bsp_context| -> Result<HibernateHeader, HibernateError> {
+            let heap_before = crate::heap_stats();
+            let header_result = encode_snapshot_with_scratch(
+                EncodeParams {
+                    auth_key: Some(auth_key),
+                    identity,
+                    machine_max_frames,
+                    bsp_context,
+                    config,
+                },
+                &frame_runs,
+                encode_scratch
+                    .as_mut()
+                    .expect("encode scratch live during snapshot encoding"),
+                &mut writer,
+                |phys_frame, dst| {
+                    let direct_addr = (phys_frame as usize) * PhysFrame::SIZE + direct_offset;
+                    // SAFETY: `phys_frame` came from `collect_snapshot_physical_runs`
+                    // while the machine is frozen (`FrozenMachine`), and every live
+                    // RAM frame is mapped readable at `phys + physical_memory_offset`.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            core::ptr::with_exposed_provenance::<u8>(direct_addr),
+                            dst.as_mut_ptr(),
+                            PhysFrame::SIZE,
+                        );
+                    }
+                },
+                || frozen.pet_watchdog(),
+            );
+            debug_assert_eq!(
+                crate::heap_stats(),
+                heap_before,
+                "hibernate snapshot encoding must perform zero kernel-heap allocations or deallocations"
+            );
+            drop(encode_scratch.take());
+            header_result
+        })?;
+
+    match capture_result {
         SnapshotPoint::Resumed(handoff) => {
             // Returning here drops `frozen` (thawing all processors),
             // `encode_scratch`, and `writer` (returning all reserved frames to
             // the user pool).
-            return Ok(SnapshotOutcome::Resumed(handoff));
+            Ok(SnapshotOutcome::Resumed(handoff))
         }
-        SnapshotPoint::Captured => {}
+        SnapshotPoint::Captured(header_result) => {
+            let header = header_result?;
+            Ok(SnapshotOutcome::Captured(Box::new(CapturedSnapshot {
+                header,
+                writer,
+                frozen,
+            })))
+        }
     }
-
-    let heap_before = crate::heap_stats();
-    let header_result = encode_snapshot_with_scratch(
-        EncodeParams {
-            auth_key: Some(auth_key),
-            identity,
-            machine_max_frames,
-            bsp_context,
-            config,
-        },
-        &frame_runs,
-        &mut encode_scratch,
-        &mut writer,
-        |phys_frame, dst| {
-            let direct_addr = (phys_frame as usize) * PhysFrame::SIZE + direct_offset;
-            // SAFETY: `phys_frame` came from `collect_snapshot_physical_runs`
-            // while the machine is frozen (`FrozenMachine`), and every live
-            // RAM frame is mapped readable at `phys + physical_memory_offset`.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    core::ptr::with_exposed_provenance::<u8>(direct_addr),
-                    dst.as_mut_ptr(),
-                    PhysFrame::SIZE,
-                );
-            }
-        },
-        || frozen.pet_watchdog(),
-    );
-    debug_assert_eq!(
-        crate::heap_stats(),
-        heap_before,
-        "hibernate snapshot encoding must perform zero kernel-heap allocations or deallocations"
-    );
-    drop(encode_scratch);
-    let header = header_result?;
-
-    Ok(SnapshotOutcome::Captured(Box::new(CapturedSnapshot {
-        header,
-        writer,
-        frozen,
-    })))
 }
