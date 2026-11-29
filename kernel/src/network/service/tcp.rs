@@ -1,5 +1,58 @@
 use super::*;
 
+/// Owns an in-flight TCP connect stream until the handshake succeeds or
+/// non-blocking start hands the handle to its caller.
+///
+/// Any other exit — a `drive_tcp()` error, a timeout, a refusal, or
+/// dropping the connect future at an `.await` — retires the stream via
+/// [`NetworkService::tcp_close`], freeing its slab slot and stack socket
+/// and waking the owning shard's packet pump for any queued teardown
+/// segment.
+struct PendingTcpConnect<'a, CpuImpl, DeviceImpl>
+where
+    CpuImpl: Cpu + Clone,
+    DeviceImpl: NetworkDevice,
+{
+    service: &'a NetworkService<CpuImpl, DeviceImpl>,
+    stream: Option<TcpStreamId>,
+}
+
+impl<'a, CpuImpl, DeviceImpl> PendingTcpConnect<'a, CpuImpl, DeviceImpl>
+where
+    CpuImpl: Cpu + Clone,
+    DeviceImpl: NetworkDevice,
+{
+    fn new(service: &'a NetworkService<CpuImpl, DeviceImpl>, stream: TcpStreamId) -> Self {
+        Self {
+            service,
+            stream: Some(stream),
+        }
+    }
+
+    fn stream(&self) -> TcpStreamId {
+        self.stream
+            .expect("pending TCP connect accessed after disarm")
+    }
+
+    fn into_stream(mut self) -> TcpStreamId {
+        self.stream
+            .take()
+            .expect("pending TCP connect disarmed twice")
+    }
+}
+
+impl<CpuImpl, DeviceImpl> Drop for PendingTcpConnect<'_, CpuImpl, DeviceImpl>
+where
+    CpuImpl: Cpu + Clone,
+    DeviceImpl: NetworkDevice,
+{
+    fn drop(&mut self) {
+        if let Some(stream) = self.stream.take() {
+            self.service.tcp_close(stream);
+        }
+    }
+}
+
 /// The receive queue pairs a poll visits, in the order it visits them:
 /// the pair belonging to the polling processor first, then every other
 /// pair once, wrapping.
@@ -227,15 +280,13 @@ where
                 .start_tcp_connect(local, destination, port, local_port, hop_limit, opened_at)
                 .map_err(TcpConnectStartError::into_tcp_error)?
         };
-        if let Err(error) = self.drive_tcp_for_stream(stream).await {
-            self.tcp_close(stream);
-            return Err(error);
-        }
+        let pending = PendingTcpConnect::new(self, stream);
+        self.drive_tcp_for_stream(stream).await?;
         // Linux non-blocking TCP `connect(2)` always returns `EINPROGRESS`
         // once the handshake has been initiated, deferring both loopback
         // completion and peer-side refusals to the subsequent `poll` /
         // `SO_ERROR` check (`tcp_connect_poll`).
-        Ok((stream, TcpConnectPoll::Pending))
+        Ok((pending.into_stream(), TcpConnectPoll::Pending))
     }
 
     /// Drives the stack and polls an in-flight non-blocking TCP connection.
@@ -914,19 +965,20 @@ where
                 .map_err(TcpConnectStartError::into_tcp_error)?
         };
 
+        let pending = PendingTcpConnect::new(self, stream);
+
         loop {
+            let stream = pending.stream();
             // Sampled before the handshake state is inspected, so a SYN-ACK
             // another processor drains in between resolves the wait.
             let wait = self.shard_wait_for_handle(stream);
             self.drive_tcp_for_stream(stream).await?;
             let now_nanos = self.now_nanos();
-            let now = StackInstant::from_nanos(now_nanos);
             let poll_connect = self.inner.state.with_handle(stream, |state| {
                 match state.poll_tcp_connect(stream) {
                     Ok(TcpConnectProgress::Connected) => Ok(TcpConnectProgress::Connected),
                     Ok(TcpConnectProgress::Pending) => {
                         if now_nanos >= deadline_nanos {
-                            state.remove_tcp_stream(stream, now);
                             Err(TcpError {
                                 kind: TcpErrorKind::Timeout,
                                 detail: NetworkErrorDetail::TcpConnectTimeout,
@@ -935,14 +987,11 @@ where
                             Ok(TcpConnectProgress::Pending)
                         }
                     }
-                    Err(error) => {
-                        state.remove_tcp_stream(stream, now);
-                        Err(error)
-                    }
+                    Err(error) => Err(error),
                 }
             })?;
             if matches!(poll_connect, TcpConnectProgress::Connected) {
-                return Ok(stream);
+                return Ok(pending.into_stream());
             }
             self.wait_for_tcp_progress(wait, deadline_nanos).await;
         }

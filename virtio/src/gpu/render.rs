@@ -58,11 +58,13 @@
 //! the queue lock is held only long enough to publish a chain and never
 //! across an await; a submission reports through its `posted` callback
 //! the moment its chain is in the ring, outside that lock. The context
-//! table and the blob table are spin mutexes over fixed arrays, taken
+//! table and the blob table are spin mutexes over bounded tables, taken
 //! for a lookup or an insertion and never held across an await; the
 //! fence notification is a broadcast, armed by a reader before it
 //! re-reads the ring it is following.
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use arrayvec::ArrayVec;
@@ -271,7 +273,7 @@ pub(super) struct BlobRecord {
 /// until the device releases the blob.
 pub(super) struct BlobEntry<T: VirtioTransport> {
     pub(super) record: BlobRecord,
-    pub(super) _backing: ArrayVec<TransportForeignMapping<T>, MAX_BACKING_RANGES>,
+    pub(super) _backing: Box<[TransportForeignMapping<T>]>,
 }
 
 impl<T: VirtioTransport> VirtioGpuDevice<T> {
@@ -532,7 +534,7 @@ impl<T: VirtioTransport> Gpu3d for VirtioGpuDevice<T> {
         // and leave a context the device holds and this table does not.
         {
             let mut contexts = self.contexts.lock();
-            if contexts.is_full() {
+            if contexts.len() >= MAX_CONTEXTS {
                 return Err(Gpu3dError::TooMany {
                     table: Gpu3dTable::Contexts,
                     limit: MAX_CONTEXTS,
@@ -623,7 +625,7 @@ impl<T: VirtioTransport> Gpu3d for VirtioGpuDevice<T> {
         let blob = BlobId::new(self.next_resource.fetch_add(1, Ordering::Relaxed));
         {
             let mut blobs = self.blobs.lock();
-            if blobs.is_full() {
+            if blobs.len() >= MAX_BLOBS {
                 drop(blobs);
                 drop(backing_mappings);
                 return Err(Gpu3dError::TooMany {
@@ -1271,7 +1273,7 @@ fn check_render_response(
     })
 }
 
-/// The blob table one device holds.
-pub(super) type BlobEntries<T> = ArrayVec<BlobEntry<T>, MAX_BLOBS>;
-/// The context table one device holds.
-pub(super) type ContextRecords = ArrayVec<ContextRecord, MAX_CONTEXTS>;
+/// The blob table one device holds (bounded by [`MAX_BLOBS`]).
+pub(super) type BlobEntries<T> = Vec<BlobEntry<T>>;
+/// The context table one device holds (bounded by [`MAX_CONTEXTS`]).
+pub(super) type ContextRecords = Vec<ContextRecord>;
