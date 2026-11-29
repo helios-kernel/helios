@@ -178,6 +178,11 @@ pub(crate) enum WorkloadBenchError {
         #[from]
         source: HostCpuError,
     },
+    #[error("{source}")]
+    GitSha {
+        #[from]
+        source: GitShaError,
+    },
 }
 
 impl WorkloadBenchError {
@@ -208,7 +213,8 @@ impl WorkloadBenchError {
             | Self::EmptyMedianSample
             | Self::WriteRecord { .. }
             | Self::EncodeRecord { .. }
-            | Self::HostCpu { .. } => None,
+            | Self::HostCpu { .. }
+            | Self::GitSha { .. } => None,
         }
     }
 }
@@ -389,6 +395,8 @@ pub(crate) enum GitShaError {
         #[source]
         source: std::string::FromUtf8Error,
     },
+    #[error("git rev-parse HEAD printed nothing")]
+    EmptyOutput,
 }
 
 #[derive(Debug, Clone, ClapArgs)]
@@ -701,7 +709,7 @@ pub(crate) async fn run_inner(
     .await?;
     write_record(&JsonlRecord::Run {
         schema_version: 1,
-        git_sha: git_sha().unwrap_or_else(|_| "unknown".to_owned()),
+        git_sha: git_sha()?,
         host_cpu: host_cpu()?,
         vm: provenance,
         guest_isa: GuestIsa::from(&processors),
@@ -883,8 +891,8 @@ async fn measure_workload(
                 workload.throughput_bytes,
                 output.elapsed_ms,
             ),
-            stdout: stream_validation(workload, &output.stdout, false),
-            stderr: stream_validation(workload, &output.stderr, workload.stderr_empty),
+            stdout: stream_validation(&output.stdout, &workload.stdout_contains, false),
+            stderr: stream_validation(&output.stderr, &[], workload.stderr_empty),
             validation,
         })?;
         // Untimed: the iteration's interval closed when its runner returned
@@ -1383,23 +1391,15 @@ fn validate_output(
 }
 
 fn stream_validation<'a>(
-    workload: &'a Workload,
     bytes: &[u8],
+    contains: &'a [String],
     empty_required: bool,
 ) -> StreamValidation<'a> {
     let text = String::from_utf8_lossy(bytes);
-    let contains_ok = empty_required
-        || workload
-            .stdout_contains
-            .iter()
-            .all(|expected| text.contains(expected));
+    let contains_ok = contains.iter().all(|expected| text.contains(expected));
     StreamValidation {
         bytes: bytes.len(),
-        contains: if empty_required {
-            &[]
-        } else {
-            &workload.stdout_contains
-        },
+        contains,
         contains_ok,
         empty_required,
         empty_ok: !empty_required || bytes.is_empty(),
@@ -1683,7 +1683,15 @@ fn host_cpu() -> Result<String, HostCpuError> {
 }
 
 fn git_sha() -> Result<String, GitShaError> {
-    let output = std::process::Command::new("git")
+    git_sha_in(None)
+}
+
+fn git_sha_in(dir: Option<&Path>) -> Result<String, GitShaError> {
+    let mut command = std::process::Command::new("git");
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
+    let output = command
         .arg("rev-parse")
         .arg("HEAD")
         .output()
@@ -1693,10 +1701,14 @@ fn git_sha() -> Result<String, GitShaError> {
             status: output.status,
         });
     }
-    Ok(String::from_utf8(output.stdout)
+    let sha = String::from_utf8(output.stdout)
         .map_err(|source| GitShaError::NotUtf8 { source })?
         .trim()
-        .to_owned())
+        .to_owned();
+    if sha.is_empty() {
+        return Err(GitShaError::EmptyOutput);
+    }
+    Ok(sha)
 }
 
 #[cfg(test)]
@@ -2197,8 +2209,8 @@ mod tests {
             metrics: BTreeMap::new(),
             throughput_bytes: None,
             throughput_mib_per_second: None,
-            stdout: stream_validation(&workload, &output.stdout, false),
-            stderr: stream_validation(&workload, &output.stderr, false),
+            stdout: stream_validation(&output.stdout, &workload.stdout_contains, false),
+            stderr: stream_validation(&output.stderr, &[], workload.stderr_empty),
             validation: ValidationSummary { ok: true },
         };
         let encoded: serde_json::Value =
@@ -2223,8 +2235,8 @@ mod tests {
             metrics: BTreeMap::new(),
             throughput_bytes: None,
             throughput_mib_per_second: None,
-            stdout: stream_validation(&workload, &[], false),
-            stderr: stream_validation(&workload, &[], false),
+            stdout: stream_validation(&[], &workload.stdout_contains, false),
+            stderr: stream_validation(&[], &[], workload.stderr_empty),
             validation: ValidationSummary { ok: true },
         };
         let encoded: serde_json::Value =
@@ -2271,5 +2283,56 @@ mod tests {
             ),
             "the failure must name the step and the deadline, got {timed_out}"
         );
+    }
+
+    #[test]
+    fn git_sha_fails_outside_a_git_repository_instead_of_returning_unknown() {
+        let non_repo = tempfile::tempdir().expect("scratch directory");
+        let err = git_sha_in(Some(non_repo.path()))
+            .expect_err("git rev-parse HEAD must fail outside a git repository");
+        let bench_err = WorkloadBenchError::from(err);
+        assert!(
+            matches!(bench_err, WorkloadBenchError::GitSha { .. }),
+            "expected typed GitSha error, got {bench_err}"
+        );
+        assert!(bench_err.guest_panic().is_none());
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("inspector crate lives under repo root");
+        let sha = git_sha_in(Some(repo_root)).expect("git_sha must resolve inside the repo");
+        assert!(!sha.is_empty() && sha != "unknown");
+    }
+
+    #[test]
+    fn stream_validation_checks_each_stream_against_its_own_expectations() {
+        let mut workload = timeout_test_workload("curl-local-http");
+        workload.stdout_contains = vec!["HTTP/1.1 200 OK".to_owned()];
+        workload.stderr_empty = false;
+
+        let stdout_val =
+            stream_validation(b"HTTP/1.1 200 OK\nbody\n", &workload.stdout_contains, false);
+        assert_eq!(stdout_val.contains, workload.stdout_contains.as_slice());
+        assert!(stdout_val.contains_ok);
+        assert!(!stdout_val.empty_required);
+        assert!(stdout_val.empty_ok);
+
+        // When stderr_empty is false, stderr is not checked against stdout_contains.
+        let stderr_val = stream_validation(b"progress: 100%\n", &[], workload.stderr_empty);
+        assert!(stderr_val.contains.is_empty());
+        assert!(stderr_val.contains_ok);
+        assert!(!stderr_val.empty_required);
+        assert!(stderr_val.empty_ok);
+
+        // When stderr_empty is true, non-empty stderr fails empty_ok while keeping its own empty contains list.
+        let stderr_strict = stream_validation(b"unexpected warning\n", &[], true);
+        assert!(stderr_strict.contains.is_empty());
+        assert!(stderr_strict.contains_ok);
+        assert!(stderr_strict.empty_required);
+        assert!(!stderr_strict.empty_ok);
+
+        // Missing expected stdout substring fails stdout contains_ok.
+        let stdout_missing = stream_validation(b"other output", &workload.stdout_contains, false);
+        assert!(!stdout_missing.contains_ok);
     }
 }

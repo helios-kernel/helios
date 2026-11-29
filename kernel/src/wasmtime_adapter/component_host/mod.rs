@@ -5318,6 +5318,28 @@ where
             Ok((events,))
         },
     )?;
+    instance.func_wrap(
+        "after",
+        |mut caller, (filter, after, limit): (TraceFilterView, Option<u64>, u32)| {
+            let page = filter
+                .lift(&mut caller)?
+                .map(|filter| {
+                    let page = observation::events_after(caller.data(), &filter, after, limit);
+                    program_wit::tracing::CursorPage {
+                        events: page
+                            .events
+                            .into_iter()
+                            .map(|event| convert_program_event(&event))
+                            .collect(),
+                        next_cursor: page.next_cursor,
+                        dropped: page.dropped,
+                        has_more: page.has_more,
+                    }
+                })
+                .map_err(program_wit::filters::FilterError::from);
+            Ok((page,))
+        },
+    )?;
     instance.func_wrap("subscribe", |mut caller, (filter,): (TraceFilterView,)| {
         let filter = match filter.lift(&mut caller)? {
             Ok(filter) => filter,

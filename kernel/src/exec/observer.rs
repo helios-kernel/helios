@@ -158,6 +158,15 @@ pub struct TraceEvent {
     pub fields: Vec<TraceField>,
 }
 
+/// One cursor-addressed page read from a [`TraceLog`].
+#[derive(Clone, Debug)]
+pub struct TraceCursorPage {
+    pub events: Vec<Arc<TraceEvent>>,
+    pub next_cursor: u64,
+    pub dropped: u64,
+    pub has_more: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct TraceField {
     pub key: String,
@@ -478,6 +487,57 @@ impl TraceLog {
             events.drain(..events.len() - keep);
         }
         events
+    }
+
+    /// Reads at most `limit` matching events after `after`, oldest first.
+    ///
+    /// When `after` is `None`, returns no events and reports the ring's
+    /// current tail sequence number in `next_cursor` with `dropped == 0`.
+    /// When `after` is `Some(cursor)`, reserves its snapshot before locking,
+    /// copies at most `capacity` pointers strictly past `cursor` under the
+    /// lock, and filters outside it; any entries strictly past `cursor` that
+    /// were already evicted from the ring are counted in `dropped`.
+    pub fn after(
+        &self,
+        scope: &impl ObservationScope,
+        filter: &TraceFilter,
+        after: Option<u64>,
+        limit: u32,
+    ) -> TraceCursorPage {
+        let Some(cursor) = after else {
+            let tail = self.history.with(|history| history.latest_seq());
+            return TraceCursorPage {
+                events: Vec::new(),
+                next_cursor: tail,
+                dropped: 0,
+                has_more: false,
+            };
+        };
+        let mut snapshot = Vec::with_capacity(self.capacity);
+        let (dropped, last_seq) = self
+            .history
+            .with(|history| history.copy_after_snapshot(cursor, &mut snapshot));
+        let mut next_cursor = cursor.saturating_add(dropped);
+        let keep = limit as usize;
+        let mut events = Vec::new();
+        if keep > 0 {
+            for (seq, event) in snapshot {
+                next_cursor = seq;
+                if scope.admits(event.origin) && matches_trace_filter(&event, filter) {
+                    events.push(event);
+                    if events.len() == keep {
+                        break;
+                    }
+                }
+            }
+        }
+        let has_more = next_cursor < last_seq;
+        TraceCursorPage {
+            events,
+            next_cursor,
+            dropped,
+            has_more,
+        }
     }
 
     fn scan_next_after(
@@ -1030,6 +1090,12 @@ impl TraceHistory {
         evicted
     }
 
+    /// The latest sequence number recorded into this history, or `0` when
+    /// no event has ever been pushed.
+    pub fn latest_seq(&self) -> u64 {
+        self.next_seq.saturating_sub(1)
+    }
+
     /// Appends a pointer to every held event to `out`, oldest first.
     /// `out` must have room for them, so nothing allocates.
     pub fn copy_into(&self, out: &mut Vec<Arc<TraceEvent>>) {
@@ -1038,6 +1104,40 @@ impl TraceHistory {
             "the snapshot was not reserved before the lock"
         );
         out.extend(self.events.iter().map(|(_, event)| event.clone()));
+    }
+
+    /// Appends every retained `(seq, event)` strictly after `cursor` to `out`,
+    /// oldest first. `out` must have room for the history's capacity so
+    /// nothing allocates under the lock.
+    ///
+    /// Returns `(dropped, last_seq)` where `dropped` is the exact count of
+    /// entries strictly after `cursor` evicted before this read and `last_seq`
+    /// is [`Self::latest_seq`].
+    pub fn copy_after_snapshot(
+        &self,
+        cursor: u64,
+        out: &mut Vec<(u64, Arc<TraceEvent>)>,
+    ) -> (u64, u64) {
+        debug_assert!(
+            out.capacity() - out.len() >= self.events.len(),
+            "the snapshot was not reserved before the lock"
+        );
+        let last_seq = self.latest_seq();
+        let Some(&(first_seq, _)) = self.events.front() else {
+            return (0, last_seq);
+        };
+        let expected_next = cursor.saturating_add(1);
+        let dropped = first_seq.saturating_sub(expected_next);
+        let start = expected_next.saturating_sub(first_seq);
+        let start = usize::try_from(start).unwrap_or(usize::MAX);
+        if start < self.events.len() {
+            out.extend(
+                self.events
+                    .range(start..)
+                    .map(|(seq, event)| (*seq, event.clone())),
+            );
+        }
+        (dropped, last_seq)
     }
 
     /// Appends the events after sequence number `cursor`, oldest first, to
@@ -2943,5 +3043,101 @@ mod tests {
         assert_eq!(events[0].level, TraceLevel::Info);
         assert_eq!(events[0].target, "helios_kernel");
         assert_eq!(message(&events[0]), expected_message);
+    }
+
+    #[test]
+    fn after_anchors_pages_cleanly_and_reports_exact_evictions() {
+        let log = TraceLog::new(4);
+        // Empty ring anchors at 0.
+        let empty = log.after(&machine(), &everything(), None, 4);
+        assert!(empty.events.is_empty());
+        assert_eq!(empty.next_cursor, 0);
+        assert_eq!(empty.dropped, 0);
+        assert!(!empty.has_more);
+
+        // Push 2 boot events, then anchor at tail (seq 2).
+        log.record_console_text(1, None, "INFO [boot] b1\nINFO [boot] b2\n");
+        let anchor = log.after(&machine(), &everything(), None, 4);
+        assert!(anchor.events.is_empty());
+        assert_eq!(anchor.next_cursor, 2);
+        assert_eq!(anchor.dropped, 0);
+        assert!(!anchor.has_more);
+
+        // Push 3 command events (seq 3, 4, 5). Ring capacity 4 retains 2..=5, so
+        // everything after cursor 2 is still present (0 dropped). Drain in pages of 2.
+        log.record_console_text(2, None, "INFO [cmd] c1\nINFO [cmd] c2\nINFO [cmd] c3\n");
+        let page1 = log.after(&machine(), &everything(), Some(anchor.next_cursor), 2);
+        assert_eq!(messages(&page1.events), ["c1", "c2"]);
+        assert_eq!(page1.next_cursor, 4);
+        assert_eq!(page1.dropped, 0);
+        assert!(page1.has_more);
+
+        let page2 = log.after(&machine(), &everything(), Some(page1.next_cursor), 2);
+        assert_eq!(messages(&page2.events), ["c3"]);
+        assert_eq!(page2.next_cursor, 5);
+        assert_eq!(page2.dropped, 0);
+        assert!(!page2.has_more);
+
+        // Push 7 more events (seq 6..=12). Ring capacity 4 now holds 9..=12;
+        // entries 6, 7, 8 (3 events) were evicted past cursor 5.
+        log.record_console_text(
+            3,
+            None,
+            "INFO [cmd] c4\nINFO [cmd] c5\nINFO [cmd] c6\nINFO [cmd] c7\nINFO [cmd] c8\nINFO [cmd] c9\nINFO [cmd] c10\n",
+        );
+        let page3 = log.after(&machine(), &everything(), Some(page2.next_cursor), 2);
+        assert_eq!(messages(&page3.events), ["c7", "c8"]);
+        assert_eq!(page3.next_cursor, 10);
+        assert_eq!(page3.dropped, 3);
+        assert!(page3.has_more);
+
+        // Subsequent page does not double-count the already-reported eviction gap.
+        let page4 = log.after(&machine(), &everything(), Some(page3.next_cursor), 2);
+        assert_eq!(messages(&page4.events), ["c9", "c10"]);
+        assert_eq!(page4.next_cursor, 12);
+        assert_eq!(page4.dropped, 0);
+        assert!(!page4.has_more);
+    }
+
+    #[test]
+    fn after_distinguishes_filtered_events_from_evictions_and_handles_zero_limit() {
+        let log = TraceLog::new(4);
+        let anchor = log.after(&machine(), &only("keep"), None, 4);
+        assert_eq!(anchor.next_cursor, 0);
+
+        // Record 4 events (no eviction): 3 filtered out, 1 matching.
+        log.record_console_text(
+            1,
+            None,
+            "INFO [skip] s1\nINFO [skip] s2\nINFO [keep] k1\nINFO [skip] s3\n",
+        );
+        let page = log.after(&machine(), &only("keep"), Some(anchor.next_cursor), 4);
+        assert_eq!(messages(&page.events), ["k1"]);
+        assert_eq!(page.dropped, 0);
+        assert_eq!(page.next_cursor, 4);
+        assert!(!page.has_more);
+
+        // Evict 2 entries past cursor 4 (push 6 non-matching events: seq 5..=10,
+        // ring holds 7..=10, so 5 and 6 were evicted).
+        log.record_console_text(
+            2,
+            None,
+            "INFO [skip] s4\nINFO [skip] s5\nINFO [skip] s6\nINFO [skip] s7\nINFO [skip] s8\nINFO [skip] s9\n",
+        );
+        // Zero-limit probe still reports dropped=2 and advances past evicted entries
+        // without skipping retained entries 7..=10.
+        let probe = log.after(&machine(), &only("keep"), Some(page.next_cursor), 0);
+        assert!(probe.events.is_empty());
+        assert_eq!(probe.dropped, 2);
+        assert_eq!(probe.next_cursor, 6);
+        assert!(probe.has_more);
+
+        // Scanning retained entries 7..=10 finds no matches, reports 0 new drops,
+        // and reaches tail seq 10.
+        let tail = log.after(&machine(), &only("keep"), Some(probe.next_cursor), 4);
+        assert!(tail.events.is_empty());
+        assert_eq!(tail.dropped, 0);
+        assert_eq!(tail.next_cursor, 10);
+        assert!(!tail.has_more);
     }
 }
