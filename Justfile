@@ -200,6 +200,7 @@ test-libraries:
     cargo nextest run -p helios-vmm
     cargo nextest run -p helios-vmm-program
     cargo nextest run -p helios-compositor-render -p helios-desktop-text-check
+    cargo nextest run -p helios-console-session
     cargo nextest run -p helios-sysctl
     cargo nextest run -p helios-http-client
     cargo nextest run -p helios-component-manager --features dynamic-components

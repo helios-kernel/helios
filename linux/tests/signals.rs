@@ -3,6 +3,10 @@
 //! PID namespace isolation, and interval timer tests on both x86-64 and AArch64.
 
 use core::convert::Infallible;
+
+helios_hal::critical_section::set_local_interrupt_mask_impl!(
+    helios_hal::critical_section::NoopInterruptMask
+);
 use core::future::Future;
 use core::num::NonZeroU32;
 use core::ops::ControlFlow;

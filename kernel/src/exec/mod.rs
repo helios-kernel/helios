@@ -69,6 +69,7 @@ pub use sync::{
     RawMutexLease, RawRwLock, RawRwLockReadLease, RawRwLockWriteLease, RwLock, RwLockReadGuard,
     RwLockWriteGuard,
 };
+pub(crate) use task::box_outlined;
 pub use task::{YieldNow, yield_now};
 pub use time::{
     KernelClock, UptimeClock, WallClock, elapsed_millis, monotonic_nanos, wall_clock_offset_nanos,
