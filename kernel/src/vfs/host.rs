@@ -207,7 +207,7 @@ impl<H: HostFileSystem> DirStream for HostDir<H> {
             listed.push(DirEntry {
                 name: entry.name.clone(),
                 kind,
-                inode: 0,
+                inode: entry.inode,
                 next: DirCookie::new(position as u64 + 1),
             });
         }
