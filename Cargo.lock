@@ -4088,6 +4088,7 @@ dependencies = [
  "acpi",
  "bitflags 2.13.1",
  "critical-section",
+ "crossbeam-utils",
  "helios-acpi",
  "helios-artifact",
  "helios-firmware",
