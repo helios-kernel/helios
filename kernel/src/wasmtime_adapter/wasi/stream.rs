@@ -309,7 +309,8 @@ impl<T> StreamProducer<T> for ChannelStreamProducer {
         finish: bool,
     ) -> Poll<Result<StreamResult>> {
         if finish {
-            self.finish();
+            // Cancelling a read aborts only this read call; the stream
+            // remains open until EOF (`Poll::Ready(None)`) or drop.
             return Poll::Ready(Ok(StreamResult::Cancelled));
         }
 
@@ -385,7 +386,12 @@ impl ChannelStreamConsumer {
 
 impl Drop for ChannelStreamConsumer {
     fn drop(&mut self) {
-        self.finish(Ok(()));
+        let result = if self.pending.is_some() {
+            Err(())
+        } else {
+            Ok(())
+        };
+        self.finish(result);
     }
 }
 
@@ -401,9 +407,10 @@ impl<T: 'static> StreamConsumer<T> for ChannelStreamConsumer {
     /// chunk is [`GUEST_IO_CHUNK_BYTES`] at most and what the channel
     /// holds is that many bytes per slot. The guest's single `stream.write`
     /// takes all of the write: `Completed` is reported once the source is
-    /// empty. A closed channel ends the stream with `Dropped`, discarding
-    /// the chunk in hand and leaving the rest of the write unread. `finish`
-    /// is not consulted: the forwarding is allowed to run on.
+    /// empty. A closed channel completes the consumer with `Err(())` and
+    /// ends the stream with `Dropped`, discarding the chunk in hand and
+    /// leaving the rest of the write unread. `finish` is not consulted:
+    /// the forwarding is allowed to run on.
     fn poll_consume(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -414,7 +421,8 @@ impl<T: 'static> StreamConsumer<T> for ChannelStreamConsumer {
         let consumer = &mut *self;
         let writer = &consumer.writer;
         let write_wait = &mut consumer.write_wait;
-        drain_write(
+        let mut closed = false;
+        let polled = drain_write(
             &mut source,
             &mut store,
             &mut consumer.pending,
@@ -423,10 +431,17 @@ impl<T: 'static> StreamConsumer<T> for ChannelStreamConsumer {
                 match writer.poll_write(cx, wait, pending) {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(Ok(())) => Poll::Ready(None),
-                    Poll::Ready(Err(_closed)) => Poll::Ready(Some(StreamResult::Dropped)),
+                    Poll::Ready(Err(_closed)) => {
+                        closed = true;
+                        Poll::Ready(Some(StreamResult::Dropped))
+                    }
                 }
             },
-        )
+        );
+        if closed {
+            consumer.finish(Err(()));
+        }
+        polled
     }
 }
 
@@ -693,6 +708,391 @@ mod tests {
         .expect("the concurrent run completes");
 
         assert_arrived_in_bounded_chunks(&chunks, &long_guest_write());
+    }
+
+    #[test]
+    fn child_stdin_consumer_reports_error_when_child_closes_stdin_early() {
+        let engine = async_engine();
+        let mut store = wasmtime::Store::new(&engine, ());
+        let (writer, reader) = crate::byte_channel();
+        // Child closes stdin before any bytes are written.
+        drop(reader);
+        let (tx, rx) = oneshot::channel();
+
+        let completion = block_on(store.run_concurrent(async move |accessor| {
+            accessor.with(|mut access| {
+                let stream = StreamReader::new(&mut access, b"hello\n".to_vec())
+                    .expect("a host stream over stdin bytes");
+                stream
+                    .pipe(&mut access, ChannelStreamConsumer::new(writer, tx))
+                    .expect("the consumer takes the stream");
+            });
+            rx.await.expect("completion sent")
+        }))
+        .expect("the concurrent run completes");
+
+        assert_eq!(
+            completion,
+            Err(()),
+            "closing stdin before delivery must complete with Err(())"
+        );
+    }
+
+    #[test]
+    fn child_stdin_consumer_reports_error_when_child_closes_mid_write() {
+        let engine = async_engine();
+        let mut store = wasmtime::Store::new(&engine, ());
+        let (writer, reader) = crate::byte_channel();
+        // Fill the channel and free one slot so the consumer accepts the first
+        // chunk of `long_guest_write()` and parks on backpressure for the rest.
+        let mut prefilled = 0usize;
+        while matches!(
+            writer.try_write(Bytes::from_static(b"fill")),
+            crate::TryWrite::Written
+        ) {
+            prefilled += 1;
+        }
+        assert!(prefilled > 0);
+        let drained = block_on(reader.read()).expect("prefilled slot drains");
+        assert_eq!(drained.as_ref(), b"fill");
+
+        let guest = long_guest_write();
+        let (tx, rx) = oneshot::channel();
+
+        let completion = block_on(store.run_concurrent(async move |accessor| {
+            accessor.with(|mut access| {
+                let stream = StreamReader::new(&mut access, guest)
+                    .expect("a host stream over multi-chunk stdin bytes");
+                stream
+                    .pipe(&mut access, ChannelStreamConsumer::new(writer, tx))
+                    .expect("the consumer takes the stream");
+            });
+            // Close stdin while the consumer is parked with remaining chunks.
+            drop(reader);
+            rx.await.expect("completion sent")
+        }))
+        .expect("the concurrent run completes");
+
+        assert_eq!(
+            completion,
+            Err(()),
+            "closing stdin mid-write must report undelivered bytes as Err(())"
+        );
+    }
+
+    #[test]
+    fn child_stdin_consumer_reports_error_when_dropped_with_pending_chunk() {
+        let engine = async_engine();
+        let mut store = wasmtime::Store::new(&engine, ());
+        let (writer, _reader) = crate::byte_channel();
+        // Fill the channel to capacity so the consumer parks with `pending = Some(..)`.
+        while matches!(
+            writer.try_write(Bytes::from_static(b"fill")),
+            crate::TryWrite::Written
+        ) {}
+        let (tx, mut rx) = oneshot::channel();
+
+        {
+            let run = store.run_concurrent(async move |accessor| {
+                accessor.with(|mut access| {
+                    let stream = StreamReader::new(&mut access, b"blocked".to_vec())
+                        .expect("a host stream over stdin bytes");
+                    stream
+                        .pipe(&mut access, ChannelStreamConsumer::new(writer, tx))
+                        .expect("the consumer takes the stream");
+                });
+                futures_lite::future::pending::<()>().await;
+            });
+            let mut run = core::pin::pin!(run);
+            assert!(
+                block_on(futures_lite::future::poll_once(&mut run)).is_none(),
+                "consumer parks while channel is full"
+            );
+            assert_eq!(
+                rx.try_recv().expect("channel still open"),
+                None,
+                "completion stays pending while parked"
+            );
+        }
+        // Dropping the store drops the parked consumer with its undelivered chunk.
+        drop(store);
+        assert_eq!(
+            rx.try_recv().expect("completion sent on drop"),
+            Some(Err(())),
+            "dropping a consumer with an undelivered pending chunk must report Err(())"
+        );
+    }
+
+    #[test]
+    fn child_stdin_consumer_reports_ok_when_all_bytes_delivered() {
+        let engine = async_engine();
+        let mut store = wasmtime::Store::new(&engine, ());
+        let (writer, reader) = crate::byte_channel();
+        let payload = "中文\n日本語\n한국어\n".as_bytes().to_vec();
+        let total = payload.len();
+        let (tx, rx) = oneshot::channel();
+
+        let (chunks, completion) = block_on(store.run_concurrent(async move |accessor| {
+            accessor.with(|mut access| {
+                let stream = StreamReader::new(&mut access, payload)
+                    .expect("a host stream over stdin bytes");
+                stream
+                    .pipe(&mut access, ChannelStreamConsumer::new(writer, tx))
+                    .expect("the consumer takes the stream");
+            });
+            let chunks = chunks_until(&reader, total).await;
+            let completion = rx.await.expect("completion sent");
+            (chunks, completion)
+        }))
+        .expect("the concurrent run completes");
+
+        assert_eq!(completion, Ok(()));
+        let received: Vec<u8> = chunks
+            .iter()
+            .flat_map(|chunk| chunk.iter().copied())
+            .collect();
+        assert_eq!(received, "中文\n日本語\n한국어\n".as_bytes());
+    }
+
+    #[test]
+    fn channel_stream_producer_cancelled_read_does_not_complete_future_and_stays_readable() {
+        /// Exercises a cancelled read (`finish = true`) on a live
+        /// `ChannelStreamProducer`, then writes CJK bytes and drains to EOF.
+        struct CancelThenDrainProducer {
+            inner: ChannelStreamProducer,
+            writer: Option<crate::ByteWriter>,
+            completion_rx: oneshot::Receiver<()>,
+            phase: u8,
+        }
+
+        impl<T> StreamProducer<T> for CancelThenDrainProducer {
+            type Item = u8;
+            type Buffer = BytesStreamBuffer;
+
+            fn poll_produce(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                mut store: wasmtime::StoreContextMut<'_, T>,
+                mut destination: Destination<'_, Self::Item, Self::Buffer>,
+                finish: bool,
+            ) -> Poll<Result<StreamResult>> {
+                let this = &mut *self;
+                if this.phase == 0 {
+                    // Empty channel: read parks (`Pending`).
+                    assert!(matches!(
+                        Pin::new(&mut this.inner).poll_produce(
+                            cx,
+                            store.as_context_mut(),
+                            destination.reborrow(),
+                            false,
+                        ),
+                        Poll::Pending
+                    ));
+                    // Reader cancels the pending read (`finish = true`).
+                    assert!(matches!(
+                        Pin::new(&mut this.inner).poll_produce(
+                            cx,
+                            store.as_context_mut(),
+                            destination.reborrow(),
+                            true,
+                        ),
+                        Poll::Ready(Ok(StreamResult::Cancelled))
+                    ));
+                    // Completion future MUST NOT have resolved on a cancelled read.
+                    assert_eq!(
+                        this.completion_rx
+                            .try_recv()
+                            .expect("completion sender stays alive after cancelled read"),
+                        None,
+                        "cancelling a read must not resolve the stream completion future"
+                    );
+                    // Now deliver bytes into the still-open stream.
+                    assert!(matches!(
+                        this.writer
+                            .as_ref()
+                            .expect("writer still open")
+                            .try_write(Bytes::from_static("中文\n日本語\n한국어".as_bytes())),
+                        crate::TryWrite::Written
+                    ));
+                    this.phase = 1;
+                }
+                if this.phase == 1 {
+                    let polled = Pin::new(&mut this.inner).poll_produce(
+                        cx,
+                        store.as_context_mut(),
+                        destination.reborrow(),
+                        finish,
+                    );
+                    assert!(matches!(polled, Poll::Ready(Ok(StreamResult::Completed))));
+                    assert_eq!(
+                        this.completion_rx
+                            .try_recv()
+                            .expect("completion sender stays alive before EOF"),
+                        None,
+                        "completion future must stay pending until EOF"
+                    );
+                    // Close writer so the next poll observes true EOF.
+                    this.writer = None;
+                    this.phase = 2;
+                    return polled;
+                }
+                let polled = Pin::new(&mut this.inner).poll_produce(cx, store, destination, finish);
+                assert!(matches!(polled, Poll::Ready(Ok(StreamResult::Dropped))));
+                assert_eq!(
+                    this.completion_rx
+                        .try_recv()
+                        .expect("completion sent at EOF"),
+                    Some(()),
+                    "completion future resolves at EOF"
+                );
+                polled
+            }
+        }
+
+        struct CollectConsumer {
+            collected: Arc<Mutex<Vec<u8>>>,
+            done: Option<oneshot::Sender<()>>,
+        }
+
+        impl Drop for CollectConsumer {
+            fn drop(&mut self) {
+                if let Some(done) = self.done.take() {
+                    let _ = done.send(());
+                }
+            }
+        }
+
+        impl<T: 'static> StreamConsumer<T> for CollectConsumer {
+            type Item = u8;
+
+            fn poll_consume(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                mut store: wasmtime::StoreContextMut<'_, T>,
+                mut source: Source<'_, u8>,
+                _: bool,
+            ) -> Poll<Result<StreamResult>> {
+                let bytes = read_bounded_chunk(&mut source, &mut store, GUEST_IO_CHUNK_BYTES)?;
+                self.collected.lock().extend_from_slice(&bytes);
+                Poll::Ready(Ok(StreamResult::Completed))
+            }
+        }
+
+        let engine = async_engine();
+        let mut store = wasmtime::Store::new(&engine, ());
+        let (writer, reader) = crate::byte_channel();
+        let (tx, rx) = oneshot::channel();
+        let (done_tx, done_rx) = oneshot::channel();
+        let collected = Arc::new(Mutex::new(Vec::new()));
+        let producer = CancelThenDrainProducer {
+            inner: ChannelStreamProducer::new_with_completion(reader, tx),
+            writer: Some(writer),
+            completion_rx: rx,
+            phase: 0,
+        };
+
+        let sink = collected.clone();
+        block_on(store.run_concurrent(async move |accessor| {
+            accessor.with(|mut access| {
+                let stream = StreamReader::new(&mut access, producer)
+                    .expect("stream over ChannelStreamProducer");
+                stream
+                    .pipe(
+                        &mut access,
+                        CollectConsumer {
+                            collected: sink,
+                            done: Some(done_tx),
+                        },
+                    )
+                    .expect("pipe stream to collector");
+            });
+            done_rx.await.expect("collector reached EOF");
+        }))
+        .expect("concurrent stream run completes");
+
+        assert_eq!(
+            *collected.lock(),
+            "中文\n日本語\n한국어".as_bytes(),
+            "stream continues delivering bytes after a cancelled read"
+        );
+    }
+
+    #[test]
+    fn channel_stream_producer_drop_after_cancelled_read_completes_future() {
+        struct CancelThenDropProducer {
+            inner: Option<ChannelStreamProducer>,
+            completion_rx: oneshot::Receiver<()>,
+            ran: Option<oneshot::Sender<()>>,
+        }
+
+        impl<T> StreamProducer<T> for CancelThenDropProducer {
+            type Item = u8;
+            type Buffer = BytesStreamBuffer;
+
+            fn poll_produce(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                mut store: wasmtime::StoreContextMut<'_, T>,
+                mut destination: Destination<'_, Self::Item, Self::Buffer>,
+                _: bool,
+            ) -> Poll<Result<StreamResult>> {
+                let this = &mut *self;
+                let producer = this.inner.as_mut().expect("producer present");
+                assert!(matches!(
+                    Pin::new(&mut *producer).poll_produce(
+                        cx,
+                        store.as_context_mut(),
+                        destination.reborrow(),
+                        true,
+                    ),
+                    Poll::Ready(Ok(StreamResult::Cancelled))
+                ));
+                assert_eq!(
+                    this.completion_rx
+                        .try_recv()
+                        .expect("sender still alive after cancel"),
+                    None
+                );
+                // Dropping the stream producer resolves the completion future.
+                this.inner = None;
+                assert_eq!(
+                    this.completion_rx
+                        .try_recv()
+                        .expect("completion sent on producer drop"),
+                    Some(())
+                );
+                if let Some(ran) = this.ran.take() {
+                    let _ = ran.send(());
+                }
+                Poll::Ready(Ok(StreamResult::Dropped))
+            }
+        }
+
+        let engine = async_engine();
+        let mut store = wasmtime::Store::new(&engine, ());
+        let (_writer, reader) = crate::byte_channel();
+        let (tx, rx) = oneshot::channel();
+        let (ran_tx, ran_rx) = oneshot::channel();
+        let producer = CancelThenDropProducer {
+            inner: Some(ChannelStreamProducer::new_with_completion(reader, tx)),
+            completion_rx: rx,
+            ran: Some(ran_tx),
+        };
+
+        block_on(store.run_concurrent(async move |accessor| {
+            accessor.with(|mut access| {
+                let stream = StreamReader::new(&mut access, producer)
+                    .expect("stream over ChannelStreamProducer");
+                stream
+                    .pipe(
+                        &mut access,
+                        ChannelStreamConsumer::detached(crate::byte_channel().0),
+                    )
+                    .expect("pipe stream");
+            });
+            ran_rx.await.expect("producer poll_produce executed");
+        }))
+        .expect("concurrent run completes");
     }
 }
 
