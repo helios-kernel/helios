@@ -1,14 +1,15 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::alloc::Layout;
 use core::cell::{Cell, UnsafeCell};
 use core::future::Future;
 use core::marker::PhantomData;
-use core::mem::{align_of, size_of};
+use core::mem::{ManuallyDrop, align_of, size_of};
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 use core::task::{Context, Poll};
 
 use async_task::{Builder, Task};
@@ -116,6 +117,274 @@ pub struct TaskCapacityError {
 // A padded counter is one cache line by itself on every target, so a
 // wake on one processor's counter can never invalidate another's.
 const _: () = assert!(align_of::<CachePadded<AtomicUsize>>() >= 64);
+const _: () = assert!(align_of::<CachePadded<ProcessorActivity>>() >= 64);
+const _: () = assert!(size_of::<ProcessorActivity>() <= 64);
+
+/// Execution phase recorded in [`ProcessorActivity`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum ActivityPhase {
+    /// Outside both task polling and `park_until_work` (before bring-up,
+    /// between passes, or offline).
+    Inactive = 0,
+    /// Actively polling ready tasks inside `Executor::run_until_stalled_with_stats`.
+    Busy = 1,
+    /// Idle (haltpoll spinning or halted) inside `Executor::park_until_work`.
+    Idle = 2,
+}
+
+impl ActivityPhase {
+    fn from_u8(value: u8) -> Self {
+        match value {
+            0 => Self::Inactive,
+            1 => Self::Busy,
+            2 => Self::Idle,
+            _ => panic!("processor activity phase {value} was never published"),
+        }
+    }
+}
+
+/// Cumulative busy and idle tick totals read from one processor's
+/// [`ProcessorActivity`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProcessorActivityTotals {
+    pub(crate) busy_ticks: u64,
+    pub(crate) idle_ticks: u64,
+}
+
+/// Converts a `(busy_ticks, idle_ticks)` span into permille (`0..=1000`).
+pub(crate) fn busy_permille_from_ticks(busy_ticks: u64, idle_ticks: u64) -> u16 {
+    let total = u128::from(busy_ticks) + u128::from(idle_ticks);
+    if total == 0 {
+        return 0;
+    }
+    ((u128::from(busy_ticks) * 1_000) / total).min(1_000) as u16
+}
+
+/// Per-processor busy and idle tick accounting, written only by the owning
+/// processor and read lock-free by telemetry snapshots.
+///
+/// Lives in its own [`CachePadded`] block inside [`ProcessorQueues`] so
+/// updates on one processor never invalidate another processor's line or
+/// the owning processor's ready-queue and idle-handshake lines.
+///
+/// # Concurrency contract
+///
+/// Single writer (the owning processor's executor loop), multiple lock-free
+/// readers ([`Self::snapshot`]). The owner updates the counters under an
+/// even/odd sequence word (`seq`): odd marks a transition in progress, even
+/// marks a consistent state. Readers retry until `seq` is even and unchanged
+/// across an `Acquire` fence, then fold any in-flight `Busy` or `Idle` span
+/// up to `now_ticks` so a snapshot taken mid-turn or mid-park sees live time.
+struct ProcessorActivity {
+    seq: AtomicU64,
+    busy_ticks: AtomicU64,
+    idle_ticks: AtomicU64,
+    phase_started_at: AtomicU64,
+    phase: AtomicU8,
+}
+
+impl ProcessorActivity {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            busy_ticks: AtomicU64::new(0),
+            idle_ticks: AtomicU64::new(0),
+            phase_started_at: AtomicU64::new(0),
+            phase: AtomicU8::new(ActivityPhase::Inactive as u8),
+        }
+    }
+
+    #[inline]
+    fn write_transition(&self, update: impl FnOnce(&Self)) {
+        let seq = self.seq.load(Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        update(self);
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    #[inline]
+    fn enter_busy(&self, now_ticks: u64) {
+        self.write_transition(|this| {
+            this.phase_started_at.store(now_ticks, Ordering::Relaxed);
+            this.phase
+                .store(ActivityPhase::Busy as u8, Ordering::Relaxed);
+        });
+    }
+
+    #[inline]
+    fn leave_busy(&self, now_ticks: u64) {
+        self.write_transition(|this| {
+            let started = this.phase_started_at.load(Ordering::Relaxed);
+            let elapsed = now_ticks.saturating_sub(started);
+            let total = this
+                .busy_ticks
+                .load(Ordering::Relaxed)
+                .saturating_add(elapsed);
+            this.busy_ticks.store(total, Ordering::Relaxed);
+            this.phase
+                .store(ActivityPhase::Inactive as u8, Ordering::Relaxed);
+        });
+    }
+
+    #[inline]
+    fn enter_idle(&self, now_ticks: u64) {
+        self.write_transition(|this| {
+            this.phase_started_at.store(now_ticks, Ordering::Relaxed);
+            this.phase
+                .store(ActivityPhase::Idle as u8, Ordering::Relaxed);
+        });
+    }
+
+    #[inline]
+    fn leave_idle(&self, now_ticks: u64) {
+        self.write_transition(|this| {
+            let started = this.phase_started_at.load(Ordering::Relaxed);
+            let elapsed = now_ticks.saturating_sub(started);
+            let total = this
+                .idle_ticks
+                .load(Ordering::Relaxed)
+                .saturating_add(elapsed);
+            this.idle_ticks.store(total, Ordering::Relaxed);
+            this.phase
+                .store(ActivityPhase::Inactive as u8, Ordering::Relaxed);
+        });
+    }
+
+    /// Reads cumulative `(busy_ticks, idle_ticks)` as of `now_ticks`,
+    /// folding in any currently active busy or idle span.
+    fn snapshot(&self, now_ticks: u64) -> ProcessorActivityTotals {
+        loop {
+            let before = self.seq.load(Ordering::Acquire);
+            if before & 1 != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let busy = self.busy_ticks.load(Ordering::Relaxed);
+            let idle = self.idle_ticks.load(Ordering::Relaxed);
+            let started = self.phase_started_at.load(Ordering::Relaxed);
+            let phase = self.phase.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            let after = self.seq.load(Ordering::Relaxed);
+            if before == after {
+                let in_flight = now_ticks.saturating_sub(started);
+                return match ActivityPhase::from_u8(phase) {
+                    ActivityPhase::Inactive => ProcessorActivityTotals {
+                        busy_ticks: busy,
+                        idle_ticks: idle,
+                    },
+                    ActivityPhase::Busy => ProcessorActivityTotals {
+                        busy_ticks: busy.saturating_add(in_flight),
+                        idle_ticks: idle,
+                    },
+                    ActivityPhase::Idle => ProcessorActivityTotals {
+                        busy_ticks: busy,
+                        idle_ticks: idle.saturating_add(in_flight),
+                    },
+                };
+            }
+        }
+    }
+}
+
+/// RAII scope keeping [`ProcessorActivity`] in [`ActivityPhase::Busy`] for a
+/// task-execution pass so unwinds in host tests cannot strand the phase.
+struct BusyGuard<'a, CpuImpl: Cpu> {
+    activity: &'a ProcessorActivity,
+    cpu: &'a CpuImpl,
+}
+
+impl<'a, CpuImpl: Cpu> BusyGuard<'a, CpuImpl> {
+    #[inline]
+    fn enter(activity: &'a ProcessorActivity, cpu: &'a CpuImpl, now_ticks: u64) -> Self {
+        activity.enter_busy(now_ticks);
+        Self { activity, cpu }
+    }
+
+    #[inline]
+    fn finish(self, now_ticks: u64) {
+        let this = ManuallyDrop::new(self);
+        this.activity.leave_busy(now_ticks);
+    }
+}
+
+impl<CpuImpl: Cpu> Drop for BusyGuard<'_, CpuImpl> {
+    fn drop(&mut self) {
+        self.activity.leave_busy(self.cpu.now().ticks());
+    }
+}
+
+/// RAII scope keeping [`ProcessorActivity`] in [`ActivityPhase::Idle`] for a
+/// `park_until_work` call so unwinds in host tests cannot strand the phase.
+struct IdleGuard<'a, CpuImpl: Cpu> {
+    activity: &'a ProcessorActivity,
+    cpu: &'a CpuImpl,
+}
+
+impl<'a, CpuImpl: Cpu> IdleGuard<'a, CpuImpl> {
+    #[inline]
+    fn enter(activity: &'a ProcessorActivity, cpu: &'a CpuImpl, now_ticks: u64) -> Self {
+        activity.enter_idle(now_ticks);
+        Self { activity, cpu }
+    }
+
+    #[inline]
+    fn finish(self, now_ticks: u64) {
+        let this = ManuallyDrop::new(self);
+        this.activity.leave_idle(now_ticks);
+    }
+}
+
+impl<CpuImpl: Cpu> Drop for IdleGuard<'_, CpuImpl> {
+    fn drop(&mut self) {
+        self.activity.leave_idle(self.cpu.now().ticks());
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ProcessorBusyBaseline {
+    busy_ticks: u64,
+    idle_ticks: u64,
+    initialized: bool,
+}
+
+/// Computes per-processor `busy-permille` (`0..=1000`) over consecutive
+/// sampling windows from cumulative [`ProcessorActivityTotals`].
+///
+/// The first sample for a processor uses its cumulative totals so a single
+/// one-shot query after work reports real utilization; every subsequent sample
+/// reports utilization over the interval since the previous sample.
+pub(crate) struct ProcessorBusySampler {
+    baselines: Vec<ProcessorBusyBaseline>,
+}
+
+impl ProcessorBusySampler {
+    pub(crate) fn new(processor_count: usize) -> Self {
+        Self {
+            baselines: alloc::vec![ProcessorBusyBaseline::default(); processor_count],
+        }
+    }
+
+    pub(crate) fn sample(&mut self, totals: &[ProcessorActivityTotals]) -> Vec<u16> {
+        let mut permille = Vec::with_capacity(self.baselines.len());
+        for (id, baseline) in self.baselines.iter_mut().enumerate() {
+            let current = totals.get(id).copied().unwrap_or_default();
+            let busy = if baseline.initialized {
+                let delta_busy = current.busy_ticks.saturating_sub(baseline.busy_ticks);
+                let delta_idle = current.idle_ticks.saturating_sub(baseline.idle_ticks);
+                busy_permille_from_ticks(delta_busy, delta_idle)
+            } else {
+                baseline.initialized = true;
+                busy_permille_from_ticks(current.busy_ticks, current.idle_ticks)
+            };
+            baseline.busy_ticks = current.busy_ticks;
+            baseline.idle_ticks = current.idle_ticks;
+            permille.push(busy);
+        }
+        permille
+    }
+}
 
 /// A core-pinned spawn could not be placed because the target processor was
 /// offline (or outside the platform's possible processors).
@@ -211,7 +480,8 @@ pub(crate) struct ExecutorGroup {
 }
 
 /// What belongs to one processor: its local queue's shared half, its
-/// idle state, its task arena and its count of live local tasks.
+/// idle state, its busy/idle tick accounting, its task arena and its count of
+/// live local tasks.
 ///
 /// `shared` (the inbox head and the count of tasks queued locally) is
 /// written by whichever processor wakes a local task the owner holds,
@@ -220,7 +490,10 @@ pub(crate) struct ExecutorGroup {
 /// owner takes the inbox into is the owner's `Executor::local_run`, not
 /// shared state. `idle` is written only by the owner on its way into
 /// and out of idle and read by every processor that queues work for it;
-/// the wake handshake it serves is in `idle`'s module docs. The arena's
+/// the wake handshake it serves is in `idle`'s module docs. `activity` is
+/// written only by the owner on run-loop and park transitions and read
+/// lock-free by telemetry snapshots, so it sits on its own cache line away
+/// from the hot wake lines. The arena's
 /// header is the one shared allocation every future placed in it keeps
 /// a reference to; its bytes are in the owner's node's memory.
 /// `local_live` counts the local and core-pinned tasks whose future is still
@@ -232,6 +505,7 @@ pub(crate) struct ExecutorGroup {
 struct ProcessorQueues {
     shared: CachePadded<ReadyShared>,
     idle: CachePadded<ProcessorIdle>,
+    activity: CachePadded<ProcessorActivity>,
     task_arena: NoWeakArc<TaskArena>,
     local_live: AtomicUsize,
 }
@@ -1112,13 +1386,16 @@ impl Executor {
         timer: &Timer<CpuImpl>,
     ) -> ExecutorRunStats {
         let mut stats = ExecutorRunStats::default();
-        let local_ready = &self.group.queues(self.owner_processor).shared.ready;
+        let queues = self.group.queues(self.owner_processor);
+        let local_ready = &queues.shared.ready;
+        let activity = &queues.activity;
         let own_node = ReadySource::Node(self.node);
         // The order starts with the owner's node itself.
         let remote_nodes = &self.group.locality.scheduling_order(self.node)[1..];
         let service = &self.service;
         stats.timer_fired_count += timer.fire_expired();
         let slice_ticks = timer.cpu().timebase().duration_to_ticks(GUEST_TIME_SLICE);
+        let mut busy_guard: Option<BusyGuard<'_, CpuImpl>> = None;
 
         while stats.runnable_count() < READY_BATCH_TASKS {
             // A scheduler boundary: between tasks, with nothing polled.
@@ -1151,11 +1428,15 @@ impl Executor {
                     .iter()
                     .find_map(|&node| self.pop_ready_source(ReadySource::Node(node), &mut stats))
             }) else {
+                if let Some(guard) = busy_guard.take() {
+                    guard.finish(now);
+                }
                 return stats;
             };
 
             if stats.runnable_count() == 0 {
                 timer.arm_scheduler_tick();
+                busy_guard = Some(BusyGuard::enter(activity, timer.cpu(), now));
             }
             runnable.run();
             service.runs.set(service.runs.get() + 1);
@@ -1165,6 +1446,9 @@ impl Executor {
             }
         }
 
+        if let Some(guard) = busy_guard.take() {
+            guard.finish(timer.now().ticks());
+        }
         stats
     }
 
@@ -1216,10 +1500,13 @@ impl Executor {
         root_ready: impl Fn() -> bool,
     ) -> IdleOutcome {
         let cpu = timer.cpu();
-        let idle = &self.group.queues(self.owner_processor).idle;
+        let queues = self.group.queues(self.owner_processor);
+        let idle = &queues.idle;
+        let activity = &queues.activity;
         let limit = idle.poll_limit_ticks();
         idle.store(IdleState::Polling);
         let started = cpu.now();
+        let idle_guard = IdleGuard::enter(activity, cpu, started.ticks());
         if limit != 0 {
             loop {
                 let now = cpu.now();
@@ -1229,6 +1516,7 @@ impl Executor {
                     || self.freeze_requested_of_this_processor()
                 {
                     idle.store(IdleState::Running);
+                    idle_guard.finish(now.ticks());
                     return IdleOutcome::Polled {
                         polled_ticks: now.ticks() - started.ticks(),
                     };
@@ -1252,6 +1540,7 @@ impl Executor {
             || self.freeze_requested_of_this_processor()
         {
             idle.store(IdleState::Running);
+            idle_guard.finish(now.ticks());
             return IdleOutcome::Polled {
                 polled_ticks: now.ticks() - started.ticks(),
             };
@@ -1264,7 +1553,9 @@ impl Executor {
         let parked_at = cpu.now();
         cpu.park_current();
         idle.store(IdleState::Running);
-        let parked_ticks = cpu.now().ticks() - parked_at.ticks();
+        let woke_at = cpu.now();
+        idle_guard.finish(woke_at.ticks());
+        let parked_ticks = woke_at.ticks() - parked_at.ticks();
         idle.adapt_poll_limit(
             parked_ticks,
             cpu.timebase().duration_to_ticks(IDLE_POLL_GROW_START),
@@ -1860,10 +2151,20 @@ pub(crate) fn machine_executor_group() -> Option<&'static ExecutorGroup> {
     EXECUTOR_GROUP.get()
 }
 
+/// Reads cumulative busy and idle tick totals for every possible processor on
+/// the machine's executor group as of `now_ticks`, or an empty list before any
+/// executor has been created.
+pub(crate) fn machine_processor_activity_totals(now_ticks: u64) -> Vec<ProcessorActivityTotals> {
+    machine_executor_group()
+        .map(|group| group.processor_activity_totals(now_ticks))
+        .unwrap_or_default()
+}
+
 impl ExecutorGroup {
-    /// One local queue, idle state, task arena, lifecycle cell and timer
-    /// base per possible processor, each in memory of its processor's
-    /// node, and one queue per node, for the machine `pool` describes.
+    /// One local queue, idle state, activity accounting block, task arena,
+    /// lifecycle cell and timer base per possible processor, each in memory of
+    /// its processor's node, and one queue per node, for the machine `pool`
+    /// describes.
     fn new(pool: &'static UserMemoryPool) -> Self {
         let locality = pool.locality();
         let possible_processors = locality.processor_count();
@@ -1878,6 +2179,7 @@ impl ExecutorGroup {
         let processors = PerProcessor::new(pool, |_, local| ProcessorQueues {
             shared: CachePadded::new(ReadyShared::new()),
             idle: CachePadded::new(ProcessorIdle::new()),
+            activity: CachePadded::new(ProcessorActivity::new()),
             task_arena: TaskArena::new_shared(arena_bytes, local),
             local_live: AtomicUsize::new(0),
         });
@@ -1922,6 +2224,20 @@ impl ExecutorGroup {
 
     pub(crate) fn possible_processors(&self) -> usize {
         self.processors.len()
+    }
+
+    /// Reads cumulative busy and idle tick totals for every possible processor
+    /// as of `now_ticks`.
+    pub(crate) fn processor_activity_totals(&self, now_ticks: u64) -> Vec<ProcessorActivityTotals> {
+        (0..self.possible_processors())
+            .map(|id| {
+                self.queues(ProcessorId::new(
+                    u16::try_from(id).expect("processor id fits in u16"),
+                ))
+                .activity
+                .snapshot(now_ticks)
+            })
+            .collect()
     }
 
     /// Publishes `Parked` for `processor`, as its idle loop does on its
@@ -2226,6 +2542,10 @@ mod tests {
 
         fn set_park_advance(&self, ticks: u64) {
             self.park_advance.store(ticks, Ordering::Relaxed);
+        }
+
+        fn advance(&self, ticks: u64) {
+            self.nanos.fetch_add(ticks, Ordering::Relaxed);
         }
 
         fn forbid_park(&self) {
@@ -3761,5 +4081,147 @@ mod tests {
 
         assert_eq!(executor1.take_offline(&cpu1, ProcessorId::new(0)), Ok(()));
         assert!(!executor0.group.online.contains(ProcessorId::new(1)));
+    }
+
+    #[test]
+    fn idle_processor_reports_zero_and_busy_processor_reports_bounded_permille() {
+        let executor0 = executor_on(two_nodes(), ProcessorId::new(0));
+        let executor1 = executor0.sibling(ProgressCounter::new(), ProcessorId::new(1));
+        let cpu0 = SteppingClockCpu::new(0);
+        let cpu1 = SteppingClockCpu::new(0);
+        let mut sampler = super::ProcessorBusySampler::new(2);
+
+        test_processor_identity::set(ProcessorId::new(0));
+        let timer0 = executor0.timer(cpu0.clone());
+        let spawner0 = executor0.spawner(cpu0.clone());
+
+        test_processor_identity::set(ProcessorId::new(1));
+        let timer1 = executor1.timer(cpu1.clone());
+        let spawner1 = executor1.spawner(cpu1.clone());
+
+        // Window 1: processor 0 runs 600 us of work and parks 400 us (> IDLE_POLL_MAX
+        // so the haltpoll window stays at 0 on a zero-step manual clock);
+        // processor 1 stays completely idle and parks 1 ms.
+        test_processor_identity::set(ProcessorId::new(0));
+        spawner0.spawn_local_detached({
+            let cpu0 = cpu0.clone();
+            async move {
+                cpu0.advance(600_000);
+            }
+        });
+        assert_eq!(
+            executor0
+                .run_until_stalled_with_stats(&timer0)
+                .local_runnable_count(),
+            1
+        );
+        cpu0.set_park_advance(400_000);
+        assert!(matches!(
+            executor0.park_until_work(&timer0, || false),
+            IdleOutcome::Parked { .. }
+        ));
+
+        test_processor_identity::set(ProcessorId::new(1));
+        assert_eq!(
+            executor1
+                .run_until_stalled_with_stats(&timer1)
+                .runnable_count(),
+            0
+        );
+        cpu1.set_park_advance(1_000_000);
+        assert!(matches!(
+            executor1.park_until_work(&timer1, || false),
+            IdleOutcome::Parked { .. }
+        ));
+
+        let totals = executor0.group.processor_activity_totals(1_000_000);
+        assert_eq!(totals[0].busy_ticks, 600_000);
+        assert_eq!(totals[0].idle_ticks, 400_000);
+        assert_eq!(totals[1].busy_ticks, 0);
+        assert_eq!(totals[1].idle_ticks, 1_000_000);
+
+        let window1 = sampler.sample(&totals);
+        assert_eq!(window1, [600, 0]);
+        assert!(window1.iter().all(|&permille| permille <= 1_000));
+
+        // Window 2: processor 0 is idle (parks 500 us) while processor 1 runs
+        // a 500 us compute-bound task with no park.
+        test_processor_identity::set(ProcessorId::new(0));
+        cpu0.set_park_advance(500_000);
+        assert!(matches!(
+            executor0.park_until_work(&timer0, || false),
+            IdleOutcome::Parked { .. }
+        ));
+
+        test_processor_identity::set(ProcessorId::new(1));
+        spawner1.spawn_local_detached({
+            let cpu1 = cpu1.clone();
+            async move {
+                cpu1.advance(500_000);
+            }
+        });
+        assert_eq!(
+            executor1
+                .run_until_stalled_with_stats(&timer1)
+                .local_runnable_count(),
+            1
+        );
+
+        let totals = executor0.group.processor_activity_totals(1_500_000);
+        let window2 = sampler.sample(&totals);
+        assert_eq!(window2, [0, 1_000]);
+        assert!(window2.iter().all(|&permille| permille <= 1_000));
+
+        // Window 3: zero elapsed ticks (e.g., offline processors) reports 0.
+        let window3 = sampler.sample(&totals);
+        assert_eq!(window3, [0, 0]);
+    }
+
+    #[test]
+    fn processor_activity_accounts_in_flight_turns_and_clamps_permille() {
+        let executor = executor_on(two_nodes(), ProcessorId::new(0));
+        let cpu = SteppingClockCpu::new(0);
+        test_processor_identity::set(ProcessorId::new(0));
+        let timer = executor.timer(cpu.clone());
+        let spawner = executor.spawner(cpu.clone());
+
+        // Mid-task snapshot sees in-flight busy ticks before the task returns.
+        let group = executor.group;
+        let mid_task_totals = Arc::new(spin::Mutex::new(None));
+        spawner.spawn_local_detached({
+            let cpu = cpu.clone();
+            let mid_task_totals = mid_task_totals.clone();
+            async move {
+                cpu.advance(250);
+                let now = cpu.now().ticks();
+                *mid_task_totals.lock() = Some(group.processor_activity_totals(now)[0]);
+                cpu.advance(250);
+            }
+        });
+        assert_eq!(
+            executor
+                .run_until_stalled_with_stats(&timer)
+                .local_runnable_count(),
+            1
+        );
+        let mid = mid_task_totals
+            .lock()
+            .expect("task captured mid-turn activity");
+        assert_eq!(mid.busy_ticks, 250);
+        assert_eq!(mid.idle_ticks, 0);
+        assert_eq!(
+            super::busy_permille_from_ticks(mid.busy_ticks, mid.idle_ticks),
+            1_000
+        );
+
+        let after = group.processor_activity_totals(cpu.now().ticks())[0];
+        assert_eq!(after.busy_ticks, 500);
+        assert_eq!(after.idle_ticks, 0);
+
+        // Edge cases: zero total and u64::MAX saturation stay within 0..=1000.
+        assert_eq!(super::busy_permille_from_ticks(0, 0), 0);
+        assert_eq!(super::busy_permille_from_ticks(u64::MAX, 0), 1_000);
+        assert_eq!(super::busy_permille_from_ticks(u64::MAX, u64::MAX), 500);
+        assert_eq!(super::busy_permille_from_ticks(0, u64::MAX), 0);
     }
 }

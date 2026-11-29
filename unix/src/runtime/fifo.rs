@@ -16,7 +16,7 @@ use bytes::Bytes;
 use helios_sync::{Notify, NotifyWaiter};
 use thiserror::Error;
 
-use crate::PipeInode;
+use crate::{PipeInode, ReadinessEpoch};
 
 /// Default Linux pipe buffer capacity (64 KiB, `PIPE_DEF_BUFFERS * PAGE_SIZE`).
 pub const FIFO_CAPACITY: usize = 65_536;
@@ -60,6 +60,8 @@ struct FifoState {
     /// so a blocked `open(O_RDONLY)` wakes even if the writer opens, writes,
     /// and closes before the reader is re-polled.
     w_counter: u64,
+    read_epoch: u64,
+    write_epoch: u64,
 }
 
 struct FifoInner {
@@ -78,6 +80,8 @@ impl FifoInner {
                 writers: 0,
                 r_counter: 0,
                 w_counter: 0,
+                read_epoch: 0,
+                write_epoch: 0,
             }),
             changed: Notify::new(),
             inode,
@@ -91,6 +95,9 @@ impl FifoInner {
             let mut out = alloc::vec![0u8; take];
             for slot in &mut out {
                 *slot = state.buf.pop_front().expect("checked buffer length");
+            }
+            if take > 0 {
+                state.write_epoch = state.write_epoch.wrapping_add(1);
             }
             drop(state);
             self.changed.notify_all();
@@ -133,6 +140,7 @@ impl FifoInner {
         }
         let take = data.len().min(free);
         state.buf.extend(&data[..take]);
+        state.read_epoch = state.read_epoch.wrapping_add(1);
         drop(state);
         self.changed.notify_all();
         FifoTryWrite::Written(take)
@@ -174,6 +182,14 @@ impl FifoInner {
     fn is_writable(&self) -> bool {
         let state = self.state.lock();
         state.readers > 0 && state.buf.len() < FIFO_CAPACITY
+    }
+
+    fn readiness_epoch(&self) -> ReadinessEpoch {
+        let state = self.state.lock();
+        ReadinessEpoch {
+            read: state.read_epoch,
+            write: state.write_epoch,
+        }
     }
 
     fn wait_state(&self) -> NotifyWaiter {
@@ -307,6 +323,9 @@ impl Drop for FifoReaderGuard {
         {
             let mut state = self.0.state.lock();
             state.readers = state.readers.saturating_sub(1);
+            if state.readers == 0 {
+                state.write_epoch = state.write_epoch.wrapping_add(1);
+            }
             if state.readers == 0 && state.writers == 0 {
                 state.buf.clear();
             }
@@ -322,6 +341,9 @@ impl Drop for FifoWriterGuard {
         {
             let mut state = self.0.state.lock();
             state.writers = state.writers.saturating_sub(1);
+            if state.writers == 0 {
+                state.read_epoch = state.read_epoch.wrapping_add(1);
+            }
             if state.readers == 0 && state.writers == 0 {
                 state.buf.clear();
             }
@@ -338,6 +360,12 @@ impl Drop for FifoReadWriteGuard {
             let mut state = self.0.state.lock();
             state.readers = state.readers.saturating_sub(1);
             state.writers = state.writers.saturating_sub(1);
+            if state.readers == 0 {
+                state.write_epoch = state.write_epoch.wrapping_add(1);
+            }
+            if state.writers == 0 {
+                state.read_epoch = state.read_epoch.wrapping_add(1);
+            }
             if state.readers == 0 && state.writers == 0 {
                 state.buf.clear();
             }
@@ -375,6 +403,10 @@ impl FifoReader {
         self.0.0.writer_count() == 0
     }
 
+    pub fn readiness_epoch(&self) -> ReadinessEpoch {
+        self.0.0.readiness_epoch()
+    }
+
     pub fn wait_state(&self) -> NotifyWaiter {
         self.0.0.wait_state()
     }
@@ -407,6 +439,10 @@ impl FifoWriter {
 
     pub fn is_writable(&self) -> bool {
         self.0.0.is_writable()
+    }
+
+    pub fn readiness_epoch(&self) -> ReadinessEpoch {
+        self.0.0.readiness_epoch()
     }
 
     pub fn wait_state(&self) -> NotifyWaiter {
@@ -453,6 +489,10 @@ impl FifoReadWrite {
 
     pub fn is_writable(&self) -> bool {
         self.0.0.is_writable()
+    }
+
+    pub fn readiness_epoch(&self) -> ReadinessEpoch {
+        self.0.0.readiness_epoch()
     }
 
     pub fn wait_state(&self) -> NotifyWaiter {
