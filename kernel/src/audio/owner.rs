@@ -143,11 +143,25 @@ pub(super) async fn drain_audio_events<Device: PlaybackDevice>(
     loop {
         let event = match device.next_event().await {
             Ok(event) => event,
+            Err(
+                error @ (AudioError::UnexpectedResponse { .. } | AudioError::MalformedEvent { .. }),
+            ) => {
+                // One undecodable event does not stop the ring: the driver
+                // already reposted the slot it arrived in, so report the
+                // fault and keep draining what follows.
+                tracing::warn!(
+                    target: "helios_kernel::audio",
+                    %error,
+                    "sound device sent an undecodable event; ignoring it"
+                );
+                continue;
+            }
             Err(error) => {
-                // The device and its ring disagree about what is in it.
-                // Asking again would fail the same way without ever
-                // parking, so the drain stops here and says so; whoever
-                // is playing sees a device that reports nothing more.
+                // The device and its ring disagree about what is in it,
+                // and the slot was not reposted. Asking again would fail
+                // the same way without ever parking, so the drain stops
+                // here and says so; whoever is playing sees a device that
+                // reports nothing more.
                 tracing::error!(
                     target: "helios_kernel::audio",
                     %error,

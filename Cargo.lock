@@ -3641,7 +3641,6 @@ name = "helios-linux"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "critical-section",
  "helios-hal",
  "helios-sync",
  "helios-unix",
@@ -3886,13 +3885,11 @@ dependencies = [
 name = "helios-sync"
 version = "0.1.0"
 dependencies = [
- "async-lock",
  "bytes",
- "critical-section",
- "event-listener",
  "futures",
  "futures-lite",
  "heapless",
+ "helios-hal",
  "spin 0.9.9",
  "triomphe",
 ]
@@ -3927,7 +3924,6 @@ name = "helios-unix"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "critical-section",
  "futures",
  "futures-lite",
  "hashbrown 0.16.1",
@@ -4095,6 +4091,7 @@ dependencies = [
  "acpi",
  "bitflags 2.13.1",
  "critical-section",
+ "crossbeam-utils",
  "helios-acpi",
  "helios-artifact",
  "helios-firmware",
