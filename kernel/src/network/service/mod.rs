@@ -23,7 +23,6 @@ use identifiers::*;
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::sync::Arc as StdArc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::num::NonZeroU32;
@@ -41,13 +40,14 @@ use helios_netstack::{
     DhcpPacket, DhcpTransmit, DnsHttpsOutcome, DnsQuery, DnsQuestionWriter, DnsRecordType,
     DnsResponse, DnsWireName, EthernetFrame, EthernetProtocol, FlowTuple, IcmpEchoKey,
     IcmpEchoReply, Icmpv4Packet, Icmpv6Packet, InterfaceEventMark, IpAddress, IpCidr, IpProtocol,
-    Ipv4Address, Ipv4Cidr, Ipv4Packet, Ipv6Address, Ipv6AddressEntry, Ipv6Cidr, Ipv6Packet,
-    MAX_OUTBOUND_FRAMES, NeighborCache, NeighborEntry, NetworkInterface as NetworkDevice,
-    OutboundBatchStatus, Route, RouteTable, RxChecksumOffload, RxFrame, SegmentationOffload, Stack,
-    StackConfig, StackError, StackEvent, StackInstant, StackSecret, TcpCloseKind, TcpConnectState,
-    TcpConnectTerminalError, TcpEndpoint, TcpListenBacklog, TcpPacket, TcpReadIntoState,
-    TcpReadState, TcpReceiveDiagnostics, TcpSendState, TcpStackCounters, UdpEgress, UdpEndpoint,
-    UdpPacket, UdpPayload, UdpSocketBinding, UdpSocketError, flow_hash, next_transaction_id,
+    Ipv4Address, Ipv4Cidr, Ipv4MulticastMembership, Ipv4Packet, Ipv6Address, Ipv6AddressEntry,
+    Ipv6Packet, MAX_IPV4_MULTICAST_MEMBERSHIPS, MAX_OUTBOUND_FRAMES, NeighborCache, NeighborEntry,
+    NetworkInterface as NetworkDevice, OutboundBatchStatus, Route, RouteTable, RxChecksumOffload,
+    RxFrame, SegmentationOffload, Stack, StackConfig, StackError, StackEvent, StackInstant,
+    StackSecret, TcpCloseKind, TcpConnectState, TcpConnectTerminalError, TcpEndpoint,
+    TcpListenBacklog, TcpPacket, TcpReadIntoState, TcpReadState, TcpReceiveDiagnostics,
+    TcpSendState, TcpStackCounters, UdpEgress, UdpEndpoint, UdpPacket, UdpPayload,
+    UdpSocketBinding, UdpSocketError, flow_hash, next_transaction_id,
 };
 use spin::{Mutex as SpinMutex, RwLock as SpinRwLock};
 
@@ -119,6 +119,7 @@ const NETWORK_PROGRESS_WAIT: Duration = Duration::from_micros(50);
 /// instead. DHCP has deadlines of its own, which the client names, and
 /// bounds its wait by those (`NetworkService::configuration_wait`).
 const NETWORK_RETRANSMIT_WAIT: Duration = Duration::from_millis(250);
+const NETWORK_RETRANSMIT_WAIT_NANOS: u64 = NETWORK_RETRANSMIT_WAIT.as_nanos() as u64;
 // AArch64/HVF local TCP diagnostics showed that matching the borrowed RX
 // batch to the virtio polling budget moves receive work in the right
 // direction without changing protocol semantics: the two 64 MiB TCP
@@ -187,23 +188,53 @@ where
     icmp_sockets: IcmpSocketRegistry,
 }
 
+/// Shared interface control-plane state replicated to every shard.
+///
+/// # SMP contract
+///
+/// Lock order is strictly `Shard -> ControlPlane`: no method on this
+/// type ever locks a shard. Mutations run in place under `state.write()`
+/// and increment `generation` (with `Release` ordering) only when a
+/// replicated table actually changed. Shards compare their per-shard
+/// `applied_generation` against `generation` (with `Acquire` ordering)
+/// before locking either the shard or `state`, so an unchanged control
+/// plane costs one atomic load per shard and zero table copies.
 struct NetworkControlPlane {
-    ipv4_addresses: SnapshotCell<NetworkIpv4AddressTable>,
+    generation: AtomicU64,
+    ipv4_configured: AtomicBool,
+    ipv6_configured: AtomicBool,
+    ipv6_resolver_ready: AtomicBool,
+    active_multicast_memberships: AtomicUsize,
+    state: SpinRwLock<ControlPlaneState>,
+}
+
+struct ControlPlaneState {
+    ipv4_addresses: NetworkIpv4AddressTable,
     /// SLAAC-configured and link-local IPv6 addresses. Republished to
     /// every shard the same way the IPv4 table is, so a socket created
     /// on any processor sees the addresses autoconfiguration installed
     /// on the shard that received the Router Advertisement.
-    ipv6_addresses: SnapshotCell<NetworkIpv6AddressTable>,
-    routes: SnapshotCell<RouteTable>,
-    neighbors: SnapshotCell<NeighborCache>,
-    dns_servers: SnapshotCell<DhcpDnsServers>,
+    ipv6_addresses: NetworkIpv6AddressTable,
+    routes: RouteTable,
+    neighbors: NeighborCache,
+    dns_servers: DhcpDnsServers,
     /// Recursive resolvers learned from a Router Advertisement's RDNSS
     /// option, the IPv6 counterpart of the DHCPv4 resolver list.
-    ipv6_dns_servers: SnapshotCell<NetworkIpv6DnsServers>,
+    ipv6_dns_servers: NetworkIpv6DnsServers,
+    /// Active IPv4 multicast memberships owned by bound UDP sockets,
+    /// keyed by `(slot, group, interface)`.
+    socket_multicast_v4: Vec<SocketMulticastMembership>,
+    /// Reference-counted aggregate IPv4 multicast memberships across
+    /// all sockets, replicated to every shard's `Stack`.
+    ipv4_multicast_memberships: Vec<Ipv4MulticastMembership>,
 }
 
-struct SnapshotCell<T> {
-    current: SpinRwLock<StdArc<T>>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SocketMulticastMembership {
+    slot: usize,
+    group: Ipv4Address,
+    interface: Ipv4Address,
+    joins: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -411,109 +442,534 @@ impl From<UdpSocketId> for ReplicaHandle {
     }
 }
 
+/// Capacity of `helios_netstack::Stack`'s fixed IPv4 address table.
+const MAX_IPV4_ADDRESSES: usize = 8;
+
 impl NetworkControlPlane {
     fn new() -> Self {
         Self {
-            ipv4_addresses: SnapshotCell::new(NetworkIpv4AddressTable::new()),
-            ipv6_addresses: SnapshotCell::new(NetworkIpv6AddressTable::new()),
-            routes: SnapshotCell::new(RouteTable::new()),
-            neighbors: SnapshotCell::new(NeighborCache::new()),
-            dns_servers: SnapshotCell::new(DhcpDnsServers::new()),
-            ipv6_dns_servers: SnapshotCell::new(NetworkIpv6DnsServers::default()),
+            generation: AtomicU64::new(0),
+            ipv4_configured: AtomicBool::new(false),
+            ipv6_configured: AtomicBool::new(false),
+            ipv6_resolver_ready: AtomicBool::new(false),
+            active_multicast_memberships: AtomicUsize::new(0),
+            state: SpinRwLock::new(ControlPlaneState {
+                ipv4_addresses: NetworkIpv4AddressTable::new(),
+                ipv6_addresses: NetworkIpv6AddressTable::new(),
+                routes: RouteTable::new(),
+                neighbors: NeighborCache::new(),
+                dns_servers: DhcpDnsServers::new(),
+                ipv6_dns_servers: NetworkIpv6DnsServers::default(),
+                socket_multicast_v4: Vec::new(),
+                ipv4_multicast_memberships: Vec::new(),
+            }),
         }
     }
 
-    fn synchronize_shard(&self, shard: &mut NetworkShard) {
+    #[inline]
+    fn generation(&self) -> u64 {
+        self.generation.load(AtomicOrdering::Acquire)
+    }
+
+    #[inline]
+    fn bump_generation(&self) {
+        self.generation.fetch_add(1, AtomicOrdering::Release);
+    }
+
+    #[inline]
+    fn is_ipv4_configured(&self) -> bool {
+        self.ipv4_configured.load(AtomicOrdering::Acquire)
+    }
+
+    #[inline]
+    fn has_ipv6_address(&self) -> bool {
+        self.ipv6_configured.load(AtomicOrdering::Acquire)
+    }
+
+    #[inline]
+    fn has_ipv6_resolver(&self) -> bool {
+        self.ipv6_resolver_ready.load(AtomicOrdering::Acquire)
+    }
+
+    fn refresh_readiness_flags(&self, state: &ControlPlaneState) {
+        let has_ipv4 = !state.ipv4_addresses.entries.is_empty();
+        let has_ipv6 = !state.ipv6_addresses.entries.is_empty();
+        let has_ipv6_dns = !state.ipv6_dns_servers.entries.is_empty();
+        self.ipv4_configured
+            .store(has_ipv4, AtomicOrdering::Release);
+        self.ipv6_configured
+            .store(has_ipv6, AtomicOrdering::Release);
+        self.ipv6_resolver_ready
+            .store(has_ipv6 && has_ipv6_dns, AtomicOrdering::Release);
+    }
+
+    fn synchronize_shard_cell(&self, cell: &ShardCell) -> bool {
+        let generation = self.generation();
+        if cell.applied_generation.load(AtomicOrdering::Acquire) == generation {
+            return false;
+        }
+        let mut shard = cell.inner.lock();
+        self.synchronize_locked_shard(&mut shard, &cell.applied_generation)
+    }
+
+    fn synchronize_locked_shard(&self, shard: &mut NetworkShard, applied: &AtomicU64) -> bool {
+        let generation = self.generation();
+        if applied.load(AtomicOrdering::Relaxed) == generation {
+            return false;
+        }
+        let state = self.state.read();
+        let generation = self.generation();
+        if applied.load(AtomicOrdering::Relaxed) == generation {
+            return false;
+        }
         shard
             .stack
-            .replace_ipv4_addresses(self.ipv4_addresses.load_full().entries.iter().copied());
+            .replace_ipv4_addresses(state.ipv4_addresses.entries.iter().copied());
         shard
             .stack
-            .replace_ipv6_address_entries(self.ipv6_addresses.load_full().entries.iter().copied());
+            .replace_ipv6_address_entries(state.ipv6_addresses.entries.iter().copied());
         shard
             .stack
-            .replace_ipv6_dns_servers(self.ipv6_dns_servers.load_full().entries.iter().copied());
+            .replace_ipv6_dns_servers(state.ipv6_dns_servers.entries.iter().copied());
+        shard.stack.replace_routes(state.routes.clone());
+        shard.stack.replace_neighbors(state.neighbors.iter());
         shard
             .stack
-            .replace_routes(self.routes.load_full().as_ref().clone());
-        shard
-            .stack
-            .replace_neighbors(self.neighbors.load_full().iter());
-        shard.dns_servers = self.dns_servers.load_full().as_ref().clone();
+            .replace_ipv4_multicast_memberships(state.ipv4_multicast_memberships.iter().copied());
+        shard.dns_servers = state.dns_servers.clone();
+        drop(state);
+        applied.store(generation, AtomicOrdering::Release);
+        #[cfg(test)]
+        {
+            shard.control_plane_syncs += 1;
+        }
+        true
     }
 
     /// Drops everything the interface learned from the link.
     ///
-    /// The shards pick this up through `synchronize_shard` on their next
-    /// poll, so the reset does not have to reach into them.
+    /// The shards pick this up through `synchronize_shard_cell` on their
+    /// next poll, so the reset does not have to reach into them.
     fn reset_link_configuration(&self) {
-        self.ipv4_addresses
-            .store(StdArc::new(NetworkIpv4AddressTable::new()));
-        self.ipv6_addresses
-            .store(StdArc::new(NetworkIpv6AddressTable::new()));
-        self.ipv6_dns_servers
-            .store(StdArc::new(NetworkIpv6DnsServers::default()));
-        self.routes.store(StdArc::new(RouteTable::new()));
-        self.neighbors.store(StdArc::new(NeighborCache::new()));
-        self.dns_servers.store(StdArc::new(DhcpDnsServers::new()));
+        let mut state = self.state.write();
+        state.ipv4_addresses.clear();
+        state.ipv6_addresses.entries.clear();
+        state.ipv6_dns_servers.entries.clear();
+        state.routes = RouteTable::new();
+        state.neighbors.clear();
+        state.dns_servers.clear();
+        state.socket_multicast_v4.clear();
+        state.ipv4_multicast_memberships.clear();
+        self.active_multicast_memberships
+            .store(0, AtomicOrdering::Release);
+        self.refresh_readiness_flags(&state);
+        self.bump_generation();
     }
 
+    fn shard_matches(state: &ControlPlaneState, shard: &NetworkShard) -> bool {
+        state
+            .ipv4_addresses
+            .entries
+            .iter()
+            .copied()
+            .eq(shard.stack.ipv4_addresses())
+            && state
+                .ipv6_addresses
+                .entries
+                .iter()
+                .copied()
+                .eq(shard.stack.ipv6_address_entries())
+            && state
+                .ipv6_dns_servers
+                .entries
+                .iter()
+                .copied()
+                .eq(shard.stack.ipv6_dns_servers())
+            && state.routes == *shard.stack.routes()
+            && state.dns_servers == shard.dns_servers
+            && shard.stack.neighbors().all(|entry| {
+                state.neighbors.get(entry.ip).is_some_and(|existing| {
+                    existing.updated_at > entry.updated_at
+                        || (existing.mac == entry.mac && existing.state == entry.state)
+                })
+            })
+    }
+
+    /// Publishes interface configuration learned by `shard` into the
+    /// shared control plane, merging its neighbor entries per IP rather
+    /// than replacing the cache so entries learned on other shards are
+    /// never erased. Only bumps `generation` when something actually
+    /// changed.
     fn publish_from_shard(&self, shard: &NetworkShard) {
-        self.ipv4_addresses
-            .store(StdArc::new(NetworkIpv4AddressTable {
-                entries: shard.stack.ipv4_addresses().collect(),
-            }));
-        self.ipv6_addresses
-            .store(StdArc::new(NetworkIpv6AddressTable {
-                entries: shard.stack.ipv6_address_entries().collect(),
-            }));
-        self.ipv6_dns_servers
-            .store(StdArc::new(NetworkIpv6DnsServers {
-                entries: shard.stack.ipv6_dns_servers().collect(),
-            }));
-        self.routes.store(StdArc::new(shard.stack.routes().clone()));
-        let mut neighbors = NeighborCache::new();
-        for entry in shard.stack.neighbors() {
-            neighbors.learn(entry, |address| shard.stack.routes().is_gateway(address));
+        {
+            let state = self.state.read();
+            if Self::shard_matches(&state, shard) {
+                return;
+            }
         }
-        self.neighbors.store(StdArc::new(neighbors));
-        self.dns_servers
-            .store(StdArc::new(shard.dns_servers.clone()));
+        let mut state = self.state.write();
+        let mut changed = false;
+
+        if !state
+            .ipv4_addresses
+            .entries
+            .iter()
+            .copied()
+            .eq(shard.stack.ipv4_addresses())
+        {
+            state.ipv4_addresses.entries.clear();
+            state
+                .ipv4_addresses
+                .entries
+                .extend(shard.stack.ipv4_addresses());
+            Self::prune_multicast_memberships(&mut state, &self.active_multicast_memberships);
+            changed = true;
+        }
+        if !state
+            .ipv6_addresses
+            .entries
+            .iter()
+            .copied()
+            .eq(shard.stack.ipv6_address_entries())
+        {
+            state.ipv6_addresses.entries.clear();
+            state
+                .ipv6_addresses
+                .entries
+                .extend(shard.stack.ipv6_address_entries());
+            changed = true;
+        }
+        if !state
+            .ipv6_dns_servers
+            .entries
+            .iter()
+            .copied()
+            .eq(shard.stack.ipv6_dns_servers())
+        {
+            state.ipv6_dns_servers.entries.clear();
+            state
+                .ipv6_dns_servers
+                .entries
+                .extend(shard.stack.ipv6_dns_servers());
+            changed = true;
+        }
+        if state.routes != *shard.stack.routes() {
+            state.routes = shard.stack.routes().clone();
+            changed = true;
+        }
+        if state.dns_servers != shard.dns_servers {
+            state.dns_servers = shard.dns_servers.clone();
+            changed = true;
+        }
+        for entry in shard.stack.neighbors() {
+            let existing = state.neighbors.get(entry.ip);
+            if existing.is_some_and(|current| current.updated_at > entry.updated_at) {
+                continue;
+            }
+            let entry_changed = existing
+                .is_none_or(|current| current.mac != entry.mac || current.state != entry.state);
+            let ControlPlaneState {
+                routes, neighbors, ..
+            } = &mut *state;
+            neighbors.learn(entry, |address| routes.is_gateway(address));
+            if entry_changed {
+                changed = true;
+            }
+        }
+        if changed {
+            self.refresh_readiness_flags(&state);
+            self.bump_generation();
+        }
     }
 
     fn update_routes(
         &self,
         update: impl FnOnce(&mut RouteTable) -> Result<(), NetworkControlError>,
     ) -> Result<(), NetworkControlError> {
-        let mut routes = self.routes.load_full().as_ref().clone();
-        update(&mut routes)?;
-        self.routes.store(StdArc::new(routes));
+        let mut state = self.state.write();
+        let before = state.routes.clone();
+        update(&mut state.routes)?;
+        if state.routes != before {
+            self.bump_generation();
+        }
         Ok(())
     }
 
-    fn update_ipv4_addresses(
-        &self,
-        update: impl FnOnce(&mut NetworkIpv4AddressTable) -> Result<(), NetworkControlError>,
-    ) -> Result<(), NetworkControlError> {
-        let mut addresses = self.ipv4_addresses.load_full().as_ref().clone();
-        update(&mut addresses)?;
-        self.ipv4_addresses.store(StdArc::new(addresses));
+    fn add_ipv4_address(&self, cidr: Ipv4Cidr) -> Result<(), NetworkControlError> {
+        let mut state = self.state.write();
+        let already_present = state.ipv4_addresses.entries.contains(&cidr);
+        if !already_present && state.ipv4_addresses.entries.len() >= MAX_IPV4_ADDRESSES {
+            return Err(NetworkControlError::InvalidAddress);
+        }
+        let connected_route = Route {
+            destination: IpCidr::Ipv4(cidr),
+            gateway: None,
+            expires_at: None,
+        };
+        let routes_before = state.routes.clone();
+        state
+            .routes
+            .add(connected_route)
+            .map_err(|_| NetworkControlError::InvalidRoute)?;
+        let mut changed = state.routes != routes_before;
+        if !already_present {
+            state.ipv4_addresses.add(cidr);
+            changed = true;
+        }
+        if changed {
+            self.refresh_readiness_flags(&state);
+            self.bump_generation();
+        }
         Ok(())
     }
 
-    /// Records a neighbor a shard learned. The table is bounded like the
-    /// stacks' own and evicts by the same policy, keeping the routes'
-    /// gateways, so a flood of learned addresses cannot grow it.
+    fn remove_ipv4_address(&self, cidr: Ipv4Cidr) {
+        let mut state = self.state.write();
+        let count_before = state.ipv4_addresses.entries.len();
+        state.ipv4_addresses.remove(cidr);
+        let routes_before = state.routes.clone();
+        state.routes.remove(Route {
+            destination: IpCidr::Ipv4(cidr),
+            gateway: None,
+            expires_at: None,
+        });
+        let changed =
+            state.ipv4_addresses.entries.len() != count_before || state.routes != routes_before;
+        if changed {
+            Self::prune_multicast_memberships(&mut state, &self.active_multicast_memberships);
+            self.refresh_readiness_flags(&state);
+            self.bump_generation();
+        }
+    }
+
+    fn clear_ipv4_addresses(&self) {
+        let mut state = self.state.write();
+        if state.ipv4_addresses.entries.is_empty() && state.ipv4_multicast_memberships.is_empty() {
+            return;
+        }
+        {
+            let ControlPlaneState {
+                ipv4_addresses,
+                routes,
+                ..
+            } = &mut *state;
+            for cidr in ipv4_addresses.entries.drain(..) {
+                routes.remove(Route {
+                    destination: IpCidr::Ipv4(cidr),
+                    gateway: None,
+                    expires_at: None,
+                });
+            }
+        }
+        state.socket_multicast_v4.clear();
+        state.ipv4_multicast_memberships.clear();
+        self.active_multicast_memberships
+            .store(0, AtomicOrdering::Release);
+        self.refresh_readiness_flags(&state);
+        self.bump_generation();
+    }
+
+    fn prune_multicast_memberships(state: &mut ControlPlaneState, active: &AtomicUsize) {
+        let addresses = &state.ipv4_addresses.entries;
+        state.socket_multicast_v4.retain(|entry| {
+            addresses
+                .iter()
+                .any(|cidr| cidr.address() == entry.interface)
+        });
+        state.ipv4_multicast_memberships.retain(|entry| {
+            addresses
+                .iter()
+                .any(|cidr| cidr.address() == entry.interface)
+        });
+        active.store(state.socket_multicast_v4.len(), AtomicOrdering::Release);
+    }
+
+    /// Records a neighbor a shard learned in place under the control
+    /// plane's write lock so concurrent learners never clobber one
+    /// another and no learn clones the table. The table is bounded like
+    /// the stacks' own and evicts by the same policy, keeping the
+    /// routes' gateways, so a flood of learned addresses cannot grow it.
     fn learn_neighbor(&self, entry: NeighborEntry) {
-        let routes = self.routes.load_full();
-        let mut neighbors = self.neighbors.load_full().as_ref().clone();
+        let mut state = self.state.write();
+        let existing = state.neighbors.get(entry.ip);
+        if existing.is_some_and(|current| current.updated_at > entry.updated_at) {
+            return;
+        }
+        let changed =
+            existing.is_none_or(|current| current.mac != entry.mac || current.state != entry.state);
+        let ControlPlaneState {
+            routes, neighbors, ..
+        } = &mut *state;
         neighbors.learn(entry, |address| routes.is_gateway(address));
-        self.neighbors.store(StdArc::new(neighbors));
+        if changed {
+            self.bump_generation();
+        }
+    }
+
+    fn join_multicast_v4(
+        &self,
+        slot: usize,
+        group: Ipv4Address,
+        interface: Ipv4Address,
+    ) -> Result<bool, UdpError> {
+        let mut state = self.state.write();
+        let interface = resolve_multicast_interface(&state.ipv4_addresses, interface)?;
+        if !group.is_multicast() {
+            return Err(multicast_join_error(StackError::InvalidMulticastGroup));
+        }
+        let aggregate_index = state
+            .ipv4_multicast_memberships
+            .iter()
+            .position(|entry| entry.group == group && entry.interface == interface);
+        if aggregate_index.is_none()
+            && state.ipv4_multicast_memberships.len() >= MAX_IPV4_MULTICAST_MEMBERSHIPS
+        {
+            return Err(multicast_join_error(
+                StackError::MulticastMembershipTableFull,
+            ));
+        }
+        if let Some(existing) = state.socket_multicast_v4.iter_mut().find(|entry| {
+            entry.slot == slot && entry.group == group && entry.interface == interface
+        }) {
+            existing.joins = existing
+                .joins
+                .checked_add(1)
+                .expect("per-socket IPv4 multicast join count overflowed");
+        } else {
+            state.socket_multicast_v4.push(SocketMulticastMembership {
+                slot,
+                group,
+                interface,
+                joins: 1,
+            });
+            self.active_multicast_memberships
+                .store(state.socket_multicast_v4.len(), AtomicOrdering::Release);
+        }
+        match aggregate_index {
+            Some(index) => {
+                let current = state.ipv4_multicast_memberships[index];
+                let next_joins = current
+                    .joins()
+                    .checked_add(1)
+                    .expect("aggregate IPv4 multicast join count overflowed");
+                state.ipv4_multicast_memberships[index] =
+                    Ipv4MulticastMembership::new(group, interface, next_joins);
+            }
+            None => {
+                state
+                    .ipv4_multicast_memberships
+                    .push(Ipv4MulticastMembership::new(group, interface, 1));
+            }
+        }
+        self.bump_generation();
+        Ok(true)
+    }
+
+    fn leave_multicast_v4(
+        &self,
+        slot: usize,
+        group: Ipv4Address,
+        interface: Ipv4Address,
+    ) -> Result<bool, UdpError> {
+        let mut state = self.state.write();
+        let interface = resolve_multicast_interface(&state.ipv4_addresses, interface)?;
+        if !group.is_multicast() {
+            return Err(multicast_leave_error(StackError::InvalidMulticastGroup));
+        }
+        let Some(socket_index) = state.socket_multicast_v4.iter().position(|entry| {
+            entry.slot == slot && entry.group == group && entry.interface == interface
+        }) else {
+            return Err(multicast_leave_error(
+                StackError::MulticastMembershipNotFound,
+            ));
+        };
+        let socket_entry = &mut state.socket_multicast_v4[socket_index];
+        socket_entry.joins = socket_entry
+            .joins
+            .checked_sub(1)
+            .expect("per-socket IPv4 multicast join count underflowed");
+        if socket_entry.joins == 0 {
+            state.socket_multicast_v4.swap_remove(socket_index);
+            self.active_multicast_memberships
+                .store(state.socket_multicast_v4.len(), AtomicOrdering::Release);
+        }
+        let aggregate_index = state
+            .ipv4_multicast_memberships
+            .iter()
+            .position(|entry| entry.group == group && entry.interface == interface)
+            .expect("per-socket IPv4 multicast membership missing from aggregate table");
+        let current = state.ipv4_multicast_memberships[aggregate_index];
+        let next_joins = current
+            .joins()
+            .checked_sub(1)
+            .expect("aggregate IPv4 multicast join count underflowed");
+        if next_joins == 0 {
+            state
+                .ipv4_multicast_memberships
+                .swap_remove(aggregate_index);
+        } else {
+            state.ipv4_multicast_memberships[aggregate_index] =
+                Ipv4MulticastMembership::new(group, interface, next_joins);
+        }
+        self.bump_generation();
+        Ok(true)
+    }
+
+    /// Releases every IPv4 multicast membership held by UDP socket `slot`.
+    ///
+    /// Returns `true` when at least one membership was released and the
+    /// control-plane generation advanced.
+    fn release_socket_multicast_v4(&self, slot: usize) -> bool {
+        if self
+            .active_multicast_memberships
+            .load(AtomicOrdering::Acquire)
+            == 0
+        {
+            return false;
+        }
+        let mut state = self.state.write();
+        let mut released = false;
+        let mut index = 0;
+        while index < state.socket_multicast_v4.len() {
+            if state.socket_multicast_v4[index].slot != slot {
+                index += 1;
+                continue;
+            }
+            let removed = state.socket_multicast_v4.swap_remove(index);
+            released = true;
+            let aggregate_index = state
+                .ipv4_multicast_memberships
+                .iter()
+                .position(|entry| {
+                    entry.group == removed.group && entry.interface == removed.interface
+                })
+                .expect("per-socket IPv4 multicast membership missing from aggregate table");
+            let current = state.ipv4_multicast_memberships[aggregate_index];
+            let next_joins = current
+                .joins()
+                .checked_sub(removed.joins)
+                .expect("aggregate IPv4 multicast join count underflowed");
+            if next_joins == 0 {
+                state
+                    .ipv4_multicast_memberships
+                    .swap_remove(aggregate_index);
+            } else {
+                state.ipv4_multicast_memberships[aggregate_index] =
+                    Ipv4MulticastMembership::new(removed.group, removed.interface, next_joins);
+            }
+        }
+        if released {
+            self.active_multicast_memberships
+                .store(state.socket_multicast_v4.len(), AtomicOrdering::Release);
+            self.bump_generation();
+        }
+        released
     }
 
     fn list_ipv4_routes(&self) -> Vec<KernelIpv4Route> {
-        self.routes
-            .load_full()
+        self.state
+            .read()
+            .routes
             .iter()
             .filter_map(|route| match (route.destination, route.gateway) {
                 (IpCidr::Ipv4(destination), Some(IpAddress::Ipv4(gateway))) => {
@@ -529,18 +985,10 @@ impl NetworkControlPlane {
             .collect()
     }
 
-    fn list_ipv6_addresses(&self) -> Vec<Ipv6Cidr> {
-        self.ipv6_addresses
-            .load_full()
-            .entries
-            .iter()
-            .map(Ipv6AddressEntry::cidr)
-            .collect()
-    }
-
     fn list_ipv4_addresses(&self) -> Vec<KernelIpv4Cidr> {
-        self.ipv4_addresses
-            .load_full()
+        self.state
+            .read()
+            .ipv4_addresses
             .entries
             .iter()
             .copied()
@@ -554,8 +1002,9 @@ impl NetworkControlPlane {
                 let target = map_kernel_ipv4_address(address);
                 target.is_loopback()
                     || self
+                        .state
+                        .read()
                         .ipv4_addresses
-                        .load_full()
                         .entries
                         .iter()
                         .any(|cidr| cidr.address() == target)
@@ -563,8 +1012,9 @@ impl NetworkControlPlane {
             NetworkIpAddress::Ipv6(address) => {
                 address.is_loopback()
                     || self
+                        .state
+                        .read()
                         .ipv6_addresses
-                        .load_full()
                         .entries
                         .iter()
                         .any(|entry| entry.cidr().address() == address)
@@ -573,20 +1023,30 @@ impl NetworkControlPlane {
     }
 }
 
-impl<T> SnapshotCell<T> {
-    fn new(value: T) -> Self {
-        Self {
-            current: SpinRwLock::new(StdArc::new(value)),
-        }
+fn resolve_multicast_interface(
+    addresses: &NetworkIpv4AddressTable,
+    interface: Ipv4Address,
+) -> Result<Ipv4Address, UdpError> {
+    let Some(primary) = addresses.entries.first().copied() else {
+        return Err(UdpError {
+            kind: UdpErrorKind::Unavailable,
+            detail: NetworkErrorDetail::UdpMulticastInterfaceUnavailable,
+        });
+    };
+    if interface == Ipv4Address::UNSPECIFIED {
+        return Ok(primary.address());
     }
-
-    fn load_full(&self) -> StdArc<T> {
-        self.current.read().clone()
+    if !addresses
+        .entries
+        .iter()
+        .any(|cidr| cidr.address() == interface)
+    {
+        return Err(UdpError {
+            kind: UdpErrorKind::Unavailable,
+            detail: NetworkErrorDetail::UdpMulticastInterfaceUnavailable,
+        });
     }
-
-    fn store(&self, value: StdArc<T>) {
-        *self.current.write() = value;
-    }
+    Ok(interface)
 }
 
 impl NetworkIpv4AddressTable {
@@ -1018,8 +1478,8 @@ where
         addresses: impl IntoIterator<Item = NetworkIpAddress>,
     ) -> Option<ConnectCandidates> {
         ConnectCandidates::new(
-            !self.inner.control.list_ipv4_addresses().is_empty(),
-            !self.inner.control.list_ipv6_addresses().is_empty(),
+            self.inner.control.is_ipv4_configured(),
+            self.inner.control.has_ipv6_address(),
             addresses,
         )
     }
@@ -1064,10 +1524,7 @@ where
     /// Whether IPv6 autoconfiguration produced both an address to send
     /// from and a resolver to send to.
     fn has_ipv6_resolver(&self) -> bool {
-        self.inner
-            .state
-            .with(|state| state.stack.ipv6_dns_servers().next().is_some())
-            && !self.inner.control.list_ipv6_addresses().is_empty()
+        self.inner.control.has_ipv6_resolver()
     }
 
     async fn wait_for_configured<Error>(
@@ -1077,6 +1534,11 @@ where
         configuration_error: fn(NetworkConfigurationError) -> Error,
         ready: impl Fn(bool) -> bool,
     ) -> Result<(), Error> {
+        self.synchronize_link_state();
+        if ready(self.inner.control.is_ipv4_configured()) {
+            self.synchronize_control_plane();
+            return Ok(());
+        }
         loop {
             // Interface configuration runs on the default shard, which
             // is where the DHCP exchange and the Router Advertisements
@@ -1117,7 +1579,11 @@ where
         // `publish_from_shard` republishes the resulting addresses and
         // routes to the rest of the set.
         let (configured, lease_changed, driven) = {
-            let mut state = self.inner.state.shard_for_default().lock();
+            let default_cell = self.inner.state.default_shard_cell();
+            let mut state = default_cell.inner.lock();
+            self.inner
+                .control
+                .synchronize_locked_shard(&mut state, &default_cell.applied_generation);
             let dhcp = state.drive_dhcp(now);
             let ipv6 = state.drive_ipv6_autoconfig(now);
             // A lease that ended leaves the shard unconfigured, and the
@@ -1158,7 +1624,11 @@ where
     /// the same machines directly instead of waiting a round.
     fn drive_interface_configuration(&self) {
         let now = StackInstant::from_nanos(self.now_nanos());
-        let mut state = self.inner.state.shard_for_default().lock();
+        let default_cell = self.inner.state.default_shard_cell();
+        let mut state = default_cell.inner.lock();
+        self.inner
+            .control
+            .synchronize_locked_shard(&mut state, &default_cell.applied_generation);
         let dhcp = state.drive_dhcp(now);
         if let Err(error) = dhcp.result {
             tracing::debug!(?error, "failed to drive DHCP");
@@ -1204,9 +1674,18 @@ where
     }
 
     fn synchronize_control_plane(&self) {
-        self.inner
-            .state
-            .for_each(|state| self.inner.control.synchronize_shard(state));
+        for cell in self.inner.state.shards.iter() {
+            self.inner.control.synchronize_shard_cell(cell);
+        }
+    }
+
+    fn synchronize_pair_control_plane(&self, pair_idx: usize) {
+        let layout = self.inner.pairs.layout();
+        for (shard_idx, cell) in self.inner.state.shards.iter().enumerate() {
+            if layout.pair_of_shard(shard_idx) == pair_idx {
+                self.inner.control.synchronize_shard_cell(cell);
+            }
+        }
     }
 
     /// Acts on a carrier change the device reported.
@@ -1220,6 +1699,9 @@ where
     /// poll round.
     fn synchronize_link_state(&self) {
         let link_up = self.inner.device.link_state().is_up();
+        if self.inner.link_up.load(AtomicOrdering::Acquire) == link_up {
+            return;
+        }
         if self.inner.link_up.swap(link_up, AtomicOrdering::AcqRel) == link_up {
             return;
         }
@@ -2014,8 +2496,16 @@ mod tests {
     /// The peer's hardware address in the frames these tests build.
     const PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 2];
 
-    use crate::{NetworkErrorDetail, TcpError, TcpErrorKind, TcpStreamId, TcpWriteProgress};
+    use super::{
+        DEFAULT_SHARD_IDX, RxFrameOwner, map_ipv4_cidr, rx_frame_owner, udp_configuration_error,
+        udp_configuration_timeout,
+    };
+    use crate::{
+        NetworkAdminBackend, NetworkErrorDetail, NetworkPortId, TcpError, TcpErrorKind,
+        TcpStreamId, TcpWriteProgress,
+    };
     use core::future::Future;
+    use core::sync::atomic::AtomicU64;
     use core::time::Duration;
     use helios_netstack::{
         ArpOperation, ArpPacket, ETHERNET_FRAME_BYTES, EthernetFrame, EthernetProtocol,
@@ -2830,7 +3320,11 @@ mod tests {
         let (service, cpu) = dhcp_bound_service();
         // A second shard, which an earlier sync gave the lease.
         let mut other = test_network_shard();
-        service.inner.control.synchronize_shard(&mut other);
+        let other_generation = AtomicU64::new(0);
+        service
+            .inner
+            .control
+            .synchronize_locked_shard(&mut other, &other_generation);
         assert_eq!(other.stack.ipv4_addresses().count(), 1);
 
         cpu.advance(1800 * SECOND);
@@ -2846,7 +3340,10 @@ mod tests {
         // The poll round runs the sync again, and it has nothing to
         // put back.
         service.synchronize_control_plane();
-        service.inner.control.synchronize_shard(&mut other);
+        service
+            .inner
+            .control
+            .synchronize_locked_shard(&mut other, &other_generation);
 
         assert!(service.inner.control.list_ipv4_addresses().is_empty());
         service.inner.state.for_each(|shard| {
@@ -5765,8 +6262,9 @@ mod tests {
             service
                 .inner
                 .control
+                .state
+                .read()
                 .neighbors
-                .load_full()
                 .iter()
                 .any(learned),
             "the control plane holds it"
@@ -5806,8 +6304,9 @@ mod tests {
             service
                 .inner
                 .control
+                .state
+                .read()
                 .neighbors
-                .load_full()
                 .iter()
                 .all(|entry| entry.ip != family.peer()),
             "the control plane took an address nobody asked for"
@@ -7262,40 +7761,46 @@ mod tests {
         let local = Ipv4Address::new([192, 0, 2, 10]);
         let peer = Ipv4Address::new([192, 0, 2, 20]);
         let group = Ipv4Address::new([224, 0, 0, 251]);
-        let mut state = test_network_shard();
-        state
-            .stack
-            .add_ipv4_address(Ipv4Cidr::new(local, 24))
-            .expect("test address should be accepted");
-        let socket = bind_udp(&mut state, FIRST_TEST_UDP_SLOT, 4040);
+        let device = RecordingNetworkInterface::accepting_transmissions(1);
+        let service = test_network_service_smp(1, device.clone());
+        block_on(service.add_address(
+            NetworkPortId::new(0),
+            map_ipv4_cidr(Ipv4Cidr::new(local, 24)),
+        ))
+        .expect("test address should be accepted");
+        let binding = block_on(service.udp_bind(
+            NetworkIpAddress::Ipv4(crate::Ipv4Address::new([0, 0, 0, 0])),
+            4040,
+        ))
+        .expect("UDP bind should succeed");
+        let socket = binding.socket;
         let (first, first_len) = ipv4_udp_frame(peer, 5353, group, 4040, b"first");
         let (second, second_len) = ipv4_udp_frame(peer, 5353, group, 4040, b"second");
         let (third, third_len) = ipv4_udp_frame(peer, 5353, group, 4040, b"third");
 
-        state
-            .stack
-            .receive_frame(&first[..first_len], StackInstant::from_nanos(1))
-            .expect("unjoined multicast frame should parse");
+        device.deliver_on(0, &first[..first_len]);
+        block_on(service.poll_network_once(NetworkPollSource::Udp))
+            .expect("poll should drain unjoined multicast frame");
         assert!(
-            state
+            service
+                .inner
+                .state
+                .shard_at(0)
+                .lock()
                 .poll_udp_receive(socket, usize::MAX)
                 .expect("UDP receive should poll")
                 .is_none()
         );
 
-        state
-            .join_multicast_v4(
-                map_ipv4_address(group),
-                crate::Ipv4Address::new([0, 0, 0, 0]),
-            )
-            .expect("unspecified multicast interface should resolve to primary IPv4");
-        state
-            .stack
-            .receive_frame(&second[..second_len], StackInstant::from_nanos(2))
-            .expect("joined multicast frame should parse");
-        let datagram = state
-            .poll_udp_receive(socket, usize::MAX)
-            .expect("UDP receive should poll")
+        block_on(service.udp_join_multicast_v4(
+            socket,
+            map_ipv4_address(group),
+            crate::Ipv4Address::new([0, 0, 0, 0]),
+        ))
+        .expect("unspecified multicast interface should resolve to primary IPv4");
+        device.deliver_on(0, &second[..second_len]);
+        let datagram = block_on(service.udp_receive(socket, u32::MAX, 0))
+            .expect("UDP receive should succeed")
             .expect("joined multicast frame should be queued");
         assert_eq!(
             datagram.address,
@@ -7304,18 +7809,21 @@ mod tests {
         assert_eq!(datagram.port, 5353);
         assert_eq!(datagram.bytes.as_ref(), b"second");
 
-        state
-            .leave_multicast_v4(
-                map_ipv4_address(group),
-                crate::Ipv4Address::new([0, 0, 0, 0]),
-            )
-            .expect("unspecified multicast interface should leave primary IPv4");
-        state
-            .stack
-            .receive_frame(&third[..third_len], StackInstant::from_nanos(3))
-            .expect("left multicast frame should parse");
+        block_on(service.udp_leave_multicast_v4(
+            socket,
+            map_ipv4_address(group),
+            crate::Ipv4Address::new([0, 0, 0, 0]),
+        ))
+        .expect("unspecified multicast interface should leave primary IPv4");
+        device.deliver_on(0, &third[..third_len]);
+        block_on(service.poll_network_once(NetworkPollSource::Udp))
+            .expect("poll should drain left multicast frame");
         assert!(
-            state
+            service
+                .inner
+                .state
+                .shard_at(0)
+                .lock()
                 .poll_udp_receive(socket, usize::MAX)
                 .expect("UDP receive should poll")
                 .is_none()
@@ -7328,34 +7836,367 @@ mod tests {
         let other = Ipv4Address::new([192, 0, 2, 11]);
         let group = Ipv4Address::new([224, 0, 0, 251]);
         let unicast = Ipv4Address::new([192, 0, 2, 20]);
-        let mut state = test_network_shard();
-        state
-            .stack
-            .add_ipv4_address(Ipv4Cidr::new(local, 24))
-            .expect("test address should be accepted");
+        let device = RecordingNetworkInterface::accepting_transmissions(1);
+        let service = test_network_service_smp(1, device);
+        block_on(service.add_address(
+            NetworkPortId::new(0),
+            map_ipv4_cidr(Ipv4Cidr::new(local, 24)),
+        ))
+        .expect("test address should be accepted");
+        let socket = block_on(service.udp_bind(
+            NetworkIpAddress::Ipv4(crate::Ipv4Address::new([0, 0, 0, 0])),
+            4040,
+        ))
+        .expect("UDP bind should succeed")
+        .socket;
 
-        let error = state
-            .join_multicast_v4(map_ipv4_address(group), map_ipv4_address(other))
-            .expect_err("unowned multicast interface should fail");
+        let error = block_on(service.udp_join_multicast_v4(
+            socket,
+            map_ipv4_address(group),
+            map_ipv4_address(other),
+        ))
+        .expect_err("unowned multicast interface should fail");
         assert_eq!(
             error.detail,
             crate::NetworkErrorDetail::UdpMulticastInterfaceUnavailable
         );
 
-        let error = state
-            .join_multicast_v4(map_ipv4_address(unicast), map_ipv4_address(local))
-            .expect_err("unicast multicast group should fail");
+        let error = block_on(service.udp_join_multicast_v4(
+            socket,
+            map_ipv4_address(unicast),
+            map_ipv4_address(local),
+        ))
+        .expect_err("unicast multicast group should fail");
         assert_eq!(
             error.detail,
             crate::NetworkErrorDetail::UdpMulticastJoinFailed
         );
 
-        let error = state
-            .leave_multicast_v4(map_ipv4_address(group), map_ipv4_address(local))
-            .expect_err("unjoined multicast group leave should fail");
+        let error = block_on(service.udp_leave_multicast_v4(
+            socket,
+            map_ipv4_address(group),
+            map_ipv4_address(local),
+        ))
+        .expect_err("unjoined multicast group leave should fail");
         assert_eq!(
             error.detail,
             crate::NetworkErrorDetail::UdpMulticastLeaveFailed
+        );
+    }
+
+    #[test]
+    fn multicast_membership_replicates_to_non_default_shards_and_is_owned_per_socket() {
+        const SHARDS: usize = 4;
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let peer = Ipv4Address::new([192, 0, 2, 20]);
+        let group = Ipv4Address::new([224, 0, 0, 251]);
+        let unspecified = crate::Ipv4Address::new([0, 0, 0, 0]);
+        let dst_port = 4040u16;
+
+        let device = RecordingNetworkInterface::accepting_transmissions(SHARDS);
+        let service = test_network_service_smp(SHARDS, device.clone());
+        block_on(service.add_address(
+            NetworkPortId::new(0),
+            map_ipv4_cidr(Ipv4Cidr::new(local, 24)),
+        ))
+        .expect("test address should be accepted");
+
+        // Choose a peer source port whose flow hash steers the multicast
+        // datagram to a non-default shard.
+        let (peer_port, target_shard) = (10_000u16..20_000)
+            .find_map(|port| {
+                let (frame, len) = ipv4_udp_frame(peer, port, group, dst_port, b"probe");
+                let rx = RxFrame::new(Bytes::copy_from_slice(&frame[..len]));
+                match rx_frame_owner(&rx, SHARDS) {
+                    RxFrameOwner::Shard(idx) if idx != DEFAULT_SHARD_IDX => Some((port, idx)),
+                    _ => None,
+                }
+            })
+            .expect("a source port must hash to a non-default shard");
+        assert_ne!(target_shard, DEFAULT_SHARD_IDX);
+
+        let first = block_on(service.udp_bind(NetworkIpAddress::Ipv4(unspecified), dst_port))
+            .expect("first UDP bind should succeed")
+            .socket;
+        let second = block_on(service.udp_bind(NetworkIpAddress::Ipv4(unspecified), 4041))
+            .expect("second UDP bind should succeed")
+            .socket;
+
+        // Join on `first` and verify every shard receives the membership
+        // and delivers a group datagram steered to `target_shard`.
+        block_on(service.udp_join_multicast_v4(first, map_ipv4_address(group), unspecified))
+            .expect("first socket multicast join should succeed");
+        for shard_idx in 0..SHARDS {
+            let shard = service.inner.state.shard_at(shard_idx).lock();
+            assert_eq!(
+                shard.stack.ipv4_multicast_memberships().count(),
+                1,
+                "shard {shard_idx} should hold the replicated multicast membership"
+            );
+        }
+
+        let (frame1, len1) = ipv4_udp_frame(peer, peer_port, group, dst_port, b"shard-rx-1");
+        device.deliver_on(target_shard, &frame1[..len1]);
+        let received = block_on(service.udp_receive(first, u32::MAX, 0))
+            .expect("UDP receive on non-default shard should succeed")
+            .expect("multicast datagram on non-default shard should be delivered");
+        assert_eq!(received.bytes.as_ref(), b"shard-rx-1");
+        assert_eq!(received.port, peer_port);
+
+        // `second` never joined: its leave must fail and must not drop
+        // `first`'s membership.
+        let err =
+            block_on(service.udp_leave_multicast_v4(second, map_ipv4_address(group), unspecified))
+                .expect_err("unjoined socket must not leave another socket's group");
+        assert_eq!(
+            err.detail,
+            crate::NetworkErrorDetail::UdpMulticastLeaveFailed
+        );
+
+        // `second` joins and then leaves; `first`'s membership survives.
+        block_on(service.udp_join_multicast_v4(second, map_ipv4_address(group), unspecified))
+            .expect("second socket multicast join should succeed");
+        block_on(service.udp_leave_multicast_v4(second, map_ipv4_address(group), unspecified))
+            .expect("second socket multicast leave should undo only its own join");
+
+        let (frame2, len2) = ipv4_udp_frame(peer, peer_port, group, dst_port, b"shard-rx-2");
+        device.deliver_on(target_shard, &frame2[..len2]);
+        let received = block_on(service.udp_receive(first, u32::MAX, 0))
+            .expect("UDP receive after second socket leave should succeed")
+            .expect("first socket should still receive group datagrams");
+        assert_eq!(received.bytes.as_ref(), b"shard-rx-2");
+
+        // Closing `first` releases its membership from every shard.
+        service.udp_close(first);
+        for shard_idx in 0..SHARDS {
+            let shard = service.inner.state.shard_at(shard_idx).lock();
+            assert_eq!(
+                shard.stack.ipv4_multicast_memberships().count(),
+                0,
+                "closing the last joined socket must clear shard {shard_idx}'s membership"
+            );
+        }
+
+        // A freshly bound socket on the same port must not receive group
+        // traffic left behind by the closed socket.
+        let third = block_on(service.udp_bind(NetworkIpAddress::Ipv4(unspecified), dst_port))
+            .expect("rebind after close should succeed")
+            .socket;
+        let (frame3, len3) = ipv4_udp_frame(peer, peer_port, group, dst_port, b"shard-rx-3");
+        device.deliver_on(target_shard, &frame3[..len3]);
+        block_on(service.poll_network_once(NetworkPollSource::Udp))
+            .expect("poll should drain unjoined multicast frame");
+        assert!(
+            service
+                .inner
+                .state
+                .shard_at(target_shard)
+                .lock()
+                .poll_udp_receive(third, usize::MAX)
+                .expect("UDP receive should poll")
+                .is_none(),
+            "multicast membership must not outlive the closed socket"
+        );
+        service.udp_close(second);
+        service.udp_close(third);
+    }
+
+    #[test]
+    fn concurrent_neighbor_learns_and_publish_from_shard_preserve_all_entries() {
+        const SHARDS: usize = 4;
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let device = RecordingNetworkInterface::accepting_transmissions(SHARDS);
+        let service = test_network_service_smp(SHARDS, device);
+        block_on(service.add_address(
+            NetworkPortId::new(0),
+            map_ipv4_cidr(Ipv4Cidr::new(local, 24)),
+        ))
+        .expect("test address should be accepted");
+
+        // Concurrent neighbor learns across threads must never clobber one
+        // another.
+        std::thread::scope(|scope| {
+            for worker in 0..SHARDS {
+                let control = &service.inner.control;
+                scope.spawn(move || {
+                    for offset in 0..4u8 {
+                        let last_octet = 20 + (worker as u8) * 4 + offset;
+                        control.learn_neighbor(NeighborEntry {
+                            ip: IpAddress::Ipv4(Ipv4Address::new([192, 0, 2, last_octet])),
+                            mac: [0x02, 0x00, 0x00, 0x00, worker as u8, offset],
+                            state: NeighborState::Reachable,
+                            updated_at: StackInstant::from_nanos(100),
+                        });
+                    }
+                });
+            }
+        });
+
+        // Publishing from the default shard (which has not synced the
+        // concurrent learns yet) must merge rather than overwrite them.
+        {
+            let default_shard = service.inner.state.shard_at(DEFAULT_SHARD_IDX).lock();
+            service.inner.control.publish_from_shard(&default_shard);
+        }
+        service.synchronize_control_plane();
+
+        for shard_idx in 0..SHARDS {
+            let shard = service.inner.state.shard_at(shard_idx).lock();
+            for worker in 0..SHARDS {
+                for offset in 0..4u8 {
+                    let last_octet = 20 + (worker as u8) * 4 + offset;
+                    let ip = IpAddress::Ipv4(Ipv4Address::new([192, 0, 2, last_octet]));
+                    let expected_mac = [0x02, 0x00, 0x00, 0x00, worker as u8, offset];
+                    let found = shard.stack.neighbors().find(|entry| entry.ip == ip);
+                    assert_eq!(
+                        found.map(|entry| entry.mac),
+                        Some(expected_mac),
+                        "shard {shard_idx} lost neighbor 192.0.2.{last_octet}"
+                    );
+                }
+            }
+        }
+
+        // A timestamp-only refresh of an unchanged neighbor must not bump
+        // the control-plane generation.
+        let generation_before = service.inner.control.generation();
+        service.inner.control.learn_neighbor(NeighborEntry {
+            ip: IpAddress::Ipv4(Ipv4Address::new([192, 0, 2, 20])),
+            mac: [0x02, 0x00, 0x00, 0x00, 0, 0],
+            state: NeighborState::Reachable,
+            updated_at: StackInstant::from_nanos(200),
+        });
+        assert_eq!(
+            service.inner.control.generation(),
+            generation_before,
+            "timestamp-only neighbor refresh must not advance control-plane generation"
+        );
+    }
+
+    #[test]
+    fn unchanged_control_plane_generation_skips_shard_resync_on_poll() {
+        const SHARDS: usize = 4;
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let device = RecordingNetworkInterface::accepting_transmissions(SHARDS);
+        let service = test_network_service_smp(SHARDS, device);
+        block_on(service.add_address(
+            NetworkPortId::new(0),
+            map_ipv4_cidr(Ipv4Cidr::new(local, 24)),
+        ))
+        .expect("test address should be accepted");
+
+        // One initial sync after configuration brought every shard up to
+        // date.
+        let syncs_after_config: Vec<u64> = (0..SHARDS)
+            .map(|idx| service.inner.state.shard_at(idx).lock().control_plane_syncs)
+            .collect();
+        assert!(syncs_after_config.iter().all(|count| *count >= 1));
+
+        // Repeated polls and sync calls with no control-plane mutation must
+        // not copy any tables into any shard.
+        let generation_before = service.inner.control.generation();
+        for _ in 0..5 {
+            block_on(service.poll_network_once(NetworkPollSource::Tcp))
+                .expect("poll should succeed");
+            service.synchronize_control_plane();
+        }
+        assert_eq!(service.inner.control.generation(), generation_before);
+        for (idx, expected) in syncs_after_config.iter().enumerate() {
+            assert_eq!(
+                service.inner.state.shard_at(idx).lock().control_plane_syncs,
+                *expected,
+                "shard {idx} resynced despite unchanged control-plane generation"
+            );
+        }
+
+        // A real neighbor change advances generation and triggers exactly
+        // one resync per shard, after which polls are no-ops again.
+        service.inner.control.learn_neighbor(NeighborEntry {
+            ip: IpAddress::Ipv4(Ipv4Address::new([192, 0, 2, 99])),
+            mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x99],
+            state: NeighborState::Reachable,
+            updated_at: StackInstant::from_nanos(10),
+        });
+        assert_eq!(service.inner.control.generation(), generation_before + 1);
+        block_on(service.poll_network_once(NetworkPollSource::Tcp)).expect("poll should succeed");
+        block_on(service.poll_network_once(NetworkPollSource::Tcp)).expect("poll should succeed");
+        for (idx, expected) in syncs_after_config.iter().enumerate() {
+            assert_eq!(
+                service.inner.state.shard_at(idx).lock().control_plane_syncs,
+                expected + 1,
+                "shard {idx} should resync exactly once for one generation bump"
+            );
+        }
+    }
+
+    #[test]
+    fn wait_for_configured_fast_path_skips_configuration_drive_when_already_configured() {
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let device = RecordingNetworkInterface::accepting_transmissions(2);
+        let service = test_network_service_smp(2, device.clone());
+        block_on(service.add_address(
+            NetworkPortId::new(0),
+            map_ipv4_cidr(Ipv4Cidr::new(local, 24)),
+        ))
+        .expect("test address should be accepted");
+
+        let drains_before = device.receive_drains();
+        let tx_before = device.transmitted_frames().len();
+        let syncs_before = service.inner.state.shard_at(0).lock().control_plane_syncs;
+
+        block_on(service.wait_for_ipv4_configured(
+            1_000_000,
+            udp_configuration_timeout,
+            udp_configuration_error,
+        ))
+        .expect("configured interface should answer readiness immediately");
+
+        assert_eq!(
+            device.receive_drains(),
+            drains_before,
+            "already-configured wait_for_ipv4_configured must not poll the device"
+        );
+        assert_eq!(
+            device.transmitted_frames().len(),
+            tx_before,
+            "already-configured wait_for_ipv4_configured must not transmit DHCP/RS frames"
+        );
+        assert_eq!(
+            service.inner.state.shard_at(0).lock().control_plane_syncs,
+            syncs_before,
+            "already-configured fast path must not resync an up-to-date shard"
+        );
+
+        // IPv6-only resolver readiness must also take the fast path without
+        // polling the device.
+        let ipv6_device = RecordingNetworkInterface::accepting_transmissions(2);
+        let ipv6_service = test_network_service_smp(2, ipv6_device.clone());
+        {
+            let mut shard = ipv6_service.inner.state.shard_at(0).lock();
+            shard
+                .stack
+                .add_ipv6_address(Ipv6Cidr::new(
+                    Ipv6Address::new([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                    64,
+                ))
+                .expect("IPv6 address should install");
+            shard.stack.replace_ipv6_dns_servers([Ipv6Address::new([
+                0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 53,
+            ])]);
+            ipv6_service.inner.control.publish_from_shard(&shard);
+        }
+        ipv6_service.synchronize_control_plane();
+        let drains_before = ipv6_device.receive_drains();
+        block_on(ipv6_service.wait_for_dns_configured(
+            1_000_000,
+            udp_configuration_timeout,
+            udp_configuration_error,
+        ))
+        .expect("IPv6 resolver readiness should take the fast path");
+        assert_eq!(
+            ipv6_device.receive_drains(),
+            drains_before,
+            "already-configured IPv6 DNS readiness must not poll the device"
         );
     }
 
@@ -8799,6 +9640,411 @@ mod tests {
 
             service.tcp_close(client);
             service.tcp_listener_close(listener.listener);
+        }
+    }
+
+    fn configure_ipv4_manual_clock_service() -> (
+        super::NetworkService<ManualClockCpu, RecordingNetworkInterface>,
+        ManualClockCpu,
+        RecordingNetworkInterface,
+        Ipv4Address,
+        Ipv4Address,
+        Ipv4Address,
+    ) {
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let peer = Ipv4Address::new([192, 0, 2, 20]);
+        let resolver = Ipv4Address::new([192, 0, 2, 53]);
+        let cpu = ManualClockCpu::new();
+        let device = RecordingNetworkInterface::accepting_transmissions(1);
+        let service = super::NetworkService::new(
+            cpu.clone(),
+            crate::test_support::single_node_pool(1),
+            crate::test_support::test_profile_sink(),
+            crate::test_support::test_uptime_clock(),
+            crate::test_support::test_timer(cpu.clone()),
+            device.clone(),
+            test_root_entropy(),
+        );
+        service.inner.state.with_mut(|shard| {
+            shard
+                .stack
+                .add_ipv4_address(Ipv4Cidr::new(local, 24))
+                .expect("test IPv4 configuration should succeed");
+            let _ = shard.dns_servers.try_push(resolver);
+            shard.stack.learn_neighbor(NeighborEntry {
+                ip: IpAddress::Ipv4(peer),
+                mac: [0x02, 0, 0, 0, 0, 20],
+                state: NeighborState::Reachable,
+                updated_at: StackInstant::from_nanos(0),
+            });
+            shard.stack.learn_neighbor(NeighborEntry {
+                ip: IpAddress::Ipv4(resolver),
+                mac: [0x02, 0, 0, 0, 0, 53],
+                state: NeighborState::Reachable,
+                updated_at: StackInstant::from_nanos(0),
+            });
+            service.inner.control.publish_from_shard(shard);
+        });
+        service.synchronize_control_plane();
+        (service, cpu, device, local, peer, resolver)
+    }
+
+    fn decode_dns_query_qtype(dns_wire: &[u8]) -> Option<u16> {
+        let mut cursor = 12;
+        while cursor < dns_wire.len() {
+            let label_len = usize::from(dns_wire[cursor]);
+            cursor += 1;
+            if label_len == 0 {
+                break;
+            }
+            cursor = cursor.checked_add(label_len)?;
+        }
+        if cursor + 4 > dns_wire.len() {
+            return None;
+        }
+        Some(u16::from_be_bytes([dns_wire[cursor], dns_wire[cursor + 1]]))
+    }
+
+    fn encode_dns_address_reply_payload(
+        query_id: u16,
+        host: &str,
+        qtype: u16,
+        rdata: &[u8],
+    ) -> Vec<u8> {
+        let push_labels = |out: &mut Vec<u8>, domain: &str| {
+            for label in domain.split('.') {
+                out.push(label.len() as u8);
+                out.extend_from_slice(label.as_bytes());
+            }
+            out.push(0);
+        };
+        let mut out = Vec::new();
+        out.extend_from_slice(&query_id.to_be_bytes());
+        out.extend_from_slice(&0x8180u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        push_labels(&mut out, host);
+        out.extend_from_slice(&qtype.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        push_labels(&mut out, host);
+        out.extend_from_slice(&qtype.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&60u32.to_be_bytes());
+        out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        out.extend_from_slice(rdata);
+        out
+    }
+
+    #[test]
+    fn cancelled_tcp_connect_reclaims_stream_slot_and_stack_socket() {
+        let (service, _cpu, device, _local, peer, _resolver) =
+            configure_ipv4_manual_clock_service();
+        let peer_addr = NetworkIpAddress::Ipv4(crate::Ipv4Address::new(peer.octets()));
+        let waker = core::task::Waker::noop();
+        let mut cx = core::task::Context::from_waker(waker);
+
+        // 1. Mid-flight cancellation at wait_for_tcp_progress releases both the
+        //    stream table slot and the stack socket immediately.
+        {
+            let mut connect =
+                core::pin::pin!(service.tcp_connect_address(peer_addr, 80, 49_500, 64, 5 * SECOND));
+            assert!(
+                connect.as_mut().poll(&mut cx).is_pending(),
+                "connect without SYN-ACK must park"
+            );
+            service.inner.state.with(|shard| {
+                assert_eq!(shard.tcp_streams.iter().count(), 1);
+                assert_eq!(shard.stack.tcp_counters().sockets, 1);
+            });
+        }
+        service.inner.state.with(|shard| {
+            assert_eq!(
+                shard.tcp_streams.iter().count(),
+                0,
+                "dropping an in-flight connect must release its stream slot"
+            );
+            let counters = shard.stack.tcp_counters();
+            assert_eq!(
+                counters.sockets, 0,
+                "dropping an in-flight connect must reclaim its stack socket"
+            );
+            assert_eq!(counters.orphan_sockets, 0);
+        });
+
+        // 2. The same local port is immediately usable again, and an early
+        //    drive_tcp() error also retires the stream and stack socket.
+        device.refuse_on(0, helios_hal::io::IoError::DeviceFault);
+        let Err(error) =
+            block_on(service.tcp_connect_address(peer_addr, 80, 49_500, 64, 5 * SECOND))
+        else {
+            panic!("refused receive drain must fail drive_tcp");
+        };
+        assert_eq!(error.detail, crate::NetworkErrorDetail::VirtioAdvanceFailed);
+        service.inner.state.with(|shard| {
+            assert_eq!(
+                shard.tcp_streams.iter().count(),
+                0,
+                "an early drive_tcp error must release the stream slot"
+            );
+            assert_eq!(
+                shard.stack.tcp_counters().sockets,
+                0,
+                "an early drive_tcp error must reclaim the stack socket"
+            );
+        });
+    }
+
+    #[test]
+    fn cancelled_dns_lookup_reclaims_resolver_socket_and_port() {
+        let (service, _cpu, device, local, _peer, resolver) = configure_ipv4_manual_clock_service();
+        let waker = core::task::Waker::noop();
+        let mut cx = core::task::Context::from_waker(waker);
+
+        // 1. Mid-flight cancellation of dual-family dns_resolve releases the
+        //    resolver UDP socket and its ephemeral port.
+        let client_port = {
+            let mut lookup = core::pin::pin!(service.dns_resolve("example.com", 5 * SECOND));
+            assert!(
+                lookup.as_mut().poll(&mut cx).is_pending(),
+                "lookup without answers must park"
+            );
+            let tx = device.transmitted_frames();
+            let (port, _, _) = tx
+                .iter()
+                .find_map(|frame| decode_transmitted_udp_dns(frame))
+                .expect("lookup should transmit a DNS query");
+            let connected = UdpSocketBinding::connected(
+                UdpEndpoint {
+                    address: IpAddress::Ipv4(local),
+                    port,
+                },
+                UdpEndpoint {
+                    address: IpAddress::Ipv4(resolver),
+                    port: super::DNS_PORT,
+                },
+            );
+            service.inner.state.with(|shard| {
+                assert!(
+                    !shard.stack.udp_binding_free(connected),
+                    "resolver socket must hold its binding while lookup is in flight"
+                );
+            });
+            port
+        };
+        let connected = UdpSocketBinding::connected(
+            UdpEndpoint {
+                address: IpAddress::Ipv4(local),
+                port: client_port,
+            },
+            UdpEndpoint {
+                address: IpAddress::Ipv4(resolver),
+                port: super::DNS_PORT,
+            },
+        );
+        service.inner.state.with(|shard| {
+            assert!(
+                shard.stack.udp_binding_free(connected),
+                "dropping dns_resolve mid-flight must release its UDP resolver socket"
+            );
+            assert!(
+                shard
+                    .stack
+                    .udp_binding_free(UdpSocketBinding::wildcard(client_port)),
+                "dropping dns_resolve mid-flight must free its ephemeral port"
+            );
+        });
+
+        // 2. Mid-flight cancellation of dns_resolve_https releases its socket too.
+        let before = device.transmitted_frames().len();
+        let https_port = {
+            let mut lookup =
+                core::pin::pin!(service.dns_resolve_https("example.com", 443, 5 * SECOND));
+            assert!(
+                lookup.as_mut().poll(&mut cx).is_pending(),
+                "HTTPS lookup without answer must park"
+            );
+            let tx = device.transmitted_frames();
+            let (port, _, _) = tx[before..]
+                .iter()
+                .find_map(|frame| decode_transmitted_udp_dns(frame))
+                .expect("HTTPS lookup should transmit a DNS query");
+            port
+        };
+        service.inner.state.with(|shard| {
+            assert!(
+                shard
+                    .stack
+                    .udp_binding_free(UdpSocketBinding::wildcard(https_port)),
+                "dropping dns_resolve_https mid-flight must release its resolver socket and port"
+            );
+        });
+    }
+
+    #[test]
+    fn dns_resolver_only_retransmits_unanswered_questions_after_retransmit_interval() {
+        const MILLISECOND: u64 = 1_000_000;
+        const DNS_QTYPE_A: u16 = 1;
+        const DNS_QTYPE_AAAA: u16 = 28;
+        const DNS_QTYPE_HTTPS: u16 = 65;
+
+        let (service, cpu, device, local, _peer, resolver) = configure_ipv4_manual_clock_service();
+        let waker = core::task::Waker::noop();
+        let mut cx = core::task::Context::from_waker(waker);
+
+        let dns_queries_since = |start: usize| -> Vec<(u16, u16, u16)> {
+            device.transmitted_frames()[start..]
+                .iter()
+                .filter_map(|frame| {
+                    let (port, id, wire) = decode_transmitted_udp_dns(frame)?;
+                    let qtype = decode_dns_query_qtype(wire)?;
+                    Some((port, id, qtype))
+                })
+                .collect()
+        };
+
+        // 1. Dual-family A + AAAA lookup.
+        {
+            let mut lookup = core::pin::pin!(service.dns_resolve("example.com", 5 * SECOND));
+            assert!(lookup.as_mut().poll(&mut cx).is_pending());
+
+            let initial = dns_queries_since(0);
+            assert_eq!(initial.len(), 2, "initial poll sends one A and one AAAA");
+            let client_port = initial[0].0;
+            assert_eq!(initial[1].0, client_port);
+            let a_id = initial
+                .iter()
+                .find(|(_, _, qtype)| *qtype == DNS_QTYPE_A)
+                .expect("initial batch contains A query")
+                .1;
+            let aaaa_id = initial
+                .iter()
+                .find(|(_, _, qtype)| *qtype == DNS_QTYPE_AAAA)
+                .expect("initial batch contains AAAA query")
+                .1;
+
+            // Unrelated device and shard wakes before NETWORK_RETRANSMIT_WAIT
+            // must not trigger any retransmission.
+            cpu.advance(50 * MILLISECOND);
+            for _ in 0..3 {
+                device.complete_on(0);
+                service.inner.state.raise_shard_progress(0);
+                assert!(lookup.as_mut().poll(&mut cx).is_pending());
+            }
+            assert_eq!(
+                dns_queries_since(0).len(),
+                2,
+                "unrelated wakes before the retransmit interval must not resend queries"
+            );
+
+            // Delivering the A answer wakes the lookup and banks A, but must
+            // not retransmit the still-pending AAAA query before the interval.
+            cpu.advance(50 * MILLISECOND);
+            let a_reply = encode_dns_address_reply_payload(
+                a_id,
+                "example.com",
+                DNS_QTYPE_A,
+                &[192, 0, 2, 99],
+            );
+            let (frame, len) =
+                ipv4_udp_frame(resolver, super::DNS_PORT, local, client_port, &a_reply);
+            device.deliver_on(0, &frame[..len]);
+            assert!(lookup.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(
+                dns_queries_since(0).len(),
+                2,
+                "banking the A answer must not retransmit AAAA early"
+            );
+
+            // One millisecond before the original 250 ms retransmit deadline:
+            // still no retransmission.
+            cpu.advance(149 * MILLISECOND);
+            device.complete_on(0);
+            assert!(lookup.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(
+                dns_queries_since(0).len(),
+                2,
+                "wakes before the original retransmit deadline must not resend"
+            );
+
+            // Reaching 250 ms from initial send fires the parked timer (proving
+            // the intermediate wakes did not push the retransmit deadline out)
+            // and retransmits only the unanswered AAAA question.
+            cpu.advance(MILLISECOND);
+            assert!(
+                service.inner.timer.fire_expired() >= 1,
+                "retransmit timer must expire at the original 250 ms deadline"
+            );
+            assert!(lookup.as_mut().poll(&mut cx).is_pending());
+            let after_retry = dns_queries_since(0);
+            assert_eq!(
+                after_retry.len(),
+                3,
+                "only the unanswered AAAA question should be retransmitted"
+            );
+            assert_eq!(after_retry[2], (client_port, aaaa_id, DNS_QTYPE_AAAA));
+
+            // Another unrelated wake before the second retransmit window does
+            // not resend again.
+            cpu.advance(100 * MILLISECOND);
+            device.complete_on(0);
+            assert!(lookup.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(dns_queries_since(0).len(), 3);
+
+            // Answering AAAA completes the lookup with both families.
+            let aaaa_bytes = Ipv6Address::new([
+                0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99,
+            ]);
+            let aaaa_reply = encode_dns_address_reply_payload(
+                aaaa_id,
+                "example.com",
+                DNS_QTYPE_AAAA,
+                &aaaa_bytes.octets(),
+            );
+            let (frame, len) =
+                ipv4_udp_frame(resolver, super::DNS_PORT, local, client_port, &aaaa_reply);
+            device.deliver_on(0, &frame[..len]);
+            let core::task::Poll::Ready(Ok(addresses)) = lookup.as_mut().poll(&mut cx) else {
+                panic!("expected lookup to complete once both answers arrive");
+            };
+            assert_eq!(addresses.len(), 2);
+            assert!(
+                addresses.contains(&NetworkIpAddress::Ipv4(crate::Ipv4Address::new([
+                    192, 0, 2, 99
+                ])))
+            );
+            assert!(addresses.contains(&NetworkIpAddress::Ipv6(aaaa_bytes)));
+        }
+
+        // 2. HTTPS (Type 65) lookup obeys the same retransmission pacing.
+        {
+            let start = device.transmitted_frames().len();
+            let mut lookup =
+                core::pin::pin!(service.dns_resolve_https("example.com", 443, 5 * SECOND));
+            assert!(lookup.as_mut().poll(&mut cx).is_pending());
+            let initial = dns_queries_since(start);
+            assert_eq!(initial.len(), 1);
+            assert_eq!(initial[0].2, DNS_QTYPE_HTTPS);
+
+            cpu.advance(100 * MILLISECOND);
+            device.complete_on(0);
+            service.inner.state.raise_shard_progress(0);
+            assert!(lookup.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(
+                dns_queries_since(start).len(),
+                1,
+                "unrelated wakes must not retransmit HTTPS query early"
+            );
+
+            cpu.advance(150 * MILLISECOND);
+            assert!(service.inner.timer.fire_expired() >= 1);
+            assert!(lookup.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(
+                dns_queries_since(start).len(),
+                2,
+                "HTTPS query should retransmit once the interval elapses"
+            );
         }
     }
 }
