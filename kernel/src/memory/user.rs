@@ -1212,13 +1212,19 @@ impl PhysFrameAllocator for UserMemoryPool {
                         )
                     })
             },
-            |range| PhysFrameAllocator::deallocate(self, range),
+            |range| {
+                // SAFETY: `range` was just reserved from `self` by
+                // `allocate_on_node` above for this free-page report visit,
+                // was never mapped or referenced, and is returned once after
+                // the visit finishes.
+                unsafe { PhysFrameAllocator::deallocate(self, range) }
+            },
             visit,
         )
         .await
     }
 
-    fn deallocate(&self, range: PhysFrameRange) {
+    unsafe fn deallocate(&self, range: PhysFrameRange) {
         if range.is_empty() {
             return;
         }
@@ -1227,7 +1233,7 @@ impl PhysFrameAllocator for UserMemoryPool {
         self.deallocate_bytes(ptr, frame_layout(range.frame_count));
     }
 
-    fn deallocate_reported(&self, range: PhysFrameRange) {
+    unsafe fn deallocate_reported(&self, range: PhysFrameRange) {
         if range.is_empty() {
             return;
         }
@@ -1237,7 +1243,8 @@ impl PhysFrameAllocator for UserMemoryPool {
         // the run lies on, the one `deallocate` returns it to.
         let node = self.locality.node_of_address(range.start.phys_addr());
         self.owning_pool(node).reported.mark(range);
-        PhysFrameAllocator::deallocate(self, range);
+        // SAFETY: forwarded from the caller's `deallocate_reported` contract.
+        unsafe { PhysFrameAllocator::deallocate(self, range) };
     }
 
     fn stats(&self, node: NodeId) -> FrameAllocStats {
@@ -1756,7 +1763,9 @@ mod tests {
         assert_eq!(range.frame_count, 64);
         assert!(PhysFrameAllocator::stats(&pool, NodeId::FIRST).free_frames() < free_before);
 
-        PhysFrameAllocator::deallocate(&pool, range);
+        // SAFETY: `range` was allocated from `&pool` above, never mapped or
+        // referenced, and is returned once here.
+        unsafe { PhysFrameAllocator::deallocate(&pool, range) };
         assert_eq!(
             PhysFrameAllocator::stats(&pool, NodeId::FIRST).free_frames(),
             free_before,
@@ -2336,7 +2345,10 @@ mod tests {
         unsafe {
             core::ptr::write_bytes(run.start.phys_addr() as *mut u8, 0xc3, run.byte_size());
         }
-        PhysFrameAllocator::deallocate_reported(&pool, run);
+        // SAFETY: `run` was allocated from `&pool` above, has no live
+        // mappings or references after the write_bytes completes, and is
+        // returned once here.
+        unsafe { PhysFrameAllocator::deallocate_reported(&pool, run) };
         let stats = PhysFrameAllocator::stats(&pool, node);
         assert_eq!(stats.free_frames(), free_before, "the run is free again");
         assert_eq!(stats.reported_frames, run.frame_count);
@@ -2462,7 +2474,9 @@ mod tests {
             "zero_first_use = false must not write to reported frames"
         );
 
-        PhysFrameAllocator::deallocate_reported(&pool, unzeroed);
+        // SAFETY: `unzeroed` was allocated from `pool` above, has no live
+        // mappings or references, and is returned once here.
+        unsafe { PhysFrameAllocator::deallocate_reported(&pool, unzeroed) };
         assert_eq!(
             PhysFrameAllocator::stats(&pool, NodeId::FIRST).reported_frames,
             run_frames
@@ -2481,6 +2495,8 @@ mod tests {
             0,
             "zero_first_use = true zeroes returned frames"
         );
-        PhysFrameAllocator::deallocate(&pool, zeroed);
+        // SAFETY: `zeroed` was allocated from `pool` above, has no live
+        // mappings or references, and is returned once here.
+        unsafe { PhysFrameAllocator::deallocate(&pool, zeroed) };
     }
 }
