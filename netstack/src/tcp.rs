@@ -27,8 +27,8 @@ use heapless::{Deque, Vec as HeapVec};
 
 use crate::delivery_rate::{AckDelivery, DeliveryRateSampler, SendSnapshot};
 use crate::{
-    AckSample, CongestionControl, CongestionEvent, IpAddress, LostPacket, PacketSent,
-    RecoveryAction, RecoveryTrigger, TcpFlags, TcpHeader, TcpHeaderOptions, TcpPacket,
+    AckSample, CongestionControl, CongestionEvent, IpAddress, LostPacket, MAX_TCP_SACK_BLOCKS,
+    PacketSent, RecoveryAction, RecoveryTrigger, TcpFlags, TcpHeader, TcpHeaderOptions, TcpPacket,
     TcpReceiveBuffer, TcpSackBlock, TcpSackBlocks, TcpTimestampOption,
 };
 
@@ -516,6 +516,17 @@ struct TcpPersistProbe {
 struct TcpOutOfOrderSegment {
     sequence: u32,
     payload: BytesMut,
+    /// Monotonic generation stamped whenever a received segment creates,
+    /// extends, bridges, or re-touches this contiguous block, so
+    /// [`TcpSocket::pending_ack_options`] can emit SACK blocks in RFC 2018 §4
+    /// most-recently-received order.
+    recency: u64,
+}
+
+#[derive(Clone, Debug)]
+struct TcpOutOfOrderStorage {
+    segments: HeapVec<TcpOutOfOrderSegment, MAX_TCP_OUT_OF_ORDER_SEGMENTS>,
+    next_recency: u64,
 }
 
 // Hot TCP sockets should pay for the state they actually touch, not for every
@@ -523,18 +534,27 @@ struct TcpOutOfOrderSegment {
 // in-flight queues lazy moved tcp_first_listen from 5.496 KiB to 344 B.
 #[derive(Clone, Debug)]
 struct TcpOutOfOrderQueue {
-    segments: Box<HeapVec<TcpOutOfOrderSegment, MAX_TCP_OUT_OF_ORDER_SEGMENTS>>,
+    storage: Box<TcpOutOfOrderStorage>,
 }
 
 impl TcpOutOfOrderQueue {
     fn new() -> Self {
         Self {
-            segments: Box::new(HeapVec::new()),
+            storage: Box::new(TcpOutOfOrderStorage {
+                segments: HeapVec::new(),
+                next_recency: 1,
+            }),
         }
     }
 
+    fn next_recency(&mut self) -> u64 {
+        let recency = self.storage.next_recency;
+        self.storage.next_recency = self.storage.next_recency.wrapping_add(1);
+        recency
+    }
+
     fn first(&self) -> Option<&TcpOutOfOrderSegment> {
-        self.segments.first()
+        self.storage.segments.first()
     }
 
     fn last(&self) -> Option<&TcpOutOfOrderSegment> {
@@ -542,23 +562,23 @@ impl TcpOutOfOrderQueue {
     }
 
     fn push(&mut self, segment: TcpOutOfOrderSegment) -> Result<(), TcpOutOfOrderSegment> {
-        self.segments.push(segment)
+        self.storage.segments.push(segment)
     }
 
     fn remove(&mut self, index: usize) -> TcpOutOfOrderSegment {
-        self.segments.remove(index)
+        self.storage.segments.remove(index)
     }
 
     fn len(&self) -> usize {
-        self.segments.len()
+        self.storage.segments.len()
     }
 
     fn swap(&mut self, left: usize, right: usize) {
-        self.segments.swap(left, right);
+        self.storage.segments.swap(left, right);
     }
 
     fn iter(&self) -> impl Iterator<Item = &TcpOutOfOrderSegment> {
-        self.segments.iter()
+        self.storage.segments.iter()
     }
 }
 
@@ -566,7 +586,13 @@ impl core::ops::Index<usize> for TcpOutOfOrderQueue {
     type Output = TcpOutOfOrderSegment;
 
     fn index(&self, index: usize) -> &Self::Output {
-        &self.segments[index]
+        &self.storage.segments[index]
+    }
+}
+
+impl core::ops::IndexMut<usize> for TcpOutOfOrderQueue {
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        &mut self.storage.segments[index]
     }
 }
 
@@ -1583,23 +1609,48 @@ where
     }
 
     pub fn pending_ack_options(&self, now_nanos: u64) -> TcpHeaderOptions {
+        let options = self.timestamped_options(now_nanos);
+        let max_blocks = options.max_sack_blocks();
         let mut blocks = TcpSackBlocks::empty();
         if self.peer_sack_permitted
+            && max_blocks != 0
             && let Some(out_of_order) = self.out_of_order.as_ref()
         {
+            // RFC 2018 §4: report the contiguous block holding the most
+            // recently received segment first, followed by the most recently
+            // reported remaining blocks, capped to what fits inside the
+            // 40-byte TCP options budget beside this ACK's other options.
+            let mut selected = [(0u64, TcpSackBlock::default()); MAX_TCP_SACK_BLOCKS];
+            let mut selected_len = 0usize;
             for segment in out_of_order.iter() {
-                if blocks
-                    .push(TcpSackBlock {
+                let candidate = (
+                    segment.recency,
+                    TcpSackBlock {
                         left_edge: segment.sequence,
                         right_edge: segment_end_from_parts(segment.sequence, segment.payload.len()),
-                    })
-                    .is_err()
-                {
-                    break;
+                    },
+                );
+                let mut pos = selected_len;
+                while pos > 0 && candidate.0 > selected[pos - 1].0 {
+                    if pos < max_blocks {
+                        selected[pos] = selected[pos - 1];
+                    }
+                    pos -= 1;
+                }
+                if pos < max_blocks {
+                    selected[pos] = candidate;
+                    if selected_len < max_blocks {
+                        selected_len += 1;
+                    }
                 }
             }
+            for &(_, block) in &selected[..selected_len] {
+                blocks
+                    .push(block)
+                    .expect("selected SACK blocks must fit in TcpSackBlocks");
+            }
         }
-        self.timestamped_options(now_nanos).with_sack_blocks(blocks)
+        options.with_sack_blocks(blocks)
     }
 
     pub const fn advertised_window(&self) -> u16 {
@@ -1955,9 +2006,10 @@ where
             return None;
         }
         let options = self.timestamped_options(now_nanos);
-        let tcp_header_len = TcpPacket::MIN_HEADER_LEN
-            .checked_add(options.encoded_len())
-            .expect("TCP options length overflowed");
+        let tcp_header_len = options
+            .encoded_len()
+            .and_then(|options_len| TcpPacket::MIN_HEADER_LEN.checked_add(options_len))
+            .expect("TCP options length exceeded 40-byte limit");
         let payload_mtu = budget.wire_segment.checked_sub(tcp_header_len)?;
         if payload_mtu == 0 {
             return None;
@@ -2081,9 +2133,11 @@ where
         let local = self.local?;
         let remote = self.remote?;
         let payload_mtu = tcp_segment_mtu.checked_sub(
-            TcpPacket::MIN_HEADER_LEN
-                .checked_add(in_flight.options.encoded_len())
-                .expect("TCP options length overflowed"),
+            in_flight
+                .options
+                .encoded_len()
+                .and_then(|options_len| TcpPacket::MIN_HEADER_LEN.checked_add(options_len))
+                .expect("TCP options length exceeded 40-byte limit"),
         )?;
         if payload_mtu == 0 && !in_flight.payload.is_empty() {
             return None;
@@ -3823,10 +3877,12 @@ where
         let end = segment_end_from_parts(sequence, payload.len());
         let mut cursor_sequence = sequence;
         let mut cursor_offset = 0;
-        let mut fragments = HeapVec::<(u32, usize, usize), MAX_TCP_OUT_OF_ORDER_SEGMENTS>::new();
+        let mut fragments =
+            HeapVec::<(u32, usize, usize), { MAX_TCP_OUT_OF_ORDER_SEGMENTS + 1 }>::new();
+        let mut overlapping_index = None;
 
         if let Some(out_of_order) = self.out_of_order.as_ref() {
-            for existing in out_of_order.iter() {
+            for (index, existing) in out_of_order.iter().enumerate() {
                 let existing_end =
                     segment_end_from_parts(existing.sequence, existing.payload.len());
                 if sequence_leq(existing_end, cursor_sequence) {
@@ -3835,6 +3891,7 @@ where
                 if sequence_leq(end, existing.sequence) {
                     break;
                 }
+                overlapping_index = Some(index);
                 if sequence_lt(cursor_sequence, existing.sequence) {
                     let fragment_len =
                         usize::try_from(existing.sequence.wrapping_sub(cursor_sequence))
@@ -3861,6 +3918,18 @@ where
                 .map_err(|_| ())?;
         }
 
+        if fragments.is_empty() {
+            // A duplicate of already-queued out-of-order data still triggers
+            // an ACK whose first SACK block must name the contiguous block
+            // containing the segment (RFC 2018 §4).
+            if let Some(index) = overlapping_index {
+                let out_of_order = self.out_of_order_mut();
+                let recency = out_of_order.next_recency();
+                out_of_order[index].recency = recency;
+            }
+            return Ok(());
+        }
+
         for (fragment_sequence, start, end) in fragments {
             self.insert_out_of_order_fragment(fragment_sequence, payload.slice(start..end))?;
         }
@@ -3871,37 +3940,83 @@ where
         if payload.is_empty() {
             return Ok(());
         }
-        // Take the bytes out of the frame they arrived in, exactly as
-        // `push_receive_segment_owned` does on the contiguous path:
-        // `try_into_mut` keeps a buffer this socket already owns, and a
-        // slice of a driver frame — which is what every fragment here is
-        // — is copied instead of parking the driver's receive buffer for
-        // as long as the hole lasts.
-        let payload = payload
-            .try_into_mut()
-            .unwrap_or_else(|shared| BytesMut::from(shared.as_ref()));
-        let segment = TcpOutOfOrderSegment { sequence, payload };
-        let len = segment.payload.len();
-        self.out_of_order_mut().push(segment).map_err(|_| ())?;
+        let len = payload.len();
+        let end = segment_end_from_parts(sequence, len);
+        let out_of_order = self.out_of_order_mut();
+
+        let insert_index = out_of_order
+            .iter()
+            .position(|existing| sequence_lt(sequence, existing.sequence))
+            .unwrap_or(out_of_order.len());
+
+        let touches_left = insert_index != 0
+            && segment_end_from_parts(
+                out_of_order[insert_index - 1].sequence,
+                out_of_order[insert_index - 1].payload.len(),
+            ) == sequence;
+        let touches_right =
+            insert_index < out_of_order.len() && out_of_order[insert_index].sequence == end;
+
+        match (touches_left, touches_right) {
+            (true, true) => {
+                let right = out_of_order.remove(insert_index);
+                let recency = out_of_order.next_recency();
+                let left = &mut out_of_order[insert_index - 1];
+                left.payload.reserve(len + right.payload.len());
+                left.payload.extend_from_slice(payload.as_ref());
+                left.payload.extend_from_slice(right.payload.as_ref());
+                left.recency = recency;
+            }
+            (true, false) => {
+                let recency = out_of_order.next_recency();
+                let left = &mut out_of_order[insert_index - 1];
+                left.payload.extend_from_slice(payload.as_ref());
+                left.recency = recency;
+            }
+            (false, true) => {
+                let recency = out_of_order.next_recency();
+                let right = &mut out_of_order[insert_index];
+                let mut merged = BytesMut::with_capacity(len + right.payload.len());
+                merged.extend_from_slice(payload.as_ref());
+                merged.extend_from_slice(right.payload.as_ref());
+                right.sequence = sequence;
+                right.payload = merged;
+                right.recency = recency;
+            }
+            (false, false) => {
+                if out_of_order.len() == MAX_TCP_OUT_OF_ORDER_SEGMENTS {
+                    return Err(());
+                }
+                // Take the bytes out of the frame they arrived in, exactly as
+                // `push_receive_segment_owned` does on the contiguous path:
+                // `try_into_mut` keeps a buffer this socket already owns, and a
+                // slice of a driver frame — which is what every fragment here is
+                // — is copied instead of parking the driver's receive buffer for
+                // as long as the hole lasts.
+                let payload = payload
+                    .try_into_mut()
+                    .unwrap_or_else(|shared| BytesMut::from(shared.as_ref()));
+                let recency = out_of_order.next_recency();
+                let segment = TcpOutOfOrderSegment {
+                    sequence,
+                    payload,
+                    recency,
+                };
+                out_of_order
+                    .push(segment)
+                    .unwrap_or_else(|_| panic!("TCP out-of-order queue overflowed after check"));
+                let mut index = out_of_order.len() - 1;
+                while index > insert_index {
+                    out_of_order.swap(index, index - 1);
+                    index -= 1;
+                }
+            }
+        }
+
         self.out_of_order_queued_bytes = self
             .out_of_order_queued_bytes
             .checked_add(len)
             .expect("TCP out-of-order byte count overflowed");
-
-        let out_of_order = self
-            .out_of_order
-            .as_mut()
-            .expect("TCP out-of-order queue was not materialized after insert");
-        let mut index = out_of_order.len() - 1;
-        while index != 0
-            && sequence_lt(
-                out_of_order[index].sequence,
-                out_of_order[index - 1].sequence,
-            )
-        {
-            out_of_order.swap(index, index - 1);
-            index -= 1;
-        }
         Ok(())
     }
 
@@ -4272,7 +4387,7 @@ mod tests {
     use super::*;
     use crate::{
         BbrV3, CongestionWindow, Ipv4Address, NewReno, PacingRate, TcpOptions, TcpSackBlock,
-        TcpSackBlocks,
+        TcpSackBlocks, TransportChecksum,
     };
 
     /// Test fixture that derives the owning `Bytes` payload from a
@@ -8700,6 +8815,424 @@ mod tests {
                 value: timestamp_value(TCP_INITIAL_RTO_NANOS + 2_000_000),
                 echo_reply: 9,
             })
+        );
+    }
+
+    fn established_sack_socket(with_timestamp: bool) -> TcpSocket<BbrV3> {
+        let mut socket = TcpSocket::connect(endpoint(49152), peer(80), 7, BbrV3::new(1460));
+        socket.mark_syn_queued(0);
+        let raw_options: &[u8] = if with_timestamp {
+            &[4, 2, 8, 10, 0, 0, 0, 9, 0, 0, 0, 0]
+        } else {
+            &[4, 2, 0, 0]
+        };
+        let _ = deliver_segment(
+            &mut socket,
+            TcpPacket {
+                source_port: 80,
+                destination_port: 49152,
+                sequence: 100,
+                acknowledgement: 8,
+                flags: TcpFlags::SYN.union(TcpFlags::ACK),
+                window_size: u16::MAX,
+                options: TcpOptions::parse(raw_options).expect("SYN-ACK options should parse"),
+                payload: &[],
+            },
+            TCP_INITIAL_RTO_NANOS,
+        );
+        socket.mark_ack_queued();
+        socket
+    }
+
+    #[test]
+    fn out_of_order_contiguous_segments_coalesce_into_one_sack_block_with_timestamps() {
+        let mut socket = established_sack_socket(true);
+
+        // One missing segment [101..104] followed by four contiguous segments
+        // [104..107], [107..110], [110..113], [113..116].
+        for (index, (sequence, payload)) in [
+            (104, b"def".as_slice()),
+            (107, b"ghi".as_slice()),
+            (110, b"jkl".as_slice()),
+            (113, b"mno".as_slice()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let _ = deliver_segment(
+                &mut socket,
+                TcpPacket {
+                    source_port: 80,
+                    destination_port: 49152,
+                    sequence,
+                    acknowledgement: 8,
+                    flags: TcpFlags::ACK,
+                    window_size: u16::MAX,
+                    options: TcpOptions::empty(),
+                    payload,
+                },
+                TCP_INITIAL_RTO_NANOS + 1 + index as u64,
+            );
+        }
+
+        let diagnostics = socket.receive_diagnostics();
+        assert_eq!(diagnostics.out_of_order_segments, 1);
+        assert_eq!(diagnostics.out_of_order_queued_bytes, 12);
+
+        let ack_header = socket.pending_ack().expect("duplicate ACK should be owed");
+        let ack_options = socket.pending_ack_options(TCP_INITIAL_RTO_NANOS + 2_000_000);
+        assert_eq!(
+            ack_options.sack_blocks().as_slice(),
+            &[TcpSackBlock {
+                left_edge: 104,
+                right_edge: 116,
+            }]
+        );
+        assert!(ack_options.timestamp().is_some());
+
+        let mut encoded = [0u8; 64];
+        let encoded_len = TcpPacket::encode_with_options(
+            &mut encoded,
+            endpoint(49152).address,
+            peer(80).address,
+            ack_header,
+            ack_options,
+            &[],
+            TransportChecksum::Software,
+        )
+        .expect("ACK with timestamp and coalesced SACK block must encode");
+        assert!(encoded_len <= TcpPacket::MAX_HEADER_LEN);
+        let parsed = TcpPacket::parse(&encoded[..encoded_len]).expect("ACK must parse");
+        assert_eq!(
+            parsed.options.sack_blocks().as_slice(),
+            &[TcpSackBlock {
+                left_edge: 104,
+                right_edge: 116,
+            }]
+        );
+        assert!(parsed.options.timestamp().is_some());
+
+        // Fill the hole and verify all coalesced bytes drain in exact order.
+        let _ = deliver_segment(
+            &mut socket,
+            TcpPacket {
+                source_port: 80,
+                destination_port: 49152,
+                sequence: 101,
+                acknowledgement: 8,
+                flags: TcpFlags::ACK,
+                window_size: u16::MAX,
+                options: TcpOptions::empty(),
+                payload: b"abc",
+            },
+            TCP_INITIAL_RTO_NANOS + 3_000_000,
+        );
+        assert_eq!(socket.receive_diagnostics().out_of_order_segments, 0);
+        assert_eq!(
+            socket
+                .receive(32, TCP_INITIAL_RTO_NANOS + 4_000_000)
+                .as_deref(),
+            Some(b"abcdefghijklmno".as_slice())
+        );
+    }
+
+    #[test]
+    fn out_of_order_prepend_bridge_and_overlap_coalesce_cleanly() {
+        let mut socket = established_sack_socket(false);
+
+        // Arrive out of order: tail [110..113], head [104..107], overlapping bridge [106..111].
+        for (index, (sequence, payload)) in [
+            (110, b"jkl".as_slice()),
+            (104, b"def".as_slice()),
+            (106, b"fghij".as_slice()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let _ = deliver_segment(
+                &mut socket,
+                TcpPacket {
+                    source_port: 80,
+                    destination_port: 49152,
+                    sequence,
+                    acknowledgement: 8,
+                    flags: TcpFlags::ACK,
+                    window_size: u16::MAX,
+                    options: TcpOptions::empty(),
+                    payload,
+                },
+                TCP_INITIAL_RTO_NANOS + 1 + index as u64,
+            );
+        }
+
+        let diagnostics = socket.receive_diagnostics();
+        assert_eq!(diagnostics.out_of_order_segments, 1);
+        assert_eq!(diagnostics.out_of_order_queued_bytes, 9);
+        assert_eq!(
+            socket
+                .pending_ack_options(TCP_INITIAL_RTO_NANOS + 10)
+                .sack_blocks()
+                .as_slice(),
+            &[TcpSackBlock {
+                left_edge: 104,
+                right_edge: 113,
+            }]
+        );
+
+        // Prepend immediately before [104..113] -> [102..113].
+        let _ = deliver_segment(
+            &mut socket,
+            TcpPacket {
+                source_port: 80,
+                destination_port: 49152,
+                sequence: 102,
+                acknowledgement: 8,
+                flags: TcpFlags::ACK,
+                window_size: u16::MAX,
+                options: TcpOptions::empty(),
+                payload: b"bc",
+            },
+            TCP_INITIAL_RTO_NANOS + 11,
+        );
+        assert_eq!(socket.receive_diagnostics().out_of_order_segments, 1);
+        assert_eq!(socket.receive_diagnostics().out_of_order_queued_bytes, 11);
+
+        // Fill the single missing byte [101..102].
+        let _ = deliver_segment(
+            &mut socket,
+            TcpPacket {
+                source_port: 80,
+                destination_port: 49152,
+                sequence: 101,
+                acknowledgement: 8,
+                flags: TcpFlags::ACK,
+                window_size: u16::MAX,
+                options: TcpOptions::empty(),
+                payload: b"a",
+            },
+            TCP_INITIAL_RTO_NANOS + 12,
+        );
+        assert_eq!(
+            socket.receive(32, TCP_INITIAL_RTO_NANOS + 13).as_deref(),
+            Some(b"abcdefghijkl".as_slice())
+        );
+    }
+
+    #[test]
+    fn pending_ack_options_cap_sack_blocks_with_timestamps_and_order_mru_first() {
+        let mut socket = established_sack_socket(true);
+
+        // Four separate holes arriving out of sequence order:
+        // [122..125], [104..107], [116..119], [110..113].
+        for (index, (sequence, payload)) in [
+            (122, b"444".as_slice()),
+            (104, b"111".as_slice()),
+            (116, b"333".as_slice()),
+            (110, b"222".as_slice()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let _ = deliver_segment(
+                &mut socket,
+                TcpPacket {
+                    source_port: 80,
+                    destination_port: 49152,
+                    sequence,
+                    acknowledgement: 8,
+                    flags: TcpFlags::ACK,
+                    window_size: u16::MAX,
+                    options: TcpOptions::empty(),
+                    payload,
+                },
+                TCP_INITIAL_RTO_NANOS + 1 + index as u64,
+            );
+        }
+
+        // With timestamps negotiated, at most 3 SACK blocks fit, in MRU order.
+        let ack_header = socket.pending_ack().expect("duplicate ACK should be owed");
+        let ack_options = socket.pending_ack_options(TCP_INITIAL_RTO_NANOS + 2_000_000);
+        assert_eq!(
+            ack_options.sack_blocks().as_slice(),
+            &[
+                TcpSackBlock {
+                    left_edge: 110,
+                    right_edge: 113,
+                },
+                TcpSackBlock {
+                    left_edge: 116,
+                    right_edge: 119,
+                },
+                TcpSackBlock {
+                    left_edge: 104,
+                    right_edge: 107,
+                },
+            ]
+        );
+        assert!(ack_options.timestamp().is_some());
+
+        let mut encoded = [0u8; 64];
+        let encoded_len = TcpPacket::encode_with_options(
+            &mut encoded,
+            endpoint(49152).address,
+            peer(80).address,
+            ack_header,
+            ack_options,
+            &[],
+            TransportChecksum::Software,
+        )
+        .expect("three-block SACK ACK with timestamp must encode");
+        assert!(encoded_len <= TcpPacket::MAX_HEADER_LEN);
+        assert_ne!(encoded[12] >> 4, 0);
+        let parsed = TcpPacket::parse(&encoded[..encoded_len]).expect("ACK must parse");
+        assert_eq!(
+            parsed.options.sack_blocks().as_slice(),
+            ack_options.sack_blocks().as_slice()
+        );
+
+        // Extending the oldest block [122..125] with [125..128] promotes it to first.
+        let _ = deliver_segment(
+            &mut socket,
+            TcpPacket {
+                source_port: 80,
+                destination_port: 49152,
+                sequence: 125,
+                acknowledgement: 8,
+                flags: TcpFlags::ACK,
+                window_size: u16::MAX,
+                options: TcpOptions::empty(),
+                payload: b"555",
+            },
+            TCP_INITIAL_RTO_NANOS + 3_000_000,
+        );
+        assert_eq!(
+            socket
+                .pending_ack_options(TCP_INITIAL_RTO_NANOS + 3_000_000)
+                .sack_blocks()
+                .as_slice(),
+            &[
+                TcpSackBlock {
+                    left_edge: 122,
+                    right_edge: 128,
+                },
+                TcpSackBlock {
+                    left_edge: 110,
+                    right_edge: 113,
+                },
+                TcpSackBlock {
+                    left_edge: 116,
+                    right_edge: 119,
+                },
+            ]
+        );
+
+        // A duplicate segment inside an existing block [104..107] also promotes it to first.
+        let _ = deliver_segment(
+            &mut socket,
+            TcpPacket {
+                source_port: 80,
+                destination_port: 49152,
+                sequence: 104,
+                acknowledgement: 8,
+                flags: TcpFlags::ACK,
+                window_size: u16::MAX,
+                options: TcpOptions::empty(),
+                payload: b"111",
+            },
+            TCP_INITIAL_RTO_NANOS + 4_000_000,
+        );
+        assert_eq!(
+            socket
+                .pending_ack_options(TCP_INITIAL_RTO_NANOS + 4_000_000)
+                .sack_blocks()
+                .as_slice(),
+            &[
+                TcpSackBlock {
+                    left_edge: 104,
+                    right_edge: 107,
+                },
+                TcpSackBlock {
+                    left_edge: 122,
+                    right_edge: 128,
+                },
+                TcpSackBlock {
+                    left_edge: 110,
+                    right_edge: 113,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn pending_ack_options_without_timestamps_emit_four_sack_blocks_mru_first() {
+        let mut socket = established_sack_socket(false);
+
+        for (index, (sequence, payload)) in [
+            (104, b"111".as_slice()),
+            (116, b"333".as_slice()),
+            (110, b"222".as_slice()),
+            (122, b"444".as_slice()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let _ = deliver_segment(
+                &mut socket,
+                TcpPacket {
+                    source_port: 80,
+                    destination_port: 49152,
+                    sequence,
+                    acknowledgement: 8,
+                    flags: TcpFlags::ACK,
+                    window_size: u16::MAX,
+                    options: TcpOptions::empty(),
+                    payload,
+                },
+                TCP_INITIAL_RTO_NANOS + 1 + index as u64,
+            );
+        }
+
+        let ack_header = socket.pending_ack().expect("duplicate ACK should be owed");
+        let ack_options = socket.pending_ack_options(TCP_INITIAL_RTO_NANOS + 2_000_000);
+        assert_eq!(ack_options.timestamp(), None);
+        assert_eq!(
+            ack_options.sack_blocks().as_slice(),
+            &[
+                TcpSackBlock {
+                    left_edge: 122,
+                    right_edge: 125,
+                },
+                TcpSackBlock {
+                    left_edge: 110,
+                    right_edge: 113,
+                },
+                TcpSackBlock {
+                    left_edge: 116,
+                    right_edge: 119,
+                },
+                TcpSackBlock {
+                    left_edge: 104,
+                    right_edge: 107,
+                },
+            ]
+        );
+
+        let mut encoded = [0u8; 64];
+        let encoded_len = TcpPacket::encode_with_options(
+            &mut encoded,
+            endpoint(49152).address,
+            peer(80).address,
+            ack_header,
+            ack_options,
+            &[],
+            TransportChecksum::Software,
+        )
+        .expect("four-block SACK ACK without timestamps must encode");
+        assert!(encoded_len <= TcpPacket::MAX_HEADER_LEN);
+        let parsed = TcpPacket::parse(&encoded[..encoded_len]).expect("ACK must parse");
+        assert_eq!(
+            parsed.options.sack_blocks().as_slice(),
+            ack_options.sack_blocks().as_slice()
         );
     }
 

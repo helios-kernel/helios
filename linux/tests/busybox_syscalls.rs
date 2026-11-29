@@ -8,6 +8,10 @@
 //! echo sockets.
 
 use bytes::Bytes;
+
+helios_hal::critical_section::set_local_interrupt_mask_impl!(
+    helios_hal::critical_section::NoopInterruptMask
+);
 use core::num::NonZeroU32;
 use core::ops::ControlFlow;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};

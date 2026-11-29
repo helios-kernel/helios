@@ -1,5 +1,9 @@
 #![cfg(feature = "runtime")]
 
+helios_hal::critical_section::set_local_interrupt_mask_impl!(
+    helios_hal::critical_section::NoopInterruptMask
+);
+
 use core::future::Future;
 use core::ops::ControlFlow;
 use core::task::{Context, Poll, Waker};
