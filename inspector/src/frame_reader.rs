@@ -5,6 +5,7 @@ use futures_io::{AsyncRead, AsyncWrite};
 use futures_lite::future;
 use helios_wit_rpc::{Endpoint, PeerHandle};
 
+use crate::ready::ConsoleEcho;
 use crate::runtime;
 
 /// Owns the WIT-RPC connection driver independently of any RPC future. Dropping
@@ -14,6 +15,7 @@ use crate::runtime;
 pub(crate) struct FrameReader {
     stop: async_channel::Sender<()>,
     thread: Option<JoinHandle<()>>,
+    _console: ConsoleEcho,
 }
 
 impl FrameReader {
@@ -23,8 +25,10 @@ impl FrameReader {
         W: AsyncWrite + Send + Unpin + 'static,
     {
         let (stop, stopped) = async_channel::bounded::<()>(1);
+        let (console, console_sink) = ConsoleEcho::remote_serial();
         let endpoint = Endpoint::new(read, write, ());
         let handle = endpoint.handle();
+        handle.set_remote_serial_sink(console_sink);
         let thread = std::thread::Builder::new()
             .name("rpc-frame-reader".to_owned())
             .spawn(move || {
@@ -45,6 +49,7 @@ impl FrameReader {
             Self {
                 stop,
                 thread: Some(thread),
+                _console: console,
             },
         ))
     }
@@ -110,5 +115,27 @@ mod tests {
         );
         guest_thread.join().expect("guest thread");
         drop(reader);
+    }
+
+    #[test]
+    fn frame_reader_drops_cleanly_while_cloned_peer_handle_outlives_it() {
+        let (host, mut guest) = UnixStream::pair().expect("create socket pair");
+        let (handle, reader) = FrameReader::start(
+            Async::new(host.try_clone().expect("clone read half")).expect("register read half"),
+            Async::new(host).expect("register write half"),
+        )
+        .expect("start reader");
+
+        let surviving_handle = handle.clone();
+        guest
+            .write_all(b"INFO [helios_kernel] stray console line\n")
+            .expect("write stray console line");
+        drop(guest);
+
+        // Dropping the reader must join both the frame-reader thread and its
+        // console-echo thread even though `surviving_handle` still holds a
+        // reference to `MuxShared` (and therefore its cloned `ConsoleLineSink`).
+        drop(reader);
+        drop(surviving_handle);
     }
 }

@@ -658,6 +658,19 @@ pub enum AudioError {
     /// driver issues, which is a device fault rather than a refusal.
     #[error("the audio device answered with the unexpected code {code:#x}")]
     UnexpectedResponse { code: u32 },
+    /// The device wrote fewer bytes than a reply requires.
+    #[error(
+        "the audio device returned a short {reply} reply: expected {expected} bytes, got {actual}"
+    )]
+    ShortReply {
+        reply: &'static str,
+        expected: usize,
+        actual: usize,
+    },
+    /// The device wrote an event whose length does not match the wire
+    /// format.
+    #[error("the audio device returned a {actual}-byte event; expected {expected} bytes")]
+    MalformedEvent { expected: usize, actual: u32 },
     /// The transport underneath the device failed.
     #[error("audio transport: {0}")]
     Transport(#[from] IoError),
@@ -752,6 +765,12 @@ pub trait PlaybackDevice: Send + Sync + 'static {
     /// A device that reports has to be read: its event ring is its whole
     /// buffer pool, and a ring nobody drains stops the device announcing
     /// anything at all. One reader per device.
+    ///
+    /// A decode fault on one event ([`AudioError::UnexpectedResponse`] or
+    /// [`AudioError::MalformedEvent`]) leaves the ring moving — its slot
+    /// has already been returned to the device — so the reader may report
+    /// the fault and keep calling. Any other error means the ring itself
+    /// faulted and did not return its slot.
     fn next_event(&self) -> impl Future<Output = AudioResult<AudioEvent>> + Send + '_;
 }
 

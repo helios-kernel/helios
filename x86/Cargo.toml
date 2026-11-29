@@ -16,6 +16,7 @@ helios-acpi.workspace = true
 helios-artifact.workspace = true
 bitflags = "2.11.0"
 critical-section = { version = "1.2.0", features = ["restore-state-usize"] }
+crossbeam-utils.workspace = true
 helios-firmware = { workspace = true, features = ["acpi"] }
 helios-hal.workspace = true
 i6300esb.workspace = true

@@ -19,27 +19,33 @@
 
 use core::future::Future;
 use core::pin::{Pin, pin};
+use core::sync::atomic::{AtomicUsize, Ordering};
+use core::task::{Context, Poll, Waker};
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use futures_lite::future::{block_on, poll_once};
+use spin::Mutex;
 
 use helios_hal::audio::{
     AudioError, AudioEvent, ChannelPosition, JackId, PcmParams, PlaybackDevice, SampleFormat,
-    SampleFormats, SampleRate, SampleRates, StreamDirection, StreamId,
+    SampleFormats, SampleRate, SampleRates, StreamDirection, StreamId, XferStatus,
 };
 use helios_hal::io::IoError;
 
 use super::{
-    CHMAP_INFO_BYTES, EVENT_BYTES, EVT_PCM_PERIOD_ELAPSED, EVT_PCM_XRUN, HEADER_BYTES,
-    JACK_INFO_BYTES, PCM_HEADER_BYTES, PCM_INFO_BYTES, R_PCM_PREPARE, R_PCM_RELEASE,
-    R_PCM_SET_PARAMS, R_PCM_START, R_PCM_STOP, S_IO_ERR, S_NOT_SUPP, S_OK, SoundTopology,
-    VirtioSndDevice, XFER_STATUS_BYTES, decode_channel_maps, decode_event, decode_jacks,
-    decode_streams,
+    CHMAP_INFO_BYTES, CONTROL_QUEUE_INDEX, EVENT_BYTES, EVT_JACK_CONNECTED, EVT_PCM_PERIOD_ELAPSED,
+    EVT_PCM_XRUN, HEADER_BYTES, JACK_INFO_BYTES, PCM_HEADER_BYTES, PCM_INFO_BYTES, R_PCM_PREPARE,
+    R_PCM_RELEASE, R_PCM_SET_PARAMS, R_PCM_START, R_PCM_STOP, S_IO_ERR, S_NOT_SUPP, S_OK,
+    SoundTopology, VirtioSndDevice, XFER_STATUS_BYTES, decode_channel_maps, decode_event,
+    decode_jacks, decode_streams, read_topology,
 };
 use crate::features::RenegotiateError;
 use crate::resume::{DeviceReset, QuiesceError, ReinitError};
 use crate::testing::{FakeTransport, FakeTransportConfig};
-use crate::transport::{DeviceType, VirtioFeatures, VirtioTransport};
+use crate::transport::{
+    DeviceStatus, DeviceType, InterruptStatus, VirtioFeatures, VirtioTransport,
+};
 
 /// `VIRTIO_SND_PCM_FMT_*` wire numbers QEMU's device offers.
 const FMT_S16: u32 = 5;
@@ -901,7 +907,10 @@ fn an_event_round_trips_through_its_wire_bytes() {
     );
     assert_eq!(
         decode_event(&bytes, 4),
-        Err(AudioError::Transport(IoError::DeviceFault)),
+        Err(AudioError::MalformedEvent {
+            expected: EVENT_BYTES,
+            actual: 4,
+        }),
         "a partial event is a device that disagrees with its own ring"
     );
     bytes[0..4].copy_from_slice(&0x4321_u32.to_le_bytes());
@@ -1270,4 +1279,653 @@ fn a_failed_reinitialization_fails_the_commands_that_follow() {
         block_on(poll_once(device.prepare(STREAM))),
         Some(Err(AudioError::Transport(IoError::DeviceFault)))
     );
+}
+
+struct CountingWaker {
+    wakes: AtomicUsize,
+}
+
+impl CountingWaker {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            wakes: AtomicUsize::new(0),
+        })
+    }
+
+    fn count(&self) -> usize {
+        self.wakes.load(Ordering::Acquire)
+    }
+}
+
+impl std::task::Wake for CountingWaker {
+    fn wake(self: Arc<Self>) {
+        self.wakes.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.wakes.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+fn poll_with_waker<Output>(
+    future: Pin<&mut impl Future<Output = Output>>,
+    waker: &Waker,
+) -> Poll<Output> {
+    let mut cx = Context::from_waker(waker);
+    future.poll(&mut cx)
+}
+
+/// When the event reader acknowledges a pending interrupt before parking,
+/// a used-buffer or configuration-change cause raised for a control or
+/// transmit completion is cleared from the transport. Completion waiters
+/// must be woken so none of them parks on a cause the reader consumed.
+#[test]
+fn event_reader_acknowledgement_wakes_parked_control_and_tx_waiters() {
+    let device = device();
+    let (_, outcome) = round_trip(&device, pin!(device.set_params(STREAM, params())), S_OK);
+    assert_eq!(outcome, Ok(()));
+    let period = alloc::vec![0x5a_u8; params().period_bytes as usize];
+
+    let control_counter = CountingWaker::new();
+    let control_waker = Waker::from(control_counter.clone());
+    let mut control = pin!(device.prepare(STREAM));
+    let control_token = device
+        .control
+        .try_lock()
+        .expect("a parked driver does not hold the control queue lock")
+        .next_free_descriptor();
+    assert!(poll_with_waker(control.as_mut(), &control_waker).is_pending());
+
+    let tx_counter = CountingWaker::new();
+    let tx_waker = Waker::from(tx_counter.clone());
+    let mut tx = pin!(device.write(STREAM, &period));
+    let tx_token = device
+        .tx
+        .try_lock()
+        .expect("a parked driver does not hold the transmit queue lock")
+        .next_free_descriptor();
+    assert!(poll_with_waker(tx.as_mut(), &tx_waker).is_pending());
+
+    // Parking the event reader with no pending interrupt must not spuriously
+    // wake completion waiters.
+    assert!(block_on(poll_once(pin!(device.next_event()))).is_none());
+    assert_eq!(control_counter.count(), 0);
+    assert_eq!(tx_counter.count(), 0);
+
+    // Complete both rings and raise a used-buffer interrupt without calling
+    // `handle_interrupt`, simulating a level-triggered line cleared by
+    // `next_event` before the IRQ handler runs.
+    {
+        let queue = device
+            .control
+            .try_lock()
+            .expect("a parked driver does not hold the control queue lock");
+        let written = queue.device_respond(control_token, &S_OK.to_le_bytes());
+        queue.device_complete(control_token, written);
+    }
+    {
+        let mut status = [0_u8; XFER_STATUS_BYTES];
+        status[0..4].copy_from_slice(&S_OK.to_le_bytes());
+        status[4..8].copy_from_slice(&512_u32.to_le_bytes());
+        let queue = device
+            .tx
+            .try_lock()
+            .expect("a parked driver does not hold the transmit queue lock");
+        let written = queue.device_respond(tx_token, &status);
+        queue.device_complete(tx_token, written);
+    }
+    device.transport.raise_interrupt(1);
+
+    // The event ring is empty, so `next_event` acknowledges the interrupt,
+    // wakes completion waiters, and parks without waking itself.
+    assert!(block_on(poll_once(pin!(device.next_event()))).is_none());
+    assert!(
+        !device.transport.ack_interrupt().is_pending(),
+        "the event reader cleared the pending interrupt"
+    );
+    assert!(
+        control_counter.count() > 0,
+        "the control waiter was woken when the event reader cleared the interrupt"
+    );
+    assert!(
+        tx_counter.count() > 0,
+        "the transmit waiter was woken when the event reader cleared the interrupt"
+    );
+    assert_eq!(
+        poll_with_waker(control.as_mut(), &control_waker),
+        Poll::Ready(Ok(()))
+    );
+    assert_eq!(
+        poll_with_waker(tx.as_mut(), &tx_waker),
+        Poll::Ready(Ok(XferStatus { latency_bytes: 512 }))
+    );
+
+    // A configuration-change cause cleared on the event reader's path also
+    // wakes completion waiters.
+    let cfg_counter = CountingWaker::new();
+    let cfg_waker = Waker::from(cfg_counter.clone());
+    let mut start = pin!(device.start(STREAM));
+    let start_token = device
+        .control
+        .try_lock()
+        .expect("a parked driver does not hold the control queue lock")
+        .next_free_descriptor();
+    assert!(poll_with_waker(start.as_mut(), &cfg_waker).is_pending());
+    {
+        let queue = device
+            .control
+            .try_lock()
+            .expect("a parked driver does not hold the control queue lock");
+        let written = queue.device_respond(start_token, &S_OK.to_le_bytes());
+        queue.device_complete(start_token, written);
+    }
+    device.transport.raise_interrupt(2);
+
+    assert!(block_on(poll_once(pin!(device.next_event()))).is_none());
+    assert!(cfg_counter.count() > 0);
+    assert_eq!(
+        poll_with_waker(start.as_mut(), &cfg_waker),
+        Poll::Ready(Ok(()))
+    );
+}
+
+/// An event with an unknown code or a wrong used length fails with a
+/// typed decode error after reposting its slot, so subsequent valid
+/// events on the same slots still arrive. A ring fault that does not
+/// repost its slot reports a transport fault instead.
+#[test]
+fn undecodable_events_repost_their_slots_and_following_valid_events_still_arrive() {
+    let device = device();
+
+    report(&device, 0, 0x9999, 0);
+    {
+        let state = device
+            .events
+            .try_lock()
+            .expect("a parked driver does not hold the event queue lock");
+        state.queue.device_complete(1, 4);
+    }
+    device.handle_interrupt();
+
+    assert_eq!(
+        block_on(poll_once(pin!(device.next_event()))),
+        Some(Err(AudioError::UnexpectedResponse { code: 0x9999 }))
+    );
+    assert_eq!(
+        block_on(poll_once(pin!(device.next_event()))),
+        Some(Err(AudioError::MalformedEvent {
+            expected: EVENT_BYTES,
+            actual: 4,
+        }))
+    );
+
+    // Both slots 0 and 1 were reposted, so reusing them delivers valid events.
+    report(&device, 0, EVT_PCM_XRUN, STREAM.index());
+    report(&device, 1, EVT_JACK_CONNECTED, 0);
+    assert_eq!(
+        block_on(poll_once(pin!(device.next_event()))),
+        Some(Ok(AudioEvent::Underrun(STREAM)))
+    );
+    assert_eq!(
+        block_on(poll_once(pin!(device.next_event()))),
+        Some(Ok(AudioEvent::JackConnected(JackId::new(0))))
+    );
+
+    // An out-of-range descriptor id faults the ring without reposting.
+    {
+        let state = device
+            .events
+            .try_lock()
+            .expect("a parked driver does not hold the event queue lock");
+        state.queue.device_complete(99, EVENT_BYTES as u32);
+    }
+    device.handle_interrupt();
+    assert_eq!(
+        block_on(poll_once(pin!(device.next_event()))),
+        Some(Err(AudioError::Transport(IoError::DeviceFault)))
+    );
+}
+
+/// Runtime `JACK_INFO` and `CHMAP_INFO` queries reject replies shorter
+/// than the header plus every requested entry instead of decoding
+/// zero-filled buffer bytes, while still surfacing status errors.
+#[test]
+fn short_runtime_info_replies_are_refused_with_reply_name() {
+    let device = device();
+
+    // Header-only `S_OK` reply to `jacks()`: missing the jack entry.
+    let mut jacks = pin!(device.jacks());
+    let token = pending_control(&device, jacks.as_mut());
+    answer_control(&device, token, &S_OK.to_le_bytes());
+    assert_eq!(
+        block_on(poll_once(jacks)),
+        Some(Err(AudioError::ShortReply {
+            reply: "JACK_INFO",
+            expected: HEADER_BYTES + JACK_INFO_BYTES,
+            actual: HEADER_BYTES,
+        }))
+    );
+
+    // Truncated header to `jacks()`.
+    let mut jacks = pin!(device.jacks());
+    let token = pending_control(&device, jacks.as_mut());
+    answer_control(&device, token, &[0x00, 0x80]);
+    assert_eq!(
+        block_on(poll_once(jacks)),
+        Some(Err(AudioError::ShortReply {
+            reply: "JACK_INFO",
+            expected: HEADER_BYTES + JACK_INFO_BYTES,
+            actual: 2,
+        }))
+    );
+
+    // Status error is reported as the status error, not a short reply.
+    let mut jacks = pin!(device.jacks());
+    let token = pending_control(&device, jacks.as_mut());
+    answer_control(&device, token, &S_NOT_SUPP.to_le_bytes());
+    assert_eq!(
+        block_on(poll_once(jacks)),
+        Some(Err(AudioError::NotSupported))
+    );
+
+    // Full `JACK_INFO` reply succeeds.
+    let mut jacks = pin!(device.jacks());
+    let token = pending_control(&device, jacks.as_mut());
+    answer_control(
+        &device,
+        token,
+        &info_reply(S_OK, &[jack_info(false, 0x0141_0110, true)]),
+    );
+    let list = block_on(poll_once(jacks))
+        .expect("answered query resolves")
+        .expect("complete JACK_INFO decodes");
+    assert_eq!(list.len(), 1);
+    assert!(!list[0].connected);
+    assert!(list[0].remappable);
+
+    // Header-only `S_OK` reply to `channel_maps()`: missing the map entry.
+    let mut chmaps = pin!(device.channel_maps());
+    let token = pending_control(&device, chmaps.as_mut());
+    answer_control(&device, token, &S_OK.to_le_bytes());
+    assert_eq!(
+        block_on(poll_once(chmaps)),
+        Some(Err(AudioError::ShortReply {
+            reply: "CHMAP_INFO",
+            expected: HEADER_BYTES + CHMAP_INFO_BYTES,
+            actual: HEADER_BYTES,
+        }))
+    );
+
+    // Full `CHMAP_INFO` reply succeeds.
+    let mut chmaps = pin!(device.channel_maps());
+    let token = pending_control(&device, chmaps.as_mut());
+    answer_control(
+        &device,
+        token,
+        &info_reply(S_OK, &[chmap_info(0, &[CHMAP_FL, CHMAP_FR])]),
+    );
+    let maps = block_on(poll_once(chmaps))
+        .expect("answered query resolves")
+        .expect("complete CHMAP_INFO decodes");
+    assert_eq!(maps.len(), 1);
+    assert_eq!(
+        maps[0].positions.as_slice(),
+        [ChannelPosition::FrontLeft, ChannelPosition::FrontRight]
+    );
+}
+
+/// Split-ring coordinates recorded for the control queue so
+/// [`RespondingTransport`] can answer polled bring-up queries
+/// synchronously on `notify_queue`.
+struct ControlRingGeometry {
+    size: u16,
+    desc_area: u64,
+    driver_area: u64,
+    device_area: u64,
+    last_avail_idx: u16,
+    used_idx: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SplitDesc {
+    addr: u64,
+    len: u32,
+    flags: u16,
+    next: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SplitUsedElem {
+    id: u32,
+    len: u32,
+}
+
+/// A [`FakeTransport`] wrapper that immediately answers each control-queue
+/// kick with the next scripted reply bytes, allowing polled bring-up paths
+/// (`query_blocking` / `read_topology` / `VirtioSndDevice::new`) to run
+/// deterministically on a single thread.
+struct RespondingTransport {
+    inner: FakeTransport,
+    control: Mutex<Option<ControlRingGeometry>>,
+    replies: Mutex<Vec<Vec<u8>>>,
+}
+
+impl RespondingTransport {
+    fn new(streams: u32, jacks: u32, chmaps: u32, mut replies: Vec<Vec<u8>>) -> Self {
+        replies.reverse();
+        Self {
+            inner: transport_with(streams, jacks, chmaps),
+            control: Mutex::new(None),
+            replies: Mutex::new(replies),
+        }
+    }
+
+    fn answer_pending_control(&self) {
+        const DESC_FLAG_NEXT: u16 = 1;
+        const DESC_FLAG_WRITE: u16 = 2;
+
+        let mut guard = self.control.lock();
+        let Some(ring) = guard.as_mut() else {
+            return;
+        };
+        let avail_idx_ptr = (ring.driver_area as usize as *const u16).wrapping_add(1);
+        // SAFETY: `driver_area` is a resident split available ring whose
+        // `avail.idx` sits at `u16` offset 1.
+        let avail_idx = unsafe { avail_idx_ptr.read_volatile() };
+        while ring.last_avail_idx != avail_idx {
+            let reply = self
+                .replies
+                .lock()
+                .pop()
+                .expect("test supplied a reply for every control kick");
+            let avail_slot = usize::from(ring.last_avail_idx & (ring.size - 1));
+            let head_ptr = (ring.driver_area as usize as *const u16).wrapping_add(2 + avail_slot);
+            // SAFETY: `avail_slot < ring.size`, so `u16` offset `2 + avail_slot`
+            // lies inside the resident available ring.
+            let head = unsafe { head_ptr.read_volatile() };
+            ring.last_avail_idx = ring.last_avail_idx.wrapping_add(1);
+
+            let mut cursor = head;
+            let mut written = 0_usize;
+            loop {
+                let desc_ptr =
+                    (ring.desc_area as usize as *const SplitDesc).wrapping_add(usize::from(cursor));
+                // SAFETY: `cursor < ring.size`, so `desc_ptr` points to a
+                // valid descriptor inside the resident descriptor table.
+                let desc = unsafe { desc_ptr.read_volatile() };
+                if desc.flags & DESC_FLAG_WRITE != 0 && written < reply.len() {
+                    let take = core::cmp::min(desc.len as usize, reply.len() - written);
+                    // SAFETY: the driver marked this descriptor writable and
+                    // `take <= desc.len` lies within its identity-mapped DMA
+                    // buffer.
+                    let dst = unsafe {
+                        core::slice::from_raw_parts_mut(desc.addr as usize as *mut u8, take)
+                    };
+                    dst.copy_from_slice(&reply[written..written + take]);
+                    written += take;
+                }
+                if desc.flags & DESC_FLAG_NEXT == 0 {
+                    break;
+                }
+                cursor = desc.next;
+            }
+
+            let used_slot = usize::from(ring.used_idx & (ring.size - 1));
+            let elem_ptr =
+                ((ring.device_area as usize + 4) as *mut SplitUsedElem).wrapping_add(used_slot);
+            // SAFETY: `used_slot < ring.size`, so `elem_ptr` is aligned and
+            // lies inside the resident used ring.
+            unsafe {
+                elem_ptr.write_volatile(SplitUsedElem {
+                    id: u32::from(head),
+                    len: u32::try_from(written).expect("reply length fits u32"),
+                });
+            }
+            let idx_ptr = (ring.device_area as usize as *mut u16).wrapping_add(1);
+            ring.used_idx = ring.used_idx.wrapping_add(1);
+            // SAFETY: `used.idx` sits at `u16` offset 1 of the resident used
+            // ring.
+            unsafe {
+                idx_ptr.write_volatile(ring.used_idx);
+            }
+            self.inner.raise_interrupt(1);
+        }
+    }
+}
+
+impl VirtioTransport for RespondingTransport {
+    type Bus = <FakeTransport as VirtioTransport>::Bus;
+
+    fn bus(&self) -> &Self::Bus {
+        self.inner.bus()
+    }
+
+    fn device_type(&self) -> DeviceType {
+        self.inner.device_type()
+    }
+
+    fn reset(&self) {
+        self.inner.reset();
+    }
+
+    fn status(&self) -> DeviceStatus {
+        self.inner.status()
+    }
+
+    fn set_status(&self, status: DeviceStatus) {
+        self.inner.set_status(status);
+    }
+
+    fn device_features(&self) -> u64 {
+        self.inner.device_features()
+    }
+
+    fn set_driver_features(&self, features: u64) {
+        self.inner.set_driver_features(features);
+    }
+
+    fn queue_max_size(&self, index: u16) -> u16 {
+        self.inner.queue_max_size(index)
+    }
+
+    fn set_queue(
+        &self,
+        index: u16,
+        size: u16,
+        descriptor_area: u64,
+        driver_area: u64,
+        device_area: u64,
+    ) {
+        if index == CONTROL_QUEUE_INDEX {
+            *self.control.lock() = Some(ControlRingGeometry {
+                size,
+                desc_area: descriptor_area,
+                driver_area,
+                device_area,
+                last_avail_idx: 0,
+                used_idx: 0,
+            });
+        }
+        self.inner
+            .set_queue(index, size, descriptor_area, driver_area, device_area);
+    }
+
+    fn notify_queue(&self, index: u16) {
+        self.inner.notify_queue(index);
+        if index == CONTROL_QUEUE_INDEX {
+            self.answer_pending_control();
+        }
+    }
+
+    fn notify_queue_with_data(&self, index: u16, data: u32) {
+        self.inner.notify_queue_with_data(index, data);
+        if index == CONTROL_QUEUE_INDEX {
+            self.answer_pending_control();
+        }
+    }
+
+    fn supports_queue_reset(&self) -> bool {
+        self.inner.supports_queue_reset()
+    }
+
+    fn reset_queue(&self, index: u16) -> helios_hal::io::IoResult<()> {
+        self.inner.reset_queue(index)
+    }
+
+    fn ack_interrupt(&self) -> InterruptStatus {
+        self.inner.ack_interrupt()
+    }
+
+    fn read_config_u16(&self, offset: usize) -> u16 {
+        self.inner.read_config_u16(offset)
+    }
+
+    fn read_config_u32(&self, offset: usize) -> u32 {
+        self.inner.read_config_u32(offset)
+    }
+
+    fn write_config_u32(&self, offset: usize, value: u32) {
+        self.inner.write_config_u32(offset, value);
+    }
+
+    fn write_config_u8(&self, offset: usize, value: u8) {
+        self.inner.write_config_u8(offset, value);
+    }
+}
+
+/// Bring-up `PCM_INFO`, `JACK_INFO`, and `CHMAP_INFO` queries must reject
+/// short replies with a typed fault naming the reply instead of decoding
+/// zero-filled buffer bytes.
+#[test]
+fn short_bring_up_info_replies_are_refused_with_reply_name() {
+    let one_stream = pcm_info(0, &[FMT_S16], &[RATE_48000], (1, 2));
+
+    // Device advertises 2 streams, writes `S_OK` + only 1 stream entry.
+    let (mut dev, counts) = VirtioSndDevice::program(RespondingTransport::new(
+        2,
+        0,
+        0,
+        alloc::vec![info_reply(S_OK, core::slice::from_ref(&one_stream))],
+    ))
+    .expect("programming succeeds");
+    assert_eq!(
+        read_topology(
+            &dev.transport,
+            dev.control.get_mut(),
+            &dev.control_inflight,
+            &dev.control_slots,
+            counts,
+        )
+        .err(),
+        Some(AudioError::ShortReply {
+            reply: "PCM_INFO",
+            expected: HEADER_BYTES + 2 * PCM_INFO_BYTES,
+            actual: HEADER_BYTES + PCM_INFO_BYTES,
+        })
+    );
+
+    // Header-only `PCM_INFO` reply is refused by `VirtioSndDevice::new` as well.
+    assert_eq!(
+        VirtioSndDevice::new(RespondingTransport::new(
+            1,
+            0,
+            0,
+            alloc::vec![S_OK.to_le_bytes().to_vec()],
+        ))
+        .err(),
+        Some(IoError::DeviceFault)
+    );
+
+    // Status error on `PCM_INFO` stays typed as `DeviceIo`, not `ShortReply`.
+    let (mut dev, counts) = VirtioSndDevice::program(RespondingTransport::new(
+        1,
+        0,
+        0,
+        alloc::vec![S_IO_ERR.to_le_bytes().to_vec()],
+    ))
+    .expect("programming succeeds");
+    assert_eq!(
+        read_topology(
+            &dev.transport,
+            dev.control.get_mut(),
+            &dev.control_inflight,
+            &dev.control_slots,
+            counts,
+        )
+        .err(),
+        Some(AudioError::DeviceIo)
+    );
+
+    // Full `PCM_INFO`, short `JACK_INFO`.
+    let (mut dev, counts) = VirtioSndDevice::program(RespondingTransport::new(
+        1,
+        1,
+        0,
+        alloc::vec![
+            info_reply(S_OK, core::slice::from_ref(&one_stream)),
+            S_OK.to_le_bytes().to_vec(),
+        ],
+    ))
+    .expect("programming succeeds");
+    assert_eq!(
+        read_topology(
+            &dev.transport,
+            dev.control.get_mut(),
+            &dev.control_inflight,
+            &dev.control_slots,
+            counts,
+        )
+        .err(),
+        Some(AudioError::ShortReply {
+            reply: "JACK_INFO",
+            expected: HEADER_BYTES + JACK_INFO_BYTES,
+            actual: HEADER_BYTES,
+        })
+    );
+
+    // Full `PCM_INFO` + `JACK_INFO`, short `CHMAP_INFO`.
+    let (mut dev, counts) = VirtioSndDevice::program(RespondingTransport::new(
+        1,
+        1,
+        1,
+        alloc::vec![
+            info_reply(S_OK, core::slice::from_ref(&one_stream)),
+            info_reply(S_OK, &[jack_info(true, 0x0141_0110, false)]),
+            S_OK.to_le_bytes().to_vec(),
+        ],
+    ))
+    .expect("programming succeeds");
+    assert_eq!(
+        read_topology(
+            &dev.transport,
+            dev.control.get_mut(),
+            &dev.control_inflight,
+            &dev.control_slots,
+            counts,
+        )
+        .err(),
+        Some(AudioError::ShortReply {
+            reply: "CHMAP_INFO",
+            expected: HEADER_BYTES + CHMAP_INFO_BYTES,
+            actual: HEADER_BYTES,
+        })
+    );
+
+    // Complete bring-up replies succeed end-to-end.
+    let dev = VirtioSndDevice::new(RespondingTransport::new(
+        1,
+        1,
+        1,
+        alloc::vec![
+            info_reply(S_OK, &[one_stream]),
+            info_reply(S_OK, &[jack_info(true, 0x0141_0110, false)]),
+            info_reply(S_OK, &[chmap_info(0, &[CHMAP_FL, CHMAP_FR])]),
+        ],
+    ))
+    .expect("complete bring-up replies initialize the device");
+    assert_eq!(dev.stream_topology().len(), 1);
+    assert_eq!(dev.jack_topology().len(), 1);
+    assert_eq!(dev.channel_map_topology().len(), 1);
 }

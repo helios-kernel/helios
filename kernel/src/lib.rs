@@ -2238,10 +2238,10 @@ mod tests {
     /// The allocator has to serve a caller that is already inside a
     /// machine-wide critical section.
     ///
-    /// The path is real: a virtio interrupt ends in
-    /// [`Notify::notify_all`], which is `event_listener::Event::notify`;
-    /// the kernel builds `event-listener` with its `critical-section`
-    /// feature, so the notify takes a critical section and allocates its
+    /// The path is real: a virtio interrupt ends in `virtio`'s
+    /// `Notify::notify_all`, which is `event_listener::Event::notify`;
+    /// `virtio` builds `event-listener` with its `critical-section`
+    /// feature, so that notify takes a critical section and allocates its
     /// shared state inside one the first time it runs. If the kernel
     /// heap ever took a lock that could not nest inside the section its
     /// own caller holds, that first notify would hang the processor.
