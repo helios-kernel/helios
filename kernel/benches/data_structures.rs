@@ -862,6 +862,7 @@ impl ComponentNetworkService for BenchNetworkService {
 
     async fn udp_join_multicast_v4(
         &self,
+        _socket: Self::UdpSocket,
         _group: Ipv4Address,
         _interface: Ipv4Address,
     ) -> Result<(), UdpError> {
@@ -870,6 +871,7 @@ impl ComponentNetworkService for BenchNetworkService {
 
     async fn udp_leave_multicast_v4(
         &self,
+        _socket: Self::UdpSocket,
         _group: Ipv4Address,
         _interface: Ipv4Address,
     ) -> Result<(), UdpError> {
