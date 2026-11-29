@@ -228,10 +228,11 @@ mod tests {
 
     use ferrosys::btrfs::{FormatOptions, format_to};
     use ferrosys::{Metadata, Timestamp as FerrosysTimestamp, TreeBuilder};
-    use fuser::{FileHandle, INodeNo, OpenFlags};
+    use fuser::{FileHandle, INodeNo, OpenFlags, WriteFlags};
     use helios_btrfs::Timestamp;
 
     use super::*;
+    use crate::daemon::caller::Caller;
     use crate::daemon::device::Claim;
     use crate::daemon::state::{Node, Owner, State};
 
@@ -310,9 +311,19 @@ mod tests {
                 now,
             ))
             .unwrap();
-            let fh = block_on(state.open_file(attr.ino, OpenFlags(libc::O_WRONLY))).unwrap();
+            let mut root = Caller::root();
+            let fh = block_on(state.open_file(
+                attr.ino,
+                OpenFlags(libc::O_WRONLY),
+                false,
+                &mut root,
+                now,
+            ))
+            .unwrap();
             assert_ne!(fh, FileHandle(0));
-            let written = block_on(state.write(attr.ino, 0, b"durable", now)).unwrap();
+            let written =
+                block_on(state.write(attr.ino, 0, b"durable", WriteFlags::empty(), &mut root, now))
+                    .unwrap();
             assert_eq!(written, 7);
             // Direct remount_read_only rejects open writable handles with EBUSY.
             assert_eq!(block_on(state.remount_read_only()), Err(Errno::EBUSY));
@@ -360,11 +371,25 @@ mod tests {
         );
         {
             let mut state = shared.state.lock().unwrap();
+            let mut root = Caller::root();
             assert_eq!(
-                block_on(state.open_file(file_ino, OpenFlags(libc::O_WRONLY))),
+                block_on(state.open_file(
+                    file_ino,
+                    OpenFlags(libc::O_WRONLY),
+                    false,
+                    &mut root,
+                    now
+                )),
                 Err(Errno::EROFS)
             );
-            let ro_fh = block_on(state.open_file(file_ino, OpenFlags(libc::O_RDONLY))).unwrap();
+            let ro_fh = block_on(state.open_file(
+                file_ino,
+                OpenFlags(libc::O_RDONLY),
+                false,
+                &mut root,
+                now,
+            ))
+            .unwrap();
             assert_ne!(ro_fh, FileHandle(0));
             assert!(!block_on(state.release_file(ro_fh)));
         }
@@ -444,9 +469,18 @@ mod tests {
             seconds: 1_700_000_002,
             nanoseconds: 0,
         };
+        let mut root = Caller::root();
         // Mutate the pre-cached non-root file directly (no re-lookup).
         assert_eq!(
-            block_on(state.write(file_attr.ino, 0, b"after!", now)).unwrap(),
+            block_on(state.write(
+                file_attr.ino,
+                0,
+                b"after!",
+                WriteFlags::empty(),
+                &mut root,
+                now,
+            ))
+            .unwrap(),
             6
         );
         assert_eq!(
@@ -467,7 +501,10 @@ mod tests {
             now,
         ))
         .unwrap();
-        assert_eq!(block_on(state.write(attr.ino, 0, b"ok", now)).unwrap(), 2);
+        assert_eq!(
+            block_on(state.write(attr.ino, 0, b"ok", WriteFlags::empty(), &mut root, now)).unwrap(),
+            2
+        );
         block_on(state.remount_read_only()).unwrap();
         assert!(state.is_read_only());
     }
