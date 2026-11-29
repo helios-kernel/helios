@@ -203,7 +203,7 @@ impl<T: VirtioTransport> RingOps<T> for PackedRing<T> {
     fn publish(&mut self) {}
 
     fn has_pending_used(&self) -> bool {
-        is_used(self.read_descriptor(self.next_used).flags, self.used_wrap)
+        is_used(self.read_descriptor_flags(self.next_used), self.used_wrap)
     }
 
     fn pop_used(&mut self) -> Result<Option<(u16, u32)>, VirtqueueError> {
@@ -295,15 +295,25 @@ impl<T: VirtioTransport> PackedRing<T> {
         }
     }
 
+    /// Reads the next used descriptor per virtio 1.2 §2.8.10: inspect
+    /// `flags` first, issue an acquire fence, and only then read `id` and
+    /// `len`.
+    fn try_read_used(&self, position: u16) -> Option<(u16, u32)> {
+        read_used_entry(
+            || self.read_descriptor_flags(position),
+            || fence(Ordering::Acquire),
+            || self.read_descriptor_used(position),
+            self.used_wrap,
+        )
+    }
+
     fn pop_used_unordered(&mut self) -> Result<Option<(u16, u32)>, VirtqueueError> {
-        let descriptor = self.read_descriptor(self.next_used);
-        if !is_used(descriptor.flags, self.used_wrap) {
+        let Some((id, len)) = self.try_read_used(self.next_used) else {
             return Ok(None);
-        }
-        fence(Ordering::Acquire);
-        let id = self.core.complete_head(u32::from(descriptor.id))?;
+        };
+        let id = self.core.complete_head(u32::from(id))?;
         self.finish_completion(id);
-        Ok(Some((id, descriptor.len)))
+        Ok(Some((id, len)))
     }
 
     /// VIRTIO_F_IN_ORDER completion (virtio 1.2 §2.8.9).
@@ -316,13 +326,10 @@ impl<T: VirtioTransport> PackedRing<T> {
     /// and expands it back into the chains it submitted before that id.
     fn pop_used_in_order(&mut self) -> Result<Option<(u16, u32)>, VirtqueueError> {
         if self.core.batch.remaining == 0 {
-            let descriptor = self.read_descriptor(self.next_used);
-            if !is_used(descriptor.flags, self.used_wrap) {
+            let Some((id, len)) = self.try_read_used(self.next_used) else {
                 return Ok(None);
-            }
-            fence(Ordering::Acquire);
-            self.core
-                .begin_in_order_batch(u32::from(descriptor.id), descriptor.len)?;
+            };
+            self.core.begin_in_order_batch(u32::from(id), len)?;
         }
 
         let (id, len) = self.core.next_in_order_completion();
@@ -412,6 +419,33 @@ impl<T: VirtioTransport> PackedRing<T> {
         }
     }
 
+    fn read_descriptor_flags(&self, position: u16) -> u16 {
+        let ptr = self.descriptor_ptr(position);
+        // SAFETY: `descriptor_ptr` verified `position < self.core.size`, so
+        // `ptr` points to a valid `PackedDescriptor` inside `self.descriptors`.
+        let flags_ptr = unsafe { core::ptr::addr_of!((*ptr).flags) };
+        // SAFETY: `flags_ptr` is 2-byte aligned and inside the resident
+        // descriptor ring for the lifetime of `self`.
+        unsafe { flags_ptr.read_volatile() }
+    }
+
+    /// Reads the `id` and `len` fields of a used descriptor after the
+    /// caller has observed the used flags and executed an acquire fence.
+    fn read_descriptor_used(&self, position: u16) -> (u16, u32) {
+        let ptr = self.descriptor_ptr(position);
+        // SAFETY: `descriptor_ptr` verified `position < self.core.size`, so
+        // `ptr` points to a valid `PackedDescriptor` inside `self.descriptors`.
+        let id_ptr = unsafe { core::ptr::addr_of!((*ptr).id) };
+        // SAFETY: `id_ptr` is 2-byte aligned and inside the resident ring.
+        let id = unsafe { id_ptr.read_volatile() };
+        // SAFETY: as above; `len` is at offset 8 inside `PackedDescriptor`.
+        let len_ptr = unsafe { core::ptr::addr_of!((*ptr).len) };
+        // SAFETY: `len_ptr` is 4-byte aligned and inside the resident ring.
+        let len = unsafe { len_ptr.read_volatile() };
+        (id, len)
+    }
+
+    #[cfg(test)]
     fn read_descriptor(&self, position: u16) -> PackedDescriptor {
         let ptr = self.descriptor_ptr(position);
         // SAFETY: `descriptor_ptr` verified `position < self.core.size`,
@@ -460,6 +494,23 @@ fn is_used(flags: u16, used_wrap: bool) -> bool {
     let avail = flags & DESC_F_AVAIL != 0;
     let used = flags & DESC_F_USED != 0;
     avail == used && used == used_wrap
+}
+
+/// Executes the packed virtqueue used-descriptor read sequence
+/// (virtio 1.2 §2.8.10): read flags, check the wrap bits, execute the
+/// acquire barrier, and only then read `id` and `len`.
+pub(super) fn read_used_entry(
+    read_flags: impl FnOnce() -> u16,
+    acquire: impl FnOnce(),
+    read_id_len: impl FnOnce() -> (u16, u32),
+    used_wrap: bool,
+) -> Option<(u16, u32)> {
+    let flags = read_flags();
+    if !is_used(flags, used_wrap) {
+        return None;
+    }
+    acquire();
+    Some(read_id_len())
 }
 
 fn zero<B: DmaBuffer>(buffer: &B) {
@@ -529,6 +580,7 @@ impl<T: VirtioTransport> PackedRing<T> {
     pub(super) fn device_complete(&self, position: u16, wrap: bool, id: u16, len: u32) {
         let descriptor = self.read_descriptor(position);
         self.write_descriptor_body(position, descriptor.addr, len, id);
+        fence(Ordering::Release);
         let flags = if wrap { DESC_F_AVAIL | DESC_F_USED } else { 0 };
         self.write_descriptor_flags(position, flags);
     }
