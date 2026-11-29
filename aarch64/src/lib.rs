@@ -1691,20 +1691,25 @@ impl Cpu for Aarch64Cpu {
     }
 
     fn shutdown(&self) -> ! {
-        if let Some(psci) = self.state.psci_optional() {
-            if let Err(error) = psci.system_off() {
-                tracing::error!(?error, "PSCI SYSTEM_OFF returned an error");
-            }
-        } else {
-            tracing::warn!("AArch64 shutdown requested without a PSCI conduit");
-        }
-        loop {
-            self.park_current();
-        }
+        let psci = self.state.psci_optional().unwrap_or_else(|| {
+            panic!(
+                "AArch64 shutdown failed: the platform describes no PSCI service \
+                 (checked device tree /psci node method and ACPI FADT ARM_BOOT_ARCH PSCI_COMPLIANT)"
+            )
+        });
+        mask_irq();
+        psci.system_off()
     }
 
     fn reboot(&self) -> ! {
-        panic!("AArch64 reboot requires PSCI system_reset")
+        let psci = self.state.psci_optional().unwrap_or_else(|| {
+            panic!(
+                "AArch64 reboot failed: the platform describes no PSCI service \
+                 (checked device tree /psci node method and ACPI FADT ARM_BOOT_ARCH PSCI_COMPLIANT)"
+            )
+        });
+        mask_irq();
+        psci.system_reset()
     }
 }
 

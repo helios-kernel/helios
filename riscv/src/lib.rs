@@ -816,13 +816,21 @@ impl Cpu for RiscvCpu {
     }
 
     fn shutdown(&self) -> ! {
-        sbi_rt::system_reset(sbi_rt::Shutdown, sbi_rt::NoReason);
-        halt_forever()
+        mask_interrupts();
+        let ret = sbi_rt::system_reset(sbi_rt::Shutdown, sbi_rt::NoReason);
+        panic!(
+            "RISC-V shutdown failed: SBI SRST system_reset(Shutdown) returned error={} value={}",
+            ret.error, ret.value
+        );
     }
 
     fn reboot(&self) -> ! {
-        sbi_rt::system_reset(sbi_rt::ColdReboot, sbi_rt::NoReason);
-        halt_forever()
+        mask_interrupts();
+        let ret = sbi_rt::system_reset(sbi_rt::ColdReboot, sbi_rt::NoReason);
+        panic!(
+            "RISC-V reboot failed: SBI SRST system_reset(ColdReboot) returned error={} value={}",
+            ret.error, ret.value
+        );
     }
 }
 
