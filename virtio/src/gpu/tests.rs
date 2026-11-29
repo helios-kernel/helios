@@ -831,7 +831,8 @@ fn a_display_event_wakes_the_topology_watcher_and_is_cleared() {
     const ISR_CONFIG_CHANGE: u32 = 1 << 1;
 
     let device = device();
-    let mut changed = pin!(DisplayDevice::display_changed(&device));
+    let mark = DisplayDevice::display_change_mark(&device);
+    let mut changed = pin!(DisplayDevice::display_changed(&device, mark));
     assert!(block_on(poll_once(changed.as_mut())).is_none());
 
     device.transport.set_config_u32(CONFIG_EVENTS_READ, 1);
@@ -846,6 +847,29 @@ fn a_display_event_wakes_the_topology_watcher_and_is_cleared() {
     );
 }
 
+/// A display event raised after the caller sampled the mark and before it
+/// builds or polls `display_changed` must still resolve immediately, while a
+/// fresh mark taken afterwards parks until another event arrives.
+#[test]
+fn a_display_event_between_sampling_and_waiting_is_not_lost() {
+    const CONFIG_EVENTS_READ: usize = 0;
+    const ISR_CONFIG_CHANGE: u32 = 1 << 1;
+
+    let device = device();
+    let mark = DisplayDevice::display_change_mark(&device);
+
+    device.transport.set_config_u32(CONFIG_EVENTS_READ, 1);
+    device.transport.raise_interrupt(ISR_CONFIG_CHANGE);
+    device.handle_interrupt();
+
+    let mut changed = pin!(DisplayDevice::display_changed(&device, mark));
+    assert_eq!(block_on(poll_once(changed.as_mut())), Some(()));
+
+    let next_mark = DisplayDevice::display_change_mark(&device);
+    let mut waiting = pin!(DisplayDevice::display_changed(&device, next_mark));
+    assert!(block_on(poll_once(waiting.as_mut())).is_none());
+}
+
 /// An interrupt that carries no display event must not wake the
 /// topology watcher: the device only says the set of scanouts changed
 /// through that one bit.
@@ -854,7 +878,8 @@ fn a_completion_interrupt_does_not_look_like_a_display_change() {
     const ISR_USED_BUFFER: u32 = 1 << 0;
 
     let device = device();
-    let mut changed = pin!(DisplayDevice::display_changed(&device));
+    let mark = DisplayDevice::display_change_mark(&device);
+    let mut changed = pin!(DisplayDevice::display_changed(&device, mark));
     assert!(block_on(poll_once(changed.as_mut())).is_none());
 
     device.transport.raise_interrupt(ISR_USED_BUFFER);
