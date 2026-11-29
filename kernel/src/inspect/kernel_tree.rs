@@ -21,6 +21,7 @@ pub struct KernelTelemetrySnapshot {
     pub machine_generation: u64,
     pub configured_processors: u32,
     pub online_processors: u32,
+    pub processor_busy_permille: Vec<u16>,
     pub guest_isa_level: &'static str,
     pub guest_isa_extras: Vec<&'static str>,
     pub memory_total_bytes: u64,
@@ -133,11 +134,17 @@ pub fn emit_kernel_entries(
             );
         }
         for id in 0..snapshot.configured_processors {
+            let busy = snapshot
+                .processor_busy_permille
+                .get(id as usize)
+                .copied()
+                .unwrap_or(0)
+                .min(1_000);
             push_if_admitted(
                 prefixes,
                 out,
                 format!("/kernel/processors/{id}/busy-permille"),
-                InspectValue::Unsigned64(0),
+                InspectValue::Unsigned64(u64::from(busy)),
             );
         }
     }
