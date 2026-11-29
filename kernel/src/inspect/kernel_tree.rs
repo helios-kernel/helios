@@ -465,12 +465,13 @@ pub fn emit_kernel_entries(
             if !prefixes.may_match_subtree(&base) {
                 continue;
             }
-            let pairs: [(&str, u64); 26] = [
+            let pairs: [(&str, u64); 27] = [
                 ("rx-frames", queue.rx_frames),
                 ("tx-frames", queue.tx_frames),
                 ("interrupts", queue.interrupts),
                 ("rx-refused-frames", queue.rx_refused_frames),
                 ("rx-device-refusals", queue.rx_device_refusals),
+                ("rx-length-errors", queue.rx_length_errors),
                 ("tcp-acks-sent", queue.tcp_acks_sent),
                 ("tcp-window-updates-sent", queue.tcp_window_updates_sent),
                 ("tcp-retransmits-sent", queue.tcp_retransmits_sent),

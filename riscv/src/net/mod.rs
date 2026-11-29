@@ -679,6 +679,10 @@ impl NetworkDevice for VirtioNetworkDevice {
     fn rx_pool_free(&self, queue_idx: usize) -> u32 {
         self.inner.rx_pool_free(queue_idx)
     }
+
+    fn rx_length_errors(&self, queue_idx: usize) -> u64 {
+        self.inner.rx_length_errors(queue_idx)
+    }
 }
 
 impl plic::HartContext for PlicContext {
