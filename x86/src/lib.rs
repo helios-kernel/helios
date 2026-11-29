@@ -52,6 +52,7 @@ mod debug_state {
     }
 }
 
+use acpi::sdt::fadt::Fadt;
 use acpi::sdt::madt::Madt;
 use acpi::{AcpiTables, PhysicalMapping};
 use alloc::sync::Arc;
@@ -60,6 +61,7 @@ use core::arch::global_asm;
 use core::arch::x86_64::{__cpuid, __cpuid_count, _rdrand64_step, _rdtsc};
 use core::ops::Range;
 use core::sync::atomic::{AtomicU8, Ordering, compiler_fence};
+use helios_acpi::power::{AcpiReset, discover_reset, discover_s5};
 use helios_artifact::{ProbeAnswers, cwasm_target_isa_levels};
 use helios_firmware::{AcpiNuma, LocalApicKey, ProcessorIdentities};
 use helios_hal::boot::{
@@ -442,8 +444,12 @@ fn x86_kernel_main() -> ! {
     let acpi_recorder = helios_acpi::NotifyRecorder::new(acpi_handler);
     let acpi_namespace = helios_acpi::load_namespace(&acpi_tables, &acpi_recorder)
         .unwrap_or_else(|error| panic!("x86 ACPI: {error}"));
-    match discover_acpi_s5(&acpi_tables, &acpi_namespace) {
-        Some(s5) => {
+    let fadt = acpi_tables
+        .find_table::<Fadt>()
+        .unwrap_or_else(|| panic!("x86 ACPI: the ACPI tables carry no FADT"));
+    let s5_discovery = discover_s5(&fadt, &acpi_namespace);
+    match &s5_discovery {
+        Ok(s5) => {
             tracing::info!(
                 pm1a_cnt_port = format_args!("{:#x}", s5.pm1a_cnt_port),
                 pm1b_cnt_port = ?s5.pm1b_cnt_port,
@@ -451,15 +457,45 @@ fn x86_kernel_main() -> ! {
                 slp_typ_b = s5.slp_typ_b,
                 "ACPI S5 soft-off discovered"
             );
-            cpu.platform_state().install_acpi_s5(s5);
         }
-        None => {
+        Err(error) => {
             tracing::warn!(
-                "ACPI S5 soft-off parameters (FADT PM1a_CNT_BLK / \\_S5) not found; \
-                 shutdown will halt in cli; hlt"
+                %error,
+                "ACPI S5 soft-off parameters (FADT PM1a_CNT_BLK / \\_S5) unavailable"
             );
         }
     }
+    cpu.platform_state().install_acpi_s5(s5_discovery);
+
+    let reset_discovery = discover_reset(&fadt).map(|reset| match reset {
+        AcpiReset::SystemIo { port, value } => smp::X86ResetAction::SystemIo { port, value },
+        AcpiReset::SystemMemory {
+            physical_address,
+            value,
+        } => {
+            let physical = usize::try_from(physical_address).unwrap_or_else(|_| {
+                panic!("x86 ACPI RESET_REG physical address {physical_address:#x} overflows usize")
+            });
+            let virtual_address = smp::map_mmio_window(physical_memory_offset, physical, 1);
+            smp::X86ResetAction::SystemMemory {
+                virtual_address,
+                value,
+            }
+        }
+        AcpiReset::KeyboardController8042 => smp::X86ResetAction::KeyboardController8042,
+    });
+    match &reset_discovery {
+        Ok(action) => {
+            tracing::info!(?action, "x86 system reset mechanism discovered");
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "x86 system reset mechanism (FADT RESET_REG / IAPC_BOOT_ARCH 8042) unavailable"
+            );
+        }
+    }
+    cpu.platform_state().install_acpi_reset(reset_discovery);
     let vmgenid_window = vmgenid::discover(&acpi_namespace, physical_memory_offset);
     let machine_generation =
         helios_kernel::MachineGeneration::new(vmgenid_window.map(|found| found.window));
@@ -1588,85 +1624,116 @@ impl Cpu for X86Cpu {
     }
 
     fn shutdown(&self) -> ! {
+        let s5 = self
+            .state
+            .acpi_s5()
+            .unwrap_or_else(|| {
+                panic!(
+                    "x86 shutdown failed: ACPI S5 soft-off was not initialized \
+                     (expected FADT PM1a_CNT_BLK and DSDT \\_S5)"
+                )
+            })
+            .as_ref()
+            .unwrap_or_else(|error| {
+                panic!(
+                    "x86 shutdown failed: no ACPI S5 soft-off mechanism available \
+                     (checked FADT PM1a_CNT_BLK and DSDT \\_S5): {error}"
+                )
+            });
+
         x86_64::instructions::interrupts::disable();
-        if let Some(s5) = self.state.acpi_s5() {
-            // SAFETY: `pm1a_cnt_port` is the ACPI FADT PM1a_CNT_BLK I/O port
-            // validated during ACPI bring-up; writing `(SLP_TYPa << 10) | SLP_EN`
-            // triggers an ACPI S5 soft-off (ACPI 6.5 §4.8.3.2.1).
+        // SAFETY: `pm1a_cnt_port` is the ACPI FADT PM1a_CNT_BLK I/O port
+        // validated during ACPI bring-up; writing `(SLP_TYPa << 10) | SLP_EN`
+        // triggers an ACPI S5 soft-off (ACPI 6.5 §4.8.3.2.1).
+        unsafe {
+            PortWriteOnly::<u16>::new(s5.pm1a_cnt_port).write(s5.pm1a_value());
+        }
+        if let Some(pm1b_port) = s5.pm1b_cnt_port {
+            // SAFETY: `pm1b_port` is the ACPI FADT PM1b_CNT_BLK I/O port
+            // validated during ACPI bring-up; writing `(SLP_TYPb << 10) | SLP_EN`
+            // completes the ACPI S5 soft-off transition.
             unsafe {
-                PortWriteOnly::<u16>::new(s5.pm1a_cnt_port).write(s5.pm1a_value());
-            }
-            if let Some(pm1b_port) = s5.pm1b_cnt_port {
-                // SAFETY: `pm1b_port` is the ACPI FADT PM1b_CNT_BLK I/O port
-                // validated during ACPI bring-up; writing `(SLP_TYPb << 10) | SLP_EN`
-                // completes the ACPI S5 soft-off transition.
-                unsafe {
-                    PortWriteOnly::<u16>::new(pm1b_port).write(s5.pm1b_value());
-                }
+                PortWriteOnly::<u16>::new(pm1b_port).write(s5.pm1b_value());
             }
         }
-        loop {
-            // SAFETY: interrupts are disabled and the machine is powered down
-            // or awaiting external power removal; `cli; hlt` halts indefinitely.
-            unsafe {
-                core::arch::asm!("cli; hlt", options(nomem, nostack));
-            }
-        }
+        wait_for_x86_power_transition(self);
+        panic!(
+            "x86 shutdown failed: ACPI S5 soft-off write to PM1a_CNT_BLK {:#x} \
+             (value {:#x}) did not power off the machine",
+            s5.pm1a_cnt_port,
+            s5.pm1a_value()
+        )
     }
 
     fn reboot(&self) -> ! {
-        // SAFETY: `0x64` is the standard x86 8042 keyboard-controller command
-        // port, and writing `0xfe` pulses the CPU reset line to reboot.
-        unsafe {
-            PortWriteOnly::new(0x64).write(0xfe_u8);
+        let action = *self
+            .state
+            .acpi_reset()
+            .unwrap_or_else(|| {
+                panic!(
+                    "x86 reboot failed: ACPI reset discovery was not initialized \
+                     (expected FADT RESET_REG or IAPC_BOOT_ARCH 8042)"
+                )
+            })
+            .as_ref()
+            .unwrap_or_else(|error| {
+                panic!(
+                    "x86 reboot failed: no reset mechanism available \
+                     (checked FADT RESET_REG and IAPC_BOOT_ARCH 8042): {error}"
+                )
+            });
+
+        x86_64::instructions::interrupts::disable();
+        match action {
+            smp::X86ResetAction::SystemIo { port, value } => {
+                // SAFETY: `port` and `value` come from the FADT `RESET_REG` /
+                // `RESET_VALUE` validated during ACPI bring-up (ACPI 6.5 §4.8.3.6).
+                unsafe {
+                    PortWriteOnly::<u8>::new(port).write(value);
+                }
+            }
+            smp::X86ResetAction::SystemMemory {
+                virtual_address,
+                value,
+            } => {
+                // SAFETY: `virtual_address` is the 1-byte FADT `RESET_REG` MMIO
+                // address mapped during ACPI bring-up (ACPI 6.5 §4.8.3.6).
+                unsafe {
+                    core::ptr::write_volatile(
+                        core::ptr::with_exposed_provenance_mut::<u8>(virtual_address),
+                        value,
+                    );
+                }
+            }
+            smp::X86ResetAction::KeyboardController8042 => {
+                // SAFETY: `0x64` is the standard x86 8042 keyboard-controller command
+                // port authorized by the FADT, and writing `0xfe` pulses CPU reset.
+                unsafe {
+                    PortWriteOnly::new(0x64).write(0xfe_u8);
+                }
+            }
         }
-        loop {
-            core::hint::spin_loop();
-        }
+        wait_for_x86_power_transition(self);
+        panic!("x86 reboot failed: {action:?} did not reset the machine")
     }
 }
 
-/// Parses the FADT `PM1a_CNT_BLK` (and optional `PM1b_CNT_BLK`) I/O ports
-/// and evaluates the AML `\_S5` sleep-type package so [`X86Cpu::shutdown`]
-/// can power off the machine cleanly via ACPI S5.
-fn discover_acpi_s5<H: acpi::Handler>(
-    tables: &AcpiTables<H>,
-    namespace: &smp::AcpiNamespace,
-) -> Option<smp::AcpiS5Shutdown> {
-    use core::str::FromStr;
+/// Bounded wait after writing an x86 power-off or reset register so the
+/// chipset or hypervisor can complete the transition asynchronously without
+/// emitting a spurious panic, while still failing fast if the write had no
+/// effect. Two seconds covers physical PSU / chipset latency and loaded VMM
+/// teardown.
+const X86_POWER_TRANSITION_TIMEOUT_SECONDS: u64 = 2;
 
-    let fadt = tables.find_table::<acpi::sdt::fadt::Fadt>()?;
-    let pm1a = fadt.pm1a_control_block().ok()?;
-    if pm1a.address_space != acpi::address::AddressSpace::SystemIo || pm1a.address == 0 {
-        return None;
+fn wait_for_x86_power_transition(cpu: &X86Cpu) {
+    let ticks = cpu
+        .timebase()
+        .frequency()
+        .saturating_mul(X86_POWER_TRANSITION_TIMEOUT_SECONDS);
+    let deadline = cpu.now().ticks().saturating_add(ticks);
+    while cpu.now().ticks() < deadline {
+        core::hint::spin_loop();
     }
-    let pm1a_cnt_port = u16::try_from(pm1a.address).ok()?;
-
-    let pm1b_cnt_port = fadt.pm1b_control_block().ok().flatten().and_then(|gas| {
-        (gas.address_space == acpi::address::AddressSpace::SystemIo && gas.address != 0)
-            .then(|| u16::try_from(gas.address).ok())
-            .flatten()
-    });
-
-    let s5_name = acpi::aml::namespace::AmlName::from_str("\\_S5").ok()?;
-    let s5_obj = namespace
-        .evaluate_if_present(s5_name, alloc::vec::Vec::new())
-        .ok()??;
-    let acpi::aml::object::Object::Package(elements) = &*s5_obj else {
-        return None;
-    };
-    let slp_typ_a = (elements.first()?.as_integer().ok()? & 0x7) as u8;
-    let slp_typ_b = elements
-        .get(1)
-        .and_then(|element| element.as_integer().ok())
-        .map_or(slp_typ_a, |value| (value & 0x7) as u8);
-
-    Some(smp::AcpiS5Shutdown {
-        pm1a_cnt_port,
-        pm1b_cnt_port,
-        slp_typ_a,
-        slp_typ_b,
-    })
 }
 
 fn x86_has_rdrand() -> bool {

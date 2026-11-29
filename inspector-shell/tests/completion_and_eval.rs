@@ -242,6 +242,33 @@ impl rpc_tracing::RpcHandler for MockTracing {
         }])
     }
 
+    async fn after(
+        &self,
+        _filter: rpc_tracing::Filter,
+        after: Option<u64>,
+        _limit: u32,
+    ) -> Result<rpc_tracing::CursorPage, FilterError> {
+        let events = if after.is_none() {
+            Vec::new()
+        } else {
+            vec![TraceEvent {
+                timestamp: 1000,
+                level: TraceLevel::Info,
+                target: "helios_kernel::net::tcp".to_owned(),
+                fields: vec![TraceField {
+                    key: "message".to_owned(),
+                    value: TraceValue::Text("link up".to_owned()),
+                }],
+            }]
+        };
+        Ok(rpc_tracing::CursorPage {
+            events,
+            next_cursor: 1,
+            dropped: 0,
+            has_more: false,
+        })
+    }
+
     async fn subscribe(
         &self,
         _filter: rpc_tracing::Filter,

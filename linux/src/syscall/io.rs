@@ -6,8 +6,8 @@ use core::future::{Future, poll_fn};
 use helios_sync::{TryRead, TryWrite, byte_channel};
 use helios_unix::{
     DescriptorTableError, Epoll, EventError, EventFd, FDFLAG_NONBLOCK, FDFLAG_PATH, FifoTryRead,
-    FifoTryWrite, Interest, InterestError, PseudoDeviceKind, PtyError, PtyTryRead, Signal,
-    SignalSet,
+    FifoTryWrite, Interest, InterestError, PseudoDeviceKind, PtyError, PtyTryRead, ReadinessSample,
+    Signal, SignalSet,
 };
 
 const ENOSPC: u64 = 28;
@@ -32,6 +32,7 @@ const EPOLLRDNORM: u32 = poll::POLLRDNORM;
 const EPOLLWRNORM: u32 = poll::POLLWRNORM;
 const EPOLLRDHUP: u32 = 0x2000;
 const EPOLLONESHOT: u32 = 1 << 30; // Linux eventpoll.h
+const EPOLLET: u32 = 1 << 31; // Linux eventpoll.h
 
 pub(super) fn descriptor_errno(error: DescriptorTableError) -> u64 {
     errno(match error {
@@ -901,17 +902,18 @@ pub(super) async fn epoll_ctl<R: Resources, M: UserMemory>(
                 | EPOLLRDNORM
                 | EPOLLWRNORM
                 | EPOLLRDHUP
-                | EPOLLONESHOT)
+                | EPOLLONESHOT
+                | EPOLLET)
             != 0
         {
             return errno(EINVAL);
         }
-        Some(Interest {
-            fd,
-            events: events & !EPOLLONESHOT,
-            one_shot: events & EPOLLONESHOT != 0,
-            data: R::Data::from_linux(u64::from_le_bytes(bytes[data..].try_into().unwrap())),
-        })
+        Some((
+            events & !(EPOLLONESHOT | EPOLLET),
+            events & EPOLLONESHOT != 0,
+            events & EPOLLET != 0,
+            R::Data::from_linux(u64::from_le_bytes(bytes[data..].try_into().unwrap())),
+        ))
     };
 
     let table = descriptors.lock();
@@ -942,6 +944,7 @@ pub(super) async fn epoll_ctl<R: Resources, M: UserMemory>(
     ) {
         return errno(EPERM);
     }
+    let description = target.open_description();
     if let FileDescriptor::Epoll(target) = &target.descriptor {
         if target.same_object(epoll) {
             return errno(EINVAL);
@@ -951,9 +954,18 @@ pub(super) async fn epoll_ctl<R: Resources, M: UserMemory>(
         } // ELOOP
     }
     let result = if op == 2 {
-        epoll.remove(fd)
+        epoll.remove(fd, &description)
     } else {
-        let interest = parsed_interest.expect("interest decoded for EPOLL_CTL_ADD/MOD");
+        let (events, one_shot, edge_triggered, data) =
+            parsed_interest.expect("interest decoded for EPOLL_CTL_ADD/MOD");
+        let interest = Interest {
+            fd,
+            description: description.clone(),
+            events,
+            one_shot,
+            edge_triggered,
+            data,
+        };
         if op == 1 {
             match epoll.add(interest) {
                 Ok(()) => {
@@ -962,7 +974,10 @@ pub(super) async fn epoll_ctl<R: Resources, M: UserMemory>(
                             return true;
                         };
                         root.registrations().iter().all(|interest| {
-                            match table.get_entry(interest.fd).map(|entry| &entry.descriptor) {
+                            match table
+                                .resolve_description(interest.fd, &interest.description)
+                                .map(|(_, entry)| &entry.descriptor)
+                            {
                                 Some(FileDescriptor::Epoll(child)) => {
                                     valid_nesting::<R>(child, root, &table, 1)
                                 }
@@ -971,7 +986,9 @@ pub(super) async fn epoll_ctl<R: Resources, M: UserMemory>(
                         })
                     });
                     if !valid {
-                        epoll.remove(fd).expect("new registration exists");
+                        epoll
+                            .remove(fd, &description)
+                            .expect("new registration exists");
                         return errno(40); // ELOOP
                     }
                     Ok(())
@@ -998,7 +1015,10 @@ fn valid_nesting<R: Resources>(
     depth <= 4
         && !target.same_object(parent)
         && target.registrations().iter().all(|interest| {
-            match table.get_entry(interest.fd).map(|entry| &entry.descriptor) {
+            match table
+                .resolve_description(interest.fd, &interest.description)
+                .map(|(_, entry)| &entry.descriptor)
+            {
                 Some(FileDescriptor::Epoll(child)) => {
                     valid_nesting::<R>(child, parent, table, depth + 1)
                 }
@@ -1075,20 +1095,22 @@ pub(super) async fn epoll_wait<
             interests
                 .into_iter()
                 .filter_map(|interest| {
-                    let target = guard.get_entry(interest.fd)?;
+                    let (_, target) =
+                        guard.resolve_description(interest.fd, &interest.description)?;
+                    let epoch = target.descriptor.readiness_epoch();
                     if matches!(target.descriptor, FileDescriptor::Socket(_)) {
-                        Some((interest, Some(target.clone()), 0))
+                        Some((interest, Some(target.clone()), 0, epoch))
                     } else {
                         let events = poll::ready_mask::<R, O>(process, target, &guard, io, true)
                             & (interest.events | EPOLLERR | EPOLLHUP);
-                        Some((interest, None, events))
+                        Some((interest, None, events, epoch))
                     }
                 })
                 .collect()
         };
         let mut count = 0;
-        for (interest, socket_entry, sync_events) in snapshot {
-            let events = match socket_entry {
+        for (interest, socket_entry, sync_events, epoch) in snapshot {
+            let raw_events = match socket_entry {
                 Some(entry) => match &entry.descriptor {
                     FileDescriptor::Socket(sock) => {
                         super::socket::socket_epoll_ready(sock, interest.events, io).await
@@ -1096,6 +1118,18 @@ pub(super) async fn epoll_wait<
                     _ => sync_events,
                 },
                 None => sync_events,
+            };
+            let sample = ReadinessSample {
+                events: raw_events,
+                read_ready: raw_events & (EPOLLIN | EPOLLRDNORM | EPOLLRDHUP | EPOLLERR | EPOLLHUP)
+                    != 0,
+                write_ready: raw_events & (EPOLLOUT | EPOLLWRNORM | EPOLLERR | EPOLLHUP) != 0,
+                epoch,
+            };
+            let events = if interest.edge_triggered {
+                epoll.check_edge(interest.fd, &interest.description, sample)
+            } else {
+                raw_events
             };
             if events == 0 {
                 continue;
@@ -1114,7 +1148,9 @@ pub(super) async fn epoll_wait<
                 }
                 return SyscallOutcome::Return(if count == 0 { errno(EFAULT) } else { count });
             }
-            epoll.delivered(interest.fd);
+            if interest.one_shot || interest.edge_triggered {
+                epoll.delivered(interest.fd, &interest.description, sample);
+            }
             count += 1;
             if count == maxevents as u64 {
                 break;
@@ -1243,28 +1279,31 @@ mod tests {
         let event = EventFd::new(0, false);
         let child = Epoll::new();
         let parent = Epoll::new();
+        let event_entry = Entry::<NoBacking>::new(FileDescriptor::Event(event.clone()), false);
+        let child_entry = Entry::<NoBacking>::new(FileDescriptor::Epoll(child.clone()), false);
         child
             .add(Interest {
                 fd: 0,
+                description: event_entry.open_description(),
                 events: EPOLLIN,
                 data: 123,
                 one_shot: false,
+                edge_triggered: false,
             })
             .unwrap();
         parent
             .add(Interest {
                 fd: 1,
+                description: child_entry.open_description(),
                 events: EPOLLIN,
                 data: 456,
                 one_shot: false,
+                edge_triggered: false,
             })
             .unwrap();
         let descriptors = DescriptorSlots::<Entry<NoBacking>>::from_entries(alloc::vec![
-            Some(Entry::<NoBacking>::new(
-                FileDescriptor::Event(event.clone()),
-                false
-            )),
-            Some(Entry::<NoBacking>::new(FileDescriptor::Epoll(child), false)),
+            Some(event_entry),
+            Some(child_entry),
             Some(Entry::<NoBacking>::new(
                 FileDescriptor::Epoll(parent),
                 false
@@ -1304,5 +1343,155 @@ mod tests {
         );
         assert_eq!(u64::from_le_bytes(memory.0[4..12].try_into().unwrap()), 456);
         assert_eq!(event.try_read(), Ok(1));
+    }
+
+    #[test]
+    fn epoll_et_suppresses_undrained_pipe_and_wakes_on_new_write() {
+        let (writer, reader) = byte_channel();
+        let epoll = Epoll::new();
+        let pipe_entry = Entry::<NoBacking>::new(
+            FileDescriptor::PipeRead {
+                reader: reader.clone(),
+                inode: helios_unix::PipeInode::default(),
+            },
+            false,
+        );
+        epoll
+            .add(Interest {
+                fd: 0,
+                description: pipe_entry.open_description(),
+                events: EPOLLIN,
+                data: 0xaa,
+                one_shot: false,
+                edge_triggered: true,
+            })
+            .unwrap();
+        let descriptors = DescriptorSlots::<Entry<NoBacking>>::from_entries(alloc::vec![
+            Some(pipe_entry),
+            Some(Entry::<NoBacking>::new(FileDescriptor::Epoll(epoll), false,)),
+        ]);
+        let process = Process::<NoBacking>::with_descriptors(
+            Abi::X86_64,
+            NonZeroU32::new(1).unwrap(),
+            0x40_0000,
+            descriptors,
+            Start::default(),
+        );
+        assert_eq!(
+            writer.try_write(Bytes::from_static(b"abcdef")),
+            TryWrite::Written
+        );
+
+        let mut memory = Memory([0; 64]);
+        let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+        let waker = Waker::from(wakes.clone());
+        let mut context = Context::from_waker(&waker);
+
+        // First wait reports the initial unread data.
+        {
+            let mut future = core::pin::pin!(epoll_wait::<NoBacking, _, _>(
+                Abi::X86_64,
+                &process,
+                [1, 0, 1, 0, 0, 0],
+                &mut memory,
+                &TestIo,
+                false
+            ));
+            assert_eq!(
+                future.as_mut().poll(&mut context),
+                Poll::Ready(SyscallOutcome::Return(1))
+            );
+        }
+        assert_eq!(
+            u32::from_le_bytes(memory.0[..4].try_into().unwrap()),
+            EPOLLIN
+        );
+
+        // Partial read leaves 4 bytes buffered: next blocking wait must park
+        // rather than re-delivering the undrained level, then wake when new
+        // bytes arrive.
+        let TryRead::Ready(chunk) = reader.try_read_limit(2) else {
+            panic!("expected partial read from pipe");
+        };
+        assert_eq!(&chunk[..], b"ab");
+        {
+            let mut future = core::pin::pin!(epoll_wait::<NoBacking, _, _>(
+                Abi::X86_64,
+                &process,
+                [1, 0, 1, u64::MAX, 0, 0],
+                &mut memory,
+                &TestIo,
+                false
+            ));
+            assert!(future.as_mut().poll(&mut context).is_pending());
+            let before = wakes.0.load(Ordering::Relaxed);
+            assert_eq!(
+                writer.try_write(Bytes::from_static(b"gh")),
+                TryWrite::Written
+            );
+            assert!(wakes.0.load(Ordering::Relaxed) > before);
+            assert_eq!(
+                future.as_mut().poll(&mut context),
+                Poll::Ready(SyscallOutcome::Return(1))
+            );
+        }
+    }
+
+    #[test]
+    fn epoll_drops_closed_fd_and_does_not_poll_reused_number() {
+        let epoll = Epoll::new();
+        let first_event = EventFd::new(1, false);
+        let first_entry = Entry::<NoBacking>::new(FileDescriptor::Event(first_event), false);
+        epoll
+            .add(Interest {
+                fd: 0,
+                description: first_entry.open_description(),
+                events: EPOLLIN,
+                data: 0x11,
+                one_shot: false,
+                edge_triggered: false,
+            })
+            .unwrap();
+        let descriptors = DescriptorSlots::<Entry<NoBacking>>::from_entries(alloc::vec![
+            Some(first_entry),
+            Some(Entry::<NoBacking>::new(FileDescriptor::Epoll(epoll), false,)),
+        ]);
+        let process = Process::<NoBacking>::with_descriptors(
+            Abi::X86_64,
+            NonZeroU32::new(1).unwrap(),
+            0x40_0000,
+            descriptors,
+            Start::default(),
+        );
+
+        // Close fd 0 and reuse slot 0 for a brand-new readable eventfd.
+        process.shared.descriptors.lock().close(0).unwrap();
+        let reused_fd = process
+            .shared
+            .descriptors
+            .lock()
+            .insert_entry(Entry::<NoBacking>::new(
+                FileDescriptor::Event(EventFd::new(1, false)),
+                false,
+            ))
+            .unwrap();
+        assert_eq!(reused_fd, 0);
+
+        let mut memory = Memory([0; 64]);
+        let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+        let waker = Waker::from(wakes);
+        let mut context = Context::from_waker(&waker);
+        let mut future = core::pin::pin!(epoll_wait::<NoBacking, _, _>(
+            Abi::X86_64,
+            &process,
+            [1, 0, 1, 0, 0, 0],
+            &mut memory,
+            &TestIo,
+            false
+        ));
+        assert_eq!(
+            future.as_mut().poll(&mut context),
+            Poll::Ready(SyscallOutcome::Return(0))
+        );
     }
 }

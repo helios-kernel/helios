@@ -36,7 +36,17 @@ const REG_SHM_LEN_LOW: usize = 0x0b0;
 const REG_SHM_LEN_HIGH: usize = 0x0b4;
 const REG_SHM_BASE_LOW: usize = 0x0b8;
 const REG_SHM_BASE_HIGH: usize = 0x0bc;
+/// `ConfigGeneration` (virtio 1.2 §4.2.2): incremented by the device
+/// whenever any field in device-specific configuration space changes.
+const REG_CONFIG_GENERATION: usize = 0x0fc;
 const CONFIG_SPACE_OFFSET: usize = 0x100;
+
+/// Maximum status-register polls while waiting for a virtio-mmio reset
+/// to complete (virtio 1.2 §4.2.2.1). Each poll is an MMIO read (roughly
+/// 0.1–2 µs on real hardware or KVM), so one million polls allow hundreds
+/// of milliseconds for a slow device while still failing fast if hardware
+/// refuses to clear `REG_STATUS`.
+const MMIO_RESET_MAX_POLLS: usize = 1_000_000;
 
 /// The virtio device kinds this kernel drives.
 ///
@@ -183,6 +193,11 @@ pub trait VirtioTransport: Send + Sync + 'static {
 
     fn bus(&self) -> &Self::Bus;
     fn device_type(&self) -> DeviceType;
+    /// Resets the device and waits until its status register reads back
+    /// zero (virtio 1.2 §4.1.4.3.2, §4.2.2.1).
+    ///
+    /// On return the device has finished resetting and is ready to
+    /// accept `ACKNOWLEDGE`.
     fn reset(&self);
     fn status(&self) -> DeviceStatus;
     fn set_status(&self, status: DeviceStatus);
@@ -232,6 +247,14 @@ pub trait VirtioTransport: Send + Sync + 'static {
 
     /// Acknowledges the pending interrupt and reports what it was for.
     fn ack_interrupt(&self) -> InterruptStatus;
+
+    /// Configuration atomicity counter (virtio 1.2 §2.4, §4.1.4.3, §4.2.2).
+    ///
+    /// The device changes this value whenever any field in its
+    /// device-specific configuration space changes, letting drivers read
+    /// multi-word fields (such as virtio-blk's 64-bit `capacity`) without
+    /// tearing.
+    fn config_generation(&self) -> u8;
 
     /// Reads one 16-bit device configuration field with a 16-bit access.
     ///
@@ -339,6 +362,22 @@ impl<B: DeviceBus> VirtioTransport for VirtioMmioTransport<B> {
 
     fn reset(&self) {
         self.bus.write_u32(REG_STATUS, 0);
+        // virtio 1.2 §4.2.2.1: the reset completes only once reading
+        // `REG_STATUS` returns 0. This is a hardware register handshake,
+        // not a wait on software state, so spinning is the right
+        // primitive; the bound fails fast if a broken device refuses to
+        // clear status.
+        for _ in 0..MMIO_RESET_MAX_POLLS {
+            if self.bus.read_u32(REG_STATUS) == 0 {
+                return;
+            }
+            core::hint::spin_loop();
+        }
+        let status = self.bus.read_u32(REG_STATUS);
+        panic!(
+            "virtio-mmio {:?} device refused to complete reset: REG_STATUS stayed {status:#x} after {MMIO_RESET_MAX_POLLS} polls",
+            self.device_type
+        );
     }
 
     fn status(&self) -> DeviceStatus {
@@ -423,6 +462,10 @@ impl<B: DeviceBus> VirtioTransport for VirtioMmioTransport<B> {
         InterruptStatus::from_isr(status)
     }
 
+    fn config_generation(&self) -> u8 {
+        self.bus.read_u32(REG_CONFIG_GENERATION) as u8
+    }
+
     fn read_config_u16(&self, offset: usize) -> u16 {
         self.bus.read_u16(CONFIG_SPACE_OFFSET + offset)
     }
@@ -463,15 +506,16 @@ impl<B: DeviceBus> VirtioTransport for VirtioMmioTransport<B> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DeviceStatus, DeviceType, InterruptStatus, REG_DRIVER_FEATURES, REG_DRIVER_FEATURES_SEL,
-        REG_INTERRUPT_ACK, REG_INTERRUPT_STATUS, REG_QUEUE_DESC_HIGH, REG_QUEUE_DESC_LOW,
-        REG_QUEUE_DEVICE_HIGH, REG_QUEUE_DEVICE_LOW, REG_QUEUE_DRIVER_HIGH, REG_QUEUE_DRIVER_LOW,
-        REG_QUEUE_NOTIFY, REG_QUEUE_NUM, REG_QUEUE_READY, REG_QUEUE_SEL, REG_SHM_BASE_HIGH,
-        REG_SHM_BASE_LOW, REG_SHM_LEN_HIGH, REG_SHM_LEN_LOW, REG_SHM_SEL, REG_STATUS,
-        VirtioFeatures, VirtioMmioTransport, VirtioTransport,
+        DeviceStatus, DeviceType, InterruptStatus, REG_CONFIG_GENERATION, REG_DRIVER_FEATURES,
+        REG_DRIVER_FEATURES_SEL, REG_INTERRUPT_ACK, REG_INTERRUPT_STATUS, REG_QUEUE_DESC_HIGH,
+        REG_QUEUE_DESC_LOW, REG_QUEUE_DEVICE_HIGH, REG_QUEUE_DEVICE_LOW, REG_QUEUE_DRIVER_HIGH,
+        REG_QUEUE_DRIVER_LOW, REG_QUEUE_NOTIFY, REG_QUEUE_NUM, REG_QUEUE_READY, REG_QUEUE_SEL,
+        REG_SHM_BASE_HIGH, REG_SHM_BASE_LOW, REG_SHM_LEN_HIGH, REG_SHM_LEN_LOW, REG_SHM_SEL,
+        REG_STATUS, VirtioFeatures, VirtioMmioTransport, VirtioTransport,
     };
-    use crate::bus::DeviceBus;
+    use crate::bus::{DeviceBus, IdentityDmaPool};
     use crate::testing::MmioRegisterBus;
+    use core::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn mmio_transport_reads_identity_and_programs_queue() {
@@ -610,5 +654,90 @@ mod tests {
         transport
             .reset_queue(0)
             .expect_err("virtio-mmio defines no per-queue reset register");
+    }
+
+    #[test]
+    fn mmio_transport_reads_config_generation() {
+        let bus = MmioRegisterBus::new(DeviceType::Block, VirtioFeatures::VERSION_1.bits());
+        bus.write_u32(REG_CONFIG_GENERATION, 0x1234_00ab);
+        let transport = VirtioMmioTransport::new(bus).expect("transport should initialize");
+
+        assert_eq!(transport.config_generation(), 0xab);
+    }
+
+    /// A bus whose status register stays non-zero for a fixed number of
+    /// reads after a reset write, modeling hardware that finishes its
+    /// reset asynchronously (virtio 1.2 §4.2.2.1).
+    struct DelayedResetBus {
+        inner: MmioRegisterBus,
+        nonzero_reads_remaining: AtomicUsize,
+        status_reads: AtomicUsize,
+        stuck: bool,
+    }
+
+    impl DeviceBus for DelayedResetBus {
+        type DmaPool = IdentityDmaPool;
+
+        fn read_u16(&self, offset: usize) -> u16 {
+            self.inner.read_u16(offset)
+        }
+
+        fn read_u32(&self, offset: usize) -> u32 {
+            if offset == REG_STATUS {
+                self.status_reads.fetch_add(1, Ordering::Relaxed);
+                if self.stuck {
+                    return DeviceStatus::DRIVER_OK.bits();
+                }
+                let remaining = self.nonzero_reads_remaining.load(Ordering::Relaxed);
+                if remaining > 0 {
+                    self.nonzero_reads_remaining
+                        .store(remaining - 1, Ordering::Relaxed);
+                    return DeviceStatus::DRIVER_OK.bits();
+                }
+            }
+            self.inner.read_u32(offset)
+        }
+
+        fn write_u8(&self, offset: usize, value: u8) {
+            self.inner.write_u8(offset, value);
+        }
+
+        fn write_u32(&self, offset: usize, value: u32) {
+            self.inner.write_u32(offset, value);
+        }
+
+        fn dma(&self) -> &Self::DmaPool {
+            self.inner.dma()
+        }
+    }
+
+    #[test]
+    fn mmio_reset_polls_status_until_zero() {
+        let bus = DelayedResetBus {
+            inner: MmioRegisterBus::new(DeviceType::Block, VirtioFeatures::VERSION_1.bits()),
+            nonzero_reads_remaining: AtomicUsize::new(4),
+            status_reads: AtomicUsize::new(0),
+            stuck: false,
+        };
+        let transport = VirtioMmioTransport::new(bus).expect("transport should initialize");
+
+        transport.reset();
+
+        assert_eq!(transport.bus().status_reads.load(Ordering::Relaxed), 5);
+        assert_eq!(transport.status(), DeviceStatus::empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "refused to complete reset")]
+    fn mmio_reset_fails_fast_when_status_never_clears() {
+        let bus = DelayedResetBus {
+            inner: MmioRegisterBus::new(DeviceType::Block, VirtioFeatures::VERSION_1.bits()),
+            nonzero_reads_remaining: AtomicUsize::new(0),
+            status_reads: AtomicUsize::new(0),
+            stuck: true,
+        };
+        let transport = VirtioMmioTransport::new(bus).expect("transport should initialize");
+
+        transport.reset();
     }
 }

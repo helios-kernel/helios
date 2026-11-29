@@ -658,12 +658,14 @@ impl<Pool: PhysFrameAllocator, Device: MemoryBalloon + Clone> BalloonService<Poo
             let bytes = unsafe { range_bytes(range) };
             let mut ranges = [bytes];
             if let Err(error) = self.device.inflate(&mut ranges).await {
-                // The host never took the frames, so they are still the
-                // guest's; handing them back is the only correct move.
+                // The host refused or partially processed the request; return
+                // the frames marked reported because `allocate(..., false)`
+                // cleared any earlier marks without zeroing, so the next user
+                // allocation will zero them before use.
                 // SAFETY: `range` was just allocated from `self.pool`, was not
                 // retained in `self.runs`, and has no live mappings or
                 // references once `ranges` is no longer used.
-                unsafe { PhysFrameAllocator::deallocate(self.pool, range) };
+                unsafe { PhysFrameAllocator::deallocate_reported(self.pool, range) };
                 tracing::warn!(?error, "memory balloon inflate request failed");
                 break;
             }
@@ -705,12 +707,15 @@ impl<Pool: PhysFrameAllocator, Device: MemoryBalloon + Clone> BalloonService<Poo
             }
             // VIRTIO_BALLOON_F_MUST_TELL_HOST: the frames go back into
             // the pool only after the host has been told, never before.
+            // The host held them and may have discarded their contents,
+            // so they return marked reported and are zeroed before the
+            // pool serves them to user memory again.
             self.runs.pop();
             self.publish_inflated_pop(self.runs.len());
             // SAFETY: `run` was allocated from `self.pool`, popped from
             // `self.runs` so it is returned once, and has no live mappings or
             // references.
-            unsafe { PhysFrameAllocator::deallocate(self.pool, run) };
+            unsafe { PhysFrameAllocator::deallocate_reported(self.pool, run) };
             released += run.frame_count;
             if self.runs.len().is_multiple_of(ACTUAL_PUBLISH_RUNS) && !self.device_reset_unsynced()
             {
@@ -1027,6 +1032,11 @@ mod tests {
         /// Requests answered before the queue starts failing, so a test
         /// can drive a stats loop that would otherwise never end.
         stats_budget: Mutex<usize>,
+        /// When set, `report_free` fills reported ranges with this sentinel
+        /// byte so tests can detect whether a subsequent inflate writes to them.
+        report_fill: Mutex<Option<u8>>,
+        /// First byte of each range handed to `inflate`, in order.
+        inflate_first_bytes: Mutex<Vec<u8>>,
     }
 
     impl FakeBalloon {
@@ -1108,6 +1118,14 @@ mod tests {
         }
 
         async fn inflate(&self, ranges: &mut [&mut [u8]]) -> Result<(), IoError> {
+            {
+                let mut first_bytes = self.inner.inflate_first_bytes.lock();
+                for range in ranges.iter() {
+                    if let Some(&first) = range.first() {
+                        first_bytes.push(first);
+                    }
+                }
+            }
             let taken = {
                 let mut inflated = self.inner.inflated_frames.lock();
                 inflated.push(frames_of(ranges));
@@ -1130,6 +1148,11 @@ mod tests {
         }
 
         async fn report_free(&self, ranges: &mut [&mut [u8]]) -> Result<(), IoError> {
+            if let Some(fill) = *self.inner.report_fill.lock() {
+                for range in ranges.iter_mut() {
+                    range.fill(fill);
+                }
+            }
             self.inner.reported_frames.lock().push(frames_of(ranges));
             Ok(())
         }
@@ -1654,5 +1677,50 @@ mod tests {
             block_on(futures_lite::future::poll_once(changed.as_mut())).is_none(),
             "nothing has changed yet"
         );
+    }
+
+    /// Inflating the balloon must not write zeroes into frames that free-page
+    /// reporting already handed to the host, and deflating must return those
+    /// frames marked reported so the next user-memory allocation zeroes them.
+    #[test]
+    fn inflation_does_not_zero_reported_frames_and_deflation_marks_them_reported() {
+        let pool = pool(32 * 1024 * 1024);
+        let device = FakeBalloon::new(false);
+        *device.inner.report_fill.lock() = Some(0xa5);
+        let (mut service, handle) = service(pool, device.clone());
+
+        let reported = block_on(report_free_memory_once(pool, &device, &handle));
+        assert!(reported >= INFLATE_RUN_FRAMES);
+
+        // Inflate one run; it comes from the reported free memory and must
+        // arrive at `inflate` with its sentinel untouched (not zeroed).
+        device.set_target_pages(u32::try_from(INFLATE_RUN_FRAMES).expect("target fits"));
+        block_on(service.adjust());
+        assert_eq!(service.held_frames(), INFLATE_RUN_FRAMES);
+        let first_bytes = device.inner.inflate_first_bytes.lock().clone();
+        assert_eq!(first_bytes, [0xa5]);
+
+        // Deflate back to 0: the returned run must carry reported marks so
+        // the next user-memory allocation zeroes it.
+        device.set_target_pages(0);
+        block_on(service.adjust());
+        assert_eq!(service.held_frames(), 0);
+        let stats = PhysFrameAllocator::stats(pool, NodeId::FIRST);
+        assert!(
+            stats.reported_frames >= INFLATE_RUN_FRAMES,
+            "deflated frames return marked reported"
+        );
+
+        let layout = Layout::from_size_align(INFLATE_RUN_FRAMES * PhysFrame::SIZE, PhysFrame::SIZE)
+            .expect("run layout");
+        let (ptr, size) = pool
+            .allocate_uninit_on(helios_hal::cpu::ProcessorId::new(0), layout)
+            .expect("reallocate deflated run");
+        // SAFETY: `ptr` is an exclusively owned `size`-byte allocation just
+        // returned by `pool.allocate_uninit_on`.
+        let first = unsafe { core::ptr::read_volatile(ptr.as_ptr()) };
+        assert_eq!(first, 0, "user allocation zeroes deflated frames");
+        assert_eq!(size, INFLATE_RUN_FRAMES * PhysFrame::SIZE);
+        pool.deallocate_bytes_on(helios_hal::cpu::ProcessorId::new(0), ptr, layout);
     }
 }
