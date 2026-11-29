@@ -878,11 +878,7 @@ fn atomic_snapshot_reservation_exhaustion_thaws_and_releases_frames() {
     let span = NonNull::slice_from_raw_parts(backing.ptr, end - start);
     // SAFETY: `backing` stays alive for the rest of this test process.
     let region = unsafe { MemoryRegion::new(span, NodeId::FIRST) };
-    let pool = crate::prime_bootstrap_allocator(
-        core::iter::once(region),
-        &SingleNode::new(1),
-        ProcessorId::new(0),
-    );
+    let pool = crate::prime_bootstrap_allocator(core::iter::once(region), &SingleNode::new(1));
     let mut boot_memory = BootMemoryMetadata {
         physical_memory_offset: start,
         ..BootMemoryMetadata::default()

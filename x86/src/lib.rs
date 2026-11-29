@@ -258,6 +258,14 @@ fn x86_kernel_main() -> ! {
     let processor_count = processors.processor_count();
     let numa = AcpiNuma::new(&pre_heap_tables, processors, LocalApicKey)
         .unwrap_or_else(|error| panic!("x86 NUMA discovery failed: {error}"));
+    // `smp` numbers processors in MADT order, whose first entry is this one,
+    // the bootstrap processor. `install_bootstrap_anchor` seeded `fs:[8]` with
+    // processor 0 before anything could allocate.
+    assert_eq!(
+        current_processor(),
+        ProcessorId::new(0),
+        "x86 bootstrap processor identity must be seeded before priming the allocator"
+    );
     let pool = helios_kernel::prime_bootstrap_allocator(
         boot_memory_regions(
             &handoff,
@@ -267,9 +275,6 @@ fn x86_kernel_main() -> ! {
             &numa,
         ),
         &numa,
-        // `smp` numbers processors in MADT order, whose first entry is
-        // this one, the bootstrap processor.
-        ProcessorId::new(0),
     );
     let wakeup_page_phys = reserved_wakeup_page.start as u64;
     let wakeup_page = (processor_count > 1).then_some(reserved_wakeup_page);
@@ -1729,6 +1734,14 @@ extern "C" fn secondary_start_rust(
     // `BootContext` pointer initialized by the bootstrap processor before
     // starting secondaries.
     let boot = unsafe { &*boot };
+    // SAFETY: the secondary wakeup trampoline passes this processor's
+    // per-processor `ProcessorRuntime` allocated for the kernel's lifetime.
+    let runtime = unsafe { &*runtime };
+    assert_eq!(
+        current_processor(),
+        ProcessorId::new(runtime.logical_id()),
+        "x86 secondary processor identity must be seeded before its first allocation"
+    );
     // CR0 and the FPU/SSE control bits are set by the secondary wakeup
     // trampoline; this checks the CR0 it left.
     let cr0 = Cr0::read();
@@ -1765,9 +1778,6 @@ extern "C" fn secondary_start_rust(
          the bootstrap processor; Helios requires every processor to offer the same features",
         __cpuid(1).ebx >> 24
     );
-    // SAFETY: the secondary wakeup trampoline passes this processor's
-    // per-processor `ProcessorRuntime` allocated for the kernel's lifetime.
-    let runtime = unsafe { &*runtime };
     smp::activate_runtime(runtime);
     smp::current_runtime().attach_local_apic();
     exceptions::install_for_current_processor();

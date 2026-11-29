@@ -2450,7 +2450,7 @@ mod tests {
         };
         let bootstrap = ProcessorId::new(0);
         crate::test_processor_identity::set(bootstrap);
-        crate::prime_bootstrap_allocator(core::iter::once(region), &SingleNode::new(1), bootstrap);
+        crate::prime_bootstrap_allocator(core::iter::once(region), &SingleNode::new(1));
 
         let cpu = TestCpu::with_entropy(0x55);
         #[derive(Default)]
@@ -2900,7 +2900,7 @@ mod tests {
         };
         let bootstrap = ProcessorId::new(0);
         crate::test_processor_identity::set(bootstrap);
-        crate::prime_bootstrap_allocator(core::iter::once(region), &SingleNode::new(1), bootstrap);
+        crate::prime_bootstrap_allocator(core::iter::once(region), &SingleNode::new(1));
 
         let cpu = TestCpu::with_entropy(0x91);
         #[derive(Default)]
@@ -2996,7 +2996,7 @@ mod tests {
         };
         let bootstrap = ProcessorId::new(0);
         crate::test_processor_identity::set(bootstrap);
-        crate::prime_bootstrap_allocator(core::iter::once(region), &SingleNode::new(1), bootstrap);
+        crate::prime_bootstrap_allocator(core::iter::once(region), &SingleNode::new(1));
 
         let cpu = TestCpu::with_entropy(0x92);
         #[derive(Default)]
@@ -3305,7 +3305,7 @@ mod tests {
         };
         let bootstrap = ProcessorId::new(0);
         crate::test_processor_identity::set(bootstrap);
-        crate::prime_bootstrap_allocator(core::iter::once(region), &SingleNode::new(1), bootstrap);
+        crate::prime_bootstrap_allocator(core::iter::once(region), &SingleNode::new(1));
 
         let cpu = TestCpu::with_entropy(0x93);
         #[derive(Default)]

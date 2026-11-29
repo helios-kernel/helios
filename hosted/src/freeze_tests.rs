@@ -134,7 +134,6 @@ fn boot() -> TestMachine {
                     helios_kernel::prime_bootstrap_allocator(
                         machine.bootstrap_memory_regions(),
                         &SingleNode::new(machine.processor_count()),
-                        processor,
                     );
                 }
                 let platform = Platform::new(HostedConsole::new(), cpu.clone())
