@@ -64,15 +64,17 @@ pub(in crate::wasmtime_adapter::component_host) fn add_surface_to_linker<
     CpuImpl,
     Net,
     StorageImpl,
+    VsockImpl,
 >(
-    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl>>,
+    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> wasmtime::Result<()>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    surface_wit::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>(
+    surface_wit::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>(
         linker,
         |state| state,
     )
@@ -138,12 +140,13 @@ async fn dispatch(
         .map_err(|_| SurfaceServiceError::NoCompositor)?
 }
 
-impl<CpuImpl, Net, StorageImpl> surface_wit::HostImageSurface
-    for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> surface_wit::HostImageSurface
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn size(
         &mut self,
@@ -166,13 +169,14 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, U> surface_wit::HostImageSurfaceWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> surface_wit::HostImageSurfaceWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     U: 'static,
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn events(
         mut accessor: Access<'_, U, Self>,
@@ -232,19 +236,23 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> surface_wit::Host for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> surface_wit::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
 }
 
-impl<CpuImpl, Net, StorageImpl> surface_wit::HostSurface for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> surface_wit::HostSurface
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn size(
         &mut self,
@@ -319,13 +327,14 @@ impl<T: 'static> StreamProducer<T> for SurfaceEventStreamProducer {
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, U> surface_wit::HostWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> surface_wit::HostWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     U: 'static,
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     async fn create_image(
         accessor: &Accessor<U, Self>,
@@ -503,13 +512,14 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, U> surface_wit::HostSurfaceWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> surface_wit::HostSurfaceWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     U: 'static,
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn events(
         mut accessor: Access<'_, U, Self>,

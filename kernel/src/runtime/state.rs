@@ -25,7 +25,6 @@ use spin::{Mutex, Once};
 
 use crate::memory::BalloonHandle;
 
-use crate::ComponentHostVsockService;
 use crate::component::{
     ComponentRuntimeState, PerProcessorProvider, ProviderReceiver, ProviderSlot, provider_channel,
 };
@@ -55,11 +54,21 @@ pub struct FatalEscalationRecord {
 }
 
 #[derive(Clone)]
-pub struct RuntimeState<ProgramService, NetworkService, StorageImpl: Storage> {
-    inner: Arc<RuntimeStateInner<ProgramService, NetworkService, StorageImpl>>,
+pub struct RuntimeState<
+    ProgramService,
+    NetworkService,
+    StorageImpl: Storage,
+    VsockImpl = crate::NoVsock,
+> {
+    inner: Arc<RuntimeStateInner<ProgramService, NetworkService, StorageImpl, VsockImpl>>,
 }
 
-struct RuntimeStateInner<ProgramService, NetworkService, StorageImpl: Storage> {
+struct RuntimeStateInner<
+    ProgramService,
+    NetworkService,
+    StorageImpl: Storage,
+    VsockImpl = crate::NoVsock,
+> {
     boot_ticks: u64,
     timebase: Timebase,
     processor_count: u32,
@@ -183,7 +192,7 @@ struct RuntimeStateInner<ProgramService, NetworkService, StorageImpl: Storage> {
     /// The machine's link to its host, once a backend brought a vsock
     /// device up. Empty on a machine with no vsock device, where the
     /// runtime adapter answers `unavailable` rather than trapping.
-    vsock_service: Once<ComponentHostVsockService>,
+    vsock_service: Once<VsockImpl>,
     /// The user payload the backend handed the kernel — root component,
     /// `argv0`, and the boot filesystem it carries — parsed from the
     /// boot module at bring-up.
@@ -407,12 +416,13 @@ fn heap_size_class_metric_name(kind: HeapMetricKind, index: usize) -> &'static s
     }
 }
 
-impl<ProgramService, NetworkService, StorageImpl>
-    RuntimeState<ProgramService, NetworkService, StorageImpl>
+impl<ProgramService, NetworkService, StorageImpl, VsockImpl>
+    RuntimeState<ProgramService, NetworkService, StorageImpl, VsockImpl>
 where
     ProgramService: Clone,
     NetworkService: Clone,
     StorageImpl: Storage,
+    VsockImpl: Clone,
 {
     pub fn new(
         timebase: Timebase,
@@ -1251,7 +1261,10 @@ where
     /// cancelled mid-drain.
     pub async fn prepare_snapshot_hold(
         &self,
-    ) -> Result<SnapshotHold<ProgramService, NetworkService, StorageImpl>, SnapshotHoldBusy> {
+    ) -> Result<
+        SnapshotHold<ProgramService, NetworkService, StorageImpl, VsockImpl>,
+        SnapshotHoldBusy,
+    > {
         let mut token = self
             .inner
             .next_snapshot_hold_token
@@ -1546,7 +1559,7 @@ where
     /// Called from the backend that brought the device up, before any
     /// component runs, so a service visible here is one every consumer
     /// may use without checking the device first.
-    pub fn install_vsock_service(&self, service: ComponentHostVsockService) {
+    pub fn install_vsock_service(&self, service: VsockImpl) {
         let mut installed = false;
         self.inner.vsock_service.call_once(|| {
             installed = true;
@@ -1556,7 +1569,7 @@ where
         self.notify_hardware_changed();
     }
 
-    pub fn vsock_service(&self) -> Option<ComponentHostVsockService> {
+    pub fn vsock_service(&self) -> Option<VsockImpl> {
         self.inner.vsock_service.get().cloned()
     }
 
@@ -1642,12 +1655,13 @@ where
 /// This sits in its own block because reporting the host share's cache
 /// counters needs the filesystem service to actually be a filesystem,
 /// which the rest of `RuntimeState` does not care about.
-impl<ProgramService, NetworkService, StorageImpl>
-    RuntimeState<ProgramService, NetworkService, StorageImpl>
+impl<ProgramService, NetworkService, StorageImpl, VsockImpl>
+    RuntimeState<ProgramService, NetworkService, StorageImpl, VsockImpl>
 where
     ProgramService: Clone,
     NetworkService: crate::NetworkAdminBackend,
     StorageImpl: Storage,
+    VsockImpl: Clone,
 {
     pub fn inspect_registry(&self) -> &InspectRegistry {
         &self.inner.inspect
@@ -1765,23 +1779,25 @@ where
     }
 }
 
-impl<ProgramService, NetworkService, StorageImpl> ComponentRuntimeState
-    for RuntimeState<ProgramService, NetworkService, StorageImpl>
+impl<ProgramService, NetworkService, StorageImpl, VsockImpl> ComponentRuntimeState
+    for RuntimeState<ProgramService, NetworkService, StorageImpl, VsockImpl>
 where
     ProgramService: Clone + Send + 'static,
     NetworkService: crate::ComponentNetworkService,
     StorageImpl: Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn retire_network_handles(&self, retired: &crate::SocketRetirementQueue) {
         if retired.is_empty() && self.inner.orphaned_sockets.is_empty() {
             return;
         }
-        let service = self.network_service().expect(
-            "a socket resource retired a network handle on a machine with no network service",
-        );
-        crate::retire_queued_handles(retired, &service);
+        let network = self.network_service();
+        let vsock = self.vsock_service();
+        crate::retire_queued_handles_with_vsock(retired, network.as_ref(), vsock.as_ref());
         if !self.inner.orphaned_sockets.is_empty() {
-            self.inner.orphaned_sockets.retire_into(&service);
+            self.inner
+                .orphaned_sockets
+                .retire_into_with_vsock(network.as_ref(), vsock.as_ref());
         }
     }
 
@@ -1865,8 +1881,8 @@ where
     }
 }
 
-impl<ProgramService, NetworkService, StorageImpl: Storage>
-    RuntimeState<ProgramService, NetworkService, StorageImpl>
+impl<ProgramService, NetworkService, StorageImpl: Storage, VsockImpl>
+    RuntimeState<ProgramService, NetworkService, StorageImpl, VsockImpl>
 {
     /// Releases the snapshot hold identified by `token` and reopens the 9p
     /// host share. Stale tokens (such as a pre-restore hold dropped after a
@@ -1909,18 +1925,24 @@ pub struct SnapshotHoldBusy;
 
 /// Exclusive RAII hold over the machine's 9p snapshot gate.
 #[must_use = "dropping a SnapshotHold reopens the host-share gate"]
-pub struct SnapshotHold<ProgramService, NetworkService, StorageImpl: Storage> {
-    state: RuntimeState<ProgramService, NetworkService, StorageImpl>,
+pub struct SnapshotHold<
+    ProgramService,
+    NetworkService,
+    StorageImpl: Storage,
+    VsockImpl = crate::NoVsock,
+> {
+    state: RuntimeState<ProgramService, NetworkService, StorageImpl, VsockImpl>,
     token: u64,
     active: bool,
 }
 
-impl<ProgramService, NetworkService, StorageImpl>
-    SnapshotHold<ProgramService, NetworkService, StorageImpl>
+impl<ProgramService, NetworkService, StorageImpl, VsockImpl>
+    SnapshotHold<ProgramService, NetworkService, StorageImpl, VsockImpl>
 where
     ProgramService: Clone,
     NetworkService: Clone,
     StorageImpl: Storage,
+    VsockImpl: Clone,
 {
     /// Monotonic hold token identifying this specific lease.
     pub const fn token(&self) -> u64 {
@@ -1941,8 +1963,8 @@ where
     }
 }
 
-impl<ProgramService, NetworkService, StorageImpl: Storage> Drop
-    for SnapshotHold<ProgramService, NetworkService, StorageImpl>
+impl<ProgramService, NetworkService, StorageImpl: Storage, VsockImpl> Drop
+    for SnapshotHold<ProgramService, NetworkService, StorageImpl, VsockImpl>
 {
     fn drop(&mut self) {
         if self.active {

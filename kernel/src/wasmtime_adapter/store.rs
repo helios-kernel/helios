@@ -73,11 +73,13 @@ pub(crate) fn install_stack_reserve<T: 'static>(
     });
 }
 
-impl<CpuImpl, Net, StorageImpl> ResourceLimiter for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> ResourceLimiter
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn memory_growing(
         &mut self,
@@ -136,11 +138,12 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     /// Decide whether `growth` extra bytes of user memory can be granted.
     ///
@@ -270,23 +273,26 @@ where
 /// Charges every byte owned by a store's [`wasmtime::component::ResourceTable`]
 /// (slot array and boxed entries) to the owning [`RegisteredInstance`] and
 /// refuses allocations that would breach the kernel-heap reserve.
-struct StoreResourceTableLimiter<CpuImpl, Net, StorageImpl>
+struct StoreResourceTableLimiter<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    runtime_state: HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    runtime_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     instance_registry: InstanceRegistry,
     instance: RegisteredInstance,
     cpu: CpuImpl,
 }
 
-impl<CpuImpl, Net, StorageImpl> StoreResourceTableLimiter<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl>
+    StoreResourceTableLimiter<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn try_charge_with_headroom(&mut self, bytes: usize, headroom: KernelHeapHeadroom) -> bool {
         if let Some(shortfall) = headroom.allocation_shortfall_bytes(bytes) {
@@ -305,12 +311,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> ResourceTableLimiter
-    for StoreResourceTableLimiter<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> ResourceTableLimiter
+    for StoreResourceTableLimiter<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone + Send + 'static,
     Net: ComponentHostNetwork + 'static,
     StorageImpl: Storage + 'static,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn try_charge(&mut self, bytes: usize) -> bool {
         let heap = heap_stats();
@@ -345,8 +352,8 @@ where
 /// memory. Logged at warn level so post-mortem analysis can trace which
 /// instance was sacrificed for which request, and which requests were
 /// absorbed by a kill that had already happened.
-pub(crate) fn request_oom_kill<CpuImpl, Net, StorageImpl>(
-    runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl>,
+pub(crate) fn request_oom_kill<CpuImpl, Net, StorageImpl, VsockImpl>(
+    runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     instance_registry: &InstanceRegistry,
     cpu: &CpuImpl,
     requester: crate::InstanceId,
@@ -356,6 +363,7 @@ pub(crate) fn request_oom_kill<CpuImpl, Net, StorageImpl>(
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     // VIRTIO_BALLOON_F_DEFLATE_ON_OOM: memory the host is holding is
     // reclaimed before memory a program is using. The balloon task

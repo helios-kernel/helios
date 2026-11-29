@@ -46,38 +46,43 @@ pub(in crate::wasmtime_adapter::component_host) fn add_processors_to_linker<
     CpuImpl,
     Net,
     StorageImpl,
+    VsockImpl,
 >(
-    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl>>,
+    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> wasmtime::Result<()>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    processors_wit::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>(
+    processors_wit::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>(
         linker,
         |state| state,
     )
 }
 
-impl<CpuImpl, Net, StorageImpl> processors_wit::Host for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> processors_wit::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn sets(&mut self) -> wasmtime::Result<processors_wit::ProcessorSets> {
         Ok(processor_sets(&self.spawner().processor_control()))
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, U> processors_wit::HostWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> processors_wit::HostWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     U: 'static,
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     async fn offline(
         accessor: &Accessor<U, Self>,

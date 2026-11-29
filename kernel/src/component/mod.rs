@@ -45,6 +45,7 @@ pub use resources::{
 pub use retire::{
     RetiredNetworkHandle, RuntimeSocketRetirement, SnapshotRetirementSender, SocketRetirementQueue,
     SocketRetirementSender, StoreSocketRetirement, retire_queued_handles,
+    retire_queued_handles_with_vsock,
 };
 #[cfg(feature = "unix")]
 pub use runtime::ComponentFileOutput;
