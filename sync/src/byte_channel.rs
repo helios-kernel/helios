@@ -710,6 +710,18 @@ impl ByteWriter {
         }
     }
 
+    /// Monotonic generation incremented whenever write readiness changes
+    /// (a full queue frees capacity or either end closes).
+    pub fn write_generation(&self) -> u64 {
+        self.channel.writable.arm()
+    }
+
+    /// Parks until the writable signal advances past `wait`, without returning
+    /// immediately on an already-writable level (for edge-triggered waits).
+    pub fn poll_changed(&self, cx: &mut Context<'_>, wait: &mut ByteWriteWait) -> Poll<()> {
+        self.channel.writable.poll_notified(cx, &mut wait.wait)
+    }
+
     /// Push a chunk of bytes to the consumer, parking the calling task
     /// while the queue is at capacity. Resolves once the chunk is queued
     /// or the peer is gone.
@@ -842,6 +854,22 @@ impl ByteReader {
     /// create it before testing whether the channel is readable.
     pub fn wait_state(&self) -> ByteReadWait {
         self.wait_state_armed_at(self.channel.readable.arm())
+    }
+
+    /// Monotonic generation incremented whenever new bytes arrive or either
+    /// end closes. Reads do not advance this counter.
+    pub fn read_generation(&self) -> u64 {
+        self.channel.readable.arm()
+    }
+
+    /// Parks until the readable signal advances past `wait`, without returning
+    /// immediately on an already-readable level (for edge-triggered waits).
+    pub fn poll_changed(
+        &self,
+        cx: &mut core::task::Context<'_>,
+        wait: &mut ByteReadWait,
+    ) -> core::task::Poll<()> {
+        self.channel.readable.poll_notified(cx, &mut wait.wait)
     }
 
     fn wait_state_armed_at(&self, generation: u64) -> ByteReadWait {

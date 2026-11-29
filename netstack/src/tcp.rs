@@ -2684,7 +2684,8 @@ where
     }
 
     /// Whether `packet` would move this connection out of `SYN-RECEIVED`:
-    /// an ACK, not a RST, of exactly the SYN-ACK this socket sent.
+    /// an acceptable ACK, neither RST nor SYN, of exactly the SYN-ACK this
+    /// socket sent.
     ///
     /// Lets the stack decide whether it can take the connection on before
     /// the segment is applied, since applying it is irreversible.
@@ -2692,6 +2693,8 @@ where
         self.state == TcpState::SynReceived
             && packet.flags.contains(TcpFlags::ACK)
             && !packet.flags.contains(TcpFlags::RST)
+            && !packet.flags.contains(TcpFlags::SYN)
+            && self.receive_sequence_acceptable(packet.sequence, receive_sequence_len(packet))
             && packet.acknowledgement == self.send_next
     }
 
@@ -2768,12 +2771,29 @@ where
                 TcpSegmentOutcome::default()
             }
             TcpState::SynReceived if packet.flags.contains(TcpFlags::ACK) => {
+                if !self.receive_sequence_acceptable(packet.sequence, receive_sequence_len(packet))
+                {
+                    // RFC 9293 3.10.7.4: an unacceptable segment is answered
+                    // with an acknowledgement and dropped without leaving
+                    // SYN-RECEIVED.
+                    self.request_ack();
+                    return TcpSegmentOutcome::default();
+                }
+                if packet.flags.contains(TcpFlags::SYN) {
+                    // RFC 5961 section 4.2.
+                    self.request_challenge_ack(now_nanos);
+                    return TcpSegmentOutcome::default();
+                }
                 if !self.completes_handshake(packet) {
                     return TcpSegmentOutcome {
                         reset: self.unacceptable_ack_reset(packet.acknowledgement),
                         ..TcpSegmentOutcome::default()
                     };
                 }
+                self.last_segment_received = Some(TcpSegmentSnapshot {
+                    sequence: packet.sequence,
+                    payload_len: u32::try_from(packet.payload.len()).unwrap_or(u32::MAX),
+                });
                 self.update_peer_receive_window(packet.window_size);
                 self.record_peer_timestamp(packet.options.timestamp());
                 let action = self.acknowledge_sent(
@@ -2787,12 +2807,10 @@ where
                     TcpState::Established,
                     TcpStateChangeReason::SynReceivedEstablished,
                 );
-                TcpSegmentOutcome {
-                    recovery: action,
-                    readable: false,
-                    receive_backpressure: false,
-                    reset: None,
-                }
+                // RFC 9293 3.10.7.4: once the ACK moves the connection to
+                // ESTABLISHED, continue processing the segment's payload and
+                // FIN as a synchronised segment.
+                self.process_synchronized_payload_and_fin(packet, payload_bytes, now_nanos, action)
             }
             TcpState::Established
             | TcpState::FinWait1
@@ -2866,40 +2884,7 @@ where
                         newly_sacked,
                     )
                 };
-                let mut readable = false;
-                if !packet.payload.is_empty()
-                    && matches!(
-                        self.state,
-                        TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
-                    )
-                {
-                    match self.receive_payload(packet.sequence, payload_bytes, now_nanos) {
-                        Ok(payload_readable) => readable |= payload_readable,
-                        Err(()) => {
-                            self.refresh_advertised_window();
-                            // The segment was dropped for want of queue
-                            // space, so it is a hole to the peer just
-                            // like a lost one.
-                            self.request_duplicate_ack();
-                            return TcpSegmentOutcome {
-                                recovery: action,
-                                readable: false,
-                                receive_backpressure: true,
-                                reset: None,
-                            };
-                        }
-                    }
-                }
-                if packet.flags.contains(TcpFlags::FIN) {
-                    readable |=
-                        self.note_receive_fin(packet.sequence, packet.payload.len(), now_nanos);
-                }
-                TcpSegmentOutcome {
-                    recovery: action,
-                    readable,
-                    receive_backpressure: false,
-                    reset: None,
-                }
+                self.process_synchronized_payload_and_fin(packet, payload_bytes, now_nanos, action)
             }
             // A RST is ignored whatever its sequence number: honouring
             // one would end TIME-WAIT early (RFC 1337's hazard 1), so a
@@ -2917,16 +2902,66 @@ where
                 TcpSegmentOutcome::default()
             }
             TcpState::TimeWait => {
+                let seq_len = receive_sequence_len(packet);
                 if packet.flags.contains(TcpFlags::FIN)
-                    && self
-                        .receive_sequence_acceptable(packet.sequence, receive_sequence_len(packet))
+                    && packet.flags.contains(TcpFlags::ACK)
+                    && packet.sequence.wrapping_add(seq_len) == self.receive_next
                 {
+                    // RFC 9293 3.10.7.4: a retransmitted FIN ends at
+                    // `RCV.NXT` because the first copy already advanced past
+                    // it; acknowledge it and restart the 2MSL timer.
                     self.enter_time_wait(now_nanos);
+                    self.request_ack();
+                } else if !self.receive_sequence_acceptable(packet.sequence, seq_len) {
+                    // RFC 9293 3.10.7.4: every other unacceptable segment
+                    // receives an ACK without restarting 2MSL.
                     self.request_ack();
                 }
                 TcpSegmentOutcome::default()
             }
             _ => TcpSegmentOutcome::default(),
+        }
+    }
+
+    fn process_synchronized_payload_and_fin(
+        &mut self,
+        packet: TcpPacket<'_>,
+        payload_bytes: Bytes,
+        now_nanos: u64,
+        recovery: Option<RecoveryAction>,
+    ) -> TcpSegmentOutcome {
+        let mut readable = false;
+        if !packet.payload.is_empty()
+            && matches!(
+                self.state,
+                TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
+            )
+        {
+            match self.receive_payload(packet.sequence, payload_bytes, now_nanos) {
+                Ok(payload_readable) => readable |= payload_readable,
+                Err(()) => {
+                    self.refresh_advertised_window();
+                    // The segment was dropped for want of queue
+                    // space, so it is a hole to the peer just
+                    // like a lost one.
+                    self.request_duplicate_ack();
+                    return TcpSegmentOutcome {
+                        recovery,
+                        readable: false,
+                        receive_backpressure: true,
+                        reset: None,
+                    };
+                }
+            }
+        }
+        if packet.flags.contains(TcpFlags::FIN) {
+            readable |= self.note_receive_fin(packet.sequence, packet.payload.len(), now_nanos);
+        }
+        TcpSegmentOutcome {
+            recovery,
+            readable,
+            receive_backpressure: false,
+            reset: None,
         }
     }
 
@@ -5119,6 +5154,101 @@ mod tests {
         assert_eq!(reset.header.sequence, 101);
         assert_eq!(reset.header.acknowledgement, 0);
         assert_eq!(reset.header.flags, TcpFlags::RST);
+    }
+
+    #[test]
+    fn syn_received_completing_ack_delivers_piggybacked_payload() {
+        let mut socket = TcpSocket::accept(endpoint(8080), peer(49152), 11, 99, BbrV3::new(1460));
+        socket.mark_syn_ack_queued(0);
+
+        let outcome = deliver_segment(
+            &mut socket,
+            TcpPacket {
+                source_port: 49152,
+                destination_port: 8080,
+                sequence: 11,
+                acknowledgement: 100,
+                flags: TcpFlags::ACK,
+                window_size: u16::MAX,
+                options: TcpOptions::empty(),
+                payload: b"hello",
+            },
+            TCP_INITIAL_RTO_NANOS,
+        );
+
+        assert_eq!(socket.state(), TcpState::Established);
+        assert!(outcome.readable);
+        assert_eq!(outcome.reset, None);
+        let ack = socket
+            .pending_ack()
+            .expect("piggybacked payload on completing ACK must be acknowledged");
+        assert_eq!(ack.acknowledgement, 16);
+        assert_eq!(
+            socket.receive(16, TCP_INITIAL_RTO_NANOS + 1),
+            Some(Bytes::from_static(b"hello"))
+        );
+    }
+
+    #[test]
+    fn syn_received_completing_ack_delivers_payload_and_fin() {
+        let mut socket = TcpSocket::accept(endpoint(8080), peer(49152), 11, 99, BbrV3::new(1460));
+        socket.mark_syn_ack_queued(0);
+
+        let outcome = deliver_segment(
+            &mut socket,
+            TcpPacket {
+                source_port: 49152,
+                destination_port: 8080,
+                sequence: 11,
+                acknowledgement: 100,
+                flags: TcpFlags::ACK.union(TcpFlags::FIN),
+                window_size: u16::MAX,
+                options: TcpOptions::empty(),
+                payload: b"bye",
+            },
+            TCP_INITIAL_RTO_NANOS,
+        );
+
+        assert_eq!(socket.state(), TcpState::CloseWait);
+        assert!(outcome.readable);
+        assert_eq!(outcome.reset, None);
+        let ack = socket
+            .pending_ack()
+            .expect("payload and FIN on completing ACK must be acknowledged");
+        assert_eq!(ack.acknowledgement, 15);
+        assert_eq!(
+            socket.receive(16, TCP_INITIAL_RTO_NANOS + 1),
+            Some(Bytes::from_static(b"bye"))
+        );
+        assert_eq!(socket.receive(16, TCP_INITIAL_RTO_NANOS + 2), None);
+    }
+
+    #[test]
+    fn syn_received_unacceptable_sequence_ack_does_not_establish() {
+        let mut socket = TcpSocket::accept(endpoint(8080), peer(49152), 11, 99, BbrV3::new(1460));
+        socket.mark_syn_ack_queued(0);
+
+        let outcome = deliver_segment(
+            &mut socket,
+            TcpPacket {
+                source_port: 49152,
+                destination_port: 8080,
+                sequence: 10,
+                acknowledgement: 100,
+                flags: TcpFlags::ACK,
+                window_size: u16::MAX,
+                options: TcpOptions::empty(),
+                payload: &[],
+            },
+            TCP_INITIAL_RTO_NANOS,
+        );
+
+        assert_eq!(outcome, TcpSegmentOutcome::default());
+        assert_eq!(socket.state(), TcpState::SynReceived);
+        let ack = socket
+            .pending_ack()
+            .expect("unacceptable segment in SYN-RECEIVED must draw an ACK");
+        assert_eq!(ack.acknowledgement, 11);
     }
 
     #[test]
@@ -8469,6 +8599,118 @@ mod tests {
         assert_eq!(outcome, TcpSegmentOutcome::default());
         assert_eq!(socket.state(), TcpState::TimeWait);
         assert_eq!(socket.next_deadline_nanos(), Some(original_deadline));
+        let ack = socket
+            .pending_ack()
+            .expect("unacceptable out-of-window FIN in TIME-WAIT must still be acknowledged");
+        assert_eq!(ack.acknowledgement, socket.receive_next);
+    }
+
+    #[test]
+    fn time_wait_retransmitted_fin_restarts_deadline_and_acks() {
+        let mut socket = time_wait_socket();
+        let receive_next = socket.receive_next;
+        let send_next = socket.send_next;
+        let first_retransmit_at = TCP_INITIAL_RTO_NANOS + 50;
+
+        // Retransmitted bare FIN at RCV.NXT - 1.
+        let outcome = deliver_segment(
+            &mut socket,
+            TcpPacket {
+                source_port: 80,
+                destination_port: 49152,
+                sequence: receive_next.wrapping_sub(1),
+                acknowledgement: send_next,
+                flags: TcpFlags::ACK.union(TcpFlags::FIN),
+                window_size: u16::MAX,
+                options: TcpOptions::empty(),
+                payload: &[],
+            },
+            first_retransmit_at,
+        );
+
+        assert_eq!(outcome, TcpSegmentOutcome::default());
+        assert_eq!(socket.state(), TcpState::TimeWait);
+        assert_eq!(
+            socket.next_deadline_nanos(),
+            Some(first_retransmit_at + TCP_TIME_WAIT_NANOS)
+        );
+        let ack = socket
+            .pending_ack()
+            .expect("retransmitted FIN in TIME-WAIT must be acknowledged");
+        assert_eq!(ack.acknowledgement, receive_next);
+        socket.mark_ack_queued();
+
+        // Retransmitted data + FIN ending at RCV.NXT.
+        let second_retransmit_at = first_retransmit_at + 50;
+        let outcome = deliver_segment(
+            &mut socket,
+            TcpPacket {
+                source_port: 80,
+                destination_port: 49152,
+                sequence: receive_next.wrapping_sub(5),
+                acknowledgement: send_next,
+                flags: TcpFlags::ACK.union(TcpFlags::FIN),
+                window_size: u16::MAX,
+                options: TcpOptions::empty(),
+                payload: b"last",
+            },
+            second_retransmit_at,
+        );
+
+        assert_eq!(outcome, TcpSegmentOutcome::default());
+        assert_eq!(socket.state(), TcpState::TimeWait);
+        let restarted_deadline = second_retransmit_at + TCP_TIME_WAIT_NANOS;
+        assert_eq!(socket.next_deadline_nanos(), Some(restarted_deadline));
+        let ack = socket
+            .pending_ack()
+            .expect("retransmitted payload+FIN in TIME-WAIT must be acknowledged");
+        assert_eq!(ack.acknowledgement, receive_next);
+        socket.mark_ack_queued();
+
+        // An unacceptable non-FIN segment gets an ACK without restarting 2MSL.
+        let stale_at = second_retransmit_at + 50;
+        let outcome = deliver_segment(
+            &mut socket,
+            TcpPacket {
+                source_port: 80,
+                destination_port: 49152,
+                sequence: receive_next.wrapping_sub(4),
+                acknowledgement: send_next,
+                flags: TcpFlags::ACK,
+                window_size: u16::MAX,
+                options: TcpOptions::empty(),
+                payload: b"old",
+            },
+            stale_at,
+        );
+
+        assert_eq!(outcome, TcpSegmentOutcome::default());
+        assert_eq!(socket.next_deadline_nanos(), Some(restarted_deadline));
+        let ack = socket
+            .pending_ack()
+            .expect("unacceptable non-FIN segment in TIME-WAIT must draw an ACK");
+        assert_eq!(ack.acknowledgement, receive_next);
+        socket.mark_ack_queued();
+
+        // An acceptable pure ACK at RCV.NXT draws no ACK and keeps the deadline.
+        let pure_ack_at = stale_at + 50;
+        let outcome = deliver_segment(
+            &mut socket,
+            TcpPacket {
+                source_port: 80,
+                destination_port: 49152,
+                sequence: receive_next,
+                acknowledgement: send_next,
+                flags: TcpFlags::ACK,
+                window_size: u16::MAX,
+                options: TcpOptions::empty(),
+                payload: &[],
+            },
+            pure_ack_at,
+        );
+
+        assert_eq!(outcome, TcpSegmentOutcome::default());
+        assert_eq!(socket.next_deadline_nanos(), Some(restarted_deadline));
         assert!(socket.pending_ack().is_none());
     }
 

@@ -160,6 +160,10 @@ const RESPONSE_SLOT_BYTES: usize = BLOCK_ID_BYTES + size_of::<u8>();
 /// is reported as a fault.
 const STATUS_UNWRITTEN: u8 = 0xff;
 
+/// Maximum retries when reading the 64-bit `capacity` field under the
+/// virtio 1.2 §2.4 configuration-generation protocol.
+const CONFIG_GENERATION_MAX_RETRIES: usize = 1024;
+
 // virtio 1.2 §5.2.3: virtio-blk feature bits.
 const BLK_F_SIZE_MAX: u64 = 1 << 1;
 const BLK_F_SEG_MAX: u64 = 1 << 2;
@@ -473,7 +477,15 @@ pub struct VirtioBlockDevice<T: VirtioTransport, C: QueueAffinity, B> {
     /// that migrates still collects its answer where it left it.
     queues: Box<[CachePadded<BlockQueue<T, B>>]>,
     features: NegotiatedFeatures,
+    /// Immutable device geometry fields; live capacity is held in
+    /// [`Self::capacity_blocks`] so a configuration-change interrupt can
+    /// update it lock-free.
     geometry: BlockGeometry,
+    /// Live logical block capacity, updated under the virtio 1.2 §2.4
+    /// configuration-generation protocol when the host resizes the disk.
+    capacity_blocks: AtomicUsize,
+    /// Last configuration generation observed from the transport.
+    config_generation: AtomicU8,
     capabilities: BlockDeviceCapabilities,
     limits: RequestLimits,
     /// Whether the device's write cache is write-back, as it reported.
@@ -843,6 +855,7 @@ impl<T: VirtioTransport, C: QueueAffinity, B: BlockBuffer> VirtioBlockDevice<T, 
             mut geometry,
             limits,
             writeback,
+            config_generation,
         } = read_config(&transport, features)?;
         // A request carries one contiguous run of the device's own
         // memory, so no request is longer than the longest run that
@@ -932,6 +945,8 @@ impl<T: VirtioTransport, C: QueueAffinity, B: BlockBuffer> VirtioBlockDevice<T, 
             queues: queues.into_boxed_slice(),
             features,
             geometry,
+            capacity_blocks: AtomicUsize::new(capacity_blocks),
+            config_generation: AtomicU8::new(config_generation),
             capabilities,
             limits,
             writeback,
@@ -946,9 +961,12 @@ impl<T: VirtioTransport, C: QueueAffinity, B: BlockBuffer> VirtioBlockDevice<T, 
         self.features
     }
 
-    /// Geometry the device reported for itself.
+    /// Geometry the device reported for itself, with the live capacity.
     pub fn geometry(&self) -> BlockGeometry {
-        self.geometry
+        BlockGeometry {
+            capacity_blocks: self.capacity_blocks.load(Ordering::Acquire),
+            ..self.geometry
+        }
     }
 
     /// Operations the device implements beyond read and write.
@@ -991,8 +1009,9 @@ impl<T: VirtioTransport, C: QueueAffinity, B: BlockBuffer> VirtioBlockDevice<T, 
         Self::new(transport, cpu).map(|device| device.into_resource(rights))
     }
 
-    /// The device's interrupt: acknowledges it and finishes every request
-    /// the device answered.
+    /// The device's interrupt: acknowledges it, refreshes capacity on a
+    /// configuration change, and finishes every request the device
+    /// answered.
     ///
     /// This is the completion path, as `virtblk_done` is Linux's: it
     /// runs each answered buffer's [`BlockBuffer::complete`] and frees
@@ -1001,17 +1020,61 @@ impl<T: VirtioTransport, C: QueueAffinity, B: BlockBuffer> VirtioBlockDevice<T, 
     /// ring another context holds is drained by that context as it lets
     /// go.
     ///
-    /// The transport acknowledges the whole interrupt-status word, so a
-    /// configuration-change notification (bit 1 of the ISR, virtio 1.2
-    /// §4.1.4.5) is cleared but not decoded: the capacity this driver
-    /// reports is the one the device published when it was opened.
-    /// Re-reading it needs the transport to report which bit fired,
-    /// which is a change to the interrupt path rather than to this
-    /// driver.
+    /// When `ack_interrupt()` reports a configuration change (virtio 1.2
+    /// §4.1.4.5, §5.2.4), capacity is re-read under the configuration-
+    /// generation protocol (§2.4) so host disk resizes take effect
+    /// without tearing the 64-bit sector count.
     pub fn handle_interrupt(&self) {
-        self.transport.ack_interrupt();
+        let status = self.transport.ack_interrupt();
+        if status.config_change {
+            self.refresh_capacity(status.used_buffer);
+        }
         for queue in self.queues.iter() {
             self.reap(queue);
+        }
+    }
+
+    /// Re-reads the device's 64-bit sector capacity under the virtio 1.2
+    /// §2.4 configuration-generation protocol.
+    ///
+    /// When `skip_if_generation_unchanged` is true (shared MSI-X vector
+    /// where `ack_interrupt` cannot separate queue completions from
+    /// configuration changes), an unchanged `config_generation` returns
+    /// in one register read: virtio 1.2 §4.1.4.3.1 / §4.2.2.2 requires
+    /// the device to advance `config_generation` before raising a
+    /// configuration-change notification.
+    fn refresh_capacity(&self, skip_if_generation_unchanged: bool) {
+        let observed = self.transport.config_generation();
+        if skip_if_generation_unchanged
+            && observed == self.config_generation.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let (capacity_sectors, generation) = match read_capacity_sectors(&self.transport) {
+            Ok(pair) => pair,
+            Err(_) => {
+                tracing::error!(
+                    "virtio-blk configuration generation failed to stabilize during resize"
+                );
+                return;
+            }
+        };
+        let Ok(capacity_sectors) = usize::try_from(capacity_sectors) else {
+            tracing::error!(
+                capacity_sectors,
+                "virtio-blk resized capacity exceeds platform address width"
+            );
+            return;
+        };
+        let new_blocks = capacity_sectors / self.limits.sectors_per_block;
+        self.config_generation.store(generation, Ordering::Release);
+        let previous_blocks = self.capacity_blocks.swap(new_blocks, Ordering::AcqRel);
+        if new_blocks != previous_blocks {
+            tracing::info!(
+                previous_blocks,
+                capacity_blocks = new_blocks,
+                "virtio-blk capacity changed"
+            );
         }
     }
 
@@ -1075,7 +1138,7 @@ impl<T: VirtioTransport, C: QueueAffinity, B: BlockBuffer> VirtioBlockDevice<T, 
     fn restore(&self) -> Result<DeviceReset, ReinitError> {
         let device = DeviceType::Block;
         renegotiate(&self.transport, self.features)?;
-        self.check_identity()?;
+        let generation = self.check_identity()?;
         for (index, queue) in self.queues.iter().enumerate() {
             let index = u16::try_from(index).expect("queue indices were built from a u16");
             let mut ring = queue.ring.try_lock().ok_or(ReinitError::QueueBusy {
@@ -1086,6 +1149,7 @@ impl<T: VirtioTransport, C: QueueAffinity, B: BlockBuffer> VirtioBlockDevice<T, 
             drop(ring);
             queue.drain_pending.store(false, Ordering::SeqCst);
         }
+        self.config_generation.store(generation, Ordering::Release);
         driver_ok(&self.transport);
         Ok(DeviceReset { device })
     }
@@ -1093,12 +1157,12 @@ impl<T: VirtioTransport, C: QueueAffinity, B: BlockBuffer> VirtioBlockDevice<T, 
     /// Compares what the device reports about itself with what the
     /// driver brought up. A device is untrusted, and a disk of another
     /// size is not the disk the image was taken against.
-    fn check_identity(&self) -> Result<(), ReinitError> {
+    fn check_identity(&self) -> Result<u8, ReinitError> {
         let device = DeviceType::Block;
         let changed = |what| ReinitError::DeviceChanged { device, what };
         let found = read_config(&self.transport, self.features)
             .map_err(|_| changed("its configuration space"))?;
-        let (was, now) = (&self.geometry, &found.geometry);
+        let (was, now) = (self.geometry(), &found.geometry);
         if now.logical_block_bytes != was.logical_block_bytes {
             return Err(changed("logical block size"));
         }
@@ -1130,12 +1194,13 @@ impl<T: VirtioTransport, C: QueueAffinity, B: BlockBuffer> VirtioBlockDevice<T, 
         if queue_count(&self.transport, &self.cpu, self.features) != self.queues.len() {
             return Err(changed("queue count"));
         }
-        Ok(())
+        Ok(found.config_generation)
     }
 
     /// Total capacity of the device in 512-byte sectors.
     fn capacity_sectors(&self) -> u64 {
-        (self.geometry.capacity_blocks as u64) * (self.limits.sectors_per_block as u64)
+        (self.capacity_blocks.load(Ordering::Acquire) as u64)
+            * (self.limits.sectors_per_block as u64)
     }
 
     /// Validates that a polled sector transfer is aligned to the device's
@@ -1545,7 +1610,7 @@ impl<T: VirtioTransport, C: QueueAffinity, B: BlockBuffer> VirtioBlockDevice<T, 
             return Err(IoError::PermissionDenied);
         }
         let len = buffer.len();
-        validate_request(rights, self.geometry, block_id, len, required)?;
+        validate_request(rights, self.geometry(), block_id, len, required)?;
         if kind == ReqType::Out && self.readonly {
             return Err(IoError::ReadOnly);
         }
@@ -2112,6 +2177,23 @@ struct DeviceConfig {
     geometry: BlockGeometry,
     limits: RequestLimits,
     writeback: bool,
+    config_generation: u8,
+}
+
+/// Reads the 64-bit sector capacity under the virtio 1.2 §2.4
+/// configuration-generation protocol so a concurrent host resize cannot
+/// tear the low and high halves.
+fn read_capacity_sectors<T: VirtioTransport>(transport: &T) -> IoResult<(u64, u8)> {
+    for _ in 0..CONFIG_GENERATION_MAX_RETRIES {
+        let before = transport.config_generation();
+        let low = u64::from(transport.read_config_u32(CFG_CAPACITY_LOW));
+        let high = u64::from(transport.read_config_u32(CFG_CAPACITY_HIGH));
+        let after = transport.config_generation();
+        if before == after {
+            return Ok((low | (high << 32), before));
+        }
+    }
+    Err(IoError::DeviceFault)
 }
 
 /// Reads and validates the device's configuration space.
@@ -2119,8 +2201,7 @@ fn read_config<T: VirtioTransport>(
     transport: &T,
     features: NegotiatedFeatures,
 ) -> IoResult<DeviceConfig> {
-    let capacity_sectors = u64::from(transport.read_config_u32(CFG_CAPACITY_LOW))
-        | (u64::from(transport.read_config_u32(CFG_CAPACITY_HIGH)) << 32);
+    let (capacity_sectors, config_generation) = read_capacity_sectors(transport)?;
     let logical_block_bytes = if features.device(BLK_F_BLK_SIZE) {
         usize::try_from(transport.read_config_u32(CFG_BLK_SIZE))
             .map_err(|_| IoError::DeviceFault)?
@@ -2220,6 +2301,7 @@ fn read_config<T: VirtioTransport>(
             write_zeroes_segments,
         },
         writeback,
+        config_generation,
     })
 }
 
@@ -2511,7 +2593,7 @@ impl<T: VirtioTransport, C: QueueAffinity, B: BlockBuffer> VirtioBlockResource<T
             return Err(IoError::ReadOnly);
         }
         let end_block = range.end_block().ok_or(IoError::OutOfBounds)?;
-        if end_block > self.object().geometry.capacity_blocks {
+        if end_block > self.object().capacity_blocks.load(Ordering::Acquire) {
             return Err(IoError::OutOfBounds);
         }
         Ok(())
@@ -2578,7 +2660,7 @@ impl<T: VirtioTransport, C: QueueAffinity, B: BlockBuffer> BlockDevice
     }
 
     fn geometry(&self) -> BlockGeometry {
-        self.object().geometry
+        self.object().geometry()
     }
 
     fn capabilities(&self) -> BlockDeviceCapabilities {

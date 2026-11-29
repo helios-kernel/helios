@@ -65,7 +65,10 @@ const MAX_GRANTABLE_DEVICES: usize = 8;
 /// A machine that describes more is refused rather than described
 /// partially: a processor whose redistributor the kernel cannot name
 /// is one it cannot take an interrupt on.
-const MAX_PROCESSORS: usize = 64;
+const MAX_PROCESSORS: usize = helios_firmware::MAX_GIC_PROCESSORS;
+
+/// Redistributor discovery ranges the description can hold.
+const MAX_REDISTRIBUTOR_REGIONS: usize = helios_firmware::MAX_GIC_REDISTRIBUTOR_REGIONS;
 
 /// A physical MMIO window, as the firmware describes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,12 +161,12 @@ pub(crate) struct RedistributorAffinity {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GicDescription {
     pub(crate) distributor: MmioRegion,
-    /// The redistributor discovery range: one frame pair per processor,
-    /// laid out back to back with the stride the frames report.
-    pub(crate) redistributor: MmioRegion,
+    /// Every redistributor discovery range the firmware published: each holds
+    /// one or more contiguous frame pairs, terminated by `GICR_TYPER.Last`.
+    pub(crate) redistributor_regions: Slots<MmioRegion, MAX_REDISTRIBUTOR_REGIONS>,
     /// The processor each redistributor frame belongs to, when the
     /// firmware names them. ACPI does, through the MADT's GICC entries;
-    /// a device tree gives only the range, and the driver matches each
+    /// a device tree gives only the ranges, and the driver matches each
     /// frame by the affinity it reports for itself. Both are correct —
     /// this is the firmware's own answer where there is one.
     pub(crate) redistributors: Slots<RedistributorAffinity, MAX_PROCESSORS>,
