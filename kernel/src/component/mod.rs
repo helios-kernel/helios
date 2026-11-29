@@ -43,8 +43,8 @@ pub use resources::{
     DefaultLinuxImage, InheritedSocket, InheritedSockets,
 };
 pub use retire::{
-    RetiredNetworkHandle, SnapshotRetirementSender, SocketRetirementQueue, SocketRetirementSender,
-    StoreSocketRetirement, retire_queued_handles,
+    RetiredNetworkHandle, RuntimeSocketRetirement, SnapshotRetirementSender, SocketRetirementQueue,
+    SocketRetirementSender, StoreSocketRetirement, retire_queued_handles,
 };
 #[cfg(feature = "unix")]
 pub use runtime::ComponentFileOutput;
