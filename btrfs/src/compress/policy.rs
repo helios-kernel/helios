@@ -156,6 +156,7 @@ pub enum Compressor {
 impl Compressor {
     /// The encoder for `policy`; `None` writes every extent uncompressed.
     /// Fails when the encoder cannot produce the policy's level.
+    #[inline(never)]
     pub fn new(policy: Option<CompressionPolicy>) -> Result<Self, EncodeError> {
         Ok(match policy {
             None => Self::Plain,
@@ -170,7 +171,7 @@ impl Compressor {
             Some(CompressionPolicy {
                 algorithm: Compression::Zstd,
                 level,
-            }) => Self::Zstd(Box::new(Zstd::new(level)?)),
+            }) => Self::Zstd(Zstd::new_boxed(level)?),
         })
     }
 
@@ -296,5 +297,23 @@ mod tests {
                 Err(EncodeError::Zstd(_))
             ));
         }
+    }
+
+    #[test]
+    fn lazy_zlib_compressor_encodes_and_resets_across_calls() {
+        assert!(core::mem::size_of::<Compressor>() <= 128);
+        let mut compressor =
+            Compressor::new(Some(CompressionPolicy::new(Compression::Zlib, 3))).unwrap();
+        let first_input = [b'a'; 8192];
+        let first_len = {
+            let encoded = compressor.encode(&first_input, 4096).unwrap().unwrap();
+            assert_eq!(encoded.algorithm, Compression::Zlib);
+            assert!(encoded.bytes.len() < first_input.len());
+            encoded.bytes.len()
+        };
+        let second_input = [b'b'; 8192];
+        let encoded = compressor.encode(&second_input, 4096).unwrap().unwrap();
+        assert_eq!(encoded.algorithm, Compression::Zlib);
+        assert_eq!(encoded.bytes.len(), first_len);
     }
 }

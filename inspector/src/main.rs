@@ -119,13 +119,16 @@ pub(crate) enum SessionError {
     Interrupt(#[from] InterruptError),
 }
 
-/// The inspector could not arm the Ctrl+C handler a cancellable command
-/// runs under.
+/// Why an interruptible inspector command did not run to completion.
 #[derive(Debug, thiserror::Error)]
-#[error("failed to listen for Ctrl+C during inspector command execution: {source}")]
-pub(crate) struct InterruptError {
-    #[source]
-    source: std::io::Error,
+pub(crate) enum InterruptError {
+    #[error("failed to listen for Ctrl+C during inspector command execution: {source}")]
+    Listen {
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("command interrupted by {signal}")]
+    Interrupted { signal: runtime::InterruptSignal },
 }
 
 #[derive(Debug, Parser)]
@@ -299,7 +302,7 @@ pub(crate) struct ShellCommand {
     )]
     trace_log_level: String,
 
-    /// Number of recent guest events each `--trace-log` poll retrieves.
+    /// Maximum number of guest events each `--trace-log` cursor read retrieves per page.
     #[arg(long = "trace-log-limit", value_name = "COUNT", default_value_t = 512)]
     trace_log_limit: u32,
 }
@@ -345,7 +348,7 @@ fn main() -> ExitCode {
                 return code;
             }
             eprintln!("{}", diagnostics::render_error(&err));
-            ExitCode::FAILURE
+            diagnostics::error_exit_code(&err)
         }
     }
 }
@@ -745,7 +748,7 @@ pub(crate) fn run_connected(
             Ok(runtime::block_on(system::run_tracing(client, &command))?)
         }
         SessionCommand::Stats => {
-            run_interruptible(async move { Ok(stats_tui::run(&client).await?) })
+            run_interactive_interruptible(async move { Ok(stats_tui::run(&client).await?) })
         }
         SessionCommand::Instances(command) => run_interruptible(async move {
             Ok(system::run_instances(&client, command.kill, command.kill_name.as_deref()).await?)
@@ -797,15 +800,52 @@ async fn write_trace_log(
     Ok(())
 }
 
+/// Runs a non-interactive command under SIGINT/SIGTERM handling, failing with
+/// [`InterruptError::Interrupted`] when cancelled so callers see a non-zero exit.
 fn run_interruptible<E>(command: impl std::future::Future<Output = Result<(), E>>) -> Result<(), E>
 where
     E: From<InterruptError>,
 {
-    match runtime::block_on(runtime::interruptible(command))
-        .map_err(|source| InterruptError { source })?
-    {
+    finish_interruptible(runtime::block_on(runtime::interruptible(command)))
+}
+
+/// Runs an interactive view under SIGINT/SIGTERM handling: Ctrl+C (`SIGINT`)
+/// leaves the view cleanly, while `SIGTERM` still surfaces as an error.
+fn run_interactive_interruptible<E>(
+    command: impl std::future::Future<Output = Result<(), E>>,
+) -> Result<(), E>
+where
+    E: From<InterruptError>,
+{
+    finish_interactive_interruptible(runtime::block_on(runtime::interruptible(command)))
+}
+
+fn finish_interruptible<E>(
+    outcome: std::io::Result<runtime::CommandRun<Result<(), E>>>,
+) -> Result<(), E>
+where
+    E: From<InterruptError>,
+{
+    match outcome.map_err(|source| InterruptError::Listen { source })? {
         runtime::CommandRun::Completed(result) => result,
-        runtime::CommandRun::Interrupted => Ok(()),
+        runtime::CommandRun::Interrupted(signal) => {
+            Err(InterruptError::Interrupted { signal }.into())
+        }
+    }
+}
+
+fn finish_interactive_interruptible<E>(
+    outcome: std::io::Result<runtime::CommandRun<Result<(), E>>>,
+) -> Result<(), E>
+where
+    E: From<InterruptError>,
+{
+    match outcome.map_err(|source| InterruptError::Listen { source })? {
+        runtime::CommandRun::Completed(result) => result,
+        runtime::CommandRun::Interrupted(runtime::InterruptSignal::SigInt) => Ok(()),
+        runtime::CommandRun::Interrupted(signal @ runtime::InterruptSignal::SigTerm) => {
+            Err(InterruptError::Interrupted { signal }.into())
+        }
     }
 }
 
@@ -1373,5 +1413,48 @@ mod tests {
             Command::Vm(_) => {}
             _ => panic!("expected vm command"),
         }
+    }
+
+    #[test]
+    fn non_interactive_interrupted_commands_return_typed_error_while_interactive_ctrl_c_is_clean() {
+        use super::{
+            InterruptError, SessionError, finish_interactive_interruptible, finish_interruptible,
+        };
+        use crate::runtime::{CommandRun, InterruptSignal};
+
+        let sigint: Result<(), SessionError> =
+            finish_interruptible(Ok(CommandRun::Interrupted(InterruptSignal::SigInt)));
+        assert!(matches!(
+            sigint,
+            Err(SessionError::Interrupt(InterruptError::Interrupted {
+                signal: InterruptSignal::SigInt,
+            }))
+        ));
+
+        let sigterm: Result<(), SessionError> =
+            finish_interruptible(Ok(CommandRun::Interrupted(InterruptSignal::SigTerm)));
+        assert!(matches!(
+            sigterm,
+            Err(SessionError::Interrupt(InterruptError::Interrupted {
+                signal: InterruptSignal::SigTerm,
+            }))
+        ));
+
+        let completed: Result<(), SessionError> =
+            finish_interruptible(Ok(CommandRun::Completed(Ok(()))));
+        assert!(completed.is_ok());
+
+        let interactive_ctrl_c: Result<(), SessionError> =
+            finish_interactive_interruptible(Ok(CommandRun::Interrupted(InterruptSignal::SigInt)));
+        assert!(interactive_ctrl_c.is_ok());
+
+        let interactive_sigterm: Result<(), SessionError> =
+            finish_interactive_interruptible(Ok(CommandRun::Interrupted(InterruptSignal::SigTerm)));
+        assert!(matches!(
+            interactive_sigterm,
+            Err(SessionError::Interrupt(InterruptError::Interrupted {
+                signal: InterruptSignal::SigTerm,
+            }))
+        ));
     }
 }

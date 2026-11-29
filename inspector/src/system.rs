@@ -277,6 +277,26 @@ pub async fn fetch_tracing(
     })
 }
 
+pub async fn fetch_tracing_after(
+    client: &RpcClient,
+    config: &TracingConfig,
+    after: Option<u64>,
+) -> Result<tracing::CursorPage, SystemError> {
+    remote::call(
+        tracing::RpcClient::new(client.peer()).after(config.filter(), after, config.limit),
+        "remote tracing events",
+    )
+    .await
+    .map_err(|source| SystemError::Fetch {
+        what: "remote tracing events",
+        source,
+    })?
+    .map_err(|error| SystemError::FilterRefused {
+        what: "remote tracing events",
+        error,
+    })
+}
+
 pub async fn run_tracing(
     mut client: RpcClient,
     command: &TracingCommand,
@@ -493,53 +513,76 @@ pub fn render_tracing_event_with(
     Ok(text)
 }
 
+/// Renders a gap marker recording that the guest trace ring evicted `dropped`
+/// entries before the drain read past the capture's cursor.
+pub fn render_dropped_marker(dropped: u64) -> String {
+    format!(
+        "WARN helios_inspector::tracing guest trace ring evicted {dropped} event(s) before drain dropped={dropped}"
+    )
+}
+
 /// Captures the guest's tracing around a command that runs on the same RPC
 /// client.
 ///
-/// The guest keeps a bounded ring of recent events and `recent` always answers
-/// with its tail, so the events a command produced are exactly the ones that
-/// were not already in the ring when it started. One connection cannot poll
-/// and run a command at the same time, so the capture primes its seen-set
-/// before the command and drains after it; what comes back is the command's
-/// own account, in order.
+/// The guest keeps a bounded ring of recent events indexed by a monotonic
+/// sequence number. `start` anchors a cursor at the ring's current tail before
+/// the command runs, and `drain` reads every matching page after that cursor in
+/// order — inserting an explicit gap marker whenever the guest evicted entries
+/// past the cursor before the drain read them.
 pub struct TracingCapture {
     config: TracingConfig,
-    emitted: EmittedEvents,
+    cursor: u64,
 }
 
 impl TracingCapture {
-    /// Primes the capture with whatever the ring already holds.
+    /// Anchors the capture at the guest ring's current tail.
     pub async fn start(client: &mut RpcClient, config: TracingConfig) -> Result<Self, SystemError> {
-        let mut capture = Self {
-            emitted: EmittedEvents::new(config.limit),
+        let anchor = fetch_tracing_after(client, &config, None).await?;
+        Ok(Self {
             config,
-        };
-        capture.take_new_events(client).await?;
-        Ok(capture)
+            cursor: anchor.next_cursor,
+        })
     }
 
     /// Returns the events that reached the ring since the last call, rendered
-    /// without escape sequences.
+    /// without escape sequences, with gap markers wherever the guest evicted
+    /// entries before this drain read them.
     pub async fn drain(&mut self, client: &mut RpcClient) -> Result<Vec<String>, SystemError> {
-        let events = self.take_new_events(client).await?;
-        events
-            .iter()
-            .map(|event| render_tracing_event_with(event, TracingPalette::Plain))
-            .collect()
+        let client: &RpcClient = client;
+        let config = &self.config;
+        let cursor = &mut self.cursor;
+        drain_cursor_pages(cursor, config.limit, |after| async move {
+            fetch_tracing_after(client, config, Some(after)).await
+        })
+        .await
     }
+}
 
-    async fn take_new_events(
-        &mut self,
-        client: &mut RpcClient,
-    ) -> Result<Vec<tracing::Event>, SystemError> {
-        let mut fresh = Vec::new();
-        for event in fetch_tracing(client, &self.config).await? {
-            if self.emitted.insert(tracing_event_key(&event)?) {
-                fresh.push(event);
-            }
+async fn drain_cursor_pages<F, Fut>(
+    cursor: &mut u64,
+    limit: u32,
+    mut fetch_page: F,
+) -> Result<Vec<String>, SystemError>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<tracing::CursorPage, SystemError>>,
+{
+    let mut lines = Vec::new();
+    loop {
+        let previous = *cursor;
+        let page = fetch_page(previous).await?;
+        *cursor = page.next_cursor;
+        if page.dropped > 0 {
+            lines.push(render_dropped_marker(page.dropped));
         }
-        Ok(fresh)
+        for event in &page.events {
+            lines.push(render_tracing_event_with(event, TracingPalette::Plain)?);
+        }
+        if !page.has_more || limit == 0 || page.next_cursor <= previous {
+            break;
+        }
     }
+    Ok(lines)
 }
 
 fn tracing_event_key(event: &tracing::Event) -> Result<String, SystemError> {
@@ -634,9 +677,29 @@ impl EmittedEvents {
 
 #[cfg(test)]
 mod tests {
-    use helios_wit_rpc::inspector::helios::system::tracing::{Event, Field, Level, Value};
+    use std::collections::VecDeque;
 
-    use super::{EmittedEvents, render_tracing_event, tracing_event_key};
+    use helios_wit_rpc::inspector::helios::system::tracing::{
+        CursorPage, Event, Field, Level, Value,
+    };
+
+    use super::{
+        EmittedEvents, drain_cursor_pages, render_dropped_marker, render_tracing_event,
+        tracing_event_key,
+    };
+    use crate::runtime;
+
+    fn sample_event(timestamp: u64, msg: &str) -> Event {
+        Event {
+            timestamp,
+            level: Level::Info,
+            target: "helios_kernel".to_owned(),
+            fields: vec![Field {
+                key: "message".to_owned(),
+                value: Value::Text(msg.to_owned()),
+            }],
+        }
+    }
 
     #[test]
     fn tracing_render_omits_timestamp_and_message_prefix() {
@@ -688,5 +751,69 @@ mod tests {
 
         assert!(emitted.insert(tracing_event_key(&first).expect("key generation must succeed")));
         assert!(emitted.insert(tracing_event_key(&second).expect("key generation must succeed")));
+    }
+
+    #[test]
+    fn cursor_drain_collects_multiple_pages_without_gaps_or_duplicates() {
+        let mut cursor = 10;
+        let mut pages = VecDeque::from([
+            CursorPage {
+                events: vec![sample_event(1, "same"), sample_event(1, "same")],
+                next_cursor: 12,
+                dropped: 0,
+                has_more: true,
+            },
+            CursorPage {
+                events: vec![sample_event(2, "last")],
+                next_cursor: 13,
+                dropped: 0,
+                has_more: false,
+            },
+        ]);
+        let mut requested = Vec::new();
+        let lines = runtime::block_on(drain_cursor_pages(&mut cursor, 2, |after| {
+            requested.push(after);
+            let page = pages.pop_front().expect("expected queued page");
+            async move { Ok(page) }
+        }))
+        .expect("cursor drain must succeed");
+
+        assert_eq!(requested, vec![10, 12]);
+        assert_eq!(cursor, 13);
+        assert_eq!(
+            lines,
+            vec![
+                "INFO helios_kernel same",
+                "INFO helios_kernel same",
+                "INFO helios_kernel last",
+            ]
+        );
+    }
+
+    #[test]
+    fn cursor_drain_records_exact_eviction_gap_marker_before_retained_events() {
+        let mut cursor = 5;
+        let mut pages = VecDeque::from([CursorPage {
+            events: vec![sample_event(10, "survived")],
+            next_cursor: 20,
+            dropped: 14,
+            has_more: false,
+        }]);
+        let lines = runtime::block_on(drain_cursor_pages(&mut cursor, 512, |_after| {
+            let page = pages.pop_front().expect("expected queued page");
+            async move { Ok(page) }
+        }))
+        .expect("cursor drain must succeed");
+
+        assert_eq!(cursor, 20);
+        assert_eq!(
+            lines,
+            vec![
+                render_dropped_marker(14),
+                "INFO helios_kernel survived".to_owned(),
+            ]
+        );
+        assert!(lines[0].contains("dropped=14"));
+        assert!(lines[0].contains("evicted 14"));
     }
 }

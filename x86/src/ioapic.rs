@@ -12,7 +12,7 @@ use acpi::sdt::madt::{Madt, MadtEntry};
 use acpi::{AcpiTables, Handler};
 use alloc::vec::Vec;
 
-use crate::smp::{LocalApicMode, map_mmio_window};
+use crate::smp::map_mmio_window;
 
 /// The register window is indirect: IOREGSEL selects the internal
 /// register and IOWIN reads or writes it.
@@ -97,8 +97,6 @@ struct SourceOverride {
 pub(crate) struct IoApics {
     controllers: Vec<Controller>,
     overrides: Vec<SourceOverride>,
-    /// Decides the destination-field width a redirection entry takes.
-    apic_mode: LocalApicMode,
 }
 
 /// Maps every I/O APIC the MADT lists and reads how many redirection
@@ -106,7 +104,6 @@ pub(crate) struct IoApics {
 pub(crate) fn discover<H: Handler>(
     tables: &AcpiTables<H>,
     physical_memory_offset: usize,
-    apic_mode: LocalApicMode,
 ) -> IoApics {
     let madt = tables
         .find_table::<Madt>()
@@ -143,7 +140,6 @@ pub(crate) fn discover<H: Handler>(
     IoApics {
         controllers,
         overrides,
-        apic_mode,
     }
 }
 
@@ -212,14 +208,7 @@ impl IoApics {
         if level_triggered {
             low |= ENTRY_LEVEL_TRIGGERED;
         }
-        let high = match self.apic_mode {
-            // The xAPIC destination field is the top eight bits of the
-            // entry's high dword; under x2APIC it widens to all 32 bits.
-            LocalApicMode::XApic { .. } => {
-                u32::from(LocalApicMode::xapic_target(destination_apic_id)) << 24
-            }
-            LocalApicMode::X2Apic => destination_apic_id,
-        };
+        let high = redirection_high_dword(destination_apic_id);
         let index = REDIRECTION_BASE + 2 * pin;
         // The entry stays masked while it is half-programmed: the low
         // dword is written masked, the destination lands, then the mask
@@ -228,6 +217,23 @@ impl IoApics {
         window_write(registers, index + 1, high);
         window_write(registers, index, low);
     }
+}
+
+/// Encodes the physical destination field (bits 63:56 of the redirection entry,
+/// i.e. bits 31:24 of the high dword; Intel 82093AA §3.2.4) in both xAPIC and
+/// x2APIC modes. Without VT-d interrupt remapping, bits 55:32 are reserved and
+/// `0xff` is broadcast, so only physical APIC ids `0..=254` fit.
+fn redirection_high_dword(destination_apic_id: u32) -> u32 {
+    let destination = u8::try_from(destination_apic_id)
+        .ok()
+        .filter(|&id| id != u8::MAX)
+        .unwrap_or_else(|| {
+            panic!(
+                "I/O APIC redirection without interrupt remapping cannot target APIC id \
+                 {destination_apic_id}: 8-bit physical destination field fits 0..=254"
+            )
+        });
+    u32::from(destination) << 24
 }
 
 fn window_read(registers: usize, index: u32) -> u32 {
