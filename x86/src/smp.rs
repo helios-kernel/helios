@@ -21,7 +21,6 @@ use helios_artifact::ProbeAnswers;
 use helios_hal::DeviceInventory;
 use helios_hal::cpu::{GUEST_STACK_LIMIT_OFFSET, ProcessorId, Timebase};
 use helios_hal::critical_section::ProcessorIdentity;
-use helios_hal::watchdog::Watchdog;
 use helios_kernel::{
     InstructionSampler, LocalMemory, PerProcessor, SampleCapture, Timer, UserMemoryPool,
     WasmtimeTlsSlots,
@@ -76,7 +75,7 @@ const APIC_TIMER_CALIBRATION_MICROS: u64 = 10_000;
 /// workload's time between functions, and raising it would also raise the
 /// guest preemption rate and change how often guests yield. Sampling
 /// therefore shortens the period by this factor and runs the scheduler's
-/// work — watchdog, guest preemption, kernel timer — on every tenth
+/// work — guest preemption, kernel timer — on every tenth
 /// interrupt only, so a profiled run keeps the scheduling an unprofiled
 /// one has and is sampled at 1 kHz per processor.
 const SAMPLES_PER_SCHEDULER_TICK: u32 = 10;
@@ -388,7 +387,6 @@ pub(crate) struct ProcessorRuntime {
     /// (`native::verify_user_isolation`).
     #[cfg(feature = "native-users")]
     pub(crate) isolation_probe: crate::native::IsolationProbe,
-    watchdog: X86Watchdog,
     timer: Once<Timer<crate::X86Cpu>>,
     program_service: Once<debug_state::ProgramService>,
     device_interrupts: Once<&'static DeviceInterruptRoutes>,
@@ -703,7 +701,6 @@ pub(crate) fn build_boot_context(
                 probe_frame: AtomicUsize::new(0),
                 #[cfg(feature = "native-users")]
                 isolation_probe: crate::native::IsolationProbe::new(),
-                watchdog: watchdog.clone(),
                 timer: Once::new(),
                 program_service: Once::new(),
                 device_interrupts: Once::new(),
@@ -1749,7 +1746,6 @@ pub(crate) fn handle_local_timer_interrupt(interrupted: usize) {
         local_apic_eoi();
         return;
     }
-    runtime.watchdog.pet();
     // Every processor's tick ends the slice of every guest on the machine
     // that has run one, so the slice does not need its own interrupt.
     if let Some(service) = runtime.program_service.get() {

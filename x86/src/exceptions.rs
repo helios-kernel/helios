@@ -172,7 +172,7 @@ pub(crate) const BLOCK_INTERRUPT_VECTORS: [u8; helios_kernel::MAX_BLOCK_DEVICES]
 /// kernel timer instead.
 pub(crate) type DeviceInterruptRoutes = helios_kernel::ExternalInterruptRoutes<
     u8,
-    crate::net::VirtioNetworkDevice,
+    crate::net::VirtioNetworkInterrupt,
     crate::host_fs::HostFsTransportService,
     crate::entropy::VirtioEntropyDevice,
     core::convert::Infallible,

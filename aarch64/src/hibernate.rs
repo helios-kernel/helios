@@ -132,7 +132,7 @@ pub(crate) struct Aarch64HibernateDevices {
     generation: MachineGenerationHandle,
     pub(crate) iommu: Option<Arc<Aarch64VirtioIommuDevice>>,
     pub(crate) host_fs: Option<HostFsTransportService>,
-    pub(crate) network: Option<triomphe::Arc<Aarch64VirtioNetDevice>>,
+    pub(crate) network: Option<Arc<Aarch64VirtioNetDevice>>,
     pub(crate) entropy: Option<triomphe::Arc<Aarch64VirtioRngDevice>>,
     pub(crate) balloon: Option<Arc<Aarch64VirtioBalloonDevice>>,
     pub(crate) vsock: Option<Arc<Aarch64VirtioVsockDevice>>,

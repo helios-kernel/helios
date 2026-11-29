@@ -215,6 +215,50 @@ pub struct FiberStackVmHooks {
     pub tags: AllocationTagHooks,
 }
 
+impl FiberStackVmHooks {
+    /// Hook table for an installed address space `S`, generated once for
+    /// every backend.
+    pub const fn for_address_space<S: super::InstalledAddressSpace>(
+        tags: AllocationTagHooks,
+    ) -> Self {
+        Self {
+            reserve: installed_reserve::<S>,
+            prepare_demand_commit: installed_prepare_demand_commit::<S>,
+            commit_demand_page: installed_commit_demand_page::<S>,
+            end_demand_commit: installed_end_demand_commit::<S>,
+            tags,
+        }
+    }
+}
+
+fn installed_reserve<S: super::InstalledAddressSpace>(
+    bytes: usize,
+) -> Result<VirtRange, AddressSpaceError> {
+    S::installed().reserve(bytes)
+}
+
+fn installed_prepare_demand_commit<S: super::InstalledAddressSpace>(
+    virt: VirtRange,
+    flags: PageFlags,
+) -> Result<(), AddressSpaceError> {
+    S::installed().prepare_demand_commit(virt, flags)
+}
+
+fn installed_commit_demand_page<S: super::InstalledAddressSpace>(
+    addr: VirtAddr,
+    frame: NonNull<u8>,
+    flags: PageFlags,
+) -> Result<(), AddressSpaceError> {
+    S::installed().commit_demand_page(addr, frame, flags)
+}
+
+fn installed_end_demand_commit<S: super::InstalledAddressSpace>(
+    virt: VirtRange,
+    mapped: VirtRange,
+) -> Result<(), AddressSpaceError> {
+    S::installed().end_demand_commit(virt, mapped)
+}
+
 /// What a backend's fault entry learns about a faulting address from the
 /// fiber-stack arena.
 ///

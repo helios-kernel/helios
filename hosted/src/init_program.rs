@@ -281,6 +281,7 @@ mod tests {
             CAPTURED_SERIAL_WRITER,
         )
         .expect("bootstrap processor installs program service");
+        machine.install_program_service(service.clone());
 
         let root_init = debug_state.embedded_init();
         let root_name = root_init.component().name().to_owned();

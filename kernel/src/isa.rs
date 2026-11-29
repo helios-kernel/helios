@@ -54,7 +54,7 @@ impl GuestIsa {
     }
 
     /// The compile target: the build target at the processor's level.
-    pub(crate) fn compile_target(&self) -> CwasmTarget<'static> {
+    pub fn compile_target(&self) -> CwasmTarget<'static> {
         CwasmTarget::new(self.triple, self.processor.name())
             .unwrap_or_else(|error| panic!("the selected level is not the target's own: {error}"))
     }

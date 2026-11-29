@@ -25,6 +25,8 @@ use core::ptr;
 #[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 use core::sync::atomic::{AtomicPtr, Ordering};
 
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
+use helios_hal::pmm::PhysFrame;
 use helios_hal::vmm::{
     AddressSpace, AddressSpaceError, CowImageId, PageFlags, VirtAddr, VirtRange,
 };
@@ -36,7 +38,6 @@ use crate::InstalledAddressSpace;
 const ENOMEM: c_int = 12;
 /// POSIX `EINVAL` returned through Wasmtime's custom-virtual-memory C ABI.
 const EINVAL: c_int = 22;
-
 /// Opaque pointer type wasmtime uses for the COW image handle. The
 /// kernel never inspects the inside; bare-metal backends encode a
 /// [`CowImageId`] directly as the non-null pointer value.
@@ -235,7 +236,7 @@ pub extern "C" fn address_space_memory_image_map_at<A: InstalledAddressSpace>(
 /// supports.
 #[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 pub extern "C" fn default_page_size() -> usize {
-    4096
+    PhysFrame::SIZE
 }
 
 /// `prot_flags` bits, matching the runtime's `WASMTIME_PROT_*` constants.
@@ -245,6 +246,191 @@ const PROT_READ: u32 = 1 << 0;
 const PROT_WRITE: u32 = 1 << 1;
 #[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 const PROT_EXEC: u32 = 1 << 2;
+
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
+fn prot_to_flags(prot: u32) -> PageFlags {
+    let mut flags = PageFlags::empty();
+    if prot & PROT_READ != 0 {
+        flags |= PageFlags::READ;
+    }
+    if prot & PROT_WRITE != 0 {
+        flags |= PageFlags::WRITE;
+    }
+    if prot & PROT_EXEC != 0 {
+        flags |= PageFlags::EXECUTE;
+    }
+    flags
+}
+
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
+fn round_up_to_page(size: usize) -> Option<usize> {
+    size.checked_next_multiple_of(PhysFrame::SIZE)
+}
+
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
+extern "C" fn address_space_mmap_new<S: InstalledAddressSpace>(
+    size: usize,
+    prot_flags: u32,
+    ret: &mut *mut u8,
+) -> c_int {
+    let Some(size) = round_up_to_page(size) else {
+        tracing::error!(size, prot_flags, "mmap_new size overflow");
+        return ENOMEM;
+    };
+    let address_space = S::installed();
+    let range = match address_space.reserve(size) {
+        Ok(range) => range,
+        Err(error) => {
+            tracing::error!(size, prot_flags, ?error, "mmap_new reserve failed");
+            return ENOMEM;
+        }
+    };
+    if prot_flags != 0 {
+        let flags = prot_to_flags(prot_flags);
+        if let Err(error) = address_space.commit(range, flags) {
+            tracing::error!(size, prot_flags, ?error, "mmap_new commit failed");
+            let _ = address_space.release(range);
+            return ENOMEM;
+        }
+    }
+    *ret = range.start.raw() as *mut u8;
+    tracing::trace!(size, prot_flags, addr = range.start.raw(), "mmap_new ok");
+    0
+}
+
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
+extern "C" fn address_space_mmap_remap<S: InstalledAddressSpace>(
+    addr: *mut u8,
+    size: usize,
+    prot_flags: u32,
+) -> c_int {
+    // The runtime's `mmap_remap` rebinds an existing mapping to fresh
+    // anonymous-zero pages with `prot_flags`. An `AddressSpace` cannot swap
+    // to brand-new frames in a single transaction, so the sequence is
+    // decommit -> commit: decommit returns the old frames to the user-memory
+    // pool, commit takes fresh zeroed ones and maps them over the same range.
+    // The uncommitted window is invisible to the runtime, which only remaps a
+    // slot between instances with no thread touching it.
+    let Some(size) = round_up_to_page(size) else {
+        tracing::error!(addr = addr as usize, size, "mmap_remap size overflow");
+        return EINVAL;
+    };
+    let address_space = S::installed();
+    let range = VirtRange::new(VirtAddr::new(addr as usize), size);
+    if let Err(error) = address_space.decommit_committed_subranges(range) {
+        tracing::error!(
+            addr = addr as usize,
+            size,
+            ?error,
+            "mmap_remap decommit failed"
+        );
+        return EINVAL;
+    }
+    if prot_flags != 0 {
+        let flags = prot_to_flags(prot_flags);
+        if let Err(error) = address_space.commit(range, flags) {
+            tracing::error!(
+                addr = addr as usize,
+                size,
+                prot_flags,
+                ?error,
+                "mmap_remap commit failed"
+            );
+            return ENOMEM;
+        }
+    }
+    0
+}
+
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
+extern "C" fn address_space_munmap<S: InstalledAddressSpace>(ptr: *mut u8, size: usize) -> c_int {
+    let Some(size) = round_up_to_page(size) else {
+        tracing::error!(addr = ptr as usize, size, "munmap size overflow");
+        return EINVAL;
+    };
+    let address_space = S::installed();
+    let range = VirtRange::new(VirtAddr::new(ptr as usize), size);
+    match address_space.release(range) {
+        Ok(()) => {
+            tracing::trace!(addr = ptr as usize, size, "munmap ok");
+            0
+        }
+        Err(error) => {
+            tracing::error!(addr = ptr as usize, size, ?error, "munmap failed");
+            EINVAL
+        }
+    }
+}
+
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
+extern "C" fn address_space_mprotect<S: InstalledAddressSpace>(
+    ptr: *mut u8,
+    size: usize,
+    prot_flags: u32,
+) -> c_int {
+    let Some(size) = round_up_to_page(size) else {
+        tracing::error!(addr = ptr as usize, size, "mprotect size overflow");
+        return EINVAL;
+    };
+    let address_space = S::installed();
+    let range = VirtRange::new(VirtAddr::new(ptr as usize), size);
+    if prot_flags == 0 {
+        return match address_space.decommit_committed_subranges(range) {
+            Ok(()) => 0,
+            Err(error) => {
+                tracing::error!(
+                    addr = ptr as usize,
+                    size,
+                    ?error,
+                    "mprotect(prot=0) decommit failed"
+                );
+                EINVAL
+            }
+        };
+    }
+    let flags = prot_to_flags(prot_flags);
+    match address_space.ensure_accessible_subranges(range, flags) {
+        Ok(()) => 0,
+        Err(error) => {
+            tracing::error!(
+                addr = ptr as usize,
+                size,
+                prot_flags,
+                ?error,
+                "mprotect failed"
+            );
+            EINVAL
+        }
+    }
+}
+
+/// Builds the custom-virtual-memory hook table for an installed address
+/// space `S`.
+///
+/// Address-space mutations and copy-on-write memory images route through
+/// `S::installed()`.
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
+pub const fn runtime_memory_hooks<S: InstalledAddressSpace>() -> RuntimeMemoryHooks {
+    RuntimeMemoryHooks {
+        mmap_new: address_space_mmap_new::<S>,
+        mmap_remap: address_space_mmap_remap::<S>,
+        munmap: address_space_munmap::<S>,
+        mprotect: address_space_mprotect::<S>,
+        page_size: default_page_size,
+        memory_image_new: address_space_memory_image_new::<S>,
+        memory_image_free: address_space_memory_image_free::<S>,
+        memory_image_map_at: address_space_memory_image_map_at::<S>,
+    }
+}
+
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
+const _: () = {
+    // Pin the C ABI so a runtime ABI revision that changes the
+    // `RuntimeMemoryImage` opaque ptr type fails the build instead of
+    // mismatching at link time.
+    let _: unsafe extern "C" fn(*const u8, usize, &mut *mut RuntimeMemoryImage) -> c_int =
+        wasmtime_memory_image_new;
+};
 
 /// Make a just-written code range executable.
 ///

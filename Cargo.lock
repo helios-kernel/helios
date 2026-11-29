@@ -3371,6 +3371,7 @@ dependencies = [
  "futures-lite",
  "getrandom 0.3.4",
  "helios-artifact",
+ "helios-compiler-support",
  "helios-hal",
  "helios-inspector-protocol",
  "helios-kernel",

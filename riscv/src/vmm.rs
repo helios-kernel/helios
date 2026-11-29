@@ -46,7 +46,6 @@ use alloc::alloc::{Layout, alloc_zeroed};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::ffi::c_int;
 use core::ptr;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -57,10 +56,7 @@ use helios_hal::pmm::PhysFrame;
 use helios_hal::vmm::{
     AddressSpace, AddressSpaceError, CowImageId, PageFlags, Translation, VirtAddr, VirtRange,
 };
-use helios_kernel::runtime_memory::{
-    self, RuntimeMemoryHooks, address_space_memory_image_free, address_space_memory_image_map_at,
-    address_space_memory_image_new, default_page_size,
-};
+use helios_kernel::runtime_memory::{self, RuntimeMemoryHooks};
 use helios_kernel::{
     AllocationTagHooks, CowImageTable, FiberStackVmHooks, InstalledAddressSpace, MemoryOwner,
     ReservationLookup, ReservationTracker, ResidencyVmHooks, VaCursor, WriteFaultAction,
@@ -1758,6 +1754,18 @@ impl InstalledAddressSpace for RiscvUserAddressSpace {
     fn installed() -> &'static Self {
         user_as()
     }
+
+    fn decommit_committed_subranges(&self, range: VirtRange) -> Result<(), AddressSpaceError> {
+        RiscvUserAddressSpace::decommit_committed_subranges(self, range)
+    }
+
+    fn ensure_accessible_subranges(
+        &self,
+        range: VirtRange,
+        flags: PageFlags,
+    ) -> Result<(), AddressSpaceError> {
+        RiscvUserAddressSpace::ensure_accessible_subranges(self, range, flags)
+    }
 }
 
 /// The kernel's view of how much of the user pool each instance holds.
@@ -1846,210 +1854,18 @@ pub fn install_runtime_memory_hooks() {
 /// route the kernel's fiber-stack arena takes to the same address space,
 /// and one of its entries runs in trap context where the other's may
 /// not.
-static RISCV_FIBER_STACK_HOOKS: FiberStackVmHooks = FiberStackVmHooks {
-    reserve: |bytes| user_as().reserve(bytes),
-    prepare_demand_commit: |virt, flags| user_as().prepare_demand_commit(virt, flags),
-    commit_demand_page: |addr, frame, flags| user_as().commit_demand_page(addr, frame, flags),
-    end_demand_commit: |virt, mapped| user_as().end_demand_commit(virt, mapped),
-    tags: AllocationTagHooks::NONE,
-};
-
-/// The machine's one user address space.
-pub(crate) fn user_address_space_or_panic() -> &'static RiscvUserAddressSpace {
-    user_as()
-}
+static RISCV_FIBER_STACK_HOOKS: FiberStackVmHooks =
+    FiberStackVmHooks::for_address_space::<RiscvUserAddressSpace>(AllocationTagHooks::NONE);
 
 fn user_as() -> &'static RiscvUserAddressSpace {
     user_address_space().expect("RiscvUserAddressSpace accessed before adopt_limine_paging")
 }
 
-const ENOMEM: c_int = 12;
-const EINVAL: c_int = 22;
-
-const PROT_READ: u32 = 1 << 0;
-const PROT_WRITE: u32 = 1 << 1;
-const PROT_EXEC: u32 = 1 << 2;
-
-fn prot_to_flags(prot: u32) -> PageFlags {
-    let mut flags = PageFlags::empty();
-    if prot & PROT_READ != 0 {
-        flags |= PageFlags::READ;
-    }
-    if prot & PROT_WRITE != 0 {
-        flags |= PageFlags::WRITE;
-    }
-    if prot & PROT_EXEC != 0 {
-        flags |= PageFlags::EXECUTE;
-    }
-    flags
-}
-
-fn round_up_to_page(size: usize) -> usize {
-    (size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
-}
-
-extern "C" fn riscv_mmap_new(size: usize, prot_flags: u32, ret: &mut *mut u8) -> c_int {
-    let size = round_up_to_page(size);
-    let address_space = user_as();
-    let range = match address_space.reserve(size) {
-        Ok(range) => range,
-        Err(error) => {
-            tracing::error!(
-                target: "helios_riscv::vmm",
-                size,
-                prot_flags,
-                ?error,
-                "mmap_new reserve failed"
-            );
-            return ENOMEM;
-        }
-    };
-    if prot_flags != 0 {
-        let flags = prot_to_flags(prot_flags);
-        if let Err(error) = address_space.commit(range, flags) {
-            tracing::error!(
-                target: "helios_riscv::vmm",
-                size,
-                prot_flags,
-                ?error,
-                "mmap_new commit failed"
-            );
-            let _ = address_space.release(range);
-            return ENOMEM;
-        }
-    }
-    *ret = range.start.raw() as *mut u8;
-    tracing::trace!(
-        target: "helios_riscv::vmm",
-        size,
-        prot_flags,
-        addr = range.start.raw(),
-        "mmap_new ok"
-    );
-    0
-}
-
-extern "C" fn riscv_mmap_remap(addr: *mut u8, size: usize, prot_flags: u32) -> c_int {
-    // The runtime's `mmap_remap` rebinds an existing mapping to fresh
-    // anonymous-zero pages with `prot_flags`. This address space cannot
-    // swap to brand-new frames in a single transaction, so the closest
-    // faithful sequence is decommit→commit: decommit returns the old
-    // frames to the user-memory pool, commit takes fresh zeroed ones and
-    // maps them over the same range. The window where the range is
-    // uncommitted is invisible to the runtime, which only remaps a slot
-    // between instances, with no thread touching it.
-    let size = round_up_to_page(size);
-    let address_space = user_as();
-    let range = VirtRange::new(VirtAddr::new(addr as usize), size);
-    if let Err(error) = address_space.decommit_committed_subranges(range) {
-        tracing::error!(
-            target: "helios_riscv::vmm",
-            addr = addr as usize,
-            size,
-            ?error,
-            "mmap_remap decommit failed"
-        );
-        return EINVAL;
-    }
-    if prot_flags != 0 {
-        let flags = prot_to_flags(prot_flags);
-        if let Err(error) = address_space.commit(range, flags) {
-            tracing::error!(
-                target: "helios_riscv::vmm",
-                addr = addr as usize,
-                size,
-                prot_flags,
-                ?error,
-                "mmap_remap commit failed"
-            );
-            return ENOMEM;
-        }
-    }
-    0
-}
-
-extern "C" fn riscv_munmap(ptr: *mut u8, size: usize) -> c_int {
-    let size = round_up_to_page(size);
-    let address_space = user_as();
-    let range = VirtRange::new(VirtAddr::new(ptr as usize), size);
-    match address_space.release(range) {
-        Ok(()) => {
-            tracing::trace!(target: "helios_riscv::vmm", addr = ptr as usize, size, "munmap ok");
-            0
-        }
-        Err(error) => {
-            tracing::error!(
-                target: "helios_riscv::vmm",
-                addr = ptr as usize,
-                size,
-                ?error,
-                "munmap failed"
-            );
-            EINVAL
-        }
-    }
-}
-
-extern "C" fn riscv_mprotect(ptr: *mut u8, size: usize, prot_flags: u32) -> c_int {
-    let size = round_up_to_page(size);
-    let address_space = user_as();
-    let range = VirtRange::new(VirtAddr::new(ptr as usize), size);
-    if prot_flags == 0 {
-        return match address_space.decommit_committed_subranges(range) {
-            Ok(()) => 0,
-            Err(error) => {
-                tracing::error!(
-                    target: "helios_riscv::vmm",
-                    addr = ptr as usize,
-                    size,
-                    ?error,
-                    "mprotect(prot=0) decommit failed"
-                );
-                EINVAL
-            }
-        };
-    }
-    let flags = prot_to_flags(prot_flags);
-    match address_space.ensure_accessible_subranges(range, flags) {
-        Ok(()) => 0,
-        Err(error) => {
-            tracing::error!(
-                target: "helios_riscv::vmm",
-                addr = ptr as usize,
-                size,
-                prot_flags,
-                ?error,
-                "mprotect failed"
-            );
-            EINVAL
-        }
-    }
-}
-
 /// Runtime custom-virtual-memory hook table for the riscv backend.
 /// Address-space mutations and copy-on-write memory images route through the
 /// singleton `RiscvUserAddressSpace`.
-pub static RISCV_VMM_HOOKS: RuntimeMemoryHooks = RuntimeMemoryHooks {
-    mmap_new: riscv_mmap_new,
-    mmap_remap: riscv_mmap_remap,
-    munmap: riscv_munmap,
-    mprotect: riscv_mprotect,
-    page_size: default_page_size,
-    memory_image_new: address_space_memory_image_new::<RiscvUserAddressSpace>,
-    memory_image_free: address_space_memory_image_free::<RiscvUserAddressSpace>,
-    memory_image_map_at: address_space_memory_image_map_at::<RiscvUserAddressSpace>,
-};
-
-const _: () = {
-    // Pin the C ABI so a runtime ABI revision that changes the
-    // `RuntimeMemoryImage` opaque ptr type fails the build instead
-    // of mismatching at link time.
-    let _: unsafe extern "C" fn(
-        *const u8,
-        usize,
-        &mut *mut runtime_memory::RuntimeMemoryImage,
-    ) -> c_int = address_space_memory_image_new::<RiscvUserAddressSpace>;
-};
+pub static RISCV_VMM_HOOKS: RuntimeMemoryHooks =
+    runtime_memory::runtime_memory_hooks::<RiscvUserAddressSpace>();
 
 /// Lock-free classification of a store page fault in the user address space.
 pub(crate) fn classify_write_fault(addr: usize) -> WriteFaultAction {
