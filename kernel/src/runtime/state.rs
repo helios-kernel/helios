@@ -13,7 +13,7 @@ use crate::{
     HOST_SHARE_GUEST_MOUNT_PATH, HeapStats, HostShare, InstanceId, InstanceRegistry,
     InstructionSampler, MountTable, MountedFs, Namespace, Notify, NotifyWaiter, PerfMetricFilter,
     PerfMetricHistory, PerfMetricSample, PerfSample, ProfileFilter, ProfileScope, ProfileSink,
-    Settings, TraceEvent, TraceFilter, TraceLog,
+    Settings, TraceCursorPage, TraceEvent, TraceFilter, TraceLog,
 };
 use crate::{MachineGeneration, MachineGenerationHandle, RootEntropy, RootEntropyHandle};
 use crate::{MountGrant, MountSharing};
@@ -69,6 +69,9 @@ struct RuntimeStateInner<ProgramService, NetworkService, StorageImpl: Storage> {
     network_service_installed: AtomicBool,
     network_service: Once<NetworkService>,
     network_service_ready: Notify,
+    /// Machine-wide retirement sink for socket handles whose owner drops
+    /// after their store has already torn down.
+    orphaned_sockets: crate::RuntimeSocketRetirement,
     /// The boot-seeded root DRBG. Installed by the backend before any
     /// component runs; every instance's `EntropyPool` is derived from
     /// it, so a kernel that reaches component start-up without one is a
@@ -431,6 +434,7 @@ where
                 network_service_installed: AtomicBool::new(false),
                 network_service: Once::new(),
                 network_service_ready: Notify::new(),
+                orphaned_sockets: crate::RuntimeSocketRetirement::new(),
                 root_entropy: Once::new(),
                 machine_generation: Once::new(),
                 machine_identity: Once::new(),
@@ -507,6 +511,18 @@ where
         limit: u32,
     ) -> alloc::vec::Vec<Arc<TraceEvent>> {
         self.inner.tracing.recent(scope, filter, limit)
+    }
+
+    /// Reads at most `limit` matching events after `after`, reporting how many
+    /// ring entries were evicted past the cursor; see [`TraceLog::after`].
+    pub fn events_after(
+        &self,
+        scope: &impl crate::ObservationScope,
+        filter: &TraceFilter,
+        after: Option<u64>,
+        limit: u32,
+    ) -> TraceCursorPage {
+        self.inner.tracing.after(scope, filter, after, limit)
     }
 
     /// The next event after `*cursor` that `scope` admits and `filter`
@@ -976,6 +992,10 @@ where
 
     pub fn network_service(&self) -> Option<NetworkService> {
         self.inner.network_service.get().cloned()
+    }
+
+    pub fn orphaned_socket_retirement(&self) -> crate::RuntimeSocketRetirement {
+        self.inner.orphaned_sockets.clone()
     }
 
     /// Resolves once the machine's network service is installed.
@@ -1753,13 +1773,20 @@ where
     StorageImpl: Storage,
 {
     fn retire_network_handles(&self, retired: &crate::SocketRetirementQueue) {
-        if retired.is_empty() {
+        if retired.is_empty() && self.inner.orphaned_sockets.is_empty() {
             return;
         }
         let service = self.network_service().expect(
             "a socket resource retired a network handle on a machine with no network service",
         );
         crate::retire_queued_handles(retired, &service);
+        if !self.inner.orphaned_sockets.is_empty() {
+            self.inner.orphaned_sockets.retire_into(&service);
+        }
+    }
+
+    fn orphaned_socket_retirement(&self) -> Option<crate::RuntimeSocketRetirement> {
+        Some(self.inner.orphaned_sockets.clone())
     }
 
     fn release_snapshot_hold(&self, token: u64) {

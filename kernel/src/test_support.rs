@@ -635,6 +635,7 @@ pub(crate) fn test_uptime_clock() -> crate::UptimeClock {
 #[derive(Clone, Default)]
 pub(crate) struct TestRuntimeState {
     network: Option<TestNetworkService>,
+    orphaned_sockets: crate::RuntimeSocketRetirement,
 }
 
 #[cfg(feature = "wasmtime-runtime")]
@@ -642,7 +643,12 @@ impl TestRuntimeState {
     pub(crate) fn with_network(network: TestNetworkService) -> Self {
         Self {
             network: Some(network),
+            orphaned_sockets: crate::RuntimeSocketRetirement::new(),
         }
+    }
+
+    pub(crate) fn orphaned_socket_retirement(&self) -> crate::RuntimeSocketRetirement {
+        self.orphaned_sockets.clone()
     }
 }
 
@@ -718,12 +724,19 @@ impl crate::component::ComponentRuntimeState for TestRuntimeState {
         match self.network.as_ref() {
             Some(service) => {
                 crate::retire_queued_handles(retired, service);
+                if !self.orphaned_sockets.is_empty() {
+                    self.orphaned_sockets.retire_into(service);
+                }
             }
             None => assert!(
-                retired.is_empty(),
+                retired.is_empty() && self.orphaned_sockets.is_empty(),
                 "a network-less test runtime state was handed a socket to retire"
             ),
         }
+    }
+
+    fn orphaned_socket_retirement(&self) -> Option<crate::RuntimeSocketRetirement> {
+        Some(self.orphaned_sockets.clone())
     }
 
     fn release_snapshot_hold(&self, _: u64) {}
@@ -788,6 +801,10 @@ struct RecordingInterfaceState {
     /// `pending` so the device side can keep completing into a held
     /// ring.
     holds: alloc::vec::Vec<spin::Mutex<()>>,
+    /// Each queue pair's transmit hold, the stand-in for the driver's
+    /// transmit state: taken with `try_lock` on submit and reclaim so a
+    /// test can script `OutboundBatchStatus::Deferred`.
+    tx_holds: alloc::vec::Vec<spin::Mutex<()>>,
     /// A drain a test asked to stop partway through its pass.
     pause: spin::Mutex<Option<Arc<DrainPause>>>,
     /// Wakes whatever is parked on the same pair's counter — a per-queue
@@ -856,6 +873,7 @@ impl RecordingNetworkInterface {
                     .map(|_| spin::Mutex::new(alloc::collections::VecDeque::new()))
                     .collect(),
                 holds: (0..queue_pairs).map(|_| spin::Mutex::new(())).collect(),
+                tx_holds: (0..queue_pairs).map(|_| spin::Mutex::new(())).collect(),
                 pause: spin::Mutex::new(None),
                 queue_signals: (0..queue_pairs)
                     .map(|_| crate::ProgressSignal::new())
@@ -954,6 +972,13 @@ impl RecordingNetworkInterface {
             .lock()
             .push_back(PendingReceive::Refusal(error));
         self.complete_on(queue_idx);
+    }
+
+    /// Holds `queue_idx`'s transmit ring lock until the returned guard
+    /// drops, the way another processor reclaiming completions holds
+    /// the pair's TX state while a pump tries to submit egress.
+    pub(crate) fn hold_tx(&self, queue_idx: usize) -> spin::MutexGuard<'_, ()> {
+        self.inner.tx_holds[self.inner.pair(queue_idx)].lock()
     }
 
     /// Makes the next drain of `queue_idx` that has lent `frames` frames
@@ -1180,10 +1205,13 @@ impl helios_netstack::NetworkInterface for RecordingNetworkInterface {
         queue_idx: usize,
         frames: &[helios_netstack::TxFrameRef<'_>],
     ) -> helios_hal::io::IoResult<Option<usize>> {
+        let pair = self.inner.pair(queue_idx);
+        let Some(_hold) = self.inner.tx_holds[pair].try_lock() else {
+            return Ok(None);
+        };
         if !self.inner.accept_transmissions {
             return Ok(Some(0));
         }
-        let pair = self.inner.pair(queue_idx);
         assert!(
             pair < self.live_pairs(),
             "a frame was submitted on pair {pair}, which the device does not read: {} pairs are live",
@@ -1204,9 +1232,13 @@ impl helios_netstack::NetworkInterface for RecordingNetworkInterface {
 
     fn reclaim_transmit_completions_immediate_on(
         &self,
-        _: usize,
+        queue_idx: usize,
         _: usize,
     ) -> helios_hal::io::IoResult<Option<usize>> {
+        let pair = self.inner.pair(queue_idx);
+        let Some(_hold) = self.inner.tx_holds[pair].try_lock() else {
+            return Ok(None);
+        };
         Ok(Some(0))
     }
 
