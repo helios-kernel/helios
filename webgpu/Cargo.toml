@@ -2,6 +2,7 @@
 name = "helios-webgpu"
 version = "0.1.0"
 edition.workspace = true
+publish = false
 
 [features]
 component = ["dep:wgpu-core", "dep:wgpu-types", "dep:indexmap", "dep:tracing-subscriber", "runtime", "helios-api/webgpu-provider"]
