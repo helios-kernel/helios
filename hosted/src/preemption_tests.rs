@@ -202,11 +202,7 @@ fn cpu_bound_guest_is_time_sliced_on_single_processor() {
     machine.register_thread(bootstrap, std::thread::current());
     let cpu = HostedCpu::new(bootstrap, machine.clone());
 
-    prime_bootstrap_allocator(
-        machine.bootstrap_memory_regions(),
-        &SingleNode::new(1),
-        bootstrap,
-    );
+    prime_bootstrap_allocator(machine.bootstrap_memory_regions(), &SingleNode::new(1));
     let platform = Platform::new(HostedConsole::new(), cpu.clone())
         .with_topology(
             ProcessorTopology::start_all_secondaries(bootstrap, 1)
