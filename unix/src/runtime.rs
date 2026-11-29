@@ -4,8 +4,6 @@ mod futex;
 mod identity;
 mod signal;
 mod slots;
-mod table;
-mod thread;
 mod threads;
 pub use descriptor::*;
 pub use event::*;
@@ -13,8 +11,6 @@ pub use futex::*;
 pub use identity::*;
 pub use signal::*;
 pub use slots::*;
-pub use table::*;
-pub use thread::*;
 pub use threads::*;
 
 /// Adapter-owned execution target. Calls originate in task context, never IRQs.

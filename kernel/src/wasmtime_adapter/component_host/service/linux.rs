@@ -4701,12 +4701,21 @@ where
         })
     }
 
-    async fn udp_join_multicast_v4(&self, group: [u8; 4], interface: [u8; 4]) -> Result<(), u64> {
+    fn check_multicast_v4(&self) -> Result<(), u64> {
         const EACCES: u64 = 13;
         if self.shared.grants.multicast.is_none() {
             return Err(EACCES);
         }
-        self.check_udp_open()?;
+        self.check_udp_open()
+    }
+
+    async fn udp_join_multicast_v4(
+        &self,
+        socket: Net::UdpSocket,
+        group: [u8; 4],
+        interface: [u8; 4],
+    ) -> Result<(), u64> {
+        self.check_multicast_v4()?;
         let service = self
             .shared
             .runtime_state
@@ -4714,6 +4723,7 @@ where
             .ok_or(syscall::ENETDOWN)?;
         service
             .udp_join_multicast_v4(
+                socket,
                 crate::Ipv4Address::new(group),
                 crate::Ipv4Address::new(interface),
             )
@@ -4721,12 +4731,13 @@ where
             .map_err(linux_errno_from_udp_error)
     }
 
-    async fn udp_leave_multicast_v4(&self, group: [u8; 4], interface: [u8; 4]) -> Result<(), u64> {
-        const EACCES: u64 = 13;
-        if self.shared.grants.multicast.is_none() {
-            return Err(EACCES);
-        }
-        self.check_udp_open()?;
+    async fn udp_leave_multicast_v4(
+        &self,
+        socket: Net::UdpSocket,
+        group: [u8; 4],
+        interface: [u8; 4],
+    ) -> Result<(), u64> {
+        self.check_multicast_v4()?;
         let service = self
             .shared
             .runtime_state
@@ -4734,6 +4745,7 @@ where
             .ok_or(syscall::ENETDOWN)?;
         service
             .udp_leave_multicast_v4(
+                socket,
                 crate::Ipv4Address::new(group),
                 crate::Ipv4Address::new(interface),
             )

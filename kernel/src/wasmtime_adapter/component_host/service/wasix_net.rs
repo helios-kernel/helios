@@ -1706,13 +1706,14 @@ where
     if status != p1::errno::SUCCESS {
         return Ok(status);
     }
-    let status = caller
-        .data()
-        .descriptors
-        .with(|descriptors| wasix_udp_socket_descriptor_status(descriptors.get(fd)));
+    let descriptor = caller.data().descriptors.get_cloned(fd);
+    let status = wasix_udp_socket_descriptor_status(descriptor.as_ref());
     if status != p1::errno::SUCCESS {
         return Ok(status);
     }
+    let Some(Preview1Descriptor::Socket(socket)) = descriptor else {
+        return Ok(p1::errno::BADF);
+    };
     let Some(memory) = p1_async_memory(caller) else {
         return Ok(p1::errno::FAULT);
     };
@@ -1721,10 +1722,50 @@ where
     let Some(service) = caller.data().runtime_state.network_service() else {
         return Ok(p1::errno::NETDOWN);
     };
+    let udp_id = match socket.udp_state() {
+        Some(UnixUdpSocket::Bound { socket, .. }) => socket.id(),
+        Some(UnixUdpSocket::Unbound { family, options }) => {
+            if !join {
+                return Ok(p1::errno::INVAL);
+            }
+            let local_address = crate::unix::unspecified_address(family);
+            let binding = match service.udp_bind(local_address, 0).await {
+                Ok(binding) => binding,
+                Err(error) => return Ok(p1_errno_from_udp_error(error)),
+            };
+            let owned =
+                OwnedUdpSocket::new(crate::UnixNetwork::new(service.clone()), binding.socket);
+            if let Err(error) = service.udp_set_hop_limit(binding.socket, options.hop_limit()) {
+                return Ok(p1_errno_from_udp_error(error));
+            }
+            socket
+                .with_udp_mut(|slot| match *slot {
+                    UnixUdpSocket::Unbound { family, options } => {
+                        let id = owned.id();
+                        *slot = UnixUdpSocket::Bound {
+                            family,
+                            socket: owned,
+                            local_address,
+                            local_port: binding.local_port,
+                            peer: None,
+                            options,
+                        };
+                        id
+                    }
+                    UnixUdpSocket::Bound { ref socket, .. } => socket.id(),
+                })
+                .expect("UDP socket state kind cannot change")
+        }
+        None => return Ok(p1::errno::INVAL),
+    };
     let result = if join {
-        service.udp_join_multicast_v4(group, interface).await
+        service
+            .udp_join_multicast_v4(udp_id, group, interface)
+            .await
     } else {
-        service.udp_leave_multicast_v4(group, interface).await
+        service
+            .udp_leave_multicast_v4(udp_id, group, interface)
+            .await
     };
     Ok(match result {
         Ok(()) => p1::errno::SUCCESS,
