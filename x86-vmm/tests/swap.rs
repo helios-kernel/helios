@@ -475,13 +475,24 @@ fn commit_decommit_release_substitute_and_protect_handle_swapped_pages() {
     assert_eq!(memory.raw_leaf(range.start.raw() + PAGE), Some(0));
     assert_eq!(drain_sorted(&space), [token(2)]);
 
-    // 3. `ensure_accessible_subranges` over page 2 (swapped) commits fresh and orphans token 3.
+    // 3. `ensure_accessible_subranges` over page 2 (swapped) protects it in place
+    //    without replacing its contents or orphaning token 3.
     let page2 = VirtRange::new(VirtAddr::new(range.start.raw() + 2 * PAGE), PAGE);
+    memory.take_shootdowns();
     space
-        .ensure_accessible_subranges(page2, RW)
+        .ensure_accessible_subranges(page2, RX)
         .expect("ensure accessible over swapped");
-    assert_eq!(space.swapped_token(page2.start), None);
-    assert_eq!(drain_sorted(&space), [token(3)]);
+    assert_eq!(space.swapped_token(page2.start), Some(token(3)));
+    assert!(drain_sorted(&space).is_empty());
+    assert!(
+        memory.take_shootdowns().is_empty(),
+        "protecting a swap leaf touches no present PTE and needs no shootdown"
+    );
+    // Swapping page 2 back in reinstates it with the flags `ensure_accessible_subranges` set.
+    assert_eq!(space.swap_in_page(page2.start, &scratch), Ok(token(3)));
+    let raw2 = memory.raw_leaf(page2.start.raw()).expect("page 2");
+    assert_eq!(raw2 & PageTableFlags::WRITABLE.bits(), 0);
+    assert_eq!(raw2 & PageTableFlags::NO_EXECUTE.bits(), 0);
 
     // 4. `substitute_memory` over page 2 (present) + page 3 (swapped).
     let run = space
@@ -507,5 +518,84 @@ fn commit_decommit_release_substitute_and_protect_handle_swapped_pages() {
     space.release(range).expect("release");
     assert_eq!(drain_sorted(&space), [token(5), token(6)]);
     space.free_run(run, PAGE as u64).expect("free run");
+    assert_eq!(pool_allocated_bytes(), before);
+}
+
+#[test]
+fn protect_and_decommit_span_swapped_pages_and_preserve_bytes_and_flags() {
+    let _turn = serialise();
+    let before = pool_allocated_bytes();
+    let (memory, space) = fresh(9);
+    let range = space.reserve(4 * PAGE).expect("reserve");
+    let committed = VirtRange::new(range.start, 3 * PAGE);
+    space.commit(committed, RW).expect("commit");
+
+    let page0 = range.start;
+    let middle = VirtAddr::new(range.start.raw() + PAGE);
+    let page2 = VirtAddr::new(range.start.raw() + 2 * PAGE);
+    let page3 = VirtAddr::new(range.start.raw() + 3 * PAGE);
+    write_committed_page(&space, page0, 0x11);
+    write_committed_page(&space, middle, 0x70);
+    write_committed_page(&space, page2, 0x22);
+
+    let mut swapped_bytes = vec![0_u8; PAGE];
+    space
+        .swap_out_page(middle, token(71), &mut swapped_bytes)
+        .expect("swap out middle");
+    assert!(swapped_bytes.iter().all(|&b| b == 0x70));
+
+    // `ensure_accessible_subranges` across [present, swapped, present, uncommitted]
+    // protects the first three without disturbing the swap leaf and commits only page 3.
+    memory.take_shootdowns();
+    space
+        .ensure_accessible_subranges(range, PageFlags::READ)
+        .expect("ensure accessible across mixed committed, swapped, and uncommitted");
+    assert_eq!(space.swapped_token(middle), Some(token(71)));
+    assert!(drain_sorted(&space).is_empty());
+    assert_eq!(
+        memory.take_shootdowns(),
+        [(page0.raw(), PAGE), (page2.raw(), PAGE)],
+        "present subranges shoot down; the swap leaf does not"
+    );
+    assert_eq!(read_committed_page(&space, page3), vec![0_u8; PAGE]);
+
+    // `protect` directly over a span holding a swapped page in the middle updates
+    // both the present leaves and the swap entry's recorded flags.
+    memory.take_shootdowns();
+    space
+        .protect(committed, RX)
+        .expect("protect over range with swapped page in the middle");
+    assert_eq!(space.swapped_token(middle), Some(token(71)));
+    assert_eq!(memory.take_shootdowns(), [(page0.raw(), 3 * PAGE)]);
+
+    assert_eq!(
+        space.swap_in_page(middle, &swapped_bytes),
+        Ok(token(71)),
+        "swap-in restores the page after protect"
+    );
+    assert_eq!(read_committed_page(&space, middle), swapped_bytes);
+    match space.translate(middle) {
+        Translation::Committed { flags, .. } => assert_eq!(flags, RX),
+        other => panic!("expected committed page after swap-in, got {other:?}"),
+    }
+    let raw_middle = memory.raw_leaf(middle.raw()).expect("middle leaf");
+    assert_eq!(raw_middle & PageTableFlags::WRITABLE.bits(), 0);
+    assert_eq!(raw_middle & PageTableFlags::NO_EXECUTE.bits(), 0);
+
+    // `decommit` over a range with a swapped page in the middle clears all leaves
+    // and surrenders the swapped page's token.
+    let mut scratch = vec![0_u8; PAGE];
+    space
+        .swap_out_page(middle, token(72), &mut scratch)
+        .expect("swap out middle again");
+    space
+        .decommit(committed)
+        .expect("decommit over range with swapped page in the middle");
+    assert_eq!(drain_sorted(&space), [token(72)]);
+    for offset in [0, PAGE, 2 * PAGE] {
+        assert_eq!(memory.raw_leaf(range.start.raw() + offset), Some(0));
+    }
+
+    space.release(range).expect("release");
     assert_eq!(pool_allocated_bytes(), before);
 }

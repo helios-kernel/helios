@@ -2904,11 +2904,29 @@ impl<S: Storage> Namespace<S> {
             .tables()
             .flat_map(|table| table.points_inside(absolute))
         {
-            if !entries.iter().any(|entry| entry.name == name) {
+            let mut child = String::with_capacity(absolute.len() + 1 + name.len());
+            if absolute != "/" {
+                child.push_str(absolute);
+            }
+            child.push('/');
+            child.push_str(&name);
+            let mount_inode = match self.resolve(&child) {
+                Ok(mounted) => mounted
+                    .fs()
+                    .stat(mounted.path())
+                    .await
+                    .map_or(0, |meta| meta.id.inode),
+                Err(_) => 0,
+            };
+            if let Some(existing) = entries.iter_mut().find(|entry| entry.name == name) {
+                if mount_inode != 0 {
+                    existing.inode = mount_inode;
+                }
+            } else {
                 entries.push(DirEntry {
                     name,
                     kind: NodeKind::Directory,
-                    inode: 0,
+                    inode: mount_inode,
                     next: DirCookie::START,
                 });
             }

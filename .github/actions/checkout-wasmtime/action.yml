@@ -15,6 +15,6 @@ runs:
     - uses: actions/checkout@v4
       with:
         repository: helios-kernel/wasmtime
-        # Branch `helios/security-52`.
-        ref: b3d6003675b47b86a089dc7e741a3a25cd8e2061
+        # Branch `helios/sync-main-52-2026-11`.
+        ref: effe8f3fdd127abaceb968941c188cf8ecf23770
         path: ${{ inputs.path }}
