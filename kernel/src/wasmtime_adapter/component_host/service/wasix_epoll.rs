@@ -440,12 +440,31 @@ where
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
 {
-    if caller
-        .data()
-        .descriptors
-        .with(|descriptors| descriptors.get(fd).is_none())
-    {
+    let Some(descriptor) = caller.data().descriptors.get_cloned(fd) else {
         return WASIX_EPOLL_TYPE_EPOLLERR | WASIX_EPOLL_TYPE_EPOLLHUP;
+    };
+    if let Preview1Descriptor::Socket(socket) = descriptor {
+        if matches!(socket.tcp_state(), Some(UnixTcpSocket::Connecting { .. })) {
+            let Some(service) = caller.data().runtime_state.network_service() else {
+                return WASIX_EPOLL_TYPE_EPOLLERR;
+            };
+            match wasix_poll_connecting(&socket, &service).await {
+                Some(Ok(crate::TcpConnectPoll::Pending)) => return 0,
+                Some(Ok(crate::TcpConnectPoll::Connected)) => {}
+                Some(Err(_)) => {
+                    return (WASIX_EPOLL_TYPE_EPOLLOUT
+                        | WASIX_EPOLL_TYPE_EPOLLERR
+                        | WASIX_EPOLL_TYPE_EPOLLHUP)
+                        & (interest | WASIX_EPOLL_TYPE_EPOLLERR | WASIX_EPOLL_TYPE_EPOLLHUP);
+                }
+                None => {}
+            }
+        } else if socket.handle().is_none() && socket.pending_error() != 0 {
+            return (WASIX_EPOLL_TYPE_EPOLLOUT
+                | WASIX_EPOLL_TYPE_EPOLLERR
+                | WASIX_EPOLL_TYPE_EPOLLHUP)
+                & (interest | WASIX_EPOLL_TYPE_EPOLLERR | WASIX_EPOLL_TYPE_EPOLLHUP);
+        }
     }
     let mut ready = 0;
     if interest & WASIX_EPOLL_TYPE_EPOLLIN != 0 {

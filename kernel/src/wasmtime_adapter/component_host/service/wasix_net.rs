@@ -183,13 +183,15 @@ where
     StorageImpl: crate::Storage,
 {
     linker
-        .func_wrap(
+        .func_wrap_async(
             WASIX_MODULE,
             "sock_status",
             |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
-             fd: i32,
-             ret_status: i32|
-             -> i32 { wasix_sock_status(&mut caller, fd, ret_status as u32) },
+             (fd, ret_status): (i32, i32)| {
+                Box::new(async move {
+                    p1_reply(wasix_sock_status(&mut caller, fd, ret_status as u32).await)
+                })
+            },
         )
         .map_err(map_program_runtime_error)?;
     linker
@@ -308,15 +310,16 @@ where
         )
         .map_err(map_program_runtime_error)?;
     linker
-        .func_wrap(
+        .func_wrap_async(
             WASIX_MODULE,
             "sock_get_opt_size",
             |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
-             fd: i32,
-             option: i32,
-             ret_size: i32|
-             -> i32 {
-                wasix_sock_get_opt_size(&mut caller, fd, option, ret_size as u32)
+             (fd, option, ret_size): (i32, i32, i32)| {
+                Box::new(async move {
+                    p1_reply(
+                        wasix_sock_get_opt_size(&mut caller, fd, option, ret_size as u32).await,
+                    )
+                })
             },
         )
         .map_err(map_program_runtime_error)?;
@@ -1015,29 +1018,45 @@ where
     Ok(p1::errno::SUCCESS)
 }
 
-pub(super) fn wasix_sock_status<CpuImpl, Net, StorageImpl>(
+pub(super) async fn wasix_sock_status<CpuImpl, Net, StorageImpl>(
     caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
     fd: i32,
     ret_status: u32,
-) -> i32
+) -> Result<i32, P1Stop>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
 {
-    let Some(memory) = p1_memory(caller) else {
-        return p1::errno::FAULT;
+    let Some(memory) = p1_async_memory(caller) else {
+        return Ok(p1::errno::FAULT);
     };
-    let status = wasix_sock_descriptor_unavailable(caller, fd);
-    if status != p1::errno::SUCCESS {
-        return status;
-    }
-    p1_write_u8(
-        caller,
-        memory,
-        GuestAddress::wasm32(ret_status),
-        WASIX_SOCK_STATUS_OPENED,
-    )
+    let socket = match caller.data().descriptors.get_cloned(fd) {
+        Some(Preview1Descriptor::Socket(socket)) => socket,
+        Some(_) => return Ok(p1::errno::NOTSOCK),
+        None => return Ok(p1::errno::BADF),
+    };
+    let sock_status = if matches!(socket.tcp_state(), Some(UnixTcpSocket::Connecting { .. })) {
+        if let Some(service) = caller.data().runtime_state.network_service() {
+            match wasix_poll_connecting(&socket, &service).await {
+                Some(Ok(crate::TcpConnectPoll::Pending)) => WASIX_SOCK_STATUS_OPENING,
+                Some(Ok(crate::TcpConnectPoll::Connected)) => WASIX_SOCK_STATUS_OPENED,
+                Some(Err(_)) => WASIX_SOCK_STATUS_FAILED,
+                None if socket.pending_error() != 0 => WASIX_SOCK_STATUS_FAILED,
+                None => WASIX_SOCK_STATUS_OPENED,
+            }
+        } else {
+            WASIX_SOCK_STATUS_OPENING
+        }
+    } else if socket.pending_error() != 0 {
+        WASIX_SOCK_STATUS_FAILED
+    } else {
+        WASIX_SOCK_STATUS_OPENED
+    };
+    memory
+        .write_bytes(GuestAddress::wasm32(ret_status), &[sock_status])
+        .await?;
+    Ok(p1::errno::SUCCESS)
 }
 
 pub(super) fn wasix_sock_addr_local<CpuImpl, Net, StorageImpl>(
@@ -1053,6 +1072,7 @@ where
     let Some(memory) = p1_memory(caller) else {
         return p1::errno::FAULT;
     };
+    let service = caller.data().runtime_state.network_service();
     let local = match caller
         .data()
         .descriptors
@@ -1079,6 +1099,14 @@ where
                 ) = socket.tcp_state()
                 {
                     Ok(Some((local_address, local_port)))
+                } else if let Some(
+                    UnixTcpSocket::Connected { stream, .. }
+                    | UnixTcpSocket::Connecting { stream, .. },
+                ) = socket.tcp_state()
+                {
+                    Ok(service
+                        .as_ref()
+                        .and_then(|service| service.tcp_local_endpoint(stream.id()).ok().flatten()))
                 } else {
                     Ok(None)
                 }
@@ -1297,25 +1325,6 @@ where
     p1_write_u32(caller, memory, GuestAddress::wasm32(ret_fd1), fd1)
 }
 
-pub(super) fn wasix_sock_descriptor_unavailable<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
-    fd: i32,
-) -> i32
-where
-    CpuImpl: Cpu + Clone,
-    Net: ComponentHostNetwork,
-    StorageImpl: crate::Storage,
-{
-    caller
-        .data()
-        .descriptors
-        .with(|descriptors| match descriptors.get(fd) {
-            Some(Preview1Descriptor::Socket(_)) => p1::errno::SUCCESS,
-            Some(_) => p1::errno::NOTSOCK,
-            None => p1::errno::BADF,
-        })
-}
-
 pub(super) fn wasix_sock_recv_authority<Net: ComponentHostNetwork>(
     descriptor: Option<&Preview1Descriptor<Net>>,
 ) -> Result<WasixSocketAuthority, i32> {
@@ -1333,7 +1342,12 @@ pub(super) fn wasix_sock_recv_authority<Net: ComponentHostNetwork>(
     }
     if let Some(tcp) = socket.tcp_state() {
         return match tcp {
-            UnixTcpSocket::Connected { .. } => Ok(WasixSocketAuthority::Tcp),
+            UnixTcpSocket::Connected { .. } | UnixTcpSocket::Connecting { .. } => {
+                Ok(WasixSocketAuthority::Tcp)
+            }
+            UnixTcpSocket::Unconnected { .. } if socket.pending_error() != 0 => {
+                Ok(WasixSocketAuthority::Tcp)
+            }
             _ => Err(p1::errno::INVAL),
         };
     }
@@ -1354,7 +1368,12 @@ pub(super) fn wasix_sock_send_authority<Net: ComponentHostNetwork>(
     }
     if let Some(tcp) = socket.tcp_state() {
         return match tcp {
-            UnixTcpSocket::Connected { .. } => Ok(WasixSocketAuthority::Tcp),
+            UnixTcpSocket::Connected { .. } | UnixTcpSocket::Connecting { .. } => {
+                Ok(WasixSocketAuthority::Tcp)
+            }
+            UnixTcpSocket::Unconnected { .. } if socket.pending_error() != 0 => {
+                Ok(WasixSocketAuthority::Tcp)
+            }
             _ => Err(p1::errno::INVAL),
         };
     }
@@ -1573,38 +1592,47 @@ where
     }
 }
 
-pub(super) fn wasix_sock_get_opt_size<CpuImpl, Net, StorageImpl>(
+pub(super) async fn wasix_sock_get_opt_size<CpuImpl, Net, StorageImpl>(
     caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
     fd: i32,
     option: i32,
     ret_size: u32,
-) -> i32
+) -> Result<i32, P1Stop>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
 {
-    let size = match caller
-        .data()
-        .descriptors
-        .with(|descriptors| match descriptors.get(fd) {
-            Some(Preview1Descriptor::Socket(descriptor)) => match option {
-                WASIX_SOCK_OPTION_TYPE => Ok(wasix_socket_type(descriptor.kind()) as u64),
-                WASIX_SOCK_OPTION_PROTO => Ok(descriptor
-                    .protocol()
-                    .map_or(0, |protocol| u64::from(protocol.number()))),
-                _ => wasix_socket_size(descriptor, option),
-            },
-            Some(_) => Err(p1::errno::NOTSOCK),
-            None => Err(p1::errno::BADF),
-        }) {
-        Ok(size) => size,
-        Err(errno) => return errno,
+    let Some(memory) = p1_async_memory(caller) else {
+        return Ok(p1::errno::FAULT);
     };
-    let Some(memory) = p1_memory(caller) else {
-        return p1::errno::FAULT;
+    let socket = match caller.data().descriptors.get_cloned(fd) {
+        Some(Preview1Descriptor::Socket(socket)) => socket,
+        Some(_) => return Ok(p1::errno::NOTSOCK),
+        None => return Ok(p1::errno::BADF),
     };
-    p1_write_u64(caller, memory, GuestAddress::wasm32(ret_size), size)
+    let size = match option {
+        WASIX_SOCK_OPTION_LAST_ERROR => {
+            if matches!(socket.tcp_state(), Some(UnixTcpSocket::Connecting { .. }))
+                && let Some(service) = caller.data().runtime_state.network_service()
+            {
+                let _ = wasix_poll_connecting(&socket, &service).await;
+            }
+            u64::try_from(socket.take_pending_error()).unwrap_or(0)
+        }
+        WASIX_SOCK_OPTION_TYPE => wasix_socket_type(socket.kind()) as u64,
+        WASIX_SOCK_OPTION_PROTO => socket
+            .protocol()
+            .map_or(0, |protocol| u64::from(protocol.number())),
+        _ => match wasix_socket_size(&socket, option) {
+            Ok(size) => size,
+            Err(errno) => return Ok(errno),
+        },
+    };
+    memory
+        .write_u64(GuestAddress::wasm32(ret_size), size)
+        .await?;
+    Ok(p1::errno::SUCCESS)
 }
 
 pub(super) fn wasix_sock_multicast_v6<CpuImpl, Net, StorageImpl>(
@@ -2103,6 +2131,89 @@ where
     Ok(wasix_sock_connect_to(caller, fd, address, port).await)
 }
 
+/// Polls an in-flight non-blocking TCP connection, transitioning the socket to
+/// `Connected` on success or `Unconnected` (with `SO_ERROR` latched) on error.
+pub(super) async fn wasix_poll_connecting<Net: ComponentHostNetwork>(
+    socket: &UnixSocket<Net>,
+    service: &Net,
+) -> Option<Result<crate::TcpConnectPoll, i32>> {
+    let Some(UnixTcpSocket::Connecting { stream, .. }) = socket.tcp_state() else {
+        return None;
+    };
+    let stream_id = stream.id();
+    match service.tcp_connect_poll(stream_id).await {
+        Ok(crate::TcpConnectPoll::Pending) => Some(Ok(crate::TcpConnectPoll::Pending)),
+        Ok(crate::TcpConnectPoll::Connected) => {
+            socket.with_tcp_mut(|slot| {
+                if let UnixTcpSocket::Connecting {
+                    family,
+                    stream,
+                    peer_address,
+                    peer_port,
+                    options,
+                } = slot.clone()
+                {
+                    *slot = UnixTcpSocket::Connected {
+                        family,
+                        stream,
+                        peer_address,
+                        peer_port,
+                        options,
+                    };
+                }
+            });
+            socket.set_pending_error(0);
+            Some(Ok(crate::TcpConnectPoll::Connected))
+        }
+        Err(error) => {
+            let errno = p1_errno_from_tcp_error(error);
+            socket.with_tcp_mut(|slot| {
+                if let UnixTcpSocket::Connecting {
+                    family, options, ..
+                } = slot
+                {
+                    let family = *family;
+                    let options = *options;
+                    *slot = UnixTcpSocket::Unconnected { family, options };
+                }
+            });
+            socket.set_pending_error(errno);
+            Some(Err(errno))
+        }
+    }
+}
+
+/// Resolves a TCP socket to its connected stream and options, polling any
+/// in-flight non-blocking handshake first.
+pub(super) async fn wasix_resolve_connected_tcp<Net: ComponentHostNetwork>(
+    socket: &UnixSocket<Net>,
+    service: &Net,
+) -> Result<(Net::TcpStream, helios_unix::SocketOptions), i32> {
+    if let Some(result) = wasix_poll_connecting(socket, service).await {
+        match result {
+            Ok(crate::TcpConnectPoll::Pending) => return Err(p1::errno::AGAIN),
+            Ok(crate::TcpConnectPoll::Connected) => {}
+            Err(errno) => {
+                let _ = socket.take_pending_error();
+                return Err(errno);
+            }
+        }
+    }
+    match socket.tcp_state() {
+        Some(UnixTcpSocket::Connected {
+            stream, options, ..
+        }) => Ok((stream.id(), options)),
+        _ => {
+            let pending = socket.take_pending_error();
+            if pending != 0 {
+                Err(pending)
+            } else {
+                Err(p1::errno::INVAL)
+            }
+        }
+    }
+}
+
 async fn wasix_sock_connect_to<CpuImpl, Net, StorageImpl>(
     caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
     fd: i32,
@@ -2126,6 +2237,30 @@ where
     let Some(tcp) = socket.tcp_state() else {
         return p1::errno::NOTSOCK;
     };
+    if matches!(tcp, UnixTcpSocket::Connecting { .. }) {
+        let Some(service) = caller.data().runtime_state.network_service() else {
+            return p1::errno::NETDOWN;
+        };
+        return match wasix_poll_connecting(&socket, &service).await {
+            Some(Ok(crate::TcpConnectPoll::Pending)) => p1::errno::ALREADY,
+            Some(Ok(crate::TcpConnectPoll::Connected)) => p1::errno::ISCONN,
+            Some(Err(errno)) => {
+                let _ = socket.take_pending_error();
+                errno
+            }
+            None => match socket.tcp_state() {
+                Some(UnixTcpSocket::Connected { .. }) => p1::errno::ISCONN,
+                _ => {
+                    let pending = socket.take_pending_error();
+                    if pending != 0 {
+                        pending
+                    } else {
+                        p1::errno::INVAL
+                    }
+                }
+            },
+        };
+    }
     let (local_port, connect_timeout, hop_limit, family) = match tcp {
         UnixTcpSocket::Unconnected { options, family } => (
             0,
@@ -2144,14 +2279,16 @@ where
             options.hop_limit(),
             family,
         ),
-        UnixTcpSocket::Connected { .. }
-        | UnixTcpSocket::Connecting { .. }
-        | UnixTcpSocket::Listening { .. } => {
-            return p1::errno::INVAL;
-        }
+        UnixTcpSocket::Connected { .. } => return p1::errno::ISCONN,
+        UnixTcpSocket::Listening { .. } => return p1::errno::INVAL,
+        UnixTcpSocket::Connecting { .. } => unreachable!(),
     };
     if !crate::unix::family_accepts(family, address) {
         return p1::errno::AFNOSUPPORT;
+    }
+    let pending = socket.take_pending_error();
+    if pending != 0 {
+        return pending;
     }
     let Some(service) = caller.data().runtime_state.network_service() else {
         return p1::errno::NETDOWN;
@@ -2160,6 +2297,48 @@ where
         Ok(fdflags) => fdflags,
         Err(errno) => return errno,
     };
+    if p1_fdflags_nonblocking(fdflags) {
+        let (stream, progress) = match service
+            .tcp_connect_start(address, port, local_port, hop_limit)
+            .await
+        {
+            Ok(started) => started,
+            Err(error) => return p1_errno_from_tcp_error_for_fdflags(error, fdflags),
+        };
+        let owned = OwnedTcpStream::new(crate::UnixNetwork::new(service.clone()), stream);
+        return socket
+            .with_tcp_mut(|slot| match *slot {
+                UnixTcpSocket::Unconnected { family, options }
+                | UnixTcpSocket::Bound {
+                    family, options, ..
+                } => match progress {
+                    crate::TcpConnectPoll::Connected => {
+                        *slot = UnixTcpSocket::Connected {
+                            family,
+                            stream: owned,
+                            peer_address: address,
+                            peer_port: port,
+                            options,
+                        };
+                        p1::errno::SUCCESS
+                    }
+                    crate::TcpConnectPoll::Pending => {
+                        *slot = UnixTcpSocket::Connecting {
+                            family,
+                            stream: owned,
+                            peer_address: address,
+                            peer_port: port,
+                            options,
+                        };
+                        p1::errno::INPROGRESS
+                    }
+                },
+                UnixTcpSocket::Connecting { .. } => p1::errno::ALREADY,
+                UnixTcpSocket::Connected { .. } => p1::errno::ISCONN,
+                UnixTcpSocket::Listening { .. } => p1::errno::INVAL,
+            })
+            .unwrap_or(p1::errno::INVAL);
+    }
     let timeout = wasix_effective_socket_timeout(connect_timeout, fdflags);
     // The typed address entry point keeps the family intact; formatting
     // it back into a host string would lose IPv6 outright.
@@ -2186,9 +2365,9 @@ where
                 };
                 p1::errno::SUCCESS
             }
-            UnixTcpSocket::Connected { .. }
-            | UnixTcpSocket::Connecting { .. }
-            | UnixTcpSocket::Listening { .. } => p1::errno::INVAL,
+            UnixTcpSocket::Connecting { .. } => p1::errno::ALREADY,
+            UnixTcpSocket::Connected { .. } => p1::errno::ISCONN,
+            UnixTcpSocket::Listening { .. } => p1::errno::INVAL,
         })
         .unwrap_or(p1::errno::INVAL)
 }
@@ -2350,49 +2529,42 @@ where
         write_wasix_addr_port_async(&memory, ret_addr, None, 0).await?;
         return Ok(p1::errno::SUCCESS);
     }
-    if let Some(tcp) = socket.tcp_state() {
-        return match tcp {
-            UnixTcpSocket::Connected {
-                stream, options, ..
-            } => {
-                let Some(service) = caller.data().runtime_state.network_service() else {
-                    return Ok(p1::errno::NETDOWN);
-                };
-                let fdflags = caller.data().descriptors.fdflags(fd)?;
-                let effective_fdflags = fdflags | if dont_wait { P1_FDFLAG_NONBLOCK } else { 0 };
-                let timeout = wasix_effective_socket_timeout(
-                    options.time(SocketTime::ReceiveTimeout),
-                    effective_fdflags,
-                );
-                // The stack copies straight out of its receive queue into the
-                // guest's buffers, on this call's own poll, each page checked
-                // present in the step that writes it.
-                let ranges = memory.iov_ranges(&layout.iovs)?;
-                let mut buffer = memory.tcp_receive_buffer(&ranges);
-                let read = if peek {
-                    service
-                        .tcp_peek_into(stream.id(), &mut buffer, timeout)
-                        .await
-                } else {
-                    service
-                        .tcp_read_into(stream.id(), &mut buffer, timeout)
-                        .await
-                };
-                let received = match p1_tcp_received(read)? {
-                    Ok(received) => received,
-                    Err(error) => {
-                        return Ok(p1_errno_from_tcp_error_for_fdflags(
-                            error,
-                            effective_fdflags,
-                        ));
-                    }
-                };
-                memory.write_u32(ret_size, received).await?;
-                memory.write_u16(ret_flags, 0).await?;
-                Ok(p1::errno::SUCCESS)
-            }
-            _ => Ok(p1::errno::INVAL),
+    if socket.is_tcp() {
+        let Some(service) = caller.data().runtime_state.network_service() else {
+            return Ok(p1::errno::NETDOWN);
         };
+        let (stream, options) = match wasix_resolve_connected_tcp(&socket, &service).await {
+            Ok(resolved) => resolved,
+            Err(errno) => return Ok(errno),
+        };
+        let fdflags = caller.data().descriptors.fdflags(fd)?;
+        let effective_fdflags = fdflags | if dont_wait { P1_FDFLAG_NONBLOCK } else { 0 };
+        let timeout = wasix_effective_socket_timeout(
+            options.time(SocketTime::ReceiveTimeout),
+            effective_fdflags,
+        );
+        // The stack copies straight out of its receive queue into the
+        // guest's buffers, on this call's own poll, each page checked
+        // present in the step that writes it.
+        let ranges = memory.iov_ranges(&layout.iovs)?;
+        let mut buffer = memory.tcp_receive_buffer(&ranges);
+        let read = if peek {
+            service.tcp_peek_into(stream, &mut buffer, timeout).await
+        } else {
+            service.tcp_read_into(stream, &mut buffer, timeout).await
+        };
+        let received = match p1_tcp_received(read)? {
+            Ok(received) => received,
+            Err(error) => {
+                return Ok(p1_errno_from_tcp_error_for_fdflags(
+                    error,
+                    effective_fdflags,
+                ));
+            }
+        };
+        memory.write_u32(ret_size, received).await?;
+        memory.write_u16(ret_flags, 0).await?;
+        return Ok(p1::errno::SUCCESS);
     }
     Ok(p1::errno::INVAL)
 }
@@ -2529,29 +2701,27 @@ where
         memory.write_u32(ret_size, sent).await?;
         return Ok(p1::errno::SUCCESS);
     }
-    if let Some(tcp) = socket.tcp_state() {
-        return match tcp {
-            UnixTcpSocket::Connected {
-                stream, options, ..
-            } => {
-                let Some(service) = caller.data().runtime_state.network_service() else {
-                    return Ok(p1::errno::NETDOWN);
-                };
-                let fdflags = caller.data().descriptors.fdflags(fd)?;
-                let timeout =
-                    wasix_effective_socket_timeout(options.time(SocketTime::SendTimeout), fdflags);
-                let mut stream = Preview1TcpStream {
-                    service: &service,
-                    stream: stream.id(),
-                    timeout,
-                    fdflags,
-                };
-                let written = p1_send_gathered(&memory, &mut gather, &mut stream).await?;
-                memory.write_u32(ret_size, written).await?;
-                Ok(p1::errno::SUCCESS)
-            }
-            _ => Ok(p1::errno::INVAL),
+    if socket.is_tcp() {
+        let Some(service) = caller.data().runtime_state.network_service() else {
+            return Ok(p1::errno::NETDOWN);
         };
+        let (stream_id, options) = match wasix_resolve_connected_tcp(&socket, &service).await {
+            Ok(resolved) => resolved,
+            Err(errno) => return Ok(errno),
+        };
+        let fdflags = caller.data().descriptors.fdflags(fd)?;
+        let timeout =
+            wasix_effective_socket_timeout(options.time(SocketTime::SendTimeout), fdflags);
+        let mut stream = Preview1TcpStream {
+            service: &service,
+            stream: stream_id,
+            timeout,
+            fdflags,
+            sent: 0,
+        };
+        let written = p1_send_gathered(&memory, &mut gather, &mut stream).await?;
+        memory.write_u32(ret_size, written).await?;
+        return Ok(p1::errno::SUCCESS);
     }
     if let Some(writer) = socket.pair_writer() {
         let fdflags = caller.data().descriptors.fdflags(fd)?;
@@ -2644,30 +2814,20 @@ where
     let written = u64::try_from(bytes.len()).map_err(|_| p1::errno::OVERFLOW)?;
     match caller.data().descriptors.get_cloned(out_fd) {
         Some(Preview1Descriptor::Socket(socket)) => {
-            if let Some(tcp) = socket.tcp_state() {
-                return match tcp {
-                    UnixTcpSocket::Connected {
-                        stream, options, ..
-                    } => {
-                        let Some(service) = caller.data().runtime_state.network_service() else {
-                            return Err(p1::errno::NETDOWN);
-                        };
-                        let fdflags = caller.data().descriptors.fdflags(out_fd)?;
-                        let timeout = wasix_effective_socket_timeout(
-                            options.time(SocketTime::SendTimeout),
-                            fdflags,
-                        );
-                        let pieces = service.tcp_payload_pieces(bytes.len(), |offset, piece| {
-                            piece.copy_from_slice(&bytes[offset..][..piece.len()]);
-                        });
-                        service
-                            .tcp_write_all(stream.id(), pieces, timeout)
-                            .await
-                            .map_err(|error| p1_errno_from_tcp_error_for_fdflags(error, fdflags))?;
-                        Ok(written)
-                    }
-                    _ => Err(p1::errno::INVAL),
+            if socket.is_tcp() {
+                let Some(service) = caller.data().runtime_state.network_service() else {
+                    return Err(p1::errno::NETDOWN);
                 };
+                let (stream, options) = wasix_resolve_connected_tcp(&socket, &service).await?;
+                let fdflags = caller.data().descriptors.fdflags(out_fd)?;
+                let timeout =
+                    wasix_effective_socket_timeout(options.time(SocketTime::SendTimeout), fdflags);
+                let pieces = service.tcp_bytes_pieces(bytes);
+                let sent = service
+                    .tcp_write_some(stream, pieces, timeout)
+                    .await
+                    .map_err(|error| p1_errno_from_tcp_error_for_fdflags(error, fdflags))?;
+                return u64::try_from(sent).map_err(|_| p1::errno::OVERFLOW);
             }
             if let Some(writer) = socket.pair_writer() {
                 let fdflags = caller.data().descriptors.fdflags(out_fd)?;
@@ -3357,26 +3517,19 @@ mod tests {
         (clock, device, service)
     }
 
-    fn run_with_wasix_caller<F>(
+    fn wasix_test_store(
+        pages: u32,
         authority: ProcessAuthority,
         service: TestNetService,
         clock: crate::test_support::ManualClockCpu,
-        f: F,
-    ) where
-        F: for<'a> FnOnce(
-                &'a mut Caller<'_, TestProgramStore>,
-            ) -> core::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>>
-            + Send
-            + Sync
-            + 'static,
-    {
+    ) -> wasmtime::Store<TestProgramStore> {
         let engine = crate::wasmtime_adapter::engine::build_component_engine_for_platform(
             &crate::test_support::TestCpu::without_entropy(),
         )
         .expect("component engine builds on test platform");
         let memory = wasmtime::SharedMemory::new(
             &engine,
-            wasmtime::MemoryType::shared(1, 1).expect("1..=1 is a valid shared memory type"),
+            wasmtime::MemoryType::shared(pages, pages).expect("shared memory page count is valid"),
         )
         .expect("shared guest test memory builds");
         let runtime_state: HostRuntimeState<
@@ -3431,7 +3584,23 @@ mod tests {
             true,
             WasixProcessThreads::new(),
         );
-        let mut store = wasmtime::Store::new(&engine, store_data);
+        wasmtime::Store::new(&engine, store_data)
+    }
+
+    fn run_with_wasix_caller<F>(
+        authority: ProcessAuthority,
+        service: TestNetService,
+        clock: crate::test_support::ManualClockCpu,
+        f: F,
+    ) where
+        F: for<'a> FnOnce(
+                &'a mut Caller<'_, TestProgramStore>,
+            ) -> core::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let mut store = wasix_test_store(1, authority, service, clock);
         let f_cell = std::sync::Mutex::new(Some(f));
         let entry = wasmtime::Func::wrap_async(
             &mut store,
@@ -4620,8 +4789,8 @@ mod tests {
                     assert_eq!(read_guest_bytes(caller, 220, 1), [1]);
 
                     assert_eq!(
-                        wasix_sock_get_opt_size(caller, dup_fd, WASIX_SOCK_OPTION_TTL, 232),
-                        p1::errno::SUCCESS
+                        wasix_sock_get_opt_size(caller, dup_fd, WASIX_SOCK_OPTION_TTL, 232).await,
+                        Ok(p1::errno::SUCCESS)
                     );
                     let ttl_bytes = read_guest_bytes(caller, 232, 8);
                     assert_eq!(u64::from_le_bytes(ttl_bytes.try_into().unwrap()), 42);
@@ -4943,8 +5112,9 @@ mod tests {
                         pair_read_2,
                         WASIX_SOCK_OPTION_RECV_BUF_SIZE,
                         232
-                    ),
-                    p1::errno::SUCCESS
+                    )
+                    .await,
+                    Ok(p1::errno::SUCCESS)
                 );
                 let buf_bytes = read_guest_bytes(caller, 232, 8);
                 assert_eq!(u64::from_le_bytes(buf_bytes.try_into().unwrap()), 2048);
@@ -5019,5 +5189,1099 @@ mod tests {
                 );
             })
         });
+    }
+
+    fn find_outgoing_syn(
+        device: &crate::test_support::RecordingNetworkInterface,
+        peer_port: u16,
+    ) -> (u16, u32) {
+        use helios_netstack::{
+            EthernetFrame, EthernetProtocol, IpProtocol, Ipv4Packet, TcpFlags, TcpPacket,
+        };
+        device
+            .transmitted_frames()
+            .into_iter()
+            .rev()
+            .find_map(|frame| {
+                let eth = EthernetFrame::parse(&frame)?;
+                (eth.protocol == EthernetProtocol::Ipv4).then_some(())?;
+                let ip = Ipv4Packet::parse(eth.payload)?;
+                (ip.protocol == IpProtocol::Tcp && ip.destination == TEST_PEER_V4).then_some(())?;
+                let tcp = TcpPacket::parse(ip.payload)?;
+                (tcp.destination_port == peer_port
+                    && tcp.flags.contains(TcpFlags::SYN)
+                    && !tcp.flags.contains(TcpFlags::ACK))
+                .then_some((tcp.source_port, tcp.sequence))
+            })
+            .expect("outgoing SYN to TEST_PEER_V4")
+    }
+
+    fn write_p1_fd_subscription(
+        caller: &mut Caller<'_, TestProgramStore>,
+        ptr: u32,
+        userdata: u64,
+        event_type: u8,
+        fd: i32,
+    ) {
+        let mut sub = [0_u8; P1_SUBSCRIPTION_SIZE as usize];
+        sub[0..8].copy_from_slice(&userdata.to_le_bytes());
+        sub[8] = event_type;
+        sub[16..20].copy_from_slice(&fd.to_le_bytes());
+        let memory = p1_async_memory(caller).expect("guest memory");
+        run(memory.write_bytes(GuestAddress::wasm32(ptr), &sub)).expect("write fd sub");
+    }
+
+    fn write_p1_clock_subscription(
+        caller: &mut Caller<'_, TestProgramStore>,
+        ptr: u32,
+        userdata: u64,
+        timeout_nanos: u64,
+    ) {
+        let mut sub = [0_u8; P1_SUBSCRIPTION_SIZE as usize];
+        sub[0..8].copy_from_slice(&userdata.to_le_bytes());
+        sub[8] = P1_EVENTTYPE_CLOCK;
+        sub[16..20].copy_from_slice(&1_u32.to_le_bytes()); // CLOCKID_MONOTONIC
+        sub[24..32].copy_from_slice(&timeout_nanos.to_le_bytes());
+        let memory = p1_async_memory(caller).expect("guest memory");
+        run(memory.write_bytes(GuestAddress::wasm32(ptr), &sub)).expect("write clock sub");
+    }
+
+    fn read_p1_event(caller: &mut Caller<'_, TestProgramStore>, ptr: u32) -> (u64, u16, u8) {
+        let bytes = read_guest_bytes(caller, ptr, P1_EVENT_SIZE as usize);
+        let userdata = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+        let error = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
+        let event_type = bytes[10];
+        (userdata, error, event_type)
+    }
+
+    fn write_wasix_epoll_ctl_event(
+        caller: &mut Caller<'_, TestProgramStore>,
+        ptr: u32,
+        events: u32,
+        fd: i32,
+    ) {
+        let mut record = [0_u8; WASIX_EPOLL_EVENT_SIZE as usize];
+        wasix_encode_epoll_event(
+            &EpollInterest {
+                fd,
+                events,
+                one_shot: false,
+                data: EpollUserData {
+                    ptr: 0,
+                    fd: fd as u32,
+                    data1: 0,
+                    data2: fd as u64,
+                },
+            },
+            &mut record,
+        );
+        let memory = p1_async_memory(caller).expect("guest memory");
+        run(memory.write_bytes(GuestAddress::wasm32(ptr), &record)).expect("write epoll event");
+    }
+
+    fn read_guest_u64(caller: &mut Caller<'_, TestProgramStore>, ptr: u32) -> u64 {
+        let bytes = read_guest_bytes(caller, ptr, 8);
+        u64::from_le_bytes(bytes.try_into().unwrap())
+    }
+
+    #[test]
+    fn wasix_nonblocking_tcp_connect_completes_via_poll_and_epoll() {
+        use helios_netstack::{TcpFlags, TcpHeader};
+
+        let (clock, device, service) = configured_test_net_service();
+        let local_mac = service.hardware_address();
+        let authority = network_authority(NetworkAuthorityRights::TCP);
+        run_with_wasix_caller(authority, service, clock, move |caller| {
+            Box::pin(async move {
+                // Socket 1: driven to connected via poll_oneoff.
+                assert_eq!(
+                    wasix_sock_open(
+                        caller,
+                        WASIX_ADDRESS_FAMILY_IP_INET4_I32,
+                        WASIX_SOCK_TYPE_STREAM,
+                        0,
+                        100,
+                    ),
+                    p1::errno::SUCCESS
+                );
+                let fd = read_guest_u32(caller, 100) as i32;
+                assert_eq!(
+                    caller
+                        .data_mut()
+                        .descriptors
+                        .set_fdflags(fd, P1_FDFLAG_NONBLOCK),
+                    p1::errno::SUCCESS
+                );
+
+                write_guest_addr_port(caller, 200, ip_v4(TEST_PEER_V4), 44100);
+                assert_eq!(
+                    wasix_sock_connect(caller, fd, 200).await,
+                    Ok(p1::errno::INPROGRESS)
+                );
+                let (src_port, client_seq) = find_outgoing_syn(&device, 44100);
+
+                // Socket status is OPENING and a second connect reports ALREADY.
+                assert_eq!(
+                    wasix_sock_status(caller, fd, 240).await,
+                    Ok(p1::errno::SUCCESS)
+                );
+                assert_eq!(
+                    read_guest_bytes(caller, 240, 1),
+                    [WASIX_SOCK_STATUS_OPENING]
+                );
+                assert_eq!(
+                    wasix_sock_connect(caller, fd, 200).await,
+                    Ok(p1::errno::ALREADY)
+                );
+
+                // While the handshake is still pending, poll_oneoff does not report writable.
+                write_p1_fd_subscription(caller, 300, 11, P1_EVENTTYPE_FD_WRITE, fd);
+                write_p1_clock_subscription(caller, 300 + P1_SUBSCRIPTION_SIZE, 22, 0);
+                assert_eq!(
+                    p1_poll_oneoff(caller, 300, 500, 2, 700).await,
+                    Ok(p1::errno::SUCCESS)
+                );
+                assert_eq!(read_guest_u32(caller, 700), 1);
+                assert_eq!(read_p1_event(caller, 500), (22, 0, P1_EVENTTYPE_CLOCK));
+
+                // Peer completes the handshake with SYN-ACK.
+                device.deliver_on(
+                    0,
+                    &build_ipv4_tcp_frame(
+                        local_mac,
+                        TEST_LOCAL_V4_A,
+                        TcpHeader {
+                            source_port: 44100,
+                            destination_port: src_port,
+                            sequence: 9000,
+                            acknowledgement: client_seq.wrapping_add(1),
+                            flags: TcpFlags::SYN.union(TcpFlags::ACK),
+                            window_size: u16::MAX,
+                        },
+                        &[],
+                    ),
+                );
+
+                // poll_oneoff now reports FD_WRITE ready with no error.
+                write_p1_fd_subscription(caller, 300, 11, P1_EVENTTYPE_FD_WRITE, fd);
+                assert_eq!(
+                    p1_poll_oneoff(caller, 300, 500, 1, 700).await,
+                    Ok(p1::errno::SUCCESS)
+                );
+                assert_eq!(read_guest_u32(caller, 700), 1);
+                assert_eq!(read_p1_event(caller, 500), (11, 0, P1_EVENTTYPE_FD_WRITE));
+
+                // Status is OPENED, SO_ERROR is 0, and a second connect reports ISCONN.
+                assert_eq!(
+                    wasix_sock_status(caller, fd, 240).await,
+                    Ok(p1::errno::SUCCESS)
+                );
+                assert_eq!(read_guest_bytes(caller, 240, 1), [WASIX_SOCK_STATUS_OPENED]);
+                assert_eq!(
+                    wasix_sock_get_opt_size(caller, fd, WASIX_SOCK_OPTION_LAST_ERROR, 248).await,
+                    Ok(p1::errno::SUCCESS)
+                );
+                assert_eq!(read_guest_u64(caller, 248), 0);
+                assert_eq!(
+                    wasix_sock_connect(caller, fd, 200).await,
+                    Ok(p1::errno::ISCONN)
+                );
+
+                // Socket 2: driven to connected via epoll_wait.
+                assert_eq!(
+                    wasix_sock_open(
+                        caller,
+                        WASIX_ADDRESS_FAMILY_IP_INET4_I32,
+                        WASIX_SOCK_TYPE_STREAM,
+                        0,
+                        104,
+                    ),
+                    p1::errno::SUCCESS
+                );
+                let fd2 = read_guest_u32(caller, 104) as i32;
+                assert_eq!(
+                    caller
+                        .data_mut()
+                        .descriptors
+                        .set_fdflags(fd2, P1_FDFLAG_NONBLOCK),
+                    p1::errno::SUCCESS
+                );
+                write_guest_addr_port(caller, 200, ip_v4(TEST_PEER_V4), 44101);
+                assert_eq!(
+                    wasix_sock_connect(caller, fd2, 200).await,
+                    Ok(p1::errno::INPROGRESS)
+                );
+                let (src_port2, client_seq2) = find_outgoing_syn(&device, 44101);
+
+                assert_eq!(wasix_epoll_create(caller, 108), p1::errno::SUCCESS);
+                let epfd = read_guest_u32(caller, 108) as i32;
+                write_wasix_epoll_ctl_event(caller, 800, WASIX_EPOLL_TYPE_EPOLLOUT, fd2);
+                assert_eq!(
+                    wasix_epoll_ctl(caller, epfd, WASIX_EPOLL_CTL_ADD, fd2, 800),
+                    p1::errno::SUCCESS
+                );
+
+                // Not writable yet before SYN-ACK.
+                assert_eq!(
+                    wasix_epoll_wait(caller, epfd, 900, 4, 0, 704).await,
+                    Ok(p1::errno::SUCCESS)
+                );
+                assert_eq!(read_guest_u32(caller, 704), 0);
+
+                device.deliver_on(
+                    0,
+                    &build_ipv4_tcp_frame(
+                        local_mac,
+                        TEST_LOCAL_V4_A,
+                        TcpHeader {
+                            source_port: 44101,
+                            destination_port: src_port2,
+                            sequence: 9100,
+                            acknowledgement: client_seq2.wrapping_add(1),
+                            flags: TcpFlags::SYN.union(TcpFlags::ACK),
+                            window_size: u16::MAX,
+                        },
+                        &[],
+                    ),
+                );
+                assert_eq!(
+                    wasix_epoll_wait(caller, epfd, 900, 4, 0, 704).await,
+                    Ok(p1::errno::SUCCESS)
+                );
+                assert_eq!(read_guest_u32(caller, 704), 1);
+                assert_eq!(read_guest_u32(caller, 900), WASIX_EPOLL_TYPE_EPOLLOUT);
+                assert_eq!(
+                    wasix_sock_get_opt_size(caller, fd2, WASIX_SOCK_OPTION_LAST_ERROR, 248).await,
+                    Ok(p1::errno::SUCCESS)
+                );
+                assert_eq!(read_guest_u64(caller, 248), 0);
+                assert_eq!(
+                    wasix_sock_connect(caller, fd2, 200).await,
+                    Ok(p1::errno::ISCONN)
+                );
+            })
+        });
+    }
+
+    #[test]
+    fn wasix_nonblocking_tcp_connect_refusal_reports_so_error_and_second_connect() {
+        use helios_netstack::{TcpFlags, TcpHeader};
+
+        let (clock, device, service) = configured_test_net_service();
+        let local_mac = service.hardware_address();
+        let authority = network_authority(NetworkAuthorityRights::TCP);
+        run_with_wasix_caller(authority, service, clock, move |caller| {
+            Box::pin(async move {
+                // Case 1: peer refuses with RST -> epoll reports writable/error -> SO_ERROR returns CONNREFUSED and clears it.
+                assert_eq!(
+                    wasix_sock_open(
+                        caller,
+                        WASIX_ADDRESS_FAMILY_IP_INET4_I32,
+                        WASIX_SOCK_TYPE_STREAM,
+                        0,
+                        100,
+                    ),
+                    p1::errno::SUCCESS
+                );
+                let fd1 = read_guest_u32(caller, 100) as i32;
+                assert_eq!(
+                    caller
+                        .data_mut()
+                        .descriptors
+                        .set_fdflags(fd1, P1_FDFLAG_NONBLOCK),
+                    p1::errno::SUCCESS
+                );
+                write_guest_addr_port(caller, 200, ip_v4(TEST_PEER_V4), 44200);
+                assert_eq!(
+                    wasix_sock_connect(caller, fd1, 200).await,
+                    Ok(p1::errno::INPROGRESS)
+                );
+                let (src_port1, client_seq1) = find_outgoing_syn(&device, 44200);
+
+                assert_eq!(wasix_epoll_create(caller, 104), p1::errno::SUCCESS);
+                let epfd = read_guest_u32(caller, 104) as i32;
+                write_wasix_epoll_ctl_event(caller, 800, WASIX_EPOLL_TYPE_EPOLLOUT, fd1);
+                assert_eq!(
+                    wasix_epoll_ctl(caller, epfd, WASIX_EPOLL_CTL_ADD, fd1, 800),
+                    p1::errno::SUCCESS
+                );
+
+                device.deliver_on(
+                    0,
+                    &build_ipv4_tcp_frame(
+                        local_mac,
+                        TEST_LOCAL_V4_A,
+                        TcpHeader {
+                            source_port: 44200,
+                            destination_port: src_port1,
+                            sequence: 0,
+                            acknowledgement: client_seq1.wrapping_add(1),
+                            flags: TcpFlags::RST.union(TcpFlags::ACK),
+                            window_size: 0,
+                        },
+                        &[],
+                    ),
+                );
+                assert_eq!(
+                    wasix_epoll_wait(caller, epfd, 900, 4, 0, 704).await,
+                    Ok(p1::errno::SUCCESS)
+                );
+                assert_eq!(read_guest_u32(caller, 704), 1);
+                assert_eq!(
+                    read_guest_u32(caller, 900),
+                    WASIX_EPOLL_TYPE_EPOLLOUT
+                        | WASIX_EPOLL_TYPE_EPOLLERR
+                        | WASIX_EPOLL_TYPE_EPOLLHUP
+                );
+                assert_eq!(
+                    wasix_sock_status(caller, fd1, 240).await,
+                    Ok(p1::errno::SUCCESS)
+                );
+                assert_eq!(read_guest_bytes(caller, 240, 1), [WASIX_SOCK_STATUS_FAILED]);
+
+                assert_eq!(
+                    wasix_sock_get_opt_size(caller, fd1, WASIX_SOCK_OPTION_LAST_ERROR, 248).await,
+                    Ok(p1::errno::SUCCESS)
+                );
+                assert_eq!(read_guest_u64(caller, 248), p1::errno::CONNREFUSED as u64);
+                // Second read of SO_ERROR is cleared to 0.
+                assert_eq!(
+                    wasix_sock_get_opt_size(caller, fd1, WASIX_SOCK_OPTION_LAST_ERROR, 248).await,
+                    Ok(p1::errno::SUCCESS)
+                );
+                assert_eq!(read_guest_u64(caller, 248), 0);
+
+                // Case 2: peer refuses -> poll_oneoff reports event -> second connect reports CONNREFUSED and clears it.
+                assert_eq!(
+                    wasix_sock_open(
+                        caller,
+                        WASIX_ADDRESS_FAMILY_IP_INET4_I32,
+                        WASIX_SOCK_TYPE_STREAM,
+                        0,
+                        108,
+                    ),
+                    p1::errno::SUCCESS
+                );
+                let fd2 = read_guest_u32(caller, 108) as i32;
+                assert_eq!(
+                    caller
+                        .data_mut()
+                        .descriptors
+                        .set_fdflags(fd2, P1_FDFLAG_NONBLOCK),
+                    p1::errno::SUCCESS
+                );
+                write_guest_addr_port(caller, 200, ip_v4(TEST_PEER_V4), 44201);
+                assert_eq!(
+                    wasix_sock_connect(caller, fd2, 200).await,
+                    Ok(p1::errno::INPROGRESS)
+                );
+                let (src_port2, client_seq2) = find_outgoing_syn(&device, 44201);
+                device.deliver_on(
+                    0,
+                    &build_ipv4_tcp_frame(
+                        local_mac,
+                        TEST_LOCAL_V4_A,
+                        TcpHeader {
+                            source_port: 44201,
+                            destination_port: src_port2,
+                            sequence: 0,
+                            acknowledgement: client_seq2.wrapping_add(1),
+                            flags: TcpFlags::RST.union(TcpFlags::ACK),
+                            window_size: 0,
+                        },
+                        &[],
+                    ),
+                );
+                write_p1_fd_subscription(caller, 300, 33, P1_EVENTTYPE_FD_WRITE, fd2);
+                assert_eq!(
+                    p1_poll_oneoff(caller, 300, 500, 1, 700).await,
+                    Ok(p1::errno::SUCCESS)
+                );
+                assert_eq!(read_guest_u32(caller, 700), 1);
+                assert_eq!(
+                    read_p1_event(caller, 500),
+                    (33, p1::errno::CONNREFUSED as u16, P1_EVENTTYPE_FD_WRITE)
+                );
+                assert_eq!(
+                    wasix_sock_connect(caller, fd2, 200).await,
+                    Ok(p1::errno::CONNREFUSED)
+                );
+                assert_eq!(
+                    wasix_sock_get_opt_size(caller, fd2, WASIX_SOCK_OPTION_LAST_ERROR, 248).await,
+                    Ok(p1::errno::SUCCESS)
+                );
+                assert_eq!(read_guest_u64(caller, 248), 0);
+
+                // Case 3: direct second connect without polling first reports CONNREFUSED.
+                assert_eq!(
+                    wasix_sock_open(
+                        caller,
+                        WASIX_ADDRESS_FAMILY_IP_INET4_I32,
+                        WASIX_SOCK_TYPE_STREAM,
+                        0,
+                        112,
+                    ),
+                    p1::errno::SUCCESS
+                );
+                let fd3 = read_guest_u32(caller, 112) as i32;
+                assert_eq!(
+                    caller
+                        .data_mut()
+                        .descriptors
+                        .set_fdflags(fd3, P1_FDFLAG_NONBLOCK),
+                    p1::errno::SUCCESS
+                );
+                write_guest_addr_port(caller, 200, ip_v4(TEST_PEER_V4), 44202);
+                assert_eq!(
+                    wasix_sock_connect(caller, fd3, 200).await,
+                    Ok(p1::errno::INPROGRESS)
+                );
+                let (src_port3, client_seq3) = find_outgoing_syn(&device, 44202);
+                device.deliver_on(
+                    0,
+                    &build_ipv4_tcp_frame(
+                        local_mac,
+                        TEST_LOCAL_V4_A,
+                        TcpHeader {
+                            source_port: 44202,
+                            destination_port: src_port3,
+                            sequence: 0,
+                            acknowledgement: client_seq3.wrapping_add(1),
+                            flags: TcpFlags::RST.union(TcpFlags::ACK),
+                            window_size: 0,
+                        },
+                        &[],
+                    ),
+                );
+                assert_eq!(
+                    wasix_sock_connect(caller, fd3, 200).await,
+                    Ok(p1::errno::CONNREFUSED)
+                );
+            })
+        });
+    }
+
+    #[derive(Clone, Copy)]
+    enum TcpSendApi {
+        Preview1SockSend,
+        WasixSockSendTo,
+        WasixSockSendFile,
+    }
+
+    #[derive(Clone, Copy)]
+    struct TestPeerFlow {
+        local_mac: [u8; 6],
+        src_port: u16,
+        peer_port: u16,
+        initial_seq: u32,
+        peer_seq: u32,
+    }
+
+    async fn establish_connected_tcp_client(
+        caller: &mut Caller<'_, TestProgramStore>,
+        device: crate::test_support::RecordingNetworkInterface,
+        local_mac: [u8; 6],
+        peer_port: u16,
+    ) -> (i32, TestPeerFlow) {
+        use helios_netstack::{TcpFlags, TcpHeader};
+
+        assert_eq!(
+            wasix_sock_open(
+                caller,
+                WASIX_ADDRESS_FAMILY_IP_INET4_I32,
+                WASIX_SOCK_TYPE_STREAM,
+                0,
+                100,
+            ),
+            p1::errno::SUCCESS
+        );
+        let fd = read_guest_u32(caller, 100) as i32;
+        assert_eq!(
+            caller
+                .data_mut()
+                .descriptors
+                .set_fdflags(fd, P1_FDFLAG_NONBLOCK),
+            p1::errno::SUCCESS
+        );
+        write_guest_addr_port(caller, 200, ip_v4(TEST_PEER_V4), peer_port);
+        assert_eq!(
+            wasix_sock_connect(caller, fd, 200).await,
+            Ok(p1::errno::INPROGRESS)
+        );
+        let (src_port, client_seq) = find_outgoing_syn(&device, peer_port);
+        let peer_seq = 50_000_u32;
+        device.deliver_on(
+            0,
+            &build_ipv4_tcp_frame(
+                local_mac,
+                TEST_LOCAL_V4_A,
+                TcpHeader {
+                    source_port: peer_port,
+                    destination_port: src_port,
+                    sequence: peer_seq,
+                    acknowledgement: client_seq.wrapping_add(1),
+                    flags: TcpFlags::SYN.union(TcpFlags::ACK),
+                    window_size: u16::MAX,
+                },
+                &[],
+            ),
+        );
+        write_p1_fd_subscription(caller, 300, 1, P1_EVENTTYPE_FD_WRITE, fd);
+        assert_eq!(
+            p1_poll_oneoff(caller, 300, 500, 1, 700).await,
+            Ok(p1::errno::SUCCESS)
+        );
+        assert_eq!(read_p1_event(caller, 500), (1, 0, P1_EVENTTYPE_FD_WRITE));
+        (
+            fd,
+            TestPeerFlow {
+                local_mac,
+                src_port,
+                peer_port,
+                initial_seq: client_seq.wrapping_add(1),
+                peer_seq: peer_seq.wrapping_add(1),
+            },
+        )
+    }
+
+    fn drain_and_ack_peer_tcp_data(
+        device: &crate::test_support::RecordingNetworkInterface,
+        flow: TestPeerFlow,
+        frame_cursor: &mut usize,
+        received: &mut Vec<u8>,
+    ) -> usize {
+        use helios_netstack::{
+            EthernetFrame, EthernetProtocol, IpProtocol, Ipv4Packet, TcpFlags, TcpHeader, TcpPacket,
+        };
+
+        let frames = device.transmitted_frames();
+        let mut newly_received = 0usize;
+        for frame in &frames[*frame_cursor..] {
+            let Some(eth) = EthernetFrame::parse(frame) else {
+                continue;
+            };
+            if eth.protocol != EthernetProtocol::Ipv4 {
+                continue;
+            }
+            let Some(ip) = Ipv4Packet::parse(eth.payload) else {
+                continue;
+            };
+            if ip.protocol != IpProtocol::Tcp || ip.destination != TEST_PEER_V4 {
+                continue;
+            }
+            let Some(tcp) = TcpPacket::parse(ip.payload) else {
+                continue;
+            };
+            if tcp.source_port != flow.src_port
+                || tcp.destination_port != flow.peer_port
+                || tcp.payload.is_empty()
+            {
+                continue;
+            }
+            let offset = tcp.sequence.wrapping_sub(flow.initial_seq) as usize;
+            let expected_offset = received.len();
+            if offset + tcp.payload.len() <= expected_offset {
+                continue;
+            }
+            assert!(
+                offset <= expected_offset,
+                "TCP stream gap: got offset {offset}, expected <= {expected_offset}"
+            );
+            let skip = expected_offset - offset;
+            received.extend_from_slice(&tcp.payload[skip..]);
+            newly_received += tcp.payload.len() - skip;
+        }
+        *frame_cursor = frames.len();
+        if newly_received > 0 {
+            device.deliver_on(
+                0,
+                &build_ipv4_tcp_frame(
+                    flow.local_mac,
+                    TEST_LOCAL_V4_A,
+                    TcpHeader {
+                        source_port: flow.peer_port,
+                        destination_port: flow.src_port,
+                        sequence: flow.peer_seq,
+                        acknowledgement: flow.initial_seq.wrapping_add(received.len() as u32),
+                        flags: TcpFlags::ACK,
+                        window_size: u16::MAX,
+                    },
+                    &[],
+                ),
+            );
+        }
+        newly_received
+    }
+
+    async fn mount_sendfile_file(
+        ns: crate::Namespace<crate::test_support::UnsupportedStorage>,
+        payload: Vec<u8>,
+    ) -> FsDescriptor {
+        let mem_fs = crate::MountedFs::Memory(MemoryFs::new(ns.table().allocate_device()));
+        let cap = ProcessAuthority::root()
+            .derive_mount_cap("/sendfile")
+            .expect("mount cap");
+        ns.mount(
+            &cap,
+            mem_fs,
+            crate::MountGrant {
+                rights: helios_hal::fs::FileSystemRights::READ
+                    | helios_hal::fs::FileSystemRights::WRITE,
+                sharing: crate::MountSharing::Shared,
+            },
+        )
+        .await
+        .expect("mount /sendfile");
+        let dir = FsDescriptor {
+            path: "/sendfile".into(),
+            kind: FsNodeKind::Directory,
+            flags: FsDescriptorFlags::READ
+                | FsDescriptorFlags::WRITE
+                | FsDescriptorFlags::MUTATE_DIRECTORY,
+            identity: None,
+            mount: None,
+            open: None,
+        };
+        let payer = crate::StoragePayer::for_test();
+        let file = wasi_fs::open_at(
+            &ns,
+            dir.grant().expect("dir grant"),
+            fs_types::PathFlags::empty(),
+            "payload.bin",
+            fs_types::OpenFlags::CREATE,
+            FsDescriptorFlags::READ | FsDescriptorFlags::WRITE,
+            1,
+            &payer,
+        )
+        .await
+        .expect("create payload.bin");
+        wasi_fs::write(
+            &ns,
+            file.grant().expect("write grant"),
+            helios_hal::fs::WritePosition::At(0),
+            &payload,
+            1,
+            &payer,
+        )
+        .await
+        .expect("write payload.bin");
+        file
+    }
+
+    async fn call_tcp_send_api(
+        caller: &mut Caller<'_, TestProgramStore>,
+        api: TcpSendApi,
+        fd: i32,
+        file_fd: Option<i32>,
+        buf_base: u32,
+        offset: usize,
+        len: usize,
+    ) -> Result<usize, i32> {
+        match api {
+            TcpSendApi::Preview1SockSend => {
+                write_guest_iov(caller, 320, buf_base + offset as u32, len as u32);
+                let errno = p1_reply(p1_sock_send(caller, fd, 320, 1, 0, 340).await)
+                    .expect("p1 sock_send reply");
+                if errno == p1::errno::SUCCESS {
+                    Ok(read_guest_u32(caller, 340) as usize)
+                } else {
+                    Err(errno)
+                }
+            }
+            TcpSendApi::WasixSockSendTo => {
+                write_guest_iov(caller, 320, buf_base + offset as u32, len as u32);
+                let errno = p1_reply(wasix_sock_send_to(caller, fd, 320, 1, 0, 200, 340).await)
+                    .expect("wasix sock_send_to reply");
+                if errno == p1::errno::SUCCESS {
+                    Ok(read_guest_u32(caller, 340) as usize)
+                } else {
+                    Err(errno)
+                }
+            }
+            TcpSendApi::WasixSockSendFile => {
+                let in_fd = file_fd.expect("sendfile source fd");
+                let errno = p1_reply(
+                    wasix_sock_send_file(caller, fd, in_fd, offset as i64, len as i64, 344).await,
+                )
+                .expect("wasix sock_send_file reply");
+                if errno == p1::errno::SUCCESS {
+                    Ok(read_guest_u64(caller, 344) as usize)
+                } else {
+                    Err(errno)
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wasix_nonblocking_tcp_send_preserves_partial_progress_across_send_apis() {
+        let total = helios_netstack::TCP_TRANSMIT_BUFFER_BYTES + 128 * 1024;
+        let prefill = 10_000_usize;
+        let payload: Vec<u8> = (0..total)
+            .map(|i| ((i.wrapping_mul(131) ^ (i >> 8).wrapping_mul(17)) & 0xff) as u8)
+            .collect();
+        let buf_base = 4096_u32;
+        let pages = ((buf_base as usize + total).div_ceil(65_536) + 1) as u32;
+
+        for (index, api) in [
+            TcpSendApi::Preview1SockSend,
+            TcpSendApi::WasixSockSendTo,
+            TcpSendApi::WasixSockSendFile,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let payload = payload.clone();
+            let (clock, device, service) = configured_test_net_service();
+            let clock_ctl = clock.clone();
+            let local_mac = service.hardware_address();
+            let authority = network_authority(NetworkAuthorityRights::TCP);
+            let peer_port = 44300 + index as u16;
+            let mut store = wasix_test_store(pages, authority, service.clone(), clock);
+            let entry = wasmtime::Func::wrap_async(
+                &mut store,
+                move |mut caller: Caller<'_, TestProgramStore>, (): ()| {
+                    let payload = payload.clone();
+                    let device = device.clone();
+                    let service = service.clone();
+                    let clock_ctl = clock_ctl.clone();
+                    Box::new(async move {
+                        let caller = &mut caller;
+                        let memory = p1_async_memory(caller).expect("guest memory");
+                        memory
+                            .write_bytes(GuestAddress::wasm32(buf_base), &payload)
+                            .await
+                            .expect("write payload into guest memory");
+                        let file_fd = if matches!(api, TcpSendApi::WasixSockSendFile) {
+                            let ns = caller.data().filesystem.clone();
+                            let file = mount_sendfile_file(ns, payload.clone()).await;
+                            Some(
+                                caller
+                                    .data_mut()
+                                    .descriptors
+                                    .insert(Preview1Descriptor::File(OpenFile::new(file)))
+                                    .expect("insert file fd")
+                                    as i32,
+                            )
+                        } else {
+                            None
+                        };
+
+                        let (fd, flow) = establish_connected_tcp_client(
+                            caller,
+                            device.clone(),
+                            local_mac,
+                            peer_port,
+                        )
+                        .await;
+
+                        // Pre-fill a non-chunk-aligned prefix so the remaining send-queue
+                        // room falls mid-chunk, then offer more bytes than the send queue holds.
+                        let first =
+                            call_tcp_send_api(caller, api, fd, file_fd, buf_base, 0, prefill)
+                                .await
+                                .expect("prefill succeeds");
+                        assert_eq!(first, prefill);
+
+                        let partial = call_tcp_send_api(
+                            caller,
+                            api,
+                            fd,
+                            file_fd,
+                            buf_base,
+                            prefill,
+                            total - prefill,
+                        )
+                        .await
+                        .expect("non-blocking send returns partial queued count instead of EAGAIN");
+                        assert!(
+                            partial > 0 && partial < total - prefill,
+                            "expected partial send in 1..{}, got {partial}",
+                            total - prefill
+                        );
+
+                        // With the send queue completely full and no ACKs yet, send returns EAGAIN.
+                        let mut sent = prefill + partial;
+                        assert_eq!(
+                            call_tcp_send_api(
+                                caller,
+                                api,
+                                fd,
+                                file_fd,
+                                buf_base,
+                                sent,
+                                total - sent
+                            )
+                            .await,
+                            Err(p1::errno::AGAIN)
+                        );
+
+                        // Drain and ACK until every remaining byte is sent and received intact.
+                        let mut frame_cursor = 0usize;
+                        let mut received = Vec::with_capacity(total);
+                        let mut rounds = 0usize;
+                        while received.len() < total {
+                            rounds += 1;
+                            assert!(
+                                rounds < 10_000,
+                                "stalled draining TCP stream: sent={sent}, received={}, total={total}",
+                                received.len()
+                            );
+                            let drained = drain_and_ack_peer_tcp_data(
+                                &device,
+                                flow,
+                                &mut frame_cursor,
+                                &mut received,
+                            );
+                            if drained == 0 {
+                                clock_ctl.advance(1_000_000);
+                            }
+                            if sent < total {
+                                match call_tcp_send_api(
+                                    caller,
+                                    api,
+                                    fd,
+                                    file_fd,
+                                    buf_base,
+                                    sent,
+                                    total - sent,
+                                )
+                                .await
+                                {
+                                    Ok(n) => {
+                                        assert!(n > 0);
+                                        sent += n;
+                                    }
+                                    Err(errno) => assert_eq!(errno, p1::errno::AGAIN),
+                                }
+                            } else {
+                                let stream = match caller.data().descriptors.get_cloned(fd) {
+                                    Some(Preview1Descriptor::Socket(sock)) => {
+                                        match sock.tcp_state() {
+                                            Some(UnixTcpSocket::Connected { stream, .. }) => {
+                                                stream.id()
+                                            }
+                                            _ => panic!("expected connected socket"),
+                                        }
+                                    }
+                                    _ => panic!("expected socket"),
+                                };
+                                let _ = service.tcp_readiness(stream).await;
+                            }
+                        }
+
+                        assert_eq!(sent, total);
+                        assert_eq!(received.len(), total);
+                        assert_eq!(received, payload);
+                        Ok(())
+                    })
+                },
+            );
+            let typed = entry
+                .typed::<(), ()>(&store)
+                .expect("test func signature matches");
+            run(typed.call_async(&mut store, ())).expect("test func run succeeds");
+        }
+    }
+
+    #[test]
+    fn wasix_sndtimeo_tcp_send_preserves_partial_progress_across_send_apis() {
+        let total = helios_netstack::TCP_TRANSMIT_BUFFER_BYTES + 128 * 1024;
+        let prefill = 10_000_usize;
+        let sndtimeo_nanos = 5_000_000_u64;
+        let payload: Vec<u8> = (0..total)
+            .map(|i| ((i.wrapping_mul(73) ^ (i >> 7).wrapping_mul(29)) & 0xff) as u8)
+            .collect();
+        let buf_base = 4096_u32;
+        let pages = ((buf_base as usize + total).div_ceil(65_536) + 1) as u32;
+
+        for (index, api) in [
+            TcpSendApi::Preview1SockSend,
+            TcpSendApi::WasixSockSendTo,
+            TcpSendApi::WasixSockSendFile,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let payload = payload.clone();
+            let (clock, device, service) = configured_test_net_service();
+            let clock_ctl = clock.clone();
+            let local_mac = service.hardware_address();
+            let authority = network_authority(NetworkAuthorityRights::TCP);
+            let peer_port = 44400 + index as u16;
+            let mut store = wasix_test_store(pages, authority, service.clone(), clock);
+            let entry = wasmtime::Func::wrap_async(
+                &mut store,
+                move |mut caller: Caller<'_, TestProgramStore>, (): ()| {
+                    let payload = payload.clone();
+                    let device = device.clone();
+                    let service = service.clone();
+                    let clock_ctl = clock_ctl.clone();
+                    Box::new(async move {
+                        let caller = &mut caller;
+                        let memory = p1_async_memory(caller).expect("guest memory");
+                        memory
+                            .write_bytes(GuestAddress::wasm32(buf_base), &payload)
+                            .await
+                            .expect("write payload into guest memory");
+                        let file_fd = if matches!(api, TcpSendApi::WasixSockSendFile) {
+                            let ns = caller.data().filesystem.clone();
+                            let file = mount_sendfile_file(ns, payload.clone()).await;
+                            Some(
+                                caller
+                                    .data_mut()
+                                    .descriptors
+                                    .insert(Preview1Descriptor::File(OpenFile::new(file)))
+                                    .expect("insert file fd")
+                                    as i32,
+                            )
+                        } else {
+                            None
+                        };
+
+                        let (fd, flow) = establish_connected_tcp_client(
+                            caller,
+                            device.clone(),
+                            local_mac,
+                            peer_port,
+                        )
+                        .await;
+
+                        // Switch to blocking mode with SO_SNDTIMEO configured.
+                        assert_eq!(
+                            caller.data_mut().descriptors.set_fdflags(fd, 0),
+                            p1::errno::SUCCESS
+                        );
+                        memory
+                            .write_bytes(
+                                GuestAddress::wasm32(260),
+                                &wasix_optional_timestamp_record(Some(sndtimeo_nanos)),
+                            )
+                            .await
+                            .expect("write SO_SNDTIMEO");
+                        assert_eq!(
+                            wasix_sock_set_opt_time(
+                                caller,
+                                fd,
+                                WASIX_SOCK_OPTION_SEND_TIMEOUT,
+                                260
+                            ),
+                            p1::errno::SUCCESS
+                        );
+
+                        // Pre-fill a non-chunk-aligned prefix, then send more than the send queue holds.
+                        let first =
+                            call_tcp_send_api(caller, api, fd, file_fd, buf_base, 0, prefill)
+                                .await
+                                .expect("prefill succeeds");
+                        assert_eq!(first, prefill);
+
+                        let partial = call_tcp_send_api(
+                            caller,
+                            api,
+                            fd,
+                            file_fd,
+                            buf_base,
+                            prefill,
+                            total - prefill,
+                        )
+                        .await
+                        .expect(
+                            "SO_SNDTIMEO send returns partial queued count instead of ETIMEDOUT",
+                        );
+                        assert!(
+                            partial > 0 && partial < total - prefill,
+                            "expected partial send in 1..{}, got {partial}",
+                            total - prefill
+                        );
+
+                        // With 0 bytes of room available, SO_SNDTIMEO parks and returns TIMEDOUT on expiry.
+                        let mut sent = prefill + partial;
+                        {
+                            let mut blocked = core::pin::pin!(call_tcp_send_api(
+                                caller,
+                                api,
+                                fd,
+                                file_fd,
+                                buf_base,
+                                sent,
+                                total - sent,
+                            ));
+                            assert!(
+                                futures_lite::future::poll_once(blocked.as_mut())
+                                    .await
+                                    .is_none(),
+                                "send with SO_SNDTIMEO must wait when 0 bytes can be queued"
+                            );
+                            clock_ctl.advance(sndtimeo_nanos);
+                            assert_eq!(
+                                futures_lite::future::poll_once(blocked.as_mut()).await,
+                                Some(Err(p1::errno::TIMEDOUT))
+                            );
+                        }
+
+                        // Drain and ACK until every remaining byte is sent and received intact.
+                        let mut frame_cursor = 0usize;
+                        let mut received = Vec::with_capacity(total);
+                        let mut rounds = 0usize;
+                        while received.len() < total {
+                            rounds += 1;
+                            assert!(
+                                rounds < 10_000,
+                                "stalled draining TCP stream: sent={sent}, received={}, total={total}",
+                                received.len()
+                            );
+                            let drained = drain_and_ack_peer_tcp_data(
+                                &device,
+                                flow,
+                                &mut frame_cursor,
+                                &mut received,
+                            );
+                            if drained == 0 {
+                                clock_ctl.advance(1_000_000);
+                            }
+                            let stream = match caller.data().descriptors.get_cloned(fd) {
+                                Some(Preview1Descriptor::Socket(sock)) => match sock.tcp_state() {
+                                    Some(UnixTcpSocket::Connected { stream, .. }) => stream.id(),
+                                    _ => panic!("expected connected socket"),
+                                },
+                                _ => panic!("expected socket"),
+                            };
+                            let _ = service.tcp_readiness(stream).await;
+                            if sent < total {
+                                // Only offer more once the stack reports writable so we never
+                                // park waiting for `clock_ctl` inside a blocking call.
+                                let ready =
+                                    service.tcp_readiness(stream).await.expect("tcp readiness");
+                                if ready.writable {
+                                    let n = call_tcp_send_api(
+                                        caller,
+                                        api,
+                                        fd,
+                                        file_fd,
+                                        buf_base,
+                                        sent,
+                                        total - sent,
+                                    )
+                                    .await
+                                    .expect("send progresses after peer ACK");
+                                    assert!(n > 0);
+                                    sent += n;
+                                }
+                            }
+                        }
+
+                        assert_eq!(sent, total);
+                        assert_eq!(received.len(), total);
+                        assert_eq!(received, payload);
+                        Ok(())
+                    })
+                },
+            );
+            let typed = entry
+                .typed::<(), ()>(&store)
+                .expect("test func signature matches");
+            run(typed.call_async(&mut store, ())).expect("test func run succeeds");
+        }
     }
 }

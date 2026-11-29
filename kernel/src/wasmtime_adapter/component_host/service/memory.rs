@@ -1186,19 +1186,20 @@ impl Preview1Gather {
 
 /// A stream a gathered send goes out on, one chunk at a time.
 pub(super) trait Preview1ChunkedStream {
-    /// Takes the next `len` bytes out of `gather` and sends them.
+    /// Takes the next `len` bytes out of `gather` and sends them, answering
+    /// how many bytes the stream accepted (`<= len`).
     fn send(
         &mut self,
         memory: &Preview1AsyncMemory,
         gather: &mut Preview1Gather,
         len: usize,
-    ) -> impl Future<Output = Result<Result<(), i32>, GuestAccessError>> + Send;
+    ) -> impl Future<Output = Result<Result<usize, i32>, GuestAccessError>> + Send;
 }
 
 /// Sends everything `gather` still holds on `stream`, one chunk at a
 /// time, and reports how many bytes went. An empty transfer reaches `stream`
-/// once. A refusal after some chunks went leaves them sent: the guest meets
-/// the refusal on its next call.
+/// once. A partial chunk or a refusal after some bytes went leaves those bytes
+/// sent: the guest meets the refusal on its next call.
 pub(super) async fn p1_send_gathered(
     memory: &Preview1AsyncMemory,
     gather: &mut Preview1Gather,
@@ -1208,8 +1209,14 @@ pub(super) async fn p1_send_gathered(
     loop {
         let len = gather.next_len();
         match stream.send(memory, gather, len).await? {
-            // The iovecs' sum fits a `u32`, so no count of it overflows.
-            Ok(()) => sent += len as u32,
+            Ok(written) => {
+                debug_assert!(written <= len, "stream accepted more bytes than offered");
+                // The iovecs' sum fits a `u32`, so no count of it overflows.
+                sent += written as u32;
+                if written < len {
+                    break;
+                }
+            }
             Err(_) if sent > 0 => break,
             Err(errno) => return Err(P1Stop::Errno(errno)),
         }

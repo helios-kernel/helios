@@ -686,6 +686,18 @@ where
         NetworkService::tcp_write_some_bytes(self, stream, bytes, timeout_nanos).await
     }
 
+    async fn tcp_write_some<Pieces>(
+        &self,
+        stream: Self::TcpStream,
+        pieces: Pieces,
+        timeout_nanos: u64,
+    ) -> Result<usize, TcpError>
+    where
+        Pieces: Iterator<Item = Result<Bytes, TcpError>> + Send + 'static,
+    {
+        NetworkService::tcp_write_some(self, stream, pieces, timeout_nanos).await
+    }
+
     async fn tcp_read(
         &self,
         stream: Self::TcpStream,

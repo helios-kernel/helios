@@ -1011,6 +1011,19 @@ where
     {
         return Ok(caller.data_mut().probe_stdin(fd));
     }
+    if let Some(Preview1Descriptor::Socket(socket)) = caller.data().descriptors.get_cloned(fd)
+        && matches!(socket.tcp_state(), Some(UnixTcpSocket::Connecting { .. }))
+    {
+        let Some(service) = caller.data().runtime_state.network_service() else {
+            return Err(p1::errno::NETDOWN);
+        };
+        match wasix_poll_connecting(&socket, &service).await {
+            Some(Ok(crate::TcpConnectPoll::Pending)) => return Ok(P1Readiness::Pending),
+            Some(Ok(crate::TcpConnectPoll::Connected)) => {}
+            Some(Err(errno)) => return Err(errno),
+            None => {}
+        }
+    }
     let probe = match caller
         .data()
         .descriptors
@@ -2251,7 +2264,14 @@ pub(super) fn p1_probe_descriptor<Net: ComponentHostNetwork>(
             P1_EVENTTYPE_FD_READ | P1_EVENTTYPE_FD_WRITE,
         ) if !socket.is_pair() => match socket.handle() {
             Some(handle) => Ok(P1Probe::Network(handle)),
-            None => local(P1Readiness::Pending),
+            None => {
+                let pending = socket.pending_error();
+                if pending != 0 {
+                    Err(pending)
+                } else {
+                    local(P1Readiness::Pending)
+                }
+            }
         },
         (Some(_), _) => Err(p1::errno::INVAL),
         (None, _) => Err(p1::errno::BADF),

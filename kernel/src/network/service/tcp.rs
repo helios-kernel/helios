@@ -93,6 +93,30 @@ pub(super) enum TcpReadIntoProgress {
     PageAbsent,
 }
 
+pin_project_lite::pin_project! {
+    /// Races two unit futures to completion without self-referential stack
+    /// pins inside `poll_fn`, which keeps the enclosing `async fn` trivially
+    /// `Send` when monomorphized over a concrete `NetworkDevice`.
+    struct RaceUnit<A, B> {
+        #[pin]
+        first: A,
+        #[pin]
+        second: B,
+    }
+}
+
+impl<A: Future<Output = ()>, B: Future<Output = ()>> Future for RaceUnit<A, B> {
+    type Output = ();
+
+    fn poll(self: core::pin::Pin<&mut Self>, cx: &mut core::task::Context<'_>) -> Poll<()> {
+        let this = self.project();
+        if this.first.poll(cx).is_ready() {
+            return Poll::Ready(());
+        }
+        this.second.poll(cx)
+    }
+}
+
 /// Whether `error` is the interface's transmit memory refusing a piece,
 /// whether it is still on its way or cannot grow: the two refusals a
 /// write waits out on one signal.
@@ -408,14 +432,10 @@ where
         if let TcpWriteProgress::Closed(error) = self.tcp_send_room(stream)? {
             return Err(error);
         }
-        let mut changed = core::pin::pin!(self.inner.device.transmit_space_changed(space));
-        let mut progress = core::pin::pin!(self.wait_for_tcp_progress(wait, deadline_nanos));
-        core::future::poll_fn(|cx| {
-            if changed.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(());
-            }
-            progress.as_mut().poll(cx)
-        })
+        RaceUnit {
+            first: self.inner.device.transmit_space_changed(space),
+            second: self.wait_for_tcp_progress(wait, deadline_nanos),
+        }
         .await;
         if self.now_nanos() >= deadline_nanos {
             return Err(TcpError {
@@ -447,6 +467,83 @@ where
     ) -> Result<usize, TcpError> {
         self.execute_tcp_write_some_bytes(stream, bytes, timeout_nanos)
             .await
+    }
+
+    /// Writes pieces from `pieces` to `stream` in order, returning the total
+    /// number of bytes queued before the send queue filled, transmit memory
+    /// remained unavailable, the stream closed, or `timeout_nanos` elapsed.
+    /// Fails only when zero bytes were queued.
+    pub async fn tcp_write_some<Pieces>(
+        &self,
+        stream: TcpStreamId,
+        mut pieces: Pieces,
+        timeout_nanos: u64,
+    ) -> Result<usize, TcpError>
+    where
+        Pieces: Iterator<Item = Result<Bytes, TcpError>>,
+    {
+        let deadline_nanos = self.now_nanos().saturating_add(timeout_nanos);
+        let nonblocking = timeout_nanos == 0;
+        let mut written = 0usize;
+        loop {
+            if written > 0 {
+                match self.tcp_send_room(stream) {
+                    Ok(TcpWriteProgress::Room(room)) if room > 0 => {}
+                    _ => return Ok(written),
+                }
+            }
+            let wait = self.shard_wait_for_handle(stream);
+            let Some(piece) = pieces.next() else {
+                return Ok(written);
+            };
+            let piece = match piece {
+                Err(refusal) if is_transmit_memory_refusal(&refusal) => {
+                    let space = self.inner.device.want_transmit_space();
+                    let Some(piece) = pieces.next() else {
+                        return Ok(written);
+                    };
+                    match piece {
+                        Err(refusal) if is_transmit_memory_refusal(&refusal) => {
+                            if written > 0 {
+                                return Ok(written);
+                            }
+                            if nonblocking || self.now_nanos() >= deadline_nanos {
+                                return Err(TcpError {
+                                    kind: TcpErrorKind::Timeout,
+                                    detail: NetworkErrorDetail::TcpWriteTimeout,
+                                });
+                            }
+                            self.wait_for_transmit_space(stream, wait, space, deadline_nanos)
+                                .await?;
+                            continue;
+                        }
+                        piece => piece,
+                    }
+                }
+                piece => piece,
+            };
+            let piece = match piece {
+                Ok(piece) => piece,
+                Err(error) => {
+                    return if written > 0 { Ok(written) } else { Err(error) };
+                }
+            };
+            let piece_len = piece.len();
+            match self
+                .execute_tcp_write_some_until(stream, piece, deadline_nanos, nonblocking, written)
+                .await
+            {
+                Ok(queued) => {
+                    written += queued;
+                    if queued < piece_len {
+                        return Ok(written);
+                    }
+                }
+                Err(error) => {
+                    return if written > 0 { Ok(written) } else { Err(error) };
+                }
+            }
+        }
     }
 
     pub async fn tcp_read(
@@ -640,14 +737,10 @@ where
             if !matches!(self.tcp_send_room(stream)?, TcpWriteProgress::Pending) {
                 return Ok(());
             }
-            let mut changed = core::pin::pin!(self.inner.device.transmit_space_changed(space));
-            let mut progress = core::pin::pin!(self.wait_for_tcp_progress(wait, u64::MAX));
-            core::future::poll_fn(|cx| {
-                if changed.as_mut().poll(cx).is_ready() {
-                    return Poll::Ready(());
-                }
-                progress.as_mut().poll(cx)
-            })
+            RaceUnit {
+                first: self.inner.device.transmit_space_changed(space),
+                second: self.wait_for_tcp_progress(wait, u64::MAX),
+            }
             .await;
         }
     }
@@ -1089,13 +1182,25 @@ where
     pub(super) async fn execute_tcp_write_some_bytes(
         &self,
         stream: TcpStreamId,
-        mut bytes: Bytes,
+        bytes: Bytes,
         timeout_nanos: u64,
+    ) -> Result<usize, TcpError> {
+        let deadline_nanos = self.now_nanos().saturating_add(timeout_nanos);
+        self.execute_tcp_write_some_until(stream, bytes, deadline_nanos, timeout_nanos == 0, 0)
+            .await
+    }
+
+    pub(super) async fn execute_tcp_write_some_until(
+        &self,
+        stream: TcpStreamId,
+        mut bytes: Bytes,
+        deadline_nanos: u64,
+        nonblocking: bool,
+        already_written: usize,
     ) -> Result<usize, TcpError> {
         if bytes.is_empty() {
             return Ok(0);
         }
-        let deadline_nanos = self.now_nanos().saturating_add(timeout_nanos);
         let mut written = 0usize;
         while !bytes.is_empty() {
             let wait = self.shard_wait_for_handle(stream);
@@ -1106,18 +1211,48 @@ where
             match progress {
                 TcpWriteProgress::Room(queued) => {
                     written += queued;
-                    if bytes.is_empty() || timeout_nanos == 0 {
+                    if bytes.is_empty() || nonblocking {
                         return Ok(written);
                     }
                     continue;
                 }
                 TcpWriteProgress::Pending => {
-                    if written > 0 {
-                        return Ok(written);
+                    // `drive_tcp` above may have consumed a peer ACK that freed
+                    // send-queue room (or a RST that closed the send side); check
+                    // once more before returning or timing out so a zero-timeout
+                    // write sees an already-arrived ACK on its first call.
+                    let retry = self.inner.state.with_handle(stream, |state| {
+                        state.try_write_tcp_bytes(stream, &mut bytes)
+                    })?;
+                    match retry {
+                        TcpWriteProgress::Room(queued) => {
+                            self.drive_tcp().await?;
+                            written += queued;
+                            if bytes.is_empty() || nonblocking {
+                                return Ok(written);
+                            }
+                            continue;
+                        }
+                        TcpWriteProgress::Pending => {
+                            if written > 0 || already_written > 0 {
+                                return Ok(written);
+                            }
+                        }
+                        TcpWriteProgress::Closed(error) => {
+                            return if written > 0 || already_written > 0 {
+                                Ok(written)
+                            } else {
+                                Err(error)
+                            };
+                        }
                     }
                 }
                 TcpWriteProgress::Closed(error) => {
-                    return if written > 0 { Ok(written) } else { Err(error) };
+                    return if written > 0 || already_written > 0 {
+                        Ok(written)
+                    } else {
+                        Err(error)
+                    };
                 }
             }
             if self.now_nanos() >= deadline_nanos {
