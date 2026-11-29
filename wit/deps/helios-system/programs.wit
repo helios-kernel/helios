@@ -496,6 +496,21 @@ interface programs {
 
     /// Await child completion and return its exit status.
     wait: async func() -> result<exit-status, spawn-error>;
+
+    /// Bytes of the user pool the child's memory holds right now: every
+    /// committed page a frame backs. A page that swap has moved out does
+    /// not count, and neither does a region substituted by a device or
+    /// shared mapping. A child that has exited answers 0, and so does
+    /// every child on a kernel whose program memory does not come from
+    /// the user pool (the hosted development backend, whose memories are
+    /// host allocations).
+    ///
+    /// The figure is a snapshot: the child, or swap, may have changed it
+    /// by the time the caller reads it. One call sums the child's
+    /// committed regions under the address space's reservation lock, so
+    /// its cost grows with the number of regions the child holds; poll
+    /// it at the cadence of the work it gates, not in a tight loop.
+    resident-bytes: func() -> u64;
   }
 
   /// Handle to a kernel Linux container. Processes started in this container

@@ -807,6 +807,18 @@ macro_rules! impl_program_bindings {
                 }
             }
 
+            fn resident_bytes(
+                mut access: Access<'_, U, Self>,
+                child: wasmtime::component::Resource<ChildHandle>,
+            ) -> wasmtime::Result<u64> {
+                let handle = access
+                    .get()
+                    .table
+                    .get(&child)
+                    .map_err(wasmtime::Error::from)?;
+                Ok(super::store::child_resident_bytes(handle))
+            }
+
             fn stdin(
                 mut access: Access<'_, U, Self>,
                 child: wasmtime::component::Resource<ChildHandle>,

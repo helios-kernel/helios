@@ -435,6 +435,10 @@ impl rpc_programs::RpcHandler for ProgramsBridge {
             .map_err(map_spawn_error)
     }
 
+    async fn child_resident_bytes(&self, self_: &Self::Child) -> u64 {
+        self_.resident_bytes()
+    }
+
     async fn container_spawn(
         &self,
         self_: &Self::Container,
