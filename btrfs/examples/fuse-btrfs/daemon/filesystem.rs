@@ -34,6 +34,7 @@ use helios_btrfs::write::{AllocateMode, Special};
 use helios_btrfs::{DeviceNumber, Timestamp};
 use helios_hal::fs::RenameMode;
 
+use super::caller::Caller;
 use super::state::{Node, Owner, Setattr, SharedState, State, target_bytes, timestamp};
 
 /// Attributes and entries are never cached: every change is made through this
@@ -80,8 +81,12 @@ impl Filesystem for Daemon {
     /// with `default_permissions` as it does for a local filesystem
     /// (`process_init_reply` in `fs/fuse/inode.c` sets both), `FUSE_DONT_MASK`,
     /// so a creation arrives with its umask unapplied for the writer's
-    /// `posix_acl_create`, and `FUSE_EXPORT_SUPPORT`, so `open_by_handle_at`
-    /// resolves evicted inodes and parents through `lookup` of `.` and `..`.
+    /// `posix_acl_create`, `FUSE_EXPORT_SUPPORT`, so `open_by_handle_at`
+    /// resolves evicted inodes and parents through `lookup` of `.` and `..`,
+    /// and `FUSE_HANDLE_KILLPRIV_V2`, so the daemon strips `S_ISUID`,
+    /// `S_ISGID` (via `setattr_should_drop_sgid`) and `security.capability`
+    /// itself instead of letting legacy `fuse_setattr` strip `S_ISGID` only
+    /// when `S_IXGRP` is set.
     /// A kernel without any of them fails the mount rather than serve a
     /// degraded contract.
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> std::io::Result<()> {
@@ -89,7 +94,8 @@ impl Filesystem for Daemon {
             .add_capabilities(
                 InitFlags::FUSE_POSIX_ACL
                     | InitFlags::FUSE_DONT_MASK
-                    | InitFlags::FUSE_EXPORT_SUPPORT,
+                    | InitFlags::FUSE_EXPORT_SUPPORT
+                    | InitFlags::FUSE_HANDLE_KILLPRIV_V2,
             )
             .map_err(|missing| {
                 std::io::Error::other(format!("the kernel's FUSE lacks {missing:?}"))
@@ -118,7 +124,7 @@ impl Filesystem for Daemon {
 
     fn setattr(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         mode: Option<u32>,
         uid: Option<u32>,
@@ -132,7 +138,7 @@ impl Filesystem for Daemon {
         _chgtime: Option<SystemTime>,
         _bkuptime: Option<SystemTime>,
         flags: Option<BsdFileFlags>,
-        _kill_suid_gid: bool,
+        kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
         if flags.is_some() {
@@ -145,8 +151,10 @@ impl Filesystem for Daemon {
             size,
             access: atime,
             modified: mtime,
+            kill_suid_gid,
         };
-        match self.run(|state| block_on(state.setattr(ino, change, now()))) {
+        let mut caller = Caller::from_request(req);
+        match self.run(|state| block_on(state.setattr(ino, change, &mut caller, now()))) {
             Ok(attr) => reply.attr(&TTL, &attr),
             Err(errno) => reply.error(errno),
         }
@@ -235,13 +243,16 @@ impl Filesystem for Daemon {
 
     fn open(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         flags: OpenFlags,
-        _kill_suid_gid: bool,
+        kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
-        match self.run(|state| block_on(state.open_file(ino, flags))) {
+        let mut caller = Caller::from_request(req);
+        match self
+            .run(|state| block_on(state.open_file(ino, flags, kill_suid_gid, &mut caller, now())))
+        {
             Ok(fh) => reply.opened(fh, FopenFlags::empty()),
             Err(errno) => reply.error(errno),
         }
@@ -249,22 +260,35 @@ impl Filesystem for Daemon {
 
     fn create(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: INodeNo,
         name: &OsStr,
         mode: u32,
         umask: u32,
         flags: i32,
+        // `state.create` strictly creates a brand-new inode (returning `EEXIST`
+        // if `name` already exists), never opening an existing file. Under
+        // `FUSE_HANDLE_KILLPRIV_V2`, `FUSE_OPEN_KILL_SUIDGID` applies only to
+        // truncating an existing file and must not strip mode bits requested
+        // for a newly created file.
         _kill_suid_gid: bool,
         owner: FuseOwner,
         reply: ReplyCreate,
     ) {
         let owner = owner_with_umask(owner, umask);
         let permissions = permissions(mode);
+        let mut caller = Caller::from_request(req);
         match self.run(|state| {
+            let timestamp = now();
             let (attr, generation) =
-                block_on(state.create(parent, name, Node::File, permissions, owner, now()))?;
-            let fh = block_on(state.open_file(attr.ino, OpenFlags(flags)))?;
+                block_on(state.create(parent, name, Node::File, permissions, owner, timestamp))?;
+            let fh = block_on(state.open_file(
+                attr.ino,
+                OpenFlags(flags & !libc::O_TRUNC),
+                false,
+                &mut caller,
+                timestamp,
+            ))?;
             Ok((attr, generation, fh))
         }) {
             Ok((attr, generation, fh)) => {
@@ -281,6 +305,9 @@ impl Filesystem for Daemon {
         mode: u32,
         umask: u32,
         flags: i32,
+        // `O_TMPFILE` always creates a brand-new unnamed regular file, never
+        // truncating an existing one, so `FUSE_OPEN_KILL_SUIDGID` does not
+        // strip its requested mode bits.
         _kill_suid_gid: bool,
         owner: FuseOwner,
         reply: ReplyCreate,
@@ -388,17 +415,20 @@ impl Filesystem for Daemon {
 
     fn write(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         _fh: FileHandle,
         offset: u64,
         data: &[u8],
-        _write_flags: WriteFlags,
+        write_flags: WriteFlags,
         _flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        match self.run(|state| block_on(state.write(ino, offset, data, now()))) {
+        let mut caller = Caller::from_request(req);
+        match self
+            .run(|state| block_on(state.write(ino, offset, data, write_flags, &mut caller, now())))
+        {
             Ok(written) => reply.written(written),
             Err(errno) => reply.error(errno),
         }
@@ -534,7 +564,7 @@ impl Filesystem for Daemon {
 
     fn setxattr(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         name: &OsStr,
         value: &[u8],
@@ -543,7 +573,10 @@ impl Filesystem for Daemon {
         _position: u32,
         reply: ReplyEmpty,
     ) {
-        match self.run(|state| block_on(state.setxattr(ino, name, value, flags, now()))) {
+        let mut caller = Caller::from_request(req);
+        match self
+            .run(|state| block_on(state.setxattr(ino, name, value, flags, &mut caller, now())))
+        {
             Ok(()) => reply.ok(),
             Err(errno) => reply.error(errno),
         }
@@ -558,7 +591,7 @@ impl Filesystem for Daemon {
 
     fn fallocate(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         _fh: FileHandle,
         offset: u64,
@@ -570,8 +603,11 @@ impl Filesystem for Daemon {
             Ok(mode) => mode,
             Err(errno) => return reply.error(errno),
         };
+        let mut caller = Caller::from_request(req);
         finish(
-            self.run(|state| block_on(state.fallocate(ino, offset, length, mode, now()))),
+            self.run(|state| {
+                block_on(state.fallocate(ino, offset, length, mode, &mut caller, now()))
+            }),
             reply,
         );
     }
