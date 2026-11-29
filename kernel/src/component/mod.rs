@@ -43,8 +43,8 @@ pub use resources::{
     DefaultLinuxImage, InheritedSocket, InheritedSockets,
 };
 pub use retire::{
-    RetiredNetworkHandle, SnapshotRetirementSender, SocketRetirementQueue, SocketRetirementSender,
-    StoreSocketRetirement, retire_queued_handles,
+    RetiredNetworkHandle, RuntimeSocketRetirement, SnapshotRetirementSender, SocketRetirementQueue,
+    SocketRetirementSender, StoreSocketRetirement, retire_queued_handles,
 };
 pub use runtime::{
     COMPONENT_ASYNC_STACK_SIZE, ComponentInputRoute, ComponentOutputMode, ComponentOutputRoute,

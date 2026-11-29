@@ -232,7 +232,7 @@ struct FramebufferRecord {
 /// until the device has released the resource.
 struct FramebufferEntry<T: VirtioTransport> {
     record: FramebufferRecord,
-    _backing: ArrayVec<TransportForeignMapping<T>, MAX_BACKING_RANGES>,
+    _backing: Box<[TransportForeignMapping<T>]>,
 }
 
 /// Buffers or foreign mappings lent to the control queue until the device
@@ -269,7 +269,7 @@ struct ResourceRestore {
     mode: DisplayMode,
     format: PixelFormat,
     /// The `virtio_gpu_mem_entry` table the backing was attached with.
-    entries: MemEntryTable,
+    entries: Box<[u8]>,
     /// Whether the attach has been sent: a creation that was between
     /// its two commands when the machine froze is restored as far as it
     /// had got, and its own next command finishes it.
@@ -291,6 +291,22 @@ struct CursorPlacement {
     hotspot: Point,
 }
 
+/// One command heading for the cursor queue, encoded under the queue lock at
+/// submission time so `MOVE_CURSOR` observes the active cursor image in ring
+/// order.
+#[derive(Clone, Copy)]
+enum CursorCommand {
+    Update {
+        scanout: ScanoutId,
+        position: Point,
+        image: Option<CursorImage>,
+    },
+    Move {
+        scanout: ScanoutId,
+        position: Point,
+    },
+}
+
 /// What the device has acknowledged holding, which a device that lost
 /// its state has to be asked for again.
 ///
@@ -303,7 +319,7 @@ struct CursorPlacement {
 /// frozen.
 #[derive(Clone, Debug)]
 struct Restorable {
-    resources: ArrayVec<ResourceRestore, MAX_FRAMEBUFFERS>,
+    resources: Vec<ResourceRestore>,
     scanouts: [Option<ScanoutAssignment>; MAX_SCANOUTS],
     cursors: [Option<CursorPlacement>; MAX_SCANOUTS],
 }
@@ -311,7 +327,7 @@ struct Restorable {
 impl Restorable {
     const fn new() -> Self {
         Self {
-            resources: ArrayVec::new_const(),
+            resources: Vec::new(),
             scanouts: [None; MAX_SCANOUTS],
             cursors: [None; MAX_SCANOUTS],
         }
@@ -479,7 +495,7 @@ pub struct VirtioGpuDevice<T: VirtioTransport> {
     display_events: Notify,
     /// Frame buffers this device holds, and the geometry each was
     /// created with.
-    framebuffers: Mutex<ArrayVec<FramebufferEntry<T>, MAX_FRAMEBUFFERS>>,
+    framebuffers: Mutex<Vec<FramebufferEntry<T>>>,
     /// Next resource id to hand out. Resource ids are the driver's to
     /// choose and `0` is reserved, so the counter starts at one and
     /// never reuses: a stale id then names nothing rather than naming
@@ -516,6 +532,14 @@ pub struct VirtioGpuDevice<T: VirtioTransport> {
     /// told again. A spin lock held for a copy or one update, never
     /// across a call into a queue.
     restorable: Mutex<Restorable>,
+    /// The cursor image last submitted to the cursor queue for each scanout.
+    ///
+    /// Read and updated under the `cursor` queue lock at submission time via
+    /// [`Journal::send_on_ring`], so `MOVE_CURSOR` carries the exact
+    /// `resource_id` and `hotspot` the device will observe in ring order even
+    /// while an `UPDATE_CURSOR` is still in flight or racing concurrently.
+    /// Resynchronised from `restorable` when a reset device is restored.
+    cursor_active: Mutex<[Option<CursorImage>; MAX_SCANOUTS]>,
     /// Control commands submitted and not yet collected, whose
     /// acknowledgement updates `restorable`.
     commands: Journal<GpuChange, T, { CONTROL_QUEUE_SIZE as usize }>,
@@ -611,19 +635,20 @@ impl<T: VirtioTransport> VirtioGpuDevice<T> {
             cursor_slots: cursor_table,
             completions: Notify::new(),
             display_events: Notify::new(),
-            framebuffers: Mutex::new(ArrayVec::new()),
+            framebuffers: Mutex::new(Vec::new()),
             next_resource: AtomicU32::new(1),
             scanout_count,
             capset_count,
             features,
             next_context: AtomicU32::new(1),
-            contexts: Mutex::new(ArrayVec::new()),
-            blobs: Mutex::new(ArrayVec::new()),
+            contexts: Mutex::new(Vec::new()),
+            blobs: Mutex::new(Vec::new()),
             fences_signalled: Notify::new(),
             host_visible,
             blob_alignment,
             aperture_align,
             restorable: Mutex::new(Restorable::new()),
+            cursor_active: Mutex::new([None; MAX_SCANOUTS]),
             commands: Journal::new(),
             cursor_commands: Journal::new(),
             lost: Lost::new(),
@@ -809,16 +834,58 @@ impl<T: VirtioTransport> VirtioGpuDevice<T> {
     /// descriptor, and whoever reaps that completion applies the change.
     /// The command travels in its control slot and has no answer buffer,
     /// so a record whose queue faulted is forgotten like any other.
-    async fn cursor_command(&self, request: &[u8], change: GpuChange) -> DisplayResult<()> {
+    async fn cursor_command(&self, command: CursorCommand, change: GpuChange) -> DisplayResult<()> {
         let (sent, ticket, displaced) = self
             .cursor_commands
-            .send(
+            .send_on_ring(
                 &self.cursor_inflight,
                 &self.cursor,
                 &self.transport,
                 &self.cursor_slots,
-                &[request],
-                0,
+                || match command {
+                    CursorCommand::Update {
+                        scanout,
+                        position,
+                        image: Some(image),
+                    } => encode_update_cursor(
+                        CMD_UPDATE_CURSOR,
+                        scanout,
+                        position,
+                        image.framebuffer.raw(),
+                        image.hotspot,
+                    ),
+                    CursorCommand::Update {
+                        scanout,
+                        position,
+                        image: None,
+                    } => encode_update_cursor(
+                        CMD_UPDATE_CURSOR,
+                        scanout,
+                        position,
+                        RESOURCE_NONE,
+                        Point::new(0, 0),
+                    ),
+                    CursorCommand::Move { scanout, position } => {
+                        let (resource, hotspot) = self
+                            .cursor_active
+                            .lock()
+                            .get(scanout.index() as usize)
+                            .copied()
+                            .flatten()
+                            .map_or((RESOURCE_NONE, Point::new(0, 0)), |image| {
+                                (image.framebuffer.raw(), image.hotspot)
+                            });
+                        encode_update_cursor(CMD_MOVE_CURSOR, scanout, position, resource, hotspot)
+                    }
+                },
+                || {
+                    if let CursorCommand::Update { scanout, image, .. } = command
+                        && let Some(slot) =
+                            self.cursor_active.lock().get_mut(scanout.index() as usize)
+                    {
+                        *slot = image;
+                    }
+                },
                 change,
             )
             .await?;
@@ -1090,6 +1157,15 @@ impl<T: VirtioTransport> VirtioGpuDevice<T> {
             polled_command(&self.transport, &self.cursor, &request, 0, &mut expired)
                 .map_err(|error| Self::restore_failure("a cursor", error))?;
         }
+        {
+            let mut active = self.cursor_active.lock();
+            for (slot, placement) in active.iter_mut().zip(restorable.cursors.iter()) {
+                *slot = placement.map(|placement| CursorImage {
+                    framebuffer: placement.framebuffer,
+                    hotspot: placement.hotspot,
+                });
+            }
+        }
         Ok(DeviceReset { device })
     }
 
@@ -1256,7 +1332,7 @@ impl<T: VirtioTransport> helios_hal::display::DisplayDevice for VirtioGpuDevice<
         // leave a resource the device holds and this table does not.
         {
             let mut framebuffers = self.framebuffers.lock();
-            if framebuffers.is_full() {
+            if framebuffers.len() >= MAX_FRAMEBUFFERS {
                 drop(framebuffers);
                 drop(backing_mappings);
                 return Err(DisplayError::TooManyFramebuffers {
@@ -1282,7 +1358,7 @@ impl<T: VirtioTransport> helios_hal::display::DisplayDevice for VirtioGpuDevice<
                     id,
                     mode,
                     format,
-                    entries: entries.clone(),
+                    entries: entries.as_slice().into(),
                     backed: false,
                 })),
                 RequestSubject::framebuffer(id),
@@ -1329,7 +1405,14 @@ impl<T: VirtioTransport> helios_hal::display::DisplayDevice for VirtioGpuDevice<
         // no longer references. A frame buffer that is still shown is
         // refused rather than left to whatever the device does, and the
         // caller blanks the scanout or hides the cursor first.
-        if self.restorable.lock().is_shown(framebuffer) {
+        let shown_restorable = self.restorable.lock().is_shown(framebuffer);
+        let shown_active = self
+            .cursor_active
+            .lock()
+            .iter()
+            .flatten()
+            .any(|image| image.framebuffer == framebuffer);
+        if shown_restorable || shown_active {
             return Err(DisplayError::InvalidParameter);
         }
         // The record drops the backing when the device acknowledges the
@@ -1457,15 +1540,15 @@ impl<T: VirtioTransport> helios_hal::display::DisplayDevice for VirtioGpuDevice<
         // never flushed, because nothing scans it out.
         self.transfer_to_host(record, Rect::of(CursorImage::MODE))
             .await?;
-        let request = encode_update_cursor(
-            CMD_UPDATE_CURSOR,
-            scanout,
-            position,
-            record.id.raw(),
-            image.hotspot,
-        );
         self.cursor_command(
-            &request,
+            CursorCommand::Update {
+                scanout,
+                position,
+                image: Some(CursorImage {
+                    framebuffer: record.id,
+                    hotspot: image.hotspot,
+                }),
+            },
             GpuChange::Cursor(
                 scanout,
                 Some(CursorPlacement {
@@ -1479,27 +1562,33 @@ impl<T: VirtioTransport> helios_hal::display::DisplayDevice for VirtioGpuDevice<
     }
 
     async fn hide_cursor(&self, scanout: ScanoutId) -> DisplayResult<()> {
-        let request = encode_update_cursor(
-            CMD_UPDATE_CURSOR,
-            scanout,
-            Point::new(0, 0),
-            RESOURCE_NONE,
-            Point::new(0, 0),
-        );
-        self.cursor_command(&request, GpuChange::Cursor(scanout, None))
-            .await
+        self.cursor_command(
+            CursorCommand::Update {
+                scanout,
+                position: Point::new(0, 0),
+                image: None,
+            },
+            GpuChange::Cursor(scanout, None),
+        )
+        .await
     }
 
     async fn move_cursor(&self, scanout: ScanoutId, position: Point) -> DisplayResult<()> {
-        let request = encode_update_cursor(
-            CMD_MOVE_CURSOR,
-            scanout,
-            position,
-            RESOURCE_NONE,
-            Point::new(0, 0),
-        );
-        self.cursor_command(&request, GpuChange::CursorMoved(scanout, position))
-            .await
+        // QEMU's `update_cursor()` (`hw/display/virtio-gpu.c`) handles both
+        // `VIRTIO_GPU_CMD_UPDATE_CURSOR` and `VIRTIO_GPU_CMD_MOVE_CURSOR` by
+        // calling `qemu_console_set_mouse(s->con, cursor->pos.x, cursor->pos.y,
+        // cursor->resource_id)`, using `resource_id != 0` as the display
+        // frontend's cursor visibility flag. Passing `RESOURCE_NONE` on a move
+        // therefore hides the pointer immediately in cocoa, GTK and SDL.
+        // Linux's `virtio_gpu_cursor_plane_update()`
+        // (`drivers/gpu/drm/virtio/virtgpu_plane.c`) retains `resource_id`,
+        // `hot_x` and `hot_y` when issuing `CMD_MOVE_CURSOR`; preserve the
+        // scanout's active cursor image here for the same reason.
+        self.cursor_command(
+            CursorCommand::Move { scanout, position },
+            GpuChange::CursorMoved(scanout, position),
+        )
+        .await
     }
 
     fn display_change_mark(&self) -> DisplayChangeMark {
@@ -1656,6 +1745,10 @@ pub(crate) enum MemEntryError {
     Unrepresentable,
 }
 
+/// Encoded `virtio_gpu_mem_entry` bytes paired with the foreign DMA mappings
+/// backing them.
+pub(crate) type EncodedMemEntries<M> = (MemEntryTable, Box<[M]>);
+
 /// The `struct virtio_gpu_mem_entry` table that follows an attach or
 /// blob-creation request.
 ///
@@ -1666,20 +1759,14 @@ pub(crate) fn encode_mem_entries<P: DmaMemory>(
     dma: &P,
     backing: &[PhysFrameRange],
     access: DmaAccess,
-) -> Result<
-    (
-        MemEntryTable,
-        ArrayVec<P::ForeignMapping, MAX_BACKING_RANGES>,
-    ),
-    MemEntryError,
-> {
+) -> Result<EncodedMemEntries<P::ForeignMapping>, MemEntryError> {
     assert!(
         backing.len() <= MAX_BACKING_RANGES,
         "a backing store of {} ranges reached the encoder past the {MAX_BACKING_RANGES}-range check",
         backing.len()
     );
     let mut table = MemEntryTable::new();
-    let mut mappings = ArrayVec::new();
+    let mut mappings = Vec::with_capacity(backing.len());
     for range in backing {
         if range.is_empty() {
             return Err(MemEntryError::Empty);
@@ -1698,11 +1785,9 @@ pub(crate) fn encode_mem_entries<P: DmaMemory>(
         table
             .try_extend_from_slice(&entry)
             .expect("the range count is bounded by MAX_BACKING_RANGES");
-        mappings
-            .try_push(mapping)
-            .expect("the range count is bounded by MAX_BACKING_RANGES");
+        mappings.push(mapping);
     }
-    Ok((table, mappings))
+    Ok((table, mappings.into_boxed_slice()))
 }
 
 fn encode_set_scanout(

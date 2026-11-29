@@ -119,6 +119,7 @@ const NETWORK_PROGRESS_WAIT: Duration = Duration::from_micros(50);
 /// instead. DHCP has deadlines of its own, which the client names, and
 /// bounds its wait by those (`NetworkService::configuration_wait`).
 const NETWORK_RETRANSMIT_WAIT: Duration = Duration::from_millis(250);
+const NETWORK_RETRANSMIT_WAIT_NANOS: u64 = NETWORK_RETRANSMIT_WAIT.as_nanos() as u64;
 // AArch64/HVF local TCP diagnostics showed that matching the borrowed RX
 // batch to the virtio polling budget moves receive work in the right
 // direction without changing protocol semantics: the two 64 MiB TCP
@@ -9639,6 +9640,411 @@ mod tests {
 
             service.tcp_close(client);
             service.tcp_listener_close(listener.listener);
+        }
+    }
+
+    fn configure_ipv4_manual_clock_service() -> (
+        super::NetworkService<ManualClockCpu, RecordingNetworkInterface>,
+        ManualClockCpu,
+        RecordingNetworkInterface,
+        Ipv4Address,
+        Ipv4Address,
+        Ipv4Address,
+    ) {
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let peer = Ipv4Address::new([192, 0, 2, 20]);
+        let resolver = Ipv4Address::new([192, 0, 2, 53]);
+        let cpu = ManualClockCpu::new();
+        let device = RecordingNetworkInterface::accepting_transmissions(1);
+        let service = super::NetworkService::new(
+            cpu.clone(),
+            crate::test_support::single_node_pool(1),
+            crate::test_support::test_profile_sink(),
+            crate::test_support::test_uptime_clock(),
+            crate::test_support::test_timer(cpu.clone()),
+            device.clone(),
+            test_root_entropy(),
+        );
+        service.inner.state.with_mut(|shard| {
+            shard
+                .stack
+                .add_ipv4_address(Ipv4Cidr::new(local, 24))
+                .expect("test IPv4 configuration should succeed");
+            let _ = shard.dns_servers.try_push(resolver);
+            shard.stack.learn_neighbor(NeighborEntry {
+                ip: IpAddress::Ipv4(peer),
+                mac: [0x02, 0, 0, 0, 0, 20],
+                state: NeighborState::Reachable,
+                updated_at: StackInstant::from_nanos(0),
+            });
+            shard.stack.learn_neighbor(NeighborEntry {
+                ip: IpAddress::Ipv4(resolver),
+                mac: [0x02, 0, 0, 0, 0, 53],
+                state: NeighborState::Reachable,
+                updated_at: StackInstant::from_nanos(0),
+            });
+            service.inner.control.publish_from_shard(shard);
+        });
+        service.synchronize_control_plane();
+        (service, cpu, device, local, peer, resolver)
+    }
+
+    fn decode_dns_query_qtype(dns_wire: &[u8]) -> Option<u16> {
+        let mut cursor = 12;
+        while cursor < dns_wire.len() {
+            let label_len = usize::from(dns_wire[cursor]);
+            cursor += 1;
+            if label_len == 0 {
+                break;
+            }
+            cursor = cursor.checked_add(label_len)?;
+        }
+        if cursor + 4 > dns_wire.len() {
+            return None;
+        }
+        Some(u16::from_be_bytes([dns_wire[cursor], dns_wire[cursor + 1]]))
+    }
+
+    fn encode_dns_address_reply_payload(
+        query_id: u16,
+        host: &str,
+        qtype: u16,
+        rdata: &[u8],
+    ) -> Vec<u8> {
+        let push_labels = |out: &mut Vec<u8>, domain: &str| {
+            for label in domain.split('.') {
+                out.push(label.len() as u8);
+                out.extend_from_slice(label.as_bytes());
+            }
+            out.push(0);
+        };
+        let mut out = Vec::new();
+        out.extend_from_slice(&query_id.to_be_bytes());
+        out.extend_from_slice(&0x8180u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        push_labels(&mut out, host);
+        out.extend_from_slice(&qtype.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        push_labels(&mut out, host);
+        out.extend_from_slice(&qtype.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&60u32.to_be_bytes());
+        out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        out.extend_from_slice(rdata);
+        out
+    }
+
+    #[test]
+    fn cancelled_tcp_connect_reclaims_stream_slot_and_stack_socket() {
+        let (service, _cpu, device, _local, peer, _resolver) =
+            configure_ipv4_manual_clock_service();
+        let peer_addr = NetworkIpAddress::Ipv4(crate::Ipv4Address::new(peer.octets()));
+        let waker = core::task::Waker::noop();
+        let mut cx = core::task::Context::from_waker(waker);
+
+        // 1. Mid-flight cancellation at wait_for_tcp_progress releases both the
+        //    stream table slot and the stack socket immediately.
+        {
+            let mut connect =
+                core::pin::pin!(service.tcp_connect_address(peer_addr, 80, 49_500, 64, 5 * SECOND));
+            assert!(
+                connect.as_mut().poll(&mut cx).is_pending(),
+                "connect without SYN-ACK must park"
+            );
+            service.inner.state.with(|shard| {
+                assert_eq!(shard.tcp_streams.iter().count(), 1);
+                assert_eq!(shard.stack.tcp_counters().sockets, 1);
+            });
+        }
+        service.inner.state.with(|shard| {
+            assert_eq!(
+                shard.tcp_streams.iter().count(),
+                0,
+                "dropping an in-flight connect must release its stream slot"
+            );
+            let counters = shard.stack.tcp_counters();
+            assert_eq!(
+                counters.sockets, 0,
+                "dropping an in-flight connect must reclaim its stack socket"
+            );
+            assert_eq!(counters.orphan_sockets, 0);
+        });
+
+        // 2. The same local port is immediately usable again, and an early
+        //    drive_tcp() error also retires the stream and stack socket.
+        device.refuse_on(0, helios_hal::io::IoError::DeviceFault);
+        let Err(error) =
+            block_on(service.tcp_connect_address(peer_addr, 80, 49_500, 64, 5 * SECOND))
+        else {
+            panic!("refused receive drain must fail drive_tcp");
+        };
+        assert_eq!(error.detail, crate::NetworkErrorDetail::VirtioAdvanceFailed);
+        service.inner.state.with(|shard| {
+            assert_eq!(
+                shard.tcp_streams.iter().count(),
+                0,
+                "an early drive_tcp error must release the stream slot"
+            );
+            assert_eq!(
+                shard.stack.tcp_counters().sockets,
+                0,
+                "an early drive_tcp error must reclaim the stack socket"
+            );
+        });
+    }
+
+    #[test]
+    fn cancelled_dns_lookup_reclaims_resolver_socket_and_port() {
+        let (service, _cpu, device, local, _peer, resolver) = configure_ipv4_manual_clock_service();
+        let waker = core::task::Waker::noop();
+        let mut cx = core::task::Context::from_waker(waker);
+
+        // 1. Mid-flight cancellation of dual-family dns_resolve releases the
+        //    resolver UDP socket and its ephemeral port.
+        let client_port = {
+            let mut lookup = core::pin::pin!(service.dns_resolve("example.com", 5 * SECOND));
+            assert!(
+                lookup.as_mut().poll(&mut cx).is_pending(),
+                "lookup without answers must park"
+            );
+            let tx = device.transmitted_frames();
+            let (port, _, _) = tx
+                .iter()
+                .find_map(|frame| decode_transmitted_udp_dns(frame))
+                .expect("lookup should transmit a DNS query");
+            let connected = UdpSocketBinding::connected(
+                UdpEndpoint {
+                    address: IpAddress::Ipv4(local),
+                    port,
+                },
+                UdpEndpoint {
+                    address: IpAddress::Ipv4(resolver),
+                    port: super::DNS_PORT,
+                },
+            );
+            service.inner.state.with(|shard| {
+                assert!(
+                    !shard.stack.udp_binding_free(connected),
+                    "resolver socket must hold its binding while lookup is in flight"
+                );
+            });
+            port
+        };
+        let connected = UdpSocketBinding::connected(
+            UdpEndpoint {
+                address: IpAddress::Ipv4(local),
+                port: client_port,
+            },
+            UdpEndpoint {
+                address: IpAddress::Ipv4(resolver),
+                port: super::DNS_PORT,
+            },
+        );
+        service.inner.state.with(|shard| {
+            assert!(
+                shard.stack.udp_binding_free(connected),
+                "dropping dns_resolve mid-flight must release its UDP resolver socket"
+            );
+            assert!(
+                shard
+                    .stack
+                    .udp_binding_free(UdpSocketBinding::wildcard(client_port)),
+                "dropping dns_resolve mid-flight must free its ephemeral port"
+            );
+        });
+
+        // 2. Mid-flight cancellation of dns_resolve_https releases its socket too.
+        let before = device.transmitted_frames().len();
+        let https_port = {
+            let mut lookup =
+                core::pin::pin!(service.dns_resolve_https("example.com", 443, 5 * SECOND));
+            assert!(
+                lookup.as_mut().poll(&mut cx).is_pending(),
+                "HTTPS lookup without answer must park"
+            );
+            let tx = device.transmitted_frames();
+            let (port, _, _) = tx[before..]
+                .iter()
+                .find_map(|frame| decode_transmitted_udp_dns(frame))
+                .expect("HTTPS lookup should transmit a DNS query");
+            port
+        };
+        service.inner.state.with(|shard| {
+            assert!(
+                shard
+                    .stack
+                    .udp_binding_free(UdpSocketBinding::wildcard(https_port)),
+                "dropping dns_resolve_https mid-flight must release its resolver socket and port"
+            );
+        });
+    }
+
+    #[test]
+    fn dns_resolver_only_retransmits_unanswered_questions_after_retransmit_interval() {
+        const MILLISECOND: u64 = 1_000_000;
+        const DNS_QTYPE_A: u16 = 1;
+        const DNS_QTYPE_AAAA: u16 = 28;
+        const DNS_QTYPE_HTTPS: u16 = 65;
+
+        let (service, cpu, device, local, _peer, resolver) = configure_ipv4_manual_clock_service();
+        let waker = core::task::Waker::noop();
+        let mut cx = core::task::Context::from_waker(waker);
+
+        let dns_queries_since = |start: usize| -> Vec<(u16, u16, u16)> {
+            device.transmitted_frames()[start..]
+                .iter()
+                .filter_map(|frame| {
+                    let (port, id, wire) = decode_transmitted_udp_dns(frame)?;
+                    let qtype = decode_dns_query_qtype(wire)?;
+                    Some((port, id, qtype))
+                })
+                .collect()
+        };
+
+        // 1. Dual-family A + AAAA lookup.
+        {
+            let mut lookup = core::pin::pin!(service.dns_resolve("example.com", 5 * SECOND));
+            assert!(lookup.as_mut().poll(&mut cx).is_pending());
+
+            let initial = dns_queries_since(0);
+            assert_eq!(initial.len(), 2, "initial poll sends one A and one AAAA");
+            let client_port = initial[0].0;
+            assert_eq!(initial[1].0, client_port);
+            let a_id = initial
+                .iter()
+                .find(|(_, _, qtype)| *qtype == DNS_QTYPE_A)
+                .expect("initial batch contains A query")
+                .1;
+            let aaaa_id = initial
+                .iter()
+                .find(|(_, _, qtype)| *qtype == DNS_QTYPE_AAAA)
+                .expect("initial batch contains AAAA query")
+                .1;
+
+            // Unrelated device and shard wakes before NETWORK_RETRANSMIT_WAIT
+            // must not trigger any retransmission.
+            cpu.advance(50 * MILLISECOND);
+            for _ in 0..3 {
+                device.complete_on(0);
+                service.inner.state.raise_shard_progress(0);
+                assert!(lookup.as_mut().poll(&mut cx).is_pending());
+            }
+            assert_eq!(
+                dns_queries_since(0).len(),
+                2,
+                "unrelated wakes before the retransmit interval must not resend queries"
+            );
+
+            // Delivering the A answer wakes the lookup and banks A, but must
+            // not retransmit the still-pending AAAA query before the interval.
+            cpu.advance(50 * MILLISECOND);
+            let a_reply = encode_dns_address_reply_payload(
+                a_id,
+                "example.com",
+                DNS_QTYPE_A,
+                &[192, 0, 2, 99],
+            );
+            let (frame, len) =
+                ipv4_udp_frame(resolver, super::DNS_PORT, local, client_port, &a_reply);
+            device.deliver_on(0, &frame[..len]);
+            assert!(lookup.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(
+                dns_queries_since(0).len(),
+                2,
+                "banking the A answer must not retransmit AAAA early"
+            );
+
+            // One millisecond before the original 250 ms retransmit deadline:
+            // still no retransmission.
+            cpu.advance(149 * MILLISECOND);
+            device.complete_on(0);
+            assert!(lookup.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(
+                dns_queries_since(0).len(),
+                2,
+                "wakes before the original retransmit deadline must not resend"
+            );
+
+            // Reaching 250 ms from initial send fires the parked timer (proving
+            // the intermediate wakes did not push the retransmit deadline out)
+            // and retransmits only the unanswered AAAA question.
+            cpu.advance(MILLISECOND);
+            assert!(
+                service.inner.timer.fire_expired() >= 1,
+                "retransmit timer must expire at the original 250 ms deadline"
+            );
+            assert!(lookup.as_mut().poll(&mut cx).is_pending());
+            let after_retry = dns_queries_since(0);
+            assert_eq!(
+                after_retry.len(),
+                3,
+                "only the unanswered AAAA question should be retransmitted"
+            );
+            assert_eq!(after_retry[2], (client_port, aaaa_id, DNS_QTYPE_AAAA));
+
+            // Another unrelated wake before the second retransmit window does
+            // not resend again.
+            cpu.advance(100 * MILLISECOND);
+            device.complete_on(0);
+            assert!(lookup.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(dns_queries_since(0).len(), 3);
+
+            // Answering AAAA completes the lookup with both families.
+            let aaaa_bytes = Ipv6Address::new([
+                0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99,
+            ]);
+            let aaaa_reply = encode_dns_address_reply_payload(
+                aaaa_id,
+                "example.com",
+                DNS_QTYPE_AAAA,
+                &aaaa_bytes.octets(),
+            );
+            let (frame, len) =
+                ipv4_udp_frame(resolver, super::DNS_PORT, local, client_port, &aaaa_reply);
+            device.deliver_on(0, &frame[..len]);
+            let core::task::Poll::Ready(Ok(addresses)) = lookup.as_mut().poll(&mut cx) else {
+                panic!("expected lookup to complete once both answers arrive");
+            };
+            assert_eq!(addresses.len(), 2);
+            assert!(
+                addresses.contains(&NetworkIpAddress::Ipv4(crate::Ipv4Address::new([
+                    192, 0, 2, 99
+                ])))
+            );
+            assert!(addresses.contains(&NetworkIpAddress::Ipv6(aaaa_bytes)));
+        }
+
+        // 2. HTTPS (Type 65) lookup obeys the same retransmission pacing.
+        {
+            let start = device.transmitted_frames().len();
+            let mut lookup =
+                core::pin::pin!(service.dns_resolve_https("example.com", 443, 5 * SECOND));
+            assert!(lookup.as_mut().poll(&mut cx).is_pending());
+            let initial = dns_queries_since(start);
+            assert_eq!(initial.len(), 1);
+            assert_eq!(initial[0].2, DNS_QTYPE_HTTPS);
+
+            cpu.advance(100 * MILLISECOND);
+            device.complete_on(0);
+            service.inner.state.raise_shard_progress(0);
+            assert!(lookup.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(
+                dns_queries_since(start).len(),
+                1,
+                "unrelated wakes must not retransmit HTTPS query early"
+            );
+
+            cpu.advance(150 * MILLISECOND);
+            assert!(service.inner.timer.fire_expired() >= 1);
+            assert!(lookup.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(
+                dns_queries_since(start).len(),
+                2,
+                "HTTPS query should retransmit once the interval elapses"
+            );
         }
     }
 }

@@ -519,7 +519,10 @@ impl<Pool: PhysFrameAllocator, Device: MemoryBalloon + Clone> BalloonService<Poo
         }
         let returned = self.held_frames();
         for run in self.runs.drain(..) {
-            PhysFrameAllocator::deallocate_reported(self.pool, run);
+            // SAFETY: every run in `self.runs` was allocated from `self.pool`,
+            // was held exclusively by the balloon with no guest mappings or
+            // references, and is drained here so it is returned once.
+            unsafe { PhysFrameAllocator::deallocate_reported(self.pool, run) };
         }
         self.publish_inflated_clear();
         self.synced_resets = resets;
@@ -659,7 +662,10 @@ impl<Pool: PhysFrameAllocator, Device: MemoryBalloon + Clone> BalloonService<Poo
                 // the frames marked reported because `allocate(..., false)`
                 // cleared any earlier marks without zeroing, so the next user
                 // allocation will zero them before use.
-                PhysFrameAllocator::deallocate_reported(self.pool, range);
+                // SAFETY: `range` was just allocated from `self.pool`, was not
+                // retained in `self.runs`, and has no live mappings or
+                // references once `ranges` is no longer used.
+                unsafe { PhysFrameAllocator::deallocate_reported(self.pool, range) };
                 tracing::warn!(?error, "memory balloon inflate request failed");
                 break;
             }
@@ -706,7 +712,10 @@ impl<Pool: PhysFrameAllocator, Device: MemoryBalloon + Clone> BalloonService<Poo
             // pool serves them to user memory again.
             self.runs.pop();
             self.publish_inflated_pop(self.runs.len());
-            PhysFrameAllocator::deallocate_reported(self.pool, run);
+            // SAFETY: `run` was allocated from `self.pool`, popped from
+            // `self.runs` so it is returned once, and has no live mappings or
+            // references.
+            unsafe { PhysFrameAllocator::deallocate_reported(self.pool, run) };
             released += run.frame_count;
             if self.runs.len().is_multiple_of(ACTUAL_PUBLISH_RUNS) && !self.device_reset_unsynced()
             {
@@ -1250,7 +1259,9 @@ mod tests {
         device.set_target_pages(0);
         block_on(service.adjust());
         assert_eq!(free_frames(pool), before);
-        PhysFrameAllocator::deallocate(pool, outside);
+        // SAFETY: `outside` was allocated from `pool` above, never mapped or
+        // referenced, and is returned once here.
+        unsafe { PhysFrameAllocator::deallocate(pool, outside) };
     }
 
     /// Lowering the target is how the host gives memory back, and the
@@ -1592,7 +1603,9 @@ mod tests {
         );
 
         for range in held {
-            PhysFrameAllocator::deallocate(pool, range);
+            // SAFETY: every range in `held` was allocated from `pool` above,
+            // never mapped or referenced, and is consumed once here.
+            unsafe { PhysFrameAllocator::deallocate(pool, range) };
         }
         assert!(block_on(report_free_memory_once(pool, &device, &handle)) > 0);
         assert_eq!(

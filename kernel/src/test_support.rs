@@ -17,24 +17,28 @@ use crate::memory::{Locality, NodeRun, UserMemoryPool};
 ///
 /// `with_local_interrupts_masked` reaches its implementation by
 /// linkage, so a binary that links this crate has to install one. A
-/// bare-metal backend installs its `InterruptOps`; a test binary runs
-/// as a host process, where nothing preempts a thread and then
-/// allocates, so there is nothing to mask and the spin lock inside each
-/// `IrqSafeMutex` is the whole exclusion. This is the same arrangement
-/// the `critical-section` dev-dependency's `std` feature provides for
-/// `critical_section::with` here.
+/// bare-metal backend installs its `InterruptOps`; on the host we track
+/// each test thread's simulated interrupt-enabled flag so tests can
+/// observe nesting and unwind restoration instead of testing a no-op.
 struct TestInterruptMask;
+
+std::thread_local! {
+    static TEST_INTERRUPTS_ENABLED: core::cell::Cell<bool> = const { core::cell::Cell::new(true) };
+}
+
+pub(crate) fn test_interrupts_enabled() -> bool {
+    TEST_INTERRUPTS_ENABLED.get()
+}
 
 impl helios_hal::critical_section::LocalInterruptMask for TestInterruptMask {
     fn mask() -> bool {
-        false
+        TEST_INTERRUPTS_ENABLED.replace(false)
     }
 
     unsafe fn restore(was_enabled: bool) {
-        debug_assert!(
-            !was_enabled,
-            "the host test mask never reports interrupts as enabled"
-        );
+        if was_enabled {
+            TEST_INTERRUPTS_ENABLED.set(true);
+        }
     }
 }
 
@@ -635,6 +639,7 @@ pub(crate) fn test_uptime_clock() -> crate::UptimeClock {
 #[derive(Clone, Default)]
 pub(crate) struct TestRuntimeState {
     network: Option<TestNetworkService>,
+    orphaned_sockets: crate::RuntimeSocketRetirement,
 }
 
 #[cfg(feature = "wasmtime-runtime")]
@@ -642,7 +647,12 @@ impl TestRuntimeState {
     pub(crate) fn with_network(network: TestNetworkService) -> Self {
         Self {
             network: Some(network),
+            orphaned_sockets: crate::RuntimeSocketRetirement::new(),
         }
+    }
+
+    pub(crate) fn orphaned_socket_retirement(&self) -> crate::RuntimeSocketRetirement {
+        self.orphaned_sockets.clone()
     }
 }
 
@@ -718,12 +728,19 @@ impl crate::component::ComponentRuntimeState for TestRuntimeState {
         match self.network.as_ref() {
             Some(service) => {
                 crate::retire_queued_handles(retired, service);
+                if !self.orphaned_sockets.is_empty() {
+                    self.orphaned_sockets.retire_into(service);
+                }
             }
             None => assert!(
-                retired.is_empty(),
+                retired.is_empty() && self.orphaned_sockets.is_empty(),
                 "a network-less test runtime state was handed a socket to retire"
             ),
         }
+    }
+
+    fn orphaned_socket_retirement(&self) -> Option<crate::RuntimeSocketRetirement> {
+        Some(self.orphaned_sockets.clone())
     }
 
     fn release_snapshot_hold(&self, _: u64) {}
