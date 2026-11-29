@@ -40,7 +40,9 @@ pub use executor::{
     Executor, ExecutorRunStats, InstanceSpawner, JoinHandle, LocalJoinHandle, PinnedSpawnError,
     PinnedTasks, READY_BATCH_TASKS, Spawner, TaskCapacityError, TaskFunding,
 };
-pub(crate) use executor::{TaskHome, task_arena_bytes};
+pub(crate) use executor::{
+    ProcessorBusySampler, TaskHome, machine_processor_activity_totals, task_arena_bytes,
+};
 pub(crate) use freeze::FreezeHandle;
 pub use freeze::{FreezeError, FrozenMachine};
 pub use idle::IdleOutcome;
