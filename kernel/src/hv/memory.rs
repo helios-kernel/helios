@@ -123,7 +123,11 @@ impl GuestPages {
 impl Drop for GuestPages {
     fn drop(&mut self) {
         for &frame in &self.frames {
-            self.pool.deallocate(PhysFrameRange::single(frame));
+            // SAFETY: each frame was allocated as a single page from
+            // `self.pool` in `GuestPages::new`, is owned exclusively by
+            // `self` until drop, and no guest mapping or reference survives
+            // `GuestPages` being dropped.
+            unsafe { self.pool.deallocate(PhysFrameRange::single(frame)) };
         }
     }
 }

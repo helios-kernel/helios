@@ -20,9 +20,9 @@ use crate::memory::{Locality, NodeRun, UserMemoryPool};
 /// implementation by linkage, so a binary that links this crate has to install
 /// one. Tracking the per-thread nesting depth mirrors a real backend's
 /// interrupt flag: `mask` returns `true` on the outermost acquisition and
-/// `restore` checks that guards drop in strict LIFO order, allowing executor
-/// tests to observe whether interrupts are masked across the idle re-test and
-/// `park_current`.
+/// `restore` checks that guards drop in strict LIFO order, allowing tests to
+/// observe nesting, unwind restoration, and whether interrupts are masked
+/// across the idle re-test and `park_current`.
 struct TestInterruptMask;
 
 std::thread_local! {
@@ -33,6 +33,11 @@ std::thread_local! {
 /// guard.
 pub(crate) fn local_interrupts_masked() -> bool {
     LOCAL_MASK_DEPTH.with(|depth| depth.get() > 0)
+}
+
+/// Whether interrupts are currently enabled on the calling test thread.
+pub(crate) fn test_interrupts_enabled() -> bool {
+    !local_interrupts_masked()
 }
 
 impl helios_hal::critical_section::LocalInterruptMask for TestInterruptMask {
@@ -1753,6 +1758,7 @@ mod network {
 
         fn udp_join_multicast_v4(
             &self,
+            _: Self::UdpSocket,
             _: crate::Ipv4Address,
             _: crate::Ipv4Address,
         ) -> impl core::future::Future<Output = Result<(), crate::UdpError>> + Send + '_ {
@@ -1761,6 +1767,7 @@ mod network {
 
         fn udp_leave_multicast_v4(
             &self,
+            _: Self::UdpSocket,
             _: crate::Ipv4Address,
             _: crate::Ipv4Address,
         ) -> impl core::future::Future<Output = Result<(), crate::UdpError>> + Send + '_ {

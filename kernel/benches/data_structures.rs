@@ -1,5 +1,4 @@
-use helios_unix::FutexTable;
-use helios_unix::{DescriptorId, DescriptorTable, FutexKey, GuestAddress, ProcessMemoryIdentity};
+use helios_unix::{DescriptorSlots, FutexKey, FutexTable, GuestAddress, ProcessMemoryIdentity};
 extern crate alloc;
 
 use alloc::string::{String, ToString};
@@ -109,28 +108,28 @@ fn bench_executor() -> Executor {
 
 #[divan::bench(args = [16usize, 64, 256])]
 fn descriptor_insert_close_reuse(bencher: Bencher, count: usize) {
-    descriptor_insert_close_reuse_with_table(bencher, count, DescriptorTable::new);
+    descriptor_insert_close_reuse_with_table(bencher, count, DescriptorSlots::new);
 }
 
 #[divan::bench(args = [16usize, 64, 256])]
 fn descriptor_insert_close_reuse_preallocated(bencher: Bencher, count: usize) {
     descriptor_insert_close_reuse_with_table(bencher, count, || {
-        DescriptorTable::with_capacity(count)
+        DescriptorSlots::with_capacity(count)
     });
 }
 
 fn descriptor_insert_close_reuse_with_table(
     bencher: Bencher,
     count: usize,
-    new_table: impl Fn() -> DescriptorTable<BenchFile, FileRights>,
+    new_table: impl Fn() -> DescriptorSlots<KernelResource<BenchFile, FileRights>>,
 ) {
     bencher.counter(ItemsCount::new(count)).bench_local(|| {
         let mut table = new_table();
-        let mut descriptors = [DescriptorId::new(0); 256];
+        let mut descriptors = [0i32; 256];
         for (index, descriptor) in descriptors.iter_mut().enumerate().take(count) {
             *descriptor = table
-                .insert(file(index as u64), false)
-                .expect("descriptor insert should succeed");
+                .insert_entry(file(index as u64))
+                .expect("descriptor insert should succeed") as i32;
         }
         for descriptor in descriptors.into_iter().take(count) {
             black_box(
@@ -144,12 +143,12 @@ fn descriptor_insert_close_reuse_with_table(
 
 #[divan::bench]
 fn descriptor_sparse_renumber_reuse(bencher: Bencher) {
-    descriptor_sparse_renumber_reuse_with_table(bencher, DescriptorTable::new);
+    descriptor_sparse_renumber_reuse_with_table(bencher, DescriptorSlots::new);
 }
 
 #[divan::bench]
 fn descriptor_sparse_renumber_reuse_preallocated(bencher: Bencher) {
-    descriptor_sparse_renumber_reuse_with_table(bencher, || DescriptorTable::with_capacity(256));
+    descriptor_sparse_renumber_reuse_with_table(bencher, || DescriptorSlots::with_capacity(256));
 }
 
 #[divan::bench(args = [1usize, 64, 1024])]
@@ -262,20 +261,19 @@ fn component_fs_directory_prefix_string_baseline(bencher: Bencher, count: usize)
 
 fn descriptor_sparse_renumber_reuse_with_table(
     bencher: Bencher,
-    new_table: impl Fn() -> DescriptorTable<BenchFile, FileRights>,
+    new_table: impl Fn() -> DescriptorSlots<KernelResource<BenchFile, FileRights>>,
 ) {
     bencher.bench_local(|| {
         let mut table = new_table();
         let descriptor = table
-            .insert(file(0), false)
-            .expect("descriptor insert should succeed");
-        let target = DescriptorId::new(255);
+            .insert_entry(file(0))
+            .expect("descriptor insert should succeed") as i32;
         table
-            .renumber(descriptor, target)
+            .renumber(descriptor, 255)
             .expect("sparse descriptor renumber should succeed");
         black_box(
             table
-                .insert(file(1), false)
+                .insert_entry(file(1))
                 .expect("descriptor insert should reuse sparse free slot"),
         );
     });
@@ -864,6 +862,7 @@ impl ComponentNetworkService for BenchNetworkService {
 
     async fn udp_join_multicast_v4(
         &self,
+        _socket: Self::UdpSocket,
         _group: Ipv4Address,
         _interface: Ipv4Address,
     ) -> Result<(), UdpError> {
@@ -872,6 +871,7 @@ impl ComponentNetworkService for BenchNetworkService {
 
     async fn udp_leave_multicast_v4(
         &self,
+        _socket: Self::UdpSocket,
         _group: Ipv4Address,
         _interface: Ipv4Address,
     ) -> Result<(), UdpError> {
