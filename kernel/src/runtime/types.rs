@@ -1371,12 +1371,14 @@ pub trait ComponentNetworkService: Clone + Send + Sync + 'static {
 
     fn udp_join_multicast_v4(
         &self,
+        socket: Self::UdpSocket,
         group: Ipv4Address,
         interface: Ipv4Address,
     ) -> impl Future<Output = Result<(), UdpError>> + Send + '_;
 
     fn udp_leave_multicast_v4(
         &self,
+        socket: Self::UdpSocket,
         group: Ipv4Address,
         interface: Ipv4Address,
     ) -> impl Future<Output = Result<(), UdpError>> + Send + '_;

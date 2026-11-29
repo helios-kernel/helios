@@ -422,14 +422,25 @@ impl Network<MockNet> for Platform {
         let take = (max_bytes as usize).min(bytes.len());
         Ok(Some((bytes.slice(..take), peer, original_len)))
     }
-    async fn udp_join_multicast_v4(&self, group: [u8; 4], interface: [u8; 4]) -> Result<(), u64> {
+    fn check_multicast_v4(&self) -> Result<(), u64> {
+        if !self.net.allow_multicast {
+            return Err(13);
+        }
+        self.check_udp_open()
+    }
+    async fn udp_join_multicast_v4(
+        &self,
+        _: u64,
+        group: [u8; 4],
+        interface: [u8; 4],
+    ) -> Result<(), u64> {
         if !self.net.allow_multicast {
             return Err(13);
         }
         self.net.multicast_joins.lock().push((group, interface));
         Ok(())
     }
-    async fn udp_leave_multicast_v4(&self, _: [u8; 4], _: [u8; 4]) -> Result<(), u64> {
+    async fn udp_leave_multicast_v4(&self, _: u64, _: [u8; 4], _: [u8; 4]) -> Result<(), u64> {
         if !self.net.allow_multicast {
             return Err(13);
         }
