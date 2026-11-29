@@ -992,12 +992,11 @@ where
         accessor: &Accessor<U, Self>,
         request: rs_wit::ManagedSpawnRequest,
     ) -> wasmtime::Result<Result<Resource<ChildHandle>, rs_wit::SupervisorError>> {
-        let prepared = match crate::exec::box_outlined(|| prepare_managed_spawn(accessor, request))
-            .await?
-        {
-            Ok(prepared) => prepared,
-            Err(error) => return Ok(Err(error)),
-        };
+        let prepared =
+            match crate::exec::box_outlined(|| prepare_managed_spawn(accessor, request)).await? {
+                Ok(prepared) => prepared,
+                Err(error) => return Ok(Err(error)),
+            };
         let child = match crate::exec::box_outlined(|| {
             prepared.service.spawn(
                 &prepared.compile_authority,
