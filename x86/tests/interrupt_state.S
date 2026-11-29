@@ -234,6 +234,17 @@ extended_state_checked:
     mov r15d, 12
     test eax, 0x400
     jz failed
+    // The spurious-interrupt stub returns directly via `iretq` without
+    // entering `helios_x86_interrupt_dispatch` (which would clear `r13d` to 0
+    // on entry).
+    mov r13d, 1
+    mov r14d, 0
+    mov r15d, 5
+    interrupt helios_x86_interrupt_spurious
+    cmp r13d, 1
+    jne failed
+    test r14, r14
+    jne failed
     xor r15d, r15d
 failed:
     fxrstor64 [rbx]

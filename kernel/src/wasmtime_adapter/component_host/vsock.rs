@@ -233,15 +233,14 @@ where
     StorageImpl: crate::Storage,
 {
     let mut instance = linker.instance(VSOCK_INSTANCE)?;
-    instance.resource_concurrent(
+    instance.resource_async(
         "vsock-stream",
         ResourceType::host::<ComponentVsockStream>(),
-        |accessor, rep| {
-            Box::pin(async move {
-                let stream = accessor.with(|mut access| {
-                    let resource = Resource::<ComponentVsockStream>::new_own(rep);
-                    access.get().table.delete(resource)
-                })?;
+        |mut caller, rep| {
+            let resource = Resource::<ComponentVsockStream>::new_own(rep);
+            let deleted = caller.data_mut().table.delete(resource);
+            Box::new(async move {
+                let stream = deleted?;
                 // A dropped handle is a closed connection; the peer is
                 // told rather than left waiting on a stream nothing will
                 // ever read again.
@@ -250,7 +249,7 @@ where
                 {
                     tracing::debug!(%error, "dropped vsock stream could not be closed cleanly");
                 }
-                Ok::<_, wasmtime::Error>(())
+                Ok(())
             })
         },
     )?;
