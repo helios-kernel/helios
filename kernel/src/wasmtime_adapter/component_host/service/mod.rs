@@ -461,9 +461,7 @@ where
     engine: crate::wasmtime_adapter::WasmtimeEngine,
     preview1_core_linker: CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
     shared_memory_pool: Arc<Mutex<SharedMemoryPool>>,
-    component_cache: Mutex<ComponentCache<ProgramComponent>>,
-    component_instance_pre_cache:
-        Mutex<ComponentCache<ComponentInstancePre<StoreData<CpuImpl, Net, StorageImpl>>>>,
+    component_cache: Mutex<ComponentCache<ProgramComponent<CpuImpl, Net, StorageImpl>>>,
     core_module_cache: Mutex<ComponentCache<WasmtimeCompiledCoreModule>>,
     // Release AArch64/HVF quickjs-loop evidence: caching the Preview1 core
     // InstancePre moved the median from 53 ms to 50-51 ms. Cache only modules
@@ -519,10 +517,16 @@ where
     _marker: core::marker::PhantomData<fn() -> StorageImpl>,
 }
 
-/// A program component as the cache holds it: the compiled artifact and
-/// the entry that names its code to the instruction sampler while it lives.
-struct ProgramComponent {
-    compiled: WasmtimeCompiledComponent,
+/// A program component as the cache holds it: the pre-linked instance
+/// template and the entry that names its code to the instruction sampler
+/// while it lives.
+struct ProgramComponent<CpuImpl, Net, StorageImpl>
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+{
+    instance_pre: PreparedComponent<CpuImpl, Net, StorageImpl>,
     _code: CodeRegistration,
 }
 
@@ -1194,7 +1198,6 @@ where
                 shared_memory_pool_budget,
             ))),
             component_cache: Mutex::new(ComponentCache::new(cache_budget)),
-            component_instance_pre_cache: Mutex::new(ComponentCache::new(cache_budget)),
             core_module_cache: Mutex::new(ComponentCache::new(cache_budget)),
             core_module_instance_pre_cache: Arc::new(Mutex::new(ComponentCache::new(cache_budget))),
             next_provider_generation: core::sync::atomic::AtomicU64::new(1),
@@ -2337,7 +2340,7 @@ where
                 compile,
                 &exec_context,
                 launch.argv.program_name(),
-                &source,
+                source,
                 hint,
                 &launch.timeline,
             )
@@ -2366,7 +2369,7 @@ where
                 compile,
                 &exec_context,
                 launch.argv.program_name(),
-                &source,
+                source,
                 None,
                 &launch.timeline,
             )
@@ -2590,7 +2593,7 @@ where
                 compile,
                 &exec_context,
                 launch.argv.program_name(),
-                &source,
+                source,
                 hint,
                 &launch.timeline,
             )
@@ -2672,7 +2675,7 @@ where
         compile: &CompileAuthority,
         exec_context: &ProgramExecContext<CpuImpl, Net, StorageImpl>,
         program: &str,
-        source: &ProgramSource,
+        source: ProgramSource,
         hint: Option<AotCompileHint>,
         timeline: &phases::Timeline,
     ) -> Result<ProgramExecutable<CpuImpl, Net, StorageImpl>, ProgramExecError> {
@@ -2688,8 +2691,8 @@ where
                         detail: ProgramExecErrorDetail::HintNotAllowedForPrecompiledArtifact,
                     });
                 }
-                let loaded = LinuxExecutable::load(&exec_context.cpu, image.clone())
-                    .map(ProgramExecutable::Linux);
+                let loaded =
+                    LinuxExecutable::load(&exec_context.cpu, image).map(ProgramExecutable::Linux);
                 timeline.record(&self.inner.clock_cpu, LaunchPhase::LoadComplete);
                 return loaded;
             }
@@ -2709,17 +2712,17 @@ where
                         detail: ProgramExecErrorDetail::HintNotAllowedForPrecompiledArtifact,
                     });
                 }
-                trusted_bootfs_payload(bytes)
+                trusted_bootfs_payload(&bytes)
             }
             ProgramSource::RawWasm(wasm) => {
-                let _profile = artifact_profile::classify_raw_wasm(wasm)
+                let _profile = artifact_profile::classify_raw_wasm(&wasm)
                     .map_err(map_artifact_profile_error)?;
                 let hint = hint.unwrap_or(AotCompileHint::Performance);
                 let (output, _) = self
                     .compile_raw_component(
                         compile,
                         exec_context,
-                        wasm,
+                        &wasm,
                         hint,
                         false,
                         CompileOutputSink::ReturnPayload,
@@ -2770,100 +2773,94 @@ where
         started_at: u64,
         timeline: &phases::Timeline,
     ) -> Result<PreparedComponent<CpuImpl, Net, StorageImpl>, ProgramExecError> {
-        let cached = self.inner.component_cache.lock().get(&payload);
-        timeline.record_hit(
-            &self.inner.clock_cpu,
-            LaunchPhase::CacheLookup,
-            cached.is_some(),
-        );
-        let component = if let Some(component) = cached {
-            super::emit_program_stage_marker(write_serial, "program:deserialize-cache-hit");
-            let now = monotonic_nanos(&self.inner.clock_cpu);
-            tracing::debug!(
-                target: "helios_component_host::program_host",
-                phase = "deserialize-component",
-                cache = "hit",
-                cwasm_bytes = payload.len(),
-                elapsed_ms = elapsed_millis(started_at, now),
-                "program component deserialization cache hit"
-            );
-            component
-        } else {
-            super::emit_program_stage_marker(write_serial, "program:deserialize-begin");
-            tracing::debug!(
-                target: "helios_component_host::program_host",
-                phase = "deserialize-component",
-                cache = "miss",
-                cwasm_bytes = payload.len(),
-                "program component deserialization started"
-            );
-            match WasmtimePrecompiledKind::detect(&payload) {
-                Some(WasmtimePrecompiledKind::Component) => {}
-                Some(WasmtimePrecompiledKind::CoreModule) => {
-                    return Err(ProgramExecError {
-                        kind: ProgramExecErrorKind::InvalidBinary,
-                        detail: ProgramExecErrorDetail::InvalidRuntimeArtifact,
-                    });
-                }
-                None => {
-                    return Err(ProgramExecError {
-                        kind: ProgramExecErrorKind::InvalidBinary,
-                        detail: ProgramExecErrorDetail::InvalidRuntimeArtifact,
-                    });
-                }
+        let payload_len = payload.len();
+        let payload = match self.inner.component_cache.lock().get_owned(payload) {
+            CacheLookup::Hit(component) => {
+                timeline.record_hit(&self.inner.clock_cpu, LaunchPhase::CacheLookup, true);
+                super::emit_program_stage_marker(write_serial, "program:deserialize-cache-hit");
+                let now = monotonic_nanos(&self.inner.clock_cpu);
+                tracing::debug!(
+                    target: "helios_component_host::program_host",
+                    phase = "deserialize-component",
+                    cache = "hit",
+                    cwasm_bytes = payload_len,
+                    elapsed_ms = elapsed_millis(started_at, now),
+                    "program component deserialization cache hit"
+                );
+                super::emit_program_stage_marker(write_serial, "program:instantiate-pre-cache-hit");
+                timeline.record_hit(&self.inner.clock_cpu, LaunchPhase::InstantiatePre, true);
+                return Ok(component.instance_pre.clone());
             }
-            let compiled = self.deserialize_component(&payload)?;
-            timeline.record(&self.inner.clock_cpu, LaunchPhase::Deserialize);
-            super::emit_program_stage_marker(write_serial, "program:deserialize-end");
-            let code = self
-                .inner
-                .code_map
-                .register_component(program, &compiled.component);
-            let component = Arc::new(ProgramComponent {
-                compiled,
-                _code: code,
-            });
-            let now = monotonic_nanos(&self.inner.clock_cpu);
-            tracing::debug!(
-                target: "helios_component_host::program_host",
-                phase = "deserialize-component",
-                cache = "miss",
-                cwasm_bytes = payload.len(),
-                elapsed_ms = elapsed_millis(started_at, now),
-                "program component deserialized"
-            );
-            self.inner
-                .component_cache
-                .lock()
-                .insert_if_missing(payload.clone(), component)
+            CacheLookup::Miss(payload) => {
+                timeline.record_hit(&self.inner.clock_cpu, LaunchPhase::CacheLookup, false);
+                payload
+            }
         };
 
-        let cached_pre = self.inner.component_instance_pre_cache.lock().get(&payload);
-        let hit = cached_pre.is_some();
-        let instance_pre = if let Some(instance_pre) = cached_pre {
-            super::emit_program_stage_marker(write_serial, "program:instantiate-pre-cache-hit");
-            instance_pre
-        } else {
-            super::emit_program_stage_marker(write_serial, "program:instantiate-pre-begin");
-            let linker = super::component_linker(
-                self.inner.engine.raw(),
-                ComponentBindingSet::Program,
-                &component.compiled.component,
-            )
-            .map_err(map_program_runtime_error)?;
-            let instance_pre = Arc::new(
-                linker
-                    .instantiate_pre(&component.compiled.component)
-                    .map_err(map_program_runtime_error)?,
-            );
-            super::emit_program_stage_marker(write_serial, "program:instantiate-pre-end");
-            self.inner
-                .component_instance_pre_cache
-                .lock()
-                .insert_if_missing(payload, instance_pre)
-        };
-        timeline.record_hit(&self.inner.clock_cpu, LaunchPhase::InstantiatePre, hit);
-        Ok(instance_pre)
+        super::emit_program_stage_marker(write_serial, "program:deserialize-begin");
+        tracing::debug!(
+            target: "helios_component_host::program_host",
+            phase = "deserialize-component",
+            cache = "miss",
+            cwasm_bytes = payload.len(),
+            "program component deserialization started"
+        );
+        match WasmtimePrecompiledKind::detect(&payload) {
+            Some(WasmtimePrecompiledKind::Component) => {}
+            Some(WasmtimePrecompiledKind::CoreModule) => {
+                return Err(ProgramExecError {
+                    kind: ProgramExecErrorKind::InvalidBinary,
+                    detail: ProgramExecErrorDetail::InvalidRuntimeArtifact,
+                });
+            }
+            None => {
+                return Err(ProgramExecError {
+                    kind: ProgramExecErrorKind::InvalidBinary,
+                    detail: ProgramExecErrorDetail::InvalidRuntimeArtifact,
+                });
+            }
+        }
+        let compiled = self.deserialize_component(&payload)?;
+        timeline.record(&self.inner.clock_cpu, LaunchPhase::Deserialize);
+        super::emit_program_stage_marker(write_serial, "program:deserialize-end");
+        let code = self
+            .inner
+            .code_map
+            .register_component(program, &compiled.component);
+        let now = monotonic_nanos(&self.inner.clock_cpu);
+        tracing::debug!(
+            target: "helios_component_host::program_host",
+            phase = "deserialize-component",
+            cache = "miss",
+            cwasm_bytes = payload.len(),
+            elapsed_ms = elapsed_millis(started_at, now),
+            "program component deserialized"
+        );
+
+        super::emit_program_stage_marker(write_serial, "program:instantiate-pre-begin");
+        let linker = super::component_linker(
+            self.inner.engine.raw(),
+            ComponentBindingSet::Program,
+            &compiled.component,
+        )
+        .map_err(map_program_runtime_error)?;
+        let instance_pre = Arc::new(
+            linker
+                .instantiate_pre(&compiled.component)
+                .map_err(map_program_runtime_error)?,
+        );
+        super::emit_program_stage_marker(write_serial, "program:instantiate-pre-end");
+        timeline.record_hit(&self.inner.clock_cpu, LaunchPhase::InstantiatePre, false);
+        let component = Arc::new(ProgramComponent {
+            instance_pre,
+            _code: code,
+        });
+        let cached = self
+            .inner
+            .component_cache
+            .lock()
+            .insert_if_missing(payload, component);
+        Ok(cached.instance_pre.clone())
     }
 
     fn load_precompiled_core_module(
@@ -2874,25 +2871,30 @@ where
         started_at: u64,
         timeline: &phases::Timeline,
     ) -> Result<Arc<WasmtimeCompiledCoreModule>, ProgramExecError> {
-        let cached = self.inner.core_module_cache.lock().get(&payload);
-        timeline.record_hit(
-            &self.inner.clock_cpu,
-            LaunchPhase::CacheLookup,
-            cached.is_some(),
-        );
-        if let Some(module) = cached {
-            super::emit_program_stage_marker(write_serial, "program:deserialize-core-cache-hit");
-            let now = monotonic_nanos(&self.inner.clock_cpu);
-            tracing::debug!(
-                target: "helios_component_host::program_host",
-                phase = "deserialize-core-module",
-                cache = "hit",
-                cwasm_bytes = payload.len(),
-                elapsed_ms = elapsed_millis(started_at, now),
-                "program core module deserialization cache hit"
-            );
-            return Ok(module);
-        }
+        let payload_len = payload.len();
+        let payload = match self.inner.core_module_cache.lock().get_owned(payload) {
+            CacheLookup::Hit(module) => {
+                timeline.record_hit(&self.inner.clock_cpu, LaunchPhase::CacheLookup, true);
+                super::emit_program_stage_marker(
+                    write_serial,
+                    "program:deserialize-core-cache-hit",
+                );
+                let now = monotonic_nanos(&self.inner.clock_cpu);
+                tracing::debug!(
+                    target: "helios_component_host::program_host",
+                    phase = "deserialize-core-module",
+                    cache = "hit",
+                    cwasm_bytes = payload_len,
+                    elapsed_ms = elapsed_millis(started_at, now),
+                    "program core module deserialization cache hit"
+                );
+                return Ok(module);
+            }
+            CacheLookup::Miss(payload) => {
+                timeline.record_hit(&self.inner.clock_cpu, LaunchPhase::CacheLookup, false);
+                payload
+            }
+        };
 
         super::emit_program_stage_marker(write_serial, "program:deserialize-core-begin");
         // SAFETY: `payload` comes from bootfs, a signature-verified `cwasm`, or the in-kernel

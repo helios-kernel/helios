@@ -1440,7 +1440,7 @@ where
             &compile_authority,
             &context,
             &name,
-            &source,
+            source,
             None,
             &phases::Timeline::disabled(),
         )

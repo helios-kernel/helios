@@ -1993,7 +1993,7 @@ where
             compile,
             &exec_context,
             argv.program_name(),
-            &prepared.source,
+            prepared.source,
             None,
             trace.timeline(),
         )

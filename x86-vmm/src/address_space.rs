@@ -288,16 +288,16 @@ impl<M: Machine> X86UserAddressSpace<M> {
         Ok(leaf)
     }
 
-    /// The leaf entry for `virt`, or `None` when the walk runs into a
-    /// level that was never built.
+    /// The level-1 page table covering `virt`, walked from `p4`, or `None`
+    /// when any intermediate level above it was never built.
     ///
     /// Lock-free by construction: no table below the user window is ever
     /// freed while the address space lives, intermediate entries are
     /// published with `Release` stores, and raw `*mut AtomicU64` pointers
     /// avoid forming `&mut PageTable` over sibling slots.
-    fn leaf_entry(&self, virt: usize) -> Option<*mut AtomicU64> {
+    fn leaf_table_from_root(&self, p4: *mut PageTable, virt: usize) -> Option<*mut PageTable> {
         let page = Page::<Size4KiB>::containing_address(X86VirtAddr::new(virt as u64));
-        let mut table = self.level_4_table();
+        let mut table = p4;
         for index in [page.p4_index(), page.p3_index(), page.p2_index()] {
             let slot = usize::from(index);
             // SAFETY: `table` is a live 4 KiB-aligned page table of 512 8-byte
@@ -316,12 +316,55 @@ impl<M: Machine> X86UserAddressSpace<M> {
             );
             table = self.table_at((raw & ENTRY_ADDR_MASK) as usize);
         }
+        Some(table)
+    }
+
+    /// The leaf entry for `virt`, or `None` when the walk runs into a
+    /// level that was never built.
+    ///
+    /// Lock-free by construction: see [`Self::leaf_table_from_root`].
+    fn leaf_entry(&self, virt: usize) -> Option<*mut AtomicU64> {
+        let table = self.leaf_table_from_root(self.level_4_table(), virt)?;
+        let page = Page::<Size4KiB>::containing_address(X86VirtAddr::new(virt as u64));
         let leaf_slot = usize::from(page.p1_index());
         // SAFETY: `table` is the live level-1 page table of 512 entries for
         // this address and `leaf_slot < 512`; computing the element pointer
         // directly avoids forming `&mut PageTable` over sibling slots.
         let leaf = unsafe { table.cast::<AtomicU64>().add(leaf_slot) };
         Some(leaf)
+    }
+
+    /// Visits every leaf slot in `virt` whose level-1 table exists, walking
+    /// `CR3` once and descending to each level-1 table once per 2 MiB block.
+    fn for_each_leaf_in_range(&self, virt: VirtRange, mut visit: impl FnMut(usize, &AtomicU64)) {
+        if virt.byte_len == 0 {
+            return;
+        }
+        let p4 = self.level_4_table();
+        let mut cursor = virt.start.raw();
+        let end = cursor
+            .checked_add(virt.byte_len)
+            .unwrap_or_else(|| panic!("x86 user VA range {virt:?} overflows"));
+        while cursor < end {
+            let block_start = cursor & !(LEAF_TABLE_SPAN - 1);
+            let block_end = block_start.saturating_add(LEAF_TABLE_SPAN).min(end);
+            if let Some(leaf_table) = self.leaf_table_from_root(p4, cursor) {
+                let first_slot = (cursor - block_start) / PAGE;
+                let page_count = (block_end - cursor) / PAGE;
+                for offset in 0..page_count {
+                    let slot = first_slot + offset;
+                    // SAFETY: `leaf_table` is a live 4 KiB-aligned level-1 page
+                    // table of 512 8-byte entries, and `slot < 512` because
+                    // `block_end <= block_start + LEAF_TABLE_SPAN`.
+                    let entry_ptr = unsafe { leaf_table.cast::<AtomicU64>().add(slot) };
+                    // SAFETY: `entry_ptr` points to a live, 8-byte-aligned leaf
+                    // slot that is never freed while the address space lives.
+                    let entry = unsafe { &*entry_ptr };
+                    visit(cursor + offset * PAGE, entry);
+                }
+            }
+            cursor = block_end;
+        }
     }
 
     fn map_pages(&self, virt: VirtRange, flags: PageTableFlags) -> Result<(), AddressSpaceError> {
@@ -365,35 +408,27 @@ impl<M: Machine> X86UserAddressSpace<M> {
         Ok(())
     }
 
-    /// Unmaps every mapped page of `virt`, one shootdown for the whole
-    /// range, and frees the frames on the far side of it.
+    /// Unmaps every mapped page of `virt`, shooting down only the tight span
+    /// of retired leaves, and frees the frames on the far side of it.
     ///
     /// A frame must not be reusable while another processor can still
     /// translate to it, and a leaf's local invalidation reaches the
     /// calling processor only, so the frames wait for the acknowledgement
-    /// of the broadcast. Rather than holding them in a batch and
-    /// broadcasting once per batch — one IPI round per 128 pages, so a
-    /// linear memory's teardown was hundreds of rounds — the leaves
-    /// themselves hold them: the first pass retires each leaf (`PRESENT`
-    /// off, [`RETIRED`] on, frame kept), one broadcast covers the range,
-    /// and the second pass frees what the retired leaves name. Pages that
-    /// were never mapped (or whose swap leaves were already cleared) are
-    /// left alone, which is what the runtime's imprecise decommit of a
-    /// pooled slot and a demand-commit region nothing faulted on both
-    /// need.
+    /// of the broadcast. The leaves themselves hold the retired frames:
+    /// the first pass retires each present leaf (`PRESENT` off, [`RETIRED`]
+    /// on, frame kept) walking to each level-1 table once per 2 MiB block,
+    /// the shootdown covers only the span from the first retired page to the
+    /// last (skipping untouched leading and trailing pages of demand-commit
+    /// regions), and the second pass walks each level-1 table once per block
+    /// again to clear and free what the retired leaves name. Pages that were
+    /// never mapped (or whose swap leaves were already cleared) are left alone.
     fn unmap_range(&self, virt: VirtRange) {
-        let mut retired = 0;
-        for offset in (0..virt.byte_len).step_by(PAGE) {
-            let virt_addr = virt.start.raw() + offset;
-            let Some(entry_ptr) = self.leaf_entry(virt_addr) else {
-                continue;
-            };
-            // SAFETY: the pointer came from a completed walk of live
-            // tables, and the caller owns the range under `state`.
-            let entry = unsafe { &*entry_ptr };
+        let mut first_retired: Option<usize> = None;
+        let mut last_retired = 0usize;
+        self.for_each_leaf_in_range(virt, |virt_addr, entry| {
             let raw = entry.load(Ordering::Acquire);
             if raw == 0 {
-                continue;
+                return;
             }
             assert!(
                 raw & PageTableFlags::PRESENT.bits() != 0,
@@ -401,27 +436,25 @@ impl<M: Machine> X86UserAddressSpace<M> {
             );
             let retired_raw = (raw & !PageTableFlags::PRESENT.bits()) | RETIRED.bits();
             entry.store(retired_raw, Ordering::Release);
-            retired += 1;
-        }
-        if retired == 0 {
+            if first_retired.is_none() {
+                first_retired = Some(virt_addr);
+            }
+            last_retired = virt_addr;
+        });
+        let Some(first) = first_retired else {
             return;
-        }
-        self.invalidate_everywhere(virt);
-        for offset in (0..virt.byte_len).step_by(PAGE) {
-            let virt_addr = virt.start.raw() + offset;
-            let Some(entry_ptr) = self.leaf_entry(virt_addr) else {
-                continue;
-            };
-            // SAFETY: as above.
-            let entry = unsafe { &*entry_ptr };
+        };
+        let retired_range = VirtRange::new(VirtAddr::new(first), last_retired - first + PAGE);
+        self.invalidate_everywhere(retired_range);
+        self.for_each_leaf_in_range(retired_range, |_virt_addr, entry| {
             let raw = entry.load(Ordering::Acquire);
             if raw & RETIRED.bits() == 0 {
-                continue;
+                return;
             }
             let phys = (raw & ENTRY_ADDR_MASK) as usize;
             entry.store(0, Ordering::Release);
             self.machine.free_frame(phys);
-        }
+        });
     }
 
     fn protect_pages(
@@ -670,21 +703,22 @@ impl<M: Machine> X86UserAddressSpace<M> {
     /// this is the unmap [`Self::unmap_range`] must never be allowed to
     /// do to them. Pages with no leaf are left alone.
     fn drop_substituted_leaves(&self, virt: VirtRange) {
-        let mut dropped = false;
-        for offset in (0..virt.byte_len).step_by(PAGE) {
-            let Some(leaf) = self.leaf_entry(virt.start.raw() + offset) else {
-                continue;
-            };
-            // SAFETY: as in `unmap_range`: the caller owns the range
-            // under `state`.
-            let entry = unsafe { &*leaf };
+        let mut first_dropped: Option<usize> = None;
+        let mut last_dropped = 0usize;
+        self.for_each_leaf_in_range(virt, |virt_addr, entry| {
             if entry.load(Ordering::Acquire) != 0 {
                 entry.store(0, Ordering::Release);
-                dropped = true;
+                if first_dropped.is_none() {
+                    first_dropped = Some(virt_addr);
+                }
+                last_dropped = virt_addr;
             }
-        }
-        if dropped {
-            self.invalidate_everywhere(virt);
+        });
+        if let Some(first) = first_dropped {
+            self.invalidate_everywhere(VirtRange::new(
+                VirtAddr::new(first),
+                last_dropped - first + PAGE,
+            ));
         }
     }
 
