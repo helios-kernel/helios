@@ -204,6 +204,13 @@ helios_x86_interrupt_sci:
     push 0x3f
     jmp helios_x86_interrupt_common
 
+// Local-APIC spurious interrupt (Intel SDM Vol. 3A §10.9): the APIC does not
+// set an ISR bit for a spurious delivery, so the handler returns directly
+// without issuing an EOI.
+.global helios_x86_interrupt_spurious
+helios_x86_interrupt_spurious:
+    iretq
+
 helios_x86_exception_common:
     push rax
     push rcx

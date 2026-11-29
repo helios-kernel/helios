@@ -20,6 +20,7 @@ use helios_hal::audio::{
     SampleFormat, SampleFormats, SampleRate, SampleRates, StreamDirection, StreamId, StreamInfo,
     StreamList, XferStatus,
 };
+use helios_hal::io::IoError;
 use spin::Mutex;
 use triomphe::Arc;
 
@@ -632,6 +633,58 @@ fn an_underrun_reaches_the_player_as_feedback_and_nothing_is_substituted() {
         "an underrun is reported, never filled"
     );
     assert_eq!(service.snapshot()[0].xruns, 1);
+}
+
+/// A decode fault on one event (unknown code or wrong length) means the
+/// driver already reposted the slot, so the drain reports it and keeps
+/// delivering subsequent events. A ring/transport fault that did not
+/// repost its slot still stops the drain.
+#[test]
+fn undecodable_events_do_not_stop_the_event_drain_but_ring_faults_do() {
+    let (service, _inboxes) = service_of(&[playback_stream(0)]);
+    let mut audio = AudioOwnership::new();
+    audio
+        .claim(&service, 0, test_caps::audio())
+        .expect("the stream is free");
+    let claim = audio.claim_ref().expect("the claim was just taken");
+    let mut feedback = claim.feedback();
+
+    let device = ScriptedDevice::new(topology(&[playback_stream(0)])).with_events(alloc::vec![
+        Err(AudioError::UnexpectedResponse { code: 0x9999 }),
+        Err(AudioError::MalformedEvent {
+            expected: 8,
+            actual: 4,
+        }),
+        Ok(AudioEvent::Underrun(StreamId::new(0))),
+        Err(AudioError::Transport(IoError::DeviceFault)),
+        Ok(AudioEvent::Underrun(StreamId::new(0))),
+    ]);
+
+    block_on(async {
+        assert_eq!(
+            poll_once(pin!(drain_audio_events(&device, shared_of(&service)))).await,
+            Some(()),
+            "the drain stops on a ring fault instead of spinning"
+        );
+    });
+
+    let burst = block_on(core::future::poll_fn(|cx| feedback.poll_burst(cx)))
+        .expect("the stream is still publishing");
+    assert_eq!(
+        burst.as_slice(),
+        &[Feedback::Xrun],
+        "the valid underrun after the decode faults reached the player"
+    );
+    assert_eq!(
+        service.snapshot()[0].xruns,
+        1,
+        "only the underrun before the ring fault was counted"
+    );
+    assert_eq!(
+        device.events.lock().len(),
+        1,
+        "the event queued after the ring fault was never read"
+    );
 }
 
 /// The latency the device reports when it takes a period is what the
