@@ -526,22 +526,6 @@ struct ProgramComponent {
     _code: CodeRegistration,
 }
 
-struct ProgramSpawnRequest<Net: ComponentHostNetwork, StorageImpl: crate::Storage> {
-    argv: ProgramArgv,
-    env: Vec<(String, String)>,
-    authority: ProcessAuthority,
-    ipc_grants: crate::IpcEndpointGrants,
-    default_linux_image: Option<crate::DefaultLinuxImage<StorageImpl>>,
-    inherited_sockets: crate::InheritedSockets,
-    cwd: Option<String>,
-    filesystem: Option<Namespace<StorageImpl>>,
-    descriptors: DescriptorOrigin<Net>,
-    signal_state: WasixSignalState,
-    signal_dispositions: Vec<WasixSignalDisposition>,
-    #[cfg(feature = "linux")]
-    container: Option<LinuxContainerLaunch<StorageImpl>>,
-}
-
 /// Maximum `#!` interpreter indirections (`fs/binfmt_script.c` recursion cap).
 #[cfg(feature = "linux")]
 pub(super) const MAX_SHEBANG_DEPTH: usize = 4;
@@ -2348,8 +2332,8 @@ where
         launch: ProgramLaunch<Net, StorageImpl>,
     ) -> Result<ChildHandle, ProgramExecError> {
         super::emit_program_stage_marker(exec_context.write_serial, "program:spawn-begin");
-        let executable = self
-            .load_executable(
+        let executable = crate::exec::box_outlined(|| {
+            self.load_executable(
                 compile,
                 &exec_context,
                 launch.argv.program_name(),
@@ -2357,7 +2341,8 @@ where
                 hint,
                 &launch.timeline,
             )
-            .await?;
+        })
+        .await?;
         self.spawn_loaded(exec_context, executable, launch)
     }
 
@@ -2376,8 +2361,8 @@ where
         stdio: ChildStdio,
     ) -> Result<ChildHandle, ProgramExecError> {
         super::emit_program_stage_marker(exec_context.write_serial, "program:spawn-begin");
-        let executable = self
-            .load_executable(
+        let executable = crate::exec::box_outlined(|| {
+            self.load_executable(
                 compile,
                 &exec_context,
                 launch.argv.program_name(),
@@ -2385,7 +2370,8 @@ where
                 None,
                 &launch.timeline,
             )
-            .await?;
+        })
+        .await?;
         if matches!(executable, ProgramExecutable::Component(_)) {
             launch.descriptors = DescriptorOrigin::Fresh;
         }
@@ -2418,6 +2404,7 @@ where
         )
     }
 
+    #[inline(never)]
     fn spawn_loaded_with_output_mode(
         &self,
         exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
@@ -2490,21 +2477,6 @@ where
         }
         let env = env.into_process_env(instance_id);
         let signal_state = WasixSignalState::new();
-        let request = ProgramSpawnRequest {
-            argv,
-            env,
-            authority,
-            ipc_grants,
-            default_linux_image,
-            inherited_sockets,
-            cwd,
-            filesystem,
-            descriptors,
-            signal_state: signal_state.clone(),
-            signal_dispositions,
-            #[cfg(feature = "linux")]
-            container,
-        };
 
         let (exit_tx, exit_rx) = futures::channel::oneshot::channel();
         let runtime = self.inner.runtime.clone();
@@ -2522,36 +2494,40 @@ where
         );
         let run_spawner = spawner.clone();
         let progress = spawner.progress_counter();
+        let task = Box::new(ProgramExecTask {
+            exec_context,
+            argv,
+            env,
+            authority,
+            ipc_grants,
+            default_linux_image,
+            inherited_sockets,
+            cwd,
+            filesystem,
+            descriptors,
+            signal_state: signal_state.clone(),
+            signal_dispositions,
+            #[cfg(feature = "linux")]
+            container,
+            spawner: run_spawner,
+            progress,
+            executable,
+            engine,
+            runtime,
+            preview1_core_linker,
+            shared_memory_pool,
+            core_module_instance_pre_cache,
+            launched_instance,
+            output_mode,
+            timeline,
+        });
 
+        // Keep the future passed by value into `try_spawn_local_detached` tiny
+        // (`Box<ProgramExecTask>` + `oneshot::Sender` + pointer-sized
+        // `OutlinedFuture`) so spawning on a caller's fiber stack never builds
+        // `run_program_executable`'s state machine on that stack.
         let launched = spawner.try_spawn_local_detached(async move {
-            let result = run_program_executable(
-                exec_context,
-                request.argv,
-                request.env,
-                request.authority,
-                request.ipc_grants,
-                request.default_linux_image,
-                request.inherited_sockets,
-                request.cwd,
-                request.filesystem,
-                request.descriptors,
-                request.signal_state,
-                request.signal_dispositions,
-                #[cfg(feature = "linux")]
-                request.container,
-                run_spawner,
-                progress,
-                executable,
-                &engine,
-                &runtime,
-                preview1_core_linker,
-                shared_memory_pool,
-                core_module_instance_pre_cache,
-                launched_instance,
-                output_mode,
-                timeline,
-            )
-            .await;
+            let result = crate::exec::box_outlined(|| run_program_executable(task)).await;
             let _ = exit_tx.send(result);
         });
         if let Err(error) = launched {
@@ -2609,8 +2585,8 @@ where
         stdin: Vec<u8>,
         launch: ProgramLaunch<Net, StorageImpl>,
     ) -> Result<(ExecResult, Option<MemoryFs>), ProgramExecError> {
-        let executable = self
-            .load_executable(
+        let executable = crate::exec::box_outlined(|| {
+            self.load_executable(
                 compile,
                 &exec_context,
                 launch.argv.program_name(),
@@ -2618,9 +2594,12 @@ where
                 hint,
                 &launch.timeline,
             )
-            .await?;
-        self.exec_loaded_buffered(exec_context, executable, stdin, launch)
-            .await
+        })
+        .await?;
+        crate::exec::box_outlined(|| {
+            self.exec_loaded_buffered(exec_context, executable, stdin, launch)
+        })
+        .await
     }
 
     async fn exec_loaded_buffered(
@@ -2648,13 +2627,15 @@ where
             drop(writer);
         }
 
-        drain_child_output_bounded(
-            child,
-            max_output_bytes,
-            &runtime_state,
-            &instance_registry,
-            &cpu,
-        )
+        crate::exec::box_outlined(|| {
+            drain_child_output_bounded(
+                child,
+                max_output_bytes,
+                &runtime_state,
+                &instance_registry,
+                &cpu,
+            )
+        })
         .await
     }
 

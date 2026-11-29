@@ -940,11 +940,14 @@ where
         {
             return Ok(Err(error));
         }
-        let source =
-            match read_supervisor_program_source(accessor, &path, &caller_authority).await? {
-                Ok(source) => source,
-                Err(error) => return Ok(Err(error)),
-            };
+        let source = match crate::exec::box_outlined(|| {
+            read_supervisor_program_source(accessor, &path, &caller_authority)
+        })
+        .await?
+        {
+            Ok(source) => source,
+            Err(error) => return Ok(Err(error)),
+        };
         let launch = ProgramLaunch::new(
             ProgramArgv::launched(name, args),
             env,
@@ -957,9 +960,10 @@ where
         .with_default_linux_image(caller_default_linux_image)
         .with_inherited_sockets(inherited_sockets)
         .with_cwd(cwd);
-        let child = match service
-            .spawn(&compile_authority, context, source, None, launch)
-            .await
+        let child = match crate::exec::box_outlined(|| {
+            service.spawn(&compile_authority, context, source, None, launch)
+        })
+        .await
         {
             Ok(child) => child,
             Err(error) => return Ok(Err(map_exec_error(error))),
@@ -972,13 +976,15 @@ where
         accessor: &Accessor<U, Self>,
         request: rs_wit::ProviderRequest,
     ) -> wasmtime::Result<Result<Resource<ProviderHandle>, rs_wit::SupervisorError>> {
-        let prepared = match prepare_component_provider(accessor, request, true).await? {
-            Ok(prepared) => prepared,
-            Err(error) => return Ok(Err(error)),
-        };
-        let handle = match prepared
-            .service
-            .install_surface_provider(
+        let prepared =
+            match crate::exec::box_outlined(|| prepare_component_provider(accessor, request, true))
+                .await?
+            {
+                Ok(prepared) => prepared,
+                Err(error) => return Ok(Err(error)),
+            };
+        let handle = match crate::exec::box_outlined(|| {
+            prepared.service.install_surface_provider(
                 prepared.context,
                 prepared.name,
                 prepared.path,
@@ -988,7 +994,8 @@ where
                 prepared.ipc_grants,
                 prepared.precompiled,
             )
-            .await
+        })
+        .await
         {
             Ok(handle) => handle,
             Err(error) => return Ok(Err(error)),
@@ -1001,7 +1008,11 @@ where
         accessor: &Accessor<U, Self>,
         request: rs_wit::ProviderRequest,
     ) -> wasmtime::Result<Result<Resource<ProviderHandle>, rs_wit::SupervisorError>> {
-        let prepared = match prepare_component_provider(accessor, request, false).await? {
+        let prepared = match crate::exec::box_outlined(|| {
+            prepare_component_provider(accessor, request, false)
+        })
+        .await?
+        {
             Ok(prepared) => prepared,
             Err(error) => return Ok(Err(error)),
         };
@@ -1081,11 +1092,14 @@ where
                 "program service is unavailable on this machine",
             )));
         };
-        let source =
-            match read_supervisor_program_source(accessor, &path, &caller_authority).await? {
-                Ok(source) => source,
-                Err(error) => return Ok(Err(error)),
-            };
+        let source = match crate::exec::box_outlined(|| {
+            read_supervisor_program_source(accessor, &path, &caller_authority)
+        })
+        .await?
+        {
+            Ok(source) => source,
+            Err(error) => return Ok(Err(error)),
+        };
         let payload = match service.verify_compiler_provider_source(&source) {
             Ok(payload) => payload,
             Err(error) => return Ok(Err(map_exec_error(error))),
