@@ -89,6 +89,9 @@ where
     pub(super) authority: ProcessAuthority,
     pub(super) filesystem: Option<Namespace<StorageImpl>>,
     pub(super) descriptors: DescriptorOrigin<Net, VsockImpl>,
+    /// Pre-resolved stdio for a component replacement; `None` for core-module
+    /// and Linux replacements, which inherit the process's `output_mode`.
+    pub(super) output_mode: Option<OutputMode>,
     pub(super) signal_state: WasixSignalState,
     pub(super) signal_dispositions: Vec<WasixSignalDisposition>,
     /// The replacement launch's phase timeline — the calling task runs
@@ -480,6 +483,22 @@ where
     // run ends — on any exit — but only when the caller marked the
     // handle `for_task`.
     let task_trace = timeline.task_guard(exec_context.cpu.clone());
+    if let Some(reason) = launched_instance.pending_kill() {
+        let outcome = match reason {
+            crate::KillReason::Operator | crate::KillReason::RequesterGone => Ok(ChildExit {
+                instance_id: launched_instance.id(),
+                termination: helios_unix::ChildTermination::Killed,
+                filesystem: None,
+            }),
+            crate::KillReason::OutOfMemory
+            | crate::KillReason::SupervisorRestart
+            | crate::KillReason::StoreFailed => Err(map_program_runtime_error(
+                wasmtime::Error::from(crate::InstanceKilled { reason }),
+            )),
+        };
+        task_trace.finish(&outcome);
+        return outcome;
+    }
     // Box and outline each execution branch so fat LTO neither embeds the
     // branch state machines in `run_program_executable`'s future nor merges
     // their construction temporaries and poll frames onto one stack.
@@ -488,13 +507,7 @@ where
         // WASIX parent hands down becomes its stdio, and is dropped here
         // so that no pipe end it held outlives the launch.
         ProgramExecutable::Component(compiled) => {
-            let stdio = match descriptors {
-                DescriptorOrigin::Fresh => Ok(output_mode),
-                DescriptorOrigin::NewProcess(table) | DescriptorOrigin::SameProcess(table) => {
-                    table.component_output_mode(&output_mode)
-                }
-            };
-            match stdio {
+            match descriptors.resolve_component_output_mode(output_mode) {
                 Ok(output_mode) => {
                     crate::exec::box_outlined(|| {
                         run_program_component(
@@ -519,10 +532,7 @@ where
                     })
                     .await
                 }
-                Err(refusal) => Err(ProgramExecError {
-                    kind: ProgramExecErrorKind::Unavailable,
-                    detail: ProgramExecErrorDetail::ComponentStdioUnbindable(refusal),
-                }),
+                Err(error) => Err(error),
             }
         }
         ProgramExecutable::CoreModule(compiled) => {
@@ -1448,7 +1458,9 @@ where
                 shared_memory_pool,
                 core_module_instance_pre_cache,
                 launched_instance: replacement_state.instance,
-                output_mode: replacement_state.output_mode,
+                output_mode: replacement
+                    .output_mode
+                    .unwrap_or(replacement_state.output_mode),
                 timeline: replacement.timeline,
             });
             crate::exec::box_outlined(|| run_program_executable(task)).await
@@ -2408,6 +2420,7 @@ where
         detail: ProgramExecErrorDetail::ChildExitAlreadyConsumed,
     })?;
     store.data_mut().insert_child(pid, child_signal_state, exit);
+    child.detach();
     Ok(pid)
 }
 

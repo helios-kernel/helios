@@ -25,6 +25,7 @@ use helios_hal::cpu::{
     Aarch64SnapshotContext, BspSnapshotContext, BspSuspendSlot, ControlFlowIntegrity, Cpu,
     GUEST_STACK_LIMIT_OFFSET, HardwarePerfCounters, Instant, ProcessorId, ResumeHandoff,
     ResumeHandoffWire, SnapshotPoint, SnapshotUnsupported, Timebase, TimerInterrupt,
+    current_processor,
 };
 use helios_hal::critical_section::ProcessorIdentity;
 use helios_hal::entropy::{EntropyQuality, EntropyUnavailable};
@@ -786,8 +787,14 @@ impl platform::NumaConsumer for PrimeBootstrapAllocator<'_> {
             }
         });
         // Limine hands control to the bootstrap processor, which the
-        // processor table lists first.
-        helios_kernel::prime_bootstrap_allocator(memory_regions, numa, ProcessorId::new(0))
+        // processor table lists first, and `aarch64_kernel_main` seeded
+        // `tpidr_el1` with logical id 0 before anything could allocate.
+        assert_eq!(
+            current_processor(),
+            ProcessorId::new(0),
+            "AArch64 bootstrap processor identity must be seeded before priming the allocator"
+        );
+        helios_kernel::prime_bootstrap_allocator(memory_regions, numa)
     }
 }
 
@@ -813,14 +820,12 @@ impl helios_hal::critical_section::InterruptOps for Aarch64InterruptOps {
     }
 
     fn current_identity() -> ProcessorIdentity {
-        match NonZeroUsize::new(read_processor_runtime()) {
-            Some(runtime) => ProcessorIdentity::from_raw(runtime),
-            // A processor takes critical sections from its first instruction,
-            // well before it writes `tpidr_el1`, and several secondaries run
-            // that prologue concurrently. `MPIDR_EL1` is unique and readable
-            // throughout, so it stands in until the runtime address exists;
-            // one shared value would make a second processor's acquire look
-            // like the first processor's nested re-acquire.
+        match NonZeroUsize::new(read_tpidr_el1()) {
+            Some(word) => ProcessorIdentity::from_raw(word),
+            // A secondary processor runs `prepare_current_processor` before
+            // it resolves its slot and writes `tpidr_el1`. `MPIDR_EL1` is
+            // unique and readable throughout, so it stands in until
+            // `tpidr_el1` is seeded.
             None => ProcessorIdentity::bootstrapping(read_mpidr_affinity()),
         }
     }
@@ -852,6 +857,10 @@ unsafe impl critical_section::Impl for Aarch64CriticalSection {
 
 #[unsafe(no_mangle)]
 extern "C" fn aarch64_kernel_main() -> ! {
+    // Seed `tpidr_el1` with the bootstrap processor's bootstrapping identity
+    // before anything else runs, so `helios_current_processor` answers from
+    // the allocator's first call onwards (before `ProcessorRuntime` exists).
+    write_processor_identity(ProcessorIdentity::bootstrapping(0));
     assert!(
         BASE_REVISION.is_supported() || BASE_REVISION.actual_revision() == Some(6),
         "Limine bootloader does not support the required base protocol revision"
@@ -1410,12 +1419,24 @@ pub struct Aarch64Cpu {
 
 /// The processor identity `hal` publishes as a linkage contract.
 ///
-/// `tpidr_el1` carries this processor's runtime from the boot path
-/// onwards, so this answers wherever the kernel runs, including paths
-/// that hold no state.
+/// `tpidr_el1` carries this processor's bootstrapping identity from the boot
+/// path onwards, and its runtime address once `activate_processor_runtime`
+/// installs it, so this answers wherever the kernel runs, including paths
+/// that hold no state before the heap exists.
 #[unsafe(no_mangle)]
 extern "Rust" fn helios_current_processor() -> ProcessorId {
-    current_processor_runtime().logical_id()
+    match installed_processor_runtime() {
+        Some(runtime) => runtime.logical_id(),
+        None => {
+            let logical_id = read_processor_identity()
+                .hardware_id()
+                .expect("AArch64 processor identity without a runtime must carry a logical id");
+            ProcessorId::new(
+                u16::try_from(logical_id)
+                    .expect("AArch64 bootstrapping logical id does not fit ProcessorId"),
+            )
+        }
+    }
 }
 
 /// The GIC CPU interface's priority mask raised so that only the wake
@@ -1783,13 +1804,8 @@ impl ProcessorRuntime {
 }
 
 fn activate_processor_runtime(runtime: &'static ProcessorRuntime) {
-    let ptr = runtime as *const _ as usize;
     let exception_stack_top = runtime.exception_stack.range().end;
-    // SAFETY: `runtime` is `&'static ProcessorRuntime`, so storing its address
-    // in `TPIDR_EL1` publishes a valid per-processor runtime pointer for this PE.
-    unsafe {
-        asm!("msr tpidr_el1, {ptr}", ptr = in(reg) ptr, options(nomem, nostack, preserves_flags));
-    }
+    write_processor_identity(ProcessorIdentity::installed(runtime));
     // The kernel never leaves EL1 and always runs on SP_EL1, so
     // SP_EL0 is free to hold the stack the IRQ entry switches to.
     // SAFETY: `exception_stack_top` is the 16-byte aligned top of this
@@ -1915,6 +1931,9 @@ unsafe extern "C" fn aarch64_secondary_entry(mp_info: &MpInfo) -> ! {
         // Limine enters secondaries through an indirect branch after the
         // bootstrap processor has marked kernel text guarded (`GP=1`).
         "hint #38",
+        // Clear any stale firmware value before `install_exception_vectors`
+        // checks whether this PE has installed a runtime yet.
+        "msr tpidr_el1, xzr",
         "mov x9, sp",
         "msr spsel, #1",
         "mov sp, x9",
@@ -1935,6 +1954,17 @@ unsafe extern "C" fn aarch64_secondary_main(mp_info: &MpInfo) -> ! {
     // every secondary processor.
     let state = unsafe { &*state };
     let slot = state.processor_slot_by_mpidr(mp_info.mpidr);
+    // Seed `tpidr_el1` with this secondary's logical id before anything can
+    // allocate or ask `helios_current_processor`, and before `started` is
+    // published by `activate_processor_runtime`.
+    write_processor_identity(ProcessorIdentity::bootstrapping(usize::from(
+        slot.runtime.logical_id,
+    )));
+    assert_eq!(
+        current_processor(),
+        slot.runtime.logical_id(),
+        "AArch64 secondary processor identity must be seeded before its first allocation"
+    );
     // Guest code is compiled once for the ISA level the bootstrap processor
     // satisfies and runs on any processor, so every processor must answer
     // every level feature the same way.
@@ -2062,7 +2092,7 @@ fn install_exception_vectors() {
     // per-processor one. A processor that faults before activation is
     // on a fatal path anyway, and sharing one stack there is what the
     // previous entry did too.
-    if read_processor_runtime() == 0 {
+    if installed_processor_runtime().is_none() {
         let boot_stack_top = &raw const __helios_aarch64_boot_exception_stack_top as usize;
         // SAFETY: `boot_stack_top` is the 16-byte aligned top of the static
         // boot exception stack, and EL1 runs on `SP_EL1`.
@@ -2462,13 +2492,34 @@ fn read_mpidr_affinity() -> usize {
     usize::try_from(affinity).expect("AArch64 MPIDR affinity does not fit usize")
 }
 
-fn read_processor_runtime() -> usize {
-    let ptr: usize;
+fn read_tpidr_el1() -> usize {
+    let word: usize;
     // SAFETY: reading `TPIDR_EL1` at EL1 has no side effects.
     unsafe {
-        asm!("mrs {ptr}, tpidr_el1", ptr = out(reg) ptr, options(nomem, nostack, preserves_flags));
+        asm!("mrs {word}, tpidr_el1", word = out(reg) word, options(nomem, nostack, preserves_flags));
     }
-    ptr
+    word
+}
+
+/// The identity this processor carries in `tpidr_el1`: its bootstrapping form
+/// until [`activate_processor_runtime`] replaces it with the runtime address.
+fn read_processor_identity() -> ProcessorIdentity {
+    let word = NonZeroUsize::new(read_tpidr_el1())
+        .expect("tpidr_el1 was read before the AArch64 boot path seeded a processor identity");
+    ProcessorIdentity::from_raw(word)
+}
+
+fn write_processor_identity(identity: ProcessorIdentity) {
+    // SAFETY: `TPIDR_EL1` is reserved by this kernel for the current PE's
+    // `ProcessorIdentity` word (either a tagged logical id during bring-up or
+    // the `&'static ProcessorRuntime` address once installed).
+    unsafe {
+        asm!(
+            "msr tpidr_el1, {word}",
+            word = in(reg) identity.raw(),
+            options(nomem, nostack, preserves_flags)
+        );
+    }
 }
 
 fn current_processor_runtime() -> &'static ProcessorRuntime {
@@ -2477,12 +2528,13 @@ fn current_processor_runtime() -> &'static ProcessorRuntime {
 }
 
 /// This processor's runtime, or `None` before `activate_processor_runtime`
-/// has published it in `tpidr_el1`.
+/// has published its address in `tpidr_el1`.
 fn installed_processor_runtime() -> Option<&'static ProcessorRuntime> {
-    let ptr = read_processor_runtime() as *const ProcessorRuntime;
-    // SAFETY: only `activate_processor_runtime` writes `tpidr_el1`, from a
-    // `&'static ProcessorRuntime`.
-    unsafe { ptr.as_ref() }
+    let word = NonZeroUsize::new(read_tpidr_el1())?;
+    let address = ProcessorIdentity::from_raw(word).runtime_address()?;
+    // SAFETY: only `activate_processor_runtime` writes an aligned runtime
+    // address (low bit clear) into `tpidr_el1`, from a `&'static ProcessorRuntime`.
+    Some(unsafe { &*(address.get() as *const ProcessorRuntime) })
 }
 
 fn detect_aarch64_native_feature(feature: &str) -> Option<bool> {
@@ -3528,17 +3580,10 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 #[cfg(target_os = "none")]
 #[unsafe(no_mangle)]
 extern "C" fn wasmtime_tls_get(slot: usize) -> *mut u8 {
-    let runtime = read_processor_runtime();
-    if runtime == 0 {
+    let Some(runtime) = installed_processor_runtime() else {
         return core::ptr::null_mut();
-    }
-    // SAFETY: `runtime` is nonzero and `tpidr_el1` is only written by
-    // `activate_processor_runtime` with a `&'static ProcessorRuntime`.
-    unsafe {
-        (*(runtime as *const ProcessorRuntime))
-            .wasmtime_tls
-            .get(slot)
-    }
+    };
+    runtime.wasmtime_tls.get(slot)
 }
 
 #[cfg(target_os = "none")]

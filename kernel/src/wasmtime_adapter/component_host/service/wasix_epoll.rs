@@ -444,9 +444,9 @@ where
                 read: stdin_rx.read_generation(),
                 write: 0,
             },
-            crate::ComponentInputRoute::Serial | crate::ComponentInputRoute::Closed => {
-                helios_unix::ReadinessEpoch::default()
-            }
+            crate::ComponentInputRoute::Serial
+            | crate::ComponentInputRoute::Closed
+            | crate::ComponentInputRoute::File(_) => helios_unix::ReadinessEpoch::default(),
         };
     }
     descriptor.readiness_epoch()

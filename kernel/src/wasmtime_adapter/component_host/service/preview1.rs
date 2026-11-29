@@ -570,6 +570,14 @@ where
                 bytes,
             )),
             crate::ComponentOutputSink::Child(writer) => RoutedOutput::Child(writer.clone()),
+            crate::ComponentOutputSink::File(_) => {
+                debug_assert!(
+                    false,
+                    "preview1 processes hold files in their descriptor table, not output_mode"
+                );
+                tracing::error!("preview1 write_output_bytes reached a file-backed output sink");
+                RoutedOutput::Local(0)
+            }
         }
     }
 
@@ -666,6 +674,14 @@ where
                 wait.await;
             },
             crate::ComponentInputRoute::Closed => Bytes::new(),
+            crate::ComponentInputRoute::File(_) => {
+                debug_assert!(
+                    false,
+                    "preview1 processes hold files in their descriptor table, not output_mode"
+                );
+                tracing::error!("preview1 read_stdin reached a file-backed input route");
+                Bytes::new()
+            }
             crate::ComponentInputRoute::Child(stdin_rx) => stdin_rx
                 .read_limit(max_bytes as usize)
                 .await
@@ -700,6 +716,14 @@ where
         let channel_readable = match self.output_mode.stdin_route() {
             crate::ComponentInputRoute::Serial => None,
             crate::ComponentInputRoute::Closed => return P1Readiness::Hangup,
+            crate::ComponentInputRoute::File(_) => {
+                debug_assert!(
+                    false,
+                    "preview1 processes hold files in their descriptor table, not output_mode"
+                );
+                tracing::error!("preview1 probe_stdin reached a file-backed input route");
+                return P1Readiness::Hangup;
+            }
             crate::ComponentInputRoute::Child(stdin_rx) => Some(stdin_rx.is_readable()),
         };
         if let Some(readable) = channel_readable {

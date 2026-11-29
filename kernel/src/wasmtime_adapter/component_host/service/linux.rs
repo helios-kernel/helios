@@ -2047,6 +2047,14 @@ where
                 crate::yield_now().await;
             },
             crate::ComponentOutputSink::Child(writer) => writer.clone(),
+            crate::ComponentOutputSink::File(_) => {
+                debug_assert!(
+                    false,
+                    "Linux processes hold files in their descriptor table, not output_mode"
+                );
+                tracing::error!("Linux write reached a file-backed output sink");
+                return Err(WriteError::Io);
+            }
         };
         match writer.write(Bytes::copy_from_slice(bytes)).await {
             Ok(()) => Ok(bytes.len()),
@@ -2089,6 +2097,14 @@ where
                     TryWrite::Full(_) => Err(WriteError::WouldBlock),
                 }
             }
+            crate::ComponentOutputSink::File(_) => {
+                debug_assert!(
+                    false,
+                    "Linux processes hold files in their descriptor table, not output_mode"
+                );
+                tracing::error!("Linux try_write reached a file-backed output sink");
+                Err(WriteError::Io)
+            }
         }
     }
 
@@ -2105,6 +2121,14 @@ where
                 wait.await;
             },
             crate::ComponentInputRoute::Closed => Bytes::new(),
+            crate::ComponentInputRoute::File(_) => {
+                debug_assert!(
+                    false,
+                    "Linux processes hold files in their descriptor table, not output_mode"
+                );
+                tracing::error!("Linux read_input reached a file-backed input route");
+                Bytes::new()
+            }
             crate::ComponentInputRoute::Child(stdin_rx) => {
                 stdin_rx.read_limit(limit).await.unwrap_or_default()
             }
@@ -2121,6 +2145,14 @@ where
                 None => StdinTryRead::WouldBlock,
             },
             crate::ComponentInputRoute::Closed => StdinTryRead::Eof,
+            crate::ComponentInputRoute::File(_) => {
+                debug_assert!(
+                    false,
+                    "Linux processes hold files in their descriptor table, not output_mode"
+                );
+                tracing::error!("Linux try_read_input reached a file-backed input route");
+                StdinTryRead::Eof
+            }
             crate::ComponentInputRoute::Child(stdin_rx) => match stdin_rx.try_read_limit(limit) {
                 TryRead::Ready(bytes) => StdinTryRead::Ready(bytes),
                 TryRead::Eof => StdinTryRead::Eof,
@@ -2142,6 +2174,14 @@ where
                 }
             }
             crate::ComponentInputRoute::Closed => READY_IN | READY_HUP,
+            crate::ComponentInputRoute::File(_) => {
+                debug_assert!(
+                    false,
+                    "Linux processes hold files in their descriptor table, not output_mode"
+                );
+                tracing::error!("Linux stdin_ready_mask reached a file-backed input route");
+                READY_ERR
+            }
             crate::ComponentInputRoute::Child(stdin_rx) => {
                 (if stdin_rx.has_buffered_data() {
                     READY_IN
@@ -2166,7 +2206,7 @@ where
                 }
                 wait.await;
             },
-            crate::ComponentInputRoute::Closed => {}
+            crate::ComponentInputRoute::Closed | crate::ComponentInputRoute::File(_) => {}
             crate::ComponentInputRoute::Child(stdin_rx) => {
                 let mut wait = stdin_rx.wait_state();
                 core::future::poll_fn(|cx| stdin_rx.poll_readable(cx, &mut wait)).await;
@@ -2198,6 +2238,14 @@ where
                 } else {
                     0
                 }
+            }
+            crate::ComponentOutputSink::File(_) => {
+                debug_assert!(
+                    false,
+                    "Linux processes hold files in their descriptor table, not output_mode"
+                );
+                tracing::error!("Linux stdout_ready_mask reached a file-backed output sink");
+                READY_ERR
             }
         }
     }
@@ -5558,6 +5606,13 @@ where
                     )
                     .await
                     .map_err(|error| map_program_error_to_exec(&error))?;
+                if matches!(executable, ProgramExecutable::Component(_)) {
+                    let surviving = Preview1DescriptorTable::from_slots(descriptors.lock().clone())
+                        .clone_for_exec();
+                    DescriptorOrigin::SameProcess(surviving)
+                        .resolve_component_output_mode(shared.output_mode.clone())
+                        .map_err(|error| map_program_error_to_exec(&error))?;
+                }
                 let parsed_env: Vec<(String, String)> = envp
                     .into_iter()
                     .filter_map(|entry| {

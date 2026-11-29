@@ -704,7 +704,10 @@ macro_rules! impl_program_bindings {
                 mut access: Access<'_, U, Self>,
                 child: wasmtime::component::Resource<ChildHandle>,
             ) -> wasmtime::Result<()> {
-                let _ = access.get().table.delete(child)?;
+                let mut handle = access.get().table.delete(child)?;
+                let now = access.get().now_nanos();
+                let caller_id = access.get().instance().id();
+                handle.terminate_if_unwaited(Some(caller_id), now);
                 Ok(())
             }
 
@@ -775,7 +778,13 @@ macro_rules! impl_program_bindings {
                         detail: "wait was already consumed for this child".to_owned(),
                     }));
                 };
-                match wait_future.await {
+                let waited = wait_future.await;
+                let _ = accessor.with(|mut access| {
+                    if let Ok(handle) = access.get().table.get_mut(&child) {
+                        handle.mark_exited();
+                    }
+                });
+                match waited {
                     Ok(result) => match result {
                         Ok(exit) => {
                             let termination = match exit.termination {
@@ -832,7 +841,7 @@ macro_rules! impl_program_bindings {
             fn stdin(
                 mut access: Access<'_, U, Self>,
                 child: wasmtime::component::Resource<ChildHandle>,
-                data: StreamReader<u8>,
+                mut data: StreamReader<u8>,
             ) -> wasmtime::Result<FutureReader<core::result::Result<(), ()>>> {
                 use futures::channel::oneshot;
                 let handle = access
@@ -842,8 +851,9 @@ macro_rules! impl_program_bindings {
                     .map_err(wasmtime::Error::from)?;
                 let writer = handle.take_stdin();
                 let Some(writer) = writer else {
+                    data.close(&mut access)?;
                     return FutureReader::new(&mut access, async move {
-                        Ok::<_, wasmtime::Error>(Ok::<(), ()>(()))
+                        Ok::<_, wasmtime::Error>(Err::<(), ()>(()))
                     });
                 };
                 let (tx, rx) = oneshot::channel();
@@ -854,7 +864,7 @@ macro_rules! impl_program_bindings {
                 FutureReader::new(&mut access, async move {
                     match rx.await {
                         Ok(result) => Ok::<_, wasmtime::Error>(result),
-                        Err(_) => Ok::<_, wasmtime::Error>(Ok::<(), ()>(())),
+                        Err(_) => Ok::<_, wasmtime::Error>(Err::<(), ()>(())),
                     }
                 })
             }

@@ -47,6 +47,8 @@ pub use retire::{
     SocketRetirementSender, StoreSocketRetirement, retire_queued_handles,
     retire_queued_handles_with_vsock,
 };
+#[cfg(feature = "unix")]
+pub use runtime::ComponentFileOutput;
 pub use runtime::{
     COMPONENT_ASYNC_STACK_SIZE, ComponentInputRoute, ComponentOutputMode, ComponentOutputRoute,
     ComponentOutputSink, ComponentOutputStreamKind, ComponentRuntimeState, ComponentStoreData,

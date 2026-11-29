@@ -2036,6 +2036,20 @@ where
         .await
         .map_err(wasmtime::Error::new)
         .inspect_err(|error| launch_exit_error(trace, error))?;
+    // Resolve and validate a component's standard streams before unwinding
+    // into the replacement image so an unbindable descriptor fails `proc_exec3`
+    // directly with an errno instead of terminating the child after exec.
+    let (descriptors, output_mode) = if matches!(executable, ProgramExecutable::Component(_)) {
+        let inherited = caller.data().output_mode.clone();
+        let resolved = DescriptorOrigin::SameProcess(descriptors)
+            .resolve_component_output_mode(inherited)
+            .map_err(wasmtime::Error::new)
+            .inspect_err(|error| launch_exit_error(trace, error))?;
+        (DescriptorOrigin::Fresh, Some(resolved))
+    } else {
+        // Exec keeps the process, so it keeps the process's limit.
+        (DescriptorOrigin::SameProcess(descriptors), None)
+    };
     // The reply of an exec is the replacement itself: the call returns
     // by unwinding the calling instance into the new program, which
     // then owns the timeline's emit at its completion.
@@ -2049,8 +2063,8 @@ where
             executable,
             authority,
             filesystem,
-            // Exec keeps the process, so it keeps the process's limit.
-            descriptors: DescriptorOrigin::SameProcess(descriptors),
+            descriptors,
+            output_mode,
             signal_state,
             signal_dispositions,
             timeline: trace.timeline().for_task(),
@@ -3782,6 +3796,7 @@ where
     caller
         .data_mut()
         .insert_child(pid, child.signal_state(), exit);
+    child.detach();
     trace.set_instance(child.instance_id);
     trace.record(LaunchPhase::Reply);
     Ok(WasixSpawnResult {

@@ -73,7 +73,6 @@ use core::task::{Context, Poll};
 
 use crate::{
     ComponentOutputMode, ComponentOutputRoute, ComponentOutputStreamKind, FsDescriptorFlags,
-    ObjectIdentity,
 };
 use bytes::Bytes;
 use futures::channel::oneshot;
@@ -209,7 +208,8 @@ pub(crate) fn output_is_terminal(
                 ComponentOutputRoute::Serial => true,
                 ComponentOutputRoute::Trace
                 | ComponentOutputRoute::Child(_)
-                | ComponentOutputRoute::Discard => false,
+                | ComponentOutputRoute::Discard
+                | ComponentOutputRoute::File(_) => false,
             }
         }
     }
