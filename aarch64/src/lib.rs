@@ -2134,6 +2134,11 @@ fn install_exception_vectors() {
 /// Instruction- and data-abort fault status codes for an access-flag
 /// fault at translation levels 1 through 3.
 const ACCESS_FLAG_FAULT_STATUS: core::ops::RangeInclusive<usize> = 0b001001..=0b001011;
+/// Data-abort fault status codes for a permission fault at levels 0 through 3
+/// (ARMv8-A DDI 0487, ESR_EL1 ISS DFSC).
+const PERMISSION_FAULT_STATUS: core::ops::RangeInclusive<usize> = 0b001100..=0b001111;
+/// ESR_EL1 ISS bit 6 (WnR): set on a data abort caused by a write.
+const ESR_DATA_ABORT_WNR: usize = 1 << 6;
 
 #[unsafe(no_mangle)]
 extern "C" fn aarch64_handle_sync_exception(
@@ -2234,6 +2239,27 @@ extern "C" fn aarch64_handle_sync_exception(
         {
             return;
         }
+        if cause == KernelExceptionCause::DataFault
+            && PERMISSION_FAULT_STATUS.contains(&(esr_el1 & 0x3f))
+            && esr_el1 & ESR_DATA_ABORT_WNR != 0
+        {
+            match vmm::classify_write_fault(faulting_address) {
+                helios_kernel::WriteFaultAction::StaleTlb => {
+                    vmm::invalidate_local_page(faulting_address);
+                    return;
+                }
+                helios_kernel::WriteFaultAction::CopyOnWrite => {
+                    // SAFETY: `frame` is the complete frame the entry above
+                    // wrote, and `enter_fault_trampoline` copies it onto the
+                    // faulting stack and rewrites it to run `cow_fault_trampoline`.
+                    unsafe {
+                        enter_fault_trampoline(frame, faulting_address, cow_fault_trampoline);
+                    }
+                    return;
+                }
+                helios_kernel::WriteFaultAction::Unhandled => {}
+            }
+        }
         match helios_kernel::classify_user_page_fault(helios_hal::vmm::VirtAddr::new(
             faulting_address,
         )) {
@@ -2243,9 +2269,9 @@ extern "C" fn aarch64_handle_sync_exception(
             // which can block the fiber the way a host call does.
             helios_kernel::UserPageFault::Swapped => {
                 // SAFETY: `frame` is the frame the entry above wrote, and
-                // `enter_swap_fault_trampoline` only rewrites fields in it.
+                // `enter_fault_trampoline` only rewrites fields in it.
                 unsafe {
-                    enter_swap_fault_trampoline(frame, faulting_address);
+                    enter_fault_trampoline(frame, faulting_address, swap_fault_trampoline);
                 }
                 return;
             }
@@ -2293,7 +2319,11 @@ extern "C" fn aarch64_handle_sync_exception(
 /// `frame` must be the frame the synchronous-exception entry wrote, and
 /// the SP it recorded must be a live stack with a frame's worth of room
 /// below it.
-unsafe fn enter_swap_fault_trampoline(frame: *mut SyncTrapFrame, faulting_address: usize) {
+unsafe fn enter_fault_trampoline(
+    frame: *mut SyncTrapFrame,
+    faulting_address: usize,
+    trampoline: extern "C" fn(*mut SyncTrapFrame, usize) -> !,
+) {
     // SAFETY: caller guarantees `frame` is the complete frame written by the
     // synchronous-exception entry and exclusively accessible here.
     let frame_ref = unsafe { &mut *frame };
@@ -2315,12 +2345,40 @@ unsafe fn enter_swap_fault_trampoline(frame: *mut SyncTrapFrame, faulting_addres
     }
     frame_ref.x[0] = landing as u64;
     frame_ref.x[1] = faulting_address as u64;
-    frame_ref.elr = swap_fault_trampoline as *const () as usize as u64;
+    frame_ref.elr = trampoline as *const () as usize as u64;
     // The interrupted frame copied to `landing` preserves the original
     // BTYPE for `__helios_aarch64_swap_fault_resume`; clear it for the
     // `eret` into the trampoline itself.
     frame_ref.spsr &= !SPSR_BTYPE_MASK;
     frame_ref.sp = landing as u64;
+}
+
+/// Resolves a copy-on-write write fault from the faulting context's own stack.
+extern "C" fn cow_fault_trampoline(frame: *mut SyncTrapFrame, faulting_address: usize) -> ! {
+    match vmm::resolve_cow_fault(faulting_address) {
+        Ok(true) => {
+            // SAFETY: `frame` is the copy `enter_fault_trampoline` put one
+            // frame below this stack's interrupted SP, and this code is
+            // running on that stack.
+            unsafe { __helios_aarch64_swap_fault_resume(frame) }
+        }
+        Ok(false) | Err(_) => {
+            // SAFETY: the frame is intact; only its saved registers are read.
+            let saved = unsafe { &*frame };
+            let exception = KernelException {
+                cause: KernelExceptionCause::DataFault,
+                instruction_pointer: saved.elr as usize,
+                frame_pointer: saved.x[29] as usize,
+                faulting_address: Some(faulting_address),
+            };
+            let _ = helios_kernel::dispatch_native_trap(exception);
+            panic!(
+                "unresolvable AArch64 copy-on-write fault at {faulting_address:#x} \
+                 elr={:#x} that the runtime did not claim either",
+                saved.elr
+            );
+        }
+    }
 }
 
 /// Resolves a swapped-out page from the faulting context's own stack.

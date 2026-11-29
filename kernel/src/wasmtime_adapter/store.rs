@@ -14,8 +14,8 @@ use crate::process::ComponentHandleLimitSetting;
 use crate::wasmtime_adapter::component_host::{HostRuntimeState, StoreData, deliver_kill};
 use crate::{
     ComponentHostNetwork, InstanceRegistry, KernelHeapHeadroom, MemoryPool, OomKillOutcome,
-    ProgramOutOfMemory, RegisteredInstance, StackReserveError, Storage, UserResidency,
-    allow_instance_resource_growth, heap_stats, monotonic_nanos, user_heap_stats,
+    ProgramOutOfMemory, RegisteredInstance, StackReserveError, Storage, UserResidency, heap_stats,
+    monotonic_nanos, user_heap_stats,
 };
 
 /// What the runtime's stack-reserve callback answers for the kernel's
@@ -87,14 +87,15 @@ where
         desired: usize,
         maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
-        if maximum.is_some_and(|maximum| desired > maximum) {
-            return Err(ProgramOutOfMemory {
-                requested_bytes: desired,
-                available_bytes: 0,
-                pool_bytes: 0,
-                reserved_bytes: 0,
-            }
-            .into());
+        self.clear_pending_memory_growth();
+
+        // Exceeding the guest's declared maximum or the engine's static
+        // linear-memory reservation must make `memory.grow` return `-1` per
+        // the WebAssembly spec, never trap or invoke the OOM killer.
+        if maximum.is_some_and(|maximum| desired > maximum)
+            || (desired as u64) > helios_artifact::CWASM_MEMORY_RESERVATION
+        {
+            return Ok(false);
         }
 
         let growth = desired.saturating_sub(current);
@@ -103,15 +104,28 @@ where
             return Err(error);
         }
 
-        Ok(allow_instance_resource_growth(
-            self.instance(),
-            desired,
-            maximum,
-        ))
+        let delta = u64::try_from(growth).expect("memory growth delta exceeds u64");
+        self.record_admitted_memory_growth(delta);
+        Ok(true)
     }
 
     fn memory_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
-        Err(error)
+        // Wasmtime invokes `memory_grow_failed` both when `allow_growth_to`
+        // rejects a size before calling `memory_growing` (leaving any prior
+        // successful grow's `pending_memory_growth` untouched) and when the
+        // backing grow fails after `memory_growing` already admitted `delta`.
+        // Only the latter should roll back our accumulated accounting.
+        let is_precheck_type_limit =
+            alloc::format!("{error:#}").contains("memory growth exceeds memory type's limits");
+        if !is_precheck_type_limit {
+            self.rollback_pending_memory_growth();
+        }
+        tracing::debug!(
+            target: "helios_kernel::wasmtime",
+            ?error,
+            "linear memory growth failed; returning -1 to guest"
+        );
+        Ok(())
     }
 
     fn table_growing(
@@ -153,6 +167,25 @@ where
     /// error to its caller.
     fn try_satisfy_or_kill(&self, desired: usize, growth: usize) -> Option<wasmtime::Error> {
         let user_heap = user_heap_stats();
+        let heap = heap_stats();
+        let headroom = KernelHeapHeadroom::of(heap, user_heap.available_bytes());
+        self.try_satisfy_or_kill_with_headroom(
+            user_heap,
+            heap.total_bytes,
+            headroom,
+            desired,
+            growth,
+        )
+    }
+
+    fn try_satisfy_or_kill_with_headroom(
+        &self,
+        user_heap: crate::UserHeapStats,
+        kernel_total_bytes: usize,
+        headroom: KernelHeapHeadroom,
+        desired: usize,
+        growth: usize,
+    ) -> Option<wasmtime::Error> {
         let user_available = user_heap.available_bytes();
         if user_available < growth {
             request_oom_kill(
@@ -174,8 +207,6 @@ where
             );
         }
 
-        let heap = heap_stats();
-        let headroom = KernelHeapHeadroom::of(heap, user_available);
         if let Some(shortfall) = headroom.growth_shortfall_bytes(growth) {
             request_oom_kill(
                 &self.runtime_state,
@@ -196,7 +227,7 @@ where
                 ProgramOutOfMemory {
                     requested_bytes: shortfall,
                     available_bytes: headroom.available_bytes,
-                    pool_bytes: heap.total_bytes.saturating_add(user_heap.total_bytes),
+                    pool_bytes: kernel_total_bytes.saturating_add(user_heap.total_bytes),
                     reserved_bytes: headroom.reserve_bytes,
                 }
                 .into(),
@@ -430,9 +461,24 @@ pub(crate) fn child_resident_bytes(child: &crate::ChildHandle) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::{UserMemoryPool, install_user_memory_pool, installed_user_memory_pool};
     use crate::wasmtime_adapter::component_host::service::test_store;
     use crate::{KillReason, ProcessAuthority, SettingsAuthorityRights};
+    use core::alloc::Layout;
+    use helios_hal::pmm::PhysFrame;
     use wasmtime::component::ResourceTableError;
+
+    fn ensure_user_pool() {
+        const POOL_BYTES: usize = 16 * 1024 * 1024;
+        if installed_user_memory_pool().is_some() {
+            return;
+        }
+        let layout = Layout::from_size_align(POOL_BYTES, PhysFrame::SIZE).expect("pool layout");
+        // SAFETY: nonzero size, leaked for the lifetime of the test process.
+        let base = unsafe { alloc::alloc::alloc_zeroed(layout) } as usize;
+        assert!(base != 0, "pool backing");
+        install_user_memory_pool(UserMemoryPool::single_node(1, &[(base, base + POOL_BYTES)]));
+    }
 
     #[test]
     fn resource_table_limiter_charges_and_releases_instance_kernel_heap() {
@@ -506,5 +552,192 @@ mod tests {
         };
         assert!(!limiter.try_charge_with_headroom(1024, exhausted));
         assert_eq!(victim.pending_kill(), Some(KillReason::OutOfMemory));
+    }
+
+    #[test]
+    fn memory_grow_past_declared_max_or_reservation_returns_false_without_trapping() {
+        let mut data = test_store::store_data_authorized(ProcessAuthority::empty(), |_| {});
+        let instance = data.instance().clone();
+
+        // Past the guest's declared maximum: must return `Ok(false)` so
+        // `memory.grow` evaluates to `-1` rather than trapping.
+        let allowed = data
+            .memory_growing(65_536, 3 * 65_536, Some(2 * 65_536))
+            .expect("exceeding declared maximum must not trap");
+        assert!(!allowed);
+        assert_eq!(instance.memory_bytes(), 0);
+        assert_eq!(instance.pending_kill(), None);
+
+        // Past the engine's static reservation with no declared maximum:
+        // must also return `Ok(false)` rather than trapping or invoking OOM.
+        let over_reservation =
+            usize::try_from(helios_artifact::CWASM_MEMORY_RESERVATION).unwrap() + 65_536;
+        let allowed = data
+            .memory_growing(65_536, over_reservation, None)
+            .expect("exceeding static reservation must not trap");
+        assert!(!allowed);
+        assert_eq!(instance.memory_bytes(), 0);
+        assert_eq!(instance.pending_kill(), None);
+    }
+
+    #[test]
+    fn memory_grow_failed_returns_ok_and_rolls_back_only_admitted_growth() {
+        ensure_user_pool();
+        let mut data = test_store::store_data_authorized(ProcessAuthority::empty(), |_| {});
+        let instance = data.instance().clone();
+
+        // First growth succeeds and stays accounted.
+        assert!(
+            data.memory_growing(0, 65_536, None)
+                .expect("first grow admitted")
+        );
+        assert_eq!(instance.memory_bytes(), 65_536);
+
+        // Wasmtime's pre-check type-limit rejection calls `memory_grow_failed`
+        // without calling `memory_growing`; it must return `Ok(())` (so
+        // `memory.grow` yields `-1`) and must not roll back the earlier grow.
+        data.memory_grow_failed(wasmtime::format_err!(
+            "memory growth exceeds memory type's limits"
+        ))
+        .expect("type-limit grow failure must not trap");
+        assert_eq!(instance.memory_bytes(), 65_536);
+
+        // A backing grow failure after `memory_growing` admitted `+128 KiB`
+        // must return `Ok(())` and roll back only that pending delta.
+        assert!(
+            data.memory_growing(65_536, 3 * 65_536, None)
+                .expect("second grow admitted")
+        );
+        assert_eq!(instance.memory_bytes(), 3 * 65_536);
+        data.memory_grow_failed(wasmtime::format_err!("Memory maximum size exceeded"))
+            .expect("reservation grow failure must not trap");
+        assert_eq!(instance.memory_bytes(), 65_536);
+    }
+
+    #[test]
+    fn memory_grow_kills_only_on_user_pool_or_kernel_reserve_exhaustion() {
+        let data = test_store::store_data_authorized(ProcessAuthority::empty(), |_| {});
+        let victim = data.instance_registry.register("memory-hoarder", 1);
+        victim.set_memory_bytes(64 * 1024 * 1024);
+
+        let plenty_user = crate::UserHeapStats {
+            total_bytes: 256 * 1024 * 1024,
+            allocated_bytes: 16 * 1024 * 1024,
+        };
+        let plenty_headroom = KernelHeapHeadroom {
+            available_bytes: 64 * 1024 * 1024,
+            reserve_bytes: 1024 * 1024,
+        };
+        assert!(
+            data.try_satisfy_or_kill_with_headroom(
+                plenty_user,
+                64 * 1024 * 1024,
+                plenty_headroom,
+                65_536,
+                65_536,
+            )
+            .is_none()
+        );
+        assert_eq!(victim.pending_kill(), None);
+
+        // User-pool exhaustion surfaces `ProgramOutOfMemory` (trapping the
+        // requester) and condemns the victim.
+        let exhausted_user = crate::UserHeapStats {
+            total_bytes: 256 * 1024 * 1024,
+            allocated_bytes: 256 * 1024 * 1024,
+        };
+        let user_err = data
+            .try_satisfy_or_kill_with_headroom(
+                exhausted_user,
+                64 * 1024 * 1024,
+                plenty_headroom,
+                131_072,
+                65_536,
+            )
+            .expect("user pool exhaustion must fail");
+        assert!(user_err.downcast_ref::<ProgramOutOfMemory>().is_some());
+
+        // Kernel-reserve breach also surfaces `ProgramOutOfMemory` and condemns
+        // a kernel-heap victim.
+        let kernel_victim = data.instance_registry.register("kernel-hoarder", 2);
+        kernel_victim.add_kernel_heap_bytes(32 * 1024 * 1024);
+        let tight_user = crate::UserHeapStats {
+            total_bytes: 65_536,
+            allocated_bytes: 0,
+        };
+        let exhausted_headroom = KernelHeapHeadroom {
+            available_bytes: 65_536,
+            reserve_bytes: 128 * 1024,
+        };
+        let kernel_err = data
+            .try_satisfy_or_kill_with_headroom(
+                tight_user,
+                65_536,
+                exhausted_headroom,
+                65_536,
+                65_536,
+            )
+            .expect("kernel reserve breach must fail");
+        assert!(kernel_err.downcast_ref::<ProgramOutOfMemory>().is_some());
+        assert_eq!(kernel_victim.pending_kill(), Some(KillReason::OutOfMemory));
+    }
+
+    #[test]
+    fn multi_memory_instance_sums_both_memories_and_counts_shared_memory_once() {
+        ensure_user_pool();
+        let engine = crate::wasmtime_adapter::engine::build_component_engine_for_platform(
+            &crate::test_support::TestCpu::without_entropy(),
+        )
+        .expect("component engine builds");
+        let data = test_store::store_data_authorized(ProcessAuthority::empty(), |_| {});
+        let instance = data.instance().clone();
+        let mut store = wasmtime::Store::new(&engine, data);
+        store.limiter(|state| state);
+
+        // Two independent linear memories in the same instance.
+        let mem0 = wasmtime::Memory::new(
+            &mut store,
+            wasmtime::MemoryType::new(2, Some(8)).expect("valid mem0 type"),
+        )
+        .expect("first memory allocates");
+        let mem1 = wasmtime::Memory::new(
+            &mut store,
+            wasmtime::MemoryType::new(1, Some(4)).expect("valid mem1 type"),
+        )
+        .expect("second memory allocates");
+        assert_eq!(instance.memory_bytes(), 3 * 65_536);
+
+        // Growing mem0 adds +2 pages; growing the smaller mem1 adds +1 page
+        // without overwriting mem0's 4 pages.
+        assert_eq!(mem0.grow(&mut store, 2).expect("mem0 grows"), 2);
+        assert_eq!(instance.memory_bytes(), 5 * 65_536);
+        assert_eq!(mem1.grow(&mut store, 1).expect("mem1 grows"), 1);
+        assert_eq!(instance.memory_bytes(), 6 * 65_536);
+
+        // Growing mem1 past its declared max (4 pages) fails without trapping
+        // as `ProgramOutOfMemory` and leaves the sum untouched.
+        let grow_err = mem1
+            .grow(&mut store, 3)
+            .expect_err("exceeding mem1 max must fail");
+        assert!(
+            grow_err.downcast_ref::<ProgramOutOfMemory>().is_none(),
+            "declared-maximum refusal must not surface ProgramOutOfMemory: {grow_err:#}"
+        );
+        assert_eq!(instance.memory_bytes(), 6 * 65_536);
+
+        // A shared memory imported across threads is charged once via
+        // `charge_linear_memory`.
+        let shared = wasmtime::SharedMemory::new(
+            &engine,
+            wasmtime::MemoryType::shared(4, 4).expect("valid shared memory type"),
+        )
+        .expect("shared memory allocates");
+        let shared_charge = instance.charge_linear_memory(shared.data_size() as u64);
+        assert_eq!(instance.memory_bytes(), 6 * 65_536 + 4 * 65_536);
+
+        drop(shared_charge);
+        assert_eq!(instance.memory_bytes(), 6 * 65_536);
+        drop(store);
+        assert_eq!(instance.memory_bytes(), 0);
     }
 }

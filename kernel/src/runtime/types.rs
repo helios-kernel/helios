@@ -227,6 +227,34 @@ where
     }
 }
 
+/// A [`Bytes`] payload produced one piece at a time in memory the interface
+/// transmits from ([`ComponentNetworkService::tcp_payload`]).
+pub struct TcpBytesPieces<Net> {
+    service: Net,
+    bytes: Bytes,
+    offset: usize,
+}
+
+impl<Net: ComponentNetworkService> Iterator for TcpBytesPieces<Net> {
+    type Item = Result<Bytes, TcpError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.offset == self.bytes.len() {
+            return None;
+        }
+        let offset = self.offset;
+        let piece_len = (self.bytes.len() - offset).min(helios_netstack::TCP_TRANSMIT_BUFFER_BYTES);
+        let slice = &self.bytes[offset..offset + piece_len];
+        let piece = self
+            .service
+            .tcp_payload(piece_len, |piece| piece.copy_from_slice(slice));
+        if piece.is_ok() {
+            self.offset += piece_len;
+        }
+        Some(piece)
+    }
+}
+
 /// What a read into a [`RegisteredTcpReadBuffer`] came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TcpReadInto {
@@ -1133,6 +1161,15 @@ pub trait ComponentNetworkService: Clone + Send + Sync + 'static {
         }
     }
 
+    /// A [`Bytes`] payload copied piece by piece into transmit memory.
+    fn tcp_bytes_pieces(&self, bytes: Bytes) -> TcpBytesPieces<Self> {
+        TcpBytesPieces {
+            service: self.clone(),
+            bytes,
+            offset: 0,
+        }
+    }
+
     /// Writes every piece `pieces` yields, in order, each one frozen from
     /// [`tcp_payload`](Self::tcp_payload) memory.
     ///
@@ -1179,6 +1216,49 @@ pub trait ComponentNetworkService: Clone + Send + Sync + 'static {
             self.tcp_write_all_bytes(stream, bytes, timeout_nanos)
                 .await?;
             Ok(len)
+        }
+    }
+
+    /// Writes pieces from `pieces` to `stream` in order, returning the total
+    /// byte count queued before the send queue filled, transmit memory stayed
+    /// unavailable, the stream closed, or `timeout_nanos` expired. Fails only
+    /// when zero bytes could be queued.
+    fn tcp_write_some<Pieces>(
+        &self,
+        stream: Self::TcpStream,
+        pieces: Pieces,
+        timeout_nanos: u64,
+    ) -> impl Future<Output = Result<usize, TcpError>> + Send + '_
+    where
+        Pieces: Iterator<Item = Result<Bytes, TcpError>> + Send + 'static,
+    {
+        async move {
+            let mut written = 0usize;
+            for piece in pieces {
+                let piece = match piece {
+                    Ok(piece) => piece,
+                    Err(error) => {
+                        return if written > 0 { Ok(written) } else { Err(error) };
+                    }
+                };
+                let piece_len = piece.len();
+                let piece_timeout = if written > 0 { 0 } else { timeout_nanos };
+                match self
+                    .tcp_write_some_bytes(stream, piece, piece_timeout)
+                    .await
+                {
+                    Ok(queued) => {
+                        written += queued;
+                        if queued < piece_len {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        return if written > 0 { Ok(written) } else { Err(error) };
+                    }
+                }
+            }
+            Ok(written)
         }
     }
 
