@@ -17,24 +17,28 @@ use crate::memory::{Locality, NodeRun, UserMemoryPool};
 ///
 /// `with_local_interrupts_masked` reaches its implementation by
 /// linkage, so a binary that links this crate has to install one. A
-/// bare-metal backend installs its `InterruptOps`; a test binary runs
-/// as a host process, where nothing preempts a thread and then
-/// allocates, so there is nothing to mask and the spin lock inside each
-/// `IrqSafeMutex` is the whole exclusion. This is the same arrangement
-/// the `critical-section` dev-dependency's `std` feature provides for
-/// `critical_section::with` here.
+/// bare-metal backend installs its `InterruptOps`; on the host we track
+/// each test thread's simulated interrupt-enabled flag so tests can
+/// observe nesting and unwind restoration instead of testing a no-op.
 struct TestInterruptMask;
+
+std::thread_local! {
+    static TEST_INTERRUPTS_ENABLED: core::cell::Cell<bool> = const { core::cell::Cell::new(true) };
+}
+
+pub(crate) fn test_interrupts_enabled() -> bool {
+    TEST_INTERRUPTS_ENABLED.get()
+}
 
 impl helios_hal::critical_section::LocalInterruptMask for TestInterruptMask {
     fn mask() -> bool {
-        false
+        TEST_INTERRUPTS_ENABLED.replace(false)
     }
 
     unsafe fn restore(was_enabled: bool) {
-        debug_assert!(
-            !was_enabled,
-            "the host test mask never reports interrupts as enabled"
-        );
+        if was_enabled {
+            TEST_INTERRUPTS_ENABLED.set(true);
+        }
     }
 }
 

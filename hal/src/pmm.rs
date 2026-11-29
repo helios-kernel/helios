@@ -215,12 +215,15 @@ pub trait PhysFrameAllocator: Send + Sync + 'static {
     /// Return frames to the node they came from, whichever processor
     /// calls.
     ///
-    /// # Safety contract (logical, not `unsafe`)
-    /// The caller must guarantee that no live mapping references any
-    /// frame in `range`: page-table entries are already cleared and any
-    /// TLB shootdown has completed. Returning a still-mapped frame is a
-    /// use-after-free.
-    fn deallocate(&self, range: PhysFrameRange);
+    /// # Safety
+    ///
+    /// - `range` must either be empty or have been allocated as a single run
+    ///   from this allocator and not previously returned.
+    /// - No live mapping or reference may access any frame in `range`:
+    ///   page-table entries must already be cleared and any required TLB
+    ///   shootdown must have completed. Returning a still-mapped or
+    ///   still-referenced frame is a use-after-free.
+    unsafe fn deallocate(&self, range: PhysFrameRange);
 
     /// Return frames to the node they came from already marked
     /// *reported*.
@@ -240,10 +243,13 @@ pub trait PhysFrameAllocator: Send + Sync + 'static {
     /// they reach a free list, so no allocation on another processor can
     /// be handed one of them unmarked.
     ///
-    /// # Safety contract (logical, not `unsafe`)
-    /// The one [`PhysFrameAllocator::deallocate`] states: no live mapping
-    /// references any frame in `range`.
-    fn deallocate_reported(&self, range: PhysFrameRange);
+    /// # Safety
+    ///
+    /// Same preconditions as [`PhysFrameAllocator::deallocate`]: `range`
+    /// must either be empty or have been allocated as a single run from
+    /// this allocator, not previously returned, and have no live mapping
+    /// or reference remaining.
+    unsafe fn deallocate_reported(&self, range: PhysFrameRange);
 
     fn stats(&self, node: NodeId) -> FrameAllocStats;
 }
