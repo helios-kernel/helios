@@ -435,6 +435,10 @@ impl rpc_programs::RpcHandler for ProgramsBridge {
             .map_err(map_spawn_error)
     }
 
+    async fn child_resident_bytes(&self, self_: &Self::Child) -> u64 {
+        self_.resident_bytes()
+    }
+
     async fn container_spawn(
         &self,
         self_: &Self::Container,
@@ -1178,6 +1182,22 @@ impl rpc_tracing::RpcHandler for TracingBridge {
     ) -> Result<Vec<rpc_tracing::Event>, rpc_filters::FilterError> {
         raw_sys::tracing::recent(&map_trace_filter_in(filter), limit)
             .map(|events| events.into_iter().map(map_trace_event).collect())
+            .map_err(map_filter_error)
+    }
+
+    async fn after(
+        &self,
+        filter: rpc_tracing::Filter,
+        after: Option<u64>,
+        limit: u32,
+    ) -> Result<rpc_tracing::CursorPage, rpc_filters::FilterError> {
+        raw_sys::tracing::after(&map_trace_filter_in(filter), after, limit)
+            .map(|page| rpc_tracing::CursorPage {
+                events: page.events.into_iter().map(map_trace_event).collect(),
+                next_cursor: page.next_cursor,
+                dropped: page.dropped,
+                has_more: page.has_more,
+            })
             .map_err(map_filter_error)
     }
 

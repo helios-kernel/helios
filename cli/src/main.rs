@@ -858,14 +858,35 @@ impl From<Hint> for AotCompileHint {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum BuildProfile {
+    Debug,
+    Release,
+}
+
+impl BuildProfile {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Release => "release",
+        }
+    }
+}
+
+impl std::fmt::Display for BuildProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Parser)]
 struct KernelPrebuildCommand {
     #[arg(long)]
     out_dir: PathBuf,
     #[arg(long)]
     target: String,
-    #[arg(long)]
-    profile: String,
+    #[arg(long, value_enum)]
+    profile: BuildProfile,
     #[arg(long)]
     cargo: PathBuf,
     #[arg(long, default_value = "programs/init/Cargo.toml")]
@@ -989,8 +1010,8 @@ struct WasmBuildCommand {
     /// Directory the wasm lands in, under `<DIR>/<profile>/`.
     #[arg(long)]
     out_dir: PathBuf,
-    #[arg(long, value_parser = ["release", "debug"])]
-    profile: String,
+    #[arg(long, value_enum)]
+    profile: BuildProfile,
     #[arg(long)]
     cargo: PathBuf,
     /// Restrict the build to the named guest programs (`compiler-plugin` or
@@ -1193,14 +1214,14 @@ pub(crate) enum WasmSource<'a> {
     Prebuilt {
         /// The profile's own directory of the prebuilt tree.
         dir: PathBuf,
-        profile: &'a str,
+        profile: BuildProfile,
     },
 }
 
 /// What one `cargo build` of a guest program needs besides the program.
 pub(crate) struct WasmBuilder<'a> {
     pub(crate) cargo: &'a Path,
-    pub(crate) profile: &'a str,
+    pub(crate) profile: BuildProfile,
     /// Where cargo's target directories go.
     pub(crate) out_dir: &'a Path,
     pub(crate) workspace_root: &'a WorkspaceRoot,
@@ -1217,9 +1238,9 @@ pub(crate) struct ComponentBuildProfile<'a> {
     pub(crate) generated_topology_rs: Option<&'a Path>,
 }
 
-impl<'a> WasmSource<'a> {
-    fn prebuilt(root: PathBuf, profile: &'a str) -> Result<Self, WasmBuildError> {
-        let profile_dir = profile_dir_name(profile);
+impl WasmSource<'_> {
+    pub(crate) fn prebuilt(root: PathBuf, profile: BuildProfile) -> Result<Self, WasmBuildError> {
+        let profile_dir = profile.as_str();
         let nested = root.join(profile_dir);
         let dir = if nested.is_dir() {
             nested
@@ -1260,7 +1281,7 @@ impl<'a> WasmSource<'a> {
     ) -> Result<PathBuf, WasmBuildError> {
         match self {
             Self::Build(builder) => builder.component(manifest_path, artifact_name),
-            Self::Prebuilt { dir, profile } => prebuilt_wasm(dir, profile, artifact_name),
+            Self::Prebuilt { dir, profile } => prebuilt_wasm(dir, *profile, artifact_name),
         }
     }
 
@@ -1268,24 +1289,14 @@ impl<'a> WasmSource<'a> {
     fn compiler_plugin(&self) -> Result<PathBuf, WasmBuildError> {
         match self {
             Self::Build(builder) => builder.compiler_plugin(),
-            Self::Prebuilt { dir, profile } => prebuilt_wasm(dir, profile, COMPILER_PLUGIN_WASM),
+            Self::Prebuilt { dir, profile } => prebuilt_wasm(dir, *profile, COMPILER_PLUGIN_WASM),
         }
-    }
-}
-
-/// The subdirectory of a `wasm-build` tree a cargo profile's wasm lives
-/// in: the two profiles the guest programs build with.
-fn profile_dir_name(profile: &str) -> &'static str {
-    if profile == "release" {
-        "release"
-    } else {
-        "debug"
     }
 }
 
 fn prebuilt_wasm(
     dir: &Path,
-    profile: &str,
+    profile: BuildProfile,
     artifact_name: &str,
 ) -> Result<PathBuf, WasmBuildError> {
     let path = dir.join(artifact_name);
@@ -1294,7 +1305,7 @@ fn prebuilt_wasm(
     } else {
         Err(WasmBuildError::PrebuiltMissing {
             path: path.display().to_string(),
-            profile: profile.to_owned(),
+            profile: profile.as_str().to_owned(),
         })
     }
 }
@@ -1440,10 +1451,10 @@ fn run_kernel_prebuild(
 
     let cache = command.cache.open()?;
     let wasm = match command.prebuilt_wasm.as_deref() {
-        Some(dir) => WasmSource::prebuilt(workspace_root.join(dir), &command.profile)?,
+        Some(dir) => WasmSource::prebuilt(workspace_root.join(dir), command.profile)?,
         None => WasmSource::Build(WasmBuilder {
             cargo: &command.cargo,
-            profile: &command.profile,
+            profile: command.profile,
             out_dir: &command.out_dir,
             workspace_root: &workspace_root,
             cache: cache.as_ref(),
@@ -1460,7 +1471,7 @@ fn run_kernel_prebuild(
             if !resolved.is_file() {
                 return Err(PrebuildError::WasmBuild(WasmBuildError::PrebuiltMissing {
                     path: resolved.display().to_string(),
-                    profile: command.profile.clone(),
+                    profile: command.profile.as_str().to_owned(),
                 }));
             }
             resolved
@@ -1474,7 +1485,7 @@ fn run_kernel_prebuild(
             )?;
             let init_builder = WasmBuilder {
                 cargo: &command.cargo,
-                profile: &command.profile,
+                profile: command.profile,
                 out_dir: &command.out_dir,
                 workspace_root: &workspace_root,
                 cache: None,
@@ -2407,7 +2418,7 @@ fn run_wasm_build(
         .collect::<Result<Vec<_>, _>>()?;
     let selection = select_wasm_programs(&command.programs, available)?;
 
-    let dest = command.out_dir.join(profile_dir_name(&command.profile));
+    let dest = command.out_dir.join(command.profile.as_str());
     fs::create_dir_all(&dest).map_err(|source| WasmProgramsError::CreateDir {
         path: dest.display().to_string(),
         source,
@@ -2416,11 +2427,11 @@ fn run_wasm_build(
     // what is uploaded or handed to `--prebuilt-wasm` is the wasm alone.
     let scratch = command
         .out_dir
-        .join(format!("{}-target", profile_dir_name(&command.profile)));
+        .join(format!("{}-target", command.profile.as_str()));
     let cache = command.cache.open()?;
     let builder = WasmBuilder {
         cargo: &command.cargo,
-        profile: &command.profile,
+        profile: command.profile,
         out_dir: &scratch,
         workspace_root,
         cache: cache.as_ref(),
@@ -2498,7 +2509,7 @@ fn run_wasm_build(
         let init_manifest = workspace_root.join(Path::new("programs/init/Cargo.toml"));
         let extra_builder = WasmBuilder {
             cargo: &command.cargo,
-            profile: &command.profile,
+            profile: command.profile,
             out_dir: &scratch,
             workspace_root,
             cache: None,
@@ -2538,7 +2549,7 @@ fn run_wasm_build(
         kind: PrebuiltArtifactKind::Userspace,
         commit: prebuilt_artifact::current_git_commit(Some(workspace_root.path())),
         arch: None,
-        profile: profile_dir_name(&command.profile).to_owned(),
+        profile: command.profile.as_str().to_owned(),
         kernel_features: Vec::new(),
         programs: Some(if command.programs.is_empty() {
             PrebuiltPrograms::All
@@ -3153,20 +3164,23 @@ struct WasmRequirements {
 /// they alone decide whether std is rebuilt with them, so the key covers
 /// that too.
 fn build_environment(
-    profile: &str,
+    profile: BuildProfile,
     target_triple: &str,
     requirements: &WasmRequirements,
 ) -> Vec<(&'static str, String)> {
     let mut environment = Vec::new();
-    if profile == "release" {
-        if target_triple == COMPILER_PLUGIN_TRIPLE {
-            environment.push(("CARGO_PROFILE_RELEASE_LTO", "fat".to_owned()));
-            environment.push(("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "1".to_owned()));
+    match profile {
+        BuildProfile::Release => {
+            if target_triple == COMPILER_PLUGIN_TRIPLE {
+                environment.push(("CARGO_PROFILE_RELEASE_LTO", "fat".to_owned()));
+                environment.push(("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "1".to_owned()));
+            }
         }
-    } else {
-        environment.push(("CARGO_PROFILE_DEV_OPT_LEVEL", "1".to_owned()));
-        environment.push(("CARGO_PROFILE_DEV_DEBUG", "0".to_owned()));
-        environment.push(("CARGO_PROFILE_DEV_PANIC", "abort".to_owned()));
+        BuildProfile::Debug => {
+            environment.push(("CARGO_PROFILE_DEV_OPT_LEVEL", "1".to_owned()));
+            environment.push(("CARGO_PROFILE_DEV_DEBUG", "0".to_owned()));
+            environment.push(("CARGO_PROFILE_DEV_PANIC", "abort".to_owned()));
+        }
     }
     // The flags carry link arguments with spaces in them, so they go as
     // the separator-joined list cargo reads verbatim.
@@ -3248,7 +3262,7 @@ impl WasmBuilder<'_> {
         let target_dir = self.out_dir.join(target_dir_name);
         let artifact = target_dir
             .join(target_triple)
-            .join(profile_dir_name(self.profile))
+            .join(self.profile.as_str())
             .join(artifact_name);
         let environment = build_environment(self.profile, target_triple, requirements);
         let cache = match self.cache {
@@ -3310,7 +3324,7 @@ impl WasmBuilder<'_> {
             .arg(target_triple)
             .arg("--target-dir")
             .arg(&target_dir);
-        if self.profile == "release" {
+        if matches!(self.profile, BuildProfile::Release) {
             command.arg("--release");
         }
         if !options.extra_features.is_empty() {
@@ -3410,7 +3424,7 @@ impl WasmBuilder<'_> {
         };
         let mut key = KeyBuilder::new(EntryKind::Wasm)
             .field(relative.as_os_str().as_encoded_bytes())
-            .field(self.profile)
+            .field(self.profile.as_str())
             .field(target_triple);
         for (name, value) in environment {
             key = key.field(name).field(value);
@@ -4257,21 +4271,21 @@ mod tests {
             boringssl: true,
             ..WasmRequirements::default()
         };
-        let env_plain = build_environment("debug", COMPONENT_TRIPLE, &plain);
-        let env_boring = build_environment("debug", COMPONENT_TRIPLE, &boring);
+        let env_plain = build_environment(BuildProfile::Debug, COMPONENT_TRIPLE, &plain);
+        let env_boring = build_environment(BuildProfile::Debug, COMPONENT_TRIPLE, &boring);
 
         let dir_a = tempfile::tempdir().expect("tempdir a");
         let dir_b = tempfile::tempdir().expect("tempdir b");
         let builder_a = WasmBuilder {
             cargo: Path::new("cargo"),
-            profile: "debug",
+            profile: BuildProfile::Debug,
             out_dir: dir_a.path(),
             workspace_root: &root,
             cache: None,
         };
         let builder_b = WasmBuilder {
             cargo: Path::new("cargo"),
-            profile: "debug",
+            profile: BuildProfile::Debug,
             out_dir: dir_b.path(),
             workspace_root: &root,
             cache: None,
@@ -4347,7 +4361,7 @@ mod tests {
         let release = root.path().join("release");
         fs::create_dir(&release).expect("a profile directory");
         fs::write(release.join(INIT_WASM), b"\0asm").expect("a wasm file");
-        let source = WasmSource::prebuilt(root.path().to_path_buf(), "release")
+        let source = WasmSource::prebuilt(root.path().to_path_buf(), BuildProfile::Release)
             .expect("prebuilt source resolves");
         let found = source
             .component(Path::new("unused/Cargo.toml"), INIT_WASM)
@@ -4376,14 +4390,14 @@ mod tests {
         )
         .expect("manifest writes");
 
-        let source = WasmSource::prebuilt(dir.path().to_path_buf(), "release")
+        let source = WasmSource::prebuilt(dir.path().to_path_buf(), BuildProfile::Release)
             .expect("flat userspace dir resolves for matching profile");
         let found = source
             .component(Path::new("unused/Cargo.toml"), INIT_WASM)
             .expect("init wasm found in flat dir");
         assert_eq!(found, dir.path().join(INIT_WASM));
 
-        let err = match WasmSource::prebuilt(dir.path().to_path_buf(), "debug") {
+        let err = match WasmSource::prebuilt(dir.path().to_path_buf(), BuildProfile::Debug) {
             Ok(_) => panic!("mismatched profile must fail fast"),
             Err(error) => error,
         };
@@ -4398,7 +4412,7 @@ mod tests {
         let root = tempfile::tempdir().expect("a temporary directory");
         // Only the release tree exists, so a debug prebuild finds nothing.
         fs::create_dir(root.path().join("release")).expect("a profile directory");
-        let source = WasmSource::prebuilt(root.path().to_path_buf(), "debug")
+        let source = WasmSource::prebuilt(root.path().to_path_buf(), BuildProfile::Debug)
             .expect("prebuilt source resolves");
         let Err(error) = source.component(Path::new("unused/Cargo.toml"), INIT_WASM) else {
             panic!("a file that is not there is refused");
@@ -4754,6 +4768,52 @@ mod tests {
             command.programs,
             ["init", "inspector-host", "compiler-plugin"]
         );
+    }
+
+    #[test]
+    fn kernel_prebuild_profile_accepts_debug_and_release_and_rejects_typos() {
+        for (raw, expected) in [
+            ("debug", BuildProfile::Debug),
+            ("release", BuildProfile::Release),
+        ] {
+            let parsed = Cli::try_parse_from([
+                "helios-cli",
+                "kernel-prebuild",
+                "--out-dir",
+                "/tmp/out",
+                "--target",
+                "x86_64-unknown-none",
+                "--profile",
+                raw,
+                "--cargo",
+                "cargo",
+            ])
+            .unwrap_or_else(|err| panic!("valid profile `{raw}` must parse: {err}"));
+            let Commands::KernelPrebuild(command) = parsed.command else {
+                panic!("expected KernelPrebuild command");
+            };
+            assert_eq!(command.profile, expected);
+        }
+
+        for invalid in ["relase", "dev", "", "RELEASE", "kernel-release"] {
+            let err = Cli::try_parse_from([
+                "helios-cli",
+                "kernel-prebuild",
+                "--out-dir",
+                "/tmp/out",
+                "--target",
+                "x86_64-unknown-none",
+                "--profile",
+                invalid,
+                "--cargo",
+                "cargo",
+            ])
+            .err()
+            .unwrap_or_else(|| {
+                panic!("invalid profile `{invalid}` must be rejected at parse time")
+            });
+            assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
+        }
     }
 
     #[test]

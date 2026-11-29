@@ -23,6 +23,7 @@
 //! a silently downgraded packet path turns a performance measurement into
 //! a lie.
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io::Write as _;
@@ -30,6 +31,7 @@ use std::net::Ipv4Addr;
 use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 use clap::{Args as ClapArgs, ValueEnum};
 use console::style;
@@ -638,10 +640,24 @@ pub(crate) enum VmNetworkSetupError {
     ForwardingUnparsable { path: PathBuf, raw: String },
 
     #[error(
-        "{path} records host state from an earlier `net-setup` that was not torn down; run \
-         `net-teardown` for this bridge first, so the values it restores are the host's own"
+        "{path} records host state owned by uid {recorded}, not {requested}; run \
+         `net-teardown` for this bridge first so the vhost-net ACL is restored cleanly"
     )]
-    StateExists { path: PathBuf },
+    StateOwnerMismatch {
+        path: PathBuf,
+        recorded: u32,
+        requested: u32,
+    },
+
+    #[error(
+        "{path} records NAT uplink `{recorded}`, not `{requested}`; run `net-teardown` \
+         for this bridge first so `{recorded}` forwarding is restored"
+    )]
+    StateUplinkMismatch {
+        path: PathBuf,
+        recorded: String,
+        requested: String,
+    },
 
     #[error(
         "{path} is missing, so the host state `net-setup` changed (the vhost-net ACL, the uplink \
@@ -898,7 +914,7 @@ impl VmNetwork {
                 // vhost-net moves the packet copy into host kernel
                 // threads; without it a multi-queue tap still funnels
                 // every queue through the QEMU main loop.
-                netdev.set("vhost", if self.pcap.is_some() { "off" } else { "on" });
+                netdev.set("vhost", if self.uses_vhost() { "on" } else { "off" });
                 if queue_pairs > 1 {
                     netdev.set("queues", queue_pairs);
                 }
@@ -1024,6 +1040,17 @@ impl VmNetwork {
         }
     }
 
+    fn uses_vhost(&self) -> bool {
+        self.pcap.is_none()
+    }
+
+    fn check_tap_vhost(&self, vhost: VhostNet) -> Result<(), VmNetworkError> {
+        if self.uses_vhost() {
+            vhost.require_usable()?;
+        }
+        Ok(())
+    }
+
     fn preflight_tap(&self, queue_pairs: u16) -> Result<(), VmNetworkError> {
         let InterfaceNameUse::Required(purpose) = self.backend.interface_name() else {
             unreachable!("the tap backend always requires an interface name")
@@ -1038,11 +1065,7 @@ impl VmNetwork {
         // device: it warns per queue and then trips an assertion in
         // `net_client_init1`, after the debug serial socket is expected
         // and before the guest prints a line. Refuse here with the fix.
-        if self.pcap.is_none()
-            && let VhostNet::Unusable(source) = VhostNet::probe()
-        {
-            return Err(VmNetworkError::VhostNetUnusable { source });
-        }
+        self.check_tap_vhost(VhostNet::probe())?;
         check_tap_queue_mode(ifname, read_tun_flags(ifname)?, queue_pairs > 1)?;
         if let Some(bridge) = &self.bridge {
             match interface_master(ifname)? {
@@ -1210,14 +1233,24 @@ enum VhostNet {
 
 impl VhostNet {
     fn probe() -> Self {
-        match fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(VHOST_NET_DEVICE)
-        {
+        Self::probe_path(Path::new(VHOST_NET_DEVICE))
+    }
+
+    fn probe_path(path: &Path) -> Self {
+        match fs::OpenOptions::new().read(true).write(true).open(path) {
             Ok(_) => Self::Usable,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::Missing,
             Err(error) => Self::Unusable(error),
+        }
+    }
+
+    fn require_usable(self) -> Result<(), VmNetworkError> {
+        match self {
+            Self::Usable => Ok(()),
+            Self::Unusable(source) => Err(VmNetworkError::VhostNetUnusable { source }),
+            Self::Missing => Err(VmNetworkError::VhostNetUnusable {
+                source: std::io::Error::from(std::io::ErrorKind::NotFound),
+            }),
         }
     }
 }
@@ -1308,6 +1341,17 @@ fn has_vmnet_entitlement(binary: &Path) -> Result<bool, VmNetworkError> {
     Ok(stdout.contains(ENTITLEMENT) || stderr.contains(ENTITLEMENT))
 }
 
+/// A privileged probe whose exit status decides whether a plan step runs.
+///
+/// Under `--dry-run` the probe is never executed; instead the printed step
+/// names the condition so the caller sees which step is conditional without
+/// running anything privileged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StepCondition {
+    description: String,
+    probe: Box<PrivilegedCommand>,
+}
+
 /// One privileged host command the setup helpers print before running.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PrivilegedCommand {
@@ -1316,6 +1360,12 @@ pub(crate) struct PrivilegedCommand {
     /// Bytes fed to the command's standard input, whose standard output
     /// is then discarded (`tee`, writing a root-owned file).
     stdin: Option<String>,
+    /// Optional runtime condition checked before executing this step.
+    condition: Option<StepCondition>,
+    /// Process ID to wait for exit after this step succeeds (for example
+    /// waiting for an old `dnsmasq` to release its socket before starting a
+    /// replacement).
+    wait_pid_exit: Option<u32>,
 }
 
 impl PrivilegedCommand {
@@ -1328,11 +1378,26 @@ impl PrivilegedCommand {
             program: program.to_owned(),
             args: args.into_iter().map(Into::into).collect(),
             stdin: None,
+            condition: None,
+            wait_pid_exit: None,
         }
     }
 
     fn with_stdin(mut self, stdin: String) -> Self {
         self.stdin = Some(stdin);
+        self
+    }
+
+    fn when(mut self, description: impl Into<String>, probe: PrivilegedCommand) -> Self {
+        self.condition = Some(StepCondition {
+            description: description.into(),
+            probe: Box::new(probe),
+        });
+        self
+    }
+
+    fn waiting_for_pid_exit(mut self, pid: u32) -> Self {
+        self.wait_pid_exit = Some(pid);
         self
     }
 
@@ -1346,6 +1411,15 @@ impl PrivilegedCommand {
         words.push(self.program.clone());
         words.extend(self.args.iter().cloned());
         shell_words::join(words)
+    }
+
+    /// The command as printed by `--dry-run`, annotating any runtime
+    /// condition that would be checked before executing it.
+    fn display_dry_run(&self, elevate: bool) -> String {
+        match &self.condition {
+            Some(condition) => format!("{}  # {}", self.display(elevate), condition.description),
+            None => self.display(elevate),
+        }
     }
 
     fn build(&self, elevate: bool) -> Command {
@@ -1371,6 +1445,19 @@ impl PrivilegedCommand {
                 status,
             })
         }
+    }
+
+    /// Runs a silent probe whose stdout and stderr are discarded, returning
+    /// its exit status without treating a non-zero exit as a failure.
+    fn probe_status(&self, elevate: bool) -> Result<ExitStatus, VmNetworkSetupError> {
+        let output = self
+            .build(elevate)
+            .output()
+            .map_err(|source| VmNetworkSetupError::Spawn {
+                command: self.display(elevate),
+                source,
+            })?;
+        Ok(output.status)
     }
 
     /// Runs the command as a probe, returning its status instead of
@@ -1496,15 +1583,76 @@ fn net_state_file(bridge: &str) -> PathBuf {
 impl NetState {
     fn load(bridge: &str) -> Result<Self, VmNetworkSetupError> {
         let path = net_state_file(bridge);
-        let raw = match fs::read(&path) {
+        Self::load_optional_from(&path)?.ok_or(VmNetworkSetupError::StateMissing { path })
+    }
+
+    fn load_optional(bridge: &str) -> Result<Option<Self>, VmNetworkSetupError> {
+        Self::load_optional_from(&net_state_file(bridge))
+    }
+
+    fn load_optional_from(path: &Path) -> Result<Option<Self>, VmNetworkSetupError> {
+        let raw = match fs::read(path) {
             Ok(raw) => raw,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(VmNetworkSetupError::StateMissing { path });
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(VmNetworkSetupError::StateUnreadable {
+                    path: path.to_path_buf(),
+                    source,
+                });
             }
-            Err(source) => return Err(VmNetworkSetupError::StateUnreadable { path, source }),
         };
-        serde_json::from_slice(&raw)
-            .map_err(|source| VmNetworkSetupError::StateUndecodable { path, source })
+        serde_json::from_slice(&raw).map(Some).map_err(|source| {
+            VmNetworkSetupError::StateUndecodable {
+                path: path.to_path_buf(),
+                source,
+            }
+        })
+    }
+}
+
+/// Reconciles an existing [`NetState`] record (if any) with a new `net-setup`
+/// invocation.
+///
+/// Returns `Ok(Some(state))` when the record on disk must be created or
+/// updated, and `Ok(None)` when the existing record already preserves the
+/// host's original state (for example `uplink.previous` before the first
+/// `net-setup` enabled forwarding) and must not be overwritten.
+fn reconcile_net_state(
+    existing: Option<&NetState>,
+    path: &Path,
+    vhost_uid: u32,
+    requested_uplink: Option<&UplinkForwarding>,
+) -> Result<Option<NetState>, VmNetworkSetupError> {
+    let Some(existing) = existing else {
+        return Ok(Some(NetState {
+            vhost_uid,
+            uplink: requested_uplink.cloned(),
+        }));
+    };
+    if existing.vhost_uid != vhost_uid {
+        return Err(VmNetworkSetupError::StateOwnerMismatch {
+            path: path.to_path_buf(),
+            recorded: existing.vhost_uid,
+            requested: vhost_uid,
+        });
+    }
+    match (&existing.uplink, requested_uplink) {
+        (Some(recorded), Some(requested)) if recorded.interface != requested.interface => {
+            Err(VmNetworkSetupError::StateUplinkMismatch {
+                path: path.to_path_buf(),
+                recorded: recorded.interface.clone(),
+                requested: requested.interface.clone(),
+            })
+        }
+        // Preserve the recorded original forwarding value from before the
+        // first `net-setup`; re-reading `/proc/sys` now would see `1`.
+        (Some(_), _) | (None, None) => Ok(None),
+        // First setup ran with `--net-no-nat` and left the uplink alone, so
+        // the current value is still the host's original value.
+        (None, Some(requested)) => Ok(Some(NetState {
+            vhost_uid,
+            uplink: Some(requested.clone()),
+        })),
     }
 }
 
@@ -1637,6 +1785,236 @@ fn check_tap_queue_mode(ifname: &str, flags: u32, multi_queue: bool) -> Result<(
     Ok(())
 }
 
+/// The state of the bridge's managed `dnsmasq` process, probed from its pid
+/// file without running any privileged command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DnsmasqState {
+    /// No pid file exists.
+    Absent,
+    /// A pid file exists, but its process is no longer running (or the pid was
+    /// reused by a different program).
+    StalePidFile,
+    /// The recorded `dnsmasq` process is already running with the exact
+    /// arguments this setup would pass.
+    RunningMatching { pid: u32 },
+    /// The recorded `dnsmasq` process is running with different arguments (for
+    /// example a different `--dhcp-range`) and must be replaced.
+    RunningDifferent { pid: u32 },
+}
+
+/// The state of the bridge's managed `dnsmasq` process as seen by teardown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DnsmasqTeardown {
+    /// The pid file names a live `dnsmasq` process that must be signalled.
+    Running { pid: u32 },
+    /// The pid file is stale and only needs to be removed.
+    Stale,
+}
+
+/// Unprivileged snapshot of host state read before building a setup plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TapSetupHostState {
+    bridge_exists: bool,
+    tap_exists: bool,
+    dnsmasq: DnsmasqState,
+}
+
+/// Unprivileged snapshot of host state read before building a teardown plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TapTeardownHostState {
+    dnsmasq: Option<DnsmasqTeardown>,
+    tap_exists: bool,
+    bridge_exists: bool,
+    vhost_node_present: bool,
+}
+
+fn dnsmasq_args(
+    bridge: &str,
+    bridge_address: Ipv4Net,
+    pid_file: &Path,
+) -> Result<Vec<String>, VmNetworkSetupError> {
+    let (start, end) = dhcp_range(bridge_address)?;
+    let netmask = Ipv4Addr::from(u32::MAX << (32 - bridge_address.prefix_len()));
+    Ok(vec![
+        "--conf-file=/dev/null".to_owned(),
+        "--no-hosts".to_owned(),
+        "--bind-interfaces".to_owned(),
+        "--except-interface=lo".to_owned(),
+        format!("--interface={bridge}"),
+        "--dhcp-authoritative".to_owned(),
+        format!("--dhcp-range={start},{end},{netmask},{DHCP_LEASE_TIME}"),
+        format!("--pid-file={}", pid_file.display()),
+    ])
+}
+
+fn read_pid_file(pid_file: &Path) -> Result<Option<u32>, VmNetworkSetupError> {
+    let raw = match fs::read_to_string(pid_file) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(VmNetworkSetupError::PidFileUnreadable {
+                path: pid_file.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let pid = raw
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| VmNetworkSetupError::PidFileUnparsable {
+            path: pid_file.to_path_buf(),
+            raw: raw.trim().to_owned(),
+        })?;
+    Ok(Some(pid))
+}
+
+fn process_exists(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: `kill(pid, 0)` checks process existence without sending a signal,
+    // takes scalar integers only, and reports errors through `errno`.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    // `EPERM` means the process exists under another uid (for example root
+    // running `dnsmasq` while the inspector runs unprivileged).
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+fn wait_for_process_exit(pid: u32) {
+    // Wait up to 5 s after SIGTERM so an old `dnsmasq` releases its UDP/TCP
+    // bindings before the replacement starts.
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    const POLL_INTERVAL: Duration = Duration::from_millis(20);
+    let deadline = Instant::now() + TIMEOUT;
+    while process_exists(pid) && Instant::now() < deadline {
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+fn parse_proc_cmdline(cmdline: &[u8]) -> Vec<String> {
+    let mut parts: Vec<String> = cmdline
+        .split(|&byte| byte == 0)
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect();
+    if parts.last().is_some_and(String::is_empty) {
+        parts.pop();
+    }
+    parts
+}
+
+fn is_dnsmasq_argv(argv: &[String]) -> bool {
+    argv.first()
+        .and_then(|program| Path::new(program).file_name())
+        == Some(OsStr::new("dnsmasq"))
+}
+
+fn classify_dnsmasq_cmdline(pid: u32, cmdline: &[u8], expected_args: &[String]) -> DnsmasqState {
+    let argv = parse_proc_cmdline(cmdline);
+    if !is_dnsmasq_argv(&argv) {
+        return DnsmasqState::StalePidFile;
+    }
+    if &argv[1..] == expected_args {
+        DnsmasqState::RunningMatching { pid }
+    } else {
+        DnsmasqState::RunningDifferent { pid }
+    }
+}
+
+fn probe_dnsmasq(
+    pid_file: &Path,
+    expected_args: &[String],
+) -> Result<DnsmasqState, VmNetworkSetupError> {
+    let Some(pid) = read_pid_file(pid_file)? else {
+        return Ok(DnsmasqState::Absent);
+    };
+    #[cfg(target_os = "linux")]
+    {
+        match fs::read(format!("/proc/{pid}/cmdline")) {
+            Ok(cmdline) => return Ok(classify_dnsmasq_cmdline(pid, &cmdline, expected_args)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(DnsmasqState::StalePidFile);
+            }
+            // Under a hardened `/proc` mount (`hidepid=2`), fall back to
+            // checking whether the recorded pid is still alive.
+            Err(_) => {}
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = expected_args;
+    if process_exists(pid) {
+        Ok(DnsmasqState::RunningMatching { pid })
+    } else {
+        Ok(DnsmasqState::StalePidFile)
+    }
+}
+
+fn probe_dnsmasq_for_teardown(
+    pid_file: &Path,
+) -> Result<Option<DnsmasqTeardown>, VmNetworkSetupError> {
+    let Some(pid) = read_pid_file(pid_file)? else {
+        return Ok(None);
+    };
+    #[cfg(target_os = "linux")]
+    {
+        match fs::read(format!("/proc/{pid}/cmdline")) {
+            Ok(cmdline) => {
+                let argv = parse_proc_cmdline(&cmdline);
+                return Ok(Some(if is_dnsmasq_argv(&argv) {
+                    DnsmasqTeardown::Running { pid }
+                } else {
+                    DnsmasqTeardown::Stale
+                }));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Some(DnsmasqTeardown::Stale));
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(Some(if process_exists(pid) {
+        DnsmasqTeardown::Running { pid }
+    } else {
+        DnsmasqTeardown::Stale
+    }))
+}
+
+impl TapSetupHostState {
+    fn probe(
+        command: &NetSetupCommand,
+        ifname: &str,
+        bridge: &str,
+    ) -> Result<Self, VmNetworkSetupError> {
+        let dnsmasq = if command.dhcp {
+            let pid_file = dnsmasq_pid_file(bridge);
+            let expected_args = dnsmasq_args(bridge, command.bridge_address, &pid_file)?;
+            probe_dnsmasq(&pid_file, &expected_args)?
+        } else {
+            DnsmasqState::Absent
+        };
+        Ok(Self {
+            bridge_exists: interface_exists(bridge),
+            tap_exists: interface_exists(ifname),
+            dnsmasq,
+        })
+    }
+}
+
+impl TapTeardownHostState {
+    fn probe(ifname: &str, bridge: &str) -> Result<Self, VmNetworkSetupError> {
+        Ok(Self {
+            dnsmasq: probe_dnsmasq_for_teardown(&dnsmasq_pid_file(bridge))?,
+            tap_exists: interface_exists(ifname),
+            bridge_exists: interface_exists(bridge),
+            vhost_node_present: Path::new(VHOST_NET_DEVICE).exists(),
+        })
+    }
+}
+
 /// Builds the privileged plan that provisions the requested tap queue mode.
 fn tap_setup_plan(
     command: &NetSetupCommand,
@@ -1644,19 +2022,23 @@ fn tap_setup_plan(
     bridge: &str,
     (uid, gid): (u32, u32),
     uplink: Option<&UplinkForwarding>,
+    state_update: Option<&NetState>,
+    host: &TapSetupHostState,
 ) -> Result<Vec<PrivilegedCommand>, VmNetworkSetupError> {
     let multi_queue = setup_tap_multi_queue(command.network.queues)?;
     let mut plan = Vec::new();
-    // The record comes first, so a setup that fails part way is still
-    // undone by `net-teardown`.
-    let state = NetState {
-        vhost_uid: uid,
-        uplink: uplink.cloned(),
-    };
-    plan.push(
-        PrivilegedCommand::new("tee", [net_state_file(bridge).display().to_string()])
-            .with_stdin(serde_json::to_string(&state).expect("a plain struct serialises to JSON")),
-    );
+    // The record comes first when created or updated, so a setup that fails
+    // part way is still undone by `net-teardown`. On an idempotent re-run the
+    // existing record is left untouched so its original `previous` values stay
+    // intact.
+    if let Some(state) = state_update {
+        plan.push(
+            PrivilegedCommand::new("tee", [net_state_file(bridge).display().to_string()])
+                .with_stdin(
+                    serde_json::to_string(state).expect("a plain struct serialises to JSON"),
+                ),
+        );
+    }
     // The queues are served by vhost-net threads, so the node has to be
     // this account's to open, the same way the tap below is created
     // owned by it. The steps are unconditional because a probe cannot
@@ -1678,7 +2060,7 @@ fn tap_setup_plan(
             VHOST_NET_DEVICE.to_owned(),
         ],
     ));
-    if !interface_exists(bridge) {
+    if !host.bridge_exists {
         plan.push(PrivilegedCommand::new(
             "ip",
             ["link", "add", bridge, "type", "bridge"],
@@ -1695,7 +2077,7 @@ fn tap_setup_plan(
             bridge,
         ],
     ));
-    if !interface_exists(ifname) {
+    if !host.tap_exists {
         let uid = uid.to_string();
         let gid = gid.to_string();
         let mut args = vec!["tuntap", "add", "dev", ifname, "mode", "tap"];
@@ -1746,6 +2128,13 @@ fn tap_setup_plan(
                 "{ type nat hook postrouting priority srcnat ; }",
             ],
         ));
+        // Flushing Helios's dedicated `postrouting` chain before adding the
+        // masquerade rule makes re-runs idempotent (one rule, never duplicates,
+        // and no stale rule if `--net-bridge-address` changed).
+        plan.push(PrivilegedCommand::new(
+            "nft",
+            ["flush", "chain", "inet", NAT_TABLE, "postrouting"],
+        ));
         plan.push(PrivilegedCommand::new(
             "nft",
             [
@@ -1764,21 +2153,31 @@ fn tap_setup_plan(
         ));
     }
     if command.dhcp {
-        let (start, end) = dhcp_range(command.bridge_address)?;
-        let netmask = Ipv4Addr::from(u32::MAX << (32 - command.bridge_address.prefix_len()));
-        plan.push(PrivilegedCommand::new(
-            "dnsmasq",
-            [
-                "--conf-file=/dev/null".to_owned(),
-                "--no-hosts".to_owned(),
-                "--bind-interfaces".to_owned(),
-                "--except-interface=lo".to_owned(),
-                format!("--interface={bridge}"),
-                "--dhcp-authoritative".to_owned(),
-                format!("--dhcp-range={start},{end},{netmask},{DHCP_LEASE_TIME}"),
-                format!("--pid-file={}", dnsmasq_pid_file(bridge).display()),
-            ],
-        ));
+        let pid_file = dnsmasq_pid_file(bridge);
+        let args = dnsmasq_args(bridge, command.bridge_address, &pid_file)?;
+        match host.dnsmasq {
+            DnsmasqState::RunningMatching { .. } => {}
+            DnsmasqState::Absent => {
+                plan.push(PrivilegedCommand::new("dnsmasq", args));
+            }
+            DnsmasqState::StalePidFile => {
+                plan.push(PrivilegedCommand::new(
+                    "rm",
+                    ["-f".to_owned(), pid_file.display().to_string()],
+                ));
+                plan.push(PrivilegedCommand::new("dnsmasq", args));
+            }
+            DnsmasqState::RunningDifferent { pid } => {
+                plan.push(
+                    PrivilegedCommand::new("kill", [pid.to_string()]).waiting_for_pid_exit(pid),
+                );
+                plan.push(PrivilegedCommand::new(
+                    "rm",
+                    ["-f".to_owned(), pid_file.display().to_string()],
+                ));
+                plan.push(PrivilegedCommand::new("dnsmasq", args));
+            }
+        }
     }
     Ok(plan)
 }
@@ -1787,49 +2186,43 @@ fn tap_teardown_plan(
     ifname: &str,
     bridge: &str,
     state: &NetState,
-    elevate: bool,
-) -> Result<Vec<PrivilegedCommand>, VmNetworkSetupError> {
+    host: &TapTeardownHostState,
+) -> Vec<PrivilegedCommand> {
     let mut plan = Vec::new();
     let pid_file = dnsmasq_pid_file(bridge);
-    if pid_file.exists() {
-        let raw = fs::read_to_string(&pid_file).map_err(|source| {
-            VmNetworkSetupError::PidFileUnreadable {
-                path: pid_file.clone(),
-                source,
-            }
-        })?;
-        let pid =
-            raw.trim()
-                .parse::<u32>()
-                .map_err(|_| VmNetworkSetupError::PidFileUnparsable {
-                    path: pid_file.clone(),
-                    raw: raw.trim().to_owned(),
-                })?;
-        plan.push(PrivilegedCommand::new("kill", [pid.to_string()]));
-        plan.push(PrivilegedCommand::new(
-            "rm",
-            ["-f".to_owned(), pid_file.display().to_string()],
-        ));
+    match host.dnsmasq {
+        Some(DnsmasqTeardown::Running { pid }) => {
+            plan.push(PrivilegedCommand::new("kill", [pid.to_string()]));
+            plan.push(PrivilegedCommand::new(
+                "rm",
+                ["-f".to_owned(), pid_file.display().to_string()],
+            ));
+        }
+        Some(DnsmasqTeardown::Stale) => {
+            plan.push(PrivilegedCommand::new(
+                "rm",
+                ["-f".to_owned(), pid_file.display().to_string()],
+            ));
+        }
+        None => {}
     }
-    let nat_probe = PrivilegedCommand::new("nft", ["list", "table", "inet", NAT_TABLE]);
-    if nat_probe.status(elevate)?.success() {
-        plan.push(PrivilegedCommand::new(
-            "nft",
-            ["delete", "table", "inet", NAT_TABLE],
-        ));
-    }
-    if interface_exists(ifname) {
+    // Checking whether the table exists requires privileges (`nft list table`),
+    // so the probe is attached to the step rather than run while building the
+    // plan; `--dry-run` prints the condition without executing anything.
+    plan.push(
+        PrivilegedCommand::new("nft", ["delete", "table", "inet", NAT_TABLE]).when(
+            format!("if nft table inet {NAT_TABLE} exists"),
+            PrivilegedCommand::new("nft", ["list", "table", "inet", NAT_TABLE]),
+        ),
+    );
+    if host.tap_exists {
         plan.push(PrivilegedCommand::new("ip", ["link", "del", ifname]));
     }
-    if interface_exists(bridge) {
+    if host.bridge_exists {
         plan.push(PrivilegedCommand::new("ip", ["link", "del", bridge]));
     }
-    plan.extend(restore_host_state(
-        bridge,
-        state,
-        Path::new(VHOST_NET_DEVICE).exists(),
-    ));
-    Ok(plan)
+    plan.extend(restore_host_state(bridge, state, host.vhost_node_present));
+    plan
 }
 
 /// The steps that give back what [`NetState`] recorded and then drop the
@@ -1883,9 +2276,19 @@ fn execute_plan(
     dry_run: bool,
 ) -> Result<(), VmNetworkSetupError> {
     for step in plan {
+        if dry_run {
+            println!("{} {}", style("+").cyan(), step.display_dry_run(elevate));
+            continue;
+        }
+        if let Some(condition) = &step.condition
+            && !condition.probe.probe_status(elevate)?.success()
+        {
+            continue;
+        }
         println!("{} {}", style("+").cyan(), step.display(elevate));
-        if !dry_run {
-            step.run(elevate)?;
+        step.run(elevate)?;
+        if let Some(pid) = step.wait_pid_exit {
+            wait_for_process_exit(pid);
         }
     }
     Ok(())
@@ -1901,17 +2304,24 @@ pub(crate) fn run_setup(command: NetSetupCommand) -> Result<(), VmNetworkSetupEr
         check_tap_queue_mode(&ifname, read_tun_flags(&ifname)?, multi_queue)?;
     }
     let elevate = !is_root();
-    let state_file = net_state_file(&bridge);
-    if state_file.exists() {
-        return Err(VmNetworkSetupError::StateExists { path: state_file });
-    }
+    let credentials = invoking_credentials();
+    let existing_state = NetState::load_optional(&bridge)?;
     let uplink = resolve_uplink(&command)?;
+    let state_update = reconcile_net_state(
+        existing_state.as_ref(),
+        &net_state_file(&bridge),
+        credentials.0,
+        uplink.as_ref(),
+    )?;
+    let host = TapSetupHostState::probe(&command, &ifname, &bridge)?;
     let plan = tap_setup_plan(
         &command,
         &ifname,
         &bridge,
-        invoking_credentials(),
+        credentials,
         uplink.as_ref(),
+        state_update.as_ref(),
+        &host,
     )?;
     execute_plan(&plan, elevate, command.dry_run)?;
     if command.dry_run {
@@ -1922,18 +2332,7 @@ pub(crate) fn run_setup(command: NetSetupCommand) -> Result<(), VmNetworkSetupEr
     // without creating the node, or a udev rule that still won over the
     // chmod, fails here and not as a QEMU assertion after the kernel
     // build.
-    match VhostNet::probe() {
-        VhostNet::Usable => {}
-        VhostNet::Unusable(source) => {
-            return Err(VmNetworkError::VhostNetUnusable { source }.into());
-        }
-        VhostNet::Missing => {
-            return Err(VmNetworkError::VhostNetUnusable {
-                source: std::io::Error::from(std::io::ErrorKind::NotFound),
-            }
-            .into());
-        }
-    }
+    VhostNet::probe().require_usable()?;
 
     // QEMU's TUNSETIFF must match the tap's IFF_MULTI_QUEUE mode,
     // including a single-queue capture. Prove the requested flag
@@ -1956,7 +2355,8 @@ pub(crate) fn run_teardown(command: NetTeardownCommand) -> Result<(), VmNetworkS
     let (ifname, bridge) = tap_names(&network)?;
     let elevate = !is_root();
     let state = NetState::load(&bridge)?;
-    let plan = tap_teardown_plan(&ifname, &bridge, &state, elevate)?;
+    let host = TapTeardownHostState::probe(&ifname, &bridge)?;
+    let plan = tap_teardown_plan(&ifname, &bridge, &state, &host);
     execute_plan(&plan, elevate, command.dry_run)?;
     Ok(())
 }
@@ -2582,6 +2982,15 @@ mod tests {
             interface: "eth0".to_owned(),
             previous: 0,
         };
+        let state = NetState {
+            vhost_uid: 1000,
+            uplink: Some(uplink.clone()),
+        };
+        let fresh_host = TapSetupHostState {
+            bridge_exists: false,
+            tap_exists: false,
+            dnsmasq: DnsmasqState::Absent,
+        };
         let build = |command: &NetSetupCommand| {
             tap_setup_plan(
                 command,
@@ -2589,6 +2998,8 @@ mod tests {
                 "helios-br0",
                 (1000, 1000),
                 Some(&uplink),
+                Some(&state),
+                &fresh_host,
             )
         };
         let plan = build(&command).expect("a fully specified tap plan builds");
@@ -2634,7 +3045,18 @@ mod tests {
                 "sudo sysctl -w 'net/ipv4/conf/eth0/forwarding=1'",
             ]
         );
-        assert!(rendered.iter().any(|step| step.contains("masquerade")));
+        let flush_idx = rendered
+            .iter()
+            .position(|step| step == "sudo nft flush chain inet helios-nat postrouting")
+            .expect("nft chain flush must precede rule insertion");
+        let rule_idx = rendered
+            .iter()
+            .position(|step| step.contains("masquerade"))
+            .expect("masquerade rule must be present");
+        assert!(
+            flush_idx < rule_idx,
+            "nft flush chain must precede nft add rule: {rendered:?}"
+        );
         assert!(
             rendered
                 .iter()
@@ -2676,8 +3098,25 @@ mod tests {
             dhcp: false,
             dry_run: true,
         };
-        let plan = tap_setup_plan(&command, "helios0", "helios-br0", (1000, 1000), None)
-            .expect("a plan without NAT builds");
+        let state = NetState {
+            vhost_uid: 1000,
+            uplink: None,
+        };
+        let fresh_host = TapSetupHostState {
+            bridge_exists: false,
+            tap_exists: false,
+            dnsmasq: DnsmasqState::Absent,
+        };
+        let plan = tap_setup_plan(
+            &command,
+            "helios0",
+            "helios-br0",
+            (1000, 1000),
+            None,
+            Some(&state),
+            &fresh_host,
+        )
+        .expect("a plan without NAT builds");
         let rendered: Vec<String> = plan.iter().map(|step| step.display(true)).collect();
         assert!(
             !rendered
@@ -2779,5 +3218,390 @@ mod tests {
                 VmNetworkSetupError::UnsupportedBackend { .. }
             ));
         }
+    }
+
+    #[test]
+    fn pcap_filter_dump_escapes_commas_in_path() {
+        let mut network = request(VmNetworkBackend::User);
+        network.pcap = Some(PathBuf::from("/tmp/run,1/capture,out.pcap"));
+        let rendered = network
+            .render(
+                VmNetworkProfile::VirtioPci,
+                split_ring(),
+                1,
+                HostPlatform::LINUX,
+            )
+            .expect("single-queue user backend renders packet dump");
+        assert_eq!(
+            rendered.packet_dump(),
+            Some(
+                format!(
+                    "filter-dump,id=netdump0,netdev=net0,file=/tmp/run,,1/capture,,out.pcap,maxlen={PCAP_SNAP_LEN}"
+                )
+                .as_str()
+            )
+        );
+    }
+
+    #[test]
+    fn tap_preflight_refuses_missing_and_unusable_vhost_net_when_vhost_is_on() {
+        let tap = request(VmNetworkBackend::Tap);
+        assert!(tap.uses_vhost());
+        tap.check_tap_vhost(VhostNet::Usable)
+            .expect("usable vhost-net passes");
+
+        let missing = tap
+            .check_tap_vhost(VhostNet::Missing)
+            .expect_err("missing /dev/vhost-net must be refused when vhost=on");
+        assert!(
+            matches!(
+                missing,
+                VmNetworkError::VhostNetUnusable { ref source }
+                    if source.kind() == std::io::ErrorKind::NotFound
+            ),
+            "unexpected error: {missing}"
+        );
+
+        let unusable = tap
+            .check_tap_vhost(VhostNet::Unusable(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied,
+            )))
+            .expect_err("unusable /dev/vhost-net must be refused when vhost=on");
+        assert!(
+            matches!(
+                unusable,
+                VmNetworkError::VhostNetUnusable { ref source }
+                    if source.kind() == std::io::ErrorKind::PermissionDenied
+            ),
+            "unexpected error: {unusable}"
+        );
+
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let missing_node = tempdir.path().join("no-such-vhost-net");
+        let probed = VhostNet::probe_path(&missing_node);
+        assert!(matches!(probed, VhostNet::Missing));
+        assert!(tap.check_tap_vhost(probed).is_err());
+
+        // When `--net-pcap` disables vhost (`vhost=off`), a missing node does not block.
+        let mut capture = request(VmNetworkBackend::Tap);
+        capture.pcap = Some(PathBuf::from("/tmp/trace.pcap"));
+        assert!(!capture.uses_vhost());
+        capture
+            .check_tap_vhost(VhostNet::Missing)
+            .expect("vhost=off does not need /dev/vhost-net");
+    }
+
+    #[test]
+    fn teardown_plan_marks_nft_delete_conditional_and_runs_no_privileged_probes() {
+        let state = NetState {
+            vhost_uid: 1000,
+            uplink: Some(UplinkForwarding {
+                interface: "eth0".to_owned(),
+                previous: 0,
+            }),
+        };
+        let host = TapTeardownHostState {
+            dnsmasq: Some(DnsmasqTeardown::Running { pid: 4242 }),
+            tap_exists: true,
+            bridge_exists: true,
+            vhost_node_present: true,
+        };
+        let plan = tap_teardown_plan("helios0", "helios-br0", &state, &host);
+        let dry_run_lines: Vec<String> =
+            plan.iter().map(|step| step.display_dry_run(true)).collect();
+        assert_eq!(
+            dry_run_lines,
+            [
+                "sudo kill 4242",
+                "sudo rm -f /var/run/helios-dnsmasq-helios-br0.pid",
+                "sudo nft delete table inet helios-nat  # if nft table inet helios-nat exists",
+                "sudo ip link del helios0",
+                "sudo ip link del helios-br0",
+                "sudo sysctl -w 'net/ipv4/conf/eth0/forwarding=0'",
+                "sudo setfacl -x u:1000 /dev/vhost-net",
+                "sudo rm -f /var/run/helios-net-helios-br0.json",
+            ]
+        );
+        // The underlying nft delete step carries the `nft list table` probe.
+        let nft_step = &plan[2];
+        assert_eq!(
+            nft_step.display(true),
+            "sudo nft delete table inet helios-nat"
+        );
+        let condition = nft_step
+            .condition
+            .as_ref()
+            .expect("nft delete must carry a condition");
+        assert_eq!(
+            condition.probe.display(true),
+            "sudo nft list table inet helios-nat"
+        );
+
+        // Stale dnsmasq pid file removes the file without sending SIGTERM to a dead pid.
+        let stale_host = TapTeardownHostState {
+            dnsmasq: Some(DnsmasqTeardown::Stale),
+            tap_exists: false,
+            bridge_exists: false,
+            vhost_node_present: false,
+        };
+        let stale_lines: Vec<String> =
+            tap_teardown_plan("helios0", "helios-br0", &state, &stale_host)
+                .iter()
+                .map(|step| step.display_dry_run(true))
+                .collect();
+        assert!(!stale_lines.iter().any(|line| line.contains("kill")));
+        assert!(
+            stale_lines.contains(&"sudo rm -f /var/run/helios-dnsmasq-helios-br0.pid".to_owned())
+        );
+    }
+
+    #[test]
+    fn net_state_reconciliation_supports_idempotent_reruns_and_refuses_conflicts() {
+        let path = Path::new("/var/run/helios-net-helios-br0.json");
+        let original_uplink = UplinkForwarding {
+            interface: "eth0".to_owned(),
+            previous: 0,
+        };
+        let live_uplink = UplinkForwarding {
+            interface: "eth0".to_owned(),
+            previous: 1,
+        };
+
+        // Fresh host writes a new record.
+        assert_eq!(
+            reconcile_net_state(None, path, 1000, Some(&original_uplink))
+                .expect("fresh setup succeeds"),
+            Some(NetState {
+                vhost_uid: 1000,
+                uplink: Some(original_uplink.clone()),
+            })
+        );
+
+        // Re-run with matching uid and uplink preserves `previous: 0` (returns `None`).
+        let existing = NetState {
+            vhost_uid: 1000,
+            uplink: Some(original_uplink.clone()),
+        };
+        assert_eq!(
+            reconcile_net_state(Some(&existing), path, 1000, Some(&live_uplink))
+                .expect("matching re-run succeeds without clobbering state"),
+            None
+        );
+
+        // Re-run with `--net-no-nat` after NAT setup keeps the original uplink record.
+        assert_eq!(
+            reconcile_net_state(Some(&existing), path, 1000, None)
+                .expect("no-nat re-run keeps original uplink record"),
+            None
+        );
+
+        // Re-run adding NAT after an earlier `--net-no-nat` setup records the uplink.
+        let no_nat_existing = NetState {
+            vhost_uid: 1000,
+            uplink: None,
+        };
+        assert_eq!(
+            reconcile_net_state(Some(&no_nat_existing), path, 1000, Some(&original_uplink))
+                .expect("adding NAT updates the state record"),
+            Some(NetState {
+                vhost_uid: 1000,
+                uplink: Some(original_uplink),
+            })
+        );
+
+        // Different uid is refused.
+        let owner_err = reconcile_net_state(Some(&existing), path, 2000, Some(&live_uplink))
+            .expect_err("different uid must be refused");
+        assert!(matches!(
+            owner_err,
+            VmNetworkSetupError::StateOwnerMismatch {
+                recorded: 1000,
+                requested: 2000,
+                ..
+            }
+        ));
+
+        // Different uplink interface is refused.
+        let other_uplink = UplinkForwarding {
+            interface: "eth1".to_owned(),
+            previous: 0,
+        };
+        let uplink_err = reconcile_net_state(Some(&existing), path, 1000, Some(&other_uplink))
+            .expect_err("different uplink must be refused");
+        assert!(matches!(
+            uplink_err,
+            VmNetworkSetupError::StateUplinkMismatch {
+                ref recorded,
+                ref requested,
+                ..
+            } if recorded == "eth0" && requested == "eth1"
+        ));
+    }
+
+    #[test]
+    fn setup_plan_reruns_are_idempotent_for_nft_and_dnsmasq() {
+        let command = NetSetupCommand {
+            network: VmNetworkArgs {
+                backend: Some(VmNetworkBackend::Tap),
+                queues: None,
+                ifname: Some("helios0".to_owned()),
+                bridge: Some("helios-br0".to_owned()),
+                socket_vmnet_path: None,
+                socket_vmnet_client: None,
+                device_props: Vec::new(),
+                pcap: None,
+            },
+            bridge_address: "10.77.0.1/24".parse().expect("a valid CIDR"),
+            uplink: Some("eth0".to_owned()),
+            no_nat: false,
+            dhcp: true,
+            dry_run: true,
+        };
+        let uplink = UplinkForwarding {
+            interface: "eth0".to_owned(),
+            previous: 1,
+        };
+
+        // Re-run on an already-provisioned host with matching dnsmasq running:
+        // - no `tee` overwriting state
+        // - no `ip link add` / `ip tuntap add`
+        // - `nft flush chain` precedes `nft add rule` so one masquerade rule remains
+        // - no duplicate `dnsmasq` spawned
+        let provisioned = TapSetupHostState {
+            bridge_exists: true,
+            tap_exists: true,
+            dnsmasq: DnsmasqState::RunningMatching { pid: 9001 },
+        };
+        let rerun_plan = tap_setup_plan(
+            &command,
+            "helios0",
+            "helios-br0",
+            (1000, 1000),
+            Some(&uplink),
+            None,
+            &provisioned,
+        )
+        .expect("re-run plan builds");
+        let rerun_rendered: Vec<String> =
+            rerun_plan.iter().map(|step| step.display(true)).collect();
+        assert!(!rerun_rendered.iter().any(|step| step.contains("tee")));
+        assert!(!rerun_rendered.iter().any(|step| step.contains("link add")));
+        assert!(
+            !rerun_rendered
+                .iter()
+                .any(|step| step.contains("tuntap add"))
+        );
+        assert!(!rerun_rendered.iter().any(|step| step.contains("dnsmasq")));
+        let flush_idx = rerun_rendered
+            .iter()
+            .position(|step| step == "sudo nft flush chain inet helios-nat postrouting")
+            .expect("flush chain on re-run");
+        let rule_idx = rerun_rendered
+            .iter()
+            .position(|step| step.contains("masquerade"))
+            .expect("masquerade rule on re-run");
+        assert!(flush_idx < rule_idx);
+
+        // Stale pid file removes it and starts dnsmasq cleanly.
+        let stale = TapSetupHostState {
+            dnsmasq: DnsmasqState::StalePidFile,
+            ..provisioned.clone()
+        };
+        let stale_rendered: Vec<String> = tap_setup_plan(
+            &command,
+            "helios0",
+            "helios-br0",
+            (1000, 1000),
+            Some(&uplink),
+            None,
+            &stale,
+        )
+        .expect("stale pid plan builds")
+        .iter()
+        .map(|step| step.display(true))
+        .collect();
+        let rm_idx = stale_rendered
+            .iter()
+            .position(|step| step == "sudo rm -f /var/run/helios-dnsmasq-helios-br0.pid")
+            .expect("stale pid file removed");
+        let dnsmasq_idx = stale_rendered
+            .iter()
+            .position(|step| step.starts_with("sudo dnsmasq "))
+            .expect("dnsmasq started after removing stale pid file");
+        assert!(rm_idx < dnsmasq_idx);
+
+        // Running dnsmasq with different args is stopped, pid file removed, and restarted.
+        let different = TapSetupHostState {
+            dnsmasq: DnsmasqState::RunningDifferent { pid: 7777 },
+            ..provisioned
+        };
+        let diff_plan = tap_setup_plan(
+            &command,
+            "helios0",
+            "helios-br0",
+            (1000, 1000),
+            Some(&uplink),
+            None,
+            &different,
+        )
+        .expect("restart plan builds");
+        let diff_rendered: Vec<String> = diff_plan.iter().map(|step| step.display(true)).collect();
+        let kill_idx = diff_rendered
+            .iter()
+            .position(|step| step == "sudo kill 7777")
+            .expect("old dnsmasq killed");
+        assert_eq!(diff_plan[kill_idx].wait_pid_exit, Some(7777));
+        let rm_idx = diff_rendered
+            .iter()
+            .position(|step| step == "sudo rm -f /var/run/helios-dnsmasq-helios-br0.pid")
+            .expect("old pid file removed");
+        let dnsmasq_idx = diff_rendered
+            .iter()
+            .position(|step| step.starts_with("sudo dnsmasq "))
+            .expect("replacement dnsmasq started");
+        assert!(kill_idx < rm_idx && rm_idx < dnsmasq_idx);
+    }
+
+    #[test]
+    fn classify_dnsmasq_cmdline_distinguishes_matching_different_and_recycled_pids() {
+        let pid_file = dnsmasq_pid_file("helios-br0");
+        let expected = dnsmasq_args(
+            "helios-br0",
+            "10.77.0.1/24".parse().expect("valid CIDR"),
+            &pid_file,
+        )
+        .expect("args");
+
+        let mut matching = b"/usr/sbin/dnsmasq\0".to_vec();
+        for arg in &expected {
+            matching.extend_from_slice(arg.as_bytes());
+            matching.push(0);
+        }
+        assert_eq!(
+            classify_dnsmasq_cmdline(123, &matching, &expected),
+            DnsmasqState::RunningMatching { pid: 123 }
+        );
+
+        let other = dnsmasq_args(
+            "helios-br0",
+            "10.88.0.1/24".parse().expect("valid CIDR"),
+            &pid_file,
+        )
+        .expect("other args");
+        let mut different = b"dnsmasq\0".to_vec();
+        for arg in &other {
+            different.extend_from_slice(arg.as_bytes());
+            different.push(0);
+        }
+        assert_eq!(
+            classify_dnsmasq_cmdline(123, &different, &expected),
+            DnsmasqState::RunningDifferent { pid: 123 }
+        );
+
+        let recycled = b"/usr/bin/sleep\x0060\0";
+        assert_eq!(
+            classify_dnsmasq_cmdline(123, recycled, &expected),
+            DnsmasqState::StalePidFile
+        );
     }
 }

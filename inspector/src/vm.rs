@@ -294,6 +294,12 @@ pub(crate) enum VmConfigError {
     #[error("aarch64-virt-hvf requires an aarch64 host; pass --accel tcg explicitly for TCG")]
     HvfNeedsAarch64Host,
     #[error(
+        "config file specifies multiple accelerators ({accelerators}); Helios requires a single \
+         accelerator with no fallback chain",
+        accelerators = .accelerators.join(", ")
+    )]
+    MultipleAccelerators { accelerators: Vec<String> },
+    #[error(
         "--guest-ram prealloc populates guest RAM with one thread per host processor, and the \
          host's available parallelism could not be read: {source}"
     )]
@@ -532,6 +538,11 @@ pub(crate) enum VmRuntimeError {
     #[error("failed to start QEMU executable {path}: {source}")]
     SpawnQemu {
         path: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("failed to start the parent-death watcher for QEMU: {source}")]
+    ArmParentDeathWatcher {
         #[source]
         source: io::Error,
     },
@@ -832,6 +843,22 @@ const DEFAULT_RISCV_SMP: u16 = 4;
 const DEFAULT_X86_SMP: u16 = 4;
 const DEFAULT_SOCKET_WAIT: Duration = Duration::from_secs(10);
 const SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How long an orderly QEMU shutdown waits for QMP `quit` or `SIGTERM`
+/// before escalating to `SIGKILL`.
+///
+/// QEMU finalises audiodev WAV headers, packet dumps, and chardev logs in its
+/// main-loop teardown; five seconds gives a loaded host headroom without
+/// stalling teardown on a wedged process.
+const QEMU_GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long an orderly shutdown spends attempting QMP `quit` before falling
+/// back to `SIGTERM`.
+///
+/// A QMP socket serves one client at a time, so a lingering monitor session
+/// or wedged main loop can accept the connection and never send a greeting;
+/// bounding the QMP attempt leaves most of the shutdown window for `SIGTERM`.
+const QMP_QUIT_TIMEOUT: Duration = Duration::from_secs(1);
+/// Poll interval while waiting for QEMU to exit during orderly shutdown.
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Size of the scratch disk every profile attaches.
 const DEFAULT_DATA_DISK_BYTES: u64 = 256 * 1024 * 1024;
 /// The serial the guest kernel identifies its own disk by. Nothing else
@@ -2150,20 +2177,20 @@ pub(crate) struct VmCommand {
     #[arg(long)]
     bios: Option<String>,
 
-    #[arg(long, default_value_t = DEFAULT_BAUD)]
-    baud: u32,
+    #[arg(long)]
+    baud: Option<u32>,
 
     /// QEMU CPU model override.
     #[arg(long)]
     cpu: Option<String>,
 
-    /// QEMU accelerator option. Repeat to pass multiple `-accel` entries.
+    /// QEMU accelerator option.
     ///
     /// Left unset, the profile's native accelerator is required and the
     /// run fails naming the check that refused it; emulation is never a
     /// fallback, so pass `--accel tcg` to ask for it on purpose.
     #[arg(long)]
-    accel: Vec<String>,
+    accel: Option<String>,
 
     /// Host directory exported to the guest over 9p, read-only unless
     /// `--shared-dir-writable` is given.
@@ -2824,7 +2851,7 @@ struct ResolvedVmCommand {
     bios: Option<String>,
     baud: u32,
     cpu: Option<String>,
-    accel: Vec<String>,
+    accel: Option<String>,
     shared_dir: Option<PathBuf>,
     shared_dir_access: HostShareAccess,
     data_disk_bytes: u64,
@@ -3453,7 +3480,7 @@ struct HibernateVmManifest {
     bios: Option<String>,
     baud: u32,
     cpu: Option<String>,
-    accel: Vec<String>,
+    accel: Option<String>,
     shared_dir: Option<PathBuf>,
     shared_dir_access: HostShareAccess,
     data_disk_bytes: u64,
@@ -3714,11 +3741,7 @@ fn resolve(mut command: VmCommand) -> Result<ResolvedVmCommand, VmConfigError> {
         .qemu_bin
         .or(file.qemu_bin)
         .unwrap_or_else(|| PathBuf::from(profile.qemu_bin));
-    let baud = if command.baud != DEFAULT_BAUD {
-        command.baud
-    } else {
-        file.baud.unwrap_or(DEFAULT_BAUD)
-    };
+    let baud = command.baud.or(file.baud).unwrap_or(DEFAULT_BAUD);
     let mut no_build = command.no_build;
     let mut uefi_image = None;
     let explicit_kernel = command.kernel.or(file.kernel);
@@ -3851,16 +3874,11 @@ fn resolve(mut command: VmCommand) -> Result<ResolvedVmCommand, VmConfigError> {
         .bios
         .or(file.bios)
         .or_else(|| profile.default_bios.map(str::to_owned));
-    let mut accel = if file.accel.is_empty() && command.accel.is_empty() {
-        default_accel(profile)?
-    } else {
-        file.accel
-    };
-    accel.extend(command.accel);
+    let accel = resolve_accel(command.accel, file.accel, profile)?;
     let cpu = command
         .cpu
         .or(file.cpu)
-        .or_else(|| default_cpu(profile, &accel).map(str::to_owned));
+        .or_else(|| default_cpu(profile, accel.as_deref()).map(str::to_owned));
     let shared_dir = command.shared_dir.or(file.shared_dir);
     let shared_dir_access = match (command.shared_dir_writable, &shared_dir) {
         (false, _) => HostShareAccess::ReadOnly,
@@ -3941,7 +3959,7 @@ fn resolve(mut command: VmCommand) -> Result<ResolvedVmCommand, VmConfigError> {
             arch: arch_label(arch),
         });
     }
-    let mte = resolve_mte(command.mte.or(file.mte), arch, &accel, &memory)?;
+    let mte = resolve_mte(command.mte.or(file.mte), arch, accel.as_deref(), &memory)?;
     let hostmem = command.renderer_hostmem.or(file.renderer_hostmem);
     let renderer = match (command.renderer.or(file.renderer), hostmem) {
         (Some(kind), hostmem) => Some(VmRendererConfig {
@@ -4053,6 +4071,24 @@ fn resolve(mut command: VmCommand) -> Result<ResolvedVmCommand, VmConfigError> {
     })
 }
 
+/// Resolves the single accelerator a VM boots under.
+///
+/// The command line overrides the config file, and a config file carrying more
+/// than one entry is refused so QEMU is never handed an ordered fallback chain.
+fn resolve_accel(
+    command: Option<String>,
+    file: Vec<String>,
+    profile: &VmProfile,
+) -> Result<Option<String>, VmConfigError> {
+    if file.len() > 1 {
+        return Err(VmConfigError::MultipleAccelerators { accelerators: file });
+    }
+    match command.or_else(|| file.into_iter().next()) {
+        Some(accel) => Ok(Some(accel)),
+        None => Ok(default_accel(profile)?),
+    }
+}
+
 /// The accelerator name of one `-accel` value, which may carry options
 /// after a comma (`tcg,thread=multi`).
 fn accel_name(accel: &str) -> &str {
@@ -4072,7 +4108,7 @@ fn memory_has_hotplug(memory: &str) -> bool {
 
 /// Whether the machine gets allocation-tag storage.
 ///
-/// Unset, it is on for aarch64 when every accelerator is TCG (the only
+/// Unset, it is on for aarch64 when the accelerator is TCG (the only
 /// one QEMU gives tag storage on the hosts this project uses, and not a
 /// session whose `--memory` asks for hotplug, which the storage rules
 /// out) and off otherwise. A stated `on` is refused where QEMU cannot
@@ -4080,7 +4116,7 @@ fn memory_has_hotplug(memory: &str) -> bool {
 fn resolve_mte(
     requested: Option<VmMte>,
     arch: VmArch,
-    accel: &[String],
+    accel: Option<&str>,
     memory: &str,
 ) -> Result<bool, VmConfigError> {
     let aarch64 = arch == VmArch::Aarch64;
@@ -4092,7 +4128,7 @@ fn resolve_mte(
                     arch: arch_label(arch),
                 });
             }
-            if accel.iter().any(|value| accel_name(value) == "hvf") {
+            if accel.map(accel_name) == Some("hvf") {
                 return Err(VmConfigError::MteUnderHvf);
             }
             if memory_has_hotplug(memory) {
@@ -4102,10 +4138,7 @@ fn resolve_mte(
             }
             Ok(true)
         }
-        None => Ok(aarch64
-            && !accel.is_empty()
-            && accel.iter().all(|value| accel_name(value) == "tcg")
-            && !memory_has_hotplug(memory)),
+        None => Ok(aarch64 && accel.map(accel_name) == Some("tcg") && !memory_has_hotplug(memory)),
     }
 }
 
@@ -4184,14 +4217,14 @@ pub(crate) struct NoNativeAccelerator {
 /// native accelerator this host can actually provide, and an error
 /// naming every failed check when it can provide none. Profiles with no
 /// native accelerator keep QEMU's own default.
-fn default_accel(profile: &VmProfile) -> Result<Vec<String>, NoNativeAccelerator> {
+fn default_accel(profile: &VmProfile) -> Result<Option<String>, NoNativeAccelerator> {
     if profile.default_accel.is_empty() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let mut checks = Vec::new();
     for accel in profile.default_accel {
         match probe_accel(profile.arch, accel) {
-            Ok(()) => return Ok(vec![(*accel).to_owned()]),
+            Ok(()) => return Ok(Some((*accel).to_owned())),
             Err(check) => checks.push(check),
         }
     }
@@ -4255,8 +4288,10 @@ fn probe_accel(arch: VmArch, accel: &'static str) -> Result<(), AcceleratorUnava
 
 /// `-cpu host` is only valid under a native accelerator; TCG (or QEMU's
 /// default accelerator) needs the emulated `max` model instead.
-fn default_cpu(profile: &VmProfile, accel: &[String]) -> Option<&'static str> {
-    let native = accel.iter().any(|value| value == "hvf" || value == "kvm");
+fn default_cpu(profile: &VmProfile, accel: Option<&str>) -> Option<&'static str> {
+    let native = accel
+        .map(accel_name)
+        .is_some_and(|name| name == "hvf" || name == "kvm");
     match profile.default_cpu {
         Some("host") if !native => Some("max"),
         other => other,
@@ -4272,7 +4307,7 @@ fn ensure_qemu_command(command: &ResolvedVmCommand) -> Result<(), VmConfigError>
         });
     }
     if command.profile.arch == VmArch::Aarch64
-        && command.accel.iter().any(|accel| accel == "hvf")
+        && command.accel.as_deref().map(accel_name) == Some("hvf")
         && std::env::consts::ARCH != "aarch64"
     {
         return Err(VmConfigError::HvfNeedsAarch64Host);
@@ -4879,7 +4914,7 @@ fn connect_and_run(
                 memory: command.memory.clone(),
                 guest_ram: command.guest_ram,
                 cpu: command.cpu.clone(),
-                accel: command.accel.clone(),
+                accel: command.accel.clone().into_iter().collect(),
                 rpc_transport: command.rpc_transport,
             },
             vcpus,
@@ -4948,7 +4983,7 @@ fn run_gui_session(client: RpcClient, runtime: &mut VmRuntime) -> Result<(), VmS
     );
     eprintln!("  {}          VT1 system log", theme.bold("Alt+F1"));
     eprintln!("  {} / close window to stop", theme.bold("Ctrl+C"));
-    crate::run_interruptible(async move {
+    crate::run_interactive_interruptible(async move {
         let mut broker = console_auth::ConsoleAuthBroker::new();
         loop {
             if runtime
@@ -6996,10 +7031,264 @@ struct VmRuntime {
     /// it, and QEMU is still bound to them until it exits.
     _socket_dir: VmSocketDir,
     qemu_log: PathBuf,
-    child: Child,
+    child: VmChild,
     /// The TPM emulator, when the session asked for a TPM; ended after
     /// QEMU, which holds its control channel.
     swtpm: Option<Swtpm>,
+}
+
+/// Keeps a child process from outliving the inspector on hosts without
+/// `PR_SET_PDEATHSIG` (such as macOS).
+///
+/// The inspector holds the write end of a `CLOEXEC` pipe and spawns a tiny
+/// `/bin/sh` watcher in its own process group reading from the read end.
+/// During orderly teardown, [`Self::disarm`] writes a line after the child is
+/// reaped so `read` succeeds and the watcher exits without signalling
+/// anything. If the inspector dies by any signal (including `SIGKILL`) in any
+/// phase, the kernel closes the write end, `read` sees EOF, and the watcher
+/// sends `SIGKILL` to `child_pid`.
+#[cfg(any(not(target_os = "linux"), test))]
+struct PipeDeathWatcher {
+    disarm_tx: Option<io::PipeWriter>,
+    watcher: Child,
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+impl PipeDeathWatcher {
+    fn arm(child_pid: u32) -> io::Result<Self> {
+        let (reader, writer) = io::pipe()?;
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("IFS= read -r _ || kill -s KILL \"$1\" 2>/dev/null")
+            .arg("_")
+            .arg(child_pid.to_string())
+            .stdin(Stdio::from(reader))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let watcher = command.spawn()?;
+        Ok(Self {
+            disarm_tx: Some(writer),
+            watcher,
+        })
+    }
+
+    fn disarm(&mut self) {
+        use std::io::Write as _;
+
+        if let Some(mut tx) = self.disarm_tx.take() {
+            let _ = tx.write_all(b"ok\n");
+            drop(tx);
+            let _ = self.watcher.wait();
+        }
+    }
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+impl Drop for PipeDeathWatcher {
+    fn drop(&mut self) {
+        self.disarm();
+    }
+}
+
+/// Ensures a spawned helper child (`QEMU`, `swtpm`) cannot outlive the
+/// inspector on any supported Unix host.
+///
+/// On Linux, `PR_SET_PDEATHSIG` in [`keep_off_the_terminal`] handles parent
+/// death inside the kernel with no helper process. On macOS (and other
+/// non-Linux Unix hosts), a [`PipeDeathWatcher`] kills the child if the
+/// inspector dies before disarming it.
+pub(super) struct ParentDeathGuard {
+    #[cfg(not(target_os = "linux"))]
+    watcher: PipeDeathWatcher,
+}
+
+impl ParentDeathGuard {
+    pub(super) fn arm(child_pid: u32) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = child_pid;
+            Ok(Self {})
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(Self {
+                watcher: PipeDeathWatcher::arm(child_pid)?,
+            })
+        }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        #[cfg(not(target_os = "linux"))]
+        self.watcher.disarm();
+    }
+}
+
+/// Owns a spawned QEMU process and guarantees it is ended and reaped on every
+/// exit path, including early setup errors inside [`VmRuntime::spawn`].
+struct VmChild {
+    child: Child,
+    qmp_socket: Option<PathBuf>,
+    parent_death: ParentDeathGuard,
+    reaped: bool,
+}
+
+impl VmChild {
+    fn spawn(
+        command: &mut Command,
+        program: &Path,
+        qmp_socket: Option<PathBuf>,
+    ) -> Result<Self, VmRuntimeError> {
+        let mut child = command
+            .spawn()
+            .map_err(|source| VmRuntimeError::SpawnQemu {
+                path: program.display().to_string(),
+                source,
+            })?;
+        let parent_death = match ParentDeathGuard::arm(child.id()) {
+            Ok(guard) => guard,
+            Err(source) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(VmRuntimeError::ArmParentDeathWatcher { source });
+            }
+        };
+        Ok(Self {
+            child,
+            qmp_socket,
+            parent_death,
+            reaped: false,
+        })
+    }
+
+    fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        if self.reaped {
+            return self.child.try_wait();
+        }
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            self.reaped = true;
+            self.parent_death.disarm();
+        }
+        Ok(status)
+    }
+
+    fn shutdown(&mut self) {
+        self.shutdown_with_timeouts(QMP_QUIT_TIMEOUT, QEMU_GRACEFUL_SHUTDOWN_TIMEOUT);
+    }
+
+    fn shutdown_with_timeouts(&mut self, qmp_timeout: Duration, graceful_timeout: Duration) {
+        if self.reaped {
+            return;
+        }
+        match self.child.try_wait() {
+            Ok(Some(_)) => {
+                self.reaped = true;
+                self.parent_death.disarm();
+                return;
+            }
+            Err(_) => {
+                self.reaped = true;
+                self.parent_death.disarm();
+                return;
+            }
+            Ok(None) => {}
+        }
+
+        let pid = self.child.id();
+        // A QEMU that crashed is still running while the kernel writes its
+        // core, and a signal then cuts the dump short; the core is the only
+        // account of where it crashed.
+        if qemu_is_dumping_core(pid) {
+            let _ = self.child.wait();
+            self.reaped = true;
+            self.parent_death.disarm();
+            return;
+        }
+
+        let deadline = Instant::now() + graceful_timeout;
+        // Ask QEMU to exit cleanly so it finalises WAV recordings, packet
+        // dumps, and chardev logs: try QMP `quit` first when the inspector
+        // owns a QMP socket, falling back to `SIGTERM` if QMP is absent or
+        // does not answer in time.
+        let qmp_quit_sent = self.qmp_socket.as_deref().is_some_and(|socket| {
+            let qmp_deadline = deadline.min(Instant::now() + qmp_timeout);
+            QmpClient::quit_until(socket, qmp_deadline).is_ok()
+        });
+        if !qmp_quit_sent {
+            send_sigterm(pid);
+        }
+
+        if self.wait_until_exited(deadline) {
+            self.parent_death.disarm();
+            return;
+        }
+
+        // Re-check before escalating in case QEMU crashed during teardown and
+        // the kernel is now writing its core.
+        if !qemu_is_dumping_core(pid) {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+        self.reaped = true;
+        self.parent_death.disarm();
+    }
+
+    fn wait_until_exited(&mut self, deadline: Instant) -> bool {
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => {
+                    self.reaped = true;
+                    return true;
+                }
+                Ok(None) => {
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        return false;
+                    };
+                    if remaining.is_zero() {
+                        return false;
+                    }
+                    std::thread::sleep(remaining.min(SHUTDOWN_POLL_INTERVAL));
+                }
+                Err(_) => {
+                    self.reaped = true;
+                    return true;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for VmChild {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn send_sigterm(pid: u32) {
+    if let Ok(pid) = libc::pid_t::try_from(pid)
+        && pid > 0
+    {
+        // SAFETY: `kill` takes no pointers. `pid` belongs to the unreaped
+        // `Child` owned by `VmChild`, so the kernel cannot recycle the PID
+        // until `wait` or `try_wait` reaps it.
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+    }
 }
 
 enum VmTransport {
@@ -7236,15 +7525,17 @@ impl VmRuntime {
         } else {
             qemu.arg("-monitor").arg("none");
         }
+        let qmp_socket = qmp_socket_path(command, socket_dir.path())?;
         if let Some(qmp) = qmp_endpoint(command, socket_dir.path())? {
             qemu.arg("-qmp").arg(qmp);
         }
-        if let Some(vnc) = vnc_socket_path(command, socket_dir.path())? {
-            qemu.arg("-vnc").arg(vnc_endpoint(&vnc));
+        let vnc_socket = vnc_socket_path(command, socket_dir.path())?;
+        if let Some(vnc) = &vnc_socket {
+            qemu.arg("-vnc").arg(vnc_endpoint(vnc));
         }
         qemu.arg("-machine")
             .arg(machine_options(command).to_string());
-        for accel in &command.accel {
+        if let Some(accel) = &command.accel {
             qemu.arg("-accel").arg(accel);
         }
         qemu.arg("-m").arg(&command.memory);
@@ -7267,12 +7558,15 @@ impl VmRuntime {
                 .clone()
                 .unwrap_or_else(|| runtime_dir.path().join(DEBUG_SERIAL_LOG_NAME));
             prepare_log_path(&log)?;
-            qemu.arg("-chardev").arg(format!(
-                "socket,id={DEBUG_SERIAL_CHARDEV},path={},server=on,wait=on,\
-                 logfile={},logappend=off",
-                qemu_option_value(&socket_path)?,
-                qemu_option_value(&log)?,
-            ));
+            let mut chardev = QemuOptions::new("socket");
+            chardev
+                .set("id", DEBUG_SERIAL_CHARDEV)
+                .set("path", qemu_option_path(&socket_path)?)
+                .set("server", "on")
+                .set("wait", "on")
+                .set("logfile", qemu_option_path(&log)?)
+                .set("logappend", "off");
+            qemu.arg("-chardev").arg(chardev.to_string());
             debug_serial_log = Some(log);
             qemu.arg("-serial")
                 .arg(format!("chardev:{DEBUG_SERIAL_CHARDEV}"));
@@ -7333,22 +7627,17 @@ impl VmRuntime {
             hibernate_disk.as_deref(),
         );
         if let (Some(tpm), Some(swtpm)) = (&command.tpm, &swtpm) {
-            tpm.apply(&mut qemu, &qemu_option_value(swtpm.socket())?);
+            tpm.apply(&mut qemu, qemu_option_path(swtpm.socket())?);
         }
 
-        let mut child = qemu.spawn().map_err(|source| VmRuntimeError::SpawnQemu {
-            path: command.qemu_bin.display().to_string(),
-            source,
-        })?;
+        let mut child = VmChild::spawn(&mut qemu, &command.qemu_bin, qmp_socket.clone())?;
         let mut serial_pty_slave = None;
         let transport = if command.serial_stdio {
             let stdout = child
-                .stdout
-                .take()
+                .take_stdout()
                 .ok_or(VmRuntimeError::ChildPipeMissing { pipe: "stdout" })?;
             let stdin = child
-                .stdin
-                .take()
+                .take_stdin()
                 .ok_or(VmRuntimeError::ChildPipeMissing { pipe: "stdin" })?;
             VmTransport::SerialIo(crate::serial::open_child_stdio(stdout, stdin)?)
         } else if let Some(serial_pty) = serial_pty {
@@ -7373,8 +7662,8 @@ impl VmRuntime {
         Ok(Self {
             transport: Some(transport),
             _serial_pty_slave: serial_pty_slave,
-            qmp_socket: qmp_socket_path(command, socket_dir.path())?,
-            vnc_socket: vnc_socket_path(command, socket_dir.path())?,
+            qmp_socket,
+            vnc_socket,
             debug_serial_log,
             qemu_log,
             runtime_dir,
@@ -7476,15 +7765,7 @@ impl VmRuntime {
     }
 
     fn shutdown(&mut self) {
-        if let Ok(None) = self.child.try_wait() {
-            // A QEMU that crashed is still running while the kernel
-            // writes its core, and a kill then cuts the dump short; the
-            // core is the only account of where it crashed.
-            if !qemu_is_dumping_core(self.child.id()) {
-                let _ = self.child.kill();
-            }
-            let _ = self.child.wait();
-        }
+        self.child.shutdown();
         if let Some(swtpm) = &mut self.swtpm {
             swtpm.shutdown();
         }
@@ -7574,21 +7855,40 @@ fn vnc_socket_path(
 
 /// QEMU's `-vnc` display specification for a unix socket.
 fn vnc_endpoint(socket: &Path) -> String {
-    format!("unix:{}", socket.display())
+    format!(
+        "unix:{}",
+        qemu::escape_option_value(&socket.display().to_string())
+    )
 }
 
 /// The socket path of a QEMU `unix:<path>[,option…]` endpoint, or `None`
 /// for any other form.
 fn unix_socket_of(endpoint: &str) -> Option<PathBuf> {
-    let path = endpoint.strip_prefix("unix:")?;
-    let path = path.split(',').next().unwrap_or(path);
+    let rest = endpoint.strip_prefix("unix:")?;
+    let mut path = String::with_capacity(rest.len());
+    let mut chars = rest.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == ',' {
+            if chars.peek() == Some(&',') {
+                chars.next();
+                path.push(',');
+            } else {
+                break;
+            }
+        } else {
+            path.push(ch);
+        }
+    }
     Some(PathBuf::from(path))
 }
 
 fn unix_endpoint(socket_dir: &Path, name: &str) -> Result<String, SocketPathTooLong> {
     let path = socket_dir.join(name);
     check_socket_path(&path)?;
-    Ok(format!("unix:{},server=on,wait=off", path.display()))
+    Ok(format!(
+        "unix:{},server=on,wait=off",
+        qemu::escape_option_value(&path.display().to_string())
+    ))
 }
 
 impl Drop for VmRuntime {
@@ -7641,18 +7941,13 @@ fn prepare_log_path(log_path: &Path) -> Result<(), VmRuntimeError> {
     Ok(())
 }
 
-/// Renders a path as one QEMU option value.
-///
-/// QEMU splits an option list on commas and reads a doubled comma as a
-/// literal one, so a path that carries a comma has to be doubled or the
-/// rest of it is parsed as another option.
-fn qemu_option_value(path: &Path) -> Result<String, VmRuntimeError> {
-    let text = path
-        .to_str()
+/// Validates that a path is UTF-8 before passing it to [`QemuOptions`], which
+/// handles QEMU's comma escaping.
+fn qemu_option_path(path: &Path) -> Result<&str, VmRuntimeError> {
+    path.to_str()
         .ok_or_else(|| VmRuntimeError::OptionPathNotUtf8 {
             path: path.display().to_string(),
-        })?;
-    Ok(text.replace(',', ",,"))
+        })
 }
 
 /// Puts a host process the VM depends on (QEMU, `swtpm`) where only the
@@ -7663,28 +7958,38 @@ fn qemu_option_value(path: &Path) -> Result<String, VmRuntimeError> {
 /// never reaches it and the shutdown in `VmRuntime::drop` is the one
 /// path that ends it. An inspector that dies by a signal runs no `Drop`,
 /// so on Linux the kernel ends the child with the thread that spawned it
-/// instead; `VmRuntime::spawn` runs on the main thread, which lives as
-/// long as the process. Bench run 34443906698 left nineteen guests
-/// running that way, one per timed-out boot, under every boot that
-/// followed.
+/// instead (`PR_SET_PDEATHSIG`, with a `getppid` check closing the window
+/// between `fork` and `prctl`); `VmRuntime::spawn` runs on the main thread,
+/// which lives as long as the process. On hosts without `PR_SET_PDEATHSIG`
+/// (macOS), [`ParentDeathGuard`] enforces the same invariant through a
+/// pipe-backed watcher. Bench run 34443906698 left nineteen guests running
+/// before parent-death tracking was added.
 fn keep_off_the_terminal(child: &mut Command) {
     child.process_group(0);
     #[cfg(target_os = "linux")]
     {
-        let set_pdeathsig = || {
+        let parent_pid = libc::pid_t::try_from(std::process::id()).expect("pid fits in pid_t");
+        let set_pdeathsig = move || {
             // SAFETY: `PR_SET_PDEATHSIG` takes a scalar signal (`SIGKILL`) and
             // no pointers, and `prctl` updates only the calling child task's
             // parent-death signal without allocating or locking.
-            if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } == 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
+            if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
+                return Err(io::Error::last_os_error());
             }
+            // SAFETY: `getppid` is async-signal-safe and takes no pointers.
+            // If the parent already died between `fork` and `prctl`,
+            // `PR_SET_PDEATHSIG` will not fire, so exit immediately.
+            if unsafe { libc::getppid() } != parent_pid {
+                // SAFETY: `_exit` is async-signal-safe, takes no pointers, and
+                // terminates only this freshly forked child before `exec`.
+                unsafe { libc::_exit(1) };
+            }
+            Ok(())
         };
         // SAFETY: the closure runs in the child between fork and exec; it
-        // calls only `prctl` and `last_os_error` (reading thread-local
-        // `errno`) and allocates nothing, takes no lock, and touches no memory
-        // the parent shares.
+        // calls only `prctl`, `getppid`, `_exit`, and `last_os_error` (reading
+        // thread-local `errno`) and allocates nothing, takes no lock, and
+        // touches no memory the parent shares.
         unsafe {
             child.pre_exec(set_pdeathsig);
         }
@@ -7698,15 +8003,26 @@ enum SocketWait {
     TimedOut,
 }
 
-/// Waits up to [`DEFAULT_SOCKET_WAIT`] for `child` to create
+/// Waits up to [`DEFAULT_SOCKET_WAIT`] for a child process to create
 /// `socket_path`, and notices when it exits first.
-fn poll_for_socket(socket_path: &Path, child: &mut Child) -> io::Result<SocketWait> {
+fn poll_for_socket(
+    socket_path: &Path,
+    try_wait: impl FnMut() -> io::Result<Option<std::process::ExitStatus>>,
+) -> io::Result<SocketWait> {
+    poll_for_socket_with_timeout(socket_path, DEFAULT_SOCKET_WAIT, try_wait)
+}
+
+fn poll_for_socket_with_timeout(
+    socket_path: &Path,
+    timeout: Duration,
+    mut try_wait: impl FnMut() -> io::Result<Option<std::process::ExitStatus>>,
+) -> io::Result<SocketWait> {
     let started = Instant::now();
-    while started.elapsed() < DEFAULT_SOCKET_WAIT {
+    while started.elapsed() < timeout {
         if socket_path.exists() {
             return Ok(SocketWait::Ready);
         }
-        if child.try_wait()?.is_some() {
+        if try_wait()?.is_some() {
             return Ok(SocketWait::Exited);
         }
         std::thread::sleep(SOCKET_POLL_INTERVAL);
@@ -7717,9 +8033,18 @@ fn poll_for_socket(socket_path: &Path, child: &mut Child) -> io::Result<SocketWa
 fn wait_for_socket(
     socket_path: &Path,
     qemu_log: &Path,
-    child: &mut Child,
+    child: &mut VmChild,
 ) -> Result<(), VmRuntimeError> {
-    match poll_for_socket(socket_path, child)
+    wait_for_socket_with_timeout(socket_path, qemu_log, child, DEFAULT_SOCKET_WAIT)
+}
+
+fn wait_for_socket_with_timeout(
+    socket_path: &Path,
+    qemu_log: &Path,
+    child: &mut VmChild,
+    timeout: Duration,
+) -> Result<(), VmRuntimeError> {
+    match poll_for_socket_with_timeout(socket_path, timeout, || child.try_wait())
         .map_err(|source| VmRuntimeError::PollQemu { source })?
     {
         SocketWait::Ready => Ok(()),
@@ -7842,6 +8167,16 @@ fn rotate_resume_log(path: &Path) -> Result<(), VmRuntimeError> {
     })
 }
 
+fn pflash_drive(path: &Path, readonly: bool) -> QemuOptions {
+    let mut drive = QemuOptions::keyed();
+    drive.set("if", "pflash").set("format", "raw");
+    if readonly {
+        drive.set("readonly", "on");
+    }
+    drive.set("file", path.display());
+    drive
+}
+
 fn configure_firmware(
     qemu: &mut Command,
     command: &ResolvedVmCommand,
@@ -7862,12 +8197,10 @@ fn configure_firmware(
                 source,
             })?;
         }
-        qemu.arg("-drive").arg(format!(
-            "if=pflash,format=raw,readonly=on,file={}",
-            code.display()
-        ));
         qemu.arg("-drive")
-            .arg(format!("if=pflash,format=raw,file={}", vars.display()));
+            .arg(pflash_drive(&code, true).to_string());
+        qemu.arg("-drive")
+            .arg(pflash_drive(&vars, false).to_string());
     }
     Ok(())
 }
@@ -9450,7 +9783,7 @@ mod tests {
             tempfile::tempdir().expect("temporary directory for VM config resolution must exist");
         resolve(VmCommand {
             arch,
-            accel: vec![accel.to_owned()],
+            accel: Some(accel.to_owned()),
             mte,
             memory: memory.map(str::to_owned),
             config: Some(tempdir.path().join("missing-vm.json")),
@@ -9632,7 +9965,7 @@ mod tests {
     fn a_profile_without_a_native_accelerator_resolves_to_nothing() {
         assert_eq!(
             default_accel(&RISCV64_VM_PROFILE).expect("riscv64 names no native accelerator"),
-            Vec::<String>::new()
+            None
         );
     }
 
@@ -10474,11 +10807,11 @@ mod tests {
             numa_distance: None,
             guest_ram: None,
             bios: None,
-            baud: DEFAULT_BAUD,
+            baud: None,
             cpu: None,
             // Every caller states its accelerator; these resolve on any
             // host, so they ask for the emulator on purpose.
-            accel: vec!["tcg".to_owned()],
+            accel: Some("tcg".to_owned()),
             shared_dir: None,
             shared_dir_writable: false,
             data_disk_size: None,
@@ -10561,11 +10894,11 @@ mod tests {
             numa_distance: None,
             guest_ram: None,
             bios: None,
-            baud: DEFAULT_BAUD,
+            baud: None,
             cpu: None,
             // Every caller states its accelerator; these resolve on any
             // host, so they ask for the emulator on purpose.
-            accel: vec!["tcg".to_owned()],
+            accel: Some("tcg".to_owned()),
             shared_dir: None,
             shared_dir_writable: false,
             data_disk_size: None,
@@ -11645,11 +11978,11 @@ mod tests {
             numa_distance: None,
             guest_ram: None,
             bios: None,
-            baud: DEFAULT_BAUD,
+            baud: None,
             cpu: None,
             // Every caller states its accelerator; these resolve on any
             // host, so they ask for the emulator on purpose.
-            accel: vec!["tcg".to_owned()],
+            accel: Some("tcg".to_owned()),
             shared_dir: None,
             shared_dir_writable: false,
             data_disk_size: None,
@@ -11927,9 +12260,8 @@ mod tests {
             cpu: profile.default_cpu.map(str::to_owned),
             accel: profile
                 .default_accel
-                .iter()
-                .map(|value| (*value).to_owned())
-                .collect(),
+                .first()
+                .map(|value| (*value).to_owned()),
             shared_dir: None,
             shared_dir_access: HostShareAccess::ReadOnly,
             data_disk_bytes: DEFAULT_DATA_DISK_BYTES,
@@ -12160,9 +12492,8 @@ mod tests {
             cpu: profile.default_cpu.map(str::to_owned),
             accel: profile
                 .default_accel
-                .iter()
-                .map(|value| (*value).to_owned())
-                .collect(),
+                .first()
+                .map(|value| (*value).to_owned()),
             shared_dir: Some(repo_root().expect("workspace root must resolve")),
             shared_dir_access: HostShareAccess::ReadOnly,
             data_disk_bytes: DEFAULT_DATA_DISK_BYTES,
@@ -12980,5 +13311,470 @@ mod tests {
             None,
             Some(&debug_bin),
         ));
+    }
+
+    #[test]
+    fn accel_overrides_config_file_and_refuses_multiple_accelerators() {
+        use clap::Parser as _;
+
+        #[derive(clap::Parser)]
+        struct VmLine {
+            #[command(flatten)]
+            command: VmCommand,
+        }
+
+        // Repeating `--accel` on the command line is rejected by clap.
+        assert!(
+            VmLine::try_parse_from(["helios", "--accel", "kvm", "--accel", "tcg"]).is_err(),
+            "repeating --accel must be rejected"
+        );
+
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let single_config = tempdir.path().join("single-accel.json");
+        fs::write(&single_config, r#"{ "accel": ["kvm"] }"#).expect("write single-accel config");
+
+        // Command line `--accel tcg` replaces the config file's `["kvm"]` rather than appending.
+        let overridden = resolve(VmCommand {
+            arch: VmArch::X86_64,
+            config: Some(single_config.clone()),
+            accel: Some("tcg".to_owned()),
+            ..minimal_command()
+        })
+        .expect("--accel tcg overrides vm.json");
+        assert_eq!(overridden.accel.as_deref(), Some("tcg"));
+        assert_eq!(overridden.cpu.as_deref(), Some("max"));
+
+        // Omitting `--accel` uses the config file's single accelerator.
+        let from_file = resolve(VmCommand {
+            arch: VmArch::X86_64,
+            config: Some(single_config),
+            accel: None,
+            ..minimal_command()
+        })
+        .expect("single accelerator in vm.json resolves");
+        assert_eq!(from_file.accel.as_deref(), Some("kvm"));
+        assert_eq!(from_file.cpu.as_deref(), Some("host"));
+
+        // A config file with multiple accelerators is refused even when `--accel` is given.
+        let multi_config = tempdir.path().join("multi-accel.json");
+        fs::write(&multi_config, r#"{ "accel": ["kvm", "tcg"] }"#)
+            .expect("write multi-accel config");
+        for cli_accel in [None, Some("tcg".to_owned())] {
+            let error = resolve(VmCommand {
+                arch: VmArch::X86_64,
+                config: Some(multi_config.clone()),
+                accel: cli_accel,
+                ..minimal_command()
+            })
+            .expect_err("multiple accelerators in vm.json must be refused");
+            assert!(
+                matches!(
+                    error,
+                    VmConfigError::MultipleAccelerators { ref accelerators }
+                        if accelerators == &["kvm", "tcg"]
+                ),
+                "unexpected error: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_default_baud_overrides_config_file() {
+        use clap::Parser as _;
+
+        #[derive(clap::Parser)]
+        struct VmLine {
+            #[command(flatten)]
+            command: VmCommand,
+        }
+
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let config = tempdir.path().join("baud.json");
+        fs::write(&config, r#"{ "baud": 9600 }"#).expect("write baud config");
+
+        // Omitting `--baud` takes the config file's baud.
+        let parsed_omitted = VmLine::try_parse_from([
+            "helios",
+            "--no-build",
+            "--accel",
+            "tcg",
+            "--config",
+            config.to_str().expect("utf-8 path"),
+        ])
+        .expect("omitted --baud parses");
+        assert_eq!(parsed_omitted.command.baud, None);
+        let resolved_omitted = resolve(parsed_omitted.command).expect("resolves with file baud");
+        assert_eq!(resolved_omitted.baud, 9600);
+
+        // Passing `--baud 115200` (the default) explicitly wins over the config file's 9600.
+        let parsed_default = VmLine::try_parse_from([
+            "helios",
+            "--no-build",
+            "--accel",
+            "tcg",
+            "--config",
+            config.to_str().expect("utf-8 path"),
+            "--baud",
+            &DEFAULT_BAUD.to_string(),
+        ])
+        .expect("explicit default --baud parses");
+        assert_eq!(parsed_default.command.baud, Some(DEFAULT_BAUD));
+        let resolved_default =
+            resolve(parsed_default.command).expect("resolves with explicit default baud");
+        assert_eq!(resolved_default.baud, DEFAULT_BAUD);
+
+        // Without a config file or `--baud`, resolution falls back to DEFAULT_BAUD.
+        let resolved_fallback = resolve(VmCommand {
+            config: Some(tempdir.path().join("missing.json")),
+            baud: None,
+            ..minimal_command()
+        })
+        .expect("resolves to DEFAULT_BAUD");
+        assert_eq!(resolved_fallback.baud, DEFAULT_BAUD);
+    }
+
+    #[test]
+    fn qemu_options_escape_commas_in_firmware_disk_share_audio_and_endpoint_paths() {
+        let comma_path = Path::new("/tmp/dir,with,commas/image,1.raw");
+
+        assert_eq!(
+            pflash_drive(comma_path, true).to_string(),
+            "if=pflash,format=raw,readonly=on,file=/tmp/dir,,with,,commas/image,,1.raw"
+        );
+        assert_eq!(
+            pflash_drive(comma_path, false).to_string(),
+            "if=pflash,format=raw,file=/tmp/dir,,with,,commas/image,,1.raw"
+        );
+
+        let mut qemu = Command::new("true");
+        configure_boot_disk(
+            &mut qemu,
+            VmBootDiskProfile::VirtioPci,
+            comma_path,
+            VirtioDeviceProfile::default(),
+        );
+        configure_data_disk(
+            &mut qemu,
+            VmDataDiskProfile::VirtioPci,
+            comma_path,
+            VirtioDeviceProfile::default(),
+        );
+        configure_host_share(
+            &mut qemu,
+            VmHostShareProfile::Virtio9pPci,
+            comma_path,
+            HostShareAccess::ReadOnly,
+            VirtioDeviceProfile::default(),
+        );
+        let args: Vec<String> = qemu
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.contains(
+                &"if=none,format=raw,file=/tmp/dir,,with,,commas/image,,1.raw,id=bootdisk"
+                    .to_owned()
+            ),
+            "boot disk drive must escape commas: {args:?}"
+        );
+        assert!(
+            args.contains(
+                &"if=none,format=raw,file=/tmp/dir,,with,,commas/image,,1.raw,id=data".to_owned()
+            ),
+            "data disk drive must escape commas: {args:?}"
+        );
+        assert!(
+            args.contains(
+                &"local,id=hostfs,path=/tmp/dir,,with,,commas/image,,1.raw,security_model=none,multidevs=remap,readonly=on"
+                    .to_owned()
+            ),
+            "9p fsdev must escape commas: {args:?}"
+        );
+
+        let audio = VmAudioDev::Wav {
+            path: comma_path.to_path_buf(),
+        };
+        assert_eq!(
+            audio.options().expect("wav audiodev").to_string(),
+            "wav,path=/tmp/dir,,with,,commas/image,,1.raw,id=snd0"
+        );
+
+        let endpoint = unix_endpoint(Path::new("/tmp/a,b"), "qmp.sock").expect("short path");
+        assert_eq!(endpoint, "unix:/tmp/a,,b/qmp.sock,server=on,wait=off");
+        assert_eq!(
+            unix_socket_of(&endpoint),
+            Some(PathBuf::from("/tmp/a,b/qmp.sock"))
+        );
+        assert_eq!(
+            vnc_endpoint(Path::new("/tmp/a,b/vnc.sock")),
+            "unix:/tmp/a,,b/vnc.sock"
+        );
+    }
+
+    fn pid_is_alive(pid: u32) -> bool {
+        let pid = libc::pid_t::try_from(pid).expect("pid fits in pid_t");
+        // SAFETY: `kill(pid, 0)` checks process existence without sending a
+        // signal or taking any pointers.
+        let rc = unsafe { libc::kill(pid, 0) };
+        if rc == 0 {
+            return true;
+        }
+        io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+
+    fn wait_for_file(path: &Path, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while !path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for test sentinel {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn vm_child_drop_guard_kills_and_reaps_child_on_early_setup_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_socket = dir.path().join("never-created.sock");
+        let qemu_log = dir.path().join("qemu.log");
+        fs::write(&qemu_log, "").unwrap();
+
+        let mut spawned_pid = None;
+        let result: Result<VmChild, VmRuntimeError> = (|| {
+            let mut command = Command::new("sleep");
+            command
+                .arg("60")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            keep_off_the_terminal(&mut command);
+            let mut child = VmChild::spawn(&mut command, Path::new("sleep"), None)?;
+            spawned_pid = Some(child.id());
+            wait_for_socket_with_timeout(
+                &missing_socket,
+                &qemu_log,
+                &mut child,
+                Duration::from_millis(60),
+            )?;
+            Ok(child)
+        })();
+
+        assert!(
+            matches!(result, Err(VmRuntimeError::SocketTimedOut { .. })),
+            "expected socket timeout error"
+        );
+        let pid = spawned_pid.expect("child should have spawned before socket wait");
+        assert!(
+            !pid_is_alive(pid),
+            "early setup error left child pid {pid} running or unreaped"
+        );
+    }
+
+    #[test]
+    fn vm_child_shutdown_sends_sigterm_for_graceful_exit_before_sigkill() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let marker = dir.path().join("finalized");
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(
+                "trap 'kill \"$sleeper\" 2>/dev/null; printf finalized > \"$1\"; exit 0' TERM; \
+                 sleep 60 & sleeper=$!; printf ready > \"$2\"; wait \"$sleeper\"",
+            )
+            .arg("_")
+            .arg(&marker)
+            .arg(&ready)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        keep_off_the_terminal(&mut command);
+        let mut child = VmChild::spawn(&mut command, Path::new("/bin/sh"), None).unwrap();
+        let pid = child.id();
+
+        wait_for_file(&ready, Duration::from_secs(2));
+        child.shutdown_with_timeouts(Duration::from_millis(100), Duration::from_secs(2));
+
+        assert_eq!(
+            fs::read_to_string(&marker).unwrap_or_default(),
+            "finalized",
+            "graceful shutdown must deliver SIGTERM and wait before SIGKILL"
+        );
+        assert!(
+            !pid_is_alive(pid),
+            "child pid {pid} should be reaped after graceful shutdown"
+        );
+    }
+
+    #[test]
+    fn vm_child_shutdown_escalates_to_sigkill_when_child_ignores_sigterm() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("trap '' TERM; printf ready > \"$1\"; exec sleep 60")
+            .arg("_")
+            .arg(&ready)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        keep_off_the_terminal(&mut command);
+        let mut child = VmChild::spawn(&mut command, Path::new("/bin/sh"), None).unwrap();
+        let pid = child.id();
+
+        wait_for_file(&ready, Duration::from_secs(2));
+        let started = Instant::now();
+        child.shutdown_with_timeouts(Duration::from_millis(100), Duration::from_millis(200));
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed >= Duration::from_millis(180),
+            "shutdown escalated before the graceful deadline elapsed ({elapsed:?})"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "shutdown did not escalate promptly after deadline ({elapsed:?})"
+        );
+        assert!(
+            !pid_is_alive(pid),
+            "child pid {pid} should be killed and reaped after SIGKILL escalation"
+        );
+    }
+
+    #[test]
+    fn vm_child_shutdown_uses_qmp_quit_before_sigterm() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let qmp_socket = dir.path().join("qmp.sock");
+        let ready = dir.path().join("ready");
+        let quit_flag = dir.path().join("quit-flag");
+        let outcome = dir.path().join("outcome");
+
+        let listener = UnixListener::bind(&qmp_socket).unwrap();
+        let flag_for_server = quit_flag.clone();
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            peer.write_all(b"{\"QMP\":{\"version\":{},\"capabilities\":[]}}\n")
+                .unwrap();
+            let mut reader = BufReader::new(peer.try_clone().unwrap());
+
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let caps: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(caps["execute"], "qmp_capabilities");
+            let reply = serde_json::json!({ "return": {}, "id": caps["id"] });
+            serde_json::to_writer(&mut peer, &reply).unwrap();
+            peer.write_all(b"\n").unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            let quit: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(quit["execute"], "quit");
+            let reply = serde_json::json!({ "return": {}, "id": quit["id"] });
+            serde_json::to_writer(&mut peer, &reply).unwrap();
+            peer.write_all(b"\n").unwrap();
+            fs::write(&flag_for_server, "quit").unwrap();
+        });
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(
+                "trap '' TERM; printf ready > \"$1\"; \
+                 while [ ! -f \"$2\" ]; do sleep 0.02; done; \
+                 printf qmp-clean > \"$3\"",
+            )
+            .arg("_")
+            .arg(&ready)
+            .arg(&quit_flag)
+            .arg(&outcome)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        keep_off_the_terminal(&mut command);
+        let mut child =
+            VmChild::spawn(&mut command, Path::new("/bin/sh"), Some(qmp_socket)).unwrap();
+        let pid = child.id();
+
+        wait_for_file(&ready, Duration::from_secs(2));
+        child.shutdown_with_timeouts(Duration::from_secs(1), Duration::from_secs(2));
+        server.join().unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&outcome).unwrap_or_default(),
+            "qmp-clean",
+            "QMP quit must shut the child down cleanly before SIGTERM or SIGKILL"
+        );
+        assert!(
+            !pid_is_alive(pid),
+            "child pid {pid} should be reaped after QMP quit"
+        );
+    }
+
+    #[test]
+    fn pipe_death_watcher_disarms_without_killing_child() {
+        let mut command = Command::new("sleep");
+        command
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let mut child = command.spawn().unwrap();
+        let mut watcher = PipeDeathWatcher::arm(child.id()).unwrap();
+
+        watcher.disarm();
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "disarming the watcher must not kill the watched child"
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn pipe_death_watcher_kills_child_when_pipe_closes_without_disarm() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let mut command = Command::new("sleep");
+        command
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let mut child = command.spawn().unwrap();
+        let mut watcher = PipeDeathWatcher::arm(child.id()).unwrap();
+
+        // Dropping the write end without writing the disarm line matches what
+        // the kernel does when the inspector dies by SIGKILL.
+        drop(watcher.disarm_tx.take());
+        let _ = watcher.watcher.wait();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "watcher did not kill child after pipe EOF"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGKILL),
+            "watcher must kill the orphaned child with SIGKILL"
+        );
     }
 }

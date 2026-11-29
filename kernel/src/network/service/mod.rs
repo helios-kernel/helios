@@ -253,6 +253,11 @@ pub struct NetworkQueueStats {
     /// taken are delivered anyway, so this climbing beside a climbing
     /// `rx_frames` is a device fault rate rather than a dead pair.
     pub rx_device_refusals: u64,
+    /// Received frames the driver dropped because they exceeded its
+    /// receive frame limit without violating a limit the device
+    /// promised (for example, frames from a wider host link or carrying
+    /// a VLAN tag when the device did not negotiate an MTU).
+    pub rx_length_errors: u64,
     /// Acknowledgements this shard has put on the wire, duplicates
     /// included.
     pub tcp_acks_sent: u64,
@@ -827,6 +832,7 @@ where
                         interrupts: self.inner.device.queue_interrupts(idx),
                         rx_refused_frames: self.inner.state.refused_frame_count(idx),
                         rx_device_refusals: self.inner.state.device_refusal_count(idx),
+                        rx_length_errors: self.inner.device.rx_length_errors(idx),
                         tcp_acks_sent: tcp.acks_sent,
                         tcp_window_updates_sent: tcp.window_updates_sent,
                         tcp_retransmits_sent: tcp.retransmits_sent,
