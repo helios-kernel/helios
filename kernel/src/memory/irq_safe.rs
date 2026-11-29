@@ -4,12 +4,11 @@
 //!
 //! Every allocator in this module is reached from two contexts that
 //! share one processor: an ordinary task, and the interrupt handler
-//! that preempts it. The handler really does allocate. A virtio
-//! interrupt ends in [`crate::Notify::notify_all`], which is
-//! `event_listener::Event::notify`; that call allocates its shared
-//! state the first time it runs, and waking a listener calls
-//! `Waker::wake`, whose `async_task` vtable frees the task when the
-//! wake drops the last reference to a finished one.
+//! that preempts it. The handler really does allocate or free. A virtio
+//! interrupt ends in [`crate::Notify::notify_all`] (or virtio's own
+//! `Notify::notify_all`), and waking a listener calls `Waker::wake`,
+//! whose `async_task` vtable frees the task when the wake drops the
+//! last reference to a finished one.
 //!
 //! A plain spin lock cannot survive that. A task holding the heap lock
 //! on processor N, interrupted on N by a handler that allocates, spins
@@ -85,23 +84,6 @@ impl<T> IrqSafeMutex<T> {
     /// lock already held, which is the deadlock itself.
     pub(crate) fn with<R>(&self, act: impl FnOnce(&mut T) -> R) -> R {
         with_local_interrupts_masked(|| act(&mut self.value.lock()))
-    }
-
-    /// Runs `act` when the lock is free, and answers `None` when it is
-    /// not, without ever spinning.
-    ///
-    /// This is the form a page-fault handler is allowed to use. A fault
-    /// arrives inside whatever the interrupted code was doing, and that
-    /// code may be holding this very lock on this very processor;
-    /// [`Self::with`] would then spin on a word only the interrupted
-    /// context can clear. Answering `None` lets the handler fall back on
-    /// state it owns alone instead of deadlocking against itself.
-    ///
-    /// The mask goes outside the attempt for the same reason it does in
-    /// [`Self::with`]: an interrupt that arrives between taking the lock
-    /// and running `act` would find the lock held.
-    pub(crate) fn try_with<R>(&self, act: impl FnOnce(&mut T) -> R) -> Option<R> {
-        with_local_interrupts_masked(|| self.value.try_lock().map(|mut value| act(&mut value)))
     }
 }
 

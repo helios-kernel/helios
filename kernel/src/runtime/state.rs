@@ -5,15 +5,19 @@ use core::panic::Location;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use triomphe::Arc;
 
+use crate::hv::HvTelemetryRegistry;
+use crate::inspect::{InspectRegistry, KernelTelemetrySnapshot};
 use crate::{
     BOOT_DEVICE, BootFs, BootPayload, DEFAULT_PERF_METRIC_CAPACITY, DEFAULT_PROFILE_STACK_CAPACITY,
-    DEFAULT_TRACE_HISTORY_CAPACITY, EmbeddedComponent, FoldedProfileSample, FutexKey, FutexTable,
-    FutexWaitRegistration, HEAP_SIZE_CLASS_COUNT, HOST_SHARE_GUEST_MOUNT_PATH, HeapStats,
-    HostShare, InstanceRegistry, InstructionSampler, MountTable, MountedFs, Namespace, Notify,
-    PerfMetricFilter, PerfMetricHistory, PerfMetricSample, PerfSample, ProfileFilter, ProfileScope,
-    ProfileSink, StatsSample, TraceEvent, TraceFilter, TraceHistory,
+    DEFAULT_TRACE_HISTORY_CAPACITY, EmbeddedInit, FoldedProfileSample, HEAP_SIZE_CLASS_COUNT,
+    HOST_SHARE_GUEST_MOUNT_PATH, HeapStats, HostShare, InstanceId, InstanceRegistry,
+    InstructionSampler, MountTable, MountedFs, Namespace, Notify, NotifyWaiter, PerfMetricFilter,
+    PerfMetricHistory, PerfMetricSample, PerfSample, ProfileFilter, ProfileScope, ProfileSink,
+    Settings, TraceEvent, TraceFilter, TraceLog,
 };
 use crate::{MachineGeneration, MachineGenerationHandle, RootEntropy, RootEntropyHandle};
+use crate::{MountGrant, MountSharing};
+use crossbeam_utils::CachePadded;
 use helios_hal::cpu::{HardwarePerfCounterDelta, Timebase};
 use helios_hal::fs::FileSystemRights;
 use helios_hal::rtc::{RealTimeClock, UnixSeconds};
@@ -21,18 +25,41 @@ use spin::{Mutex, Once};
 
 use crate::memory::BalloonHandle;
 
-use crate::BlockService;
 use crate::ComponentHostVsockService;
-use crate::component::{ComponentRuntimeState, ProviderSlot};
+use crate::component::{
+    ComponentRuntimeState, PerProcessorProvider, ProviderReceiver, ProviderSlot, provider_channel,
+};
 use crate::device::DeviceGrantRegistry;
+use crate::hibernate::{HibernateOutcome, HibernateRequest, HibernateRequestError};
 use crate::network::HttpExchange;
+use crate::{AttachedStorage, BlockCache, BlockService, HostFileSystem, Storage};
 
-#[derive(Clone)]
-pub struct RuntimeState<ProgramService, NetworkService, HostFsService> {
-    inner: Arc<RuntimeStateInner<ProgramService, NetworkService, HostFsService>>,
+/// Terminal platform action requested by the root supervisor when a
+/// `critical = "system"` component fails unrecoverably.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FatalEscalationAction {
+    Halt,
+    Reboot,
 }
 
-struct RuntimeStateInner<ProgramService, NetworkService, HostFsService> {
+/// Structured fatal diagnostic record emitted during a controlled root
+/// supervisor escalation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FatalEscalationRecord {
+    pub component: alloc::string::String,
+    pub instance_id: Option<InstanceId>,
+    pub reason: alloc::string::String,
+    pub restart_count: u32,
+    pub action: FatalEscalationAction,
+    pub mounts_flushed: bool,
+}
+
+#[derive(Clone)]
+pub struct RuntimeState<ProgramService, NetworkService, StorageImpl: Storage> {
+    inner: Arc<RuntimeStateInner<ProgramService, NetworkService, StorageImpl>>,
+}
+
+struct RuntimeStateInner<ProgramService, NetworkService, StorageImpl: Storage> {
     boot_ticks: u64,
     timebase: Timebase,
     processor_count: u32,
@@ -51,16 +78,57 @@ struct RuntimeStateInner<ProgramService, NetworkService, HostFsService> {
     /// the root DRBG rekeys against and the reactions to a restore wait
     /// on. Installed before the root entropy.
     machine_generation: Once<MachineGenerationHandle>,
+    /// This boot's Ed25519 machine identity key, settled alongside the
+    /// compiler-signing key from the measured-boot or ephemeral seed.
+    machine_identity: Once<crate::MachineIdentityKey>,
+    /// This boot's hibernate authentication key (present only when the
+    /// signing seed came from a TPM-sealed slot) and the seed's provenance.
+    hibernate_auth: Once<(Option<crate::HibernateAuthKey>, crate::SeedSource)>,
+    /// Compiler-signing key settled early during BSP bring-up so the
+    /// hibernate boot probe can read `hibernate_auth` before program service
+    /// installation; consumed once by `install_component_host_program_service`.
+    settled_cwasm_signing_key: Mutex<Option<crate::CwasmSigningKey>>,
+    /// Nonzero token of the active `snapshot-hold` keeping the 9p share quiet
+    /// for a VM snapshot, or `0` when no hold is in force.
+    snapshot_hold_token: AtomicU64,
+    /// Monotonic token generator for `snapshot_hold_token` (starts at `1`;
+    /// skips `0` on wrap).
+    next_snapshot_hold_token: AtomicU64,
+    /// Single-slot static-dispatch hand-off to the BSP-local hibernate service
+    /// task installed by bare-metal backends. Empty on backends without
+    /// hibernation (such as `hosted`), where `request_hibernate` returns
+    /// [`HibernateRequestError::Unsupported`].
+    hibernate_service: ProviderSlot<HibernateRequest>,
+    /// True while a hibernate request is executing on the BSP, so concurrent
+    /// callers fail immediately with [`HibernateRequestError::Busy`].
+    hibernate_in_progress: AtomicBool,
+    /// Armed on resume when the caller owned the debug serial port, so the
+    /// `[KDBG resume:ok]` marker is emitted atomically when `inspector-host`
+    /// reclaims `DebugPort` right before starting the next serial handshake.
+    deferred_resume_marker: AtomicBool,
     /// Nanoseconds between the monotonic clock and wall time, as the
     /// platform's real-time clock last set them: at bring-up, and again
     /// after each machine restore. Unseeded on a machine that carries no
     /// such clock, where wall time is uptime.
     wall_clock: crate::exec::WallClock,
-    /// Queue into the `http-client` kernel plugin. Empty on a kernel image
-    /// that does not provision the plugin, in which case the runtime adapter
-    /// answers a configuration error rather than trapping.
-    http_client: ProviderSlot<HttpExchange>,
-    host_fs_service: Mutex<Option<HostFsService>>,
+    /// Per-processor sharded queues into the `http-client` kernel plugin.
+    /// Empty on a kernel image that does not provision the plugin, in which
+    /// case the runtime adapter answers a configuration error rather than
+    /// trapping.
+    http_client: PerProcessorProvider<HttpExchange>,
+    host_fs_service: Mutex<Option<StorageImpl::HostShare>>,
+    /// The block cache over the machine's mount-source disks, once the
+    /// kernel identified them. Empty on a machine with none, where a
+    /// disk mount is refused as unavailable.
+    mount_sources: Once<BlockCache<StorageImpl::Disk>>,
+    /// The dedicated hibernate image disk (`helios-hibernate`), once the
+    /// kernel identified it. Empty on a machine with none.
+    hibernate_disk: Once<StorageImpl::Disk>,
+    /// True while the asynchronous block-discovery task is identifying disks
+    /// and opening mount sources; cleared once `install_mount_sources` has
+    /// published them so early mount requests wait instead of racing boot.
+    block_discovery_pending: AtomicBool,
+    block_discovery_ready: Notify,
     /// What the kernel publishes about its disks once it identified them
     /// and proved the scratch disk: the scratch disk's counters and the
     /// compressed pool's settings. Empty on a machine with no block
@@ -100,6 +168,9 @@ struct RuntimeStateInner<ProgramService, NetworkService, HostFsService> {
     /// What the platform's IOMMU confines, once the backend has built
     /// the domains. Empty on a machine whose devices are not behind one.
     iommu_report: Once<alloc::sync::Arc<crate::IommuReport>>,
+    /// The ISA level the program service compiles guest code for, chosen
+    /// when the state is built and reported through the statistics.
+    guest_isa: crate::isa::GuestIsa,
     /// The memory balloon the host resizes this guest through. Empty on
     /// a machine that gave the kernel none.
     balloon: Once<BalloonHandle>,
@@ -110,17 +181,23 @@ struct RuntimeStateInner<ProgramService, NetworkService, HostFsService> {
     /// device up. Empty on a machine with no vsock device, where the
     /// runtime adapter answers `unavailable` rather than trapping.
     vsock_service: Once<ComponentHostVsockService>,
-    futex_table: Mutex<FutexTable>,
-    /// The user payload the backend handed the kernel — init component,
+    /// The user payload the backend handed the kernel — root component,
     /// `argv0`, and the boot filesystem it carries — parsed from the
     /// boot module at bring-up.
     payload: BootPayload,
+    /// Monotonic counter bumped whenever a hardware service (`display`,
+    /// `input`, `gpu3d`, `audio`, `vsock`) comes online, combined with
+    /// `device_grants.version()` for `root-supervisor.subscribe-hardware`.
+    hardware_version: AtomicU64,
+    hardware_changed: Notify,
+    /// Last structured fatal escalation recorded before halt/reboot.
+    fatal_escalation: Mutex<Option<FatalEscalationRecord>>,
     /// The root namespace: the kernel's own process tree, which every
     /// program's tree descends from. Its root is the payload's boot
     /// filesystem; the host share joins its table once a backend installs
     /// the 9p client.
-    namespace: Namespace<HostFsService>,
-    tracing: Mutex<TraceHistory>,
+    namespace: Namespace<StorageImpl>,
+    tracing: TraceLog,
     /// The profile and perf histories, held as a handle rather than as
     /// fields so a subsystem this state owns can record into them
     /// without naming the state's own type (see [`ProfileSink`]).
@@ -129,7 +206,19 @@ struct RuntimeStateInner<ProgramService, NetworkService, HostFsService> {
     /// backend whose timer captures them installs its capture here during
     /// bring-up.
     instructions: InstructionSampler,
+    /// Component-published lock-free inspect spans (`/instances/<id>/<name>/*`).
+    inspect: InspectRegistry,
+    /// Live virtual-machine telemetry exposed under `/kernel/hv/*`.
+    hv_telemetry: HvTelemetryRegistry,
+    /// Weak handles to live Linux containers exposed under `/kernel/containers/*`.
+    #[cfg(feature = "linux")]
+    containers: Mutex<alloc::vec::Vec<alloc::sync::Weak<crate::LinuxContainer<StorageImpl>>>>,
     heap_perf_snapshot: HeapPerfSnapshot,
+    /// The operator's machine-wide settings. Padded to its own cache
+    /// line: every process creation reads them and the profile counters
+    /// above are written constantly. Its words are written by whichever
+    /// processor serves a write (see [`crate::Settings`]).
+    settings: Arc<CachePadded<Settings>>,
 }
 
 struct HeapPerfSnapshot {
@@ -313,19 +402,22 @@ fn heap_size_class_metric_name(kind: HeapMetricKind, index: usize) -> &'static s
     }
 }
 
-impl<ProgramService, NetworkService, HostFsService>
-    RuntimeState<ProgramService, NetworkService, HostFsService>
+impl<ProgramService, NetworkService, StorageImpl>
+    RuntimeState<ProgramService, NetworkService, StorageImpl>
 where
     ProgramService: Clone,
     NetworkService: Clone,
-    HostFsService: Clone,
+    StorageImpl: Storage,
 {
     pub fn new(
         timebase: Timebase,
         processor_count: usize,
         boot_ticks: u64,
         payload: BootPayload,
+        guest_isa: crate::isa::GuestIsa,
     ) -> Self {
+        let settings = Arc::new(CachePadded::new(Settings::default()));
+        let memory_storage = crate::vfs::MemoryStorageBudget::for_default_pool(settings.clone());
         Self {
             inner: Arc::new(RuntimeStateInner {
                 boot_ticks,
@@ -339,12 +431,25 @@ where
                 network_service_ready: Notify::new(),
                 root_entropy: Once::new(),
                 machine_generation: Once::new(),
+                machine_identity: Once::new(),
+                hibernate_auth: Once::new(),
+                settled_cwasm_signing_key: Mutex::new(None),
+                snapshot_hold_token: AtomicU64::new(0),
+                next_snapshot_hold_token: AtomicU64::new(1),
+                hibernate_service: ProviderSlot::new(),
+                hibernate_in_progress: AtomicBool::new(false),
+                deferred_resume_marker: AtomicBool::new(false),
                 wall_clock: crate::exec::WallClock::new(),
-                http_client: ProviderSlot::new(),
+                http_client: PerProcessorProvider::new(),
                 host_fs_service: Mutex::new(None),
+                mount_sources: Once::new(),
+                hibernate_disk: Once::new(),
+                block_discovery_pending: AtomicBool::new(false),
+                block_discovery_ready: Notify::new(),
                 block_service: Once::new(),
                 device_grants: DeviceGrantRegistry::new(),
                 iommu_report: Once::new(),
+                guest_isa,
                 balloon: Once::new(),
                 swap: Once::new(),
                 display_service: Once::new(),
@@ -354,37 +459,82 @@ where
                 compositor: ProviderSlot::new(),
                 audio_service: Once::new(),
                 vsock_service: Once::new(),
-                futex_table: Mutex::new(FutexTable::new()),
                 payload,
-                namespace: Namespace::new(MountTable::new(
+                hardware_version: AtomicU64::new(0),
+                hardware_changed: Notify::new(),
+                fatal_escalation: Mutex::new(None),
+                namespace: Namespace::new(MountTable::with_storage(
                     BootFs::new(payload.bootfs(), BOOT_DEVICE),
                     processor_count,
+                    memory_storage,
                 )),
-                tracing: Mutex::new(TraceHistory::new(DEFAULT_TRACE_HISTORY_CAPACITY)),
+                tracing: TraceLog::new(DEFAULT_TRACE_HISTORY_CAPACITY),
                 profiles: ProfileSink::new(
                     DEFAULT_PROFILE_STACK_CAPACITY,
                     DEFAULT_PERF_METRIC_CAPACITY,
                 ),
                 instructions: InstructionSampler::new(processor_count),
+                inspect: InspectRegistry::new(),
+                hv_telemetry: HvTelemetryRegistry::new(),
+                #[cfg(feature = "linux")]
+                containers: Mutex::new(alloc::vec::Vec::new()),
                 heap_perf_snapshot: HeapPerfSnapshot::new(),
+                settings,
             }),
         }
     }
 
-    pub fn record_console_text(&self, current_ticks: u64, text: &str) {
+    /// Records `text` as console events attributed to `origin`: the
+    /// instance that wrote it, or `None` for the kernel's own console.
+    pub fn record_console_text(&self, current_ticks: u64, origin: Option<InstanceId>, text: &str) {
         let timestamp = self.ticks_to_nanos(current_ticks.saturating_sub(self.inner.boot_ticks));
         self.inner
             .tracing
-            .lock()
-            .record_console_text(timestamp, text);
+            .record_console_text(timestamp, origin, text);
     }
 
-    pub fn recent(&self, filter: &TraceFilter, limit: u32) -> alloc::vec::Vec<TraceEvent> {
-        self.inner.tracing.lock().recent(filter, limit)
+    /// The newest `limit` events `scope` admits and `filter` matches; see
+    /// [`TraceLog::recent`].
+    pub fn recent(
+        &self,
+        scope: &impl crate::ObservationScope,
+        filter: &TraceFilter,
+        limit: u32,
+    ) -> alloc::vec::Vec<Arc<TraceEvent>> {
+        self.inner.tracing.recent(scope, filter, limit)
     }
 
-    pub fn next_after(&self, cursor: u64, filter: &TraceFilter) -> Option<(u64, TraceEvent)> {
-        self.inner.tracing.lock().next_after(cursor, filter)
+    /// The next event after `*cursor` that `scope` admits and `filter`
+    /// matches; see [`TraceLog::next_after`].
+    pub fn next_after(
+        &self,
+        scope: &impl crate::ObservationScope,
+        cursor: &mut u64,
+        filter: &TraceFilter,
+    ) -> Option<Arc<TraceEvent>> {
+        self.inner.tracing.next_after(scope, cursor, filter)
+    }
+
+    /// Arms a reusable wait for newly recorded trace events; see
+    /// [`TraceLog::waiter`].
+    pub fn trace_waiter(&self) -> NotifyWaiter {
+        self.inner.tracing.waiter()
+    }
+
+    /// Polls for the next event after `*cursor` that `scope` admits and
+    /// `filter` matches, registering `cx.waker()` on `waiter` before parking;
+    /// see [`TraceLog::poll_next_after`].
+    pub fn poll_next_after(
+        &self,
+        cx: &mut core::task::Context<'_>,
+        waiter: &mut NotifyWaiter,
+        scope: &impl crate::ObservationScope,
+        cursor: &mut u64,
+        filter: &TraceFilter,
+    ) -> core::task::Poll<Arc<TraceEvent>> {
+        self.inner
+            .tracing
+            .poll_next_after(cx, waiter, scope, cursor, filter)
     }
 
     pub fn set_profiling_enabled(&self, enabled: bool) {
@@ -393,6 +543,12 @@ where
             self.inner.heap_perf_snapshot.reset(crate::heap_stats());
         }
         self.inner.profiles.set_enabled(enabled);
+    }
+
+    /// The machine-wide settings. Every consumer reaches them through the
+    /// state it already holds.
+    pub fn settings(&self) -> &Settings {
+        &self.inner.settings
     }
 
     /// The instruction-address sampler. It has its own start and stop
@@ -501,35 +657,33 @@ where
             .record_str(scope, stack, weight_nanos);
     }
 
-    pub fn record_profile_stack_parts_nanos(
-        &self,
-        scope: ProfileScope,
-        prefix: &str,
-        suffix: &str,
-        weight_nanos: u64,
-    ) {
+    /// Records `weight_nanos` of time `instance`, running the program
+    /// named `program`, spent in user code, as the user-scope stack
+    /// `user;<program>` attributed to that instance.
+    ///
+    /// Concurrency: callable from any processor; it takes the profile
+    /// history's lock for one record.
+    pub fn record_user_profile(&self, instance: InstanceId, program: &str, weight_nanos: u64) {
         if !self.inner.profiles.enabled() {
             return;
         }
-        self.inner
-            .profiles
-            .profiling()
-            .lock()
-            .record_parts(scope, prefix, suffix, weight_nanos);
+        self.inner.profiles.profiling().lock().record_user_parts(
+            instance,
+            "user;",
+            program,
+            weight_nanos,
+        );
     }
 
     pub fn folded_profile(
         &self,
         current_ticks: u64,
+        scope: &impl crate::ObservationScope,
         filter: &ProfileFilter,
         limit: u32,
     ) -> alloc::vec::Vec<FoldedProfileSample> {
         let _ = current_ticks;
-        self.inner
-            .profiles
-            .profiling()
-            .lock()
-            .folded(filter, core::iter::empty(), limit)
+        self.inner.profiles.folded(scope, filter, limit)
     }
 
     pub fn record_perf_metric_parts(
@@ -651,14 +805,11 @@ where
 
     pub fn perf_metrics(
         &self,
+        scope: &impl crate::ObservationScope,
         filter: &PerfMetricFilter,
         limit: u32,
     ) -> alloc::vec::Vec<PerfMetricSample> {
-        self.inner
-            .profiles
-            .perf_metrics()
-            .lock()
-            .recent(filter, limit)
+        self.inner.profiles.metrics(scope, filter, limit)
     }
 
     pub fn ticks_to_nanos(&self, ticks: u64) -> u64 {
@@ -720,6 +871,19 @@ where
         self.inner
             .wall_clock
             .reseed(self.offset_for(current_ticks, wall));
+    }
+
+    /// Moves the wall clock to `wall_nanos` nanoseconds since the Unix epoch
+    /// sampled at `current_ticks` (used immediately on hibernate resume).
+    pub fn reseed_wall_clock_nanos(&self, current_ticks: u64, wall_nanos: u64) {
+        let offset = i128::from(wall_nanos) - i128::from(self.uptime_nanos(current_ticks));
+        let offset = i64::try_from(offset).unwrap_or_else(|_| {
+            panic!(
+                "hibernate resume wall clock {wall_nanos} ns is beyond what a 64-bit \
+                 nanosecond wall-clock offset carries"
+            )
+        });
+        self.inner.wall_clock.reseed(offset);
     }
 
     /// One reading of `rtc`, fatal when the device cannot answer: the
@@ -830,13 +994,14 @@ where
         }
     }
 
-    /// The hand-off slot for the `http-client` kernel plugin.
+    /// The per-processor sharded hand-off slot for the `http-client` kernel
+    /// plugin.
     ///
-    /// The plugin supervisor installs the queue during startup; the runtime
-    /// adapter's HTTP client binding sends every exchange through it. The slot
-    /// stays empty when the plugin is not provisioned, which that binding
-    /// reports to the guest as a configuration error.
-    pub fn http_client(&self) -> &ProviderSlot<HttpExchange> {
+    /// Each online processor sends into its own cache-padded NUMA-local shard;
+    /// processor hot-unplug atomically redirects queued and future work to its
+    /// successor. The slot stays empty when the plugin is not provisioned,
+    /// which the adapter reports to the guest as a configuration error.
+    pub fn http_client(&self) -> &PerProcessorProvider<HttpExchange> {
         &self.inner.http_client
     }
 
@@ -863,6 +1028,7 @@ where
             service
         });
         assert!(installed, "the display service was installed twice");
+        self.notify_hardware_changed();
     }
 
     pub fn display_service(&self) -> Option<crate::display::DisplayService> {
@@ -883,6 +1049,7 @@ where
             service
         });
         assert!(installed, "the input service was installed twice");
+        self.notify_hardware_changed();
     }
 
     pub fn input_service(&self) -> Option<crate::input::InputService> {
@@ -903,6 +1070,7 @@ where
             service
         });
         assert!(installed, "the 3D service was installed twice");
+        self.notify_hardware_changed();
     }
 
     pub fn gpu3d_service(&self) -> Option<crate::gpu::Gpu3dService> {
@@ -916,10 +1084,10 @@ where
 
     /// The hand-off slot for the `compositor` kernel plugin.
     ///
-    /// The plugin supervisor installs the queue during startup; every
-    /// `helios:system/surface` call sends its work through it. The slot
-    /// stays empty when the plugin is not provisioned, which that
-    /// binding reports to the guest as `unavailable`.
+    /// The root supervisor installs or replaces the queue through
+    /// `helios:system/root-supervisor`; every `helios:system/surface` call
+    /// sends its work through it. The slot stays empty when no compositor is
+    /// installed, which that binding reports to the guest as `unavailable`.
     pub fn compositor(&self) -> &ProviderSlot<crate::surface::SurfaceRequest> {
         &self.inner.compositor
     }
@@ -938,6 +1106,7 @@ where
             service
         });
         assert!(installed, "the audio service was installed twice");
+        self.notify_hardware_changed();
     }
 
     pub fn audio_service(&self) -> Option<crate::audio::AudioService> {
@@ -977,6 +1146,182 @@ where
         })
     }
 
+    /// Publishes this boot's Ed25519 machine identity key once bring-up
+    /// settles the signing seed.
+    pub fn install_machine_identity_key(&self, key: crate::MachineIdentityKey) {
+        let mut installed = false;
+        self.inner.machine_identity.call_once(|| {
+            installed = true;
+            key
+        });
+        assert!(
+            installed,
+            "the machine identity key was installed more than once"
+        );
+    }
+
+    /// This boot's Ed25519 machine identity key, once installed.
+    pub fn machine_identity_key(&self) -> Option<&crate::MachineIdentityKey> {
+        self.inner.machine_identity.get()
+    }
+
+    /// Publishes this boot's hibernate authentication key (when derived
+    /// from a TPM-sealed seed) and the seed's provenance.
+    pub fn install_hibernate_auth(
+        &self,
+        key: Option<crate::HibernateAuthKey>,
+        source: crate::SeedSource,
+    ) {
+        let mut installed = false;
+        self.inner.hibernate_auth.call_once(|| {
+            installed = true;
+            (key, source)
+        });
+        assert!(
+            installed,
+            "the hibernate authentication state was installed more than once"
+        );
+    }
+
+    /// This boot's hibernate image authentication key, when the boot
+    /// settled a non-ephemeral TPM-sealed seed.
+    pub fn hibernate_auth_key(&self) -> Option<&crate::HibernateAuthKey> {
+        self.inner
+            .hibernate_auth
+            .get()
+            .and_then(|(key, _)| key.as_ref())
+    }
+
+    /// Where this boot's signing seed came from, once settled.
+    pub fn signing_seed_source(&self) -> Option<crate::SeedSource> {
+        self.inner.hibernate_auth.get().map(|(_, source)| *source)
+    }
+
+    /// Installs all keys derived from one [`crate::SettledSigningKey`] during
+    /// early BSP bring-up so [`Self::hibernate_auth_key`] is available before
+    /// the early-boot hibernate resume probe and the program service later
+    /// consumes the already-settled [`crate::CwasmSigningKey`] without
+    /// re-running TPM settlement.
+    pub fn install_settled_signing_key(&self, settled: crate::SettledSigningKey) {
+        self.install_machine_identity_key(settled.machine_identity);
+        self.install_hibernate_auth(settled.hibernate_auth, settled.source);
+        let mut slot = self.inner.settled_cwasm_signing_key.lock();
+        assert!(
+            slot.is_none(),
+            "settled compiler-signing key was installed more than once"
+        );
+        *slot = Some(settled.key);
+    }
+
+    /// Consumes the [`crate::CwasmSigningKey`] settled early during bring-up,
+    /// if the backend called [`crate::settle_boot_signing_keys`] ahead of
+    /// program service installation.
+    pub fn take_settled_cwasm_signing_key(&self) -> Option<crate::CwasmSigningKey> {
+        self.inner.settled_cwasm_signing_key.lock().take()
+    }
+
+    /// Acquires the exclusive snapshot hold and quiets the 9p host share
+    /// (when attached). Dropping the returned [`SnapshotHold`] reopens
+    /// the share and clears the hold, including if this future is
+    /// cancelled mid-drain.
+    pub async fn prepare_snapshot_hold(
+        &self,
+    ) -> Result<SnapshotHold<ProgramService, NetworkService, StorageImpl>, SnapshotHoldBusy> {
+        let mut token = self
+            .inner
+            .next_snapshot_hold_token
+            .fetch_add(1, Ordering::Relaxed);
+        if token == 0 {
+            token = self
+                .inner
+                .next_snapshot_hold_token
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if self
+            .inner
+            .snapshot_hold_token
+            .compare_exchange(0, token, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(SnapshotHoldBusy);
+        }
+        let hold = SnapshotHold {
+            state: self.clone(),
+            token,
+            active: true,
+        };
+        if let Some(host_fs) = self.host_fs_service() {
+            host_fs.prepare_snapshot().await;
+        }
+        Ok(hold)
+    }
+
+    /// Installs the BSP-local hibernate service receiver once during backend
+    /// bring-up.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called more than once on the same runtime state.
+    pub fn install_hibernate_service(&self) -> ProviderReceiver<HibernateRequest> {
+        let (sender, receiver) = provider_channel(1);
+        self.inner
+            .hibernate_service
+            .install(sender)
+            .expect("hibernate service was installed more than once");
+        receiver
+    }
+
+    /// Sends a hibernate request to the BSP-pinned hibernate service task and
+    /// awaits its outcome (`Ok(HibernateOutcome::Resumed)` after a resume on a
+    /// subsequent boot, or a typed refusal error before power-off).
+    pub async fn request_hibernate(
+        &self,
+        defer_resume_marker: bool,
+    ) -> Result<HibernateOutcome, HibernateRequestError> {
+        if !self.inner.hibernate_service.is_installed() {
+            return Err(HibernateRequestError::Unsupported);
+        }
+        if self
+            .inner
+            .hibernate_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(HibernateRequestError::Busy);
+        }
+        struct InProgressGuard<'a>(&'a AtomicBool);
+        impl Drop for InProgressGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = InProgressGuard(&self.inner.hibernate_in_progress);
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let request = HibernateRequest::new(defer_resume_marker, tx);
+        self.inner
+            .hibernate_service
+            .send(request)
+            .await
+            .map_err(|_| HibernateRequestError::Unsupported)?;
+        rx.await.unwrap_or(Err(HibernateRequestError::Unsupported))
+    }
+
+    /// Arms a deferred `[KDBG resume:ok]` marker so the next `serial.debug-port`
+    /// claim by `inspector-host` emits it right before entering `server_handshake`.
+    pub fn arm_deferred_resume_marker(&self) {
+        self.inner
+            .deferred_resume_marker
+            .store(true, Ordering::Release);
+    }
+
+    /// Consumes an armed deferred `[KDBG resume:ok]` marker, returning `true`
+    /// once so only the first post-resume `serial.debug-port` claim emits it.
+    pub fn take_deferred_resume_marker(&self) -> bool {
+        self.inner
+            .deferred_resume_marker
+            .swap(false, Ordering::AcqRel)
+    }
+
     /// Publishes the root DRBG the backend seeded at boot.
     pub fn install_root_entropy(&self, root: RootEntropyHandle) {
         let mut installed = false;
@@ -1003,7 +1348,7 @@ where
 
     /// Installs the host share's 9p client and mounts the share at
     /// [`HOST_SHARE_GUEST_MOUNT_PATH`].
-    pub fn install_host_fs_service(&self, service: HostFsService) {
+    pub fn install_host_fs_service(&self, service: StorageImpl::HostShare) {
         let mut slot = self.inner.host_fs_service.lock();
         assert!(
             slot.is_none(),
@@ -1016,19 +1361,97 @@ where
             .mount(
                 HOST_SHARE_GUEST_MOUNT_PATH,
                 MountedFs::Host(HostShare::new(service)),
-                FileSystemRights::READ | FileSystemRights::WRITE,
+                // The host's files, seen by every program the kernel runs.
+                MountGrant {
+                    rights: FileSystemRights::READ | FileSystemRights::WRITE,
+                    sharing: MountSharing::Shared,
+                },
             )
             .unwrap_or_else(|error| panic!("host share mount failed at bring-up: {error}"));
     }
 
     /// The root namespace. A program the kernel launches runs in a tree
     /// that descends from it ([`Namespace::descend`]).
-    pub fn root_namespace(&self) -> &Namespace<HostFsService> {
+    pub fn root_namespace(&self) -> &Namespace<StorageImpl> {
         &self.inner.namespace
     }
 
-    pub fn host_fs_service(&self) -> Option<HostFsService> {
+    pub fn host_fs_service(&self) -> Option<StorageImpl::HostShare> {
         self.inner.host_fs_service.lock().clone()
+    }
+
+    /// Publishes the block cache over the machine's mount-source disks,
+    /// which a disk mount names by serial.
+    ///
+    /// Called from the task that identified every disk, once.
+    pub fn install_mount_sources(&self, cache: BlockCache<StorageImpl::Disk>) {
+        let mut installed = false;
+        self.inner.mount_sources.call_once(|| {
+            installed = true;
+            cache
+        });
+        assert!(installed, "mount sources were installed more than once");
+    }
+
+    /// The block cache over the mount-source disks, or `None` on a
+    /// machine with none.
+    pub fn mount_sources(&self) -> Option<BlockCache<StorageImpl::Disk>> {
+        self.inner.mount_sources.get().cloned()
+    }
+
+    /// Publishes the dedicated hibernate image disk (`helios-hibernate`),
+    /// classified by [`crate::DiskRole::Hibernate`].
+    ///
+    /// Called from the task that identified every disk, once.
+    pub fn install_hibernate_disk(&self, disk: StorageImpl::Disk) {
+        let mut installed = false;
+        self.inner.hibernate_disk.call_once(|| {
+            installed = true;
+            disk
+        });
+        assert!(installed, "hibernate disk was installed more than once");
+    }
+
+    /// The dedicated hibernate image disk, or `None` on a machine with none.
+    pub fn hibernate_disk(&self) -> Option<&StorageImpl::Disk> {
+        self.inner.hibernate_disk.get()
+    }
+
+    /// Marks asynchronous block-device discovery as in flight so disk mounts
+    /// wait until [`Self::finish_block_discovery`] publishes any mount sources.
+    pub fn begin_block_discovery(&self) {
+        self.inner
+            .block_discovery_pending
+            .store(true, Ordering::Release);
+    }
+
+    /// Marks asynchronous block-device discovery complete and wakes any
+    /// mount request waiting for mount-source disks.
+    pub fn finish_block_discovery(&self) {
+        self.inner
+            .block_discovery_pending
+            .store(false, Ordering::Release);
+        self.inner.block_discovery_ready.notify_all();
+    }
+
+    /// Waits until in-flight block-device discovery completes. Returns
+    /// immediately on machines with no pending block discovery.
+    pub async fn wait_for_block_discovery(&self) {
+        while self.inner.block_discovery_pending.load(Ordering::Acquire) {
+            let ready = self.inner.block_discovery_ready.notified();
+            if !self.inner.block_discovery_pending.load(Ordering::Acquire) {
+                return;
+            }
+            ready.await;
+        }
+    }
+
+    /// The storage a mount request builds its source from.
+    pub fn attached_storage(&self) -> AttachedStorage<StorageImpl> {
+        AttachedStorage {
+            host_share: self.host_fs_service(),
+            disks: self.mount_sources(),
+        }
     }
 
     /// Publishes what the kernel knows about the machine's disks.
@@ -1047,6 +1470,11 @@ where
 
     pub fn block_service(&self) -> Option<BlockService> {
         self.inner.block_service.get().cloned()
+    }
+
+    /// The ISA level the program service compiles guest code for.
+    pub(crate) fn guest_isa(&self) -> crate::isa::GuestIsa {
+        self.inner.guest_isa
     }
 
     /// Publishes what the platform's IOMMU confines.
@@ -1073,6 +1501,11 @@ where
         assert!(installed, "memory balloon was installed more than once");
     }
 
+    /// The memory balloon, when the platform gave this kernel one.
+    pub fn memory_balloon(&self) -> Option<BalloonHandle> {
+        self.inner.balloon.get().cloned()
+    }
+
     /// Publishes swap, once a backend has brought it up.
     pub fn install_swap(&self, swap: crate::SwapHandle) {
         let mut installed = false;
@@ -1095,38 +1528,87 @@ where
             service
         });
         assert!(installed, "vsock service was installed more than once");
+        self.notify_hardware_changed();
     }
 
     pub fn vsock_service(&self) -> Option<ComponentHostVsockService> {
         self.inner.vsock_service.get().cloned()
     }
 
-    pub fn prepare_futex_wait(&self, key: FutexKey) -> FutexWaitRegistration {
-        self.inner.futex_table.lock().prepare_wait(key)
+    fn notify_hardware_changed(&self) {
+        self.inner.hardware_version.fetch_add(1, Ordering::AcqRel);
+        self.inner.hardware_changed.notify_all();
     }
 
-    pub fn complete_futex_wait(&self, registration: FutexWaitRegistration) {
-        self.inner.futex_table.lock().complete_wait(registration);
+    /// Monotonic hardware-inventory generation combining platform hardware
+    /// services and published user-mode device grants.
+    pub fn hardware_generation(&self) -> u64 {
+        self.inner
+            .hardware_version
+            .load(Ordering::Acquire)
+            .wrapping_add(self.inner.device_grants.version())
     }
 
-    pub fn wake_futex(&self, key: FutexKey, count: usize) -> usize {
-        self.inner.futex_table.lock().wake(key, count)
+    /// Waiter pair for observing changes to either platform hardware services
+    /// or published user-mode device grants.
+    pub fn hardware_waiters(&self) -> (NotifyWaiter, NotifyWaiter) {
+        (
+            self.inner.hardware_changed.waiter(),
+            self.inner.device_grants.changed_waiter(),
+        )
     }
 
-    pub fn wake_all_futex(&self, key: FutexKey) -> usize {
-        self.inner.futex_table.lock().wake_all(key)
+    /// Polls for any hardware-inventory generation change since the armed
+    /// waiters were registered.
+    pub fn poll_hardware_changed(
+        &self,
+        cx: &mut core::task::Context<'_>,
+        service_waiter: &mut NotifyWaiter,
+        device_waiter: &mut NotifyWaiter,
+        seen_generation: u64,
+    ) -> core::task::Poll<u64> {
+        let current = self.hardware_generation();
+        if current != seen_generation {
+            return core::task::Poll::Ready(current);
+        }
+        let _ = self
+            .inner
+            .hardware_changed
+            .poll_notified(cx, service_waiter);
+        let _ = self.inner.device_grants.poll_changed(cx, device_waiter);
+        let after = self.hardware_generation();
+        if after != seen_generation {
+            core::task::Poll::Ready(after)
+        } else {
+            core::task::Poll::Pending
+        }
     }
 
-    /// The system component this payload carries, when this build would
-    /// autostart one.
-    pub fn system_component(&self) -> Option<EmbeddedComponent> {
-        self.inner.payload.system_component()
+    /// Records the structured fatal escalation emitted by the root supervisor
+    /// before halting or rebooting the machine.
+    pub fn record_fatal_escalation(&self, record: FatalEscalationRecord) {
+        *self.inner.fatal_escalation.lock() = Some(record);
     }
 
-    /// Whether the payload carries a system component this build would
-    /// autostart.
-    pub fn has_system_component(&self) -> bool {
-        self.inner.payload.has_system_component()
+    /// Returns the last structured fatal escalation recorded on this runtime.
+    pub fn last_fatal_escalation(&self) -> Option<FatalEscalationRecord> {
+        self.inner.fatal_escalation.lock().clone()
+    }
+
+    /// The boot-time root component and `argv0` this payload carries.
+    pub fn embedded_init(&self) -> EmbeddedInit {
+        self.inner.payload.embedded_init()
+    }
+
+    /// Verified payload body bytes extended into the measured-boot device
+    /// across every active bank before bring-up reads the sealed seed.
+    pub fn payload_body(&self) -> &'static [u8] {
+        self.inner.payload.body()
+    }
+
+    /// SHA-256 of the payload body whose signature the kernel verified.
+    pub fn payload_digest(&self) -> helios_artifact::bootfs::Digest256 {
+        self.inner.payload.digest()
     }
 }
 
@@ -1135,21 +1617,69 @@ where
 /// This sits in its own block because reporting the host share's cache
 /// counters needs the filesystem service to actually be a filesystem,
 /// which the rest of `RuntimeState` does not care about.
-impl<ProgramService, NetworkService, HostFsService>
-    RuntimeState<ProgramService, NetworkService, HostFsService>
+impl<ProgramService, NetworkService, StorageImpl>
+    RuntimeState<ProgramService, NetworkService, StorageImpl>
 where
     ProgramService: Clone,
     NetworkService: crate::NetworkAdminBackend,
-    HostFsService: crate::HostFileSystem,
+    StorageImpl: Storage,
 {
-    pub fn snapshot(&self, current_ticks: u64) -> StatsSample {
+    pub fn inspect_registry(&self) -> &InspectRegistry {
+        &self.inner.inspect
+    }
+
+    pub fn hv_telemetry(&self) -> &HvTelemetryRegistry {
+        &self.inner.hv_telemetry
+    }
+
+    #[cfg(feature = "linux")]
+    pub fn register_container(
+        &self,
+        container: &alloc::sync::Arc<crate::LinuxContainer<StorageImpl>>,
+    ) {
+        let mut list = self.inner.containers.lock();
+        list.retain(|weak| weak.strong_count() > 0);
+        list.push(alloc::sync::Arc::downgrade(container));
+    }
+
+    #[cfg(feature = "linux")]
+    pub fn container_snapshots(&self) -> alloc::vec::Vec<crate::LinuxContainerSnapshot> {
+        let live: alloc::vec::Vec<alloc::sync::Arc<crate::LinuxContainer<StorageImpl>>> = {
+            let mut list = self.inner.containers.lock();
+            list.retain(|weak| weak.strong_count() > 0);
+            list.iter().filter_map(alloc::sync::Weak::upgrade).collect()
+        };
+        let mut snapshots: alloc::vec::Vec<_> =
+            live.iter().map(|container| container.telemetry()).collect();
+        snapshots.sort_unstable_by_key(|snapshot| snapshot.id);
+        snapshots
+    }
+
+    pub fn kernel_telemetry_snapshot(&self, current_ticks: u64) -> KernelTelemetrySnapshot {
         let uptime = self.ticks_to_nanos(current_ticks.saturating_sub(self.inner.boot_ticks));
-        StatsSample {
+        let guest_isa = self.inner.guest_isa;
+        let machine = crate::machine_memory();
+        let memory_total_bytes =
+            u64::try_from(machine.usable_bytes).expect("machine memory does not fit into u64");
+        let memory_available_bytes =
+            u64::try_from(machine.free_bytes).expect("free machine memory does not fit into u64");
+        KernelTelemetrySnapshot {
             timestamp: uptime,
             uptime,
             wall_clock: self.wall_clock_nanos(current_ticks),
+            machine_generation: self
+                .inner
+                .machine_generation
+                .get()
+                .map_or(0, |generation| generation.current().get()),
             configured_processors: self.inner.processor_count,
-            online_processors: self.inner.processor_count,
+            online_processors: u32::try_from(crate::online_processor_count())
+                .unwrap_or_else(|_| panic!("the online processor count does not fit a u32")),
+            guest_isa_level: guest_isa.processor().base_name(),
+            guest_isa_extras: guest_isa.processor().extras().collect(),
+            memory_total_bytes,
+            memory_available_bytes,
+            memory_nodes: crate::memory::try_user_node_stats(),
             block: self.inner.block_service.get().map(BlockService::stats),
             iommu: self
                 .inner
@@ -1177,16 +1707,19 @@ where
                 .get()
                 .map(crate::audio::AudioService::snapshot)
                 .unwrap_or_default(),
+            #[cfg(feature = "linux")]
+            containers: self.container_snapshots(),
+            hv_vms: self.inner.hv_telemetry.snapshot(),
         }
     }
 }
 
-impl<ProgramService, NetworkService, HostFsService> ComponentRuntimeState
-    for RuntimeState<ProgramService, NetworkService, HostFsService>
+impl<ProgramService, NetworkService, StorageImpl> ComponentRuntimeState
+    for RuntimeState<ProgramService, NetworkService, StorageImpl>
 where
     ProgramService: Clone + Send + 'static,
     NetworkService: crate::ComponentNetworkService,
-    HostFsService: Clone + Send + Sync + 'static,
+    StorageImpl: Storage,
 {
     fn retire_network_handles(&self, retired: &crate::SocketRetirementQueue) {
         if retired.is_empty() {
@@ -1198,6 +1731,10 @@ where
         crate::retire_queued_handles(retired, &service);
     }
 
+    fn release_snapshot_hold(&self, token: u64) {
+        self.finish_snapshot_hold(token);
+    }
+
     fn uptime_nanos(&self, current_ticks: u64) -> u64 {
         RuntimeState::uptime_nanos(self, current_ticks)
     }
@@ -1206,8 +1743,8 @@ where
         RuntimeState::wall_clock_offset_nanos(self)
     }
 
-    fn record_console_text(&self, current_ticks: u64, text: &str) {
-        RuntimeState::record_console_text(self, current_ticks, text);
+    fn record_console_text(&self, current_ticks: u64, origin: Option<InstanceId>, text: &str) {
+        RuntimeState::record_console_text(self, current_ticks, origin, text);
     }
 
     fn root_entropy(&self) -> &RootEntropy {
@@ -1215,7 +1752,7 @@ where
     }
 
     fn memory_balloon(&self) -> Option<BalloonHandle> {
-        self.inner.balloon.get().cloned()
+        RuntimeState::memory_balloon(self)
     }
 
     fn device_grants(&self) -> &DeviceGrantRegistry {
@@ -1255,14 +1792,8 @@ where
         RuntimeState::record_profile_stack_nanos(self, scope, stack, weight_nanos);
     }
 
-    fn record_profile_stack_parts_nanos(
-        &self,
-        scope: ProfileScope,
-        prefix: &str,
-        suffix: &str,
-        weight_nanos: u64,
-    ) {
-        RuntimeState::record_profile_stack_parts_nanos(self, scope, prefix, suffix, weight_nanos);
+    fn record_user_profile(&self, instance: InstanceId, program: &str, weight_nanos: u64) {
+        RuntimeState::record_user_profile(self, instance, program, weight_nanos);
     }
 
     fn record_perf_metric_parts(
@@ -1276,10 +1807,94 @@ where
     }
 }
 
+impl<ProgramService, NetworkService, StorageImpl: Storage>
+    RuntimeState<ProgramService, NetworkService, StorageImpl>
+{
+    /// Releases the snapshot hold identified by `token` and reopens the 9p
+    /// host share. Stale tokens (such as a pre-restore hold dropped after a
+    /// VM restore cleared the gate) are ignored so they can never cancel a
+    /// newer hold.
+    pub fn finish_snapshot_hold(&self, token: u64) {
+        if token == 0 {
+            return;
+        }
+        if self
+            .inner
+            .snapshot_hold_token
+            .compare_exchange(token, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let host_fs = self.inner.host_fs_service.lock().clone();
+            if let Some(host_fs) = host_fs {
+                host_fs.snapshot_finished();
+            }
+        }
+    }
+
+    /// Clears any pre-snapshot hold token after a VM restore advances the
+    /// machine generation (`reset_host_share` has already re-attached the
+    /// host share). Any surviving pre-restore hold carries an older token
+    /// and becomes a no-op on drop.
+    pub fn clear_snapshot_hold_on_restore(&self) {
+        self.inner.snapshot_hold_token.store(0, Ordering::Release);
+    }
+
+    pub fn snapshot_hold_active(&self) -> bool {
+        self.inner.snapshot_hold_token.load(Ordering::Acquire) != 0
+    }
+}
+
+/// Another caller already holds an active [`SnapshotHold`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("a machine snapshot hold is already active")]
+pub struct SnapshotHoldBusy;
+
+/// Exclusive RAII hold over the machine's 9p snapshot gate.
+#[must_use = "dropping a SnapshotHold reopens the host-share gate"]
+pub struct SnapshotHold<ProgramService, NetworkService, StorageImpl: Storage> {
+    state: RuntimeState<ProgramService, NetworkService, StorageImpl>,
+    token: u64,
+    active: bool,
+}
+
+impl<ProgramService, NetworkService, StorageImpl>
+    SnapshotHold<ProgramService, NetworkService, StorageImpl>
+where
+    ProgramService: Clone,
+    NetworkService: Clone,
+    StorageImpl: Storage,
+{
+    /// Monotonic hold token identifying this specific lease.
+    pub const fn token(&self) -> u64 {
+        self.token
+    }
+
+    /// Whether this boot exposes a VM generation ID window so a snapshot
+    /// restore can tell itself apart from the continuing machine.
+    pub fn has_generation_id(&self) -> bool {
+        self.state.machine_generation().has_window()
+    }
+
+    /// Transfers cleanup responsibility to an external retirement channel
+    /// (such as a component store's resource retirement queue) without
+    /// releasing the hold now.
+    pub(crate) fn disarm(mut self) {
+        self.active = false;
+    }
+}
+
+impl<ProgramService, NetworkService, StorageImpl: Storage> Drop
+    for SnapshotHold<ProgramService, NetworkService, StorageImpl>
+{
+    fn drop(&mut self) {
+        if self.active {
+            self.state.finish_snapshot_hold(self.token);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use alloc::vec;
-
     use super::*;
 
     /// A real-time clock whose reading the test moves, as a restore
@@ -1296,11 +1911,12 @@ mod tests {
 
     #[test]
     fn a_reseed_moves_the_wall_clock_to_the_new_reading() {
-        let state = RuntimeState::<(), (), ()>::new(
+        let state = RuntimeState::<(), (), crate::test_support::UnsupportedStorage>::new(
             Timebase::new(1_000_000_000),
             1,
             0,
             BootPayload::for_tests(),
+            crate::isa::GuestIsa::for_build_target(Some(crate::test_support::floor_only_probe)),
         );
         let rtc = SettableRtc(core::cell::Cell::new(1_000));
         state.seed_wall_clock(2_000_000_000, &rtc);
@@ -1309,7 +1925,7 @@ mod tests {
 
         // The machine was stopped and the calendar moved a day.
         rtc.0.set(1_000 + 86_400);
-        let wall = RuntimeState::<(), (), ()>::read_rtc(&rtc);
+        let wall = RuntimeState::<(), (), crate::test_support::UnsupportedStorage>::read_rtc(&rtc);
         state.reseed_wall_clock(6_000_000_000, wall);
         assert_eq!(state.wall_clock_nanos(6_000_000_000), 87_400_000_000_000);
     }
@@ -1317,11 +1933,12 @@ mod tests {
     #[test]
     #[should_panic(expected = "seeded more than once")]
     fn seeding_the_wall_clock_twice_is_a_bring_up_fault() {
-        let state = RuntimeState::<(), (), ()>::new(
+        let state = RuntimeState::<(), (), crate::test_support::UnsupportedStorage>::new(
             Timebase::new(1_000_000_000),
             1,
             0,
             BootPayload::for_tests(),
+            crate::isa::GuestIsa::for_build_target(Some(crate::test_support::floor_only_probe)),
         );
         let rtc = SettableRtc(core::cell::Cell::new(1_000));
         state.seed_wall_clock(0, &rtc);
@@ -1330,11 +1947,12 @@ mod tests {
 
     #[test]
     fn runtime_state_records_kernel_heap_delta_metrics() {
-        let state = RuntimeState::<(), (), ()>::new(
+        let state = RuntimeState::<(), (), crate::test_support::UnsupportedStorage>::new(
             Timebase::new(1_000_000_000),
             1,
             0,
             BootPayload::for_tests(),
+            crate::isa::GuestIsa::for_build_target(Some(crate::test_support::floor_only_probe)),
         );
         let baseline = crate::heap_stats();
         state.inner.heap_perf_snapshot.reset(baseline);
@@ -1357,50 +1975,52 @@ mod tests {
         state.record_kernel_heap_metrics(current);
 
         let samples = state.perf_metrics(
+            &crate::test_support::test_observe_machine_cap(),
             &PerfMetricFilter {
-                name_prefixes: vec!["kernel;heap;".into()],
+                name_prefixes: crate::PrefixSet::from_prefixes(["kernel;heap;"])
+                    .expect("one short prefix fits the filter bounds"),
             },
             8,
         );
 
         let alloc = samples
             .iter()
-            .find(|sample| sample.name == "kernel;heap;alloc")
+            .find(|sample| &*sample.name == "kernel;heap;alloc")
             .expect("alloc metric should be recorded");
         assert_eq!(alloc.total_events, 3);
         assert_eq!(alloc.total_bytes, 96);
 
         let dealloc = samples
             .iter()
-            .find(|sample| sample.name == "kernel;heap;dealloc")
+            .find(|sample| &*sample.name == "kernel;heap;dealloc")
             .expect("dealloc metric should be recorded");
         assert_eq!(dealloc.total_events, 2);
         assert_eq!(dealloc.total_bytes, 64);
 
         let realloc = samples
             .iter()
-            .find(|sample| sample.name == "kernel;heap;realloc")
+            .find(|sample| &*sample.name == "kernel;heap;realloc")
             .expect("realloc metric should be recorded");
         assert_eq!(realloc.total_events, 1);
         assert_eq!(realloc.total_bytes, 128);
 
         let alloc_size = samples
             .iter()
-            .find(|sample| sample.name == "kernel;heap;alloc-size-0064")
+            .find(|sample| &*sample.name == "kernel;heap;alloc-size-0064")
             .expect("alloc size class metric should be recorded");
         assert_eq!(alloc_size.total_events, 2);
         assert_eq!(alloc_size.total_bytes, 96);
 
         let dealloc_size = samples
             .iter()
-            .find(|sample| sample.name == "kernel;heap;dealloc-size-0032")
+            .find(|sample| &*sample.name == "kernel;heap;dealloc-size-0032")
             .expect("dealloc size class metric should be recorded");
         assert_eq!(dealloc_size.total_events, 1);
         assert_eq!(dealloc_size.total_bytes, 32);
 
         let realloc_size = samples
             .iter()
-            .find(|sample| sample.name == "kernel;heap;realloc-size-0128")
+            .find(|sample| &*sample.name == "kernel;heap;realloc-size-0128")
             .expect("realloc size class metric should be recorded");
         assert_eq!(realloc_size.total_events, 1);
         assert_eq!(realloc_size.total_bytes, 128);

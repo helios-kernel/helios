@@ -90,7 +90,7 @@ def test_failure_records_become_failed_cells(tmp_path, baseline_report: Report) 
         ' "error": "TcpErrorKind::Timeout: TCP read timed out"}\n',
         encoding="utf-8",
     )
-    raw = read_side_jsonl(path, warmup_discard=1)
+    raw = read_side_jsonl(path, Side.HELIOS, "vsock", warmup_discard=1)
     assert raw.cells["tcp-throughput"].failure == "TcpErrorKind::Timeout: TCP read timed out"
     assert raw.cells["tcp-throughput"].iterations == []
 
@@ -107,6 +107,32 @@ def test_failure_records_become_failed_cells(tmp_path, baseline_report: Report) 
     text = render_tables(report)
     assert "| `tcp-throughput` (headline) | **failed** | n/a | n/a | n/a | n/a |" in text
     assert "`tcp-throughput` failed on Helios: TcpErrorKind::Timeout: TCP read timed out" in text
+
+
+def test_a_report_written_before_the_isa_pins_still_loads(tmp_path: Path, baseline_report: Report) -> None:
+    """Older reports carry neither the guest's ISA level nor the Linux flags."""
+    path = tmp_path / "report.json"
+    save_report(baseline_report, path)
+    raw = json.loads(path.read_text())
+    for field in ("guest_isa", "baseline_guest_isa", "linux_wasmtime_inferred_isa_flags"):
+        raw["pins"].pop(field, None)
+    path.write_text(json.dumps(raw))
+    loaded = load_report(path)
+    assert loaded.pins.guest_isa is None
+    assert loaded.pins.linux_wasmtime_inferred_isa_flags is None
+    rendered = render_pins(loaded)
+    assert "Guest code ISA level" not in rendered
+    assert "inferred ISA flags" not in rendered
+
+
+def test_the_isa_pins_survive_a_round_trip(tmp_path: Path, baseline_report: Report) -> None:
+    path = tmp_path / "report.json"
+    save_report(baseline_report, path)
+    loaded = load_report(path)
+    assert loaded.pins.guest_isa is not None
+    assert loaded.pins.guest_isa.level == "x86-64-v4"
+    assert loaded.pins.guest_isa.extras == ["vbmi", "bitalg"]
+    assert loaded.pins.linux_wasmtime_inferred_isa_flags == ["has_avx", "has_avx2", "has_avx512f", "has_sse3"]
 
 
 def test_a_report_written_before_the_rpc_transport_was_recorded_still_loads(
@@ -126,6 +152,20 @@ def test_a_report_written_before_the_rpc_transport_was_recorded_still_loads(
     assert "inspector RPC over `unrecorded`" in render_pins(loaded)
 
 
+def test_a_report_written_before_matched_metrics_was_recorded_still_loads(
+    tmp_path: Path, baseline_report: Report
+) -> None:
+    """A baseline run's report may predate the field (#849): it reads as having none."""
+    path = tmp_path / "report.json"
+    save_report(baseline_report, path)
+    raw = json.loads(path.read_text())
+    for workload in raw["workloads"]:
+        workload.pop("matched_metrics", None)
+    path.write_text(json.dumps(raw))
+    loaded = load_report(path)
+    assert all(workload.matched_metrics == () for workload in loaded.workloads)
+
+
 AOT_CURL = {
     "name": "aot-curl",
     "class": "compute",
@@ -136,22 +176,40 @@ AOT_CURL = {
 }
 
 
-def aot_iterations(center: float, seed: int, workers: float | None) -> list:
+def aot_iterations(
+    center: float,
+    seed: int,
+    workers: float | None,
+    *,
+    cold_workers: float | None = ...,
+    round_number: int = 1,
+) -> list:
     from conftest import iterations
 
     measured = iterations(center, center * 0.02, seed)
-    for iteration in measured:
-        iteration.metrics = {} if workers is None else {"compiler_workers": workers}
+    for index, iteration in enumerate(measured):
+        iteration.round = round_number
+        value = workers if (index > 0 or cold_workers is ...) else cold_workers
+        iteration.metrics = {} if value is None else {"compiler_workers": value}
     return measured
 
 
-def aot_cells(helios_workers: float | None, linux_workers: float | None) -> dict:
+def aot_cells(
+    helios_workers: float | None,
+    linux_workers: float | None,
+    *,
+    helios_cold_workers: float | None = ...,
+) -> dict:
     from conftest import THRESHOLDS
 
     from helios_bench.assemble import build_cell
 
     return {
-        Side.HELIOS: build_cell(Side.HELIOS, aot_iterations(250.0, 3, helios_workers), THRESHOLDS),
+        Side.HELIOS: build_cell(
+            Side.HELIOS,
+            aot_iterations(250.0, 3, helios_workers, cold_workers=helios_cold_workers),
+            THRESHOLDS,
+        ),
         Side.LINUX_WASMTIME: build_cell(
             Side.LINUX_WASMTIME, aot_iterations(240.0, 4, linux_workers), THRESHOLDS
         ),
@@ -160,11 +218,13 @@ def aot_cells(helios_workers: float | None, linux_workers: float | None) -> dict
 
 
 def test_a_measured_uncompared_cell_is_a_reference_with_its_note(baseline_report: Report) -> None:
+    from conftest import THRESHOLDS
+
     from helios_bench.assemble import build_workload, check_matched_metrics
     from helios_bench.render import render_tables
 
     cells = aot_cells(3.0, 3.0)
-    check_matched_metrics(AOT_CURL, cells)
+    check_matched_metrics(AOT_CURL, cells, THRESHOLDS.warmup_discard)
     workload = build_workload(AOT_CURL, cells, 0.01)
     assert [comparison.against for comparison in workload.comparisons] == [Side.LINUX_WASMTIME]
     assert Side.LINUX_NATIVE in workload.cells
@@ -187,21 +247,109 @@ def test_a_measured_uncompared_cell_is_a_reference_with_its_note(baseline_report
 
 
 def test_matched_metrics_that_differ_stop_assembly() -> None:
+    from conftest import THRESHOLDS
+
     from helios_bench.assemble import check_matched_metrics
 
     with pytest.raises(SystemExit) as error:
-        check_matched_metrics(AOT_CURL, aot_cells(3.0, 4.0))
+        check_matched_metrics(AOT_CURL, aot_cells(3.0, 4.0), THRESHOLDS.warmup_discard)
     message = str(error.value)
     assert "aot-curl" in message and "compiler_workers" in message
     assert "helios: [3.0]" in message and "linux_wasmtime: [4.0]" in message
 
 
 def test_a_matched_metric_one_side_did_not_report_stops_assembly() -> None:
+    from conftest import THRESHOLDS
+
     from helios_bench.assemble import check_matched_metrics
 
     with pytest.raises(SystemExit) as error:
-        check_matched_metrics(AOT_CURL, aot_cells(3.0, None))
-    assert "linux_wasmtime iterations" in str(error.value)
+        check_matched_metrics(AOT_CURL, aot_cells(3.0, None), THRESHOLDS.warmup_discard)
+    message = str(error.value)
+    assert "linux_wasmtime warm iterations [2, 3," in message
+
+
+def test_matched_metrics_exclude_cold_warmup_iterations() -> None:
+    """Cold iteration 1 is discarded from warm medians and metrics; a lower
+    worker count or missing metric during cold bring-up must not reject an
+    otherwise uniform steady-state series (#1287)."""
+    from conftest import THRESHOLDS
+
+    from helios_bench.assemble import check_matched_metrics
+
+    # Both matched sides present: Helios cold iteration 1 ran with 2 workers,
+    # steady-state iterations 2..11 ran with 3 matching linux_wasmtime.
+    cells = aot_cells(3.0, 3.0, helios_cold_workers=2.0)
+    check_matched_metrics(AOT_CURL, cells, THRESHOLDS.warmup_discard)
+
+    # Paired run without linux_wasmtime (--skip-linux), matching run 45793999818.
+    check_matched_metrics(AOT_CURL, {Side.HELIOS: cells[Side.HELIOS]}, THRESHOLDS.warmup_discard)
+
+    # Cold iteration 1 missing the metric altogether is also excluded.
+    missing_cold = aot_cells(3.0, 3.0, helios_cold_workers=None)
+    check_matched_metrics(AOT_CURL, missing_cold, THRESHOLDS.warmup_discard)
+
+
+def test_matched_metrics_fail_on_warm_iteration_drift_or_gap() -> None:
+    from conftest import THRESHOLDS
+
+    from helios_bench.assemble import build_cell, check_matched_metrics
+
+    drifted = aot_iterations(250.0, 3, 3.0, cold_workers=2.0)
+    drifted[5].metrics = {"compiler_workers": 2.0}
+    cells = {Side.HELIOS: build_cell(Side.HELIOS, drifted, THRESHOLDS)}
+    with pytest.raises(SystemExit) as error:
+        check_matched_metrics(AOT_CURL, cells, THRESHOLDS.warmup_discard)
+    assert "helios: [2.0, 3.0]" in str(error.value)
+
+    missing_warm = aot_iterations(250.0, 3, 3.0, cold_workers=2.0)
+    missing_warm[4].metrics = {}
+    cells = {Side.HELIOS: build_cell(Side.HELIOS, missing_warm, THRESHOLDS)}
+    with pytest.raises(SystemExit) as error:
+        check_matched_metrics(AOT_CURL, cells, THRESHOLDS.warmup_discard)
+    assert "helios warm iterations [5]" in str(error.value)
+
+
+def test_matched_metrics_discard_warmup_per_round_and_respect_warmup_discard() -> None:
+    from conftest import THRESHOLDS
+
+    from helios_bench.assemble import build_cell, check_matched_metrics
+
+    round_one = aot_iterations(250.0, 3, 3.0, cold_workers=2.0, round_number=1)
+    round_two = aot_iterations(250.0, 6, 3.0, cold_workers=2.0, round_number=2)
+    cell = build_cell(Side.HELIOS, round_one + round_two, THRESHOLDS, round_floor=0.1)
+    check_matched_metrics(AOT_CURL, {Side.HELIOS: cell}, THRESHOLDS.warmup_discard)
+
+    # Second launch of round 2 is warm under warmup_discard=1, cold under warmup_discard=2.
+    round_two[1].metrics = {"compiler_workers": 2.0}
+    cell = build_cell(Side.HELIOS, round_one + round_two, THRESHOLDS, round_floor=0.1)
+    with pytest.raises(SystemExit) as error:
+        check_matched_metrics(AOT_CURL, {Side.HELIOS: cell}, warmup_discard=1)
+    assert "helios: [2.0, 3.0]" in str(error.value)
+    check_matched_metrics(AOT_CURL, {Side.HELIOS: cell}, warmup_discard=2)
+
+
+def test_assemble_report_allows_cold_matched_metric_difference(baseline_report: Report) -> None:
+    from conftest import THRESHOLDS, raw_side
+
+    from helios_bench.assemble import assemble_report
+
+    sides = {
+        Side.HELIOS: raw_side({"aot-curl": aot_iterations(250.0, 3, 3.0, cold_workers=2.0)}),
+        Side.LINUX_WASMTIME: raw_side({"aot-curl": aot_iterations(240.0, 4, 3.0)}),
+    }
+    report = assemble_report(
+        [AOT_CURL],
+        sides,
+        baseline_report.control,
+        baseline_report.run,
+        baseline_report.hardware,
+        baseline_report.pins,
+        THRESHOLDS,
+    )
+    helios_cell = report.workload("aot-curl").cells[Side.HELIOS]
+    assert helios_cell.metrics["compiler_workers"].median == 3.0
+    assert helios_cell.metrics["compiler_workers"].count == 10
 
 
 def test_compiler_pins_round_trip_and_render(tmp_path: Path, baseline_report: Report) -> None:

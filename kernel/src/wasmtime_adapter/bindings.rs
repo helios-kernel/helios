@@ -1,23 +1,34 @@
-pub mod debugger {
+pub mod program {
     pub mod bindings {
         use wasmtime;
 
         wasmtime::component::bindgen!({
             path: "../wit",
-            world: "debugger",
+            world: "init",
             imports: {
+                "helios:system/serial.debug-port": immediate | trappable,
+                "helios:system/serial.[method]serial-port.rights": immediate | trappable,
+                "helios:system/serial.[method]serial-port.flush": immediate | trappable,
                 "helios:system/programs.[method]child.stdin": store | trappable,
                 "helios:system/programs.[method]child.stdout": store | trappable,
                 "helios:system/programs.[method]child.stderr": store | trappable,
-                "helios:system/programs.[method]child.resident-bytes": store | trappable,
-                default: async | store | trappable
+                default: store | trappable
             },
             exports: { default: async },
             with: {
                 "helios:system/programs.child": crate::ChildHandle,
+                "helios:system/programs.container": crate::ContainerHandle,
+                "helios:system/net.tcp-listener": crate::ComponentTcpListener,
+                "helios:system/net.tcp-stream": crate::ComponentTcpStreamHandle,
+                "helios:system/inspect.publication": crate::wasmtime_adapter::component_host::InspectPublicationHandle,
+                "helios:system/ipc.endpoint": crate::IpcEndpoint,
+                "helios:system/snapshot.snapshot-hold": crate::ComponentSnapshotHold,
+                "helios:system/profiling.sampling-session": crate::ComponentSamplingSession,
                 "helios:system/serial.serial-port": crate::ComponentSerialPort,
                 "helios:system/vsock.vsock-stream": crate::wasmtime_adapter::component_host::ComponentVsockStream,
                 "helios:system/vsock.vsock-listener": crate::wasmtime_adapter::component_host::ComponentVsockListener,
+                "helios:system/sync.timeline": crate::SharedTimeline,
+                "helios:system/sync.signal-source": crate::TimelineSource,
                 "helios:system/sync.raw-mutex": crate::ComponentRawMutex,
                 "helios:system/sync.raw-mutex-guard": crate::ComponentRawMutexGuard,
                 "helios:system/sync.raw-rw-lock": crate::ComponentRawRwLock,
@@ -29,31 +40,22 @@ pub mod debugger {
     }
 }
 
-pub mod program {
+/// Bindings for the exclusive, non-delegable `helios:system/root-supervisor`
+/// interface, linked solely into the single signed root component.
+pub mod root_supervisor {
     pub mod bindings {
         use wasmtime;
 
         wasmtime::component::bindgen!({
             path: "../wit",
-            world: "init",
+            world: "root-supervisor-host",
             imports: {
-                "helios:system/programs.[method]child.stdin": store | trappable,
-                "helios:system/programs.[method]child.stdout": store | trappable,
-                "helios:system/programs.[method]child.stderr": store | trappable,
-                "helios:system/programs.[method]child.resident-bytes": store | trappable,
-                default: async | store | trappable
+                "helios:system/root-supervisor.subscribe-hardware": store | trappable,
+                default: trappable,
             },
-            exports: { default: async },
             with: {
-                "helios:system/programs.child": crate::ChildHandle,
-                "helios:system/serial.serial-port": crate::ComponentSerialPort,
-                "helios:system/vsock.vsock-stream": crate::wasmtime_adapter::component_host::ComponentVsockStream,
-                "helios:system/vsock.vsock-listener": crate::wasmtime_adapter::component_host::ComponentVsockListener,
-                "helios:system/sync.raw-mutex": crate::ComponentRawMutex,
-                "helios:system/sync.raw-mutex-guard": crate::ComponentRawMutexGuard,
-                "helios:system/sync.raw-rw-lock": crate::ComponentRawRwLock,
-                "helios:system/sync.raw-rw-lock-read-guard": crate::ComponentRawRwLockReadGuard,
-                "helios:system/sync.raw-rw-lock-write-guard": crate::ComponentRawRwLockWriteGuard,
+                "helios:system/programs": crate::wasmtime_adapter::bindings::program::bindings::helios::system::programs,
+                "helios:system/root-supervisor.provider-handle": crate::wasmtime_adapter::component_host::ProviderHandle,
             },
             require_store_data_send: true,
         });
@@ -124,6 +126,13 @@ pub mod display {
                     crate::wasmtime_adapter::component_host::DisplayHandle,
                 "helios:system/display.surface":
                     crate::wasmtime_adapter::component_host::SurfaceHandle,
+                // A blob surface names a `gpu.blob`, which is the gpu
+                // bindings' resource: one type for one handle, whichever
+                // interface the guest passes it through.
+                "helios:system/gpu":
+                    crate::wasmtime_adapter::bindings::gpu::bindings::helios::system::gpu,
+                "helios:system/memory":
+                    crate::wasmtime_adapter::bindings::gpu::bindings::helios::system::memory,
             },
             require_store_data_send: true,
         });
@@ -184,6 +193,7 @@ pub mod surface {
                 // so it can build one against it; it returns the reader
                 // immediately rather than awaiting.
                 "helios:system/surface.[method]surface.events": store | trappable,
+                "helios:system/surface.[method]image-surface.events": store | trappable,
                 // `create`, `commit` and `deliver` all reach the
                 // compositor and are `async func` in the WIT, generated
                 // against the store on their own account. What is left —
@@ -193,6 +203,9 @@ pub mod surface {
                 default: trappable,
             },
             with: {
+                "helios:system/surface.image-surface": crate::wasmtime_adapter::component_host::ClientImageSurfaceHandle,
+                "helios:system/gpu": crate::wasmtime_adapter::bindings::gpu::bindings::helios::system::gpu,
+                "helios:system/sync": crate::wasmtime_adapter::bindings::program::bindings::helios::system::sync,
                 "helios:system/surface.surface":
                     crate::wasmtime_adapter::component_host::ClientSurfaceHandle,
             },
@@ -222,18 +235,20 @@ pub mod gpu {
                 "helios:system/gpu.[method]context.fences": store | trappable,
                 // Everything that reaches the display engine is an
                 // `async func` in the WIT and is generated against the
-                // store on its own account. What is left — claiming,
-                // reading back where a buffer landed, dropping a handle
+                // store on its own account. What is left — opening,
+                // reading back a blob's resource id, dropping a handle
                 // — is store bookkeeping and answers without waiting.
                 default: trappable,
             },
             with: {
+                "helios:system/sync": crate::wasmtime_adapter::bindings::program::bindings::helios::system::sync,
                 "helios:system/gpu.gpu":
                     crate::wasmtime_adapter::component_host::GpuHandle,
                 "helios:system/gpu.context":
                     crate::wasmtime_adapter::component_host::ContextHandle,
                 "helios:system/gpu.command-buffer":
                     crate::wasmtime_adapter::component_host::CommandBufferHandle,
+                "helios:system/gpu.image": crate::gpu::GpuImage,
                 "helios:system/gpu.blob":
                     crate::wasmtime_adapter::component_host::BlobHandle,
             },
@@ -279,6 +294,169 @@ pub mod audio {
     }
 }
 
+/// Hardware virtualization resources shared by both program worlds.
+pub mod hv {
+    pub mod bindings {
+        use wasmtime;
+
+        wasmtime::component::bindgen!({
+            path: "../wit",
+            world: "hv-host",
+            imports: { default: trappable },
+            require_store_data_send: true,
+        });
+    }
+}
+
+/// Bindings for the interface a program reaches the machine's processor
+/// lifecycle through.
+///
+/// Generated from the `processors-host` world, for the reason
+/// `audio-host` is: the kernel implements this one interface for both
+/// program worlds, and the program bindings above already provide every
+/// `wasi:cli` import a caller also has.
+pub mod processors {
+    pub mod bindings {
+        use wasmtime;
+
+        wasmtime::component::bindgen!({
+            path: "../wit",
+            world: "processors-host",
+            imports: {
+                // The transitions are `async func` in the WIT and are
+                // generated against the store on their own account;
+                // reading the sets is two atomic loads per processor
+                // and answers without waiting.
+                default: trappable,
+            },
+            // The answers are compared case for case where the
+            // lifecycle's results are mapped onto them.
+            additional_derives: [PartialEq, Eq],
+            require_store_data_send: true,
+        });
+    }
+}
+
+/// Bindings for the btrfs volume management interface served to both program
+/// worlds (`init` and `debugger`).
+pub mod btrfs {
+    pub mod bindings {
+        use wasmtime;
+
+        wasmtime::component::bindgen!({
+            path: "../wit",
+            world: "btrfs-host",
+            imports: {
+                default: trappable,
+            },
+            require_store_data_send: true,
+        });
+    }
+}
+
+/// Bindings for bounded duplex capability channels (`helios:system/ipc`)
+/// served identically across both program worlds.
+pub mod ipc {
+    pub mod bindings {
+        use wasmtime;
+
+        wasmtime::component::bindgen!({
+            path: "../wit",
+            world: "ipc-host",
+            imports: {
+                default: trappable,
+            },
+            with: {
+                "helios:system/ipc.endpoint": crate::IpcEndpoint,
+            },
+            require_store_data_send: true,
+        });
+    }
+}
+
+/// Bindings for Ed25519 machine-identity challenge signing
+/// (`helios:system/machine-identity`).
+pub mod machine_identity {
+    pub mod bindings {
+        use wasmtime;
+
+        wasmtime::component::bindgen!({
+            path: "../wit",
+            world: "machine-identity-host",
+            imports: {
+                default: trappable,
+            },
+            additional_derives: [PartialEq, Eq],
+            require_store_data_send: true,
+        });
+    }
+}
+
+/// Bindings for scoped live instance inspection and kill
+/// (`helios:system/instances`).
+pub mod instances {
+    pub mod bindings {
+        use wasmtime;
+
+        wasmtime::component::bindgen!({
+            path: "../wit",
+            world: "instances-host",
+            imports: {
+                default: trappable,
+            },
+            additional_derives: [PartialEq, Eq],
+            require_store_data_send: true,
+        });
+    }
+}
+
+/// Bindings for RAII host-share snapshot preparation
+/// (`helios:system/snapshot`).
+pub mod snapshot {
+    pub mod bindings {
+        use wasmtime;
+
+        wasmtime::component::bindgen!({
+            path: "../wit",
+            world: "snapshot-host",
+            imports: {
+                default: trappable,
+            },
+            with: {
+                "helios:system/snapshot.snapshot-hold": crate::ComponentSnapshotHold,
+            },
+            require_store_data_send: true,
+        });
+    }
+}
+
+/// Bindings for lock-free component and kernel state inspection
+/// (`helios:system/inspect`), served identically across every component world.
+pub mod inspect {
+    pub mod bindings {
+        use wasmtime;
+
+        wasmtime::component::bindgen!({
+            path: "../wit",
+            world: "inspect-host",
+            imports: {
+                // `publish` needs `Access::caller_memory()` to validate the
+                // span against the calling subcomponent's unshared linear
+                // memory.
+                "helios:system/inspect.publish": store | trappable,
+                default: trappable,
+            },
+            with: {
+                "helios:system/inspect.publication": crate::wasmtime_adapter::component_host::InspectPublicationHandle,
+                "helios:system/memory":
+                    crate::wasmtime_adapter::bindings::gpu::bindings::helios::system::memory,
+            },
+            additional_derives: [PartialEq],
+            require_store_data_send: true,
+        });
+    }
+}
+
 /// Bindings for the export the compositor plugin answers on.
 ///
 /// Generated from the `compositor-host` world rather than from
@@ -292,6 +470,10 @@ pub mod compositor {
         wasmtime::component::bindgen!({
             path: "../wit",
             world: "compositor-host",
+            with: {
+                "helios:system/gpu": crate::wasmtime_adapter::bindings::gpu::bindings::helios::system::gpu,
+                "helios:system/sync": crate::wasmtime_adapter::bindings::program::bindings::helios::system::sync,
+            },
             exports: { default: async | store },
             require_store_data_send: true,
         });

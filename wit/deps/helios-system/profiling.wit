@@ -1,6 +1,8 @@
 package helios:system@0.1.0;
 
 interface profiling {
+  use filters.{filter-error};
+
   type mono-nanos = u64;
 
   enum scope {
@@ -10,6 +12,8 @@ interface profiling {
 
   record filter {
     scope: option<scope>,
+    /// At most 8 prefixes of at most 128 bytes each; a larger list is
+    /// refused with `filter-error`.
     stack-prefixes: list<string>,
   }
 
@@ -20,6 +24,8 @@ interface profiling {
   }
 
   record metric-filter {
+    /// At most 8 prefixes of at most 128 bytes each; a larger list is
+    /// refused with `filter-error`.
     name-prefixes: list<string>,
   }
 
@@ -58,6 +64,16 @@ interface profiling {
     out-of-range(u64),
     /// The largest window one read serves, which the request exceeded.
     read-too-large(u32),
+    /// The caller does not hold the right to observe the machine, which
+    /// reading the kernel's profile requires.
+    denied,
+  }
+
+  /// Why `set-enabled` or `clear` refused.
+  enum control-error {
+    /// The caller does not hold the right to observe the machine, which
+    /// controlling machine-wide profiling requires.
+    denied,
   }
 
   /// A function of a loaded wasm program that a sample landed in.
@@ -103,22 +119,44 @@ interface profiling {
     dropped: u64,
   }
 
-  /// Why the kernel could not produce an instruction profile.
+  /// Why the kernel could not start or read an instruction profile.
   enum instruction-profile-error {
     /// The running backend does not sample instruction addresses.
     not-captured,
+    /// The caller does not hold the required right (`diagnostics.control` to
+    /// start sampling, `diagnostics.profile-read` at machine scope to read
+    /// samples).
+    denied,
+    /// Another `sampling-session` is already active.
+    busy,
   }
 
-  set-enabled: func(enabled: bool);
-  clear: func();
-  folded: func(filter: filter, limit: u32) -> list<folded-sample>;
-  metrics: func(filter: metric-filter, limit: u32) -> list<metric-sample>;
+  /// Active periodic timer instruction-sampling lease.
+  ///
+  /// Dropping this resource stops periodic instruction sampling and restores
+  /// normal processor timer behavior while keeping collected samples readable
+  /// through `instruction-samples`.
+  resource sampling-session;
 
-  /// Starts or stops instruction-address sampling, independently of
-  /// `set-enabled`. Sampling shortens every processor's timer period, so
-  /// it perturbs timings and runs only when a reader asked for it.
-  /// Starting discards the samples of any earlier run.
-  set-instruction-sampling: func(enabled: bool) -> result<_, instruction-profile-error>;
+  /// Turns machine-wide profiling on or off. Requires `diagnostics.control`.
+  set-enabled: func(enabled: bool) -> result<_, control-error>;
+
+  /// Wipes the machine-wide profile. Requires `diagnostics.control`.
+  clear: func() -> result<_, control-error>;
+
+  /// The folded stacks of the profile visible to the caller's `profile-read`
+  /// scope.
+  folded: func(filter: filter, limit: u32) -> result<list<folded-sample>, filter-error>;
+
+  /// The perf metrics of the profile, visible by the rule of `folded`.
+  metrics: func(filter: metric-filter, limit: u32) -> result<list<metric-sample>, filter-error>;
+
+  /// Starts instruction-address sampling, independently of `set-enabled`, and
+  /// returns a `sampling-session` resource whose drop stops sampling.
+  /// Sampling shortens every processor's timer period, so it perturbs timings
+  /// and runs only while a session resource is held. Starting discards the
+  /// samples of any earlier run.
+  start-instruction-sampling: func() -> result<sampling-session, instruction-profile-error>;
 
   /// The instruction addresses the processors' periodic timer sampled
   /// since sampling last started, attributed to the code they executed.

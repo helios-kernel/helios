@@ -1,15 +1,17 @@
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant as StdInstant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use helios_hal::cpu::{Cpu, Instant, ProcessorId, Timebase};
 use helios_hal::memory::MemoryRegion;
+use helios_hal::numa::{NodeId, SingleNode};
 use helios_hal::{DeviceInventory, DmaModel, Platform, ProcessorStartupPolicy, ProcessorTopology};
+use helios_kernel::Timer;
 
 use crate::config::HostedConfig;
 use crate::console::HostedConsole;
@@ -22,7 +24,17 @@ const NANOS_PER_SECOND: u64 = 1_000_000_000;
 
 type HostedNetworkService = helios_kernel::NetworkService<HostedCpu, HostedNetworkDevice>;
 type HostedRuntimeState =
-    helios_kernel::HostRuntimeState<HostedCpu, HostedNetworkService, HostedFileSystem>;
+    helios_kernel::HostRuntimeState<HostedCpu, HostedNetworkService, HostedStorage>;
+
+/// The hosted machine's storage: the host directory it shares, and no
+/// disk.
+#[derive(Clone, Copy)]
+pub(crate) struct HostedStorage;
+
+impl helios_kernel::Storage for HostedStorage {
+    type HostShare = HostedFileSystem;
+    type Disk = helios_kernel::NoDisks;
+}
 
 /// Shared debug state across all hosted processor threads.
 static DEBUG_STATE: OnceLock<HostedRuntimeState> = OnceLock::new();
@@ -132,6 +144,10 @@ const DEBUG_SERIAL_WRITER: helios_kernel::DebugSerialWriter =
 pub struct HostedRuntime {
     machine: Arc<HostedMachine>,
     config: HostedConfig,
+    /// The user payload `--bootfs` named, parsed once at start-up and
+    /// shared by every processor thread — the hosted backend's boot
+    /// module.
+    payload: helios_kernel::BootPayload,
 }
 
 pub(crate) struct HostedMachine {
@@ -141,11 +157,16 @@ pub(crate) struct HostedMachine {
     /// The host's monotonic clock in nanoseconds: one tick is one
     /// nanosecond.
     timebase: Timebase,
+    /// Monotonic tick offset added to raw elapsed nanoseconds so [`Cpu::now`]
+    /// continues strictly forward across hibernate/resume.
+    timebase_offset: AtomicU64,
     heap: HeapReservation,
-    /// The user payload `--bootfs` named, parsed once at start-up and
-    /// shared by every processor thread — the hosted backend's boot
-    /// module.
-    payload: helios_kernel::BootPayload,
+    #[cfg(test)]
+    raw_ticks_override: Mutex<Option<u64>>,
+    #[cfg(test)]
+    next_resume_handoff: Mutex<Option<helios_hal::cpu::ResumeHandoff>>,
+    #[cfg(test)]
+    bsp_post_resume_restores: std::sync::atomic::AtomicUsize,
     slots: Box<[ProcessorSlot]>,
     timer_tx: Sender<TimerCommand>,
 }
@@ -153,11 +174,48 @@ pub(crate) struct HostedMachine {
 struct ProcessorSlot {
     thread: OnceLock<Thread>,
     started: AtomicBool,
+    /// Whether the processor is in service. A hosted processor taken out
+    /// of service waits on `restarted` rather than parking, so neither a
+    /// wake nor its timer thread's deadline can bring it back: only
+    /// `restart_processor` does.
+    run: Mutex<SlotRun>,
+    restarted: Condvar,
+    /// This processor's kernel timer, installed once its own
+    /// `helios_kernel::init` has run, so the timer interrupt can advance
+    /// it. Written once by the processor's own thread and read only by
+    /// it: only the owner runs its interrupt step.
+    timer: OnceLock<Timer<HostedCpu>>,
+    /// The processor's timer interrupt, raised by the timer thread when
+    /// the processor's deadline expires, before it unparks the
+    /// processor, and taken by the processor in `park_current`. It is a
+    /// level, not a count: expiries before the processor takes it are
+    /// one interrupt, as with a hardware comparator.
+    timer_interrupt: AtomicBool,
+}
+
+/// Where a hosted processor's thread stands between a stop and a restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotRun {
+    Running,
+    Stopped,
+    /// The restart arrived before the processor reached its stop: the
+    /// window between the kernel publishing that it is stopping and the
+    /// thread getting here. The stop consumes it and returns at once.
+    RestartPending,
 }
 
 struct HeapReservation {
-    backing: Box<[u8]>,
+    /// Leaked host allocation handed to the kernel's bootstrap allocator.
+    /// Kept as a raw pointer with mutable provenance (never a `Box<[u8]>`) so
+    /// the kernel holds exclusive mutable access for the life of the process.
+    backing: NonNull<[u8]>,
 }
+
+// SAFETY: `HeapReservation` never dereferences `backing`; it only passes the
+// leaked host allocation's pointer to `MemoryRegion::new` during bring-up.
+unsafe impl Send for HeapReservation {}
+// SAFETY: `HeapReservation` never dereferences `backing` across threads.
+unsafe impl Sync for HeapReservation {}
 
 struct TimerCommand {
     processor: ProcessorId,
@@ -167,7 +225,12 @@ struct TimerCommand {
 impl HostedRuntime {
     pub fn new(config: HostedConfig) -> Self {
         Self {
-            machine: HostedMachine::new(&config),
+            machine: HostedMachine::new(
+                config.processor_count(),
+                config.bootstrap_processor(),
+                config.heap_bytes(),
+            ),
+            payload: load_payload(config.bootfs()),
             config,
         }
     }
@@ -181,6 +244,7 @@ impl HostedRuntime {
             let handle = spawn_processor_thread(
                 self.machine.clone(),
                 self.config.clone(),
+                self.payload,
                 processor,
                 ready_tx.clone(),
             );
@@ -206,20 +270,27 @@ impl HostedRuntime {
 }
 
 impl HostedMachine {
-    pub(crate) fn new(config: &HostedConfig) -> Arc<Self> {
+    pub(crate) fn new(
+        processor_count: usize,
+        bootstrap_processor: ProcessorId,
+        heap_bytes: usize,
+    ) -> Arc<Self> {
         let (timer_tx, timer_rx) = crossbeam_channel::unbounded();
         let started_at = StdInstant::now();
-        let payload = load_payload(config.bootfs());
         let machine = Arc::new(Self {
-            processor_count: config.processor_count(),
-            bootstrap_processor: config.bootstrap_processor(),
+            processor_count,
+            bootstrap_processor,
             started_at,
             timebase: Timebase::new(NANOS_PER_SECOND),
-            heap: HeapReservation::new(config.heap_bytes()),
-            payload,
-            slots: (0..config.processor_count())
-                .map(|_| ProcessorSlot::new())
-                .collect(),
+            timebase_offset: AtomicU64::new(0),
+            heap: HeapReservation::new(heap_bytes),
+            #[cfg(test)]
+            raw_ticks_override: Mutex::new(None),
+            #[cfg(test)]
+            next_resume_handoff: Mutex::new(None),
+            #[cfg(test)]
+            bsp_post_resume_restores: std::sync::atomic::AtomicUsize::new(0),
+            slots: (0..processor_count).map(|_| ProcessorSlot::new()).collect(),
             timer_tx,
         });
         spawn_timer_thread(machine.clone(), timer_rx);
@@ -236,6 +307,22 @@ impl HostedMachine {
 
     pub(crate) fn now(&self) -> Instant {
         Instant::new(self.now_ticks())
+    }
+
+    pub(crate) fn continue_timebase(&self, floor: Instant) {
+        let raw = self.raw_now_ticks();
+        let new_offset = floor.ticks().saturating_add(1).saturating_sub(raw);
+        self.timebase_offset.store(new_offset, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_raw_ticks_override(&self, ticks: Option<u64>) {
+        *self.raw_ticks_override.lock().unwrap() = ticks;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_timebase_offset(&self) {
+        self.timebase_offset.store(0, Ordering::Release);
     }
 
     pub(crate) fn timebase(&self) -> Timebase {
@@ -265,10 +352,139 @@ impl HostedMachine {
             .unpark();
     }
 
+    /// Whether `start_processor` has been called for `processor`; a
+    /// test's processor thread parks until it has, and a park can
+    /// return spuriously.
+    #[cfg(test)]
+    pub(crate) fn is_started(&self, processor: ProcessorId) -> bool {
+        self.slot(processor).started.load(Ordering::Acquire)
+    }
+
+    /// Raises `processor`'s timer interrupt and wakes it to take it.
+    ///
+    /// The level is published before the unpark: the unpark's token
+    /// outlives a processor that is not parked yet, so the park it
+    /// reaches returns at once and finds the level.
+    fn raise_timer_interrupt(&self, processor: ProcessorId) {
+        self.slot(processor)
+            .timer_interrupt
+            .store(true, Ordering::Release);
+        self.wake_processor(processor);
+    }
+
+    /// Installs `processor`'s kernel timer. Called once, on the
+    /// processor's own thread, after its `helios_kernel::init`.
+    pub(crate) fn install_timer(&self, processor: ProcessorId, timer: Timer<HostedCpu>) {
+        self.slot(processor).timer.set(timer).unwrap_or_else(|_| {
+            panic!(
+                "processor {} timer was installed more than once",
+                processor.id()
+            )
+        });
+    }
+
+    /// Runs the timer's interrupt step on `processor` if the timer thread
+    /// raised its interrupt since it last took one, the way a bare-metal
+    /// backend's timer interrupt handler does. Called on that processor's
+    /// own thread. Before the timer is installed the level stays raised
+    /// and is taken at the first park after the install, as a masked
+    /// comparator's interrupt is taken once it is unmasked.
+    pub(crate) fn take_timer_interrupt(&self, processor: ProcessorId) {
+        let slot = self.slot(processor);
+        let Some(timer) = slot.timer.get() else {
+            return;
+        };
+        if slot.timer_interrupt.swap(false, Ordering::AcqRel) {
+            timer.handle_interrupt();
+        }
+    }
+
     pub(crate) fn wake_processor(&self, processor: ProcessorId) {
         let slot = self.slot(processor);
         if let Some(thread) = slot.thread.get() {
             thread.unpark();
+        }
+    }
+
+    /// Takes the calling processor's thread out of service until
+    /// [`Self::restart_processor`] names it.
+    ///
+    /// Its timer deadline is withdrawn first, so the timer thread does
+    /// not keep firing for a processor that runs nothing; bringing the
+    /// timer base back online programs a fresh one.
+    pub(crate) fn stop_current(&self, processor: ProcessorId) {
+        let _ = self.timer_tx.send(TimerCommand {
+            processor,
+            deadline: None,
+        });
+        let slot = self.slot(processor);
+        let mut run = slot.run.lock().unwrap();
+        match *run {
+            SlotRun::Running => {
+                *run = SlotRun::Stopped;
+                slot.restarted.notify_all();
+            }
+            SlotRun::RestartPending => {
+                *run = SlotRun::Running;
+                return;
+            }
+            SlotRun::Stopped => {
+                panic!("processor {} stopped while already stopped", processor.id())
+            }
+        }
+        while *run == SlotRun::Stopped {
+            run = slot.restarted.wait(run).unwrap();
+        }
+        // A comparator that expired before the withdrawal reached the
+        // timer thread fired into a stopped processor, which takes no
+        // interrupt: it comes back with a fresh deadline of its own.
+        slot.timer_interrupt.store(false, Ordering::Release);
+    }
+
+    /// Blocks until `processor` has entered [`SlotRun::Stopped`].
+    pub(crate) fn wait_processor_stopped(&self, processor: ProcessorId) {
+        let slot = self.slot(processor);
+        let mut run = slot.run.lock().unwrap();
+        while *run == SlotRun::Running {
+            run = slot.restarted.wait(run).unwrap();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_next_resume_handoff(&self, handoff: helios_hal::cpu::ResumeHandoff) {
+        *self.next_resume_handoff.lock().unwrap() = Some(handoff);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_next_resume_handoff(&self) -> Option<helios_hal::cpu::ResumeHandoff> {
+        self.next_resume_handoff.lock().unwrap().take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_bsp_post_resume_restore(&self) {
+        self.bsp_post_resume_restores.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bsp_post_resume_restores(&self) -> usize {
+        self.bsp_post_resume_restores.load(Ordering::SeqCst)
+    }
+
+    /// Puts a stopped processor's thread back in service; one that has
+    /// not reached its stop yet returns from it at once.
+    pub(crate) fn restart_processor(&self, processor: ProcessorId) {
+        let slot = self.slot(processor);
+        let mut run = slot.run.lock().unwrap();
+        match *run {
+            SlotRun::Stopped => {
+                *run = SlotRun::Running;
+                slot.restarted.notify_one();
+            }
+            SlotRun::Running => *run = SlotRun::RestartPending,
+            SlotRun::RestartPending => panic!(
+                "processor {} was restarted twice for one stop",
+                processor.id()
+            ),
         }
     }
 
@@ -286,20 +502,24 @@ impl HostedMachine {
             .unwrap_or_else(|_| panic!("processor {} thread was registered twice", processor.id()));
     }
 
-    pub(crate) fn bootstrap_memory_regions(
-        &self,
-        processor: ProcessorId,
-    ) -> core::iter::Once<MemoryRegion> {
-        if processor == self.bootstrap_processor {
-            core::iter::once(self.heap.as_memory_region())
-        } else {
-            core::iter::once(NonNull::from(&[] as &[u8]))
+    /// The memory the bootstrap processor primes the kernel with: the one
+    /// region the host reserved, on the only node the host machine has.
+    pub(crate) fn bootstrap_memory_regions(&self) -> core::iter::Once<MemoryRegion> {
+        core::iter::once(self.heap.as_memory_region())
+    }
+
+    fn raw_now_ticks(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(override_ticks) = *self.raw_ticks_override.lock().unwrap() {
+            return override_ticks;
         }
+        u64::try_from(self.started_at.elapsed().as_nanos())
+            .unwrap_or_else(|err| panic!("hosted uptime exceeds u64 nanos: {err}"))
     }
 
     fn now_ticks(&self) -> u64 {
-        u64::try_from(self.started_at.elapsed().as_nanos())
-            .unwrap_or_else(|err| panic!("hosted uptime exceeds u64 nanos: {err}"))
+        self.raw_now_ticks()
+            .saturating_add(self.timebase_offset.load(Ordering::Acquire))
     }
 
     fn slot(&self, processor: ProcessorId) -> &ProcessorSlot {
@@ -310,6 +530,7 @@ impl HostedMachine {
 fn spawn_processor_thread(
     machine: Arc<HostedMachine>,
     config: HostedConfig,
+    payload: helios_kernel::BootPayload,
     processor: ProcessorId,
     ready_tx: Sender<ProcessorId>,
 ) -> JoinHandle<()> {
@@ -325,12 +546,20 @@ fn spawn_processor_thread(
 
             let console = HostedConsole::new();
             let cpu = HostedCpu::new(processor, machine.clone());
-            let memory_regions = machine.bootstrap_memory_regions(processor);
+            if processor == machine.bootstrap_processor() {
+                // The host machine reports no NUMA description: one node
+                // holds every processor and all of the reserved heap.
+                helios_kernel::prime_bootstrap_allocator(
+                    machine.bootstrap_memory_regions(),
+                    &SingleNode::new(machine.processor_count()),
+                    processor,
+                );
+            }
             let mut devices = DeviceInventory::new().with_debug_serial();
             if config.init_wasi_root().is_some() {
                 devices = devices.with_host_share();
             }
-            let platform = Platform::new(console, memory_regions, cpu.clone())
+            let platform = Platform::new(console, cpu.clone())
                 .with_topology(
                     ProcessorTopology::start_all_secondaries(
                         machine.bootstrap_processor(),
@@ -341,7 +570,8 @@ fn spawn_processor_thread(
                 .with_dma_model(DmaModel::Translated)
                 .with_devices(devices);
             let kernel = helios_kernel::init(platform);
-            let debug_state = shared_debug_state(&machine);
+            cpu.install_timer(kernel.timer());
+            let debug_state = shared_debug_state(&machine, payload);
             if processor == machine.bootstrap_processor() {
                 init_serial();
 
@@ -419,14 +649,20 @@ fn load_payload(path: &std::path::Path) -> helios_kernel::BootPayload {
     })
 }
 
-fn shared_debug_state(machine: &HostedMachine) -> HostedRuntimeState {
+fn shared_debug_state(
+    machine: &HostedMachine,
+    payload: helios_kernel::BootPayload,
+) -> HostedRuntimeState {
     DEBUG_STATE
         .get_or_init(|| {
             helios_kernel::RuntimeState::new(
                 machine.timebase(),
                 machine.processor_count(),
                 machine.now_ticks(),
-                machine.payload,
+                payload,
+                helios_kernel::GuestIsa::for_build_target(Some(
+                    crate::cpu::detect_host_native_feature,
+                )),
             )
         })
         .clone()
@@ -449,19 +685,25 @@ impl ProcessorSlot {
         Self {
             thread: OnceLock::new(),
             started: AtomicBool::new(false),
+            run: Mutex::new(SlotRun::Running),
+            restarted: Condvar::new(),
+            timer: OnceLock::new(),
+            timer_interrupt: AtomicBool::new(false),
         }
     }
 }
 
 impl HeapReservation {
     fn new(bytes: usize) -> Self {
-        Self {
-            backing: vec![0u8; bytes].into_boxed_slice(),
-        }
+        let raw = Box::into_raw(vec![0u8; bytes].into_boxed_slice());
+        let backing = NonNull::new(raw).expect("Box::into_raw returned null");
+        Self { backing }
     }
 
     fn as_memory_region(&self) -> MemoryRegion {
-        NonNull::from(self.backing.as_ref())
+        // SAFETY: `self.backing` is a leaked host allocation with writable
+        // provenance that nothing else accesses and that outlives the kernel.
+        unsafe { MemoryRegion::new(self.backing, NodeId::FIRST) }
     }
 }
 
@@ -511,7 +753,7 @@ fn fire_expired_deadlines(machine: &HostedMachine, deadlines: &mut [Option<Insta
             && d <= now
         {
             *deadline = None;
-            machine.wake_processor(ProcessorId::new(slot as u16));
+            machine.raise_timer_interrupt(ProcessorId::new(slot as u16));
         }
     }
 }

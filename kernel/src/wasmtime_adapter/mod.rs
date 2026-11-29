@@ -20,6 +20,7 @@ pub(crate) mod fiber_stack;
 #[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 pub mod parking;
 pub(crate) mod preemption;
+pub(crate) mod residency;
 pub mod store;
 pub mod swap_fault;
 #[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
@@ -43,8 +44,7 @@ use self::component_host::{
 use self::preemption::{GuestInterrupts, StoreInterrupts};
 use crate::{
     CompiledComponent, ComponentExecContext, ComponentExecutor, ComponentExitStatus,
-    ComponentRunResult, ComponentRuntimeEngine, ComponentRuntimeFactory, ComponentWorld,
-    HostFileSystem,
+    ComponentRunResult, ComponentRuntimeEngine, ComponentRuntimeFactory, ComponentWorld, Storage,
 };
 
 const _: fn() -> bool = wasix::manifest_is_mapped;
@@ -103,35 +103,47 @@ impl ComponentRuntimeEngine for WasmtimeEngine {
     type Compiled = WasmtimeCompiledComponent;
     type Error = wasmtime::Error;
 
-    fn compile(&self, bytes: &[u8]) -> Result<Self::Compiled, Self::Error> {
+    /// Deserializes a precompiled `.cwasm` component artifact.
+    ///
+    /// # Safety
+    ///
+    /// Caller guarantees `bytes` is a trusted precompiled `.cwasm` artifact
+    /// produced for `self.engine`'s target and configuration.
+    unsafe fn compile(&self, bytes: &[u8]) -> Result<Self::Compiled, Self::Error> {
+        // SAFETY: forwarded from caller's `ComponentRuntimeEngine::compile` contract.
         let component = unsafe { Component::deserialize(&self.engine, bytes)? };
         Ok(WasmtimeCompiledComponent { component })
     }
 }
 
 /// A running Wasmtime component instance.
-pub struct WasmtimeExecutor<CpuImpl, Net, HostFs>
+pub struct WasmtimeExecutor<CpuImpl, Net, StorageImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: HostFileSystem,
+    StorageImpl: Storage,
 {
-    store: wasmtime::Store<StoreData<CpuImpl, Net, HostFs>>,
+    store: wasmtime::Store<StoreData<CpuImpl, Net, StorageImpl>>,
     interrupts: StoreInterrupts<CpuImpl>,
     run_func: wasmtime::component::TypedFunc<(), (core::result::Result<(), ()>,)>,
+    signal_state: Option<component_host::WasixSignalState>,
 }
 
-impl<CpuImpl, Net, HostFs> ComponentExecutor for WasmtimeExecutor<CpuImpl, Net, HostFs>
+impl<CpuImpl, Net, StorageImpl> ComponentExecutor for WasmtimeExecutor<CpuImpl, Net, StorageImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: HostFileSystem,
+    StorageImpl: Storage,
 {
     type Error = wasmtime::Error;
 
     async fn run(mut self) -> Result<ComponentRunResult, Self::Error> {
         let run = self.run_func;
-        let turns = self.store.data().guest_turns();
+        let epilogue = component_host::ComponentStoreEpilogue::new(
+            self.store.data().retirement.turn_queue(),
+            self.signal_state.clone(),
+        );
+        let turns = self.store.data().guest_turns_with_epilogue(epilogue);
         let raw =
             self.interrupts
                 .drive(turns.drive(
@@ -154,31 +166,40 @@ where
 /// out of `run_concurrent` into a clean `(status, exit_code)` pair.
 ///
 /// Runtime traps that correspond to `wasi:cli/exit` requests are treated as
-/// a clean exit with the code the guest supplied; other traps still bubble
-/// up as `wasmtime::Error`.
-fn interpret_run_result<CpuImpl, Net, HostFs>(
+/// a clean exit with the code the guest supplied; signals, kills and other
+/// traps bubble up as `wasmtime::Error`.
+fn interpret_run_result<CpuImpl, Net, StorageImpl>(
     raw: wasmtime::Result<wasmtime::Result<(Result<(), ()>,)>>,
-    store_data: &mut StoreData<CpuImpl, Net, HostFs>,
+    store_data: &mut StoreData<CpuImpl, Net, StorageImpl>,
 ) -> wasmtime::Result<(ComponentExitStatus, u32)>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: HostFileSystem,
+    StorageImpl: Storage,
 {
     match raw {
         Ok(Ok((Ok(()),))) => Ok((ComponentExitStatus::Ok, 0)),
         Ok(Ok((Err(()),))) => Ok((ComponentExitStatus::Failed, 1)),
-        Ok(Err(trap)) | Err(trap) => match store_data.take_requested_exit() {
-            Some(code) => {
-                let status = if code == 0 {
-                    ComponentExitStatus::Ok
-                } else {
-                    ComponentExitStatus::Failed
-                };
-                Ok((status, u32::from(code)))
+        Ok(Err(trap)) | Err(trap) => {
+            if trap
+                .downcast_ref::<component_host::Preview1SignalExit>()
+                .is_some()
+                || trap.downcast_ref::<crate::InstanceKilled>().is_some()
+            {
+                return Err(trap);
             }
-            None => Err(trap),
-        },
+            match store_data.take_requested_exit() {
+                Some(code) => {
+                    let status = if code == 0 {
+                        ComponentExitStatus::Ok
+                    } else {
+                        ComponentExitStatus::Failed
+                    };
+                    Ok((status, u32::from(code)))
+                }
+                None => Err(trap),
+            }
+        }
     }
 }
 
@@ -197,17 +218,17 @@ impl<P: Cpu + Clone> WasmtimeComponentRuntime<P> {
     }
 }
 
-impl<CpuImpl, Net, HostFs, P>
-    ComponentRuntimeFactory<CpuImpl, HostRuntimeState<CpuImpl, Net, HostFs>, HostFs>
+impl<CpuImpl, Net, StorageImpl, P>
+    ComponentRuntimeFactory<CpuImpl, HostRuntimeState<CpuImpl, Net, StorageImpl>, StorageImpl>
     for WasmtimeComponentRuntime<P>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: HostFileSystem,
+    StorageImpl: Storage,
     P: Cpu + Clone,
 {
     type Engine = WasmtimeEngine;
-    type Executor = WasmtimeExecutor<CpuImpl, Net, HostFs>;
+    type Executor = WasmtimeExecutor<CpuImpl, Net, StorageImpl>;
     type CreateEngineError = wasmtime::Error;
     type InstantiateError = wasmtime::Error;
 
@@ -227,18 +248,22 @@ where
         engine: &Self::Engine,
         compiled: &WasmtimeCompiledComponent,
         world: ComponentWorld,
-        context: ComponentExecContext<CpuImpl, HostRuntimeState<CpuImpl, Net, HostFs>, HostFs>,
+        context: ComponentExecContext<
+            CpuImpl,
+            HostRuntimeState<CpuImpl, Net, StorageImpl>,
+            StorageImpl,
+        >,
     ) -> Result<Self::Executor, Self::InstantiateError> {
         let binding_set = match world {
-            ComponentWorld::System => ComponentBindingSet::System,
+            ComponentWorld::RootSupervisor => ComponentBindingSet::RootSupervisor,
             ComponentWorld::Program => ComponentBindingSet::Program,
         };
-        // A system component is kernel infrastructure — the kernel
+        // The root supervisor is kernel infrastructure — the kernel
         // provisions it, depends on it, and cannot carry on without it
         // — so its tasks are funded from the arena's kernel reserve
         // rather than from the share user-mode instances compete for.
         let funding = match world {
-            ComponentWorld::System => crate::TaskFunding::Kernel,
+            ComponentWorld::RootSupervisor => crate::TaskFunding::Kernel,
             ComponentWorld::Program => crate::TaskFunding::Instance,
         };
 
@@ -247,23 +272,17 @@ where
         // A system component is kernel-launched: its tree descends from
         // the root namespace and sees the kernel's mounts.
         let filesystem = context.host_filesystem_state.root_namespace().descend();
-        let debug_port = if context.has_debug_port {
-            Some(())
-        } else {
-            None
-        };
 
         let (mut store, interrupts) = store_with_state(
             engine,
-            StoreData::<CpuImpl, Net, HostFs>::new(
+            StoreData::<CpuImpl, Net, StorageImpl>::new(
                 wasmtime::component::ResourceTable::new(),
                 context.cpu,
                 context.timer,
-                context.spawner.instance_spawner(funding),
+                context.spawner.instance_spawner(funding, &context.instance),
                 context.runtime_state,
                 context.instance_registry,
                 context.instance,
-                debug_port,
                 filesystem,
                 context.arguments,
                 context.environment,
@@ -271,7 +290,8 @@ where
                 context.output_mode,
                 context.serial_reader,
                 context.serial_writer,
-            ),
+            )
+            .with_ipc_grants(context.ipc_grants),
         );
 
         let turns = store.data().guest_turns();
@@ -285,6 +305,7 @@ where
             store,
             interrupts,
             run_func,
+            signal_state: None,
         })
     }
 }

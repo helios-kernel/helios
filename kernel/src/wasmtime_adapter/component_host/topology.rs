@@ -11,7 +11,7 @@ pub fn component_host_system_processor(
     bootstrap_processor: ProcessorId,
     processor_count: usize,
 ) -> Option<ProcessorId> {
-    if processor_count == 1 || !cfg!(feature = "embedded-debugger") {
+    if processor_count == 1 {
         return None;
     }
     assert!(
@@ -67,7 +67,8 @@ pub fn component_host_worker_count(
     processor_count
 }
 
-pub fn component_host_kernel_processor_count(
+#[cfg(test)]
+pub(crate) fn component_host_kernel_processor_count(
     processor_count: usize,
     bootstrap_processor: ProcessorId,
 ) -> usize {

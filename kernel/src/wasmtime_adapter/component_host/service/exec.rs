@@ -2,16 +2,16 @@ use super::*;
 
 /// A component that is compiled, linked and ready to instantiate, shared by
 /// every launch of the same executable.
-pub(super) type PreparedComponent<CpuImpl, Net, HostFs> =
-    Arc<ComponentInstancePre<StoreData<CpuImpl, Net, HostFs>>>;
+pub(super) type PreparedComponent<CpuImpl, Net, StorageImpl> =
+    Arc<ComponentInstancePre<StoreData<CpuImpl, Net, StorageImpl>>>;
 
-pub(super) enum ProgramExecutable<CpuImpl, Net, HostFs>
+pub(super) enum ProgramExecutable<CpuImpl, Net, StorageImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
 {
-    Component(PreparedComponent<CpuImpl, Net, HostFs>),
+    Component(PreparedComponent<CpuImpl, Net, StorageImpl>),
     CoreModule(Arc<WasmtimeCompiledCoreModule>),
     ForkedCoreModule {
         compiled: Arc<WasmtimeCompiledCoreModule>,
@@ -20,6 +20,9 @@ where
         /// executable itself is moved through every launch path.
         restore: Box<CoreModuleRestore<Net>>,
     },
+    /// A Linux executable (`ET_EXEC` or `ET_DYN`) the native host runs.
+    #[cfg(feature = "linux")]
+    Linux(LinuxExecutable),
 }
 
 pub(super) struct CoreModuleRestore<Net: ComponentHostNetwork> {
@@ -27,6 +30,8 @@ pub(super) struct CoreModuleRestore<Net: ComponentHostNetwork> {
     pub(super) memory_spec: SharedMemorySpec,
     pub(super) descriptors: Preview1DescriptorTable<Net>,
     pub(super) signal_dispositions: Vec<WasixSignalDisposition>,
+    pub(super) signal_callback: Option<Arc<str>>,
+    pub(super) stack_snapshots: Vec<WasixStackSnapshot>,
     pub(super) rewind: WasixRewind,
 }
 
@@ -34,34 +39,50 @@ pub(super) struct CoreModuleRestore<Net: ComponentHostNetwork> {
 ///
 /// Asyncify unwinds a guest by copying its shadow stack out and its
 /// rewind records in; both buffers and the window they belong to are
-/// produced together and consumed together.
+/// produced together and consumed together. The window is held in
+/// charged user pages shared with whatever else needs it (the stored
+/// checkpoint, a fork's child), never copied again.
 pub(super) struct WasixRewind {
     pub(super) stack_lower: u32,
     pub(super) stack_upper: u32,
     pub(super) stack_pointer: u32,
-    pub(super) memory_stack: Vec<u8>,
-    pub(super) rewind_stack: Vec<u8>,
+    pub(super) memory_stack: SharedPages,
+    pub(super) rewind_stack: WasixRewindRecords,
     /// The value the rewound call returns, or `None` when the guest
     /// resumes without one.
     pub(super) value: Option<u64>,
+    /// The errno the rewound call returns instead of its value, when the
+    /// user pool could not hold what the call needed to keep.
+    pub(super) failure: Option<i32>,
+}
+
+/// Where a rewind finds the records the guest's unwind wrote.
+pub(super) enum WasixRewindRecords {
+    /// A copy in charged pages, which outlives the guest's own memory
+    /// being reused: a checkpoint or a fork child restores from one.
+    Captured(SharedPages),
+    /// The records are still where the unwind wrote them, `len` bytes from
+    /// `stack_lower + WASIX_ASYNCIFY_DATA_SIZE`, because the pool could
+    /// not hold a copy and the rewind is about to run at once.
+    InPlace { len: u32 },
 }
 
 /// Pre-instantiated core modules shared across launches.
-pub(super) type CoreModuleInstancePreCache<CpuImpl, Net, HostFs> =
-    Arc<Mutex<ComponentCache<InstancePre<Preview1ProgramStore<CpuImpl, Net, HostFs>>>>>;
+pub(super) type CoreModuleInstancePreCache<CpuImpl, Net, StorageImpl> =
+    Arc<Mutex<ComponentCache<InstancePre<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>>>>;
 
-pub(super) struct WasixExecReplacement<CpuImpl, Net, HostFs>
+pub(super) struct WasixExecReplacement<CpuImpl, Net, StorageImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
 {
     pub(super) argv: ProgramArgv,
     pub(super) env: Vec<(String, String)>,
-    pub(super) executable: ProgramExecutable<CpuImpl, Net, HostFs>,
+    pub(super) executable: ProgramExecutable<CpuImpl, Net, StorageImpl>,
     pub(super) authority: ProcessAuthority,
-    pub(super) filesystem: Option<Namespace<HostFs>>,
-    pub(super) descriptors: Option<Preview1DescriptorTable<Net>>,
+    pub(super) filesystem: Option<Namespace<StorageImpl>>,
+    pub(super) descriptors: DescriptorOrigin<Net>,
     pub(super) signal_state: WasixSignalState,
     pub(super) signal_dispositions: Vec<WasixSignalDisposition>,
     /// The replacement launch's phase timeline — the calling task runs
@@ -71,31 +92,31 @@ where
 
 /// The thread table of a core-module process, whose spawned threads can
 /// hand main the image an exec of theirs asked for.
-pub(super) type WasixImageThreads<CpuImpl, Net, HostFs> =
-    WasixProcessThreads<Box<WasixExecReplacement<CpuImpl, Net, HostFs>>>;
+pub(super) type WasixImageThreads<CpuImpl, Net, StorageImpl> =
+    WasixProcessThreads<Box<WasixExecReplacement<CpuImpl, Net, StorageImpl>>>;
 
-pub(super) struct CoreModuleReplacementState<CpuImpl, Net, HostFs>
+pub(super) struct CoreModuleReplacementState<CpuImpl, Net, StorageImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
 {
-    pub(super) exec_context: ProgramExecContext<CpuImpl, Net, HostFs>,
+    pub(super) exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
     pub(super) instance: crate::RegisteredInstance,
     pub(super) output_mode: OutputMode,
-    pub(super) core_linker: CoreLinker<Preview1ProgramStore<CpuImpl, Net, HostFs>>,
+    pub(super) core_linker: CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
 }
 
-pub(super) enum CoreModuleRunCompletion<CpuImpl, Net, HostFs>
+pub(super) enum CoreModuleRunCompletion<CpuImpl, Net, StorageImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
 {
     Exit(Result<ChildExit, ProgramExecError>),
     /// Boxed: an exec replacement carries the whole next program,
     /// and the common completion is a plain exit code.
-    Exec(Box<WasixExecReplacement<CpuImpl, Net, HostFs>>),
+    Exec(Box<WasixExecReplacement<CpuImpl, Net, StorageImpl>>),
 }
 
 pub(super) struct WasixAsyncifyState<Net: ComponentHostNetwork> {
@@ -103,9 +124,18 @@ pub(super) struct WasixAsyncifyState<Net: ComponentHostNetwork> {
     pub(super) process_snapshots: Vec<WasixProcessSnapshot<Net>>,
     pub(super) phase: WasixAsyncifyPhase,
     pub(super) rewind_value: Option<u64>,
+    /// The errno the call being rewound returns in place of its value, set
+    /// with [`Self::rewind_value`] by a rewind that could not keep what
+    /// the call needed.
+    pub(super) rewind_failure: Option<i32>,
     pub(super) process_snapshot_rewinding: bool,
 }
 
+/// The asyncify state machine's phase.
+///
+/// Every phase but `Idle` owns the stack window its call captured in
+/// charged user pages, taken before the unwind started. A call whose
+/// capture is refused never leaves `Idle`.
 pub(super) enum WasixAsyncifyPhase {
     Idle,
     Capturing {
@@ -114,7 +144,7 @@ pub(super) enum WasixAsyncifyPhase {
         stack_lower: u32,
         stack_upper: u32,
         unwind_stack_begin: u32,
-        memory_stack: Vec<u8>,
+        memory_stack: ChargedPages,
         stack_pointer: u32,
     },
     Restoring {
@@ -123,33 +153,172 @@ pub(super) enum WasixAsyncifyPhase {
         stack_lower: u32,
     },
     Forking {
-        ret_pid: u32,
         stack_lower: u32,
         stack_upper: u32,
         unwind_stack_begin: u32,
-        memory_stack: Vec<u8>,
+        memory_stack: ChargedPages,
         stack_pointer: u32,
     },
     ProcessSnapshot {
         stack_lower: u32,
         stack_upper: u32,
         unwind_stack_begin: u32,
-        memory_stack: Vec<u8>,
+        memory_stack: ChargedPages,
         stack_pointer: u32,
     },
 }
 
+/// Why a call could not start its unwind.
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum UnwindRefusal {
+    /// The call answers this errno.
+    Errno(i32),
+    /// The user pool could not hold the window: the call answers `NOMEM`
+    /// once the OOM killer has been asked for this many bytes.
+    OutOfMemory { requested_bytes: u64 },
+}
+
+/// The shadow-stack window `[stack_pointer, stack_upper)` of guest
+/// `memory` an unwind captures.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) struct StackWindow {
+    pub(super) memory: Preview1Memory,
+    pub(super) stack_pointer: u32,
+    pub(super) stack_upper: u32,
+}
+
+/// Copies the shadow-stack window `[stack_pointer, stack_upper)` into charged
+/// user pages for `store`, asking the shared OOM killer and returning `NOMEM`
+/// when the user pool cannot hold it.
+pub(super) async fn wasix_capture_stack_window<CpuImpl, Net, StorageImpl>(
+    store: &Preview1ProgramStore<CpuImpl, Net, StorageImpl>,
+    memory: &Preview1AsyncMemory,
+    stack_pointer: u32,
+    stack_upper: u32,
+) -> Result<ChargedPages, P1Stop>
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+{
+    let len = usize::try_from(stack_upper - stack_pointer)
+        .map_err(|_| P1Stop::Errno(p1::errno::OVERFLOW))?;
+    match memory
+        .capture_window(
+            Preview1ProgramStore::<CpuImpl, Net, StorageImpl>::user_pool(),
+            store.instance(),
+            GuestAddress::wasm32(stack_pointer),
+            len,
+        )
+        .await?
+    {
+        Ok(pages) => Ok(pages),
+        #[cfg(test)]
+        Err(PageCaptureError::OutOfBounds(_)) => Err(P1Stop::Errno(p1::errno::FAULT)),
+        Err(PageCaptureError::OutOfMemory {
+            requested_bytes, ..
+        }) => {
+            store.request_user_memory_oom_kill(requested_bytes);
+            Err(P1Stop::Errno(p1::errno::NOMEM))
+        }
+    }
+}
+
+/// Copies the stack window `[stack_pointer, stack_upper)` into charged
+/// pages, runs `prepare` (the writes into guest memory that set the unwind
+/// up) and only then leaves `Idle` for the phase `armed` builds from the
+/// copy.
+///
+/// The copy comes first, so a pool that cannot hold it refuses the call
+/// with the phase still `Idle` and nothing written to the guest. `prepare`
+/// answers an errno, and a failure of it drops the copy and leaves the
+/// phase alone too.
+#[cfg(test)]
+pub(super) fn arm_unwind(
+    phase: &mut WasixAsyncifyPhase,
+    pool: &'static crate::UserMemoryPool,
+    instance: &crate::RegisteredInstance,
+    window: StackWindow,
+    prepare: impl FnOnce() -> i32,
+    armed: impl FnOnce(ChargedPages) -> WasixAsyncifyPhase,
+) -> Result<(), UnwindRefusal> {
+    debug_assert!(
+        matches!(phase, WasixAsyncifyPhase::Idle),
+        "an unwind starts from Idle"
+    );
+    let len = usize::try_from(window.stack_upper - window.stack_pointer)
+        .map_err(|_| UnwindRefusal::Errno(p1::errno::OVERFLOW))?;
+    let window = capture_window(
+        pool,
+        instance,
+        window.memory,
+        GuestAddress::wasm32(window.stack_pointer),
+        len,
+    )
+    .map_err(|error| match error {
+        PageCaptureError::OutOfBounds(_) => UnwindRefusal::Errno(p1::errno::FAULT),
+        PageCaptureError::OutOfMemory {
+            requested_bytes, ..
+        } => UnwindRefusal::OutOfMemory { requested_bytes },
+    })?;
+    let status = prepare();
+    if status != p1::errno::SUCCESS {
+        return Err(UnwindRefusal::Errno(status));
+    }
+    *phase = armed(window);
+    Ok(())
+}
+
+/// Stores a checkpoint: shares of the pages the rewind that captured it
+/// holds, never copies of them.
+pub(super) fn store_checkpoint(
+    snapshots: &mut Vec<WasixStackSnapshot>,
+    hash: u128,
+    memory_stack: &SharedPages,
+    rewind_stack: &SharedPages,
+    stack_pointer: u32,
+) {
+    snapshots.push(WasixStackSnapshot {
+        hash,
+        memory_stack: memory_stack.clone(),
+        rewind_stack: rewind_stack.clone(),
+        stack_pointer,
+    });
+}
+
+/// The checkpoint with `hash`, as the pages a rewind restores from:
+/// shares of the stored copies, never copies of them.
+pub(super) fn find_checkpoint(
+    snapshots: &[WasixStackSnapshot],
+    hash: u128,
+) -> Option<(SharedPages, SharedPages, u32)> {
+    let snapshot = snapshots.iter().find(|snapshot| snapshot.hash == hash)?;
+    Some((
+        snapshot.memory_stack.clone(),
+        snapshot.rewind_stack.clone(),
+        snapshot.stack_pointer,
+    ))
+}
+
+/// A stack checkpoint a guest can restore: its window and the asyncify
+/// records, in charged pages the stored entry shares with the rewind that
+/// captured it, with every restore, and with forked children that `longjmp`
+/// back to a pre-fork `setjmp`.
 #[derive(Clone)]
 pub(super) struct WasixStackSnapshot {
     pub(super) hash: u128,
-    pub(super) memory_stack: Vec<u8>,
-    pub(super) rewind_stack: Vec<u8>,
+    pub(super) memory_stack: SharedPages,
+    pub(super) rewind_stack: SharedPages,
     pub(super) stack_pointer: u32,
 }
 
-#[derive(Clone)]
+/// A process snapshot: linear memory in charged pages with its all-zero
+/// pages left as holes, and the window and records its call captured,
+/// shared with the rewind that resumed the guest.
 pub(super) struct WasixProcessSnapshot<Net: ComponentHostNetwork> {
-    pub(super) memory: Vec<u8>,
+    pub(super) memory: ChargedPages,
     pub(super) memory_pages: u32,
     pub(super) descriptors: Preview1DescriptorTable<Net>,
     pub(super) filesystem: MemoryFs,
@@ -161,32 +330,8 @@ pub(super) struct WasixProcessSnapshot<Net: ComponentHostNetwork> {
     pub(super) stack_lower: u32,
     pub(super) stack_upper: u32,
     pub(super) stack_pointer: u32,
-    pub(super) memory_stack: Vec<u8>,
-    pub(super) rewind_stack: Vec<u8>,
-}
-
-/// The kernel-provisioned artifact at `path`, read from the boot payload
-/// itself rather than from a filesystem a guest can write to.
-pub(super) fn read_bootfs_artifact<CpuImpl, Net, HostFs>(
-    runtime_state: &HostRuntimeState<CpuImpl, Net, HostFs>,
-    path: &str,
-) -> Option<BootfsBytes>
-where
-    CpuImpl: Cpu + Clone,
-    Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
-{
-    let inside = path
-        .strip_prefix('/')
-        .expect("a boot artifact is named by an absolute guest path");
-    let path = helios_hal::fs::FsPath::new(inside)
-        .expect("a boot artifact path is a normalized filesystem path");
-    runtime_state
-        .root_namespace()
-        .table()
-        .boot()
-        .file_contents(path)
-        .ok()
+    pub(super) memory_stack: SharedPages,
+    pub(super) rewind_stack: SharedPages,
 }
 
 impl<Net: ComponentHostNetwork> WasixAsyncifyState<Net> {
@@ -196,29 +341,75 @@ impl<Net: ComponentHostNetwork> WasixAsyncifyState<Net> {
             process_snapshots: Vec::new(),
             phase: WasixAsyncifyPhase::Idle,
             rewind_value: None,
+            rewind_failure: None,
             process_snapshot_rewinding: false,
         }
+    }
+
+    /// True when the guest is neither unwinding out of Wasm nor rewinding back
+    /// to a checkpointed host call, so invoking a `callback_signal` export is
+    /// safe.
+    pub(super) const fn is_idle(&self) -> bool {
+        matches!(self.phase, WasixAsyncifyPhase::Idle)
+            && self.rewind_value.is_none()
+            && !self.process_snapshot_rewinding
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AsyncifyOutcome {
+    Idle,
+    Rewinding,
+}
+
+#[derive(Debug)]
+pub(super) enum AsyncifyError {
+    /// A stop or runtime trap (`WasixThreadEnded`, `WasixThreadSignalExit`,
+    /// `Preview1SignalExit`, `InstanceKilled`, `Trap`, `SwapFaultError`) met
+    /// during an asyncify turn or helper call, classified identically to an
+    /// error returned directly by the guest's entry point.
+    GuestStop(wasmtime::Error),
+    /// A structural binary or launch failure (`StackBoundsInvalid`,
+    /// `UnwindExportInvalid`, `OutOfMemory` spawning a fork child).
+    Exec(ProgramExecError),
+}
+
+impl From<ProgramExecError> for AsyncifyError {
+    fn from(error: ProgramExecError) -> Self {
+        Self::Exec(error)
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn run_program_executable<CpuImpl, Net, HostFs>(
-    exec_context: ProgramExecContext<CpuImpl, Net, HostFs>,
+pub(super) async fn run_program_executable<CpuImpl, Net, StorageImpl>(
+    exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
     argv: ProgramArgv,
     env: Vec<(String, String)>,
     authority: ProcessAuthority,
-    filesystem: Option<Namespace<HostFs>>,
-    descriptors: Option<Preview1DescriptorTable<Net>>,
+    ipc_grants: crate::IpcEndpointGrants,
+    default_linux_image: Option<crate::DefaultLinuxImage<StorageImpl>>,
+    inherited_sockets: crate::InheritedSockets,
+    #[cfg_attr(
+        not(feature = "linux"),
+        expect(
+            unused_variables,
+            reason = "initial cwd is forwarded into native Linux process startup when the linux feature is enabled"
+        )
+    )]
+    cwd: Option<String>,
+    filesystem: Option<Namespace<StorageImpl>>,
+    descriptors: DescriptorOrigin<Net>,
     signal_state: WasixSignalState,
     signal_dispositions: Vec<WasixSignalDisposition>,
+    #[cfg(feature = "linux")] container: Option<LinuxContainerLaunch<StorageImpl>>,
     spawner: crate::InstanceSpawner<CpuImpl>,
     progress: helios_hal::watchdog::ProgressCounter,
-    executable: ProgramExecutable<CpuImpl, Net, HostFs>,
+    executable: ProgramExecutable<CpuImpl, Net, StorageImpl>,
     engine: &crate::wasmtime_adapter::WasmtimeEngine,
     runtime: &crate::wasmtime_adapter::WasmtimeComponentRuntime<CpuImpl>,
-    preview1_core_linker: CoreLinker<Preview1ProgramStore<CpuImpl, Net, HostFs>>,
+    preview1_core_linker: CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
     shared_memory_pool: Arc<Mutex<SharedMemoryPool>>,
-    core_module_instance_pre_cache: CoreModuleInstancePreCache<CpuImpl, Net, HostFs>,
+    core_module_instance_pre_cache: CoreModuleInstancePreCache<CpuImpl, Net, StorageImpl>,
     launched_instance: crate::RegisteredInstance,
     output_mode: OutputMode,
     timeline: phases::Timeline,
@@ -226,38 +417,65 @@ pub(super) async fn run_program_executable<CpuImpl, Net, HostFs>(
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
 {
     // The line's owner: marks the run's terminal and emits when this
     // run ends — on any exit — but only when the caller marked the
     // handle `for_task`.
     let task_trace = timeline.task_guard(exec_context.cpu.clone());
+    // Box each execution branch so `run_program_executable`'s future (which
+    // `spawn_loaded_with_output_mode` constructs on the caller's fiber stack
+    // before handing to `try_spawn_local_detached`) stays well within
+    // `FIBER_STACK_HOST_RESERVE` instead of embedding the largest ~33 KiB
+    // runtime state machine inline.
     let outcome = match executable {
+        // A component has no descriptor table of its own: the table a
+        // WASIX parent hands down becomes its stdio, and is dropped here
+        // so that no pipe end it held outlives the launch.
         ProgramExecutable::Component(compiled) => {
-            run_program_component(
-                exec_context,
-                argv,
-                env,
-                authority,
-                filesystem,
-                signal_state,
-                spawner,
-                progress,
-                compiled,
-                engine,
-                runtime,
-                launched_instance,
-                output_mode,
-                &timeline,
-            )
-            .await
+            let stdio = match descriptors {
+                DescriptorOrigin::Fresh => Ok(output_mode),
+                DescriptorOrigin::NewProcess(table) | DescriptorOrigin::SameProcess(table) => {
+                    table.component_output_mode(&output_mode)
+                }
+            };
+            match stdio {
+                Ok(output_mode) => {
+                    Box::pin(run_program_component(
+                        exec_context,
+                        argv,
+                        env,
+                        authority,
+                        ipc_grants,
+                        default_linux_image,
+                        inherited_sockets,
+                        filesystem,
+                        signal_state,
+                        spawner,
+                        progress,
+                        compiled,
+                        engine,
+                        runtime,
+                        launched_instance,
+                        output_mode,
+                        &timeline,
+                    ))
+                    .await
+                }
+                Err(refusal) => Err(ProgramExecError {
+                    kind: ProgramExecErrorKind::Unavailable,
+                    detail: ProgramExecErrorDetail::ComponentStdioUnbindable(refusal),
+                }),
+            }
         }
         ProgramExecutable::CoreModule(compiled) => {
-            run_program_core_module(
+            Box::pin(run_program_core_module(
                 exec_context,
                 argv,
                 env,
                 authority,
+                default_linux_image,
+                inherited_sockets,
                 filesystem,
                 descriptors,
                 signal_state,
@@ -273,15 +491,58 @@ where
                 launched_instance,
                 output_mode,
                 &timeline,
-            )
+            ))
+            .await
+        }
+        // A Linux process holds the descriptor table it is handed as its
+        // own, runs inside its container, and its standard streams lead where
+        // the launch routes them.
+        #[cfg(feature = "linux")]
+        ProgramExecutable::Linux(executable) => {
+            let launch = container.expect("every Linux launch carries a container");
+            let native_spaces = exec_context
+                .runtime_state
+                .program_service()
+                .map(|service| service.native_spaces())
+                .unwrap_or_default();
+            let exec_runtime = LinuxExecRuntime {
+                exec_context: exec_context.clone(),
+                native_spaces,
+                wasm: Some(LinuxWasmRuntime {
+                    filesystem,
+                    progress,
+                    engine: engine.clone(),
+                    runtime: runtime.clone(),
+                    preview1_core_linker,
+                    shared_memory_pool,
+                    core_module_instance_pre_cache,
+                }),
+            };
+            Box::pin(run_linux_process(
+                exec_runtime,
+                argv,
+                env,
+                launch.container,
+                launch.credentials,
+                cwd,
+                inherited_sockets,
+                descriptors,
+                signal_state,
+                spawner,
+                launched_instance,
+                output_mode,
+                executable,
+                &timeline,
+            ))
             .await
         }
         ProgramExecutable::ForkedCoreModule { compiled, restore } => {
-            run_program_core_module_with_restore(
+            Box::pin(run_program_core_module_with_restore(
                 exec_context,
                 argv,
                 env,
                 authority,
+                default_linux_image,
                 filesystem,
                 signal_state,
                 spawner,
@@ -296,7 +557,7 @@ where
                 launched_instance,
                 output_mode,
                 &timeline,
-            )
+            ))
             .await
         }
     };
@@ -307,13 +568,15 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn run_program_core_module<CpuImpl, Net, HostFs>(
-    exec_context: ProgramExecContext<CpuImpl, Net, HostFs>,
+pub(super) async fn run_program_core_module<CpuImpl, Net, StorageImpl>(
+    exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
     argv: ProgramArgv,
     env: Vec<(String, String)>,
     authority: ProcessAuthority,
-    filesystem: Option<Namespace<HostFs>>,
-    descriptors: Option<Preview1DescriptorTable<Net>>,
+    default_linux_image: Option<crate::DefaultLinuxImage<StorageImpl>>,
+    inherited_sockets: crate::InheritedSockets,
+    filesystem: Option<Namespace<StorageImpl>>,
+    descriptors: DescriptorOrigin<Net>,
     signal_state: WasixSignalState,
     signal_dispositions: Vec<WasixSignalDisposition>,
     spawner: crate::InstanceSpawner<CpuImpl>,
@@ -321,9 +584,9 @@ pub(super) async fn run_program_core_module<CpuImpl, Net, HostFs>(
     compiled: Arc<WasmtimeCompiledCoreModule>,
     engine: &crate::wasmtime_adapter::WasmtimeEngine,
     runtime: &crate::wasmtime_adapter::WasmtimeComponentRuntime<CpuImpl>,
-    preview1_core_linker: CoreLinker<Preview1ProgramStore<CpuImpl, Net, HostFs>>,
+    preview1_core_linker: CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
     shared_memory_pool: Arc<Mutex<SharedMemoryPool>>,
-    core_module_instance_pre_cache: CoreModuleInstancePreCache<CpuImpl, Net, HostFs>,
+    core_module_instance_pre_cache: CoreModuleInstancePreCache<CpuImpl, Net, StorageImpl>,
     launched_instance: crate::RegisteredInstance,
     output_mode: OutputMode,
     timeline: &phases::Timeline,
@@ -331,7 +594,7 @@ pub(super) async fn run_program_core_module<CpuImpl, Net, HostFs>(
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
 {
     // The name feeds only the named kernel-profile records, which are
     // gated on `profiling_enabled` — the `String` it owns exists only
@@ -375,9 +638,11 @@ where
     let threads = WasixProcessThreads::new();
     let image = async {
         let store_prepare_profile = start_program_kernel_profile(&profile_runtime_state, &run_cpu);
+        let unix_sockets =
+            inherited_sockets_to_unix_sockets(&exec_context.runtime_state, inherited_sockets)?;
         let mut store = wasmtime::Store::new(
             engine.raw(),
-            Preview1ProgramStore::<CpuImpl, Net, HostFs>::new(
+            Preview1ProgramStore::<CpuImpl, Net, StorageImpl>::new(
                 exec_context.cpu,
                 exec_context.timer,
                 spawner.clone(),
@@ -400,7 +665,9 @@ where
                 Some(compiled.clone()),
                 wasix_abi,
                 threads.clone(),
-            ),
+            )
+            .with_default_linux_image(default_linux_image)
+            .with_inherited_sockets(unix_sockets),
         );
         let interrupts = configure_preview1_program_store(&mut store);
         record_program_kernel_profile_sample(store_prepare_profile, "core-store-prepare");
@@ -416,11 +683,23 @@ where
                 "core-shared-memory-define",
             );
 
+            super::emit_program_stage_marker(write_serial, "program:instantiate-core-pre-begin");
+            let instantiate_pre_profile =
+                start_program_kernel_profile(&profile_runtime_state, &run_cpu);
+            let instance_pre = Arc::new(
+                linker
+                    .instantiate_pre(&compiled.module)
+                    .map_err(map_program_runtime_error)?,
+            );
+            record_program_kernel_profile_sample(instantiate_pre_profile, "instantiate-core-pre");
+            super::emit_program_stage_marker(write_serial, "program:instantiate-core-pre-end");
+            store.data_mut().thread_instance_pre = Some(instance_pre.clone());
+
             super::emit_program_stage_marker(write_serial, "program:instantiate-core-begin");
             let instantiate_started = run_cpu.now().ticks();
             let turns = store.data().guest_turns();
             let instance = interrupts
-                .drive(turns.drive(linker.instantiate_async(&mut store, &compiled.module)))
+                .drive(turns.drive(instance_pre.instantiate_async(&mut store)))
                 .await;
             record_named_program_kernel_profile(
                 &profile_runtime_state,
@@ -504,7 +783,26 @@ where
             );
             instance
         };
-        let instance = instance.map_err(map_program_runtime_error)?;
+        let instance = match instance {
+            Ok(instance) => instance,
+            Err(error) => match instantiate_termination(&error) {
+                Some(termination) => {
+                    return Ok(CoreModuleImageEnd {
+                        completion: CoreModuleRunCompletion::Exit(Ok(ChildExit {
+                            instance_id,
+                            termination,
+                            filesystem: Some(store.data().filesystem.root_layer()),
+                        })),
+                        store_teardown_profile: start_program_kernel_profile(
+                            &profile_runtime_state,
+                            &run_cpu,
+                        ),
+                    });
+                }
+                None => return Err(map_program_runtime_error(error)),
+            },
+        };
+        store.data_mut().guest_instance = Some(instance);
         super::emit_program_stage_marker(write_serial, "program:instantiate-core-ok");
         timeline.record(&run_cpu, LaunchPhase::Instantiate);
 
@@ -516,7 +814,6 @@ where
         let completion = run_core_module_image(
             &mut store,
             &interrupts,
-            &instance,
             start,
             CoreModuleImageRun {
                 spawner: &spawner,
@@ -561,12 +858,13 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn run_program_core_module_with_restore<CpuImpl, Net, HostFs>(
-    exec_context: ProgramExecContext<CpuImpl, Net, HostFs>,
+pub(super) async fn run_program_core_module_with_restore<CpuImpl, Net, StorageImpl>(
+    exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
     argv: ProgramArgv,
     env: Vec<(String, String)>,
     authority: ProcessAuthority,
-    filesystem: Option<Namespace<HostFs>>,
+    default_linux_image: Option<crate::DefaultLinuxImage<StorageImpl>>,
+    filesystem: Option<Namespace<StorageImpl>>,
     signal_state: WasixSignalState,
     spawner: crate::InstanceSpawner<CpuImpl>,
     progress: helios_hal::watchdog::ProgressCounter,
@@ -574,9 +872,9 @@ pub(super) async fn run_program_core_module_with_restore<CpuImpl, Net, HostFs>(
     restore: Box<CoreModuleRestore<Net>>,
     engine: &crate::wasmtime_adapter::WasmtimeEngine,
     runtime: &crate::wasmtime_adapter::WasmtimeComponentRuntime<CpuImpl>,
-    preview1_core_linker: CoreLinker<Preview1ProgramStore<CpuImpl, Net, HostFs>>,
+    preview1_core_linker: CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
     shared_memory_pool: Arc<Mutex<SharedMemoryPool>>,
-    core_module_instance_pre_cache: CoreModuleInstancePreCache<CpuImpl, Net, HostFs>,
+    core_module_instance_pre_cache: CoreModuleInstancePreCache<CpuImpl, Net, StorageImpl>,
     launched_instance: crate::RegisteredInstance,
     output_mode: OutputMode,
     timeline: &phases::Timeline,
@@ -584,7 +882,7 @@ pub(super) async fn run_program_core_module_with_restore<CpuImpl, Net, HostFs>(
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
 {
     // The name feeds only the named kernel-profile records, which are
     // gated on `profiling_enabled` — the `String` it owns exists only
@@ -616,7 +914,7 @@ where
         let store_prepare_profile = start_program_kernel_profile(&profile_runtime_state, &run_cpu);
         let mut store = wasmtime::Store::new(
             engine.raw(),
-            Preview1ProgramStore::<CpuImpl, Net, HostFs>::new(
+            Preview1ProgramStore::<CpuImpl, Net, StorageImpl>::new(
                 exec_context.cpu,
                 exec_context.timer,
                 spawner.clone(),
@@ -632,15 +930,23 @@ where
                 write_serial,
                 Some(restore.memory.clone()),
                 filesystem,
-                Some(restore.descriptors),
+                // The fork child is a new process: it takes the machine's
+                // current limit, not its parent's.
+                DescriptorOrigin::NewProcess(restore.descriptors),
                 signal_state,
                 threads.main_mailbox(),
                 restore.signal_dispositions,
                 Some(compiled.clone()),
                 wasix_abi,
                 threads.clone(),
-            ),
+            )
+            .with_default_linux_image(default_linux_image),
         );
+        store
+            .data()
+            .process_signals
+            .set_callback(restore.signal_callback);
+        store.data_mut().asyncify.snapshots = restore.stack_snapshots;
         let interrupts = configure_preview1_program_store(&mut store);
         record_program_kernel_profile_sample(store_prepare_profile, "core-store-prepare-rewind");
         timeline.record(&run_cpu, LaunchPhase::StorePrepare);
@@ -655,11 +961,24 @@ where
         );
         timeline.record(&run_cpu, LaunchPhase::SharedMemory);
 
+        let instantiate_pre_profile =
+            start_program_kernel_profile(&profile_runtime_state, &run_cpu);
+        let instance_pre = Arc::new(
+            linker
+                .instantiate_pre(&compiled.module)
+                .map_err(map_program_runtime_error)?,
+        );
+        record_program_kernel_profile_sample(
+            instantiate_pre_profile,
+            "instantiate-core-pre-rewind",
+        );
+        store.data_mut().thread_instance_pre = Some(instance_pre.clone());
+
         super::emit_program_stage_marker(write_serial, "program:instantiate-core-begin");
         let instantiate_started = run_cpu.now().ticks();
         let turns = store.data().guest_turns();
         let instance = interrupts
-            .drive(turns.drive(linker.instantiate_async(&mut store, &compiled.module)))
+            .drive(turns.drive(instance_pre.instantiate_async(&mut store)))
             .await;
         record_named_program_kernel_profile(
             &profile_runtime_state,
@@ -674,12 +993,47 @@ where
             "instantiate-core-rewind",
             instantiate_started,
         );
-        let instance = instance.map_err(map_program_runtime_error)?;
+        let instance = match instance {
+            Ok(instance) => instance,
+            Err(error) => match instantiate_termination(&error) {
+                Some(termination) => {
+                    return Ok(CoreModuleImageEnd {
+                        completion: CoreModuleRunCompletion::Exit(Ok(ChildExit {
+                            instance_id,
+                            termination,
+                            filesystem: Some(store.data().filesystem.root_layer()),
+                        })),
+                        store_teardown_profile: start_program_kernel_profile(
+                            &profile_runtime_state,
+                            &run_cpu,
+                        ),
+                    });
+                }
+                None => return Err(map_program_runtime_error(error)),
+            },
+        };
+        store.data_mut().guest_instance = Some(instance);
         timeline.record(&run_cpu, LaunchPhase::Instantiate);
         super::emit_program_stage_marker(write_serial, "program:instantiate-core-ok");
 
         let rewind_profile = start_program_kernel_profile(&profile_runtime_state, &run_cpu);
-        wasix_begin_rewind(&mut store, &interrupts, &instance, restore.rewind).await?;
+        if let Err(error) = wasix_begin_rewind(&mut store, &interrupts, restore.rewind).await {
+            let termination = match error {
+                AsyncifyError::GuestStop(stop) => store.data_mut().take_process_end(stop)?,
+                AsyncifyError::Exec(exec) => return Err(exec),
+            };
+            return Ok(CoreModuleImageEnd {
+                completion: CoreModuleRunCompletion::Exit(Ok(ChildExit {
+                    instance_id,
+                    termination,
+                    filesystem: Some(store.data().filesystem.root_layer()),
+                })),
+                store_teardown_profile: start_program_kernel_profile(
+                    &profile_runtime_state,
+                    &run_cpu,
+                ),
+            });
+        }
         record_program_kernel_profile_sample(rewind_profile, "core-begin-rewind");
 
         let resolve_start_profile = start_program_kernel_profile(&profile_runtime_state, &run_cpu);
@@ -690,7 +1044,6 @@ where
         let completion = run_core_module_image(
             &mut store,
             &interrupts,
-            &instance,
             start,
             CoreModuleImageRun {
                 spawner: &spawner,
@@ -735,14 +1088,14 @@ where
 }
 
 /// The `_start` export of a core-module image.
-fn resolve_core_module_start<CpuImpl, Net, HostFs>(
-    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, HostFs>>,
+fn resolve_core_module_start<CpuImpl, Net, StorageImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
     instance: &wasmtime::Instance,
 ) -> Result<wasmtime::TypedFunc<(), ()>, ProgramExecError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
 {
     instance
         .get_typed_func::<(), ()>(store, "_start")
@@ -755,18 +1108,18 @@ where
 /// What a core-module image's run reports through, and under which
 /// kernel-profile phases: a fresh image and a rewound fork record under
 /// names of their own.
-struct CoreModuleImageRun<'a, CpuImpl, Net, HostFs>
+struct CoreModuleImageRun<'a, CpuImpl, Net, StorageImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
 {
     spawner: &'a crate::InstanceSpawner<CpuImpl>,
     progress: &'a helios_hal::watchdog::ProgressCounter,
     cpu: &'a CpuImpl,
     timer: &'a crate::Timer<CpuImpl>,
     write_serial: crate::DebugSerialWriter,
-    runtime_state: &'a HostRuntimeState<CpuImpl, Net, HostFs>,
+    runtime_state: &'a HostRuntimeState<CpuImpl, Net, StorageImpl>,
     profile_name: &'a str,
     timeline: &'a phases::Timeline,
     started_at: u64,
@@ -779,17 +1132,16 @@ where
 /// main thread to its end, through every asyncify unwind and rewind, and
 /// turns that end into the image's completion: an exit status, or the
 /// next image an exec asked for.
-async fn run_core_module_image<CpuImpl, Net, HostFs>(
-    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, HostFs>>,
+async fn run_core_module_image<CpuImpl, Net, StorageImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
     interrupts: &StoreInterrupts<CpuImpl>,
-    instance: &wasmtime::Instance,
     start: wasmtime::TypedFunc<(), ()>,
-    run: CoreModuleImageRun<'_, CpuImpl, Net, HostFs>,
-) -> Result<CoreModuleRunCompletion<CpuImpl, Net, HostFs>, ProgramExecError>
+    run: CoreModuleImageRun<'_, CpuImpl, Net, StorageImpl>,
+) -> Result<CoreModuleRunCompletion<CpuImpl, Net, StorageImpl>, ProgramExecError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
 {
     let run_heartbeat = super::spawn_component_phase_heartbeat(
         run.spawner,
@@ -811,19 +1163,15 @@ where
         let result = interrupts
             .drive(turns.drive(start.call_async(&mut *store, ())))
             .await;
-        // A spawned thread ended the process: no unwind is completed.
-        if result.as_ref().is_err_and(WasixThreadEnded::is) {
+        if result.is_err() {
+            store.data_mut().asyncify.phase = WasixAsyncifyPhase::Idle;
             break result;
         }
-        match handle_wasix_asyncify_completion(store, interrupts, instance).await {
-            Ok(true) => continue,
-            Ok(false) => break result,
-            // A spawned thread ended the process while main was between
-            // an unwind and its rewind; the rewind's call met the end.
-            Err(_) if store.data().thread_signals.thread_ended() => {
-                break Err(wasmtime::Error::new(WasixThreadEnded));
-            }
-            Err(error) => return Err(error),
+        match finish_wasix_guest_call(store, interrupts).await {
+            Ok(AsyncifyOutcome::Rewinding) => continue,
+            Ok(AsyncifyOutcome::Idle) => break Ok(()),
+            Err(AsyncifyError::GuestStop(error)) => break Err(error),
+            Err(AsyncifyError::Exec(error)) => return Err(error),
         }
     };
     run.timeline.record(run.cpu, LaunchPhase::GuestEnd);
@@ -842,20 +1190,20 @@ where
     let completion = match result {
         Ok(()) => CoreModuleRunCompletion::Exit(Ok(ChildExit {
             instance_id: run.instance_id,
-            exit_code: 0,
+            termination: helios_unix::ChildTermination::Exited(0),
             filesystem: Some(store.data().filesystem.root_layer()),
         })),
         // Main's call stopped because a spawned thread ended the process;
-        // the process ends the way that thread's call ended it: it exits
-        // with its status, runs the image its exec asked for, or fails
-        // with the failure a trap on main would have reported.
+        // the process ends the way that thread's call ended it: it ends
+        // with its termination, runs the image its exec asked for, or
+        // fails with the failure main would have reported.
         Err(error) if WasixThreadEnded::is(&error) => {
             match store.data().threads.take_process_end().expect(
                 "main's image is ended only by a spawned thread that recorded the process's end first",
             ) {
-                WasixProcessEnd::Exit(code) => CoreModuleRunCompletion::Exit(Ok(ChildExit {
+                WasixProcessEnd::Exit(termination) => CoreModuleRunCompletion::Exit(Ok(ChildExit {
                     instance_id: run.instance_id,
-                    exit_code: code,
+                    termination,
                     filesystem: Some(store.data().filesystem.root_layer()),
                 })),
                 WasixProcessEnd::Exec(replacement) => CoreModuleRunCompletion::Exec(replacement),
@@ -867,9 +1215,9 @@ where
                 CoreModuleRunCompletion::Exec(Box::new(replacement))
             } else {
                 let end = store.data_mut().take_process_end(error);
-                CoreModuleRunCompletion::Exit(end.map(|exit_code| ChildExit {
+                CoreModuleRunCompletion::Exit(end.map(|termination| ChildExit {
                     instance_id: run.instance_id,
-                    exit_code,
+                    termination,
                     filesystem: Some(store.data().filesystem.root_layer()),
                 }))
             }
@@ -882,31 +1230,31 @@ where
 /// How a core-module image ended: its completion, and the kernel-profile
 /// sample that times the teardown of its store, started before the store
 /// drops.
-struct CoreModuleImageEnd<CpuImpl, Net, HostFs>
+struct CoreModuleImageEnd<CpuImpl, Net, StorageImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
 {
-    completion: CoreModuleRunCompletion<CpuImpl, Net, HostFs>,
-    store_teardown_profile: Option<ProgramKernelProfile<CpuImpl, Net, HostFs>>,
+    completion: CoreModuleRunCompletion<CpuImpl, Net, StorageImpl>,
+    store_teardown_profile: Option<ProgramKernelProfile<CpuImpl, Net, StorageImpl>>,
 }
 
 /// What a core-module process hands on when its image ends: the runtime
 /// an exec's next image launches on, and the pool its memory returns to.
-struct CoreModuleSuccession<'a, CpuImpl, Net, HostFs>
+struct CoreModuleSuccession<'a, CpuImpl, Net, StorageImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
 {
-    replacement_state: Option<CoreModuleReplacementState<CpuImpl, Net, HostFs>>,
+    replacement_state: Option<CoreModuleReplacementState<CpuImpl, Net, StorageImpl>>,
     spawner: crate::InstanceSpawner<CpuImpl>,
     progress: helios_hal::watchdog::ProgressCounter,
     engine: &'a crate::wasmtime_adapter::WasmtimeEngine,
     runtime: &'a crate::wasmtime_adapter::WasmtimeComponentRuntime<CpuImpl>,
     shared_memory_pool: Arc<Mutex<SharedMemoryPool>>,
-    core_module_instance_pre_cache: CoreModuleInstancePreCache<CpuImpl, Net, HostFs>,
+    core_module_instance_pre_cache: CoreModuleInstancePreCache<CpuImpl, Net, StorageImpl>,
 }
 
 /// Ends a core-module process once its image has: stops every thread the
@@ -920,19 +1268,19 @@ where
 /// pool takes back. The image's own completion is decided before the
 /// threads are stopped, so their end never changes the process's exit
 /// status.
-async fn finish_core_module_process<CpuImpl, Net, HostFs>(
-    threads: WasixImageThreads<CpuImpl, Net, HostFs>,
-    image: Result<CoreModuleImageEnd<CpuImpl, Net, HostFs>, ProgramExecError>,
+async fn finish_core_module_process<CpuImpl, Net, StorageImpl>(
+    threads: WasixImageThreads<CpuImpl, Net, StorageImpl>,
+    image: Result<CoreModuleImageEnd<CpuImpl, Net, StorageImpl>, ProgramExecError>,
     teardown_phase: &'static str,
     recycle: Option<(SharedMemorySpec, SharedMemory)>,
-    succession: CoreModuleSuccession<'_, CpuImpl, Net, HostFs>,
+    succession: CoreModuleSuccession<'_, CpuImpl, Net, StorageImpl>,
     timeline: &phases::Timeline,
     run_cpu: &CpuImpl,
 ) -> Result<ChildExit, ProgramExecError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
 {
     let image = image.map(|end| {
         record_program_kernel_profile_sample(end.store_teardown_profile, teardown_phase);
@@ -959,15 +1307,56 @@ where
         CoreModuleRunCompletion::Exec(replacement) => {
             let replacement_state = replacement_state
                 .expect("core module without WASIX imports requested exec replacement");
+            #[cfg(feature = "linux")]
+            let replacement_container =
+                if matches!(replacement.executable, ProgramExecutable::Linux(_)) {
+                    let id = replacement_state
+                        .exec_context
+                        .runtime_state
+                        .program_service()
+                        .map(|service| service.allocate_container_id())
+                        .unwrap_or_else(|| {
+                            crate::ContainerId::new(
+                                core::num::NonZeroU64::new(1).expect("nonzero container id"),
+                            )
+                        });
+                    let namespace = replacement.filesystem.as_ref().unwrap_or_else(|| {
+                        replacement_state
+                            .exec_context
+                            .runtime_state
+                            .root_namespace()
+                    });
+                    let ephemeral = Arc::new(crate::LinuxContainer::ephemeral(
+                        id,
+                        replacement.authority.clone(),
+                        namespace,
+                    ));
+                    replacement_state
+                        .exec_context
+                        .runtime_state
+                        .register_container(&ephemeral);
+                    Some(LinuxContainerLaunch {
+                        container: ephemeral,
+                        credentials: None,
+                    })
+                } else {
+                    None
+                };
             Box::pin(run_program_executable(
                 replacement_state.exec_context,
                 replacement.argv,
                 replacement.env,
                 replacement.authority,
+                crate::IpcEndpointGrants::new(),
+                None,
+                crate::InheritedSockets::new(),
+                None,
                 replacement.filesystem,
                 replacement.descriptors,
                 replacement.signal_state,
                 replacement.signal_dispositions,
+                #[cfg(feature = "linux")]
+                replacement_container,
                 spawner,
                 progress,
                 replacement.executable,
@@ -988,16 +1377,19 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn run_program_component<CpuImpl, Net, HostFs>(
-    exec_context: ProgramExecContext<CpuImpl, Net, HostFs>,
+pub(super) async fn run_program_component<CpuImpl, Net, StorageImpl>(
+    exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
     argv: ProgramArgv,
     env: Vec<(String, String)>,
     authority: ProcessAuthority,
-    filesystem: Option<Namespace<HostFs>>,
-    _signal_state: WasixSignalState,
+    ipc_grants: crate::IpcEndpointGrants,
+    default_linux_image: Option<crate::DefaultLinuxImage<StorageImpl>>,
+    inherited_sockets: crate::InheritedSockets,
+    filesystem: Option<Namespace<StorageImpl>>,
+    signal_state: WasixSignalState,
     spawner: crate::InstanceSpawner<CpuImpl>,
     progress: helios_hal::watchdog::ProgressCounter,
-    instance_pre: PreparedComponent<CpuImpl, Net, HostFs>,
+    instance_pre: PreparedComponent<CpuImpl, Net, StorageImpl>,
     engine: &crate::wasmtime_adapter::WasmtimeEngine,
     _runtime: &crate::wasmtime_adapter::WasmtimeComponentRuntime<CpuImpl>,
     launched_instance: crate::RegisteredInstance,
@@ -1007,11 +1399,15 @@ pub(super) async fn run_program_component<CpuImpl, Net, HostFs>(
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
 {
     use crate::ComponentExecutor;
 
     let instance_id = launched_instance.id();
+    signal_state.attach(SignalTarget {
+        interrupts: engine.interrupts().clone(),
+        instance: instance_id,
+    });
 
     let argv = argv.into_vec();
     let run_started_at = monotonic_nanos(&exec_context.cpu);
@@ -1031,9 +1427,9 @@ where
         .then(|| profile_cpu.now().ticks());
     let filesystem =
         filesystem.unwrap_or_else(|| exec_context.runtime_state.root_namespace().descend());
-    let (mut store, interrupts) = crate::wasmtime_adapter::store_with_state(
+    let (mut store, interrupts) = super::super::store_with_signal_state(
         engine,
-        StoreData::<CpuImpl, Net, HostFs>::new(
+        StoreData::<CpuImpl, Net, StorageImpl>::new(
             wasmtime::component::ResourceTable::new(),
             exec_context.cpu,
             exec_context.timer,
@@ -1041,7 +1437,6 @@ where
             exec_context.runtime_state.clone(),
             exec_context.instance_registry,
             launched_instance,
-            None,
             filesystem,
             argv,
             env,
@@ -1049,7 +1444,11 @@ where
             output_mode,
             exec_context.read_serial,
             exec_context.write_serial,
-        ),
+        )
+        .with_ipc_grants(ipc_grants)
+        .with_default_linux_image(default_linux_image)
+        .with_inherited_sockets(inherited_sockets),
+        Some(signal_state.clone()),
     );
     if let Some(store_prepare_started) = store_prepare_started {
         record_program_kernel_profile(
@@ -1063,7 +1462,12 @@ where
         .profiling_enabled()
         .then(|| profile_cpu.now().ticks());
     timeline.record(&run_cpu, LaunchPhase::StorePrepare);
-    let turns = store.data().guest_turns();
+    let turns = store
+        .data()
+        .guest_turns_with_epilogue(super::super::ComponentStoreEpilogue::new(
+            store.data().retirement.turn_queue(),
+            Some(signal_state.clone()),
+        ));
     let instance = interrupts
         .drive(turns.drive(instance_pre.instantiate_async(&mut store)))
         .await;
@@ -1076,34 +1480,49 @@ where
             instantiate_instance_started,
         );
     }
-    let instance = instance.inspect(|instance| {
-        // Every call that shows a view checks its span against this
-        // instance's linear memory, so the store records the memory's
-        // handle here, the first moment the runtime can name it.
-        crate::wasmtime_adapter::component_host::record_linear_memory(&mut store, instance);
-    });
-    let executor = instance.and_then(|instance| {
-        let resolve_started = profile_runtime_state
-            .profiling_enabled()
-            .then(|| profile_cpu.now().ticks());
-        let resolved = crate::wasmtime_adapter::engine::resolve_wasi_cli_run(
-            instance_pre.component(),
-            &instance,
-            &mut store,
-        );
-        if let Some(resolve_started) = resolve_started {
+    let instance = match instance {
+        Ok(instance) => instance,
+        Err(error) => {
             record_program_kernel_profile(
                 &profile_runtime_state,
                 &profile_cpu,
-                "resolve-component-run",
-                resolve_started,
+                "instantiate-component",
+                instantiate_started,
             );
+            match instantiate_termination(&error) {
+                Some(termination) => {
+                    timeline.record(&run_cpu, LaunchPhase::Completion);
+                    return Ok(ChildExit {
+                        instance_id,
+                        termination,
+                        filesystem: None,
+                    });
+                }
+                None => return Err(map_program_runtime_error(error)),
+            }
         }
-        resolved.map(|run_func| crate::wasmtime_adapter::WasmtimeExecutor {
-            store,
-            interrupts,
-            run_func,
-        })
+    };
+    let resolve_started = profile_runtime_state
+        .profiling_enabled()
+        .then(|| profile_cpu.now().ticks());
+    let resolved = crate::wasmtime_adapter::engine::resolve_wasi_cli_run(
+        instance_pre.component(),
+        &instance,
+        &mut store,
+    );
+    if let Some(resolve_started) = resolve_started {
+        record_program_kernel_profile(
+            &profile_runtime_state,
+            &profile_cpu,
+            "resolve-component-run",
+            resolve_started,
+        );
+    }
+    let executor = resolved.map(|run_func| crate::wasmtime_adapter::WasmtimeExecutor {
+        store,
+        interrupts,
+        run_func,
+        signal_state: Some(signal_state),
     });
     record_program_kernel_profile(
         &profile_runtime_state,
@@ -1139,33 +1558,86 @@ where
         run_phase_started,
     );
     drop(run_heartbeat);
-    let result = result.map_err(map_program_runtime_error)?;
+    let termination = match result {
+        Ok(result) => helios_unix::ChildTermination::Exited(result.exit_code),
+        Err(error) => preview1_process_end(error, None)?,
+    };
     super::emit_program_stage_marker(exec_context.write_serial, "program:run-end");
     timeline.record(&run_cpu, LaunchPhase::Completion);
 
     Ok(ChildExit {
-        instance_id: result.instance_id,
-        exit_code: result.exit_code,
+        instance_id,
+        termination,
         filesystem: None,
     })
 }
 
-pub(super) async fn handle_wasix_asyncify_completion<CpuImpl, Net, HostFs>(
-    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, HostFs>>,
+async fn in_wasix_guest_turn<CpuImpl, RuntimeStateImpl, Epilogue, Value>(
+    turns: crate::component::GuestTurns<CpuImpl, RuntimeStateImpl, Epilogue>,
+    access: impl Future<Output = Result<Value, GuestAccessError>>,
+) -> Result<Value, AsyncifyError>
+where
+    CpuImpl: Cpu + Clone,
+    RuntimeStateImpl: crate::ComponentRuntimeState,
+    Epilogue: crate::component::TurnEpilogue<RuntimeStateImpl, wasmtime::Error>,
+{
+    let driven = turns
+        .drive(async { Ok::<_, wasmtime::Error>(access.await) })
+        .await
+        .map_err(AsyncifyError::GuestStop)?;
+    driven.map_err(|error| match error {
+        GuestAccessError::OutOfBounds => AsyncifyError::Exec(ProgramExecError {
+            kind: ProgramExecErrorKind::InvalidBinary,
+            detail: ProgramExecErrorDetail::GuestMemoryAccessOutOfBounds,
+        }),
+        GuestAccessError::Swap(error) => AsyncifyError::GuestStop(wasmtime::Error::new(error)),
+    })
+}
+
+/// Completes any asyncify transition left by a guest entry point, then
+/// delivers pending signals when idle. If a post-return signal handler itself
+/// starts an asyncify unwind (such as `stack_restore`), loops so that unwind
+/// is processed through [`handle_wasix_asyncify_completion`] before rewinding
+/// back into the entry point.
+pub(super) async fn finish_wasix_guest_call<CpuImpl, Net, StorageImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
     interrupts: &StoreInterrupts<CpuImpl>,
-    instance: &wasmtime::Instance,
-) -> Result<bool, ProgramExecError>
+) -> Result<AsyncifyOutcome, AsyncifyError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
+{
+    loop {
+        match handle_wasix_asyncify_completion(store, interrupts).await? {
+            AsyncifyOutcome::Rewinding => return Ok(AsyncifyOutcome::Rewinding),
+            AsyncifyOutcome::Idle => {
+                wasix_deliver_pending_signals_on_store(store, interrupts)
+                    .await
+                    .map_err(AsyncifyError::GuestStop)?;
+                if matches!(store.data().asyncify.phase, WasixAsyncifyPhase::Idle) {
+                    return Ok(AsyncifyOutcome::Idle);
+                }
+            }
+        }
+    }
+}
+
+pub(super) async fn handle_wasix_asyncify_completion<CpuImpl, Net, StorageImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+    interrupts: &StoreInterrupts<CpuImpl>,
+) -> Result<AsyncifyOutcome, AsyncifyError>
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
 {
     let phase = core::mem::replace(
         &mut store.data_mut().asyncify.phase,
         WasixAsyncifyPhase::Idle,
     );
     match phase {
-        WasixAsyncifyPhase::Idle => Ok(false),
+        WasixAsyncifyPhase::Idle => Ok(AsyncifyOutcome::Idle),
         WasixAsyncifyPhase::Capturing {
             snapshot,
             ret_value,
@@ -1175,146 +1647,151 @@ where
             mut memory_stack,
             stack_pointer,
         } => {
-            let memory = p1_memory_from_instance(store, instance).ok_or(ProgramExecError {
-                kind: ProgramExecErrorKind::InvalidBinary,
-                detail: ProgramExecErrorDetail::GuestMemoryAccessOutOfBounds,
-            })?;
-            let unwind_stack_finish = preview1_read_u32(memory, GuestAddress::wasm32(stack_lower))?;
-            if unwind_stack_finish < unwind_stack_begin || unwind_stack_finish > stack_pointer {
-                return Err(ProgramExecError {
-                    kind: ProgramExecErrorKind::InvalidBinary,
-                    detail: ProgramExecErrorDetail::StackBoundsInvalid,
-                });
-            }
-            let unwind_len =
-                usize::try_from(unwind_stack_finish - unwind_stack_begin).map_err(|_| {
-                    ProgramExecError {
-                        kind: ProgramExecErrorKind::InvalidBinary,
-                        detail: ProgramExecErrorDetail::StackBoundsInvalid,
-                    }
-                })?;
-            let rewind_stack =
-                preview1_read_memory(memory, GuestAddress::wasm32(unwind_stack_begin), unwind_len)?;
-            wasix_call_instance_func0(store, interrupts, instance, "asyncify_stop_unwind").await?;
+            let (unwind, rewind_stack) =
+                wasix_capture_unwound_stack(store, stack_lower, unwind_stack_begin, stack_pointer)
+                    .await?;
+            wasix_call_instance_func0(store, interrupts, "asyncify_stop_unwind").await?;
+            let Some(rewind_stack) = rewind_stack else {
+                // The pool could not hold the records. They are still where
+                // the unwind wrote them, so the guest resumes from them at
+                // once and `stack_checkpoint` returns `NOMEM` with nothing
+                // stored.
+                wasix_begin_rewind(
+                    store,
+                    interrupts,
+                    WasixRewind {
+                        stack_lower,
+                        stack_upper,
+                        stack_pointer,
+                        memory_stack: SharedPages::new(memory_stack),
+                        rewind_stack: WasixRewindRecords::InPlace { len: unwind.len },
+                        value: Some(0),
+                        failure: Some(p1::errno::NOMEM),
+                    },
+                )
+                .await?;
+                return Ok(AsyncifyOutcome::Rewinding);
+            };
 
             let hash = wasix_next_stack_hash(store);
             let snapshot_bytes = wasix_stack_snapshot_bytes(ret_value, hash);
             if snapshot >= stack_pointer
                 && snapshot.saturating_add(WASIX_STACK_SNAPSHOT_SIZE as u32) <= stack_upper
             {
-                let offset =
-                    usize::try_from(snapshot - stack_pointer).map_err(|_| ProgramExecError {
-                        kind: ProgramExecErrorKind::InvalidBinary,
-                        detail: ProgramExecErrorDetail::StackBoundsInvalid,
-                    })?;
-                let end = offset + snapshot_bytes.len();
-                if end <= memory_stack.len() {
-                    memory_stack[offset..end].copy_from_slice(&snapshot_bytes);
+                let offset = u64::from(snapshot - stack_pointer);
+                let end = offset + snapshot_bytes.len() as u64;
+                if end <= memory_stack.data.len() {
+                    // The checkpoint is still this call's alone, so it can
+                    // take the hash; once it is shared nothing writes it.
+                    memory_stack.patch(
+                        Preview1ProgramStore::<CpuImpl, Net, StorageImpl>::user_pool(),
+                        offset,
+                        &snapshot_bytes,
+                    );
                 }
             } else {
-                let memory = p1_memory_from_instance(store, instance).ok_or(ProgramExecError {
-                    kind: ProgramExecErrorKind::InvalidBinary,
-                    detail: ProgramExecErrorDetail::GuestMemoryAccessOutOfBounds,
-                })?;
-                if preview1_write_memory(memory, GuestAddress::wasm32(snapshot), &snapshot_bytes)
-                    != p1::errno::SUCCESS
-                {
-                    return Err(ProgramExecError {
-                        kind: ProgramExecErrorKind::InvalidBinary,
-                        detail: ProgramExecErrorDetail::GuestMemoryAccessOutOfBounds,
-                    });
-                }
+                let memory = Preview1AsyncMemory::of_store(store)?;
+                in_wasix_guest_turn(
+                    store.data().guest_turns(),
+                    memory.write_bytes(GuestAddress::wasm32(snapshot), &snapshot_bytes),
+                )
+                .await?;
             }
 
-            store
-                .data_mut()
-                .asyncify
-                .snapshots
-                .push(WasixStackSnapshot {
-                    hash,
-                    memory_stack: memory_stack.clone(),
-                    rewind_stack: rewind_stack.clone(),
-                    stack_pointer,
-                });
+            // The stored checkpoint and the rewind that resumes the guest
+            // share one copy of each buffer.
+            let memory_stack = SharedPages::new(memory_stack);
+            let rewind_stack = SharedPages::new(rewind_stack);
+            store_checkpoint(
+                &mut store.data_mut().asyncify.snapshots,
+                hash,
+                &memory_stack,
+                &rewind_stack,
+                stack_pointer,
+            );
             wasix_begin_rewind(
                 store,
                 interrupts,
-                instance,
                 WasixRewind {
                     stack_lower,
                     stack_upper,
                     stack_pointer,
                     memory_stack,
-                    rewind_stack,
+                    rewind_stack: WasixRewindRecords::Captured(rewind_stack),
                     value: Some(0),
+                    failure: None,
                 },
             )
             .await?;
-            Ok(true)
+            Ok(AsyncifyOutcome::Rewinding)
         }
         WasixAsyncifyPhase::Restoring {
             hash,
             value,
             stack_lower,
         } => {
-            wasix_call_instance_func0(store, interrupts, instance, "asyncify_stop_unwind").await?;
-            let snapshot = store
-                .data()
-                .asyncify
-                .snapshots
-                .iter()
-                .find(|snapshot| snapshot.hash == hash)
-                .cloned()
-                .ok_or(ProgramExecError {
-                    kind: ProgramExecErrorKind::InvalidBinary,
-                    detail: ProgramExecErrorDetail::StackSnapshotMissing,
-                })?;
-            let stack_upper = wasix_global_u32_from_instance(store, instance, "__heap_base")?;
+            wasix_call_instance_func0(store, interrupts, "asyncify_stop_unwind").await?;
+            let (memory_stack, rewind_stack, stack_pointer) =
+                find_checkpoint(&store.data().asyncify.snapshots, hash).ok_or(
+                    ProgramExecError {
+                        kind: ProgramExecErrorKind::InvalidBinary,
+                        detail: ProgramExecErrorDetail::StackSnapshotMissing,
+                    },
+                )?;
+            let stack_upper = wasix_global_u32_from_store(store, "__heap_base")?;
             wasix_begin_rewind(
                 store,
                 interrupts,
-                instance,
                 WasixRewind {
                     stack_lower,
                     stack_upper,
-                    stack_pointer: snapshot.stack_pointer,
-                    memory_stack: snapshot.memory_stack,
-                    rewind_stack: snapshot.rewind_stack,
+                    stack_pointer,
+                    memory_stack,
+                    rewind_stack: WasixRewindRecords::Captured(rewind_stack),
                     value: Some(value),
+                    failure: None,
                 },
             )
             .await?;
-            Ok(true)
+            Ok(AsyncifyOutcome::Rewinding)
         }
         WasixAsyncifyPhase::Forking {
-            ret_pid,
             stack_lower,
             stack_upper,
             unwind_stack_begin,
-            mut memory_stack,
+            memory_stack,
             stack_pointer,
         } => {
-            let memory = p1_memory_from_instance(store, instance).ok_or(ProgramExecError {
-                kind: ProgramExecErrorKind::InvalidBinary,
-                detail: ProgramExecErrorDetail::GuestMemoryAccessOutOfBounds,
-            })?;
-            let unwind_stack_finish = preview1_read_u32(memory, GuestAddress::wasm32(stack_lower))?;
-            if unwind_stack_finish < unwind_stack_begin || unwind_stack_finish > stack_pointer {
-                return Err(ProgramExecError {
-                    kind: ProgramExecErrorKind::InvalidBinary,
-                    detail: ProgramExecErrorDetail::StackBoundsInvalid,
-                });
-            }
-            let unwind_len =
-                usize::try_from(unwind_stack_finish - unwind_stack_begin).map_err(|_| {
-                    ProgramExecError {
-                        kind: ProgramExecErrorKind::InvalidBinary,
-                        detail: ProgramExecErrorDetail::StackBoundsInvalid,
-                    }
-                })?;
-            let rewind_stack =
-                preview1_read_memory(memory, GuestAddress::wasm32(unwind_stack_begin), unwind_len)?;
-            wasix_call_instance_func0(store, interrupts, instance, "asyncify_stop_unwind").await?;
+            let (unwind, rewind_stack) =
+                wasix_capture_unwound_stack(store, stack_lower, unwind_stack_begin, stack_pointer)
+                    .await?;
+            wasix_call_instance_func0(store, interrupts, "asyncify_stop_unwind").await?;
+            let memory_stack = SharedPages::new(memory_stack);
+            let Some(rewind_stack) = rewind_stack else {
+                // The pool could not hold the records: no child is made, the
+                // parent resumes from the records where they are, and
+                // `proc_fork` returns `NOMEM`.
+                wasix_begin_rewind(
+                    store,
+                    interrupts,
+                    WasixRewind {
+                        stack_lower,
+                        stack_upper,
+                        stack_pointer,
+                        memory_stack,
+                        rewind_stack: WasixRewindRecords::InPlace { len: unwind.len },
+                        value: Some(0),
+                        failure: Some(p1::errno::NOMEM),
+                    },
+                )
+                .await?;
+                return Ok(AsyncifyOutcome::Rewinding);
+            };
+            let rewind_stack = SharedPages::new(rewind_stack);
+            // The child restores from the parent's pages and the parent's own
+            // rewind reads the same ones: nothing writes them. The parent's
+            // `proc_fork` writes the child's pid into `ret_pid` itself when
+            // it is re-entered, so no copy is patched with it.
             let child_pid = spawn_wasix_fork_child(
                 store,
                 stack_lower,
@@ -1324,46 +1801,21 @@ where
                 rewind_stack.clone(),
             )
             .await?;
-            let snapshot_bytes = child_pid.to_le_bytes();
-            if ret_pid >= stack_pointer && ret_pid.saturating_add(4) <= stack_upper {
-                let offset =
-                    usize::try_from(ret_pid - stack_pointer).map_err(|_| ProgramExecError {
-                        kind: ProgramExecErrorKind::InvalidBinary,
-                        detail: ProgramExecErrorDetail::StackBoundsInvalid,
-                    })?;
-                let end = offset + snapshot_bytes.len();
-                if end <= memory_stack.len() {
-                    memory_stack[offset..end].copy_from_slice(&snapshot_bytes);
-                }
-            } else {
-                let memory = p1_memory_from_instance(store, instance).ok_or(ProgramExecError {
-                    kind: ProgramExecErrorKind::InvalidBinary,
-                    detail: ProgramExecErrorDetail::GuestMemoryAccessOutOfBounds,
-                })?;
-                if preview1_write_memory(memory, GuestAddress::wasm32(ret_pid), &snapshot_bytes)
-                    != p1::errno::SUCCESS
-                {
-                    return Err(ProgramExecError {
-                        kind: ProgramExecErrorKind::InvalidBinary,
-                        detail: ProgramExecErrorDetail::GuestMemoryAccessOutOfBounds,
-                    });
-                }
-            }
             wasix_begin_rewind(
                 store,
                 interrupts,
-                instance,
                 WasixRewind {
                     stack_lower,
                     stack_upper,
                     stack_pointer,
                     memory_stack,
-                    rewind_stack,
+                    rewind_stack: WasixRewindRecords::Captured(rewind_stack),
                     value: Some(u64::from(child_pid)),
+                    failure: None,
                 },
             )
             .await?;
-            Ok(true)
+            Ok(AsyncifyOutcome::Rewinding)
         }
         WasixAsyncifyPhase::ProcessSnapshot {
             stack_lower,
@@ -1372,27 +1824,32 @@ where
             memory_stack,
             stack_pointer,
         } => {
-            let memory = p1_memory_from_instance(store, instance).ok_or(ProgramExecError {
-                kind: ProgramExecErrorKind::InvalidBinary,
-                detail: ProgramExecErrorDetail::GuestMemoryAccessOutOfBounds,
-            })?;
-            let unwind_stack_finish = preview1_read_u32(memory, GuestAddress::wasm32(stack_lower))?;
-            if unwind_stack_finish < unwind_stack_begin || unwind_stack_finish > stack_pointer {
-                return Err(ProgramExecError {
-                    kind: ProgramExecErrorKind::InvalidBinary,
-                    detail: ProgramExecErrorDetail::StackBoundsInvalid,
-                });
-            }
-            let unwind_len =
-                usize::try_from(unwind_stack_finish - unwind_stack_begin).map_err(|_| {
-                    ProgramExecError {
-                        kind: ProgramExecErrorKind::InvalidBinary,
-                        detail: ProgramExecErrorDetail::StackBoundsInvalid,
-                    }
-                })?;
-            let rewind_stack =
-                preview1_read_memory(memory, GuestAddress::wasm32(unwind_stack_begin), unwind_len)?;
-            wasix_call_instance_func0(store, interrupts, instance, "asyncify_stop_unwind").await?;
+            let (unwind, rewind_stack) =
+                wasix_capture_unwound_stack(store, stack_lower, unwind_stack_begin, stack_pointer)
+                    .await?;
+            wasix_call_instance_func0(store, interrupts, "asyncify_stop_unwind").await?;
+            let memory_stack = SharedPages::new(memory_stack);
+            let Some(rewind_stack) = rewind_stack else {
+                // The pool could not hold the records: the guest resumes
+                // from them where they are and the call returns `NOMEM`.
+                store.data_mut().asyncify.process_snapshot_rewinding = true;
+                wasix_begin_rewind(
+                    store,
+                    interrupts,
+                    WasixRewind {
+                        stack_lower,
+                        stack_upper,
+                        stack_pointer,
+                        memory_stack,
+                        rewind_stack: WasixRewindRecords::InPlace { len: unwind.len },
+                        value: None,
+                        failure: Some(p1::errno::NOMEM),
+                    },
+                )
+                .await?;
+                return Ok(AsyncifyOutcome::Rewinding);
+            };
+            let rewind_stack = SharedPages::new(rewind_stack);
             let snapshot = wasix_capture_process_snapshot(
                 store,
                 stack_lower,
@@ -1400,42 +1857,120 @@ where
                 stack_pointer,
                 memory_stack.clone(),
                 rewind_stack.clone(),
-            )?;
-            store.data_mut().asyncify.process_snapshots.push(snapshot);
-            let snapshot_count = store.data().asyncify.process_snapshots.len();
-            if let Some(snapshot) = store.data().asyncify.process_snapshots.last() {
-                trace_wasix_process_snapshot(snapshot, snapshot_count);
-            }
+            )
+            .await?;
             store.data_mut().asyncify.process_snapshot_rewinding = true;
+            let failure = match snapshot {
+                Some(snapshot) => {
+                    store.data_mut().asyncify.process_snapshots.push(snapshot);
+                    let snapshot_count = store.data().asyncify.process_snapshots.len();
+                    if let Some(snapshot) = store.data().asyncify.process_snapshots.last() {
+                        trace_wasix_process_snapshot(snapshot, snapshot_count);
+                    }
+                    None
+                }
+                // The pool could not hold the memory: the guest resumes
+                // from the copied records and the call returns `NOMEM`.
+                None => Some(p1::errno::NOMEM),
+            };
             wasix_begin_rewind(
                 store,
                 interrupts,
-                instance,
                 WasixRewind {
                     stack_lower,
                     stack_upper,
                     stack_pointer,
                     memory_stack,
-                    rewind_stack,
+                    rewind_stack: WasixRewindRecords::Captured(rewind_stack),
                     value: None,
+                    failure,
                 },
             )
             .await?;
-            Ok(true)
+            Ok(AsyncifyOutcome::Rewinding)
         }
     }
 }
 
-pub(super) async fn wasix_begin_rewind<CpuImpl, Net, HostFs>(
-    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, HostFs>>,
-    interrupts: &StoreInterrupts<CpuImpl>,
-    instance: &wasmtime::Instance,
-    rewind: WasixRewind,
-) -> Result<(), ProgramExecError>
+/// Where the records a guest's unwind wrote begin and how long they are,
+/// from the end it stored at `stack_lower`, once checked against the stack
+/// window the unwind began in.
+#[derive(Clone, Copy)]
+pub(super) struct UnwindRecords {
+    pub(super) begin: u32,
+    pub(super) len: u32,
+}
+
+/// Copies the records an asyncify unwind wrote between `unwind_stack_begin`
+/// and the end the guest recorded at `stack_lower` into pages charged to the
+/// store's instance, during one of the store's turns.
+///
+/// When the user pool cannot hold them, asks the shared OOM killer for the
+/// memory and answers `Ok((unwind, None))` so the caller can rewind in place
+/// and fail the call with `NOMEM`.
+async fn wasix_capture_unwound_stack<CpuImpl, Net, StorageImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+    stack_lower: u32,
+    unwind_stack_begin: u32,
+    stack_pointer: u32,
+) -> Result<(UnwindRecords, Option<ChargedPages>), AsyncifyError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
+{
+    let bounds_invalid = ProgramExecError {
+        kind: ProgramExecErrorKind::InvalidBinary,
+        detail: ProgramExecErrorDetail::StackBoundsInvalid,
+    };
+    let memory = Preview1AsyncMemory::of_store(store)?;
+    let pool = Preview1ProgramStore::<CpuImpl, Net, StorageImpl>::user_pool();
+    let instance = store.data().instance().clone();
+    let captured = in_wasix_guest_turn(store.data().guest_turns(), async {
+        let unwind_stack_finish = memory.read_u32(GuestAddress::wasm32(stack_lower)).await?;
+        if unwind_stack_finish < unwind_stack_begin || unwind_stack_finish > stack_pointer {
+            return Ok(None);
+        }
+        let unwind = UnwindRecords {
+            begin: unwind_stack_begin,
+            len: unwind_stack_finish - unwind_stack_begin,
+        };
+        let pages = memory
+            .capture_window(
+                pool,
+                &instance,
+                GuestAddress::wasm32(unwind.begin),
+                unwind.len as usize,
+            )
+            .await?;
+        Ok(Some((unwind, pages)))
+    })
+    .await?;
+    let Some((unwind, pages)) = captured else {
+        return Err(AsyncifyError::Exec(bounds_invalid));
+    };
+    match pages {
+        Ok(records) => Ok((unwind, Some(records))),
+        #[cfg(test)]
+        Err(PageCaptureError::OutOfBounds(error)) => Err(AsyncifyError::Exec(error)),
+        Err(PageCaptureError::OutOfMemory {
+            requested_bytes, ..
+        }) => {
+            store.data().request_user_memory_oom_kill(requested_bytes);
+            Ok((unwind, None))
+        }
+    }
+}
+
+pub(super) async fn wasix_begin_rewind<CpuImpl, Net, StorageImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+    interrupts: &StoreInterrupts<CpuImpl>,
+    rewind: WasixRewind,
+) -> Result<(), AsyncifyError>
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
 {
     let WasixRewind {
         stack_lower,
@@ -1444,26 +1979,22 @@ where
         memory_stack,
         rewind_stack,
         value,
+        failure,
     } = rewind;
     if stack_lower >= stack_pointer || stack_pointer > stack_upper {
-        return Err(ProgramExecError {
+        return Err(AsyncifyError::Exec(ProgramExecError {
             kind: ProgramExecErrorKind::InvalidBinary,
             detail: ProgramExecErrorDetail::StackBoundsInvalid,
-        });
+        }));
     }
-    let memory = p1_memory_from_instance(store, instance).ok_or(ProgramExecError {
-        kind: ProgramExecErrorKind::InvalidBinary,
-        detail: ProgramExecErrorDetail::GuestMemoryAccessOutOfBounds,
-    })?;
-    if preview1_write_memory(memory, GuestAddress::wasm32(stack_pointer), &memory_stack)
-        != p1::errno::SUCCESS
-    {
-        return Err(ProgramExecError {
-            kind: ProgramExecErrorKind::InvalidBinary,
-            detail: ProgramExecErrorDetail::GuestMemoryAccessOutOfBounds,
-        });
-    }
-    wasix_set_global_u32_from_instance(store, instance, "__stack_pointer", stack_pointer)?;
+    let memory = Preview1AsyncMemory::of_store(store)?;
+    // The window's page runs go straight from the frames into the guest.
+    in_wasix_guest_turn(
+        store.data().guest_turns(),
+        memory.restore_pages(&memory_stack.data, GuestAddress::wasm32(stack_pointer)),
+    )
+    .await?;
+    wasix_set_global_u32_from_store(store, "__stack_pointer", stack_pointer)?;
 
     let rewind_stack_begin =
         stack_lower
@@ -1472,10 +2003,15 @@ where
                 kind: ProgramExecErrorKind::InvalidBinary,
                 detail: ProgramExecErrorDetail::StackBoundsInvalid,
             })?;
-    let rewind_len = u32::try_from(rewind_stack.len()).map_err(|_| ProgramExecError {
-        kind: ProgramExecErrorKind::InvalidBinary,
-        detail: ProgramExecErrorDetail::StackBoundsInvalid,
-    })?;
+    let rewind_len = match &rewind_stack {
+        WasixRewindRecords::Captured(records) => {
+            u32::try_from(records.data.len()).map_err(|_| ProgramExecError {
+                kind: ProgramExecErrorKind::InvalidBinary,
+                detail: ProgramExecErrorDetail::StackBoundsInvalid,
+            })?
+        }
+        WasixRewindRecords::InPlace { len } => *len,
+    };
     let rewind_stack_end = rewind_stack_begin
         .checked_add(rewind_len)
         .ok_or(ProgramExecError {
@@ -1483,57 +2019,52 @@ where
             detail: ProgramExecErrorDetail::StackBoundsInvalid,
         })?;
     if rewind_stack_end > stack_upper {
-        return Err(ProgramExecError {
+        return Err(AsyncifyError::Exec(ProgramExecError {
             kind: ProgramExecErrorKind::InvalidBinary,
             detail: ProgramExecErrorDetail::StackBoundsInvalid,
-        });
+        }));
     }
-    let memory = p1_memory_from_instance(store, instance).ok_or(ProgramExecError {
-        kind: ProgramExecErrorKind::InvalidBinary,
-        detail: ProgramExecErrorDetail::GuestMemoryAccessOutOfBounds,
-    })?;
+    let memory = Preview1AsyncMemory::of_store(store)?;
     let stack_lower_address = GuestAddress::wasm32(stack_lower);
-    let status = preview1_write_u32(memory, stack_lower_address, rewind_stack_end)
-        .max(preview1_write_u32(
-            memory,
-            stack_lower_address.offset(4),
-            stack_upper,
-        ))
-        .max(preview1_write_memory(
-            memory,
-            GuestAddress::wasm32(rewind_stack_begin),
-            &rewind_stack,
-        ));
-    if status != p1::errno::SUCCESS {
-        return Err(ProgramExecError {
-            kind: ProgramExecErrorKind::InvalidBinary,
-            detail: ProgramExecErrorDetail::GuestMemoryAccessOutOfBounds,
-        });
-    }
-    store.data_mut().asyncify.rewind_value = value;
-    wasix_call_instance_func1(
-        store,
-        interrupts,
-        instance,
-        "asyncify_start_rewind",
-        stack_lower,
-    )
+    in_wasix_guest_turn(store.data().guest_turns(), async {
+        memory
+            .write_u32(stack_lower_address, rewind_stack_end)
+            .await?;
+        memory
+            .write_u32(stack_lower_address.offset(4), stack_upper)
+            .await?;
+        // Records that were not copied are still where the unwind wrote them.
+        if let WasixRewindRecords::Captured(records) = &rewind_stack {
+            memory
+                .restore_pages(&records.data, GuestAddress::wasm32(rewind_stack_begin))
+                .await?;
+        }
+        Ok(())
+    })
     .await?;
+    store.data_mut().asyncify.rewind_value = value;
+    store.data_mut().asyncify.rewind_failure = failure;
+    wasix_call_instance_func1(store, interrupts, "asyncify_start_rewind", stack_lower).await?;
     Ok(())
 }
 
-pub(super) fn wasix_capture_process_snapshot<CpuImpl, Net, HostFs>(
-    store: &wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, HostFs>>,
+/// Copies the guest's linear memory into charged pages, leaving all-zero
+/// pages as holes, and keeps the process state beside it.
+///
+/// Answers `None` when the user pool cannot hold the pages, after asking
+/// the OOM killer for the memory.
+pub(super) async fn wasix_capture_process_snapshot<CpuImpl, Net, StorageImpl>(
+    store: &wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
     stack_lower: u32,
     stack_upper: u32,
     stack_pointer: u32,
-    memory_stack: Vec<u8>,
-    rewind_stack: Vec<u8>,
-) -> Result<WasixProcessSnapshot<Net>, ProgramExecError>
+    memory_stack: SharedPages,
+    rewind_stack: SharedPages,
+) -> Result<Option<WasixProcessSnapshot<Net>>, AsyncifyError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
 {
     let snapshot_started = store
         .data()
@@ -1548,17 +2079,31 @@ where
             kind: ProgramExecErrorKind::InvalidBinary,
             detail: ProgramExecErrorDetail::ImportedSharedMemoryContractInvalid,
         })?;
-    let memory = memory.data();
+    let memory = Preview1AsyncMemory::of_shared(memory);
     let memory_len = memory.len();
     let memory_pages = memory_len.div_ceil(WASM_PAGE_SIZE);
     let memory_pages = u32::try_from(memory_pages).map_err(|_| ProgramExecError {
         kind: ProgramExecErrorKind::OutOfMemory,
         detail: ProgramExecErrorDetail::ImportedSharedMemoryBudgetExceeded,
     })?;
-    // SAFETY: `memory` is the guest's live linear memory, so its first
-    // `memory_len` bytes are readable for the duration of this borrow.
-    let memory_bytes =
-        unsafe { core::slice::from_raw_parts(memory.as_ptr().cast::<u8>(), memory_len) }.to_vec();
+    let pool = Preview1ProgramStore::<CpuImpl, Net, StorageImpl>::user_pool();
+    let instance = store.data().instance();
+    let memory_bytes = match in_wasix_guest_turn(
+        store.data().guest_turns(),
+        memory.capture_memory_sparse(pool, instance),
+    )
+    .await?
+    {
+        Ok(pages) => pages,
+        #[cfg(test)]
+        Err(PageCaptureError::OutOfBounds(error)) => return Err(AsyncifyError::Exec(error)),
+        Err(PageCaptureError::OutOfMemory {
+            requested_bytes, ..
+        }) => {
+            store.data().request_user_memory_oom_kill(requested_bytes);
+            return Ok(None);
+        }
+    };
     if let Some(snapshot_started) = snapshot_started {
         record_program_kernel_profile(
             &store.data().runtime_state,
@@ -1567,13 +2112,13 @@ where
             snapshot_started,
         );
     }
-    Ok(WasixProcessSnapshot {
+    Ok(Some(WasixProcessSnapshot {
         memory: memory_bytes,
         memory_pages,
-        descriptors: store.data().descriptors.clone(),
+        descriptors: store.data().descriptors.snapshot(),
         filesystem: store.data().filesystem.root_layer(),
-        authority: store.data().authority.clone(),
-        cwd: store.data().cwd.clone(),
+        authority: store.data().effective_authority().fork_inherited(),
+        cwd: store.data().cwd.get(),
         arguments: store.data().arguments.clone(),
         environment: store.data().environment.clone(),
         signal_dispositions: store.data().signal_dispositions.clone(),
@@ -1582,7 +2127,7 @@ where
         stack_pointer,
         memory_stack,
         rewind_stack,
-    })
+    }))
 }
 
 pub(super) fn trace_wasix_process_snapshot<Net: ComponentHostNetwork>(
@@ -1597,7 +2142,8 @@ pub(super) fn trace_wasix_process_snapshot<Net: ComponentHostNetwork>(
     let _filesystem = &snapshot.filesystem;
     tracing::debug!(
         snapshot_count,
-        memory_bytes = snapshot.memory.len(),
+        memory_bytes = snapshot.memory.data.len(),
+        held_bytes = snapshot.memory.charge.bytes(),
         memory_pages = snapshot.memory_pages,
         descriptors = snapshot.descriptors.entries.len(),
         directory_preopens = snapshot.authority.directory_preopens().len(),
@@ -1608,24 +2154,24 @@ pub(super) fn trace_wasix_process_snapshot<Net: ComponentHostNetwork>(
         stack_lower = snapshot.stack_lower,
         stack_upper = snapshot.stack_upper,
         stack_pointer = snapshot.stack_pointer,
-        memory_stack_bytes = snapshot.memory_stack.len(),
-        rewind_stack_bytes = snapshot.rewind_stack.len(),
+        memory_stack_bytes = snapshot.memory_stack.data.len(),
+        rewind_stack_bytes = snapshot.rewind_stack.data.len(),
         "captured explicit WASIX process snapshot"
     );
 }
 
-pub(super) async fn spawn_wasix_fork_child<CpuImpl, Net, HostFs>(
-    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, HostFs>>,
+pub(super) async fn spawn_wasix_fork_child<CpuImpl, Net, StorageImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
     stack_lower: u32,
     stack_upper: u32,
     stack_pointer: u32,
-    memory_stack: Vec<u8>,
-    rewind_stack: Vec<u8>,
-) -> Result<u32, ProgramExecError>
+    memory_stack: SharedPages,
+    rewind_stack: SharedPages,
+) -> Result<u32, AsyncifyError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
 {
     let memory = store
         .data()
@@ -1658,10 +2204,10 @@ where
     // front the ceiling is unallocatable once the parent holds one.
     let maximum_pages = user_shared_memory_budget_pages();
     if maximum_pages < current_pages {
-        return Err(ProgramExecError {
+        return Err(AsyncifyError::Exec(ProgramExecError {
             kind: ProgramExecErrorKind::OutOfMemory,
             detail: ProgramExecErrorDetail::ImportedSharedMemoryBudgetExceeded,
-        });
+        }));
     }
     let memory_spec = SharedMemorySpec {
         initial_pages: current_pages,
@@ -1676,25 +2222,34 @@ where
         memory_spec,
     )
     .await?;
-    let fork_data = fork_memory.data();
-    if fork_data.len() < current_bytes {
-        return Err(ProgramExecError {
+    if fork_memory.data_size() < current_bytes {
+        return Err(AsyncifyError::Exec(ProgramExecError {
             kind: ProgramExecErrorKind::OutOfMemory,
             detail: ProgramExecErrorDetail::ImportedSharedMemoryBudgetExceeded,
-        });
+        }));
     }
     let copy_started = store
         .data()
         .runtime_state
         .profiling_enabled()
         .then(|| store.data().cpu.now().ticks());
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            parent_memory.data().as_ptr().cast::<u8>(),
-            fork_data.as_ptr().cast::<u8>().cast_mut(),
-            current_bytes,
-        );
-    }
+    let parent = Preview1AsyncMemory::of_shared(&parent_memory);
+    in_wasix_guest_turn(
+        store.data().guest_turns(),
+        parent.read(GuestAddress::wasm32(0), current_bytes, |source| {
+            // SAFETY: the fork's memory came out of the pool for this
+            // fork alone and holds at least `current_bytes` (checked
+            // above); no instance runs over it yet.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    source.as_ptr(),
+                    fork_memory.data().as_ptr().cast::<u8>().cast_mut(),
+                    current_bytes,
+                );
+            }
+        }),
+    )
+    .await?;
     if let Some(copy_started) = copy_started {
         record_program_kernel_profile(
             &store.data().runtime_state,
@@ -1714,15 +2269,18 @@ where
     let restore = Box::new(CoreModuleRestore {
         memory: fork_memory,
         memory_spec,
-        descriptors: store.data().descriptors.clone(),
+        descriptors: store.data().descriptors.snapshot(),
         signal_dispositions: store.data().signal_dispositions.clone(),
+        signal_callback: store.data().process_signals.callback(),
+        stack_snapshots: store.data().asyncify.snapshots.clone(),
         rewind: WasixRewind {
             stack_lower,
             stack_upper,
             stack_pointer,
             memory_stack,
-            rewind_stack,
+            rewind_stack: WasixRewindRecords::Captured(rewind_stack),
             value: Some(0),
+            failure: None,
         },
     });
     // A fork inherits the parent's argument vector verbatim.
@@ -1731,23 +2289,14 @@ where
         detail: ProgramExecErrorDetail::InvalidEntryPoint,
     })?;
     let environment = store.data().environment.clone();
-    let (_, stdin_reader) = crate::byte_channel();
-    let output_mode = OutputMode::RoutedChild {
-        stdin_rx: stdin_reader,
-        stdout: store
-            .data()
-            .output_route(crate::ComponentOutputStreamKind::Stdout),
-        stderr: store
-            .data()
-            .output_route(crate::ComponentOutputStreamKind::Stderr),
-    };
+    let output_mode = store.data().fork_output_mode();
     let mut child = service.spawn_loaded_with_output_mode(
         store.data().exec_context(),
         ProgramExecutable::ForkedCoreModule { compiled, restore },
         ProgramLaunch::new(
             argv,
             environment,
-            store.data().authority.clone(),
+            store.data().effective_authority().fork_inherited(),
             Some(store.data().filesystem.clone()),
         ),
         output_mode,
@@ -1770,13 +2319,13 @@ where
     Ok(pid)
 }
 
-pub(super) fn wasix_next_stack_hash<CpuImpl, Net, HostFs>(
-    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, HostFs>>,
+pub(super) fn wasix_next_stack_hash<CpuImpl, Net, StorageImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
 ) -> u128
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
 {
     let data = store.data_mut();
     let lower = data.entropy.insecure_u64(data.runtime_state.root_entropy());
@@ -1793,67 +2342,66 @@ pub(super) fn wasix_stack_snapshot_bytes(user: u32, hash: u128) -> [u8; WASIX_ST
     bytes
 }
 
-pub(super) async fn wasix_call_instance_func0<CpuImpl, Net, HostFs>(
-    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, HostFs>>,
+pub(super) async fn wasix_call_instance_func0<CpuImpl, Net, StorageImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
     interrupts: &StoreInterrupts<CpuImpl>,
-    instance: &wasmtime::Instance,
     name: &str,
-) -> Result<(), ProgramExecError>
+) -> Result<(), AsyncifyError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
 {
-    let function = instance
-        .get_typed_func::<(), ()>(&mut *store, name)
-        .map_err(|_| ProgramExecError {
+    let function = p1_store_export(store, name)
+        .and_then(wasmtime::Extern::into_func)
+        .and_then(|func| func.typed::<(), ()>(&mut *store).ok())
+        .ok_or(AsyncifyError::Exec(ProgramExecError {
             kind: ProgramExecErrorKind::InvalidBinary,
             detail: ProgramExecErrorDetail::UnwindExportInvalid,
-        })?;
+        }))?;
     let turns = store.data().guest_turns();
     interrupts
         .drive(turns.drive(function.call_async(&mut *store, ())))
         .await
-        .map_err(map_program_runtime_error)
+        .map_err(AsyncifyError::GuestStop)
 }
 
-pub(super) async fn wasix_call_instance_func1<CpuImpl, Net, HostFs>(
-    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, HostFs>>,
+pub(super) async fn wasix_call_instance_func1<CpuImpl, Net, StorageImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
     interrupts: &StoreInterrupts<CpuImpl>,
-    instance: &wasmtime::Instance,
     name: &str,
     value: u32,
-) -> Result<(), ProgramExecError>
+) -> Result<(), AsyncifyError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
 {
-    let function = instance
-        .get_typed_func::<i32, ()>(&mut *store, name)
-        .map_err(|_| ProgramExecError {
+    let function = p1_store_export(store, name)
+        .and_then(wasmtime::Extern::into_func)
+        .and_then(|func| func.typed::<i32, ()>(&mut *store).ok())
+        .ok_or(AsyncifyError::Exec(ProgramExecError {
             kind: ProgramExecErrorKind::InvalidBinary,
             detail: ProgramExecErrorDetail::UnwindExportInvalid,
-        })?;
+        }))?;
     let turns = store.data().guest_turns();
     interrupts
         .drive(turns.drive(function.call_async(&mut *store, value as i32)))
         .await
-        .map_err(map_program_runtime_error)
+        .map_err(AsyncifyError::GuestStop)
 }
 
-pub(super) fn wasix_global_u32_from_instance<CpuImpl, Net, HostFs>(
-    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, HostFs>>,
-    instance: &wasmtime::Instance,
+pub(super) fn wasix_global_u32_from_store<CpuImpl, Net, StorageImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
     name: &str,
 ) -> Result<u32, ProgramExecError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
 {
-    let global = instance
-        .get_global(&mut *store, name)
+    let global = p1_store_export(store, name)
+        .and_then(wasmtime::Extern::into_global)
         .ok_or(ProgramExecError {
             kind: ProgramExecErrorKind::InvalidBinary,
             detail: ProgramExecErrorDetail::UnwindExportInvalid,
@@ -1867,19 +2415,18 @@ where
     }
 }
 
-pub(super) fn wasix_set_global_u32_from_instance<CpuImpl, Net, HostFs>(
-    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, HostFs>>,
-    instance: &wasmtime::Instance,
+pub(super) fn wasix_set_global_u32_from_store<CpuImpl, Net, StorageImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
     name: &str,
     value: u32,
 ) -> Result<(), ProgramExecError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
 {
-    let global = instance
-        .get_global(&mut *store, name)
+    let global = p1_store_export(store, name)
+        .and_then(wasmtime::Extern::into_global)
         .ok_or(ProgramExecError {
             kind: ProgramExecErrorKind::InvalidBinary,
             detail: ProgramExecErrorDetail::UnwindExportInvalid,
@@ -1957,10 +2504,27 @@ pub(super) fn plugin_runtime_should_be_recycled(error: &ProgramExecError) -> boo
 /// arrives through `SharedMemory::new` was being classified as an internal
 /// failure. Walking the chain is what tells a caller it ran out of memory
 /// rather than hitting a bug (#62).
-fn caused_by_out_of_memory(error: &wasmtime::Error) -> bool {
+pub(super) fn caused_by_out_of_memory(error: &wasmtime::Error) -> bool {
     error
         .chain()
         .any(|cause| cause.is::<crate::ProgramOutOfMemory>())
+}
+
+/// Classifies an error met during `instantiate_async`: a signal, an owner
+/// kill, or a trap inside the module's start function is the child's own
+/// termination; link/instantiation or OOM errors stay launch failures.
+fn instantiate_termination(error: &wasmtime::Error) -> Option<helios_unix::ChildTermination> {
+    if let Some(termination) = preview1_exit_status(error, None) {
+        return Some(termination);
+    }
+    if error.downcast_ref::<wasmtime::Trap>().is_some()
+        || error
+            .downcast_ref::<crate::memory::SwapFaultError>()
+            .is_some()
+    {
+        return Some(helios_unix::ChildTermination::Trapped);
+    }
+    None
 }
 
 /// A task the executor refused to place for this instance.
@@ -1991,11 +2555,13 @@ pub(super) fn map_program_runtime_error(error: wasmtime::Error) -> ProgramExecEr
         tracing::error!(?error, reason = ?killed.reason, "program instance was killed");
         let kind = match killed.reason {
             crate::KillReason::OutOfMemory => ProgramExecErrorKind::OutOfMemory,
-            // Both are somebody outside the program deciding it should
-            // stop, which is nothing the program's own caller did wrong.
-            crate::KillReason::SupervisorRestart | crate::KillReason::Operator => {
-                ProgramExecErrorKind::Internal
-            }
+            // Each is somebody outside the program deciding it should
+            // stop, or nobody waiting for it any more, which is nothing the
+            // program's own caller did wrong.
+            crate::KillReason::SupervisorRestart
+            | crate::KillReason::Operator
+            | crate::KillReason::RequesterGone
+            | crate::KillReason::StoreFailed => ProgramExecErrorKind::Internal,
         };
         return ProgramExecError {
             kind,
@@ -2026,13 +2592,322 @@ pub(super) fn map_artifact_profile_error(error: ArtifactProfileError) -> Program
     }
 }
 
-pub(super) fn trusted_bootfs_payload(bytes: &BootfsBytes) -> Result<Bytes, ProgramExecError> {
-    let trusted = cwasm::trust_bootfs_artifact(bytes).map_err(map_artifact_trust_error)?;
-    Ok(bytes.to_bytes().slice(..trusted.payload().len()))
+pub(super) fn trusted_bootfs_payload(bytes: &BootfsBytes) -> Bytes {
+    let trusted = cwasm::trust_bootfs_artifact(bytes);
+    bytes.to_bytes().slice(..trusted.payload().len())
 }
 
-pub(super) fn trusted_signed_payload(bytes: &Bytes) -> Result<Bytes, ProgramExecError> {
-    let trusted = cwasm::verify_signed_artifact(UntrustedCwasm::new(bytes))
+pub(super) fn trusted_signed_payload(
+    bytes: &Bytes,
+    signer: &crate::CwasmSigningKey,
+) -> Result<Bytes, ProgramExecError> {
+    let trusted = cwasm::verify_signed_artifact(UntrustedCwasm::new(bytes), signer)
         .map_err(map_artifact_trust_error)?;
     Ok(bytes.slice(..trusted.payload().len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::boxed::Box;
+    use alloc::vec;
+    use core::alloc::Layout;
+
+    use helios_hal::cpu::current_processor;
+    use helios_hal::pmm::PhysFrame;
+
+    use super::*;
+
+    const PAGE: usize = PhysFrame::SIZE;
+    /// What a pool's memory holds before anything uses it, so a byte a
+    /// capture failed to set shows at once.
+    const GARBAGE: u8 = 0xAA;
+
+    /// A pool over `frames` frames of leaked host memory, filled with
+    /// garbage.
+    fn pool(frames: usize) -> &'static crate::UserMemoryPool {
+        let bytes = frames * PAGE;
+        let layout = Layout::from_size_align(bytes, PAGE).expect("pool layout");
+        // SAFETY: a non-zero layout.
+        let start = unsafe { alloc::alloc::alloc(layout) };
+        assert!(!start.is_null(), "host allocation for the test pool failed");
+        // SAFETY: `bytes` bytes just allocated.
+        unsafe { start.write_bytes(GARBAGE, bytes) };
+        Box::leak(Box::new(crate::UserMemoryPool::single_node(
+            1,
+            &[(start as usize, start as usize + bytes)],
+        )))
+    }
+
+    fn allocated(pool: &crate::UserMemoryPool) -> usize {
+        pool.stats().allocated_bytes
+    }
+
+    /// Takes every frame the pool has but `spare`, and answers them so the
+    /// test can hand them back.
+    fn leave_frames(
+        pool: &'static crate::UserMemoryPool,
+        spare: usize,
+    ) -> Vec<core::ptr::NonNull<u8>> {
+        let layout = Layout::from_size_align(PAGE, PAGE).expect("frame layout");
+        let mut held = Vec::new();
+        while let Ok((frame, _)) = pool.allocate_uninit_on(current_processor(), layout) {
+            held.push(frame);
+        }
+        for _ in 0..spare {
+            let frame = held.pop().expect("the pool had frames");
+            pool.deallocate_bytes_on(current_processor(), frame, layout);
+        }
+        held
+    }
+
+    /// Guest memory the test owns: `pages` pages with the listed ones
+    /// non-zero, each holding bytes that differ from page to page.
+    fn guest_memory(pages: usize, non_zero: &[usize]) -> Vec<u8> {
+        let mut bytes = vec![0_u8; pages * PAGE];
+        for &page in non_zero {
+            for (offset, byte) in bytes[page * PAGE..(page + 1) * PAGE].iter_mut().enumerate() {
+                *byte = (page * 31 + offset * 7 + 1) as u8;
+            }
+        }
+        bytes
+    }
+
+    fn view(bytes: &[u8]) -> Preview1Memory {
+        Preview1Memory {
+            base: bytes.as_ptr() as usize,
+            len: bytes.len(),
+        }
+    }
+
+    /// The view a restore writes through.
+    fn view_mut(bytes: &mut [u8]) -> Preview1Memory {
+        Preview1Memory {
+            base: bytes.as_mut_ptr() as usize,
+            len: bytes.len(),
+        }
+    }
+
+    /// The charge of a process snapshot is the frames of its non-zero pages
+    /// and the one index node above them: the zero pages stay holes and
+    /// cost nothing.
+    #[test]
+    fn a_snapshot_is_charged_for_its_non_zero_pages_alone() {
+        let pool = pool(64);
+        let registry = crate::InstanceRegistry::new();
+        let instance = registry.register("snapshotter", 0);
+        let guest = guest_memory(16, &[1, 2, 9]);
+        let before = allocated(pool);
+
+        let snapshot =
+            capture_memory_sparse(pool, &instance, view(&guest)).expect("the pool holds it");
+
+        let non_zero_pages = 3;
+        let index_nodes = 1;
+        let held = (non_zero_pages + index_nodes) * PAGE;
+        assert_eq!(
+            snapshot.data.frames(),
+            (non_zero_pages + index_nodes) as u64
+        );
+        assert_eq!(snapshot.charge.bytes(), held as u64);
+        assert_eq!(
+            allocated(pool) - before,
+            held,
+            "the pool holds what is charged"
+        );
+        assert_eq!(instance.user_pool_bytes(), held as u64);
+        assert_eq!(snapshot.data.len(), guest.len() as u64);
+
+        drop(snapshot);
+        assert_eq!(allocated(pool), before);
+        assert_eq!(instance.user_pool_bytes(), 0);
+    }
+
+    /// A restore writes back the exact bytes captured, holes included, into
+    /// memory that held something else.
+    #[test]
+    fn a_restore_writes_back_the_exact_bytes() {
+        let pool = pool(64);
+        let registry = crate::InstanceRegistry::new();
+        let instance = registry.register("restorer", 0);
+
+        // A window that starts and ends inside pages.
+        let guest = guest_memory(5, &[0, 1, 2, 3, 4]);
+        let (start, len) = (PAGE / 2 + 5, 3 * PAGE + 77);
+        let window = capture_window(
+            pool,
+            &instance,
+            view(&guest),
+            GuestAddress::wasm32(start as u32),
+            len,
+        )
+        .expect("the pool holds it");
+        assert_eq!(window.data.len(), len as u64);
+        let mut elsewhere = vec![GARBAGE; guest.len()];
+        restore_pages(
+            &window.data,
+            view_mut(&mut elsewhere),
+            GuestAddress::wasm32(start as u32),
+        )
+        .expect("inside memory");
+        assert_eq!(elsewhere[start..start + len], guest[start..start + len]);
+        assert!(elsewhere[..start].iter().all(|byte| *byte == GARBAGE));
+        assert!(elsewhere[start + len..].iter().all(|byte| *byte == GARBAGE));
+
+        // A sparse snapshot restores its holes as zeros.
+        let sparse = guest_memory(16, &[0, 7, 15]);
+        let snapshot =
+            capture_memory_sparse(pool, &instance, view(&sparse)).expect("the pool holds it");
+        elsewhere = vec![GARBAGE; sparse.len()];
+        restore_pages(
+            &snapshot.data,
+            view_mut(&mut elsewhere),
+            GuestAddress::wasm32(0),
+        )
+        .expect("inside memory");
+        assert_eq!(elsewhere, sparse);
+    }
+
+    /// A pool that cannot hold the window refuses the call before it
+    /// leaves `Idle` or touches the guest, holds nothing and charges
+    /// nothing; one that can arms the phase with the copy.
+    #[test]
+    fn an_exhausted_pool_answers_nomem_with_the_phase_idle() {
+        let pool = pool(64);
+        let registry = crate::InstanceRegistry::new();
+        let instance = registry.register("caller", 0);
+        let guest = guest_memory(8, &[0, 1, 2, 3, 4, 5, 6, 7]);
+        let window = StackWindow {
+            memory: view(&guest),
+            stack_pointer: 0,
+            stack_upper: guest.len() as u32,
+        };
+        let held = leave_frames(pool, 4);
+        let before = allocated(pool);
+
+        let mut phase = WasixAsyncifyPhase::Idle;
+        let mut prepared = false;
+        let refused = arm_unwind(
+            &mut phase,
+            pool,
+            &instance,
+            window,
+            || {
+                prepared = true;
+                p1::errno::SUCCESS
+            },
+            |memory_stack| WasixAsyncifyPhase::ProcessSnapshot {
+                stack_lower: 0,
+                stack_upper: window.stack_upper,
+                unwind_stack_begin: 0,
+                memory_stack,
+                stack_pointer: 0,
+            },
+        );
+
+        // Eight data pages and their index node, against four free frames.
+        assert_eq!(
+            refused,
+            Err(UnwindRefusal::OutOfMemory {
+                requested_bytes: 9 * PAGE as u64
+            })
+        );
+        assert!(
+            matches!(phase, WasixAsyncifyPhase::Idle),
+            "the phase stays Idle"
+        );
+        assert!(!prepared, "nothing was written to the guest");
+        assert_eq!(allocated(pool), before, "the partial reservation went back");
+        assert_eq!(instance.user_pool_bytes(), 0, "nothing is charged");
+
+        // Half the window fits, and arms.
+        let half = StackWindow {
+            stack_upper: (2 * PAGE) as u32,
+            ..window
+        };
+        let armed = arm_unwind(
+            &mut phase,
+            pool,
+            &instance,
+            half,
+            || p1::errno::SUCCESS,
+            |memory_stack| WasixAsyncifyPhase::ProcessSnapshot {
+                stack_lower: 0,
+                stack_upper: half.stack_upper,
+                unwind_stack_begin: 0,
+                memory_stack,
+                stack_pointer: 0,
+            },
+        );
+        assert_eq!(armed, Ok(()));
+        let WasixAsyncifyPhase::ProcessSnapshot { memory_stack, .. } = &phase else {
+            panic!("the window was captured, so the phase is armed");
+        };
+        assert_eq!(memory_stack.charge.bytes(), 3 * PAGE as u64);
+        assert_eq!(instance.user_pool_bytes(), 3 * PAGE as u64);
+
+        drop(phase);
+        let layout = Layout::from_size_align(PAGE, PAGE).expect("frame layout");
+        for frame in held {
+            pool.deallocate_bytes_on(current_processor(), frame, layout);
+        }
+    }
+
+    /// The stored checkpoint, the rewind that captured it and every restore
+    /// hold one copy: storing and restoring clone the `Arc` and add nothing
+    /// to the charge.
+    #[test]
+    fn a_checkpoint_and_its_restore_share_one_copy() {
+        let pool = pool(64);
+        let registry = crate::InstanceRegistry::new();
+        let instance = registry.register("checkpointer", 0);
+        let guest = guest_memory(3, &[0, 1, 2]);
+        let capture = |len| {
+            SharedPages::new(
+                capture_window(pool, &instance, view(&guest), GuestAddress::wasm32(0), len)
+                    .expect("the pool holds it"),
+            )
+        };
+        let memory_stack = capture(2 * PAGE);
+        let rewind_stack = capture(PAGE);
+        let held = instance.user_pool_bytes();
+
+        let mut snapshots = Vec::new();
+        store_checkpoint(&mut snapshots, 7, &memory_stack, &rewind_stack, 64);
+        assert_eq!(
+            SharedPages::count(&memory_stack),
+            2,
+            "the rewind and the store"
+        );
+        let (restored_stack, restored_records, stack_pointer) =
+            find_checkpoint(&snapshots, 7).expect("stored");
+        assert!(SharedPages::ptr_eq(&restored_stack, &memory_stack));
+        assert!(SharedPages::ptr_eq(&restored_records, &rewind_stack));
+        assert_eq!(
+            SharedPages::count(&memory_stack),
+            3,
+            "the restore shares it"
+        );
+        assert_eq!(stack_pointer, 64);
+        assert_eq!(
+            instance.user_pool_bytes(),
+            held,
+            "a restore commits no pages"
+        );
+        assert!(find_checkpoint(&snapshots, 8).is_none());
+
+        // A forked child inherits its parent's checkpoints by sharing the same
+        // `SharedPages` handles without copying or charging additional pages,
+        // so `longjmp` (`stack_restore`) to a pre-fork `setjmp` resolves.
+        let inherited = snapshots.clone();
+        let (child_stack, child_records, child_sp) =
+            find_checkpoint(&inherited, 7).expect("fork child inherits pre-fork checkpoint");
+        assert!(SharedPages::ptr_eq(&child_stack, &memory_stack));
+        assert!(SharedPages::ptr_eq(&child_records, &rewind_stack));
+        assert_eq!(child_sp, 64);
+        assert_eq!(
+            instance.user_pool_bytes(),
+            held,
+            "inheriting checkpoints across fork commits no extra pages"
+        );
+    }
 }

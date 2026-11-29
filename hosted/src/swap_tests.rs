@@ -6,17 +6,16 @@
 //! deliberately do not do is measure anything — `hosted` sits on the
 //! host page cache and is not evidence about swap on a real target.
 
-use std::alloc::{Layout, alloc_zeroed};
 use std::path::Path;
-use std::sync::Once;
+use std::sync::OnceLock;
 
 use helios_hal::cpu::ProcessorId;
-use helios_hal::pmm::PhysFrame;
 use helios_hal::vmm::{
     AddressSpace, PageAge, PageFlags, SwapBackend, SwapToken, Translation, VirtAddr, VirtRange,
 };
 use helios_kernel::{
-    MemoryOwner, allocate_user_memory_pool, enter_user_memory_owner, install_user_memory_pool,
+    MemoryOwner, UserMemoryPool, configure_user_memory_owner_processors, enter_user_memory_owner,
+    install_user_memory_pool,
 };
 
 use crate::swap::FileSwapBackend;
@@ -24,31 +23,19 @@ use crate::vmm::HostedAddressSpace;
 
 const PAGE: usize = 4096;
 
-/// Bytes of user memory the swap frames come from.
-const POOL_BYTES: usize = 1 << 20;
-
 /// The machine these tests run on: one processor, the owner table that
 /// attributes commits to it, and the user pool the shared swap core takes
-/// its frames from.
+/// its frames from and the owner table is carved out of.
 ///
 /// The pool is process-global and installed once, so the first test in a
 /// process builds it and the rest share it. Any test that swaps a page
 /// out, wherever it lives, runs on this machine.
 pub(crate) fn machine() {
-    static POOL: Once = Once::new();
+    static POOL: OnceLock<&'static UserMemoryPool> = OnceLock::new();
     crate::cpu::set_current_processor(ProcessorId::new(0));
-    helios_kernel::configure_user_memory_owner_processors(1);
-    POOL.call_once(|| {
-        let layout = Layout::from_size_align(POOL_BYTES, PhysFrame::SIZE).expect("pool layout");
-        // Leaked on purpose: the pool is a `&'static` for the life of the
-        // process.
-        // SAFETY: the layout has a non-zero size.
-        let base = unsafe { alloc_zeroed(layout) } as usize;
-        assert!(base != 0, "pool backing");
-        let pool = install_user_memory_pool(allocate_user_memory_pool());
-        pool.initialize(&[(base, base + POOL_BYTES)]);
-        pool.configure_processors(1);
-    });
+    let pool =
+        POOL.get_or_init(|| install_user_memory_pool(crate::test_pool::single_node_machine(1)));
+    configure_user_memory_owner_processors(pool);
 }
 
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -68,27 +55,30 @@ fn token(raw: u32) -> SwapToken {
 }
 
 fn fill(range: VirtRange, seed: u8) {
-    unsafe {
-        let bytes = range.start.raw() as *mut u8;
-        for index in 0..range.byte_len {
-            bytes
-                .add(index)
-                .write_volatile(seed.wrapping_add(index as u8));
-        }
+    let bytes = range.start.raw() as *mut u8;
+    for index in 0..range.byte_len {
+        // SAFETY: `index < range.byte_len`, and callers pass a committed
+        // read-write range of `range.byte_len` bytes.
+        let ptr = unsafe { bytes.add(index) };
+        // SAFETY: `ptr` points to a committed, writable byte inside `range`.
+        unsafe { ptr.write_volatile(seed.wrapping_add(index as u8)) };
     }
 }
 
 fn check(range: VirtRange, seed: u8) {
-    unsafe {
-        let bytes = range.start.raw() as *const u8;
-        for index in 0..range.byte_len {
-            assert_eq!(
-                bytes.add(index).read_volatile(),
-                seed.wrapping_add(index as u8),
-                "byte {index} of {:#x} came back wrong",
-                range.start.raw()
-            );
-        }
+    let bytes = range.start.raw() as *const u8;
+    for index in 0..range.byte_len {
+        // SAFETY: `index < range.byte_len`, and callers pass a committed
+        // readable range of `range.byte_len` bytes.
+        let ptr = unsafe { bytes.add(index) };
+        // SAFETY: `ptr` points to a committed, readable byte inside `range`.
+        let actual = unsafe { ptr.read_volatile() };
+        assert_eq!(
+            actual,
+            seed.wrapping_add(index as u8),
+            "byte {index} of {:#x} came back wrong",
+            range.start.raw()
+        );
     }
 }
 
@@ -122,9 +112,11 @@ fn a_swapped_page_comes_back_with_its_bytes_and_its_flags() {
     );
     assert_eq!(address_space.swapped_token(range.start), Some(token(1)));
 
-    let stored = block_on(backend.swap_out(&page)).expect("backend swap out");
-    let mut restored = vec![0_u8; PAGE];
-    block_on(backend.swap_in(stored, &mut restored)).expect("backend swap in");
+    let mut staged = backend.buffer(PAGE).expect("staging buffer");
+    staged.copy_from_slice(&page);
+    let (stored, _staged) = block_on(backend.swap_out(staged)).expect("backend swap out");
+    let restored = backend.buffer(PAGE).expect("staging buffer");
+    let ((), restored) = block_on(backend.swap_in(stored, restored)).expect("backend swap in");
 
     let recovered = address_space
         .swap_in_page(range.start, &restored)

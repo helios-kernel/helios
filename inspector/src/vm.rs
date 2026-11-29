@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::fs::File;
 use std::io;
+use std::num::NonZeroUsize;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::fs::symlink;
 use std::os::unix::process::CommandExt as _;
@@ -14,18 +16,26 @@ use clap::{Args as ClapArgs, Subcommand, ValueEnum};
 use console::{strip_ansi_codes, style};
 use directories::ProjectDirs;
 use helios_hal::fs::HOST_SHARE_MOUNT_TAG;
-use helios_inspector_protocol::debugger::filesystem as debugger_fs;
-use helios_inspector_protocol::system::profiling as system_profiling;
-use helios_inspector_protocol::system::programs as system_programs;
-use helios_inspector_protocol::system::stats;
 use helios_profdata::{
     KernelProfileStore, KernelProfileStoreError, ProfileDigest, ProfileUseError,
+};
+use helios_wit_rpc::inspector::helios::system::filters as system_filters;
+use helios_wit_rpc::inspector::helios::system::profiling as system_profiling;
+use helios_wit_rpc::inspector::helios::system::programs as system_programs;
+use helios_wit_rpc::inspector::helios::system::snapshot as system_snapshot;
+use helios_wit_rpc::inspector_fs;
+use helios_wit_rpc::inspector_snapshot as inspect;
+use helios_workspace_root::root_key::{
+    INSPECTOR_CLIENT_SECRET_FILE, ROOT_PUBLIC_FILE, ROOT_SECRET_FILE,
 };
 use helios_workspace_root::{WorkspaceRoot, WorkspaceRootError};
 use indicatif::{ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
+#[cfg(test)]
+use crate::connect_client;
+use crate::ready::BootExpectation;
 use crate::serial::RpcClient;
 use crate::stats_tui::format_bytes;
 use crate::system::{self, SystemError};
@@ -34,30 +44,50 @@ use crate::workload_bench::{
     WorkloadSelectionError, guest_step_under_deadline,
 };
 use crate::{
-    ConnectError, InterruptError, SessionCommand, SessionError, connect_client, run_connected,
+    ConnectError, InterruptError, SessionCommand, SessionError, connect_client_with_expectation,
+    run_connected,
 };
 
+mod console_auth;
 mod disk;
 mod input;
 mod instruction_profile;
 mod kernel_image;
+mod kernel_image_cache;
+mod kill;
 mod network;
+mod numa;
+mod prebuilt;
 mod qemu;
 mod qmp;
 mod raw_profile;
+mod root_secret_scan;
+mod tpm;
 mod vcpu_state;
+mod vnc;
 mod x86_image_audit;
 
 use disk::{DiskSpecError, VmDiskSpec, validate_disks};
 use input::{InputScript, InputScriptError, InputStatement};
+use kernel_image_cache::{KernelImageBuild, KernelImageCache};
+use kill::KillAfterLines;
+pub(crate) use network::VmNetworkSetupError;
 use network::{
     HostPlatform, NetSetupCommand, NetTeardownCommand, QemuNetArgs, VmNetwork, VmNetworkArgs,
-    VmNetworkError, VmNetworkFile, VmNetworkProfile, VmNetworkSetupError,
+    VmNetworkError, VmNetworkFile, VmNetworkProfile,
+};
+use numa::{NumaError, NumaMachine};
+use prebuilt::{
+    PrebuiltError, PrebuiltRequest, ResolvedPrebuilt, VmPrebuiltMode, resolve_prebuilt,
+    verify_kernel_root_key_compatibility,
 };
 use qemu::QemuOptions;
 use qmp::{QmpClient, QmpError, SizeError};
 use raw_profile::{ProfileCommand, RawProfileCollectError};
+use tpm::{Swtpm, SwtpmError, VmTpm, VmTpmBackend, VmTpmError, VmTpmProfile};
 pub(crate) use vcpu_state::VcpuStateCapture;
+use vcpu_state::VcpuStateError;
+use vnc::VncError;
 
 /// Why a `vm` session did not run.
 ///
@@ -75,6 +105,8 @@ pub(crate) enum VmError {
     Build(#[from] VmBuildError),
     #[error("{0}")]
     Runtime(#[from] VmRuntimeError),
+    #[error("{0}")]
+    VcpuState(#[from] VcpuStateCommandError),
     /// A session that failed, with the runtime directory it left behind
     /// and QEMU's own account of the machine.
     ///
@@ -90,12 +122,45 @@ pub(crate) enum VmError {
     },
 }
 
+/// Why `vm vcpu-state` could not reach the guest it was pointed at, or
+/// could not capture it.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum VcpuStateCommandError {
+    #[error(
+        "vcpu-state captures a running guest, and names it by the --runtime-dir its session \
+         keeps; none was given"
+    )]
+    NoRuntimeDir,
+    #[error(
+        "the runtime directory {runtime_dir} has no `{SOCKET_DIR_LINK_NAME}` link to the \
+         guest's sockets (is it a kept runtime directory of a running guest?): {source}"
+    )]
+    NoSocketDir {
+        runtime_dir: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("--qmp {endpoint} is not a `unix:<path>` socket the inspector can speak to")]
+    QmpNotUnix { endpoint: String },
+    #[error("{0}")]
+    Capture(#[from] VcpuStateError),
+}
+
 /// Why the flags, the config file and this host do not describe a VM
 /// that can be booted.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum VmConfigError {
     #[error("--release and --kernel-debug cannot be used together")]
     ReleaseWithKernelDebug,
+    #[error("--gui asks for a host window and --display none suppresses it")]
+    GuiWithDisplayNone,
+    #[error(
+        "--max-processors {max_processors} is below --smp {smp}: QEMU cannot bring online \
+         more processors than it can hold"
+    )]
+    MaxProcessorsBelowSmp { smp: u16, max_processors: u16 },
+    #[error("renderer_hostmem sizes a renderer's aperture, and the VM config names no renderer")]
+    RendererHostmemWithoutRenderer,
     #[error(
         "--profile-generate builds its own optimised kernel and cannot be combined with \
          --release, --debug or --kernel-debug"
@@ -124,6 +189,18 @@ pub(crate) enum VmConfigError {
     WithoutKernelProfileOnPlainTarget { arch: &'static str },
     #[error("{0}")]
     WorkloadSelection(#[from] WorkloadSelectionError),
+    #[error("--root-secret-key {path} cannot be made absolute: {source}")]
+    RootSecretKeyPath {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("--accounts-policy {path} cannot be made absolute: {source}")]
+    AccountsPolicyPath {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
     #[error("failed to read inspector VM config {path}: {source}")]
     ReadConfig {
         path: String,
@@ -140,6 +217,22 @@ pub(crate) enum VmConfigError {
     NoNativeAccelerator(#[from] NoNativeAccelerator),
     #[error("--data-disk-size must be greater than zero")]
     ZeroDataDiskSize,
+    #[error("--hibernate-disk-size must be greater than zero")]
+    ZeroHibernateDiskSize,
+    #[error("failed to read hibernate VM manifest {path}: {source}")]
+    ReadHibernateManifest {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("failed to decode hibernate VM manifest {path}: {source}")]
+    DecodeHibernateManifest {
+        path: String,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("unsupported hibernate VM manifest version {version} in {path}")]
+    UnsupportedHibernateManifestVersion { path: String, version: u32 },
     #[error("{0}")]
     DiskSpec(#[from] DiskSpecError),
     #[error("--disk image {path} cannot be opened: {source}")]
@@ -171,16 +264,51 @@ pub(crate) enum VmConfigError {
          virtio-iommu can only confine PCI endpoints"
     )]
     IommuUnavailable { arch: &'static str },
+    #[error(
+        "--mte on is not available on {arch}: only the aarch64 `virt` machine has allocation-tag \
+         storage"
+    )]
+    MteUnavailable { arch: &'static str },
+    #[error(
+        "--mte on is not available under HVF: QEMU gives no allocation-tag storage to a guest \
+         the Hypervisor framework runs; use --accel tcg"
+    )]
+    MteUnderHvf,
+    #[error(
+        "--mte on cannot be combined with --memory {memory}: QEMU disables memory hotplug \
+         (`slots=`, `maxmem=`) on a machine with allocation-tag storage"
+    )]
+    MteWithMemoryHotplug { memory: String },
+    #[error("{0}")]
+    Numa(#[from] NumaError),
     #[error("{0}")]
     Network(#[from] VmNetworkError),
     #[error("{0}")]
     AudioDev(#[from] AudioDevError),
+    #[error("{0}")]
+    Tpm(#[from] VmTpmError),
     #[error("--shared-dir-writable requires --shared-dir (or `shared_dir` in the config file)")]
     WritableShareWithoutDir,
     #[error("shared directory does not exist: {path}")]
     SharedDirMissing { path: String },
     #[error("aarch64-virt-hvf requires an aarch64 host; pass --accel tcg explicitly for TCG")]
     HvfNeedsAarch64Host,
+    #[error(
+        "config file specifies multiple accelerators ({accelerators}); Helios requires a single \
+         accelerator with no fallback chain",
+        accelerators = .accelerators.join(", ")
+    )]
+    MultipleAccelerators { accelerators: Vec<String> },
+    #[error(
+        "--guest-ram prealloc populates guest RAM with one thread per host processor, and the \
+         host's available parallelism could not be read: {source}"
+    )]
+    PreallocThreads {
+        #[source]
+        source: io::Error,
+    },
+    #[error("{0}")]
+    Prebuilt(#[from] PrebuiltError),
     #[error("{0}")]
     WorkspaceRoot(#[from] WorkspaceRootError),
 }
@@ -196,7 +324,21 @@ pub(crate) enum VmBuildError {
     #[error("{0}")]
     WorkspaceRoot(#[from] WorkspaceRootError),
     #[error("{0}")]
+    KernelImageCache(#[from] kernel_image_cache::KernelImageCacheError),
+    #[error("{0}")]
+    RootSecretScan(#[from] root_secret_scan::RootSecretScanError),
+    #[error("{0}")]
     X86ImageAudit(#[from] x86_image_audit::X86ImageAuditError),
+    #[error("failed to export host operator accounts: {0}")]
+    HostAccounts(#[from] helios_ops::AccountError),
+    #[error("failed to encode host operator accounts policy: {0}")]
+    EncodeHostAccounts(#[from] helios_inspector_protocol::auth::AuthError),
+    #[error("failed to write host operator accounts policy {path}: {source}")]
+    WriteHostAccounts {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
 }
 
 /// One build or provisioning step run as a child process.
@@ -312,6 +454,13 @@ pub(crate) enum VmRuntimeError {
         #[source]
         source: io::Error,
     },
+    #[error("failed to copy prebuilt Limine UEFI image from {from} to {to}: {source}")]
+    CopyPrebuiltUefiImage {
+        from: String,
+        to: String,
+        #[source]
+        source: io::Error,
+    },
     #[error("failed to create scratch disk image {path}: {source}")]
     CreateDataDisk {
         path: String,
@@ -321,6 +470,39 @@ pub(crate) enum VmRuntimeError {
     #[error("failed to size scratch disk image {path}: {source}")]
     SizeDataDisk {
         path: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("failed to create hibernate disk image {path}: {source}")]
+    CreateHibernateDisk {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("failed to size hibernate disk image {path}: {source}")]
+    SizeHibernateDisk {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("resume runtime directory is missing required disk image {path}")]
+    MissingResumeDisk { path: String },
+    #[error("failed to encode hibernate VM manifest {path}: {source}")]
+    EncodeHibernateManifest {
+        path: String,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("failed to write hibernate VM manifest {path}: {source}")]
+    WriteHibernateManifest {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("failed to rotate previous boot log {from} to {to}: {source}")]
+    RotateResumeLog {
+        from: String,
+        to: String,
         #[source]
         source: io::Error,
     },
@@ -351,6 +533,8 @@ pub(crate) enum VmRuntimeError {
         #[source]
         source: io::Error,
     },
+    #[error("{0}")]
+    Swtpm(#[from] SwtpmError),
     #[error("failed to start QEMU executable {path}: {source}")]
     SpawnQemu {
         path: String,
@@ -406,6 +590,11 @@ pub(crate) enum VmSessionError {
     Runtime(#[from] VmRuntimeError),
     #[error("socket path must be valid UTF-8: {path}")]
     SocketPathNotUtf8 { path: String },
+    #[error(
+        "missing inspector client identity key ({INSPECTOR_CLIENT_SECRET_FILE}); pass --identity <name|path>, set HELIOS_INSPECTOR_CLIENT_KEY, or place {INSPECTOR_CLIENT_SECRET_FILE} in one of: {}",
+        format_checked_paths(checked)
+    )]
+    MissingInspectorClientIdentity { checked: Vec<PathBuf> },
     #[error("failed to connect inspector RPC client{over}: {source}")]
     Connect {
         /// The transport the connection was attempted over, empty for the
@@ -465,7 +654,7 @@ pub(crate) enum VmSessionError {
     Screendump {
         path: String,
         #[source]
-        source: QmpError,
+        source: VncError,
     },
     #[error("failed to send statement {statement} of the input script {path}: {source}")]
     SendInput {
@@ -501,6 +690,8 @@ pub(crate) enum VmSessionError {
     #[error("{0}")]
     AotBench(#[from] AotBenchError),
     #[error("{0}")]
+    LinuxSuite(#[from] crate::linux_suite::LinuxSuiteError),
+    #[error("{0}")]
     RawProfile(#[from] RawProfileCollectError),
     #[error("{0}")]
     ProfileOutput(#[from] ProfileOutputError),
@@ -512,6 +703,34 @@ pub(crate) enum VmSessionError {
     Profiling(#[from] ProfilingStepError),
     #[error("{0}")]
     InstructionProfile(#[from] instruction_profile::InstructionProfileOutputError),
+    #[error("failed to run pre-hibernate guest command: {source}")]
+    HibernateBeforeShell {
+        #[source]
+        source: crate::programs::ProgramError,
+    },
+    #[error("pre-hibernate guest command exited with status {exit_code}")]
+    HibernateBeforeShellExited { exit_code: u32 },
+    #[error("failed to write pre-hibernate command output: {source}")]
+    HibernateBeforeShellOutput {
+        #[source]
+        source: io::Error,
+    },
+    #[error("guest refused hibernate: {error}")]
+    HibernateRefused { error: String },
+    #[error("timed out waiting {seconds}s for QEMU to power off after hibernate{detail}")]
+    HibernatePowerOffTimedOut { seconds: u64, detail: String },
+    #[error("QEMU exited abnormally ({status}) while powering off after hibernate{detail}")]
+    HibernatePowerOffFailed {
+        status: std::process::ExitStatus,
+        detail: String,
+    },
+    #[error("failed to poll QEMU exit state after hibernate: {source}")]
+    HibernatePollExit {
+        #[source]
+        source: io::Error,
+    },
+    #[error("guest panicked while hibernating (check debug-serial.log)")]
+    HibernateGuestPanicked,
 }
 
 /// One profiling RPC around a bench run, named by the step it was for.
@@ -519,12 +738,27 @@ pub(crate) enum VmSessionError {
 /// Every one of them fails the same way — the guest refused or never
 /// answered — so the step is what tells them apart in the message.
 #[derive(Debug, thiserror::Error)]
-#[error("failed to {step}: {source}")]
-pub(crate) struct ProfilingStepError {
-    /// The profiling step, spelled the way the message reads it.
-    step: &'static str,
-    #[source]
-    source: helios_inspector_protocol::RpcError,
+pub(crate) enum ProfilingStepError {
+    #[error("failed to {step}: {source}")]
+    Rpc {
+        /// The profiling step, spelled the way the message reads it.
+        step: &'static str,
+        #[source]
+        source: helios_wit_rpc::RpcError,
+    },
+    /// The guest answered a read but refused its filter as too large.
+    #[error("the guest refused the filter to {step}: {error:?}")]
+    FilterRefused {
+        step: &'static str,
+        error: system_filters::FilterError,
+    },
+    /// The guest answered a control but refused it: the session does not
+    /// hold the right to observe the machine.
+    #[error("the guest refused to {step}: {error:?}")]
+    ControlRefused {
+        step: &'static str,
+        error: system_profiling::ControlError,
+    },
 }
 
 /// Why an `aot-bench` run did not produce its measurements.
@@ -542,15 +776,18 @@ pub(crate) enum AotBenchError {
     Upload {
         path: String,
         #[source]
-        source: helios_inspector_protocol::RpcError,
+        source: inspector_fs::FsRpcError,
     },
     #[error("failed to AOT compile uploaded wasm iteration {iteration}: {source}")]
     Compile {
         iteration: u16,
         #[source]
-        source: helios_inspector_protocol::RpcError,
+        source: helios_wit_rpc::RpcError,
     },
-    #[error("remote AOT iteration {iteration} failed: {kind:?}: {detail}")]
+    #[error(
+        "remote AOT iteration {iteration} failed: {}: {detail}",
+        crate::programs::exec_error_kind_label(*kind)
+    )]
     Refused {
         iteration: u16,
         kind: system_programs::ExecErrorKind,
@@ -606,6 +843,15 @@ const DEFAULT_DATA_DISK_BYTES: u64 = 256 * 1024 * 1024;
 /// The serial the guest kernel identifies its own disk by. Nothing else
 /// on the bus carries it, so the boot image is never mistaken for it.
 const DATA_DISK_SERIAL: &str = "helios-data";
+/// The serial the guest kernel identifies its dedicated hibernate disk by.
+const HIBERNATE_DISK_SERIAL: &str = "helios-hibernate";
+/// File name of the hibernate disk image inside the runtime directory.
+const HIBERNATE_DISK_FILE: &str = "hibernate.img";
+/// Typed JSON manifest saved in the runtime directory by `vm hibernate`
+/// and loaded by `vm --resume` to reproduce the exact machine identity.
+const HIBERNATE_MANIFEST_FILE: &str = "hibernate-vm.json";
+const HIBERNATE_MANIFEST_VERSION: u32 = 1;
+const DEFAULT_HIBERNATE_POWER_OFF_TIMEOUT_SECS: u64 = 60;
 /// Where `vm --debug` puts the gdbstub. QEMU binds `tcp::1234` on every
 /// interface, and whoever reaches the stub owns the guest's registers and
 /// memory, so the default names the loopback address; a wider bind is
@@ -629,6 +875,7 @@ const SOCKET_DIR_LINK_NAME: &str = "sockets";
 const DEBUG_SOCKET_NAME: &str = "debug.sock";
 const MONITOR_SOCKET_NAME: &str = "monitor.sock";
 const QMP_SOCKET_NAME: &str = "qmp.sock";
+const VNC_SOCKET_NAME: &str = "vnc.sock";
 /// The QEMU IOThread the memory balloon's free-page hint queue runs on.
 const BALLOON_IOTHREAD_ID: &str = "balloon-io";
 /// How long the guest's reported balloon size has to hold still before a
@@ -660,11 +907,28 @@ impl VmArch {
             Self::X86_64 => &X86_64_VM_PROFILE,
         }
     }
+
+    /// The cargo arguments that rebuild the standard crates this
+    /// architecture's kernel is compiled against, or none when the
+    /// precompiled ones are used.
+    ///
+    /// The aarch64 kernel is compiled with `-Zbranch-protection=pac-ret`
+    /// (`.cargo/config.toml`), which rustc treats as a target modifier: it
+    /// refuses to link a crate built with the flag against a `core`,
+    /// `alloc` or `compiler_builtins` built without it, and the sysroot
+    /// ships only the latter. Every kernel build for the architecture
+    /// passes these, so the Justfile's `build_std_flag` is the same
+    /// argument.
+    fn build_std_arguments(self) -> &'static [&'static str] {
+        match self {
+            Self::Aarch64 => &["-Zbuild-std=core,alloc"],
+            Self::Riscv64 | Self::X86_64 => &[],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VmBootArtifactKind {
-    KernelBinary,
     LimineUefiDiskImage,
 }
 
@@ -701,7 +965,8 @@ enum VmHostShareProfile {
 }
 
 /// What the guest may do to the directory `--shared-dir` exports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 enum HostShareAccess {
     /// QEMU refuses every write the guest sends.
     ReadOnly,
@@ -793,6 +1058,26 @@ pub(crate) enum VmGpuRenderer {
     Rutabaga,
 }
 
+/// A renderer a session asked for, and what the machine around it needs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct VmRendererConfig {
+    kind: VmGpuRenderer,
+    /// The size of the host-visible aperture a mappable blob is placed
+    /// in, in QEMU's size syntax (`256M`, `4G`): the most renderer
+    /// memory the guest can map at once.
+    hostmem: String,
+}
+
+impl VmRendererConfig {
+    /// The aperture a session gets when it names a renderer and no size.
+    /// QEMU's own `hostmem` default is zero (`DEFINE_PROP_SIZE("hostmem",
+    /// …, 0)` in `hw/display/virtio-gpu.c`), which leaves no aperture at
+    /// all, so a renderer session always names one; 256M is the low end
+    /// of the range QEMU's `docs/system/devices/virtio/virtio-gpu.rst`
+    /// gives for Venus ("typically between 256M and 8G").
+    const DEFAULT_HOSTMEM: &'static str = "256M";
+}
+
 /// How a profile exposes the guest's keyboard, tablet and mouse.
 ///
 /// The three arrive together because they are one desktop's input: the
@@ -829,6 +1114,24 @@ enum VmVsockProfile {
     VhostVsockPci,
 }
 
+/// Which cargo profile the guest wasm programs in bootfs are built or fetched
+/// from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum GuestProgramsProfile {
+    Debug,
+    Release,
+}
+
+impl GuestProgramsProfile {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Release => "release",
+        }
+    }
+}
+
 /// Which transport carries the inspector RPC to the guest debugger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -847,7 +1150,8 @@ pub(crate) enum VmRpcTransport {
 /// The five are exclusive by construction rather than by a rule spread over
 /// booleans: each names one cargo profile, one `target/<triple>/` directory,
 /// and whether the image carries LLVM instrumentation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 enum KernelBuildProfile {
     /// Cargo's `dev` profile, the default.
     #[default]
@@ -981,6 +1285,10 @@ struct VmProfile {
     host_share: Option<VmHostShareProfile>,
     watchdog: Option<VmWatchdogProfile>,
     entropy: VmEntropyProfile,
+    /// Whether this machine can carry QEMU's `vmgenid` device, which
+    /// publishes the VM Generation ID through an ACPI SSDT. Only the x86
+    /// machines build that table; `virt` on aarch64 and riscv64 has none.
+    vm_generation_id: bool,
     /// The `-machine` option list that makes this machine publish ACPI
     /// tables instead of a device tree, when it can publish both.
     acpi_machine: Option<&'static str>,
@@ -997,6 +1305,10 @@ struct VmProfile {
     /// How this profile would attach a vsock device, when a session asks
     /// for the vsock RPC transport.
     vsock: VmVsockProfile,
+    /// The TPM front end this profile attaches when a session asks for a
+    /// TPM (`--tpm`); `None` where the kernel takes no measured-boot
+    /// device.
+    tpm: Option<VmTpmProfile>,
     /// Linker script fragment that places this target's LLVM
     /// instrumentation sections, for `--profile-generate` builds.
     ///
@@ -1019,6 +1331,62 @@ struct VmProfile {
     release_kernel_profile: bool,
 }
 
+impl VmProfile {
+    /// Promotes every memory-mapped virtio device in this profile onto the
+    /// PCI bus when `--iommu` is enabled.
+    ///
+    /// `virtio-iommu-pci` translates PCI endpoints only: default non-IOMMU
+    /// boots on aarch64 and riscv64 keep their existing virtio-mmio layout,
+    /// while `--iommu` moves every virtio device onto PCI with
+    /// `disable-legacy=on,iommu_platform=on`.
+    const fn for_iommu(self, iommu: bool) -> Self {
+        if !iommu {
+            return self;
+        }
+        Self {
+            network: match self.network {
+                Some(VmNetworkProfile::VirtioMmio) => Some(VmNetworkProfile::VirtioPci),
+                other => other,
+            },
+            data_disk: match self.data_disk {
+                VmDataDiskProfile::VirtioMmio => VmDataDiskProfile::VirtioPci,
+                VmDataDiskProfile::VirtioPci => VmDataDiskProfile::VirtioPci,
+            },
+            host_share: match self.host_share {
+                Some(VmHostShareProfile::Virtio9pMmio) => Some(VmHostShareProfile::Virtio9pPci),
+                other => other,
+            },
+            entropy: match self.entropy {
+                VmEntropyProfile::VirtioRngMmio => VmEntropyProfile::VirtioRngPci,
+                VmEntropyProfile::VirtioRngPci => VmEntropyProfile::VirtioRngPci,
+            },
+            balloon: match self.balloon {
+                VmBalloonProfile::VirtioBalloonMmio => VmBalloonProfile::VirtioBalloonPci,
+                VmBalloonProfile::VirtioBalloonPci => VmBalloonProfile::VirtioBalloonPci,
+            },
+            display: match self.display {
+                VmDisplayProfile::Mmio => VmDisplayProfile::Pci,
+                VmDisplayProfile::GlMmio => VmDisplayProfile::GlPci,
+                VmDisplayProfile::RutabagaMmio => VmDisplayProfile::RutabagaPci,
+                other => other,
+            },
+            input: match self.input {
+                VmInputProfile::VirtioInputMmio => VmInputProfile::VirtioInputPci,
+                VmInputProfile::VirtioInputPci => VmInputProfile::VirtioInputPci,
+            },
+            sound: match self.sound {
+                VmSoundProfile::VirtioSoundMmio => VmSoundProfile::VirtioSoundPci,
+                VmSoundProfile::VirtioSoundPci => VmSoundProfile::VirtioSoundPci,
+            },
+            vsock: match self.vsock {
+                VmVsockProfile::VhostVsockMmio => VmVsockProfile::VhostVsockPci,
+                VmVsockProfile::VhostVsockPci => VmVsockProfile::VhostVsockPci,
+            },
+            ..self
+        }
+    }
+}
+
 /// The `virt` machine as the aarch64 kernel boots it by default: EDK2
 /// installs the FDT configuration table only when it is not also
 /// publishing ACPI tables, so the device-tree description needs ACPI
@@ -1036,7 +1404,7 @@ const AARCH64_VIRT_HVF_PROFILE: VmProfile = VmProfile {
     qemu_bin: DEFAULT_AARCH64_QEMU_BIN,
     cargo_target: "aarch64-unknown-none",
     machine: AARCH64_VIRT_MACHINE,
-    kernel_artifact_name: "helios",
+    kernel_artifact_name: "helios-kernel",
     default_smp: DEFAULT_AARCH64_SMP,
     default_memory: DEFAULT_AARCH64_MEMORY,
     default_bios: None,
@@ -1050,16 +1418,15 @@ const AARCH64_VIRT_HVF_PROFILE: VmProfile = VmProfile {
     host_share: Some(VmHostShareProfile::Virtio9pMmio),
     watchdog: Some(VmWatchdogProfile::I6300Esb),
     entropy: VmEntropyProfile::VirtioRngMmio,
-    // The virtio devices of the `virt` machines are memory-mapped, and
-    // virtio-iommu translates PCI endpoints only, so there is nothing
-    // here it could confine.
+    vm_generation_id: false,
     acpi_machine: Some(AARCH64_VIRT_ACPI_MACHINE),
-    iommu: None,
+    iommu: Some(VmIommuProfile::VirtioIommuPci),
     balloon: VmBalloonProfile::VirtioBalloonMmio,
     display: VmDisplayProfile::Mmio,
     input: VmInputProfile::VirtioInputMmio,
     sound: VmSoundProfile::VirtioSoundMmio,
     vsock: VmVsockProfile::VhostVsockMmio,
+    tpm: Some(VmTpmProfile::TisMmio),
     profile_generate_linker_script: Some("aarch64/profile-generate.ld"),
     release_kernel_profile: false,
 };
@@ -1070,7 +1437,7 @@ const AARCH64_VIRT_TCG_PROFILE: VmProfile = VmProfile {
     qemu_bin: DEFAULT_AARCH64_QEMU_BIN,
     cargo_target: "aarch64-unknown-none",
     machine: AARCH64_VIRT_MACHINE,
-    kernel_artifact_name: "helios",
+    kernel_artifact_name: "helios-kernel",
     default_smp: DEFAULT_AARCH64_SMP,
     default_memory: DEFAULT_AARCH64_MEMORY,
     default_bios: None,
@@ -1084,16 +1451,15 @@ const AARCH64_VIRT_TCG_PROFILE: VmProfile = VmProfile {
     host_share: Some(VmHostShareProfile::Virtio9pMmio),
     watchdog: Some(VmWatchdogProfile::I6300Esb),
     entropy: VmEntropyProfile::VirtioRngMmio,
-    // The virtio devices of the `virt` machines are memory-mapped, and
-    // virtio-iommu translates PCI endpoints only, so there is nothing
-    // here it could confine.
+    vm_generation_id: false,
     acpi_machine: Some(AARCH64_VIRT_ACPI_MACHINE),
-    iommu: None,
+    iommu: Some(VmIommuProfile::VirtioIommuPci),
     balloon: VmBalloonProfile::VirtioBalloonMmio,
     display: VmDisplayProfile::Mmio,
     input: VmInputProfile::VirtioInputMmio,
     sound: VmSoundProfile::VirtioSoundMmio,
     vsock: VmVsockProfile::VhostVsockMmio,
+    tpm: Some(VmTpmProfile::TisMmio),
     profile_generate_linker_script: Some("aarch64/profile-generate.ld"),
     release_kernel_profile: false,
 };
@@ -1102,32 +1468,31 @@ const RISCV64_VM_PROFILE: VmProfile = VmProfile {
     arch: VmArch::Riscv64,
     qemu_bin: DEFAULT_RISCV_QEMU_BIN,
     cargo_target: "riscv64gc-unknown-none-elf",
-    machine: "virt",
-    kernel_artifact_name: "helios",
+    machine: "virt,acpi=off",
+    kernel_artifact_name: "helios-kernel",
     default_smp: DEFAULT_RISCV_SMP,
     default_memory: DEFAULT_RISCV_MEMORY,
-    default_bios: Some("default"),
+    default_bios: None,
     default_accel: &[],
     default_cpu: None,
-    boot_artifact: VmBootArtifactKind::KernelBinary,
+    boot_artifact: VmBootArtifactKind::LimineUefiDiskImage,
     console: VmConsoleProfile::SerialUnixSocket,
     network: Some(VmNetworkProfile::VirtioMmio),
-    boot_disk: None,
+    boot_disk: Some(VmBootDiskProfile::VirtioPci),
     data_disk: VmDataDiskProfile::VirtioMmio,
     host_share: Some(VmHostShareProfile::Virtio9pMmio),
     watchdog: Some(VmWatchdogProfile::I6300Esb),
     entropy: VmEntropyProfile::VirtioRngMmio,
-    // The virtio devices of the `virt` machines are memory-mapped, and
-    // virtio-iommu translates PCI endpoints only, so there is nothing
-    // here it could confine.
+    vm_generation_id: false,
     acpi_machine: None,
-    iommu: None,
+    iommu: Some(VmIommuProfile::VirtioIommuPci),
     balloon: VmBalloonProfile::VirtioBalloonMmio,
     display: VmDisplayProfile::Mmio,
     input: VmInputProfile::VirtioInputMmio,
     sound: VmSoundProfile::VirtioSoundMmio,
     vsock: VmVsockProfile::VhostVsockMmio,
-    profile_generate_linker_script: Some("riscv/profile-generate.x"),
+    tpm: Some(VmTpmProfile::TisMmio),
+    profile_generate_linker_script: Some("riscv/profile-generate.ld"),
     release_kernel_profile: false,
 };
 
@@ -1136,7 +1501,7 @@ const X86_64_VM_PROFILE: VmProfile = VmProfile {
     qemu_bin: DEFAULT_X86_QEMU_BIN,
     cargo_target: "x86_64-unknown-none",
     machine: "q35",
-    kernel_artifact_name: "helios",
+    kernel_artifact_name: "helios-kernel",
     default_smp: DEFAULT_X86_SMP,
     default_memory: DEFAULT_X86_MEMORY,
     default_bios: None,
@@ -1150,6 +1515,7 @@ const X86_64_VM_PROFILE: VmProfile = VmProfile {
     host_share: Some(VmHostShareProfile::Virtio9pPci),
     watchdog: Some(VmWatchdogProfile::I6300Esb),
     entropy: VmEntropyProfile::VirtioRngPci,
+    vm_generation_id: true,
     acpi_machine: None,
     iommu: Some(VmIommuProfile::VirtioIommuPci),
     balloon: VmBalloonProfile::VirtioBalloonPci,
@@ -1157,6 +1523,7 @@ const X86_64_VM_PROFILE: VmProfile = VmProfile {
     input: VmInputProfile::VirtioInputPci,
     sound: VmSoundProfile::VirtioSoundPci,
     vsock: VmVsockProfile::VhostVsockPci,
+    tpm: Some(VmTpmProfile::Crb),
     profile_generate_linker_script: None,
     // The one architecture performance is measured on, and the one
     // release.yml collects and publishes a profile for.
@@ -1190,7 +1557,8 @@ pub(crate) enum VirtioCompletionOrder {
 
 /// Whether the machine's virtio-PCI devices sit behind its
 /// virtio-iommu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) enum VirtioPlatformAccess {
     /// The device issues physical addresses.
     #[default]
@@ -1203,7 +1571,7 @@ pub(crate) enum VirtioPlatformAccess {
 /// The behaviour every virtio device the inspector creates is asked for:
 /// its virtqueue layout, and whether its DMA goes through the machine's
 /// translation unit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub(crate) struct VirtioDeviceProfile {
     ring: VirtioRingLayout,
     completion: VirtioCompletionOrder,
@@ -1247,6 +1615,120 @@ enum VmIommuProfile {
     VirtioIommuPci,
 }
 
+/// How the host backs the guest's RAM — `--guest-ram`.
+///
+/// QEMU maps guest RAM lazily, so the guest's first store to each page
+/// takes a host page fault, and only a guest booted that way pays it.
+/// The Fedora baseline the benchmarks compare against boots with its RAM
+/// preallocated (`guest_ram_backend` in
+/// `tools/wasi-apps/fedora_qemu_baseline.py`), and a comparison between a
+/// guest that faults its memory in and one that does not measures the
+/// host's fault path as much as either kernel (#491).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum VmGuestRam {
+    /// QEMU's own default: anonymous memory mapped on first touch.
+    #[default]
+    Lazy,
+    /// A `memory-backend-ram` populated before the first guest
+    /// instruction, wired as the machine's memory backend.
+    Prealloc,
+}
+
+/// Whether the aarch64 `virt` machine is given Arm allocation-tag
+/// storage (`-machine …,mte=on`).
+///
+/// QEMU provides tag storage under TCG, refuses it under HVF, and under
+/// KVM only on a host whose KVM supports it, so a session that does not
+/// say resolves to on for TCG and off for the native accelerators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum VmMte {
+    On,
+    Off,
+}
+
+/// The `-object` id of the guest RAM backend, which the machine
+/// names as its memory backend. It is the id the Fedora baseline gives
+/// its own (`GUEST_RAM_ID` in `tools/wasi-apps/fedora_qemu_baseline.py`),
+/// so the two guests' backends render alike.
+const GUEST_RAM_ID: &str = "guest-ram";
+
+/// The guest RAM backing a session boots with, resolved against the
+/// host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "backing", rename_all = "kebab-case")]
+pub(crate) enum ResolvedGuestRam {
+    Lazy,
+    Prealloc {
+        /// The threads QEMU populates the range with: one per host
+        /// processor this process may run on, the rule the Fedora
+        /// baseline applies with `os.cpu_count()`.
+        prealloc_threads: NonZeroUsize,
+    },
+}
+
+impl ResolvedGuestRam {
+    fn resolve(guest_ram: VmGuestRam) -> Result<Self, VmConfigError> {
+        match guest_ram {
+            VmGuestRam::Lazy => Ok(Self::Lazy),
+            VmGuestRam::Prealloc => std::thread::available_parallelism()
+                .map(|prealloc_threads| Self::Prealloc { prealloc_threads })
+                .map_err(|source| VmConfigError::PreallocThreads { source }),
+        }
+    }
+}
+
+/// What a session's guest RAM is made of: the kind of `-object` and how
+/// it is populated. One backend carries it on an ordinary machine, and
+/// each node's backend on a NUMA machine.
+///
+/// A renderer session's RAM is a shared memfd: a guest blob reaches the
+/// host as a dmabuf QEMU builds out of the RAM block's file descriptor
+/// (`virtio_gpu_create_udmabuf` in `hw/display/virtio-gpu-udmabuf.c`,
+/// which gives up on a block with none), and a blob scanout of one needs
+/// that dmabuf. `--guest-ram prealloc` populates the backend before the
+/// first guest instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GuestRamBacking {
+    shared_memfd: bool,
+    guest_ram: ResolvedGuestRam,
+}
+
+impl GuestRamBacking {
+    fn of(command: &ResolvedVmCommand) -> Self {
+        Self {
+            shared_memfd: command.renderer.is_some(),
+            guest_ram: command.guest_ram,
+        }
+    }
+
+    /// Whether this is what QEMU gives a machine that names no backend:
+    /// anonymous memory, mapped lazily.
+    fn is_qemu_default(self) -> bool {
+        !self.shared_memfd && self.guest_ram == ResolvedGuestRam::Lazy
+    }
+
+    /// The `-object` named `id` that backs `size` of guest RAM this way.
+    fn backend(self, id: impl std::fmt::Display, size: impl std::fmt::Display) -> QemuOptions {
+        let mut backend = QemuOptions::new(if self.shared_memfd {
+            "memory-backend-memfd"
+        } else {
+            "memory-backend-ram"
+        });
+        backend.set("id", id).set("size", size);
+        if self.shared_memfd {
+            backend.set("share", "on");
+        }
+        if let ResolvedGuestRam::Prealloc { prealloc_threads } = self.guest_ram {
+            backend
+                .set("prealloc", "on")
+                .set("prealloc-threads", prealloc_threads);
+        }
+        backend
+    }
+}
+
 /// The host display backend QEMU opens for the session.
 ///
 /// `none` is the default and what every existing lane boots: the
@@ -1287,6 +1769,28 @@ impl VmDisplayBackend {
             Self::EglHeadless => "egl-headless",
         }
     }
+
+    /// The host window backend `--gui` opens when `--display` is omitted.
+    fn native_for_host(host_os: &str) -> Self {
+        match host_os {
+            "macos" => Self::Cocoa,
+            _ => Self::Gtk,
+        }
+    }
+}
+
+/// Resolves the QEMU `-display` backend from `--gui` and `--display`.
+fn resolve_display_backend(
+    gui: bool,
+    explicit: Option<VmDisplayBackend>,
+    host_os: &str,
+) -> Result<VmDisplayBackend, VmConfigError> {
+    match (gui, explicit) {
+        (true, Some(VmDisplayBackend::None)) => Err(VmConfigError::GuiWithDisplayNone),
+        (true, Some(backend)) => Ok(backend),
+        (true, None) => Ok(VmDisplayBackend::native_for_host(host_os)),
+        (false, explicit) => Ok(explicit.unwrap_or_default()),
+    }
 }
 
 /// The host audio backend the guest's sound device plays into.
@@ -1296,7 +1800,8 @@ impl VmDisplayBackend {
 /// file and needs no host audio at all, so it is the sink a headless
 /// runner records with; anything else names a backend of the host's own
 /// and is QEMU's to refuse.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
 pub(crate) enum VmAudioDev {
     #[default]
     None,
@@ -1397,7 +1902,15 @@ pub(crate) struct VmConfigFile {
     #[serde(default)]
     pub(crate) smp: Option<u16>,
     #[serde(default)]
+    pub(crate) max_processors: Option<u16>,
+    #[serde(default)]
     pub(crate) memory: Option<String>,
+    #[serde(default)]
+    pub(crate) numa_nodes: Option<u16>,
+    #[serde(default)]
+    pub(crate) numa_distance: Option<u8>,
+    #[serde(default)]
+    pub(crate) guest_ram: Option<VmGuestRam>,
     #[serde(default)]
     pub(crate) bios: Option<String>,
     #[serde(default)]
@@ -1431,6 +1944,8 @@ pub(crate) struct VmConfigFile {
     #[serde(default)]
     pub(crate) boot_programs: Vec<String>,
     #[serde(default)]
+    pub(crate) guest_programs_profile: Option<GuestProgramsProfile>,
+    #[serde(default)]
     pub(crate) no_compiler_plugin: Option<bool>,
     #[serde(default)]
     pub(crate) runtime_dir: Option<PathBuf>,
@@ -1438,6 +1953,8 @@ pub(crate) struct VmConfigFile {
     pub(crate) keep_runtime_dir: Option<bool>,
     #[serde(default)]
     pub(crate) data_disk_size: Option<u64>,
+    #[serde(default)]
+    pub(crate) hibernate_disk_size: Option<u64>,
     /// `--disk` entries, in the same `<image>,serial=<name>[,readonly]`
     /// form; the command line's are attached after these.
     #[serde(default)]
@@ -1447,17 +1964,33 @@ pub(crate) struct VmConfigFile {
     #[serde(default)]
     pub(crate) iommu: Option<bool>,
     #[serde(default)]
+    pub(crate) mte: Option<VmMte>,
+    #[serde(default)]
     pub(crate) virtio_packed: Option<bool>,
     #[serde(default)]
     pub(crate) virtio_in_order: Option<bool>,
     #[serde(default)]
     pub(crate) desktop: Option<bool>,
     #[serde(default)]
+    pub(crate) gui: Option<bool>,
+    #[serde(default)]
+    pub(crate) accounts_policy: Option<PathBuf>,
+    #[serde(default)]
+    pub(crate) no_host_accounts: Option<bool>,
+    #[serde(default)]
+    pub(crate) console_shell: Option<bool>,
+    #[serde(default)]
     pub(crate) display: Option<VmDisplayBackend>,
     #[serde(default)]
     pub(crate) renderer: Option<VmGpuRenderer>,
     #[serde(default)]
+    pub(crate) renderer_hostmem: Option<String>,
+    #[serde(default)]
     pub(crate) audiodev: Option<String>,
+    #[serde(default)]
+    pub(crate) tpm: Option<VmTpmBackend>,
+    #[serde(default)]
+    pub(crate) tpm_state: Option<PathBuf>,
     #[serde(default)]
     pub(crate) network: VmNetworkFile,
 }
@@ -1526,6 +2059,15 @@ pub(crate) struct VmCommand {
     #[arg(long)]
     bootfs: Option<PathBuf>,
 
+    /// Sign the boot payload with the Ed25519 secret in this file, and
+    /// embed its public half in the kernel, instead of the key a
+    /// development build generates in its own build directory. A
+    /// release names the key its workflow installed, and CI's boots name
+    /// its signing key through the environment; the file is read in
+    /// place and never copied into the build directory.
+    #[arg(long, value_name = "PATH", env = "HELIOS_ROOT_SECRET_KEY")]
+    root_secret_key: Option<PathBuf>,
+
     #[arg(long)]
     socket: Option<PathBuf>,
 
@@ -1540,29 +2082,94 @@ pub(crate) struct VmCommand {
     #[arg(long, default_value_t = false)]
     no_build: bool,
 
+    /// Reuse a prebuilt CI artifact instead of compiling locally (`image`,
+    /// `kernel`, or `userspace`). Defaults to `image` when given without a
+    /// tier name.
+    #[arg(
+        long,
+        value_enum,
+        num_args = 0..=1,
+        default_missing_value = "image",
+        value_name = "TIER"
+    )]
+    prebuilt: Option<VmPrebuiltMode>,
+
+    /// Fetch the `--prebuilt` artifact from this specific GitHub Actions run ID.
+    #[arg(
+        long,
+        value_name = "RUN_ID",
+        requires = "prebuilt",
+        conflicts_with_all = ["prebuilt_ref", "prebuilt_dir"]
+    )]
+    prebuilt_run: Option<u64>,
+
+    /// Fetch the `--prebuilt` artifact from the latest green CI run matching
+    /// this commit SHA or branch name.
+    #[arg(
+        long,
+        value_name = "REF",
+        requires = "prebuilt",
+        conflicts_with_all = ["prebuilt_run", "prebuilt_dir"]
+    )]
+    prebuilt_ref: Option<String>,
+
+    /// Load the `--prebuilt` artifact from this local directory (no network
+    /// fetch). Must contain the artifact's `manifest.json`.
+    #[arg(
+        long,
+        value_name = "DIR",
+        requires = "prebuilt",
+        conflicts_with_all = ["prebuilt_run", "prebuilt_ref"]
+    )]
+    prebuilt_dir: Option<PathBuf>,
+
     #[arg(long)]
     smp: Option<u16>,
+
+    /// Processors QEMU can bring online beyond `--smp` (`-smp N,maxcpus=M`).
+    #[arg(long)]
+    max_processors: Option<u16>,
 
     #[arg(long)]
     memory: Option<String>,
 
+    /// Present a NUMA machine of this many symmetric nodes: `--smp` and
+    /// `--memory` are split evenly across them, one socket per node, so
+    /// the count must divide both. QEMU then publishes the node layout in
+    /// the guest's devicetree or ACPI tables.
+    #[arg(long, value_name = "N")]
+    numa_nodes: Option<u16>,
+
+    /// The distance between every two different NUMA nodes (11 to 254;
+    /// a node is 10 from itself), published as the SLIT or the
+    /// devicetree distance map. Requires `--numa-nodes` of at least 2.
+    #[arg(long, value_name = "D")]
+    numa_distance: Option<u8>,
+
+    /// How the host backs guest RAM: `lazy`, QEMU's default, faults
+    /// each page in on the guest's first store to it; `prealloc` makes
+    /// it a `memory-backend-ram` populated before the guest runs, the
+    /// backing the Fedora benchmark baseline boots with.
+    #[arg(long, value_enum)]
+    guest_ram: Option<VmGuestRam>,
+
     #[arg(long)]
     bios: Option<String>,
 
-    #[arg(long, default_value_t = DEFAULT_BAUD)]
-    baud: u32,
+    #[arg(long)]
+    baud: Option<u32>,
 
     /// QEMU CPU model override.
     #[arg(long)]
     cpu: Option<String>,
 
-    /// QEMU accelerator option. Repeat to pass multiple `-accel` entries.
+    /// QEMU accelerator option.
     ///
     /// Left unset, the profile's native accelerator is required and the
     /// run fails naming the check that refused it; emulation is never a
     /// fallback, so pass `--accel tcg` to ask for it on purpose.
     #[arg(long)]
-    accel: Vec<String>,
+    accel: Option<String>,
 
     /// Host directory exported to the guest over 9p, read-only unless
     /// `--shared-dir-writable` is given.
@@ -1577,6 +2184,19 @@ pub(crate) struct VmCommand {
     /// Size in bytes of the scratch disk every profile attaches.
     #[arg(long)]
     data_disk_size: Option<u64>,
+
+    /// Size of the dedicated hibernate disk (`hibernate.img`, serial `helios-hibernate`),
+    /// in bytes or QEMU size syntax (`256M`, `1G`).
+    #[arg(long, value_name = "SIZE", value_parser = qmp::parse_size)]
+    hibernate_disk_size: Option<u64>,
+
+    /// Resume a previously hibernated guest from its retained runtime directory.
+    ///
+    /// Loads `hibernate-vm.json` from `DIR`, reuses `data.img`, `hibernate.img`,
+    /// firmware NVRAM, and TPM state in place, verifies the guest resumes rather
+    /// than cold-booting, and then runs the requested session command.
+    #[arg(long, value_name = "DIR")]
+    resume: Option<PathBuf>,
 
     /// Attach a raw disk image the guest can mount, found by its serial:
     /// `<image>,serial=<name>[,readonly]`. Repeat for more disks.
@@ -1627,13 +2247,49 @@ pub(crate) struct VmCommand {
     #[arg(long = "enable-target", value_name = "TARGET")]
     enable_targets: Vec<String>,
 
+    /// SIGKILL QEMU once `FILE` holds `COUNT` complete lines.
+    ///
+    /// `FILE` is a file the guest appends a line to after each unit of
+    /// work it finished, normally on a writable `--shared-dir`. The guest
+    /// is ended with no shutdown, so what its disks hold is what a crash
+    /// at that point leaves; the session then fails with the lost
+    /// connection.
+    #[arg(long, value_name = "FILE:COUNT")]
+    kill_after_lines: Option<KillAfterLines>,
+
+    /// Extra Cargo feature for the kernel image. Repeat to select several.
+    #[arg(long = "kernel-feature")]
+    kernel_features: Vec<String>,
+
     /// Restrict bootfs program prebuilds to a named program. Repeat for multiple programs.
     #[arg(long = "boot-program")]
     boot_programs: Vec<String>,
 
+    /// Override the cargo profile (`debug` or `release`) used to build or load
+    /// guest wasm programs for bootfs, independent of the kernel profile.
+    #[arg(long, value_enum)]
+    guest_programs_profile: Option<GuestProgramsProfile>,
+
     /// Omit the compiler kernel plugin from bootfs.
     #[arg(long, default_value_t = false)]
     no_compiler_plugin: bool,
+
+    /// The directory whose files the boot image carries beside the
+    /// programs (such as `init.txt` and guest scripts). Defaults to
+    /// `programs/init/bootfs`; a relative path is relative to the
+    /// repository root.
+    #[arg(long, value_name = "DIR")]
+    bootfs_root: Option<PathBuf>,
+
+    /// Prebuilt `wasm32-wasip3` root `init` (`component-manager`) wasm
+    /// module to package into bootfs instead of the default `helios_init.wasm`.
+    #[arg(long, value_name = "PATH", conflicts_with = "components")]
+    init_wasm: Option<PathBuf>,
+
+    /// Compile `programs/init` against this `component.toml` directory tree
+    /// instead of the default `components/` topology.
+    #[arg(long, value_name = "DIR", conflicts_with = "init_wasm")]
+    components: Option<PathBuf>,
 
     /// Directory for VM sockets, logs, and generated boot artifacts.
     #[arg(long)]
@@ -1653,6 +2309,19 @@ pub(crate) struct VmCommand {
     /// reaches the memory the kernel maps into its domain.
     #[arg(long, default_value_t = false)]
     iommu: bool,
+
+    /// Give the aarch64 `virt` machine allocation-tag storage
+    /// (`-machine …,mte=on`), which Arm memory tagging needs.
+    ///
+    /// Left unset, it is on for aarch64 under `--accel tcg` and off under
+    /// `hvf` and `kvm`. `on` is refused under `hvf`, which QEMU does not
+    /// give tag storage, for any other architecture, and with a
+    /// `--memory` that carries `slots=` or `maxmem=`, since QEMU
+    /// disables memory hotplug with tag storage. Under `kvm` QEMU itself
+    /// refuses a host without KVM MTE support.
+    #[arg(long, value_enum)]
+    mte: Option<VmMte>,
+
     /// Transport carrying the inspector RPC to the guest debugger.
     ///
     /// `vsock` needs a host that can provide a vsock device; the session
@@ -1675,11 +2344,41 @@ pub(crate) struct VmCommand {
     /// Attach the desktop devices: a virtio-GPU and the keyboard,
     /// tablet and mouse an input script drives.
     ///
-    /// The scanout is read through QMP by the `screendump` action, so
+    /// The scanout is read over VNC by the `screendump` action, so
     /// this is worth asking for with `--display none` as well as with a
     /// host window.
     #[arg(long, default_value_t = false)]
     desktop: bool,
+
+    /// Open an interactive on-screen QEMU window for the guest desktop.
+    ///
+    /// Implies `--desktop`, selects the host's native window backend
+    /// (`cocoa` on macOS, `gtk` on Linux) unless `--display` names
+    /// another (refusing `--display none`), and keeps the VM running
+    /// until the window is closed or `Ctrl-C` is pressed when no
+    /// session subcommand is given.
+    #[arg(long, default_value_t = false)]
+    pub(crate) gui: bool,
+
+    /// Pre-encoded postcard `AccountPolicy` staged into bootfs at
+    /// `/etc/helios/accounts.postcard` for VT2 login and remote account auth.
+    #[arg(
+        long,
+        value_name = "PATH",
+        env = "HELIOS_ACCOUNTS_POLICY",
+        conflicts_with = "no_host_accounts"
+    )]
+    pub(crate) accounts_policy: Option<PathBuf>,
+
+    /// Skip automatically exporting host operator accounts enrolled via
+    /// `helios account create` into `/etc/helios/accounts.postcard`.
+    #[arg(long, default_value_t = false)]
+    pub(crate) no_host_accounts: bool,
+
+    /// Stage `/etc/helios/console-shell` so VT2 boots directly into an
+    /// unauthenticated `/bin/nu` shell (for CI desktop smoke tests).
+    #[arg(long, default_value_t = false)]
+    pub(crate) console_shell: bool,
 
     /// Host display backend QEMU opens for the guest's scanout.
     ///
@@ -1700,12 +2399,34 @@ pub(crate) struct VmCommand {
     #[arg(long, value_enum)]
     renderer: Option<VmGpuRenderer>,
 
+    /// The size of the renderer's host-visible aperture, the device's
+    /// `hostmem`, in QEMU's size syntax (`256M`, `4G`); 256M when a
+    /// renderer is named without one.
+    ///
+    /// A renderer session's guest RAM is also a shared memfd backend of
+    /// `--memory` bytes, which Venus needs to import guest-memory blobs;
+    /// memfd is a Linux host facility.
+    #[arg(long, value_name = "SIZE", requires = "renderer")]
+    renderer_hostmem: Option<String>,
+
     /// Host audio backend the guest's sound device plays into:
     /// `none`, `wav:<path>`, or a backend of this host's own.
     ///
     /// Anything but `none` attaches a virtio-sound device to the guest.
     #[arg(long, value_name = "BACKEND")]
     audiodev: Option<String>,
+
+    /// Give the guest a TPM 2.0 for measured boot, emulated on the host:
+    /// `swtpm` behind QEMU's `tpm-crb` on x86-64 and `tpm-tis-device` on
+    /// aarch64 and riscv64.
+    #[arg(long, value_enum, value_name = "BACKEND")]
+    tpm: Option<VmTpmBackend>,
+
+    /// Directory the TPM keeps its non-volatile state in, created when
+    /// missing and never removed, so what the guest sealed survives the
+    /// next boot. Without it the state lives in the runtime directory.
+    #[arg(long, value_name = "DIR")]
+    tpm_state: Option<PathBuf>,
 
     #[command(flatten)]
     network: VmNetworkArgs,
@@ -1716,14 +2437,45 @@ pub(crate) struct VmCommand {
 
 #[derive(Debug, Subcommand)]
 enum VmSessionCommand {
+    /// Start the interactive host Nushell REPL (with live <Tab> completion), `-c`, or `<script.nu>`.
+    #[command(visible_alias = "repl")]
+    Nu(crate::ops_cli::NuCommand),
+    /// Run the symmetric Python entrypoint against this VM.
+    Python(crate::ops_cli::PythonCommand),
+    /// Inspect and control configured components (`ls`, `status`, `start`, `stop`, `restart`, `mount-dynamic`, `unmount-dynamic`).
+    #[command(subcommand)]
+    Component(crate::ops_cli::ComponentCommand),
+    /// Manage pulled OCI images in the remote guest store (`pull`, `ls`, `inspect`, `rm`).
+    #[command(subcommand)]
+    Oci(crate::ops_cli::OciCommand),
+    /// Manage Linux containers on the remote guest (`create`, `ls`, `exec`, `spawn`, `rm`).
+    #[command(subcommand)]
+    Container(crate::ops_cli::ContainerCommand),
+    /// Query `/kernel/*` and component inspect state (`--watch`, `--diff`).
+    Inspect(crate::ops_cli::InspectCommand),
+    /// List running instances / components (`--tree`).
+    Ps(crate::ops_cli::PsCommand),
+    /// Stop a live instance by ID or name.
+    Kill(crate::ops_cli::KillCommand),
+    /// Fetch or stream (`--follow`) guest tracing events.
+    Trace(crate::ops_cli::TraceCommand),
+    /// Execute a remote program to completion.
+    Exec(crate::ops_cli::ExecCommand),
+    /// Spawn or execute a remote program with streaming stdio.
+    Spawn(crate::ops_cli::SpawnCommand),
+    /// Collect a `.tar.zst` diagnostic bundle.
+    Bundle(crate::ops_cli::BundleCommand),
+    /// Export inspect metrics to Prometheus and/or OTLP/HTTP via `zenwave`.
+    Bridge(crate::ops_cli::BridgeCommand),
     Shell(crate::ShellCommand),
     Tracing(crate::TracingCommand),
     Stats,
     /// List the live program instances, and optionally stop one.
     Instances(crate::InstancesCommand),
-    Repl,
     AotBench(AotBenchCommand),
     WorkloadBench(WorkloadBenchCommand),
+    /// Trigger a guest hibernate and wait for QEMU to power off cleanly.
+    Hibernate(HibernateCommand),
     /// Move the guest's memory balloon and watch the guest follow.
     Balloon(BalloonCommand),
     /// Write the guest's current scanout to a PNG.
@@ -1743,6 +2495,12 @@ enum VmSessionCommand {
     /// Only an instrumented kernel (`--profile-generate`) carries one; any
     /// other says so rather than handing back an empty profile.
     Profile(ProfileCommand),
+    /// Run Linux conformance-suite cases, each in its own guest process
+    /// under a bound, and record how each ended.
+    ///
+    /// Boot it with `--kernel-feature linux` and the binaries exported
+    /// through `--shared-dir`; `tools/gvisor-syscalls` drives it in CI.
+    LinuxSuite(crate::linux_suite::LinuxSuiteCommand),
     /// Print the guest kernel artifact this checkout would boot, and
     /// stop there.
     ///
@@ -1754,10 +2512,55 @@ enum VmSessionCommand {
     /// refuse two checkouts whose guest images turn out to be the same
     /// build, which the comparison between them could say nothing about.
     KernelPath,
+    /// Print the signed `helios-bootfs` payload this checkout would boot
+    /// with that kernel, and stop there.
+    ///
+    /// The payload is the one `kernel-prebuild` wrote for the same
+    /// build, resolved as a boot resolves it: `--bootfs` or the config
+    /// file's `bootfs` if named, else the build's prebuild directory. A
+    /// release uses it to attach the payload its kernel trusts.
+    BootfsPath,
+    /// Capture what every vCPU of a running guest is doing, and stop
+    /// there.
+    ///
+    /// The guest is the one whose session keeps `--runtime-dir`: the
+    /// capture speaks to QEMU over that session's QMP socket (or the
+    /// `unix:` endpoint `--qmp` names), appends the register file, each
+    /// local APIC and each vCPU's stacks to `vcpu-state.log` there, and
+    /// names on stderr the kernel function each vCPU is executing and
+    /// the return addresses on its stacks, against the kernel this
+    /// checkout's build spec resolves. It is what a session does for
+    /// itself when one of its own guest steps times out, offered to a
+    /// check whose wait on the guest is its own.
+    VcpuState(VcpuStateCommand),
     /// Provision the privileged host state a network backend needs.
     NetSetup(NetSetupCommand),
     /// Remove the host state `net-setup` provisioned.
     NetTeardown(NetTeardownCommand),
+}
+
+/// Triggers a guest hibernate (`helios:system/snapshot.hibernate`), optionally
+/// running a guest shell command beforehand to establish live RAM state, and
+/// waits for QEMU to power off cleanly.
+#[derive(Debug, Clone, ClapArgs)]
+pub(crate) struct HibernateCommand {
+    /// Guest shell binary used to run `--before-command` prior to hibernating.
+    #[arg(
+        long = "before-shell",
+        value_name = "PATH",
+        default_value = "/bin/dash"
+    )]
+    before_shell: String,
+
+    /// Optional command run inside the guest via `--before-shell -c`
+    /// immediately before invoking the `hibernate` RPC.
+    #[arg(short = 'c', long = "before-command", value_name = "COMMAND")]
+    before_command: Option<String>,
+
+    /// Maximum seconds to wait for QEMU to power off cleanly after sending
+    /// the `hibernate` RPC.
+    #[arg(long, default_value_t = DEFAULT_HIBERNATE_POWER_OFF_TIMEOUT_SECS)]
+    power_off_timeout_seconds: u64,
 }
 
 /// Drives the QMP `balloon` command against the running guest.
@@ -1781,6 +2584,16 @@ pub(crate) struct BalloonCommand {
     /// How long to hold each target before moving to the next one.
     #[arg(long, default_value_t = 0)]
     hold_seconds: u64,
+}
+
+/// Captures every vCPU of a running guest through its session's QMP
+/// socket; see [`VmSessionCommand::VcpuState`].
+#[derive(Debug, Clone, ClapArgs)]
+pub(crate) struct VcpuStateCommand {
+    /// What the capture is taken after, such as the wait that expired.
+    /// It heads the capture in `vcpu-state.log`.
+    #[arg(long, value_name = "TEXT")]
+    after: String,
 }
 
 /// Captures the machine's scanout through QMP.
@@ -1956,6 +2769,10 @@ struct AotBenchCommand {
     #[arg(long, default_value_t = 1)]
     iterations: u16,
 
+    /// Deadline for each guest RPC step, including upload and profile collection.
+    #[arg(long, default_value_t = DEFAULT_WORKLOAD_TIMEOUT_SECONDS)]
+    timeout_seconds: u32,
+
     /// Ask the guest compiler plugin to emit Wasmtime/Cranelift timing diagnostics.
     #[arg(long, default_value_t = false)]
     compiler_timing: bool,
@@ -1997,19 +2814,31 @@ struct ResolvedVmCommand {
     qemu_bin: PathBuf,
     kernel: PathBuf,
     bootfs: PathBuf,
+    /// Prebuilt Limine UEFI disk image from `--prebuilt image`, reused directly
+    /// (copied into `runtime_dir`) so Limine does not need to be invoked.
+    uefi_image: Option<PathBuf>,
     socket: Option<PathBuf>,
     serial_stdio: bool,
     serial_pty: bool,
     no_build: bool,
     smp: u16,
+    max_processors: Option<u16>,
     memory: String,
+    /// The NUMA machine `--numa-nodes` asked for, when it did.
+    numa: Option<NumaMachine>,
+    guest_ram: ResolvedGuestRam,
     bios: Option<String>,
     baud: u32,
     cpu: Option<String>,
-    accel: Vec<String>,
+    accel: Option<String>,
     shared_dir: Option<PathBuf>,
     shared_dir_access: HostShareAccess,
     data_disk_bytes: u64,
+    /// Size of the dedicated `helios-hibernate` disk (`hibernate.img`), when
+    /// attached.
+    hibernate_disk_bytes: Option<u64>,
+    /// Whether this boot is resuming an earlier hibernated VM (`--resume`).
+    resume: bool,
     /// `--disk` images, their paths canonical, in attach order.
     disks: Vec<VmDiskSpec>,
     gdb: Option<String>,
@@ -2022,14 +2851,20 @@ struct ResolvedVmCommand {
     qemu_trace_log: Option<PathBuf>,
     qemu_arg: Vec<String>,
     enable_targets: Vec<String>,
+    kill_after_lines: Option<KillAfterLines>,
     runtime_dir: Option<PathBuf>,
     keep_runtime_dir: bool,
     acpi: bool,
     iommu: bool,
+    /// Whether `-machine` carries `mte=on`, resolved from `--mte`, the
+    /// architecture and the accelerator.
+    mte: bool,
     desktop: bool,
+    gui: bool,
     display: VmDisplayBackend,
-    renderer: Option<VmGpuRenderer>,
+    renderer: Option<VmRendererConfig>,
     audiodev: VmAudioDev,
+    tpm: Option<VmTpm>,
     virtio_devices: VirtioDeviceProfile,
     rpc_transport: VmRpcTransport,
     vsock_cid: u32,
@@ -2045,12 +2880,14 @@ struct ResolvedVmCommand {
 #[derive(Debug, Clone)]
 enum ResolvedVmSessionCommand {
     Session(SessionCommand),
+    Hibernate(HibernateCommand),
     AotBench(AotBenchCommand),
     WorkloadBench(WorkloadBenchCommand),
     Balloon(BalloonCommand),
     Screendump(ScreendumpCommand),
     Input(InputCommand),
     Profile(ProfileCommand),
+    LinuxSuite(crate::linux_suite::LinuxSuiteCommand),
 }
 
 impl ResolvedVmSessionCommand {
@@ -2065,9 +2902,12 @@ impl ResolvedVmSessionCommand {
             Self::Balloon(_) => Some("balloon"),
             Self::Screendump(_) => Some("screendump"),
             Self::Input(_) => Some("input"),
-            Self::Session(_) | Self::AotBench(_) | Self::WorkloadBench(_) | Self::Profile(_) => {
-                None
-            }
+            Self::Session(_)
+            | Self::Hibernate(_)
+            | Self::AotBench(_)
+            | Self::WorkloadBench(_)
+            | Self::Profile(_)
+            | Self::LinuxSuite(_) => None,
         }
     }
 
@@ -2078,11 +2918,18 @@ impl ResolvedVmSessionCommand {
     /// it before QEMU is torn down (`vcpu_state`), and every lane has to
     /// be able to leave that capture behind.
     fn needs_qmp(&self) -> bool {
-        self.qmp_action().is_some() || matches!(self, Self::AotBench(_) | Self::WorkloadBench(_))
+        self.qmp_action().is_some()
+            || matches!(
+                self,
+                Self::AotBench(_) | Self::WorkloadBench(_) | Self::LinuxSuite(_)
+            )
     }
 }
 
-pub(crate) fn run(mut command: VmCommand) -> Result<(), VmError> {
+pub(crate) fn run(
+    mut command: VmCommand,
+    ops: crate::ops_cli::GlobalOpsFlags,
+) -> Result<(), VmError> {
     // The privileged network helpers provision the host, they do not boot
     // a guest, so they are dispatched before any build or QEMU work.
     match command.command.take() {
@@ -2114,6 +2961,52 @@ pub(crate) fn run(mut command: VmCommand) -> Result<(), VmError> {
             println!("{}", kernel.display());
             return Ok(());
         }
+        Some(VmSessionCommand::BootfsPath) => {
+            let file = load_config_file(command.config.as_deref())?;
+            let build = resolve_build(&command, &file, None)?;
+            let bootfs = resolve_bootfs_path(command.bootfs, file.bootfs, &build)
+                .map_err(VmConfigError::from)?;
+            println!("{}", bootfs.display());
+            return Ok(());
+        }
+        // Speaks to a guest another session booted, so it boots nothing
+        // and needs no accelerator.
+        Some(VmSessionCommand::VcpuState(capture)) => {
+            let file = load_config_file(command.config.as_deref())?;
+            let build = resolve_build(&command, &file, None)?;
+            let kernel = resolve_kernel_path(command.kernel, file.kernel, &build)
+                .map_err(VmConfigError::from)?;
+            let runtime_dir = command
+                .runtime_dir
+                .or(file.runtime_dir)
+                .ok_or(VcpuStateCommandError::NoRuntimeDir)?;
+            let qmp_socket = match command.qmp.or(file.qmp) {
+                Some(endpoint) => unix_socket_of(&endpoint)
+                    .ok_or(VcpuStateCommandError::QmpNotUnix { endpoint })?,
+                // The link, resolved: the path through it can be longer
+                // than a socket address holds.
+                None => fs::read_link(runtime_dir.join(SOCKET_DIR_LINK_NAME))
+                    .map_err(|source| VcpuStateCommandError::NoSocketDir {
+                        runtime_dir: runtime_dir.display().to_string(),
+                        source,
+                    })?
+                    .join(QMP_SOCKET_NAME),
+            };
+            let debug_serial_log = command
+                .debug_serial_log
+                .or(file.debug_serial_log)
+                .unwrap_or_else(|| runtime_dir.join(DEBUG_SERIAL_LOG_NAME));
+            VcpuStateCapture::new(
+                build.profile.arch,
+                Some(qmp_socket),
+                &runtime_dir,
+                Some(debug_serial_log),
+                kernel,
+            )
+            .capture_after(&capture.after)
+            .map_err(VcpuStateCommandError::from)?;
+            return Ok(());
+        }
         session => command.command = session,
     }
     let command = resolve(command)?;
@@ -2122,7 +3015,12 @@ pub(crate) fn run(mut command: VmCommand) -> Result<(), VmError> {
         build_vm(&command.build)?;
     }
     let mut runtime = VmRuntime::spawn(&command)?;
-    let result = connect_and_run(&command, &mut runtime);
+    let kill_watch = command
+        .kill_after_lines
+        .as_ref()
+        .map(|kill| kill.watch(runtime.child.id()));
+    let result = connect_and_run(&command, &mut runtime, &ops);
+    drop(kill_watch);
     let runtime_dir = runtime.runtime_dir_path().display().to_string();
     // QEMU's own log is the only account of a machine it refused to
     // build or a device backend that never started, and the runtime
@@ -2141,13 +3039,40 @@ pub(crate) fn run(mut command: VmCommand) -> Result<(), VmError> {
 /// state (#179).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct KernelBuildSpec {
+    kernel_features: Vec<String>,
     profile: &'static VmProfile,
     kind: KernelBuildProfile,
     /// The merged profile a [`KernelBuildProfile::ProfileUse`] build
     /// reads, and how it was asked for. `None` for every other kind.
     profile_use: Option<KernelProfileUse>,
     boot_programs: Vec<String>,
+    /// Explicit override for the guest wasm programs profile (`debug` or
+    /// `release`), decoupling guest userspace from the kernel build profile;
+    /// defaults to [`KernelBuildProfile::guest_programs`] when `None`.
+    guest_programs_profile: Option<GuestProgramsProfile>,
+    /// Prebuilt userspace wasm directory passed to `kernel-prebuild
+    /// --prebuilt-wasm`, skipping `wasm-build`.
+    prebuilt_wasm: Option<PathBuf>,
+    /// When true (`--prebuilt kernel` with a matching root secret key), build
+    /// `helios-bootfs` only and skip compiling the kernel image.
+    skip_kernel_build: bool,
     no_compiler_plugin: bool,
+    /// The release signing key a build was told to use, absolute. `None`
+    /// is a development build, whose key `kernel-prebuild` generates in
+    /// the build's own prebuild directory.
+    root_secret_key: Option<PathBuf>,
+    /// The boot image's file tree, when not the prebuild's default.
+    bootfs_root: Option<PathBuf>,
+    /// Prebuilt root `init` wasm override passed to `kernel-prebuild --init-wasm`.
+    init_wasm: Option<PathBuf>,
+    /// Alternate `component.toml` directory passed to `kernel-prebuild --components`.
+    components: Option<PathBuf>,
+    /// Explicit postcard `AccountPolicy` staged at `/etc/helios/accounts.postcard`.
+    accounts_policy: Option<PathBuf>,
+    /// When true, do not export host operator accounts from `AccountStore::default_store()`.
+    no_host_accounts: bool,
+    /// When true, stage `/etc/helios/console-shell` into bootfs.
+    console_shell: bool,
 }
 
 /// Which profile a `profile-use` kernel reads, and what that makes of
@@ -2253,6 +3178,22 @@ impl KernelBuildSpec {
             .join(self.kind.directory())
             .join(self.profile.kernel_artifact_name))
     }
+
+    /// The root secret key this build's prebuild signs with: the file
+    /// `--root-secret-key` names, else the one the prebuild directory holds.
+    fn root_secret_key_path(&self) -> Result<PathBuf, WorkspaceRootError> {
+        match &self.root_secret_key {
+            Some(path) => Ok(path.clone()),
+            None => Ok(kernel_prebuild_dir(self)?.join(ROOT_SECRET_FILE)),
+        }
+    }
+
+    /// The Cargo profile label (`debug` or `release`) passed to
+    /// `helios-cli kernel-prebuild --profile`.
+    fn guest_programs_profile(&self) -> &'static str {
+        self.guest_programs_profile
+            .map_or_else(|| self.kind.guest_programs(), GuestProgramsProfile::as_str)
+    }
 }
 
 fn debug_shortcut(command: &VmCommand, file: &VmConfigFile) -> bool {
@@ -2298,15 +3239,28 @@ fn resolve_build(
             })
         })
         .transpose()?;
+    let prebuilt_replaces_kernel = matches!(
+        command.prebuilt,
+        Some(VmPrebuiltMode::Image | VmPrebuiltMode::Kernel)
+    );
+    if prebuilt_replaces_kernel && (profile_generate || profile_use.is_some()) {
+        let mode = match command.prebuilt {
+            Some(VmPrebuiltMode::Image) => "image",
+            Some(VmPrebuiltMode::Kernel) => "kernel",
+            _ => unreachable!(),
+        };
+        return Err(PrebuiltError::ConflictsWithPgo { mode }.into());
+    }
     // A release build of the architecture performance is measured on
     // reads the fetched profile, so the kernel a developer boots, the
     // kernel the lanes measure and the kernel a release ships are the
     // same build (#226, #313). An explicit `--profile-use` is still the profile that
     // wins: it is how one profile is measured against another.
-    // A session that builds nothing and names the image it boots needs no
-    // profile: a profile describes a build, and there is none here.
-    let builds_its_own_kernel =
-        !(command.no_build && (command.kernel.is_some() || file.kernel.is_some()));
+    // A session that builds nothing and names the image it boots (or reuses a
+    // prebuilt kernel/image bundle) needs no profile: a profile describes a
+    // local kernel build, and there is none here.
+    let builds_its_own_kernel = !prebuilt_replaces_kernel
+        && !(command.no_build && (command.kernel.is_some() || file.kernel.is_some()));
     let profile_use = match profile_use {
         Some(explicit) => Some(explicit),
         None if release && builds_its_own_kernel => release_kernel_profile(
@@ -2337,13 +3291,60 @@ fn resolve_build(
             }
         }
     }
+    let gui_enabled = command.gui || file.gui.unwrap_or(false);
+    if gui_enabled && !boot_programs.is_empty() {
+        for required in ["compositor", "console-session"] {
+            if !boot_programs.iter().any(|p| p == required) {
+                boot_programs.push(required.to_owned());
+            }
+        }
+    }
     let no_compiler_plugin = command.no_compiler_plugin || file.no_compiler_plugin.unwrap_or(false);
+    let guest_programs_profile = command
+        .guest_programs_profile
+        .or(file.guest_programs_profile);
+    // Absolute, because the prebuild and the kernel build each run in the
+    // workspace root rather than the directory the inspector was invoked in.
+    let root_secret_key = command
+        .root_secret_key
+        .as_deref()
+        .map(|path| {
+            std::path::absolute(path).map_err(|source| VmConfigError::RootSecretKeyPath {
+                path: path.display().to_string(),
+                source,
+            })
+        })
+        .transpose()?;
+    let accounts_policy = command
+        .accounts_policy
+        .as_deref()
+        .or(file.accounts_policy.as_deref())
+        .map(|path| {
+            std::path::absolute(path).map_err(|source| VmConfigError::AccountsPolicyPath {
+                path: path.display().to_string(),
+                source,
+            })
+        })
+        .transpose()?;
+    let no_host_accounts = command.no_host_accounts || file.no_host_accounts.unwrap_or(false);
+    let console_shell = command.console_shell || file.console_shell.unwrap_or(false);
     Ok(KernelBuildSpec {
         profile,
         kind,
         profile_use,
+        kernel_features: command.kernel_features.clone(),
         boot_programs,
+        guest_programs_profile,
+        prebuilt_wasm: None,
+        skip_kernel_build: false,
         no_compiler_plugin,
+        root_secret_key,
+        bootfs_root: command.bootfs_root.clone(),
+        init_wasm: command.init_wasm.clone(),
+        components: command.components.clone(),
+        accounts_policy,
+        no_host_accounts,
+        console_shell,
     })
 }
 
@@ -2413,10 +3414,305 @@ fn resolve_kernel_path(
     }
 }
 
+/// The `helios-bootfs` payload a session boots: an explicit path from the
+/// command line or the config file, else the one `kernel-prebuild` wrote
+/// for the resolved build.
+fn resolve_bootfs_path(
+    explicit: Option<PathBuf>,
+    configured: Option<PathBuf>,
+    build: &KernelBuildSpec,
+) -> Result<PathBuf, WorkspaceRootError> {
+    match explicit.or(configured) {
+        Some(bootfs) => Ok(bootfs),
+        None => bootfs_path(build),
+    }
+}
+
+/// The value of QEMU's `-smp`: `maxcpus` is named only when the VM holds
+/// processors beyond the ones online at boot.
+fn smp_argument(smp: u16, max_processors: Option<u16>) -> String {
+    match max_processors {
+        Some(max_processors) => format!("{smp},maxcpus={max_processors}"),
+        None => smp.to_string(),
+    }
+}
+
+/// Persisted VM hardware and boot-artifact specification saved by `vm hibernate`
+/// into `<runtime-dir>/hibernate-vm.json` so `vm --resume <runtime-dir>`
+/// reconstructs the exact machine identity (`HibernateIdentity`) and reuses
+/// the same disks, firmware NVRAM, and TPM state directory.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HibernateVmManifest {
+    version: u32,
+    arch: VmArch,
+    build_kind: KernelBuildProfile,
+    qemu_bin: PathBuf,
+    kernel: PathBuf,
+    bootfs: PathBuf,
+    uefi_image: Option<PathBuf>,
+    smp: u16,
+    max_processors: Option<u16>,
+    memory: String,
+    numa_nodes: Option<u16>,
+    numa_distance: Option<u8>,
+    guest_ram: VmGuestRam,
+    bios: Option<String>,
+    baud: u32,
+    cpu: Option<String>,
+    accel: Option<String>,
+    shared_dir: Option<PathBuf>,
+    shared_dir_access: HostShareAccess,
+    data_disk_bytes: u64,
+    hibernate_disk_bytes: Option<u64>,
+    disks: Vec<VmDiskSpec>,
+    qemu_arg: Vec<String>,
+    acpi: bool,
+    iommu: bool,
+    mte: bool,
+    desktop: bool,
+    #[serde(default)]
+    gui: bool,
+    display: VmDisplayBackend,
+    renderer: Option<VmRendererConfig>,
+    audiodev: VmAudioDev,
+    tpm: Option<VmTpmBackend>,
+    tpm_state_dir: Option<PathBuf>,
+    virtio_devices: VirtioDeviceProfile,
+    rpc_transport: VmRpcTransport,
+    vsock_cid: u32,
+    network: VmNetworkFile,
+}
+
+impl HibernateVmManifest {
+    fn from_resolved(command: &ResolvedVmCommand, runtime_dir: &Path, artifact: &Path) -> Self {
+        let canonical_or =
+            |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let uefi_image = (command.profile.boot_artifact == VmBootArtifactKind::LimineUefiDiskImage)
+            .then(|| canonical_or(artifact));
+        let guest_ram = match command.guest_ram {
+            ResolvedGuestRam::Lazy => VmGuestRam::Lazy,
+            ResolvedGuestRam::Prealloc { .. } => VmGuestRam::Prealloc,
+        };
+        let (tpm, tpm_state_dir) = match &command.tpm {
+            Some(tpm) => (
+                Some(tpm.backend()),
+                Some(canonical_or(&tpm.state_dir(runtime_dir))),
+            ),
+            None => (None, None),
+        };
+        Self {
+            version: HIBERNATE_MANIFEST_VERSION,
+            arch: command.profile.arch,
+            build_kind: command.build.kind,
+            qemu_bin: command.qemu_bin.clone(),
+            kernel: canonical_or(&command.kernel),
+            bootfs: canonical_or(&command.bootfs),
+            uefi_image,
+            smp: command.smp,
+            max_processors: command.max_processors,
+            memory: command.memory.clone(),
+            numa_nodes: command.numa.as_ref().map(NumaMachine::nodes),
+            numa_distance: command.numa.as_ref().and_then(NumaMachine::distance),
+            guest_ram,
+            bios: command.bios.clone(),
+            baud: command.baud,
+            cpu: command.cpu.clone(),
+            accel: command.accel.clone(),
+            shared_dir: command.shared_dir.clone(),
+            shared_dir_access: command.shared_dir_access,
+            data_disk_bytes: command.data_disk_bytes,
+            hibernate_disk_bytes: command.hibernate_disk_bytes,
+            disks: command.disks.clone(),
+            qemu_arg: command.qemu_arg.clone(),
+            acpi: command.acpi,
+            iommu: command.iommu,
+            mte: command.mte,
+            desktop: command.desktop,
+            gui: command.gui,
+            display: command.display,
+            renderer: command.renderer.clone(),
+            audiodev: command.audiodev.clone(),
+            tpm,
+            tpm_state_dir,
+            virtio_devices: command.virtio_devices,
+            rpc_transport: command.rpc_transport,
+            vsock_cid: command.vsock_cid,
+            network: command.network.to_file(),
+        }
+    }
+}
+
+fn write_hibernate_manifest(
+    command: &ResolvedVmCommand,
+    runtime_dir: &Path,
+    artifact: &Path,
+) -> Result<(), VmRuntimeError> {
+    let manifest_path = runtime_dir.join(HIBERNATE_MANIFEST_FILE);
+    let manifest = HibernateVmManifest::from_resolved(command, runtime_dir, artifact);
+    let bytes = serde_json::to_vec_pretty(&manifest).map_err(|source| {
+        VmRuntimeError::EncodeHibernateManifest {
+            path: manifest_path.display().to_string(),
+            source,
+        }
+    })?;
+    fs::write(&manifest_path, bytes).map_err(|source| VmRuntimeError::WriteHibernateManifest {
+        path: manifest_path.display().to_string(),
+        source,
+    })
+}
+
+fn resolve_resume(
+    resume_dir: PathBuf,
+    mut command: VmCommand,
+) -> Result<ResolvedVmCommand, VmConfigError> {
+    let manifest_path = resume_dir.join(HIBERNATE_MANIFEST_FILE);
+    let bytes =
+        fs::read(&manifest_path).map_err(|source| VmConfigError::ReadHibernateManifest {
+            path: manifest_path.display().to_string(),
+            source,
+        })?;
+    let manifest: HibernateVmManifest = serde_json::from_slice(&bytes).map_err(|source| {
+        VmConfigError::DecodeHibernateManifest {
+            path: manifest_path.display().to_string(),
+            source,
+        }
+    })?;
+    if manifest.version != HIBERNATE_MANIFEST_VERSION {
+        return Err(VmConfigError::UnsupportedHibernateManifestVersion {
+            path: manifest_path.display().to_string(),
+            version: manifest.version,
+        });
+    }
+    let session_command: Option<ResolvedVmSessionCommand> = command.command.take().map(Into::into);
+    let profile = manifest.arch.profile();
+    let build = KernelBuildSpec {
+        profile,
+        kind: manifest.build_kind,
+        profile_use: None,
+        kernel_features: Vec::new(),
+        boot_programs: Vec::new(),
+        guest_programs_profile: None,
+        prebuilt_wasm: None,
+        skip_kernel_build: true,
+        no_compiler_plugin: false,
+        root_secret_key: None,
+        bootfs_root: None,
+        init_wasm: None,
+        components: None,
+        accounts_policy: None,
+        no_host_accounts: false,
+        console_shell: false,
+    };
+    let numa = NumaMachine::resolve(
+        manifest.numa_nodes,
+        manifest.numa_distance,
+        manifest.smp,
+        manifest.max_processors,
+        &manifest.memory,
+    )?;
+    let guest_ram = ResolvedGuestRam::resolve(manifest.guest_ram)?;
+    let tpm = VmTpm::resolve(
+        manifest.tpm,
+        manifest.tpm_state_dir,
+        profile.tpm,
+        arch_label(manifest.arch),
+    )?;
+    if manifest.rpc_transport == VmRpcTransport::Vsock {
+        crate::vsock::preflight()?;
+        if command.serial_stdio || command.serial_pty {
+            return Err(VmConfigError::VsockWithSerialConsole);
+        }
+        if manifest.vsock_cid < 3 {
+            return Err(VmConfigError::ReservedVsockCid);
+        }
+    }
+    let effective_profile = profile.for_iommu(manifest.iommu);
+    let network = VmNetwork::resolve(command.network, manifest.network);
+    let qemu_net = effective_profile
+        .network
+        .map(|device| {
+            network.render(
+                device,
+                manifest.virtio_devices,
+                manifest.smp,
+                HostPlatform::current(),
+            )
+        })
+        .transpose()?;
+    if command.gdb_wait && command.gdb.is_none() {
+        return Err(VmConfigError::GdbWaitWithoutGdb);
+    }
+    if command.serial_stdio && matches!(command.monitor.as_deref(), Some("stdio")) {
+        return Err(VmConfigError::SerialStdioWithMonitorStdio);
+    }
+
+    Ok(ResolvedVmCommand {
+        profile,
+        build,
+        qemu_bin: manifest.qemu_bin,
+        kernel: manifest.kernel,
+        bootfs: manifest.bootfs,
+        uefi_image: manifest.uefi_image,
+        socket: command.socket,
+        serial_stdio: command.serial_stdio,
+        serial_pty: command.serial_pty,
+        no_build: true,
+        smp: manifest.smp,
+        max_processors: manifest.max_processors,
+        memory: manifest.memory,
+        numa,
+        guest_ram,
+        bios: manifest.bios,
+        baud: manifest.baud,
+        cpu: manifest.cpu,
+        accel: manifest.accel,
+        shared_dir: manifest.shared_dir,
+        shared_dir_access: manifest.shared_dir_access,
+        data_disk_bytes: manifest.data_disk_bytes,
+        hibernate_disk_bytes: manifest.hibernate_disk_bytes,
+        resume: true,
+        disks: manifest.disks,
+        gdb: command.gdb,
+        gdb_wait: command.gdb_wait,
+        monitor: command.monitor,
+        qmp: command.qmp,
+        qemu_log: command.qemu_log,
+        debug_serial_log: command.debug_serial_log,
+        qemu_trace: command.qemu_trace,
+        qemu_trace_log: command.qemu_trace_log,
+        qemu_arg: manifest.qemu_arg,
+        enable_targets: command.enable_targets,
+        kill_after_lines: command.kill_after_lines,
+        runtime_dir: Some(resume_dir),
+        keep_runtime_dir: true,
+        acpi: manifest.acpi,
+        iommu: manifest.iommu,
+        mte: manifest.mte,
+        desktop: manifest.desktop,
+        gui: manifest.gui,
+        display: manifest.display,
+        renderer: manifest.renderer,
+        audiodev: manifest.audiodev,
+        tpm,
+        virtio_devices: manifest.virtio_devices,
+        rpc_transport: manifest.rpc_transport,
+        vsock_cid: manifest.vsock_cid,
+        network,
+        qemu_net,
+        needs_qmp: session_command
+            .as_ref()
+            .is_some_and(ResolvedVmSessionCommand::needs_qmp),
+        command: session_command,
+    })
+}
+
 fn resolve(mut command: VmCommand) -> Result<ResolvedVmCommand, VmConfigError> {
+    if let Some(resume_dir) = command.resume.take() {
+        return resolve_resume(resume_dir, command);
+    }
     let file = load_config_file(command.config.as_deref())?;
     let session_command: Option<ResolvedVmSessionCommand> = command.command.take().map(Into::into);
-    let build = resolve_build(&command, &file, session_command.as_ref())?;
+    let mut build = resolve_build(&command, &file, session_command.as_ref())?;
     let profile = build.profile;
     let arch = profile.arch;
     let debug = debug_shortcut(&command, &file);
@@ -2424,35 +3720,144 @@ fn resolve(mut command: VmCommand) -> Result<ResolvedVmCommand, VmConfigError> {
         .qemu_bin
         .or(file.qemu_bin)
         .unwrap_or_else(|| PathBuf::from(profile.qemu_bin));
-    let kernel = resolve_kernel_path(command.kernel, file.kernel, &build)?;
-    let bootfs = match command.bootfs.or(file.bootfs) {
-        Some(bootfs) => bootfs,
-        None => bootfs_path(&build)?,
+    let baud = command.baud.or(file.baud).unwrap_or(DEFAULT_BAUD);
+    let mut no_build = command.no_build;
+    let mut uefi_image = None;
+    let explicit_kernel = command.kernel.or(file.kernel);
+    let explicit_bootfs = command.bootfs.or(file.bootfs);
+    let explicit_release = command.release || file.release.unwrap_or(false);
+    let explicit_debug = debug || command.kernel_debug || file.kernel_debug.unwrap_or(false);
+
+    let (kernel, bootfs) = if let Some(mode) = command.prebuilt {
+        let explicit_profile = match mode {
+            VmPrebuiltMode::Image | VmPrebuiltMode::Kernel => {
+                if explicit_release {
+                    Some("release")
+                } else if explicit_debug {
+                    Some("debug")
+                } else {
+                    None
+                }
+            }
+            VmPrebuiltMode::Userspace => {
+                if let Some(guest_profile) = build.guest_programs_profile {
+                    Some(guest_profile.as_str())
+                } else if explicit_release {
+                    Some("release")
+                } else if explicit_debug {
+                    Some("debug")
+                } else {
+                    None
+                }
+            }
+        };
+        let resolved = resolve_prebuilt(&PrebuiltRequest {
+            mode,
+            arch,
+            explicit_profile,
+            kernel_features: &build.kernel_features,
+            boot_programs: &build.boot_programs,
+            baud,
+            run_id: command.prebuilt_run,
+            git_ref: command.prebuilt_ref.as_deref(),
+            dir: command.prebuilt_dir.as_deref(),
+            host_build_kind: build.kind,
+        })?;
+        match resolved {
+            ResolvedPrebuilt::Image {
+                kernel,
+                bootfs,
+                uefi_image: prebuilt_uefi,
+            } => {
+                if explicit_kernel.is_some() {
+                    return Err(PrebuiltError::ConflictsWithExplicitPath {
+                        mode: "image",
+                        flag: "--kernel",
+                    }
+                    .into());
+                }
+                if explicit_bootfs.is_some() {
+                    return Err(PrebuiltError::ConflictsWithExplicitPath {
+                        mode: "image",
+                        flag: "--bootfs",
+                    }
+                    .into());
+                }
+                uefi_image = prebuilt_uefi;
+                no_build = true;
+                (kernel, bootfs)
+            }
+            ResolvedPrebuilt::Kernel {
+                kernel,
+                root_public_key,
+            } => {
+                if explicit_kernel.is_some() {
+                    return Err(PrebuiltError::ConflictsWithExplicitPath {
+                        mode: "kernel",
+                        flag: "--kernel",
+                    }
+                    .into());
+                }
+                let default_prebuild_dir = kernel_prebuild_dir(&build).ok();
+                let bootfs_matches = verify_kernel_root_key_compatibility(
+                    &root_public_key,
+                    explicit_bootfs.as_deref(),
+                    build.root_secret_key.as_deref(),
+                    default_prebuild_dir.as_deref(),
+                )?;
+                if bootfs_matches {
+                    no_build = true;
+                } else {
+                    build.skip_kernel_build = true;
+                }
+                let bootfs = resolve_bootfs_path(explicit_bootfs, None, &build)?;
+                (kernel, bootfs)
+            }
+            ResolvedPrebuilt::Userspace { dir, guest_profile } => {
+                build.prebuilt_wasm = Some(dir);
+                build.guest_programs_profile = Some(guest_profile);
+                let kernel = resolve_kernel_path(explicit_kernel, None, &build)?;
+                let bootfs = resolve_bootfs_path(explicit_bootfs, None, &build)?;
+                (kernel, bootfs)
+            }
+        }
+    } else {
+        let kernel = resolve_kernel_path(explicit_kernel, None, &build)?;
+        let bootfs = resolve_bootfs_path(explicit_bootfs, None, &build)?;
+        (kernel, bootfs)
     };
     let smp = command.smp.or(file.smp).unwrap_or(profile.default_smp);
+    let max_processors = command.max_processors.or(file.max_processors);
+    if let Some(max_processors) = max_processors
+        && max_processors < smp
+    {
+        return Err(VmConfigError::MaxProcessorsBelowSmp {
+            smp,
+            max_processors,
+        });
+    }
     let memory = command
         .memory
         .or(file.memory)
         .unwrap_or_else(|| profile.default_memory.to_owned());
+    let numa = NumaMachine::resolve(
+        command.numa_nodes.or(file.numa_nodes),
+        command.numa_distance.or(file.numa_distance),
+        smp,
+        max_processors,
+        &memory,
+    )?;
+    let guest_ram =
+        ResolvedGuestRam::resolve(command.guest_ram.or(file.guest_ram).unwrap_or_default())?;
     let bios = command
         .bios
         .or(file.bios)
         .or_else(|| profile.default_bios.map(str::to_owned));
-    let baud = if command.baud != DEFAULT_BAUD {
-        command.baud
-    } else {
-        file.baud.unwrap_or(DEFAULT_BAUD)
-    };
-    let mut accel = if file.accel.is_empty() && command.accel.is_empty() {
-        default_accel(profile)?
-    } else {
-        file.accel
-    };
-    accel.extend(command.accel);
+    let accel = resolve_accel(command.accel, file.accel, profile)?;
     let cpu = command
         .cpu
         .or(file.cpu)
-        .or_else(|| default_cpu(profile, &accel).map(str::to_owned));
+        .or_else(|| default_cpu(profile, accel.as_deref()).map(str::to_owned));
     let shared_dir = command.shared_dir.or(file.shared_dir);
     let shared_dir_access = match (command.shared_dir_writable, &shared_dir) {
         (false, _) => HostShareAccess::ReadOnly,
@@ -2466,7 +3871,11 @@ fn resolve(mut command: VmCommand) -> Result<ResolvedVmCommand, VmConfigError> {
     if data_disk_bytes == 0 {
         return Err(VmConfigError::ZeroDataDiskSize);
     }
-    let disks = resolve_disks(file.disk, command.disks)?;
+    let hibernate_disk_bytes = command.hibernate_disk_size.or(file.hibernate_disk_size);
+    if hibernate_disk_bytes == Some(0) {
+        return Err(VmConfigError::ZeroHibernateDiskSize);
+    }
+    let disks = resolve_disks(file.disk, command.disks, hibernate_disk_bytes.is_some())?;
     let gdb = command
         .gdb
         .or(file.gdb)
@@ -2510,8 +3919,13 @@ fn resolve(mut command: VmCommand) -> Result<ResolvedVmCommand, VmConfigError> {
     let mut enable_targets = file.enable_targets;
     enable_targets.extend(command.enable_targets);
     let runtime_dir = command.runtime_dir.or(file.runtime_dir);
-    let keep_runtime_dir =
-        debug || command.keep_runtime_dir || file.keep_runtime_dir.unwrap_or(false);
+    let keep_runtime_dir = debug
+        || command.keep_runtime_dir
+        || file.keep_runtime_dir.unwrap_or(false)
+        || matches!(
+            session_command,
+            Some(ResolvedVmSessionCommand::Hibernate(_))
+        );
     let acpi = command.acpi || file.acpi.unwrap_or(false);
     if acpi && profile.acpi_machine.is_none() {
         return Err(VmConfigError::AcpiUnavailable {
@@ -2524,15 +3938,33 @@ fn resolve(mut command: VmCommand) -> Result<ResolvedVmCommand, VmConfigError> {
             arch: arch_label(arch),
         });
     }
-    let renderer = command.renderer.or(file.renderer);
+    let mte = resolve_mte(command.mte.or(file.mte), arch, accel.as_deref(), &memory)?;
+    let hostmem = command.renderer_hostmem.or(file.renderer_hostmem);
+    let renderer = match (command.renderer.or(file.renderer), hostmem) {
+        (Some(kind), hostmem) => Some(VmRendererConfig {
+            kind,
+            hostmem: hostmem.unwrap_or_else(|| VmRendererConfig::DEFAULT_HOSTMEM.to_owned()),
+        }),
+        (None, None) => None,
+        (None, Some(_)) => return Err(VmConfigError::RendererHostmemWithoutRenderer),
+    };
+    let gui = command.gui || file.gui.unwrap_or(false);
     // A named renderer is a property of the desktop's display device,
-    // so asking for one is asking for the desktop it lives on.
-    let desktop = command.desktop || file.desktop.unwrap_or(false) || renderer.is_some();
-    let display = command.display.or(file.display).unwrap_or_default();
+    // so asking for one is asking for the desktop it lives on; `--gui`
+    // opens a window onto that desktop, so it implies `--desktop` too.
+    let desktop = command.desktop || file.desktop.unwrap_or(false) || renderer.is_some() || gui;
+    let display =
+        resolve_display_backend(gui, command.display.or(file.display), std::env::consts::OS)?;
     let audiodev = match command.audiodev.or(file.audiodev) {
         Some(text) => VmAudioDev::parse(&text)?,
         None => VmAudioDev::default(),
     };
+    let tpm = VmTpm::resolve(
+        command.tpm.or(file.tpm),
+        command.tpm_state.or(file.tpm_state),
+        profile.tpm,
+        arch_label(arch),
+    )?;
     let virtio_devices = VirtioDeviceProfile {
         ring: if command.virtio_packed || file.virtio_packed.unwrap_or(false) {
             VirtioRingLayout::Packed
@@ -2551,8 +3983,9 @@ fn resolve(mut command: VmCommand) -> Result<ResolvedVmCommand, VmConfigError> {
         },
     };
 
+    let effective_profile = profile.for_iommu(iommu);
     let network = VmNetwork::resolve(command.network, file.network);
-    let qemu_net = profile
+    let qemu_net = effective_profile
         .network
         .map(|device| network.render(device, virtio_devices, smp, HostPlatform::current()))
         .transpose()?;
@@ -2563,12 +3996,16 @@ fn resolve(mut command: VmCommand) -> Result<ResolvedVmCommand, VmConfigError> {
         qemu_bin,
         kernel,
         bootfs,
+        uefi_image,
         socket: command.socket,
         serial_stdio: command.serial_stdio,
         serial_pty: command.serial_pty,
-        no_build: command.no_build,
+        no_build,
         smp,
+        max_processors,
         memory,
+        numa,
+        guest_ram,
         bios,
         baud,
         cpu,
@@ -2576,6 +4013,8 @@ fn resolve(mut command: VmCommand) -> Result<ResolvedVmCommand, VmConfigError> {
         shared_dir,
         shared_dir_access,
         data_disk_bytes,
+        hibernate_disk_bytes,
+        resume: false,
         disks,
         gdb,
         gdb_wait,
@@ -2587,14 +4026,18 @@ fn resolve(mut command: VmCommand) -> Result<ResolvedVmCommand, VmConfigError> {
         qemu_trace_log,
         qemu_arg,
         enable_targets,
+        kill_after_lines: command.kill_after_lines,
         runtime_dir,
         keep_runtime_dir,
         acpi,
         iommu,
+        mte,
         desktop,
+        gui,
         display,
         renderer,
         audiodev,
+        tpm,
         virtio_devices,
         rpc_transport,
         vsock_cid,
@@ -2605,6 +4048,77 @@ fn resolve(mut command: VmCommand) -> Result<ResolvedVmCommand, VmConfigError> {
             .is_some_and(ResolvedVmSessionCommand::needs_qmp),
         command: session_command,
     })
+}
+
+/// Resolves the single accelerator a VM boots under.
+///
+/// The command line overrides the config file, and a config file carrying more
+/// than one entry is refused so QEMU is never handed an ordered fallback chain.
+fn resolve_accel(
+    command: Option<String>,
+    file: Vec<String>,
+    profile: &VmProfile,
+) -> Result<Option<String>, VmConfigError> {
+    if file.len() > 1 {
+        return Err(VmConfigError::MultipleAccelerators { accelerators: file });
+    }
+    match command.or_else(|| file.into_iter().next()) {
+        Some(accel) => Ok(Some(accel)),
+        None => Ok(default_accel(profile)?),
+    }
+}
+
+/// The accelerator name of one `-accel` value, which may carry options
+/// after a comma (`tcg,thread=multi`).
+fn accel_name(accel: &str) -> &str {
+    accel.split_once(',').map_or(accel, |(name, _)| name)
+}
+
+/// Whether a `-m` value carries the hotplug keys QEMU's `virt` machine
+/// cannot honour together with allocation-tag storage.
+fn memory_has_hotplug(memory: &str) -> bool {
+    memory.split(',').skip(1).any(|entry| {
+        matches!(
+            entry.split_once('=').map(|(key, _)| key),
+            Some("slots" | "maxmem")
+        )
+    })
+}
+
+/// Whether the machine gets allocation-tag storage.
+///
+/// Unset, it is on for aarch64 when the accelerator is TCG (the only
+/// one QEMU gives tag storage on the hosts this project uses, and not a
+/// session whose `--memory` asks for hotplug, which the storage rules
+/// out) and off otherwise. A stated `on` is refused where QEMU cannot
+/// honour it, before it starts.
+fn resolve_mte(
+    requested: Option<VmMte>,
+    arch: VmArch,
+    accel: Option<&str>,
+    memory: &str,
+) -> Result<bool, VmConfigError> {
+    let aarch64 = arch == VmArch::Aarch64;
+    match requested {
+        Some(VmMte::Off) => Ok(false),
+        Some(VmMte::On) => {
+            if !aarch64 {
+                return Err(VmConfigError::MteUnavailable {
+                    arch: arch_label(arch),
+                });
+            }
+            if accel.map(accel_name) == Some("hvf") {
+                return Err(VmConfigError::MteUnderHvf);
+            }
+            if memory_has_hotplug(memory) {
+                return Err(VmConfigError::MteWithMemoryHotplug {
+                    memory: memory.to_owned(),
+                });
+            }
+            Ok(true)
+        }
+        None => Ok(aarch64 && accel.map(accel_name) == Some("tcg") && !memory_has_hotplug(memory)),
+    }
 }
 
 fn load_config_file(path: Option<&Path>) -> Result<VmConfigFile, VmConfigError> {
@@ -2682,14 +4196,14 @@ pub(crate) struct NoNativeAccelerator {
 /// native accelerator this host can actually provide, and an error
 /// naming every failed check when it can provide none. Profiles with no
 /// native accelerator keep QEMU's own default.
-fn default_accel(profile: &VmProfile) -> Result<Vec<String>, NoNativeAccelerator> {
+fn default_accel(profile: &VmProfile) -> Result<Option<String>, NoNativeAccelerator> {
     if profile.default_accel.is_empty() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let mut checks = Vec::new();
     for accel in profile.default_accel {
         match probe_accel(profile.arch, accel) {
-            Ok(()) => return Ok(vec![(*accel).to_owned()]),
+            Ok(()) => return Ok(Some((*accel).to_owned())),
             Err(check) => checks.push(check),
         }
     }
@@ -2753,8 +4267,10 @@ fn probe_accel(arch: VmArch, accel: &'static str) -> Result<(), AcceleratorUnava
 
 /// `-cpu host` is only valid under a native accelerator; TCG (or QEMU's
 /// default accelerator) needs the emulated `max` model instead.
-fn default_cpu(profile: &VmProfile, accel: &[String]) -> Option<&'static str> {
-    let native = accel.iter().any(|value| value == "hvf" || value == "kvm");
+fn default_cpu(profile: &VmProfile, accel: Option<&str>) -> Option<&'static str> {
+    let native = accel
+        .map(accel_name)
+        .is_some_and(|name| name == "hvf" || name == "kvm");
     match profile.default_cpu {
         Some("host") if !native => Some("max"),
         other => other,
@@ -2770,7 +4286,7 @@ fn ensure_qemu_command(command: &ResolvedVmCommand) -> Result<(), VmConfigError>
         });
     }
     if command.profile.arch == VmArch::Aarch64
-        && command.accel.iter().any(|accel| accel == "hvf")
+        && command.accel.as_deref().map(accel_name) == Some("hvf")
         && std::env::consts::ARCH != "aarch64"
     {
         return Err(VmConfigError::HvfNeedsAarch64Host);
@@ -2782,21 +4298,31 @@ fn ensure_qemu_command(command: &ResolvedVmCommand) -> Result<(), VmConfigError>
             .network
             .preflight(&command.qemu_bin, qemu_net.queue_pairs())?;
     }
+    if let Some(tpm) = &command.tpm {
+        tpm.preflight()?;
+    }
     Ok(())
 }
 
 fn build_vm(command: &KernelBuildSpec) -> Result<(), VmBuildError> {
     let repo_root = repo_root()?;
-    run_step(
-        "building helios-cli",
-        command
-            .kind
-            .host()
-            .cargo_build_command(&repo_root)
-            .arg("-p")
-            .arg("helios-cli"),
-    )?;
+    // A `helios-cli` named by `HELIOS_CLI_BIN` is the one the prebuild
+    // runs (`discover_helios_cli`), so building the workspace's is waste.
+    if std::env::var_os("HELIOS_CLI_BIN").is_none() {
+        run_step(
+            "building helios-cli",
+            command
+                .kind
+                .host()
+                .cargo_build_command(&repo_root)
+                .arg("-p")
+                .arg("helios-cli"),
+        )?;
+    }
     run_kernel_prebuild(command)?;
+    if command.skip_kernel_build {
+        return Ok(());
+    }
     let kernel_label = match &command.profile_use {
         // Which profile a PGO kernel was built from is part of what it
         // is, so the build says it rather than leaving a release build
@@ -2809,42 +4335,111 @@ fn build_vm(command: &KernelBuildSpec) -> Result<(), VmBuildError> {
         None => format!("building {} kernel", arch_label(command.profile.arch)),
     };
     let mut kernel_build = kernel_build_command(&repo_root, command);
-    let prebuild_dir = kernel_prebuild_dir(command)?;
-    kernel_build
-        .env(
-            "HELIOS_KERNEL_ROOT_PUBLIC_KEY",
-            prebuild_dir.join("helios-root-public.key"),
-        )
-        .env(
-            "HELIOS_KERNEL_ROOT_SECRET_KEY",
-            prebuild_dir.join("helios-root-secret.key"),
-        )
+    export_trusted_root_public_key(&mut kernel_build, command)?
         .arg("--target")
         .arg(command.profile.cargo_target)
         .arg("--bin")
         .arg(command.profile.kernel_artifact_name);
-    if command.profile_use.is_some() {
+    let kernel = command.kernel_path()?;
+    // An image an earlier run linked from the same inputs is taken from
+    // the artifact cache instead of linked again (#1023).
+    let cache = KernelImageCache::open(KernelImageBuild {
+        cli: discover_helios_cli(command.kind)?,
+        repo_root: &repo_root,
+        cargo: &kernel_build,
+        profile: command.profile_use.as_ref().map(KernelProfileUse::path),
+        public_key: kernel_prebuild_dir(command)?.join(ROOT_PUBLIC_FILE),
+        image: kernel.clone(),
+        target: command.profile.cargo_target,
+        target_dir: command.target_dir(&repo_root).path().to_path_buf(),
+    })?;
+    let restored = match &cache {
+        Some(cache) => cache.restore()?,
+        None => false,
+    };
+    if restored {
+        eprintln!("{kernel_label}: restored from the artifact cache");
+    } else if command.profile_use.is_some() {
         // A profile-use build emits one warning per function the profile
         // covers nothing about, thousands of them; they are captured to a
         // list beside the kernel and the step log gets the count (#329).
-        let kernel = command.kernel_path()?;
         run_pgo_kernel_step(&kernel_label, &mut kernel_build, command, &kernel)?;
     } else {
         run_step(&kernel_label, &mut kernel_build)?;
     }
+    // The image carries the public key alone; the secret this build's
+    // prebuild signed with must not be anywhere in it.
+    root_secret_scan::scan_image(&kernel, &command.root_secret_key_path()?)?;
     if command.profile.arch == VmArch::X86_64 && command.kind.audited_for_legacy_encoding() {
-        x86_image_audit::audit(&command.kernel_path()?)?;
+        x86_image_audit::audit(&kernel)?;
     }
-    run_step(
-        "building inspector",
-        command
-            .kind
-            .host()
-            .cargo_build_command(&repo_root)
-            .arg("-p")
-            .arg("helios-inspector"),
-    )?;
+    // Stored after the scan and the audit, so the cache holds no image
+    // either refused.
+    if !restored && let Some(cache) = &cache {
+        cache.store()?;
+    }
+    // An inspector named by `HELIOS_INSPECTOR_BIN`, or the workspace binary
+    // currently executing this command, is already built; rebuilding it in
+    // place wastes a compile and on macOS overwrites a code-signed `helios`
+    // binary with a fresh ad-hoc build.
+    let host_profile = command.kind.host();
+    if should_build_workspace_inspector(
+        &repo_root,
+        host_profile,
+        std::env::var_os("HELIOS_INSPECTOR_BIN").as_deref(),
+        std::env::var_os("CARGO_TARGET_DIR").as_deref(),
+        std::env::current_exe().ok().as_deref(),
+    ) {
+        run_step(
+            "building inspector",
+            host_profile
+                .cargo_build_command(&repo_root)
+                .arg("-p")
+                .arg("helios-inspector"),
+        )?;
+    }
     Ok(())
+}
+
+fn workspace_inspector_binary_path(
+    repo_root: &Path,
+    host_profile: HostBuildProfile,
+    cargo_target_dir: Option<&OsStr>,
+) -> PathBuf {
+    let target_root = match cargo_target_dir.filter(|value| !value.is_empty()) {
+        Some(dir) => {
+            let path = PathBuf::from(dir);
+            if path.is_absolute() {
+                path
+            } else {
+                repo_root.join(path)
+            }
+        }
+        None => repo_root.join("target"),
+    };
+    target_root
+        .join(host_profile.directory())
+        .join(format!("helios{}", std::env::consts::EXE_SUFFIX))
+}
+
+fn should_build_workspace_inspector(
+    repo_root: &Path,
+    host_profile: HostBuildProfile,
+    inspector_bin_env: Option<&OsStr>,
+    cargo_target_dir: Option<&OsStr>,
+    current_exe: Option<&Path>,
+) -> bool {
+    if inspector_bin_env.is_some() {
+        return false;
+    }
+    let expected = workspace_inspector_binary_path(repo_root, host_profile, cargo_target_dir);
+    match (
+        current_exe.and_then(|path| fs::canonicalize(path).ok()),
+        fs::canonicalize(&expected).ok(),
+    ) {
+        (Some(running), Some(target)) => running != target,
+        _ => true,
+    }
 }
 
 fn cargo_build_command(repo_root: &Path, build: KernelBuildProfile) -> Command {
@@ -2877,6 +4472,10 @@ fn cargo_build_command(repo_root: &Path, build: KernelBuildProfile) -> Command {
 /// the target its link arguments and ISA features.
 fn kernel_build_command(repo_root: &Path, command: &KernelBuildSpec) -> Command {
     let mut cargo = cargo_build_command(repo_root, command.kind);
+    cargo.args(command.profile.arch.build_std_arguments());
+    for feature in &command.kernel_features {
+        cargo.arg("--features").arg(feature);
+    }
     // The guest build alone moves. The host tools compiled beside it
     // read no profile and are looked up beside the running inspector,
     // so they stay in the two directories a host build ever uses
@@ -3037,24 +4636,125 @@ fn run_kernel_prebuild(command: &KernelBuildSpec) -> Result<(), VmBuildError> {
         .arg("--target")
         .arg(command.profile.cargo_target)
         .arg("--profile")
-        .arg(command.kind.guest_programs())
+        .arg(command.guest_programs_profile())
         .arg("--cargo")
         .arg("cargo");
+    if let Some(prebuilt_wasm) = &command.prebuilt_wasm {
+        prebuild.arg("--prebuilt-wasm").arg(prebuilt_wasm);
+    }
     for program in &command.boot_programs {
         prebuild.arg("--boot-program").arg(program);
     }
     if command.no_compiler_plugin {
         prebuild.arg("--no-compiler-plugin");
     }
+    if let Some(secret) = &command.root_secret_key {
+        prebuild.arg("--root-secret-key").arg(secret);
+    }
+    if let Some(root) = &command.bootfs_root {
+        prebuild.arg("--bootfs-root").arg(root);
+    }
+    if let Some(init_wasm) = &command.init_wasm {
+        prebuild.arg("--init-wasm").arg(init_wasm);
+    }
+    if let Some(components) = &command.components {
+        prebuild.arg("--components").arg(components);
+    }
+    if let Some(accounts_policy) = &command.accounts_policy {
+        prebuild.arg("--accounts-policy").arg(accounts_policy);
+    } else if !command.no_host_accounts {
+        let policy = helios_ops::account::AccountStore::default_store().export_account_policy()?;
+        if !policy.accounts.is_empty() {
+            fs::create_dir_all(&out_dir).map_err(|source| VmBuildError::WriteHostAccounts {
+                path: out_dir.display().to_string(),
+                source,
+            })?;
+            let host_accounts_path = out_dir.join("host-accounts.postcard");
+            let encoded = policy.encode_postcard()?;
+            if fs::read(&host_accounts_path).ok().as_deref() != Some(encoded.as_slice()) {
+                fs::write(&host_accounts_path, &encoded).map_err(|source| {
+                    VmBuildError::WriteHostAccounts {
+                        path: host_accounts_path.display().to_string(),
+                        source,
+                    }
+                })?;
+            }
+            prebuild.arg("--accounts-policy").arg(&host_accounts_path);
+        }
+    }
+    if command.console_shell {
+        prebuild.arg("--console-shell");
+    }
     run_step("prebuilding kernel bootfs", &mut prebuild)?;
     Ok(())
+}
+
+/// Points a kernel image build at the public half of the root key
+/// `kernel-prebuild` wrote for `build`. An image carries the public key
+/// alone: the secret never reaches a kernel build, so a release key cannot
+/// land under `target/`.
+fn export_trusted_root_public_key<'a>(
+    kernel_build: &'a mut Command,
+    build: &KernelBuildSpec,
+) -> Result<&'a mut Command, WorkspaceRootError> {
+    Ok(kernel_build.env(
+        "HELIOS_KERNEL_ROOT_PUBLIC_KEY",
+        kernel_prebuild_dir(build)?.join(ROOT_PUBLIC_FILE),
+    ))
+}
+
+fn format_checked_paths(paths: &[PathBuf]) -> String {
+    if paths.is_empty() {
+        return "<none>".to_owned();
+    }
+    paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn resolve_vm_client_identity(
+    command: &ResolvedVmCommand,
+    ops: &crate::ops_cli::GlobalOpsFlags,
+) -> Result<helios_inspector_protocol::auth::ClientIdentity, VmSessionError> {
+    if let Ok(options) = crate::ops_cli::build_session_options(ops)
+        && let helios_ops::SecurityMode::Authenticated { identity, .. } = options.security
+    {
+        return Ok(*identity);
+    }
+    let fallback_dir = kernel_prebuild_dir(&command.build).ok();
+    resolve_vm_client_identity_from_dirs(command.bootfs.parent(), fallback_dir.as_deref())
+}
+
+fn resolve_vm_client_identity_from_dirs(
+    bootfs_dir: Option<&Path>,
+    prebuild_dir: Option<&Path>,
+) -> Result<helios_inspector_protocol::auth::ClientIdentity, VmSessionError> {
+    let mut checked = Vec::new();
+    for dir in [bootfs_dir, prebuild_dir].into_iter().flatten() {
+        if checked.iter().any(|existing: &PathBuf| existing == dir) {
+            continue;
+        }
+        let key_path = dir.join(INSPECTOR_CLIENT_SECRET_FILE);
+        if key_path.is_file()
+            && let Ok(identity) =
+                helios_inspector_protocol::auth::ClientIdentity::from_seed_file(&key_path)
+        {
+            return Ok(identity);
+        }
+        checked.push(dir.to_path_buf());
+    }
+    Err(VmSessionError::MissingInspectorClientIdentity { checked })
 }
 
 fn connect_and_run(
     command: &ResolvedVmCommand,
     runtime: &mut VmRuntime,
+    ops: &crate::ops_cli::GlobalOpsFlags,
 ) -> Result<(), VmSessionError> {
     let qmp_socket = runtime.qmp_socket.clone();
+    let vnc_socket = runtime.vnc_socket.clone();
     let vcpus = VcpuStateCapture::new(
         command.profile.arch,
         qmp_socket.clone(),
@@ -3062,24 +4762,45 @@ fn connect_and_run(
         runtime.debug_serial_log.clone(),
         command.kernel.clone(),
     );
-    let client = match runtime.take_transport()? {
+    let client_identity = resolve_vm_client_identity(command, ops)?;
+    let boot_expectation = if command.resume {
+        BootExpectation::Resume
+    } else {
+        BootExpectation::ColdBoot
+    };
+    let (client, target_uri) = match runtime.take_transport()? {
         VmTransport::SerialSocket(socket_path) => {
             let socket = socket_path
                 .to_str()
                 .ok_or_else(|| VmSessionError::SocketPathNotUtf8 {
                     path: socket_path.display().to_string(),
                 })?;
-            connect_client(socket, command.baud, true)
-                .map_err(|source| VmSessionError::Connect { over: "", source })?
+            let uri = format!("serial://{socket}?baud={}", command.baud);
+            let client = connect_client_with_expectation(
+                socket,
+                command.baud,
+                Some(boot_expectation),
+                Some(&client_identity),
+            )
+            .map_err(|source| VmSessionError::Connect { over: "", source })?;
+            (client, Some(uri))
         }
-        VmTransport::SerialIo(io) => crate::runtime::block_on(async move {
-            crate::ready::connect_after_boot(io)
+        VmTransport::SerialIo(io) => {
+            let identity = client_identity.clone();
+            let client = crate::runtime::block_on(async move {
+                crate::ready::connect_after_boot_with_expectation(
+                    io,
+                    Some(&identity),
+                    boot_expectation,
+                )
                 .await
                 .map_err(|error| VmSessionError::Connect {
                     over: " over QEMU stdio serial",
                     source: ConnectError::from(error),
                 })
-        })?,
+            })?;
+            (client, None)
+        }
         VmTransport::VsockAfterSerial {
             serial_socket,
             guest_cid,
@@ -3091,12 +4812,17 @@ fn connect_and_run(
                         path: serial_socket.display().to_string(),
                     })?;
             let baud = command.baud;
-            crate::runtime::block_on(async move {
+            let uri = format!(
+                "vsock://{guest_cid}:{}",
+                helios_inspector_protocol::VSOCK_RPC_PORT
+            );
+            let identity = client_identity.clone();
+            let client = crate::runtime::block_on(async move {
                 let io = crate::serial::open(socket, baud)
                     .await
                     .map_err(ConnectError::from)?;
                 let (read, _write) = io.into_split();
-                let read = crate::ready::wait_for_boot(read)
+                let read = crate::ready::wait_for_boot_with_expectation(read, boot_expectation)
                     .await
                     .map_err(ConnectError::from)?;
                 // The console echo starts before the RPC connection, not
@@ -3109,8 +4835,22 @@ fn connect_and_run(
                 let (vsock_read, vsock_write) =
                     crate::vsock::connect(guest_cid, helios_inspector_protocol::VSOCK_RPC_PORT)
                         .await?;
-                let mut client =
-                    helios_inspector_protocol::transport::Client::new(vsock_read, vsock_write);
+                let mut client = RpcClient::connect_authenticated(
+                    vsock_read,
+                    vsock_write,
+                    helios_inspector_protocol::auth::TransportKind::Vsock,
+                    &identity,
+                    None,
+                )
+                .await
+                .map_err(|err| match err {
+                    crate::serial::AuthConnectError::Auth(source) => {
+                        ConnectError::Boot(crate::ready::BootError::Auth { source })
+                    }
+                    crate::serial::AuthConnectError::Driver(source) => {
+                        ConnectError::Driver { source }
+                    }
+                })?;
                 crate::ready::wait_until_ready(&mut client)
                     .await
                     .map_err(ConnectError::from)?;
@@ -3122,7 +4862,8 @@ fn connect_and_run(
                     over: " over vsock",
                     source,
                 },
-            })?
+            })?;
+            (client, Some(uri))
         }
     };
     // Diagnostic targets open before the session action so its launches
@@ -3136,6 +4877,9 @@ fn connect_and_run(
         })?;
     }
     match command.command.clone() {
+        Some(ResolvedVmSessionCommand::Hibernate(hibernate)) => {
+            run_hibernate(client, hibernate, runtime)
+        }
         Some(ResolvedVmSessionCommand::AotBench(aot_command)) => {
             run_aot_bench(client, aot_command, vcpus, command.kernel.clone())
         }
@@ -3147,8 +4891,9 @@ fn connect_and_run(
                 release: command.build.kind.optimised(),
                 smp: command.smp,
                 memory: command.memory.clone(),
+                guest_ram: command.guest_ram,
                 cpu: command.cpu.clone(),
-                accel: command.accel.clone(),
+                accel: command.accel.clone().into_iter().collect(),
                 rpc_transport: command.rpc_transport,
             },
             vcpus,
@@ -3162,20 +4907,76 @@ fn connect_and_run(
             let socket = qmp_socket.ok_or(VmSessionError::NeedsQmp {
                 action: "screendump",
             })?;
-            run_screendump(client, screendump, &socket)
+            let vnc_socket = vnc_socket
+                .expect("a screendump session starts QEMU with a VNC socket (vnc_socket_path)");
+            run_screendump(client, screendump, &socket, &vnc_socket)
         }
         Some(ResolvedVmSessionCommand::Input(input)) => {
             let socket = qmp_socket.ok_or(VmSessionError::NeedsQmp { action: "input" })?;
             run_input(client, input, &socket)
         }
+        Some(ResolvedVmSessionCommand::LinuxSuite(suite)) => crate::run_interruptible(async move {
+            Ok::<_, VmSessionError>(crate::linux_suite::run(&client, &suite, &vcpus).await?)
+        }),
         Some(ResolvedVmSessionCommand::Profile(profile)) => {
             crate::run_interruptible(async move { Ok(raw_profile::run(&client, &profile).await?) })
         }
-        Some(ResolvedVmSessionCommand::Session(command)) => {
-            Ok(run_connected(client, Some(command))?)
-        }
-        None => Ok(run_connected(client, None)?),
+        Some(ResolvedVmSessionCommand::Session(command)) => Ok(run_connected(
+            client,
+            Some(command),
+            ops,
+            target_uri.as_deref(),
+        )?),
+        None if command.gui => run_gui_session(client, runtime),
+        None => Ok(run_connected(client, None, ops, target_uri.as_deref())?),
     }
+}
+
+/// Keeps a `--gui` session running without opening the host terminal REPL.
+///
+/// `client` stays alive across the wait so its background RPC driver keeps
+/// draining the guest transport and brokering VT2 Touch ID / FIDO2 login
+/// challenges while the user interacts with the QEMU window. Returns cleanly
+/// when QEMU exits (window closed) or on `Ctrl-C`.
+#[cfg(test)]
+async fn wait_for_child_exit(child: &mut Child) -> Result<(), VmSessionError> {
+    loop {
+        if child
+            .try_wait()
+            .map_err(|source| VmRuntimeError::PollQemu { source })?
+            .is_some()
+        {
+            return Ok(());
+        }
+        async_io::Timer::after(console_auth::GUI_BROKER_POLL_INTERVAL).await;
+    }
+}
+
+fn run_gui_session(client: RpcClient, runtime: &mut VmRuntime) -> Result<(), VmSessionError> {
+    let theme = crate::diagnostics::CliTheme::stderr();
+    eprintln!("{} guest display ready", theme.bold_green("gui"));
+    eprintln!(
+        "  {} / {}  VT2 terminal login",
+        theme.bold("Enter"),
+        theme.bold("Alt+F2"),
+    );
+    eprintln!("  {}          VT1 system log", theme.bold("Alt+F1"));
+    eprintln!("  {} / close window to stop", theme.bold("Ctrl+C"));
+    crate::run_interruptible(async move {
+        let mut broker = console_auth::ConsoleAuthBroker::new();
+        loop {
+            if runtime
+                .child
+                .try_wait()
+                .map_err(|source| VmRuntimeError::PollQemu { source })?
+                .is_some()
+            {
+                return Ok(());
+            }
+            broker.poll_and_broker_once(&client).await;
+            async_io::Timer::after(console_auth::GUI_BROKER_POLL_INTERVAL).await;
+        }
+    })
 }
 
 /// The two ways the vsock hand-off can fail, kept apart so the message
@@ -3195,13 +4996,78 @@ enum VsockSessionError {
     },
 }
 
+/// Runs the optional `--before-command` inside the guest, triggers
+/// `helios:system/snapshot.hibernate`, and waits for QEMU to power off cleanly.
+fn run_hibernate(
+    client: RpcClient,
+    command: HibernateCommand,
+    runtime: &mut VmRuntime,
+) -> Result<(), VmSessionError> {
+    use std::io::Write as _;
+
+    let rpc_timeout = Duration::from_secs(command.power_off_timeout_seconds.max(600));
+    let power_off_timeout = Duration::from_secs(command.power_off_timeout_seconds);
+
+    let rpc_detail: Option<String> = crate::runtime::block_on(async move {
+        if let Some(script) = &command.before_command {
+            let result = crate::programs::exec(
+                &client,
+                &command.before_shell,
+                &["-c".to_owned(), script.clone()],
+            )
+            .await
+            .map_err(|source| VmSessionError::HibernateBeforeShell { source })?;
+            {
+                let mut stdout = io::stdout().lock();
+                stdout
+                    .write_all(&result.output.stdout)
+                    .map_err(|source| VmSessionError::HibernateBeforeShellOutput { source })?;
+                stdout
+                    .flush()
+                    .map_err(|source| VmSessionError::HibernateBeforeShellOutput { source })?;
+            }
+            {
+                let mut stderr = io::stderr().lock();
+                stderr
+                    .write_all(&result.output.stderr)
+                    .map_err(|source| VmSessionError::HibernateBeforeShellOutput { source })?;
+                stderr
+                    .flush()
+                    .map_err(|source| VmSessionError::HibernateBeforeShellOutput { source })?;
+            }
+            if result.exit_code != 0 {
+                return Err(VmSessionError::HibernateBeforeShellExited {
+                    exit_code: result.exit_code,
+                });
+            }
+        }
+
+        let snapshot_client = system_snapshot::RpcClient::new(client.peer());
+        let outcome = crate::runtime::timeout(rpc_timeout, snapshot_client.hibernate()).await;
+        drop(client);
+        match outcome {
+            Some(Ok(Err(error))) => Err(VmSessionError::HibernateRefused {
+                error: format!("{error:?}"),
+            }),
+            Some(Ok(Ok(()))) => Ok(None),
+            Some(Err(rpc_error)) => Ok(Some(format!(" (RPC closed with: {rpc_error})"))),
+            None => Err(VmSessionError::HibernatePowerOffTimedOut {
+                seconds: rpc_timeout.as_secs(),
+                detail: " while awaiting hibernate RPC".to_owned(),
+            }),
+        }
+    })?;
+
+    runtime.wait_for_clean_exit(power_off_timeout, rpc_detail.as_deref().unwrap_or(""))
+}
+
 /// Moves the guest's balloon through the targets the caller named,
 /// reporting what the host asked for and what the guest gave up after
 /// each move.
 ///
 /// Both sides are printed because they answer different questions: QEMU
 /// says how much guest memory it is still backing, the guest's own
-/// `helios:system/stats` says how much of its user memory the balloon is
+/// `helios:system/inspect` says how much of its user memory the balloon is
 /// holding and how much it has named as free.
 fn run_balloon(
     mut client: RpcClient,
@@ -3231,22 +5097,24 @@ fn run_balloon(
 
 /// Captures the guest's scanout into each file the caller named.
 ///
-/// The guest is not asked anything: the capture is of the display
-/// device's surface as QEMU holds it, which is the whole point of taking
-/// it from the host. A session whose guest never drove the device still
-/// produces an image — QEMU's blank scanout — and that is the evidence
-/// that the machine had a display at all.
+/// The guest is not asked anything: the capture is of the console's
+/// surface as QEMU's VNC server holds it, which is the whole point of
+/// taking it from the host. A session whose guest never drove the device
+/// still produces an image — QEMU's blank scanout — and that is the
+/// evidence that the machine had a display at all.
 fn run_screendump(
     client: RpcClient,
     command: ScreendumpCommand,
     qmp_socket: &Path,
+    vnc_socket: &Path,
 ) -> Result<(), VmSessionError> {
     let socket = qmp_socket.to_path_buf();
+    let vnc_socket = vnc_socket.to_path_buf();
     let capture_command = command.clone();
     // One slot: a request is answered before the next is made, because
     // the thread that makes them is waiting for the answer.
     let (requests, incoming) = async_channel::bounded(1);
-    let host_side = move || capture_scanout(&capture_command, &socket, &requests);
+    let host_side = move || capture_scanout(&capture_command, &socket, &vnc_socket, &requests);
     match command.run.clone() {
         Some(program) => alongside_guest_program(
             client,
@@ -3307,10 +5175,10 @@ enum GuestRequest {
     /// The input devices the guest reports right now and who holds each.
     ///
     /// The input gate asks once per poll; the answer is the guest's own
-    /// claim state through `helios:system/stats`, the only account that
+    /// claim state through `helios:system/inspect`, the only account that
     /// cannot be mistaken about whether a report would be read.
     InputDevices {
-        reply: async_channel::Sender<Result<Vec<stats::InputDevice>, SystemError>>,
+        reply: async_channel::Sender<Result<Vec<inspect::InputDevice>, SystemError>>,
     },
 }
 
@@ -3332,26 +5200,17 @@ async fn serve_guest_requests(
                     let _ = reply.send(outcome).await;
                 }
                 GuestRequest::InputDevices { reply } => {
-                    let outcome = system::fetch_stats(client)
-                        .await
-                        .map(|sample| sample.inputs);
+                    let outcome =
+                        system::fetch_kernel_snapshot_prefixes(client, &["/kernel/input"], 256)
+                            .await
+                            .map(|sample| sample.inputs);
                     let _ = reply.send(outcome).await;
                 }
             }
         }
         core::future::pending().await
     };
-    // A session that asks the guest nothing reads nothing, and a guest
-    // that keeps talking into a transport nobody drains blocks on it —
-    // which for a compositor writing its own account of every frame
-    // means a desktop that stops after its first two lines. Holding the
-    // reader role for as long as the session lasts is what keeps it
-    // running.
-    let route = async {
-        let _ = client.route_frames().await;
-        core::future::pending().await
-    };
-    futures_lite::future::or(serve, route).await
+    serve.await
 }
 
 /// The `--run` program one host-side action is performed alongside.
@@ -3458,8 +5317,7 @@ enum GuestRace {
 }
 
 /// How the `--run` program ended, once it did.
-type GuestRunOutcome =
-    Result<helios_inspector_protocol::system::programs::ExecResult, crate::programs::ProgramError>;
+type GuestRunOutcome = Result<system_programs::ExecResult, crate::programs::ProgramError>;
 
 fn display_command(program: &str, arguments: &[String]) -> String {
     let mut rendered = String::from(program);
@@ -3487,9 +5345,14 @@ fn report_guest_run(program: &str, outcome: GuestRunOutcome) {
 }
 
 /// Drive the desktop, if asked, and write each capture.
+///
+/// The desktop is driven and the instance killed over QMP; the frames
+/// are read over VNC, one connection and one full-screen request per
+/// capture so that each file shows the screen as it is then.
 fn capture_scanout(
     command: &ScreendumpCommand,
     qmp_socket: &Path,
+    vnc_socket: &Path,
     requests: &async_channel::Sender<GuestRequest>,
 ) -> Result<(), VmSessionError> {
     let mut qmp = QmpClient::connect(qmp_socket)?;
@@ -3510,9 +5373,9 @@ fn capture_scanout(
         } else if command.settle_seconds != 0 {
             std::thread::sleep(Duration::from_secs(command.settle_seconds));
         }
-        // QEMU resolves a relative filename against its own working
-        // directory, which is the inspector's only by accident of how it
-        // was spawned; an absolute path names the same file either way.
+        // The path is reported as written, so it is made absolute: a
+        // relative one names a different file to a reader whose working
+        // directory is not the inspector's.
         let path = std::path::absolute(path).map_err(|source| VmSessionError::ScreendumpPath {
             path: path.display().to_string(),
             source,
@@ -3523,11 +5386,10 @@ fn capture_scanout(
                 source,
             })?;
         }
-        qmp.screendump(&path)
-            .map_err(|source| VmSessionError::Screendump {
-                path: path.display().to_string(),
-                source,
-            })?;
+        vnc::capture(vnc_socket, &path).map_err(|source| VmSessionError::Screendump {
+            path: path.display().to_string(),
+            source,
+        })?;
         println!("{} {}", style("captured").green(), path.display());
         if index == 0
             && let Some(name) = &command.kill_instance
@@ -3582,7 +5444,7 @@ fn kill_instance(
 ///
 /// A statement sent before the claim lands in the kernel's
 /// unclaimed-device drain and never reaches the program that would have
-/// read it, so the gate asks the guest — `helios:system/stats` names
+/// read it, so the gate asks the guest — `helios:system/inspect` names
 /// each device and whether an instance holds it — rather than waiting
 /// out a delay that could only ever be unlucky again.
 fn await_input_claims(
@@ -3645,7 +5507,7 @@ fn wait_for_input_claims(
 /// request is sent before its answer is awaited, never the other way.
 fn input_devices(
     requests: &async_channel::Sender<GuestRequest>,
-) -> Result<Vec<stats::InputDevice>, VmSessionError> {
+) -> Result<Vec<inspect::InputDevice>, VmSessionError> {
     let (reply, answer) = async_channel::bounded(1);
     requests
         .send_blocking(GuestRequest::InputDevices { reply })
@@ -3737,7 +5599,7 @@ fn send_input_script(
 ///
 /// The guest is asked rather than QEMU: it is the side that decides how
 /// much it can spare, it publishes that decision through
-/// `helios:system/stats`, and its answer arrives over the debug serial
+/// `helios:system/inspect`, and its answer arrives over the debug serial
 /// rather than over the monitor — which the very memory work the guest
 /// is doing keeps busy.
 ///
@@ -3800,8 +5662,13 @@ fn settle_balloon(client: &mut RpcClient, target: u64, seconds: u64) {
 
 /// Reads the guest's own view of its memory, or nothing when the guest
 /// is too busy to answer right now.
-fn guest_stats(client: &mut RpcClient) -> Option<stats::Sample> {
-    crate::runtime::block_on(crate::system::fetch_stats(client)).ok()
+fn guest_stats(client: &mut RpcClient) -> Option<inspect::KernelSnapshot> {
+    crate::runtime::block_on(crate::system::fetch_kernel_snapshot_prefixes(
+        client,
+        &["/kernel/balloon", "/kernel/memory"],
+        256,
+    ))
+    .ok()
 }
 
 fn report_balloon(qmp: &mut QmpClient, client: &mut RpcClient, label: &str) {
@@ -3855,12 +5722,13 @@ fn run_workload_bench(
             || command.user_profile_output.is_some()
             || command.perf_metrics_output.is_some();
         let seconds = command.workload_timeout_seconds;
+        let profiling_client = system_profiling::RpcClient::new(client.peer());
         let before_profile = if collect_profile {
             guest_step_under_deadline("the profile reset", seconds, &vcpus, async {
                 Ok::<_, VmSessionError>(
-                    profiling_step(
+                    profiling_control_step(
                         "clear remote profile samples",
-                        system_profiling::clear(&client),
+                        profiling_client.clear(),
                     )
                     .await?,
                 )
@@ -3868,9 +5736,9 @@ fn run_workload_bench(
             .await?;
             guest_step_under_deadline("the profiler hand-off", seconds, &vcpus, async {
                 Ok::<_, VmSessionError>(
-                    profiling_step(
+                    profiling_control_step(
                         "enable remote profiling",
-                        system_profiling::set_enabled(&client, true),
+                        profiling_client.set_enabled(true),
                     )
                     .await?,
                 )
@@ -3878,9 +5746,9 @@ fn run_workload_bench(
             .await?;
             guest_step_under_deadline("the initial profile read", seconds, &vcpus, async {
                 Ok::<_, VmSessionError>(
-                    profiling_step(
+                    profiling_read_step(
                         "read initial remote profile samples",
-                        system_profiling::folded(&client, &profile_filter, 0),
+                        profiling_client.folded(profile_filter.clone(), 0),
                     )
                     .await?,
                 )
@@ -3890,32 +5758,36 @@ fn run_workload_bench(
             Vec::new()
         };
         let instruction_profile_output = command.instruction_profile_output();
-        if instruction_profile_output.is_some() {
-            guest_step_under_deadline("the instruction sampling start", seconds, &vcpus, async {
-                Ok::<_, VmSessionError>(instruction_profile::start(&client).await?)
-            })
-            .await?;
-        }
+        let sampling_session = if instruction_profile_output.is_some() {
+            Some(
+                guest_step_under_deadline(
+                    "the instruction sampling start",
+                    seconds,
+                    &vcpus,
+                    async { Ok::<_, VmSessionError>(instruction_profile::start(&client).await?) },
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
 
         if let Err(error) =
             crate::workload_bench::run_inner(&mut client, &command, &provenance, &vcpus).await
         {
+            drop(sampling_session);
             print_recent_guest_errors(&mut client, seconds, &vcpus).await;
             return Err(error.into());
         }
 
-        if instruction_profile_output.is_some() {
-            guest_step_under_deadline("the instruction sampling stop", seconds, &vcpus, async {
-                Ok::<_, VmSessionError>(instruction_profile::stop(&client).await?)
-            })
-            .await?;
-        }
+        drop(sampling_session);
+        let profiling_client = system_profiling::RpcClient::new(client.peer());
         if collect_profile {
             guest_step_under_deadline("the profiler stop", seconds, &vcpus, async {
                 Ok::<_, VmSessionError>(
-                    profiling_step(
+                    profiling_control_step(
                         "disable remote profiling",
-                        system_profiling::set_enabled(&client, false),
+                        profiling_client.set_enabled(false),
                     )
                     .await?,
                 )
@@ -3924,9 +5796,9 @@ fn run_workload_bench(
             let after_profile =
                 guest_step_under_deadline("the final profile read", seconds, &vcpus, async {
                     Ok::<_, VmSessionError>(
-                        profiling_step(
+                        profiling_read_step(
                             "read final remote profile samples",
-                            system_profiling::folded(&client, &profile_filter, 0),
+                            profiling_client.folded(profile_filter.clone(), 0),
                         )
                         .await?,
                     )
@@ -3935,9 +5807,9 @@ fn run_workload_bench(
             let metrics =
                 guest_step_under_deadline("the perf metric read", seconds, &vcpus, async {
                     Ok::<_, VmSessionError>(
-                        profiling_step(
+                        profiling_read_step(
                             "read final remote perf metrics",
-                            system_profiling::metrics(&client, &metric_filter, 0),
+                            profiling_client.metrics(metric_filter.clone(), 0),
                         )
                         .await?,
                     )
@@ -3967,10 +5839,35 @@ fn run_workload_bench(
 /// tells them apart in the message.
 async fn profiling_step<T>(
     step: &'static str,
-    call: impl std::future::Future<Output = Result<T, helios_inspector_protocol::RpcError>>,
+    call: impl std::future::Future<Output = Result<T, helios_wit_rpc::RpcError>>,
 ) -> Result<T, ProfilingStepError> {
     call.await
-        .map_err(|source| ProfilingStepError { step, source })
+        .map_err(|source| ProfilingStepError::Rpc { step, source })
+}
+
+/// A profiling control, which the guest refuses to a session that lacks
+/// the right to observe the machine.
+async fn profiling_control_step(
+    step: &'static str,
+    call: impl std::future::Future<
+        Output = Result<Result<(), system_profiling::ControlError>, helios_wit_rpc::RpcError>,
+    >,
+) -> Result<(), ProfilingStepError> {
+    profiling_step(step, call)
+        .await?
+        .map_err(|error| ProfilingStepError::ControlRefused { step, error })
+}
+
+/// A profiling read, whose filter the guest may refuse as too large.
+async fn profiling_read_step<T>(
+    step: &'static str,
+    call: impl std::future::Future<
+        Output = Result<Result<T, system_filters::FilterError>, helios_wit_rpc::RpcError>,
+    >,
+) -> Result<T, ProfilingStepError> {
+    profiling_step(step, call)
+        .await?
+        .map_err(|error| ProfilingStepError::FilterRefused { step, error })
 }
 
 /// Fetches and prints the guest's recent tracing events (info level and
@@ -3984,7 +5881,7 @@ async fn profiling_step<T>(
 async fn print_recent_guest_errors(client: &mut RpcClient, seconds: u32, vcpus: &VcpuStateCapture) {
     let mut config = crate::system::TracingConfig::new();
     config.limit = 100;
-    config.min_level = Some(helios_inspector_protocol::system::tracing::Level::Info);
+    config.min_level = Some(helios_wit_rpc::inspector::helios::system::tracing::Level::Info);
     let fetched = guest_step_under_deadline("the tracing fetch", seconds, vcpus, async {
         Ok::<_, WorkloadBenchError>(crate::system::fetch_tracing(client, &config).await?)
     })
@@ -4017,12 +5914,18 @@ fn run_aot_bench(
         if command.iterations == 0 {
             return Err(AotBenchError::ZeroIterations.into());
         }
-        debugger_fs::write(&client, &command.remote_path, &wasm, false)
-            .await
-            .map_err(|source| AotBenchError::Upload {
-                path: command.wasm.display().to_string(),
-                source,
-            })?;
+        let seconds = command.timeout_seconds;
+        guest_step_under_deadline("the AOT upload", seconds, &vcpus, async {
+            Ok::<_, VmSessionError>(
+                inspector_fs::write_file(&client, &command.remote_path, &wasm, false)
+                    .await
+                    .map_err(|source| AotBenchError::Upload {
+                        path: command.wasm.display().to_string(),
+                        source,
+                    })?,
+            )
+        })
+        .await?;
         let profile_filter = system_profiling::Filter {
             scope: None,
             stack_prefixes: Vec::new(),
@@ -4034,21 +5937,37 @@ fn run_aot_bench(
             || command.kernel_profile_output.is_some()
             || command.user_profile_output.is_some()
             || command.perf_metrics_output.is_some();
+        let profiling_client = system_profiling::RpcClient::new(client.peer());
         let before_profile = if collect_profile {
-            profiling_step(
-                "clear remote profile samples",
-                system_profiling::clear(&client),
-            )
+            guest_step_under_deadline("the profile reset", seconds, &vcpus, async {
+                Ok::<_, VmSessionError>(
+                    profiling_control_step(
+                        "clear remote profile samples",
+                        profiling_client.clear(),
+                    )
+                    .await?,
+                )
+            })
             .await?;
-            profiling_step(
-                "enable remote profiling",
-                system_profiling::set_enabled(&client, true),
-            )
+            guest_step_under_deadline("the profiler hand-off", seconds, &vcpus, async {
+                Ok::<_, VmSessionError>(
+                    profiling_control_step(
+                        "enable remote profiling",
+                        profiling_client.set_enabled(true),
+                    )
+                    .await?,
+                )
+            })
             .await?;
-            profiling_step(
-                "read initial remote profile samples",
-                system_profiling::folded(&client, &profile_filter, 0),
-            )
+            guest_step_under_deadline("the initial profile read", seconds, &vcpus, async {
+                Ok::<_, VmSessionError>(
+                    profiling_read_step(
+                        "read initial remote profile samples",
+                        profiling_client.folded(profile_filter.clone(), 0),
+                    )
+                    .await?,
+                )
+            })
             .await?
         } else {
             Vec::new()
@@ -4066,34 +5985,45 @@ fn run_aot_bench(
             .map_err(|source| AotBenchError::Report { source })?;
         }
         let instruction_profile_output = command.instruction_profile_output();
-        if instruction_profile_output.is_some() {
-            instruction_profile::start(&client).await?;
-        }
+        let sampling_session = if instruction_profile_output.is_some() {
+            Some(
+                guest_step_under_deadline(
+                    "the instruction sampling start",
+                    seconds,
+                    &vcpus,
+                    async { Ok::<_, VmSessionError>(instruction_profile::start(&client).await?) },
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let programs_client = system_programs::RpcClient::new(client.peer());
         for iteration in 1..=command.iterations {
             let started = Instant::now();
-            let outcome = system_programs::aot(
-                &client,
-                &system_programs::AotRequest {
-                    source_path: command.remote_path.clone(),
-                    destination_path: command.destination_path.clone(),
-                    hint: system_programs::AotHint::Performance,
-                    profile: command.compiler_timing,
-                },
-            )
-            .await
-            .map_err(|source| AotBenchError::Compile { iteration, source })?;
+            let outcome =
+                guest_step_under_deadline("the AOT compilation", seconds, &vcpus, async {
+                    Ok::<_, VmSessionError>(
+                        programs_client
+                            .aot(system_programs::AotRequest {
+                                source_path: command.remote_path.clone(),
+                                destination_path: command.destination_path.clone(),
+                                hint: system_programs::AotHint::Performance,
+                                profile: command.compiler_timing,
+                            })
+                            .await
+                            .map_err(|source| AotBenchError::Compile { iteration, source })?,
+                    )
+                })
+                .await?;
             let result = match outcome {
                 Ok(result) => result,
                 Err(error) => {
                     // Surface the guest-side error events before failing:
                     // the RPC error kind alone (e.g. `Internal`) does not
                     // say which runtime operation actually failed.
-                    print_recent_guest_errors(
-                        &mut client,
-                        DEFAULT_WORKLOAD_TIMEOUT_SECONDS,
-                        &vcpus,
-                    )
-                    .await;
+                    drop(sampling_session);
+                    print_recent_guest_errors(&mut client, seconds, &vcpus).await;
                     return Err(AotBenchError::Refused {
                         iteration,
                         kind: error.kind,
@@ -4112,32 +6042,61 @@ fn run_aot_bench(
             )
             .map_err(|source| AotBenchError::Report { source })?;
         }
-        if instruction_profile_output.is_some() {
-            instruction_profile::stop(&client).await?;
-        }
+        drop(sampling_session);
+        let profiling_client = system_profiling::RpcClient::new(client.peer());
         if collect_profile {
-            profiling_step(
-                "disable remote profiling",
-                system_profiling::set_enabled(&client, false),
-            )
+            guest_step_under_deadline("the profiler stop", seconds, &vcpus, async {
+                Ok::<_, VmSessionError>(
+                    profiling_control_step(
+                        "disable remote profiling",
+                        profiling_client.set_enabled(false),
+                    )
+                    .await?,
+                )
+            })
             .await?;
-            let after_profile = profiling_step(
-                "read final remote profile samples",
-                system_profiling::folded(&client, &profile_filter, 0),
-            )
-            .await?;
-            let metrics = profiling_step(
-                "read final remote perf metrics",
-                system_profiling::metrics(&client, &metric_filter, 0),
-            )
-            .await?;
+            let after_profile =
+                guest_step_under_deadline("the final profile read", seconds, &vcpus, async {
+                    Ok::<_, VmSessionError>(
+                        profiling_read_step(
+                            "read final remote profile samples",
+                            profiling_client.folded(profile_filter.clone(), 0),
+                        )
+                        .await?,
+                    )
+                })
+                .await?;
+            let metrics =
+                guest_step_under_deadline("the final metrics read", seconds, &vcpus, async {
+                    Ok::<_, VmSessionError>(
+                        profiling_read_step(
+                            "read final remote perf metrics",
+                            profiling_client.metrics(metric_filter.clone(), 0),
+                        )
+                        .await?,
+                    )
+                })
+                .await?;
             write_requested_profile_outputs(&command, &before_profile, &after_profile, &metrics)?;
         }
         if let Some(output) = instruction_profile_output {
-            instruction_profile::collect(&client, &kernel, output).await?;
+            guest_step_under_deadline(
+                "the instruction profile collection",
+                seconds,
+                &vcpus,
+                async {
+                    Ok::<_, VmSessionError>(
+                        instruction_profile::collect(&client, &kernel, output).await?,
+                    )
+                },
+            )
+            .await?;
         }
         if let Some(output) = command.llvm_raw_profile_output() {
-            raw_profile::collect_beside(&client, output).await?;
+            guest_step_under_deadline("the raw profile collection", seconds, &vcpus, async {
+                Ok::<_, VmSessionError>(raw_profile::collect_beside(&client, output).await?)
+            })
+            .await?;
         }
         Ok(())
     })
@@ -4260,15 +6219,48 @@ fn write_profile_output(
     })
 }
 
+#[derive(Serialize)]
+struct MetricSampleJson<'a> {
+    scope: &'static str,
+    name: &'a str,
+    count: u64,
+    total_events: u64,
+    total_nanos: u64,
+    min_nanos: u64,
+    max_nanos: u64,
+    total_bytes: u64,
+    total_reference_cycles: u64,
+    total_cpu_cycles: u64,
+    total_instructions_retired: u64,
+}
+
 fn write_perf_metrics_output(
     output: &Path,
     metrics: &[system_profiling::MetricSample],
 ) -> Result<(), ProfileOutputError> {
-    let bytes =
-        serde_json::to_vec_pretty(metrics).map_err(|source| ProfileOutputError::Encode {
-            path: output.display().to_string(),
-            source,
-        })?;
+    let rows: Vec<MetricSampleJson<'_>> = metrics
+        .iter()
+        .map(|m| MetricSampleJson {
+            scope: match m.scope {
+                system_profiling::Scope::Kernel => "Kernel",
+                system_profiling::Scope::User => "User",
+            },
+            name: &m.name,
+            count: m.count,
+            total_events: m.total_events,
+            total_nanos: m.total_nanos,
+            min_nanos: m.min_nanos,
+            max_nanos: m.max_nanos,
+            total_bytes: m.total_bytes,
+            total_reference_cycles: m.total_reference_cycles,
+            total_cpu_cycles: m.total_cpu_cycles,
+            total_instructions_retired: m.total_instructions_retired,
+        })
+        .collect();
+    let bytes = serde_json::to_vec_pretty(&rows).map_err(|source| ProfileOutputError::Encode {
+        path: output.display().to_string(),
+        source,
+    })?;
     fs::write(output, bytes).map_err(|source| ProfileOutputError::Write {
         path: output.display().to_string(),
         source,
@@ -4318,7 +6310,6 @@ fn prepare_boot_artifact(
     runtime_dir: Option<&Path>,
 ) -> Result<PathBuf, VmRuntimeError> {
     match command.profile.boot_artifact {
-        VmBootArtifactKind::KernelBinary => Ok(command.kernel.clone()),
         VmBootArtifactKind::LimineUefiDiskImage => prepare_limine_uefi_image(command, runtime_dir),
     }
 }
@@ -4337,12 +6328,25 @@ fn prepare_limine_uefi_image(
         Some(dir) => dir.join("kernel.uefi.img"),
         None => kernel.with_extension("uefi.img"),
     };
+    if let Some(prebuilt_uefi) = &command.uefi_image {
+        if prebuilt_uefi != &image {
+            fs::copy(prebuilt_uefi, &image).map_err(|source| {
+                VmRuntimeError::CopyPrebuiltUefiImage {
+                    from: prebuilt_uefi.display().to_string(),
+                    to: image.display().to_string(),
+                    source,
+                }
+            })?;
+        }
+        return Ok(image);
+    }
     let spinner = spinner(&format!(
         "building {} Limine UEFI disk image",
         arch_label(command.profile.arch)
     ));
     let cli = discover_helios_cli(command.build.kind)?;
-    let status = Command::new(&cli)
+    let mut limine_command = Command::new(&cli);
+    limine_command
         .arg("limine-uefi-image")
         .arg("--kernel")
         .arg(&kernel)
@@ -4353,12 +6357,9 @@ fn prepare_limine_uefi_image(
         .arg("--baud")
         .arg(command.baud.to_string())
         .arg("--efi-arch")
-        .arg(limine_efi_arch_argument(command.profile.arch))
-        .status()
-        .map_err(|source| BuildStepError::Spawn {
-            label: format!("{}", cli.display()),
-            source,
-        })?;
+        .arg(limine_efi_arch_argument(command.profile.arch));
+    let cli_label = format!("{}", cli.display());
+    let status = run_command_with_spinner(&cli_label, &mut limine_command, &spinner)?;
     if !status.success() {
         spinner.finish_and_clear();
         return Err(BuildStepError::Exited {
@@ -4374,10 +6375,8 @@ fn prepare_limine_uefi_image(
 fn limine_efi_arch_argument(arch: VmArch) -> &'static str {
     match arch {
         VmArch::Aarch64 => "aarch64",
+        VmArch::Riscv64 => "riscv64",
         VmArch::X86_64 => "x86-64",
-        VmArch::Riscv64 => {
-            panic!("riscv64 does not use Limine UEFI boot artifacts")
-        }
     }
 }
 
@@ -4447,10 +6446,13 @@ fn arch_label(arch: VmArch) -> &'static str {
 
 fn run_step(label: &str, command: &mut Command) -> Result<(), BuildStepError> {
     let spinner = spinner(label);
-    let status = command.status().map_err(|source| BuildStepError::Spawn {
-        label: label.to_owned(),
-        source,
-    })?;
+    let status = match run_command_with_spinner(label, command, &spinner) {
+        Ok(status) => status,
+        Err(error) => {
+            spinner.finish_and_clear();
+            return Err(error);
+        }
+    };
     if status.success() {
         spinner.finish_with_message(format!("{} {}", style("built").green(), label));
         return Ok(());
@@ -4460,6 +6462,162 @@ fn run_step(label: &str, command: &mut Command) -> Result<(), BuildStepError> {
         label: label.to_owned(),
         status,
     })
+}
+
+/// Runs `command` while `spinner` is active on stderr.
+///
+/// When `spinner` is drawing to an interactive terminal, inheriting stdio lets
+/// child tools (such as `cargo` under `helios-cli kernel-prebuild`) write
+/// directly to the same TTY while the 80 ms spinner ticker repaints, scrambling
+/// lines with padding spaces and duplicated spinner frames. Piping both streams
+/// and routing completed lines through [`ProgressBar::println`] lets
+/// `indicatif` clear the spinner line, print the child's line above it, and
+/// redraw the spinner cleanly.
+fn run_command_with_spinner(
+    label: &str,
+    command: &mut Command,
+    spinner: &ProgressBar,
+) -> Result<std::process::ExitStatus, BuildStepError> {
+    if spinner.is_hidden() {
+        return command.status().map_err(|source| BuildStepError::Spawn {
+            label: label.to_owned(),
+            source,
+        });
+    }
+    run_command_piped_to_spinner(label, command, spinner)
+}
+
+fn run_command_piped_to_spinner(
+    label: &str,
+    command: &mut Command,
+    spinner: &ProgressBar,
+) -> Result<std::process::ExitStatus, BuildStepError> {
+    configure_piped_cargo_env(command);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|source| BuildStepError::Spawn {
+        label: label.to_owned(),
+        source,
+    })?;
+    let stdout = child.stdout.take().expect("child stdout was piped");
+    let stderr = child.stderr.take().expect("child stderr was piped");
+
+    let (stdout_result, stderr_result) = std::thread::scope(|scope| {
+        let out_handle = scope.spawn(|| forward_stream_to_spinner(stdout, spinner));
+        let err_result = forward_stream_to_spinner(stderr, spinner);
+        let out_result = out_handle
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("stdout reader thread panicked")));
+        (out_result, err_result)
+    });
+
+    let status = child.wait().map_err(|source| BuildStepError::Spawn {
+        label: label.to_owned(),
+        source,
+    })?;
+    stdout_result.map_err(|source| BuildStepError::Captured {
+        label: label.to_owned(),
+        source,
+    })?;
+    stderr_result.map_err(|source| BuildStepError::Captured {
+        label: label.to_owned(),
+        source,
+    })?;
+    Ok(status)
+}
+
+/// Keeps Cargo's ANSI colors when piped to an interactive spinner while
+/// suppressing Cargo's own `\r` progress bar so it does not compete with ours.
+fn configure_piped_cargo_env(command: &mut Command) {
+    if std::env::var_os("CARGO_TERM_PROGRESS_WHEN").is_none() {
+        command.env("CARGO_TERM_PROGRESS_WHEN", "never");
+    }
+    if std::env::var_os("CARGO_TERM_COLOR").is_none() {
+        command.env("CARGO_TERM_COLOR", "always");
+    }
+}
+
+fn forward_stream_to_spinner(stream: impl io::Read, spinner: &ProgressBar) -> io::Result<()> {
+    forward_lines(io::BufReader::new(stream), |line| spinner.println(line))
+}
+
+fn forward_lines(mut reader: impl io::BufRead, mut emit: impl FnMut(&str)) -> io::Result<()> {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        let raw = String::from_utf8_lossy(&buf);
+        if let Some(line) = normalize_spinner_line(&raw) {
+            emit(line);
+        }
+    }
+    Ok(())
+}
+
+/// Normalizes a raw line read from a child process before printing above a
+/// spinner.
+///
+/// Plain `\n` / `\r\n` blank lines are preserved (`Some("")`) so multi-line
+/// compiler diagnostics keep their spacing; lines containing carriage-return
+/// overwrites keep only the final non-empty segment so progress-bar clears do
+/// not emit empty lines.
+fn normalize_spinner_line(raw: &str) -> Option<&str> {
+    let trimmed = raw.strip_suffix('\n').unwrap_or(raw);
+    let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+    if !trimmed.contains('\r') {
+        return Some(trimmed);
+    }
+    trimmed
+        .rsplit('\r')
+        .find(|segment| !segment.trim().is_empty())
+}
+
+/// `io::Write` adapter that forwards completed lines through an active
+/// `indicatif` spinner so `filter_pgo_stderr` never writes raw bytes over the
+/// spinner line on a TTY.
+struct SpinnerLineWriter<'a> {
+    spinner: &'a ProgressBar,
+    pending: Vec<u8>,
+}
+
+impl<'a> SpinnerLineWriter<'a> {
+    fn new(spinner: &'a ProgressBar) -> Self {
+        Self {
+            spinner,
+            pending: Vec::new(),
+        }
+    }
+
+    fn flush_complete_lines(&mut self) {
+        while let Some(newline) = self.pending.iter().position(|&byte| byte == b'\n') {
+            let chunk: Vec<u8> = self.pending.drain(..=newline).collect();
+            let raw = String::from_utf8_lossy(&chunk);
+            if let Some(line) = normalize_spinner_line(&raw) {
+                self.spinner.println(line);
+            }
+        }
+    }
+}
+
+impl io::Write for SpinnerLineWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.pending.extend_from_slice(buf);
+        self.flush_complete_lines();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_complete_lines();
+        if !self.pending.is_empty() {
+            let raw = String::from_utf8_lossy(&self.pending);
+            if let Some(line) = normalize_spinner_line(&raw) {
+                self.spinner.println(line);
+            }
+            self.pending.clear();
+        }
+        Ok(())
+    }
 }
 
 /// The missing-function warnings a profile-use kernel build emitted.
@@ -4521,20 +6679,46 @@ fn run_pgo_kernel_step(
     kernel: &Path,
 ) -> Result<(), BuildStepError> {
     let spinner = spinner(label);
+    let pipe_stdout = !spinner.is_hidden();
+    if pipe_stdout {
+        configure_piped_cargo_env(command);
+        command.stdout(Stdio::piped());
+    }
     command.stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|source| BuildStepError::Spawn {
         label: label.to_owned(),
         source,
     })?;
+    let stdout = pipe_stdout.then(|| {
+        child
+            .stdout
+            .take()
+            .expect("the kernel build's stdout was piped")
+    });
     let stderr = child
         .stderr
         .take()
         .expect("the kernel build's stderr was piped");
-    // Each forwarded line takes the stderr lock for that one write; a
-    // lock held for the whole build would freeze the spinner's ticker
-    // thread on the longest step of the job.
-    let mut forward = io::stderr();
-    let uncovered = match filter_pgo_stderr(label, &mut io::BufReader::new(stderr), &mut forward) {
+    let (stdout_result, uncovered_result) = std::thread::scope(|scope| {
+        let out_handle = stdout.map(|out| scope.spawn(|| forward_stream_to_spinner(out, &spinner)));
+        let uncovered_result = if spinner.is_hidden() {
+            let mut forward = io::stderr();
+            filter_pgo_stderr(label, &mut io::BufReader::new(stderr), &mut forward)
+        } else {
+            let mut forward = SpinnerLineWriter::new(&spinner);
+            let res = filter_pgo_stderr(label, &mut io::BufReader::new(stderr), &mut forward);
+            let _ = io::Write::flush(&mut forward);
+            res
+        };
+        let out_result = match out_handle {
+            Some(handle) => handle
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("stdout reader thread panicked"))),
+            None => Ok(()),
+        };
+        (out_result, uncovered_result)
+    });
+    let uncovered = match uncovered_result {
         Ok(uncovered) => uncovered,
         Err(error) => {
             // Reap rather than orphan the build, and leave the spinner
@@ -4548,6 +6732,13 @@ fn run_pgo_kernel_step(
         label: label.to_owned(),
         source,
     })?;
+    if let Err(source) = stdout_result {
+        spinner.finish_and_clear();
+        return Err(BuildStepError::Captured {
+            label: label.to_owned(),
+            source,
+        });
+    }
     if !status.success() {
         spinner.finish_and_clear();
         return Err(BuildStepError::Exited {
@@ -4809,6 +7000,8 @@ struct VmRuntime {
     _serial_pty_slave: Option<fs::File>,
     /// The QMP socket the inspector created, when it owns one.
     qmp_socket: Option<PathBuf>,
+    /// The VNC socket the inspector created for a `screendump` session.
+    vnc_socket: Option<PathBuf>,
     /// The raw copy of the guest's debug serial line, when the console
     /// is a socket the chardev can log.
     debug_serial_log: Option<PathBuf>,
@@ -4818,6 +7011,9 @@ struct VmRuntime {
     _socket_dir: VmSocketDir,
     qemu_log: PathBuf,
     child: Child,
+    /// The TPM emulator, when the session asked for a TPM; ended after
+    /// QEMU, which holds its control channel.
+    swtpm: Option<Swtpm>,
 }
 
 enum VmTransport {
@@ -5000,9 +7196,38 @@ impl VmRuntime {
         if !command.serial_stdio && serial_pty.is_none() {
             prepare_socket_path(&socket_path)?;
         }
+        if command.resume {
+            rotate_resume_log(&qemu_log)?;
+            if !command.serial_stdio && serial_pty.is_none() {
+                let serial_log = command
+                    .debug_serial_log
+                    .clone()
+                    .unwrap_or_else(|| runtime_dir.path().join(DEBUG_SERIAL_LOG_NAME));
+                rotate_resume_log(&serial_log)?;
+            }
+        }
         prepare_log_path(&qemu_log)?;
         let artifact = prepare_boot_artifact(command, Some(runtime_dir.path()))?;
         let data_disk = prepare_data_disk(command, runtime_dir.path())?;
+        let hibernate_disk = prepare_hibernate_disk(command, runtime_dir.path())?;
+        if matches!(
+            command.command,
+            Some(ResolvedVmSessionCommand::Hibernate(_))
+        ) {
+            write_hibernate_manifest(command, runtime_dir.path(), &artifact)?;
+        }
+        // QEMU connects to the emulator's control socket while it builds
+        // the machine, so the emulator is listening first.
+        let swtpm = command
+            .tpm
+            .as_ref()
+            .map(|tpm| {
+                tpm.start(
+                    runtime_dir.path(),
+                    &socket_dir.path().join(tpm::SOCKET_NAME),
+                )
+            })
+            .transpose()?;
 
         let spinner = spinner(&match &command.qemu_net {
             Some(qemu_net) => format!(
@@ -5015,8 +7240,11 @@ impl VmRuntime {
             Some(qemu_net) => qemu_net.command(&command.qemu_bin),
             None => Command::new(&command.qemu_bin),
         };
-        qemu.arg("-display")
-            .arg(command.display.token(command.renderer));
+        qemu.arg("-display").arg(
+            command
+                .display
+                .token(command.renderer.as_ref().map(|renderer| renderer.kind)),
+        );
         if let Some(monitor) = monitor_endpoint(command, socket_dir.path())? {
             qemu.arg("-monitor").arg(monitor);
         } else {
@@ -5025,12 +7253,16 @@ impl VmRuntime {
         if let Some(qmp) = qmp_endpoint(command, socket_dir.path())? {
             qemu.arg("-qmp").arg(qmp);
         }
-        qemu.arg("-machine").arg(machine(command));
-        for accel in &command.accel {
+        if let Some(vnc) = vnc_socket_path(command, socket_dir.path())? {
+            qemu.arg("-vnc").arg(vnc_endpoint(&vnc));
+        }
+        qemu.arg("-machine")
+            .arg(machine_options(command).to_string());
+        if let Some(accel) = &command.accel {
             qemu.arg("-accel").arg(accel);
         }
         qemu.arg("-m").arg(&command.memory);
-        qemu.arg("-smp").arg(command.smp.to_string());
+        configure_cpus_and_memory(&mut qemu, command);
         if command.serial_stdio {
             qemu.arg("-serial").arg("stdio");
         } else if let Some(serial_pty) = &serial_pty {
@@ -5049,12 +7281,15 @@ impl VmRuntime {
                 .clone()
                 .unwrap_or_else(|| runtime_dir.path().join(DEBUG_SERIAL_LOG_NAME));
             prepare_log_path(&log)?;
-            qemu.arg("-chardev").arg(format!(
-                "socket,id={DEBUG_SERIAL_CHARDEV},path={},server=on,wait=on,\
-                 logfile={},logappend=off",
-                qemu_option_value(&socket_path)?,
-                qemu_option_value(&log)?,
-            ));
+            let mut chardev = QemuOptions::new("socket");
+            chardev
+                .set("id", DEBUG_SERIAL_CHARDEV)
+                .set("path", qemu_option_path(&socket_path)?)
+                .set("server", "on")
+                .set("wait", "on")
+                .set("logfile", qemu_option_path(&log)?)
+                .set("logappend", "off");
+            qemu.arg("-chardev").arg(chardev.to_string());
             debug_serial_log = Some(log);
             qemu.arg("-serial")
                 .arg(format!("chardev:{DEBUG_SERIAL_CHARDEV}"));
@@ -5078,32 +7313,7 @@ impl VmRuntime {
             qemu.arg("-cpu").arg(cpu);
         }
         qemu.args(&command.qemu_arg);
-        // QEMU sits in its own process group, so a signal aimed at the
-        // inspector's group (a terminal's SIGINT, a driver's timeout kill)
-        // never reaches it and the shutdown in `VmRuntime::drop` is the one
-        // path that ends it. An inspector that dies by a signal runs no
-        // `Drop`, so on Linux the kernel ends QEMU with the thread that
-        // spawned it instead; `spawn` runs on the main thread, which lives
-        // as long as the process. Bench run 34443906698 left nineteen
-        // guests running that way, one per timed-out boot, under every
-        // boot that followed.
-        qemu.process_group(0);
-        #[cfg(target_os = "linux")]
-        {
-            // SAFETY: the closure runs in the child between fork and exec;
-            // `prctl` sets one flag on the calling task and allocates
-            // nothing, takes no lock and touches no memory the parent
-            // shares.
-            unsafe {
-                qemu.pre_exec(|| {
-                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == 0 {
-                        Ok(())
-                    } else {
-                        Err(std::io::Error::last_os_error())
-                    }
-                });
-            }
-        }
+        keep_off_the_terminal(&mut qemu);
         if command.serial_stdio {
             qemu.stdin(Stdio::piped());
             qemu.stdout(Stdio::piped());
@@ -5132,78 +7342,15 @@ impl VmRuntime {
             qemu.arg("-global").arg("virtio-mmio.force-legacy=false");
         }
         configure_firmware(&mut qemu, command, runtime_dir.path())?;
-        match command.profile.boot_artifact {
-            VmBootArtifactKind::KernelBinary => {
-                // riscv64's `-kernel` boot is the one path without a
-                // bootloader to hand modules over; the payload rides as
-                // the initrd, whose range `/chosen` publishes.
-                qemu.arg("-kernel").arg(&artifact);
-                qemu.arg("-initrd").arg(&command.bootfs);
-            }
-            VmBootArtifactKind::LimineUefiDiskImage => {}
-        }
-        // The unit has to be realised before the functions it protects:
-        // QEMU binds a PCI function to its address space when the
-        // function is created, and one created first would keep the
-        // untranslated one.
-        if command.iommu {
-            configure_iommu(&mut qemu, command.profile.iommu, command.virtio_devices);
-        }
-        if let Some(qemu_net) = &command.qemu_net {
-            qemu_net.apply(&mut qemu);
-        }
-        if let Some(boot_disk) = command.profile.boot_disk {
-            configure_boot_disk(&mut qemu, boot_disk, &artifact, command.virtio_devices);
-        }
-        configure_data_disk(
+        configure_machine_devices(
             &mut qemu,
-            command.profile.data_disk,
+            command,
+            &artifact,
             &data_disk,
-            command.virtio_devices,
+            hibernate_disk.as_deref(),
         );
-        configure_disks(
-            &mut qemu,
-            command.profile.data_disk,
-            &command.disks,
-            command.virtio_devices,
-        );
-        if let Some(host_share) = command.profile.host_share
-            && let Some(shared_dir) = &command.shared_dir
-        {
-            configure_host_share(
-                &mut qemu,
-                host_share,
-                shared_dir,
-                command.shared_dir_access,
-                command.virtio_devices,
-            );
-        }
-        if let Some(watchdog) = command.profile.watchdog {
-            configure_watchdog(&mut qemu, watchdog);
-        }
-        configure_entropy_device(&mut qemu, command.profile.entropy, command.virtio_devices);
-        configure_balloon(&mut qemu, command.profile.balloon, command.virtio_devices);
-        if command.desktop {
-            let display = match command.renderer {
-                Some(renderer) => command.profile.display.with_renderer(renderer),
-                None => command.profile.display,
-            };
-            configure_display(&mut qemu, display, command.virtio_devices);
-            configure_input(&mut qemu, command.profile.input, command.virtio_devices);
-        }
-        configure_sound(
-            &mut qemu,
-            command.profile.sound,
-            &command.audiodev,
-            command.virtio_devices,
-        );
-        if command.rpc_transport == VmRpcTransport::Vsock {
-            configure_vsock_device(
-                &mut qemu,
-                command.profile.vsock,
-                command.vsock_cid,
-                command.virtio_devices,
-            );
+        if let (Some(tpm), Some(swtpm)) = (&command.tpm, &swtpm) {
+            tpm.apply(&mut qemu, qemu_option_path(swtpm.socket())?);
         }
 
         let mut child = qemu.spawn().map_err(|source| VmRuntimeError::SpawnQemu {
@@ -5244,11 +7391,13 @@ impl VmRuntime {
             transport: Some(transport),
             _serial_pty_slave: serial_pty_slave,
             qmp_socket: qmp_socket_path(command, socket_dir.path())?,
+            vnc_socket: vnc_socket_path(command, socket_dir.path())?,
             debug_serial_log,
             qemu_log,
             runtime_dir,
             _socket_dir: socket_dir,
             child,
+            swtpm,
         })
     }
 
@@ -5301,12 +7450,73 @@ impl VmRuntime {
         )
     }
 
-    fn shutdown(&mut self) {
-        if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+    fn wait_for_clean_exit(
+        &mut self,
+        timeout: Duration,
+        detail: &str,
+    ) -> Result<(), VmSessionError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self
+                .child
+                .try_wait()
+                .map_err(|source| VmSessionError::HibernatePollExit { source })?
+            {
+                Some(status) => {
+                    if !status.success() {
+                        return Err(VmSessionError::HibernatePowerOffFailed {
+                            status,
+                            detail: detail.to_owned(),
+                        });
+                    }
+                    if let Some(log_path) = &self.debug_serial_log
+                        && let Ok(bytes) = fs::read(log_path)
+                    {
+                        let text = String::from_utf8_lossy(&bytes);
+                        if text.contains("panicked at") || text.contains("Kernel panic") {
+                            return Err(VmSessionError::HibernateGuestPanicked);
+                        }
+                    }
+                    return Ok(());
+                }
+                None if Instant::now() < deadline => {
+                    std::thread::sleep(SOCKET_POLL_INTERVAL);
+                }
+                None => {
+                    return Err(VmSessionError::HibernatePowerOffTimedOut {
+                        seconds: timeout.as_secs(),
+                        detail: detail.to_owned(),
+                    });
+                }
+            }
         }
     }
+
+    fn shutdown(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            // A QEMU that crashed is still running while the kernel
+            // writes its core, and a kill then cuts the dump short; the
+            // core is the only account of where it crashed.
+            if !qemu_is_dumping_core(self.child.id()) {
+                let _ = self.child.kill();
+            }
+            let _ = self.child.wait();
+        }
+        if let Some(swtpm) = &mut self.swtpm {
+            swtpm.shutdown();
+        }
+    }
+}
+
+/// Whether Linux is writing a core for `pid`, from the `CoreDumping` field
+/// of `/proc/<pid>/status` (proc(5)). A host without that file has no
+/// dump in progress to protect.
+fn qemu_is_dumping_core(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|status| {
+        status
+            .lines()
+            .any(|line| line.strip_prefix("CoreDumping:").map(str::trim) == Some("1"))
+    })
 }
 
 fn default_persistent_runtime_dir() -> Result<PathBuf, VmRuntimeError> {
@@ -5357,20 +7567,64 @@ fn qmp_socket_path(
     command: &ResolvedVmCommand,
     socket_dir: &Path,
 ) -> Result<Option<PathBuf>, SocketPathTooLong> {
-    let Some(endpoint) = qmp_endpoint(command, socket_dir)? else {
+    Ok(qmp_endpoint(command, socket_dir)?.and_then(|endpoint| unix_socket_of(&endpoint)))
+}
+
+/// The VNC socket a `screendump` session reads its frames from.
+///
+/// It is the inspector's own: no flag names it, because the capture is
+/// the only thing that connects to it.
+fn vnc_socket_path(
+    command: &ResolvedVmCommand,
+    socket_dir: &Path,
+) -> Result<Option<PathBuf>, SocketPathTooLong> {
+    if !matches!(
+        command.command,
+        Some(ResolvedVmSessionCommand::Screendump(_))
+    ) {
         return Ok(None);
-    };
-    let Some(path) = endpoint.strip_prefix("unix:") else {
-        return Ok(None);
-    };
-    let path = path.split(',').next().unwrap_or(path);
-    Ok(Some(PathBuf::from(path)))
+    }
+    let path = socket_dir.join(VNC_SOCKET_NAME);
+    check_socket_path(&path)?;
+    Ok(Some(path))
+}
+
+/// QEMU's `-vnc` display specification for a unix socket.
+fn vnc_endpoint(socket: &Path) -> String {
+    format!(
+        "unix:{}",
+        qemu::escape_option_value(&socket.display().to_string())
+    )
+}
+
+/// The socket path of a QEMU `unix:<path>[,option…]` endpoint, or `None`
+/// for any other form.
+fn unix_socket_of(endpoint: &str) -> Option<PathBuf> {
+    let rest = endpoint.strip_prefix("unix:")?;
+    let mut path = String::with_capacity(rest.len());
+    let mut chars = rest.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == ',' {
+            if chars.peek() == Some(&',') {
+                chars.next();
+                path.push(',');
+            } else {
+                break;
+            }
+        } else {
+            path.push(ch);
+        }
+    }
+    Some(PathBuf::from(path))
 }
 
 fn unix_endpoint(socket_dir: &Path, name: &str) -> Result<String, SocketPathTooLong> {
     let path = socket_dir.join(name);
     check_socket_path(&path)?;
-    Ok(format!("unix:{},server=on,wait=off", path.display()))
+    Ok(format!(
+        "unix:{},server=on,wait=off",
+        qemu::escape_option_value(&path.display().to_string())
+    ))
 }
 
 impl Drop for VmRuntime {
@@ -5423,18 +7677,72 @@ fn prepare_log_path(log_path: &Path) -> Result<(), VmRuntimeError> {
     Ok(())
 }
 
-/// Renders a path as one QEMU option value.
-///
-/// QEMU splits an option list on commas and reads a doubled comma as a
-/// literal one, so a path that carries a comma has to be doubled or the
-/// rest of it is parsed as another option.
-fn qemu_option_value(path: &Path) -> Result<String, VmRuntimeError> {
-    let text = path
-        .to_str()
+/// Validates that a path is UTF-8 before passing it to [`QemuOptions`], which
+/// handles QEMU's comma escaping.
+fn qemu_option_path(path: &Path) -> Result<&str, VmRuntimeError> {
+    path.to_str()
         .ok_or_else(|| VmRuntimeError::OptionPathNotUtf8 {
             path: path.display().to_string(),
-        })?;
-    Ok(text.replace(',', ",,"))
+        })
+}
+
+/// Puts a host process the VM depends on (QEMU, `swtpm`) where only the
+/// inspector ends it.
+///
+/// It sits in its own process group, so a signal aimed at the
+/// inspector's group (a terminal's SIGINT, a driver's timeout kill)
+/// never reaches it and the shutdown in `VmRuntime::drop` is the one
+/// path that ends it. An inspector that dies by a signal runs no `Drop`,
+/// so on Linux the kernel ends the child with the thread that spawned it
+/// instead; `VmRuntime::spawn` runs on the main thread, which lives as
+/// long as the process. Bench run 34443906698 left nineteen guests
+/// running that way, one per timed-out boot, under every boot that
+/// followed.
+fn keep_off_the_terminal(child: &mut Command) {
+    child.process_group(0);
+    #[cfg(target_os = "linux")]
+    {
+        let set_pdeathsig = || {
+            // SAFETY: `PR_SET_PDEATHSIG` takes a scalar signal (`SIGKILL`) and
+            // no pointers, and `prctl` updates only the calling child task's
+            // parent-death signal without allocating or locking.
+            if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        };
+        // SAFETY: the closure runs in the child between fork and exec; it
+        // calls only `prctl` and `last_os_error` (reading thread-local
+        // `errno`) and allocates nothing, takes no lock, and touches no memory
+        // the parent shares.
+        unsafe {
+            child.pre_exec(set_pdeathsig);
+        }
+    }
+}
+
+/// How the wait for a child's listening socket ended.
+enum SocketWait {
+    Ready,
+    Exited,
+    TimedOut,
+}
+
+/// Waits up to [`DEFAULT_SOCKET_WAIT`] for `child` to create
+/// `socket_path`, and notices when it exits first.
+fn poll_for_socket(socket_path: &Path, child: &mut Child) -> io::Result<SocketWait> {
+    let started = Instant::now();
+    while started.elapsed() < DEFAULT_SOCKET_WAIT {
+        if socket_path.exists() {
+            return Ok(SocketWait::Ready);
+        }
+        if child.try_wait()?.is_some() {
+            return Ok(SocketWait::Exited);
+        }
+        std::thread::sleep(SOCKET_POLL_INTERVAL);
+    }
+    Ok(SocketWait::TimedOut)
 }
 
 fn wait_for_socket(
@@ -5442,31 +7750,25 @@ fn wait_for_socket(
     qemu_log: &Path,
     child: &mut Child,
 ) -> Result<(), VmRuntimeError> {
-    let started = Instant::now();
-    while started.elapsed() < DEFAULT_SOCKET_WAIT {
-        if socket_path.exists() {
-            return Ok(());
-        }
-        if child
-            .try_wait()
-            .map_err(|source| VmRuntimeError::PollQemu { source })?
-            .is_some()
-        {
+    match poll_for_socket(socket_path, child)
+        .map_err(|source| VmRuntimeError::PollQemu { source })?
+    {
+        SocketWait::Ready => Ok(()),
+        SocketWait::Exited => {
             let log =
                 fs::read_to_string(qemu_log).map_err(|source| VmRuntimeError::ReadQemuLog {
                     path: qemu_log.display().to_string(),
                     source,
                 })?;
-            return Err(VmRuntimeError::QemuExitedBeforeSocket {
+            Err(VmRuntimeError::QemuExitedBeforeSocket {
                 socket: socket_path.display().to_string(),
                 log,
-            });
+            })
         }
-        std::thread::sleep(SOCKET_POLL_INTERVAL);
+        SocketWait::TimedOut => Err(VmRuntimeError::SocketTimedOut {
+            socket: socket_path.display().to_string(),
+        }),
     }
-    Err(VmRuntimeError::SocketTimedOut {
-        socket: socket_path.display().to_string(),
-    })
 }
 
 fn spinner(label: &str) -> ProgressBar {
@@ -5490,7 +7792,8 @@ fn repo_root() -> Result<PathBuf, WorkspaceRootError> {
     Ok(WorkspaceRoot::resolve(None)?.path().to_path_buf())
 }
 
-/// Creates the scratch disk image this VM's guest kernel will own.
+/// Creates the scratch disk image this VM's guest kernel will own, or reuses
+/// the existing image in place when resuming a hibernated VM.
 ///
 /// It lives in the runtime directory, so every VM gets a disk of its own
 /// and a retained runtime directory keeps whatever the guest wrote.
@@ -5499,6 +7802,14 @@ fn prepare_data_disk(
     runtime_dir: &Path,
 ) -> Result<PathBuf, VmRuntimeError> {
     let image = runtime_dir.join("data.img");
+    if command.resume {
+        if !image.is_file() {
+            return Err(VmRuntimeError::MissingResumeDisk {
+                path: image.display().to_string(),
+            });
+        }
+        return Ok(image);
+    }
     let file = fs::File::create(&image).map_err(|source| VmRuntimeError::CreateDataDisk {
         path: image.display().to_string(),
         source,
@@ -5509,6 +7820,67 @@ fn prepare_data_disk(
             source,
         })?;
     Ok(image)
+}
+
+/// Creates the dedicated hibernate disk image (`hibernate.img`, serial
+/// `helios-hibernate`) when `--hibernate-disk-size` is configured, or reuses
+/// the existing image in place on `--resume`.
+fn prepare_hibernate_disk(
+    command: &ResolvedVmCommand,
+    runtime_dir: &Path,
+) -> Result<Option<PathBuf>, VmRuntimeError> {
+    let Some(bytes) = command.hibernate_disk_bytes else {
+        return Ok(None);
+    };
+    let image = runtime_dir.join(HIBERNATE_DISK_FILE);
+    if command.resume {
+        if !image.is_file() {
+            return Err(VmRuntimeError::MissingResumeDisk {
+                path: image.display().to_string(),
+            });
+        }
+        return Ok(Some(image));
+    }
+    let file = fs::File::create(&image).map_err(|source| VmRuntimeError::CreateHibernateDisk {
+        path: image.display().to_string(),
+        source,
+    })?;
+    file.set_len(bytes)
+        .map_err(|source| VmRuntimeError::SizeHibernateDisk {
+            path: image.display().to_string(),
+            source,
+        })?;
+    Ok(Some(image))
+}
+
+fn rotate_resume_log(path: &Path) -> Result<(), VmRuntimeError> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "boot.log".to_owned());
+    let rotated_name = match file_name.rsplit_once('.') {
+        Some((stem, ext)) => format!("{stem}.pre-resume.{ext}"),
+        None => format!("{file_name}.pre-resume"),
+    };
+    let destination = path.with_file_name(rotated_name);
+    fs::rename(path, &destination).map_err(|source| VmRuntimeError::RotateResumeLog {
+        from: path.display().to_string(),
+        to: destination.display().to_string(),
+        source,
+    })
+}
+
+fn pflash_drive(path: &Path, readonly: bool) -> QemuOptions {
+    let mut drive = QemuOptions::keyed();
+    drive.set("if", "pflash").set("format", "raw");
+    if readonly {
+        drive.set("readonly", "on");
+    }
+    drive.set("file", path.display());
+    drive
 }
 
 fn configure_firmware(
@@ -5522,19 +7894,19 @@ fn configure_firmware(
     }
     if command.profile.boot_artifact == VmBootArtifactKind::LimineUefiDiskImage {
         let code = discover_qemu_edk2_code(command.profile.arch, &command.qemu_bin)?;
-        let vars_template = discover_qemu_edk2_vars(command.profile.arch, &code)?;
         let vars = runtime_dir.join(format!("edk2-{}-vars.fd", arch_label(command.profile.arch)));
-        fs::copy(&vars_template, &vars).map_err(|source| VmRuntimeError::Edk2VarsCopy {
-            vars: vars.display().to_string(),
-            template: vars_template.display().to_string(),
-            source,
-        })?;
-        qemu.arg("-drive").arg(format!(
-            "if=pflash,format=raw,readonly=on,file={}",
-            code.display()
-        ));
+        if !(command.resume && vars.is_file()) {
+            let vars_template = discover_qemu_edk2_vars(command.profile.arch, &code)?;
+            fs::copy(&vars_template, &vars).map_err(|source| VmRuntimeError::Edk2VarsCopy {
+                vars: vars.display().to_string(),
+                template: vars_template.display().to_string(),
+                source,
+            })?;
+        }
         qemu.arg("-drive")
-            .arg(format!("if=pflash,format=raw,file={}", vars.display()));
+            .arg(pflash_drive(&code, true).to_string());
+        qemu.arg("-drive")
+            .arg(pflash_drive(&vars, false).to_string());
     }
     Ok(())
 }
@@ -5542,8 +7914,8 @@ fn configure_firmware(
 fn discover_qemu_edk2_code(arch: VmArch, qemu_bin: &Path) -> Result<PathBuf, VmRuntimeError> {
     let env_var = match arch {
         VmArch::Aarch64 => "HELIOS_EDK2_AARCH64_CODE",
+        VmArch::Riscv64 => "HELIOS_EDK2_RISCV64_CODE",
         VmArch::X86_64 => "HELIOS_EDK2_X86_64_CODE",
-        VmArch::Riscv64 => panic!("riscv64 does not use EDK2 firmware"),
     };
     if let Some(path) = std::env::var_os(env_var).map(PathBuf::from) {
         if path.is_file() {
@@ -5560,6 +7932,13 @@ fn discover_qemu_edk2_code(arch: VmArch, qemu_bin: &Path) -> Result<PathBuf, VmR
         qemu_bin.into()
     };
     let mut candidates = Vec::new();
+    if arch == VmArch::Riscv64 {
+        // Prefer Helios's TPM2-enabled RISC-V EDK2 build when installed (as
+        // baked into the CI image) over distro builds that omit TCG2.
+        candidates.push(PathBuf::from(
+            "/usr/share/helios-edk2-riscv64/RISCV_VIRT_CODE.fd",
+        ));
+    }
     if let Some(prefix) = qemu_bin.parent().and_then(Path::parent) {
         candidates.push(prefix.join("share/qemu").join(edk2_code_filename(arch)));
     }
@@ -5568,14 +7947,16 @@ fn discover_qemu_edk2_code(arch: VmArch, qemu_bin: &Path) -> Result<PathBuf, VmR
         PathBuf::from("/usr/local/share/qemu").join(edk2_code_filename(arch)),
         PathBuf::from("/usr/share/qemu").join(edk2_code_filename(arch)),
     ]);
-    // Debian/Ubuntu package EDK2 as OVMF/AAVMF under their own names.
+    // Debian/Ubuntu package EDK2 as OVMF/AAVMF/qemu-efi-riscv64 under their own names.
     match arch {
         VmArch::X86_64 => candidates.extend([
             PathBuf::from("/usr/share/OVMF/OVMF_CODE_4M.fd"),
             PathBuf::from("/usr/share/OVMF/OVMF_CODE.fd"),
         ]),
         VmArch::Aarch64 => candidates.extend([PathBuf::from("/usr/share/AAVMF/AAVMF_CODE.fd")]),
-        VmArch::Riscv64 => {}
+        VmArch::Riscv64 => candidates.extend([PathBuf::from(
+            "/usr/share/qemu-efi-riscv64/RISCV_VIRT_CODE.fd",
+        )]),
     }
     candidates
         .into_iter()
@@ -5589,8 +7970,8 @@ fn discover_qemu_edk2_code(arch: VmArch, qemu_bin: &Path) -> Result<PathBuf, VmR
 fn edk2_code_filename(arch: VmArch) -> &'static str {
     match arch {
         VmArch::Aarch64 => "edk2-aarch64-code.fd",
+        VmArch::Riscv64 => "edk2-riscv-code.fd",
         VmArch::X86_64 => "edk2-x86_64-code.fd",
-        VmArch::Riscv64 => panic!("riscv64 does not use EDK2 firmware"),
     }
 }
 
@@ -5614,17 +7995,22 @@ fn discover_qemu_edk2_vars(arch: VmArch, code: &Path) -> Result<PathBuf, VmRunti
 }
 
 fn edk2_vars_filenames(arch: VmArch) -> impl Iterator<Item = &'static str> {
-    // The OVMF/AAVMF names cover Debian/Ubuntu firmware packages, whose
-    // variable stores sit next to the code image under their own names.
+    // The OVMF/AAVMF/RISCV_VIRT names cover Debian/Ubuntu and custom EDK2
+    // builds, whose variable stores sit next to the code image under their own
+    // names.
     let names: &'static [&'static str] = match arch {
         VmArch::Aarch64 => &["edk2-aarch64-vars.fd", "edk2-arm-vars.fd", "AAVMF_VARS.fd"],
+        VmArch::Riscv64 => &[
+            "edk2-riscv-vars.fd",
+            "edk2-riscv64-vars.fd",
+            "RISCV_VIRT_VARS.fd",
+        ],
         VmArch::X86_64 => &[
             "edk2-x86_64-vars.fd",
             "edk2-i386-vars.fd",
             "OVMF_VARS_4M.fd",
             "OVMF_VARS.fd",
         ],
-        VmArch::Riscv64 => panic!("riscv64 does not use EDK2 firmware"),
     };
     names.iter().copied()
 }
@@ -5684,19 +8070,53 @@ fn configure_data_disk(
     qemu.arg("-device").arg(device.to_string());
 }
 
+/// Attaches the dedicated hibernate disk (`serial=helios-hibernate`) on the
+/// profile's block transport.
+fn configure_hibernate_disk(
+    qemu: &mut Command,
+    data_disk: VmDataDiskProfile,
+    image: &Path,
+    queues: VirtioDeviceProfile,
+) {
+    let mut drive = QemuOptions::keyed();
+    drive.set("if", "none");
+    drive.set("format", "raw");
+    drive.set("file", image.display());
+    drive.set("id", "hibernate");
+    qemu.arg("-drive").arg(drive.to_string());
+    let mut device = QemuOptions::new(match data_disk {
+        VmDataDiskProfile::VirtioMmio => "virtio-blk-device",
+        VmDataDiskProfile::VirtioPci => "virtio-blk-pci",
+    });
+    device.set("drive", "hibernate");
+    device.set("serial", HIBERNATE_DISK_SERIAL);
+    apply_transport(
+        data_disk == VmDataDiskProfile::VirtioPci,
+        queues,
+        &mut device,
+    );
+    qemu.arg("-device").arg(device.to_string());
+}
+
 /// The `--disk` images to attach: the config file's, then the command
 /// line's, each image opened by its canonical path so a relative path
 /// means the same disk whatever directory QEMU runs in.
 fn resolve_disks(
     file: Vec<String>,
     command: Vec<VmDiskSpec>,
+    reserve_hibernate_serial: bool,
 ) -> Result<Vec<VmDiskSpec>, VmConfigError> {
     let mut disks = file
         .iter()
         .map(|spec| spec.parse::<VmDiskSpec>())
         .collect::<Result<Vec<_>, _>>()?;
     disks.extend(command);
-    validate_disks(&disks, DATA_DISK_SERIAL)?;
+    let reserved: &[&str] = if reserve_hibernate_serial {
+        &[DATA_DISK_SERIAL, HIBERNATE_DISK_SERIAL]
+    } else {
+        &[DATA_DISK_SERIAL]
+    };
+    validate_disks(&disks, reserved)?;
     for disk in &mut disks {
         disk.image = fs::canonicalize(&disk.image).map_err(|source| VmConfigError::DiskImage {
             path: disk.image.display().to_string(),
@@ -5791,23 +8211,159 @@ fn configure_entropy_device(
     qemu.arg("-device").arg(device.to_string());
 }
 
+/// The `-machine` option list this session boots, which is the ACPI
+/// variant only when `--acpi` asked for it and the profile has one, with
+/// `mte=on` when the session resolved to allocation-tag storage.
+fn machine(command: &ResolvedVmCommand) -> String {
+    let base = if command.acpi {
+        command.profile.acpi_machine.unwrap_or_else(|| {
+            unreachable!("--acpi is refused on a machine profile that publishes no ACPI tables")
+        })
+    } else {
+        command.profile.machine
+    };
+    let mut options = QemuOptions::new(base);
+    if command.mte {
+        options.set("mte", "on");
+    }
+    options.to_string()
+}
+
+/// The processor count and the guest RAM backends.
+///
+/// A NUMA machine gets its sockets, one memory backend per node, backed
+/// the way `--guest-ram` asked, and the node table that describes how it
+/// is split. Any other machine gets `-smp` and, when `--guest-ram` asked
+/// for one, the single backend [`machine_options`] names as its memory.
+/// Either names `maxcpus` when `--max-processors` holds processors to
+/// hot-add, and a NUMA machine places those on its nodes too.
+fn configure_cpus_and_memory(qemu: &mut Command, command: &ResolvedVmCommand) {
+    match &command.numa {
+        Some(numa) => {
+            qemu.arg("-smp").arg(numa.smp());
+            qemu.args(numa.arguments(GuestRamBacking::of(command)));
+        }
+        None => {
+            if let Some(backend) = guest_ram_backend(command) {
+                qemu.arg("-object").arg(backend.to_string());
+            }
+            qemu.arg("-smp")
+                .arg(smp_argument(command.smp, command.max_processors));
+        }
+    }
+}
+
+/// The `-machine` argument: the profile's machine, naming the guest RAM
+/// backend as its memory when the session has one, as the Fedora
+/// baseline wires its own.
+///
+/// A NUMA machine names none: its RAM is its nodes' backends
+/// (`-numa node,memdev=`), which QEMU refuses alongside a machine memory
+/// backend, so the backing is set on each of them instead.
+fn machine_options(command: &ResolvedVmCommand) -> QemuOptions {
+    let mut options = QemuOptions::new(machine(command));
+    if command.numa.is_none() && guest_ram_backend(command).is_some() {
+        options.set("memory-backend", GUEST_RAM_ID);
+    }
+    options
+}
+
+/// The single `-object` an ordinary machine's guest RAM is made of, when
+/// it is not QEMU's anonymous default; QEMU requires its size to match
+/// `-m`. See [`GuestRamBacking`] for what decides it.
+fn guest_ram_backend(command: &ResolvedVmCommand) -> Option<QemuOptions> {
+    let backing = GuestRamBacking::of(command);
+    (!backing.is_qemu_default()).then(|| backing.backend(GUEST_RAM_ID, &command.memory))
+}
+
+/// Attaches the IOMMU (when enabled) followed by all virtio and platform
+/// devices for `command`.
+fn configure_machine_devices(
+    qemu: &mut Command,
+    command: &ResolvedVmCommand,
+    artifact: &Path,
+    data_disk: &Path,
+    hibernate_disk: Option<&Path>,
+) {
+    let effective = command.profile.for_iommu(command.iommu);
+    // The unit has to be realised before the functions it protects:
+    // QEMU binds a PCI function to its address space when the
+    // function is created, and one created first would keep the
+    // untranslated one.
+    if command.iommu {
+        configure_iommu(qemu, effective.iommu, command.virtio_devices);
+    }
+    if let Some(qemu_net) = &command.qemu_net {
+        qemu_net.apply(qemu);
+    }
+    if let Some(boot_disk) = effective.boot_disk {
+        configure_boot_disk(qemu, boot_disk, artifact, command.virtio_devices);
+    }
+    configure_data_disk(qemu, effective.data_disk, data_disk, command.virtio_devices);
+    if let Some(hibernate_disk) = hibernate_disk {
+        configure_hibernate_disk(
+            qemu,
+            effective.data_disk,
+            hibernate_disk,
+            command.virtio_devices,
+        );
+    }
+    configure_disks(
+        qemu,
+        effective.data_disk,
+        &command.disks,
+        command.virtio_devices,
+    );
+    if let Some(host_share) = effective.host_share
+        && let Some(shared_dir) = &command.shared_dir
+    {
+        configure_host_share(
+            qemu,
+            host_share,
+            shared_dir,
+            command.shared_dir_access,
+            command.virtio_devices,
+        );
+    }
+    if let Some(watchdog) = effective.watchdog {
+        configure_watchdog(qemu, watchdog);
+    }
+    configure_entropy_device(qemu, effective.entropy, command.virtio_devices);
+    if effective.vm_generation_id {
+        configure_vm_generation_id(qemu);
+    }
+    configure_balloon(qemu, effective.balloon, command.virtio_devices);
+    if command.desktop {
+        configure_display(
+            qemu,
+            effective.display,
+            command.renderer.as_ref(),
+            command.virtio_devices,
+        );
+        configure_input(qemu, effective.input, command.virtio_devices);
+    }
+    configure_sound(
+        qemu,
+        effective.sound,
+        &command.audiodev,
+        command.virtio_devices,
+    );
+    if command.rpc_transport == VmRpcTransport::Vsock {
+        configure_vsock_device(
+            qemu,
+            effective.vsock,
+            command.vsock_cid,
+            command.virtio_devices,
+        );
+    }
+}
+
 /// Attaches the machine's translation unit.
 ///
 /// The unit is itself a virtio-PCI function, but it is never one of its
 /// own endpoints: it publishes its request and event rings at physical
 /// addresses, so it is created without the platform-access property its
 /// endpoints carry.
-/// The `-machine` option list this session boots, which is the ACPI
-/// variant only when `--acpi` asked for it and the profile has one.
-fn machine(command: &ResolvedVmCommand) -> &'static str {
-    if command.acpi {
-        return command.profile.acpi_machine.unwrap_or_else(|| {
-            unreachable!("--acpi is refused on a machine profile that publishes no ACPI tables")
-        });
-    }
-    command.profile.machine
-}
-
 fn configure_iommu(
     qemu: &mut Command,
     iommu: Option<VmIommuProfile>,
@@ -5882,7 +8438,7 @@ fn configure_vsock_device(
         VmVsockProfile::VhostVsockPci => "vhost-vsock-pci",
     });
     device.set("guest-cid", guest_cid);
-    queues.apply(&mut device);
+    apply_transport(vsock == VmVsockProfile::VhostVsockPci, queues, &mut device);
     qemu.arg("-device").arg(device.to_string());
 }
 
@@ -5890,38 +8446,52 @@ fn configure_vsock_device(
 /// the machine has.
 ///
 /// The PCI machine creates a VGA adapter of its own unless it is told
-/// not to, and QEMU's console 0 — the one `screendump` captures — would
-/// then be that adapter's rather than the guest's. A capture of a
+/// not to, and QEMU's console 0 — the one the `screendump` VNC server
+/// shows by default — would then be that adapter's rather than the
+/// guest's. A capture of a
 /// display device the guest never drove is worse than no capture: it
 /// looks exactly like one the guest failed to draw into.
-fn configure_display(qemu: &mut Command, display: VmDisplayProfile, queues: VirtioDeviceProfile) {
+///
+/// For non-IOMMU 2D PCI displays (`x86-64` without `--iommu` or
+/// `--renderer`), QEMU's `virtio-vga` exposes both the linear VGA/GOP
+/// framebuffer BAR for firmware boot graphics and the modern
+/// `virtio-gpu` PCI device on the same single console 0, while
+/// `-vga none` still prevents q35 from creating a separate default VGA
+/// adapter. Under `--iommu`, legacy VGA regions cannot sit behind
+/// `iommu_platform=on,disable-legacy=on`, so `virtio-gpu-pci` is kept.
+fn configure_display(
+    qemu: &mut Command,
+    display: VmDisplayProfile,
+    renderer: Option<&VmRendererConfig>,
+    queues: VirtioDeviceProfile,
+) {
+    let display = match renderer {
+        Some(renderer) => display.with_renderer(renderer.kind),
+        None => display,
+    };
     if display.is_pci() {
         qemu.arg("-vga").arg("none");
     }
     let mut device = QemuOptions::new(match display {
         VmDisplayProfile::Mmio => "virtio-gpu-device",
+        VmDisplayProfile::Pci if queues.access == VirtioPlatformAccess::Direct => "virtio-vga",
         VmDisplayProfile::Pci => "virtio-gpu-pci",
         VmDisplayProfile::GlMmio => "virtio-gpu-gl-device",
         VmDisplayProfile::GlPci => "virtio-gpu-gl-pci",
         VmDisplayProfile::RutabagaMmio => "virtio-gpu-rutabaga-device",
         VmDisplayProfile::RutabagaPci => "virtio-gpu-rutabaga-pci",
     });
-    match display {
-        VmDisplayProfile::Mmio | VmDisplayProfile::Pci => {}
-        VmDisplayProfile::GlMmio | VmDisplayProfile::GlPci => {
-            // Venus through virglrenderer; blob resources are what the
-            // renderer's own memory moves through, and `hostmem` is the
-            // aperture a host-visible blob is placed into.
-            device.set("venus", "on");
-            device.set("blob", "on");
-            device.set("hostmem", "256M");
-        }
-        VmDisplayProfile::RutabagaMmio | VmDisplayProfile::RutabagaPci => {
-            device.set("venus", "on");
+    if let Some(renderer) = renderer {
+        // Venus on either renderer, and gfxstream beside it on
+        // rutabaga; blob resources are what the renderer's own memory
+        // moves through, and `hostmem` is the aperture a host-visible
+        // blob is placed into.
+        device.set("venus", "on");
+        if renderer.kind == VmGpuRenderer::Rutabaga {
             device.set("gfxstream-vulkan", "on");
-            device.set("blob", "on");
-            device.set("hostmem", "256M");
         }
+        device.set("blob", "on");
+        device.set("hostmem", &renderer.hostmem);
     }
     apply_transport(display.is_pci(), queues, &mut device);
     qemu.arg("-device").arg(device.to_string());
@@ -5978,6 +8548,13 @@ fn configure_sound(
     qemu.arg("-device").arg(device.to_string());
 }
 
+/// Attaches the VM Generation ID device. `guid=auto` has QEMU draw a
+/// fresh identifier at start and write a new one on every snapshot
+/// restore, which is what the guest compares against.
+fn configure_vm_generation_id(qemu: &mut Command) {
+    qemu.arg("-device").arg("vmgenid,guid=auto");
+}
+
 fn configure_watchdog(qemu: &mut Command, watchdog: VmWatchdogProfile) {
     match watchdog {
         VmWatchdogProfile::I6300Esb => {
@@ -5990,25 +8567,49 @@ fn configure_watchdog(qemu: &mut Command, watchdog: VmWatchdogProfile) {
 impl From<VmSessionCommand> for ResolvedVmSessionCommand {
     fn from(value: VmSessionCommand) -> Self {
         match value {
+            VmSessionCommand::Nu(command) => Self::Session(SessionCommand::Nu(command)),
+            VmSessionCommand::Python(command) => Self::Session(SessionCommand::Python(command)),
+            VmSessionCommand::Component(command) => {
+                Self::Session(SessionCommand::Component(command))
+            }
+            VmSessionCommand::Oci(command) => Self::Session(SessionCommand::Oci(command)),
+            VmSessionCommand::Container(command) => {
+                Self::Session(SessionCommand::Container(command))
+            }
+            VmSessionCommand::Inspect(command) => Self::Session(SessionCommand::Inspect(command)),
+            VmSessionCommand::Ps(command) => Self::Session(SessionCommand::Ps(command)),
+            VmSessionCommand::Kill(command) => Self::Session(SessionCommand::Kill(command)),
+            VmSessionCommand::Trace(command) => Self::Session(SessionCommand::Trace(command)),
+            VmSessionCommand::Exec(command) => Self::Session(SessionCommand::Exec(command)),
+            VmSessionCommand::Spawn(command) => Self::Session(SessionCommand::Spawn(command)),
+            VmSessionCommand::Bundle(command) => Self::Session(SessionCommand::Bundle(command)),
+            VmSessionCommand::Bridge(command) => Self::Session(SessionCommand::Bridge(command)),
             VmSessionCommand::Shell(command) => Self::Session(SessionCommand::Shell(command)),
             VmSessionCommand::Tracing(command) => Self::Session(SessionCommand::Tracing(command)),
             VmSessionCommand::Stats => Self::Session(SessionCommand::Stats),
             VmSessionCommand::Instances(command) => {
                 Self::Session(SessionCommand::Instances(command))
             }
-            VmSessionCommand::Repl => Self::Session(SessionCommand::Repl),
+            VmSessionCommand::Hibernate(command) => Self::Hibernate(command),
             VmSessionCommand::AotBench(command) => Self::AotBench(command),
             VmSessionCommand::WorkloadBench(command) => Self::WorkloadBench(command),
             VmSessionCommand::Balloon(command) => Self::Balloon(command),
             VmSessionCommand::Screendump(command) => Self::Screendump(command),
             VmSessionCommand::Input(command) => Self::Input(command),
-            VmSessionCommand::Profile(command) => Self::Profile(command),
+            VmSessionCommand::Profile(command) => match command.subcommand {
+                Some(ops_profile) => Self::Session(SessionCommand::Profile(ops_profile)),
+                None => Self::Profile(command),
+            },
+            VmSessionCommand::LinuxSuite(command) => Self::LinuxSuite(command),
             VmSessionCommand::Build
             | VmSessionCommand::KernelPath
+            | VmSessionCommand::BootfsPath
+            | VmSessionCommand::VcpuState(_)
             | VmSessionCommand::NetSetup(_)
             | VmSessionCommand::NetTeardown(_) => {
                 unreachable!(
-                    "the build, the artifact query and the network helpers never reach a guest session"
+                    "the build, the artifact queries, the vCPU capture and the network helpers \
+                     never reach a guest session"
                 )
             }
         }
@@ -6020,9 +8621,6 @@ mod tests {
     use std::io::{ErrorKind, Read};
     use std::os::unix::net::UnixStream;
     use std::time::{Duration, Instant};
-
-    use helios_inspector_protocol::debugger::programs as debugger_programs;
-    use helios_inspector_protocol::system::programs::ExecError;
 
     use super::*;
 
@@ -6045,16 +8643,27 @@ mod tests {
         #[error("{0}")]
         Runtime(#[from] VmRuntimeError),
         #[error("{0}")]
+        Session(#[from] VmSessionError),
+        #[error("{0}")]
         Step(#[from] BuildStepError),
         #[error("{0}")]
         WorkspaceRoot(#[from] WorkspaceRootError),
-        #[error("failed to spawn cargo for watchdog self-test kernel build: {source}")]
+        #[error("failed to spawn cargo for the self-test kernel build: {source}")]
         SpawnCargo {
             #[source]
             source: io::Error,
         },
-        #[error("watchdog self-test kernel build exited with status {status}")]
+        #[error("self-test kernel build exited with status {status}")]
         CargoExited { status: std::process::ExitStatus },
+        #[error("failed to open the guest serial link: {source}")]
+        OpenSerial {
+            #[source]
+            source: crate::serial::SerialError,
+        },
+        #[error("expected a {CFI_VIOLATION_MESSAGE:?} panic from the guest, got: {outcome}")]
+        NotAControlFlowViolation { outcome: String },
+        #[error("expected a {MTE_FAULT_MESSAGE:?} panic from the guest, got: {outcome}")]
+        NotATagCheckFault { outcome: String },
         #[error("socket path must be valid UTF-8")]
         SocketPathNotUtf8,
         #[error("failed to connect {purpose} RPC client: {source}")]
@@ -6065,18 +8674,6 @@ mod tests {
         },
         #[error("timed out waiting for {what}")]
         TimedOut { what: &'static str },
-        #[error("{what} failed: {source}")]
-        Rpc {
-            what: &'static str,
-            #[source]
-            source: helios_inspector_protocol::RpcError,
-        },
-        #[error("{what} failed: {kind:?}: {detail}")]
-        Refused {
-            what: &'static str,
-            kind: system_programs::ExecErrorKind,
-            detail: String,
-        },
         #[error("{0}")]
         Program(#[from] crate::programs::ProgramError),
         #[error("failed to configure serial socket read timeout: {source}")]
@@ -6108,20 +8705,13 @@ mod tests {
         },
     }
 
-    impl GuestTestFailure {
-        /// The guest's typed refusal of an `exec-path`, named by what was
-        /// being run.
-        fn refused(what: &'static str, error: ExecError) -> Self {
-            Self::Refused {
-                what,
-                kind: error.kind,
-                detail: error.detail,
-            }
-        }
-    }
-
     const WATCHDOG_SELF_TEST_DELAY_MS: &str = "5000";
 
+    /// What the aarch64 kernel's panic carries when a return address fails
+    /// authentication (`aarch64/src/cfi.rs`).
+    const CFI_VIOLATION_MESSAGE: &str = "control-flow violation:";
+    const MTE_FAULT_MESSAGE: &str = "AArch64 synchronous tag check fault:";
+    const MTE_FREE_TAG_MESSAGE: &str = "holds tag 0x0";
     const WATCHDOG_TIMEOUT_SECS: &str = "10";
     const WATCHDOG_STAGE_TIMEOUT: Duration = Duration::from_secs(120);
     const DIRECT_EXEC_TIMEOUT: Duration = Duration::from_secs(900);
@@ -6263,12 +8853,17 @@ mod tests {
     /// A capture is only evidence if it is a capture of the guest's own
     /// display, so the PCI machine's default VGA adapter goes away with
     /// the same call that attaches the virtio-GPU.
+    ///
+    /// Non-IOMMU 2D PCI sessions attach `virtio-vga` so firmware GOP and
+    /// `virtio-gpu` share console 0; `--iommu` keeps `virtio-gpu-pci`
+    /// because legacy VGA regions cannot sit behind `virtio-iommu`.
     #[test]
     fn the_desktop_display_is_the_only_adapter_the_machine_has() {
         assert_eq!(
             rendered(|qemu| configure_display(
                 qemu,
                 VmDisplayProfile::Mmio,
+                None,
                 VirtioDeviceProfile::default()
             )),
             ["-device", "virtio-gpu-device"]
@@ -6277,10 +8872,35 @@ mod tests {
             rendered(|qemu| configure_display(
                 qemu,
                 VmDisplayProfile::Pci,
+                None,
                 VirtioDeviceProfile::default()
             )),
-            ["-vga", "none", "-device", "virtio-gpu-pci"]
+            ["-vga", "none", "-device", "virtio-vga"]
         );
+        assert_eq!(
+            rendered(|qemu| configure_display(
+                qemu,
+                VmDisplayProfile::Pci,
+                None,
+                VirtioDeviceProfile {
+                    access: VirtioPlatformAccess::Confined,
+                    ..VirtioDeviceProfile::default()
+                }
+            )),
+            [
+                "-vga",
+                "none",
+                "-device",
+                "virtio-gpu-pci,disable-legacy=on,iommu_platform=on"
+            ]
+        );
+    }
+
+    fn renderer(kind: VmGpuRenderer, hostmem: &str) -> VmRendererConfig {
+        VmRendererConfig {
+            kind,
+            hostmem: hostmem.to_owned(),
+        }
     }
 
     /// A renderer the session asked for changes which device the
@@ -6292,18 +8912,23 @@ mod tests {
         assert_eq!(
             rendered(|qemu| configure_display(
                 qemu,
-                VmDisplayProfile::GlMmio,
+                VmDisplayProfile::Mmio,
+                Some(&renderer(VmGpuRenderer::Gl, "4G")),
                 VirtioDeviceProfile::default()
             )),
             [
                 "-device",
-                "virtio-gpu-gl-device,venus=on,blob=on,hostmem=256M"
+                "virtio-gpu-gl-device,venus=on,blob=on,hostmem=4G"
             ]
         );
         assert_eq!(
             rendered(|qemu| configure_display(
                 qemu,
-                VmDisplayProfile::RutabagaPci,
+                VmDisplayProfile::Pci,
+                Some(&renderer(
+                    VmGpuRenderer::Rutabaga,
+                    VmRendererConfig::DEFAULT_HOSTMEM
+                )),
                 VirtioDeviceProfile::default()
             )),
             [
@@ -6605,6 +9230,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn aot_bench_deadline_is_configurable() {
+        #[derive(clap::Parser)]
+        struct AotBenchLine {
+            #[command(flatten)]
+            command: AotBenchCommand,
+        }
+        let default = <AotBenchLine as clap::Parser>::try_parse_from(["aot-bench", "sample.wasm"])
+            .expect("default deadline");
+        assert_eq!(
+            default.command.timeout_seconds,
+            DEFAULT_WORKLOAD_TIMEOUT_SECONDS
+        );
+        let configured = <AotBenchLine as clap::Parser>::try_parse_from([
+            "aot-bench",
+            "sample.wasm",
+            "--timeout-seconds",
+            "900",
+        ])
+        .expect("configured deadline");
+        assert_eq!(configured.command.timeout_seconds, 900);
+    }
+
     /// A bench guest that stops answering is captured through QMP before
     /// QEMU is torn down, so every bench session asks for the socket
     /// although it drives no QMP action of its own.
@@ -6615,6 +9263,7 @@ mod tests {
             remote_path: "/aot-bench-input.wasm".to_owned(),
             destination_path: "/aot-bench-output.cwasm".to_owned(),
             iterations: 5,
+            timeout_seconds: DEFAULT_WORKLOAD_TIMEOUT_SECONDS,
             compiler_timing: false,
             profile_output: None,
             kernel_profile_output: None,
@@ -6639,10 +9288,10 @@ mod tests {
         assert!(!ResolvedVmSessionCommand::Session(SessionCommand::Stats).needs_qmp());
     }
 
-    /// One input device the way `helios:system/stats` reports it, for
+    /// One input device the way `helios:system/inspect` reports it, for
     /// the gate's scripted answers.
-    fn input_device(name: &str, claimed: bool) -> stats::InputDevice {
-        stats::InputDevice {
+    fn input_device(name: &str, claimed: bool) -> inspect::InputDevice {
+        inspect::InputDevice {
             name: name.to_owned(),
             claimed,
             events_delivered: 0,
@@ -6659,7 +9308,7 @@ mod tests {
     /// meets a `remove` on an empty script, so either fails here.
     fn answer_input_devices(
         incoming: async_channel::Receiver<GuestRequest>,
-        mut snapshots: Vec<Vec<stats::InputDevice>>,
+        mut snapshots: Vec<Vec<inspect::InputDevice>>,
     ) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
             while let Ok(request) = incoming.recv_blocking() {
@@ -6828,6 +9477,100 @@ mod tests {
         assert_eq!(machine(&command), "virt,gic-version=3,acpi=on");
     }
 
+    /// Resolves an aarch64 session on the given accelerator, with the
+    /// given `--mte` and `--memory`, against no config file.
+    fn resolve_mte_session(
+        arch: VmArch,
+        accel: &str,
+        mte: Option<VmMte>,
+        memory: Option<&str>,
+    ) -> Result<ResolvedVmCommand, VmConfigError> {
+        let tempdir =
+            tempfile::tempdir().expect("temporary directory for VM config resolution must exist");
+        resolve(VmCommand {
+            arch,
+            accel: Some(accel.to_owned()),
+            mte,
+            memory: memory.map(str::to_owned),
+            config: Some(tempdir.path().join("missing-vm.json")),
+            ..minimal_command()
+        })
+    }
+
+    #[test]
+    fn aarch64_tcg_boots_carry_mte_on() {
+        let mut resolved = resolve_mte_session(VmArch::Aarch64, "tcg", None, None)
+            .expect("a default aarch64 TCG session resolves");
+        assert!(resolved.mte);
+        assert_eq!(machine(&resolved), "virt,gic-version=3,acpi=off,mte=on");
+        assert_eq!(
+            machine_options(&resolved).to_string(),
+            "virt,gic-version=3,acpi=off,mte=on"
+        );
+        resolved.acpi = true;
+        assert_eq!(machine(&resolved), "virt,gic-version=3,acpi=on,mte=on");
+    }
+
+    #[test]
+    fn aarch64_hvf_default_has_no_mte() {
+        for accel in ["hvf", "kvm"] {
+            let resolved = resolve_mte_session(VmArch::Aarch64, accel, None, None)
+                .expect("a default native aarch64 session resolves");
+            assert!(!resolved.mte, "{accel}");
+            assert_eq!(machine(&resolved), "virt,gic-version=3,acpi=off", "{accel}");
+        }
+    }
+
+    #[test]
+    fn mte_on_under_hvf_is_refused() {
+        let error = resolve_mte_session(VmArch::Aarch64, "hvf", Some(VmMte::On), None)
+            .expect_err("QEMU gives HVF guests no allocation-tag storage");
+        assert!(matches!(error, VmConfigError::MteUnderHvf), "{error}");
+        assert!(error.to_string().contains("HVF"), "{error}");
+
+        let kvm = resolve_mte_session(VmArch::Aarch64, "kvm", Some(VmMte::On), None)
+            .expect("KVM passes the request through to QEMU");
+        assert_eq!(machine(&kvm), "virt,gic-version=3,acpi=off,mte=on");
+    }
+
+    #[test]
+    fn mte_off_under_tcg_drops_it() {
+        let resolved = resolve_mte_session(VmArch::Aarch64, "tcg", Some(VmMte::Off), None)
+            .expect("an aarch64 TCG session without tag storage resolves");
+        assert!(!resolved.mte);
+        assert_eq!(machine(&resolved), "virt,gic-version=3,acpi=off");
+    }
+
+    #[test]
+    fn mte_on_for_riscv_is_refused() {
+        for arch in [VmArch::Riscv64, VmArch::X86_64] {
+            let error = resolve_mte_session(arch, "tcg", Some(VmMte::On), None)
+                .expect_err("only the aarch64 machine has allocation-tag storage");
+            assert!(
+                matches!(error, VmConfigError::MteUnavailable { .. }),
+                "unexpected error for {arch:?}: {error}"
+            );
+            let default =
+                resolve_mte_session(arch, "tcg", None, None).expect("a default session resolves");
+            assert!(!default.mte, "{arch:?}");
+        }
+    }
+
+    #[test]
+    fn mte_on_with_memory_hotplug_is_refused() {
+        for memory in ["2G,slots=4,maxmem=8G", "2G,maxmem=8G"] {
+            let error = resolve_mte_session(VmArch::Aarch64, "tcg", Some(VmMte::On), Some(memory))
+                .expect_err("QEMU disables memory hotplug with tag storage");
+            assert!(
+                matches!(error, VmConfigError::MteWithMemoryHotplug { .. }),
+                "{memory}: {error}"
+            );
+            let default = resolve_mte_session(VmArch::Aarch64, "tcg", None, Some(memory))
+                .expect("an unstated --mte does not refuse");
+            assert!(!default.mte, "{memory}");
+        }
+    }
+
     #[test]
     fn only_the_aarch64_machines_can_publish_acpi_tables() {
         assert_eq!(
@@ -6928,7 +9671,7 @@ mod tests {
     fn a_profile_without_a_native_accelerator_resolves_to_nothing() {
         assert_eq!(
             default_accel(&RISCV64_VM_PROFILE).expect("riscv64 names no native accelerator"),
-            Vec::<String>::new()
+            None
         );
     }
 
@@ -6955,17 +9698,20 @@ mod tests {
     #[test]
     fn riscv64_profile_matches_qemu_first_baseline() {
         assert_eq!(RISCV64_VM_PROFILE.arch, VmArch::Riscv64);
-        assert_eq!(RISCV64_VM_PROFILE.machine, "virt");
+        assert_eq!(RISCV64_VM_PROFILE.machine, "virt,acpi=off");
         assert_eq!(RISCV64_VM_PROFILE.default_memory, DEFAULT_RISCV_MEMORY);
         assert_eq!(
             RISCV64_VM_PROFILE.boot_artifact,
-            VmBootArtifactKind::KernelBinary
+            VmBootArtifactKind::LimineUefiDiskImage
         );
         assert_eq!(
             RISCV64_VM_PROFILE.network,
             Some(VmNetworkProfile::VirtioMmio)
         );
-        assert_eq!(RISCV64_VM_PROFILE.boot_disk, None);
+        assert_eq!(
+            RISCV64_VM_PROFILE.boot_disk,
+            Some(VmBootDiskProfile::VirtioPci)
+        );
         assert_eq!(RISCV64_VM_PROFILE.data_disk, VmDataDiskProfile::VirtioMmio);
         assert_eq!(
             RISCV64_VM_PROFILE.host_share,
@@ -7003,6 +9749,22 @@ mod tests {
             Some(VmWatchdogProfile::I6300Esb)
         );
         assert_eq!(X86_64_VM_PROFILE.entropy, VmEntropyProfile::VirtioRngPci);
+    }
+
+    /// Only the x86 machines build the ACPI table the device publishes
+    /// through, so only the x86 profile attaches it.
+    #[test]
+    fn only_the_x86_profile_attaches_the_vm_generation_id() {
+        const {
+            assert!(X86_64_VM_PROFILE.vm_generation_id);
+            assert!(!AARCH64_VIRT_HVF_PROFILE.vm_generation_id);
+            assert!(!AARCH64_VIRT_TCG_PROFILE.vm_generation_id);
+            assert!(!RISCV64_VM_PROFILE.vm_generation_id);
+        }
+        assert_eq!(
+            rendered(configure_vm_generation_id),
+            ["-device", "vmgenid,guid=auto"]
+        );
     }
 
     /// A `vm` invocation with nothing but its defaults, for tests that
@@ -7098,8 +9860,19 @@ mod tests {
             profile: &X86_64_VM_PROFILE,
             kind,
             profile_use: None,
+            kernel_features: Vec::new(),
             boot_programs: Vec::new(),
+            guest_programs_profile: None,
+            prebuilt_wasm: None,
+            skip_kernel_build: false,
             no_compiler_plugin: true,
+            root_secret_key: None,
+            bootfs_root: None,
+            init_wasm: None,
+            components: None,
+            accounts_policy: None,
+            no_host_accounts: false,
+            console_shell: false,
         };
         let root = Path::new("/checkout");
         for kind in [
@@ -7118,6 +9891,53 @@ mod tests {
         for kind in [KernelBuildProfile::Debug, KernelBuildProfile::KernelDebug] {
             let arguments = cargo_arguments(&kernel_build_command(root, &build(kind)));
             assert!(!arguments.contains(&flags), "{kind:?}: {arguments:?}");
+        }
+    }
+
+    /// The aarch64 kernel's `-Zbranch-protection` forbids the precompiled
+    /// `core`, `alloc` and `compiler_builtins`, so every aarch64 kernel
+    /// build rebuilds them and no other architecture's does.
+    #[test]
+    fn only_the_aarch64_kernel_rebuilds_the_standard_crates() {
+        assert_eq!(
+            VmArch::Aarch64.build_std_arguments(),
+            ["-Zbuild-std=core,alloc"]
+        );
+        assert!(VmArch::Riscv64.build_std_arguments().is_empty());
+        assert!(VmArch::X86_64.build_std_arguments().is_empty());
+
+        let root = Path::new("/checkout");
+        for arch in [VmArch::Aarch64, VmArch::Riscv64, VmArch::X86_64] {
+            for kind in [
+                KernelBuildProfile::Debug,
+                KernelBuildProfile::Release,
+                KernelBuildProfile::ProfileGenerate,
+            ] {
+                let build = KernelBuildSpec {
+                    profile: arch.profile(),
+                    kind,
+                    profile_use: None,
+                    kernel_features: Vec::new(),
+                    boot_programs: Vec::new(),
+                    guest_programs_profile: None,
+                    prebuilt_wasm: None,
+                    skip_kernel_build: false,
+                    no_compiler_plugin: true,
+                    root_secret_key: None,
+                    bootfs_root: None,
+                    init_wasm: None,
+                    components: None,
+                    accounts_policy: None,
+                    no_host_accounts: false,
+                    console_shell: false,
+                };
+                let arguments = cargo_arguments(&kernel_build_command(root, &build));
+                assert_eq!(
+                    arguments.contains(&"-Zbuild-std=core,alloc".to_owned()),
+                    arch == VmArch::Aarch64,
+                    "{arch:?} {kind:?}: {arguments:?}"
+                );
+            }
         }
     }
 
@@ -7431,7 +10251,7 @@ mod tests {
     #[test]
     fn the_uncovered_list_lands_beside_the_kernel_and_carries_the_counts() {
         let directory = tempfile::tempdir().expect("a temporary target directory");
-        let kernel = directory.path().join("profile-use").join("helios");
+        let kernel = directory.path().join("profile-use").join("helios-kernel");
         fs::create_dir_all(kernel.parent().expect("the kernel's directory"))
             .expect("the build directory cargo made");
         let (uncovered, _functions, coverage) = coverage_fixture();
@@ -7442,7 +10262,7 @@ mod tests {
             list,
             directory
                 .path()
-                .join("profile-use/helios.pgo-uncovered.txt")
+                .join("profile-use/helios-kernel.pgo-uncovered.txt")
         );
         let document = fs::read_to_string(&list).expect("the list was written");
         assert!(
@@ -7623,6 +10443,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_kernel_image_build_is_given_the_public_root_key_and_never_the_secret() {
+        let mut build = KernelBuildSpec {
+            profile: &X86_64_VM_PROFILE,
+            kind: KernelBuildProfile::Release,
+            profile_use: None,
+            kernel_features: Vec::new(),
+            boot_programs: Vec::new(),
+            guest_programs_profile: None,
+            prebuilt_wasm: None,
+            skip_kernel_build: false,
+            no_compiler_plugin: false,
+            root_secret_key: Some(PathBuf::from("/run/release/root.key")),
+            bootfs_root: None,
+            init_wasm: None,
+            components: None,
+            accounts_policy: None,
+            no_host_accounts: false,
+            console_shell: false,
+        };
+        for root_secret_key in [None, build.root_secret_key.clone()] {
+            build.root_secret_key = root_secret_key;
+            let mut cargo = Command::new("cargo");
+            export_trusted_root_public_key(&mut cargo, &build)
+                .expect("workspace root must resolve");
+            let public = kernel_prebuild_dir(&build)
+                .expect("workspace root must resolve")
+                .join("helios-root-public.key");
+            let envs: Vec<_> = cargo.get_envs().collect();
+            assert_eq!(
+                envs,
+                [(
+                    std::ffi::OsStr::new("HELIOS_KERNEL_ROOT_PUBLIC_KEY"),
+                    Some(public.as_os_str())
+                )]
+            );
+        }
+    }
+
     fn minimal_command() -> VmCommand {
         VmCommand {
             rpc_transport: None,
@@ -7638,21 +10497,32 @@ mod tests {
             qemu_bin: None,
             kernel: None,
             bootfs: None,
+            root_secret_key: None,
             socket: None,
             serial_stdio: false,
             serial_pty: false,
             no_build: true,
+            prebuilt: None,
+            prebuilt_run: None,
+            prebuilt_ref: None,
+            prebuilt_dir: None,
             smp: None,
+            max_processors: None,
             memory: None,
+            numa_nodes: None,
+            numa_distance: None,
+            guest_ram: None,
             bios: None,
-            baud: DEFAULT_BAUD,
+            baud: None,
             cpu: None,
             // Every caller states its accelerator; these resolve on any
             // host, so they ask for the emulator on purpose.
-            accel: vec!["tcg".to_owned()],
+            accel: Some("tcg".to_owned()),
             shared_dir: None,
             shared_dir_writable: false,
             data_disk_size: None,
+            hibernate_disk_size: None,
+            resume: None,
             disks: Vec::new(),
             gdb: None,
             gdb_wait: false,
@@ -7664,18 +10534,32 @@ mod tests {
             qemu_trace_log: None,
             qemu_arg: Vec::new(),
             enable_targets: Vec::new(),
+            kill_after_lines: None,
+            kernel_features: Vec::new(),
             boot_programs: Vec::new(),
+            guest_programs_profile: None,
             no_compiler_plugin: false,
+            bootfs_root: None,
+            init_wasm: None,
+            components: None,
             runtime_dir: None,
             keep_runtime_dir: false,
             acpi: false,
             iommu: false,
+            mte: None,
             virtio_packed: false,
             virtio_in_order: false,
             desktop: false,
+            gui: false,
+            accounts_policy: None,
+            no_host_accounts: false,
+            console_shell: false,
             display: None,
             renderer: None,
+            renderer_hostmem: None,
             audiodev: None,
+            tpm: None,
+            tpm_state: None,
             network: default_network_args(),
             command: None,
         }
@@ -7700,21 +10584,32 @@ mod tests {
             qemu_bin: None,
             kernel: None,
             bootfs: None,
+            root_secret_key: None,
             socket: None,
             serial_stdio: false,
             serial_pty: false,
             no_build: true,
+            prebuilt: None,
+            prebuilt_run: None,
+            prebuilt_ref: None,
+            prebuilt_dir: None,
             smp: None,
+            max_processors: None,
             memory: None,
+            numa_nodes: None,
+            numa_distance: None,
+            guest_ram: None,
             bios: None,
-            baud: DEFAULT_BAUD,
+            baud: None,
             cpu: None,
             // Every caller states its accelerator; these resolve on any
             // host, so they ask for the emulator on purpose.
-            accel: vec!["tcg".to_owned()],
+            accel: Some("tcg".to_owned()),
             shared_dir: None,
             shared_dir_writable: false,
             data_disk_size: None,
+            hibernate_disk_size: None,
+            resume: None,
             disks: Vec::new(),
             gdb: None,
             gdb_wait: false,
@@ -7726,18 +10621,32 @@ mod tests {
             qemu_trace_log: None,
             qemu_arg: Vec::new(),
             enable_targets: Vec::new(),
+            kill_after_lines: None,
+            kernel_features: Vec::new(),
             boot_programs: Vec::new(),
+            guest_programs_profile: None,
             no_compiler_plugin: false,
+            bootfs_root: None,
+            init_wasm: None,
+            components: None,
             runtime_dir: None,
             keep_runtime_dir: false,
             acpi: false,
             iommu: false,
+            mte: None,
             virtio_packed: false,
             virtio_in_order: false,
             desktop: false,
+            gui: false,
+            accounts_policy: None,
+            no_host_accounts: false,
+            console_shell: false,
             display: None,
             renderer: None,
+            renderer_hostmem: None,
             audiodev: None,
+            tpm: None,
+            tpm_state: None,
             network: default_network_args(),
             command: None,
         };
@@ -7748,6 +10657,9 @@ mod tests {
         assert_eq!(resolved.smp, DEFAULT_X86_SMP);
         assert_eq!(resolved.memory, DEFAULT_X86_MEMORY);
         assert_eq!(resolved.bios, None);
+        assert!(!resolved.desktop);
+        assert!(!resolved.gui);
+        assert_eq!(resolved.display, VmDisplayBackend::None);
         assert_eq!(
             resolved.kernel,
             repo_root()
@@ -7759,9 +10671,435 @@ mod tests {
         );
     }
 
+    #[test]
+    fn resolve_display_backend_respects_gui_host_defaults_and_rejects_none() {
+        assert_eq!(
+            resolve_display_backend(false, None, "macos").expect("headless default"),
+            VmDisplayBackend::None
+        );
+        assert_eq!(
+            resolve_display_backend(false, Some(VmDisplayBackend::Sdl), "linux")
+                .expect("explicit display without --gui"),
+            VmDisplayBackend::Sdl
+        );
+        assert_eq!(
+            resolve_display_backend(true, None, "macos").expect("macOS --gui default"),
+            VmDisplayBackend::Cocoa
+        );
+        assert_eq!(
+            resolve_display_backend(true, None, "linux").expect("Linux --gui default"),
+            VmDisplayBackend::Gtk
+        );
+        assert_eq!(
+            resolve_display_backend(true, Some(VmDisplayBackend::Sdl), "macos")
+                .expect("--gui honours explicit --display sdl"),
+            VmDisplayBackend::Sdl
+        );
+        assert_eq!(
+            resolve_display_backend(true, Some(VmDisplayBackend::Gtk), "macos")
+                .expect("--gui honours explicit --display gtk"),
+            VmDisplayBackend::Gtk
+        );
+        let error = resolve_display_backend(true, Some(VmDisplayBackend::None), "macos")
+            .expect_err("--gui must reject --display none");
+        assert!(
+            matches!(error, VmConfigError::GuiWithDisplayNone),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn gui_flag_and_config_imply_desktop_and_reject_display_none() {
+        use clap::Parser as _;
+
+        #[derive(clap::Parser)]
+        struct VmLine {
+            #[command(flatten)]
+            command: VmCommand,
+        }
+
+        let tempdir =
+            tempfile::tempdir().expect("temporary directory for VM config resolution must exist");
+        let missing_config = tempdir.path().join("missing-vm.json");
+
+        let parsed = VmLine::try_parse_from(["helios", "--accel", "tcg", "--gui"])
+            .expect("`vm --gui` must parse");
+        let resolved = resolve(VmCommand {
+            config: Some(missing_config.clone()),
+            ..parsed.command
+        })
+        .expect("--gui resolves");
+        assert!(resolved.gui);
+        assert!(resolved.desktop);
+        assert!(resolved.command.is_none());
+        assert_eq!(
+            resolved.display,
+            VmDisplayBackend::native_for_host(std::env::consts::OS)
+        );
+
+        let parsed_shell =
+            VmLine::try_parse_from(["helios", "--accel", "tcg", "--gui", "shell", "-c", "ls"])
+                .expect("`vm --gui shell` must parse");
+        let resolved_shell = resolve(VmCommand {
+            config: Some(missing_config.clone()),
+            ..parsed_shell.command
+        })
+        .expect("--gui shell resolves");
+        assert!(resolved_shell.gui);
+        assert!(resolved_shell.desktop);
+        assert!(matches!(
+            resolved_shell.command,
+            Some(ResolvedVmSessionCommand::Session(SessionCommand::Shell(_)))
+        ));
+
+        let parsed_sdl =
+            VmLine::try_parse_from(["helios", "--accel", "tcg", "--gui", "--display", "sdl"])
+                .expect("`vm --gui --display sdl` must parse");
+        let resolved_sdl = resolve(VmCommand {
+            config: Some(missing_config.clone()),
+            ..parsed_sdl.command
+        })
+        .expect("--gui --display sdl resolves");
+        assert!(resolved_sdl.gui);
+
+        // `--gui` with explicit `--boot-program` auto-includes `compositor` and `console-session`.
+        let parsed_gui_subset = VmLine::try_parse_from([
+            "helios",
+            "--accel",
+            "tcg",
+            "--gui",
+            "--console-shell",
+            "--no-host-accounts",
+            "--boot-program",
+            "nu",
+        ])
+        .expect("`vm --gui --console-shell --no-host-accounts --boot-program nu` must parse");
+        let resolved_gui_subset = resolve(VmCommand {
+            config: Some(missing_config.clone()),
+            ..parsed_gui_subset.command
+        })
+        .expect("gui subset resolves");
+        assert!(resolved_gui_subset.build.console_shell);
+        assert!(resolved_gui_subset.build.no_host_accounts);
+        assert!(
+            resolved_gui_subset
+                .build
+                .boot_programs
+                .iter()
+                .any(|p| p == "compositor")
+        );
+        assert!(
+            resolved_gui_subset
+                .build
+                .boot_programs
+                .iter()
+                .any(|p| p == "console-session")
+        );
+
+        // `--accounts-policy` and `--no-host-accounts` conflict.
+        assert!(
+            VmLine::try_parse_from([
+                "helios",
+                "--accel",
+                "tcg",
+                "--accounts-policy",
+                "/tmp/accounts.postcard",
+                "--no-host-accounts",
+            ])
+            .is_err()
+        );
+        assert!(resolved_sdl.desktop);
+        assert_eq!(resolved_sdl.display, VmDisplayBackend::Sdl);
+
+        let parsed_none =
+            VmLine::try_parse_from(["helios", "--accel", "tcg", "--gui", "--display", "none"])
+                .expect("`vm --gui --display none` must parse");
+        let error = resolve(VmCommand {
+            config: Some(missing_config.clone()),
+            ..parsed_none.command
+        })
+        .expect_err("--gui --display none must fail");
+        assert!(
+            matches!(error, VmConfigError::GuiWithDisplayNone),
+            "{error}"
+        );
+
+        // Config file `gui: true` combined with `display: "none"` is rejected too.
+        let config_path = tempdir.path().join("vm.json");
+        fs::write(&config_path, r#"{"gui": true, "display": "none"}"#).expect("write config file");
+        let error = resolve(VmCommand {
+            config: Some(config_path),
+            ..minimal_command()
+        })
+        .expect_err("config gui=true with display=none must fail");
+        assert!(
+            matches!(error, VmConfigError::GuiWithDisplayNone),
+            "{error}"
+        );
+
+        // Without --gui, --desktop keeps --display none by default.
+        let desktop_only = resolve(VmCommand {
+            desktop: true,
+            config: Some(missing_config),
+            ..minimal_command()
+        })
+        .expect("--desktop resolves");
+        assert!(!desktop_only.gui);
+        assert!(desktop_only.desktop);
+        assert_eq!(desktop_only.display, VmDisplayBackend::None);
+    }
+
+    #[test]
+    fn configure_machine_devices_selects_virtio_vga_or_gpu_by_arch_iommu_and_renderer() {
+        let tempdir =
+            tempfile::tempdir().expect("temporary directory for VM device test must exist");
+        let missing_config = tempdir.path().join("missing-vm.json");
+        let artifact = tempdir.path().join("boot.img");
+        let data_disk = tempdir.path().join("data.img");
+
+        let device_args_for = |command: VmCommand| {
+            let resolved = resolve(VmCommand {
+                config: Some(missing_config.clone()),
+                ..command
+            })
+            .expect("VM command must resolve");
+            let mut qemu = Command::new("qemu");
+            configure_machine_devices(&mut qemu, &resolved, &artifact, &data_disk, None);
+            qemu.get_args()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+
+        for (label, command) in [
+            (
+                "x86-64 --desktop",
+                VmCommand {
+                    arch: VmArch::X86_64,
+                    desktop: true,
+                    ..minimal_command()
+                },
+            ),
+            (
+                "x86-64 --gui",
+                VmCommand {
+                    arch: VmArch::X86_64,
+                    gui: true,
+                    ..minimal_command()
+                },
+            ),
+        ] {
+            let args = device_args_for(command);
+            assert!(
+                args.windows(2).any(|pair| pair == ["-vga", "none"]),
+                "{label}: expected -vga none in {args:?}"
+            );
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["-device", "virtio-vga"]),
+                "{label}: expected -device virtio-vga in {args:?}"
+            );
+        }
+
+        let x86_iommu_args = device_args_for(VmCommand {
+            arch: VmArch::X86_64,
+            desktop: true,
+            iommu: true,
+            ..minimal_command()
+        });
+        assert!(
+            x86_iommu_args
+                .windows(2)
+                .any(|pair| pair == ["-vga", "none"]),
+            "x86-64 --iommu: expected -vga none in {x86_iommu_args:?}"
+        );
+        assert!(
+            x86_iommu_args.windows(2).any(|pair| {
+                pair == [
+                    "-device",
+                    "virtio-gpu-pci,disable-legacy=on,iommu_platform=on",
+                ]
+            }),
+            "x86-64 --iommu: expected virtio-gpu-pci in {x86_iommu_args:?}"
+        );
+
+        let x86_gl_args = device_args_for(VmCommand {
+            arch: VmArch::X86_64,
+            renderer: Some(VmGpuRenderer::Gl),
+            ..minimal_command()
+        });
+        assert!(
+            x86_gl_args
+                .windows(2)
+                .any(|pair| pair == ["-device", "virtio-gpu-gl-pci,venus=on,blob=on,hostmem=256M"]),
+            "x86-64 --renderer virtio-gpu-gl: expected virtio-gpu-gl-pci in {x86_gl_args:?}"
+        );
+
+        let aarch64_args = device_args_for(VmCommand {
+            arch: VmArch::Aarch64,
+            desktop: true,
+            ..minimal_command()
+        });
+        assert!(
+            aarch64_args
+                .windows(2)
+                .any(|pair| pair == ["-device", "virtio-gpu-device"]),
+            "aarch64 --desktop: expected virtio-gpu-device in {aarch64_args:?}"
+        );
+    }
+
+    #[test]
+    fn wait_for_child_exit_returns_when_child_exits() {
+        let mut child = Command::new("true")
+            .spawn()
+            .expect("`true` must spawn for exit-wait test");
+        crate::runtime::block_on(wait_for_child_exit(&mut child))
+            .expect("waiting on exiting child must succeed");
+    }
+
     /// virtio-iommu can only confine PCI endpoints, so asking for it on
     /// a machine whose virtio devices are memory-mapped is refused
     /// rather than quietly ignored.
+    /// A renderer session's aperture is the size it named, or the
+    /// default when it named none; a size with no renderer to give it
+    /// to is refused rather than dropped.
+    #[test]
+    fn a_renderer_s_aperture_is_sized_only_for_a_renderer() {
+        let tempdir =
+            tempfile::tempdir().expect("temporary directory for VM config resolution must exist");
+        let config = tempdir.path().join("missing-vm.json");
+
+        let error = resolve(VmCommand {
+            renderer_hostmem: Some("1G".to_owned()),
+            config: Some(config.clone()),
+            ..minimal_command()
+        })
+        .expect_err("an aperture without a renderer sizes nothing");
+        assert!(matches!(
+            error,
+            VmConfigError::RendererHostmemWithoutRenderer
+        ));
+
+        let resolved = resolve(VmCommand {
+            renderer: Some(VmGpuRenderer::Gl),
+            config: Some(config.clone()),
+            ..minimal_command()
+        })
+        .expect("a renderer resolves");
+        assert_eq!(
+            resolved.renderer,
+            Some(VmRendererConfig {
+                kind: VmGpuRenderer::Gl,
+                hostmem: VmRendererConfig::DEFAULT_HOSTMEM.to_owned(),
+            })
+        );
+        assert!(resolved.desktop, "a renderer lives on the desktop's GPU");
+
+        let resolved = resolve(VmCommand {
+            renderer: Some(VmGpuRenderer::Gl),
+            renderer_hostmem: Some("4G".to_owned()),
+            config: Some(config),
+            ..minimal_command()
+        })
+        .expect("a sized renderer resolves");
+        assert_eq!(
+            resolved.renderer.map(|renderer| renderer.hostmem),
+            Some("4G".to_owned())
+        );
+    }
+
+    /// A renderer session's RAM is a shared memfd of the session's own
+    /// size, named as the machine's memory backend, and preallocated
+    /// as well when `--guest-ram prealloc` asked for it.
+    #[test]
+    fn a_renderer_session_s_ram_is_a_shared_memfd() {
+        let mut command = watchdog_test_command(VmArch::X86_64);
+        command.renderer = Some(VmRendererConfig {
+            kind: VmGpuRenderer::Gl,
+            hostmem: VmRendererConfig::DEFAULT_HOSTMEM.to_owned(),
+        });
+        assert_eq!(
+            machine_options(&command).to_string(),
+            format!("{},memory-backend=guest-ram", machine(&command))
+        );
+        assert_eq!(
+            guest_ram_backend(&command)
+                .expect("a renderer session has a backend")
+                .to_string(),
+            format!(
+                "memory-backend-memfd,id=guest-ram,size={},share=on",
+                command.memory
+            )
+        );
+
+        let prealloc_threads = NonZeroUsize::new(4).expect("four is non-zero");
+        command.guest_ram = ResolvedGuestRam::Prealloc { prealloc_threads };
+        assert_eq!(
+            guest_ram_backend(&command)
+                .expect("a renderer session has a backend")
+                .to_string(),
+            format!(
+                "memory-backend-memfd,id=guest-ram,size={},share=on,prealloc=on,prealloc-threads=4",
+                command.memory
+            )
+        );
+    }
+
+    /// `--guest-ram prealloc` backs guest RAM exactly as the Fedora
+    /// baseline does: a `memory-backend-ram` the size of `-m`,
+    /// populated by one thread per host processor, named by the machine
+    /// as its memory backend (#491).
+    #[test]
+    fn preallocated_guest_ram_is_the_machines_memory_backend() {
+        let tempdir =
+            tempfile::tempdir().expect("temporary directory for VM config resolution must exist");
+        let config = tempdir.path().join("missing-vm.json");
+
+        let lazy = resolve(VmCommand {
+            config: Some(config.clone()),
+            ..minimal_command()
+        })
+        .expect("a default session resolves");
+        assert_eq!(lazy.guest_ram, ResolvedGuestRam::Lazy);
+        assert_eq!(
+            machine_options(&lazy).to_string(),
+            X86_64_VM_PROFILE.machine
+        );
+        assert_eq!(guest_ram_backend(&lazy), None);
+
+        let resolved = resolve(VmCommand {
+            config: Some(config),
+            memory: Some("2G".to_owned()),
+            guest_ram: Some(VmGuestRam::Prealloc),
+            ..minimal_command()
+        })
+        .expect("a preallocated session resolves");
+        let threads = std::thread::available_parallelism()
+            .expect("the test host reports its parallelism")
+            .get();
+        assert_eq!(
+            resolved.guest_ram,
+            ResolvedGuestRam::Prealloc {
+                prealloc_threads: NonZeroUsize::new(threads).expect("parallelism is non-zero"),
+            }
+        );
+        assert_eq!(
+            machine_options(&resolved).to_string(),
+            "q35,memory-backend=guest-ram"
+        );
+        assert_eq!(
+            guest_ram_backend(&resolved)
+                .expect("a preallocated session has a backend")
+                .to_string(),
+            format!(
+                "memory-backend-ram,id=guest-ram,size=2G,prealloc=on,prealloc-threads={threads}"
+            )
+        );
+        assert_eq!(
+            serde_json::to_value(resolved.guest_ram).expect("the backing serialises"),
+            serde_json::json!({"backing": "prealloc", "prealloc_threads": threads})
+        );
+    }
+
     #[test]
     fn a_writable_share_needs_a_directory_to_export() {
         let tempdir =
@@ -7794,37 +11132,494 @@ mod tests {
         assert_eq!(resolved.shared_dir_access, HostShareAccess::ReadWrite);
     }
 
+    /// The `-smp`, NUMA and guest RAM arguments a command resolves to.
+    fn cpu_arguments(command: VmCommand) -> Result<Vec<String>, VmConfigError> {
+        let resolved = resolve(command)?;
+        let mut qemu = Command::new("qemu");
+        configure_cpus_and_memory(&mut qemu, &resolved);
+        Ok(qemu
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect())
+    }
+
     #[test]
-    fn iommu_is_refused_on_a_memory_mapped_machine() {
+    fn a_two_node_split_reaches_qemu_on_every_architecture() {
         let tempdir =
             tempfile::tempdir().expect("temporary directory for VM config resolution must exist");
         let config = tempdir.path().join("missing-vm.json");
-
-        for arch in [VmArch::Aarch64, VmArch::Riscv64] {
-            let error = resolve(VmCommand {
+        let expected = [
+            "-smp",
+            "4,sockets=2,cores=2,threads=1",
+            "-object",
+            "memory-backend-ram,id=helios-node0,size=1G",
+            "-object",
+            "memory-backend-ram,id=helios-node1,size=1G",
+            "-numa",
+            "node,nodeid=0,memdev=helios-node0,cpus=0-1",
+            "-numa",
+            "node,nodeid=1,memdev=helios-node1,cpus=2-3",
+            "-numa",
+            "dist,src=0,dst=1,val=20",
+            "-numa",
+            "dist,src=1,dst=0,val=20",
+        ];
+        for (arch, acpi) in [
+            (VmArch::X86_64, false),
+            (VmArch::Aarch64, false),
+            (VmArch::Aarch64, true),
+            (VmArch::Riscv64, false),
+        ] {
+            let arguments = cpu_arguments(VmCommand {
                 arch,
-                iommu: true,
+                acpi,
+                smp: Some(4),
+                memory: Some("2G".to_owned()),
+                numa_nodes: Some(2),
+                numa_distance: Some(20),
                 config: Some(config.clone()),
                 ..minimal_command()
             })
-            .expect_err("a memory-mapped machine cannot confine its devices");
-            assert!(
-                error.to_string().contains("--iommu is not available"),
-                "unexpected error for {arch:?}: {error}"
-            );
+            .expect("two nodes divide four processors and 2G");
+            assert_eq!(arguments, expected, "{arch:?} acpi={acpi}");
         }
+    }
 
-        let resolved = resolve(VmCommand {
-            arch: VmArch::X86_64,
-            iommu: true,
+    /// `--max-processors` reaches a NUMA machine's `-smp`, and the nodes
+    /// split the possible processors, not only the ones present at boot.
+    #[test]
+    fn numa_nodes_and_max_processors_compose_into_one_machine() {
+        let tempdir =
+            tempfile::tempdir().expect("temporary directory for VM config resolution must exist");
+        let config = tempdir.path().join("missing-vm.json");
+        let arguments = cpu_arguments(VmCommand {
+            smp: Some(2),
+            max_processors: Some(4),
+            memory: Some("2G".to_owned()),
+            numa_nodes: Some(2),
+            config: Some(config.clone()),
+            ..minimal_command()
+        })
+        .expect("two nodes divide four possible processors and 2G");
+        assert_eq!(
+            arguments,
+            [
+                "-smp",
+                "2,maxcpus=4,sockets=2,cores=2,threads=1",
+                "-object",
+                "memory-backend-ram,id=helios-node0,size=1G",
+                "-object",
+                "memory-backend-ram,id=helios-node1,size=1G",
+                "-numa",
+                "node,nodeid=0,memdev=helios-node0,cpus=0-1",
+                "-numa",
+                "node,nodeid=1,memdev=helios-node1,cpus=2-3",
+            ]
+        );
+
+        let error = resolve(VmCommand {
+            smp: Some(2),
+            max_processors: Some(3),
+            memory: Some("2G".to_owned()),
+            numa_nodes: Some(2),
             config: Some(config),
             ..minimal_command()
         })
-        .expect("q35 carries its virtio devices on PCI");
-        assert!(resolved.iommu);
+        .expect_err("two nodes do not split three possible processors");
+        let message = error.to_string();
+        assert!(
+            message.contains("--numa-nodes 2") && message.contains("--max-processors 3"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn without_numa_nodes_only_smp_is_passed() {
+        let tempdir =
+            tempfile::tempdir().expect("temporary directory for VM config resolution must exist");
+        let arguments = cpu_arguments(VmCommand {
+            smp: Some(4),
+            config: Some(tempdir.path().join("missing-vm.json")),
+            ..minimal_command()
+        })
+        .expect("a plain machine resolves");
+        assert_eq!(arguments, ["-smp", "4"]);
+    }
+
+    /// QEMU refuses a machine memory backend beside `-numa node,memdev=`,
+    /// so a preallocated NUMA machine names none and preallocates each
+    /// node's backend instead.
+    #[test]
+    fn preallocated_guest_ram_on_a_numa_machine_backs_each_node() {
+        let tempdir =
+            tempfile::tempdir().expect("temporary directory for VM config resolution must exist");
+        let resolved = resolve(VmCommand {
+            smp: Some(4),
+            memory: Some("2G".to_owned()),
+            numa_nodes: Some(2),
+            guest_ram: Some(VmGuestRam::Prealloc),
+            config: Some(tempdir.path().join("missing-vm.json")),
+            ..minimal_command()
+        })
+        .expect("a preallocated two-node machine resolves");
         assert_eq!(
-            resolved.virtio_devices.access,
-            VirtioPlatformAccess::Confined
+            machine_options(&resolved).to_string(),
+            X86_64_VM_PROFILE.machine,
+            "the nodes' backends are the machine's RAM"
+        );
+
+        let mut qemu = Command::new("qemu");
+        configure_cpus_and_memory(&mut qemu, &resolved);
+        let backends: Vec<_> = qemu
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .filter(|argument| argument.starts_with("memory-backend-ram"))
+            .collect();
+        let threads = std::thread::available_parallelism()
+            .expect("the test host reports its parallelism")
+            .get();
+        assert_eq!(
+            backends,
+            [
+                format!(
+                    "memory-backend-ram,id=helios-node0,size=1G,prealloc=on,\
+                     prealloc-threads={threads}"
+                ),
+                format!(
+                    "memory-backend-ram,id=helios-node1,size=1G,prealloc=on,\
+                     prealloc-threads={threads}"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn numa_flags_that_do_not_describe_a_machine_are_refused() {
+        let tempdir =
+            tempfile::tempdir().expect("temporary directory for VM config resolution must exist");
+        let config = tempdir.path().join("missing-vm.json");
+        let refusals = [
+            (Some(3), None, Some(4), "2G", "does not divide --smp"),
+            (Some(3), None, Some(6), "2G", "does not divide --memory"),
+            (Some(0), None, Some(4), "2G", "must be at least 1"),
+            (None, Some(20), Some(4), "2G", "requires --numa-nodes"),
+            (Some(1), Some(20), Some(4), "2G", "no pair to describe"),
+            (Some(2), Some(10), Some(4), "2G", "is outside 11..=254"),
+        ];
+        for (nodes, distance, smp, memory, message) in refusals {
+            let error = resolve(VmCommand {
+                smp,
+                memory: Some(memory.to_owned()),
+                numa_nodes: nodes,
+                numa_distance: distance,
+                config: Some(config.clone()),
+                ..minimal_command()
+            })
+            .expect_err("the flags do not describe a NUMA machine");
+            assert!(
+                error.to_string().contains(message),
+                "expected {message:?}, got: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn iommu_enables_virtio_iommu_and_promotes_virtio_devices_to_pci() {
+        let tempdir =
+            tempfile::tempdir().expect("temporary directory for VM config resolution must exist");
+        let config = tempdir.path().join("missing-vm.json");
+        let shared = tempdir.path().join("share");
+        fs::create_dir(&shared).expect("shared dir");
+        let artifact = tempdir.path().join("boot.img");
+        let data_disk = tempdir.path().join("data.img");
+
+        for (arch, acpi) in [
+            (VmArch::Aarch64, false),
+            (VmArch::Aarch64, true),
+            (VmArch::Riscv64, false),
+            (VmArch::X86_64, false),
+        ] {
+            let resolved = resolve(VmCommand {
+                arch,
+                acpi,
+                iommu: true,
+                desktop: true,
+                shared_dir: Some(shared.clone()),
+                config: Some(config.clone()),
+                ..minimal_command()
+            })
+            .unwrap_or_else(|error| {
+                panic!("--iommu must resolve on {arch:?} (acpi={acpi}): {error}")
+            });
+            assert!(resolved.iommu);
+            assert_eq!(
+                resolved.virtio_devices.access,
+                VirtioPlatformAccess::Confined
+            );
+            if acpi {
+                assert!(
+                    machine_options(&resolved).to_string().contains("acpi=on"),
+                    "expected acpi=on for {arch:?}"
+                );
+            }
+
+            let mut qemu = Command::new("qemu");
+            configure_machine_devices(&mut qemu, &resolved, &artifact, &data_disk, None);
+            let args: Vec<String> = qemu
+                .get_args()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect();
+            let device_args: Vec<&str> = args
+                .windows(2)
+                .filter(|pair| pair[0] == "-device")
+                .map(|pair| pair[1].as_str())
+                .collect();
+
+            assert_eq!(
+                device_args.first().copied(),
+                Some("virtio-iommu-pci"),
+                "virtio-iommu-pci must be realised before any confined PCI device ({arch:?})"
+            );
+            for device in &device_args[1..] {
+                if device.starts_with("virtio-") || device.starts_with("vhost-vsock-") {
+                    assert!(
+                        device.contains("-pci,"),
+                        "expected PCI virtio device under --iommu for {arch:?}, got {device}"
+                    );
+                    assert!(
+                        device.contains("disable-legacy=on")
+                            && device.contains("iommu_platform=on"),
+                        "expected disable-legacy=on,iommu_platform=on on {device} ({arch:?})"
+                    );
+                }
+            }
+            assert!(
+                device_args
+                    .iter()
+                    .any(|device| device.starts_with("virtio-net-pci,")),
+                "expected virtio-net-pci for {arch:?}: {device_args:?}"
+            );
+            assert!(
+                device_args
+                    .iter()
+                    .any(|device| device.starts_with("virtio-blk-pci,")
+                        && device.contains("serial=helios-data")),
+                "expected PCI scratch disk for {arch:?}: {device_args:?}"
+            );
+            assert!(
+                device_args
+                    .iter()
+                    .any(|device| device.starts_with("virtio-9p-pci,")),
+                "expected virtio-9p-pci for {arch:?}: {device_args:?}"
+            );
+            assert!(
+                device_args
+                    .iter()
+                    .any(|device| device.starts_with("virtio-rng-pci,")),
+                "expected virtio-rng-pci for {arch:?}: {device_args:?}"
+            );
+            assert!(
+                device_args
+                    .iter()
+                    .any(|device| device.starts_with("virtio-balloon-pci,")),
+                "expected virtio-balloon-pci for {arch:?}: {device_args:?}"
+            );
+            assert!(
+                device_args
+                    .iter()
+                    .any(|device| device.starts_with("virtio-gpu-pci,")),
+                "expected virtio-gpu-pci for {arch:?}: {device_args:?}"
+            );
+            if arch == VmArch::Aarch64 {
+                assert!(
+                    device_args
+                        .iter()
+                        .any(|device| device.starts_with("virtio-blk-pci,")
+                            && device.contains("drive=bootdisk")
+                            && device.contains("iommu_platform=on")),
+                    "expected confined PCI bootdisk on aarch64: {device_args:?}"
+                );
+            }
+        }
+
+        // Default non-IOMMU boots on aarch64 and riscv64 stay on MMIO.
+        for arch in [VmArch::Aarch64, VmArch::Riscv64] {
+            let resolved = resolve(VmCommand {
+                arch,
+                iommu: false,
+                config: Some(config.clone()),
+                ..minimal_command()
+            })
+            .expect("default non-IOMMU boot resolves");
+            let mut qemu = Command::new("qemu");
+            configure_machine_devices(&mut qemu, &resolved, &artifact, &data_disk, None);
+            let args: Vec<String> = qemu
+                .get_args()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                args.iter().any(|arg| arg.starts_with("virtio-net-device")),
+                "expected default non-IOMMU {arch:?} to stay on virtio-mmio: {args:?}"
+            );
+            assert!(
+                !args.iter().any(|arg| arg == "virtio-iommu-pci"),
+                "non-IOMMU boot must not attach virtio-iommu-pci"
+            );
+        }
+    }
+
+    /// `--tpm swtpm` and `--tpm-state` as a command line spells them, and
+    /// the same two keys in the config file.
+    #[test]
+    fn tpm_flags_and_config_keys_resolve_to_one_tpm() {
+        #[derive(clap::Parser)]
+        struct VmLine {
+            #[command(flatten)]
+            command: VmCommand,
+        }
+        let tempdir =
+            tempfile::tempdir().expect("temporary directory for VM config resolution must exist");
+        let missing = tempdir.path().join("missing-vm.json");
+        let state = tempdir.path().join("tpm-state");
+        let path = |path: &Path| path.to_str().expect("tempdir paths are UTF-8").to_owned();
+        let line = <VmLine as clap::Parser>::try_parse_from([
+            "vm".to_owned(),
+            "--arch".to_owned(),
+            "x86-64".to_owned(),
+            // Named, as every test names it, so this resolves on any host.
+            "--accel".to_owned(),
+            "tcg".to_owned(),
+            "--no-build".to_owned(),
+            "--tpm".to_owned(),
+            "swtpm".to_owned(),
+            "--tpm-state".to_owned(),
+            path(&state),
+            "--config".to_owned(),
+            path(&missing),
+        ])
+        .expect("--tpm takes a backend and --tpm-state a directory");
+        assert_eq!(line.command.tpm, Some(VmTpmBackend::Swtpm));
+        let from_flags = resolve(line.command)
+            .expect("q35 attaches a TPM")
+            .tpm
+            .expect("--tpm asks for a TPM");
+
+        let config = tempdir.path().join("vm.json");
+        fs::write(
+            &config,
+            serde_json::json!({ "tpm": "swtpm", "tpm_state": state }).to_string(),
+        )
+        .expect("the VM config must be writable");
+        let from_file = resolve(VmCommand {
+            config: Some(config),
+            ..minimal_command()
+        })
+        .expect("q35 attaches a TPM")
+        .tpm
+        .expect("`tpm` in the config file asks for a TPM");
+        assert_eq!(from_flags, from_file);
+
+        let mut qemu = Command::new("true");
+        from_file.apply(&mut qemu, "swtpm.sock");
+        let arguments: Vec<_> = qemu
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            arguments.last().map(String::as_str),
+            Some("tpm-crb,tpmdev=tpm0")
+        );
+    }
+
+    #[test]
+    fn max_processors_adds_maxcpus_to_smp() {
+        let tempdir =
+            tempfile::tempdir().expect("temporary directory for VM config resolution must exist");
+        let config = tempdir.path().join("missing-vm.json");
+        let rendered = |smp, max_processors| {
+            let resolved = resolve(VmCommand {
+                smp,
+                max_processors,
+                config: Some(config.clone()),
+                ..minimal_command()
+            })
+            .expect("a maximum at or above --smp resolves");
+            smp_argument(resolved.smp, resolved.max_processors)
+        };
+        assert_eq!(rendered(Some(2), Some(4)), "2,maxcpus=4");
+        assert_eq!(rendered(Some(2), None), "2");
+
+        let error = resolve(VmCommand {
+            smp: Some(4),
+            max_processors: Some(2),
+            config: Some(config.clone()),
+            ..minimal_command()
+        })
+        .expect_err("a maximum below --smp is refused");
+        assert!(
+            matches!(
+                error,
+                VmConfigError::MaxProcessorsBelowSmp {
+                    smp: 4,
+                    max_processors: 2
+                }
+            ),
+            "{error}"
+        );
+
+        let file = tempdir.path().join("vm.json");
+        std::fs::write(&file, r#"{ "smp": 2, "max_processors": 4 }"#)
+            .expect("the VM config must be writable");
+        let from_file = resolve(VmCommand {
+            config: Some(file),
+            ..minimal_command()
+        })
+        .expect("the profile file sets the maximum");
+        assert_eq!(
+            smp_argument(from_file.smp, from_file.max_processors),
+            "2,maxcpus=4"
+        );
+    }
+
+    /// aarch64 and riscv64 put their TPM on the platform bus; `--tpm-state`
+    /// without `--tpm` is still refused before anything is built.
+    #[test]
+    fn the_tpm_front_end_follows_the_machine() {
+        let tempdir =
+            tempfile::tempdir().expect("temporary directory for VM config resolution must exist");
+        let config = tempdir.path().join("missing-vm.json");
+        for (arch, acpi) in [
+            (VmArch::Aarch64, false),
+            (VmArch::Aarch64, true),
+            (VmArch::Riscv64, false),
+        ] {
+            let tpm = resolve(VmCommand {
+                arch,
+                acpi,
+                tpm: Some(VmTpmBackend::Swtpm),
+                config: Some(config.clone()),
+                ..minimal_command()
+            })
+            .expect("the virt machine attaches a TPM")
+            .tpm
+            .expect("--tpm asks for a TPM");
+            let mut qemu = Command::new("true");
+            tpm.apply(&mut qemu, "swtpm.sock");
+            assert!(
+                qemu.get_args()
+                    .any(|argument| argument == "tpm-tis-device,tpmdev=tpm0"),
+                "arch={arch:?} acpi={acpi}"
+            );
+        }
+        let error = resolve(VmCommand {
+            tpm_state: Some(tempdir.path().join("tpm-state")),
+            config: Some(config),
+            ..minimal_command()
+        })
+        .expect_err("a state directory names no TPM by itself");
+        assert!(
+            matches!(error, VmConfigError::Tpm(VmTpmError::StateWithoutTpm)),
+            "{error}"
         );
     }
 
@@ -7873,21 +11668,32 @@ mod tests {
             qemu_bin: None,
             kernel: None,
             bootfs: None,
+            root_secret_key: None,
             socket: None,
             serial_stdio: false,
             serial_pty: false,
             no_build: true,
+            prebuilt: None,
+            prebuilt_run: None,
+            prebuilt_ref: None,
+            prebuilt_dir: None,
             smp: None,
+            max_processors: None,
             memory: None,
+            numa_nodes: None,
+            numa_distance: None,
+            guest_ram: None,
             bios: None,
-            baud: DEFAULT_BAUD,
+            baud: None,
             cpu: None,
             // Every caller states its accelerator; these resolve on any
             // host, so they ask for the emulator on purpose.
-            accel: vec!["tcg".to_owned()],
+            accel: Some("tcg".to_owned()),
             shared_dir: None,
             shared_dir_writable: false,
             data_disk_size: None,
+            hibernate_disk_size: None,
+            resume: None,
             disks: Vec::new(),
             gdb: None,
             gdb_wait: false,
@@ -7899,18 +11705,32 @@ mod tests {
             qemu_trace_log: None,
             qemu_arg: Vec::new(),
             enable_targets: Vec::new(),
+            kill_after_lines: None,
+            kernel_features: Vec::new(),
             boot_programs: Vec::new(),
+            guest_programs_profile: None,
             no_compiler_plugin: false,
+            bootfs_root: None,
+            init_wasm: None,
+            components: None,
             runtime_dir: None,
             keep_runtime_dir: false,
             acpi: false,
             iommu: false,
+            mte: None,
             virtio_packed: false,
             virtio_in_order: false,
             desktop: false,
+            gui: false,
+            accounts_policy: None,
+            no_host_accounts: false,
+            console_shell: false,
             display: None,
             renderer: None,
+            renderer_hostmem: None,
             audiodev: None,
+            tpm: None,
+            tpm_state: None,
             network: default_network_args(),
             command: None,
         };
@@ -7943,17 +11763,129 @@ mod tests {
         Ok(())
     }
 
+    /// The aarch64 kernel built with `HELIOS_CFI_SELF_TEST` corrupts a signed
+    /// return address on the bootstrap processor once every processor has
+    /// started, so a machine that enforces return-address signing panics with
+    /// a control-flow violation before the debugger reports that it runs.
+    #[test]
+    #[ignore = "requires qemu and a cross-compiled aarch64 kernel"]
+    fn cfi_self_test_panics_aarch64() -> Result<(), GuestTestFailure> {
+        assert_cfi_self_test_panics(&[("HELIOS_CFI_SELF_TEST", "1")])
+    }
+
+    /// The aarch64 kernel built with `HELIOS_BTI_SELF_TEST` performs an
+    /// indirect call to a non-landing-pad instruction on a guarded kernel text
+    /// page once every processor has started, so a machine enforcing BTI
+    /// panics with a control-flow violation before the debugger reports that
+    /// it runs.
+    #[test]
+    #[ignore = "requires qemu and a cross-compiled aarch64 kernel"]
+    fn bti_self_test_panics_aarch64() -> Result<(), GuestTestFailure> {
+        assert_cfi_self_test_panics(&[("HELIOS_BTI_SELF_TEST", "1")])
+    }
+
+    fn assert_cfi_self_test_panics(envs: &[(&str, &str)]) -> Result<(), GuestTestFailure> {
+        let command = guest_test_command(&AARCH64_VIRT_TCG_PROFILE);
+        build_self_test_kernel(&command, envs)?;
+        let mut runtime = VmRuntime::spawn(&command)?;
+        let socket = runtime
+            .socket_path()
+            .to_str()
+            .ok_or(GuestTestFailure::SocketPathNotUtf8)?
+            .to_owned();
+        let baud = command.baud;
+        let outcome = crate::runtime::block_on(async move {
+            let io = crate::serial::open(&socket, baud)
+                .await
+                .map_err(|source| GuestTestFailure::OpenSerial { source })?;
+            let (read, _write) = io.into_split();
+            Ok::<_, GuestTestFailure>(crate::ready::wait_for_boot(read).await.map(drop))
+        })?;
+        runtime.shutdown();
+        match outcome {
+            Err(crate::ready::BootError::GuestPanicked { report, trailer })
+                if report.contains(CFI_VIOLATION_MESSAGE)
+                    || trailer.contains(CFI_VIOLATION_MESSAGE) =>
+            {
+                Ok(())
+            }
+            Err(other) => Err(GuestTestFailure::NotAControlFlowViolation {
+                outcome: other.to_string(),
+            }),
+            Ok(()) => Err(GuestTestFailure::NotAControlFlowViolation {
+                outcome: "the guest booted to the debugger".to_owned(),
+            }),
+        }
+    }
+
+    /// The aarch64 kernel built with `HELIOS_MTE_SELF_TEST` reads into a
+    /// `Tag::FREE` redzone through a live-tagged pointer once every processor
+    /// has started, so a machine with FEAT_MTE2 enabled panics with a
+    /// synchronous tag check fault naming the faulting granule and `0x0` tag.
+    #[test]
+    #[ignore = "requires qemu and a cross-compiled aarch64 kernel"]
+    fn mte_self_test_panics_aarch64() -> Result<(), GuestTestFailure> {
+        let mut command = guest_test_command(&AARCH64_VIRT_TCG_PROFILE);
+        command.mte = true;
+        build_self_test_kernel(&command, &[("HELIOS_MTE_SELF_TEST", "1")])?;
+        let mut runtime = VmRuntime::spawn(&command)?;
+        let socket = runtime
+            .socket_path()
+            .to_str()
+            .ok_or(GuestTestFailure::SocketPathNotUtf8)?
+            .to_owned();
+        let baud = command.baud;
+        let outcome = crate::runtime::block_on(async move {
+            let io = crate::serial::open(&socket, baud)
+                .await
+                .map_err(|source| GuestTestFailure::OpenSerial { source })?;
+            let (read, _write) = io.into_split();
+            Ok::<_, GuestTestFailure>(crate::ready::wait_for_boot(read).await.map(drop))
+        })?;
+        runtime.shutdown();
+        match outcome {
+            Err(crate::ready::BootError::GuestPanicked { report, trailer })
+                if (report.contains(MTE_FAULT_MESSAGE) || trailer.contains(MTE_FAULT_MESSAGE))
+                    && (report.contains(MTE_FREE_TAG_MESSAGE)
+                        || trailer.contains(MTE_FREE_TAG_MESSAGE)) =>
+            {
+                Ok(())
+            }
+            Err(other) => Err(GuestTestFailure::NotATagCheckFault {
+                outcome: other.to_string(),
+            }),
+            Ok(()) => Err(GuestTestFailure::NotATagCheckFault {
+                outcome: "the guest booted to the debugger".to_owned(),
+            }),
+        }
+    }
+
     fn assert_watchdog_reset(arch: VmArch) -> Result<(), GuestTestFailure> {
-        build_watchdog_test_kernel(arch)?;
         let command = watchdog_test_command(arch);
+        build_self_test_kernel(
+            &command,
+            &[
+                ("HELIOS_WATCHDOG_SELF_TEST", "1"),
+                ("HELIOS_WATCHDOG_TIMEOUT_SECS", WATCHDOG_TIMEOUT_SECS),
+                (
+                    "HELIOS_WATCHDOG_SELF_TEST_DELAY_MS",
+                    WATCHDOG_SELF_TEST_DELAY_MS,
+                ),
+            ],
+        )?;
         let mut runtime = VmRuntime::spawn(&command)?;
         wait_for_stage_occurrences(runtime.socket_path(), DEBUGGER_RUN_STAGE_MARKER, 2)?;
         runtime.shutdown();
         Ok(())
     }
 
-    fn build_watchdog_test_kernel(arch: VmArch) -> Result<(), GuestTestFailure> {
-        let command = watchdog_test_command(arch);
+    /// Builds the kernel `command` boots with the self-test environment
+    /// `envs` set, after the host tools and the bootfs it needs.
+    fn build_self_test_kernel(
+        command: &ResolvedVmCommand,
+        envs: &[(&str, &str)],
+    ) -> Result<(), GuestTestFailure> {
+        let profile = command.profile;
         run_step(
             "building helios-cli",
             command
@@ -7965,28 +11897,15 @@ mod tests {
                 .arg("helios-cli"),
         )?;
         run_kernel_prebuild(&command.build)?;
-        let prebuild_dir = kernel_prebuild_dir(&command.build)?;
-        let status = std::process::Command::new("cargo")
+        let mut cargo = kernel_build_command(&repo_root()?, &command.build);
+        export_trusted_root_public_key(&mut cargo, &command.build)?;
+        let status = cargo
             .current_dir(repo_root()?)
-            .arg("build")
             .arg("--target")
-            .arg(arch.profile().cargo_target)
+            .arg(profile.cargo_target)
             .arg("--bin")
-            .arg(arch.profile().kernel_artifact_name)
-            .env(
-                "HELIOS_KERNEL_ROOT_PUBLIC_KEY",
-                prebuild_dir.join("helios-root-public.key"),
-            )
-            .env(
-                "HELIOS_KERNEL_ROOT_SECRET_KEY",
-                prebuild_dir.join("helios-root-secret.key"),
-            )
-            .env("HELIOS_WATCHDOG_SELF_TEST", "1")
-            .env("HELIOS_WATCHDOG_TIMEOUT_SECS", WATCHDOG_TIMEOUT_SECS)
-            .env(
-                "HELIOS_WATCHDOG_SELF_TEST_DELAY_MS",
-                WATCHDOG_SELF_TEST_DELAY_MS,
-            )
+            .arg(profile.kernel_artifact_name)
+            .envs(envs.iter().copied())
             .status()
             .map_err(|source| GuestTestFailure::SpawnCargo { source })?;
         if status.success() {
@@ -7996,13 +11915,33 @@ mod tests {
     }
 
     fn watchdog_test_command(arch: VmArch) -> ResolvedVmCommand {
-        let profile = arch.profile();
+        guest_test_command(arch.profile())
+    }
+
+    /// The debug kernel with only the debugger in its bootfs, booted on
+    /// `profile`'s defaults.
+    fn guest_test_command(profile: &'static VmProfile) -> ResolvedVmCommand {
         let build = KernelBuildSpec {
             profile,
             kind: KernelBuildProfile::Debug,
             profile_use: None,
-            boot_programs: vec!["debugger".to_owned()],
+            kernel_features: Vec::new(),
+            boot_programs: vec![
+                "inspector-host".to_owned(),
+                "inspector-tls".to_owned(),
+                "inspector-worker".to_owned(),
+            ],
+            guest_programs_profile: None,
+            prebuilt_wasm: None,
+            skip_kernel_build: false,
             no_compiler_plugin: true,
+            root_secret_key: None,
+            bootfs_root: None,
+            init_wasm: None,
+            components: None,
+            accounts_policy: None,
+            no_host_accounts: false,
+            console_shell: false,
         };
         ResolvedVmCommand {
             profile,
@@ -8012,23 +11951,28 @@ mod tests {
             bootfs: kernel_prebuild_dir(&build)
                 .expect("workspace root must resolve")
                 .join("helios-bootfs"),
+            uefi_image: None,
             socket: None,
             serial_stdio: false,
             serial_pty: false,
             no_build: true,
             smp: profile.default_smp,
+            max_processors: None,
             memory: profile.default_memory.to_owned(),
+            numa: None,
+            guest_ram: ResolvedGuestRam::Lazy,
             bios: profile.default_bios.map(str::to_owned),
             baud: DEFAULT_BAUD,
             cpu: profile.default_cpu.map(str::to_owned),
             accel: profile
                 .default_accel
-                .iter()
-                .map(|value| (*value).to_owned())
-                .collect(),
+                .first()
+                .map(|value| (*value).to_owned()),
             shared_dir: None,
             shared_dir_access: HostShareAccess::ReadOnly,
             data_disk_bytes: DEFAULT_DATA_DISK_BYTES,
+            hibernate_disk_bytes: None,
+            resume: false,
             disks: Vec::new(),
             gdb: None,
             gdb_wait: false,
@@ -8040,14 +11984,18 @@ mod tests {
             qemu_trace_log: None,
             qemu_arg: Vec::new(),
             enable_targets: Vec::new(),
+            kill_after_lines: None,
             runtime_dir: None,
             keep_runtime_dir: false,
             acpi: false,
             iommu: false,
+            mte: false,
             desktop: false,
+            gui: false,
             display: VmDisplayBackend::None,
             renderer: None,
             audiodev: VmAudioDev::None,
+            tpm: None,
             needs_qmp: false,
             virtio_devices: VirtioDeviceProfile::default(),
             rpc_transport: VmRpcTransport::Serial,
@@ -8077,17 +12025,20 @@ mod tests {
             .socket_path()
             .to_str()
             .ok_or(GuestTestFailure::SocketPathNotUtf8)?;
-        let client = connect_client(socket, DEFAULT_BAUD, true).map_err(|source| {
-            GuestTestFailure::Connect {
-                purpose: "direct-exec",
-                source,
-            }
-        })?;
+        let identity =
+            resolve_vm_client_identity(&command, &crate::ops_cli::GlobalOpsFlags::default())?;
+        let client =
+            connect_client(socket, DEFAULT_BAUD, true, Some(&identity)).map_err(|source| {
+                GuestTestFailure::Connect {
+                    purpose: "direct-exec",
+                    source,
+                }
+            })?;
 
         let curl = crate::runtime::block_on(async {
             crate::runtime::timeout(
                 DIRECT_EXEC_TIMEOUT,
-                debugger_programs::exec_path(
+                crate::programs::exec(
                     &client,
                     "/host/artifacts/wasi-tools/curl-stripped.wasm",
                     &["http://neverssl.com/".to_owned()],
@@ -8096,13 +12047,8 @@ mod tests {
             .await
         })
         .ok_or(GuestTestFailure::TimedOut {
-            what: "direct curl exec-path result",
-        })?
-        .map_err(|source| GuestTestFailure::Rpc {
-            what: "direct curl exec-path",
-            source,
-        })?
-        .map_err(|error| GuestTestFailure::refused("direct curl exec-path", error))?;
+            what: "direct curl exec result",
+        })??;
         assert_eq!(curl.exit_code, 0, "curl exited non-zero: {curl:?}");
         let curl_stdout = String::from_utf8_lossy(&curl.output.stdout).to_ascii_lowercase();
         assert!(
@@ -8125,17 +12071,20 @@ mod tests {
             .socket_path()
             .to_str()
             .ok_or(GuestTestFailure::SocketPathNotUtf8)?;
-        let client = connect_client(socket, DEFAULT_BAUD, true).map_err(|source| {
-            GuestTestFailure::Connect {
-                purpose: "direct-exec",
-                source,
-            }
-        })?;
+        let identity =
+            resolve_vm_client_identity(&command, &crate::ops_cli::GlobalOpsFlags::default())?;
+        let client =
+            connect_client(socket, DEFAULT_BAUD, true, Some(&identity)).map_err(|source| {
+                GuestTestFailure::Connect {
+                    purpose: "direct-exec",
+                    source,
+                }
+            })?;
 
         let python = crate::runtime::block_on(async {
             crate::runtime::timeout(
                 DIRECT_EXEC_TIMEOUT,
-                debugger_programs::exec_path(
+                crate::programs::exec(
                     &client,
                     "/host/artifacts/python3-root/python3.wasm",
                     &["-c".to_owned(), "print(40+2)".to_owned()],
@@ -8144,13 +12093,8 @@ mod tests {
             .await
         })
         .ok_or(GuestTestFailure::TimedOut {
-            what: "direct CPython exec-path result",
-        })?
-        .map_err(|source| GuestTestFailure::Rpc {
-            what: "direct CPython exec-path",
-            source,
-        })?
-        .map_err(|error| GuestTestFailure::refused("direct CPython exec-path", error))?;
+            what: "direct CPython exec result",
+        })??;
         assert_eq!(python.exit_code, 0, "CPython exited non-zero: {python:?}");
         let python_stdout = String::from_utf8_lossy(&python.output.stdout);
         assert_eq!(python_stdout.trim(), "42", "unexpected CPython stdout");
@@ -8169,12 +12113,15 @@ mod tests {
             .socket_path()
             .to_str()
             .ok_or(GuestTestFailure::SocketPathNotUtf8)?;
-        let client = connect_client(socket, DEFAULT_BAUD, true).map_err(|source| {
-            GuestTestFailure::Connect {
-                purpose: "shell",
-                source,
-            }
-        })?;
+        let identity =
+            resolve_vm_client_identity(&command, &crate::ops_cli::GlobalOpsFlags::default())?;
+        let client =
+            connect_client(socket, DEFAULT_BAUD, true, Some(&identity)).map_err(|source| {
+                GuestTestFailure::Connect {
+                    purpose: "shell",
+                    source,
+                }
+            })?;
 
         let python = crate::runtime::block_on(async {
             crate::runtime::timeout(
@@ -8214,8 +12161,19 @@ mod tests {
             profile,
             kind: KernelBuildProfile::Release,
             profile_use: None,
+            kernel_features: Vec::new(),
             boot_programs: Vec::new(),
+            guest_programs_profile: None,
+            prebuilt_wasm: None,
+            skip_kernel_build: false,
             no_compiler_plugin: false,
+            root_secret_key: None,
+            bootfs_root: None,
+            init_wasm: None,
+            components: None,
+            accounts_policy: None,
+            no_host_accounts: false,
+            console_shell: false,
         };
         ResolvedVmCommand {
             profile,
@@ -8225,23 +12183,28 @@ mod tests {
             bootfs: kernel_prebuild_dir(&build)
                 .expect("workspace root must resolve")
                 .join("helios-bootfs"),
+            uefi_image: None,
             socket: None,
             serial_stdio: false,
             serial_pty: false,
             no_build: true,
             smp: profile.default_smp,
+            max_processors: None,
             memory: profile.default_memory.to_owned(),
+            numa: None,
+            guest_ram: ResolvedGuestRam::Lazy,
             bios: profile.default_bios.map(str::to_owned),
             baud: DEFAULT_BAUD,
             cpu: profile.default_cpu.map(str::to_owned),
             accel: profile
                 .default_accel
-                .iter()
-                .map(|value| (*value).to_owned())
-                .collect(),
+                .first()
+                .map(|value| (*value).to_owned()),
             shared_dir: Some(repo_root().expect("workspace root must resolve")),
             shared_dir_access: HostShareAccess::ReadOnly,
             data_disk_bytes: DEFAULT_DATA_DISK_BYTES,
+            hibernate_disk_bytes: None,
+            resume: false,
             disks: Vec::new(),
             gdb: None,
             gdb_wait: false,
@@ -8253,14 +12216,18 @@ mod tests {
             qemu_trace_log: None,
             qemu_arg: Vec::new(),
             enable_targets: Vec::new(),
+            kill_after_lines: None,
             runtime_dir: None,
             keep_runtime_dir: false,
             acpi: false,
             iommu: false,
+            mte: false,
             desktop: false,
+            gui: false,
             display: VmDisplayBackend::None,
             renderer: None,
             audiodev: VmAudioDev::None,
+            tpm: None,
             needs_qmp: false,
             virtio_devices: VirtioDeviceProfile::default(),
             rpc_transport: VmRpcTransport::Serial,
@@ -8311,6 +12278,14 @@ mod tests {
         marker: &[u8],
         expected: usize,
     ) -> Result<(), GuestTestFailure> {
+        wait_for_console_matches(socket_path, |line| line == marker, expected)
+    }
+
+    fn wait_for_console_matches(
+        socket_path: &Path,
+        matches: impl Fn(&[u8]) -> bool,
+        expected: usize,
+    ) -> Result<(), GuestTestFailure> {
         let deadline = Instant::now() + WATCHDOG_STAGE_TIMEOUT;
         let mut serial = connect_serial_socket(socket_path)?;
         let mut line = Vec::new();
@@ -8343,7 +12318,7 @@ mod tests {
                                         observed_stages.remove(0);
                                     }
                                 }
-                                if line.as_slice() == marker {
+                                if matches(&line) {
                                     seen += 1;
                                     if seen == expected {
                                         return Ok(());
@@ -8371,5 +12346,874 @@ mod tests {
             stages: observed_stages.join(" | "),
             lines: recent_lines.join(" | "),
         })
+    }
+
+    #[test]
+    fn resolve_prebuilt_image_skips_build_and_pgo_and_reuses_uefi_image() {
+        use ed25519_dalek::{SigningKey, VerifyingKey};
+        use helios_artifact::bootfs::{EntryKind, WriteEntry, sign_image, write_image};
+        use helios_workspace_root::prebuilt_manifest::{
+            BOOTFS_IMAGE_FILE, KERNEL_IMAGE_FILE, PREBUILT_SCHEMA_VERSION, PrebuiltArtifactKind,
+            PrebuiltManifest, PrebuiltPrograms, UEFI_DISK_IMAGE_FILE, sha256_hex, write_manifest,
+        };
+
+        let dir = TempDir::new().expect("temp dir");
+        let signing = SigningKey::from_bytes(&[3_u8; 32]);
+        let pubkey = VerifyingKey::from(&signing).to_bytes();
+        let body = write_image(&[
+            WriteEntry {
+                kind: EntryKind::InitComponent,
+                path: "bin/init",
+                data: b"init",
+                modified_nanos: 0,
+            },
+            WriteEntry {
+                kind: EntryKind::InitArgv0,
+                path: "/bin/init",
+                data: &[],
+                modified_nanos: 0,
+            },
+        ]);
+        fs::write(dir.path().join(KERNEL_IMAGE_FILE), b"elf").expect("write kernel");
+        fs::write(
+            dir.path().join(BOOTFS_IMAGE_FILE),
+            sign_image(body, &signing),
+        )
+        .expect("write bootfs");
+        fs::write(dir.path().join(ROOT_PUBLIC_FILE), pubkey).expect("write pubkey");
+        fs::write(dir.path().join(UEFI_DISK_IMAGE_FILE), b"uefi-disk").expect("write uefi");
+        write_manifest(
+            dir.path(),
+            &PrebuiltManifest {
+                schema_version: PREBUILT_SCHEMA_VERSION,
+                kind: PrebuiltArtifactKind::Image,
+                commit: Some("abcdef1234567890".to_owned()),
+                arch: Some("x86-64".to_owned()),
+                profile: "release-linux".to_owned(),
+                kernel_features: vec!["linux".to_owned()],
+                programs: Some(PrebuiltPrograms::Subset(vec![
+                    "init".to_owned(),
+                    "inspector-host".to_owned(),
+                    "inspector-tls".to_owned(),
+                    "inspector-worker".to_owned(),
+                ])),
+                files: vec![
+                    KERNEL_IMAGE_FILE.to_owned(),
+                    BOOTFS_IMAGE_FILE.to_owned(),
+                    ROOT_PUBLIC_FILE.to_owned(),
+                    UEFI_DISK_IMAGE_FILE.to_owned(),
+                ],
+                root_public_key_sha256: Some(sha256_hex(&pubkey)),
+                baud: Some(DEFAULT_BAUD),
+            },
+        )
+        .expect("write manifest");
+
+        let resolved = resolve(VmCommand {
+            arch: VmArch::X86_64,
+            release: true,
+            no_build: false,
+            kernel_features: vec!["linux".to_owned()],
+            boot_programs: vec![
+                "inspector-host".to_owned(),
+                "inspector-tls".to_owned(),
+                "inspector-worker".to_owned(),
+            ],
+            prebuilt: Some(VmPrebuiltMode::Image),
+            prebuilt_dir: Some(dir.path().to_path_buf()),
+            ..minimal_command()
+        })
+        .expect("prebuilt image resolves without needing PGO profile");
+
+        assert!(resolved.no_build);
+        assert_eq!(resolved.kernel, dir.path().join(KERNEL_IMAGE_FILE));
+        assert_eq!(resolved.bootfs, dir.path().join(BOOTFS_IMAGE_FILE));
+        assert_eq!(
+            resolved.uefi_image,
+            Some(dir.path().join(UEFI_DISK_IMAGE_FILE))
+        );
+
+        let runtime_dir = TempDir::new().expect("runtime dir");
+        let copied = prepare_limine_uefi_image(&resolved, Some(runtime_dir.path()))
+            .expect("prebuilt UEFI image copies directly without Limine");
+        assert_eq!(copied, runtime_dir.path().join(UEFI_DISK_IMAGE_FILE));
+        assert_eq!(fs::read(&copied).expect("read copied uefi"), b"uefi-disk");
+    }
+
+    #[test]
+    fn resolve_prebuilt_userspace_wires_prebuilt_wasm_and_profile() {
+        use helios_workspace_root::prebuilt_manifest::{
+            PREBUILT_SCHEMA_VERSION, PrebuiltArtifactKind, PrebuiltManifest, PrebuiltPrograms,
+            write_manifest,
+        };
+
+        let dir = TempDir::new().expect("temp dir");
+        fs::write(dir.path().join("helios_init.wasm"), b"wasm").expect("write wasm");
+        write_manifest(
+            dir.path(),
+            &PrebuiltManifest {
+                schema_version: PREBUILT_SCHEMA_VERSION,
+                kind: PrebuiltArtifactKind::Userspace,
+                commit: None,
+                arch: None,
+                profile: "release".to_owned(),
+                kernel_features: Vec::new(),
+                programs: Some(PrebuiltPrograms::All),
+                files: vec!["helios_init.wasm".to_owned()],
+                root_public_key_sha256: None,
+                baud: None,
+            },
+        )
+        .expect("write manifest");
+
+        let resolved = resolve(VmCommand {
+            arch: VmArch::Riscv64,
+            no_build: false,
+            prebuilt: Some(VmPrebuiltMode::Userspace),
+            prebuilt_dir: Some(dir.path().to_path_buf()),
+            ..minimal_command()
+        })
+        .expect("prebuilt userspace resolves cleanly");
+
+        assert!(!resolved.no_build);
+        assert_eq!(resolved.build.prebuilt_wasm.as_deref(), Some(dir.path()));
+        assert_eq!(resolved.build.guest_programs_profile(), "release");
+    }
+
+    #[test]
+    fn resolve_guest_programs_profile_decouples_userspace_from_release_kernel() {
+        let resolved = resolve(VmCommand {
+            arch: VmArch::Aarch64,
+            release: true,
+            guest_programs_profile: Some(GuestProgramsProfile::Debug),
+            ..minimal_command()
+        })
+        .expect("release kernel with debug guest programs resolves");
+
+        assert_eq!(resolved.build.kind, KernelBuildProfile::Release);
+        assert_eq!(resolved.build.guest_programs_profile(), "debug");
+    }
+
+    #[test]
+    fn resolve_prebuilt_kernel_checks_root_key_compatibility() {
+        use ed25519_dalek::{SigningKey, VerifyingKey};
+        use helios_workspace_root::prebuilt_manifest::{
+            KERNEL_IMAGE_FILE, PREBUILT_SCHEMA_VERSION, PrebuiltArtifactKind, PrebuiltManifest,
+            sha256_hex, write_manifest,
+        };
+        use helios_workspace_root::root_key::SECRET_KEY_MODE;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().expect("temp dir");
+        let seed = [42_u8; 32];
+        let signing = SigningKey::from_bytes(&seed);
+        let pubkey = VerifyingKey::from(&signing).to_bytes();
+        fs::write(dir.path().join(KERNEL_IMAGE_FILE), b"elf").expect("write kernel");
+        fs::write(dir.path().join(ROOT_PUBLIC_FILE), pubkey).expect("write pubkey");
+        write_manifest(
+            dir.path(),
+            &PrebuiltManifest {
+                schema_version: PREBUILT_SCHEMA_VERSION,
+                kind: PrebuiltArtifactKind::Kernel,
+                commit: None,
+                arch: Some("x86-64".to_owned()),
+                profile: "release".to_owned(),
+                kernel_features: Vec::new(),
+                programs: None,
+                files: vec![KERNEL_IMAGE_FILE.to_owned(), ROOT_PUBLIC_FILE.to_owned()],
+                root_public_key_sha256: Some(sha256_hex(&pubkey)),
+                baud: None,
+            },
+        )
+        .expect("write manifest");
+
+        // Without matching --bootfs or --root-secret-key, fails fast!
+        let missing = resolve(VmCommand {
+            arch: VmArch::X86_64,
+            release: true,
+            no_build: false,
+            prebuilt: Some(VmPrebuiltMode::Kernel),
+            prebuilt_dir: Some(dir.path().to_path_buf()),
+            ..minimal_command()
+        })
+        .expect_err("prebuilt kernel without matching key must fail fast");
+        assert!(matches!(
+            missing,
+            VmConfigError::Prebuilt(PrebuiltError::KernelRootKeyUnavailable { .. })
+        ));
+
+        // With matching --root-secret-key, resolves with skip_kernel_build = true!
+        let secret_dir = TempDir::new().expect("secret dir");
+        let secret_path = secret_dir.path().join("root.key");
+        fs::write(&secret_path, seed).expect("write secret");
+        fs::set_permissions(&secret_path, fs::Permissions::from_mode(SECRET_KEY_MODE))
+            .expect("chmod 600");
+
+        let resolved = resolve(VmCommand {
+            arch: VmArch::X86_64,
+            release: true,
+            no_build: false,
+            root_secret_key: Some(secret_path),
+            prebuilt: Some(VmPrebuiltMode::Kernel),
+            prebuilt_dir: Some(dir.path().to_path_buf()),
+            ..minimal_command()
+        })
+        .expect("matching root secret key allows local bootfs build");
+        assert!(!resolved.no_build);
+        assert!(resolved.build.skip_kernel_build);
+        assert_eq!(resolved.kernel, dir.path().join(KERNEL_IMAGE_FILE));
+    }
+
+    #[test]
+    fn cli_parses_prebuilt_and_guest_programs_profile_flags() {
+        use clap::Parser;
+
+        let parsed = crate::Args::try_parse_from([
+            "helios-inspector",
+            "vm",
+            "--arch",
+            "x86-64",
+            "--release",
+            "--guest-programs-profile",
+            "debug",
+            "--prebuilt",
+            "image",
+            "--prebuilt-dir",
+            "/tmp/prebuilt",
+            "shell",
+            "-c",
+            "echo ok",
+        ])
+        .expect("vm --prebuilt image parses");
+        let Some(crate::Command::Vm(vm)) = parsed.command else {
+            panic!("expected Vm command");
+        };
+        assert_eq!(vm.prebuilt, Some(VmPrebuiltMode::Image));
+        assert_eq!(vm.prebuilt_dir, Some(PathBuf::from("/tmp/prebuilt")));
+        assert_eq!(vm.guest_programs_profile, Some(GuestProgramsProfile::Debug));
+
+        let bare = crate::Args::try_parse_from([
+            "helios-inspector",
+            "vm",
+            "--prebuilt",
+            "--arch",
+            "x86-64",
+            "shell",
+            "-c",
+            "echo ok",
+        ])
+        .expect("bare --prebuilt defaults to image");
+        let Some(crate::Command::Vm(vm)) = bare.command else {
+            panic!("expected Vm command");
+        };
+        assert_eq!(vm.prebuilt, Some(VmPrebuiltMode::Image));
+    }
+
+    #[test]
+    fn guest_programs_profile_override_decouples_bootfs_from_release_kernel() {
+        let mut build = KernelBuildSpec {
+            profile: &X86_64_VM_PROFILE,
+            kind: KernelBuildProfile::Release,
+            profile_use: None,
+            kernel_features: Vec::new(),
+            boot_programs: vec![
+                "inspector-host".to_owned(),
+                "inspector-tls".to_owned(),
+                "inspector-worker".to_owned(),
+            ],
+            guest_programs_profile: None,
+            prebuilt_wasm: None,
+            skip_kernel_build: false,
+            no_compiler_plugin: true,
+            root_secret_key: None,
+            bootfs_root: None,
+            init_wasm: None,
+            components: None,
+            accounts_policy: None,
+            no_host_accounts: false,
+            console_shell: false,
+        };
+        assert_eq!(build.guest_programs_profile(), "release");
+        build.guest_programs_profile = Some(GuestProgramsProfile::Debug);
+        assert_eq!(build.guest_programs_profile(), "debug");
+        build.kind = KernelBuildProfile::Debug;
+        build.guest_programs_profile = Some(GuestProgramsProfile::Release);
+        assert_eq!(build.guest_programs_profile(), "release");
+    }
+
+    #[test]
+    fn normalize_spinner_line_preserves_blank_lines_and_collapses_carriage_returns() {
+        assert_eq!(
+            normalize_spinner_line("   Compiling syn v3.0.10\n"),
+            Some("   Compiling syn v3.0.10")
+        );
+        assert_eq!(normalize_spinner_line("line\r\n"), Some("line"));
+        assert_eq!(normalize_spinner_line("\n"), Some(""));
+        assert_eq!(normalize_spinner_line("\r\n"), Some(""));
+        assert_eq!(
+            normalize_spinner_line(
+                "  Building [=> ] 1/10\r  Building [==>] 2/10\r   Compiling foo\n"
+            ),
+            Some("   Compiling foo")
+        );
+        assert_eq!(normalize_spinner_line("   \r   \n"), None);
+    }
+
+    #[test]
+    fn forward_lines_handles_multiline_and_carriage_returns() {
+        let input = b"   Compiling a\n\nold\rnew\n   \r   \nlast without newline";
+        let mut emitted = Vec::new();
+        forward_lines(io::Cursor::new(&input[..]), |line| {
+            emitted.push(line.to_owned())
+        })
+        .expect("cursor read never fails");
+        assert_eq!(
+            emitted,
+            vec!["   Compiling a", "", "new", "last without newline"]
+        );
+    }
+
+    #[test]
+    fn piped_spinner_drains_large_stdout_and_stderr_concurrently_without_deadlock() {
+        let bar = ProgressBar::hidden();
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(
+            "i=0; while [ $i -lt 2000 ]; do \
+               printf 'stdout-line-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' $i; \
+               printf 'stderr-line-%04d-yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\n' $i >&2; \
+               i=$((i + 1)); \
+             done; exit 7",
+        );
+        let status = run_command_piped_to_spinner("concurrent-streams", &mut command, &bar)
+            .expect("sh should spawn and drain cleanly");
+        assert_eq!(status.code(), Some(7));
+    }
+
+    #[test]
+    fn resolve_vm_client_identity_prefers_bootfs_dir_over_prebuild_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bootfs_dir = dir.path().join("custom-image");
+        let prebuild_dir = dir.path().join("prebuild");
+        fs::create_dir_all(&bootfs_dir).expect("create bootfs_dir");
+        fs::create_dir_all(&prebuild_dir).expect("create prebuild_dir");
+
+        let bootfs_seed = [0x11u8; 32];
+        let prebuild_seed = [0x22u8; 32];
+        fs::write(bootfs_dir.join(INSPECTOR_CLIENT_SECRET_FILE), bootfs_seed)
+            .expect("write bootfs key");
+        fs::write(
+            prebuild_dir.join(INSPECTOR_CLIENT_SECRET_FILE),
+            prebuild_seed,
+        )
+        .expect("write prebuild key");
+
+        let resolved = resolve_vm_client_identity_from_dirs(Some(&bootfs_dir), Some(&prebuild_dir))
+            .expect("identity resolved");
+        let expected_bootfs =
+            helios_inspector_protocol::auth::ClientIdentity::from_static_seed(bootfs_seed);
+        assert_eq!(resolved.public_key(), expected_bootfs.public_key());
+
+        // Falls back to prebuild_dir when bootfs_dir has no key.
+        fs::remove_file(bootfs_dir.join(INSPECTOR_CLIENT_SECRET_FILE)).expect("remove bootfs key");
+        let fallback = resolve_vm_client_identity_from_dirs(Some(&bootfs_dir), Some(&prebuild_dir))
+            .expect("fallback identity resolved");
+        let expected_prebuild =
+            helios_inspector_protocol::auth::ClientIdentity::from_static_seed(prebuild_seed);
+        assert_eq!(fallback.public_key(), expected_prebuild.public_key());
+
+        // Fails fast with MissingInspectorClientIdentity naming every checked directory when absent.
+        fs::remove_file(prebuild_dir.join(INSPECTOR_CLIENT_SECRET_FILE))
+            .expect("remove prebuild key");
+        let err = resolve_vm_client_identity_from_dirs(Some(&bootfs_dir), Some(&prebuild_dir))
+            .expect_err("missing inspector client key must fail fast");
+        let rendered = err.to_string();
+        assert!(
+            matches!(
+                err,
+                VmSessionError::MissingInspectorClientIdentity { ref checked }
+                    if checked == &[bootfs_dir.clone(), prebuild_dir.clone()]
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            rendered.contains("HELIOS_INSPECTOR_CLIENT_KEY"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("--identity"), "{rendered}");
+        assert!(
+            rendered.contains(&bootfs_dir.display().to_string()),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(&prebuild_dir.display().to_string()),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn hibernate_disk_flag_and_attachment_work_across_profiles() {
+        use clap::Parser;
+
+        let parsed = crate::Args::try_parse_from([
+            "helios-inspector",
+            "vm",
+            "--arch",
+            "x86-64",
+            "--accel",
+            "tcg",
+            "--hibernate-disk-size",
+            "256M",
+            "hibernate",
+            "--before-shell",
+            "/bin/dash",
+            "-c",
+            "echo live > /tmp/state",
+        ])
+        .expect("vm --hibernate-disk-size 256M hibernate parses");
+        let Some(crate::Command::Vm(vm)) = parsed.command else {
+            panic!("expected Vm command");
+        };
+        assert_eq!(vm.hibernate_disk_size, Some(256 * 1024 * 1024));
+        assert!(matches!(
+            vm.command,
+            Some(VmSessionCommand::Hibernate(ref h))
+                if h.before_shell == "/bin/dash"
+                    && h.before_command.as_deref() == Some("echo live > /tmp/state")
+        ));
+
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let config = tempdir.path().join("missing-vm.json");
+        let zero = resolve(VmCommand {
+            hibernate_disk_size: Some(0),
+            config: Some(config.clone()),
+            ..minimal_command()
+        })
+        .expect_err("zero hibernate disk size must be refused");
+        assert!(matches!(zero, VmConfigError::ZeroHibernateDiskSize));
+
+        let raw_disk = tempdir.path().join("extra.img");
+        fs::write(&raw_disk, b"").expect("create dummy disk");
+        let spec: VmDiskSpec = format!("{},serial=helios-hibernate", raw_disk.display())
+            .parse()
+            .expect("valid disk spec");
+        // Allowed via --disk when --hibernate-disk-size is not set (e.g. refusal smokes).
+        let explicit = resolve(VmCommand {
+            disks: vec![spec.clone()],
+            config: Some(config.clone()),
+            ..minimal_command()
+        })
+        .expect("explicit --disk serial=helios-hibernate allowed without --hibernate-disk-size");
+        assert_eq!(explicit.disks.len(), 1);
+
+        // Refused when --hibernate-disk-size already owns `helios-hibernate`.
+        let conflict = resolve(VmCommand {
+            hibernate_disk_size: Some(64 * 1024 * 1024),
+            disks: vec![spec],
+            config: Some(config.clone()),
+            ..minimal_command()
+        })
+        .expect_err("conflicting --disk serial=helios-hibernate must be refused");
+        assert!(matches!(conflict, VmConfigError::DiskSpec(_)));
+
+        let artifact = tempdir.path().join("boot.img");
+        let data_disk = tempdir.path().join("data.img");
+        let hib_disk = tempdir.path().join("hibernate.img");
+        for (arch, iommu, expected_dev) in [
+            (
+                VmArch::X86_64,
+                false,
+                "virtio-blk-pci,drive=hibernate,serial=helios-hibernate",
+            ),
+            (
+                VmArch::Aarch64,
+                false,
+                "virtio-blk-device,drive=hibernate,serial=helios-hibernate",
+            ),
+            (
+                VmArch::Aarch64,
+                true,
+                "virtio-blk-pci,drive=hibernate,serial=helios-hibernate,disable-legacy=on,iommu_platform=on",
+            ),
+            (
+                VmArch::Riscv64,
+                false,
+                "virtio-blk-device,drive=hibernate,serial=helios-hibernate",
+            ),
+        ] {
+            let resolved = resolve(VmCommand {
+                arch,
+                iommu,
+                hibernate_disk_size: Some(256 * 1024 * 1024),
+                config: Some(config.clone()),
+                ..minimal_command()
+            })
+            .expect("resolve with hibernate disk");
+            let mut qemu = Command::new("qemu");
+            configure_machine_devices(&mut qemu, &resolved, &artifact, &data_disk, Some(&hib_disk));
+            let args: Vec<String> = qemu
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                args.iter().any(|arg| arg == expected_dev),
+                "arch={arch:?} iommu={iommu}: missing {expected_dev} in {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hibernate_manifest_roundtrip_and_resume_preserves_disks_without_truncating() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let runtime_dir = tempdir.path().join("hib-runtime");
+        fs::create_dir_all(&runtime_dir).expect("create runtime_dir");
+        let config = tempdir.path().join("missing-vm.json");
+        let uefi_img = runtime_dir.join("kernel.uefi.img");
+        fs::write(&uefi_img, b"uefi-payload").expect("write uefi image");
+
+        let resolved = resolve(VmCommand {
+            arch: VmArch::Aarch64,
+            acpi: true,
+            smp: Some(4),
+            memory: Some("2G".to_owned()),
+            tpm: Some(VmTpmBackend::Swtpm),
+            hibernate_disk_size: Some(128 * 1024 * 1024),
+            runtime_dir: Some(runtime_dir.clone()),
+            config: Some(config),
+            command: Some(VmSessionCommand::Hibernate(HibernateCommand {
+                before_shell: "/bin/dash".to_owned(),
+                before_command: None,
+                power_off_timeout_seconds: 60,
+            })),
+            ..minimal_command()
+        })
+        .expect("hibernate command resolves");
+        assert!(resolved.keep_runtime_dir);
+        assert!(!resolved.resume);
+
+        write_hibernate_manifest(&resolved, &runtime_dir, &uefi_img)
+            .expect("write hibernate manifest");
+
+        // Write sentinel bytes into data.img and hibernate.img so we can prove
+        // resume reuses them in place without truncating.
+        let data_path = runtime_dir.join("data.img");
+        let hib_path = runtime_dir.join(HIBERNATE_DISK_FILE);
+        fs::write(&data_path, b"existing-data-disk-bytes").expect("write data.img");
+        fs::write(&hib_path, b"existing-hibernate-image-bytes").expect("write hibernate.img");
+
+        let resumed = resolve(VmCommand {
+            resume: Some(runtime_dir.clone()),
+            ..minimal_command()
+        })
+        .expect("resume resolves from hibernate-vm.json");
+        assert!(resumed.resume);
+        assert!(resumed.no_build);
+        assert!(resumed.keep_runtime_dir);
+        assert_eq!(resumed.profile.arch, VmArch::Aarch64);
+        assert!(resumed.acpi);
+        assert_eq!(resumed.smp, 4);
+        assert_eq!(resumed.memory, "2G");
+        assert_eq!(resumed.hibernate_disk_bytes, Some(128 * 1024 * 1024));
+        assert_eq!(
+            resumed.uefi_image,
+            Some(fs::canonicalize(&uefi_img).expect("canonical uefi"))
+        );
+        let tpm = resumed.tpm.as_ref().expect("TPM preserved on resume");
+        assert_eq!(tpm.backend(), VmTpmBackend::Swtpm);
+        assert_eq!(tpm.state_dir(&runtime_dir), runtime_dir.join("tpm"));
+
+        let prepared_data = prepare_data_disk(&resumed, &runtime_dir).expect("reuse data.img");
+        let prepared_hib = prepare_hibernate_disk(&resumed, &runtime_dir)
+            .expect("reuse hibernate.img")
+            .expect("hibernate disk present");
+        assert_eq!(prepared_data, data_path);
+        assert_eq!(prepared_hib, hib_path);
+        assert_eq!(
+            fs::read(&data_path).expect("read data.img"),
+            b"existing-data-disk-bytes"
+        );
+        assert_eq!(
+            fs::read(&hib_path).expect("read hibernate.img"),
+            b"existing-hibernate-image-bytes"
+        );
+    }
+
+    #[test]
+    fn should_build_workspace_inspector_skips_running_binary_and_env_override() {
+        let tempdir = TempDir::new().expect("tempdir");
+        let repo = tempdir.path().join("repo");
+        let debug_bin = repo
+            .join("target")
+            .join("debug")
+            .join(format!("helios{}", std::env::consts::EXE_SUFFIX));
+        let release_bin = repo
+            .join("target")
+            .join("release")
+            .join(format!("helios{}", std::env::consts::EXE_SUFFIX));
+        fs::create_dir_all(debug_bin.parent().expect("debug dir")).expect("create debug dir");
+        fs::create_dir_all(release_bin.parent().expect("release dir")).expect("create release dir");
+        fs::write(&debug_bin, b"debug-bin").expect("write debug bin");
+        fs::write(&release_bin, b"release-bin").expect("write release bin");
+
+        // Running `target/release/helios` for a release build must not overwrite itself.
+        assert!(!should_build_workspace_inspector(
+            &repo,
+            HostBuildProfile::Release,
+            None,
+            None,
+            Some(&release_bin),
+        ));
+
+        // Symlinked invocation pointing at `target/release/helios` also resolves to itself.
+        let alias = tempdir.path().join("helios-link");
+        symlink(&release_bin, &alias).expect("symlink release bin");
+        assert!(!should_build_workspace_inspector(
+            &repo,
+            HostBuildProfile::Release,
+            None,
+            None,
+            Some(&alias),
+        ));
+
+        // Running `target/debug/helios` while building a release VM still builds release inspector.
+        assert!(should_build_workspace_inspector(
+            &repo,
+            HostBuildProfile::Release,
+            None,
+            None,
+            Some(&debug_bin),
+        ));
+
+        // Explicit `HELIOS_INSPECTOR_BIN` still skips the build regardless of current_exe.
+        assert!(!should_build_workspace_inspector(
+            &repo,
+            HostBuildProfile::Release,
+            Some(OsStr::new("/staged/helios")),
+            None,
+            Some(&debug_bin),
+        ));
+
+        // `CARGO_TARGET_DIR` override is respected when checking for self-overwrite.
+        let custom_target = tempdir.path().join("custom-target");
+        let custom_release = custom_target
+            .join("release")
+            .join(format!("helios{}", std::env::consts::EXE_SUFFIX));
+        fs::create_dir_all(custom_release.parent().expect("custom release dir"))
+            .expect("create custom release dir");
+        fs::write(&custom_release, b"custom-release").expect("write custom release");
+        assert!(!should_build_workspace_inspector(
+            &repo,
+            HostBuildProfile::Release,
+            None,
+            Some(custom_target.as_os_str()),
+            Some(&custom_release),
+        ));
+
+        // When the target binary does not exist yet, it must still be built.
+        fs::remove_file(&release_bin).expect("remove release bin");
+        assert!(should_build_workspace_inspector(
+            &repo,
+            HostBuildProfile::Release,
+            None,
+            None,
+            Some(&debug_bin),
+        ));
+    }
+
+    #[test]
+    fn accel_overrides_config_file_and_refuses_multiple_accelerators() {
+        use clap::Parser as _;
+
+        #[derive(clap::Parser)]
+        struct VmLine {
+            #[command(flatten)]
+            command: VmCommand,
+        }
+
+        // Repeating `--accel` on the command line is rejected by clap.
+        assert!(
+            VmLine::try_parse_from(["helios", "--accel", "kvm", "--accel", "tcg"]).is_err(),
+            "repeating --accel must be rejected"
+        );
+
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let single_config = tempdir.path().join("single-accel.json");
+        fs::write(&single_config, r#"{ "accel": ["kvm"] }"#).expect("write single-accel config");
+
+        // Command line `--accel tcg` replaces the config file's `["kvm"]` rather than appending.
+        let overridden = resolve(VmCommand {
+            arch: VmArch::X86_64,
+            config: Some(single_config.clone()),
+            accel: Some("tcg".to_owned()),
+            ..minimal_command()
+        })
+        .expect("--accel tcg overrides vm.json");
+        assert_eq!(overridden.accel.as_deref(), Some("tcg"));
+        assert_eq!(overridden.cpu.as_deref(), Some("max"));
+
+        // Omitting `--accel` uses the config file's single accelerator.
+        let from_file = resolve(VmCommand {
+            arch: VmArch::X86_64,
+            config: Some(single_config),
+            accel: None,
+            ..minimal_command()
+        })
+        .expect("single accelerator in vm.json resolves");
+        assert_eq!(from_file.accel.as_deref(), Some("kvm"));
+        assert_eq!(from_file.cpu.as_deref(), Some("host"));
+
+        // A config file with multiple accelerators is refused even when `--accel` is given.
+        let multi_config = tempdir.path().join("multi-accel.json");
+        fs::write(&multi_config, r#"{ "accel": ["kvm", "tcg"] }"#)
+            .expect("write multi-accel config");
+        for cli_accel in [None, Some("tcg".to_owned())] {
+            let error = resolve(VmCommand {
+                arch: VmArch::X86_64,
+                config: Some(multi_config.clone()),
+                accel: cli_accel,
+                ..minimal_command()
+            })
+            .expect_err("multiple accelerators in vm.json must be refused");
+            assert!(
+                matches!(
+                    error,
+                    VmConfigError::MultipleAccelerators { ref accelerators }
+                        if accelerators == &["kvm", "tcg"]
+                ),
+                "unexpected error: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_default_baud_overrides_config_file() {
+        use clap::Parser as _;
+
+        #[derive(clap::Parser)]
+        struct VmLine {
+            #[command(flatten)]
+            command: VmCommand,
+        }
+
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let config = tempdir.path().join("baud.json");
+        fs::write(&config, r#"{ "baud": 9600 }"#).expect("write baud config");
+
+        // Omitting `--baud` takes the config file's baud.
+        let parsed_omitted = VmLine::try_parse_from([
+            "helios",
+            "--no-build",
+            "--accel",
+            "tcg",
+            "--config",
+            config.to_str().expect("utf-8 path"),
+        ])
+        .expect("omitted --baud parses");
+        assert_eq!(parsed_omitted.command.baud, None);
+        let resolved_omitted = resolve(parsed_omitted.command).expect("resolves with file baud");
+        assert_eq!(resolved_omitted.baud, 9600);
+
+        // Passing `--baud 115200` (the default) explicitly wins over the config file's 9600.
+        let parsed_default = VmLine::try_parse_from([
+            "helios",
+            "--no-build",
+            "--accel",
+            "tcg",
+            "--config",
+            config.to_str().expect("utf-8 path"),
+            "--baud",
+            &DEFAULT_BAUD.to_string(),
+        ])
+        .expect("explicit default --baud parses");
+        assert_eq!(parsed_default.command.baud, Some(DEFAULT_BAUD));
+        let resolved_default =
+            resolve(parsed_default.command).expect("resolves with explicit default baud");
+        assert_eq!(resolved_default.baud, DEFAULT_BAUD);
+
+        // Without a config file or `--baud`, resolution falls back to DEFAULT_BAUD.
+        let resolved_fallback = resolve(VmCommand {
+            config: Some(tempdir.path().join("missing.json")),
+            baud: None,
+            ..minimal_command()
+        })
+        .expect("resolves to DEFAULT_BAUD");
+        assert_eq!(resolved_fallback.baud, DEFAULT_BAUD);
+    }
+
+    #[test]
+    fn qemu_options_escape_commas_in_firmware_disk_share_audio_and_endpoint_paths() {
+        let comma_path = Path::new("/tmp/dir,with,commas/image,1.raw");
+
+        assert_eq!(
+            pflash_drive(comma_path, true).to_string(),
+            "if=pflash,format=raw,readonly=on,file=/tmp/dir,,with,,commas/image,,1.raw"
+        );
+        assert_eq!(
+            pflash_drive(comma_path, false).to_string(),
+            "if=pflash,format=raw,file=/tmp/dir,,with,,commas/image,,1.raw"
+        );
+
+        let mut qemu = Command::new("true");
+        configure_boot_disk(
+            &mut qemu,
+            VmBootDiskProfile::VirtioPci,
+            comma_path,
+            VirtioDeviceProfile::default(),
+        );
+        configure_data_disk(
+            &mut qemu,
+            VmDataDiskProfile::VirtioPci,
+            comma_path,
+            VirtioDeviceProfile::default(),
+        );
+        configure_host_share(
+            &mut qemu,
+            VmHostShareProfile::Virtio9pPci,
+            comma_path,
+            HostShareAccess::ReadOnly,
+            VirtioDeviceProfile::default(),
+        );
+        let args: Vec<String> = qemu
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.contains(
+                &"if=none,format=raw,file=/tmp/dir,,with,,commas/image,,1.raw,id=bootdisk"
+                    .to_owned()
+            ),
+            "boot disk drive must escape commas: {args:?}"
+        );
+        assert!(
+            args.contains(
+                &"if=none,format=raw,file=/tmp/dir,,with,,commas/image,,1.raw,id=data".to_owned()
+            ),
+            "data disk drive must escape commas: {args:?}"
+        );
+        assert!(
+            args.contains(
+                &"local,id=hostfs,path=/tmp/dir,,with,,commas/image,,1.raw,security_model=none,multidevs=remap,readonly=on"
+                    .to_owned()
+            ),
+            "9p fsdev must escape commas: {args:?}"
+        );
+
+        let audio = VmAudioDev::Wav {
+            path: comma_path.to_path_buf(),
+        };
+        assert_eq!(
+            audio.options().expect("wav audiodev").to_string(),
+            "wav,path=/tmp/dir,,with,,commas/image,,1.raw,id=snd0"
+        );
+
+        let endpoint = unix_endpoint(Path::new("/tmp/a,b"), "qmp.sock").expect("short path");
+        assert_eq!(endpoint, "unix:/tmp/a,,b/qmp.sock,server=on,wait=off");
+        assert_eq!(
+            unix_socket_of(&endpoint),
+            Some(PathBuf::from("/tmp/a,b/qmp.sock"))
+        );
+        assert_eq!(
+            vnc_endpoint(Path::new("/tmp/a,b/vnc.sock")),
+            "unix:/tmp/a,,b/vnc.sock"
+        );
     }
 }

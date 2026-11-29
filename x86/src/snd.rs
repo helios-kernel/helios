@@ -15,9 +15,9 @@ use helios_virtio::{DeviceType, VirtioPciTransport, VirtioSndDevice};
 use pci_types::PciAddress;
 
 use crate::iommu::X86DmaPool;
-use crate::pci::PciRoot;
+use crate::pci::{PciRoot, VirtioFunctions};
 
-type X86VirtioSndDevice = VirtioSndDevice<VirtioPciTransport<X86DmaPool>>;
+pub(crate) type X86VirtioSndDevice = VirtioSndDevice<VirtioPciTransport<X86DmaPool>>;
 
 /// The interrupt route's view of the machine's sound device.
 ///
@@ -29,6 +29,12 @@ pub(crate) struct VirtioSoundDevice {
     device: Arc<X86VirtioSndDevice>,
 }
 
+impl VirtioSoundDevice {
+    pub(crate) fn device(&self) -> &Arc<X86VirtioSndDevice> {
+        &self.device
+    }
+}
+
 impl ExternalInterruptHandler for VirtioSoundDevice {
     fn handle_interrupt(&self) {
         self.device.handle_interrupt();
@@ -36,15 +42,15 @@ impl ExternalInterruptHandler for VirtioSoundDevice {
 }
 
 /// The PCI function that carries the platform's sound device.
-pub(crate) fn discover(pci: &PciRoot) -> Option<PciAddress> {
-    pci.find_virtio_function(DeviceType::Sound)
+pub(crate) fn discover(virtio: &VirtioFunctions) -> Option<PciAddress> {
+    virtio.find_virtio_function(DeviceType::Sound)
 }
 
 /// Brings up the virtio-snd function at `address` and hands it to the
 /// kernel.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn install<WatchdogImpl>(
-    kernel: &helios_kernel::Kernel<crate::X86Cpu, WatchdogImpl>,
+pub(crate) fn install<WatchdogImpl, MeasuredBootImpl>(
+    kernel: &helios_kernel::Kernel<crate::X86Cpu, WatchdogImpl, MeasuredBootImpl>,
     pci: &PciRoot,
     address: PciAddress,
     dma: X86DmaPool,
@@ -54,6 +60,7 @@ pub(crate) fn install<WatchdogImpl>(
 ) -> VirtioSoundDevice
 where
     WatchdogImpl: helios_hal::watchdog::Watchdog + Clone,
+    MeasuredBootImpl: helios_hal::measured_boot::MeasuredBoot,
 {
     let msix_vector = pci.bind_msix_vector(address, vector, destination_apic_id);
     let device = helios_virtio::snd_from_pci(&pci.access(), address, pci, dma, Some(msix_vector))

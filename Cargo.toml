@@ -1,13 +1,18 @@
 [workspace]
 members = [
-    "aarch64", "api", "api-macro", "artifact", "cli", "compiler-abi", "compiler-host", "compiler-plugin", "compiler-support", "hal", "i6300esb", "hosted", "kernel", "netstack", "profdata", "programs/audio-test", "programs/compositor", "programs/compositor/render", "programs/date", "programs/debugger", "programs/display-test", "programs/gpu-test", "programs/http-client", "programs/init", "programs/input-test", "programs/oob-load", "programs/perf", "programs/ping", "programs/procbench", "programs/sched-tasks", "programs/surface-test", "riscv", "tools/branch-hints", "tools/desktop/check-text", "venus", "venus-gen", "x86", "inspector", "inspector-protocol", "virtio", "workspace-root",
+    "linux", "unix", "sync",
+    "aarch64", "acpi", "api", "api-macro", "artifact", "btrfs", "cli", "compiler-abi", "compiler-host", "compiler-plugin", "compiler-support", "component-manager", "firmware", "hal", "i6300esb", "hosted", "inspector-shell", "kernel", "netstack", "nu-shell", "oci", "ops", "profdata", "programs/audio-test", "programs/compositor", "programs/compositor/render", "programs/console-session", "programs/cpu", "programs/date", "programs/display-test", "programs/gpu-test", "programs/http-client", "programs/init", "programs/input-test", "programs/inspector-host", "programs/inspector-tls", "programs/inspector-worker", "programs/nu-shell", "programs/oob-load", "programs/perf", "programs/ping", "programs/pride-flag", "programs/procbench", "programs/sched-tasks", "programs/stack-test", "programs/surface-test", "programs/sysctl", "programs/vmm", "programs/webgpu", "riscv", "tools/branch-hints", "tools/desktop/check-text", "tpm", "venus", "venus-gen", "vmm", "webgpu", "wit-rpc", "wit-rpc-macro", "x86", "x86-vmm", "inspector", "inspector-protocol", "virtio", "workspace-root",
 ]
+exclude = ["ops-py"]
 resolver = "2"
 
 [workspace.package]
 edition = "2024"
 
-[workspace.lints]
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+missing_safety_doc = "warn"
 
 [package]
 name = "helios"
@@ -16,26 +21,67 @@ edition.workspace = true
 # The `helios` name on crates.io belongs to an unrelated project.
 publish = false
 
+[[bin]]
+name = "helios-kernel"
+path = "src/main.rs"
+
+[features]
+default = []
+# The Linux process host (`helios-kernel/linux`) and, on a backend that has
+# it, native user execution. A backend without the capability links the
+# host and refuses every Linux launch.
+linux = [
+    "dep:helios-kernel",
+    "helios-kernel/linux",
+    "helios-x86/native-users",
+    "helios-aarch64/native-users",
+]
+
+[dependencies]
+helios-kernel = { workspace = true, optional = true }
+
 [workspace.dependencies]
+helios-sync = { path = "sync", default-features = false }
+helios-unix = { path = "unix", default-features = false }
 helios-hal = { path = "hal" }
+helios-acpi = { path = "acpi" }
+# The fork's `helios` branch carries `Handler::handle_notify`
+# (rust-osdev/acpi#380), which processor hotplug needs to see the
+# interpreter's `Notify`, and the SRAT and SLIT fixes (rust-osdev/acpi#381):
+# the published 6.1.1 and 7.0.0-pre1 misread the SRAT's memory length above
+# 4 GiB and every multi-locality SLIT. A crate that runs AML names the `aml`
+# feature itself.
+acpi = { git = "https://github.com/lexoliu/acpi", branch = "helios", default-features = false }
 helios-artifact = { path = "artifact" }
 helios-compiler-abi = { path = "compiler-abi" }
 helios-compiler-support = { path = "compiler-support" }
+helios-component-manager = { path = "component-manager", default-features = false }
 helios-hosted = { path = "hosted" }
 helios-aarch64 = { path = "aarch64" }
 helios-inspector-protocol = { path = "inspector-protocol" }
+helios-inspector-shell = { path = "inspector-shell" }
+helios-nu = { path = "nu-shell" }
+helios-oci = { path = "oci" }
+helios-ops = { path = "ops" }
 helios-riscv = { path = "riscv" }
 helios-kernel = { path = "kernel", default-features = false }
 helios-netstack = { path = "netstack" }
 helios-profdata = { path = "profdata" }
 helios-venus-gen = { path = "venus-gen", default-features = false }
 helios-virtio = { path = "virtio" }
+helios-vmm = { path = "vmm" }
+helios-wit-rpc = { path = "wit-rpc" }
+helios-wit-rpc-macro = { path = "wit-rpc-macro" }
+helios-tpm = { path = "tpm" }
 helios-workspace-root = { path = "workspace-root" }
 helios-x86 = { path = "x86" }
+helios-x86-vmm = { path = "x86-vmm" }
+helios-firmware = { path = "firmware", default-features = false }
 i6300esb = { path = "i6300esb" }
 crossbeam-utils = { version = "0.8.23", default-features = false }
 tracing = { version = "0.1.44",  default-features = false }
-wit-bindgen = { version = "0.61.1", default-features = false }
+wit-bindgen = { version = "0.63.0", default-features = false }
+zenwave = { git = "https://github.com/zen-rs/zenwave", branch = "main", default-features = false }
 tempfile = "3.27.0"
 
 
@@ -66,7 +112,19 @@ debug = 0
 debug-assertions = false
 overflow-checks = false
 
-[profile.dev.package.helios-debugger]
+[profile.dev.package.helios-console-session]
+debug = 0
+opt-level = "z"
+
+[profile.dev.package.helios-inspector-host]
+debug = 0
+opt-level = "z"
+
+[profile.dev.package.helios-inspector-tls]
+debug = 0
+opt-level = "z"
+
+[profile.dev.package.helios-inspector-worker]
 debug = 0
 opt-level = "z"
 
@@ -75,6 +133,10 @@ debug = 0
 opt-level = "z"
 
 [profile.dev.package.helios-inspector-protocol]
+debug = 0
+opt-level = "z"
+
+[profile.dev.package.helios-wit-rpc]
 debug = 0
 opt-level = "z"
 
@@ -143,6 +205,17 @@ inherits = "kernel-release"
 # other's artifacts.
 [profile.profile-use]
 inherits = "kernel-release"
+
+# wit-bindgen refuses `+atomics` in the type guard of every exported
+# resource, and the WebGPU provider is built with atomics for the Venus
+# ring it shares with the host; the fork guards the type under a lock.
+# The generator's crates come from one source, or their types disagree.
+[patch.crates-io]
+executor-core = { git = "https://github.com/lexoliu/executor-core", branch = "main" }
+wit-bindgen = { git = "https://github.com/lexoliu/wit-bindgen", branch = "fix/atomics-type-guard" }
+wit-bindgen-core = { git = "https://github.com/lexoliu/wit-bindgen", branch = "fix/atomics-type-guard" }
+wit-bindgen-rust = { git = "https://github.com/lexoliu/wit-bindgen", branch = "fix/atomics-type-guard" }
+wit-bindgen-rust-macro = { git = "https://github.com/lexoliu/wit-bindgen", branch = "fix/atomics-type-guard" }
 
 [lints]
 workspace = true

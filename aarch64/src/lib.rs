@@ -7,43 +7,55 @@ use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 
 use alloc::boxed::Box;
-use alloc::vec::Vec;
 use arm_gic::IntId;
+use helios_artifact::{ProbeAnswers, cwasm_target_isa_levels};
+use helios_firmware::ProcessorIdentities;
 use helios_hal::boot::{
-    BootFirmwareTables, BootHandoff, BootKernelImage, BootMemoryKind, BootMemoryMap,
-    BootMemoryRegion, BootModule, BootModules, BootReservedRanges, FirmwareKind,
-    usable_region_segments,
+    BootFirmwareTables, BootFramebuffer, BootHandoff, BootKernelImage, BootMemoryKind,
+    BootMemoryMap, BootMemoryMetadata, BootMemoryRegion, BootModule, BootModules,
+    BootPayloadMetadata, BootPhysicalRange, BootPixelChannel, BootPixelLayout, BootReservedRanges,
+    FirmwareKind, KernelImageSections, KernelSectionRange, usable_node_regions,
 };
 use helios_hal::cpu::{
-    Cpu, GUEST_STACK_LIMIT_OFFSET, HardwarePerfCounters, Instant, ProcessorId, Timebase,
-    TimerInterrupt,
+    Aarch64SnapshotContext, BspSnapshotContext, ControlFlowIntegrity, Cpu,
+    GUEST_STACK_LIMIT_OFFSET, HardwarePerfCounters, Instant, ProcessorId, ResumeHandoff,
+    ResumeHandoffWire, SnapshotPoint, SnapshotUnsupported, Timebase, TimerInterrupt,
 };
 use helios_hal::critical_section::ProcessorIdentity;
 use helios_hal::entropy::{EntropyQuality, EntropyUnavailable};
-use helios_hal::memory::MemoryRegion;
+use helios_hal::numa::NumaTopology;
+use helios_hal::pmm::PhysFrame;
 use helios_hal::serial::ByteSerial;
+use helios_hal::tagging::MemoryTagging;
 use helios_hal::{
     DeviceInventory, DmaModel, Platform, ProcessorStartupPolicy, ProcessorTopology, align_up,
 };
 use helios_kernel::{
-    DebugSerialAccess, DebugSerialInterrupt, KernelException, KernelExceptionCause, Timer,
-    WasmtimeTlsSlots,
+    DebugSerialAccess, DebugSerialInterrupt, KernelException, KernelExceptionCause, PerProcessor,
+    Timer, UserMemoryPool, WasmtimeTlsSlots,
 };
 use limine::BaseRevision;
 use limine::file::File;
 use limine::firmware::{
     FIRMWARE_TYPE_EFI32, FIRMWARE_TYPE_EFI64, FIRMWARE_TYPE_SBI, FIRMWARE_TYPE_X86BIOS,
 };
-use limine::memmap::{Entry, MEMMAP_USABLE};
+use limine::framebuffer::FRAMEBUFFER_RGB;
+use limine::memmap::{
+    Entry, MEMMAP_ACPI_NVS, MEMMAP_ACPI_RECLAIMABLE, MEMMAP_BOOTLOADER_RECLAIMABLE,
+    MEMMAP_EXECUTABLE_AND_MODULES, MEMMAP_RESERVED, MEMMAP_USABLE,
+};
 use limine::mp::MpInfo;
 use limine::request::{
-    DtbRequest, ExecutableAddressRequest, ExecutableCmdlineRequest, ExecutableFileRequest,
-    FirmwareTypeRequest, HhdmRequest, MemmapRequest, ModulesRequest, MpRequest, RsdpRequest,
-    StackSizeRequest,
+    DtbRequest, EfiRequest, ExecutableAddressRequest, ExecutableCmdlineRequest,
+    ExecutableFileRequest, FirmwareTypeRequest, FlantermParamsRequest, FramebufferRequest,
+    HhdmRequest, MemmapRequest, ModulesRequest, MpRequest, RsdpRequest, StackSizeRequest,
 };
+use r_efi::efi::SystemTable;
 use spin::Once;
 
 const KERNEL_STACK_BYTES: usize = 4 * 1024 * 1024;
@@ -57,6 +69,12 @@ const IRQ_FRAME_BYTES: usize = 0x320;
 /// FP/SIMD file is saved because a fault can be redirected into kernel
 /// code that clobbers it, and the guest it interrupted must not notice.
 const SYNC_FRAME_BYTES: usize = 0x320;
+/// `SPSR_EL1.BTYPE` (bits `[11:10]`, Arm ARM C5.2.19): the branch-type state
+/// recorded when an exception is taken before the target instruction executes.
+/// Clearing it on an `elr` redirect simulates a `ret` so the landing
+/// instruction is not required to be a BTI landing pad.
+const SPSR_BTYPE_MASK: u64 = 0b11 << 10;
+
 const PAGE_BYTES: usize = 4096;
 const MMIO_BLOCK_BYTES: usize = 2 * 1024 * 1024;
 const PAGE_TABLE_ENTRIES: usize = 512;
@@ -72,6 +90,15 @@ const PAGE_PXN: u64 = 1 << 53;
 const PAGE_UXN: u64 = 1 << 54;
 const MAIR_DEVICE_ATTR_INDEX_SHIFT: u64 = PAGE_ATTR_DEVICE_INDEX * 8;
 const MAIR_DEVICE_NGNRNE: u64 = 0x00;
+/// The MAIR index a write-combined mapping selects: Normal memory,
+/// inner and outer non-cacheable, which lets stores gather and merge
+/// without any cache holding them — what a host renderer means by
+/// write-combining.
+const PAGE_ATTR_NORMAL_NC_INDEX: u64 = 6;
+const MAIR_NORMAL_NC_ATTR_INDEX_SHIFT: u64 = PAGE_ATTR_NORMAL_NC_INDEX * 8;
+/// `0b0100_0100`: Normal memory, outer non-cacheable, inner
+/// non-cacheable (Arm ARM D19.2 "MAIR_EL1", the `Attr<n>` encoding).
+const MAIR_NORMAL_NON_CACHEABLE: u64 = 0x44;
 const PL011_DATA: usize = 0x000;
 const PL011_FLAG: usize = 0x018;
 const PL011_FLAG_RXFE: u32 = 1 << 4;
@@ -91,11 +118,31 @@ global_asm!(
     exception_stack_bytes = const EXCEPTION_STACK_BYTES,
     irq_frame_bytes = const IRQ_FRAME_BYTES,
     sync_frame_bytes = const SYNC_FRAME_BYTES,
+    native_users = const cfg!(feature = "native-users") as u8,
 );
+
+#[cfg(target_os = "none")]
+global_asm!(include_str!("snapshot.S"));
+
+#[repr(C)]
+struct Aarch64CaptureResult {
+    status: u64,
+    handoff_phys: u64,
+}
 
 unsafe extern "C" {
     static __helios_aarch64_exception_vectors: u8;
     static __helios_aarch64_boot_exception_stack_top: u8;
+    static __helios_text_start: u8;
+    static __helios_text_end: u8;
+    static __helios_rodata_start: u8;
+    static __helios_rodata_end: u8;
+    static __helios_data_start: u8;
+    static __helios_data_end: u8;
+    static __helios_bss_start: u8;
+    static __helios_bss_end: u8;
+    fn __helios_aarch64_capture_bsp_state(ctx: *mut Aarch64SnapshotContext)
+    -> Aarch64CaptureResult;
     /// Returns to a context saved by the synchronous-exception entry,
     /// from kernel code running on the interrupted stack.
     ///
@@ -106,6 +153,28 @@ unsafe extern "C" {
     /// caller must be running on that same stack. Diverges.
     fn __helios_aarch64_swap_fault_resume(frame: *mut SyncTrapFrame) -> !;
 }
+
+macro_rules! read_aarch64_sysreg {
+    ($name:literal) => {{
+        let value: u64;
+        // SAFETY: reading an EL1 architectural system register has no side effects.
+        unsafe {
+            asm!(
+                concat!("mrs {value}, ", $name),
+                value = out(reg) value,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        value
+    }};
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(Aarch64SnapshotContext, callee_saved) == 0x00);
+    assert!(core::mem::offset_of!(Aarch64SnapshotContext, sp) == 0x60);
+    assert!(core::mem::offset_of!(Aarch64SnapshotContext, fp_callee_saved) == 0x68);
+    assert!(core::mem::offset_of!(Aarch64SnapshotContext, fpcr) == 0xa8);
+};
 
 /// The interrupted context a synchronous exception saved.
 ///
@@ -168,33 +237,49 @@ mod vmm;
 pub use vmm::Aarch64UserAddressSpace;
 mod balloon;
 mod block;
+mod cfi;
 mod device;
 mod entropy;
 mod gic;
 mod gpu;
 mod hand_over;
+mod hibernate;
 mod host_fs;
+#[cfg(feature = "hv")]
+pub mod hv;
 mod input;
+mod iommu;
+mod isolation;
+mod lifecycle;
+#[cfg(feature = "native-users")]
+mod native;
 mod net;
+mod pci;
 mod platform;
 mod rtc;
 mod snd;
+mod tagging;
+mod tpm;
 mod vsock;
 
 mod debug_state {
     /// The network service this machine's virtio-net device backs.
     pub(crate) type NetworkService =
         helios_kernel::NetworkService<crate::Aarch64Cpu, crate::net::VirtioNetworkDevice>;
-    pub(crate) type RuntimeState = helios_kernel::HostRuntimeState<
-        crate::Aarch64Cpu,
-        NetworkService,
-        crate::host_fs::HostFileSystemService,
-    >;
-    pub(crate) type ProgramService = helios_kernel::UserProgramService<
-        crate::Aarch64Cpu,
-        NetworkService,
-        crate::host_fs::HostFileSystemService,
-    >;
+    pub(crate) type RuntimeState =
+        helios_kernel::HostRuntimeState<crate::Aarch64Cpu, NetworkService, Storage>;
+    pub(crate) type ProgramService =
+        helios_kernel::UserProgramService<crate::Aarch64Cpu, NetworkService, Storage>;
+
+    /// This machine's storage: the virtio-9p host share and the
+    /// virtio-blk disks.
+    #[derive(Clone, Copy)]
+    pub(crate) struct Storage;
+
+    impl helios_kernel::Storage for Storage {
+        type HostShare = crate::host_fs::HostFileSystemService;
+        type Disk = crate::block::Aarch64VirtioBlockDevice;
+    }
 }
 
 /// Interrupt routes the bootstrap processor installs for the virtio
@@ -237,7 +322,23 @@ static DEVICE_TREE_BLOB_REQUEST: DtbRequest = DtbRequest::new();
 #[used]
 static RSDP_REQUEST: RsdpRequest = RsdpRequest::new();
 #[used]
+static FRAMEBUFFER_REQUEST: FramebufferRequest = FramebufferRequest::new();
+/// Advertising `FlantermParamsRequest` instructs Limine v12 to preserve the
+/// bootloader splash pixels on the linear GOP framebuffer across kernel entry
+/// rather than clearing the screen before `_start`.
+#[used]
+static FLANTERM_PARAMS_REQUEST: FlantermParamsRequest = FlantermParamsRequest::new();
+/// The UEFI system table, whose configuration table names the firmware's
+/// own device tree (`platform::efi`).
+#[used]
+static EFI_SYSTEM_TABLE_REQUEST: EfiRequest = EfiRequest::new();
+#[used]
 static STACK_SIZE_REQUEST: StackSizeRequest = StackSizeRequest::new(KERNEL_STACK_BYTES as u64);
+/// The firmware's TPM event log, which the measured-boot discovery reads
+/// to learn whether Limine measured the kernel (`tpm::discover`).
+#[used]
+static TPM_EVENT_LOG_REQUEST: helios_kernel::LimineTpmEventLogRequest =
+    helios_kernel::LimineTpmEventLogRequest::new();
 static DEBUG_SERIAL_BASE: AtomicUsize = AtomicUsize::new(0);
 static CRITICAL_SECTION_STATE: helios_hal::critical_section::CriticalSectionState =
     helios_hal::critical_section::CriticalSectionState::new();
@@ -245,6 +346,9 @@ static CRITICAL_SECTION_STATE: helios_hal::critical_section::CriticalSectionStat
 #[repr(align(4096))]
 struct PageTable(UnsafeCell<[u64; PAGE_TABLE_ENTRIES]>);
 
+// SAFETY: the static `MMIO_PAGE_TABLE_*` instances are only mutated on the
+// bootstrap processor during early MMIO mapping before any secondary processor
+// starts.
 unsafe impl Sync for PageTable {}
 
 impl PageTable {
@@ -257,6 +361,9 @@ impl PageTable {
     }
 
     fn clear(&self) {
+        // SAFETY: `self.0` holds `[u64; PAGE_TABLE_ENTRIES]` and `clear` is
+        // called only while this static backing table is exclusively owned on
+        // the bootstrap processor before being linked into TTBR1.
         unsafe {
             core::ptr::write_bytes(self.as_mut_ptr(), 0, PAGE_TABLE_ENTRIES);
         }
@@ -316,6 +423,14 @@ struct ProcessorRuntime {
     device_interrupts: Once<DeviceInterruptRoutes>,
     /// The record of this processor's trap hand-over self-check.
     hand_over_probe: hand_over::HandOverProbe,
+    /// The record of this processor's MTE synchronous tag-check self-check.
+    tag_check_probe: tagging::TagCheckProbe,
+    /// Selected at bring-up, so IRQ dispatch does not probe the exception level.
+    timer_interrupt: IntId,
+    /// The record of this processor's check that EL1 can neither fetch
+    /// from nor access a user page (`native::verify_user_isolation`).
+    #[cfg(feature = "native-users")]
+    isolation_probe: native::IsolationProbe,
 }
 
 impl ProcessorRuntime {
@@ -334,6 +449,10 @@ impl ProcessorRuntime {
             program_service: Once::new(),
             device_interrupts: Once::new(),
             hand_over_probe: hand_over::HandOverProbe::new(),
+            tag_check_probe: tagging::TagCheckProbe::new(),
+            timer_interrupt: gic::host_timer_interrupt(),
+            #[cfg(feature = "native-users")]
+            isolation_probe: native::IsolationProbe::new(),
         }
     }
 }
@@ -361,58 +480,101 @@ impl ExceptionStack {
 struct Aarch64ProcessorSlot {
     mp_info: &'static MpInfo,
     runtime: ProcessorRuntime,
+    /// Whether the processor is in service, and what it resumes from.
+    power: lifecycle::ProcessorPower,
+    /// Random tag generator seed (`RGSR_EL1.SEED`) drawn on the bootstrap
+    /// processor from `RootEntropy` before this processor starts.
+    mte_seed: AtomicU16,
 }
 
 struct Aarch64PlatformState {
-    processors: Box<[Aarch64ProcessorSlot]>,
+    processors: PerProcessor<Aarch64ProcessorSlot>,
+    /// The PSCI service that stops and restarts processors, when the
+    /// platform describes one.
+    psci: Option<lifecycle::Psci>,
     timebase: Timebase,
+    /// Monotonic tick offset added to `CNTVCT_EL0` so [`Cpu::now`] continues
+    /// strictly forward across hibernate/resume and [`Cpu::set_deadline`]
+    /// translates deadlines back into hardware counter ticks.
+    timebase_offset: AtomicU64,
+    physical_memory_offset: usize,
+    /// Control-flow integrity capabilities probed on the bootstrap processor
+    /// before any other starts and never written again (`cfi`).
+    control_flow_integrity: ControlFlowIntegrity,
+    /// The key every processor installs, held only while the secondaries
+    /// start (`cfi`).
+    instruction_key: cfi::SharedInstructionKey,
+    /// What memory tagging every processor checks, fixed on the bootstrap
+    /// processor before the `Cpu` reaches the kernel (`tagging`).
+    memory_tagging: MemoryTagging,
     debug_state: Once<debug_state::RuntimeState>,
     gic: Once<gic::Gic>,
+    #[cfg(feature = "hv")]
+    hypervisor: Once<hv::Hypervisor>,
+    #[cfg(helios_hv_self_test)]
+    hv_test: hv::self_test::Remote,
+    /// The bootstrap processor's answer to every ISA level feature. Written
+    /// once before any secondary starts; each secondary compares its own.
+    isa_answers: ProbeAnswers,
+    /// The bootstrap processor's kernel isolation, which every processor
+    /// enables and matches (`isolation`). Immutable.
+    user_isolation: isolation::UserIsolation,
+}
+
+/// What `detect_aarch64_native_feature` answers for every ISA level feature
+/// on the executing processor.
+fn probe_isa_answers() -> ProbeAnswers {
+    cwasm_target_isa_levels("aarch64-unknown-none")
+        .probe_answers(detect_aarch64_native_feature)
+        .unwrap_or_else(|error| panic!("AArch64 native feature probe is incomplete: {error}"))
 }
 
 impl Aarch64PlatformState {
-    fn from_limine_mp(timebase: Timebase) -> &'static Self {
-        let response = MP_REQUEST
-            .response()
-            .unwrap_or_else(|| panic!("Limine did not provide an AArch64 MP response"));
-        let cpus = response.cpus();
-        assert!(
-            !cpus.is_empty(),
-            "Limine AArch64 MP response did not describe any CPU"
+    /// Every processor's slot, each in memory of its processor's node.
+    ///
+    /// A slot outlives every stop and restart of its processor: its node
+    /// is the one the NUMA description gave it, and its power state and
+    /// resume context are found again when it comes back.
+    fn from_limine_mp(
+        timebase: Timebase,
+        physical_memory_offset: usize,
+        pool: &UserMemoryPool,
+        psci: Option<platform::PsciConduit>,
+        memory_tagging: MemoryTagging,
+    ) -> &'static Self {
+        assert_eq!(
+            pool.locality().processor_count(),
+            limine_processors().count(),
+            "the NUMA locality and Limine's MP response disagree on the processor count"
         );
-        let bootstrap_mpidr = response.bsp_mpidr;
-        let bootstrap = cpus
-            .iter()
-            .copied()
-            .find(|cpu| cpu.mpidr == bootstrap_mpidr)
-            .unwrap_or_else(|| {
-                panic!("Limine AArch64 MP response omitted bootstrap MPIDR {bootstrap_mpidr:#x}")
-            });
-        let mut ordered = Vec::with_capacity(cpus.len());
-        ordered.push(bootstrap);
-        for &cpu in cpus {
-            if cpu.mpidr != bootstrap_mpidr {
-                ordered.push(cpu);
+        let processors = PerProcessor::new(pool, |processor, _| {
+            let index = usize::from(processor.id());
+            Aarch64ProcessorSlot {
+                mp_info: limine_processors()
+                    .nth(index)
+                    .unwrap_or_else(|| panic!("Limine's MP response has no processor {index}")),
+                runtime: ProcessorRuntime::new(processor.id()),
+                power: lifecycle::ProcessorPower::new(),
+                mte_seed: AtomicU16::new(1),
             }
-        }
-        let processors = ordered
-            .into_iter()
-            .enumerate()
-            .map(|(index, mp_info)| {
-                let logical_id = u16::try_from(index)
-                    .unwrap_or_else(|_| panic!("AArch64 processor index {index} exceeds u16"));
-                Aarch64ProcessorSlot {
-                    mp_info,
-                    runtime: ProcessorRuntime::new(logical_id),
-                }
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+        });
         Box::leak(Box::new(Self {
             processors,
+            psci: psci.map(lifecycle::Psci::new),
             timebase,
+            timebase_offset: AtomicU64::new(0),
+            physical_memory_offset,
+            control_flow_integrity: cfi::bootstrap_capability(),
+            instruction_key: cfi::SharedInstructionKey::new(),
+            memory_tagging,
             debug_state: Once::new(),
             gic: Once::new(),
+            #[cfg(feature = "hv")]
+            hypervisor: Once::new(),
+            #[cfg(helios_hv_self_test)]
+            hv_test: hv::self_test::Remote::new(),
+            isa_answers: probe_isa_answers(),
+            user_isolation: isolation::UserIsolation::probe(),
         }))
     }
 
@@ -445,17 +607,32 @@ impl Aarch64PlatformState {
             .unwrap_or_else(|| panic!("AArch64 processor ran before the interrupt controller"))
     }
 
+    /// The PSCI service a processor is stopped and restarted through.
+    fn psci(&self) -> lifecycle::Psci {
+        self.psci.unwrap_or_else(|| {
+            panic!(
+                "the platform describes no PSCI service (a device tree psci node, or the FADT's \
+                 PSCI_COMPLIANT flag), so a processor cannot be stopped or restarted"
+            )
+        })
+    }
+
+    /// The PSCI service when the platform describes one.
+    fn psci_optional(&self) -> Option<lifecycle::Psci> {
+        self.psci
+    }
+
     fn bootstrap_mpidr(&self) -> u64 {
-        self.processors[0].mp_info.mpidr
+        self.processors.get(ProcessorId::new(0)).mp_info.mpidr
     }
 
     /// The MPIDR of every processor Limine started, bootstrap first.
     fn processor_mpidrs(&self) -> impl Iterator<Item = u64> + Clone + '_ {
-        self.processors.iter().map(|slot| slot.mp_info.mpidr)
+        self.processors.iter().map(|(_, slot)| slot.mp_info.mpidr)
     }
 
     fn bootstrap_runtime(&'static self) -> &'static ProcessorRuntime {
-        &self.processors[0].runtime
+        &self.processors.get(ProcessorId::new(0)).runtime
     }
 
     fn processor_count(&self) -> usize {
@@ -464,13 +641,14 @@ impl Aarch64PlatformState {
 
     fn processor_slot(&self, processor: ProcessorId) -> &Aarch64ProcessorSlot {
         self.processors
-            .get(processor.id() as usize)
+            .try_get(processor)
             .unwrap_or_else(|| panic!("AArch64 processor {} is out of range", processor.id()))
     }
 
     fn processor_slot_by_mpidr(&self, mpidr: u64) -> &Aarch64ProcessorSlot {
         self.processors
             .iter()
+            .map(|(_, slot)| slot)
             .find(|slot| slot.mp_info.mpidr == mpidr)
             .unwrap_or_else(|| panic!("AArch64 processor MPIDR {mpidr:#x} is unknown"))
     }
@@ -515,11 +693,88 @@ fn aarch64_processor_count() -> usize {
     processor_count
 }
 
+/// The processors Limine started, in [`ProcessorId`] order: the bootstrap
+/// processor first, then the rest in the order Limine lists them. Read
+/// straight from the MP response, so it answers before the heap exists.
+fn limine_processors() -> impl Iterator<Item = &'static MpInfo> {
+    let response = MP_REQUEST
+        .response()
+        .unwrap_or_else(|| panic!("Limine did not provide an AArch64 MP response"));
+    let cpus = response.cpus();
+    assert!(
+        !cpus.is_empty(),
+        "Limine AArch64 MP response did not describe any CPU"
+    );
+    let bootstrap_mpidr = response.bsp_mpidr;
+    let bootstrap = cpus
+        .iter()
+        .copied()
+        .find(|cpu| cpu.mpidr == bootstrap_mpidr)
+        .unwrap_or_else(|| {
+            panic!("Limine AArch64 MP response omitted bootstrap MPIDR {bootstrap_mpidr:#x}")
+        });
+    core::iter::once(bootstrap).chain(
+        cpus.iter()
+            .copied()
+            .filter(move |cpu| cpu.mpidr != bootstrap_mpidr),
+    )
+}
+
+/// Each processor's firmware identity: the affinity bits of its
+/// `MPIDR_EL1`, which is what a device tree cpu node's `reg` holds
+/// (`Documentation/devicetree/bindings/arm/cpus.yaml`). Answered from the
+/// MP response in [`limine_processors`] order, the order the processor
+/// table is later built in, because the description is read before the
+/// heap the table lives in exists.
+struct LimineProcessorIdentities;
+
+impl ProcessorIdentities for LimineProcessorIdentities {
+    fn processor_count(&self) -> usize {
+        aarch64_processor_count()
+    }
+
+    fn hardware_id(&self, processor: ProcessorId) -> u64 {
+        let index = usize::from(processor.id());
+        let entry = limine_processors().nth(index).unwrap_or_else(|| {
+            panic!("AArch64 processor {index} is beyond the Limine MP response")
+        });
+        entry.mpidr & platform::MPIDR_AFFINITY_MASK
+    }
+}
+
+/// Seeds the kernel's bootstrap allocator with Limine's usable memory,
+/// each region on the node the firmware's NUMA description places it.
+struct PrimeBootstrapAllocator<'h> {
+    handoff: &'h LimineBootHandoff,
+    physical_memory_offset: usize,
+}
+
+impl platform::NumaConsumer for PrimeBootstrapAllocator<'_> {
+    type Output = &'static UserMemoryPool;
+
+    fn consume<Numa: NumaTopology>(self, numa: &Numa) -> &'static UserMemoryPool {
+        let reserved_ranges = boot_reserved_ranges(self.handoff);
+        let memory_regions = self.handoff.memory_map.regions().flat_map(|region| {
+            // SAFETY: Limine's usable entries are RAM nothing else owns,
+            // mapped in the higher-half direct map at
+            // `physical_memory_offset`, and the kernel image is reserved
+            // out.
+            unsafe {
+                usable_node_regions(region, &reserved_ranges, self.physical_memory_offset, numa)
+            }
+        });
+        // Limine hands control to the bootstrap processor, which the
+        // processor table lists first.
+        helios_kernel::prime_bootstrap_allocator(memory_regions, numa, ProcessorId::new(0))
+    }
+}
+
 struct Aarch64InterruptOps;
 
 impl helios_hal::critical_section::InterruptOps for Aarch64InterruptOps {
     fn interrupts_enabled() -> bool {
         let daif: u64;
+        // SAFETY: reading `DAIF` at EL1 has no side effects.
         unsafe {
             asm!("mrs {daif}, daif", daif = out(reg) daif, options(nomem, nostack, preserves_flags));
         }
@@ -557,12 +812,18 @@ critical_section::set_impl!(Aarch64CriticalSection);
 // and need only to keep this processor's interrupt handler out.
 helios_hal::critical_section::set_local_interrupt_mask_impl!(Aarch64InterruptOps);
 
+// SAFETY: `CRITICAL_SECTION_STATE` coordinates IRQ masking and nesting via
+// `Aarch64InterruptOps` per `critical_section::Impl`'s reentrancy contract.
 unsafe impl critical_section::Impl for Aarch64CriticalSection {
     unsafe fn acquire() -> usize {
+        // SAFETY: `Aarch64InterruptOps` masks IRQs and identifies the current
+        // processor via `tpidr_el1` or `MPIDR_EL1` per `acquire`'s contract.
         unsafe { CRITICAL_SECTION_STATE.acquire::<Aarch64InterruptOps>() }
     }
 
     unsafe fn release(restore_state: usize) {
+        // SAFETY: `restore_state` was returned by the matching `acquire` on
+        // this processor and the caller owns the critical section token.
         unsafe { CRITICAL_SECTION_STATE.release::<Aarch64InterruptOps>(restore_state) }
     }
 }
@@ -574,13 +835,20 @@ extern "C" fn aarch64_kernel_main() -> ! {
         "Limine bootloader does not support the required base protocol revision"
     );
     install_exception_vectors();
+    install_memory_attributes();
     let handoff = limine_boot_handoff();
+    // Publish the firmware linear framebuffer for early panic output without
+    // writing a pixel during normal bring-up so Limine's splash remains on
+    // screen until `virtio-gpu` claims scanout.
+    if let Some(framebuffer) = handoff.framebuffer {
+        helios_kernel::attach_panic_framebuffer(framebuffer);
+    }
     let physical_memory_offset = physical_memory_offset();
     // The firmware description comes up before anything else, because
     // the console is part of it and a panic from here on should reach a
     // serial port. Reading the console out of it allocates nothing, in
     // either description.
-    let tables = platform::PlatformTables::discover(&handoff)
+    let tables = platform::PlatformTables::discover(&handoff, efi_system_table())
         .unwrap_or_else(|error| panic!("AArch64 platform discovery failed: {error}"));
     let console = tables
         .console()
@@ -588,10 +856,15 @@ extern "C" fn aarch64_kernel_main() -> ! {
     let debug_serial = DebugSerial::map(console, physical_memory_offset, &handoff);
     debug_serial.init();
     DEBUG_SERIAL_BASE.store(debug_serial.base, Ordering::Release);
-    let processor_count = aarch64_processor_count();
-    let reserved_ranges = boot_reserved_ranges(&handoff);
-    let memory_regions = boot_memory_regions(&handoff, physical_memory_offset, &reserved_ranges);
-    helios_kernel::prime_bootstrap_allocator(memory_regions, processor_count);
+    let pool = tables
+        .with_numa(
+            LimineProcessorIdentities,
+            PrimeBootstrapAllocator {
+                handoff: &handoff,
+                physical_memory_offset,
+            },
+        )
+        .unwrap_or_else(|error| panic!("AArch64 NUMA discovery failed: {error}"));
     let payload = helios_kernel::BootPayload::from_boot_modules(&handoff.modules);
     // The rest of the description needs the heap: the ACPI path has to
     // interpret AML to reach a device's `_CRS`.
@@ -599,7 +872,21 @@ extern "C" fn aarch64_kernel_main() -> ! {
         .describe(console)
         .unwrap_or_else(|error| panic!("AArch64 platform description failed: {error}"));
     vmm::install_user_address_space(physical_memory_offset);
-    let platform_state = Aarch64PlatformState::from_limine_mp(timebase());
+    // Enable memory tagging before `Aarch64PlatformState` / `Cpu` reach the
+    // kernel, before any virtio device allocates rings, and before
+    // `cfi::enable_instruction_key_a` sets `EnIA` (because `TBI1` changes the
+    // PAC bit field).
+    // SAFETY: called once on the bootstrap processor after
+    // `install_memory_attributes` and `install_user_address_space`, with
+    // `EnIA` still clear and no secondary started.
+    let memory_tagging = unsafe { tagging::init_bootstrap(physical_memory_offset, &handoff) };
+    let platform_state = Aarch64PlatformState::from_limine_mp(
+        timebase(),
+        physical_memory_offset,
+        pool,
+        platform.psci,
+        memory_tagging,
+    );
     activate_processor_runtime(platform_state.bootstrap_runtime());
 
     let cpu = Aarch64Cpu {
@@ -610,6 +897,7 @@ extern "C" fn aarch64_kernel_main() -> ! {
         cpu.processor_count(),
         cpu.now().ticks(),
         payload,
+        helios_kernel::GuestIsa::for_build_target(cpu.native_feature_probe()),
     );
     platform_state.install_debug_state(debug_state.clone());
     let console = helios_kernel::RecordingConsole::new(
@@ -617,39 +905,45 @@ extern "C" fn aarch64_kernel_main() -> ! {
         read_counter,
         Some(DEBUG_SERIAL_WRITER),
     );
+    let pci = platform.pci.map(pci::PciRoot::new);
+    let pci_virtio = pci.as_ref().map(pci::PciRoot::virtio_functions);
+    let iommu_topology = platform.iommu;
+
     let mut devices = DeviceInventory::new().with_debug_serial();
-    if host_fs::has_9p_device(&platform) {
+    if host_fs::has_9p_device(&platform, pci_virtio.as_ref()) {
         devices = devices.with_host_share();
     }
-    if net::has_network_device(&platform) {
+    if net::has_network_device(&platform, pci_virtio.as_ref()) {
         devices = devices.with_network();
     }
-    if entropy::has_entropy_device(&platform) {
+    if entropy::has_entropy_device(&platform, pci_virtio.as_ref()) {
         devices = devices.with_entropy_device();
     }
-    if balloon::has_balloon_device(&platform) {
+    if balloon::has_balloon_device(&platform, pci_virtio.as_ref()) {
         devices = devices.with_memory_balloon();
     }
-    if vsock::has_vsock_device(&platform) {
+    if vsock::has_vsock_device(&platform, pci_virtio.as_ref()) {
         devices = devices.with_vsock();
     }
-    if !gpu::has_display_device(&platform) {
-        tracing::info!("no virtio-gpu node on the platform bus; this machine has no display");
-    }
-    if input::count_input_devices(&platform) == 0 {
-        tracing::info!(
-            "no virtio-input node on the platform bus; this machine has no input device"
-        );
-    }
-    if !snd::has_sound_device(&platform) {
-        tracing::info!("no virtio-snd node on the platform bus; this machine has no sound device");
-    }
-    let block_device_count = block::count_block_devices(&platform);
+    let has_display = gpu::has_display_device(&platform, pci_virtio.as_ref());
+    let input_count = input::count_input_devices(&platform, pci_virtio.as_ref());
+    let has_sound = snd::has_sound_device(&platform, pci_virtio.as_ref());
+    let block_device_count = block::count_block_devices(&platform, pci_virtio.as_ref());
     if block_device_count != 0 {
         devices = devices.with_block_devices(block_device_count);
     }
+    // The TPM is checked before the kernel exists, because whether the
+    // kernel is handed one is part of the platform it is built from; the
+    // outcome is reported once the logger is up.
+    let (measured_boot, measured_boot_discovery) =
+        tpm::discover(&platform, physical_memory_offset, &handoff, cpu);
+    let boot_memory = collect_boot_memory_metadata(
+        &handoff,
+        physical_memory_offset,
+        &debug_state.payload_digest(),
+    );
     let kernel = helios_kernel::init(
-        Platform::new(console, core::iter::empty::<MemoryRegion>(), cpu)
+        Platform::new(console, cpu)
             .with_topology(
                 ProcessorTopology::start_all_secondaries(
                     cpu.bootstrap_processor(),
@@ -658,9 +952,29 @@ extern "C" fn aarch64_kernel_main() -> ! {
                 .with_startup_policy(ProcessorStartupPolicy::BootstrapOnly),
             )
             .with_timer_frequency_hz(cpu.timebase().frequency())
-            .with_dma_model(DmaModel::Translated)
-            .with_devices(devices),
+            .with_dma_model(if iommu_topology.is_some() {
+                DmaModel::Iommu
+            } else {
+                DmaModel::Translated
+            })
+            .with_devices(devices)
+            .with_measured_boot(measured_boot)
+            .with_boot_memory(boot_memory),
     );
+    if !has_display {
+        tracing::info!("no virtio-gpu device discovered; this machine has no display");
+    }
+    if input_count == 0 {
+        tracing::info!("no virtio-input device discovered; this machine has no input device");
+    }
+    if !has_sound {
+        tracing::info!("no virtio-snd device discovered; this machine has no sound device");
+    }
+    if measured_boot_discovery.is_refusal() {
+        tracing::warn!("{measured_boot_discovery}");
+    } else {
+        tracing::info!("{measured_boot_discovery}");
+    }
     tracing::info!(
         "platform described by {} console={:#x} gicd={:#x} gicr={:#x} virtio-slots={} rtc={}",
         platform.source,
@@ -670,13 +984,45 @@ extern "C" fn aarch64_kernel_main() -> ! {
         platform.virtio.len(),
         platform.rtc.is_some(),
     );
-    // The entropy device comes up before the root DRBG is seeded,
-    // because on this platform it can be the only source there is: an
-    // ACPI-described machine has no `/chosen/rng-seed`, and a processor
-    // without `FEAT_RNG` has no `RNDR`. Its interrupt is routed later,
-    // with every other device's; the bring-up read polls the used ring
-    // and needs none.
-    let entropy_device = entropy::bring_up(&platform, physical_memory_offset, &handoff);
+    // Confine every virtio-PCI function in its own domain before any driver
+    // (including PCI virtio-rng) touches its queues.
+    let mut confinement = match (pci.as_ref(), pci_virtio.as_ref(), iommu_topology) {
+        (Some(pci), Some(pci_virtio), Some(topology)) => {
+            let confined = pci_virtio.addresses();
+            let confinement =
+                iommu::confine_devices(pci, topology, physical_memory_offset, &confined);
+            let report = confinement.report();
+            debug_state.install_iommu_report(report.clone());
+            kernel.spawn_detached(iommu::watch_faults(
+                confinement.device(),
+                report,
+                kernel.timer(),
+            ));
+            Some(confinement)
+        }
+        _ => {
+            tracing::info!(
+                "no virtio-iommu in the {} topology; device DMA reaches physical memory directly",
+                platform.source
+            );
+            None
+        }
+    };
+    let mut dma_arenas = iommu::Aarch64DmaArenas::new(helios_kernel::UserPoolChunks::new(pool));
+    // The entropy device comes up after IOMMU confinement (so a PCI
+    // virtio-rng is never touched unconfined) and before the root DRBG is
+    // seeded (so an ACPI-described machine without `FEAT_RNG` still seeds
+    // from hardware entropy).
+    let entropy_device = entropy::bring_up(
+        &platform,
+        pci.as_ref(),
+        pci_virtio.as_ref(),
+        &mut dma_arenas,
+        confinement.as_mut(),
+        physical_memory_offset,
+        &handoff,
+        cpu.processor_count(),
+    );
     // The root DRBG is seeded before any component can ask for random
     // bytes: `RNDR` where the processor implements it, whatever seed
     // the bootloader left behind, and a read of the entropy device.
@@ -693,6 +1039,52 @@ extern "C" fn aarch64_kernel_main() -> ! {
         machine_generation,
     );
     debug_state.install_root_entropy(root_entropy.clone());
+    // Settle the TPM-sealed machine seed early so `HibernateAuthKey` is
+    // available for the early-boot resume probe below without settling twice.
+    helios_kernel::settle_boot_signing_keys(&kernel, &debug_state);
+    // Replace the bootstrap processor's early MTE tag-generator seed with
+    // cryptographic output from the root DRBG, and draw an independent seed
+    // for every secondary processor before any secondary starts.
+    if memory_tagging.checking.is_some() {
+        let mut seed_bytes = [0u8; 2];
+        root_entropy.fill(&mut seed_bytes);
+        tagging::seed_random_tag_generator(u16::from_le_bytes(seed_bytes));
+        for (processor, slot) in platform_state.processors.iter() {
+            if processor.id() != 0 {
+                root_entropy.fill(&mut seed_bytes);
+                slot.mte_seed
+                    .store(u16::from_le_bytes(seed_bytes), Ordering::Release);
+            }
+        }
+    }
+    // Every function this processor ran up to here has returned, and the
+    // one still live, this one, never does, so none holds a return address
+    // that the enable would make unauthenticatable. The key is drawn here
+    // because this is the earliest point the DRBG is seeded on every
+    // supported configuration, and everything after it is signed.
+    // SAFETY: `SCTLR_EL1.EnIA` is clear, no secondary has started, and
+    // `root_entropy` is seeded.
+    unsafe {
+        cfi::install_bootstrap_key(&platform_state.instruction_key, &root_entropy);
+    }
+    // SAFETY: `SCTLR_EL1.EnIA` is clear, the bootstrap key is installed above,
+    // no secondary has started, and `aarch64_kernel_main` is `-> !`.
+    unsafe {
+        cfi::enable_instruction_key_a(
+            platform_state
+                .control_flow_integrity
+                .branch_targets_identified,
+        );
+    }
+    if platform_state
+        .control_flow_integrity
+        .branch_targets_identified
+    {
+        vmm::guard_kernel_text(physical_memory_offset);
+    }
+    platform_state.user_isolation.enable_on_current_processor();
+    #[cfg(feature = "native-users")]
+    native::enable_user_cache_maintenance();
     // The calendar is read once, here, before any component can ask
     // what time it is. The processor's timer carries wall time forward
     // from that reading; only a machine restore re-reads it, which the
@@ -708,7 +1100,6 @@ extern "C" fn aarch64_kernel_main() -> ! {
             tracing::warn!("the platform describes no PL031; the wall clock reads as uptime");
         }
     }
-    helios_kernel::install_generation_reactions(&kernel, debug_state.clone(), rtc);
     let gic = platform_state.install_gic(gic::Gic::new(
         &platform.gic,
         platform_state.processor_mpidrs(),
@@ -717,20 +1108,32 @@ extern "C" fn aarch64_kernel_main() -> ! {
         &handoff,
     ));
     gic.attach_current_processor(platform_state.bootstrap_mpidr());
+    #[cfg(feature = "hv")]
+    if let Some(hypervisor) = hv::Hypervisor::discover(platform_state) {
+        platform_state.hypervisor.call_once(|| hypervisor);
+    }
     // The device path's platform surface comes up with the controller
     // and before any grant is published, which the registry enforces.
     device::install_hooks(gic);
 
+    let mut hibernate_devices =
+        hibernate::Aarch64HibernateDevices::new(cpu, debug_state.machine_generation_handle());
+    hibernate_devices.iommu = confinement.as_ref().map(iommu::Confinement::device);
     let mut routes = DeviceInterruptRoutes::new();
-    // The console UART is a device the kernel drives itself: its SPI is
-    // routed to the bootstrap processor and enabled exactly like the
-    // virtio transports'. The handler masks the receive line at the port
-    // and raises the debug console's receive signal; the waiter re-arms
-    // the line while it listens.
-    gic.enable_device_interrupt(
+    // Shared PCI INTx lines bind multiple virtio functions to the same
+    // GICv3 SPI; track enabled SPIs so each is configured once before being
+    // enabled in GICD_ICFGR/GICD_ISENABLER.
+    let mut enabled_spis = alloc::vec::Vec::new();
+    let bootstrap_mpidr = platform_state.bootstrap_mpidr();
+    let mut enable_spi = |intid: IntId, trigger: arm_gic::Trigger| {
+        if !enabled_spis.contains(&intid) {
+            gic.enable_device_interrupt(intid, trigger, bootstrap_mpidr);
+            enabled_spis.push(intid);
+        }
+    };
+    enable_spi(
         platform.console.interrupt.intid(),
         platform.console.interrupt.trigger,
-        platform_state.bootstrap_mpidr(),
     );
     routes.set_debug_serial(
         platform.console.interrupt.intid(),
@@ -739,47 +1142,54 @@ extern "C" fn aarch64_kernel_main() -> ! {
     if let Some(host_fs) = host_fs::install(
         &cpu,
         &platform,
+        pci.as_ref(),
+        pci_virtio.as_ref(),
+        &mut dma_arenas,
+        confinement.as_mut(),
         physical_memory_offset,
         &handoff,
         &debug_state,
     ) {
-        gic.enable_device_interrupt(
-            host_fs.interrupt,
-            host_fs.trigger,
-            platform_state.bootstrap_mpidr(),
-        );
+        hibernate_devices.host_fs = Some(host_fs.transport.clone());
+        enable_spi(host_fs.interrupt, host_fs.trigger);
         routes.set_host_fs(host_fs.interrupt, host_fs.transport);
     }
     if let Some(network) = net::install(
         &cpu,
         &kernel,
         &platform,
+        pci.as_ref(),
+        pci_virtio.as_ref(),
+        &mut dma_arenas,
+        confinement.as_mut(),
         physical_memory_offset,
         &handoff,
         &debug_state,
     ) {
-        gic.enable_device_interrupt(
-            network.interrupt,
-            network.trigger,
-            platform_state.bootstrap_mpidr(),
-        );
+        hibernate_devices.network = Some(network.device.device().clone());
+        enable_spi(network.interrupt, network.trigger);
         routes.add_network(network.interrupt, network.device);
     }
     if let Some(entropy) = entropy_device {
+        hibernate_devices.entropy = Some(entropy.device.device().clone());
         entropy::install(&kernel, &entropy, root_entropy.clone());
-        gic.enable_device_interrupt(
-            entropy.interrupt,
-            entropy.trigger,
-            platform_state.bootstrap_mpidr(),
-        );
+        enable_spi(entropy.interrupt, entropy.trigger);
         routes.set_entropy(entropy.interrupt, entropy.device);
     }
-    if let Some(balloon) = balloon::install(&kernel, &platform, physical_memory_offset, &handoff) {
-        gic.enable_device_interrupt(
-            balloon.interrupt,
-            balloon.trigger,
-            platform_state.bootstrap_mpidr(),
-        );
+    if let Some(balloon) = balloon::install(
+        &cpu,
+        &kernel,
+        &platform,
+        pci.as_ref(),
+        pci_virtio.as_ref(),
+        &mut dma_arenas,
+        confinement.as_mut(),
+        physical_memory_offset,
+        &handoff,
+        debug_state.machine_generation_handle(),
+    ) {
+        hibernate_devices.balloon = Some(balloon.handler.device().clone());
+        enable_spi(balloon.interrupt, balloon.trigger);
         debug_state.install_memory_balloon(balloon.handle);
         routes.set_balloon(balloon.interrupt, balloon.handler);
     }
@@ -787,76 +1197,117 @@ extern "C" fn aarch64_kernel_main() -> ! {
         &kernel,
         &cpu,
         &platform,
+        pci.as_ref(),
+        pci_virtio.as_ref(),
+        &mut dma_arenas,
+        confinement.as_mut(),
         physical_memory_offset,
         &handoff,
         &debug_state,
     ) {
-        gic.enable_device_interrupt(
-            vsock.interrupt,
-            vsock.trigger,
-            platform_state.bootstrap_mpidr(),
-        );
+        hibernate_devices.vsock = Some(vsock.device.device().clone());
+        enable_spi(vsock.interrupt, vsock.trigger);
         routes.set_vsock(vsock.interrupt, vsock.device);
     }
     if let Some(display) = gpu::install(
         &cpu,
         &kernel,
         &platform,
+        pci.as_ref(),
+        pci_virtio.as_ref(),
+        &mut dma_arenas,
+        confinement.as_mut(),
         physical_memory_offset,
         &handoff,
         &debug_state,
     ) {
-        gic.enable_device_interrupt(
-            display.interrupt,
-            display.trigger,
-            platform_state.bootstrap_mpidr(),
-        );
+        hibernate_devices.display = Some(display.device.device().clone());
+        enable_spi(display.interrupt, display.trigger);
         routes.set_display(display.interrupt, display.device);
     }
     for device in input::install(
+        &cpu,
         &kernel,
         &platform,
+        pci.as_ref(),
+        pci_virtio.as_ref(),
+        &mut dma_arenas,
+        confinement.as_mut(),
         physical_memory_offset,
         &handoff,
         &debug_state,
     ) {
-        gic.enable_device_interrupt(
-            device.interrupt,
-            device.trigger,
-            platform_state.bootstrap_mpidr(),
-        );
+        hibernate_devices
+            .inputs
+            .push(device.device.device().clone());
+        enable_spi(device.interrupt, device.trigger);
         routes.add_input(device.interrupt, device.device);
     }
     if let Some(sound) = snd::install(
+        &cpu,
         &kernel,
         &platform,
+        pci.as_ref(),
+        pci_virtio.as_ref(),
+        &mut dma_arenas,
+        confinement.as_mut(),
         physical_memory_offset,
         &handoff,
         &debug_state,
     ) {
-        gic.enable_device_interrupt(
-            sound.interrupt,
-            sound.trigger,
-            platform_state.bootstrap_mpidr(),
-        );
+        hibernate_devices.sound = Some(sound.device.device().clone());
+        enable_spi(sound.interrupt, sound.trigger);
         routes.set_sound(sound.interrupt, sound.device);
     }
     for block in block::install(
         &cpu,
         &kernel,
         &platform,
+        pci.as_ref(),
+        pci_virtio.as_ref(),
+        &mut dma_arenas,
+        confinement.as_mut(),
         physical_memory_offset,
         &handoff,
         &debug_state,
-        root_entropy,
+        root_entropy.clone(),
     ) {
-        gic.enable_device_interrupt(
-            block.interrupt,
-            block.trigger,
-            platform_state.bootstrap_mpidr(),
-        );
+        hibernate_devices.blocks.push(block.device.device().clone());
+        enable_spi(block.interrupt, block.trigger);
         routes.add_block(block.interrupt, block.device);
     }
+    kernel.spawn_detached(helios_kernel::maintain_dma_arenas(
+        dma_arenas,
+        kernel.timer(),
+    ));
+
+    // Early-boot hibernate resume probe: runs with IRQs still masked, BEFORE
+    // starting secondary processors, enabling swap/init, or unmasking IRQs.
+    // If a valid authenticated hibernate image is present on the
+    // `"helios-hibernate"` block device, this enters the restore trampoline
+    // and never returns.
+    hibernate::probe_and_resume_if_present(
+        &cpu,
+        &kernel,
+        &debug_state,
+        pool,
+        &root_entropy,
+        rtc.as_ref(),
+        &mut hibernate_devices,
+        physical_memory_offset,
+        &[],
+    );
+    let hibernate_receiver = debug_state.install_hibernate_service();
+    kernel.spawn_local_detached(hibernate::serve_hibernate_requests(
+        cpu,
+        kernel.hibernate_handle(),
+        debug_state.clone(),
+        pool,
+        hibernate_devices,
+        hibernate_receiver,
+        DEBUG_SERIAL_WRITER,
+    ));
+    helios_kernel::install_generation_reactions(&kernel, debug_state.clone(), rtc);
 
     // Everything the kernel drives itself has claimed its interrupt by
     // now, so what the firmware described and nobody took is exactly
@@ -886,6 +1337,9 @@ extern "C" fn aarch64_kernel_main() -> ! {
     // here, so an arriving interrupt now finds a handler.
     unsafe { unmask_irq() };
     hand_over::verify_trap_hand_over(platform_state.bootstrap_mpidr());
+    tagging::verify_on_current_processor(platform_state.bootstrap_mpidr());
+    #[cfg(feature = "native-users")]
+    native::verify_user_isolation(platform_state.user_isolation);
 
     for processor in helios_kernel::component_host_processors_to_start(
         cpu.processor_count(),
@@ -893,6 +1347,24 @@ extern "C" fn aarch64_kernel_main() -> ! {
     ) {
         cpu.start_processor(processor);
     }
+    // Each secondary read the key before it set `started`, and
+    // `start_processor` returned only after that, so nothing reads it again.
+    platform_state.instruction_key.wipe();
+    #[cfg(helios_cfi_self_test)]
+    // SAFETY: `EnIA` was set with the machine's key on this processor above.
+    unsafe {
+        cfi::self_test()
+    };
+    #[cfg(helios_bti_self_test)]
+    // SAFETY: kernel text has `GP` set and `BT1` is enabled when `FEAT_BTI` is present.
+    unsafe {
+        cfi::bti_self_test()
+    };
+    #[cfg(helios_mte_self_test)]
+    tagging::self_test();
+
+    #[cfg(helios_hv_self_test)]
+    kernel.spawn_local_detached(hv::self_test::run(cpu, kernel.processor_control()));
 
     helios_kernel::run_component_host_processor_forever(
         cpu,
@@ -918,7 +1390,40 @@ extern "Rust" fn helios_current_processor() -> ProcessorId {
     current_processor_runtime().logical_id()
 }
 
+/// The GIC CPU interface's priority mask raised so that only the wake
+/// SGI gets through, on the processor that took it, and put back to the
+/// value it replaced when dropped. Every other interrupt stays pending in
+/// the GIC meanwhile. The mask is the processor's own register, so the
+/// value is not `Send`; it leaves PSTATE.I alone.
+pub struct Aarch64WakeOnlyMask {
+    previous: u8,
+    _processor_local: core::marker::PhantomData<*mut ()>,
+}
+
+impl Drop for Aarch64WakeOnlyMask {
+    fn drop(&mut self) {
+        gic::restore_priority_mask(self.previous);
+    }
+}
+
 impl Cpu for Aarch64Cpu {
+    #[cfg(feature = "hv")]
+    type Hypervisor = hv::Hypervisor;
+    #[cfg(not(feature = "hv"))]
+    type Hypervisor = core::convert::Infallible;
+    #[cfg(feature = "native-users")]
+    type Native = native::Aarch64Native;
+    #[cfg(not(feature = "native-users"))]
+    type Native = core::convert::Infallible;
+    #[cfg(feature = "native-users")]
+    fn native(&self) -> Result<&Self::Native, helios_hal::native::NativeUnavailable> {
+        self.state.user_isolation.require()?;
+        Ok(&native::Aarch64Native)
+    }
+    #[cfg(feature = "hv")]
+    fn hv(&self) -> Option<&Self::Hypervisor> {
+        self.state.hypervisor.get()
+    }
     // `CNTV_CVAL_EL0` is this processor's one-shot comparator.
     const TIMER_INTERRUPT: TimerInterrupt = TimerInterrupt::Deadline;
 
@@ -942,6 +1447,7 @@ impl Cpu for Aarch64Cpu {
         // becomes a spin that burns a whole host core per processor.
         mask_irq();
         if !runtime.wake_pending.swap(false, Ordering::AcqRel) {
+            // SAFETY: `wfi` has no operands and touches no memory.
             unsafe {
                 asm!("wfi", options(nomem, nostack, preserves_flags));
             }
@@ -950,8 +1456,87 @@ impl Cpu for Aarch64Cpu {
         unsafe { write_daif(daif) };
     }
 
+    type WakeOnlyMask = Aarch64WakeOnlyMask;
+
+    fn mask_to_wake_only(&self) -> Aarch64WakeOnlyMask {
+        Aarch64WakeOnlyMask {
+            previous: gic::raise_priority_mask_to_wake_only(),
+            _processor_local: core::marker::PhantomData,
+        }
+    }
+
+    fn park_wake_only(&self, word: &AtomicU8, held: u8) {
+        let runtime = current_processor_runtime();
+        assert!(
+            read_daif() & DAIF_IRQ_MASKED != 0,
+            "AArch64 park_wake_only was entered with IRQ unmasked, before the priority mask \
+             was in place"
+        );
+        // Only the wake SGI is more urgent than the mask, so every device
+        // interrupt and the timer stay pending in the GIC while the
+        // processor waits. WFI ends on a pending interrupt the CPU
+        // interface signals even while PSTATE.I is set, and the word is
+        // tested with IRQ masked first, so a wake raised after the test
+        // completes the wait instead of being slept through.
+        let mask = self.mask_to_wake_only();
+        while word.load(Ordering::Acquire) == held {
+            if !runtime.wake_pending.swap(false, Ordering::AcqRel) {
+                // SAFETY: `wfi` has no operands and touches no memory.
+                unsafe {
+                    asm!("wfi", options(nomem, nostack, preserves_flags));
+                }
+            }
+            // The wake SGI the wait ended on is still pending: taking it
+            // acknowledges it, and the wait would otherwise end at once
+            // forever. The mask above admits nothing else.
+            take_pending_irq();
+        }
+        drop(mask);
+        // The wake the loop took, or one that raced it, leaves its latch
+        // set; `park_current` would take it as a wake for work it does
+        // not have.
+        runtime.wake_pending.store(false, Ordering::Release);
+    }
+
     fn start_processor(&self, processor: ProcessorId) {
         self.state.start_processor(processor);
+    }
+
+    fn stop_current(&self) {
+        let runtime = current_processor_runtime();
+        let slot = self.state.processor_slot(runtime.logical_id());
+        slot.power.stop(
+            self.state.psci(),
+            slot.mp_info.mpidr,
+            self.state.gic(),
+            &runtime.wake_pending,
+            self.state.user_isolation,
+        );
+    }
+
+    fn restart_processor(&self, processor: ProcessorId) {
+        let slot = self.state.processor_slot(processor);
+        slot.power
+            .restart(self.state.psci(), slot.mp_info.mpidr, self.state.timebase);
+    }
+
+    fn wait_processor_stopped(&self, processor: ProcessorId) {
+        let slot = self.state.processor_slot(processor);
+        slot.power
+            .wait_stopped(self.state.psci(), slot.mp_info.mpidr, self.state.timebase);
+    }
+
+    fn restore_bsp_post_resume_state(&self) {
+        self.state.user_isolation.enable_on_current_processor();
+        #[cfg(feature = "native-users")]
+        native::enable_user_cache_maintenance();
+        enable_pmu_for_current_processor();
+        self.state
+            .gic()
+            .reinitialize_after_resume(self.state.bootstrap_mpidr());
+        // `FrozenMachine` still holds `Aarch64WakeOnlyMask`, so keep the GIC
+        // CPU interface priority mask at wake-only until `FrozenMachine` thaws.
+        let _ = gic::raise_priority_mask_to_wake_only();
     }
 
     fn wake_processor(&self, processor: ProcessorId) {
@@ -964,7 +1549,16 @@ impl Cpu for Aarch64Cpu {
     }
 
     fn now(&self) -> Instant {
-        Instant::new(read_counter())
+        let offset = self.state.timebase_offset.load(Ordering::Acquire);
+        Instant::new(read_counter().saturating_add(offset))
+    }
+
+    fn continue_timebase(&self, floor: Instant) {
+        let raw = read_counter();
+        let new_offset = floor.ticks().saturating_add(1).saturating_sub(raw);
+        self.state
+            .timebase_offset
+            .store(new_offset, Ordering::Release);
     }
 
     fn timebase(&self) -> Timebase {
@@ -980,8 +1574,16 @@ impl Cpu for Aarch64Cpu {
     }
 
     fn set_deadline(&self, deadline: Instant) {
+        let offset = self.state.timebase_offset.load(Ordering::Acquire);
+        let raw_deadline = deadline.ticks().saturating_sub(offset);
+        // SAFETY: writing `CNTV_CVAL_EL0` programs only this processor's
+        // virtual timer comparator.
         unsafe {
-            asm!("msr cntv_cval_el0, {deadline}", deadline = in(reg) deadline.ticks(), options(nomem, nostack, preserves_flags));
+            asm!("msr cntv_cval_el0, {deadline}", deadline = in(reg) raw_deadline, options(nomem, nostack, preserves_flags));
+        }
+        // SAFETY: writing `1` to `CNTV_CTL_EL0` enables and unmasks this
+        // processor's virtual timer.
+        unsafe {
             asm!("msr cntv_ctl_el0, {ctl}", ctl = in(reg) 1_u64, options(nomem, nostack, preserves_flags));
         }
     }
@@ -1006,6 +1608,17 @@ impl Cpu for Aarch64Cpu {
         true
     }
 
+    /// Every processor signs and authenticates its return addresses (a
+    /// processor without FEAT_PAuth does not boot) and guards executable
+    /// pages with BTI wherever the hardware implements FEAT_BTI (`cfi`).
+    fn control_flow_integrity(&self) -> ControlFlowIntegrity {
+        self.state.control_flow_integrity
+    }
+
+    fn memory_tagging(&self) -> MemoryTagging {
+        self.state.memory_tagging
+    }
+
     unsafe fn zero_memory(&self, ptr: NonNull<u8>, size: usize) {
         // SAFETY: caller has guaranteed the buffer is writable; the
         // helper uses `dc zva` for cache-line aligned blocks and
@@ -1024,7 +1637,67 @@ impl Cpu for Aarch64Cpu {
         Ok(EntropyQuality::Cryptographic)
     }
 
+    fn capture_bsp_state(
+        &self,
+        context: &mut BspSnapshotContext,
+    ) -> Result<SnapshotPoint, SnapshotUnsupported> {
+        let (mte_enabled, gcr_el1, rgsr_el1) = tagging::save_registers();
+        let mut raw = Aarch64SnapshotContext {
+            tpidr_el1: read_aarch64_sysreg!("tpidr_el1"),
+            sp_el0: read_aarch64_sysreg!("sp_el0"),
+            ttbr0_el1: read_aarch64_sysreg!("ttbr0_el1"),
+            ttbr1_el1: read_aarch64_sysreg!("ttbr1_el1"),
+            mair_el1: read_aarch64_sysreg!("mair_el1"),
+            tcr_el1: read_aarch64_sysreg!("tcr_el1"),
+            sctlr_el1: read_aarch64_sysreg!("sctlr_el1"),
+            vbar_el1: read_aarch64_sysreg!("vbar_el1"),
+            cpacr_el1: read_aarch64_sysreg!("cpacr_el1"),
+            daif: read_daif(),
+            apia_lo: arm_sysregs::el1::accessors::read_apiakeylo_el1().bits(),
+            apia_hi: arm_sysregs::el1::accessors::read_apiakeyhi_el1().bits(),
+            mte_enabled: u64::from(mte_enabled),
+            gcr_el1,
+            rgsr_el1,
+            ..Aarch64SnapshotContext::default()
+        };
+
+        // SAFETY: `&raw mut raw` is a valid, aligned `Aarch64SnapshotContext`
+        // matching the field offsets pinned for `__helios_aarch64_capture_bsp_state`.
+        let result = unsafe { __helios_aarch64_capture_bsp_state(&raw mut raw) };
+        if result.status == 0 {
+            *context = BspSnapshotContext::from_aarch64(&raw);
+            Ok(SnapshotPoint::Captured)
+        } else {
+            let handoff_virt = (result.handoff_phys as usize)
+                .checked_add(self.state.physical_memory_offset)
+                .expect("AArch64 hibernate resume handoff overflows HHDM");
+            // SAFETY: the restore trampoline wrote a valid `ResumeHandoffWire`
+            // at `result.handoff_phys` on the safe trampoline page mapped via HHDM.
+            let wire = unsafe {
+                core::ptr::read(core::ptr::with_exposed_provenance::<ResumeHandoffWire>(
+                    handoff_virt,
+                ))
+            };
+            // Wipe the handoff copy (which contains fresh boot entropy) once consumed.
+            // SAFETY: `handoff_virt` is exclusively owned by this resuming BSP.
+            unsafe {
+                core::ptr::write_volatile(
+                    core::ptr::with_exposed_provenance_mut::<ResumeHandoffWire>(handoff_virt),
+                    ResumeHandoffWire::default(),
+                );
+            }
+            Ok(SnapshotPoint::Resumed(ResumeHandoff::from_wire(wire)))
+        }
+    }
+
     fn shutdown(&self) -> ! {
+        if let Some(psci) = self.state.psci_optional() {
+            if let Err(error) = psci.system_off() {
+                tracing::error!(?error, "PSCI SYSTEM_OFF returned an error");
+            }
+        } else {
+            tracing::warn!("AArch64 shutdown requested without a PSCI conduit");
+        }
         loop {
             self.park_current();
         }
@@ -1068,10 +1741,16 @@ impl ProcessorRuntime {
 fn activate_processor_runtime(runtime: &'static ProcessorRuntime) {
     let ptr = runtime as *const _ as usize;
     let exception_stack_top = runtime.exception_stack.range().end;
+    // SAFETY: `runtime` is `&'static ProcessorRuntime`, so storing its address
+    // in `TPIDR_EL1` publishes a valid per-processor runtime pointer for this PE.
     unsafe {
         asm!("msr tpidr_el1, {ptr}", ptr = in(reg) ptr, options(nomem, nostack, preserves_flags));
-        // The kernel never leaves EL1 and always runs on SP_EL1, so
-        // SP_EL0 is free to hold the stack the IRQ entry switches to.
+    }
+    // The kernel never leaves EL1 and always runs on SP_EL1, so
+    // SP_EL0 is free to hold the stack the IRQ entry switches to.
+    // SAFETY: `exception_stack_top` is the 16-byte aligned top of this
+    // processor's static `ExceptionStack` and EL1 is running on `SP_EL1`.
+    unsafe {
         asm!("msr sp_el0, {top}", top = in(reg) exception_stack_top, options(nomem, nostack, preserves_flags));
     }
     cache_dc_zva_block_bytes(runtime);
@@ -1084,6 +1763,7 @@ fn activate_processor_runtime(runtime: &'static ProcessorRuntime) {
 /// and callers must fall through to a generic memset.
 fn cache_dc_zva_block_bytes(runtime: &ProcessorRuntime) {
     let dczid: u64;
+    // SAFETY: reading `DCZID_EL0` at EL1 has no side effects.
     unsafe {
         asm!(
             "mrs {v}, dczid_el0",
@@ -1120,20 +1800,29 @@ unsafe fn dc_zva_zero(mut ptr: *mut u8, mut size: usize, block_bytes: usize) {
     let misalignment = (ptr as usize) & block_mask;
     if misalignment != 0 {
         let prefix = (block_bytes - misalignment).min(size);
+        // SAFETY: caller guarantees `ptr..ptr + size` is writable and unshared,
+        // and `prefix <= size`.
         unsafe {
             core::ptr::write_bytes(ptr, 0, prefix);
-            ptr = ptr.add(prefix);
         }
+        // SAFETY: `prefix <= size`, so `ptr.add(prefix)` stays within the
+        // caller-guaranteed allocation.
+        ptr = unsafe { ptr.add(prefix) };
         size -= prefix;
     }
     while size >= block_bytes {
+        // SAFETY: `ptr` is aligned to `block_bytes` (the PE's `DCZID_EL0`
+        // block size) and at least `block_bytes` writable bytes remain.
         unsafe {
             asm!("dc zva, {p}", p = in(reg) ptr, options(nostack, preserves_flags));
-            ptr = ptr.add(block_bytes);
         }
+        // SAFETY: `block_bytes <= size`, so `ptr.add(block_bytes)` stays
+        // within the caller-guaranteed allocation.
+        ptr = unsafe { ptr.add(block_bytes) };
         size -= block_bytes;
     }
     if size > 0 {
+        // SAFETY: `ptr` points to the remaining `size` writable, unshared bytes.
         unsafe {
             core::ptr::write_bytes(ptr, 0, size);
         }
@@ -1153,11 +1842,15 @@ pub(crate) unsafe fn aarch64_zero_memory(ptr: *mut u8, size: usize) {
     let runtime = current_processor_runtime();
     let block_bytes = runtime.dc_zva_block_bytes.load(Ordering::Relaxed) as usize;
     if block_bytes == 0 {
+        // SAFETY: caller guarantees `ptr` points to `size` writable bytes.
         unsafe {
             core::ptr::write_bytes(ptr, 0, size);
         }
         return;
     }
+    // SAFETY: caller guarantees `ptr` points to `size` writable bytes and
+    // `block_bytes` is the nonzero power-of-two `DCZID_EL0` block size
+    // published by `activate_processor_runtime`.
     unsafe {
         dc_zva_zero(ptr, size, block_bytes);
     }
@@ -1175,6 +1868,9 @@ pub(crate) unsafe fn aarch64_zero_memory(ptr: *mut u8, size: usize) {
 #[unsafe(naked)]
 unsafe extern "C" fn aarch64_secondary_entry(mp_info: &MpInfo) -> ! {
     core::arch::naked_asm!(
+        // Limine enters secondaries through an indirect branch after the
+        // bootstrap processor has marked kernel text guarded (`GP=1`).
+        "hint #38",
         "mov x9, sp",
         "msr spsel, #1",
         "mov sp, x9",
@@ -1190,8 +1886,54 @@ unsafe extern "C" fn aarch64_secondary_main(mp_info: &MpInfo) -> ! {
         !state.is_null(),
         "AArch64 secondary processor started without a platform state pointer"
     );
+    // SAFETY: `start_processor` passed `self as *const _ as u64` as the
+    // extra argument for the `&'static Aarch64PlatformState` that outlives
+    // every secondary processor.
     let state = unsafe { &*state };
     let slot = state.processor_slot_by_mpidr(mp_info.mpidr);
+    // Guest code is compiled once for the ISA level the bootstrap processor
+    // satisfies and runs on any processor, so every processor must answer
+    // every level feature the same way.
+    let isa_answers = probe_isa_answers();
+    assert_eq!(
+        isa_answers, state.isa_answers,
+        "AArch64 processor with MPIDR {:#x} answers the ISA level features differently from the \
+         bootstrap processor; Helios requires every processor to offer the same features",
+        mp_info.mpidr
+    );
+    // Enable memory tagging before `cfi::enable_instruction_key_a` so `TBI1`
+    // is already set before any return address on this processor is signed.
+    // SAFETY: `prepare_current_processor` ran `install_memory_attributes` and
+    // `SCTLR_EL1.EnIA` is still clear on this processor.
+    unsafe {
+        tagging::enable_on_secondary(
+            state.memory_tagging,
+            slot.mte_seed.load(Ordering::Acquire),
+            mp_info.mpidr,
+        );
+    }
+    // Everything this processor ran up to here has returned, and the one
+    // function still live, this one, never does. The key is installed
+    // before `started` is set, so `start_processor` returns for this
+    // processor only after its enable, and the bootstrap processor wipes the
+    // shared key only after every secondary has read it.
+    // SAFETY: `SCTLR_EL1.EnIA` is clear on this processor and the bootstrap
+    // processor published the shared key before it started this one.
+    unsafe {
+        cfi::install_secondary_key(
+            state.control_flow_integrity,
+            &state.instruction_key,
+            mp_info.mpidr,
+        );
+    }
+    // SAFETY: `SCTLR_EL1.EnIA` is clear, the instruction key is installed
+    // above, and `aarch64_secondary_main` is `-> !`.
+    unsafe {
+        cfi::enable_instruction_key_a(state.control_flow_integrity.branch_targets_identified);
+    }
+    state.user_isolation.enable_on_current_processor();
+    #[cfg(feature = "native-users")]
+    native::enable_user_cache_maintenance();
     activate_processor_runtime(&slot.runtime);
     state.gic().attach_current_processor(mp_info.mpidr);
 
@@ -1203,7 +1945,7 @@ unsafe extern "C" fn aarch64_secondary_main(mp_info: &MpInfo) -> ! {
         Some(DEBUG_SERIAL_WRITER),
     );
     let kernel = helios_kernel::init(
-        Platform::new(console, core::iter::empty::<MemoryRegion>(), cpu)
+        Platform::new(console, cpu)
             .with_timer_frequency_hz(cpu.timebase().frequency())
             .with_dma_model(DmaModel::Translated)
             .with_devices(DeviceInventory::new().with_debug_serial()),
@@ -1222,6 +1964,13 @@ unsafe extern "C" fn aarch64_secondary_main(mp_info: &MpInfo) -> ! {
     // bootstrap processor, so only private interrupts arrive here.
     unsafe { unmask_irq() };
     hand_over::verify_trap_hand_over(mp_info.mpidr);
+    tagging::verify_on_current_processor(mp_info.mpidr);
+    #[cfg(feature = "native-users")]
+    native::verify_user_isolation(state.user_isolation);
+    #[cfg(helios_hv_self_test)]
+    if helios_hal::cpu::current_processor() == ProcessorId::new(1) {
+        kernel.spawn_local_detached(state.hv_test.serve());
+    }
     helios_kernel::run_component_host_processor_forever(
         cpu,
         kernel,
@@ -1232,17 +1981,31 @@ unsafe extern "C" fn aarch64_secondary_main(mp_info: &MpInfo) -> ! {
 }
 
 fn prepare_current_processor() {
+    // SAFETY: setting all DAIF bits masks debug, SError, IRQ, and FIQ
+    // exceptions on this secondary processor during early bring-up.
     unsafe {
         asm!(
             "msr daifset, #0xf",
             options(nomem, nostack, preserves_flags)
         );
-        let cpacr: u64;
+    }
+    let cpacr: u64;
+    // SAFETY: reading `CPACR_EL1` at EL1 has no side effects.
+    unsafe {
         asm!("mrs {cpacr}, cpacr_el1", cpacr = out(reg) cpacr, options(nomem, nostack, preserves_flags));
-        let cpacr = cpacr | (0x3 << 20);
+    }
+    let cpacr = cpacr | (0x3 << 20);
+    // SAFETY: setting `CPACR_EL1.FPEN` (`0b11 << 20`) enables EL0/EL1 FP/SIMD
+    // access before any code or exception frame touches `q` registers.
+    unsafe {
         asm!("msr cpacr_el1, {cpacr}", cpacr = in(reg) cpacr, options(nomem, nostack, preserves_flags));
+    }
+    // SAFETY: `isb` synchronizes the `CPACR_EL1` write before any FP/SIMD
+    // instruction executes.
+    unsafe {
         asm!("isb", options(nostack, preserves_flags));
     }
+    install_memory_attributes();
     enable_pmu_for_current_processor();
     install_exception_vectors();
 }
@@ -1257,13 +2020,20 @@ fn install_exception_vectors() {
     // previous entry did too.
     if read_processor_runtime() == 0 {
         let boot_stack_top = &raw const __helios_aarch64_boot_exception_stack_top as usize;
+        // SAFETY: `boot_stack_top` is the 16-byte aligned top of the static
+        // boot exception stack, and EL1 runs on `SP_EL1`.
         unsafe {
             asm!("msr sp_el0, {top}", top = in(reg) boot_stack_top, options(nomem, nostack, preserves_flags));
         }
     }
     let vectors = &raw const __helios_aarch64_exception_vectors as usize;
+    // SAFETY: `__helios_aarch64_exception_vectors` is the aligned EL1 vector
+    // table defined in `entry.S` and `SP_EL0` holds a valid stack.
     unsafe {
         asm!("msr vbar_el1, {vectors}", vectors = in(reg) vectors, options(nomem, nostack, preserves_flags));
+    }
+    // SAFETY: `isb` ensures subsequent instructions observe the new `VBAR_EL1`.
+    unsafe {
         asm!("isb", options(nostack, preserves_flags));
     }
 }
@@ -1279,40 +2049,101 @@ extern "C" fn aarch64_handle_sync_exception(
     frame: *mut SyncTrapFrame,
 ) {
     let exception_class = (esr_el1 >> 26) & 0x3f;
+    // A tag check fault is decided before every other path: it is never
+    // offered to the access-flag, stack-commit, swap or runtime paths, so it
+    // cannot be taken for a guest trap or a swap-in. A guest reaches its
+    // memory through untagged pointers, so one is a kernel or runtime defect.
+    if tagging::is_tag_check_fault(esr_el1) {
+        if let Some(runtime) = installed_processor_runtime() {
+            // SAFETY: `is_tag_check_fault` holds, so FEAT_MTE2 is active and
+            // `far_el1` names a tag-capable granule.
+            let claimed = unsafe { runtime.tag_check_probe.claim(esr_el1, far_el1) };
+            if claimed {
+                // SAFETY: the entry wrote a complete frame at `frame`, and nothing
+                // else touches it while this handler runs.
+                let frame = unsafe { &mut *frame };
+                frame.elr = frame.x[30];
+                return;
+            }
+        }
+        // SAFETY: the entry wrote a complete frame at `frame`, and nothing
+        // else touches it while this handler runs.
+        let elr = unsafe { (*frame).elr };
+        // SAFETY: a processor that took a tag check fault implements FEAT_MTE2,
+        // and a tag mismatch is only raised on a tag-capable mapping.
+        unsafe { tagging::report_tag_check_fault(esr_el1, far_el1, elr) }
+    }
+    // A failed return-address authentication is never the runtime's: a
+    // guest cannot form a native return address, so it is a corrupted host
+    // stack or a compiler bug. It is refused before anything below can
+    // claim the fault as a page fault.
+    // SAFETY: the entry wrote a complete frame at `frame`, and nothing else
+    // touches it while this handler runs.
+    cfi::refuse_authentication_failure(esr_el1, far_el1, unsafe { (*frame).elr });
+    // The isolation check reaches each user page through a branch with
+    // link, so the refused access resumes its caller as a return would.
+    #[cfg(feature = "native-users")]
+    if let Some(runtime) = installed_processor_runtime()
+        && runtime.isolation_probe.claim(esr_el1, far_el1)
+    {
+        // SAFETY: the entry wrote a complete frame at `frame`, and nothing
+        // else touches it while this handler runs; its x30 is the return
+        // address of the check's branch.
+        let frame = unsafe { &mut *frame };
+        frame.elr = frame.x[30];
+        // The PXN check faulted on the target of `blr x0` before any
+        // instruction ran there, capturing BTYPE = 0b10 in SPSR_EL1.
+        // Returning to `x30` simulates a `ret`, which clears BTYPE so the
+        // instruction after `blr` need not be a BTI landing pad.
+        frame.spsr &= !SPSR_BTYPE_MASK;
+        return;
+    }
     let (cause, faulting_address) = match exception_class {
         0b100000 | 0b100001 => (KernelExceptionCause::InstructionFault, Some(far_el1)),
-        0b100100 | 0b100101 => (KernelExceptionCause::DataFault, Some(far_el1)),
+        // With top-byte-ignore a data abort's FAR carries the pointer's
+        // logical tag; every consumer below wants the address the
+        // processor translated. `far_el1` stays raw for the fatal report.
+        0b100100 | 0b100101 => {
+            let tcr_el1: u64;
+            // SAFETY: reading TCR_EL1 has no side effect at EL1.
+            unsafe {
+                asm!("mrs {tcr}, tcr_el1", tcr = out(reg) tcr_el1, options(nomem, nostack, preserves_flags));
+            }
+            (
+                KernelExceptionCause::DataFault,
+                Some(tagging::translated_address(far_el1, tcr_el1)),
+            )
+        }
         0b111100 => (KernelExceptionCause::Breakpoint, None),
         0b001110 => (KernelExceptionCause::IllegalInstruction, None),
         _ => (KernelExceptionCause::IllegalInstruction, None),
     };
     // The trap hand-over self-check's second trap is resolved in place.
-    // SAFETY: the entry wrote a complete frame at `frame`, and nothing
-    // else touches it while this handler runs.
     if cause == KernelExceptionCause::Breakpoint
         && let Some(runtime) = installed_processor_runtime()
-        && runtime
-            .hand_over_probe
-            .resolve_returning_trap(unsafe { &mut *frame })
     {
-        return;
+        // SAFETY: the entry wrote a complete frame at `frame`, and nothing
+        // else touches it while this handler runs.
+        let frame_ref = unsafe { &mut *frame };
+        if runtime.hand_over_probe.resolve_returning_trap(frame_ref) {
+            return;
+        }
     }
 
     let mut stack_fault = helios_kernel::StackFault::Elsewhere;
-    if faulting_address.is_some() {
+    if let Some(faulting_address) = faulting_address {
         // The swap policy's aging pass clears access flags to measure
         // which pages are still being used. This machine may not set
         // them again in hardware, so the fault is how a page reports
         // that it was touched: set the bit and retry the instruction.
         if ACCESS_FLAG_FAULT_STATUS.contains(&(esr_el1 & 0x3f))
-            && vmm::resolve_access_flag_fault(far_el1)
+            && vmm::resolve_access_flag_fault(faulting_address)
         {
             return;
         }
-        match helios_kernel::classify_user_page_fault(helios_hal::vmm::VirtAddr::new(far_el1)) {
-            // A reserved page inside a live fiber stack was a demand
-            // commit the kernel resolved in place.
-            helios_kernel::UserPageFault::Resolved => return,
+        match helios_kernel::classify_user_page_fault(helios_hal::vmm::VirtAddr::new(
+            faulting_address,
+        )) {
             // A swapped-out page is ours to resolve, and resolving it
             // means waiting for the swap device. Redirect the faulting
             // context onto a kernel trampoline running on its own stack,
@@ -1321,7 +2152,7 @@ extern "C" fn aarch64_handle_sync_exception(
                 // SAFETY: `frame` is the frame the entry above wrote, and
                 // `enter_swap_fault_trampoline` only rewrites fields in it.
                 unsafe {
-                    enter_swap_fault_trampoline(frame, far_el1);
+                    enter_swap_fault_trampoline(frame, faulting_address);
                 }
                 return;
             }
@@ -1370,19 +2201,33 @@ extern "C" fn aarch64_handle_sync_exception(
 /// the SP it recorded must be a live stack with a frame's worth of room
 /// below it.
 unsafe fn enter_swap_fault_trampoline(frame: *mut SyncTrapFrame, faulting_address: usize) {
-    let interrupted_sp = unsafe { (*frame).sp } as usize;
+    // SAFETY: caller guarantees `frame` is the complete frame written by the
+    // synchronous-exception entry and exclusively accessible here.
+    let frame_ref = unsafe { &mut *frame };
+    let interrupted_sp = frame_ref.sp as usize;
     assert!(
         interrupted_sp.is_multiple_of(16),
         "AArch64 fault took a context whose SP {interrupted_sp:#x} is not 16-byte aligned"
     );
     let landing = interrupted_sp - SYNC_FRAME_BYTES;
+    // SAFETY: caller guarantees the interrupted stack has at least
+    // `SYNC_FRAME_BYTES` of live space below `interrupted_sp`, which is
+    // disjoint from `frame` on the exception stack.
     unsafe {
-        core::ptr::copy_nonoverlapping(frame, landing as *mut SyncTrapFrame, 1);
-        (*frame).x[0] = landing as u64;
-        (*frame).x[1] = faulting_address as u64;
-        (*frame).elr = swap_fault_trampoline as *const () as usize as u64;
-        (*frame).sp = landing as u64;
+        core::ptr::copy_nonoverlapping(
+            core::ptr::from_ref(frame_ref),
+            landing as *mut SyncTrapFrame,
+            1,
+        );
     }
+    frame_ref.x[0] = landing as u64;
+    frame_ref.x[1] = faulting_address as u64;
+    frame_ref.elr = swap_fault_trampoline as *const () as usize as u64;
+    // The interrupted frame copied to `landing` preserves the original
+    // BTYPE for `__helios_aarch64_swap_fault_resume`; clear it for the
+    // `eret` into the trampoline itself.
+    frame_ref.spsr &= !SPSR_BTYPE_MASK;
+    frame_ref.sp = landing as u64;
 }
 
 /// Resolves a swapped-out page from the faulting context's own stack.
@@ -1403,7 +2248,8 @@ extern "C" fn swap_fault_trampoline(frame: *mut SyncTrapFrame, faulting_address:
     // trampoline runs with the interrupt mask the faulting context had
     // (`SPSR` was left alone), so what the runtime's unwind lands in runs
     // on that context's terms without a mask to restore.
-    let (elr_el1, frame_pointer) = unsafe { ((*frame).elr as usize, (*frame).x[29] as usize) };
+    let saved = unsafe { &*frame };
+    let (elr_el1, frame_pointer) = (saved.elr as usize, saved.x[29] as usize);
     helios_kernel::run_swap_fault_trampoline(
         helios_hal::vmm::VirtAddr::new(faulting_address),
         KernelException {
@@ -1430,11 +2276,20 @@ extern "C" fn swap_fault_trampoline(frame: *mut SyncTrapFrame, faulting_address:
 extern "C" fn aarch64_handle_irq(frame: *const IrqTrapFrame) {
     let runtime = current_processor_runtime();
     runtime.hand_over_probe.record_interrupt(frame as usize);
+    handle_pending_interrupts();
+}
+
+/// Handles every interrupt pending at this processor's CPU interface, with
+/// IRQs masked, and reports whether its timer interrupt was among them.
+fn handle_pending_interrupts() -> bool {
+    let runtime = current_processor_runtime();
+    let mut timer = false;
     while let Some(intid) = gic::acknowledge_interrupt() {
         if intid == gic::WAKE_SGI {
             // The wake carries no payload: returning from `wfi` is the
             // whole message, and `park_current` owns the flag.
-        } else if intid == gic::VIRTUAL_TIMER_PPI {
+        } else if intid == runtime.timer_interrupt {
+            timer = true;
             // Every processor's timer interrupt ends the slice of every
             // guest on the machine that has run one.
             if let Some(program_service) = runtime.program_service.get() {
@@ -1458,6 +2313,7 @@ extern "C" fn aarch64_handle_irq(frame: *const IrqTrapFrame) {
         }
         gic::end_interrupt(intid);
     }
+    timer
 }
 
 /// Masks IRQ delivery on the calling processor. Debug, SError and FIQ
@@ -1466,7 +2322,18 @@ extern "C" fn aarch64_handle_irq(frame: *const IrqTrapFrame) {
 /// it disabled.
 const SPSR_IRQ_MASK: u64 = 1 << 7;
 
+/// CurrentEL uses the same EL bits as SPSR.M; bit zero selects the stack.
+fn current_exception_level() -> u64 {
+    let level;
+    // SAFETY: reading `CurrentEL` at EL1 has no side effects.
+    unsafe {
+        asm!("mrs {level}, CurrentEL", level = out(reg) level, options(nomem, nostack, preserves_flags));
+    }
+    level
+}
+
 fn mask_irq() {
+    // SAFETY: setting `DAIF.I` masks only IRQ delivery on the calling processor.
     unsafe {
         asm!(
             "msr daifset, #0x2",
@@ -1477,6 +2344,7 @@ fn mask_irq() {
 
 fn read_daif() -> u64 {
     let daif: u64;
+    // SAFETY: reading `DAIF` at EL1 has no side effects.
     unsafe {
         asm!("mrs {daif}, daif", daif = out(reg) daif, options(nomem, nostack, preserves_flags));
     }
@@ -1491,8 +2359,31 @@ fn read_daif() -> u64 {
 /// restores a mask state the caller established rather than inventing
 /// one.
 unsafe fn write_daif(daif: u64) {
+    // SAFETY: caller guarantees `daif` came from `read_daif` on this
+    // processor, restoring its previous interrupt mask state.
     unsafe {
         asm!("msr daif, {daif}", daif = in(reg) daif, options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// `DAIF.I`: set while IRQ is masked.
+const DAIF_IRQ_MASKED: u64 = 1 << 7;
+
+/// Opens an interrupt window for exactly the interrupts the priority
+/// mask admits, and closes it again: a pending IRQ is taken before the
+/// `isb` completes, so the handler has run by the time IRQ is masked
+/// once more.
+fn take_pending_irq() {
+    // SAFETY: the caller's priority mask admits only the wake SGI,
+    // whose handler needs nothing the caller holds; the window is
+    // closed before the asm ends.
+    unsafe {
+        asm!(
+            "msr daifclr, #0x2",
+            "isb",
+            "msr daifset, #0x2",
+            options(nomem, nostack, preserves_flags)
+        );
     }
 }
 
@@ -1503,6 +2394,8 @@ unsafe fn write_daif(daif: u64) {
 /// The calling processor's GIC CPU interface must be initialised and
 /// every interrupt routed to it must have a handler installed.
 unsafe fn unmask_irq() {
+    // SAFETY: caller guarantees this processor's GIC CPU interface is
+    // initialised and every interrupt routed to it has a handler installed.
     unsafe {
         asm!(
             "msr daifclr, #0x2",
@@ -1515,6 +2408,7 @@ unsafe fn unmask_irq() {
 /// every AArch64 implementation.
 fn read_mpidr_affinity() -> usize {
     let mpidr: u64;
+    // SAFETY: reading `MPIDR_EL1` at EL1 has no side effects.
     unsafe {
         asm!("mrs {mpidr}, mpidr_el1", mpidr = out(reg) mpidr, options(nomem, nostack, preserves_flags));
     }
@@ -1526,6 +2420,7 @@ fn read_mpidr_affinity() -> usize {
 
 fn read_processor_runtime() -> usize {
     let ptr: usize;
+    // SAFETY: reading `TPIDR_EL1` at EL1 has no side effects.
     unsafe {
         asm!("mrs {ptr}, tpidr_el1", ptr = out(reg) ptr, options(nomem, nostack, preserves_flags));
     }
@@ -1549,7 +2444,15 @@ fn installed_processor_runtime() -> Option<&'static ProcessorRuntime> {
 fn detect_aarch64_native_feature(feature: &str) -> Option<bool> {
     match feature {
         "lse" => Some(read_id_aa64isar0_el1() & 0xf00_000 != 0),
-        "fp16" => Some(aarch64_id_field(read_id_aa64pfr0_el1(), 16) == 1),
+        // Scalar and vector half-precision arithmetic: ID_AA64PFR0_EL1.FP
+        // (bits 19:16) and .AdvSIMD (bits 23:20) both 0b0001, Linux's FPHP
+        // and ASIMDHP together. Cranelift's `has_fp16` lowers vector ops.
+        "fp16" => {
+            let pfr0 = read_id_aa64pfr0_el1();
+            Some(aarch64_id_field(pfr0, 16) == 1 && aarch64_id_field(pfr0, 20) == 1)
+        }
+        // ID_AA64ISAR0_EL1.DP (bits 47:44): SDOT and UDOT.
+        "dotprod" => Some(aarch64_id_field(read_id_aa64isar0_el1(), 44) >= 1),
         "neon" => Some(true),
         _ => None,
     }
@@ -1561,6 +2464,7 @@ fn aarch64_id_field(register: u64, shift: u8) -> u64 {
 
 fn read_id_aa64isar0_el1() -> u64 {
     let value: u64;
+    // SAFETY: reading `ID_AA64ISAR0_EL1` at EL1 has no side effects.
     unsafe {
         asm!("mrs {value}, id_aa64isar0_el1", value = out(reg) value, options(nomem, nostack, preserves_flags));
     }
@@ -1569,6 +2473,7 @@ fn read_id_aa64isar0_el1() -> u64 {
 
 fn read_id_aa64pfr0_el1() -> u64 {
     let value: u64;
+    // SAFETY: reading `ID_AA64PFR0_EL1` at EL1 has no side effects.
     unsafe {
         asm!("mrs {value}, id_aa64pfr0_el1", value = out(reg) value, options(nomem, nostack, preserves_flags));
     }
@@ -1577,6 +2482,7 @@ fn read_id_aa64pfr0_el1() -> u64 {
 
 fn read_id_aa64dfr0_el1() -> u64 {
     let value: u64;
+    // SAFETY: reading `ID_AA64DFR0_EL1` at EL1 has no side effects.
     unsafe {
         asm!("mrs {value}, id_aa64dfr0_el1", value = out(reg) value, options(nomem, nostack, preserves_flags));
     }
@@ -1592,16 +2498,27 @@ fn enable_pmu_for_current_processor() {
     if !aarch64_pmu_supported() {
         return;
     }
+    let enable_reset_and_64bit_cycle_counter = (1_u64 << 0) | (1_u64 << 2) | (1_u64 << 6);
+    // SAFETY: `aarch64_pmu_supported()` verified PMUv3 is present; enabling and
+    // resetting the 64-bit cycle counter in `PMCR_EL0` affects only this PE.
     unsafe {
-        let enable_reset_and_64bit_cycle_counter = (1_u64 << 0) | (1_u64 << 2) | (1_u64 << 6);
         asm!("msr pmcr_el0, {value}", value = in(reg) enable_reset_and_64bit_cycle_counter, options(nomem, nostack, preserves_flags));
+    }
+    // SAFETY: PMUv3 is present; setting bit 31 in `PMCNTENSET_EL0` enables the
+    // cycle counter `PMCCNTR_EL0` on this PE.
+    unsafe {
         asm!("msr pmcntenset_el0, {value}", value = in(reg) 1_u64 << 31, options(nomem, nostack, preserves_flags));
+    }
+    // SAFETY: `isb` synchronizes the PMU register writes before reading the counter.
+    unsafe {
         asm!("isb", options(nostack, preserves_flags));
     }
 }
 
 fn read_cycle_counter() -> u64 {
     let value: u64;
+    // SAFETY: callers check `aarch64_pmu_supported()` and PMU enablement ran
+    // during bring-up; reading `PMCCNTR_EL0` at EL1 has no side effects.
     unsafe {
         asm!("mrs {value}, pmccntr_el0", value = out(reg) value, options(nomem, nostack, preserves_flags));
     }
@@ -1628,6 +2545,9 @@ fn fill_with_rndr(buffer: &mut [u8]) -> Result<(), EntropyUnavailable> {
 fn read_rndr() -> Result<u64, EntropyUnavailable> {
     let value: u64;
     let failed: u64;
+    // SAFETY: `fill_with_rndr` verified `rndr_supported()` via
+    // `ID_AA64ISAR0_EL1.RNDR`; reading `RNDR` (`S3_3_C2_C4_0`) returns random
+    // bits and sets `NZCV.Z` on failure without touching memory.
     unsafe {
         asm!(
             "mrs {value}, S3_3_C2_C4_0",
@@ -1646,6 +2566,7 @@ fn read_rndr() -> Result<u64, EntropyUnavailable> {
 
 fn read_counter() -> u64 {
     let value: u64;
+    // SAFETY: reading `CNTVCT_EL0` at EL1 has no side effects.
     unsafe {
         asm!("mrs {value}, cntvct_el0", value = out(reg) value, options(nomem, nostack, preserves_flags));
     }
@@ -1656,6 +2577,7 @@ fn read_counter() -> u64 {
 /// into `CNTFRQ_EL0`.
 fn timebase() -> Timebase {
     let value: u64;
+    // SAFETY: reading `CNTFRQ_EL0` at EL1 has no side effects.
     unsafe {
         asm!("mrs {value}, cntfrq_el0", value = out(reg) value, options(nomem, nostack, preserves_flags));
     }
@@ -1675,6 +2597,9 @@ pub(crate) fn make_instructions_coherent(ptr: *const u8, len: usize) {
         .unwrap_or_else(|| panic!("AArch64 executable publish range overflow"));
     let mut address = start & !(cache_line_bytes() - 1);
     while address < end {
+        // SAFETY: `address` lies within the caller's `[ptr, ptr + len)`
+        // cache-line range and `dc cvau` cleans that line to PoU without
+        // mutating architectural state.
         unsafe {
             asm!("dc cvau, {addr}", addr = in(reg) address, options(nostack, preserves_flags));
         }
@@ -1682,11 +2607,16 @@ pub(crate) fn make_instructions_coherent(ptr: *const u8, len: usize) {
             .checked_add(cache_line_bytes())
             .unwrap_or_else(|| panic!("AArch64 data-cache clean iteration overflow"));
     }
+    // SAFETY: `dsb ish` ensures all `dc cvau` operations complete in the inner
+    // shareable domain before instruction cache invalidation.
     unsafe {
         asm!("dsb ish", options(nostack, preserves_flags));
     }
     let mut address = start & !(cache_line_bytes() - 1);
     while address < end {
+        // SAFETY: `address` lies within the caller's `[ptr, ptr + len)`
+        // cache-line range and `ic ivau` invalidates that line to PoU across
+        // the inner shareable domain.
         unsafe {
             asm!("ic ivau, {addr}", addr = in(reg) address, options(nostack, preserves_flags));
         }
@@ -1694,19 +2624,39 @@ pub(crate) fn make_instructions_coherent(ptr: *const u8, len: usize) {
             .checked_add(cache_line_bytes())
             .unwrap_or_else(|| panic!("AArch64 instruction-cache invalidate iteration overflow"));
     }
+    // SAFETY: `dsb ish` waits for all `ic ivau` invalidations across the inner
+    // shareable domain.
     unsafe {
         asm!("dsb ish", options(nostack, preserves_flags));
+    }
+    // SAFETY: `isb` flushes the local pipeline so subsequent instruction fetches
+    // observe the invalidated cache lines.
+    unsafe {
         asm!("isb", options(nostack, preserves_flags));
     }
 }
 
 fn cache_line_bytes() -> usize {
     let ctr_el0: u64;
+    // SAFETY: reading `CTR_EL0` at EL1 has no side effects.
     unsafe {
         asm!("mrs {ctr_el0}, ctr_el0", ctr_el0 = out(reg) ctr_el0, options(nomem, nostack, preserves_flags));
     }
     let log2_words = ((ctr_el0 >> 16) & 0xf) as usize;
     4 << log2_words
+}
+
+/// Cache writeback granule from `CTR_EL0.CWG` (Arm ARM D19.2 `CTR_EL0`), or
+/// the architectural 2048-byte maximum when `CWG` reads zero.
+pub(crate) fn cache_writeback_granule_bytes() -> usize {
+    let ctr_el0: u64;
+    // SAFETY: reading `CTR_EL0` at EL1 has no side effects.
+    unsafe {
+        asm!("mrs {ctr_el0}, ctr_el0", ctr_el0 = out(reg) ctr_el0, options(nomem, nostack, preserves_flags));
+    }
+    let cwg = ((ctr_el0 >> 24) & 0xf) as usize;
+    let cwg_bytes = if cwg == 0 { 2048 } else { 4 << cwg };
+    cwg_bytes.max(cache_line_bytes())
 }
 
 fn kernel_virtual_to_physical(virtual_address: usize, handoff: &LimineBootHandoff) -> usize {
@@ -1725,21 +2675,48 @@ fn kernel_virtual_to_physical(virtual_address: usize, handoff: &LimineBootHandof
 
 fn read_ttbr1_el1() -> usize {
     let value: usize;
+    // SAFETY: reading `TTBR1_EL1` at EL1 has no side effects.
     unsafe {
         asm!("mrs {value}, ttbr1_el1", value = out(reg) value, options(nomem, nostack, preserves_flags));
     }
     value & PAGE_ADDRESS_MASK as usize
 }
 
-fn install_device_memory_attribute() {
+/// Programs the two MAIR indexes this backend owns on the calling
+/// processor: [`PAGE_ATTR_DEVICE_INDEX`] as Device-nGnRnE and
+/// [`PAGE_ATTR_NORMAL_NC_INDEX`] as Normal non-cacheable.
+///
+/// Called on every processor during its bring-up, before it maps
+/// anything with either index — the bootstrap processor at the top of
+/// its entry point, every secondary in `prepare_current_processor` — so
+/// each processor decodes a leaf's attribute index the same way. The
+/// other six indexes keep what the loader programmed, index 0 among
+/// them, which every ordinary mapping uses.
+fn install_memory_attributes() {
     let mair: u64;
+    // SAFETY: reading `MAIR_EL1` at EL1 has no side effects.
     unsafe {
         asm!("mrs {mair}, mair_el1", mair = out(reg) mair, options(nomem, nostack, preserves_flags));
     }
-    let mask = 0xff << MAIR_DEVICE_ATTR_INDEX_SHIFT;
-    let mair = (mair & !mask) | (MAIR_DEVICE_NGNRNE << MAIR_DEVICE_ATTR_INDEX_SHIFT);
+    let mut mask =
+        (0xff << MAIR_DEVICE_ATTR_INDEX_SHIFT) | (0xff << MAIR_NORMAL_NC_ATTR_INDEX_SHIFT);
+    let mut attrs = (MAIR_DEVICE_NGNRNE << MAIR_DEVICE_ATTR_INDEX_SHIFT)
+        | (MAIR_NORMAL_NON_CACHEABLE << MAIR_NORMAL_NC_ATTR_INDEX_SHIFT);
+    if tagging::supported_on_current_processor() {
+        let tagged_shift = tagging::PAGE_ATTR_NORMAL_TAGGED_INDEX * 8;
+        mask |= 0xff << tagged_shift;
+        attrs |= tagging::MAIR_NORMAL_TAGGED << tagged_shift;
+    }
+    let mair = (mair & !mask) | attrs;
+    // SAFETY: called during early processor bring-up before any mapping on
+    // this PE selects these attribute indexes; indexes outside `mask` keep
+    // their loader values.
     unsafe {
         asm!("msr mair_el1, {mair}", mair = in(reg) mair, options(nomem, nostack, preserves_flags));
+    }
+    // SAFETY: `isb` synchronizes the updated `MAIR_EL1` before subsequent
+    // memory accesses or mappings rely on it.
+    unsafe {
         asm!("isb", options(nostack, preserves_flags));
     }
 }
@@ -1749,7 +2726,6 @@ fn map_mmio_page(
     physical_memory_offset: usize,
     handoff: &LimineBootHandoff,
 ) {
-    install_device_memory_attribute();
     let virtual_address = mmio_virtual_base(physical_address, physical_memory_offset);
     let block_virtual = virtual_address & !(MMIO_BLOCK_BYTES - 1);
     let block_physical = physical_address & !(MMIO_BLOCK_BYTES - 1);
@@ -1772,7 +2748,11 @@ fn map_mmio_page(
             physical_memory_offset,
         );
     }
-    let entry = unsafe { table.add(indexes[2]).read_volatile() };
+    // SAFETY: `table` points to a 512-entry L2 page table mapped via the HHDM
+    // and `indexes[2]` is masked to `0..512`.
+    let slot = unsafe { table.add(indexes[2]) };
+    // SAFETY: `slot` is an aligned, mapped L2 page-table entry.
+    let entry = unsafe { slot.read_volatile() };
     if entry & PAGE_VALID != 0 {
         assert!(
             entry & PAGE_TABLE_DESCRIPTOR != PAGE_TABLE_DESCRIPTOR,
@@ -1790,12 +2770,27 @@ fn map_mmio_page(
         | PAGE_PXN
         | PAGE_UXN
         | BLOCK_DESCRIPTOR;
+    // SAFETY: `slot` is the aligned, mapped L2 entry checked invalid above;
+    // writing `descriptor` installs a Device-nGnRnE 2 MiB block mapping.
     unsafe {
-        table.add(indexes[2]).write_volatile(descriptor);
+        slot.write_volatile(descriptor);
+    }
+    // SAFETY: `dsb ishst` orders the descriptor store before TLB invalidation.
+    unsafe {
         asm!("dsb ishst", options(nostack, preserves_flags));
-        let va_page = block_virtual >> 12;
+    }
+    let va_page = block_virtual >> 12;
+    // SAFETY: `tlbi vae1is` invalidates any stale entry for `block_virtual`
+    // across the inner shareable domain.
+    unsafe {
         asm!("tlbi vae1is, {va_page}", va_page = in(reg) va_page, options(nostack, preserves_flags));
+    }
+    // SAFETY: `dsb ish` waits for the TLB invalidation to complete.
+    unsafe {
         asm!("dsb ish", options(nostack, preserves_flags));
+    }
+    // SAFETY: `isb` synchronizes instruction execution with the new mapping.
+    unsafe {
         asm!("isb", options(nostack, preserves_flags));
     }
 }
@@ -1827,7 +2822,11 @@ fn ensure_next_page_table(
     handoff: &LimineBootHandoff,
     physical_memory_offset: usize,
 ) -> *mut u64 {
-    let entry = unsafe { table.add(index).read_volatile() };
+    // SAFETY: `table` points to a 512-entry page table mapped via the HHDM
+    // and `index` is masked to `0..512`.
+    let slot = unsafe { table.add(index) };
+    // SAFETY: `slot` is an aligned, mapped page-table descriptor word.
+    let entry = unsafe { slot.read_volatile() };
     if entry & 0b11 == PAGE_TABLE_DESCRIPTOR {
         return table_from_physical((entry & PAGE_ADDRESS_MASK) as usize, physical_memory_offset);
     }
@@ -1843,8 +2842,14 @@ fn ensure_next_page_table(
     *next_backing_table += 1;
     backing_table.clear();
     let descriptor = backing_table.physical_address(handoff) as u64 | PAGE_TABLE_DESCRIPTOR;
+    // SAFETY: `slot` is the aligned, mapped entry checked invalid above and
+    // `backing_table` was zeroed before linking its physical address.
     unsafe {
-        table.add(index).write_volatile(descriptor);
+        slot.write_volatile(descriptor);
+    }
+    // SAFETY: `dsb ishst` orders the backing-table zeroing and descriptor store
+    // before subsequent page-table walks or lookups.
+    unsafe {
         asm!("dsb ishst", options(nostack, preserves_flags));
     }
     backing_table.as_mut_ptr()
@@ -1899,6 +2904,8 @@ fn matches_virtio_mmio_device(
 ) -> bool {
     map_mmio_page(physical_base, physical_memory_offset, handoff);
     let virtual_base = mmio_virtual_base(physical_base, physical_memory_offset);
+    // SAFETY: `map_mmio_page` mapped the 2 MiB block containing `virtual_base`
+    // as Device-nGnRnE memory.
     unsafe { helios_virtio::mmio_device_matches(virtual_base, expected) }
 }
 
@@ -1958,14 +2965,26 @@ impl DebugSerial {
     /// one eighth full — so a burst below it still raises the timeout
     /// interrupt once the line goes quiet.
     fn init(self) {
+        // SAFETY: `DebugSerial::map` mapped the PL011 MMIO page as
+        // Device-nGnRnE; `PL011_IMSC` is a 32-bit aligned control register.
         unsafe {
             ((self.base + PL011_IMSC) as *mut u32).write_volatile(0);
+        }
+        // SAFETY: `self.base + PL011_ICR` is a mapped, 32-bit aligned PL011
+        // interrupt clear register.
+        unsafe {
             ((self.base + PL011_ICR) as *mut u32).write_volatile(PL011_INT_RX | PL011_INT_RT);
+        }
+        // SAFETY: `self.base + PL011_IFLS` is a mapped, 32-bit aligned PL011
+        // FIFO level select register.
+        unsafe {
             ((self.base + PL011_IFLS) as *mut u32).write_volatile(0);
         }
     }
 
     fn read_flag(self) -> u32 {
+        // SAFETY: `self.base + PL011_FLAG` is a mapped, 32-bit aligned PL011
+        // flag register.
         unsafe { ((self.base + PL011_FLAG) as *const u32).read_volatile() }
     }
 
@@ -1973,6 +2992,8 @@ impl DebugSerial {
         if self.read_flag() & PL011_FLAG_RXFE != 0 {
             return None;
         }
+        // SAFETY: `self.base + PL011_DATA` is a mapped, 32-bit aligned PL011
+        // data register and `RXFE` is clear.
         Some(unsafe { ((self.base + PL011_DATA) as *const u32).read_volatile() as u8 })
     }
 
@@ -1980,6 +3001,8 @@ impl DebugSerial {
         while self.read_flag() & PL011_FLAG_TXFF != 0 {
             core::hint::spin_loop();
         }
+        // SAFETY: `self.base + PL011_DATA` is a mapped, 32-bit aligned PL011
+        // data register and `TXFF` was observed clear.
         unsafe {
             ((self.base + PL011_DATA) as *mut u32).write_volatile(u32::from(byte));
         }
@@ -2000,15 +3023,28 @@ impl ByteSerial for DebugSerial {
     /// Receive and receive-timeout are the only mask bits this port
     /// uses, so a plain write of exactly them rather than a
     /// read-modify-write. Idempotent, and callable from interrupt
-    /// context: a register write, no lock, no allocation.
+    /// context: a register write plus `dsb sy` so the Device-nGnRnE
+    /// MMIO store completes before the caller releases its spinlock.
     fn enable_receive_interrupt(&self) {
+        // SAFETY: `self.base + PL011_IMSC` is a mapped, 32-bit aligned PL011 interrupt mask register.
         unsafe {
-            ((self.base + PL011_IMSC) as *mut u32).write_volatile(PL011_INT_RX | PL011_INT_RT)
-        };
+            ((self.base + PL011_IMSC) as *mut u32).write_volatile(PL011_INT_RX | PL011_INT_RT);
+        }
+        // SAFETY: `dsb sy` orders the Device-nGnRnE MMIO store across PEs.
+        unsafe {
+            asm!("dsb sy", options(nostack, preserves_flags));
+        }
     }
 
     fn disable_receive_interrupt(&self) {
-        unsafe { ((self.base + PL011_IMSC) as *mut u32).write_volatile(0) };
+        // SAFETY: `self.base + PL011_IMSC` is a mapped, 32-bit aligned PL011 interrupt mask register.
+        unsafe {
+            ((self.base + PL011_IMSC) as *mut u32).write_volatile(0);
+        }
+        // SAFETY: `dsb sy` orders the Device-nGnRnE MMIO store across PEs.
+        unsafe {
+            asm!("dsb sy", options(nostack, preserves_flags));
+        }
     }
 }
 
@@ -2069,6 +3105,16 @@ fn physical_memory_offset() -> usize {
         .response()
         .unwrap_or_else(|| panic!("Limine did not provide an HHDM response"))
         .offset as usize
+}
+
+/// The firmware's UEFI system table, at the direct-map address Limine
+/// returns for it from base revision 5 on, or `None` when Limine gave no
+/// response.
+fn efi_system_table() -> Option<NonNull<SystemTable>> {
+    EFI_SYSTEM_TABLE_REQUEST.response().map(|response| {
+        NonNull::new(response.address.cast::<SystemTable>().cast_mut())
+            .unwrap_or_else(|| panic!("Limine's EFI system table response holds a null address"))
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -2168,8 +3214,36 @@ fn limine_boot_handoff() -> LimineBootHandoff {
             device_tree_blob: DEVICE_TREE_BLOB_REQUEST
                 .response()
                 .map(|response| response.dtb_ptr as usize),
+            measurement_log: TPM_EVENT_LOG_REQUEST.measurement_log(),
         },
+        framebuffer: limine_framebuffer(),
     }
+}
+
+fn limine_framebuffer() -> Option<BootFramebuffer> {
+    let response = FRAMEBUFFER_REQUEST.response()?;
+    response.framebuffers().iter().copied().find_map(|fb| {
+        if fb.memory_model != FRAMEBUFFER_RGB {
+            return None;
+        }
+        let base = NonNull::new(fb.address().cast::<u8>())?;
+        let width = u32::try_from(fb.width).ok()?;
+        let height = u32::try_from(fb.height).ok()?;
+        let pitch = u32::try_from(fb.pitch).ok()?;
+        let framebuffer = BootFramebuffer {
+            base,
+            width,
+            height,
+            pitch,
+            bpp: fb.bpp,
+            layout: BootPixelLayout::new(
+                BootPixelChannel::new(fb.red_mask_size, fb.red_mask_shift),
+                BootPixelChannel::new(fb.green_mask_size, fb.green_mask_shift),
+                BootPixelChannel::new(fb.blue_mask_size, fb.blue_mask_shift),
+            ),
+        };
+        framebuffer.is_valid().then_some(framebuffer)
+    })
 }
 
 fn convert_memory_region(entry: &'static Entry) -> BootMemoryRegion {
@@ -2178,10 +3252,134 @@ fn convert_memory_region(entry: &'static Entry) -> BootMemoryRegion {
         end: entry.base + entry.length,
         kind: if entry.type_ == MEMMAP_USABLE {
             BootMemoryKind::Usable
-        } else {
+        } else if entry.type_ == MEMMAP_BOOTLOADER_RECLAIMABLE {
+            BootMemoryKind::BootloaderReclaimable
+        } else if entry.type_ == MEMMAP_EXECUTABLE_AND_MODULES {
+            BootMemoryKind::KernelAndModules
+        } else if entry.type_ == MEMMAP_ACPI_RECLAIMABLE {
+            BootMemoryKind::AcpiReclaimable
+        } else if entry.type_ == MEMMAP_ACPI_NVS {
+            BootMemoryKind::AcpiNvs
+        } else if entry.type_ == MEMMAP_RESERVED {
             BootMemoryKind::Reserved
+        } else {
+            BootMemoryKind::Unusable
         },
     }
+}
+
+fn kernel_section_range(
+    start_sym: *const u8,
+    end_sym: *const u8,
+    handoff: &LimineBootHandoff,
+) -> KernelSectionRange {
+    let vstart = start_sym.addr();
+    let vend = end_sym.addr();
+    let len = vend.checked_sub(vstart).unwrap_or_else(|| {
+        panic!("AArch64 kernel section end {vend:#x} precedes start {vstart:#x}")
+    });
+    let pstart = kernel_virtual_to_physical(vstart, handoff) as u64;
+    KernelSectionRange::new(pstart, vstart as u64, len as u64)
+}
+
+fn collect_boot_memory_metadata(
+    handoff: &LimineBootHandoff,
+    physical_memory_offset: usize,
+    payload_sha256: &[u8; 32],
+) -> BootMemoryMetadata {
+    let text = kernel_section_range(
+        &raw const __helios_text_start,
+        &raw const __helios_text_end,
+        handoff,
+    );
+    let rodata = kernel_section_range(
+        &raw const __helios_rodata_start,
+        &raw const __helios_rodata_end,
+        handoff,
+    );
+    let data = kernel_section_range(
+        &raw const __helios_data_start,
+        &raw const __helios_data_end,
+        handoff,
+    );
+    let bss = kernel_section_range(
+        &raw const __helios_bss_start,
+        &raw const __helios_bss_end,
+        handoff,
+    );
+    let image_end_virt = [
+        text.virtual_end(),
+        rodata.virtual_end(),
+        data.virtual_end(),
+        bss.virtual_end(),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(handoff.kernel.virtual_base);
+    let image_len = image_end_virt
+        .saturating_sub(handoff.kernel.virtual_base)
+        .next_multiple_of(PhysFrame::SIZE as u64);
+    let mut metadata = BootMemoryMetadata {
+        kernel_sections: KernelImageSections {
+            image: Some(KernelSectionRange::new(
+                handoff.kernel.physical_base,
+                handoff.kernel.virtual_base,
+                image_len,
+            )),
+            text,
+            rodata,
+            data,
+            bss,
+            uninit: None,
+            stack: None,
+        },
+        physical_memory_offset,
+        ..BootMemoryMetadata::default()
+    };
+
+    for region in handoff.memory_map.regions() {
+        let _ = metadata.firmware_memory_map.try_push(region);
+        if region.kind == BootMemoryKind::BootloaderReclaimable {
+            let _ = metadata
+                .bootloader_reclaimable
+                .try_push(BootPhysicalRange::new(region.start, region.end));
+        }
+    }
+
+    if let Some(dtb_addr) = handoff.tables.device_tree_blob {
+        // SAFETY: Limine provided a mapped readable device tree blob at `dtb_addr`.
+        if let Ok(fdt) = unsafe { fdt::Fdt::from_ptr(dtb_addr as *const u8) } {
+            let phys = dtb_addr
+                .checked_sub(physical_memory_offset)
+                .unwrap_or(dtb_addr) as u64;
+            metadata.device_tree_blob = Some(BootPhysicalRange::from_start_len(
+                phys,
+                fdt.total_size() as u64,
+            ));
+        }
+    }
+
+    for module in handoff.modules.modules() {
+        let is_bootfs = module
+            .path
+            .rsplit(|&byte| byte == b'/')
+            .next()
+            .is_some_and(|name| name == b"helios-bootfs");
+        if is_bootfs {
+            let phys = module
+                .address
+                .checked_sub(physical_memory_offset)
+                .unwrap_or(module.address) as u64;
+            metadata.boot_payload = Some(BootPayloadMetadata {
+                physical_address: phys,
+                len: module.size as u64,
+                sha256: *payload_sha256,
+            });
+            break;
+        }
+    }
+
+    metadata
 }
 
 fn convert_module(file: &'static File) -> BootModule<'static> {
@@ -2228,32 +3426,13 @@ fn boot_reserved_ranges(handoff: &LimineBootHandoff) -> BootReservedRanges {
     reserved
 }
 
-fn boot_memory_regions(
-    handoff: &LimineBootHandoff,
-    physical_memory_offset: usize,
-    reserved_ranges: &BootReservedRanges,
-) -> impl IntoIterator<Item = MemoryRegion> {
-    handoff.memory_map.regions().flat_map(move |region| {
-        usable_region_segments(region, reserved_ranges)
-            .into_iter()
-            .flatten()
-            .map(move |segment| {
-                let start = segment.start + physical_memory_offset;
-                let len = segment.end - segment.start;
-                let slice = core::ptr::slice_from_raw_parts_mut(start as *mut u8, len);
-                core::ptr::NonNull::new(slice).unwrap_or_else(|| {
-                    panic!("usable memory segment had a null start: {segment:?}")
-                })
-            })
-    })
-}
-
 #[cfg(target_os = "none")]
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     helios_kernel::emit_panic_report::<PanicConsolePort>(info);
     helios_kernel::panic_log(info);
     loop {
+        // SAFETY: `wfi` has no operands and touches no memory.
         unsafe {
             asm!("wfi", options(nomem, nostack, preserves_flags));
         }
@@ -2267,6 +3446,8 @@ extern "C" fn wasmtime_tls_get(slot: usize) -> *mut u8 {
     if runtime == 0 {
         return core::ptr::null_mut();
     }
+    // SAFETY: `runtime` is nonzero and `tpidr_el1` is only written by
+    // `activate_processor_runtime` with a `&'static ProcessorRuntime`.
     unsafe {
         (*(runtime as *const ProcessorRuntime))
             .wasmtime_tls

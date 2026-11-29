@@ -5,7 +5,8 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::time::Duration;
 
-use helios_inspector_protocol::system::{instances, stats, tracing};
+use helios_wit_rpc::inspector::helios::system::{filters, inspect, instances, tracing};
+use helios_wit_rpc::inspector_snapshot::KernelSnapshot;
 use nu_ansi_term::{Color, Style as AnsiStyle};
 
 use crate::TracingCommand;
@@ -37,6 +38,12 @@ pub enum SystemError {
     KillRefused { id: u64, reason: &'static str },
     #[error("the guest refused to enable the tracing target {target}: {detail}")]
     TargetRefused { target: String, detail: String },
+    #[error("the guest refused the filter for {what}: {error:?}")]
+    FilterRefused {
+        /// What was being read, spelled the way the message reads it.
+        what: &'static str,
+        error: filters::FilterError,
+    },
     #[error("failed to render a guest tracing event: {source}")]
     Render {
         #[from]
@@ -64,6 +71,7 @@ impl SystemError {
             | Self::NoInstanceNamed { .. }
             | Self::KillRefused { .. }
             | Self::TargetRefused { .. }
+            | Self::FilterRefused { .. }
             | Self::Render { .. }
             | Self::Signals { .. }
             | Self::Write { .. } => None,
@@ -94,22 +102,56 @@ impl TracingConfig {
     }
 }
 
-pub async fn fetch_stats(client: &RpcClient) -> Result<stats::Sample, SystemError> {
-    remote::call(stats::snapshot(client), "remote stats snapshot")
-        .await
-        .map_err(|source| SystemError::Fetch {
-            what: "remote stats snapshot",
-            source,
-        })
+pub async fn fetch_inspect(
+    client: &helios_ops::transport::ProtocolClient,
+    prefixes: &[&str],
+    limit: u32,
+) -> Result<inspect::SnapshotResult, SystemError> {
+    let query = inspect::Query {
+        prefixes: prefixes.iter().map(|prefix| (*prefix).to_owned()).collect(),
+    };
+    remote::call(
+        inspect::RpcClient::new(client.clone()).snapshot(query, limit),
+        "remote inspect snapshot",
+    )
+    .await
+    .map_err(|source| SystemError::Fetch {
+        what: "remote inspect snapshot",
+        source,
+    })?
+    .map_err(|error| SystemError::FilterRefused {
+        what: "remote inspect snapshot",
+        error,
+    })
 }
 
-pub async fn fetch_instances(client: &RpcClient) -> Result<Vec<instances::Instance>, SystemError> {
-    remote::call(instances::snapshot(client), "remote instances snapshot")
-        .await
-        .map_err(|source| SystemError::Fetch {
-            what: "remote instances snapshot",
-            source,
-        })
+pub async fn fetch_kernel_snapshot(
+    client: &helios_ops::transport::ProtocolClient,
+) -> Result<KernelSnapshot, SystemError> {
+    fetch_kernel_snapshot_prefixes(client, &["/kernel/"], 0).await
+}
+
+pub async fn fetch_kernel_snapshot_prefixes(
+    client: &helios_ops::transport::ProtocolClient,
+    prefixes: &[&str],
+    limit: u32,
+) -> Result<KernelSnapshot, SystemError> {
+    let raw = fetch_inspect(client, prefixes, limit).await?;
+    Ok(KernelSnapshot::from_snapshot(&raw))
+}
+
+pub async fn fetch_instances(
+    client: &helios_ops::transport::ProtocolClient,
+) -> Result<Vec<instances::Instance>, SystemError> {
+    remote::call(
+        instances::RpcClient::new(client.clone()).snapshot(),
+        "remote instances snapshot",
+    )
+    .await
+    .map_err(|source| SystemError::Fetch {
+        what: "remote instances snapshot",
+        source,
+    })
 }
 
 /// Prints the live instances, and stops one when asked to.
@@ -128,24 +170,41 @@ pub async fn run_instances(
         (None, Some(name)) => Some(named_instance(&live, name)?),
         (None, None) => None,
     };
+    let theme = crate::diagnostics::CliTheme::stdout();
     let mut out = std::io::stdout();
-    for instance in &live {
+    if live.is_empty() {
+        writeln!(out, "{}", theme.dim("no running instances"))
+            .map_err(|source| SystemError::Write { source })?;
+    } else {
         writeln!(
             out,
-            "{:>6}  {:<24} up {:>8} ms  {:>9} KiB  {:>4}‰ cpu",
-            instance.id,
-            instance.name,
-            instance.uptime / 1_000_000,
-            instance.memory_bytes / 1024,
-            instance.cpu_busy,
+            "{}",
+            theme.dim(format!(
+                "{:>6}  {:<24} {:>11}  {:>14}  {:>18}  {:>8}",
+                "ID", "NAME", "UPTIME", "MEMORY", "STORAGE", "CPU"
+            ))
         )
         .map_err(|source| SystemError::Write { source })?;
+        for instance in &live {
+            writeln!(
+                out,
+                "{:>6}  {} up {:>8} ms  {:>9} KiB mem  {:>9} KiB storage  {:>4}‰ cpu",
+                instance.id,
+                theme.bold(format!("{:<24}", instance.name)),
+                instance.uptime / 1_000_000,
+                instance.memory_bytes / 1024,
+                instance.storage_bytes / 1024,
+                instance.cpu_busy,
+            )
+            .map_err(|source| SystemError::Write { source })?;
+        }
     }
     let Some(id) = target else {
         return Ok(());
     };
     kill(client, id).await?;
-    writeln!(out, "killed instance {id}").map_err(|source| SystemError::Write { source })?;
+    writeln!(out, "{} killed instance {id}", theme.check())
+        .map_err(|source| SystemError::Write { source })?;
     Ok(())
 }
 
@@ -173,12 +232,15 @@ pub async fn kill_named_instance(client: &RpcClient, name: &str) -> Result<u64, 
 }
 
 async fn kill(client: &RpcClient, id: u64) -> Result<(), SystemError> {
-    let answer = remote::call(instances::kill(client, id), "remote instance kill")
-        .await
-        .map_err(|source| SystemError::Fetch {
-            what: "remote instance kill",
-            source,
-        })?;
+    let answer = remote::call(
+        instances::RpcClient::new(client.peer()).kill(id),
+        "remote instance kill",
+    )
+    .await
+    .map_err(|source| SystemError::Fetch {
+        what: "remote instance kill",
+        source,
+    })?;
     match answer {
         Ok(()) => Ok(()),
         Err(instances::KillError::NoSuchInstance) => Err(SystemError::KillRefused {
@@ -189,6 +251,10 @@ async fn kill(client: &RpcClient, id: u64) -> Result<(), SystemError> {
             id,
             reason: "it is already stopping",
         }),
+        Err(instances::KillError::Denied) => Err(SystemError::KillRefused {
+            id,
+            reason: "the session does not hold instance-control over that instance",
+        }),
     }
 }
 
@@ -197,13 +263,17 @@ pub async fn fetch_tracing(
     config: &TracingConfig,
 ) -> Result<Vec<tracing::Event>, SystemError> {
     remote::call(
-        tracing::recent(client, &config.filter(), config.limit),
+        tracing::RpcClient::new(client.peer()).recent(config.filter(), config.limit),
         "remote tracing events",
     )
     .await
     .map_err(|source| SystemError::Fetch {
         what: "remote tracing events",
         source,
+    })?
+    .map_err(|error| SystemError::FilterRefused {
+        what: "remote tracing events",
+        error,
     })
 }
 
@@ -220,19 +290,6 @@ pub async fn run_tracing(
     stream_tracing(&mut client, &config).await
 }
 
-pub async fn stream_tracing_command(
-    client: &mut RpcClient,
-    command: &TracingCommand,
-) -> Result<(), SystemError> {
-    enable_tracing_targets(client, &command.enable_target).await?;
-    let config = tracing_config(
-        command.limit,
-        command.min_level.as_deref(),
-        command.target_prefix.clone(),
-    )?;
-    stream_tracing(client, &config).await
-}
-
 /// Turns each kernel diagnostic target in `targets` on for the rest of
 /// the boot. The guest refuses a name no kernel module registered, and
 /// that refusal is the error — a session that asked for a target it
@@ -243,7 +300,7 @@ pub async fn enable_tracing_targets(
 ) -> Result<(), SystemError> {
     for target in targets {
         let refused = remote::call(
-            tracing::set_target_enabled(client, target, true),
+            tracing::RpcClient::new(client.peer()).set_target_enabled(target.clone(), true),
             "remote tracing target enablement",
         )
         .await
@@ -255,6 +312,9 @@ pub async fn enable_tracing_targets(
             target: target.clone(),
             detail: match error {
                 tracing::TargetError::UnknownTarget(name) => name,
+                tracing::TargetError::Denied => {
+                    "the session does not hold the right to observe the machine".to_owned()
+                }
             },
         })?;
     }
@@ -366,6 +426,16 @@ pub enum TracingPalette {
 }
 
 impl TracingPalette {
+    /// Selects ANSI styling only when stdout is a color-capable TTY and `NO_COLOR` is unset.
+    #[must_use]
+    pub fn for_stdout() -> Self {
+        if crate::diagnostics::stdout_colors_enabled() {
+            Self::Terminal
+        } else {
+            Self::Plain
+        }
+    }
+
     fn apply(self, style: AnsiStyle) -> AnsiStyle {
         match self {
             Self::Terminal => style,
@@ -375,7 +445,7 @@ impl TracingPalette {
 }
 
 pub fn render_tracing_event(event: &tracing::Event) -> Result<String, SystemError> {
-    render_tracing_event_with(event, TracingPalette::Terminal)
+    render_tracing_event_with(event, TracingPalette::for_stdout())
 }
 
 pub fn render_tracing_event_with(
@@ -505,10 +575,10 @@ fn level_style(level: tracing::Level) -> AnsiStyle {
 
     match level {
         Level::Error => AnsiStyle::new().fg(Color::Red).bold(),
-        Level::Warn => AnsiStyle::new().fg(Color::Yellow).bold(),
-        Level::Info => AnsiStyle::new().fg(Color::Green).bold(),
-        Level::Debug => AnsiStyle::new().fg(Color::Blue).bold(),
-        Level::Trace => AnsiStyle::new().fg(Color::Purple).bold(),
+        Level::Warn => AnsiStyle::new().fg(Color::Yellow),
+        Level::Info => AnsiStyle::new().fg(Color::Green),
+        Level::Debug => AnsiStyle::new().fg(Color::Blue),
+        Level::Trace => AnsiStyle::new().dimmed(),
     }
 }
 
@@ -564,7 +634,7 @@ impl EmittedEvents {
 
 #[cfg(test)]
 mod tests {
-    use helios_inspector_protocol::system::tracing::{Event, Field, Level, Value};
+    use helios_wit_rpc::inspector::helios::system::tracing::{Event, Field, Level, Value};
 
     use super::{EmittedEvents, render_tracing_event, tracing_event_key};
 

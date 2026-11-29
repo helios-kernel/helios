@@ -1,5 +1,4 @@
 use async_io::Async;
-use futures_io::{AsyncRead, AsyncWrite};
 use std::ffi::CStr;
 use std::fs::File;
 use std::io;
@@ -128,19 +127,93 @@ pub(crate) enum SerialError {
 
 /// The read half of a transport the inspector RPC can run over.
 ///
-/// The transport is deliberately erased: the RPC framing is identical
-/// whether it runs over a serial line, a QEMU stdio pipe, or a vsock
-/// connection, so nothing above this alias is written twice per
-/// transport.
-pub(crate) trait RpcRead: AsyncRead + Unpin + Send {}
-pub(crate) trait RpcWrite: AsyncWrite + Unpin + Send {}
+/// Reuses `helios-ops`'s transport trait aliases so a booted VM's [`RpcClient`]
+/// hands directly into [`helios_ops::Session`] with zero adapter overhead.
+pub(crate) use helios_ops::transport::{RpcReader, RpcWriter};
 
-impl<T> RpcRead for T where T: AsyncRead + Unpin + Send {}
-impl<T> RpcWrite for T where T: AsyncWrite + Unpin + Send {}
+#[derive(Clone)]
+pub(crate) struct RpcClient {
+    client: helios_wit_rpc::PeerHandle,
+    driver: std::sync::Arc<crate::frame_reader::FrameReader>,
+    server_machine_public_key: Option<[u8; 32]>,
+}
 
-pub(crate) type RpcReader = Box<dyn RpcRead>;
-pub(crate) type RpcWriter = Box<dyn RpcWrite>;
-pub(crate) type RpcClient = helios_inspector_protocol::transport::Client<RpcReader, RpcWriter>;
+impl RpcClient {
+    pub(crate) fn new(read: RpcReader, write: RpcWriter) -> io::Result<Self> {
+        let (client, driver) = crate::frame_reader::FrameReader::start(read, write)?;
+        Ok(Self {
+            client,
+            driver: std::sync::Arc::new(driver),
+            server_machine_public_key: None,
+        })
+    }
+
+    /// Attaches the guest's `MachineIdentity` Ed25519 public key observed
+    /// during `client_handshake`.
+    pub(crate) const fn with_server_public_key(mut self, key: Option<[u8; 32]>) -> Self {
+        self.server_machine_public_key = key;
+        self
+    }
+
+    /// Runs the unified Ed25519 + `postcard` authentication handshake over
+    /// `(read, write)` and starts the WIT-RPC frame driver once accepted.
+    pub(crate) async fn connect_authenticated(
+        mut read: RpcReader,
+        mut write: RpcWriter,
+        transport: helios_inspector_protocol::auth::TransportKind,
+        identity: &helios_inspector_protocol::auth::ClientIdentity,
+        expected_machine_public_key: Option<[u8; 32]>,
+    ) -> Result<Self, AuthConnectError> {
+        let (hello, _, _) = helios_inspector_protocol::auth::client_handshake(
+            &mut read,
+            &mut write,
+            transport,
+            identity,
+            expected_machine_public_key,
+            None,
+            None,
+        )
+        .await?;
+        Ok(Self::new(read, write)?.with_server_public_key(Some(hello.machine_public_key)))
+    }
+
+    /// Returns the authenticated guest's `MachineIdentity` Ed25519 public key
+    /// observed in `ServerHello`, if this client completed an authenticated handshake.
+    pub(crate) const fn server_public_key(&self) -> Option<[u8; 32]> {
+        self.server_machine_public_key
+    }
+
+    /// Cheaply clone the underlying `helios-wit-rpc` peer handle.
+    pub(crate) fn peer(&self) -> helios_wit_rpc::PeerHandle {
+        self.client.clone()
+    }
+
+    /// Wrap this already-connected client into a [`helios_ops::RpcConnection`]
+    /// sharing the same frame reader guard.
+    pub(crate) fn to_ops_connection(&self) -> helios_ops::RpcConnection {
+        helios_ops::RpcConnection::from_external(
+            self.client.clone(),
+            std::sync::Arc::clone(&self.driver) as std::sync::Arc<dyn Send + Sync>,
+        )
+    }
+}
+
+/// Why an authenticated inspector connection could not be established.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum AuthConnectError {
+    #[error("inspector authentication handshake failed: {0}")]
+    Auth(#[from] helios_inspector_protocol::auth::AuthError),
+    #[error("failed to start RPC frame driver: {0}")]
+    Driver(#[from] io::Error),
+}
+
+impl std::ops::Deref for RpcClient {
+    type Target = helios_wit_rpc::PeerHandle;
+
+    fn deref(&self) -> &Self::Target {
+        &self.client
+    }
+}
 
 const SOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SOCKET_CONNECT_POLL: Duration = Duration::from_millis(50);
@@ -191,6 +264,9 @@ pub(crate) fn open_pty_transport() -> Result<PtyTransport, SerialError> {
     // `c_char` is i8 on x86-64 Linux but u8 on aarch64 Linux; spell the
     // libc type so the buffer matches on both.
     let mut name = [0 as libc::c_char; 128];
+    // SAFETY: `master_fd` and `slave_fd` point to writable stack `c_int` locals,
+    // `name` provides 128 bytes for the `/dev/pts/...` or `/dev/ttys...` slave
+    // PTY pathname, and `termp`/`winp` may be null per `openpty(3)`.
     let status = unsafe {
         libc::openpty(
             &mut master_fd,
@@ -205,16 +281,22 @@ pub(crate) fn open_pty_transport() -> Result<PtyTransport, SerialError> {
             source: io::Error::last_os_error(),
         });
     }
-    configure_raw_pty(slave_fd)?;
+    // SAFETY: `openpty` succeeded (`status == 0`), returning a newly opened,
+    // exclusively owned master PTY descriptor in `master_fd`.
+    let master = unsafe { File::from_raw_fd(master_fd) };
+    // SAFETY: `openpty` succeeded (`status == 0`), returning a newly opened,
+    // exclusively owned slave PTY descriptor in `slave_fd` distinct from `master_fd`.
+    let slave = unsafe { File::from_raw_fd(slave_fd) };
+    configure_raw_pty(slave.as_fd())?;
+    // SAFETY: `openpty` succeeded (`status == 0`), writing a NUL-terminated
+    // slave PTY pathname into `name`.
     let path = unsafe { CStr::from_ptr(name.as_ptr()) }
         .to_str()
         .map_err(|source| SerialError::PtyPathNotUtf8 { source })?;
-    configure_nonblocking(master_fd)?;
-    let master = unsafe { File::from_raw_fd(master_fd) };
+    configure_nonblocking(master.as_fd())?;
     let read = master
         .try_clone()
         .map_err(|source| SerialError::ClonePty { source })?;
-    let slave = unsafe { File::from_raw_fd(slave_fd) };
     Ok(PtyTransport {
         io: SerialIo {
             read: Box::new(Async::new(PtyFile::new(read)).map_err(|source| {
@@ -235,19 +317,26 @@ pub(crate) fn open_pty_transport() -> Result<PtyTransport, SerialError> {
     })
 }
 
-fn configure_raw_pty(fd: libc::c_int) -> Result<(), SerialError> {
+fn configure_raw_pty(fd: BorrowedFd<'_>) -> Result<(), SerialError> {
     let mut termios = core::mem::MaybeUninit::<libc::termios>::uninit();
-    if unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) } != 0 {
+    // SAFETY: `fd` is a valid open PTY descriptor (`BorrowedFd`) and
+    // `termios` is writable stack storage for `libc::termios`.
+    if unsafe { libc::tcgetattr(fd.as_raw_fd(), termios.as_mut_ptr()) } != 0 {
         return Err(SerialError::ConfigurePty {
             step: "inspect serial PTY termios",
             source: io::Error::last_os_error(),
         });
     }
+    // SAFETY: `tcgetattr` returned 0, so `termios` is fully initialized.
     let mut termios = unsafe { termios.assume_init() };
+    // SAFETY: `termios` is an initialized `libc::termios` passed by unique
+    // mutable reference.
     unsafe {
         libc::cfmakeraw(&mut termios);
     }
-    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &termios) } != 0 {
+    // SAFETY: `fd` is a valid open PTY descriptor and `&termios` points to an
+    // initialized `libc::termios`.
+    if unsafe { libc::tcsetattr(fd.as_raw_fd(), libc::TCSANOW, &termios) } != 0 {
         return Err(SerialError::ConfigurePty {
             step: "configure serial PTY raw mode",
             source: io::Error::last_os_error(),
@@ -256,15 +345,19 @@ fn configure_raw_pty(fd: libc::c_int) -> Result<(), SerialError> {
     Ok(())
 }
 
-fn configure_nonblocking(fd: libc::c_int) -> Result<(), SerialError> {
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+fn configure_nonblocking(fd: BorrowedFd<'_>) -> Result<(), SerialError> {
+    // SAFETY: `fd` is a valid open file descriptor (`BorrowedFd`) and `F_GETFL`
+    // takes no extra arguments.
+    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
     if flags < 0 {
         return Err(SerialError::ConfigurePty {
             step: "inspect serial PTY flags",
             source: io::Error::last_os_error(),
         });
     }
-    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+    // SAFETY: `fd` is a valid open file descriptor (`BorrowedFd`) and `F_SETFL`
+    // takes a single `c_int` flags argument.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return Err(SerialError::ConfigurePty {
             step: "configure serial PTY nonblocking",
             source: io::Error::last_os_error(),
@@ -283,6 +376,8 @@ impl PtyFile {
     }
 }
 
+// SAFETY: `PtyFile`'s `Read` and `Write` implementations only forward to
+// `self.file` and never move out or drop the underlying `File`.
 unsafe impl async_io::IoSafe for PtyFile {}
 
 impl AsFd for PtyFile {
@@ -319,9 +414,9 @@ fn is_unix_socket(device: &str) -> Result<bool, SerialError> {
 }
 
 impl SerialIo {
-    pub(crate) fn into_client(self) -> RpcClient {
-        let (read, write) = self.into_split();
-        helios_inspector_protocol::transport::Client::new(read, write)
+    #[cfg(test)]
+    pub(crate) fn from_parts(read: RpcReader, write: RpcWriter) -> Self {
+        Self { read, write }
     }
 
     pub(crate) fn into_split(self) -> (RpcReader, RpcWriter) {
@@ -339,10 +434,15 @@ impl AsyncSerialPort {
     }
 }
 
+// SAFETY: `AsyncSerialPort`'s `Read` and `Write` implementations only forward
+// to `self.port` and never move out or drop the underlying `TTYPort`.
 unsafe impl async_io::IoSafe for AsyncSerialPort {}
 
 impl AsFd for AsyncSerialPort {
     fn as_fd(&self) -> BorrowedFd<'_> {
+        // SAFETY: `self.port` owns its underlying TTY file descriptor and
+        // closes it only on drop, so the raw descriptor stays open and valid
+        // for the lifetime of `&self`.
         unsafe { BorrowedFd::borrow_raw(self.port.as_raw_fd()) }
     }
 }
@@ -373,6 +473,8 @@ impl AsyncChildStdout {
     }
 }
 
+// SAFETY: `AsyncChildStdout`'s `Read` implementation only forwards to
+// `self.stdout` and never moves out or drops the underlying `ChildStdout`.
 unsafe impl async_io::IoSafe for AsyncChildStdout {}
 
 impl AsFd for AsyncChildStdout {
@@ -397,6 +499,8 @@ impl AsyncChildStdin {
     }
 }
 
+// SAFETY: `AsyncChildStdin`'s `Write` implementation only forwards to
+// `self.stdin` and never moves out or drops the underlying `ChildStdin`.
 unsafe impl async_io::IoSafe for AsyncChildStdin {}
 
 impl AsFd for AsyncChildStdin {
@@ -498,6 +602,8 @@ impl AsyncUnixSocket {
     }
 }
 
+// SAFETY: `AsyncUnixSocket`'s `Read` and `Write` implementations only forward
+// to `self.socket` and never move out or drop the underlying `UnixStream`.
 unsafe impl async_io::IoSafe for AsyncUnixSocket {}
 
 impl AsFd for AsyncUnixSocket {

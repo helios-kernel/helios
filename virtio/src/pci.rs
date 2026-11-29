@@ -27,7 +27,9 @@ use pci_types::{Bar, CommandRegister, ConfigRegionAccess, EndpointHeader, PciAdd
 
 use crate::balloon::VirtioBalloonDevice;
 use crate::block::{QueueAffinity, VirtioBlockDevice, VirtioBlockResource};
-use crate::bus::{DeviceBus, DmaPool};
+use helios_hal::dma::DmaMemory;
+
+use crate::bus::DeviceBus;
 use crate::gpu::{VirtioGpuDevice, report_gpu_online};
 use crate::iommu::VirtioIommuDevice;
 use crate::net::{QueuePairBudget, VirtioNetDevice};
@@ -239,30 +241,43 @@ impl BarWindow {
             offset.is_multiple_of(width),
             "virtio-pci window access at {offset:#x} is not {width}-byte aligned"
         );
+        // SAFETY: `self.base..self.base + self.len` is a valid mapped BAR
+        // window from `PciMmioMapper::map_region`, and the check above ensures
+        // `offset + width <= self.len`.
         unsafe { self.base.as_ptr().add(offset) }
     }
 
     fn read_u8(&self, offset: usize) -> u8 {
+        // SAFETY: `byte_ptr` bounds-checks `offset` within the mapped BAR window.
         unsafe { mmio::read_u8(self.byte_ptr(offset, 1)) }
     }
 
     fn read_u16(&self, offset: usize) -> u16 {
+        // SAFETY: `byte_ptr` bounds- and alignment-checks `offset` within the
+        // mapped BAR window.
         unsafe { mmio::read_u16(self.byte_ptr(offset, 2).cast::<u16>()) }
     }
 
     fn read_u32(&self, offset: usize) -> u32 {
+        // SAFETY: `byte_ptr` bounds- and alignment-checks `offset` within the
+        // mapped BAR window.
         unsafe { mmio::read_u32(self.byte_ptr(offset, 4).cast::<u32>()) }
     }
 
     fn write_u8(&self, offset: usize, value: u8) {
+        // SAFETY: `byte_ptr` bounds-checks `offset` within the mapped BAR window.
         unsafe { mmio::write_u8(self.byte_ptr(offset, 1), value) }
     }
 
     fn write_u16(&self, offset: usize, value: u16) {
+        // SAFETY: `byte_ptr` bounds- and alignment-checks `offset` within the
+        // mapped BAR window.
         unsafe { mmio::write_u16(self.byte_ptr(offset, 2).cast::<u16>(), value) }
     }
 
     fn write_u32(&self, offset: usize, value: u32) {
+        // SAFETY: `byte_ptr` bounds- and alignment-checks `offset` within the
+        // mapped BAR window.
         unsafe { mmio::write_u32(self.byte_ptr(offset, 4).cast::<u32>(), value) }
     }
 
@@ -274,17 +289,21 @@ impl BarWindow {
     }
 }
 
+// SAFETY: `BarWindow` owns a kernel-lifetime MMIO window pointer from
+// `PciMmioMapper::map_region` with no thread-local state.
 unsafe impl Send for BarWindow {}
+// SAFETY: `BarWindow` performs MMIO accesses coordinated by the transport's
+// bring-up and runtime concurrency contract.
 unsafe impl Sync for BarWindow {}
 
 /// Device-side view a virtio driver gets from a PCI function: the
 /// device-specific configuration window plus the DMA pool.
-pub struct VirtioPciBus<P: DmaPool> {
+pub struct VirtioPciBus<P: DmaMemory> {
     device_config: Option<BarWindow>,
     dma: P,
 }
 
-impl<P: DmaPool> VirtioPciBus<P> {
+impl<P: DmaMemory> VirtioPciBus<P> {
     fn config(&self) -> &BarWindow {
         self.device_config.as_ref().unwrap_or_else(|| {
             panic!("virtio-pci function exposes no device configuration capability")
@@ -292,7 +311,7 @@ impl<P: DmaPool> VirtioPciBus<P> {
     }
 }
 
-impl<P: DmaPool> DeviceBus for VirtioPciBus<P> {
+impl<P: DmaMemory> DeviceBus for VirtioPciBus<P> {
     type DmaPool = P;
 
     fn read_u8(&self, offset: usize) -> u8 {
@@ -321,7 +340,7 @@ impl<P: DmaPool> DeviceBus for VirtioPciBus<P> {
 }
 
 /// Modern virtio-PCI transport over one PCI function.
-pub struct VirtioPciTransport<P: DmaPool> {
+pub struct VirtioPciTransport<P: DmaMemory> {
     bus: VirtioPciBus<P>,
     common: BarWindow,
     notify: BarWindow,
@@ -404,7 +423,7 @@ struct VirtioCapabilities {
     shared_memory: ArrayVec<SharedMemoryCapability, MAX_SHARED_MEMORY_REGIONS>,
 }
 
-impl<P: DmaPool> VirtioPciTransport<P> {
+impl<P: DmaMemory> VirtioPciTransport<P> {
     /// Brings up a modern virtio-PCI function.
     ///
     /// `msix_vector` binds the device configuration and every virtqueue
@@ -536,7 +555,7 @@ impl<P: DmaPool> VirtioPciTransport<P> {
     }
 }
 
-impl<P: DmaPool> VirtioTransport for VirtioPciTransport<P> {
+impl<P: DmaMemory> VirtioTransport for VirtioPciTransport<P> {
     type Bus = VirtioPciBus<P>;
 
     fn bus(&self) -> &Self::Bus {
@@ -739,21 +758,36 @@ fn parse_capabilities<A: ConfigRegionAccess>(
         };
         let address = location.address;
         let offset = location.offset;
+        // SAFETY: `address` and `offset` come from a walked vendor capability
+        // in `endpoint.capabilities(access)`, and `CAP_TYPE_WORD` is a
+        // dword-aligned field within `struct virtio_pci_cap`.
         let type_word = unsafe { access.read(address, offset + CAP_TYPE_WORD) };
         let cfg_type = (type_word >> 24) as u8;
+        // SAFETY: `address` and `offset` come from the same vendor capability,
+        // and `CAP_BAR_WORD` is a dword-aligned field within `struct virtio_pci_cap`.
         let bar_word = unsafe { access.read(address, offset + CAP_BAR_WORD) };
         let bar = bar_word as u8;
+        // SAFETY: `address` and `offset` come from the same vendor capability,
+        // and `CAP_OFFSET_WORD` is a dword-aligned field within `struct virtio_pci_cap`.
+        let cap_offset = unsafe { access.read(address, offset + CAP_OFFSET_WORD) };
+        // SAFETY: `address` and `offset` come from the same vendor capability,
+        // and `CAP_LENGTH_WORD` is a dword-aligned field within `struct virtio_pci_cap`.
+        let cap_length = unsafe { access.read(address, offset + CAP_LENGTH_WORD) };
         let region = VirtioCapability {
             bar,
-            offset: unsafe { access.read(address, offset + CAP_OFFSET_WORD) },
-            length: unsafe { access.read(address, offset + CAP_LENGTH_WORD) },
+            offset: cap_offset,
+            length: cap_length,
         };
         match cfg_type {
             VIRTIO_PCI_CAP_COMMON_CFG => capabilities.common = Some(region),
             VIRTIO_PCI_CAP_NOTIFY_CFG => {
                 capabilities.notify = Some(region);
-                capabilities.notify_off_multiplier =
-                    Some(unsafe { access.read(address, offset + CAP_NOTIFY_MULTIPLIER_WORD) });
+                // SAFETY: `cfg_type` is `VIRTIO_PCI_CAP_NOTIFY_CFG`, so this
+                // capability is `struct virtio_pci_notify_cap` and
+                // `CAP_NOTIFY_MULTIPLIER_WORD` is its dword-aligned multiplier field.
+                let multiplier =
+                    unsafe { access.read(address, offset + CAP_NOTIFY_MULTIPLIER_WORD) };
+                capabilities.notify_off_multiplier = Some(multiplier);
             }
             VIRTIO_PCI_CAP_ISR_CFG => capabilities.isr = Some(region),
             VIRTIO_PCI_CAP_DEVICE_CFG => capabilities.device = Some(region),
@@ -761,7 +795,13 @@ fn parse_capabilities<A: ConfigRegionAccess>(
                 // `struct virtio_pci_cap64` puts the high halves where
                 // the notification capability keeps its multiplier, and
                 // the region's own id in the byte after the BAR number.
+                // SAFETY: `cfg_type` is `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`, so
+                // this capability is `struct virtio_pci_cap64` and
+                // `CAP_OFFSET_HIGH_WORD` is its dword-aligned high offset field.
                 let offset_high = unsafe { access.read(address, offset + CAP_OFFSET_HIGH_WORD) };
+                // SAFETY: `cfg_type` is `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`, so
+                // this capability is `struct virtio_pci_cap64` and
+                // `CAP_LENGTH_HIGH_WORD` is its dword-aligned high length field.
                 let length_high = unsafe { access.read(address, offset + CAP_LENGTH_HIGH_WORD) };
                 // A function that publishes more windows than the table
                 // holds keeps the ones it declared first; the driver
@@ -892,7 +932,7 @@ pub fn net_from_pci<A, M, P>(
 where
     A: ConfigRegionAccess,
     M: PciMmioMapper,
-    P: DmaPool,
+    P: DmaMemory,
 {
     let transport = VirtioPciTransport::new(access, address, mapper, dma, msix)?;
     VirtioNetDevice::new(transport, pair_budget)
@@ -909,7 +949,7 @@ pub fn p9_from_pci<A, M, P>(
 where
     A: ConfigRegionAccess,
     M: PciMmioMapper,
-    P: DmaPool,
+    P: DmaMemory,
 {
     let transport = VirtioPciTransport::new(access, address, mapper, dma, msix)?;
     Virtio9pDevice::new(transport)
@@ -928,7 +968,7 @@ pub fn block_from_pci<A, M, P, C, B>(
 where
     A: ConfigRegionAccess,
     M: PciMmioMapper,
-    P: DmaPool,
+    P: DmaMemory,
     C: QueueAffinity,
     B: BlockBuffer,
 {
@@ -951,7 +991,7 @@ pub fn iommu_from_pci<A, M, P>(
 where
     A: ConfigRegionAccess,
     M: PciMmioMapper,
-    P: DmaPool,
+    P: DmaMemory,
 {
     let transport = VirtioPciTransport::new(access, address, mapper, dma, msix)?;
     VirtioIommuDevice::new(transport)
@@ -968,7 +1008,7 @@ pub fn rng_from_pci<A, M, P>(
 where
     A: ConfigRegionAccess,
     M: PciMmioMapper,
-    P: DmaPool,
+    P: DmaMemory,
 {
     let transport = VirtioPciTransport::new(access, address, mapper, dma, msix)?;
     VirtioRngDevice::new(transport)
@@ -985,7 +1025,7 @@ pub fn balloon_from_pci<A, M, P>(
 where
     A: ConfigRegionAccess,
     M: PciMmioMapper,
-    P: DmaPool,
+    P: DmaMemory,
 {
     let transport = VirtioPciTransport::new(access, address, mapper, dma, msix)?;
     VirtioBalloonDevice::new(transport)
@@ -1005,7 +1045,7 @@ pub fn gpu_from_pci<A, M, P>(
 where
     A: ConfigRegionAccess,
     M: PciMmioMapper,
-    P: DmaPool,
+    P: DmaMemory,
 {
     let transport = VirtioPciTransport::new(access, address, mapper, dma, msix)?;
     let device = VirtioGpuDevice::new(transport)?;
@@ -1027,7 +1067,7 @@ pub fn input_from_pci<A, M, P>(
 where
     A: ConfigRegionAccess,
     M: PciMmioMapper,
-    P: DmaPool,
+    P: DmaMemory,
 {
     let transport = VirtioPciTransport::new(access, address, mapper, dma, msix)?;
     let device = crate::input::VirtioInputDevice::new(transport)?;
@@ -1049,7 +1089,7 @@ pub fn snd_from_pci<A, M, P>(
 where
     A: ConfigRegionAccess,
     M: PciMmioMapper,
-    P: DmaPool,
+    P: DmaMemory,
 {
     let transport = VirtioPciTransport::new(access, address, mapper, dma, msix)?;
     let device = crate::snd::VirtioSndDevice::new(transport)?;
@@ -1068,10 +1108,301 @@ pub fn vsock_from_pci<A, M, P>(
 where
     A: ConfigRegionAccess,
     M: PciMmioMapper,
-    P: DmaPool,
+    P: DmaMemory,
 {
     let transport = VirtioPciTransport::new(access, address, mapper, dma, msix)?;
     crate::vsock::VirtioVsockDevice::new(transport)
+}
+
+/// Static transport dispatch over either VirtIO MMIO or VirtIO PCI.
+///
+/// Backends that drive both MMIO virtio devices (default non-IOMMU boots)
+/// and PCI virtio devices (boots behind `virtio-iommu-pci`) select a single
+/// concrete transport type without dynamic dispatch.
+pub enum VirtioBusTransport<P: DmaMemory> {
+    Mmio(crate::transport::VirtioMmioTransport<crate::bus::MmioBus<P>>),
+    Pci(alloc::boxed::Box<VirtioPciTransport<P>>),
+}
+
+impl<P: DmaMemory> VirtioBusTransport<P> {
+    /// Builds an MMIO transport over a permanently mapped register block.
+    ///
+    /// # Safety
+    ///
+    /// `header..header + mmio_size` must refer to a valid, permanently mapped
+    /// VirtIO MMIO register block, and no other code may violate the
+    /// transport's register access invariants while the returned transport is
+    /// alive.
+    pub unsafe fn mmio(header: NonNull<u8>, mmio_size: usize, dma: P) -> IoResult<Self> {
+        // SAFETY: the caller guarantees `header..header + mmio_size` is a
+        // valid, permanently mapped VirtIO MMIO register block.
+        let bus = unsafe { crate::bus::MmioBus::new(header, mmio_size, dma) }?;
+        let transport = crate::transport::VirtioMmioTransport::new(bus)?;
+        Ok(Self::Mmio(transport))
+    }
+
+    /// Builds a modern VirtIO PCI transport for `address`.
+    pub fn pci<A, M>(
+        access: &A,
+        address: PciAddress,
+        mapper: &M,
+        dma: P,
+        msix: Option<MsixBinding>,
+    ) -> IoResult<Self>
+    where
+        A: ConfigRegionAccess,
+        M: PciMmioMapper,
+    {
+        Ok(Self::Pci(alloc::boxed::Box::new(VirtioPciTransport::new(
+            access, address, mapper, dma, msix,
+        )?)))
+    }
+
+    /// Human-readable transport label (`"mmio"` or `"pci"`).
+    pub const fn transport_name(&self) -> &'static str {
+        match self {
+            Self::Mmio(_) => "mmio",
+            Self::Pci(_) => "pci",
+        }
+    }
+}
+
+impl<P: DmaMemory> DeviceBus for VirtioBusTransport<P> {
+    type DmaPool = P;
+
+    fn read_u8(&self, offset: usize) -> u8 {
+        match self {
+            Self::Mmio(transport) => transport.bus().read_u8(offset),
+            Self::Pci(transport) => transport.bus().read_u8(offset),
+        }
+    }
+
+    fn read_u16(&self, offset: usize) -> u16 {
+        match self {
+            Self::Mmio(transport) => transport.bus().read_u16(offset),
+            Self::Pci(transport) => transport.bus().read_u16(offset),
+        }
+    }
+
+    fn read_u32(&self, offset: usize) -> u32 {
+        match self {
+            Self::Mmio(transport) => transport.bus().read_u32(offset),
+            Self::Pci(transport) => transport.bus().read_u32(offset),
+        }
+    }
+
+    fn write_u8(&self, offset: usize, value: u8) {
+        match self {
+            Self::Mmio(transport) => transport.bus().write_u8(offset, value),
+            Self::Pci(transport) => transport.bus().write_u8(offset, value),
+        }
+    }
+
+    fn write_u32(&self, offset: usize, value: u32) {
+        match self {
+            Self::Mmio(transport) => transport.bus().write_u32(offset, value),
+            Self::Pci(transport) => transport.bus().write_u32(offset, value),
+        }
+    }
+
+    fn dma(&self) -> &Self::DmaPool {
+        match self {
+            Self::Mmio(transport) => transport.bus().dma(),
+            Self::Pci(transport) => transport.bus().dma(),
+        }
+    }
+}
+
+impl<P: DmaMemory> VirtioTransport for VirtioBusTransport<P> {
+    type Bus = Self;
+
+    fn bus(&self) -> &Self::Bus {
+        self
+    }
+
+    fn device_type(&self) -> DeviceType {
+        match self {
+            Self::Mmio(transport) => transport.device_type(),
+            Self::Pci(transport) => transport.device_type(),
+        }
+    }
+
+    fn reset(&self) {
+        match self {
+            Self::Mmio(transport) => transport.reset(),
+            Self::Pci(transport) => transport.reset(),
+        }
+    }
+
+    fn status(&self) -> DeviceStatus {
+        match self {
+            Self::Mmio(transport) => transport.status(),
+            Self::Pci(transport) => transport.status(),
+        }
+    }
+
+    fn set_status(&self, status: DeviceStatus) {
+        match self {
+            Self::Mmio(transport) => transport.set_status(status),
+            Self::Pci(transport) => transport.set_status(status),
+        }
+    }
+
+    fn device_features(&self) -> u64 {
+        match self {
+            Self::Mmio(transport) => transport.device_features(),
+            Self::Pci(transport) => transport.device_features(),
+        }
+    }
+
+    fn set_driver_features(&self, features: u64) {
+        match self {
+            Self::Mmio(transport) => transport.set_driver_features(features),
+            Self::Pci(transport) => transport.set_driver_features(features),
+        }
+    }
+
+    fn queue_max_size(&self, index: u16) -> u16 {
+        match self {
+            Self::Mmio(transport) => transport.queue_max_size(index),
+            Self::Pci(transport) => transport.queue_max_size(index),
+        }
+    }
+
+    fn presented_queue_count(&self) -> Option<u16> {
+        match self {
+            Self::Mmio(transport) => transport.presented_queue_count(),
+            Self::Pci(transport) => transport.presented_queue_count(),
+        }
+    }
+
+    fn set_queue(
+        &self,
+        index: u16,
+        size: u16,
+        descriptor_area: u64,
+        driver_area: u64,
+        device_area: u64,
+    ) {
+        match self {
+            Self::Mmio(transport) => {
+                transport.set_queue(index, size, descriptor_area, driver_area, device_area);
+            }
+            Self::Pci(transport) => {
+                transport.set_queue(index, size, descriptor_area, driver_area, device_area);
+            }
+        }
+    }
+
+    fn notify_queue(&self, index: u16) {
+        match self {
+            Self::Mmio(transport) => transport.notify_queue(index),
+            Self::Pci(transport) => transport.notify_queue(index),
+        }
+    }
+
+    fn notify_queue_with_data(&self, index: u16, data: u32) {
+        match self {
+            Self::Mmio(transport) => transport.notify_queue_with_data(index, data),
+            Self::Pci(transport) => transport.notify_queue_with_data(index, data),
+        }
+    }
+
+    fn supports_queue_reset(&self) -> bool {
+        match self {
+            Self::Mmio(transport) => transport.supports_queue_reset(),
+            Self::Pci(transport) => transport.supports_queue_reset(),
+        }
+    }
+
+    fn reset_queue(&self, index: u16) -> IoResult<()> {
+        match self {
+            Self::Mmio(transport) => transport.reset_queue(index),
+            Self::Pci(transport) => transport.reset_queue(index),
+        }
+    }
+
+    fn ack_interrupt(&self) -> InterruptStatus {
+        match self {
+            Self::Mmio(transport) => transport.ack_interrupt(),
+            Self::Pci(transport) => transport.ack_interrupt(),
+        }
+    }
+
+    fn read_config_u16(&self, offset: usize) -> u16 {
+        match self {
+            Self::Mmio(transport) => transport.read_config_u16(offset),
+            Self::Pci(transport) => transport.read_config_u16(offset),
+        }
+    }
+
+    fn read_config_u32(&self, offset: usize) -> u32 {
+        match self {
+            Self::Mmio(transport) => transport.read_config_u32(offset),
+            Self::Pci(transport) => transport.read_config_u32(offset),
+        }
+    }
+
+    fn write_config_u32(&self, offset: usize, value: u32) {
+        match self {
+            Self::Mmio(transport) => transport.write_config_u32(offset, value),
+            Self::Pci(transport) => transport.write_config_u32(offset, value),
+        }
+    }
+
+    fn write_config_u8(&self, offset: usize, value: u8) {
+        match self {
+            Self::Mmio(transport) => transport.write_config_u8(offset, value),
+            Self::Pci(transport) => transport.write_config_u8(offset, value),
+        }
+    }
+
+    fn read_config_u8(&self, offset: usize) -> u8 {
+        match self {
+            Self::Mmio(transport) => transport.read_config_u8(offset),
+            Self::Pci(transport) => transport.read_config_u8(offset),
+        }
+    }
+
+    fn shared_memory_region(&self, id: u8) -> Option<PhysicalRange> {
+        match self {
+            Self::Mmio(transport) => transport.shared_memory_region(id),
+            Self::Pci(transport) => transport.shared_memory_region(id),
+        }
+    }
+}
+
+/// Builds a virtio-gpu driver on top of a [`VirtioBusTransport`] and logs its
+/// display topology.
+pub fn gpu_from_bus_transport<P: DmaMemory>(
+    transport: VirtioBusTransport<P>,
+) -> IoResult<VirtioGpuDevice<VirtioBusTransport<P>>> {
+    let label = transport.transport_name();
+    let device = VirtioGpuDevice::new(transport)?;
+    report_gpu_online(&device, label)?;
+    Ok(device)
+}
+
+/// Builds a virtio-input driver on top of a [`VirtioBusTransport`] and logs its
+/// identity.
+pub fn input_from_bus_transport<P: DmaMemory>(
+    transport: VirtioBusTransport<P>,
+) -> IoResult<crate::input::VirtioInputDevice<VirtioBusTransport<P>>> {
+    let label = transport.transport_name();
+    let device = crate::input::VirtioInputDevice::new(transport)?;
+    crate::input::report_input_online(&device, label);
+    Ok(device)
+}
+
+/// Builds a virtio-snd driver on top of a [`VirtioBusTransport`] and logs its
+/// PCM capabilities.
+pub fn snd_from_bus_transport<P: DmaMemory>(
+    transport: VirtioBusTransport<P>,
+) -> IoResult<crate::snd::VirtioSndDevice<VirtioBusTransport<P>>> {
+    let label = transport.transport_name();
+    let device = crate::snd::VirtioSndDevice::new(transport)?;
+    crate::snd::report_snd_online(&device, label);
+    Ok(device)
 }
 
 #[cfg(test)]

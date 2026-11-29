@@ -32,24 +32,28 @@ pub use fs_path::{
     resolve_absolute_path, resolve_child_path, resolve_guest_path, strip_directory_prefix,
 };
 pub use provider::{
-    ProviderAlreadyInstalled, ProviderError, ProviderReceiver, ProviderSender, ProviderSlot,
-    provider_channel,
+    PerProcessorProvider, ProviderAlreadyInstalled, ProviderError, ProviderReceiver,
+    ProviderSender, ProviderSlot, provider_channel,
 };
 pub use resources::{
     ComponentRawMutex, ComponentRawMutexGuard, ComponentRawRwLock, ComponentRawRwLockReadGuard,
-    ComponentRawRwLockWriteGuard, ComponentSerialPort, ComponentTcpBackend, ComponentTcpStream,
-    ComponentUdpBackend, ComponentUdpSocket,
+    ComponentRawRwLockWriteGuard, ComponentSamplingSession, ComponentSerialPort,
+    ComponentSnapshotHold, ComponentTcpBackend, ComponentTcpListener, ComponentTcpStream,
+    ComponentTcpStreamHandle, ComponentUdpBackend, ComponentUdpSocket, DefaultLinuxCredentials,
+    DefaultLinuxImage, InheritedSocket, InheritedSockets,
 };
 pub use retire::{
-    RetiredNetworkHandle, SocketRetirementQueue, SocketRetirementSender, StoreSocketRetirement,
-    retire_queued_handles,
+    RetiredNetworkHandle, SnapshotRetirementSender, SocketRetirementQueue, SocketRetirementSender,
+    StoreSocketRetirement, retire_queued_handles,
 };
 pub use runtime::{
-    COMPONENT_ASYNC_STACK_SIZE, ComponentOutputMode, ComponentOutputRoute, ComponentOutputSink,
-    ComponentOutputStreamKind, ComponentRuntimeState, ComponentStoreData, DeadlinePollable,
-    InstanceKilled, LocalOutputSink, MAX_CONCURRENT_INSTANCES, MAX_CORE_INSTANCES_PER_COMPONENT,
+    COMPONENT_ASYNC_STACK_SIZE, ComponentInputRoute, ComponentOutputMode, ComponentOutputRoute,
+    ComponentOutputSink, ComponentOutputStreamKind, ComponentRuntimeState, ComponentStoreData,
+    FIBER_STACK_COMMIT_STEP, FIBER_STACK_ENTRY_RESERVE, FIBER_STACK_HOST_RESERVE, InstanceKilled,
+    LocalOutputSink, MAX_CONCURRENT_INSTANCES, MAX_CORE_INSTANCES_PER_COMPONENT,
     MAX_MEMORIES_PER_COMPONENT, MAX_POOLED_ADDRESS_SPACE, MAX_POOLED_USER_MEMORY,
-    MAX_TABLES_PER_COMPONENT, store_kernel_heap_bytes, wait_until_runtime_deadline,
+    MAX_TABLES_PER_COMPONENT, StoreFilesystem, TABLES_PER_INSTANCE, store_kernel_heap_bytes,
+    wait_until_runtime_deadline,
 };
 pub use runtime_backend::{
     CompiledComponent, ComponentExecContext, ComponentExecutor, ComponentExitStatus,

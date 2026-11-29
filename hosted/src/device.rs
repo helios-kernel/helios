@@ -22,15 +22,16 @@
 //! would have been told; there is no controller, so nothing races.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use helios_hal::device::{DeviceRegion, DeviceRegionAttributes, DmaCapability, DmaPlacement};
 use helios_hal::iommu::{DmaTranslation, PhysicalRange};
 use helios_hal::pmm::PhysFrame;
 use helios_hal::vmm::{AddressSpace, AddressSpaceError, PageFlags, VirtAddr, VirtRange};
 use helios_kernel::{
-    DeviceGrant, DeviceInterruptHooks, DeviceName, DeviceVmHooks, DmaBudget, GrantError,
-    GrantInterrupt, install_device_interrupt_hooks, install_device_vm_hooks,
+    DeviceDmaHooks, DeviceGrant, DeviceInterruptHooks, DeviceName, DeviceVmHooks, DmaBudget,
+    DmaBuffer, GrantError, GrantInterrupt, install_device_dma_hooks,
+    install_device_interrupt_hooks, install_device_vm_hooks,
 };
 
 use crate::vmm::{HostedAddressSpace, host_mapping_granule, shared_backing_file};
@@ -130,10 +131,16 @@ impl HostedDeviceMemory {
 
     /// The backend's own view of the registers, for a test that wants to
     /// prove an owner's write reached the device.
-    fn as_slice(&self) -> &[u8] {
-        // SAFETY: the mapping is live for the life of the process and
-        // covers exactly `bytes`.
-        unsafe { std::slice::from_raw_parts(self.base as *const u8, self.bytes) }
+    ///
+    /// Exposed as `[AtomicU8]` rather than `[u8]` because the same shared
+    /// file pages can be concurrently mutated through an owner's aliased
+    /// mapping.
+    fn as_slice(&self) -> &[AtomicU8] {
+        // SAFETY: the mapping is live for the life of the process, covers
+        // `bytes` initialised bytes, and `AtomicU8` has alignment 1 with
+        // interior mutability so concurrent writes through an aliased shared
+        // mapping do not violate shared-reference immutability.
+        unsafe { std::slice::from_raw_parts(self.base as *const AtomicU8, self.bytes) }
     }
 }
 
@@ -145,6 +152,7 @@ struct HostedDevicePlatform {
     memory: HostedDeviceMemory,
     masked: AtomicU64,
     unmasked: AtomicU64,
+    quiesced: AtomicU64,
 }
 
 static PLATFORM: OnceLock<HostedDevicePlatform> = OnceLock::new();
@@ -155,6 +163,7 @@ fn platform() -> &'static HostedDevicePlatform {
         memory: HostedDeviceMemory::new(register_bytes()),
         masked: AtomicU64::new(0),
         unmasked: AtomicU64::new(0),
+        quiesced: AtomicU64::new(0),
     })
 }
 
@@ -173,7 +182,7 @@ pub fn device_address_space() -> &'static HostedAddressSpace {
 }
 
 /// The backend's own view of the device's registers.
-pub fn device_registers() -> &'static [u8] {
+pub fn device_registers() -> &'static [AtomicU8] {
     platform().memory.as_slice()
 }
 
@@ -249,7 +258,24 @@ static VM_HOOKS: DeviceVmHooks = DeviceVmHooks {
     kernel_alias,
 };
 
+/// How many times a reclaimed lease asked the platform to quiesce DMA
+/// on the hosted device.
+#[cfg(test)]
+pub fn dma_quiesce_count() -> u64 {
+    platform().quiesced.load(Ordering::Relaxed)
+}
+
+fn quiesce_dma(_grant: &DeviceGrant, _buffers: &[DmaBuffer]) -> bool {
+    platform().quiesced.fetch_add(1, Ordering::Relaxed);
+    // The hosted device has no hardware bus master issuing asynchronous
+    // DMA into pinned runs, so reclaim can release its buffers at once.
+    true
+}
+
 static INTERRUPT_HOOKS: DeviceInterruptHooks = DeviceInterruptHooks { mask, unmask };
+static DMA_HOOKS: DeviceDmaHooks = DeviceDmaHooks {
+    quiesce: quiesce_dma,
+};
 
 /// Install the hosted machine's device surface and build the one grant
 /// it publishes.
@@ -261,6 +287,7 @@ static INTERRUPT_HOOKS: DeviceInterruptHooks = DeviceInterruptHooks { mask, unma
 pub fn hosted_device_grants() -> Result<[DeviceGrant; 1], GrantError> {
     install_device_vm_hooks(&VM_HOOKS);
     install_device_interrupt_hooks(&INTERRUPT_HOOKS);
+    install_device_dma_hooks(&DMA_HOOKS);
     let platform = platform();
     let grant = DeviceGrant::new(
         DeviceName::new(HOSTED_DEVICE_NAME)?,

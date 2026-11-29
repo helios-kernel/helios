@@ -6,11 +6,21 @@ use std::time::Duration;
 
 use futures_io::AsyncRead;
 use futures_lite::io::{AsyncReadExt, Cursor};
-use helios_inspector_protocol::RpcError;
-use helios_inspector_protocol::system::stats;
+use helios_inspector_protocol::auth::{AuthError, ClientIdentity, TransportKind, client_handshake};
+use helios_wit_rpc::RpcError;
+use helios_wit_rpc::inspector::helios::system::inspect;
 
 use crate::runtime;
 use crate::serial::{RpcClient, RpcReader, SerialIo};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BootExpectation {
+    /// Normal cold boot: wait for `[KDBG run:begin]`.
+    ColdBoot,
+    /// Hibernate resume: require `"resumed from hibernate image"` and
+    /// `[KDBG resume:ok]`, failing immediately if `[KDBG run:begin]` appears.
+    Resume,
+}
 
 /// Why the inspector never saw the guest reach `wasi:cli/run`.
 ///
@@ -20,30 +30,44 @@ use crate::serial::{RpcClient, RpcReader, SerialIo};
 /// probe that runs once the link is up.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum BootError {
-    #[error("timed out waiting for the embedded debugger cold-start markers")]
+    #[error("failed to start the RPC connection driver: {source}")]
+    Driver {
+        #[from]
+        source: io::Error,
+    },
+    #[error("inspector authentication handshake failed: {source}")]
+    Auth {
+        #[from]
+        source: AuthError,
+    },
+    #[error("timed out waiting for the inspector cold-start markers")]
     MarkersTimedOut,
     #[error("failed to read kernel boot markers from the debug serial link: {source}")]
     ReadMarkers {
         #[source]
         source: io::Error,
     },
-    #[error("debug serial link closed before the embedded debugger entered wasi:cli/run")]
+    #[error("debug serial link closed before the inspector entered wasi:cli/run")]
     LinkClosedBeforeRun,
-    #[error("kernel panicked before the embedded debugger entered wasi:cli/run: {report}{trailer}")]
+    #[error("guest cold-booted ([KDBG run:begin]) instead of resuming from the hibernate image")]
+    ColdBootedInsteadOfResuming,
+    #[error("guest emitted [KDBG resume:ok] without logging \"resumed from hibernate image\"")]
+    MissingResumeLog,
+    #[error("kernel panicked before the inspector entered wasi:cli/run: {report}{trailer}")]
     GuestPanicked { report: String, trailer: String },
     #[error("debug serial preamble contained non-utf8 bytes: {source}")]
     PreambleNotUtf8 {
         #[source]
         source: core::str::Utf8Error,
     },
-    #[error("a debugger stage marker shared its serial line with other output: {line:?}")]
+    #[error("an inspector stage marker shared its serial line with other output: {line:?}")]
     MarkerSharesLine { line: String },
-    #[error("multiple debugger stage markers appeared on one serial line: {line:?}")]
+    #[error("multiple inspector stage markers appeared on one serial line: {line:?}")]
     MultipleMarkersOnLine { line: String },
-    #[error("timed out waiting for remote stats readiness probe")]
+    #[error("timed out waiting for remote inspect readiness probe")]
     ReadinessProbeTimedOut,
     #[error(
-        "failed to fetch initial remote stats snapshot while waiting for debugger readiness: \
+        "failed to fetch initial remote inspect snapshot while waiting for inspector readiness: \
          {source}"
     )]
     ReadinessProbeFailed {
@@ -56,6 +80,8 @@ const BOOT_SYNC_TIMEOUT: Duration = Duration::from_secs(900);
 const READY_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const PANIC_TRAILER_QUIET_PERIOD: Duration = Duration::from_secs(2);
 const DEBUGGER_RUN_STAGE: &str = "run:begin";
+const DEBUGGER_RESUME_STAGE: &str = "resume:ok";
+const RESUMED_LOG_SUBSTRING: &str = "resumed from hibernate image";
 /// Bytes one serial line may gather before it is rendered anyway.
 ///
 /// A guest that stops emitting newlines — a corrupted stream, a binary
@@ -86,10 +112,28 @@ fn boot_sync_timeout() -> Duration {
         .unwrap_or(BOOT_SYNC_TIMEOUT)
 }
 
-pub(crate) async fn connect_after_boot(io: SerialIo) -> Result<RpcClient, BootError> {
-    let (read, write) = io.into_split();
-    let read = wait_for_boot(read).await?;
-    let mut client = helios_inspector_protocol::transport::Client::new(read, write);
+pub(crate) async fn connect_after_boot_with_expectation(
+    io: SerialIo,
+    identity: Option<&ClientIdentity>,
+    expectation: BootExpectation,
+) -> Result<RpcClient, BootError> {
+    let (read, mut write) = io.into_split();
+    let mut read = wait_for_boot_with_expectation(read, expectation).await?;
+    let mut server_public_key = None;
+    if let Some(identity) = identity {
+        let (hello, _, _) = client_handshake(
+            &mut read,
+            &mut write,
+            TransportKind::Serial,
+            identity,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        server_public_key = Some(hello.machine_public_key);
+    }
+    let mut client = RpcClient::new(read, write)?.with_server_public_key(server_public_key);
     wait_until_ready(&mut client).await?;
     Ok(client)
 }
@@ -109,12 +153,20 @@ pub(crate) async fn connect_after_boot(io: SerialIo) -> Result<RpcClient, BootEr
 /// happened to be read with it. Nothing is drained: a reader that waited
 /// for the line to go quiet would throw away every line a guest printing
 /// steadily through the handover produced (#343).
+#[cfg(test)]
 pub(crate) async fn wait_for_boot(read: RpcReader) -> Result<RpcReader, BootError> {
+    wait_for_boot_with_expectation(read, BootExpectation::ColdBoot).await
+}
+
+pub(crate) async fn wait_for_boot_with_expectation(
+    read: RpcReader,
+    expectation: BootExpectation,
+) -> Result<RpcReader, BootError> {
     let echo = ConsoleEcho::new();
     let mut lines = SerialLines::new(read);
     runtime::timeout(
         boot_sync_timeout(),
-        wait_for_debugger_stage(&mut lines, &echo),
+        wait_for_debugger_stage(&mut lines, &echo, expectation),
     )
     .await
     .ok_or(BootError::MarkersTimedOut)??;
@@ -152,10 +204,19 @@ pub(crate) fn echo_serial_console(read: RpcReader) {
 }
 
 pub(crate) async fn wait_until_ready(client: &mut RpcClient) -> Result<(), BootError> {
-    runtime::timeout(READY_PROBE_TIMEOUT, stats::snapshot(client))
-        .await
-        .ok_or(BootError::ReadinessProbeTimedOut)?
-        .map_err(|source| BootError::ReadinessProbeFailed { source })?;
+    let inspect_client = inspect::RpcClient::new(client.peer());
+    let _ = runtime::timeout(
+        READY_PROBE_TIMEOUT,
+        inspect_client.snapshot(
+            inspect::Query {
+                prefixes: vec!["/kernel/clock".to_owned()],
+            },
+            16,
+        ),
+    )
+    .await
+    .ok_or(BootError::ReadinessProbeTimedOut)?
+    .map_err(|source| BootError::ReadinessProbeFailed { source })?;
     Ok(())
 }
 
@@ -261,7 +322,9 @@ impl<R: AsyncRead + Unpin> SerialLines<R> {
 async fn wait_for_debugger_stage(
     lines: &mut SerialLines<RpcReader>,
     echo: &ConsoleEcho,
+    expectation: BootExpectation,
 ) -> Result<(), BootError> {
+    let mut saw_resumed_log = false;
     loop {
         let framed = lines
             .advance()
@@ -272,12 +335,29 @@ async fn wait_for_debugger_stage(
         }
 
         if let Some(stage) = parse_stage_marker(lines.line())? {
-            let run_begin = stage == DEBUGGER_RUN_STAGE;
             echo.stage(stage);
-            if run_begin {
-                return Ok(());
+            match expectation {
+                BootExpectation::ColdBoot => {
+                    if stage == DEBUGGER_RUN_STAGE {
+                        return Ok(());
+                    }
+                }
+                BootExpectation::Resume => {
+                    if stage == DEBUGGER_RUN_STAGE {
+                        return Err(BootError::ColdBootedInsteadOfResuming);
+                    }
+                    if stage == DEBUGGER_RESUME_STAGE {
+                        if !saw_resumed_log {
+                            return Err(BootError::MissingResumeLog);
+                        }
+                        return Ok(());
+                    }
+                }
             }
         } else if let Some(text) = printable_guest_line(lines.line()) {
+            if text.contains(RESUMED_LOG_SUBSTRING) {
+                saw_resumed_log = true;
+            }
             echo.guest_line(&text);
             if text.contains("panicked at") {
                 let trailer = collect_panic_trailer(lines).await;
@@ -389,6 +469,7 @@ fn stage_detail(stage: &str) -> &str {
         "instantiate:begin" => "instantiating component",
         "instantiate:ok" => "entering wasi:cli/run",
         "run:begin" => "embedded debugger is accepting RPC",
+        "resume:ok" => "resumed from hibernate image and accepting RPC",
         "run:ok" => "embedded debugger exited",
         "done" => "embedded debugger shut down",
         other => other,
@@ -633,7 +714,7 @@ mod tests {
 
     #[test]
     fn what_was_read_with_the_marker_is_handed_on_unread() {
-        let tail = b"compositor:device name=QEMU Virtio Tablet\ncompositor:shell path=/bin/dash\n";
+        let tail = b"compositor:device name=QEMU Virtio Tablet\ncompositor:shell path=/bin/nu\n";
         let mut stream = b"[KDBG run:begin]\n".to_vec();
         stream.extend_from_slice(tail);
         let transport = ChunkedTransport::new(&stream, &[stream.len()], 0);
@@ -675,5 +756,146 @@ mod tests {
             assert!(!lines.advance().await.expect("reaching end of stream"));
             assert_eq!(lines.line(), b"panicked at");
         });
+    }
+
+    #[test]
+    fn resume_expectation_succeeds_after_resume_log_and_marker() {
+        let log = b"INFO helios_kernel::hibernate::storage: resumed from hibernate image generation=2\n[KDBG resume:ok]\n";
+        let reader: RpcReader = Box::new(ChunkedTransport::new(log, &[7, 13], 0));
+        runtime::block_on(wait_for_boot_with_expectation(
+            reader,
+            BootExpectation::Resume,
+        ))
+        .expect("resume log followed by [KDBG resume:ok] should satisfy Resume expectation");
+    }
+
+    #[test]
+    fn resume_expectation_fails_immediately_on_cold_boot_marker() {
+        let reader: RpcReader = Box::new(ChunkedTransport::new(BOOT_LOG.as_bytes(), &[11], 0));
+        let err = runtime::block_on(wait_for_boot_with_expectation(
+            reader,
+            BootExpectation::Resume,
+        ))
+        .err()
+        .expect("cold boot must fail Resume expectation");
+        assert!(
+            matches!(err, BootError::ColdBootedInsteadOfResuming),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn resume_expectation_requires_resumed_log_line() {
+        let log = b"[KDBG resume:ok]\n";
+        let reader: RpcReader = Box::new(ChunkedTransport::new(log, &[8], 0));
+        let err = runtime::block_on(wait_for_boot_with_expectation(
+            reader,
+            BootExpectation::Resume,
+        ))
+        .err()
+        .expect("missing resume log line must fail Resume expectation");
+        assert!(
+            matches!(err, BootError::MissingResumeLog),
+            "unexpected error: {err}"
+        );
+    }
+
+    struct ReadyInspectDispatcher;
+
+    impl helios_wit_rpc::Dispatcher for ReadyInspectDispatcher {
+        type Resource = core::convert::Infallible;
+
+        fn supports(&self, instance: &str, func: &str) -> bool {
+            instance.contains("helios:system/inspect") && func == "snapshot"
+        }
+
+        async fn dispatch<'a>(
+            &'a self,
+            ctx: helios_wit_rpc::ServerInvocation<'a, Self::Resource>,
+            _instance: &'a str,
+            _func: &'a str,
+        ) -> Result<(), helios_wit_rpc::WireError> {
+            let (_query, _limit): (inspect::Query, u32) = ctx.decode_request().await?;
+            ctx.encode_response(Ok::<
+                inspect::SnapshotResult,
+                helios_wit_rpc::inspector::helios::system::filters::FilterError,
+            >(inspect::SnapshotResult {
+                timestamp: 1,
+                truncated: false,
+                publications: Vec::new(),
+                entries: Vec::new(),
+            }))
+            .await
+        }
+    }
+
+    #[test]
+    fn connect_after_boot_retains_authenticated_server_machine_public_key() {
+        use async_io::Async;
+        use futures_lite::io::AsyncWriteExt as _;
+        use helios_inspector_protocol::auth::{
+            AuthPolicy, MACHINE_IDENTITY_HANDSHAKE_DOMAIN, SessionGrants, server_handshake,
+            sign_machine_identity_seed,
+        };
+        use std::os::unix::net::UnixStream;
+
+        let (host_sock, guest_sock) = UnixStream::pair().expect("socket pair");
+        let identity = ClientIdentity::from_static_seed([0x11; 32]);
+        let policy = AuthPolicy::single_static_key("dev", identity.public_key());
+        let machine_seed = [0x42; 32];
+        let expected_machine_pk = ClientIdentity::from_static_seed(machine_seed).public_key();
+
+        let server = std::thread::spawn(move || {
+            runtime::block_on(async move {
+                let mut guest_read =
+                    Async::new(guest_sock.try_clone().expect("clone guest read")).expect("read");
+                let mut guest_write = Async::new(guest_sock).expect("write");
+                guest_write
+                    .write_all(b"[KDBG boot]\n[KDBG run:begin]\n")
+                    .await
+                    .expect("write stage markers");
+                guest_write.flush().await.expect("flush stage markers");
+
+                server_handshake(
+                    &mut guest_read,
+                    &mut guest_write,
+                    TransportKind::Serial,
+                    &policy,
+                    &SessionGrants::full_worker_ceiling(),
+                    expected_machine_pk,
+                    1_700_000_000,
+                    1,
+                    None,
+                    None,
+                    |challenge| {
+                        Ok(sign_machine_identity_seed(
+                            &machine_seed,
+                            MACHINE_IDENTITY_HANDSHAKE_DOMAIN,
+                            challenge,
+                        ))
+                    },
+                )
+                .await
+                .expect("server handshake");
+
+                let endpoint =
+                    helios_wit_rpc::Endpoint::new(guest_read, guest_write, ReadyInspectDispatcher);
+                let _ = endpoint.drive().await;
+            });
+        });
+
+        let io = SerialIo::from_parts(
+            Box::new(Async::new(host_sock.try_clone().expect("clone host read")).expect("read")),
+            Box::new(Async::new(host_sock).expect("write")),
+        );
+        let client = runtime::block_on(connect_after_boot_with_expectation(
+            io,
+            Some(&identity),
+            BootExpectation::ColdBoot,
+        ))
+        .expect("connect_after_boot must succeed");
+        assert_eq!(client.server_public_key(), Some(expected_machine_pk));
+        drop(client);
+        server.join().expect("server thread");
     }
 }
