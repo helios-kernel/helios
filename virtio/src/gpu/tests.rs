@@ -593,7 +593,9 @@ fn the_cursor_image_goes_up_the_control_queue_and_the_placement_up_the_cursor_qu
 }
 
 /// Pointer motion is one command on the cursor queue and touches no
-/// pixels at all: that is the whole point of a cursor plane.
+/// pixels at all: that is the whole point of a cursor plane. Before any
+/// cursor image is set, `MOVE_CURSOR` carries resource zero and hotspot
+/// `(0, 0)`.
 #[test]
 fn moving_the_pointer_costs_one_cursor_command_and_no_frame_traffic() {
     let device = device();
@@ -604,6 +606,13 @@ fn moving_the_pointer_costs_one_cursor_command_and_no_frame_traffic() {
     assert_eq!(command_of(&request), CMD_MOVE_CURSOR);
     assert_eq!(word_at(&request, CTRL_HEADER_BYTES + 4), 12);
     assert_eq!(word_at(&request, CTRL_HEADER_BYTES + 8), 34);
+    assert_eq!(
+        word_at(&request, CTRL_HEADER_BYTES + 16),
+        0,
+        "no cursor image has been set on this scanout"
+    );
+    assert_eq!(word_at(&request, CTRL_HEADER_BYTES + 20), 0, "hotspot x");
+    assert_eq!(word_at(&request, CTRL_HEADER_BYTES + 24), 0, "hotspot y");
     answer_cursor(&device, token);
     assert_eq!(block_on(poll_once(moved.as_mut())), Some(Ok(())));
 
@@ -616,6 +625,130 @@ fn moving_the_pointer_costs_one_cursor_command_and_no_frame_traffic() {
             > 0,
         "no control chain was published for a pointer move"
     );
+}
+
+/// QEMU's `update_cursor()` passes `cursor->resource_id` as the frontend
+/// visibility flag on `CMD_MOVE_CURSOR` as well as `CMD_UPDATE_CURSOR`, so
+/// every move after `set_cursor` must preserve the active cursor's resource
+/// id and hotspot.
+#[test]
+fn moving_the_pointer_preserves_the_active_cursor_resource_and_hotspot() {
+    let device = device();
+    let cursor = create_framebuffer(&device, CursorImage::MODE);
+    let image = CursorImage {
+        framebuffer: cursor,
+        hotspot: Point::new(3, 5),
+    };
+    let mut set = pin!(device.set_cursor(ScanoutId::new(0), Point::new(400, 300), image));
+    let token = pending_control(&device, set.as_mut());
+    answer_control(&device, token, &header_response(RESP_OK_NODATA));
+    let token = pending_cursor(&device, set.as_mut());
+    answer_cursor(&device, token);
+    assert_eq!(block_on(poll_once(set.as_mut())), Some(Ok(())));
+
+    for position in [Point::new(12, 34), Point::new(56, 78)] {
+        let mut moved = pin!(device.move_cursor(ScanoutId::new(0), position));
+        let token = pending_cursor(&device, moved.as_mut());
+        let request = cursor_request(&device, token);
+        assert_eq!(command_of(&request), CMD_MOVE_CURSOR);
+        assert_eq!(word_at(&request, CTRL_HEADER_BYTES), 0, "scanout id");
+        assert_eq!(word_at(&request, CTRL_HEADER_BYTES + 4), position.x);
+        assert_eq!(word_at(&request, CTRL_HEADER_BYTES + 8), position.y);
+        assert_eq!(
+            word_at(&request, CTRL_HEADER_BYTES + 16),
+            cursor.raw(),
+            "active cursor resource id is preserved on MOVE_CURSOR"
+        );
+        assert_eq!(word_at(&request, CTRL_HEADER_BYTES + 20), 3, "hotspot x");
+        assert_eq!(word_at(&request, CTRL_HEADER_BYTES + 24), 5, "hotspot y");
+        answer_cursor(&device, token);
+        assert_eq!(block_on(poll_once(moved.as_mut())), Some(Ok(())));
+    }
+}
+
+/// After `hide_cursor`, subsequent moves carry resource zero so a hidden
+/// cursor is not re-enabled.
+#[test]
+fn moving_the_pointer_after_hiding_sends_no_resource() {
+    let device = device();
+    let cursor = create_framebuffer(&device, CursorImage::MODE);
+    let image = CursorImage {
+        framebuffer: cursor,
+        hotspot: Point::new(3, 5),
+    };
+    let mut set = pin!(device.set_cursor(ScanoutId::new(0), Point::new(400, 300), image));
+    let token = pending_control(&device, set.as_mut());
+    answer_control(&device, token, &header_response(RESP_OK_NODATA));
+    let token = pending_cursor(&device, set.as_mut());
+    answer_cursor(&device, token);
+    assert_eq!(block_on(poll_once(set.as_mut())), Some(Ok(())));
+
+    let mut hidden = pin!(device.hide_cursor(ScanoutId::new(0)));
+    let token = pending_cursor(&device, hidden.as_mut());
+    answer_cursor(&device, token);
+    assert_eq!(block_on(poll_once(hidden.as_mut())), Some(Ok(())));
+
+    let mut moved = pin!(device.move_cursor(ScanoutId::new(0), Point::new(12, 34)));
+    let token = pending_cursor(&device, moved.as_mut());
+    let request = cursor_request(&device, token);
+    assert_eq!(command_of(&request), CMD_MOVE_CURSOR);
+    assert_eq!(
+        word_at(&request, CTRL_HEADER_BYTES + 16),
+        0,
+        "hidden cursor moves carry RESOURCE_NONE"
+    );
+    assert_eq!(word_at(&request, CTRL_HEADER_BYTES + 20), 0, "hotspot x");
+    assert_eq!(word_at(&request, CTRL_HEADER_BYTES + 24), 0, "hotspot y");
+    answer_cursor(&device, token);
+    assert_eq!(block_on(poll_once(moved.as_mut())), Some(Ok(())));
+}
+
+/// A `move_cursor` submitted while an earlier `set_cursor` is still in flight
+/// on the cursor ring must already carry that image's resource id and hotspot
+/// so it does not clear the cursor behind the `UPDATE_CURSOR`.
+#[test]
+fn moving_the_pointer_while_set_cursor_is_in_flight_uses_its_resource() {
+    let device = device();
+    let cursor = create_framebuffer(&device, CursorImage::MODE);
+    let image = CursorImage {
+        framebuffer: cursor,
+        hotspot: Point::new(7, 9),
+    };
+    let mut set = pin!(device.set_cursor(ScanoutId::new(0), Point::new(100, 100), image));
+    let transfer = pending_control(&device, set.as_mut());
+    answer_control(&device, transfer, &header_response(RESP_OK_NODATA));
+    // Place UPDATE_CURSOR on the ring without completing it yet.
+    let update_token = pending_cursor(&device, set.as_mut());
+
+    let mut moved = pin!(device.move_cursor(ScanoutId::new(0), Point::new(120, 130)));
+    let move_token = pending_cursor(&device, moved.as_mut());
+    let request = cursor_request(&device, move_token);
+    assert_eq!(command_of(&request), CMD_MOVE_CURSOR);
+    assert_eq!(word_at(&request, CTRL_HEADER_BYTES + 16), cursor.raw());
+    assert_eq!(word_at(&request, CTRL_HEADER_BYTES + 20), 7, "hotspot x");
+    assert_eq!(word_at(&request, CTRL_HEADER_BYTES + 24), 9, "hotspot y");
+
+    answer_cursor(&device, update_token);
+    answer_cursor(&device, move_token);
+    assert_eq!(block_on(poll_once(set.as_mut())), Some(Ok(())));
+    assert_eq!(block_on(poll_once(moved.as_mut())), Some(Ok(())));
+}
+
+/// An out-of-range scanout has no active cursor entry and falls back to
+/// `RESOURCE_NONE` without panicking.
+#[test]
+fn moving_the_pointer_on_an_out_of_range_scanout_sends_no_resource() {
+    let device = device();
+    let mut moved = pin!(device.move_cursor(ScanoutId::new(99), Point::new(12, 34)));
+    let token = pending_cursor(&device, moved.as_mut());
+    let request = cursor_request(&device, token);
+    assert_eq!(command_of(&request), CMD_MOVE_CURSOR);
+    assert_eq!(word_at(&request, CTRL_HEADER_BYTES), 99, "scanout id");
+    assert_eq!(word_at(&request, CTRL_HEADER_BYTES + 16), 0);
+    assert_eq!(word_at(&request, CTRL_HEADER_BYTES + 20), 0);
+    assert_eq!(word_at(&request, CTRL_HEADER_BYTES + 24), 0);
+    answer_cursor(&device, token);
+    assert_eq!(block_on(poll_once(moved.as_mut())), Some(Ok(())));
 }
 
 /// Releasing a frame buffer is not enough: a scanout still pointed at
