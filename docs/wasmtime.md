@@ -553,4 +553,4 @@ to 46 ms by avoiding a full static-reservation page-table scan on Store drop.
 
 After changing the required revision, run the full check matrix from the
 repository root and recapture the canonical release AOT baseline described in
-`CLAUDE.md` §3.5.
+`AGENTS.md` §3.6.

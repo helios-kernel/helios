@@ -2,6 +2,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+#[cfg(feature = "host")]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
@@ -18,7 +20,7 @@ use crate::error::{TransportError, WireError};
 #[cfg(any(not(feature = "host"), test))]
 use crate::wire::read_frame;
 #[cfg(feature = "host")]
-use crate::wire::read_frame_with_echo;
+use crate::wire::{ConsoleLineSink, read_frame_with_echo};
 use crate::wire::{Frame, write_frame};
 
 /// Transport-level result with structured error provenance.
@@ -200,6 +202,8 @@ struct ClientInner<R, W> {
     closed: AtomicBool,
     #[cfg(feature = "host")]
     echo_remote_serial: AtomicBool,
+    #[cfg(feature = "host")]
+    remote_serial_sink: OnceLock<ConsoleLineSink>,
     driver_progress: Progress,
     next_invocation: AtomicU32,
     active: Mutex<HashMap<u32, Weak<Invocation<R, W>>>>,
@@ -305,6 +309,8 @@ where
                 closed: AtomicBool::new(false),
                 #[cfg(feature = "host")]
                 echo_remote_serial: AtomicBool::new(true),
+                #[cfg(feature = "host")]
+                remote_serial_sink: OnceLock::new(),
                 driver_progress: Progress::new(),
                 next_invocation: AtomicU32::new(1),
                 active: Mutex::new(HashMap::new()),
@@ -314,12 +320,19 @@ where
     }
 
     /// Controls whether interleaved non-RPC guest serial console lines are
-    /// echoed to host stderr, returning the previous setting.
+    /// forwarded to the installed console sink, returning the previous setting.
     #[cfg(feature = "host")]
     pub fn set_remote_serial_echo(&self, enabled: bool) -> bool {
         self.inner
             .echo_remote_serial
             .swap(enabled, Ordering::AcqRel)
+    }
+
+    /// Installs the non-blocking sink that receives interleaved guest console
+    /// lines seen between RPC frames when remote-serial echoing is enabled.
+    #[cfg(feature = "host")]
+    pub fn set_remote_serial_sink(&self, sink: ConsoleLineSink) -> bool {
+        self.inner.remote_serial_sink.set(sink).is_ok()
     }
 
     pub async fn route_frames(self) -> Result<()> {
@@ -342,7 +355,12 @@ where
         let receive = async {
             loop {
                 #[cfg(feature = "host")]
-                let next_frame = read_frame_with_echo(&mut read, &inner.echo_remote_serial).await;
+                let next_frame = read_frame_with_echo(
+                    &mut read,
+                    &inner.echo_remote_serial,
+                    inner.remote_serial_sink.get(),
+                )
+                .await;
                 #[cfg(not(feature = "host"))]
                 let next_frame = read_frame(&mut read).await;
                 let Some(frame) =

@@ -20,3 +20,8 @@ pub mod syscall;
 
 #[cfg(feature = "runtime")]
 pub mod stack;
+
+#[cfg(all(test, feature = "runtime"))]
+helios_hal::critical_section::set_local_interrupt_mask_impl!(
+    helios_hal::critical_section::NoopInterruptMask
+);
