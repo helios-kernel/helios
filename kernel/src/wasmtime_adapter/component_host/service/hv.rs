@@ -676,8 +676,8 @@ mod tests {
             self.inner.bootstrap_processor()
         }
 
-        fn park_current(&self) {
-            self.inner.park_current();
+        fn park_current(&self, masked: helios_hal::critical_section::LocalInterruptsMasked) {
+            self.inner.park_current(masked);
         }
 
         type WakeOnlyMask = ();

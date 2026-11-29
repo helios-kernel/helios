@@ -166,8 +166,9 @@ use core::arch::{asm, global_asm};
 use core::num::NonZeroUsize;
 use core::ops::Range;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering, compiler_fence};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, compiler_fence};
 
+use crossbeam_utils::CachePadded;
 use fdt::Fdt;
 use helios_firmware::{DeviceTreeNuma, MAX_RISCV_HARTS, RiscvHartMap, cpu_node_is_usable};
 use helios_hal::boot::{
@@ -181,7 +182,7 @@ use helios_hal::cpu::{
     ResumeHandoff, ResumeHandoffWire, Riscv64SnapshotContext, SnapshotPoint, SnapshotUnsupported,
     Timebase, TimerInterrupt, current_processor,
 };
-use helios_hal::critical_section::ProcessorIdentity;
+use helios_hal::critical_section::{LocalInterruptsMasked, ProcessorIdentity};
 use helios_hal::pmm::PhysFrame;
 use helios_hal::serial::ByteSerial;
 use helios_hal::{DeviceInventory, DmaModel, ProcessorStartupPolicy, ProcessorTopology};
@@ -277,6 +278,22 @@ static ONLINE_HARTS: AtomicUsize = AtomicUsize::new(0);
 /// Dense logical processors already released from Limine's SMP spin loop via
 /// `MpInfo::bootstrap`.
 static STARTED_HARTS: AtomicUsize = AtomicUsize::new(0);
+/// Per-hart pending-wake latch, set by [`RiscvCpu::wake_processor`] before
+/// sending an SBI IPI and consumed by [`RiscvCpu::park_current`] under masked
+/// supervisor interrupts.
+///
+/// Each entry lives on its own cache line (`CachePadded`) because any hart may
+/// store `true` while the owning hart swaps it back to `false`.
+static WAKE_PENDING: [CachePadded<AtomicBool>; MAX_TRACKED_HARTS] =
+    [const { CachePadded::new(AtomicBool::new(false)) }; MAX_TRACKED_HARTS];
+
+fn wake_pending_slot(hart: ProcessorId) -> &'static AtomicBool {
+    let index = usize::from(hart.id());
+    WAKE_PENDING
+        .get(index)
+        .unwrap_or_else(|| panic!("hart {index} is outside the {MAX_TRACKED_HARTS} harts tracked"))
+}
+
 /// Bijective mapping between dense logical `ProcessorId` indices and physical
 /// RISC-V hart IDs reported by firmware.
 static HART_MAP: Once<RiscvHartMap> = Once::new();
@@ -611,8 +628,26 @@ impl Cpu for RiscvCpu {
         self.bootstrap_hart
     }
 
-    fn park_current(&self) {
-        riscv::asm::wfi();
+    fn park_current(&self, masked: LocalInterruptsMasked) {
+        assert!(
+            !riscv::register::sstatus::read().sie(),
+            "RISC-V park_current was entered with supervisor interrupts enabled"
+        );
+        assert!(
+            masked.was_enabled(),
+            "RISC-V park_current was entered under an outer interrupt mask"
+        );
+        // The caller cleared `sstatus.SIE` before its final ready-work re-test
+        // and hands the guard here: no supervisor interrupt handler can run
+        // between the re-test and the halt. Any interrupt enabled in `sie`
+        // (timer, external device, or wake software interrupt) raised after
+        // masking stays pending in `sip`, and `wfi` completes on any pending
+        // enabled interrupt even while `sstatus.SIE` is clear. Dropping
+        // `masked` afterwards re-enables `sstatus.SIE` and delivers it.
+        if !wake_pending_slot(current_processor()).swap(false, Ordering::AcqRel) {
+            riscv::asm::wfi();
+        }
+        drop(masked);
     }
 
     type WakeOnlyMask = RiscvWakeOnlyMask;
@@ -657,6 +692,10 @@ impl Cpu for RiscvCpu {
             riscv::interrupt::supervisor::disable();
         }
         drop(mask);
+        // The wake the loop took, or one that raced it, leaves its latch
+        // set; `park_current` would take it as a wake for work it does
+        // not have.
+        wake_pending_slot(current_processor()).store(false, Ordering::Release);
     }
 
     fn start_processor(&self, hart: ProcessorId) {
@@ -696,10 +735,12 @@ impl Cpu for RiscvCpu {
         unsafe {
             riscv::register::sip::clear_ssoft();
         }
+        wake_pending_slot(current_processor()).store(false, Ordering::Release);
     }
 
     fn wake_processor(&self, hart: ProcessorId) {
         if current_processor() == hart {
+            wake_pending_slot(hart).store(true, Ordering::Release);
             return;
         }
 
@@ -710,6 +751,11 @@ impl Cpu for RiscvCpu {
             // observes every queued task once it reaches the scheduler.
             return;
         }
+
+        // Publish before signalling: `park_current` runs under masked
+        // supervisor interrupts, so a target on its way into `wfi` either
+        // observes this store or takes the pending software interrupt.
+        wake_pending_slot(hart).store(true, Ordering::Release);
 
         let hart_id = hart_id_for_processor(hart);
         let ret = sbi_rt::send_ipi(sbi_rt::HartMask::from_mask_base(1, hart_id));

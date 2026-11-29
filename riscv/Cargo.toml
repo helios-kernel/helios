@@ -10,6 +10,7 @@ default = []
 [dependencies]
 arrayvec = { version = "0.7.6", default-features = false }
 critical-section = { version = "1.2.0", features = ["restore-state-usize"] }
+crossbeam-utils.workspace = true
 fdt = { version = "0.1.5", default-features = false }
 limine = "0.6.5"
 ns16550a = "0.5.0"

@@ -1972,10 +1972,11 @@ fn finish_bootstrap<Console, CpuImpl>(
 
 fn wait_for_bootstrap<CpuImpl: Cpu>(cpu: &CpuImpl) {
     loop {
+        let masked = helios_hal::critical_section::LocalInterruptsMasked::new();
         if BOOT_STATE.load(Ordering::Acquire) == BOOT_READY {
             return;
         }
-        cpu.park_current();
+        cpu.park_current(masked);
     }
 }
 

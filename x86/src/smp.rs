@@ -429,8 +429,8 @@ pub(crate) struct ProcessorRuntime {
     /// `park_current` under masked interrupts. It closes the window
     /// between the run loop finding its queue empty and the `hlt` that
     /// parks: a wake published in that window is observed instead of
-    /// slept through. AArch64 carries the same latch for the same
-    /// reason (`aarch64/src/lib.rs`).
+    /// slept through. AArch64 and RISC-V carry the same latch for the same
+    /// reason (`aarch64/src/lib.rs`, `riscv/src/lib.rs`).
     ///
     /// Padded onto its own cache line so remote processors writing it never
     /// false-share with the owner-only fields above.
