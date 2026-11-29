@@ -899,6 +899,12 @@ impl Drop for ContainerHandle {
     }
 }
 
+struct ChildTeardown {
+    instance_registry: crate::InstanceRegistry,
+    interrupts: Arc<crate::wasmtime_adapter::preemption::GuestInterrupts>,
+    caller_id: Option<crate::InstanceId>,
+}
+
 /// Handle to a spawned child component as seen by the kernel and its
 /// direct Rust callers. WIT `child` resources wrap one of these.
 pub struct ChildHandle {
@@ -908,6 +914,11 @@ pub struct ChildHandle {
     stdout: Option<crate::ByteReader>,
     stderr: Option<crate::ByteReader>,
     exit: Option<futures::channel::oneshot::Receiver<Result<ChildExit, ProgramExecError>>>,
+    /// Armed while the child has not yet completed `wait` and has not been
+    /// detached (for WASIX child tables). Dropping the handle while armed
+    /// condemns and interrupts the child through the same path as
+    /// `helios:system/instances.kill`.
+    teardown: Option<ChildTeardown>,
 }
 
 impl ChildHandle {
@@ -945,6 +956,46 @@ impl ChildHandle {
         self.exit.take()
     }
 
+    /// Disarms kill-on-drop once `wait` has observed the child's exit.
+    pub(crate) fn mark_exited(&mut self) {
+        self.teardown = None;
+    }
+
+    /// Transfers lifecycle ownership away from this handle when a WASIX
+    /// parent moves the child into its own process table.
+    pub(super) fn detach(&mut self) {
+        self.teardown = None;
+    }
+
+    /// Terminates the child instance if this handle has not completed `wait`
+    /// or been detached, using the same condemnation and store-interrupt path
+    /// as `helios:system/instances.kill`.
+    pub(crate) fn terminate_if_unwaited(
+        &mut self,
+        caller_override: Option<crate::InstanceId>,
+        now_nanos: u64,
+    ) {
+        let Some(teardown) = self.teardown.take() else {
+            return;
+        };
+        let residency = super::super::store::user_residency();
+        let outcome = teardown.instance_registry.request_kill(
+            self.instance_id,
+            crate::KillReason::RequesterGone,
+            now_nanos,
+            &residency,
+        );
+        if outcome == crate::KillOutcome::Requested {
+            crate::audit::instance_kill(
+                caller_override.or(teardown.caller_id),
+                self.instance_id,
+                crate::KillReason::RequesterGone,
+                outcome,
+            );
+            teardown.interrupts.interrupt_instance(self.instance_id);
+        }
+    }
+
     /// Bytes of the child's user memory a frame currently backs,
     /// through the address space `hooks` name: the account the OOM
     /// killer ranks owners by. A child that has exited owns nothing, so
@@ -952,22 +1003,31 @@ impl ChildHandle {
     pub fn resident_bytes(&self, hooks: &crate::ResidencyVmHooks) -> u64 {
         hooks.bytes_of_owner(crate::MemoryOwner::new(self.instance_id.raw()))
     }
-
     /// Await child exit. Consumes the handle.
     pub async fn wait(mut self) -> Result<ChildExit, ProgramExecError> {
         match self.exit.take() {
-            Some(rx) => match rx.await {
-                Ok(result) => result,
-                Err(_) => Err(ProgramExecError {
-                    kind: ProgramExecErrorKind::Internal,
-                    detail: ProgramExecErrorDetail::ChildExitChannelDropped,
-                }),
-            },
+            Some(rx) => {
+                let result = match rx.await {
+                    Ok(result) => result,
+                    Err(_) => Err(ProgramExecError {
+                        kind: ProgramExecErrorKind::Internal,
+                        detail: ProgramExecErrorDetail::ChildExitChannelDropped,
+                    }),
+                };
+                self.mark_exited();
+                result
+            }
             None => Err(ProgramExecError {
                 kind: ProgramExecErrorKind::Internal,
                 detail: ProgramExecErrorDetail::ChildExitAlreadyConsumed,
             }),
         }
+    }
+}
+
+impl Drop for ChildHandle {
+    fn drop(&mut self) {
+        self.terminate_if_unwaited(None, 0);
     }
 }
 
@@ -2359,15 +2419,16 @@ where
 
     /// Spawn a child whose stdio the caller has already wired up.
     ///
-    /// A preview1 descriptor table only means anything to a core
-    /// module, so one supplied alongside a component is dropped here
-    /// rather than at every call site.
+    /// A preview1 descriptor table passed alongside a component (for example
+    /// from `proc_spawn2`) is translated into the component's stdio routing
+    /// before the child task is spawned, failing the spawn call synchronously
+    /// if descriptors 0, 1 or 2 hold an unbindable kind.
     async fn spawn_with_output_mode(
         &self,
         compile: &CompileAuthority,
         exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
         source: ProgramSource,
-        mut launch: ProgramLaunch<Net, StorageImpl>,
+        launch: ProgramLaunch<Net, StorageImpl>,
         output_mode: OutputMode,
         stdio: ChildStdio,
     ) -> Result<ChildHandle, ProgramExecError> {
@@ -2383,9 +2444,6 @@ where
             )
         })
         .await?;
-        if matches!(executable, ProgramExecutable::Component(_)) {
-            launch.descriptors = DescriptorOrigin::Fresh;
-        }
         self.spawn_loaded_with_output_mode(exec_context, executable, launch, output_mode, stdio)
     }
 
@@ -2441,6 +2499,16 @@ where
             oom_policy,
             timeline,
         } = launch;
+        // Resolve and validate component stdio synchronously before registering
+        // an instance or spawning a task so unbindable descriptors fail the
+        // spawn call directly with an errno, and drop any preview1 descriptor
+        // table here so no extra pipe ends outlive the spawn.
+        let (descriptors, output_mode) = if matches!(executable, ProgramExecutable::Component(_)) {
+            let resolved = descriptors.resolve_component_output_mode(output_mode)?;
+            (DescriptorOrigin::Fresh, resolved)
+        } else {
+            (descriptors, output_mode)
+        };
         #[cfg(feature = "linux")]
         let container = match (&executable, container) {
             (ProgramExecutable::Linux(_), Some(explicit)) => Some(explicit),
@@ -2503,6 +2571,11 @@ where
             launched_instance.oom_policy().task_funding(),
             &launched_instance,
         );
+        let teardown = ChildTeardown {
+            instance_registry: exec_context.instance_registry.clone(),
+            interrupts: self.inner.engine.interrupts().clone(),
+            caller_id: exec_context.parent_instance_id,
+        };
         let run_spawner = spawner.clone();
         let progress = spawner.progress_counter();
         let task = Box::new(ProgramExecTask {
@@ -2566,6 +2639,7 @@ where
             stdout,
             stderr,
             exit: Some(exit_rx),
+            teardown: Some(teardown),
         };
         Ok(child)
     }
@@ -3943,6 +4017,7 @@ mod tests {
             stdout: None,
             stderr: None,
             exit: None,
+            teardown: None,
         }
     }
 
@@ -4359,7 +4434,95 @@ mod tests {
     }
 
     #[test]
-    fn component_stdio_closed_slots_are_closed_streams_and_files_are_refused() {
+    fn component_stdio_binds_regular_files_preserving_shared_description_and_append() {
+        let (session, _, _) = session_stdio();
+        let mut table = stdio_table();
+
+        let stdin_open = OpenFile::new_at(
+            FsDescriptor {
+                path: "/in".into(),
+                kind: FsNodeKind::File,
+                flags: FsDescriptorFlags::READ,
+                identity: None,
+                mount: None,
+                open: None,
+            },
+            7,
+        );
+        let stdout_open = OpenFile::new(FsDescriptor {
+            path: "/out".into(),
+            kind: FsNodeKind::File,
+            flags: FsDescriptorFlags::WRITE,
+            identity: None,
+            mount: None,
+            open: None,
+        });
+        let stderr_open = OpenFile::new(FsDescriptor {
+            path: "/err".into(),
+            kind: FsNodeKind::File,
+            flags: FsDescriptorFlags::WRITE,
+            identity: None,
+            mount: None,
+            open: None,
+        });
+
+        assert_eq!(table.close(0), p1::errno::SUCCESS);
+        assert_eq!(table.close(1), p1::errno::SUCCESS);
+        assert_eq!(table.close(2), p1::errno::SUCCESS);
+        assert_eq!(
+            table.insert_entry_at(
+                0,
+                Preview1DescriptorEntry::new(Preview1Descriptor::File(stdin_open.clone()), false),
+            ),
+            Ok(0)
+        );
+        let stdout_entry =
+            Preview1DescriptorEntry::new(Preview1Descriptor::File(stdout_open.clone()), false);
+        stdout_entry.set_fdflags(helios_unix::FDFLAG_APPEND);
+        assert_eq!(table.insert_entry_at(1, stdout_entry), Ok(1));
+        assert_eq!(
+            table.insert_entry_at(
+                2,
+                Preview1DescriptorEntry::new(Preview1Descriptor::File(stderr_open.clone()), false),
+            ),
+            Ok(2)
+        );
+
+        let mode = DescriptorOrigin::NewProcess(table.clone())
+            .resolve_component_output_mode(session)
+            .expect("regular files at 0, 1 and 2 bind cleanly");
+        assert!(!crate::wasmtime_adapter::wasi::stdin_is_terminal(&mode));
+        assert!(!crate::wasmtime_adapter::wasi::output_is_terminal(
+            &mode,
+            crate::ComponentOutputStreamKind::Stdout,
+        ));
+        assert!(!crate::wasmtime_adapter::wasi::output_is_terminal(
+            &mode,
+            crate::ComponentOutputStreamKind::Stderr,
+        ));
+
+        let OutputMode::RoutedChild {
+            stdin: crate::ComponentInputRoute::File(bound_in),
+            stdout: OutputRoute::File(bound_out),
+            stderr: OutputRoute::File(bound_err),
+        } = mode
+        else {
+            panic!("all three descriptors must resolve to file routes");
+        };
+        assert!(bound_in.same_description(&stdin_open));
+        assert!(bound_out.open().same_description(&stdout_open));
+        assert!(bound_err.open().same_description(&stderr_open));
+        assert!(bound_out.is_append());
+        assert!(!bound_err.is_append());
+
+        // Clearing `O_APPEND` on the shared table entry is observed immediately
+        // by the bound component output route.
+        assert_eq!(table.set_fdflags(1, 0), p1::errno::SUCCESS);
+        assert!(!bound_out.is_append());
+    }
+
+    #[test]
+    fn component_stdio_closed_slots_are_closed_streams_and_unbindable_kinds_are_refused() {
         let (session, _, _) = session_stdio();
         let mut table = stdio_table();
         assert_eq!(table.close(0), p1::errno::SUCCESS);
@@ -4377,24 +4540,90 @@ mod tests {
             crate::TryWrite::Closed
         ));
 
-        let file: TestDescriptor = Preview1Descriptor::File(OpenFile::new(FsDescriptor {
-            path: "/redirected".into(),
-            kind: FsNodeKind::File,
-            flags: FsDescriptorFlags::WRITE,
+        // A preopen directory at fd 1 is refused before spawn with ENOTSUP.
+        let preopen: TestDescriptor = Preview1Descriptor::Preopen {
+            guest_name: "/dir".into(),
+            descriptor: FsDescriptor {
+                path: "/dir".into(),
+                kind: FsNodeKind::Directory,
+                flags: FsDescriptorFlags::READ,
+                identity: None,
+                mount: None,
+                open: None,
+            },
+        };
+        assert_eq!(
+            table.insert_entry_at(1, Preview1DescriptorEntry::new(preopen, false)),
+            Ok(1)
+        );
+        let error = DescriptorOrigin::NewProcess(table.clone())
+            .resolve_component_output_mode(session.clone())
+            .err()
+            .expect("a directory at fd 1 must be refused");
+        assert_eq!(
+            error,
+            ProgramExecError {
+                kind: ProgramExecErrorKind::Unavailable,
+                detail: ProgramExecErrorDetail::ComponentStdioUnbindable(ComponentStdioRefusal {
+                    fd: 1,
+                    held: UnbindableStdio::Directory,
+                }),
+            }
+        );
+        assert_eq!(
+            preview1::p1_errno_from_program_exec_error(&error),
+            p1::errno::NOTSUP
+        );
+
+        // An opened directory wrapped in `Preview1Descriptor::File` at fd 0 is
+        // also refused as a directory.
+        let opened_dir: TestDescriptor = Preview1Descriptor::File(OpenFile::new(FsDescriptor {
+            path: "/dir".into(),
+            kind: FsNodeKind::Directory,
+            flags: FsDescriptorFlags::READ,
             identity: None,
             mount: None,
             open: None,
         }));
         assert_eq!(
-            table.insert_entry_at(1, Preview1DescriptorEntry::new(file, false)),
-            Ok(1)
+            table.insert_entry_at(0, Preview1DescriptorEntry::new(opened_dir, false)),
+            Ok(0)
         );
         assert_eq!(
             table.component_output_mode(&session).err(),
             Some(ComponentStdioRefusal {
-                fd: 1,
-                held: UnbindableStdio::File,
+                fd: 0,
+                held: UnbindableStdio::Directory,
             })
+        );
+
+        // A socket descriptor at fd 2 is refused with `UnbindableStdio::Socket`
+        // and maps to `ENOTSUP`.
+        let mut sock_table = stdio_table();
+        let socket: TestDescriptor =
+            Preview1Descriptor::Socket(helios_unix::Socket::tcp(helios_unix::SocketFamily::Ipv4));
+        assert_eq!(sock_table.close(2), p1::errno::SUCCESS);
+        assert_eq!(
+            sock_table.insert_entry_at(2, Preview1DescriptorEntry::new(socket, false)),
+            Ok(2)
+        );
+        let sock_error = DescriptorOrigin::NewProcess(sock_table)
+            .resolve_component_output_mode(session)
+            .err()
+            .expect("a socket at fd 2 must be refused");
+        assert_eq!(
+            sock_error,
+            ProgramExecError {
+                kind: ProgramExecErrorKind::Unavailable,
+                detail: ProgramExecErrorDetail::ComponentStdioUnbindable(ComponentStdioRefusal {
+                    fd: 2,
+                    held: UnbindableStdio::Socket,
+                }),
+            }
+        );
+        assert_eq!(
+            preview1::p1_errno_from_program_exec_error(&sock_error),
+            p1::errno::NOTSUP
         );
     }
 

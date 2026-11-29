@@ -654,6 +654,31 @@ pub(super) enum DescriptorOrigin<Net: ComponentHostNetwork> {
     SameProcess(Preview1DescriptorTable<Net>),
 }
 
+impl<Net: ComponentHostNetwork> DescriptorOrigin<Net> {
+    /// Resolves a preview1 descriptor table into the `OutputMode` a component
+    /// program runs with, dropping the table so no extra pipe ends or open
+    /// descriptions outlive the launch.
+    ///
+    /// Called before spawning a child task or unwinding an exec caller so an
+    /// unbindable standard descriptor fails the launch call directly with
+    /// [`ProgramExecErrorDetail::ComponentStdioUnbindable`] rather than
+    /// terminating a child post-spawn.
+    pub(super) fn resolve_component_output_mode(
+        self,
+        inherited: OutputMode,
+    ) -> Result<OutputMode, ProgramExecError> {
+        match self {
+            Self::Fresh => Ok(inherited),
+            Self::NewProcess(table) | Self::SameProcess(table) => table
+                .component_output_mode(&inherited)
+                .map_err(|refusal| ProgramExecError {
+                    kind: ProgramExecErrorKind::Unavailable,
+                    detail: ProgramExecErrorDetail::ComponentStdioUnbindable(refusal),
+                }),
+        }
+    }
+}
+
 /// The descriptor table a process starts with, under the limit its origin
 /// gives it. A spawn's descriptor actions read the setting once more,
 /// earlier, because they run on the child's table before it reaches here.
@@ -1061,9 +1086,9 @@ pub(super) fn p1_add_epoll_wait_target<CpuImpl, Net, StorageImpl>(
                             wait: store.write_serial.debug_serial_input_waiter(),
                         })
                     }
-                    // Trace or closed input never delivers input; the probe reports
-                    // it as an immediate hangup, so there is nothing to wait for.
-                    crate::ComponentInputRoute::Closed => {}
+                    // Trace, closed, or file-backed input has no async readiness
+                    // channel to wait on here.
+                    crate::ComponentInputRoute::Closed | crate::ComponentInputRoute::File(_) => {}
                 }
             }
             _ => {}
@@ -1897,6 +1922,9 @@ impl<Net: ComponentHostNetwork> Preview1DescriptorTable<Net> {
             Some(Preview1Descriptor::PipeRead { reader, .. }) => {
                 Ok(crate::ComponentInputRoute::Child(reader.clone()))
             }
+            Some(Preview1Descriptor::File(file)) if file.node().kind == FsNodeKind::File => {
+                Ok(crate::ComponentInputRoute::File(file.clone()))
+            }
             Some(descriptor) => Err(ComponentStdioRefusal {
                 fd: 0,
                 held: unbindable_stdio(descriptor),
@@ -1909,22 +1937,30 @@ impl<Net: ComponentHostNetwork> Preview1DescriptorTable<Net> {
         fd: u8,
         inherited: &OutputMode,
     ) -> Result<OutputRoute, ComponentStdioRefusal> {
-        match self.get(i32::from(fd)) {
+        match self.get_entry(i32::from(fd)) {
             None => Ok(OutputRoute::Child(crate::byte_channel().0)),
-            Some(Preview1Descriptor::Stdout) => {
-                Ok(inherited.route(crate::ComponentOutputStreamKind::Stdout))
-            }
-            Some(Preview1Descriptor::Stderr) => {
-                Ok(inherited.route(crate::ComponentOutputStreamKind::Stderr))
-            }
-            Some(Preview1Descriptor::PipeWrite { writer, .. }) => {
-                Ok(OutputRoute::Child(writer.clone()))
-            }
-            Some(Preview1Descriptor::NullDevice) => Ok(OutputRoute::Discard),
-            Some(descriptor) => Err(ComponentStdioRefusal {
-                fd,
-                held: unbindable_stdio(descriptor),
-            }),
+            Some(entry) => match &entry.descriptor {
+                Preview1Descriptor::Stdout => {
+                    Ok(inherited.route(crate::ComponentOutputStreamKind::Stdout))
+                }
+                Preview1Descriptor::Stderr => {
+                    Ok(inherited.route(crate::ComponentOutputStreamKind::Stderr))
+                }
+                Preview1Descriptor::PipeWrite { writer, .. } => {
+                    Ok(OutputRoute::Child(writer.clone()))
+                }
+                Preview1Descriptor::NullDevice => Ok(OutputRoute::Discard),
+                Preview1Descriptor::File(file) if file.node().kind == FsNodeKind::File => {
+                    Ok(OutputRoute::File(crate::ComponentFileOutput::new(
+                        file.clone(),
+                        entry.shared_description(),
+                    )))
+                }
+                descriptor => Err(ComponentStdioRefusal {
+                    fd,
+                    held: unbindable_stdio(descriptor),
+                }),
+            },
         }
     }
 }
@@ -1947,7 +1983,15 @@ fn unbindable_stdio<Net: ComponentHostNetwork>(
         | Preview1Descriptor::PseudoDevice(_)
         | Preview1Descriptor::PtyMaster(_)
         | Preview1Descriptor::PtySlave(_) => UnbindableStdio::WrongDirection,
-        Preview1Descriptor::File(_) => UnbindableStdio::File,
+        Preview1Descriptor::File(file) => match file.node().kind {
+            FsNodeKind::Directory => UnbindableStdio::Directory,
+            FsNodeKind::Socket => UnbindableStdio::Socket,
+            FsNodeKind::File
+            | FsNodeKind::Symlink
+            | FsNodeKind::CharacterDevice
+            | FsNodeKind::BlockDevice
+            | FsNodeKind::Fifo => UnbindableStdio::SpecialFile,
+        },
         Preview1Descriptor::Preopen { .. } => UnbindableStdio::Directory,
         Preview1Descriptor::Socket(_) => UnbindableStdio::Socket,
         Preview1Descriptor::Event(_) => UnbindableStdio::Event,
