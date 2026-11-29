@@ -164,7 +164,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering, compiler_fence};
 
 use fdt::Fdt;
-use helios_firmware::{DeviceTreeNuma, ProcessorIdentities};
+use helios_firmware::{DeviceTreeNuma, MAX_RISCV_HARTS, RiscvHartMap, cpu_node_is_usable};
 use helios_hal::boot::{
     BootFirmwareTables, BootFramebuffer, BootHandoff, BootKernelImage, BootMemoryKind,
     BootMemoryMap, BootMemoryMetadata, BootMemoryRegion, BootModule, BootModules,
@@ -262,15 +262,19 @@ static STACK_SIZE_REQUEST: StackSizeRequest = StackSizeRequest::new(KERNEL_STACK
 static TPM_EVENT_LOG_REQUEST: helios_kernel::LimineTpmEventLogRequest =
     helios_kernel::LimineTpmEventLogRequest::new();
 
-/// One bit of [`ONLINE_HARTS`] and [`STARTED_HARTS`] per hart id.
-const MAX_TRACKED_HARTS: usize = usize::BITS as usize;
+/// One bit of [`ONLINE_HARTS`] and [`STARTED_HARTS`] per dense logical processor index.
+const MAX_TRACKED_HARTS: usize = MAX_RISCV_HARTS;
 const SSTATUS_SPP_BIT: usize = 1 << 8;
 
-/// Harts that have entered the kernel and can therefore be parked in `wfi` or
-/// targeted by SBI `send_ipi` / `remote_sfence_vma`.
+/// Dense logical processors that have entered the kernel and can therefore be
+/// parked in `wfi` or targeted by SBI `send_ipi` / `remote_sfence_vma`.
 static ONLINE_HARTS: AtomicUsize = AtomicUsize::new(0);
-/// Harts already released from Limine's SMP spin loop via `MpInfo::bootstrap`.
+/// Dense logical processors already released from Limine's SMP spin loop via
+/// `MpInfo::bootstrap`.
 static STARTED_HARTS: AtomicUsize = AtomicUsize::new(0);
+/// Bijective mapping between dense logical `ProcessorId` indices and physical
+/// RISC-V hart IDs reported by firmware.
+static HART_MAP: Once<RiscvHartMap> = Once::new();
 static MP_INFOS: Once<[Option<&'static MpInfo>; MAX_TRACKED_HARTS]> = Once::new();
 static SECONDARY_BOOT_STATE: Once<SecondaryBootState> = Once::new();
 static CRITICAL_SECTION_STATE: helios_hal::critical_section::CriticalSectionState =
@@ -543,20 +547,21 @@ impl RiscvCpu {
 
 /// The processor identity `hal` publishes as a linkage contract.
 ///
-/// `tp` carries the hart identity `run_hart` seeds before anything else
-/// runs, and its bootstrapping form until `HartRuntime::install`
-/// replaces it, so this answers from the first instruction of the
-/// kernel onwards.
+/// `tp` carries the dense logical processor index during early boot (once the
+/// hart map has been constructed) and the installed [`HartRuntime`] pointer
+/// afterwards, so this answers from bootstrap onwards without exposing raw
+/// physical hart IDs.
 #[unsafe(no_mangle)]
 extern "Rust" fn helios_current_processor() -> ProcessorId {
     match installed_hart_runtime() {
         Some(runtime) => runtime.hart_id,
         None => {
-            let hardware_id = read_hart_identity()
+            let logical_id = read_hart_identity()
                 .hardware_id()
-                .expect("an identity without a runtime address carries a hardware id");
+                .expect("an identity without a runtime address carries a logical processor index");
             ProcessorId::new(
-                u16::try_from(hardware_id).expect("riscv hart id does not fit a processor id"),
+                u16::try_from(logical_id)
+                    .expect("riscv logical processor index does not fit a processor id"),
             )
         }
     }
@@ -701,13 +706,14 @@ impl Cpu for RiscvCpu {
             return;
         }
 
-        let ret = sbi_rt::send_ipi(sbi_rt::HartMask::from_mask_base(1, hart.id() as usize));
+        let hart_id = hart_id_for_processor(hart);
+        let ret = sbi_rt::send_ipi(sbi_rt::HartMask::from_mask_base(1, hart_id));
         if ret.is_ok() {
             return;
         }
 
         panic!(
-            "failed to wake hart {} via SBI IPI: error={} value={}",
+            "failed to wake processor {} (hart {hart_id}) via SBI IPI: error={} value={}",
             hart.id(),
             ret.error,
             ret.value
@@ -1010,6 +1016,31 @@ fn convert_firmware_kind(firmware: u64) -> FirmwareKind {
     }
 }
 
+pub(crate) fn hart_map() -> &'static RiscvHartMap {
+    HART_MAP
+        .get()
+        .expect("RISC-V hart map accessed before bootstrap initialization")
+}
+
+pub(crate) fn hart_id_for_processor(processor: ProcessorId) -> usize {
+    let hart_id = hart_map().hart_id(processor).unwrap_or_else(|| {
+        panic!(
+            "no physical hart id recorded for processor {}",
+            processor.id()
+        )
+    });
+    usize::try_from(hart_id).unwrap_or_else(|_| {
+        panic!(
+            "physical hart id {hart_id} for processor {} does not fit in usize",
+            processor.id()
+        )
+    })
+}
+
+pub(crate) fn processor_for_hart_id(hart_id: u64) -> Option<ProcessorId> {
+    hart_map().processor_for_hart(hart_id)
+}
+
 pub(crate) fn mp_info_for_hart(hart: ProcessorId) -> &'static MpInfo {
     let table = MP_INFOS
         .get()
@@ -1018,33 +1049,35 @@ pub(crate) fn mp_info_for_hart(hart: ProcessorId) -> &'static MpInfo {
         .get(usize::from(hart.id()))
         .copied()
         .flatten()
-        .unwrap_or_else(|| panic!("no Limine MP entry recorded for hart {}", hart.id()))
+        .unwrap_or_else(|| panic!("no Limine MP entry recorded for processor {}", hart.id()))
 }
 
-fn register_limine_mp_infos(hart_count: usize) {
+fn register_limine_mp_infos(map: &RiscvHartMap) {
     let response = MP_REQUEST
         .response()
         .unwrap_or_else(|| panic!("Limine did not provide a RISC-V MP response"));
     let cpus = response.cpus();
-    assert_eq!(
-        cpus.len(),
-        hart_count,
-        "Limine MP response reported {} harts, but FDT described {hart_count}",
-        cpus.len()
-    );
     let mut table = [None; MAX_TRACKED_HARTS];
     for &info in cpus {
-        let id = usize::try_from(info.hartid)
-            .unwrap_or_else(|_| panic!("Limine MP hartid {} does not fit in usize", info.hartid));
+        let Some(processor) = map.processor_for_hart(info.hartid) else {
+            continue;
+        };
+        let index = usize::from(processor.id());
         assert!(
-            id < hart_count,
-            "Limine MP hartid {id} is outside dense range 0..{hart_count}"
+            table[index].is_none(),
+            "Limine MP response listed duplicate hartid {}",
+            info.hartid
         );
+        table[index] = Some(info);
+    }
+    for (index, slot) in table.iter().enumerate().take(map.len()) {
+        let processor = ProcessorId::new(index as u16);
         assert!(
-            table[id].is_none(),
-            "Limine MP response listed duplicate hartid {id}"
+            slot.is_some(),
+            "Limine MP response omitted usable FDT hart {}",
+            map.hart_id(processor)
+                .expect("processor index within map length")
         );
-        table[id] = Some(info);
     }
     MP_INFOS.call_once(|| table);
 }
@@ -1060,9 +1093,10 @@ extern "C" fn riscv_kernel_main() -> ! {
         .map(|response| response.bsp_hartid)
         .or_else(|| MP_REQUEST.response().map(|response| response.bsp_hartid))
         .unwrap_or_else(|| panic!("Limine did not provide the RISC-V bootstrap hart id"));
-    let bsp_hart_id = usize::try_from(bsp_hart_id)
-        .unwrap_or_else(|_| panic!("RISC-V bootstrap hart id {bsp_hart_id} does not fit in usize"));
-    write_hart_identity(ProcessorIdentity::bootstrapping(bsp_hart_id));
+    // Seed a valid bootstrapping identity in `tp` for early single-hart
+    // critical sections until the FDT hart map yields the bootstrap
+    // processor's dense logical index below.
+    write_hart_identity(ProcessorIdentity::bootstrapping(0));
 
     let paging = PAGING_MODE_REQUEST
         .response()
@@ -1115,31 +1149,28 @@ extern "C" fn riscv_kernel_main() -> ! {
         }
     };
 
-    let mut cpus = fdt.cpus().filter(|cpu| cpu_is_usable(*cpu));
-    let first_cpu = cpus.next().expect("FDT does not describe any usable CPU");
-    let hart_count = 1 + cpus.count();
-    for cpu in fdt.cpus().filter(|cpu| cpu_is_usable(*cpu)) {
-        let id = cpu.ids().first();
-        assert!(
-            id < hart_count,
-            "FDT describes usable hart {id} but only {hart_count} harts are usable; \
-             processor ids are hart ids and must be dense"
-        );
-    }
-    assert!(
-        hart_count <= MAX_TRACKED_HARTS,
-        "FDT describes {hart_count} harts but this backend tracks at most {MAX_TRACKED_HARTS}"
-    );
-    assert!(
-        bsp_hart_id < hart_count,
-        "bootstrap hart {bsp_hart_id} is outside usable hart range 0..{hart_count}"
-    );
-    register_limine_mp_infos(hart_count);
+    let hart_map = RiscvHartMap::from_fdt(&fdt)
+        .unwrap_or_else(|error| panic!("FDT RISC-V hart discovery failed: {error}"));
+    let bootstrap_processor = hart_map
+        .bootstrap_processor(bsp_hart_id)
+        .unwrap_or_else(|error| panic!("RISC-V bootstrap hart lookup failed: {error}"));
+    HART_MAP.call_once(|| hart_map);
+    // Publish the bootstrap processor's dense logical index in `tp` before any
+    // subsystem queries `helios_current_processor`.
+    write_hart_identity(ProcessorIdentity::bootstrapping(usize::from(
+        bootstrap_processor.id(),
+    )));
 
+    let hart_count = self::hart_map().len();
+    register_limine_mp_infos(self::hart_map());
+
+    let first_cpu = fdt
+        .cpus()
+        .find(|cpu| cpu_node_is_usable(*cpu).unwrap_or(false))
+        .expect("FDT does not describe any usable CPU");
     let timebase = Timebase::new(first_cpu.timebase_frequency() as u64);
-    let numa = DeviceTreeNuma::new(&fdt, HartIds { harts: hart_count })
+    let numa = DeviceTreeNuma::new(&fdt, self::hart_map())
         .unwrap_or_else(|error| panic!("FDT NUMA description refused: {error}"));
-    let bootstrap_processor = ProcessorId::new(bsp_hart_id as u16);
     STARTED_HARTS.fetch_or(hart_bit(bootstrap_processor), Ordering::Release);
     mark_hart_online(bootstrap_processor);
 
@@ -1509,10 +1540,13 @@ extern "C" fn riscv_kernel_main() -> ! {
 
 #[unsafe(no_mangle)]
 extern "C" fn riscv_secondary_main(mp_info: &'static MpInfo) -> ! {
-    let hart_id = usize::try_from(mp_info.hartid)
-        .unwrap_or_else(|_| panic!("secondary hartid {} does not fit in usize", mp_info.hartid));
-    write_hart_identity(ProcessorIdentity::bootstrapping(hart_id));
-    let current_hart = ProcessorId::new(hart_id as u16);
+    let hart_id = mp_info.hartid;
+    let current_hart = processor_for_hart_id(hart_id).unwrap_or_else(|| {
+        panic!("secondary hart id {hart_id} is not present in the FDT RISC-V hart map")
+    });
+    write_hart_identity(ProcessorIdentity::bootstrapping(usize::from(
+        current_hart.id(),
+    )));
     // Join `ONLINE_HARTS` before flushing the local TLB so any remote fence
     // either preceded this join or targets this hart.
     mark_hart_online(current_hart);
@@ -1624,21 +1658,6 @@ fn trap_dispatch(tf: &mut TrapFrame) {
             panic!("invalid supervisor trap cause: {err:?}, tf={tf:#x?}");
         }
     }
-}
-
-/// Whether a `/cpus/cpu*` node describes a hart the machine can run.
-///
-/// The device tree specification defaults `status` to `okay` when absent;
-/// `disabled` is a hart that is present but not started (it may be brought
-/// up later), and `reserved` and `fail` are not usable at all. None of the
-/// three is a processor this kernel's possible set holds.
-fn cpu_is_usable(cpu: fdt::standard_nodes::Cpu<'_, '_>) -> bool {
-    cpu.property("status").is_none_or(|status| {
-        status
-            .as_str()
-            .unwrap_or_else(|| panic!("a cpu node's status is not a string"))
-            == "okay"
-    })
 }
 
 #[repr(C)]
@@ -1796,23 +1815,6 @@ fn collect_boot_memory_metadata(
     metadata
 }
 
-/// The firmware identity of each processor. A hart's [`ProcessorId`] is its
-/// hart id, and a devicetree cpu node's `reg` is the hart id too, so the
-/// mapping is the identity.
-struct HartIds {
-    harts: usize,
-}
-
-impl ProcessorIdentities for HartIds {
-    fn processor_count(&self) -> usize {
-        self.harts
-    }
-
-    fn hardware_id(&self, processor: ProcessorId) -> u64 {
-        u64::from(processor.id())
-    }
-}
-
 fn hart_bit(hart: ProcessorId) -> usize {
     let index = usize::from(hart.id());
     assert!(
@@ -1861,13 +1863,14 @@ fn fence_instruction_streams() {
 }
 
 pub(crate) fn hart_status(hart: ProcessorId) -> usize {
-    let ret = sbi_rt::hart_get_status(hart.id() as usize);
+    let hart_id = hart_id_for_processor(hart);
+    let ret = sbi_rt::hart_get_status(hart_id);
     if ret.is_ok() {
         return ret.value;
     }
 
     panic!(
-        "failed to query hart {} via SBI HSM: error={} value={}",
+        "failed to query processor {} (hart {hart_id}) via SBI HSM: error={} value={}",
         hart.id(),
         ret.error,
         ret.value

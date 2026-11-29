@@ -3642,8 +3642,9 @@ where
         authority.unwrap_or_else(|| caller.data().effective_authority().fork_inherited());
     let filesystem = Some(caller.data().filesystem.clone());
     let launch_started = p1_kernel_profile_start(caller.data());
-    let mut child = service
-        .spawn_with_output_mode(
+    let default_linux_image = caller.data().default_linux_image.clone();
+    let mut child = crate::exec::box_outlined(|| {
+        service.spawn_with_output_mode(
             compile,
             exec_context,
             prepared.source,
@@ -3652,7 +3653,7 @@ where
                 env: LaunchEnvironment::from_guest(environment),
                 authority,
                 ipc_grants: crate::IpcEndpointGrants::new(),
-                default_linux_image: caller.data().default_linux_image.clone(),
+                default_linux_image,
                 inherited_sockets: crate::InheritedSockets::new(),
                 cwd: None,
                 launched_instance: None,
@@ -3671,10 +3672,9 @@ where
                 stderr: prepared_io.stderr_reader,
             },
         )
-        .await
-        .map_err(|error| {
-            trace.exit_error_errno(&error, p1_errno_from_program_exec_error(&error))
-        })?;
+    })
+    .await
+    .map_err(|error| trace.exit_error_errno(&error, p1_errno_from_program_exec_error(&error)))?;
     p1_record_optional_kernel_profile(caller.data(), "proc_spawn_child_launch", launch_started);
     // The child's task holds a `for_task` handle and owns the line's
     // emit from here on — a failure wiring its stdio is this call's to

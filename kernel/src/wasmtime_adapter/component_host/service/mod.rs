@@ -530,22 +530,6 @@ where
     _code: CodeRegistration,
 }
 
-struct ProgramSpawnRequest<Net: ComponentHostNetwork, StorageImpl: crate::Storage> {
-    argv: ProgramArgv,
-    env: Vec<(String, String)>,
-    authority: ProcessAuthority,
-    ipc_grants: crate::IpcEndpointGrants,
-    default_linux_image: Option<crate::DefaultLinuxImage<StorageImpl>>,
-    inherited_sockets: crate::InheritedSockets,
-    cwd: Option<String>,
-    filesystem: Option<Namespace<StorageImpl>>,
-    descriptors: DescriptorOrigin<Net>,
-    signal_state: WasixSignalState,
-    signal_dispositions: Vec<WasixSignalDisposition>,
-    #[cfg(feature = "linux")]
-    container: Option<LinuxContainerLaunch<StorageImpl>>,
-}
-
 /// Maximum `#!` interpreter indirections (`fs/binfmt_script.c` recursion cap).
 #[cfg(feature = "linux")]
 pub(super) const MAX_SHEBANG_DEPTH: usize = 4;
@@ -959,6 +943,14 @@ impl ChildHandle {
         &mut self,
     ) -> Option<futures::channel::oneshot::Receiver<Result<ChildExit, ProgramExecError>>> {
         self.exit.take()
+    }
+
+    /// Bytes of the child's user memory a frame currently backs,
+    /// through the address space `hooks` name: the account the OOM
+    /// killer ranks owners by. A child that has exited owns nothing, so
+    /// it answers 0.
+    pub fn resident_bytes(&self, hooks: &crate::ResidencyVmHooks) -> u64 {
+        hooks.bytes_of_owner(crate::MemoryOwner::new(self.instance_id.raw()))
     }
 
     /// Await child exit. Consumes the handle.
@@ -2351,8 +2343,8 @@ where
         launch: ProgramLaunch<Net, StorageImpl>,
     ) -> Result<ChildHandle, ProgramExecError> {
         super::emit_program_stage_marker(exec_context.write_serial, "program:spawn-begin");
-        let executable = self
-            .load_executable(
+        let executable = crate::exec::box_outlined(|| {
+            self.load_executable(
                 compile,
                 &exec_context,
                 launch.argv.program_name(),
@@ -2360,7 +2352,8 @@ where
                 hint,
                 &launch.timeline,
             )
-            .await?;
+        })
+        .await?;
         self.spawn_loaded(exec_context, executable, launch)
     }
 
@@ -2379,8 +2372,8 @@ where
         stdio: ChildStdio,
     ) -> Result<ChildHandle, ProgramExecError> {
         super::emit_program_stage_marker(exec_context.write_serial, "program:spawn-begin");
-        let executable = self
-            .load_executable(
+        let executable = crate::exec::box_outlined(|| {
+            self.load_executable(
                 compile,
                 &exec_context,
                 launch.argv.program_name(),
@@ -2388,7 +2381,8 @@ where
                 None,
                 &launch.timeline,
             )
-            .await?;
+        })
+        .await?;
         if matches!(executable, ProgramExecutable::Component(_)) {
             launch.descriptors = DescriptorOrigin::Fresh;
         }
@@ -2421,6 +2415,7 @@ where
         )
     }
 
+    #[inline(never)]
     fn spawn_loaded_with_output_mode(
         &self,
         exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
@@ -2493,21 +2488,6 @@ where
         }
         let env = env.into_process_env(instance_id);
         let signal_state = WasixSignalState::new();
-        let request = ProgramSpawnRequest {
-            argv,
-            env,
-            authority,
-            ipc_grants,
-            default_linux_image,
-            inherited_sockets,
-            cwd,
-            filesystem,
-            descriptors,
-            signal_state: signal_state.clone(),
-            signal_dispositions,
-            #[cfg(feature = "linux")]
-            container,
-        };
 
         let (exit_tx, exit_rx) = futures::channel::oneshot::channel();
         let runtime = self.inner.runtime.clone();
@@ -2525,36 +2505,40 @@ where
         );
         let run_spawner = spawner.clone();
         let progress = spawner.progress_counter();
+        let task = Box::new(ProgramExecTask {
+            exec_context,
+            argv,
+            env,
+            authority,
+            ipc_grants,
+            default_linux_image,
+            inherited_sockets,
+            cwd,
+            filesystem,
+            descriptors,
+            signal_state: signal_state.clone(),
+            signal_dispositions,
+            #[cfg(feature = "linux")]
+            container,
+            spawner: run_spawner,
+            progress,
+            executable,
+            engine,
+            runtime,
+            preview1_core_linker,
+            shared_memory_pool,
+            core_module_instance_pre_cache,
+            launched_instance,
+            output_mode,
+            timeline,
+        });
 
+        // Keep the future passed by value into `try_spawn_local_detached` tiny
+        // (`Box<ProgramExecTask>` + `oneshot::Sender` + pointer-sized
+        // `OutlinedFuture`) so spawning on a caller's fiber stack never builds
+        // `run_program_executable`'s state machine on that stack.
         let launched = spawner.try_spawn_local_detached(async move {
-            let result = run_program_executable(
-                exec_context,
-                request.argv,
-                request.env,
-                request.authority,
-                request.ipc_grants,
-                request.default_linux_image,
-                request.inherited_sockets,
-                request.cwd,
-                request.filesystem,
-                request.descriptors,
-                request.signal_state,
-                request.signal_dispositions,
-                #[cfg(feature = "linux")]
-                request.container,
-                run_spawner,
-                progress,
-                executable,
-                &engine,
-                &runtime,
-                preview1_core_linker,
-                shared_memory_pool,
-                core_module_instance_pre_cache,
-                launched_instance,
-                output_mode,
-                timeline,
-            )
-            .await;
+            let result = crate::exec::box_outlined(|| run_program_executable(task)).await;
             let _ = exit_tx.send(result);
         });
         if let Err(error) = launched {
@@ -2612,8 +2596,8 @@ where
         stdin: Vec<u8>,
         launch: ProgramLaunch<Net, StorageImpl>,
     ) -> Result<(ExecResult, Option<MemoryFs>), ProgramExecError> {
-        let executable = self
-            .load_executable(
+        let executable = crate::exec::box_outlined(|| {
+            self.load_executable(
                 compile,
                 &exec_context,
                 launch.argv.program_name(),
@@ -2621,9 +2605,12 @@ where
                 hint,
                 &launch.timeline,
             )
-            .await?;
-        self.exec_loaded_buffered(exec_context, executable, stdin, launch)
-            .await
+        })
+        .await?;
+        crate::exec::box_outlined(|| {
+            self.exec_loaded_buffered(exec_context, executable, stdin, launch)
+        })
+        .await
     }
 
     async fn exec_loaded_buffered(
@@ -2651,13 +2638,15 @@ where
             drop(writer);
         }
 
-        drain_child_output_bounded(
-            child,
-            max_output_bytes,
-            &runtime_state,
-            &instance_registry,
-            &cpu,
-        )
+        crate::exec::box_outlined(|| {
+            drain_child_output_bounded(
+                child,
+                max_output_bytes,
+                &runtime_state,
+                &instance_registry,
+                &cpu,
+            )
+        })
         .await
     }
 
@@ -3836,6 +3825,7 @@ const WASIX_EPOLL_TYPE_EPOLLIN: u32 = 1 << 0;
 const WASIX_EPOLL_TYPE_EPOLLOUT: u32 = 1 << 1;
 const WASIX_EPOLL_TYPE_EPOLLERR: u32 = 1 << 4;
 const WASIX_EPOLL_TYPE_EPOLLHUP: u32 = 1 << 5;
+const WASIX_EPOLL_TYPE_EPOLLET: u32 = 1 << 6;
 const WASIX_EPOLL_TYPE_EPOLLONESHOT: u32 = 1 << 7;
 const WASIX_EPOLL_CTL_ADD: i32 = 0;
 const WASIX_EPOLL_CTL_MOD: i32 = 1;
@@ -3934,6 +3924,30 @@ mod tests {
     type TestDescriptorTable = Preview1DescriptorTable<TestNet>;
     type TestSpawnFdSnapshot = WasixSpawnFdSnapshot<TestNet>;
     type TestSocketDescriptor = UnixSocket<TestNet>;
+
+    /// A hook table whose only live entry reports `owner` pages of 4 KiB,
+    /// so the figure shows which owner the handle asked about.
+    const OWNER_SCALED_HOOKS: crate::ResidencyVmHooks = crate::ResidencyVmHooks {
+        user_residency: || unreachable!("resident-bytes never walks every owner"),
+        owner_resident_bytes: |owner| owner * 4096,
+    };
+
+    fn test_child(instance: u64) -> ChildHandle {
+        ChildHandle {
+            instance_id: crate::InstanceId::from_raw(instance),
+            signal_state: WasixSignalState::new(),
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            exit: None,
+        }
+    }
+
+    #[test]
+    fn a_child_reports_the_resident_bytes_of_its_own_instance() {
+        assert_eq!(test_child(7).resident_bytes(&OWNER_SCALED_HOOKS), 7 * 4096);
+        assert_eq!(test_child(0).resident_bytes(&OWNER_SCALED_HOOKS), 0);
+    }
 
     #[test]
     fn preview1_program_linked_imports_match_manifest() {
@@ -5449,7 +5463,7 @@ mod tests {
     /// Ready mask for a descriptor whose readiness needs no network service.
     fn local_epoll_mask(descriptor: Option<&TestDescriptor>, interest: u32) -> u32 {
         if descriptor.is_none() {
-            return WASIX_EPOLL_TYPE_EPOLLERR | WASIX_EPOLL_TYPE_EPOLLHUP;
+            return 0;
         }
         let event_type = if interest & WASIX_EPOLL_TYPE_EPOLLOUT != 0 {
             P1_EVENTTYPE_FD_WRITE
@@ -5514,10 +5528,7 @@ mod tests {
             WASIX_EPOLL_TYPE_EPOLLIN
         );
 
-        assert_eq!(
-            local_epoll_mask(None, WASIX_EPOLL_TYPE_EPOLLIN),
-            WASIX_EPOLL_TYPE_EPOLLERR | WASIX_EPOLL_TYPE_EPOLLHUP
-        );
+        assert_eq!(local_epoll_mask(None, WASIX_EPOLL_TYPE_EPOLLIN), 0);
     }
 
     #[test]
