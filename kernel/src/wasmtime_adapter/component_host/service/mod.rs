@@ -899,6 +899,12 @@ impl Drop for ContainerHandle {
     }
 }
 
+struct ChildTeardown {
+    instance_registry: crate::InstanceRegistry,
+    interrupts: Arc<crate::wasmtime_adapter::preemption::GuestInterrupts>,
+    caller_id: Option<crate::InstanceId>,
+}
+
 /// Handle to a spawned child component as seen by the kernel and its
 /// direct Rust callers. WIT `child` resources wrap one of these.
 pub struct ChildHandle {
@@ -908,6 +914,11 @@ pub struct ChildHandle {
     stdout: Option<crate::ByteReader>,
     stderr: Option<crate::ByteReader>,
     exit: Option<futures::channel::oneshot::Receiver<Result<ChildExit, ProgramExecError>>>,
+    /// Armed while the child has not yet completed `wait` and has not been
+    /// detached (for WASIX child tables). Dropping the handle while armed
+    /// condemns and interrupts the child through the same path as
+    /// `helios:system/instances.kill`.
+    teardown: Option<ChildTeardown>,
 }
 
 impl ChildHandle {
@@ -945,6 +956,46 @@ impl ChildHandle {
         self.exit.take()
     }
 
+    /// Disarms kill-on-drop once `wait` has observed the child's exit.
+    pub(crate) fn mark_exited(&mut self) {
+        self.teardown = None;
+    }
+
+    /// Transfers lifecycle ownership away from this handle when a WASIX
+    /// parent moves the child into its own process table.
+    pub(super) fn detach(&mut self) {
+        self.teardown = None;
+    }
+
+    /// Terminates the child instance if this handle has not completed `wait`
+    /// or been detached, using the same condemnation and store-interrupt path
+    /// as `helios:system/instances.kill`.
+    pub(crate) fn terminate_if_unwaited(
+        &mut self,
+        caller_override: Option<crate::InstanceId>,
+        now_nanos: u64,
+    ) {
+        let Some(teardown) = self.teardown.take() else {
+            return;
+        };
+        let residency = super::super::store::user_residency();
+        let outcome = teardown.instance_registry.request_kill(
+            self.instance_id,
+            crate::KillReason::RequesterGone,
+            now_nanos,
+            &residency,
+        );
+        if outcome == crate::KillOutcome::Requested {
+            crate::audit::instance_kill(
+                caller_override.or(teardown.caller_id),
+                self.instance_id,
+                crate::KillReason::RequesterGone,
+                outcome,
+            );
+            teardown.interrupts.interrupt_instance(self.instance_id);
+        }
+    }
+
     /// Bytes of the child's user memory a frame currently backs,
     /// through the address space `hooks` name: the account the OOM
     /// killer ranks owners by. A child that has exited owns nothing, so
@@ -952,22 +1003,31 @@ impl ChildHandle {
     pub fn resident_bytes(&self, hooks: &crate::ResidencyVmHooks) -> u64 {
         hooks.bytes_of_owner(crate::MemoryOwner::new(self.instance_id.raw()))
     }
-
     /// Await child exit. Consumes the handle.
     pub async fn wait(mut self) -> Result<ChildExit, ProgramExecError> {
         match self.exit.take() {
-            Some(rx) => match rx.await {
-                Ok(result) => result,
-                Err(_) => Err(ProgramExecError {
-                    kind: ProgramExecErrorKind::Internal,
-                    detail: ProgramExecErrorDetail::ChildExitChannelDropped,
-                }),
-            },
+            Some(rx) => {
+                let result = match rx.await {
+                    Ok(result) => result,
+                    Err(_) => Err(ProgramExecError {
+                        kind: ProgramExecErrorKind::Internal,
+                        detail: ProgramExecErrorDetail::ChildExitChannelDropped,
+                    }),
+                };
+                self.mark_exited();
+                result
+            }
             None => Err(ProgramExecError {
                 kind: ProgramExecErrorKind::Internal,
                 detail: ProgramExecErrorDetail::ChildExitAlreadyConsumed,
             }),
         }
+    }
+}
+
+impl Drop for ChildHandle {
+    fn drop(&mut self) {
+        self.terminate_if_unwaited(None, 0);
     }
 }
 
@@ -2503,6 +2563,11 @@ where
             launched_instance.oom_policy().task_funding(),
             &launched_instance,
         );
+        let teardown = ChildTeardown {
+            instance_registry: exec_context.instance_registry.clone(),
+            interrupts: self.inner.engine.interrupts().clone(),
+            caller_id: exec_context.parent_instance_id,
+        };
         let run_spawner = spawner.clone();
         let progress = spawner.progress_counter();
         let task = Box::new(ProgramExecTask {
@@ -2566,6 +2631,7 @@ where
             stdout,
             stderr,
             exit: Some(exit_rx),
+            teardown: Some(teardown),
         };
         Ok(child)
     }
@@ -3940,6 +4006,7 @@ mod tests {
             stdout: None,
             stderr: None,
             exit: None,
+            teardown: None,
         }
     }
 
