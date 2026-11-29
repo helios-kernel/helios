@@ -1,17 +1,14 @@
 extern crate alloc;
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::num::NonZeroU32;
 
 use fdt::Fdt;
 use helios_hal::cpu::{Cpu, ProcessorId};
-use helios_hal::dma::DmaSpaceMark;
-use helios_hal::io::IoError;
 use helios_hal::watchdog::Watchdog;
 use helios_kernel::{
-    DebugSerialInterrupt, DeviceInterruptRoute, ExternalInterruptHandler, ExternalInterruptRoutes,
-    GrantInterrupt, InterfaceCapabilities, InterfaceEventMark, Kernel, LinkState, NetworkDevice,
+    DebugSerialInterrupt, DeviceInterruptRoute, ExternalInterruptRoutes, GrantInterrupt, Kernel,
+    NetworkDevice, SingleLineSteering, VirtioNetworkAdapter,
 };
 use helios_virtio::{
     DeviceType, InterruptController, MmioInterrupt, VirtioBusTransport, VirtioNetDevice,
@@ -26,24 +23,8 @@ use crate::pci::{PciHostController, VirtioFunctions};
 
 type RiscvVirtioNetTransport = RiscvVirtioTransport;
 pub(crate) type RiscvVirtioNetDevice = VirtioNetDevice<RiscvVirtioNetTransport>;
-
-#[derive(Clone)]
-pub(crate) struct VirtioNetworkDevice {
-    inner: Arc<RiscvVirtioNetDevice>,
-    /// Held so the interrupt handler can steer by IPI.
-    ///
-    /// The transport has one interrupt line, and the hart that takes
-    /// its PLIC's interrupts notices every queue pair's completions
-    /// whichever hart owns the pair. Waking the owners is the only
-    /// steering a single-source transport can do.
-    cpu: RiscvCpu,
-}
-
-impl VirtioNetworkDevice {
-    pub(crate) fn device(&self) -> &Arc<RiscvVirtioNetDevice> {
-        &self.inner
-    }
-}
+pub(crate) type VirtioNetworkDevice =
+    VirtioNetworkAdapter<RiscvVirtioNetTransport, SingleLineSteering<RiscvCpu>>;
 
 /// The debug UART's route handler, keyed by the port's access type:
 /// it masks the port's receive interrupt through `DebugTransport` and
@@ -144,18 +125,6 @@ pub(crate) struct ExternalInterrupts {
     /// owner arms it.
     armed: Vec<InterruptSourceId>,
     routes: DeviceRoutes,
-}
-
-impl ExternalInterruptHandler for VirtioNetworkDevice {
-    fn handle_interrupt(&self) {
-        let progress = self.inner.handle_interrupt();
-        helios_kernel::wake_queue_owners(
-            &self.cpu,
-            progress
-                .iter()
-                .map(|pair| self.inner.queue_pair_owner(pair)),
-        );
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -580,126 +549,6 @@ pub(crate) fn has_network_device(fdt: &Fdt<'_>, pci_virtio: Option<&VirtioFuncti
         || crate::count_virtio_mmio_devices(fdt, DeviceType::Network) != 0
 }
 
-impl NetworkDevice for VirtioNetworkDevice {
-    type TxPayload = helios_virtio::TransportBuffer<RiscvVirtioNetTransport>;
-
-    fn transmit_payload(&self, bytes: usize) -> Result<Self::TxPayload, IoError> {
-        self.inner.transmit_payload(bytes)
-    }
-
-    fn want_transmit_space(&self) -> DmaSpaceMark {
-        self.inner.want_transmit_space()
-    }
-
-    fn transmit_space_mark(&self) -> DmaSpaceMark {
-        self.inner.transmit_space_mark()
-    }
-
-    fn transmit_space_changed(
-        &self,
-        mark: DmaSpaceMark,
-    ) -> impl core::future::Future<Output = ()> + Send + '_ {
-        self.inner.transmit_space_changed(mark)
-    }
-
-    fn transmit_short_of_space(&self) -> bool {
-        self.inner.transmit_short_of_space()
-    }
-
-    fn mac_address(&self) -> [u8; 6] {
-        self.inner.mac_address()
-    }
-
-    fn max_frame_len(&self) -> usize {
-        self.inner.max_frame_len()
-    }
-
-    fn queue_pair_count(&self) -> usize {
-        self.inner.queue_pair_count()
-    }
-
-    fn set_active_queue_pairs(&self, pairs: usize) -> helios_hal::io::IoResult<()> {
-        self.inner.set_active_queue_pairs(pairs)
-    }
-
-    /// The PLIC source is the device's one line, so there is no message
-    /// to retarget: steering is the owner the handler wakes.
-    fn steer_queue_pair(&self, pair: usize, processor: helios_hal::cpu::ProcessorId) {
-        self.inner.steer_pair(pair, processor);
-    }
-
-    fn capabilities(&self) -> InterfaceCapabilities {
-        self.inner.interface_capabilities()
-    }
-
-    fn link_state(&self) -> LinkState {
-        self.inner.link_state()
-    }
-
-    fn try_receive_frames_immediate_on<Sink>(
-        &self,
-        queue_idx: usize,
-        budget: usize,
-        sink: Sink,
-    ) -> Option<helios_virtio::RxDrain>
-    where
-        Sink: FnMut(&helios_virtio::RxFrame),
-    {
-        self.inner
-            .try_receive_frames_immediate_on_pair(queue_idx, budget, sink)
-    }
-
-    fn try_transmit_scatter_immediate_on(
-        &self,
-        queue_idx: usize,
-        frames: &[helios_kernel::TxFrameRef<'_>],
-    ) -> Result<Option<usize>, IoError> {
-        self.inner
-            .try_transmit_scatter_immediate_on_pair(queue_idx, frames)
-    }
-
-    fn reclaim_transmit_completions_immediate_on(
-        &self,
-        queue_idx: usize,
-        budget: usize,
-    ) -> Result<Option<usize>, IoError> {
-        self.inner
-            .reclaim_transmit_completions_immediate_on_pair(queue_idx, budget)
-    }
-
-    fn event_mark(&self, queue_idx: usize) -> InterfaceEventMark {
-        self.inner.interrupt_mark(queue_idx)
-    }
-
-    fn wait_for_event_since(
-        &self,
-        queue_idx: usize,
-        mark: InterfaceEventMark,
-    ) -> impl core::future::Future<Output = ()> + Send + '_ {
-        // Not an `async fn`: the driver arms both listeners against
-        // `mark` when this is called, and an `async fn` body would defer
-        // that to the first poll, which is exactly the window the mark
-        // exists to close.
-        self.inner.wait_for_interrupt_since(queue_idx, mark)
-    }
-
-    fn queue_interrupts(&self, queue_idx: usize) -> u64 {
-        self.inner.queue_interrupts(queue_idx)
-    }
-
-    fn rx_pool_stalls(&self, queue_idx: usize) -> u64 {
-        self.inner.rx_pool_stalls(queue_idx)
-    }
-
-    fn rx_pool_free(&self, queue_idx: usize) -> u32 {
-        self.inner.rx_pool_free(queue_idx)
-    }
-
-    fn rx_length_errors(&self, queue_idx: usize) -> u64 {
-        self.inner.rx_length_errors(queue_idx)
-    }
-}
-
 impl plic::HartContext for PlicContext {
     fn index(self) -> usize {
         self.0
@@ -747,10 +596,7 @@ fn discover_network_device(
             )
         });
         return Some((
-            VirtioNetworkDevice {
-                inner: Arc::new(device),
-                cpu: cpu.clone(),
-            },
+            VirtioNetworkDevice::new(device, SingleLineSteering::new(cpu.clone())),
             function.line,
         ));
     }
@@ -783,10 +629,7 @@ fn discover_network_device(
         panic!("failed to initialize virtio-net device at {base:#x}: {error}")
     });
     Some((
-        VirtioNetworkDevice {
-            inner: Arc::new(device),
-            cpu: cpu.clone(),
-        },
+        VirtioNetworkDevice::new(device, SingleLineSteering::new(cpu.clone())),
         line,
     ))
 }

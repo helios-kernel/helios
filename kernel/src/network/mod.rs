@@ -9,6 +9,7 @@
 mod control;
 mod http;
 mod service;
+mod virtio;
 
 pub use control::{
     InetTcpSocket, InetUdpSocket, Ipv4Cidr, Ipv4Route, MacAddress, NetworkAdminBackend,
@@ -26,6 +27,7 @@ pub use http::{
 pub use service::{
     NetworkQueueStats, NetworkService, NetworkStats, TcpListenerId, TcpStreamId, UdpSocketId,
 };
+pub use virtio::{QueuePairSteering, SingleLineSteering, VirtioNetworkAdapter};
 
 /// The established-connection fixture the retirement tests in
 /// `wasmtime_adapter` need. Its wiring is private to `network::service`

@@ -34,8 +34,7 @@ global_asm!(
 /// Bytes `trap.S` reserves for one [`TrapFrame`].
 const TRAP_FRAME_BYTES: usize = 0x220;
 /// What the entry carves per trap: the frame plus the `sscratch` slot
-/// above it, kept outside [`TrapFrame`] so a whole-frame replacement
-/// cannot touch it.
+/// above it, rounded to 16-byte stack alignment.
 const TRAP_REGION_BYTES: usize = TRAP_FRAME_BYTES + 16;
 /// One hart's trap stack. Every trap on the hart, nested ones included,
 /// builds its region here; the runtime's trap handler and a panic's
@@ -90,10 +89,6 @@ pub struct GeneralRegs {
 /// that clobbers them. `fcsr` travels with them so a handler that raises
 /// an exception flag or changes the rounding mode cannot leak it into the
 /// interrupted computation.
-///
-/// The scheduler copies this whole frame in and out of
-/// [`ComputeTaskContext`](crate::ComputeTaskContext), so the floating-point
-/// registers are per-task state as well as per-trap state.
 ///
 /// Layout is pinned by `trap.S`; the assertions below keep the two from
 /// drifting apart.

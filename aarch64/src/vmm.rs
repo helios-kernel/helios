@@ -39,7 +39,6 @@ use alloc::alloc::{Layout, alloc_zeroed};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::arch::asm;
-use core::ffi::c_int;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -52,10 +51,7 @@ use helios_hal::vmm::{
     AddressSpace, AddressSpaceError, CowImageId, PageAge, PageFlags, SwapToken, Translation,
     VirtAddr, VirtRange,
 };
-use helios_kernel::runtime_memory::{
-    self, RuntimeMemoryHooks, RuntimeMemoryImage, address_space_memory_image_free,
-    address_space_memory_image_map_at, address_space_memory_image_new, default_page_size,
-};
+use helios_kernel::runtime_memory::{self, RuntimeMemoryHooks};
 use helios_kernel::{
     AllocationTagHooks, CowImageTable, FiberStackVmHooks, InstalledAddressSpace, MemoryOwner,
     ReservationLookup, ReservationTracker, ResidencyVmHooks, SwapLeafFormat, SwapSpace,
@@ -1333,6 +1329,18 @@ impl InstalledAddressSpace for Aarch64UserAddressSpace {
     fn installed() -> &'static Self {
         user_as()
     }
+
+    fn decommit_committed_subranges(&self, range: VirtRange) -> Result<(), AddressSpaceError> {
+        Aarch64UserAddressSpace::decommit_committed_subranges(self, range)
+    }
+
+    fn ensure_accessible_subranges(
+        &self,
+        range: VirtRange,
+        flags: PageFlags,
+    ) -> Result<(), AddressSpaceError> {
+        Aarch64UserAddressSpace::ensure_accessible_subranges(self, range, flags)
+    }
 }
 
 impl AddressSpace for Aarch64UserAddressSpace {
@@ -2213,189 +2221,11 @@ fn user_as() -> &'static Aarch64UserAddressSpace {
         .expect("Aarch64UserAddressSpace accessed before install_user_address_space")
 }
 
-const ENOMEM: c_int = 12;
-const EINVAL: c_int = 22;
-
-const PROT_READ: u32 = 1 << 0;
-const PROT_WRITE: u32 = 1 << 1;
-const PROT_EXEC: u32 = 1 << 2;
-
-fn prot_to_flags(prot: u32) -> PageFlags {
-    let mut flags = PageFlags::empty();
-    if prot & PROT_READ != 0 {
-        flags |= PageFlags::READ;
-    }
-    if prot & PROT_WRITE != 0 {
-        flags |= PageFlags::WRITE;
-    }
-    if prot & PROT_EXEC != 0 {
-        flags |= PageFlags::EXECUTE;
-    }
-    flags
-}
-
-fn round_up_to_page(size: usize) -> usize {
-    (size + PAGE - 1) & !(PAGE - 1)
-}
-
-extern "C" fn aarch64_mmap_new(size: usize, prot_flags: u32, ret: &mut *mut u8) -> c_int {
-    let size = round_up_to_page(size);
-    let address_space = user_as();
-    let range = match address_space.reserve(size) {
-        Ok(range) => range,
-        Err(error) => {
-            tracing::error!(
-                target: "helios_aarch64::vmm",
-                size,
-                prot_flags,
-                ?error,
-                "mmap_new reserve failed"
-            );
-            return ENOMEM;
-        }
-    };
-    if prot_flags != 0 {
-        let flags = prot_to_flags(prot_flags);
-        if let Err(error) = address_space.commit(range, flags) {
-            tracing::error!(
-                target: "helios_aarch64::vmm",
-                size,
-                prot_flags,
-                ?error,
-                "mmap_new commit failed"
-            );
-            let _ = address_space.release(range);
-            return ENOMEM;
-        }
-    }
-    *ret = range.start.raw() as *mut u8;
-    tracing::trace!(
-        target: "helios_aarch64::vmm",
-        size,
-        prot_flags,
-        addr = range.start.raw(),
-        "mmap_new ok"
-    );
-    0
-}
-
-extern "C" fn aarch64_mmap_remap(addr: *mut u8, size: usize, prot_flags: u32) -> c_int {
-    // The runtime's `mmap_remap` semantically rebinds an existing
-    // mapping to fresh anonymous-zero pages with `prot_flags`. Our
-    // AddressSpace cannot atomically swap to brand-new frames in a
-    // single transaction (that's what `relocate` will eventually
-    // do), so the closest faithful sequence is decommit→commit:
-    // decommit releases the old frames back to the kernel
-    // allocator, commit grabs fresh frames from the unified user-memory
-    // pool and maps them at the same virtual range with the requested flags. The
-    // intermediate window where the range is uncommitted is
-    // invisible to the runtime because remap is called between
-    // instances on a slot the runtime guarantees no thread is
-    // touching.
-    let size = round_up_to_page(size);
-    let address_space = user_as();
-    let range = VirtRange::new(VirtAddr::new(addr as usize), size);
-    match address_space.decommit_committed_subranges(range) {
-        Ok(()) => {}
-        Err(error) => {
-            tracing::error!(
-                target: "helios_aarch64::vmm",
-                addr = addr as usize,
-                size,
-                ?error,
-                "mmap_remap decommit failed"
-            );
-            return EINVAL;
-        }
-    }
-    if prot_flags != 0 {
-        let flags = prot_to_flags(prot_flags);
-        if address_space.commit(range, flags).is_err() {
-            return ENOMEM;
-        }
-    }
-    0
-}
-
-extern "C" fn aarch64_munmap(ptr: *mut u8, size: usize) -> c_int {
-    let size = round_up_to_page(size);
-    let address_space = user_as();
-    let range = VirtRange::new(VirtAddr::new(ptr as usize), size);
-    match address_space.release(range) {
-        Ok(()) => {
-            tracing::trace!(target: "helios_aarch64::vmm", addr = ptr as usize, size, "munmap ok");
-            0
-        }
-        Err(error) => {
-            tracing::error!(
-                target: "helios_aarch64::vmm",
-                addr = ptr as usize,
-                size,
-                ?error,
-                "munmap failed"
-            );
-            EINVAL
-        }
-    }
-}
-
-extern "C" fn aarch64_mprotect(ptr: *mut u8, size: usize, prot_flags: u32) -> c_int {
-    let size = round_up_to_page(size);
-    let address_space = user_as();
-    let range = VirtRange::new(VirtAddr::new(ptr as usize), size);
-    if prot_flags == 0 {
-        return match address_space.decommit_committed_subranges(range) {
-            Ok(()) => 0,
-            Err(error) => {
-                tracing::error!(
-                    target: "helios_aarch64::vmm",
-                    addr = ptr as usize,
-                    size,
-                    ?error,
-                    "mprotect(prot=0) decommit failed"
-                );
-                EINVAL
-            }
-        };
-    }
-    let flags = prot_to_flags(prot_flags);
-    match address_space.ensure_accessible_subranges(range, flags) {
-        Ok(()) => 0,
-        Err(error) => {
-            tracing::error!(
-                target: "helios_aarch64::vmm",
-                addr = ptr as usize,
-                size,
-                prot_flags,
-                ?error,
-                "mprotect failed"
-            );
-            EINVAL
-        }
-    }
-}
-
 /// Runtime custom-virtual-memory hook table for the aarch64 backend.
 /// Address-space mutations and copy-on-write memory images route through the
 /// singleton `Aarch64UserAddressSpace`.
-pub static AARCH64_VMM_HOOKS: RuntimeMemoryHooks = RuntimeMemoryHooks {
-    mmap_new: aarch64_mmap_new,
-    mmap_remap: aarch64_mmap_remap,
-    munmap: aarch64_munmap,
-    mprotect: aarch64_mprotect,
-    page_size: default_page_size,
-    memory_image_new: address_space_memory_image_new::<Aarch64UserAddressSpace>,
-    memory_image_free: address_space_memory_image_free::<Aarch64UserAddressSpace>,
-    memory_image_map_at: address_space_memory_image_map_at::<Aarch64UserAddressSpace>,
-};
-
-const _: () = {
-    // Pin the C ABI so a runtime ABI revision that changes the
-    // `RuntimeMemoryImage` opaque ptr type fails the build instead
-    // of mismatching at link time.
-    let _: unsafe extern "C" fn(*const u8, usize, &mut *mut RuntimeMemoryImage) -> c_int =
-        address_space_memory_image_new::<Aarch64UserAddressSpace>;
-};
+pub static AARCH64_VMM_HOOKS: RuntimeMemoryHooks =
+    runtime_memory::runtime_memory_hooks::<Aarch64UserAddressSpace>();
 
 /// The kernel's view of this backend's swap surface.
 pub static AARCH64_SWAP_HOOKS: SwapVmHooks =
@@ -2422,13 +2252,10 @@ pub(crate) fn build_tagged_view(
 /// typed route the kernel's fiber-stack arena takes to the same address
 /// space, and one of its entries runs in page-fault context where the
 /// other's may not.
-static AARCH64_FIBER_STACK_HOOKS: FiberStackVmHooks = FiberStackVmHooks {
-    reserve: |bytes| user_as().reserve(bytes),
-    prepare_demand_commit: |virt, flags| user_as().prepare_demand_commit(virt, flags),
-    commit_demand_page: |addr, frame, flags| user_as().commit_demand_page(addr, frame, flags),
-    end_demand_commit: |virt, mapped| user_as().end_demand_commit(virt, mapped),
-    tags: AllocationTagHooks::of::<crate::tagging::Aarch64AllocationTags>(),
-};
+static AARCH64_FIBER_STACK_HOOKS: FiberStackVmHooks =
+    FiberStackVmHooks::for_address_space::<Aarch64UserAddressSpace>(AllocationTagHooks::of::<
+        crate::tagging::Aarch64AllocationTags,
+    >());
 
 /// Resolves an access-flag fault raised by the swap policy's aging pass.
 pub fn resolve_access_flag_fault(addr: usize) -> bool {

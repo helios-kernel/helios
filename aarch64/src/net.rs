@@ -1,14 +1,8 @@
 use arm_gic::{IntId, Trigger};
 use helios_hal::cpu::Cpu;
-use helios_hal::dma::DmaSpaceMark;
-use helios_hal::io::IoError;
 use helios_hal::watchdog::Watchdog;
-use helios_kernel::{
-    ExternalInterruptHandler, InterfaceCapabilities, InterfaceEventMark, Kernel, LinkState,
-    NetworkDevice,
-};
+use helios_kernel::{Kernel, NetworkDevice, SingleLineSteering, VirtioNetworkAdapter};
 use helios_virtio::{DeviceType, VirtioBusTransport, VirtioNetDevice};
-use triomphe::Arc;
 
 use crate::iommu::{self, Aarch64DmaArenas, Aarch64VirtioTransport, Confinement};
 use crate::pci::{PciRoot, VirtioFunctions};
@@ -16,36 +10,8 @@ use crate::platform::PlatformDescription;
 
 pub(crate) type Aarch64VirtioNetTransport = Aarch64VirtioTransport;
 pub(crate) type Aarch64VirtioNetDevice = VirtioNetDevice<Aarch64VirtioNetTransport>;
-
-#[derive(Clone)]
-pub(crate) struct VirtioNetworkDevice {
-    inner: Arc<Aarch64VirtioNetDevice>,
-    /// Held so the interrupt handler can steer by IPI.
-    ///
-    /// The firmware routes this device's single SPI to one processor, so
-    /// every queue pair's completions are noticed there whichever processor
-    /// owns them. Waking the owners is the only steering a single-line
-    /// transport can do.
-    cpu: crate::Aarch64Cpu,
-}
-
-impl VirtioNetworkDevice {
-    pub(crate) fn device(&self) -> &Arc<Aarch64VirtioNetDevice> {
-        &self.inner
-    }
-}
-
-impl ExternalInterruptHandler for VirtioNetworkDevice {
-    fn handle_interrupt(&self) {
-        let progress = self.inner.handle_interrupt();
-        helios_kernel::wake_queue_owners(
-            &self.cpu,
-            progress
-                .iter()
-                .map(|pair| self.inner.queue_pair_owner(pair)),
-        );
-    }
-}
+pub(crate) type VirtioNetworkDevice =
+    VirtioNetworkAdapter<Aarch64VirtioNetTransport, SingleLineSteering<crate::Aarch64Cpu>>;
 
 /// The network device the bootstrap processor brought up, together with
 /// the interrupt the firmware routes it to.
@@ -105,120 +71,6 @@ pub(crate) fn has_network_device(
         || crate::count_virtio_mmio_devices(platform, DeviceType::Network) != 0
 }
 
-impl NetworkDevice for VirtioNetworkDevice {
-    type TxPayload = helios_virtio::TransportBuffer<Aarch64VirtioNetTransport>;
-
-    fn transmit_payload(&self, bytes: usize) -> Result<Self::TxPayload, IoError> {
-        self.inner.transmit_payload(bytes)
-    }
-
-    fn want_transmit_space(&self) -> DmaSpaceMark {
-        self.inner.want_transmit_space()
-    }
-
-    fn transmit_space_mark(&self) -> DmaSpaceMark {
-        self.inner.transmit_space_mark()
-    }
-
-    fn transmit_space_changed(
-        &self,
-        mark: DmaSpaceMark,
-    ) -> impl core::future::Future<Output = ()> + Send + '_ {
-        self.inner.transmit_space_changed(mark)
-    }
-
-    fn transmit_short_of_space(&self) -> bool {
-        self.inner.transmit_short_of_space()
-    }
-
-    fn mac_address(&self) -> [u8; 6] {
-        self.inner.mac_address()
-    }
-
-    fn max_frame_len(&self) -> usize {
-        self.inner.max_frame_len()
-    }
-
-    fn queue_pair_count(&self) -> usize {
-        self.inner.queue_pair_count()
-    }
-
-    fn set_active_queue_pairs(&self, pairs: usize) -> helios_hal::io::IoResult<()> {
-        self.inner.set_active_queue_pairs(pairs)
-    }
-
-    fn steer_queue_pair(&self, pair: usize, processor: helios_hal::cpu::ProcessorId) {
-        self.inner.steer_pair(pair, processor);
-    }
-
-    fn capabilities(&self) -> InterfaceCapabilities {
-        self.inner.interface_capabilities()
-    }
-
-    fn link_state(&self) -> LinkState {
-        self.inner.link_state()
-    }
-
-    fn try_receive_frames_immediate_on<Sink>(
-        &self,
-        queue_idx: usize,
-        budget: usize,
-        sink: Sink,
-    ) -> Option<helios_virtio::RxDrain>
-    where
-        Sink: FnMut(&helios_virtio::RxFrame),
-    {
-        self.inner
-            .try_receive_frames_immediate_on_pair(queue_idx, budget, sink)
-    }
-
-    fn try_transmit_scatter_immediate_on(
-        &self,
-        queue_idx: usize,
-        frames: &[helios_kernel::TxFrameRef<'_>],
-    ) -> Result<Option<usize>, IoError> {
-        self.inner
-            .try_transmit_scatter_immediate_on_pair(queue_idx, frames)
-    }
-
-    fn reclaim_transmit_completions_immediate_on(
-        &self,
-        queue_idx: usize,
-        budget: usize,
-    ) -> Result<Option<usize>, IoError> {
-        self.inner
-            .reclaim_transmit_completions_immediate_on_pair(queue_idx, budget)
-    }
-
-    fn event_mark(&self, queue_idx: usize) -> InterfaceEventMark {
-        self.inner.interrupt_mark(queue_idx)
-    }
-
-    fn wait_for_event_since(
-        &self,
-        queue_idx: usize,
-        mark: InterfaceEventMark,
-    ) -> impl core::future::Future<Output = ()> + Send + '_ {
-        self.inner.wait_for_interrupt_since(queue_idx, mark)
-    }
-
-    fn queue_interrupts(&self, queue_idx: usize) -> u64 {
-        self.inner.queue_interrupts(queue_idx)
-    }
-
-    fn rx_pool_stalls(&self, queue_idx: usize) -> u64 {
-        self.inner.rx_pool_stalls(queue_idx)
-    }
-
-    fn rx_pool_free(&self, queue_idx: usize) -> u32 {
-        self.inner.rx_pool_free(queue_idx)
-    }
-
-    fn rx_length_errors(&self, queue_idx: usize) -> u64 {
-        self.inner.rx_length_errors(queue_idx)
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn discover_network_device(
     cpu: &crate::Aarch64Cpu,
@@ -259,10 +111,7 @@ fn discover_network_device(
         return Some(NetworkInterrupt {
             interrupt: function.interrupt,
             trigger: function.trigger,
-            device: VirtioNetworkDevice {
-                inner: Arc::new(device),
-                cpu: *cpu,
-            },
+            device: VirtioNetworkDevice::new(device, SingleLineSteering::new(*cpu)),
         });
     }
 
@@ -302,9 +151,6 @@ fn discover_network_device(
     Some(NetworkInterrupt {
         interrupt,
         trigger,
-        device: VirtioNetworkDevice {
-            inner: Arc::new(device),
-            cpu: *cpu,
-        },
+        device: VirtioNetworkDevice::new(device, SingleLineSteering::new(*cpu)),
     })
 }

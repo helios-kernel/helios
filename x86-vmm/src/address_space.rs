@@ -1674,6 +1674,18 @@ impl<M: InstalledMachine> InstalledAddressSpace for X86UserAddressSpace<M> {
     fn installed() -> &'static Self {
         M::installed()
     }
+
+    fn decommit_committed_subranges(&self, range: VirtRange) -> Result<(), AddressSpaceError> {
+        X86UserAddressSpace::decommit_committed_subranges(self, range)
+    }
+
+    fn ensure_accessible_subranges(
+        &self,
+        range: VirtRange,
+        flags: PageFlags,
+    ) -> Result<(), AddressSpaceError> {
+        X86UserAddressSpace::ensure_accessible_subranges(self, range, flags)
+    }
 }
 
 fn page_flags_to_pt(flags: PageFlags) -> Result<PageTableFlags, AddressSpaceError> {

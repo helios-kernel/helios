@@ -33,67 +33,24 @@ use alloc::vec::Vec;
 
 use fdt::Fdt;
 use fdt::node::FdtNode;
-use helios_hal::device::{DeviceRegion, DeviceRegionAttributes, DmaCapability, DmaPlacement};
-use helios_hal::iommu::{DmaTranslation, PhysicalRange};
+use helios_hal::iommu::PhysicalRange;
 use helios_hal::pmm::PhysFrame;
-use helios_hal::vmm::{AddressSpace, AddressSpaceError, PageFlags, VirtAddr, VirtRange};
+use helios_hal::vmm::VirtAddr;
 use helios_kernel::{
-    DEFAULT_DMA_BUDGET_BYTES, DeviceDmaHooks, DeviceGrant, DeviceGrantRegistry,
-    DeviceInterruptHooks, DeviceInterruptRoute, DeviceName, DeviceVmHooks, DmaBudget, DmaBuffer,
-    GrantError, GrantInterrupt,
+    DeviceDmaHooks, DeviceGrant, DeviceGrantRegistry, DeviceInterruptHooks, DeviceInterruptRoute,
+    DeviceVmHooks, DmaBuffer, GrantInterrupt,
 };
 
 use crate::net::{InterruptDomains, PlicInterrupt};
-
-fn allocate_run(bytes: usize, placement: DmaPlacement) -> Result<PhysicalRange, AddressSpaceError> {
-    crate::vmm::user_address_space_or_panic().allocate_run(bytes, placement)
-}
-
-fn free_run(run: PhysicalRange, align: u64) -> Result<(), AddressSpaceError> {
-    crate::vmm::user_address_space_or_panic().free_run(run, align)
-}
-
-fn substitute_memory(
-    virt: VirtRange,
-    physical: PhysicalRange,
-    flags: PageFlags,
-) -> Result<(), AddressSpaceError> {
-    crate::vmm::user_address_space_or_panic().substitute_memory(virt, physical, flags)
-}
-
-fn substitute_device(virt: VirtRange, region: DeviceRegion) -> Result<(), AddressSpaceError> {
-    crate::vmm::user_address_space_or_panic().substitute_device(virt, region)
-}
-
-fn restore(virt: VirtRange) -> Result<(), AddressSpaceError> {
-    crate::vmm::user_address_space_or_panic().restore(virt)
-}
-
-fn withdraw(virt: VirtRange) -> Result<(), AddressSpaceError> {
-    crate::vmm::user_address_space_or_panic().withdraw(virt)
-}
-
-/// Sv48 leaves map 4 KiB, which is also the granularity the kernel's
-/// page tables are built with.
-fn mapping_granule() -> u64 {
-    PhysFrame::SIZE as u64
-}
+use crate::vmm::RiscvUserAddressSpace;
 
 /// A physical frame's kernel address in the higher-half direct map.
 fn kernel_alias(frame: PhysFrame) -> VirtAddr {
     VirtAddr::new(crate::vmm::phys_to_virt(frame.phys_addr()))
 }
 
-static VM_HOOKS: DeviceVmHooks = DeviceVmHooks {
-    allocate_run,
-    free_run,
-    substitute_memory,
-    substitute_device,
-    restore,
-    withdraw,
-    mapping_granule,
-    kernel_alias,
-};
+static VM_HOOKS: DeviceVmHooks =
+    DeviceVmHooks::for_address_space::<RiscvUserAddressSpace>(kernel_alias);
 
 fn mask(raw: u32) {
     let (domain, source) = crate::net::interrupt_domains().granted_source(raw);
@@ -178,7 +135,12 @@ pub(crate) fn publish_grants(
     let discovered = discover(fdt, domains);
     let mut grants = Vec::new();
     for device in &discovered {
-        match build_grant(device) {
+        match DeviceGrant::direct_mmio(
+            device.name,
+            PhysicalRange::new(device.base as u64, device.bytes as u64),
+            device.interrupt,
+            device.coherent,
+        ) {
             Ok(grant) => grants.push(grant),
             // A device this backend cannot express as a grant is
             // reported and skipped. The machine still boots and the log
@@ -283,35 +245,4 @@ fn described_region(node: &FdtNode<'_, '_>) -> Option<(usize, usize)> {
     let region = node.reg()?.next()?;
     let bytes = region.size?;
     (bytes != 0).then_some((region.starting_address as usize, bytes))
-}
-
-/// Turn one described device into a grant.
-fn build_grant(device: &GrantableDevice) -> Result<DeviceGrant, GrantError> {
-    let name = DeviceName::new(device.name)?;
-    DeviceGrant::new(
-        name,
-        DmaBudget {
-            capability: DmaCapability {
-                // A node that declares no `dma-ranges` masters the
-                // machine's own physical address space, and this
-                // backend identity-maps all of it.
-                address_bits: u64::BITS,
-                coherent: device.coherent,
-                translation: DmaTranslation::direct(),
-            },
-            byte_budget: DEFAULT_DMA_BUDGET_BYTES,
-        },
-    )
-    .with_region(DeviceRegion {
-        physical: PhysicalRange {
-            start: device.base as u64,
-            bytes: device.bytes as u64,
-        },
-        // Every window a device-tree `reg` names is a register file
-        // until something says otherwise. A prefetchable aperture is
-        // described by a bus binding rather than by a bare `reg`, and
-        // this walk does not decode one.
-        attributes: DeviceRegionAttributes::REGISTERS,
-    })?
-    .with_interrupt(device.interrupt)
 }

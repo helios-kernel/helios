@@ -15,8 +15,7 @@
 // therefore finds zero, knows it is already on the trap stack, and keeps
 // building downward from the interrupted `sp`; the outermost frame
 // records the top it has to hand back to `sscratch` on exit, in a slot
-// above the `TrapFrame` proper so that a scheduler that replaces the
-// whole frame (`ComputeTaskContext::restore_into_trap`) leaves it alone.
+// above the `TrapFrame`.
 // Before `HartRuntime::install` seeds `sscratch` the hart is on its boot
 // stack and every trap takes the nested path, which is the old behaviour.
 //
@@ -111,28 +110,20 @@ __helios_riscv_trap_entry:
     mv a0, sp
     call __helios_riscv_trap_dispatch
 
-    // The dispatcher may have replaced the whole frame — that is how a
-    // preempted compute task is switched — so every value below comes
-    // back out of the frame rather than out of a register held across
-    // the call.
     ld t1, HELIOS_TRAP_SSTATUS(sp)
     li t3, SSTATUS_FS_MASK
     and t3, t1, t3
-    // Adopt the frame's `FS` before touching `f0`-`f31`: the frame being
-    // restored need not be the one that was saved, and its `FS` is the
-    // one that says whether these loads are legal.
-    csrw sstatus, t1
     beqz t3, 2f
     ld t4, HELIOS_TRAP_FCSR(sp)
     fscsr t4
     .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
     fld f\n, (HELIOS_TRAP_F0 + \n * 8)(sp)
     .endr
-    // Writing the floating-point file set `FS` to `Dirty`. Put the value
-    // the frame recorded back, so `sret` resumes with the interrupted
-    // context's own `FS` rather than a coarser one.
-    csrw sstatus, t1
 2:
+    // Restore `sstatus` after the floating-point loads (which set `FS` to
+    // `Dirty`) so `sret` resumes with the interrupted context's own `FS`
+    // and interrupt-enable state.
+    csrw sstatus, t1
     ld t2, HELIOS_TRAP_SEPC(sp)
     csrw sepc, t2
     // Hand `sscratch` back: the trap stack top when this was the

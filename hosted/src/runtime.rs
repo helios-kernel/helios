@@ -25,6 +25,8 @@ const NANOS_PER_SECOND: u64 = 1_000_000_000;
 type HostedNetworkService = helios_kernel::NetworkService<HostedCpu, HostedNetworkDevice>;
 type HostedRuntimeState =
     helios_kernel::HostRuntimeState<HostedCpu, HostedNetworkService, HostedStorage>;
+pub(crate) type HostedProgramService =
+    helios_kernel::UserProgramService<HostedCpu, HostedNetworkService, HostedStorage>;
 
 /// The hosted machine's storage: the host directory it shares, and no
 /// disk.
@@ -169,6 +171,7 @@ pub(crate) struct HostedMachine {
     bsp_post_resume_restores: std::sync::atomic::AtomicUsize,
     slots: Box<[ProcessorSlot]>,
     executor_group: OnceLock<helios_kernel::ExecutorGroup>,
+    program_service: OnceLock<HostedProgramService>,
     timer_tx: Sender<TimerCommand>,
 }
 
@@ -218,9 +221,12 @@ unsafe impl Send for HeapReservation {}
 // SAFETY: `HeapReservation` never dereferences `backing` across threads.
 unsafe impl Sync for HeapReservation {}
 
-struct TimerCommand {
-    processor: ProcessorId,
-    deadline: Option<Instant>,
+enum TimerCommand {
+    SetDeadline {
+        processor: ProcessorId,
+        deadline: Option<Instant>,
+    },
+    EnablePreemption,
 }
 
 impl HostedRuntime {
@@ -293,6 +299,7 @@ impl HostedMachine {
             bsp_post_resume_restores: std::sync::atomic::AtomicUsize::new(0),
             slots: (0..processor_count).map(|_| ProcessorSlot::new()).collect(),
             executor_group: OnceLock::new(),
+            program_service: OnceLock::new(),
             timer_tx,
         });
         spawn_timer_thread(machine.clone(), timer_rx);
@@ -428,7 +435,7 @@ impl HostedMachine {
     /// not keep firing for a processor that runs nothing; bringing the
     /// timer base back online programs a fresh one.
     pub(crate) fn stop_current(&self, processor: ProcessorId) {
-        let _ = self.timer_tx.send(TimerCommand {
+        let _ = self.timer_tx.send(TimerCommand::SetDeadline {
             processor,
             deadline: None,
         });
@@ -504,10 +511,26 @@ impl HostedMachine {
     }
 
     pub(crate) fn set_deadline(&self, processor: ProcessorId, deadline: Instant) {
-        let _ = self.timer_tx.send(TimerCommand {
+        let _ = self.timer_tx.send(TimerCommand::SetDeadline {
             processor,
             deadline: Some(deadline),
         });
+    }
+
+    /// Publishes the program service so the hosted timer thread preempts
+    /// overdue guests at [`helios_kernel::GUEST_TIME_SLICE`], matching the
+    /// bare-metal backends' timer ticks.
+    pub(crate) fn install_program_service(&self, service: HostedProgramService) {
+        self.program_service
+            .set(service)
+            .unwrap_or_else(|_| panic!("hosted program service was installed more than once"));
+        let _ = self.timer_tx.send(TimerCommand::EnablePreemption);
+    }
+
+    fn preempt_overdue_guests(&self) {
+        if let Some(service) = self.program_service.get() {
+            service.preempt_overdue_guests();
+        }
     }
 
     pub(crate) fn register_thread(&self, processor: ProcessorId, thread: Thread) {
@@ -628,13 +651,15 @@ fn spawn_processor_thread(
                 }
 
                 // Install component host program service (same as riscv/x86).
-                helios_kernel::install_component_host_program_service(
+                if let Some(program_service) = helios_kernel::install_component_host_program_service(
                     &kernel,
                     &cpu,
                     &debug_state,
                     read_debug_serial,
                     DEBUG_SERIAL_WRITER,
-                );
+                ) {
+                    machine.install_program_service(program_service);
+                }
 
                 // Start non-bootstrap processors for component host topology.
                 for p in helios_kernel::component_host_processors_to_start(
@@ -732,22 +757,37 @@ fn spawn_timer_thread(machine: Arc<HostedMachine>, rx: Receiver<TimerCommand>) {
         .name("helios-timer".to_owned())
         .spawn(move || {
             let mut deadlines = vec![None::<Instant>; machine.processor_count()];
+            let slice_ticks = machine
+                .timebase()
+                .duration_to_ticks(helios_kernel::GUEST_TIME_SLICE);
+            assert!(
+                slice_ticks != 0,
+                "hosted guest time slice {:?} converted to zero ticks",
+                helios_kernel::GUEST_TIME_SLICE
+            );
+            let mut next_preempt: Option<Instant> = None;
 
             loop {
                 let next_deadline = deadlines.iter().filter_map(|&d| d).min();
+                let wake_at = match (next_deadline, next_preempt) {
+                    (Some(deadline), Some(preempt)) => Some(deadline.min(preempt)),
+                    (deadline, preempt) => deadline.or(preempt),
+                };
 
-                let command = if let Some(deadline) = next_deadline {
+                let command = if let Some(deadline) = wake_at {
                     let now = machine.now();
                     if deadline <= now {
-                        fire_expired_deadlines(&machine, &mut deadlines);
+                        fire_expired_deadlines(&machine, &mut deadlines, now);
+                        advance_preemption(&machine, &mut next_preempt, slice_ticks, now);
                         continue;
                     }
                     let ticks_remaining = deadline.ticks().saturating_sub(now.ticks());
-                    let nanos = ticks_remaining;
-                    match rx.recv_timeout(Duration::from_nanos(nanos)) {
+                    match rx.recv_timeout(Duration::from_nanos(ticks_remaining)) {
                         Ok(cmd) => cmd,
                         Err(RecvTimeoutError::Timeout) => {
-                            fire_expired_deadlines(&machine, &mut deadlines);
+                            let now = machine.now();
+                            fire_expired_deadlines(&machine, &mut deadlines, now);
+                            advance_preemption(&machine, &mut next_preempt, slice_ticks, now);
                             continue;
                         }
                         Err(RecvTimeoutError::Disconnected) => return,
@@ -759,15 +799,29 @@ fn spawn_timer_thread(machine: Arc<HostedMachine>, rx: Receiver<TimerCommand>) {
                     }
                 };
 
-                let slot = usize::from(command.processor.id());
-                deadlines[slot] = command.deadline;
+                match command {
+                    TimerCommand::SetDeadline {
+                        processor,
+                        deadline,
+                    } => {
+                        let slot = usize::from(processor.id());
+                        deadlines[slot] = deadline;
+                    }
+                    TimerCommand::EnablePreemption => {
+                        let now = machine.now();
+                        next_preempt = Some(Instant::new(now.ticks().saturating_add(slice_ticks)));
+                    }
+                }
             }
         })
         .unwrap_or_else(|err| panic!("failed to spawn timer thread: {err}"));
 }
 
-fn fire_expired_deadlines(machine: &HostedMachine, deadlines: &mut [Option<Instant>]) {
-    let now = machine.now();
+fn fire_expired_deadlines(
+    machine: &HostedMachine,
+    deadlines: &mut [Option<Instant>],
+    now: Instant,
+) {
     for (slot, deadline) in deadlines.iter_mut().enumerate() {
         if let Some(d) = *deadline
             && d <= now
@@ -775,5 +829,19 @@ fn fire_expired_deadlines(machine: &HostedMachine, deadlines: &mut [Option<Insta
             *deadline = None;
             machine.raise_timer_interrupt(ProcessorId::new(slot as u16));
         }
+    }
+}
+
+fn advance_preemption(
+    machine: &HostedMachine,
+    next_preempt: &mut Option<Instant>,
+    slice_ticks: u64,
+    now: Instant,
+) {
+    if let Some(due) = *next_preempt
+        && due <= now
+    {
+        machine.preempt_overdue_guests();
+        *next_preempt = Some(Instant::new(now.ticks().saturating_add(slice_ticks)));
     }
 }
