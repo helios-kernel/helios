@@ -72,7 +72,6 @@ use core::task::{Context, Poll};
 
 use crate::{
     ComponentOutputMode, ComponentOutputRoute, ComponentOutputStreamKind, FsDescriptorFlags,
-    ObjectIdentity,
 };
 use bytes::Bytes;
 use futures::channel::oneshot;

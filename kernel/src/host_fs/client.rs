@@ -70,6 +70,7 @@ extern crate alloc;
 use alloc::borrow::ToOwned;
 use alloc::string::String;
 use alloc::vec::Vec;
+use arrayvec::ArrayVec;
 use concurrent_queue::ConcurrentQueue;
 use core::future::Future;
 use core::ops::Deref;
@@ -82,7 +83,9 @@ use slab::Slab;
 use spin::Mutex as SpinMutex;
 use triomphe::Arc;
 
-use super::cache::{CachedAttributes, HostFsCache, HostFsCacheStats, PooledReadFid};
+use super::cache::{
+    CachedAttributes, HostFsCache, HostFsCacheStats, PooledReadFid, READ_FID_POOL_ENTRIES,
+};
 use crate::{
     AuthorityDomain, HostCreation, HostDirEntry, HostDirLimit, HostFileSystem, HostFilledWrite,
     HostFsError, HostFsErrorKind, HostMetadata, HostShareRestore, HostWrite, Notify,
@@ -993,6 +996,15 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
         }
     }
 
+    fn wrap_parked_fids(
+        &self,
+        fids: ArrayVec<u32, READ_FID_POOL_ENTRIES>,
+    ) -> ArrayVec<FidGuard<'_>, READ_FID_POOL_ENTRIES> {
+        fids.into_iter()
+            .map(|fid| self.wrap_attached_fid(fid))
+            .collect()
+    }
+
     fn allocate_tag(&self) -> Result<TagGuard<'_>, HostFsError> {
         let value =
             u16::try_from(self.inner.tags.allocate()?).expect("a 9p tag is bounded below NOTAG");
@@ -1087,17 +1099,9 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
             return;
         };
         self.inner.session.unpublish();
-        let parked: Vec<FidGuard<'_>> = self
-            .inner
-            .cache
-            .clear()
-            .into_iter()
-            .map(|fid| self.wrap_attached_fid(fid))
-            .collect();
+        let parked = self.wrap_parked_fids(self.inner.cache.clear());
         let parked_fids = parked.len();
-        for fid in parked {
-            self.clunk(fid).await;
-        }
+        self.clunk_parked(parked).await;
         self.clunk_value(session.root_fid).await;
         tracing::info!(parked_fids, "9p session released for a snapshot");
     }
@@ -1119,16 +1123,8 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
     /// clunked, not forgotten.
     pub async fn flush_cache(&self) {
         self.drain_abandoned().await;
-        let parked: Vec<FidGuard<'_>> = self
-            .inner
-            .cache
-            .clear()
-            .into_iter()
-            .map(|fid| self.wrap_attached_fid(fid))
-            .collect();
-        for fid in parked {
-            self.clunk(fid).await;
-        }
+        let parked = self.wrap_parked_fids(self.inner.cache.clear());
+        self.clunk_parked(parked).await;
     }
 
     /// Whether `session` is still the one the client holds, as opposed
@@ -1578,6 +1574,12 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
     /// number here ensures cancellation mid-clunk re-queues it.
     async fn clunk_value(&self, fid: u32) {
         self.clunk(self.wrap_attached_fid(fid)).await;
+    }
+
+    async fn clunk_parked(&self, fids: ArrayVec<FidGuard<'_>, READ_FID_POOL_ENTRIES>) {
+        for fid in fids {
+            self.clunk(fid).await;
+        }
     }
 
     /// A fid open for reading on `path`, from the pool where one is
@@ -2325,8 +2327,17 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
             )
             .await
             .map(|_| ());
+        let orphaned = if directory {
+            self.wrap_parked_fids(self.inner.cache.invalidate_subtree(path))
+        } else {
+            let mut one = ArrayVec::new();
+            if let Some(fid) = self.inner.cache.invalidate_entry(path) {
+                one.push(self.wrap_attached_fid(fid));
+            }
+            one
+        };
         self.clunk(dir).await;
-        self.invalidate_entry(path).await;
+        self.clunk_parked(orphaned).await;
         result
     }
 
@@ -2361,10 +2372,16 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
             )
             .await
             .map(|_| ());
+        // Invalidate both subtrees synchronously before any clunk awaits so
+        // no concurrent caller observes stale entries and every evicted
+        // parked fid stays guarded against cancellation mid-clunk.
+        let source_orphans = self.wrap_parked_fids(self.inner.cache.invalidate_subtree(source));
+        let destination_orphans =
+            self.wrap_parked_fids(self.inner.cache.invalidate_subtree(destination));
         self.clunk(destination_dir).await;
         self.clunk(source_dir).await;
-        self.invalidate_entry(source).await;
-        self.invalidate_entry(destination).await;
+        self.clunk_parked(source_orphans).await;
+        self.clunk_parked(destination_orphans).await;
         result
     }
 
@@ -5649,6 +5666,622 @@ mod tests {
             assert!(log.flushed.is_empty());
             assert_eq!(log.clunked.len(), 1, "only /beta's own fid was clunked");
             assert_eq!((log.versions, log.attaches), (2, 2));
+        });
+    }
+
+    enum TreeNode {
+        Dir,
+        File(Vec<u8>),
+    }
+
+    struct Tree9pState {
+        next_ino: u64,
+        /// Path (normalised with leading `/`) -> inode number.
+        paths: alloc::collections::BTreeMap<String, u64>,
+        /// Inode number -> node kind/data. Open fids resolve through inode
+        /// numbers so an unclunked fid follows a moved file just as a real
+        /// 9p server does.
+        inodes: alloc::collections::BTreeMap<u64, TreeNode>,
+        /// Attached fid -> inode number.
+        fids: alloc::collections::BTreeMap<u32, u64>,
+        clunked: Vec<u32>,
+        opens: usize,
+        readdirs: usize,
+    }
+
+    impl Tree9pState {
+        fn new() -> Self {
+            let mut paths = alloc::collections::BTreeMap::new();
+            let mut inodes = alloc::collections::BTreeMap::new();
+            paths.insert(String::from("/"), 1);
+            inodes.insert(1, TreeNode::Dir);
+            Self {
+                next_ino: 2,
+                paths,
+                inodes,
+                fids: alloc::collections::BTreeMap::new(),
+                clunked: Vec::new(),
+                opens: 0,
+                readdirs: 0,
+            }
+        }
+
+        fn put_dir(&mut self, path: &str) {
+            let ino = self.next_ino;
+            self.next_ino += 1;
+            self.paths.insert(String::from(path), ino);
+            self.inodes.insert(ino, TreeNode::Dir);
+        }
+
+        fn put_file(&mut self, path: &str, bytes: &[u8]) {
+            let ino = self.next_ino;
+            self.next_ino += 1;
+            self.paths.insert(String::from(path), ino);
+            self.inodes.insert(ino, TreeNode::File(bytes.to_vec()));
+        }
+
+        fn remove_path(&mut self, path: &str) {
+            if let Some(ino) = self.paths.remove(path) {
+                self.inodes.remove(&ino);
+            }
+        }
+
+        fn path_of_inode(&self, target: u64) -> Option<&str> {
+            self.paths
+                .iter()
+                .find_map(|(path, ino)| (*ino == target).then_some(path.as_str()))
+        }
+
+        fn child_path(parent: &str, name: &str) -> String {
+            if parent == "/" {
+                alloc::format!("/{name}")
+            } else {
+                alloc::format!("{parent}/{name}")
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct Tree9pTransport {
+        state: Arc<SpinMutex<Tree9pState>>,
+    }
+
+    impl Tree9pTransport {
+        fn new() -> Self {
+            Self {
+                state: Arc::new(SpinMutex::new(Tree9pState::new())),
+            }
+        }
+
+        fn state(&self) -> spin::MutexGuard<'_, Tree9pState> {
+            self.state.lock()
+        }
+
+        fn answer(&self, request: &[u8]) -> Vec<u8> {
+            const ENOENT: u32 = 2;
+            let ty = request[4];
+            let tag = u16::from_le_bytes([request[5], request[6]]);
+            let body = &request[P9_HEADER_LEN..];
+            let mut reply = Vec::new();
+            let mut state = self.state();
+
+            match ty {
+                P9_TVERSION => {
+                    let requested = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                    reply.extend_from_slice(&requested.min(P9_REQUESTED_MSIZE).to_le_bytes());
+                    reply.extend_from_slice(&(P9_VERSION.len() as u16).to_le_bytes());
+                    reply.extend_from_slice(P9_VERSION.as_bytes());
+                }
+                P9_TATTACH => {
+                    let fid = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                    state.fids.insert(fid, 1);
+                    reply.extend_from_slice(&qid(P9_QTDIR, 1));
+                }
+                P9_TWALK => {
+                    let fid = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                    let newfid = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+                    let nwname = u16::from_le_bytes([body[8], body[9]]);
+                    let Some(&start_ino) = state.fids.get(&fid) else {
+                        reply.extend_from_slice(&ENOENT.to_le_bytes());
+                        return frame(P9_RLERROR, tag, &reply);
+                    };
+                    let Some(mut current) = state.path_of_inode(start_ino).map(String::from) else {
+                        reply.extend_from_slice(&ENOENT.to_le_bytes());
+                        return frame(P9_RLERROR, tag, &reply);
+                    };
+                    let mut cursor = 10_usize;
+                    let mut current_ino = start_ino;
+                    let mut qids = Vec::new();
+                    for _ in 0..nwname {
+                        let name = read_string(body, &mut cursor).expect("valid walk segment");
+                        let next_path = Tree9pState::child_path(&current, &name);
+                        let Some(&next_ino) = state.paths.get(&next_path) else {
+                            if qids.is_empty() {
+                                reply.extend_from_slice(&ENOENT.to_le_bytes());
+                                return frame(P9_RLERROR, tag, &reply);
+                            }
+                            break;
+                        };
+                        let qtype = match state.inodes.get(&next_ino) {
+                            Some(TreeNode::Dir) => P9_QTDIR,
+                            _ => 0,
+                        };
+                        qids.push(qid(qtype, next_ino));
+                        current = next_path;
+                        current_ino = next_ino;
+                    }
+                    if qids.len() == usize::from(nwname) {
+                        state.fids.insert(newfid, current_ino);
+                    }
+                    reply.extend_from_slice(&(qids.len() as u16).to_le_bytes());
+                    for entry in qids {
+                        reply.extend_from_slice(&entry);
+                    }
+                }
+                P9_TLOPEN => {
+                    state.opens += 1;
+                    let fid = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                    let Some(&ino) = state.fids.get(&fid) else {
+                        reply.extend_from_slice(&ENOENT.to_le_bytes());
+                        return frame(P9_RLERROR, tag, &reply);
+                    };
+                    let qtype = match state.inodes.get(&ino) {
+                        Some(TreeNode::Dir) => P9_QTDIR,
+                        _ => 0,
+                    };
+                    reply.extend_from_slice(&qid(qtype, ino));
+                    reply.extend_from_slice(&0_u32.to_le_bytes());
+                }
+                P9_TGETATTR => {
+                    let fid = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                    let Some(node) = state.fids.get(&fid).and_then(|ino| state.inodes.get(ino))
+                    else {
+                        reply.extend_from_slice(&ENOENT.to_le_bytes());
+                        return frame(P9_RLERROR, tag, &reply);
+                    };
+                    let (size, mode) = match node {
+                        TreeNode::Dir => (0, 0o040_755),
+                        TreeNode::File(bytes) => (bytes.len() as u64, 0o100_644),
+                    };
+                    reply.extend_from_slice(&rgetattr_body(size, mode));
+                }
+                P9_TREAD => {
+                    let fid = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                    let offset = u64::from_le_bytes([
+                        body[4], body[5], body[6], body[7], body[8], body[9], body[10], body[11],
+                    ]);
+                    let count = u32::from_le_bytes([body[12], body[13], body[14], body[15]]);
+                    let Some(TreeNode::File(bytes)) =
+                        state.fids.get(&fid).and_then(|ino| state.inodes.get(ino))
+                    else {
+                        reply.extend_from_slice(&ENOENT.to_le_bytes());
+                        return frame(P9_RLERROR, tag, &reply);
+                    };
+                    let start = usize::try_from(offset)
+                        .unwrap_or(bytes.len())
+                        .min(bytes.len());
+                    let end = start.saturating_add(count as usize).min(bytes.len());
+                    let slice = &bytes[start..end];
+                    reply.extend_from_slice(&(slice.len() as u32).to_le_bytes());
+                    reply.extend_from_slice(slice);
+                }
+                P9_TREADDIR => {
+                    state.readdirs += 1;
+                    let fid = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                    let offset = u64::from_le_bytes([
+                        body[4], body[5], body[6], body[7], body[8], body[9], body[10], body[11],
+                    ]);
+                    let Some(&dir_ino) = state.fids.get(&fid) else {
+                        reply.extend_from_slice(&ENOENT.to_le_bytes());
+                        return frame(P9_RLERROR, tag, &reply);
+                    };
+                    let Some(dir_path) = state.path_of_inode(dir_ino).map(String::from) else {
+                        reply.extend_from_slice(&ENOENT.to_le_bytes());
+                        return frame(P9_RLERROR, tag, &reply);
+                    };
+                    let mut entries = Vec::new();
+                    if offset == 0 {
+                        let prefix = if dir_path == "/" {
+                            String::from("/")
+                        } else {
+                            alloc::format!("{dir_path}/")
+                        };
+                        let mut index = 0_u64;
+                        for (path, ino) in &state.paths {
+                            let Some(rest) = path.strip_prefix(&prefix) else {
+                                continue;
+                            };
+                            if rest.is_empty() || rest.contains('/') {
+                                continue;
+                            }
+                            index += 1;
+                            let d_type = match state.inodes.get(ino) {
+                                Some(TreeNode::Dir) => 4,
+                                _ => 8,
+                            };
+                            entries.extend_from_slice(&typed_dirent(index, d_type, rest));
+                        }
+                    }
+                    reply.extend_from_slice(&readdir_body(&entries));
+                }
+                P9_TRENAMEAT => {
+                    let old_dfid = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                    let mut cursor = 4_usize;
+                    let old_name = read_string(body, &mut cursor).expect("old name");
+                    let new_dfid = u32::from_le_bytes([
+                        body[cursor],
+                        body[cursor + 1],
+                        body[cursor + 2],
+                        body[cursor + 3],
+                    ]);
+                    cursor += 4;
+                    let new_name = read_string(body, &mut cursor).expect("new name");
+                    let old_parent = state
+                        .fids
+                        .get(&old_dfid)
+                        .and_then(|ino| state.path_of_inode(*ino))
+                        .map(String::from);
+                    let new_parent = state
+                        .fids
+                        .get(&new_dfid)
+                        .and_then(|ino| state.path_of_inode(*ino))
+                        .map(String::from);
+                    let (Some(old_parent), Some(new_parent)) = (old_parent, new_parent) else {
+                        reply.extend_from_slice(&ENOENT.to_le_bytes());
+                        return frame(P9_RLERROR, tag, &reply);
+                    };
+                    let old_path = Tree9pState::child_path(&old_parent, &old_name);
+                    let new_path = Tree9pState::child_path(&new_parent, &new_name);
+                    let moved: Vec<(String, u64)> = state
+                        .paths
+                        .iter()
+                        .filter_map(|(path, ino)| {
+                            if path == &old_path {
+                                Some((new_path.clone(), *ino))
+                            } else {
+                                path.strip_prefix(&old_path)
+                                    .filter(|rest| rest.starts_with('/'))
+                                    .map(|rest| (alloc::format!("{new_path}{rest}"), *ino))
+                            }
+                        })
+                        .collect();
+                    if moved.is_empty() {
+                        reply.extend_from_slice(&ENOENT.to_le_bytes());
+                        return frame(P9_RLERROR, tag, &reply);
+                    }
+                    let old_keys: Vec<String> = state
+                        .paths
+                        .keys()
+                        .filter(|path| {
+                            *path == &old_path
+                                || path
+                                    .strip_prefix(&old_path)
+                                    .is_some_and(|rest| rest.starts_with('/'))
+                        })
+                        .cloned()
+                        .collect();
+                    for key in old_keys {
+                        state.paths.remove(&key);
+                    }
+                    for (path, ino) in moved {
+                        state.paths.insert(path, ino);
+                    }
+                }
+                P9_TCLUNK => {
+                    let fid = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                    state.clunked.push(fid);
+                    state.fids.remove(&fid);
+                }
+                _ => {}
+            }
+            frame(ty + 1, tag, &reply)
+        }
+    }
+
+    impl HostFsTransport for Tree9pTransport {
+        fn mount_tag(&self) -> &str {
+            "helios-tree-test"
+        }
+
+        fn pipeline_depth(&self) -> usize {
+            4
+        }
+
+        type Buffer = Vec<u8>;
+
+        fn buffer(&self, capacity: usize) -> Result<Vec<u8>, IoError> {
+            Ok(vec![0; capacity])
+        }
+
+        fn request(
+            &self,
+            request: Vec<u8>,
+            request_len: usize,
+            mut response: Vec<u8>,
+            response_len: usize,
+        ) -> impl Future<Output = BufResult<usize, (Vec<u8>, Vec<u8>)>> + Send + '_ {
+            let reply = self.answer(&request[..request_len]);
+            async move {
+                futures_lite::future::yield_now().await;
+                let written = reply.len().min(response_len);
+                response[..written].copy_from_slice(&reply[..written]);
+                Ok((written, (request, response)))
+            }
+        }
+    }
+
+    #[test]
+    fn renaming_a_directory_invalidates_descendants_and_clunks_parked_read_fids() {
+        let transport = Tree9pTransport::new();
+        {
+            let mut state = transport.state();
+            state.put_dir("/src");
+            state.put_dir("/src/sub");
+            state.put_file("/src/sub/file.txt", b"moved bytes");
+            state.put_dir("/sibling");
+            state.put_file("/sibling/keep.txt", b"keep");
+        }
+        let clock = ManualClockCpu::new();
+        let client = HostFsClient::new(
+            transport.clone(),
+            clock,
+            crate::test_support::test_profile_sink(),
+        );
+
+        block_on(async {
+            // Warm caches for the source subtree, a negative destination
+            // descendant, and an unrelated sibling file.
+            assert_eq!(
+                client
+                    .read_file("/src/sub/file.txt")
+                    .await
+                    .expect("initial read"),
+                b"moved bytes"
+            );
+            assert_eq!(
+                client
+                    .read_dir("/src", TEST_DIR_LIMIT)
+                    .await
+                    .expect("src listing")
+                    .len(),
+                1
+            );
+            assert_eq!(
+                client
+                    .read_dir("/src/sub", TEST_DIR_LIMIT)
+                    .await
+                    .expect("sub listing")
+                    .len(),
+                1
+            );
+            assert_eq!(
+                client
+                    .stat_path("/dst/sub/file.txt")
+                    .await
+                    .expect_err("destination absent before rename")
+                    .kind(),
+                HostFsErrorKind::NoEntry
+            );
+            assert_eq!(
+                client
+                    .read_file("/sibling/keep.txt")
+                    .await
+                    .expect("sibling read"),
+                b"keep"
+            );
+
+            // Root fid + two parked read fids (`/src/sub/file.txt` and `/sibling/keep.txt`).
+            assert_eq!(client.inner.fids.live_count(), 3);
+            let clunked_before = transport.state().clunked.len();
+
+            client
+                .rename("/src", "/dst")
+                .await
+                .expect("directory rename succeeds");
+
+            // `/src/sub/file.txt`'s parked fid was clunked; root + `/sibling/keep.txt` remain.
+            assert_eq!(client.inner.fids.live_count(), 2);
+            assert_eq!(
+                transport.state().clunked.len() - clunked_before,
+                3,
+                "destination parent fid, source parent fid, and the descendant parked read fid are clunked"
+            );
+
+            // Reading or stating under the old path must fail instead of
+            // returning cached attributes or moved file bytes through the old fid.
+            assert_eq!(
+                client
+                    .read_file("/src/sub/file.txt")
+                    .await
+                    .expect_err("old path must not read moved file")
+                    .kind(),
+                HostFsErrorKind::NoEntry
+            );
+            assert_eq!(
+                client
+                    .stat_path("/src/sub/file.txt")
+                    .await
+                    .expect_err("old path attributes must not stay cached")
+                    .kind(),
+                HostFsErrorKind::NoEntry
+            );
+            assert_eq!(
+                client
+                    .read_dir("/src/sub", TEST_DIR_LIMIT)
+                    .await
+                    .expect_err("old descendant listing must not stay cached")
+                    .kind(),
+                HostFsErrorKind::NoEntry
+            );
+
+            // The destination subtree's stale negative entry was invalidated too.
+            assert_eq!(
+                client
+                    .stat_path("/dst/sub/file.txt")
+                    .await
+                    .expect("moved file visible at destination")
+                    .size,
+                11
+            );
+            assert_eq!(
+                client
+                    .read_file("/dst/sub/file.txt")
+                    .await
+                    .expect("read at destination"),
+                b"moved bytes"
+            );
+
+            // The unrelated sibling's parked read fid survived intact.
+            let opens_before_sibling = transport.state().opens;
+            assert_eq!(
+                client
+                    .read_file("/sibling/keep.txt")
+                    .await
+                    .expect("sibling read reuses parked fid"),
+                b"keep"
+            );
+            assert_eq!(transport.state().opens, opens_before_sibling);
+        });
+    }
+
+    #[test]
+    fn cancelling_directory_rename_during_parked_fid_clunk_abandons_remaining_fids() {
+        let Fixture {
+            client, transport, ..
+        } = fixture(P9_REQUESTED_MSIZE, FakeFault::default());
+
+        block_on(async {
+            client.read_file("/src/a").await.expect("park fid a");
+            client.read_file("/src/b").await.expect("park fid b");
+            assert_eq!(client.inner.fids.live_count(), 3);
+
+            // Step rename until the first evicted parked fid's `Tclunk` is in
+            // flight, then cancel the future.
+            {
+                let mut op = pin!(client.rename("/src", "/dst"));
+                for _ in 0..6 {
+                    assert!(poll_once(op.as_mut()).await.is_none());
+                }
+            }
+
+            // Cache invalidation already ran before the first clunk awaited.
+            assert!(matches!(
+                client.inner.cache.take_read_fid("/src/a", 1),
+                PooledReadFid::Absent
+            ));
+            assert!(matches!(
+                client.inner.cache.take_read_fid("/src/b", 1),
+                PooledReadFid::Absent
+            ));
+
+            // A snapshot hold drains the cancelled tag and clunks every
+            // remaining parked fid plus the root fid.
+            client.prepare_snapshot().await;
+            assert_eq!(client.inner.fids.live_count(), 0);
+            assert_eq!(client.inner.tags.live_count(), 0);
+            assert!(
+                transport.log().attached_fids.is_empty(),
+                "server must hold no leaked fids after draining abandoned rename clunks"
+            );
+        });
+    }
+
+    #[test]
+    fn host_directory_listing_reflects_additions_deletions_and_type_changes_within_ttl() {
+        use super::super::cache::CACHE_TTL_NANOS;
+        use crate::{
+            BOOT_DEVICE, BootFs, EmbeddedBootFs, MountGrant, MountSharing, MountTable, MountedFs,
+            Namespace, NoDisks, ProcessAuthority, Storage,
+        };
+        use helios_hal::fs::{FileSystemRights, NodeKind};
+
+        #[derive(Clone)]
+        struct TreeHostStorage;
+        impl Storage for TreeHostStorage {
+            type HostShare = HostFsClient<Tree9pTransport, ManualClockCpu>;
+            type Disk = NoDisks;
+        }
+
+        let transport = Tree9pTransport::new();
+        {
+            let mut state = transport.state();
+            state.put_dir("/dir");
+            state.put_file("/dir/stay", b"s");
+            state.put_file("/dir/gone", b"g");
+            state.put_file("/dir/morph", b"m");
+        }
+        let clock = ManualClockCpu::new();
+        let client = HostFsClient::new(
+            transport.clone(),
+            clock.clone(),
+            crate::test_support::test_profile_sink(),
+        );
+
+        let namespace = Namespace::<TreeHostStorage>::new(MountTable::new(
+            BootFs::new(EmbeddedBootFs::new(&[], &[]), BOOT_DEVICE),
+            1,
+        ));
+        let mount_cap = ProcessAuthority::root()
+            .derive_mount_cap("/host")
+            .expect("root may mount /host");
+
+        block_on(async {
+            namespace
+                .mount(
+                    &mount_cap,
+                    MountedFs::Host(HostShare::new(client)),
+                    MountGrant {
+                        rights: FileSystemRights::READ,
+                        sharing: MountSharing::Shared,
+                    },
+                )
+                .await
+                .expect("mount host share");
+
+            let summarise = |entries: Vec<helios_hal::fs::DirEntry>| -> Vec<(NodeKind, String)> {
+                let mut pairs: Vec<(NodeKind, String)> = entries
+                    .into_iter()
+                    .map(|entry| (entry.kind, entry.name))
+                    .collect();
+                pairs.sort_by(|left, right| left.1.cmp(&right.1));
+                pairs
+            };
+
+            let before = namespace.list("/host/dir").await.expect("initial listing");
+            assert_eq!(
+                summarise(before),
+                vec![
+                    (NodeKind::File, String::from("gone")),
+                    (NodeKind::File, String::from("morph")),
+                    (NodeKind::File, String::from("stay")),
+                ]
+            );
+
+            // Mutate the host directory outside the kernel: add a file, delete
+            // a file, and replace a file with a directory of the same name.
+            {
+                let mut state = transport.state();
+                state.put_file("/dir/added", b"a");
+                state.remove_path("/dir/gone");
+                state.remove_path("/dir/morph");
+                state.put_dir("/dir/morph");
+            }
+
+            // Once CACHE_TTL_NANOS elapses, listing the host directory reflects
+            // every host-side addition, deletion, and type change.
+            clock.advance(CACHE_TTL_NANOS);
+            let after = namespace
+                .list("/host/dir")
+                .await
+                .expect("refreshed listing");
+            assert_eq!(
+                summarise(after),
+                vec![
+                    (NodeKind::File, String::from("added")),
+                    (NodeKind::Directory, String::from("morph")),
+                    (NodeKind::File, String::from("stay")),
+                ]
+            );
         });
     }
 }
