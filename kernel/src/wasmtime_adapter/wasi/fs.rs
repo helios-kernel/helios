@@ -11,8 +11,8 @@
 #[cfg(test)]
 use helios_hal::fs::Landed;
 use helios_hal::fs::{
-    FileSystem, FilledWrite, FsError as VfsError, FsResult, Metadata, NodeKind, OpenFlags, Opened,
-    PreparedWrite, RenameMode, WritePosition, WriteProgress,
+    DirEntry, FileSystem, FilledWrite, FsError as VfsError, FsResult, Metadata, NodeKind,
+    OpenFlags, Opened, PreparedWrite, RenameMode, WritePosition, WriteProgress,
 };
 use pin_project_lite::pin_project;
 
@@ -183,6 +183,13 @@ pub(crate) fn descriptor_type_from_node_kind(kind: FsNodeKind) -> fs_types::Desc
         FsNodeKind::BlockDevice => fs_types::DescriptorType::BlockDevice,
         FsNodeKind::Fifo => fs_types::DescriptorType::Fifo,
         FsNodeKind::Socket => fs_types::DescriptorType::Socket,
+    }
+}
+
+pub(crate) fn directory_entry(entry: DirEntry) -> fs_types::DirectoryEntry {
+    fs_types::DirectoryEntry {
+        type_: descriptor_type_from_node_kind(node_kind(entry.kind)),
+        name: entry.name,
     }
 }
 
@@ -977,7 +984,7 @@ where
 pub(crate) async fn read_directory<StorageImpl>(
     namespace: &Namespace<StorageImpl>,
     directory: Granted<'_, Directory, Read>,
-) -> FsOpResult<Vec<fs_types::DirectoryEntry>>
+) -> FsOpResult<Vec<DirEntry>>
 where
     StorageImpl: crate::Storage,
 {
@@ -986,17 +993,10 @@ where
         Some(handle) => namespace.list_open(&descriptor.path, handle).await,
         None => namespace.list(&descriptor.path).await,
     };
-    let mut entries: Vec<fs_types::DirectoryEntry> = listed
-        .map_err(fs_error_code)?
-        .into_iter()
-        .map(|entry| fs_types::DirectoryEntry {
-            type_: descriptor_type_from_node_kind(node_kind(entry.kind)),
-            name: entry.name,
-        })
-        .collect();
+    let mut entries = listed.map_err(fs_error_code)?;
     entries.sort_by(|left, right| {
-        is_dir_first(left.type_.clone())
-            .cmp(&is_dir_first(right.type_.clone()))
+        is_dir_first(left.kind)
+            .cmp(&is_dir_first(right.kind))
             .then_with(|| left.name.cmp(&right.name))
     });
     Ok(entries)
@@ -1853,7 +1853,11 @@ async fn list_owned<StorageImpl>(
 where
     StorageImpl: crate::Storage,
 {
-    read_directory(&namespace, descriptor.grant()?).await
+    Ok(read_directory(&namespace, descriptor.grant()?)
+        .await?
+        .into_iter()
+        .map(directory_entry)
+        .collect())
 }
 
 pub(super) fn directory_producer<StorageImpl>(
@@ -2669,9 +2673,9 @@ pub(crate) fn fs_resource_error(
     }
 }
 
-pub(super) fn is_dir_first(kind: fs_types::DescriptorType) -> u8 {
+pub(super) fn is_dir_first(kind: NodeKind) -> u8 {
     match kind {
-        fs_types::DescriptorType::Directory => 0,
+        NodeKind::Directory => 0,
         _ => 1,
     }
 }

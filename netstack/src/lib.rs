@@ -829,6 +829,15 @@ pub trait NetworkInterface: Clone + Send + Sync + 'static {
         let _ = queue_idx;
         0
     }
+
+    /// Received frames dropped on this queue pair because they exceeded
+    /// the driver's receive frame limit without violating a limit the
+    /// device promised. Zero for an interface that does not track
+    /// per-queue receive length errors.
+    fn rx_length_errors(&self, queue_idx: usize) -> u64 {
+        let _ = queue_idx;
+        0
+    }
 }
 
 /// A stack implementation that owns protocol state above a network interface.

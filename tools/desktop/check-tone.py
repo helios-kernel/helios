@@ -106,8 +106,15 @@ def read_unfinalized(path: str) -> tuple[int, int, int, bytes]:
     raise CheckFailed(f"{path} carries no samples")
 
 
-def read_mono(path: str) -> tuple[list[float], int]:
-    """The first channel of `path`, as samples in -1.0..1.0, and its rate."""
+def read_mono(path: str, *, allow_unfinalized: bool = False) -> tuple[list[float], int]:
+    """The first channel of `path`, as samples in -1.0..1.0, and its rate.
+
+    Normal sessions end QEMU cleanly so the WAV header's RIFF and `data`
+    lengths are written before exit, and the standard library reads the
+    recording directly. Passing `allow_unfinalized=True` (`--allow-unfinalized`)
+    falls back to reading by file length for recordings left behind by a
+    genuinely interrupted session.
+    """
     try:
         with wave.open(path, "rb") as recording:
             channels = recording.getnchannels()
@@ -115,8 +122,14 @@ def read_mono(path: str) -> tuple[list[float], int]:
             rate = recording.getframerate()
             raw = recording.readframes(recording.getnframes())
     except wave.Error:
+        if not allow_unfinalized:
+            raise
         channels, width, rate, raw = read_unfinalized(path)
         print(f"check-tone: {path} was never closed; reading it by its length")
+    else:
+        if not raw and allow_unfinalized:
+            channels, width, rate, raw = read_unfinalized(path)
+            print(f"check-tone: {path} was never closed; reading it by its length")
 
     if channels < 1 or rate < 1:
         raise CheckFailed(f"{path} describes {channels} channels at {rate} Hz")
@@ -214,8 +227,14 @@ def dominant(magnitudes: list[tuple[float, float]], step: float) -> tuple[float,
     return peak_hz, margin
 
 
-def check(path: str, expect_hz: float, expect_seconds: float) -> None:
-    samples, rate = read_mono(path)
+def check(
+    path: str,
+    expect_hz: float,
+    expect_seconds: float,
+    *,
+    allow_unfinalized: bool = False,
+) -> None:
+    samples, rate = read_mono(path, allow_unfinalized=allow_unfinalized)
     duration = len(samples) / rate
     first, last = sounding_span(samples)
     sounding = (last - first + 1) / rate
@@ -288,10 +307,20 @@ def main() -> int:
         default=DEFAULT_SECONDS,
         help="how long it played for (default: %(default)s)",
     )
+    parser.add_argument(
+        "--allow-unfinalized",
+        action="store_true",
+        help="fall back to reading by file length when an interrupted session never closed the WAV",
+    )
     arguments = parser.parse_args()
 
     try:
-        check(arguments.wav, arguments.hz, arguments.seconds)
+        check(
+            arguments.wav,
+            arguments.hz,
+            arguments.seconds,
+            allow_unfinalized=arguments.allow_unfinalized,
+        )
     except (CheckFailed, wave.Error, OSError) as failure:
         print(f"check-tone: {failure}", file=sys.stderr)
         return 1

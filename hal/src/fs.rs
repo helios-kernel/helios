@@ -555,8 +555,8 @@ impl DirCookie {
 pub struct DirEntry {
     pub name: String,
     pub kind: NodeKind,
-    /// The entry's inode number, or zero from a filesystem whose listing
-    /// does not carry one (a 9p share lists names and types only).
+    /// The entry's inode number, matching [`Metadata::id`]'s inode for the
+    /// same entry.
     pub inode: u64,
     /// The cookie that resumes the listing after this entry.
     pub next: DirCookie,

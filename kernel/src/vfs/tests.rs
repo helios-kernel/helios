@@ -770,3 +770,20 @@ fn private_and_shared_mounts_distinguish_container_views_and_capabilities() {
         block_on(namespace.unmount(&unmount_cap("/mnt"))).expect("unmounts");
     }
 }
+
+#[test]
+fn request_mount_future_stays_well_within_fiber_host_reserve() {
+    let authority = ProcessAuthority::root();
+    let namespace = namespace();
+    let future = crate::request_mount(
+        &authority,
+        &namespace,
+        nothing_attached(),
+        request(crate::MountSource::Memory, false),
+    );
+    let bytes = core::mem::size_of_val(&future);
+    assert!(
+        bytes < crate::FIBER_STACK_HOST_RESERVE / 8,
+        "request_mount future grew to {bytes} bytes, risking fiber-stack host-reserve overflow"
+    );
+}
