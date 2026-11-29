@@ -233,6 +233,7 @@ extern "C" fn helios_hart_resume(hart_id: usize, context: &SavedContext) -> ! {
     unsafe {
         asm!("csrc sip, {}", in(reg) 1usize << 1, options(nomem, nostack));
     }
+    super::wake_pending_slot(hart).store(false, Ordering::Release);
     sbi_rt::set_timer(u64::MAX);
     if let Some(runtime) = super::installed_hart_runtime()
         && let Some(interrupts) = runtime.external_interrupts

@@ -14,6 +14,7 @@ use core::task::{Context, Poll};
 use async_task::{Builder, Task};
 use crossbeam_utils::CachePadded;
 use helios_hal::cpu::{Cpu, ProcessorId, current_processor};
+use helios_hal::critical_section::LocalInterruptsMasked;
 use helios_hal::numa::NodeId;
 use helios_hal::watchdog::ProgressCounter;
 use spin::Once;
@@ -1239,11 +1240,14 @@ impl Executor {
                 core::hint::spin_loop();
             }
         }
-        // Publish `Parked`, then re-test: a push that landed between the
-        // last poll and this store already incremented a ready count
-        // this load observes, and the sender of any later push sees
-        // `Parked` and sends the IPI. The SeqCst argument is `idle`'s
-        // module doc.
+        // Mask local interrupts before publishing `Parked`, running the final
+        // re-test, arming the timer deadline, and handing the guard to
+        // `park_current`. No local interrupt handler can run in that window;
+        // any interrupt raised after the mask stays pending in the interrupt
+        // controller and ends the halt, and any remote publish after the
+        // re-test observes `Parked` and sends a wake IPI under the `SeqCst`
+        // handshake in `idle`'s module doc.
+        let masked = LocalInterruptsMasked::new();
         idle.store(IdleState::Parked);
         let now = cpu.now();
         if self.has_ready_work()
@@ -1252,6 +1256,7 @@ impl Executor {
             || self.freeze_requested_of_this_processor()
         {
             idle.store(IdleState::Running);
+            drop(masked);
             return IdleOutcome::Polled {
                 polled_ticks: now.ticks() - started.ticks(),
             };
@@ -1262,7 +1267,7 @@ impl Executor {
         // `publish_deadline`), and this arms it before the park.
         timer.arm_published_deadline();
         let parked_at = cpu.now();
-        cpu.park_current();
+        cpu.park_current(masked);
         idle.store(IdleState::Running);
         let parked_ticks = cpu.now().ticks() - parked_at.ticks();
         idle.adapt_poll_limit(
@@ -2114,6 +2119,7 @@ mod tests {
     use helios_hal::cpu::{
         Cpu, HardwarePerfCounters, Instant, ProcessorId, Timebase, TimerInterrupt,
     };
+    use helios_hal::critical_section::LocalInterruptsMasked;
     use helios_hal::watchdog::ProgressCounter;
 
     #[derive(Clone)]
@@ -2142,7 +2148,7 @@ mod tests {
             ProcessorId::new(0)
         }
 
-        fn park_current(&self) {}
+        fn park_current(&self, _masked: LocalInterruptsMasked) {}
 
         type WakeOnlyMask = ();
 
@@ -2246,7 +2252,7 @@ mod tests {
             ProcessorId::new(0)
         }
 
-        fn park_current(&self) {
+        fn park_current(&self, _masked: LocalInterruptsMasked) {
             assert!(
                 self.may_park.load(Ordering::Relaxed),
                 "park_current reached while work was already queued"
@@ -3761,5 +3767,303 @@ mod tests {
 
         assert_eq!(executor1.take_offline(&cpu1, ProcessorId::new(0)), Ok(()));
         assert!(!executor0.group.online.contains(ProcessorId::new(1)));
+    }
+
+    /// A test CPU that models a hardware interrupt controller over
+    /// [`crate::test_support::local_interrupts_masked`]: an interrupt raised
+    /// while interrupts are unmasked runs its handler at once, whereas one
+    /// raised while interrupts are masked stays pending in `irq_pending`,
+    /// ends `park_current` without sleeping, and runs once `masked` drops.
+    #[derive(Clone)]
+    struct InterruptRaceCpu {
+        nanos: Arc<AtomicU64>,
+        now_calls: Arc<AtomicU64>,
+        trigger_on_now_call: Arc<AtomicU64>,
+        trigger_advance_ticks: Arc<AtomicU64>,
+        irq_pending: Arc<AtomicBool>,
+        wake_pending: Arc<AtomicBool>,
+        slept_in_park: Arc<AtomicBool>,
+        park_saw_masked: Arc<AtomicBool>,
+        pending_waker: Arc<spin::Mutex<Option<Waker>>>,
+        timebase: Timebase,
+    }
+
+    impl InterruptRaceCpu {
+        fn new() -> Self {
+            test_processor_identity::set(ProcessorId::new(0));
+            Self {
+                nanos: Arc::new(AtomicU64::new(0)),
+                now_calls: Arc::new(AtomicU64::new(0)),
+                trigger_on_now_call: Arc::new(AtomicU64::new(u64::MAX)),
+                trigger_advance_ticks: Arc::new(AtomicU64::new(0)),
+                irq_pending: Arc::new(AtomicBool::new(false)),
+                wake_pending: Arc::new(AtomicBool::new(false)),
+                slept_in_park: Arc::new(AtomicBool::new(false)),
+                park_saw_masked: Arc::new(AtomicBool::new(false)),
+                pending_waker: Arc::new(spin::Mutex::new(None)),
+                timebase: Timebase::new(1_000_000_000),
+            }
+        }
+
+        fn arm_local_irq_on_now_call(&self, call_index: u64, advance_ticks: u64, waker: Waker) {
+            *self.pending_waker.lock() = Some(waker);
+            self.trigger_advance_ticks
+                .store(advance_ticks, Ordering::Relaxed);
+            self.trigger_on_now_call
+                .store(call_index, Ordering::Relaxed);
+        }
+
+        fn deliver_pending_irq(&self) {
+            if let Some(waker) = self.pending_waker.lock().take() {
+                waker.wake();
+            }
+        }
+
+        fn raise_local_irq(&self) {
+            if crate::test_support::local_interrupts_masked() {
+                // Interrupts are masked: the interrupt latches in the
+                // controller and stays pending until unmasking.
+                self.irq_pending.store(true, Ordering::Release);
+            } else {
+                // Interrupts are unmasked: the handler runs immediately and
+                // clears the interrupt before `park_current` is entered.
+                self.deliver_pending_irq();
+            }
+        }
+    }
+
+    impl Cpu for InterruptRaceCpu {
+        type Hypervisor = core::convert::Infallible;
+        type Native = core::convert::Infallible;
+        const TIMER_INTERRUPT: TimerInterrupt = TimerInterrupt::Deadline;
+
+        fn processor_count(&self) -> usize {
+            1
+        }
+
+        fn bootstrap_processor(&self) -> ProcessorId {
+            ProcessorId::new(0)
+        }
+
+        fn park_current(&self, masked: LocalInterruptsMasked) {
+            let is_masked = crate::test_support::local_interrupts_masked() && masked.was_enabled();
+            self.park_saw_masked.store(is_masked, Ordering::Relaxed);
+            let woke = self.wake_pending.swap(false, Ordering::AcqRel)
+                || self.irq_pending.swap(false, Ordering::AcqRel);
+            if !woke {
+                self.slept_in_park.store(true, Ordering::Relaxed);
+            }
+            drop(masked);
+            if woke {
+                self.deliver_pending_irq();
+            }
+        }
+
+        type WakeOnlyMask = ();
+
+        fn mask_to_wake_only(&self) {
+            panic!("this test platform never freezes")
+        }
+
+        fn park_wake_only(&self, _word: &core::sync::atomic::AtomicU8, _held: u8) {
+            panic!("this test platform never freezes")
+        }
+
+        fn start_processor(&self, _processor: ProcessorId) {}
+
+        fn wake_processor(&self, _processor: ProcessorId) {
+            self.wake_pending.store(true, Ordering::Release);
+        }
+
+        fn stop_current(&self) {
+            panic!("test CPU never stops a processor")
+        }
+
+        fn restart_processor(&self, _processor: ProcessorId) {
+            panic!("test CPU never restarts a processor")
+        }
+
+        fn now(&self) -> Instant {
+            let call = self.now_calls.fetch_add(1, Ordering::Relaxed);
+            if call == self.trigger_on_now_call.load(Ordering::Relaxed) {
+                let delta = self.trigger_advance_ticks.load(Ordering::Relaxed);
+                self.nanos.fetch_add(delta, Ordering::Relaxed);
+                self.raise_local_irq();
+            }
+            Instant::new(self.nanos.load(Ordering::Relaxed))
+        }
+
+        fn timebase(&self) -> Timebase {
+            self.timebase
+        }
+
+        fn set_deadline(&self, _deadline: Instant) {}
+
+        fn publish_executable(&self, _ptr: *const u8, _len: usize) {}
+
+        fn unpublish_executable(&self, _ptr: *const u8, _len: usize) {}
+
+        fn native_feature_probe(&self) -> Option<fn(&str) -> Option<bool>> {
+            None
+        }
+
+        fn shutdown(&self) -> ! {
+            panic!("test CPU cannot shut down")
+        }
+
+        fn reboot(&self) -> ! {
+            panic!("test CPU cannot reboot")
+        }
+    }
+
+    /// Regression for #616: an interrupt taken on the parking processor
+    /// between the final ready-work re-test and `park_current` must not lose a
+    /// local wake even though `LocalScheduler::schedule` skips
+    /// `wake_processor` when the owner wakes itself.
+    #[test]
+    fn local_wake_arriving_between_retest_and_park_is_not_lost() {
+        let executor = executor_on(single_node_pool(1), ProcessorId::new(0));
+        let cpu = InterruptRaceCpu::new();
+        let timer = executor.timer(cpu.clone());
+        let spawner = executor.spawner(cpu.clone());
+
+        let gate = Arc::new(std::sync::Mutex::new(Gate {
+            open: false,
+            wakers: Vec::new(),
+        }));
+        let completed = Arc::new(AtomicBool::new(false));
+        let _handle = spawner.spawn_local({
+            let gate = gate.clone();
+            let completed = completed.clone();
+            async move {
+                WaitForGate(gate).await;
+                completed.store(true, Ordering::Release);
+            }
+        });
+        assert_eq!(run_to_stall(&executor, &timer), (1, 0));
+        assert!(!completed.load(Ordering::Acquire));
+
+        let local_waker = {
+            let mut gate = gate.lock().expect("the gate lock is never poisoned");
+            gate.open = true;
+            gate.wakers
+                .pop()
+                .expect("suspended local task registered its waker")
+        };
+
+        // In `park_until_work` with `poll_limit_ticks == 0`:
+        // call 0 = `started = cpu.now()`, call 1 = re-test `now = cpu.now()`,
+        // call 2 = `parked_at = cpu.now()` (between the re-test and `park_current`).
+        let base_calls = cpu.now_calls.load(Ordering::Relaxed);
+        cpu.arm_local_irq_on_now_call(base_calls + 2, 0, local_waker);
+
+        let outcome = executor.park_until_work(&timer, || false);
+        assert!(matches!(outcome, IdleOutcome::Parked { .. }));
+        assert!(
+            cpu.park_saw_masked.load(Ordering::Relaxed),
+            "park_current must be entered with local interrupts masked"
+        );
+        assert!(
+            !cpu.slept_in_park.load(Ordering::Relaxed),
+            "a local interrupt raised between the re-test and park_current must end the halt"
+        );
+        assert!(
+            !crate::test_support::local_interrupts_masked(),
+            "local interrupts must be unmasked after park_until_work returns"
+        );
+        assert_eq!(
+            local_ready(&executor, 0),
+            1,
+            "the pending local interrupt must have queued the local task upon unmasking"
+        );
+
+        assert_eq!(run_to_stall(&executor, &timer), (1, 0));
+        assert!(completed.load(Ordering::Acquire));
+    }
+
+    /// Regression for #616: a timer deadline that expires between the final
+    /// `timer.is_due(now)` re-test and `park_current` stays pending under the
+    /// interrupt mask and ends the halt immediately instead of sleeping until
+    /// the next idle tick.
+    #[test]
+    fn local_timer_expiry_between_retest_and_park_is_not_lost() {
+        let executor = executor_on(single_node_pool(1), ProcessorId::new(0));
+        let cpu = InterruptRaceCpu::new();
+        let timer = executor.timer(cpu.clone());
+
+        let due = wheel_due(&cpu, 100);
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut sleep = pin!(timer.sleep_until(Instant::new(100)));
+        assert!(sleep.as_mut().poll(&mut cx).is_pending());
+
+        // Advance the clock to the deadline on the `parked_at = cpu.now()`
+        // call right after the final `timer.is_due(now)` re-test returned false.
+        let base_calls = cpu.now_calls.load(Ordering::Relaxed);
+        cpu.arm_local_irq_on_now_call(base_calls + 2, due, Waker::noop().clone());
+
+        let outcome = executor.park_until_work(&timer, || false);
+        assert!(matches!(outcome, IdleOutcome::Parked { .. }));
+        assert!(cpu.park_saw_masked.load(Ordering::Relaxed));
+        assert!(
+            !cpu.slept_in_park.load(Ordering::Relaxed),
+            "a timer interrupt raised between the re-test and park_current must end the halt"
+        );
+        assert!(!crate::test_support::local_interrupts_masked());
+        assert_eq!(timer.fire_expired(), 1);
+        assert!(sleep.as_mut().poll(&mut cx).is_ready());
+    }
+
+    /// The haltpoll loop keeps interrupts unmasked while polling, masks them
+    /// before publishing `Parked` and running the final re-test, and unmasks
+    /// them again on the `Polled` early return.
+    #[test]
+    fn park_until_work_masks_only_across_the_final_retest_and_park() {
+        let executor = executor_on(single_node_pool(1), ProcessorId::new(0));
+        let cpu = SteppingClockCpu::new(1_000);
+        let timer = executor.timer(cpu.clone());
+        let idle = &executor.group.queues(ProcessorId::new(0)).idle;
+
+        // One short park earns a non-zero poll window.
+        let max = cpu.timebase().duration_to_ticks(IDLE_POLL_MAX);
+        cpu.set_park_advance(max / 20);
+        assert!(matches!(
+            executor.park_until_work(&timer, || false),
+            IdleOutcome::Parked { .. }
+        ));
+        assert!(idle.poll_limit_ticks() > 0);
+        assert!(!crate::test_support::local_interrupts_masked());
+
+        // Now forbid parking and trigger readiness on the final (Parked) re-test.
+        cpu.forbid_park();
+        let observed = spin::Mutex::new(Vec::new());
+        let outcome = executor.park_until_work(&timer, || {
+            let state = idle.state();
+            let masked = crate::test_support::local_interrupts_masked();
+            observed.lock().push((state, masked));
+            state == IdleState::Parked
+        });
+
+        assert!(matches!(outcome, IdleOutcome::Polled { .. }));
+        assert!(!crate::test_support::local_interrupts_masked());
+        assert_eq!(idle.state(), IdleState::Running);
+
+        let observed = observed.into_inner();
+        assert!(
+            observed.len() >= 2,
+            "expected at least one Polling observation followed by the Parked re-test"
+        );
+        let (final_state, final_masked) = *observed.last().expect("non-empty observations");
+        assert_eq!(final_state, IdleState::Parked);
+        assert!(
+            final_masked,
+            "the final re-test after publishing Parked must run with interrupts masked"
+        );
+        for &(state, masked) in &observed[..observed.len() - 1] {
+            assert_eq!(state, IdleState::Polling);
+            assert!(
+                !masked,
+                "interrupts must stay unmasked during the haltpoll spin"
+            );
+        }
     }
 }

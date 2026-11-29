@@ -7,6 +7,7 @@ use helios_hal::cpu::{
     BspSnapshotContext, Cpu, Instant, ProcessorId, SnapshotPoint, SnapshotUnsupported, Timebase,
     TimerInterrupt, current_processor,
 };
+use helios_hal::critical_section::LocalInterruptsMasked;
 use helios_hal::entropy::{EntropyQuality, EntropyUnavailable};
 use helios_kernel::Timer;
 
@@ -99,7 +100,8 @@ impl Cpu for HostedCpu {
     /// so a raise between the check and the park leaves its unpark
     /// token, the park returns at once and the interrupt is taken on the
     /// way out. Either way the interrupt step runs here, on the owner.
-    fn park_current(&self) {
+    fn park_current(&self, masked: LocalInterruptsMasked) {
+        drop(masked);
         let processor = current_processor();
         self.machine.take_timer_interrupt(processor);
         thread::park();

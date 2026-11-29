@@ -1143,7 +1143,7 @@ mod linux_tests {
         fn bootstrap_processor(&self) -> ProcessorId {
             ProcessorId::new(0)
         }
-        fn park_current(&self) {}
+        fn park_current(&self, _masked: helios_hal::critical_section::LocalInterruptsMasked) {}
         type WakeOnlyMask = ();
         fn mask_to_wake_only(&self) {
             unreachable!()
@@ -1611,7 +1611,7 @@ mod linux_tests {
         fn bootstrap_processor(&self) -> ProcessorId {
             ProcessorId::new(0)
         }
-        fn park_current(&self) {}
+        fn park_current(&self, _masked: helios_hal::critical_section::LocalInterruptsMasked) {}
         type WakeOnlyMask = ();
         fn mask_to_wake_only(&self) {
             unreachable!()
@@ -3067,7 +3067,7 @@ mod linux_tests {
             fn bootstrap_processor(&self) -> ProcessorId {
                 ProcessorId::new(0)
             }
-            fn park_current(&self) {}
+            fn park_current(&self, _masked: helios_hal::critical_section::LocalInterruptsMasked) {}
             type WakeOnlyMask = ();
             fn mask_to_wake_only(&self) {
                 unreachable!()
@@ -4996,7 +4996,7 @@ mod linux_tests {
             fn bootstrap_processor(&self) -> ProcessorId {
                 ProcessorId::new(0)
             }
-            fn park_current(&self) {}
+            fn park_current(&self, _masked: helios_hal::critical_section::LocalInterruptsMasked) {}
             type WakeOnlyMask = ();
             fn mask_to_wake_only(&self) {}
             fn park_wake_only(&self, _: &core::sync::atomic::AtomicU8, _: u8) {}
