@@ -71,7 +71,7 @@ pub mod runtime_memory {
     pub use crate::wasmtime_adapter::custom_vm::{
         RuntimeMemoryHooks, RuntimeMemoryImage, default_memory_image_free,
         default_memory_image_map_at, default_memory_image_new, default_page_size, install_hooks,
-        publish_code_memory, unpublish_code_memory,
+        publish_code_memory, runtime_memory_hooks, unpublish_code_memory,
     };
 }
 pub use audio::{
@@ -260,8 +260,9 @@ pub use network::{
     HttpSyntaxKind, HttpTlsAlertReceivedPayload, InetTcpSocket, InetUdpSocket, Ipv4Cidr, Ipv4Route,
     MacAddress, NetworkAdminBackend, NetworkBridgeRequest, NetworkBridgeSecurity, NetworkControl,
     NetworkControlError, NetworkPortId, NetworkQueueStats, NetworkService, NetworkStats,
-    TcpListenerId, TcpStreamId, UdpSocketId, validate_http_authority,
-    validate_http_path_with_query, validate_http_status_code,
+    QueuePairSteering, SingleLineSteering, TcpListenerId, TcpStreamId, UdpSocketId,
+    VirtioNetworkAdapter, validate_http_authority, validate_http_path_with_query,
+    validate_http_status_code,
 };
 pub use process::{
     AudioClaimCap, AuthorityScope, BtrfsDedupeCap, BtrfsDeviceAdminCap, BtrfsMountAdminCap,

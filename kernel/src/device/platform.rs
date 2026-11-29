@@ -88,6 +88,73 @@ pub struct DeviceVmHooks {
     pub mapping_granule: fn() -> u64,
 }
 
+impl DeviceVmHooks {
+    /// Hook table for an installed address space `S`, generated once for
+    /// every backend that maps at [`PhysFrame::SIZE`].
+    ///
+    /// `kernel_alias` maps a physical frame to its address in the kernel's
+    /// direct map, which belongs to the backend's physical-memory layout.
+    pub const fn for_address_space<S: crate::InstalledAddressSpace>(
+        kernel_alias: fn(PhysFrame) -> VirtAddr,
+    ) -> Self {
+        Self {
+            allocate_run: installed_allocate_run::<S>,
+            free_run: installed_free_run::<S>,
+            substitute_memory: installed_substitute_memory::<S>,
+            substitute_device: installed_substitute_device::<S>,
+            restore: installed_restore::<S>,
+            withdraw: installed_withdraw::<S>,
+            mapping_granule: frame_mapping_granule,
+            kernel_alias,
+        }
+    }
+}
+
+fn installed_allocate_run<S: crate::InstalledAddressSpace>(
+    bytes: usize,
+    placement: DmaPlacement,
+) -> Result<PhysicalRange, AddressSpaceError> {
+    S::installed().allocate_run(bytes, placement)
+}
+
+fn installed_free_run<S: crate::InstalledAddressSpace>(
+    run: PhysicalRange,
+    align: u64,
+) -> Result<(), AddressSpaceError> {
+    S::installed().free_run(run, align)
+}
+
+fn installed_substitute_memory<S: crate::InstalledAddressSpace>(
+    virt: VirtRange,
+    physical: PhysicalRange,
+    flags: PageFlags,
+) -> Result<(), AddressSpaceError> {
+    S::installed().substitute_memory(virt, physical, flags)
+}
+
+fn installed_substitute_device<S: crate::InstalledAddressSpace>(
+    virt: VirtRange,
+    region: DeviceRegion,
+) -> Result<(), AddressSpaceError> {
+    S::installed().substitute_device(virt, region)
+}
+
+fn installed_restore<S: crate::InstalledAddressSpace>(
+    virt: VirtRange,
+) -> Result<(), AddressSpaceError> {
+    S::installed().restore(virt)
+}
+
+fn installed_withdraw<S: crate::InstalledAddressSpace>(
+    virt: VirtRange,
+) -> Result<(), AddressSpaceError> {
+    S::installed().withdraw(virt)
+}
+
+fn frame_mapping_granule() -> u64 {
+    PhysFrame::SIZE as u64
+}
+
 /// The interrupt controller's masking surface.
 ///
 /// Completion is not here: a backend completes a source at its

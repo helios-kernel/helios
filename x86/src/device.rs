@@ -20,58 +20,18 @@
 //! narrows a translation shoots down every processor before it returns.
 //! The hooks hold no state of their own.
 
-use helios_hal::device::{DeviceRegion, DmaPlacement};
-use helios_hal::iommu::PhysicalRange;
 use helios_hal::pmm::PhysFrame;
-use helios_hal::vmm::{AddressSpace, AddressSpaceError, PageFlags, VirtAddr, VirtRange};
+use helios_hal::vmm::VirtAddr;
 use helios_kernel::DeviceVmHooks;
 
-fn allocate_run(bytes: usize, placement: DmaPlacement) -> Result<PhysicalRange, AddressSpaceError> {
-    crate::vmm::user_address_space().allocate_run(bytes, placement)
-}
-
-fn free_run(run: PhysicalRange, align: u64) -> Result<(), AddressSpaceError> {
-    crate::vmm::user_address_space().free_run(run, align)
-}
-
-fn substitute_memory(
-    virt: VirtRange,
-    physical: PhysicalRange,
-    flags: PageFlags,
-) -> Result<(), AddressSpaceError> {
-    crate::vmm::user_address_space().substitute_memory(virt, physical, flags)
-}
-
-fn substitute_device(virt: VirtRange, region: DeviceRegion) -> Result<(), AddressSpaceError> {
-    crate::vmm::user_address_space().substitute_device(virt, region)
-}
-
-fn restore(virt: VirtRange) -> Result<(), AddressSpaceError> {
-    crate::vmm::user_address_space().restore(virt)
-}
-
-fn withdraw(virt: VirtRange) -> Result<(), AddressSpaceError> {
-    crate::vmm::user_address_space().withdraw(virt)
-}
-
-fn mapping_granule() -> u64 {
-    PhysFrame::SIZE as u64
-}
+use crate::vmm::X86UserAddressSpace;
 
 fn kernel_alias(frame: PhysFrame) -> VirtAddr {
     crate::vmm::user_address_space().kernel_alias(frame)
 }
 
-static VM_HOOKS: DeviceVmHooks = DeviceVmHooks {
-    allocate_run,
-    free_run,
-    substitute_memory,
-    substitute_device,
-    restore,
-    withdraw,
-    mapping_granule,
-    kernel_alias,
-};
+static VM_HOOKS: DeviceVmHooks =
+    DeviceVmHooks::for_address_space::<X86UserAddressSpace>(kernel_alias);
 
 /// Install the backend's half of the device path.
 ///
