@@ -350,10 +350,12 @@ impl<Device: BlockDevice<Buffer = BlockPages>> BtrfsFs<Device> {
     ) -> Result<Self, BtrfsMountError> {
         let serial = disk.serial();
         let lease = disk.read_mount().ok_or(BtrfsMountError::Busy)?;
-        let reader = Filesystem::mount(SharedArc::new(Image {
-            disk,
-            _lease: MountLease::Read { _lease: lease },
-        }))
+        let reader = crate::exec::box_outlined(|| {
+            Filesystem::mount(SharedArc::new(Image {
+                disk,
+                _lease: MountLease::Read { _lease: lease },
+            }))
+        })
         .await?;
         let primary_devid = reader.superblock().devid();
         let mut devices = BTreeMap::new();
@@ -433,16 +435,18 @@ impl<Device: BlockDevice<Buffer = BlockPages>> BtrfsFs<Device> {
         let serial = disk.serial();
         let lease = disk.write_mount().ok_or(BtrfsMountError::Busy)?;
         let max_inline = max_inline.unwrap_or(DEFAULT_MAX_INLINE);
-        let mut writer = Writer::mount(
-            Image {
-                disk,
-                _lease: MountLease::Write { _lease: lease },
-            },
-            writer::EntropyUuids(entropy),
-            concurrency,
-            compressor,
-            writer::timestamp(now),
-        )
+        let mut writer = crate::exec::box_outlined(|| {
+            Writer::mount(
+                Image {
+                    disk,
+                    _lease: MountLease::Write { _lease: lease },
+                },
+                writer::EntropyUuids(entropy),
+                concurrency,
+                compressor,
+                writer::timestamp(now),
+            )
+        })
         .await?;
         writer.set_max_inline(max_inline);
         let reader = writer.snapshot()?;

@@ -11,8 +11,8 @@
 #[cfg(test)]
 use helios_hal::fs::Landed;
 use helios_hal::fs::{
-    FileSystem, FilledWrite, FsError as VfsError, FsResult, Metadata, NodeKind, OpenFlags, Opened,
-    PreparedWrite, RenameMode, WritePosition, WriteProgress,
+    DirEntry, FileSystem, FilledWrite, FsError as VfsError, FsResult, Metadata, NodeKind,
+    OpenFlags, Opened, PreparedWrite, RenameMode, WritePosition, WriteProgress,
 };
 use pin_project_lite::pin_project;
 
@@ -123,8 +123,12 @@ pub(crate) type FsOpResult<T> = core::result::Result<T, fs_types::ErrorCode>;
 
 pub(crate) fn fs_error_code(error: VfsError) -> fs_types::ErrorCode {
     match error {
-        VfsError::NoEntry => fs_types::ErrorCode::NoEntry,
+        VfsError::Access => fs_types::ErrorCode::Access,
+        VfsError::Already => fs_types::ErrorCode::Already,
+        VfsError::BadDescriptor => fs_types::ErrorCode::BadDescriptor,
+        VfsError::NoEntry | VfsError::Stale => fs_types::ErrorCode::NoEntry,
         VfsError::Exists => fs_types::ErrorCode::Exist,
+        VfsError::FileTooLarge => fs_types::ErrorCode::FileTooLarge,
         VfsError::NotDirectory => fs_types::ErrorCode::NotDirectory,
         VfsError::IsDirectory => fs_types::ErrorCode::IsDirectory,
         VfsError::NotEmpty => fs_types::ErrorCode::NotEmpty,
@@ -132,11 +136,25 @@ pub(crate) fn fs_error_code(error: VfsError) -> fs_types::ErrorCode {
         VfsError::NotPermitted => fs_types::ErrorCode::NotPermitted,
         VfsError::CrossDevice => fs_types::ErrorCode::CrossDevice,
         VfsError::Busy => fs_types::ErrorCode::Busy,
+        VfsError::Deadlock => fs_types::ErrorCode::Deadlock,
+        VfsError::Quota => fs_types::ErrorCode::Quota,
+        VfsError::InProgress => fs_types::ErrorCode::InProgress,
+        VfsError::Interrupted => fs_types::ErrorCode::Interrupted,
         VfsError::Loop => fs_types::ErrorCode::Loop,
+        VfsError::TooManyLinks => fs_types::ErrorCode::TooManyLinks,
+        VfsError::MessageSize => fs_types::ErrorCode::MessageSize,
         VfsError::Invalid => fs_types::ErrorCode::Invalid,
         VfsError::Overflow => fs_types::ErrorCode::Overflow,
         VfsError::IllegalByteSequence => fs_types::ErrorCode::IllegalByteSequence,
         VfsError::NameTooLong => fs_types::ErrorCode::NameTooLong,
+        VfsError::NoDevice => fs_types::ErrorCode::NoDevice,
+        VfsError::NoLock => fs_types::ErrorCode::NoLock,
+        VfsError::NotRecoverable => fs_types::ErrorCode::NotRecoverable,
+        VfsError::NoTty => fs_types::ErrorCode::NoTty,
+        VfsError::NoSuchDevice => fs_types::ErrorCode::NoSuchDevice,
+        VfsError::Pipe => fs_types::ErrorCode::Pipe,
+        VfsError::InvalidSeek => fs_types::ErrorCode::InvalidSeek,
+        VfsError::TextFileBusy => fs_types::ErrorCode::TextFileBusy,
         VfsError::Unsupported => fs_types::ErrorCode::Unsupported,
         VfsError::NoSpace => fs_types::ErrorCode::InsufficientSpace,
         VfsError::OutOfMemory => fs_types::ErrorCode::InsufficientMemory,
@@ -165,6 +183,13 @@ pub(crate) fn descriptor_type_from_node_kind(kind: FsNodeKind) -> fs_types::Desc
         FsNodeKind::BlockDevice => fs_types::DescriptorType::BlockDevice,
         FsNodeKind::Fifo => fs_types::DescriptorType::Fifo,
         FsNodeKind::Socket => fs_types::DescriptorType::Socket,
+    }
+}
+
+pub(crate) fn directory_entry(entry: DirEntry) -> fs_types::DirectoryEntry {
+    fs_types::DirectoryEntry {
+        type_: descriptor_type_from_node_kind(node_kind(entry.kind)),
+        name: entry.name,
     }
 }
 
@@ -959,7 +984,7 @@ where
 pub(crate) async fn read_directory<StorageImpl>(
     namespace: &Namespace<StorageImpl>,
     directory: Granted<'_, Directory, Read>,
-) -> FsOpResult<Vec<fs_types::DirectoryEntry>>
+) -> FsOpResult<Vec<DirEntry>>
 where
     StorageImpl: crate::Storage,
 {
@@ -968,17 +993,10 @@ where
         Some(handle) => namespace.list_open(&descriptor.path, handle).await,
         None => namespace.list(&descriptor.path).await,
     };
-    let mut entries: Vec<fs_types::DirectoryEntry> = listed
-        .map_err(fs_error_code)?
-        .into_iter()
-        .map(|entry| fs_types::DirectoryEntry {
-            type_: descriptor_type_from_node_kind(node_kind(entry.kind)),
-            name: entry.name,
-        })
-        .collect();
+    let mut entries = listed.map_err(fs_error_code)?;
     entries.sort_by(|left, right| {
-        is_dir_first(left.type_.clone())
-            .cmp(&is_dir_first(right.type_.clone()))
+        is_dir_first(left.kind)
+            .cmp(&is_dir_first(right.kind))
             .then_with(|| left.name.cmp(&right.name))
     });
     Ok(entries)
@@ -1835,7 +1853,11 @@ async fn list_owned<StorageImpl>(
 where
     StorageImpl: crate::Storage,
 {
-    read_directory(&namespace, descriptor.grant()?).await
+    Ok(read_directory(&namespace, descriptor.grant()?)
+        .await?
+        .into_iter()
+        .map(directory_entry)
+        .collect())
 }
 
 pub(super) fn directory_producer<StorageImpl>(
@@ -2381,7 +2403,7 @@ where
         let opened = execute_open(prepared).await?;
         accessor
             .with(|mut access| access.get().table.push(opened))
-            .map_err(FsError::trap)
+            .map_err(|error| FsError::trap(error.into()))
     }
 
     type ReadlinkAtPrepared = FsOpResult<PreparedReadlinkAt<StorageImpl>>;
@@ -2651,9 +2673,9 @@ pub(crate) fn fs_resource_error(
     }
 }
 
-pub(super) fn is_dir_first(kind: fs_types::DescriptorType) -> u8 {
+pub(super) fn is_dir_first(kind: NodeKind) -> u8 {
     match kind {
-        fs_types::DescriptorType::Directory => 0,
+        NodeKind::Directory => 0,
         _ => 1,
     }
 }
@@ -3195,5 +3217,80 @@ mod borrowed_request_tests {
             block_on(stat_prepared(absent, "stat-at")),
             Err(fs_types::ErrorCode::NoEntry)
         ));
+    }
+
+    #[test]
+    fn p3_stat_at_and_create_directory_at_return_not_permitted_without_trapping() {
+        let mut config = wasmtime::Config::new();
+        config
+            .wasm_component_model(true)
+            .wasm_component_model_async(true);
+        let engine = wasmtime::Engine::new(&config).expect("engine");
+        let mut store = wasmtime::Store::new(&engine, test_store::store_data_with(|_| {}));
+        let root = store
+            .data_mut()
+            .table
+            .push(FsDescriptor {
+                path: String::from("/"),
+                kind: FsNodeKind::Directory,
+                flags: FsDescriptorFlags::READ
+                    | FsDescriptorFlags::WRITE
+                    | FsDescriptorFlags::MUTATE_DIRECTORY,
+                identity: None,
+                mount: None,
+                open: None,
+            })
+            .expect("push root descriptor");
+
+        let stat_error = block_on(store.run_concurrent(async |accessor| {
+            let prepared = accessor
+                .with(|mut access| {
+                    let mut data = access.get();
+                    <HasSelf<test_store::TestStoreData> as wasi::filesystem::types::HostDescriptorWithStore<
+                        test_store::TestStoreData,
+                    >>::prepare_stat_at(
+                        &mut data,
+                        Resource::new_borrow(root.rep()),
+                        fs_types::PathFlags::empty(),
+                        "../outside",
+                    )
+                })
+                .expect("prepare_stat_at should not trap");
+            <HasSelf<test_store::TestStoreData> as wasi::filesystem::types::HostDescriptorWithStore<
+                test_store::TestStoreData,
+            >>::stat_at(accessor, prepared)
+            .await
+            .expect_err("escaping stat_at must fail")
+        }))
+        .expect("run_concurrent");
+        let stat_code =
+            wasi::filesystem::types::Host::convert_error_code(store.data_mut(), stat_error)
+                .expect("stat_at error must downcast to ErrorCode rather than trap");
+        assert!(matches!(stat_code, fs_types::ErrorCode::NotPermitted));
+
+        let mkdir_error = block_on(store.run_concurrent(async |accessor| {
+            let prepared = accessor
+                .with(|mut access| {
+                    let mut data = access.get();
+                    <HasSelf<test_store::TestStoreData> as wasi::filesystem::types::HostDescriptorWithStore<
+                        test_store::TestStoreData,
+                    >>::prepare_create_directory_at(
+                        &mut data,
+                        Resource::new_borrow(root.rep()),
+                        "../outside",
+                    )
+                })
+                .expect("prepare_create_directory_at should not trap");
+            <HasSelf<test_store::TestStoreData> as wasi::filesystem::types::HostDescriptorWithStore<
+                test_store::TestStoreData,
+            >>::create_directory_at(accessor, prepared)
+            .await
+            .expect_err("escaping create_directory_at must fail")
+        }))
+        .expect("run_concurrent");
+        let mkdir_code =
+            wasi::filesystem::types::Host::convert_error_code(store.data_mut(), mkdir_error)
+                .expect("create_directory_at error must downcast to ErrorCode rather than trap");
+        assert!(matches!(mkdir_code, fs_types::ErrorCode::NotPermitted));
     }
 }

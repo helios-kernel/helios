@@ -151,10 +151,7 @@ impl AcceptedConnection {
         local_address: WasiTcpSocketAddress,
         accepted: crate::TcpAccepted<Stream>,
     ) -> Self {
-        let remote_address = match accepted.address {
-            crate::NetworkIpAddress::Ipv4(address) => WasiTcpIpAddress::Ipv4(address),
-            crate::NetworkIpAddress::Ipv6(address) => WasiTcpIpAddress::Ipv6(address),
-        };
+        let remote_address = WasiTcpIpAddress::from_network_address(accepted.address);
         assert_eq!(
             remote_address.family(),
             family,
@@ -235,6 +232,17 @@ fn in_flight(marker: &mut Option<InFlight>) -> bool {
     marker.as_mut().is_some_and(InFlight::is_live)
 }
 
+/// The lifecycle state of a `wasi:sockets` TCP socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TcpSocketState {
+    Unbound,
+    Bound,
+    Connecting,
+    Connected,
+    Listening,
+    Closed,
+}
+
 /// A `wasi:sockets` TCP socket.
 ///
 /// # Ownership and concurrency
@@ -267,6 +275,9 @@ pub struct TcpSocket {
     /// listen stream, which has its own copy of the answer, reports a
     /// failure.
     pub(super) pending_listen: Option<TcpAnswer<Arc<OwnedTcpListener>>>,
+    /// Set after a failed `connect` or `listen`, transitioning the
+    /// socket to the terminal `closed` state.
+    pub(super) closed: bool,
     pub(super) listen_backlog: u16,
     pub(super) keep_alive_enabled: bool,
     pub(super) keep_alive_idle_time: u64,
@@ -277,11 +288,18 @@ pub struct TcpSocket {
     pub(super) send_buffer_size: u64,
 }
 
+/// What a completed p3 `connect` hands back to [`TcpSocket::finish_p3_connect`].
+pub(super) struct ConnectedTcp {
+    connection: TcpConnection,
+    local_address: WasiTcpSocketAddress,
+}
+
 /// A p3 `connect` the socket admitted, carried across the await that
 /// runs it.
 pub(super) struct P3Connect {
     guard: InFlightGuard,
     retire: SocketRetirementSender,
+    family: WasiTcpSocketFamily,
     local_port: u16,
     hop_limit: u8,
 }
@@ -295,15 +313,16 @@ impl P3Connect {
         remote_address: WasiTcpSocketAddress,
     ) -> (
         InFlightGuard,
-        core::result::Result<TcpConnection, socket_types::ErrorCode>,
+        core::result::Result<ConnectedTcp, socket_types::ErrorCode>,
     ) {
         let Self {
             guard,
             retire,
+            family,
             local_port,
             hop_limit,
         } = self;
-        let outcome = service
+        let outcome = match service
             .tcp_connect_address(
                 remote_address.address.network_address(),
                 remote_address.port,
@@ -312,9 +331,49 @@ impl P3Connect {
                 u64::MAX,
             )
             .await
-            .map(|stream| TcpConnection::new(retire, stream.into_raw()))
-            .map_err(map_p3_tcp_error);
+        {
+            Ok(stream) => {
+                // Own the stream immediately so any failure below retires it.
+                let connection = TcpConnection::new(retire, stream.into_raw());
+                match service.tcp_local_endpoint(stream) {
+                    Ok(Some((address, port))) => {
+                        let address = WasiTcpIpAddress::from_network_address(address);
+                        if address.family() == family {
+                            Ok(ConnectedTcp {
+                                connection,
+                                local_address: WasiTcpSocketAddress { address, port },
+                            })
+                        } else {
+                            debug_assert!(
+                                false,
+                                "tcp connect returned a local endpoint for the wrong socket family"
+                            );
+                            tracing::error!(
+                                target: "helios_kernel::program",
+                                "tcp connect returned a local endpoint for the wrong socket family"
+                            );
+                            Err(socket_types::ErrorCode::Other(None))
+                        }
+                    }
+                    Ok(None) => {
+                        debug_assert!(false, "connected tcp stream has no local endpoint");
+                        tracing::error!(
+                            target: "helios_kernel::program",
+                            "connected tcp stream has no local endpoint"
+                        );
+                        Err(socket_types::ErrorCode::Other(None))
+                    }
+                    Err(error) => Err(map_p3_tcp_error(error)),
+                }
+            }
+            Err(error) => Err(map_p3_tcp_error(error)),
+        };
         (guard, outcome)
+    }
+
+    #[cfg(test)]
+    pub(super) fn into_guard(self) -> InFlightGuard {
+        self.guard
     }
 }
 
@@ -637,6 +696,13 @@ impl WasiTcpSocketFamily {
 }
 
 impl WasiTcpIpAddress {
+    pub(super) const fn from_network_address(address: crate::NetworkIpAddress) -> Self {
+        match address {
+            crate::NetworkIpAddress::Ipv4(address) => Self::Ipv4(address),
+            crate::NetworkIpAddress::Ipv6(address) => Self::Ipv6(address),
+        }
+    }
+
     pub(super) const fn family(self) -> WasiTcpSocketFamily {
         match self {
             Self::Ipv4(_) => WasiTcpSocketFamily::Ipv4,
@@ -652,6 +718,35 @@ impl WasiTcpIpAddress {
     }
 }
 
+pub(super) fn validate_tcp_local_address<Net: ComponentHostNetwork>(
+    family: WasiTcpSocketFamily,
+    service: &Net,
+    local_address: WasiTcpSocketAddress,
+) -> core::result::Result<(), socket_types::ErrorCode> {
+    if local_address.address.family() != family {
+        return Err(socket_types::ErrorCode::NotSupported);
+    }
+    match local_address.address {
+        WasiTcpIpAddress::Ipv4(address) => {
+            let addr = core::net::Ipv4Addr::from(address.octets());
+            if addr.is_multicast() || addr.is_broadcast() {
+                return Err(socket_types::ErrorCode::InvalidArgument);
+            }
+        }
+        WasiTcpIpAddress::Ipv6(address) => {
+            let addr = core::net::Ipv6Addr::from(address.octets());
+            if addr.is_multicast() || addr.to_ipv4_mapped().is_some() {
+                return Err(socket_types::ErrorCode::InvalidArgument);
+            }
+        }
+    }
+    let network_address = local_address.address.network_address();
+    if !network_address.is_unspecified() && !service.owns_ip_address(network_address) {
+        return Err(socket_types::ErrorCode::AddressNotBindable);
+    }
+    Ok(())
+}
+
 impl TcpSocket {
     pub(super) fn new(retire: SocketRetirementSender, family: WasiTcpSocketFamily) -> Self {
         Self {
@@ -663,6 +758,7 @@ impl TcpSocket {
             remote_address: None,
             p3_connect: None,
             pending_listen: None,
+            closed: false,
             listen_backlog: DEFAULT_WASI_TCP_LISTEN_BACKLOG,
             keep_alive_enabled: false,
             keep_alive_idle_time: DEFAULT_WASI_TCP_KEEP_ALIVE_IDLE_NANOS,
@@ -699,20 +795,41 @@ impl TcpSocket {
                 poll_answer(answer, &mut Context::from_waker(Waker::noop()), "listen")
         {
             self.pending_listen = None;
-            if let Ok(listener) = answer {
-                self.adopt_listener(listener);
+            match answer {
+                Ok(listener) => self.adopt_listener(listener),
+                Err(_) => self.closed = true,
             }
         }
     }
 
     /// Makes a listener that opened this socket's own.
     pub(super) fn adopt_listener(&mut self, listener: Arc<OwnedTcpListener>) {
+        let address = self
+            .local_address
+            .map_or_else(|| self.family.unspecified_address(), |bound| bound.address);
         let local_address = WasiTcpSocketAddress {
-            address: self.family.unspecified_address(),
+            address,
             port: listener.local_port,
         };
         self.listener = Some(listener);
-        self.local_address.get_or_insert(local_address);
+        self.local_address = Some(local_address);
+    }
+
+    fn state(&mut self) -> TcpSocketState {
+        self.settle();
+        if self.closed {
+            TcpSocketState::Closed
+        } else if self.connection.is_some() {
+            TcpSocketState::Connected
+        } else if self.listener.is_some() || self.pending_listen.is_some() {
+            TcpSocketState::Listening
+        } else if in_flight(&mut self.p3_connect) {
+            TcpSocketState::Connecting
+        } else if self.local_address.is_some() {
+            TcpSocketState::Bound
+        } else {
+            TcpSocketState::Unbound
+        }
     }
 
     pub(super) fn family(&self) -> WasiTcpSocketFamily {
@@ -729,7 +846,9 @@ impl TcpSocket {
     pub(super) fn remote_address(
         &mut self,
     ) -> core::result::Result<WasiTcpSocketAddress, socket_types::ErrorCode> {
-        self.settle();
+        if self.state() != TcpSocketState::Connected {
+            return Err(socket_types::ErrorCode::InvalidState);
+        }
         self.remote_address
             .ok_or(socket_types::ErrorCode::InvalidState)
     }
@@ -737,26 +856,34 @@ impl TcpSocket {
     pub(super) fn local_address(
         &mut self,
     ) -> core::result::Result<WasiTcpSocketAddress, socket_types::ErrorCode> {
-        self.settle();
-        self.local_address
-            .ok_or(socket_types::ErrorCode::InvalidState)
+        match self.state() {
+            TcpSocketState::Unbound | TcpSocketState::Closed => {
+                Err(socket_types::ErrorCode::InvalidState)
+            }
+            TcpSocketState::Bound
+            | TcpSocketState::Connecting
+            | TcpSocketState::Connected
+            | TcpSocketState::Listening => self
+                .local_address
+                .ok_or(socket_types::ErrorCode::InvalidState),
+        }
     }
 
-    pub(super) fn bind_local(
+    pub(super) fn bind_local<Net: ComponentHostNetwork>(
         &mut self,
+        service: &Net,
         local_address: WasiTcpSocketAddress,
     ) -> core::result::Result<(), socket_types::ErrorCode> {
-        self.settle();
-        if self.connection.is_some() || self.listener.is_some() || self.pending_listen.is_some() {
+        if self.state() != TcpSocketState::Unbound {
             return Err(socket_types::ErrorCode::InvalidState);
         }
+        validate_tcp_local_address(self.family, service, local_address)?;
         self.local_address = Some(local_address);
         Ok(())
     }
 
     pub(super) fn is_listening(&mut self) -> bool {
-        self.settle();
-        self.listener.is_some()
+        self.state() == TcpSocketState::Listening
     }
 
     #[cfg(test)]
@@ -772,18 +899,24 @@ impl TcpSocket {
         if backlog == 0 {
             return Err(socket_types::ErrorCode::InvalidArgument);
         }
-        self.settle();
-        if self.connection.is_some() || self.listener.is_some() || self.pending_listen.is_some() {
-            return Err(socket_types::ErrorCode::InvalidState);
+        match self.state() {
+            TcpSocketState::Unbound | TcpSocketState::Bound => {
+                self.listen_backlog = backlog;
+                Ok(())
+            }
+            TcpSocketState::Connecting
+            | TcpSocketState::Connected
+            | TcpSocketState::Listening
+            | TcpSocketState::Closed => Err(socket_types::ErrorCode::InvalidState),
         }
-        self.listen_backlog = backlog;
-        Ok(())
     }
 
     /// Whether a `listen` may begin.
     pub(super) fn may_listen(&mut self) -> bool {
-        self.settle();
-        !(self.connection.is_some() || self.listener.is_some() || self.pending_listen.is_some())
+        matches!(
+            self.state(),
+            TcpSocketState::Unbound | TcpSocketState::Bound
+        )
     }
 
     /// What a listen on this socket opens its listener with: the bound
@@ -940,24 +1073,25 @@ impl TcpSocket {
 
     /// Admits a p3 `connect`, which then runs with the socket released.
     ///
-    /// A second `connect` while one is still running answers
-    /// `invalid-state`, which `wasi:sockets` documents for "The socket
-    /// is already in the `connecting` state. (EALREADY)". Before the
-    /// socket kept a mark of the running connect, the second one went
-    /// ahead and the later of the two to finish overwrote the other's
-    /// stream.
+    /// A `connect` is admitted only from `unbound` or `bound`; calling
+    /// it while connecting, connected, listening or closed answers
+    /// `invalid-state`, matching `wasi:sockets`.
     pub(super) fn start_p3_connect(
         &mut self,
     ) -> core::result::Result<P3Connect, socket_types::ErrorCode> {
-        self.settle();
-        if self.connection.is_some() || in_flight(&mut self.p3_connect) {
-            return Err(socket_types::ErrorCode::InvalidState);
+        match self.state() {
+            TcpSocketState::Unbound | TcpSocketState::Bound => {}
+            TcpSocketState::Connecting
+            | TcpSocketState::Connected
+            | TcpSocketState::Listening
+            | TcpSocketState::Closed => return Err(socket_types::ErrorCode::InvalidState),
         }
         let (marker, guard) = InFlight::start();
         self.p3_connect = Some(marker);
         Ok(P3Connect {
             guard,
             retire: self.retire.clone(),
+            family: self.family,
             local_port: self.local_address.map_or(0, |address| address.port),
             hop_limit: self.hop_limit,
         })
@@ -968,16 +1102,25 @@ impl TcpSocket {
     ///
     /// The admission's mark is this call's own: no other connect is
     /// admitted while it lives, and a cancelled connect never gets
-    /// here.
+    /// here. A failed connect transitions the socket to `closed`, as
+    /// `wasi:sockets` requires.
     pub(super) fn finish_p3_connect(
         &mut self,
         guard: InFlightGuard,
         remote_address: WasiTcpSocketAddress,
-        outcome: core::result::Result<TcpConnection, socket_types::ErrorCode>,
+        outcome: core::result::Result<ConnectedTcp, socket_types::ErrorCode>,
     ) -> core::result::Result<(), socket_types::ErrorCode> {
         drop(guard);
         self.p3_connect = None;
-        self.connection = Some(Arc::new(outcome?));
+        let connected = match outcome {
+            Ok(connected) => connected,
+            Err(error) => {
+                self.closed = true;
+                return Err(error);
+            }
+        };
+        self.connection = Some(Arc::new(connected.connection));
+        self.local_address = Some(connected.local_address);
         self.remote_address = Some(remote_address);
         Ok(())
     }
@@ -1067,10 +1210,14 @@ where
                 P3ListenState::Opening(answer) => match poll_answer(answer, cx, "listen") {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Ok(listener)) => {
-                        let local_address = this.bound_address.unwrap_or(WasiTcpSocketAddress {
-                            address: this.family.unspecified_address(),
+                        let address = this.bound_address.map_or_else(
+                            || this.family.unspecified_address(),
+                            |bound| bound.address,
+                        );
+                        let local_address = WasiTcpSocketAddress {
+                            address,
                             port: listener.local_port,
-                        });
+                        };
                         this.listen = P3ListenState::Listening {
                             listener,
                             local_address,
@@ -1863,7 +2010,13 @@ where
         ) {
             return Ok(Err(socket_types::ErrorCode::AccessDenied));
         }
-        Ok(self.table.get_mut(&socket)?.bind_local(local_address))
+        let Some(service) = self.runtime_state.network_service() else {
+            return Ok(Err(socket_types::ErrorCode::Other(None)));
+        };
+        Ok(self
+            .table
+            .get_mut(&socket)?
+            .bind_local(&service, local_address))
     }
 
     fn create(
@@ -2623,6 +2776,25 @@ pub(super) fn format_p3_tcp_socket_address(
 }
 
 pub(super) fn map_p3_tcp_error(error: crate::TcpError) -> socket_types::ErrorCode {
+    match error.detail {
+        crate::NetworkErrorDetail::AddressNotAvailable => {
+            return socket_types::ErrorCode::AddressNotBindable;
+        }
+        crate::NetworkErrorDetail::TcpRemotePortUnreachable
+        | crate::NetworkErrorDetail::TcpClosedDuringConnect => {
+            return socket_types::ErrorCode::ConnectionRefused;
+        }
+        crate::NetworkErrorDetail::TcpRemoteCommunicationProhibited => {
+            return socket_types::ErrorCode::AccessDenied;
+        }
+        crate::NetworkErrorDetail::TcpListenStartFailed => {
+            return socket_types::ErrorCode::AddressInUse;
+        }
+        crate::NetworkErrorDetail::TcpNoLongerWritable => {
+            return socket_types::ErrorCode::ConnectionBroken;
+        }
+        _ => {}
+    }
     match error.kind {
         crate::TcpErrorKind::UnresolvedHost | crate::TcpErrorKind::Unavailable => {
             socket_types::ErrorCode::RemoteUnreachable
@@ -2740,12 +2912,48 @@ pub(super) fn map_p3_udp_socket_error(error: WasiUdpSocketError) -> socket_types
         WasiUdpSocketError::InvalidState => socket_types::ErrorCode::InvalidState,
         WasiUdpSocketError::AddressNotBindable => socket_types::ErrorCode::AddressNotBindable,
         WasiUdpSocketError::DatagramTooLarge => socket_types::ErrorCode::DatagramTooLarge,
-        WasiUdpSocketError::WouldBlock
-        | WasiUdpSocketError::Backend(crate::UdpError {
-            kind: crate::UdpErrorKind::Timeout,
-            ..
-        }) => socket_types::ErrorCode::Timeout,
-        WasiUdpSocketError::Backend(_) => socket_types::ErrorCode::Other(None),
+        WasiUdpSocketError::WouldBlock => socket_types::ErrorCode::Timeout,
+        WasiUdpSocketError::Backend(error) => {
+            match error.detail {
+                crate::NetworkErrorDetail::AddressNotAvailable
+                | crate::NetworkErrorDetail::UdpMulticastInterfaceUnavailable => {
+                    return socket_types::ErrorCode::AddressNotBindable;
+                }
+                crate::NetworkErrorDetail::UdpPortInUse => {
+                    return socket_types::ErrorCode::AddressInUse;
+                }
+                crate::NetworkErrorDetail::UdpDatagramTooLarge => {
+                    return socket_types::ErrorCode::DatagramTooLarge;
+                }
+                crate::NetworkErrorDetail::UdpRemotePortUnreachable => {
+                    return socket_types::ErrorCode::ConnectionRefused;
+                }
+                crate::NetworkErrorDetail::UdpRemoteNetworkUnreachable
+                | crate::NetworkErrorDetail::UdpRemoteHostUnreachable => {
+                    return socket_types::ErrorCode::RemoteUnreachable;
+                }
+                crate::NetworkErrorDetail::UdpRemoteCommunicationProhibited => {
+                    return socket_types::ErrorCode::AccessDenied;
+                }
+                crate::NetworkErrorDetail::UnsupportedAddressFamily => {
+                    return socket_types::ErrorCode::NotSupported;
+                }
+                crate::NetworkErrorDetail::UdpMulticastJoinFailed
+                | crate::NetworkErrorDetail::UdpMulticastLeaveFailed => {
+                    return socket_types::ErrorCode::InvalidArgument;
+                }
+                _ => {}
+            }
+            match error.kind {
+                crate::UdpErrorKind::UnresolvedHost | crate::UdpErrorKind::Unavailable => {
+                    socket_types::ErrorCode::RemoteUnreachable
+                }
+                crate::UdpErrorKind::Unsupported => socket_types::ErrorCode::NotSupported,
+                crate::UdpErrorKind::Timeout => socket_types::ErrorCode::Timeout,
+                crate::UdpErrorKind::PermissionDenied => socket_types::ErrorCode::AccessDenied,
+                crate::UdpErrorKind::Internal => socket_types::ErrorCode::Other(None),
+            }
+        }
     }
 }
 

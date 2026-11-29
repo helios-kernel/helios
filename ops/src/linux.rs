@@ -667,6 +667,10 @@ mod tests {
                 })
             }
 
+            async fn child_resident_bytes(&self, _self_: &Self::Child) -> u64 {
+                0
+            }
+
             async fn container_spawn(
                 &self,
                 self_: &Self::Container,
