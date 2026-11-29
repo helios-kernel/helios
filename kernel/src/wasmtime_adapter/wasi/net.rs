@@ -2776,6 +2776,25 @@ pub(super) fn format_p3_tcp_socket_address(
 }
 
 pub(super) fn map_p3_tcp_error(error: crate::TcpError) -> socket_types::ErrorCode {
+    match error.detail {
+        crate::NetworkErrorDetail::AddressNotAvailable => {
+            return socket_types::ErrorCode::AddressNotBindable;
+        }
+        crate::NetworkErrorDetail::TcpRemotePortUnreachable
+        | crate::NetworkErrorDetail::TcpClosedDuringConnect => {
+            return socket_types::ErrorCode::ConnectionRefused;
+        }
+        crate::NetworkErrorDetail::TcpRemoteCommunicationProhibited => {
+            return socket_types::ErrorCode::AccessDenied;
+        }
+        crate::NetworkErrorDetail::TcpListenStartFailed => {
+            return socket_types::ErrorCode::AddressInUse;
+        }
+        crate::NetworkErrorDetail::TcpNoLongerWritable => {
+            return socket_types::ErrorCode::ConnectionBroken;
+        }
+        _ => {}
+    }
     match error.kind {
         crate::TcpErrorKind::UnresolvedHost | crate::TcpErrorKind::Unavailable => {
             socket_types::ErrorCode::RemoteUnreachable
@@ -2893,12 +2912,48 @@ pub(super) fn map_p3_udp_socket_error(error: WasiUdpSocketError) -> socket_types
         WasiUdpSocketError::InvalidState => socket_types::ErrorCode::InvalidState,
         WasiUdpSocketError::AddressNotBindable => socket_types::ErrorCode::AddressNotBindable,
         WasiUdpSocketError::DatagramTooLarge => socket_types::ErrorCode::DatagramTooLarge,
-        WasiUdpSocketError::WouldBlock
-        | WasiUdpSocketError::Backend(crate::UdpError {
-            kind: crate::UdpErrorKind::Timeout,
-            ..
-        }) => socket_types::ErrorCode::Timeout,
-        WasiUdpSocketError::Backend(_) => socket_types::ErrorCode::Other(None),
+        WasiUdpSocketError::WouldBlock => socket_types::ErrorCode::Timeout,
+        WasiUdpSocketError::Backend(error) => {
+            match error.detail {
+                crate::NetworkErrorDetail::AddressNotAvailable
+                | crate::NetworkErrorDetail::UdpMulticastInterfaceUnavailable => {
+                    return socket_types::ErrorCode::AddressNotBindable;
+                }
+                crate::NetworkErrorDetail::UdpPortInUse => {
+                    return socket_types::ErrorCode::AddressInUse;
+                }
+                crate::NetworkErrorDetail::UdpDatagramTooLarge => {
+                    return socket_types::ErrorCode::DatagramTooLarge;
+                }
+                crate::NetworkErrorDetail::UdpRemotePortUnreachable => {
+                    return socket_types::ErrorCode::ConnectionRefused;
+                }
+                crate::NetworkErrorDetail::UdpRemoteNetworkUnreachable
+                | crate::NetworkErrorDetail::UdpRemoteHostUnreachable => {
+                    return socket_types::ErrorCode::RemoteUnreachable;
+                }
+                crate::NetworkErrorDetail::UdpRemoteCommunicationProhibited => {
+                    return socket_types::ErrorCode::AccessDenied;
+                }
+                crate::NetworkErrorDetail::UnsupportedAddressFamily => {
+                    return socket_types::ErrorCode::NotSupported;
+                }
+                crate::NetworkErrorDetail::UdpMulticastJoinFailed
+                | crate::NetworkErrorDetail::UdpMulticastLeaveFailed => {
+                    return socket_types::ErrorCode::InvalidArgument;
+                }
+                _ => {}
+            }
+            match error.kind {
+                crate::UdpErrorKind::UnresolvedHost | crate::UdpErrorKind::Unavailable => {
+                    socket_types::ErrorCode::RemoteUnreachable
+                }
+                crate::UdpErrorKind::Unsupported => socket_types::ErrorCode::NotSupported,
+                crate::UdpErrorKind::Timeout => socket_types::ErrorCode::Timeout,
+                crate::UdpErrorKind::PermissionDenied => socket_types::ErrorCode::AccessDenied,
+                crate::UdpErrorKind::Internal => socket_types::ErrorCode::Other(None),
+            }
+        }
     }
 }
 

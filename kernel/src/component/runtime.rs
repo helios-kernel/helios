@@ -201,23 +201,24 @@ pub struct InstanceKilled {
 
 /// A regular file bound to a component's standard output or standard error.
 ///
-/// Holds the shared POSIX open file description ([`helios_unix::OpenFile`]) and
-/// the shared status flags so sequential writes and `O_APPEND` updates stay
-/// coherent with every other descriptor referencing the same open description.
+/// Holds the shared POSIX open file description ([`helios_unix::OpenFile`] and
+/// [`helios_unix::OpenDescription`]) so sequential writes and `O_APPEND`
+/// updates stay coherent with every other descriptor referencing the same open
+/// description.
 #[cfg(feature = "unix")]
 #[derive(Clone)]
 pub struct ComponentFileOutput {
     open: helios_unix::OpenFile<crate::FsDescriptor>,
-    fdflags: alloc::sync::Arc<core::sync::atomic::AtomicU16>,
+    description: helios_unix::OpenDescription,
 }
 
 #[cfg(feature = "unix")]
 impl ComponentFileOutput {
     pub fn new(
         open: helios_unix::OpenFile<crate::FsDescriptor>,
-        fdflags: alloc::sync::Arc<core::sync::atomic::AtomicU16>,
+        description: helios_unix::OpenDescription,
     ) -> Self {
-        Self { open, fdflags }
+        Self { open, description }
     }
 
     pub fn open(&self) -> &helios_unix::OpenFile<crate::FsDescriptor> {
@@ -225,7 +226,7 @@ impl ComponentFileOutput {
     }
 
     pub fn is_append(&self) -> bool {
-        self.fdflags.load(core::sync::atomic::Ordering::Acquire) & helios_unix::FDFLAG_APPEND != 0
+        self.description.fdflags() & helios_unix::FDFLAG_APPEND != 0
     }
 }
 

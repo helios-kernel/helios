@@ -240,9 +240,9 @@ pub struct TrappableError<T> {
 pub type FsError = TrappableError<fs_types::ErrorCode>;
 
 impl<T> TrappableError<T> {
-    fn trap(err: impl Into<wasmtime::Error>) -> Self {
+    fn trap(err: wasmtime::Error) -> Self {
         Self {
-            err: err.into(),
+            err,
             _marker: PhantomData,
         }
     }
@@ -260,7 +260,10 @@ where
     T: core::error::Error + Send + Sync + 'static,
 {
     fn from(error: T) -> Self {
-        Self::trap(error)
+        Self {
+            err: error.into(),
+            _marker: PhantomData,
+        }
     }
 }
 
@@ -925,6 +928,80 @@ mod tests {
                 detail: crate::NetworkErrorDetail::InternalInvariant,
             }),
             ip_name_lookup::ErrorCode::Other(None)
+        ));
+    }
+
+    #[test]
+    fn p3_network_error_mapping_preserves_specific_tcp_and_udp_error_codes() {
+        assert!(matches!(
+            map_p3_tcp_error(crate::TcpError {
+                kind: crate::TcpErrorKind::Unavailable,
+                detail: crate::NetworkErrorDetail::AddressNotAvailable,
+            }),
+            socket_types::ErrorCode::AddressNotBindable
+        ));
+        assert!(matches!(
+            map_p3_tcp_error(crate::TcpError {
+                kind: crate::TcpErrorKind::Unavailable,
+                detail: crate::NetworkErrorDetail::TcpRemotePortUnreachable,
+            }),
+            socket_types::ErrorCode::ConnectionRefused
+        ));
+        assert!(matches!(
+            map_p3_tcp_error(crate::TcpError {
+                kind: crate::TcpErrorKind::Unavailable,
+                detail: crate::NetworkErrorDetail::TcpListenStartFailed,
+            }),
+            socket_types::ErrorCode::AddressInUse
+        ));
+        assert!(matches!(
+            map_p3_tcp_error(crate::TcpError {
+                kind: crate::TcpErrorKind::Unavailable,
+                detail: crate::NetworkErrorDetail::TcpNoLongerWritable,
+            }),
+            socket_types::ErrorCode::ConnectionBroken
+        ));
+        assert!(matches!(
+            map_p3_udp_socket_error(WasiUdpSocketError::Backend(crate::UdpError {
+                kind: crate::UdpErrorKind::Unavailable,
+                detail: crate::NetworkErrorDetail::AddressNotAvailable,
+            })),
+            socket_types::ErrorCode::AddressNotBindable
+        ));
+        assert!(matches!(
+            map_p3_udp_socket_error(WasiUdpSocketError::Backend(crate::UdpError {
+                kind: crate::UdpErrorKind::Unavailable,
+                detail: crate::NetworkErrorDetail::UdpPortInUse,
+            })),
+            socket_types::ErrorCode::AddressInUse
+        ));
+        assert!(matches!(
+            map_p3_udp_socket_error(WasiUdpSocketError::Backend(crate::UdpError {
+                kind: crate::UdpErrorKind::Unavailable,
+                detail: crate::NetworkErrorDetail::UdpDatagramTooLarge,
+            })),
+            socket_types::ErrorCode::DatagramTooLarge
+        ));
+        assert!(matches!(
+            map_p3_udp_socket_error(WasiUdpSocketError::Backend(crate::UdpError {
+                kind: crate::UdpErrorKind::PermissionDenied,
+                detail: crate::NetworkErrorDetail::NetworkAuthorityMissing,
+            })),
+            socket_types::ErrorCode::AccessDenied
+        ));
+        assert!(matches!(
+            map_p3_udp_socket_error(WasiUdpSocketError::Backend(crate::UdpError {
+                kind: crate::UdpErrorKind::Unsupported,
+                detail: crate::NetworkErrorDetail::UnsupportedAddressFamily,
+            })),
+            socket_types::ErrorCode::NotSupported
+        ));
+        assert!(matches!(
+            map_p3_udp_socket_error(WasiUdpSocketError::Backend(crate::UdpError {
+                kind: crate::UdpErrorKind::UnresolvedHost,
+                detail: crate::NetworkErrorDetail::DnsLookupFailed,
+            })),
+            socket_types::ErrorCode::RemoteUnreachable
         ));
     }
 

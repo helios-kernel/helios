@@ -1015,12 +1015,11 @@ mod file_stdio_tests {
         open: helios_unix::OpenFile<FsDescriptor>,
         append: bool,
     ) -> crate::ComponentOutputRoute {
-        let flags = alloc::sync::Arc::new(core::sync::atomic::AtomicU16::new(if append {
-            helios_unix::FDFLAG_APPEND
-        } else {
-            0
-        }));
-        crate::ComponentOutputRoute::File(crate::ComponentFileOutput::new(open, flags))
+        let description = helios_unix::OpenDescription::new();
+        if append {
+            description.set_fdflags(helios_unix::FDFLAG_APPEND);
+        }
+        crate::ComponentOutputRoute::File(crate::ComponentFileOutput::new(open, description))
     }
 
     fn cli_write_stream(

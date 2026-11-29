@@ -526,9 +526,16 @@ impl ProgramExecError {
                     detail: ProgramExecErrorDetail::ProgramSourceNotGranted,
                 };
             }
-            FsError::NoEntry => ProgramExecErrorKind::NotFound,
+            FsError::Access => ProgramExecErrorKind::PermissionDenied,
+            FsError::NoEntry | FsError::Stale => ProgramExecErrorKind::NotFound,
             FsError::OutOfMemory => ProgramExecErrorKind::OutOfMemory,
-            FsError::Io | FsError::NoSpace => ProgramExecErrorKind::Io,
+            FsError::Io
+            | FsError::NoSpace
+            | FsError::Quota
+            | FsError::FileTooLarge
+            | FsError::Pipe
+            | FsError::Interrupted
+            | FsError::NotRecoverable => ProgramExecErrorKind::Io,
             FsError::NotDirectory
             | FsError::IsDirectory
             | FsError::ReadOnly
@@ -539,9 +546,21 @@ impl ProgramExecError {
             FsError::NotEmpty
             | FsError::CrossDevice
             | FsError::Busy
+            | FsError::TextFileBusy
             | FsError::Loop
             | FsError::NameTooLong
-            | FsError::Unsupported => ProgramExecErrorKind::Internal,
+            | FsError::Unsupported
+            | FsError::Already
+            | FsError::BadDescriptor
+            | FsError::Deadlock
+            | FsError::InProgress
+            | FsError::TooManyLinks
+            | FsError::MessageSize
+            | FsError::NoDevice
+            | FsError::NoLock
+            | FsError::NoTty
+            | FsError::NoSuchDevice
+            | FsError::InvalidSeek => ProgramExecErrorKind::Internal,
         };
         Self {
             kind,

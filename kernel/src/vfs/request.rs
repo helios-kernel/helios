@@ -135,7 +135,8 @@ pub async fn request_mount<S: Storage>(
                 .disks
                 .and_then(|disks| disks.disk_by_serial(serial.as_bytes()))
                 .ok_or(MountRequestError::DiskUnavailable { serial })?;
-            let fs = ErofsFs::mount(disk, namespace.table().allocate_device())
+            let device = namespace.table().allocate_device();
+            let fs = crate::exec::box_outlined(|| ErofsFs::mount(disk, device))
                 .await
                 .map_err(|error| MountRequestError::Erofs { serial, error })?;
             MountedFs::Erofs(fs)
@@ -149,15 +150,16 @@ pub async fn request_mount<S: Storage>(
                 return Err(MountRequestError::ReadOnlyDisk { serial });
             }
             let fs = if read_only {
-                BtrfsFs::mount(disk, || namespace.table().allocate_device())
-                    .await
-                    .map_err(|error| MountRequestError::Btrfs { serial, error })?
+                crate::exec::box_outlined(|| {
+                    BtrfsFs::mount(disk, || namespace.table().allocate_device())
+                })
+                .await
+                .map_err(|error| MountRequestError::Btrfs { serial, error })?
             } else {
-                let (fs, task) = BtrfsFs::mount_writable_with_allocator(
-                    disk,
-                    namespace.table().device_allocator(),
-                    write,
-                )
+                let allocator = namespace.table().device_allocator();
+                let (fs, task) = crate::exec::box_outlined(|| {
+                    BtrfsFs::mount_writable_with_allocator(disk, allocator, write)
+                })
                 .await
                 .map_err(|error| MountRequestError::Btrfs { serial, error })?;
                 service = Some(task);
@@ -175,9 +177,7 @@ pub async fn request_mount<S: Storage>(
             FileSystemRights::READ | FileSystemRights::WRITE
         }
     };
-    namespace
-        .mount(&cap, fs, MountGrant { rights, sharing })
-        .await?;
+    crate::exec::box_outlined(|| namespace.mount(&cap, fs, MountGrant { rights, sharing })).await?;
     Ok(service)
 }
 

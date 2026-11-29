@@ -291,8 +291,7 @@ where
                 let stream = StreamReader::new(&mut access, ChannelStreamProducer::new(reader))?;
                 let future = FutureReader::new(&mut access, async {
                     Ok::<_, wasmtime::Error>(Ok::<(), cli_types::ErrorCode>(()))
-                })
-                .map_err(FsError::trap)?;
+                })?;
                 Ok((stream, future))
             }
             ComponentInputRoute::File(open) => {
@@ -327,8 +326,7 @@ where
                 let stream = StreamReader::new(&mut access, Vec::<u8>::new())?;
                 let future = FutureReader::new(&mut access, async {
                     Ok::<_, wasmtime::Error>(Ok::<(), cli_types::ErrorCode>(()))
-                })
-                .map_err(FsError::trap)?;
+                })?;
                 Ok((stream, future))
             }
         }

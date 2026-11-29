@@ -12,7 +12,7 @@ use helios_netstack::{
 };
 use spin::Mutex as SpinMutex;
 
-use super::{NETWORK_RETRANSMIT_WAIT, NetworkService};
+use super::{DEFAULT_SHARD_IDX, NETWORK_RETRANSMIT_WAIT, NetworkService};
 use crate::{
     IcmpEchoDatagram, Ipv4Address as KernelIpv4Address, NetworkErrorDetail, NetworkIpAddress,
     SocketReadiness, UdpError, UdpErrorKind,
@@ -454,7 +454,7 @@ where
                     kind: UdpErrorKind::Unavailable,
                     detail: NetworkErrorDetail::IcmpQueueFailed,
                 })?;
-            self.drive_udp().await?;
+            self.drive_udp_for_shard(DEFAULT_SHARD_IDX).await?;
             if transmitted {
                 return Ok(());
             }

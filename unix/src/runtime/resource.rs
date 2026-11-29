@@ -1,9 +1,9 @@
 use crate::{
-    Epoll, EventFd, FifoReadWrite, FifoReader, FifoWriter, OpenFile, PseudoDevice, PtyMaster,
-    PtySlave, Socket, SocketNetwork,
+    DescriptorSlots, Epoll, EventFd, FifoReadWrite, FifoReader, FifoWriter, OpenFile, PseudoDevice,
+    PtyMaster, PtySlave, ReadinessEpoch, Socket, SocketNetwork,
 };
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use bytes::Bytes;
 use core::sync::atomic::{AtomicU16, Ordering};
 use helios_sync::{ByteReader, ByteWriter};
@@ -24,6 +24,91 @@ pub const FDFLAG_DIRECT: u16 = 1 << 6;
 /// as a `dirfd` and answer `fstat`, `fchdir`, `fcntl`, `readlinkat`, and `close`.
 pub const FDFLAG_PATH: u16 = 1 << 7;
 
+struct OpenDescriptionInner {
+    fdflags: AtomicU16,
+}
+
+/// Shared POSIX open file description identity and status flags.
+///
+/// Duplicating a descriptor clones this handle so all slots referring to the
+/// same open file description share its flags and identity. Once the last
+/// descriptor referring to it closes, weak [`OpenDescriptionToken`] handles
+/// observe [`OpenDescriptionToken::is_alive`] as `false`.
+#[derive(Clone)]
+pub struct OpenDescription(Arc<OpenDescriptionInner>);
+
+impl OpenDescription {
+    pub fn new() -> Self {
+        Self(Arc::new(OpenDescriptionInner {
+            fdflags: AtomicU16::new(0),
+        }))
+    }
+
+    pub fn token(&self) -> OpenDescriptionToken {
+        OpenDescriptionToken(Arc::downgrade(&self.0))
+    }
+
+    pub fn fdflags(&self) -> u16 {
+        self.0.fdflags.load(Ordering::Acquire)
+    }
+
+    pub fn set_fdflags(&self, flags: u16) {
+        self.0.fdflags.store(flags, Ordering::Release);
+    }
+
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Default for OpenDescription {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Weak identity token for one POSIX open file description.
+///
+/// Holding a weak reference keeps the allocation address unique for the token's
+/// lifetime without keeping the underlying descriptor open, so a later open
+/// file description that reuses the same descriptor number cannot match a stale
+/// registration.
+#[derive(Clone)]
+pub struct OpenDescriptionToken(Weak<OpenDescriptionInner>);
+
+impl OpenDescriptionToken {
+    /// True while at least one descriptor still refers to this open file
+    /// description.
+    pub fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+
+    /// True when `entry` refers to this exact open file description.
+    pub fn matches<File: Clone, Net: SocketNetwork, Data: Clone>(
+        &self,
+        entry: &FileDescriptorEntry<File, Net, Data>,
+    ) -> bool {
+        core::ptr::eq(self.0.as_ptr(), Arc::as_ptr(&entry.description.0))
+    }
+}
+
+impl PartialEq for OpenDescriptionToken {
+    fn eq(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for OpenDescriptionToken {}
+
+impl core::fmt::Debug for OpenDescriptionToken {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OpenDescriptionToken")
+            .field("ptr", &self.0.as_ptr())
+            .field("alive", &self.is_alive())
+            .finish()
+    }
+}
+
 /// ABI-independent descriptor resources. The file adapter provides the
 /// platform's backing file object and `Net` the network its sockets live
 /// on; UNIX object ownership, sockets included, is common to every ABI.
@@ -37,7 +122,7 @@ pub const FDFLAG_PATH: u16 = 1 << 7;
 pub struct FileDescriptorEntry<File: Clone, Net: SocketNetwork, Data: Clone> {
     pub descriptor: FileDescriptor<File, Net, Data>,
     pub close_on_exec: bool,
-    fdflags: Arc<AtomicU16>,
+    description: OpenDescription,
 }
 
 /// Ownership and mode of an anonymous `pipefs` or named FIFO inode shared by both ends.
@@ -128,28 +213,99 @@ pub enum FileDescriptor<File: Clone, Net: SocketNetwork, Data: Clone> {
     Epoll(Epoll<Data>),
 }
 
+impl<File: Clone, Net: SocketNetwork, Data: Clone> FileDescriptor<File, Net, Data> {
+    /// Monotonic per-direction readiness counters sampled before probing a
+    /// descriptor's readiness mask for edge-triggered (`EPOLLET`) tracking.
+    pub fn readiness_epoch(&self) -> ReadinessEpoch {
+        match self {
+            Self::PipeRead { reader, .. } => ReadinessEpoch {
+                read: reader.read_generation(),
+                write: 0,
+            },
+            Self::PipeWrite { writer, .. } => ReadinessEpoch {
+                read: 0,
+                write: writer.write_generation(),
+            },
+            Self::FifoRead(reader) => reader.readiness_epoch(),
+            Self::FifoWrite(writer) => writer.readiness_epoch(),
+            Self::FifoReadWrite(rw) => rw.readiness_epoch(),
+            Self::Event(event) => event.readiness_epoch(),
+            Self::PtyMaster(master) => master.readiness_epoch(),
+            Self::PtySlave(slave) => slave.readiness_epoch(),
+            Self::Socket(socket) => socket.readiness_epoch(),
+            Self::Stdin { .. }
+            | Self::Stdout
+            | Self::Stderr
+            | Self::Preopen { .. }
+            | Self::File(_)
+            | Self::NullDevice
+            | Self::PseudoDevice(_)
+            | Self::Epoll(_) => ReadinessEpoch::default(),
+        }
+    }
+}
+
 impl<File: Clone, Net: SocketNetwork, Data: Clone> FileDescriptorEntry<File, Net, Data> {
     /// A slot for a new open description, with no status flags set.
     pub fn new(descriptor: FileDescriptor<File, Net, Data>, close_on_exec: bool) -> Self {
         Self {
             descriptor,
             close_on_exec,
-            fdflags: Arc::new(AtomicU16::new(0)),
+            description: OpenDescription::new(),
         }
     }
     /// Status flags belong to the open description and are shared by dup/fork.
     /// Atomic loads/stores are lock-free; no lock spans asynchronous I/O.
     pub fn fdflags(&self) -> u16 {
-        self.fdflags.load(Ordering::Acquire)
+        self.description.fdflags()
     }
     pub fn set_fdflags(&self, flags: u16) {
-        self.fdflags.store(flags, Ordering::Release);
+        self.description.set_fdflags(flags);
     }
-    /// Clones the shared atomic status flags for a consumer outside this table
-    /// (such as a component's redirected stdout/stderr) that must observe live
-    /// `O_APPEND` updates on the same open file description.
-    pub fn shared_fdflags(&self) -> Arc<AtomicU16> {
-        Arc::clone(&self.fdflags)
+    /// Weak identity token for this slot's open file description.
+    pub fn open_description(&self) -> OpenDescriptionToken {
+        self.description.token()
+    }
+    /// Clones the shared open file description for a consumer outside this
+    /// table (such as a component's redirected stdout/stderr) that must observe
+    /// live `O_APPEND` updates on the same open file description.
+    pub fn shared_description(&self) -> OpenDescription {
+        self.description.clone()
+    }
+    /// True when both slots refer to the same open file description.
+    pub fn same_description(&self, other: &Self) -> bool {
+        self.description.ptr_eq(&other.description)
+    }
+}
+
+impl<File: Clone, Net: SocketNetwork, Data: Clone>
+    DescriptorSlots<FileDescriptorEntry<File, Net, Data>>
+{
+    /// Resolves a registered `(fd, description)` pair to its live descriptor
+    /// slot. Checks `fd` in O(1) first; if `fd` was closed or reused while a
+    /// duplicate (`dup`/`dup2`) still keeps the open file description alive,
+    /// scans for the surviving slot.
+    pub fn resolve_description(
+        &self,
+        fd: i32,
+        description: &OpenDescriptionToken,
+    ) -> Option<(i32, &FileDescriptorEntry<File, Net, Data>)> {
+        if !description.is_alive() {
+            return None;
+        }
+        if let Some(entry) = self.get_entry(fd)
+            && description.matches(entry)
+        {
+            return Some((fd, entry));
+        }
+        self.entries.iter().enumerate().find_map(|(index, slot)| {
+            let entry = slot.as_ref()?;
+            if description.matches(entry) {
+                i32::try_from(index).ok().map(|live_fd| (live_fd, entry))
+            } else {
+                None
+            }
+        })
     }
 }
 
