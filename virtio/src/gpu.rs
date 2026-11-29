@@ -57,9 +57,9 @@ use async_lock::Mutex as AsyncMutex;
 use spin::Mutex;
 
 use helios_hal::display::{
-    BlobId, BlobScanout, CursorImage, DisplayError, DisplayMode, DisplayResult, FramebufferId,
-    MAX_BACKING_RANGES, MAX_SCANOUTS, PixelFormat, Point, Rect, ScanoutId, ScanoutInfo,
-    ScanoutList,
+    BlobId, BlobScanout, CursorImage, DisplayChangeMark, DisplayError, DisplayMode, DisplayResult,
+    FramebufferId, MAX_BACKING_RANGES, MAX_SCANOUTS, PixelFormat, Point, Rect, ScanoutId,
+    ScanoutInfo, ScanoutList,
 };
 use helios_hal::io::{IoError, IoResult};
 use helios_hal::iommu::{DmaAccess, PhysicalRange};
@@ -1502,8 +1502,12 @@ impl<T: VirtioTransport> helios_hal::display::DisplayDevice for VirtioGpuDevice<
             .await
     }
 
-    async fn display_changed(&self) {
-        self.display_events.notified().await;
+    fn display_change_mark(&self) -> DisplayChangeMark {
+        DisplayChangeMark::new(self.display_events.generation())
+    }
+
+    async fn display_changed(&self, mark: DisplayChangeMark) {
+        self.display_events.notified_since(mark.get()).await;
     }
 }
 
