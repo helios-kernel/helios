@@ -40,7 +40,9 @@ pub use executor::{
     Executor, ExecutorRunStats, InstanceSpawner, JoinHandle, LocalJoinHandle, PinnedSpawnError,
     PinnedTasks, READY_BATCH_TASKS, Spawner, TaskCapacityError, TaskFunding,
 };
-pub(crate) use executor::{TaskHome, task_arena_bytes};
+pub(crate) use executor::{
+    ProcessorBusySampler, TaskHome, machine_processor_activity_totals, task_arena_bytes,
+};
 pub(crate) use freeze::FreezeHandle;
 pub use freeze::{FreezeError, FrozenMachine};
 pub use idle::IdleOutcome;
@@ -55,8 +57,8 @@ pub use observer::{
     FoldedProfileSample, MAX_FILTER_PREFIX_BYTES, MAX_FILTER_PREFIXES, MachineObservation,
     NoObservation, ObservationScope, OwnInstance, PerfMetricFilter, PerfMetricHistory,
     PerfMetricSample, PerfSample, PrefixSet, PrefixSetError, ProfileFilter, ProfileHistory,
-    ProfileScope, ProfileSink, SubtreeObservation, TraceEvent, TraceField, TraceFilter,
-    TraceHistory, TraceLevel, TraceLog, TraceValue, matches_perf_metric_filter,
+    ProfileScope, ProfileSink, SubtreeObservation, TraceCursorPage, TraceEvent, TraceField,
+    TraceFilter, TraceHistory, TraceLevel, TraceLog, TraceValue, matches_perf_metric_filter,
     matches_profile_filter, matches_trace_filter, parse_console_text,
 };
 pub use ready::ReadyLink;
