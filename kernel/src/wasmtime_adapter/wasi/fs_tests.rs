@@ -3265,3 +3265,303 @@ fn storage_exhaustion_maps_to_the_wasi_insufficient_codes() {
         fs_types::ErrorCode::InsufficientMemory
     ));
 }
+
+#[test]
+fn host_share_metadata_hash_changes_on_mtime_or_ctime_edit_with_same_size_and_mode() {
+    use helios_hal::fs::{FileSystem as _, FilledWrite as _, PreparedWrite as _};
+
+    let (store, host_fs) = memory_host_store_data();
+    let namespace = store.filesystem().clone();
+    let payer = crate::StoragePayer::for_test();
+
+    // Create a 4-byte file on the host share at t = 100.
+    block_on(async {
+        let path = MemoryHostFileSystem::fs_path("item.txt").unwrap();
+        host_fs
+            .inner
+            .open(path, helios_hal::fs::OpenFlags::CREATE, 100, &payer)
+            .await
+            .expect("host file created");
+        let write = host_fs
+            .inner
+            .prepare_write(path, WritePosition::At(0), 4, 100, &payer)
+            .await
+            .expect("prepare initial write");
+        write
+            .fill(|at, dst| dst.copy_from_slice(&b"aaaa"[at..at + dst.len()]))
+            .submit()
+            .await
+            .expect("submit initial write");
+    });
+
+    let meta_initial =
+        block_on(stat_path(&namespace, "/host/item.txt", Follow::No)).expect("initial host stat");
+    let hash_initial = metadata_hash(&meta_initial);
+    assert_eq!(meta_initial.size, 4);
+    assert_eq!(meta_initial.modified_nanos, 100);
+    assert_eq!(meta_initial.status_nanos, 100);
+
+    // Same-size, same-mode overwrite on the host advances both mtime and ctime
+    // to the same timestamp (200); the hash must still change (no XOR cancel).
+    block_on(async {
+        let path = MemoryHostFileSystem::fs_path("item.txt").unwrap();
+        let write = host_fs
+            .inner
+            .prepare_write(path, WritePosition::At(0), 4, 200, &payer)
+            .await
+            .expect("prepare overwrite");
+        write
+            .fill(|at, dst| dst.copy_from_slice(&b"bbbb"[at..at + dst.len()]))
+            .submit()
+            .await
+            .expect("submit overwrite");
+    });
+
+    let meta_edited =
+        block_on(stat_path(&namespace, "/host/item.txt", Follow::No)).expect("edited host stat");
+    let hash_edited = metadata_hash(&meta_edited);
+    assert_eq!(meta_edited.size, meta_initial.size);
+    assert_eq!(meta_edited.modified_nanos, 200);
+    assert_eq!(meta_edited.status_nanos, 200);
+    assert_eq!(hash_edited.lower, hash_initial.lower);
+    assert_ne!(
+        hash_edited.upper, hash_initial.upper,
+        "a same-size, same-mode edit that moves mtime and ctime together must change metadata-hash"
+    );
+
+    // Changing only ctime (e.g. creating a hard link at t = 300 while keeping
+    // size and mtime unchanged) must also change metadata-hash.
+    block_on(async {
+        host_fs
+            .inner
+            .link(
+                MemoryHostFileSystem::fs_path("item.txt").unwrap(),
+                MemoryHostFileSystem::fs_path("item-link.txt").unwrap(),
+                300,
+                &payer,
+            )
+            .await
+            .expect("host hard link");
+    });
+
+    let meta_ctime =
+        block_on(stat_path(&namespace, "/host/item.txt", Follow::No)).expect("ctime host stat");
+    let hash_ctime = metadata_hash(&meta_ctime);
+    assert_eq!(meta_ctime.size, meta_edited.size);
+    assert_eq!(meta_ctime.modified_nanos, meta_edited.modified_nanos);
+    assert_eq!(meta_ctime.status_nanos, 300);
+    assert_eq!(hash_ctime.lower, hash_edited.lower);
+    assert_ne!(
+        hash_ctime.upper, hash_edited.upper,
+        "a ctime-only change on the host share must change metadata-hash"
+    );
+
+    // Changing only mtime while holding size and ctime constant must also change
+    // metadata-hash.
+    block_on(async {
+        host_fs
+            .inner
+            .set_times(
+                MemoryHostFileSystem::fs_path("item.txt").unwrap(),
+                None,
+                Some(250),
+                300,
+                &payer,
+            )
+            .await
+            .expect("host set_times");
+    });
+
+    let meta_mtime =
+        block_on(stat_path(&namespace, "/host/item.txt", Follow::No)).expect("mtime host stat");
+    let hash_mtime = metadata_hash(&meta_mtime);
+    assert_eq!(meta_mtime.size, meta_ctime.size);
+    assert_eq!(meta_mtime.modified_nanos, 250);
+    assert_eq!(meta_mtime.status_nanos, meta_ctime.status_nanos);
+    assert_ne!(
+        hash_mtime.upper, hash_ctime.upper,
+        "an mtime-only change on the host share must change metadata-hash"
+    );
+}
+
+#[test]
+fn unlinking_one_hard_link_decrements_link_count_and_writes_in_place() {
+    let namespace = namespace();
+    let payer = crate::StoragePayer::for_test();
+    let original_bytes = alloc::vec![0x5a_u8; 4096];
+    let _orig = create_file(&namespace, "orig", &original_bytes);
+    link(&namespace, &root(), "orig", &root(), "alias").expect("hard link must succeed");
+
+    let stat_orig = block_on(stat_path(&namespace, "/orig", Follow::No)).expect("stat orig");
+    let stat_alias = block_on(stat_path(&namespace, "/alias", Follow::No)).expect("stat alias");
+    assert_eq!(stat_orig.link_count, 2);
+    assert_eq!(stat_alias.link_count, 2);
+    assert_eq!(stat_orig.id, stat_alias.id);
+
+    block_on(unlink_file_at(
+        &namespace,
+        held(&root()),
+        "orig",
+        50,
+        &payer,
+    ))
+    .expect("unlink first hard link");
+
+    let after_unlink =
+        block_on(stat_path(&namespace, "/alias", Follow::No)).expect("stat surviving link");
+    assert_eq!(
+        after_unlink.link_count, 1,
+        "unlinking one hard link must drop the remaining link's link-count to 1"
+    );
+
+    let MountedFs::Root(root_fs) = namespace.resolve("/").expect("root mount").fs() else {
+        unreachable!("the root of a namespace is a RootFs");
+    };
+    let pages_before_write = root_fs.upper().telemetry().overlay_pages;
+
+    let alias = open(
+        &namespace,
+        &root(),
+        "alias",
+        fs_types::OpenFlags::empty(),
+        FsDescriptorFlags::READ | FsDescriptorFlags::WRITE,
+    )
+    .expect("open surviving link for writing");
+    let updated_bytes = alloc::vec![0xa5_u8; 4096];
+    block_on(super::write(
+        &namespace,
+        held(&alias),
+        WritePosition::At(0),
+        &updated_bytes,
+        60,
+        &payer,
+    ))
+    .expect("overwrite through last link");
+
+    assert_eq!(
+        block_on(read(&namespace, held(&alias), 0, 4096))
+            .expect("read updated bytes")
+            .as_ref(),
+        updated_bytes.as_slice()
+    );
+    assert_eq!(
+        root_fs.upper().telemetry().overlay_pages,
+        pages_before_write,
+        "writing through the last remaining hard link must overwrite in place without copying"
+    );
+}
+
+#[test]
+fn host_directory_read_directory_reflects_additions_deletions_and_type_changes() {
+    use helios_hal::fs::FileSystem as _;
+
+    let (store, host_fs) = memory_host_store_data();
+    let namespace = store.filesystem().clone();
+    let payer = crate::StoragePayer::for_test();
+
+    block_on(async {
+        host_fs
+            .inner
+            .create_directory(MemoryHostFileSystem::fs_path("dir").unwrap(), 1, &payer)
+            .await
+            .expect("create host dir");
+        for name in ["dir/stay", "dir/gone", "dir/morph"] {
+            host_fs
+                .inner
+                .open(
+                    MemoryHostFileSystem::fs_path(name).unwrap(),
+                    helios_hal::fs::OpenFlags::CREATE,
+                    1,
+                    &payer,
+                )
+                .await
+                .expect("create host file");
+        }
+    });
+
+    let dir = open(
+        &namespace,
+        &root(),
+        "host/dir",
+        fs_types::OpenFlags::DIRECTORY,
+        FsDescriptorFlags::READ,
+    )
+    .expect("open host directory");
+
+    let summarise = |entries: alloc::vec::Vec<helios_hal::fs::DirEntry>| {
+        entries
+            .into_iter()
+            .map(directory_entry)
+            .map(|entry| {
+                let kind = match entry.type_ {
+                    fs_types::DescriptorType::Directory => "dir",
+                    fs_types::DescriptorType::RegularFile => "file",
+                    _ => "other",
+                };
+                (kind, entry.name)
+            })
+            .collect::<alloc::vec::Vec<_>>()
+    };
+
+    let before = block_on(read_directory(&namespace, held(&dir))).expect("initial read-directory");
+    assert_eq!(
+        summarise(before),
+        alloc::vec![
+            ("file", String::from("gone")),
+            ("file", String::from("morph")),
+            ("file", String::from("stay")),
+        ]
+    );
+
+    // Mutate the host directory directly: add `added`, delete `gone`, and
+    // replace file `morph` with a directory of the same name.
+    block_on(async {
+        host_fs
+            .inner
+            .open(
+                MemoryHostFileSystem::fs_path("dir/added").unwrap(),
+                helios_hal::fs::OpenFlags::CREATE,
+                2,
+                &payer,
+            )
+            .await
+            .expect("add host file");
+        host_fs
+            .inner
+            .unlink(
+                MemoryHostFileSystem::fs_path("dir/gone").unwrap(),
+                2,
+                &payer,
+            )
+            .await
+            .expect("delete host file");
+        host_fs
+            .inner
+            .unlink(
+                MemoryHostFileSystem::fs_path("dir/morph").unwrap(),
+                2,
+                &payer,
+            )
+            .await
+            .expect("remove old morph file");
+        host_fs
+            .inner
+            .create_directory(
+                MemoryHostFileSystem::fs_path("dir/morph").unwrap(),
+                2,
+                &payer,
+            )
+            .await
+            .expect("create morph directory");
+    });
+
+    let after = block_on(read_directory(&namespace, held(&dir))).expect("refreshed read-directory");
+    assert_eq!(
+        summarise(after),
+        alloc::vec![
+            ("dir", String::from("morph")),
+            ("file", String::from("added")),
+            ("file", String::from("stay")),
+        ]
+    );
+}

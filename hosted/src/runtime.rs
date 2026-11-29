@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant as StdInstant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
-use helios_hal::cpu::{Cpu, Instant, ProcessorId, Timebase};
+use helios_hal::cpu::{Cpu, Instant, ProcessorId, Timebase, current_processor};
 use helios_hal::memory::MemoryRegion;
 use helios_hal::numa::{NodeId, SingleNode};
 use helios_hal::{DeviceInventory, DmaModel, Platform, ProcessorStartupPolicy, ProcessorTopology};
@@ -559,15 +559,19 @@ fn spawn_processor_thread(
 
             thread::park();
 
-            let console = HostedConsole::new();
             let cpu = HostedCpu::new(processor, machine.clone());
+            assert_eq!(
+                current_processor(),
+                processor,
+                "hosted processor identity must be seeded before priming the allocator or allocating"
+            );
+            let console = HostedConsole::new();
             if processor == machine.bootstrap_processor() {
                 // The host machine reports no NUMA description: one node
                 // holds every processor and all of the reserved heap.
                 let pool = helios_kernel::prime_bootstrap_allocator(
                     machine.bootstrap_memory_regions(),
                     &SingleNode::new(machine.processor_count()),
-                    processor,
                 );
                 machine.install_executor_group(helios_kernel::ExecutorGroup::new(pool));
             }

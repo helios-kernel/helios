@@ -174,7 +174,6 @@ fn boot() -> HibernateTestMachine {
                     let pool = helios_kernel::prime_bootstrap_allocator(
                         machine.bootstrap_memory_regions(),
                         &SingleNode::new(machine.processor_count()),
-                        processor,
                     );
                     machine.install_executor_group(helios_kernel::ExecutorGroup::new(pool));
                     let entropy =

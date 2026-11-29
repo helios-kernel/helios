@@ -137,8 +137,7 @@ fn run_root_component_once_returns_error_when_artifact_is_invalid() {
     };
     let bootstrap = ProcessorId::new(0);
     crate::test_processor_identity::set(bootstrap);
-    let pool =
-        crate::prime_bootstrap_allocator(core::iter::once(region), &SingleNode::new(1), bootstrap);
+    let pool = crate::prime_bootstrap_allocator(core::iter::once(region), &SingleNode::new(1));
     let group = crate::ExecutorGroup::new(pool);
 
     let cpu = TestCpu::with_entropy(0x99);

@@ -56,7 +56,6 @@ fn a_lone_processor_fires_consecutive_sleeps() {
             let pool = helios_kernel::prime_bootstrap_allocator(
                 machine.bootstrap_memory_regions(),
                 &SingleNode::new(1),
-                processor,
             );
             let group = helios_kernel::ExecutorGroup::new(pool);
             let platform = Platform::new(HostedConsole::new(), cpu.clone())

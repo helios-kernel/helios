@@ -276,21 +276,18 @@ impl TlbShootdown {
     }
 }
 
-/// The logical id the bootstrap anchor carries, so that a processor asking
-/// which one it is before its runtime exists is told so by name instead of
-/// being answered with processor zero.
-const BOOTSTRAP_ANCHOR_LOGICAL_ID: u16 = u16::MAX;
-
 /// The anchor the bootstrap processor runs on between its first Rust
 /// instruction and [`activate_runtime`].
 ///
-/// The bootstrap processor is singular, so one static anchor can never be
-/// mistaken for a second processor's; every application processor has a real
-/// runtime before it is started, and the wakeup trampoline installs that
-/// runtime's address in `IA32_FS_BASE` before the first compiler-generated
-/// instruction runs on it. This word exists before the allocator that would
-/// otherwise own it, which is the whole of why it is a `static`.
-static BOOTSTRAP_ANCHOR: ProcessorAnchor = ProcessorAnchor::new(BOOTSTRAP_ANCHOR_LOGICAL_ID);
+/// The bootstrap processor is singular and is always logical processor 0, so
+/// one static anchor can answer both `fs:0` (its bootstrapping critical-section
+/// identity) and `fs:8` (logical id `0`) before the heap and ACPI tables exist;
+/// every application processor has a real runtime before it is started, and
+/// the wakeup trampoline installs that runtime's address in `IA32_FS_BASE`
+/// before the first compiler-generated instruction runs on it. This word
+/// exists before the allocator that would otherwise own it, which is the whole
+/// of why it is a `static`.
+static BOOTSTRAP_ANCHOR: ProcessorAnchor = ProcessorAnchor::new(0);
 
 /// The words the executing processor answers `fs`-relative loads with.
 ///
@@ -320,8 +317,7 @@ pub(crate) struct ProcessorAnchor {
     /// or a tagged local-APIC id while it is still bootstrapping. Never zero
     /// once the anchor is reachable through `IA32_FS_BASE`.
     identity: AtomicUsize,
-    /// Offset 8: the logical processor index, or
-    /// [`BOOTSTRAP_ANCHOR_LOGICAL_ID`] on the bootstrap anchor.
+    /// Offset 8: the logical processor index (`0` on [`BOOTSTRAP_ANCHOR`]).
     logical_id: u16,
     _reserved: [u16; 3],
     /// Offset 16: the stack limit of the guest running on this processor,
@@ -964,6 +960,11 @@ pub(crate) extern "C" fn resume_current_rust(
     // SAFETY: the wakeup trampoline passes this processor's `'static`
     // `ProcessorRuntime` pointer patched into the wakeup page.
     let runtime = unsafe { &*runtime };
+    assert_eq!(
+        current_processor(),
+        ProcessorId::new(runtime.logical_id()),
+        "x86 restarted processor entered Rust without its processor identity seeded"
+    );
     crate::extended_state::enable_on_secondary_processor(boot.xcr0());
     boot.user_isolation().enable_on_secondary_processor();
     // INIT keeps the page-attribute table, but a vCPU firmware ejected
@@ -1087,12 +1088,7 @@ pub(crate) fn current_guest_stack_limit() -> &'static AtomicUsize {
 }
 
 pub(crate) fn current_processor() -> ProcessorId {
-    let logical_id = anchor_logical_id();
-    assert!(
-        logical_id != BOOTSTRAP_ANCHOR_LOGICAL_ID,
-        "x86 processor runtime was not installed before its logical id was asked for"
-    );
-    ProcessorId::new(logical_id)
+    ProcessorId::new(anchor_logical_id())
 }
 
 /// The identity this processor answers critical-section acquires with.

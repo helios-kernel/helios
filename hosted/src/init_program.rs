@@ -244,7 +244,6 @@ mod tests {
         let pool = helios_kernel::prime_bootstrap_allocator(
             machine.bootstrap_memory_regions(),
             &SingleNode::new(1),
-            bootstrap,
         );
         let group = helios_kernel::ExecutorGroup::new(pool);
         let platform = Platform::new(HostedConsole::new(), cpu.clone())

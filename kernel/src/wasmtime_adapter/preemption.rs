@@ -36,17 +36,18 @@
 //!
 //! # The running slots
 //!
-//! One cache-padded block per processor, indexed by [`current_processor`].
-//! Each block holds three words:
+//! One slot per processor, indexed by [`current_processor`], split across
+//! two cache-padded blocks so writers on different processors never share
+//! a cache line:
 //!
-//! - `target`, the handle of the store whose guest call the processor is
-//!   polling, or null, and `started`, the processor's timebase when that
-//!   run began. Only the owning processor writes them, around every poll
-//!   of a guest call ([`StoreInterrupts::drive`]).
-//! - `readers`, the number of timer interrupts, on any processor, that
-//!   are between loading `target` and finishing with it. Every
-//!   processor's timer interrupt increments and decrements it; the owner
-//!   only reads it.
+//! - `owner` holds `target` (the handle of the store whose guest call the
+//!   processor is polling, or null) and `started` (the processor's
+//!   timebase when that run began). Only the owning processor writes this
+//!   block, around every poll of a guest call ([`StoreInterrupts::drive`]).
+//! - `readers` counts the timer interrupts (and freeze walks), on any
+//!   processor, that are between loading `target` and finishing with it.
+//!   Every processor's timer interrupt writes this block; the owner only
+//!   reads it.
 //!
 //! Every operation is lock-free on the reader side and allocation-free on
 //! both. A reader is a timer interrupt, which runs with the local
@@ -205,6 +206,7 @@ impl GuestInterrupts {
         !self
             .running
             .slot(processor)
+            .owner
             .target
             .load(Ordering::Acquire)
             .is_null()
@@ -316,29 +318,52 @@ impl Interruptible for StoreInterruptHandle {
 /// One slot per processor naming the target it runs and when that run
 /// began. The module docs state the concurrency contract.
 struct RunningSlots<Target> {
-    slots: Box<[CachePadded<RunningSlot<Target>>]>,
+    slots: Box<[RunningSlot<Target>]>,
     /// [`crate::GUEST_TIME_SLICE`] in clock ticks.
     slice_ticks: u64,
 }
 
-/// One processor's block: `target` and `started` are written by that
-/// processor only, `readers` by every processor's timer interrupt.
-struct RunningSlot<Target> {
+/// The owner-written half of a processor's running slot.
+///
+/// Only the owning processor writes `target` and `started`, around every
+/// poll of a guest call; other processors' timer interrupts and freeze
+/// walks only read them.
+struct OwnerSlot<Target> {
     target: AtomicPtr<Target>,
     started: AtomicU64,
-    readers: AtomicUsize,
 }
+
+/// One processor's running slot, split into two cache-padded blocks so
+/// words written by different processors never share a cache line:
+///
+/// - `owner` is written only by the processor that owns this slot.
+/// - `readers` is written by every processor's timer interrupt (and by
+///   `interrupt_running` freeze walks); the owning processor only reads it
+///   while draining active readers on withdrawal.
+struct RunningSlot<Target> {
+    owner: CachePadded<OwnerSlot<Target>>,
+    readers: CachePadded<AtomicUsize>,
+}
+
+const _: () = {
+    let cache_line = align_of::<CachePadded<()>>();
+    let owner_offset = core::mem::offset_of!(RunningSlot<StoreInterruptHandle>, owner);
+    let readers_offset = core::mem::offset_of!(RunningSlot<StoreInterruptHandle>, readers);
+    assert!(align_of::<RunningSlot<StoreInterruptHandle>>() >= cache_line);
+    assert!(size_of::<RunningSlot<StoreInterruptHandle>>() >= 2 * cache_line);
+    assert!(owner_offset.abs_diff(readers_offset) >= cache_line);
+};
 
 impl<Target: Interruptible> RunningSlots<Target> {
     fn new(processor_count: usize, slice_ticks: u64) -> Self {
         Self {
             slots: (0..processor_count)
-                .map(|_| {
-                    CachePadded::new(RunningSlot {
+                .map(|_| RunningSlot {
+                    owner: CachePadded::new(OwnerSlot {
                         target: AtomicPtr::new(ptr::null_mut()),
                         started: AtomicU64::new(0),
-                        readers: AtomicUsize::new(0),
-                    })
+                    }),
+                    readers: CachePadded::new(AtomicUsize::new(0)),
                 })
                 .collect(),
             slice_ticks,
@@ -364,9 +389,10 @@ impl<Target: Interruptible> RunningSlots<Target> {
         // Start first: a reader that sees the new target sees its start.
         // Only this processor writes either word, so its own load is
         // current.
-        let started = slot.started.load(Ordering::Relaxed);
-        slot.started.store(now.ticks(), Ordering::Release);
+        let started = slot.owner.started.load(Ordering::Relaxed);
+        slot.owner.started.store(now.ticks(), Ordering::Release);
         let previous = slot
+            .owner
             .target
             .swap(ptr::from_ref(target).cast_mut(), Ordering::SeqCst);
         Published {
@@ -395,14 +421,14 @@ impl<Target: Interruptible> RunningSlots<Target> {
         for slot in &self.slots {
             // An idle processor costs one load; the counted path below
             // runs only for a slot that names a target.
-            if slot.target.load(Ordering::Relaxed).is_null() {
+            if slot.owner.target.load(Ordering::Relaxed).is_null() {
                 continue;
             }
             slot.readers.fetch_add(1, Ordering::SeqCst);
-            let target = slot.target.load(Ordering::SeqCst);
+            let target = slot.owner.target.load(Ordering::SeqCst);
             if !target.is_null() {
-                let started = slot.started.load(Ordering::Acquire);
-                if due(started) && slot.target.load(Ordering::Relaxed) == target {
+                let started = slot.owner.started.load(Ordering::Acquire);
+                if due(started) && slot.owner.target.load(Ordering::Relaxed) == target {
                     // SAFETY: `readers` counts this walk, and the owner
                     // that loaded `target` into the slot does not return
                     // from the withdrawal of `target` until `readers` is
@@ -437,8 +463,14 @@ impl<Target> Drop for Published<'_, Target> {
     fn drop(&mut self) {
         // Target first: a reader that sees the restored start has already
         // seen the restored target, so its recheck refuses the old one.
-        self.slot.target.store(self.previous, Ordering::SeqCst);
-        self.slot.started.store(self.started, Ordering::Release);
+        self.slot
+            .owner
+            .target
+            .store(self.previous, Ordering::SeqCst);
+        self.slot
+            .owner
+            .started
+            .store(self.started, Ordering::Release);
         // A reader on another processor may have loaded the withdrawn
         // target before the store above; it is done with it once
         // `readers` drops to zero. The wait is another processor's few
@@ -483,8 +515,8 @@ mod tests {
     fn running(interrupts: &GuestInterrupts) -> (*const wasmtime::StoreInterruptHandle, u64) {
         let slot = interrupts.running.slot(current_processor());
         (
-            slot.target.load(Ordering::Acquire),
-            slot.started.load(Ordering::Acquire),
+            slot.owner.target.load(Ordering::Acquire),
+            slot.owner.started.load(Ordering::Acquire),
         )
     }
 
