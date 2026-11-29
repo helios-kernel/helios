@@ -52,7 +52,7 @@
 
 use bitflags::bitflags;
 use core::future::Future;
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 use core::ptr::NonNull;
 
 use thiserror::Error;
@@ -209,6 +209,35 @@ pub enum AddressSpaceError {
     DemandCommitUnsupported,
     #[error("the page is not inside a prepared demand-commit region")]
     NotDemandCommit,
+    #[error("this address space cannot create or map copy-on-write images")]
+    CowUnsupported,
+    #[error("copy-on-write image handle is not live")]
+    InvalidCowImage,
+    #[error("range length does not match the copy-on-write image")]
+    CowImageLengthMismatch,
+}
+
+/// Opaque handle to a reference-counted copy-on-write frame image owned by
+/// an [`AddressSpace`].
+///
+/// The image holds an immutable sequence of physical frames initialised from
+/// caller-supplied bytes. Mapping it into one or more reservations shares
+/// those frames read-only until a store faults on a page, at which point the
+/// address space allocates a private writable copy for that page alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CowImageId(NonZeroU64);
+
+impl CowImageId {
+    pub const fn new(raw: u64) -> Option<Self> {
+        match NonZeroU64::new(raw) {
+            Some(raw) => Some(Self(raw)),
+            None => None,
+        }
+    }
+
+    pub const fn raw(self) -> u64 {
+        self.0.get()
+    }
 }
 
 /// Identity of one swapped-out page's backing store.
@@ -763,6 +792,52 @@ pub trait AddressSpace: Send + Sync + 'static {
         Visit: FnMut(SwapToken),
     {
         0
+    }
+
+    /// Allocates an immutable, reference-counted frame image initialised with
+    /// `data`. `data.len()` must be a non-zero multiple of `PhysFrame::SIZE`.
+    fn create_cow_image(&self, _data: &[u8]) -> Result<CowImageId, AddressSpaceError> {
+        Err(AddressSpaceError::CowUnsupported)
+    }
+
+    /// Drops the caller's handle to `image`.
+    ///
+    /// Existing copy-on-write mappings created from `image` stay valid until
+    /// they are unmapped or broken by writes; the image's frames return to the
+    /// address space's pool once both the handle and the last mapping are gone.
+    fn release_cow_image(&self, _image: CowImageId) -> Result<(), AddressSpaceError> {
+        Err(AddressSpaceError::CowUnsupported)
+    }
+
+    /// Maps `image` privately copy-on-write at `virt` with logical permissions
+    /// `flags`.
+    ///
+    /// `virt` must lie inside an existing reservation, have the exact byte
+    /// length of `image`, and not overlap a substituted region. Any existing
+    /// anonymous or copy-on-write mapping in `virt` is replaced atomically with
+    /// respect to the reservation lock, with a full TLB shootdown before any
+    /// displaced frames return to the pool. Hardware leaf entries are installed
+    /// read-only even when `flags` includes [`PageFlags::WRITE`]; the first
+    /// store to a page triggers [`Self::resolve_cow_fault`].
+    fn map_cow_image(
+        &self,
+        _virt: VirtRange,
+        _image: CowImageId,
+        _flags: PageFlags,
+    ) -> Result<(), AddressSpaceError> {
+        Err(AddressSpaceError::CowUnsupported)
+    }
+
+    /// Resolves a write fault at `addr` when `addr` lies in a writable
+    /// copy-on-write mapping.
+    ///
+    /// Returns `Ok(true)` once `addr`'s page is backed by a private writable
+    /// frame (including when another processor already resolved the same page),
+    /// `Ok(false)` when `addr` is not a writable copy-on-write page, and
+    /// `Err(AddressSpaceError::OutOfFrames)` when the private copy frame could
+    /// not be allocated.
+    fn resolve_cow_fault(&self, _addr: VirtAddr) -> Result<bool, AddressSpaceError> {
+        Err(AddressSpaceError::CowUnsupported)
     }
 }
 

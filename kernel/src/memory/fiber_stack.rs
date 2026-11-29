@@ -507,10 +507,9 @@ pub fn install_fiber_stack_hooks(hooks: &'static FiberStackVmHooks) {
 
 /// Builds the arena, once, for `slots` stacks of `stack_bytes` each.
 ///
-/// Called at engine construction. The kernel builds more than one engine
-/// and they share this arena: the number that bounds live stacks is the
-/// kernel's instance budget, which is machine-wide, and each engine's
-/// own stack pool carries the same number.
+/// Called when the shared component engine is constructed: the single
+/// engine's stack pool and this arena both carry the kernel's machine-wide
+/// instance budget (`MAX_CONCURRENT_INSTANCES`).
 ///
 /// # Panics
 ///

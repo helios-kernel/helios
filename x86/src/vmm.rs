@@ -18,10 +18,10 @@ use helios_hal::vmm::{AddressSpace, AddressSpaceError, PageFlags, VirtAddr, Virt
 use helios_kernel::runtime_memory::{self, RuntimeMemoryHooks};
 use helios_kernel::{
     AllocationTagHooks, FiberStackVmHooks, MemoryOwner, ResidencyVmHooks, SwapVmHooks,
-    allocate_user_frame_uninit_on_node, allocate_user_frame_zeroed_on, allocate_user_run_zeroed_on,
-    current_user_memory_owner, deallocate_user_frame_on, deallocate_user_run_on,
-    install_fiber_stack_hooks, install_residency_hooks, install_swap_hooks, residency_vm_hooks,
-    swap_vm_hooks, user_frame_node,
+    WriteFaultAction, allocate_user_frame_uninit_on_node, allocate_user_frame_zeroed_on,
+    allocate_user_run_zeroed_on, current_user_memory_owner, deallocate_user_frame_on,
+    deallocate_user_run_on, install_fiber_stack_hooks, install_residency_hooks, install_swap_hooks,
+    residency_vm_hooks, swap_vm_hooks, user_frame_node,
 };
 use helios_x86_vmm::{InstalledMachine, Machine};
 use spin::Once;
@@ -237,8 +237,33 @@ pub(crate) fn release_probe_page(range: VirtRange) {
 }
 
 /// Runtime custom-virtual-memory hook table for the x86 backend.
+/// Address-space mutations and copy-on-write memory images route through the
+/// singleton `X86UserAddressSpace`.
 pub static X86_VMM_HOOKS: RuntimeMemoryHooks =
     runtime_memory::runtime_memory_hooks::<X86UserAddressSpace>();
+
+/// Lock-free classification of a present write fault in the user address space.
+pub(crate) fn classify_write_fault(addr: usize) -> WriteFaultAction {
+    let Some(space) = USER_AS.get() else {
+        return WriteFaultAction::Unhandled;
+    };
+    space.classify_write_fault(VirtAddr::new(addr))
+}
+
+/// Flushes this processor's local TLB entry for the page containing `addr`.
+pub(crate) fn invalidate_local_page(addr: usize) {
+    if let Some(space) = USER_AS.get() {
+        space.invalidate_local_page(VirtAddr::new(addr));
+    }
+}
+
+/// Resolves a copy-on-write write fault on the faulting fiber's stack.
+pub(crate) fn resolve_cow_fault(addr: usize) -> Result<bool, AddressSpaceError> {
+    let Some(space) = USER_AS.get() else {
+        return Ok(false);
+    };
+    space.resolve_cow_fault(VirtAddr::new(addr))
+}
 
 /// The arena's address-space surface for this backend.
 ///

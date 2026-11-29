@@ -1199,12 +1199,15 @@ fn condemn_entry(
 
 pub fn allow_instance_resource_growth(
     instance: &RegisteredInstance,
+    current: usize,
     desired: usize,
     maximum: Option<usize>,
 ) -> bool {
     let allow = maximum.is_none_or(|maximum| desired <= maximum);
     if allow {
-        instance.set_memory_bytes(u64::try_from(desired).expect("desired memory exceeds u64"));
+        let delta = u64::try_from(desired.saturating_sub(current))
+            .expect("memory growth delta exceeds u64");
+        instance.add_memory_bytes(delta);
     }
     allow
 }
@@ -1261,6 +1264,34 @@ impl RegisteredInstance {
         self.entry()
             .memory_bytes
             .store(memory_bytes, Ordering::Release);
+    }
+
+    /// Add `bytes` to this instance's linear-memory total.
+    pub fn add_memory_bytes(&self, bytes: u64) {
+        if bytes != 0 {
+            self.entry().memory_bytes.fetch_add(bytes, Ordering::AcqRel);
+        }
+    }
+
+    /// Subtract `bytes` previously attributed via [`Self::add_memory_bytes`].
+    pub fn sub_memory_bytes(&self, bytes: u64) {
+        if bytes != 0 {
+            self.entry()
+                .memory_bytes
+                .update(Ordering::AcqRel, Ordering::Acquire, |charged| {
+                    charged.saturating_sub(bytes)
+                });
+        }
+    }
+
+    /// Charge `bytes` of linear memory to this instance for as long as the
+    /// returned charge is alive.
+    pub fn charge_linear_memory(&self, bytes: u64) -> LinearMemoryCharge {
+        self.add_memory_bytes(bytes);
+        LinearMemoryCharge {
+            instance: self.clone(),
+            bytes,
+        }
     }
 
     /// Kernel heap attributed to this instance: every live
@@ -1494,6 +1525,47 @@ impl Drop for UserMemoryCharge {
             Ordering::Acquire,
             |charged| charged.saturating_sub(bytes),
         );
+    }
+}
+
+/// Linear memory attributed to an instance for as long as the store or
+/// shared-memory lease that holds it is alive.
+///
+/// Accumulates growth deltas across every linear memory owned by a store
+/// (and counts an imported shared memory once for the process rather than
+/// once per worker thread), releasing the exact total on drop.
+pub struct LinearMemoryCharge {
+    instance: RegisteredInstance,
+    bytes: u64,
+}
+
+impl LinearMemoryCharge {
+    /// The bytes this charge currently holds against its instance.
+    pub const fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Adds `delta` bytes of linear memory to this charge and its instance.
+    pub fn add_bytes(&mut self, delta: u64) {
+        if delta != 0 {
+            self.bytes = self.bytes.saturating_add(delta);
+            self.instance.add_memory_bytes(delta);
+        }
+    }
+
+    /// Subtracts `delta` bytes from this charge and its instance.
+    pub fn sub_bytes(&mut self, delta: u64) {
+        let release = delta.min(self.bytes);
+        if release != 0 {
+            self.bytes -= release;
+            self.instance.sub_memory_bytes(release);
+        }
+    }
+}
+
+impl Drop for LinearMemoryCharge {
+    fn drop(&mut self) {
+        self.instance.sub_memory_bytes(self.bytes);
     }
 }
 

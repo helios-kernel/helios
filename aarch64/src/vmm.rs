@@ -36,6 +36,7 @@
 extern crate alloc;
 
 use alloc::alloc::{Layout, alloc_zeroed};
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::ptr::{self, NonNull};
@@ -47,17 +48,18 @@ use helios_hal::iommu::PhysicalRange;
 use helios_hal::pmm::PhysFrame;
 use helios_hal::tagging::{AllocationTags, TaggedView};
 use helios_hal::vmm::{
-    AddressSpace, AddressSpaceError, PageAge, PageFlags, SwapToken, Translation, VirtAddr,
-    VirtRange,
+    AddressSpace, AddressSpaceError, CowImageId, PageAge, PageFlags, SwapToken, Translation,
+    VirtAddr, VirtRange,
 };
 use helios_kernel::runtime_memory::{self, RuntimeMemoryHooks};
 use helios_kernel::{
-    AllocationTagHooks, FiberStackVmHooks, InstalledAddressSpace, MemoryOwner, ReservationLookup,
-    ReservationTracker, ResidencyVmHooks, SwapLeafFormat, SwapSpace, SwapVmHooks, VaCursor,
-    allocate_user_frame_uninit_on, allocate_user_frame_uninit_on_node, allocate_user_run_zeroed_on,
-    current_user_memory_owner, deallocate_user_frame_on, deallocate_user_run_on,
-    install_fiber_stack_hooks, install_residency_hooks, ranges_outside, residency_vm_hooks,
-    swap_vm_hooks, user_frame_node, validate_range,
+    AllocationTagHooks, CowImageTable, FiberStackVmHooks, InstalledAddressSpace, MemoryOwner,
+    ReservationLookup, ReservationTracker, ResidencyVmHooks, SwapLeafFormat, SwapSpace,
+    SwapVmHooks, VaCursor, WriteFaultAction, allocate_user_frame_uninit_on,
+    allocate_user_frame_uninit_on_node, allocate_user_run_zeroed_on, current_user_memory_owner,
+    deallocate_user_frame_on, deallocate_user_run_on, install_fiber_stack_hooks,
+    install_residency_hooks, ranges_outside, residency_vm_hooks, swap_vm_hooks, user_frame_node,
+    validate_range,
 };
 use spin::{Mutex, Once};
 
@@ -86,6 +88,10 @@ const PT_ADDR_MASK: u64 = 0x0000_ffff_ffff_f000;
 
 const AP_KERNEL_RW: u64 = 0b00 << 6;
 const AP_KERNEL_RO: u64 = 0b10 << 6;
+const AP_MASK: u64 = 0b11 << 6;
+/// Software-defined bit 55 marking a valid read-only copy-on-write leaf
+/// backed by a shared image frame in `cow_images`.
+const COW_BIT: u64 = 1 << 55;
 
 /// Layout of the descriptor that replaces a swapped-out page.
 ///
@@ -119,11 +125,25 @@ const TAGGED_HHDM_SPAN_LIMIT: usize = 0x0000_1000_0000_0000;
 const BLOCK_2M: usize = 2 * 1024 * 1024;
 const BLOCK_DESCRIPTOR: u64 = 0b01;
 
+struct AddressSpaceState {
+    reservations: ReservationTracker,
+    cow_images: CowImageTable,
+}
+
+impl AddressSpaceState {
+    const fn new() -> Self {
+        Self {
+            reservations: ReservationTracker::new(),
+            cow_images: CowImageTable::new(),
+        }
+    }
+}
+
 /// Per-platform aarch64 user address space.
 pub struct Aarch64UserAddressSpace {
     physical_memory_offset: usize,
     va_cursor: VaCursor,
-    state: Mutex<ReservationTracker>,
+    state: Mutex<AddressSpaceState>,
     /// Everything about swapping a page that is not this backend's
     /// descriptor encoding or TLB work: the order of a swap-out, the
     /// frame, the bookkeeping rollback, the orphan queue and the ageing
@@ -146,9 +166,39 @@ impl Aarch64UserAddressSpace {
         Self {
             physical_memory_offset,
             va_cursor: VaCursor::new(USER_VA_BASE, USER_VA_END),
-            state: Mutex::new(ReservationTracker::new()),
+            state: Mutex::new(AddressSpaceState::new()),
             swap: SwapSpace::new(),
         }
+    }
+
+    fn free_cow_batches(&self, batches: Vec<Box<[PhysFrame]>>) {
+        for frames in batches {
+            for frame in frames.iter() {
+                self.dealloc_user_phys(frame.phys_addr());
+            }
+        }
+    }
+
+    /// Lock-free classification of a write permission fault on a user
+    /// virtual address, safe from synchronous exception context.
+    pub fn classify_write_fault(&self, addr: VirtAddr) -> WriteFaultAction {
+        let virt = addr.page_floor().raw();
+        if !(USER_VA_BASE..USER_VA_END).contains(&virt) {
+            return WriteFaultAction::Unhandled;
+        }
+        let Some(entry) = self.leaf_entry(virt) else {
+            return WriteFaultAction::Unhandled;
+        };
+        if entry & VALID == 0 {
+            return WriteFaultAction::Unhandled;
+        }
+        if entry & COW_BIT != 0 {
+            return WriteFaultAction::CopyOnWrite;
+        }
+        if entry & AP_MASK == AP_KERNEL_RW {
+            return WriteFaultAction::StaleTlb;
+        }
+        WriteFaultAction::Unhandled
     }
 
     /// Where `frame` appears in the kernel's own map.
@@ -268,6 +318,7 @@ impl Aarch64UserAddressSpace {
     fn carve_reservation(&self, byte_len: usize) -> Option<VirtRange> {
         self.state
             .lock()
+            .reservations
             .reuse_free_range(byte_len)
             .or_else(|| self.va_cursor.carve(byte_len))
     }
@@ -591,8 +642,15 @@ impl Aarch64UserAddressSpace {
         }
         let phys = entry & PT_ADDR_MASK;
         // The memory type is not a permission: a substituted device
-        // region keeps the attribute index it was mapped with.
+        // region keeps the attribute index it was mapped with. A
+        // copy-on-write leaf must remain hardware read-only until a store
+        // breaks it.
         let flags = (flags & !ATTR_INDEX_MASK) | (entry & ATTR_INDEX_MASK);
+        let flags = if entry & COW_BIT != 0 {
+            (flags & !AP_MASK) | AP_KERNEL_RO | COW_BIT
+        } else {
+            flags
+        };
         let new_descriptor = phys | flags | PAGE_DESCRIPTOR | AF | SH_INNER;
         // SAFETY: `entry_ptr` is a valid level-3 descriptor slot in a live
         // table and the caller holds `self.state` across the update.
@@ -699,6 +757,9 @@ impl Aarch64UserAddressSpace {
                     return Err(AddressSpaceError::NotCommitted);
                 }
             };
+            if old_entry & COW_BIT != 0 {
+                continue;
+            }
             let old_phys = (old_entry & PT_ADDR_MASK) as usize;
             let new_phys = match self.alloc_relocation_frame(old_phys) {
                 Ok(phys) => phys,
@@ -818,7 +879,9 @@ impl Aarch64UserAddressSpace {
             flush_tlb_pages(start, entries.len());
         }
         for entry in entries {
-            self.dealloc_user_frame(*entry);
+            if *entry & COW_BIT == 0 {
+                self.dealloc_user_frame(*entry);
+            }
         }
     }
 
@@ -830,14 +893,18 @@ impl Aarch64UserAddressSpace {
     fn decommit_committed_subranges(&self, range: VirtRange) -> Result<(), AddressSpaceError> {
         validate_range(range)?;
         let mut state = self.state.lock();
-        self.swap.discard(self, state.take_swap_entries_in(range));
-        let removal = state.take_committed_intersections(range)?;
+        self.swap
+            .discard(self, state.reservations.take_swap_entries_in(range));
+        let removal = state.reservations.take_committed_intersections(range)?;
         // A substitution inside the range is dropped without freeing the
         // run's frames, as a withdraw would.
         self.drop_substituted_parts(&removal.substituted);
         for subrange in removal.ranges {
             self.decommit_mapped_outside(subrange, &removal.substituted)?;
         }
+        let retired = state.cow_images.release_mapped_pages(&removal.cow_pages);
+        drop(state);
+        self.free_cow_batches(retired);
         Ok(())
     }
 
@@ -936,7 +1003,7 @@ impl Aarch64UserAddressSpace {
         pte_flags: u64,
     ) -> Result<(), AddressSpaceError> {
         let mut state = self.state.lock();
-        state.check_substitutable(virt)?;
+        state.reservations.check_substitutable(virt)?;
         let leaves = self.substitutable_leaf_ptrs(virt)?;
         let mut replaced = Vec::with_capacity(leaves.len());
         // Break before make: the output address and the memory type both
@@ -948,7 +1015,7 @@ impl Aarch64UserAddressSpace {
             // SAFETY: as in `present_leaf_ptrs`, and the lock is held, so
             // nothing else rewrites this leaf.
             let entry = unsafe { leaf.read_volatile() };
-            if entry & VALID != 0 {
+            if entry & VALID != 0 && entry & COW_BIT == 0 {
                 replaced.push(entry);
             }
             // SAFETY: as in `present_leaf_ptrs`, and the lock is held across
@@ -982,7 +1049,13 @@ impl Aarch64UserAddressSpace {
         }
         // The swapped-out pages' leaves are already the substitution's,
         // which `discard` leaves alone; it only queues their tokens.
-        self.swap.discard(self, state.record_substitute(virt)?);
+        let substituted = state.reservations.record_substitute(virt)?;
+        self.swap.discard(self, substituted.swapped);
+        let retired = state
+            .cow_images
+            .release_mapped_pages(&substituted.cow_pages);
+        drop(state);
+        self.free_cow_batches(retired);
         Ok(())
     }
 
@@ -993,12 +1066,12 @@ impl Aarch64UserAddressSpace {
     ) -> Result<(), AddressSpaceError> {
         validate_range(range)?;
         let mut state = self.state.lock();
-        let plan = state.accessibility_plan(range)?;
+        let plan = state.reservations.accessibility_plan(range)?;
         for subrange in plan.protect {
-            self.protect_locked(&mut state, subrange, flags)?;
+            self.protect_locked(&mut state.reservations, subrange, flags)?;
         }
         for subrange in plan.commit {
-            self.commit_locked(&mut state, subrange, flags)?;
+            self.commit_locked(&mut state.reservations, subrange, flags)?;
         }
         Ok(())
     }
@@ -1154,6 +1227,11 @@ impl SwapLeafFormat for Aarch64UserAddressSpace {
         // processor translates the page any more. A processor racing it
         // with a store either landed before the invalidation completed,
         // and the caller's copy sees it, or faults on the swap entry.
+        if let Some(current) = self.leaf_entry(addr.raw())
+            && current & COW_BIT != 0
+        {
+            return Err(AddressSpaceError::Substituted);
+        }
         let old_entry = self.replace_4k(addr.raw(), swap_descriptor(token))?;
         let frame = self.hhdm_ptr((old_entry & PT_ADDR_MASK) as usize);
         Ok(NonNull::new(frame)
@@ -1223,7 +1301,7 @@ impl SwapLeafFormat for Aarch64UserAddressSpace {
         let entry_ptr = self.leaf_ptr(addr.raw())?;
         // SAFETY: as in `attach`.
         let entry = unsafe { entry_ptr.read_volatile() };
-        if entry & VALID == 0 {
+        if entry & VALID == 0 || entry & COW_BIT != 0 {
             return None;
         }
         // The descriptor is present and only this lock's holder makes one
@@ -1276,39 +1354,45 @@ impl AddressSpace for Aarch64UserAddressSpace {
         let range = self
             .carve_reservation(byte_len)
             .ok_or(AddressSpaceError::OutOfFrames)?;
-        self.state.lock().reserve(range);
+        self.state.lock().reservations.reserve(range);
         Ok(range)
     }
 
     fn release(&self, virt: VirtRange) -> Result<(), AddressSpaceError> {
         let mut state = self.state.lock();
-        let released = state.release(virt)?;
+        let released = state.reservations.release(virt)?;
+        let cow_pages = released.cow_pages();
         for region in &released.committed {
             if region.substituted {
                 self.drop_substituted_leaves(region.range);
                 continue;
             }
             for offset in (0..region.range.byte_len).step_by(PAGE) {
-                if let Ok(entry) = self.unmap_4k(region.range.start.raw() + offset) {
+                if let Ok(entry) = self.unmap_4k(region.range.start.raw() + offset)
+                    && entry & COW_BIT == 0
+                {
                     self.dealloc_user_frame(entry);
                 }
             }
         }
         self.swap.discard(self, released.swapped);
-        state.push_free_range(virt);
+        state.reservations.push_free_range(virt);
+        let retired = state.cow_images.release_mapped_pages(&cow_pages);
+        drop(state);
+        self.free_cow_batches(retired);
         Ok(())
     }
 
     fn commit(&self, virt: VirtRange, flags: PageFlags) -> Result<(), AddressSpaceError> {
         validate_range(virt)?;
         let mut state = self.state.lock();
-        self.commit_locked(&mut state, virt, flags)
+        self.commit_locked(&mut state.reservations, virt, flags)
     }
 
     fn decommit(&self, virt: VirtRange) -> Result<(), AddressSpaceError> {
         validate_range(virt)?;
         let mut state = self.state.lock();
-        let removed = state.record_decommit(virt)?;
+        let removed = state.reservations.record_decommit(virt)?;
         // The unmap pass skips every page that has no pool frame to give
         // back: a substituted part, whose frames are not the pool's, and a
         // swapped page, whose leaf `discard` clears. An invalid leaf
@@ -1326,13 +1410,16 @@ impl AddressSpace for Aarch64UserAddressSpace {
         // run's frames, as a withdraw would.
         self.drop_substituted_parts(&removed.substituted);
         self.decommit_mapped_outside(virt, &frameless)?;
+        let retired = state.cow_images.release_mapped_pages(&removed.cow_pages);
+        drop(state);
+        self.free_cow_batches(retired);
         Ok(())
     }
 
     fn protect(&self, virt: VirtRange, flags: PageFlags) -> Result<(), AddressSpaceError> {
         validate_range(virt)?;
         let mut state = self.state.lock();
-        self.protect_locked(&mut state, virt, flags)
+        self.protect_locked(&mut state.reservations, virt, flags)
     }
 
     /// One allocation out of the user pool, taken on the executing
@@ -1429,7 +1516,7 @@ impl AddressSpace for Aarch64UserAddressSpace {
     fn restore(&self, virt: VirtRange) -> Result<(), AddressSpaceError> {
         validate_range(virt)?;
         let mut state = self.state.lock();
-        let regions = state.substituted_regions(virt)?;
+        let regions = state.reservations.substituted_regions(virt)?;
         let mut page_flags = Vec::with_capacity(virt.byte_len / PAGE);
         for region in &regions {
             let pte_flags = page_flags_to_pte(region.flags)?;
@@ -1471,7 +1558,7 @@ impl AddressSpace for Aarch64UserAddressSpace {
         unsafe {
             asm!("dsb ishst", "isb", options(nostack, preserves_flags));
         }
-        state.record_restore(virt)
+        state.reservations.record_restore(virt)
     }
 
     /// The reservation lock is held across the leaf removal, the
@@ -1479,9 +1566,9 @@ impl AddressSpace for Aarch64UserAddressSpace {
     fn withdraw(&self, virt: VirtRange) -> Result<(), AddressSpaceError> {
         validate_range(virt)?;
         let mut state = self.state.lock();
-        state.substituted_regions(virt)?;
+        state.reservations.substituted_regions(virt)?;
         self.drop_substituted_leaves(virt);
-        state.record_withdraw(virt)
+        state.reservations.record_withdraw(virt)
     }
 
     fn prepare_demand_commit(
@@ -1494,7 +1581,7 @@ impl AddressSpace for Aarch64UserAddressSpace {
         // commit has no way to report a bad flag combination.
         let _ = page_flags_to_pte(flags)?;
         let mut state = self.state.lock();
-        state.precheck_commit(virt)?;
+        state.reservations.precheck_commit(virt)?;
         // One walk per leaf table, not per page: every page of a block
         // shares the table the walk builds, and this runs under the
         // reservation lock on every store creation.
@@ -1507,8 +1594,12 @@ impl AddressSpace for Aarch64UserAddressSpace {
         // resident until something faults on them. Offering the policy a
         // fiber stack would also let it take away the very stack a fault
         // handler is standing on.
-        self.swap
-            .discard(self, state.record_commit(virt, flags, MemoryOwner::NONE)?);
+        self.swap.discard(
+            self,
+            state
+                .reservations
+                .record_commit(virt, flags, MemoryOwner::NONE)?,
+        );
         Ok(())
     }
 
@@ -1563,10 +1654,12 @@ impl AddressSpace for Aarch64UserAddressSpace {
             return Err(AddressSpaceError::NotDemandCommit);
         }
         let mut state = self.state.lock();
-        let removed = state.record_decommit(virt)?;
+        let removed = state.reservations.record_decommit(virt)?;
         debug_assert!(
-            removed.swapped.is_empty() && removed.substituted.is_empty(),
-            "a demand-commit region is never offered to the swap policy or substituted"
+            removed.swapped.is_empty()
+                && removed.substituted.is_empty()
+                && removed.cow_pages.is_empty(),
+            "a demand-commit region is never offered to the swap policy, substituted, or cow-mapped"
         );
         self.swap.discard(self, removed.swapped);
         self.unmap_demand_pages(mapped);
@@ -1577,7 +1670,7 @@ impl AddressSpace for Aarch64UserAddressSpace {
         if addr.raw() < USER_VA_BASE || addr.raw() >= USER_VA_END {
             return Translation::Unmapped;
         }
-        let committed = match self.state.lock().lookup(addr) {
+        let committed = match self.state.lock().reservations.lookup(addr) {
             ReservationLookup::Unreserved => return Translation::Unmapped,
             ReservationLookup::Reserved => return Translation::Reserved,
             ReservationLookup::Committed(region) => region,
@@ -1602,12 +1695,12 @@ impl AddressSpace for Aarch64UserAddressSpace {
         out: &mut [u8],
     ) -> Result<PageFlags, AddressSpaceError> {
         self.swap
-            .swap_out_page(&mut self.state.lock(), self, addr, token, out)
+            .swap_out_page(&mut self.state.lock().reservations, self, addr, token, out)
     }
 
     fn swap_in_page(&self, addr: VirtAddr, bytes: &[u8]) -> Result<SwapToken, AddressSpaceError> {
         self.swap
-            .swap_in_page(&mut self.state.lock(), self, addr, bytes)
+            .swap_in_page(&mut self.state.lock().reservations, self, addr, bytes)
     }
 
     fn swapped_token(&self, addr: VirtAddr) -> Option<SwapToken> {
@@ -1619,12 +1712,13 @@ impl AddressSpace for Aarch64UserAddressSpace {
         Visit: FnMut(VirtAddr, PageFlags, PageAge) -> bool,
     {
         self.swap
-            .scan_committed_pages(&self.state.lock(), self, owner, visit)
+            .scan_committed_pages(&self.state.lock().reservations, self, owner, visit)
     }
 
     fn owned_resident_bytes(&self, owner: u64) -> u64 {
         self.state
             .lock()
+            .reservations
             .owned_resident_bytes(MemoryOwner::new(owner))
     }
 
@@ -1634,6 +1728,7 @@ impl AddressSpace for Aarch64UserAddressSpace {
     {
         self.state
             .lock()
+            .reservations
             .visit_owned_resident_bytes(|owner, bytes| visit(owner.raw(), bytes));
     }
 
@@ -1647,9 +1742,9 @@ impl AddressSpace for Aarch64UserAddressSpace {
     fn relocate(&self, virt: VirtRange) -> Result<(), AddressSpaceError> {
         validate_range(virt)?;
         let state = self.state.lock();
-        state.ensure_committed(virt)?;
+        state.reservations.ensure_committed(virt)?;
         // A substitution has no pool frames to copy and free.
-        state.ensure_unsubstituted(virt)?;
+        state.reservations.ensure_unsubstituted(virt)?;
 
         let pages = self.build_relocation_plan(virt)?;
         for (index, page) in pages.iter().enumerate() {
@@ -1664,6 +1759,226 @@ impl AddressSpace for Aarch64UserAddressSpace {
             self.dealloc_user_frame(page.old_entry);
         }
         Ok(())
+    }
+
+    fn create_cow_image(&self, data: &[u8]) -> Result<CowImageId, AddressSpaceError> {
+        if data.is_empty() {
+            return Err(AddressSpaceError::EmptyRange);
+        }
+        if !data.len().is_multiple_of(PAGE) {
+            return Err(AddressSpaceError::Misaligned);
+        }
+        let page_count = data.len() / PAGE;
+        let mut frames: Vec<PhysFrame> = Vec::with_capacity(page_count);
+        for chunk in data.as_chunks::<PAGE>().0 {
+            let raw = match allocate_user_frame_uninit_on(
+                crate::current_processor_runtime().logical_id(),
+            ) {
+                Ok(raw) => raw,
+                Err(_) => {
+                    for frame in frames {
+                        self.dealloc_user_phys(frame.phys_addr());
+                    }
+                    return Err(AddressSpaceError::OutOfFrames);
+                }
+            };
+            // SAFETY: `raw` is a freshly allocated exclusive `PAGE`-byte frame
+            // in HHDM, disjoint from `chunk`.
+            unsafe {
+                ptr::copy_nonoverlapping(chunk.as_ptr(), raw.as_ptr(), PAGE);
+            }
+            let phys = raw.as_ptr() as usize - self.physical_memory_offset;
+            frames.push(PhysFrame::from_phys_addr(phys));
+        }
+        // SAFETY: orders image frame writes before any descriptor publishes them.
+        unsafe {
+            asm!("dmb ishst", options(nostack, preserves_flags));
+        }
+        Ok(self
+            .state
+            .lock()
+            .cow_images
+            .insert(frames.into_boxed_slice()))
+    }
+
+    fn release_cow_image(&self, image: CowImageId) -> Result<(), AddressSpaceError> {
+        let frames = self.state.lock().cow_images.release_handle(image)?;
+        if let Some(frames) = frames {
+            for frame in frames.iter() {
+                self.dealloc_user_phys(frame.phys_addr());
+            }
+        }
+        Ok(())
+    }
+
+    fn map_cow_image(
+        &self,
+        virt: VirtRange,
+        image: CowImageId,
+        flags: PageFlags,
+    ) -> Result<(), AddressSpaceError> {
+        validate_range(virt)?;
+        if !flags.contains(PageFlags::READ) {
+            return Err(AddressSpaceError::InvalidFlags);
+        }
+        let pte_flags = page_flags_to_pte(flags)?;
+        let cow_pte_flags = (pte_flags & !AP_MASK) | AP_KERNEL_RO | COW_BIT;
+
+        let mut state = self.state.lock();
+        let page_count = {
+            let frames = state.cow_images.frames_if_live(image)?;
+            if frames.len() * PAGE != virt.byte_len {
+                return Err(AddressSpaceError::CowImageLengthMismatch);
+            }
+            frames.len()
+        };
+        state.reservations.precheck_cow_map(virt)?;
+
+        for block in virt.block_starts(LEAF_TABLE_SPAN) {
+            self.ensure_leaf_table(block.raw());
+        }
+        let mut leaves = Vec::with_capacity(page_count);
+        let mut old_private = Vec::new();
+        let mut had_valid = false;
+        for offset in (0..virt.byte_len).step_by(PAGE) {
+            let leaf = self
+                .leaf_ptr(virt.start.raw() + offset)
+                .expect("leaf table was just ensured");
+            // SAFETY: `leaf` is an aligned level-3 descriptor in a live table
+            // and `state` is held.
+            let old = unsafe { leaf.read_volatile() };
+            if old & VALID != 0 {
+                had_valid = true;
+                if old & COW_BIT == 0 {
+                    old_private.push(old);
+                }
+                // Break before make: invalidate valid descriptors before
+                // changing their output address to the image frames.
+                // SAFETY: as above.
+                unsafe {
+                    leaf.write_volatile(0);
+                }
+            }
+            leaves.push(leaf);
+        }
+        if had_valid {
+            // SAFETY: barriers and inner-shareable TLB invalidation only.
+            unsafe {
+                flush_tlb_pages(virt.start.raw(), page_count);
+            }
+        }
+        let frames = state
+            .cow_images
+            .frames_if_live(image)
+            .expect("image stayed live under the reservation lock");
+        for (leaf, frame) in leaves.into_iter().zip(frames.iter().copied()) {
+            let descriptor =
+                (frame.phys_addr() as u64) | cow_pte_flags | PAGE_DESCRIPTOR | AF | SH_INNER;
+            // SAFETY: `leaf` is invalid and `state` is held.
+            unsafe {
+                leaf.write_volatile(descriptor);
+            }
+        }
+        // SAFETY: orders the new descriptors before any later walk.
+        unsafe {
+            asm!("dsb ishst", "isb", options(nostack, preserves_flags));
+        }
+
+        state.cow_images.add_mapped_pages(image, page_count);
+        let owner = current_user_memory_owner(crate::current_processor_runtime().logical_id());
+        let replaced = state
+            .reservations
+            .record_cow_map(virt, flags, owner, image)?;
+        self.swap.discard(self, replaced.swapped);
+        let retired = state
+            .cow_images
+            .release_mapped_pages(&replaced.displaced_cow_pages);
+        drop(state);
+
+        for entry in old_private {
+            self.dealloc_user_frame(entry);
+        }
+        self.free_cow_batches(retired);
+        Ok(())
+    }
+
+    fn resolve_cow_fault(&self, addr: VirtAddr) -> Result<bool, AddressSpaceError> {
+        let page_va = addr.page_floor();
+        if !(USER_VA_BASE..USER_VA_END).contains(&page_va.raw()) {
+            return Ok(false);
+        }
+        let mut state = self.state.lock();
+        let region = match state.reservations.lookup(page_va) {
+            ReservationLookup::Committed(region)
+                if !region.substituted && region.flags.contains(PageFlags::WRITE) =>
+            {
+                region
+            }
+            _ => return Ok(false),
+        };
+        let Some(leaf) = self.leaf_ptr(page_va.raw()) else {
+            return Ok(false);
+        };
+        // SAFETY: `leaf_ptr` walked live tables and `state` is held.
+        let old = unsafe { leaf.read_volatile() };
+        if old & VALID == 0 {
+            return Ok(false);
+        }
+        if old & COW_BIT == 0 {
+            if old & AP_MASK == AP_KERNEL_RW {
+                // SAFETY: barriers and TLB invalidation only.
+                unsafe {
+                    flush_tlb_pages(page_va.raw(), 1);
+                }
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if region.cow_image.is_none() {
+            return Ok(false);
+        }
+
+        let src_phys = (old & PT_ADDR_MASK) as usize;
+        let dst_phys = self.alloc_relocation_frame(src_phys)?;
+        let dst_ptr = self.hhdm_ptr(dst_phys);
+        // SAFETY: `src_phys` is a live shared image frame kept alive under
+        // `state`, and `dst_phys` is a freshly allocated exclusive frame.
+        unsafe {
+            ptr::copy_nonoverlapping(self.hhdm_ptr(src_phys) as *const u8, dst_ptr, PAGE);
+        }
+        if region.flags.contains(PageFlags::EXECUTE) {
+            crate::make_instructions_coherent(dst_ptr, PAGE);
+        }
+        let pte_flags = page_flags_to_pte(region.flags)?;
+        // SAFETY: orders the copied bytes before publishing the new leaf.
+        unsafe {
+            asm!("dmb ishst", options(nostack, preserves_flags));
+        }
+        // Break before make: invalidate old shared leaf, shoot down, then install
+        // the private writable descriptor.
+        // SAFETY: `leaf` is a live level-3 slot and `state` is held.
+        unsafe {
+            leaf.write_volatile(0);
+        }
+        // SAFETY: barriers and inner-shareable TLB invalidation only.
+        unsafe {
+            flush_tlb_pages(page_va.raw(), 1);
+        }
+        let new_descriptor = (dst_phys as u64) | pte_flags | PAGE_DESCRIPTOR | AF | SH_INNER;
+        // SAFETY: `leaf` is invalid and `state` is held.
+        unsafe {
+            leaf.write_volatile(new_descriptor);
+        }
+        // SAFETY: orders the new descriptor before retrying the store.
+        unsafe {
+            asm!("dsb ishst", "isb", options(nostack, preserves_flags));
+        }
+
+        let image = state.reservations.record_cow_break(page_va)?;
+        let retired = state.cow_images.release_mapped_pages(&[(image, 1)]);
+        drop(state);
+        self.free_cow_batches(retired);
+        Ok(true)
     }
 }
 
@@ -1907,6 +2222,8 @@ fn user_as() -> &'static Aarch64UserAddressSpace {
 }
 
 /// Runtime custom-virtual-memory hook table for the aarch64 backend.
+/// Address-space mutations and copy-on-write memory images route through the
+/// singleton `Aarch64UserAddressSpace`.
 pub static AARCH64_VMM_HOOKS: RuntimeMemoryHooks =
     runtime_memory::runtime_memory_hooks::<Aarch64UserAddressSpace>();
 
@@ -1946,4 +2263,28 @@ pub fn resolve_access_flag_fault(addr: usize) -> bool {
         return false;
     };
     address_space.set_access_flag(VirtAddr::new(addr))
+}
+
+/// Lock-free classification of a write permission fault in the user address space.
+pub fn classify_write_fault(addr: usize) -> WriteFaultAction {
+    let Some(address_space) = USER_AS.get() else {
+        return WriteFaultAction::Unhandled;
+    };
+    address_space.classify_write_fault(VirtAddr::new(addr))
+}
+
+/// Flushes stale TLB translations for the page containing `addr`.
+pub fn invalidate_local_page(addr: usize) {
+    // SAFETY: barriers and inner-shareable TLB invalidation only.
+    unsafe {
+        flush_tlb_pages(addr & !(PAGE - 1), 1);
+    }
+}
+
+/// Resolves a copy-on-write write fault on the faulting fiber's stack.
+pub fn resolve_cow_fault(addr: usize) -> Result<bool, AddressSpaceError> {
+    let Some(address_space) = USER_AS.get() else {
+        return Ok(false);
+    };
+    address_space.resolve_cow_fault(VirtAddr::new(addr))
 }

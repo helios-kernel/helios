@@ -22,43 +22,60 @@
 
 use core::ffi::c_int;
 use core::ptr;
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 use core::sync::atomic::{AtomicPtr, Ordering};
 
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 use helios_hal::pmm::PhysFrame;
-use helios_hal::vmm::{PageFlags, VirtAddr, VirtRange};
+use helios_hal::vmm::{
+    AddressSpace, AddressSpaceError, CowImageId, PageFlags, VirtAddr, VirtRange,
+};
 
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 use crate::InstalledAddressSpace;
 
+/// POSIX `ENOMEM` returned through Wasmtime's custom-virtual-memory C ABI.
+const ENOMEM: c_int = 12;
+/// POSIX `EINVAL` returned through Wasmtime's custom-virtual-memory C ABI.
+const EINVAL: c_int = 22;
 /// Opaque pointer type wasmtime uses for the COW image handle. The
-/// kernel never inspects the inside; backends define their own
-/// concrete struct cast through this pointer.
+/// kernel never inspects the inside; bare-metal backends encode a
+/// [`CowImageId`] directly as the non-null pointer value.
 #[repr(C)]
 pub struct WasmtimeMemoryImage {
     _opaque: [u8; 0],
 }
 
 /// Function-pointer table installed by the active backend.
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 pub struct CustomVmHooks {
     pub mmap_new: extern "C" fn(size: usize, prot_flags: u32, ret: &mut *mut u8) -> c_int,
     pub mmap_remap: extern "C" fn(addr: *mut u8, size: usize, prot_flags: u32) -> c_int,
     pub munmap: extern "C" fn(ptr: *mut u8, size: usize) -> c_int,
     pub mprotect: extern "C" fn(ptr: *mut u8, size: usize, prot_flags: u32) -> c_int,
     pub page_size: extern "C" fn() -> usize,
-    pub memory_image_new:
-        extern "C" fn(ptr: *const u8, len: usize, ret: &mut *mut WasmtimeMemoryImage) -> c_int,
+    pub memory_image_new: unsafe extern "C" fn(
+        ptr: *const u8,
+        len: usize,
+        ret: &mut *mut WasmtimeMemoryImage,
+    ) -> c_int,
     pub memory_image_free: extern "C" fn(image: *mut WasmtimeMemoryImage),
     pub memory_image_map_at:
         extern "C" fn(image: *mut WasmtimeMemoryImage, addr: *mut u8, len: usize) -> c_int,
 }
 
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 pub type RuntimeMemoryHooks = CustomVmHooks;
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 pub type RuntimeMemoryImage = WasmtimeMemoryImage;
 
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 static HOOKS: AtomicPtr<CustomVmHooks> = AtomicPtr::new(ptr::null_mut());
 
 /// Install the active backend's custom-virtual-memory hooks. Must be
 /// called once during boot before any guest code reaches the
 /// wasmtime allocator. Subsequent calls panic.
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 pub fn install_hooks(hooks: &'static CustomVmHooks) {
     let prev = HOOKS.swap(hooks as *const _ as *mut _, Ordering::AcqRel);
     assert!(
@@ -67,6 +84,7 @@ pub fn install_hooks(hooks: &'static CustomVmHooks) {
     );
 }
 
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 fn hooks() -> &'static CustomVmHooks {
     let ptr = HOOKS.load(Ordering::Acquire);
     assert!(
@@ -78,52 +96,158 @@ fn hooks() -> &'static CustomVmHooks {
     unsafe { &*(ptr as *const CustomVmHooks) }
 }
 
-/// Default `memory_image_new` hook: report "no image possible" by
-/// storing `NULL`. Wasmtime accepts this as a non-fatal opt-out and
-/// falls back to per-instance memcpy of data segments. Backends that
-/// do not yet implement COW images compose this with their own
-/// mmap/mprotect/munmap entries.
-pub extern "C" fn default_memory_image_new(
-    _ptr: *const u8,
-    _len: usize,
-    ret: &mut *mut WasmtimeMemoryImage,
-) -> c_int {
-    *ret = ptr::null_mut();
-    0
+fn image_id_to_ptr(id: CowImageId) -> *mut WasmtimeMemoryImage {
+    usize::try_from(id.raw()).expect("CowImageId must fit in pointer width")
+        as *mut WasmtimeMemoryImage
 }
 
-/// Default `memory_image_free` hook: paired with
-/// [`default_memory_image_new`] which always stores `NULL`, so
-/// wasmtime never calls this on a real image.
-pub extern "C" fn default_memory_image_free(_image: *mut WasmtimeMemoryImage) {}
+fn ptr_to_image_id(image: *mut WasmtimeMemoryImage) -> Option<CowImageId> {
+    CowImageId::new(image as usize as u64)
+}
 
-/// Default `memory_image_map_at` hook: paired with
-/// [`default_memory_image_new`] which produces no real image, so
-/// wasmtime should never reach this code path. A backend that does
-/// support COW images must override `memory_image_new` and
-/// `memory_image_map_at` together.
-pub extern "C" fn default_memory_image_map_at(
-    _image: *mut WasmtimeMemoryImage,
-    _addr: *mut u8,
-    _len: usize,
+fn cow_error_to_errno(error: AddressSpaceError) -> c_int {
+    match error {
+        AddressSpaceError::OutOfFrames | AddressSpaceError::PageTableExhausted => ENOMEM,
+        _ => EINVAL,
+    }
+}
+
+/// Creates a copy-on-write memory image backed by `space` from `ptr[..len]`.
+///
+/// # Safety
+///
+/// When `len > 0`, `ptr` must be valid for reads of `len` bytes for the
+/// duration of this call.
+pub unsafe fn memory_image_new_in<A: AddressSpace>(
+    space: &A,
+    ptr: *const u8,
+    len: usize,
+    ret: &mut *mut WasmtimeMemoryImage,
 ) -> c_int {
-    panic!("wasmtime_memory_image_map_at called on a default (no-image) backend");
+    if len == 0 {
+        *ret = ptr::null_mut();
+        return 0;
+    }
+    if ptr.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: caller guarantees `ptr` is valid for reads of `len` bytes and
+    // we checked `len > 0` and `!ptr.is_null()` above.
+    let data = unsafe { core::slice::from_raw_parts(ptr, len) };
+    match space.create_cow_image(data) {
+        Ok(id) => {
+            *ret = image_id_to_ptr(id);
+            0
+        }
+        Err(error) => {
+            tracing::error!(
+                target: "helios_kernel::wasmtime",
+                len,
+                ?error,
+                "failed to create copy-on-write memory image"
+            );
+            cow_error_to_errno(error)
+        }
+    }
+}
+
+/// Releases the caller handle of a copy-on-write memory image created in
+/// `space`.
+pub fn memory_image_free_in<A: AddressSpace>(space: &A, image: *mut WasmtimeMemoryImage) {
+    let Some(id) = ptr_to_image_id(image) else {
+        return;
+    };
+    if let Err(error) = space.release_cow_image(id) {
+        tracing::error!(
+            target: "helios_kernel::wasmtime",
+            image = id.raw(),
+            ?error,
+            "failed to release copy-on-write memory image"
+        );
+    }
+}
+
+/// Maps a copy-on-write memory image privately at `[addr, addr + len)` in
+/// `space`.
+pub fn memory_image_map_at_in<A: AddressSpace>(
+    space: &A,
+    image: *mut WasmtimeMemoryImage,
+    addr: *mut u8,
+    len: usize,
+) -> c_int {
+    if len == 0 {
+        return 0;
+    }
+    let Some(id) = ptr_to_image_id(image) else {
+        return EINVAL;
+    };
+    let range = VirtRange::new(VirtAddr::new(addr as usize), len);
+    match space.map_cow_image(range, id, PageFlags::READ | PageFlags::WRITE) {
+        Ok(()) => 0,
+        Err(error) => {
+            tracing::error!(
+                target: "helios_kernel::wasmtime",
+                image = id.raw(),
+                addr = addr as usize,
+                len,
+                ?error,
+                "failed to map copy-on-write memory image"
+            );
+            cow_error_to_errno(error)
+        }
+    }
+}
+
+/// `memory_image_new` hook backed by `A`'s installed [`AddressSpace`].
+///
+/// # Safety
+///
+/// `ptr` must be valid for reads of `len` bytes for the duration of this call.
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
+pub unsafe extern "C" fn address_space_memory_image_new<A: InstalledAddressSpace>(
+    ptr: *const u8,
+    len: usize,
+    ret: &mut *mut WasmtimeMemoryImage,
+) -> c_int {
+    // SAFETY: Caller upholds Wasmtime's `wasmtime_memory_image_new` ABI
+    // contract that `ptr` is valid for reads of `len` bytes.
+    unsafe { memory_image_new_in(A::installed(), ptr, len, ret) }
+}
+
+/// `memory_image_free` hook backed by `A`'s installed [`AddressSpace`].
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
+pub extern "C" fn address_space_memory_image_free<A: InstalledAddressSpace>(
+    image: *mut WasmtimeMemoryImage,
+) {
+    memory_image_free_in(A::installed(), image);
+}
+
+/// `memory_image_map_at` hook backed by `A`'s installed [`AddressSpace`].
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
+pub extern "C" fn address_space_memory_image_map_at<A: InstalledAddressSpace>(
+    image: *mut WasmtimeMemoryImage,
+    addr: *mut u8,
+    len: usize,
+) -> c_int {
+    memory_image_map_at_in(A::installed(), image, addr, len)
 }
 
 /// Default `page_size` hook: 4 KiB on every backend helios currently
 /// supports.
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 pub extern "C" fn default_page_size() -> usize {
     PhysFrame::SIZE
 }
 
-const ENOMEM: c_int = 12;
-const EINVAL: c_int = 22;
-
 /// `prot_flags` bits, matching the runtime's `WASMTIME_PROT_*` constants.
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 const PROT_READ: u32 = 1 << 0;
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 const PROT_WRITE: u32 = 1 << 1;
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 const PROT_EXEC: u32 = 1 << 2;
 
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 fn prot_to_flags(prot: u32) -> PageFlags {
     let mut flags = PageFlags::empty();
     if prot & PROT_READ != 0 {
@@ -138,10 +262,12 @@ fn prot_to_flags(prot: u32) -> PageFlags {
     flags
 }
 
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 fn round_up_to_page(size: usize) -> Option<usize> {
     size.checked_next_multiple_of(PhysFrame::SIZE)
 }
 
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 extern "C" fn address_space_mmap_new<S: InstalledAddressSpace>(
     size: usize,
     prot_flags: u32,
@@ -172,6 +298,7 @@ extern "C" fn address_space_mmap_new<S: InstalledAddressSpace>(
     0
 }
 
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 extern "C" fn address_space_mmap_remap<S: InstalledAddressSpace>(
     addr: *mut u8,
     size: usize,
@@ -215,6 +342,7 @@ extern "C" fn address_space_mmap_remap<S: InstalledAddressSpace>(
     0
 }
 
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 extern "C" fn address_space_munmap<S: InstalledAddressSpace>(ptr: *mut u8, size: usize) -> c_int {
     let Some(size) = round_up_to_page(size) else {
         tracing::error!(addr = ptr as usize, size, "munmap size overflow");
@@ -234,6 +362,7 @@ extern "C" fn address_space_munmap<S: InstalledAddressSpace>(ptr: *mut u8, size:
     }
 }
 
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 extern "C" fn address_space_mprotect<S: InstalledAddressSpace>(
     ptr: *mut u8,
     size: usize,
@@ -278,9 +407,9 @@ extern "C" fn address_space_mprotect<S: InstalledAddressSpace>(
 /// Builds the custom-virtual-memory hook table for an installed address
 /// space `S`.
 ///
-/// Address-space mutations route through `S::installed()`; COW image
-/// creation opts out via [`default_memory_image_new`] so the runtime
-/// initializes data segments per instance.
+/// Address-space mutations and copy-on-write memory images route through
+/// `S::installed()`.
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 pub const fn runtime_memory_hooks<S: InstalledAddressSpace>() -> RuntimeMemoryHooks {
     RuntimeMemoryHooks {
         mmap_new: address_space_mmap_new::<S>,
@@ -288,18 +417,19 @@ pub const fn runtime_memory_hooks<S: InstalledAddressSpace>() -> RuntimeMemoryHo
         munmap: address_space_munmap::<S>,
         mprotect: address_space_mprotect::<S>,
         page_size: default_page_size,
-        memory_image_new: default_memory_image_new,
-        memory_image_free: default_memory_image_free,
-        memory_image_map_at: default_memory_image_map_at,
+        memory_image_new: address_space_memory_image_new::<S>,
+        memory_image_free: address_space_memory_image_free::<S>,
+        memory_image_map_at: address_space_memory_image_map_at::<S>,
     }
 }
 
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 const _: () = {
     // Pin the C ABI so a runtime ABI revision that changes the
     // `RuntimeMemoryImage` opaque ptr type fails the build instead of
     // mismatching at link time.
-    let _: extern "C" fn(*const u8, usize, &mut *mut RuntimeMemoryImage) -> c_int =
-        default_memory_image_new;
+    let _: unsafe extern "C" fn(*const u8, usize, &mut *mut RuntimeMemoryImage) -> c_int =
+        wasmtime_memory_image_new;
 };
 
 /// Make a just-written code range executable.
@@ -318,6 +448,7 @@ const _: () = {
 /// the text section, see `CustomCodeMemory::required_alignment`), and the
 /// backend must be able to protect it. A backend that cannot is misconfigured
 /// and there is no correct weaker permission to fall back to.
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 pub fn publish_code_memory(ptr: *const u8, len: usize) {
     protect_code_memory(ptr, len, PROT_READ | PROT_EXEC, "publish");
 }
@@ -326,10 +457,12 @@ pub fn publish_code_memory(ptr: *const u8, len: usize) {
 ///
 /// The inverse of [`publish_code_memory`]; the runtime calls it through
 /// `Cpu::unpublish_executable` before patching code in place.
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 pub fn unpublish_code_memory(ptr: *const u8, len: usize) {
     protect_code_memory(ptr, len, PROT_READ | PROT_WRITE, "unpublish");
 }
 
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 fn protect_code_memory(ptr: *const u8, len: usize, prot_flags: u32, operation: &str) {
     if len == 0 {
         return;
@@ -361,6 +494,7 @@ fn protect_code_memory(ptr: *const u8, len: usize, prot_flags: u32, operation: &
 ///
 /// Must be called through Wasmtime's custom-virtual-memory C ABI after
 /// [`install_hooks`], with `ret` pointing to writable storage for `*mut u8`.
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn wasmtime_mmap_new(size: usize, prot_flags: u32, ret: &mut *mut u8) -> c_int {
     (hooks().mmap_new)(size, prot_flags, ret)
@@ -372,6 +506,7 @@ unsafe extern "C" fn wasmtime_mmap_new(size: usize, prot_flags: u32, ret: &mut *
 ///
 /// `addr` and `size` must describe a live mapping previously returned by
 /// [`wasmtime_mmap_new`] after [`install_hooks`].
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn wasmtime_mmap_remap(addr: *mut u8, size: usize, prot_flags: u32) -> c_int {
     (hooks().mmap_remap)(addr, size, prot_flags)
@@ -383,6 +518,7 @@ unsafe extern "C" fn wasmtime_mmap_remap(addr: *mut u8, size: usize, prot_flags:
 ///
 /// `ptr` and `size` must describe a live mapping previously returned by
 /// [`wasmtime_mmap_new`] with no remaining references to it.
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn wasmtime_munmap(ptr: *mut u8, size: usize) -> c_int {
     (hooks().munmap)(ptr, size)
@@ -394,6 +530,7 @@ unsafe extern "C" fn wasmtime_munmap(ptr: *mut u8, size: usize) -> c_int {
 ///
 /// `ptr` and `size` must describe a live, page-aligned mapping created by
 /// [`wasmtime_mmap_new`].
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn wasmtime_mprotect(ptr: *mut u8, size: usize, prot_flags: u32) -> c_int {
     (hooks().mprotect)(ptr, size, prot_flags)
@@ -404,6 +541,7 @@ unsafe extern "C" fn wasmtime_mprotect(ptr: *mut u8, size: usize, prot_flags: u3
 /// # Safety
 ///
 /// Must be called after [`install_hooks`].
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn wasmtime_page_size() -> usize {
     (hooks().page_size)()
@@ -414,13 +552,15 @@ unsafe extern "C" fn wasmtime_page_size() -> usize {
 /// # Safety
 ///
 /// `ptr` must be valid for reads of `len` bytes, and `ret` must be writable.
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn wasmtime_memory_image_new(
     ptr: *const u8,
     len: usize,
     ret: &mut *mut WasmtimeMemoryImage,
 ) -> c_int {
-    (hooks().memory_image_new)(ptr, len, ret)
+    // SAFETY: Caller guarantees `ptr` is valid for reads of `len` bytes.
+    unsafe { (hooks().memory_image_new)(ptr, len, ret) }
 }
 
 /// Frees a memory image created by [`wasmtime_memory_image_new`].
@@ -429,6 +569,7 @@ unsafe extern "C" fn wasmtime_memory_image_new(
 ///
 /// `image` must be null or a valid image pointer returned by
 /// [`wasmtime_memory_image_new`] that is no longer mapped or used.
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn wasmtime_memory_image_free(image: *mut WasmtimeMemoryImage) {
     (hooks().memory_image_free)(image)
@@ -441,6 +582,7 @@ unsafe extern "C" fn wasmtime_memory_image_free(image: *mut WasmtimeMemoryImage)
 /// `image` must be a live image created by [`wasmtime_memory_image_new`], and
 /// `[addr, addr + len)` must lie within a live mapping from
 /// [`wasmtime_mmap_new`].
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn wasmtime_memory_image_map_at(
     image: *mut WasmtimeMemoryImage,
