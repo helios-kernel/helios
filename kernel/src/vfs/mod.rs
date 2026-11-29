@@ -65,6 +65,8 @@ pub use dev::{DevFs, PtyRegistry};
 pub use erofs::{DiskImage, ErofsError, ErofsFs, ReaderError};
 #[cfg(feature = "linux")]
 pub use fifo::{FifoKey, FifoRegistry};
+#[cfg(test)]
+pub(crate) use host::fs_error_from_host;
 pub use host::{HostShare, HostShareWrite};
 pub(crate) use memory::default_memory_storage_pool;
 pub use memory::{
