@@ -39,6 +39,28 @@ def stats_config(thresholds: Thresholds) -> StatsConfig:
     )
 
 
+def _group_by_round(iterations: list[Iteration]) -> dict[int, list[Iteration]]:
+    by_round: dict[int, list[Iteration]] = {}
+    for iteration in sorted(iterations, key=lambda iteration: (iteration.round, iteration.index)):
+        by_round.setdefault(iteration.round, []).append(iteration)
+    return by_round
+
+
+def warm_iterations(iterations: list[Iteration], warmup_discard: int) -> list[Iteration]:
+    """The steady-state iterations of a cell: every round after its ``warmup_discard`` cold launches."""
+    by_round = _group_by_round(iterations)
+    warm: list[Iteration] = []
+    for members in by_round.values():
+        if len(members) <= warmup_discard:
+            raise ValueError(
+                f"{len(members)} iterations leave no warm series after discarding {warmup_discard}"
+            )
+        warm.extend(members[warmup_discard:])
+    if not warm:
+        raise ValueError("cell has no warm iterations")
+    return warm
+
+
 def build_cell(
     side: Side, iterations: list[Iteration], thresholds: Thresholds, round_floor: float | None = None
 ) -> Cell:
@@ -58,10 +80,8 @@ def build_cell(
             f"a {side} cell pools iterations timed with different clocks "
             f"({sorted(str(clock) for clock in clocks)}), which are not one series"
         )
-    ordered = sorted(iterations, key=lambda iteration: (iteration.round, iteration.index))
-    by_round: dict[int, list[Iteration]] = {}
-    for iteration in ordered:
-        by_round.setdefault(iteration.round, []).append(iteration)
+    by_round = _group_by_round(iterations)
+    ordered = [iteration for members in by_round.values() for iteration in members]
     cold_values: list[float] = []
     warm_values: list[float] = []
     round_warm: list[list[float]] = []
@@ -88,22 +108,11 @@ def build_cell(
             reasons.append(
                 f"round medians disagree by {disagreement:.3f}, beyond the noise floor {round_floor:.3f}"
             )
-    metric_names = sorted(
-        {
-            name
-            for members in by_round.values()
-            for it in members[thresholds.warmup_discard :]
-            for name in it.metrics
-        }
-    )
+    steady = warm_iterations(ordered, thresholds.warmup_discard)
+    metric_names = sorted({name for it in steady for name in it.metrics})
     metrics = {}
     for name in metric_names:
-        values = [
-            it.metrics[name]
-            for members in by_round.values()
-            for it in members[thresholds.warmup_discard :]
-            if name in it.metrics
-        ]
+        values = [it.metrics[name] for it in steady if name in it.metrics]
         metrics[name] = series_stats(values, config)
     return Cell(
         side=side,
@@ -175,13 +184,16 @@ def build_workload(
 MATCHED_SIDES = (Side.HELIOS, Side.LINUX_WASMTIME)
 
 
-def check_matched_metrics(workload: dict, cells: dict[Side, Cell]) -> None:
+def check_matched_metrics(workload: dict, cells: dict[Side, Cell], warmup_discard: int) -> None:
     """Stops assembly when the sides a comparison holds a metric fixed for
-    ran with different values of it, or one of them did not report it.
+    ran with different values of it on their warm series, or one of them
+    did not report it there.
 
     `aot-curl` compares one compiler on two systems only at one worker
-    count; a cell that compiled with another count is a different
-    measurement, and the run's raw JSONL says which.
+    count; a cell whose steady-state iterations compiled with another count
+    is a different measurement, and the run's raw JSONL says which. Cold
+    warmup launches (``warmup_discard`` per round) are excluded, matching
+    the window `build_cell` computes `warm` and `metrics` over (#1287).
     """
     for name in workload.get("matched_metrics", []):
         values: dict[Side, set[float]] = {}
@@ -189,13 +201,14 @@ def check_matched_metrics(workload: dict, cells: dict[Side, Cell]) -> None:
             cell = cells.get(side)
             if cell is None:
                 continue
-            missing = [it.index for it in cell.iterations if name not in it.metrics]
+            warm = warm_iterations(cell.iterations, warmup_discard)
+            missing = [it.index for it in warm if name not in it.metrics]
             if missing:
                 raise SystemExit(
-                    f"workload {workload['name']}: {side} iterations {missing} do not report "
+                    f"workload {workload['name']}: {side} warm iterations {missing} do not report "
                     f"`{name}`, which the manifest holds equal across {', '.join(MATCHED_SIDES)}"
                 )
-            values[side] = {it.metrics[name] for it in cell.iterations}
+            values[side] = {it.metrics[name] for it in warm}
         if len(set().union(*values.values())) > 1:
             seen = "; ".join(f"{side}: {sorted(found)}" for side, found in values.items())
             raise SystemExit(
@@ -257,7 +270,7 @@ def assemble_report(
             cells[side] = build_cell(side, raw_cell.iterations, thresholds, round_floor)
         if not cells and not failures:
             continue
-        check_matched_metrics(workload, cells)
+        check_matched_metrics(workload, cells, thresholds.warmup_discard)
         result = build_workload(workload, cells, floor, failures)
         for side, raw_cells in (first_pass or {}).items():
             raw_cell = raw_cells.get(workload["name"])
