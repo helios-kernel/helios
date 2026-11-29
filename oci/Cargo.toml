@@ -2,6 +2,7 @@
 name = "helios-oci"
 version = "0.1.0"
 edition.workspace = true
+publish = false
 
 [dependencies]
 base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
