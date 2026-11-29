@@ -145,6 +145,12 @@ impl<File: Clone, Net: SocketNetwork, Data: Clone> FileDescriptorEntry<File, Net
     pub fn set_fdflags(&self, flags: u16) {
         self.fdflags.store(flags, Ordering::Release);
     }
+    /// Clones the shared atomic status flags for a consumer outside this table
+    /// (such as a component's redirected stdout/stderr) that must observe live
+    /// `O_APPEND` updates on the same open file description.
+    pub fn shared_fdflags(&self) -> Arc<AtomicU16> {
+        Arc::clone(&self.fdflags)
+    }
 }
 
 #[cfg(test)]

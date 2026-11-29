@@ -199,22 +199,56 @@ pub struct InstanceKilled {
     pub reason: KillReason,
 }
 
+/// A regular file bound to a component's standard output or standard error.
+///
+/// Holds the shared POSIX open file description ([`helios_unix::OpenFile`]) and
+/// the shared status flags so sequential writes and `O_APPEND` updates stay
+/// coherent with every other descriptor referencing the same open description.
+#[cfg(feature = "unix")]
+#[derive(Clone)]
+pub struct ComponentFileOutput {
+    open: helios_unix::OpenFile<crate::FsDescriptor>,
+    fdflags: alloc::sync::Arc<core::sync::atomic::AtomicU16>,
+}
+
+#[cfg(feature = "unix")]
+impl ComponentFileOutput {
+    pub fn new(
+        open: helios_unix::OpenFile<crate::FsDescriptor>,
+        fdflags: alloc::sync::Arc<core::sync::atomic::AtomicU16>,
+    ) -> Self {
+        Self { open, fdflags }
+    }
+
+    pub fn open(&self) -> &helios_unix::OpenFile<crate::FsDescriptor> {
+        &self.open
+    }
+
+    pub fn is_append(&self) -> bool {
+        self.fdflags.load(core::sync::atomic::Ordering::Acquire) & helios_unix::FDFLAG_APPEND != 0
+    }
+}
+
 /// Where stdin/stdout/stderr traffic flows for a component.
 ///
-/// Three concrete routings are supported:
+/// Concrete routings:
 ///
 /// - `Serial`: debugger component path — stdout/stderr are written to the
 ///   serial debug port; stdin reads drain it.
 /// - `Trace`: diagnostic path — stdout/stderr bytes are recorded as
 ///   observer console text; stdin is always empty.
-/// - `Child { … }`: spawned-child path — stdin, stdout, and stderr are
-///   connected to byte channels the parent controls.
+/// - `Child`: spawned-child path — connected to byte channels the parent controls.
+/// - `Discard`: `/dev/null` sink — accepts and discards every written byte.
+/// - `File`: redirected regular file — writes through the shared open file
+///   description, honouring its offset and `O_APPEND` flag.
 #[derive(Clone)]
 pub enum ComponentOutputRoute {
     Serial,
     Trace,
     Child(ByteWriter),
     Discard,
+    #[cfg(feature = "unix")]
+    File(ComponentFileOutput),
 }
 
 /// Maximum bytes buffered for a single unterminated serial line before
@@ -467,6 +501,8 @@ impl ComponentOutputRoute {
             Self::Trace => ComponentOutputSink::Local(LocalOutputSink::Trace(instance)),
             Self::Child(writer) => ComponentOutputSink::Child(writer),
             Self::Discard => ComponentOutputSink::Local(LocalOutputSink::Discard),
+            #[cfg(feature = "unix")]
+            Self::File(file) => ComponentOutputSink::File(file),
         }
     }
 }
@@ -477,7 +513,8 @@ impl ComponentOutputRoute {
 /// never parks the caller, while `Child` is a bounded byte channel that
 /// applies backpressure — callers must either await
 /// [`ByteWriter::write`] or drive [`ByteWriter::poll_write`] from a poll
-/// context.
+/// context — and `File` writes asynchronously through the store's filesystem
+/// namespace.
 ///
 /// Neither half takes bytes unconditionally. A local serial sink is the
 /// machine's one debug UART, whose owner may be another processor
@@ -486,6 +523,8 @@ impl ComponentOutputRoute {
 pub enum ComponentOutputSink<'a> {
     Local(LocalOutputSink),
     Child(&'a ByteWriter),
+    #[cfg(feature = "unix")]
+    File(&'a ComponentFileOutput),
 }
 
 /// Output destinations the kernel serves itself, without a channel
@@ -580,6 +619,8 @@ pub enum ComponentInputRoute {
     Serial,
     Closed,
     Child(ByteReader),
+    #[cfg(feature = "unix")]
+    File(helios_unix::OpenFile<crate::FsDescriptor>),
 }
 
 #[derive(Clone)]
@@ -1087,6 +1128,11 @@ where
         &self.execution_context.filesystem
     }
 
+    #[cfg(test)]
+    pub(crate) fn filesystem_mut(&mut self) -> &mut FileSystem {
+        &mut self.execution_context.filesystem
+    }
+
     pub(crate) fn arguments(&self) -> &[String] {
         &self.execution_context.arguments
     }
@@ -1234,6 +1280,19 @@ where
                 let wait = wait.get_or_insert_with(|| writer.wait_state());
                 writer.poll_write(cx, wait, pending).map(|_closed_or_ok| ())
             }
+            #[cfg(feature = "unix")]
+            ComponentOutputSink::File(_) => {
+                // File-backed output streams are piped directly through
+                // `FileStdioWriteConsumer` against the store's filesystem
+                // namespace rather than `SerialStreamConsumer`.
+                debug_assert!(
+                    false,
+                    "file-backed component output must use FileStdioWriteConsumer"
+                );
+                tracing::error!("poll_write_output_bytes reached a file-backed output sink");
+                *pending = None;
+                core::task::Poll::Ready(())
+            }
         }
     }
 
@@ -1250,6 +1309,8 @@ where
                 bytes
             }
             ComponentInputRoute::Closed => Vec::new(),
+            #[cfg(feature = "unix")]
+            ComponentInputRoute::File(_) => Vec::new(),
             ComponentInputRoute::Child(stdin_rx) => {
                 match stdin_rx.try_read_limit(max_bytes as usize) {
                     TryRead::Ready(bytes) => bytes.to_vec(),
@@ -1279,6 +1340,8 @@ where
                 }
             }
             ComponentInputRoute::Closed => None,
+            #[cfg(feature = "unix")]
+            ComponentInputRoute::File(_) => None,
             ComponentInputRoute::Child(stdin_rx) => {
                 stdin_rx.read().await.map(|bytes| bytes.to_vec())
             }

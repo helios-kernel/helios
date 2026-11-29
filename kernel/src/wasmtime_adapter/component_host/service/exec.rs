@@ -83,6 +83,9 @@ where
     pub(super) authority: ProcessAuthority,
     pub(super) filesystem: Option<Namespace<StorageImpl>>,
     pub(super) descriptors: DescriptorOrigin<Net>,
+    /// Pre-resolved stdio for a component replacement; `None` for core-module
+    /// and Linux replacements, which inherit the process's `output_mode`.
+    pub(super) output_mode: Option<OutputMode>,
     pub(super) signal_state: WasixSignalState,
     pub(super) signal_dispositions: Vec<WasixSignalDisposition>,
     /// The replacement launch's phase timeline — the calling task runs
@@ -433,13 +436,7 @@ where
         // WASIX parent hands down becomes its stdio, and is dropped here
         // so that no pipe end it held outlives the launch.
         ProgramExecutable::Component(compiled) => {
-            let stdio = match descriptors {
-                DescriptorOrigin::Fresh => Ok(output_mode),
-                DescriptorOrigin::NewProcess(table) | DescriptorOrigin::SameProcess(table) => {
-                    table.component_output_mode(&output_mode)
-                }
-            };
-            match stdio {
+            match descriptors.resolve_component_output_mode(output_mode) {
                 Ok(output_mode) => {
                     Box::pin(run_program_component(
                         exec_context,
@@ -462,10 +459,7 @@ where
                     ))
                     .await
                 }
-                Err(refusal) => Err(ProgramExecError {
-                    kind: ProgramExecErrorKind::Unavailable,
-                    detail: ProgramExecErrorDetail::ComponentStdioUnbindable(refusal),
-                }),
+                Err(error) => Err(error),
             }
         }
         ProgramExecutable::CoreModule(compiled) => {
@@ -1366,7 +1360,9 @@ where
                 shared_memory_pool,
                 core_module_instance_pre_cache,
                 replacement_state.instance,
-                replacement_state.output_mode,
+                replacement
+                    .output_mode
+                    .unwrap_or(replacement_state.output_mode),
                 replacement.timeline,
             ))
             .await

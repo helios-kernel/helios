@@ -188,6 +188,77 @@ where
     }
 }
 
+fn cli_error_from_fs(error: fs_types::ErrorCode) -> cli_types::ErrorCode {
+    match error {
+        fs_types::ErrorCode::IllegalByteSequence => cli_types::ErrorCode::IllegalByteSequence,
+        _ => cli_types::ErrorCode::Io,
+    }
+}
+
+fn write_cli_output_via_stream<U, CpuImpl, Net, StorageImpl>(
+    mut access: Access<'_, U, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>,
+    mut data: StreamReader<u8>,
+    stream: OutputStreamKind,
+) -> Result<FutureReader<core::result::Result<(), cli_types::ErrorCode>>>
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+{
+    if let ComponentOutputRoute::File(file) = access.get().output_mode().route(stream) {
+        let payer = access.get().instance().storage_payer();
+        let runtime_state = access.get().runtime_state.clone();
+        let cpu = access.get().cpu.clone();
+        let requester = access.get().instance().id();
+        let resolved = file
+            .open()
+            .node()
+            .grant()
+            .and_then(|grant| write_stream_target(access.get().filesystem(), grant));
+        let getter = access.getter();
+        return match resolved {
+            Ok(held) => {
+                let (tx, rx) = oneshot::channel();
+                data.pipe(
+                    &mut access,
+                    file_stdio_write_consumer(getter, file, held, payer, tx),
+                )?;
+                FutureReader::new(&mut access, async move {
+                    let outcome = rx.await.unwrap_or(Ok(()));
+                    if matches!(outcome, Err(fs_types::ErrorCode::InsufficientMemory)) {
+                        crate::wasmtime_adapter::store::request_oom_kill(
+                            &runtime_state,
+                            &runtime_state.instance_registry(),
+                            &cpu,
+                            requester,
+                            crate::MemoryPool::User,
+                            helios_hal::pmm::PhysFrame::SIZE,
+                        );
+                    }
+                    Ok::<_, wasmtime::Error>(outcome.map_err(cli_error_from_fs))
+                })
+            }
+            Err(error) => {
+                data.close(&mut access)?;
+                let cli_error = cli_error_from_fs(error);
+                FutureReader::new(&mut access, async move {
+                    Ok::<_, wasmtime::Error>(Err(cli_error))
+                })
+            }
+        };
+    }
+
+    let (tx, rx) = oneshot::channel();
+    let getter = access.getter();
+    data.pipe(&mut access, SerialStreamConsumer::new(getter, tx, stream))?;
+    FutureReader::new(&mut access, async move {
+        match rx.await {
+            Ok(result) => Ok::<_, wasmtime::Error>(result),
+            Err(_) => Ok::<_, wasmtime::Error>(Ok::<(), cli_types::ErrorCode>(())),
+        }
+    })
+}
+
 impl<CpuImpl, Net, StorageImpl> wasi::cli::stdin::Host for StoreData<CpuImpl, Net, StorageImpl>
 where
     CpuImpl: Cpu + Clone,
@@ -211,22 +282,56 @@ where
     )> {
         use crate::ComponentInputRoute;
         // For spawn-mode programs, drain the parent-provided stdin reader
-        // one chunk at a time. For Serial/Closed routes, hand back an
-        // immediately empty stream (serial stdin is polled through the
-        // dedicated `helios:system/serial` interface instead).
-        let stream = match access.get().output_mode().stdin_route() {
+        // one chunk at a time. For file-backed stdin, read sequentially
+        // through the shared open file description. For Serial/Closed routes,
+        // hand back an immediately empty stream (serial stdin is polled
+        // through the dedicated `helios:system/serial` interface instead).
+        match access.get().output_mode().stdin_route() {
             ComponentInputRoute::Child(reader) => {
-                StreamReader::new(&mut access, ChannelStreamProducer::new(reader))?
+                let stream = StreamReader::new(&mut access, ChannelStreamProducer::new(reader))?;
+                let future = FutureReader::new(&mut access, async {
+                    Ok::<_, wasmtime::Error>(Ok::<(), cli_types::ErrorCode>(()))
+                })
+                .map_err(FsError::trap)?;
+                Ok((stream, future))
+            }
+            ComponentInputRoute::File(open) => {
+                let resolved = open
+                    .node()
+                    .grant()
+                    .and_then(|grant| read_stream_target(access.get().filesystem(), grant));
+                match resolved {
+                    Ok(held) => {
+                        let (tx, rx) = oneshot::channel();
+                        let stream = StreamReader::new(
+                            &mut access,
+                            file_stdio_read_producer(open, held, GUEST_IO_CHUNK_BYTES, tx),
+                        )?;
+                        let future = FutureReader::new(&mut access, async move {
+                            let outcome = rx.await.unwrap_or(Ok(())).map_err(cli_error_from_fs);
+                            Ok::<_, wasmtime::Error>(outcome)
+                        })?;
+                        Ok((stream, future))
+                    }
+                    Err(error) => {
+                        let stream = StreamReader::new(&mut access, Vec::<u8>::new())?;
+                        let cli_error = cli_error_from_fs(error);
+                        let future = FutureReader::new(&mut access, async move {
+                            Ok::<_, wasmtime::Error>(Err(cli_error))
+                        })?;
+                        Ok((stream, future))
+                    }
+                }
             }
             ComponentInputRoute::Serial | ComponentInputRoute::Closed => {
-                StreamReader::new(&mut access, Vec::<u8>::new())?
+                let stream = StreamReader::new(&mut access, Vec::<u8>::new())?;
+                let future = FutureReader::new(&mut access, async {
+                    Ok::<_, wasmtime::Error>(Ok::<(), cli_types::ErrorCode>(()))
+                })
+                .map_err(FsError::trap)?;
+                Ok((stream, future))
             }
-        };
-        let future = FutureReader::new(&mut access, async {
-            Ok::<_, wasmtime::Error>(Ok::<(), cli_types::ErrorCode>(()))
-        })
-        .map_err(FsError::trap)?;
-        Ok((stream, future))
+        }
     }
 }
 
@@ -246,21 +351,10 @@ where
     StorageImpl: crate::Storage,
 {
     fn write_via_stream(
-        mut access: Access<'_, U, Self>,
+        access: Access<'_, U, Self>,
         data: StreamReader<u8>,
     ) -> Result<FutureReader<core::result::Result<(), cli_types::ErrorCode>>> {
-        let (tx, rx) = oneshot::channel();
-        let getter = access.getter();
-        data.pipe(
-            &mut access,
-            SerialStreamConsumer::new(getter, tx, OutputStreamKind::Stdout),
-        )?;
-        FutureReader::new(&mut access, async move {
-            match rx.await {
-                Ok(result) => Ok::<_, wasmtime::Error>(result),
-                Err(_) => Ok::<_, wasmtime::Error>(Ok::<(), cli_types::ErrorCode>(())),
-            }
-        })
+        write_cli_output_via_stream(access, data, OutputStreamKind::Stdout)
     }
 }
 
@@ -280,21 +374,10 @@ where
     StorageImpl: crate::Storage,
 {
     fn write_via_stream(
-        mut access: Access<'_, U, Self>,
+        access: Access<'_, U, Self>,
         data: StreamReader<u8>,
     ) -> Result<FutureReader<core::result::Result<(), cli_types::ErrorCode>>> {
-        let (tx, rx) = oneshot::channel();
-        let getter = access.getter();
-        data.pipe(
-            &mut access,
-            SerialStreamConsumer::new(getter, tx, OutputStreamKind::Stderr),
-        )?;
-        FutureReader::new(&mut access, async move {
-            match rx.await {
-                Ok(result) => Ok::<_, wasmtime::Error>(result),
-                Err(_) => Ok::<_, wasmtime::Error>(Ok::<(), cli_types::ErrorCode>(())),
-            }
-        })
+        write_cli_output_via_stream(access, data, OutputStreamKind::Stderr)
     }
 }
 

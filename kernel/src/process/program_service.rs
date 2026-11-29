@@ -382,8 +382,8 @@ pub struct ComponentStdioRefusal {
 /// What an unbindable standard descriptor holds.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum UnbindableStdio {
-    #[error("a file")]
-    File,
+    #[error("a special file")]
+    SpecialFile,
     #[error("a directory")]
     Directory,
     #[error("a socket")]
