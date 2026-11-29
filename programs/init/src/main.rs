@@ -50,12 +50,13 @@ use helios_api::vsock::VsockListener;
 use helios_component_manager::{
     AuthorityScopeSpec, BoundSocket, CapabilityCeiling, ChildProcess, ClockRights, ComponentNode,
     ComponentStateRecord, ContainerMountSharingSpec, DEFAULT_OCI_STORE_PATH, DeviceClasses,
-    EscalationAction, ExitOutcome, FatalEscalation, FsRights, HardwareInventorySnapshot,
-    IpAddrSpec, IpcChannelEnd, LifecycleKind, LinkRights, MachineRights, MountRights,
-    MountSharingSpec, MountSourceSpec, MountSpec, NameCeiling, NetRights, OciRunnerSpec, OomTier,
-    ProcessRights, ProviderEndpoint, ProviderOutcome, ProviderSlot, RunnerSpec, RuntimeError,
-    SpawnComponentArgs, Supervisor, SupervisorRuntime, TcpSocketListener, TerminalRights,
-    VmRunnerSpec, VsockSocketListener, directory_covered_by, normalize_abs_path, path_is_prefix,
+    EnvVarSpec, EscalationAction, ExitOutcome, FatalEscalation, FsRights,
+    HardwareInventorySnapshot, IpAddrSpec, IpcChannelEnd, LifecycleKind, LinkRights, MachineRights,
+    MountRights, MountSharingSpec, MountSourceSpec, MountSpec, NameCeiling, NetRights,
+    OciRunnerSpec, OomTier, ProcessRights, ProviderEndpoint, ProviderOutcome, ProviderSlot,
+    RunnerSpec, RuntimeError, SpawnComponentArgs, Supervisor, SupervisorRuntime, TcpSocketListener,
+    TerminalRights, VmRunnerSpec, VsockSocketListener, directory_covered_by, normalize_abs_path,
+    path_is_prefix,
 };
 
 const VMM_BINARY_PATH: &str = "/bin/vmm";
@@ -492,25 +493,21 @@ impl SupervisorRuntime for HeliosRuntime {
                     component_control::spawn_control_endpoint(srv_ep, self.control_tx.clone());
                     grants.push(programs::ipc_grant("component-control", cli_ep));
                 }
-                let child = root_supervisor::spawn(ManagedSpawnRequest {
-                    name: args.node.instance_name.to_string(),
-                    args: wasm.args.iter().map(|s| s.to_string()).collect(),
-                    env: wasm
-                        .env
-                        .iter()
-                        .map(|e| (e.key.to_string(), e.value.to_string()))
-                        .collect(),
-                    path: wasm.program.to_string(),
-                    cwd: wasm.cwd.as_deref().map(str::to_owned),
+                let request = build_managed_spawn_request(
+                    &args.node,
+                    wasm.program.as_ref(),
+                    wasm.args.as_ref(),
+                    wasm.env.as_ref(),
+                    wasm.cwd.as_deref(),
                     sockets,
-                    capability_grants: grants,
-                    named_devices: extract_named_devices(&args.node.capabilities.named_devices)?,
-                    oom_policy: map_oom_policy(args.node.oom_tier),
-                })
-                .await
-                .map_err(|error| RuntimeError::Other {
-                    detail: format!("spawning `{}`: {error}", args.node.moniker),
-                })?;
+                    grants,
+                )?;
+                let child =
+                    root_supervisor::spawn(request)
+                        .await
+                        .map_err(|error| RuntimeError::Other {
+                            detail: format!("spawning `{}`: {error}", args.node.moniker),
+                        })?;
                 let stream_drains = if args.node.lifecycle == LifecycleKind::Oneshot
                     || (args.node.instance_name.as_ref() == "inspector-host"
                         && self.vsock_available)
@@ -530,29 +527,21 @@ impl SupervisorRuntime for HeliosRuntime {
                 for (name, HeliosIpcEnd(endpoint)) in args.ipc_channels {
                     grants.push(programs::ipc_grant(name, endpoint));
                 }
-                let child = root_supervisor::spawn(ManagedSpawnRequest {
-                    // `ManagedSpawnRequest::name` becomes `argv[0]`; pass the
-                    // executable path so multicall POSIX/WASIX binaries (such
-                    // as `coreutils` at `/bin/cat` and `/bin/ls`) dispatch on
-                    // their applet basename rather than the component name.
-                    name: exec.program.to_string(),
-                    args: exec.args.iter().map(|s| s.to_string()).collect(),
-                    env: exec
-                        .env
-                        .iter()
-                        .map(|e| (e.key.to_string(), e.value.to_string()))
-                        .collect(),
-                    path: exec.program.to_string(),
-                    cwd: exec.cwd.as_deref().map(str::to_owned),
+                let request = build_managed_spawn_request(
+                    &args.node,
+                    exec.program.as_ref(),
+                    exec.args.as_ref(),
+                    exec.env.as_ref(),
+                    exec.cwd.as_deref(),
                     sockets,
-                    capability_grants: grants,
-                    named_devices: extract_named_devices(&args.node.capabilities.named_devices)?,
-                    oom_policy: map_oom_policy(args.node.oom_tier),
-                })
-                .await
-                .map_err(|error| RuntimeError::Other {
-                    detail: format!("spawning exec `{}`: {error}", args.node.moniker),
-                })?;
+                    grants,
+                )?;
+                let child =
+                    root_supervisor::spawn(request)
+                        .await
+                        .map_err(|error| RuntimeError::Other {
+                            detail: format!("spawning exec `{}`: {error}", args.node.moniker),
+                        })?;
                 let stream_drains = if args.node.lifecycle == LifecycleKind::Oneshot {
                     attach_child_stdio(&child)
                 } else {
@@ -944,6 +933,31 @@ async fn spawn_vm_component(
     })
 }
 
+fn build_managed_spawn_request(
+    node: &ComponentNode,
+    program: &str,
+    args: &[std::borrow::Cow<'static, str>],
+    env: &[EnvVarSpec],
+    cwd: Option<&str>,
+    sockets: Vec<InheritedSocket>,
+    capability_grants: Vec<CapabilityGrant>,
+) -> Result<ManagedSpawnRequest, RuntimeError> {
+    Ok(ManagedSpawnRequest {
+        name: node.instance_name.to_string(),
+        args: args.iter().map(|s| s.to_string()).collect(),
+        env: env
+            .iter()
+            .map(|e| (e.key.to_string(), e.value.to_string()))
+            .collect(),
+        path: program.to_owned(),
+        cwd: cwd.map(str::to_owned),
+        sockets,
+        capability_grants,
+        named_devices: extract_named_devices(&node.capabilities.named_devices)?,
+        oom_policy: map_oom_policy(node.oom_tier),
+    })
+}
+
 fn map_hardware_inventory(inv: &HardwareInventory) -> HardwareInventorySnapshot {
     HardwareInventorySnapshot {
         display: inv.display,
@@ -1231,16 +1245,17 @@ mod tests {
     use std::borrow::Cow;
     use std::path::Path;
 
-    use helios_api::root_supervisor::DeviceGrantInfo;
+    use helios_api::root_supervisor::{DeviceGrantInfo, OomPolicy};
     use helios_component_manager::{
-        CapabilityCeiling, ComponentNode, Criticality, DirectoryGrantSpec, EscalationAction,
-        FsRights, HardwarePredicates, LifecycleKind, NameCeiling, OciRunnerSpec, OomTier,
-        RestartPolicy, RunnerSpec, RuntimeError, StartupPolicy,
+        CapabilityCeiling, ComponentNode, Criticality, DirectoryGrantSpec, EnvVarSpec,
+        EscalationAction, ExecRunnerSpec, FsRights, HardwarePredicates, LifecycleKind, NameCeiling,
+        OciRunnerSpec, OomTier, RestartPolicy, RunnerSpec, RuntimeError, StartupPolicy,
+        WasmRunnerSpec, WasmSharding,
     };
 
     use super::{
-        generated_topology, resolve_named_devices, validate_oci_resolved_rootfs,
-        validate_oci_runtime_authority,
+        build_managed_spawn_request, generated_topology, resolve_named_devices,
+        validate_oci_resolved_rootfs, validate_oci_runtime_authority,
     };
 
     #[test]
@@ -1411,5 +1426,97 @@ mod tests {
             ),
             Err(RuntimeError::PermissionDenied { .. })
         ));
+    }
+
+    #[test]
+    fn managed_spawn_request_separates_instance_name_and_program_path() {
+        let exec = ExecRunnerSpec {
+            program: Cow::Borrowed("/bin/cat"),
+            args: Cow::Borrowed(&[Cow::Borrowed("/image/hello.txt")]),
+            env: Cow::Borrowed(&[EnvVarSpec {
+                key: Cow::Borrowed("LC_ALL"),
+                value: Cow::Borrowed("C.UTF-8"),
+            }]),
+            cwd: Some(Cow::Borrowed("/image")),
+            optional: false,
+        };
+        let exec_node = ComponentNode {
+            moniker: Cow::Borrowed("/cat-image-hello"),
+            instance_name: Cow::Borrowed("cat-image-hello"),
+            parent_index: Some(0),
+            children_indices: Cow::Borrowed(&[]),
+            runner: RunnerSpec::Exec(exec.clone()),
+            startup: StartupPolicy::Eager,
+            lifecycle: LifecycleKind::Oneshot,
+            requires: HardwarePredicates::NONE,
+            after: Cow::Borrowed(&[]),
+            mounts: Cow::Borrowed(&[]),
+            restart: RestartPolicy::Never,
+            restart_backoff_ms: 250,
+            restart_backoff_max_ms: 30_000,
+            burst_limit: 5,
+            burst_window_ms: 60_000,
+            stop_timeout_ms: 5_000,
+            critical: Criticality::System,
+            escalation: EscalationAction::Halt,
+            oom_tier: OomTier::User,
+            dynamic_mount: false,
+            capabilities: CapabilityCeiling::EMPTY,
+            exposes: Cow::Borrowed(&[]),
+            routes: Cow::Borrowed(&[]),
+            sockets: Cow::Borrowed(&[]),
+        };
+
+        let exec_req = build_managed_spawn_request(
+            &exec_node,
+            exec.program.as_ref(),
+            exec.args.as_ref(),
+            exec.env.as_ref(),
+            exec.cwd.as_deref(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("exec request builds");
+        assert_eq!(exec_req.name, "cat-image-hello");
+        assert_eq!(exec_req.path, "/bin/cat");
+        assert_eq!(exec_req.args, vec!["/image/hello.txt".to_owned()]);
+        assert_eq!(
+            exec_req.env,
+            vec![("LC_ALL".to_owned(), "C.UTF-8".to_owned())]
+        );
+        assert_eq!(exec_req.cwd.as_deref(), Some("/image"));
+        assert!(matches!(exec_req.oom_policy, OomPolicy::UserProgram));
+
+        let wasm = WasmRunnerSpec {
+            program: Cow::Borrowed("/bin/inspector-host"),
+            sharding: WasmSharding::Singleton,
+            provider: None,
+            args: Cow::Borrowed(&[Cow::Borrowed("--listen")]),
+            env: Cow::Borrowed(&[]),
+            cwd: None,
+            optional: false,
+        };
+        let wasm_node = ComponentNode {
+            moniker: Cow::Borrowed("/inspector"),
+            instance_name: Cow::Borrowed("inspector-host"),
+            runner: RunnerSpec::Wasm(wasm.clone()),
+            oom_tier: OomTier::Protected,
+            ..exec_node
+        };
+
+        let wasm_req = build_managed_spawn_request(
+            &wasm_node,
+            wasm.program.as_ref(),
+            wasm.args.as_ref(),
+            wasm.env.as_ref(),
+            wasm.cwd.as_deref(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("wasm request builds");
+        assert_eq!(wasm_req.name, "inspector-host");
+        assert_eq!(wasm_req.path, "/bin/inspector-host");
+        assert_eq!(wasm_req.args, vec!["--listen".to_owned()]);
+        assert!(matches!(wasm_req.oom_policy, OomPolicy::SystemComponent));
     }
 }
