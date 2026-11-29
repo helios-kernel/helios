@@ -43,12 +43,11 @@ use helios_netstack::{
     IcmpEchoReply, Icmpv4Packet, Icmpv6Packet, InterfaceEventMark, IpAddress, IpCidr, IpProtocol,
     Ipv4Address, Ipv4Cidr, Ipv4Packet, Ipv6Address, Ipv6AddressEntry, Ipv6Cidr, Ipv6Packet,
     MAX_OUTBOUND_FRAMES, NeighborCache, NeighborEntry, NetworkInterface as NetworkDevice,
-    OutboundBatchStatus, Route, RouteTable, RxChecksumOffload, RxDrain, RxFrame,
-    SegmentationOffload, Stack, StackConfig, StackError, StackEvent, StackInstant, StackSecret,
-    TcpCloseKind, TcpConnectState, TcpConnectTerminalError, TcpEndpoint, TcpListenBacklog,
-    TcpPacket, TcpReadIntoState, TcpReadState, TcpReceiveDiagnostics, TcpSendState,
-    TcpStackCounters, UdpEgress, UdpEndpoint, UdpPacket, UdpPayload, UdpSocketBinding,
-    UdpSocketError, flow_hash, next_transaction_id,
+    OutboundBatchStatus, Route, RouteTable, RxChecksumOffload, RxFrame, SegmentationOffload, Stack,
+    StackConfig, StackError, StackEvent, StackInstant, StackSecret, TcpCloseKind, TcpConnectState,
+    TcpConnectTerminalError, TcpEndpoint, TcpListenBacklog, TcpPacket, TcpReadIntoState,
+    TcpReadState, TcpReceiveDiagnostics, TcpSendState, TcpStackCounters, UdpEgress, UdpEndpoint,
+    UdpPacket, UdpPayload, UdpSocketBinding, UdpSocketError, flow_hash, next_transaction_id,
 };
 use spin::{Mutex as SpinMutex, RwLock as SpinRwLock};
 
@@ -1100,7 +1099,7 @@ where
     }
 
     async fn drive_ipv4_configuration(&self) -> Result<bool, NetworkConfigurationError> {
-        self.drive_network(NetworkPollSource::Configuration)
+        self.drive_network_for_pair(NetworkPollSource::Configuration, self.default_pair())
             .await
             .map_err(NetworkConfigurationError::Device)?;
         let now = StackInstant::from_nanos(self.now_nanos());
@@ -1133,7 +1132,7 @@ where
             self.synchronize_control_plane();
         }
         driven.map_err(NetworkConfigurationError::Control)?;
-        self.drive_network(NetworkPollSource::Configuration)
+        self.drive_network_for_pair(NetworkPollSource::Configuration, self.default_pair())
             .await
             .map_err(NetworkConfigurationError::Device)?;
         Ok(configured)
@@ -1167,13 +1166,34 @@ where
     }
 
     async fn drive_ping(&self) -> Result<(), PingError> {
-        self.drive_network(NetworkPollSource::Ping)
+        self.drive_network_for_pair(NetworkPollSource::Ping, self.default_pair())
             .await
             .map_err(|error| PingError::from_io(error, NetworkErrorDetail::VirtioAdvanceFailed))
     }
 
+    fn pair_of_handle<H: Into<ShardHandle>>(&self, handle: H) -> usize {
+        self.inner
+            .pairs
+            .pair_of_shard(self.inner.state.shard_idx_for_handle(handle))
+    }
+
+    fn default_pair(&self) -> usize {
+        self.inner.pairs.pair_of_shard(DEFAULT_SHARD_IDX)
+    }
+
     async fn drive_network(&self, source: NetworkPollSource) -> Result<(), IoError> {
         let _ = self.poll_network_once(source).await?;
+        Ok(())
+    }
+
+    async fn drive_network_for_pair(
+        &self,
+        source: NetworkPollSource,
+        owner_pair: usize,
+    ) -> Result<(), IoError> {
+        let _ = self
+            .poll_network_once_for_pair(source, Some(owner_pair))
+            .await?;
         Ok(())
     }
 
@@ -1995,9 +2015,10 @@ mod tests {
         ArpOperation, ArpPacket, ETHERNET_FRAME_BYTES, EthernetFrame, EthernetProtocol,
         IcmpEchoKey, Icmpv4Packet, Icmpv6Packet, IpAddress, IpProtocol, Ipv4Address, Ipv4Cidr,
         Ipv4Packet, Ipv6Address, Ipv6Cidr, Ipv6Packet, MAX_OUTBOUND_FRAMES, NeighborEntry,
-        NeighborState, StackConfig, StackInstant, StackSecret, TCP_RECEIVE_WINDOW_BYTES,
-        TCP_TRANSMIT_BUFFER_BYTES, TcpEndpoint, TcpFlags, TcpHeader, TcpListenBacklog, TcpPacket,
-        TransportChecksum, UdpEndpoint, UdpPacket, UdpPayload, UdpSocketBinding, internet_checksum,
+        NeighborState, StackConfig, StackError, StackInstant, StackSecret,
+        TCP_RECEIVE_WINDOW_BYTES, TCP_TRANSMIT_BUFFER_BYTES, TcpEndpoint, TcpFlags, TcpHeader,
+        TcpListenBacklog, TcpPacket, TransportChecksum, UdpEndpoint, UdpPacket, UdpPayload,
+        UdpSocketBinding, internet_checksum,
     };
 
     use alloc::vec::Vec;
@@ -7419,6 +7440,7 @@ mod tests {
             received_frames: 0,
             reclaimed_tx: 0,
             transmitted_frames: 8,
+            deferred_tx: false,
         });
         assert_eq!(poll.budget().tx_frames, 16);
 
@@ -7426,6 +7448,7 @@ mod tests {
             received_frames: 0,
             reclaimed_tx: 0,
             transmitted_frames: 0,
+            deferred_tx: false,
         });
         assert_eq!(poll.budget().tx_frames, 8);
     }
@@ -7441,11 +7464,13 @@ mod tests {
             received_frames: 0,
             reclaimed_tx: 8,
             transmitted_frames: 8,
+            deferred_tx: false,
         };
         let rx_full = NetworkPollProgress {
             received_frames: 8,
             reclaimed_tx: 0,
             transmitted_frames: 0,
+            deferred_tx: false,
         };
 
         assert!(!tx_only.receive_saturated(budget));
@@ -7460,6 +7485,7 @@ mod tests {
                 received_frames: 0,
                 reclaimed_tx: 0,
                 transmitted_frames: 0,
+                deferred_tx: false,
             }
             .is_idle()
         );
@@ -7469,16 +7495,25 @@ mod tests {
                 received_frames: 1,
                 reclaimed_tx: 0,
                 transmitted_frames: 0,
+                deferred_tx: false,
             },
             NetworkPollProgress {
                 received_frames: 0,
                 reclaimed_tx: 1,
                 transmitted_frames: 0,
+                deferred_tx: false,
             },
             NetworkPollProgress {
                 received_frames: 0,
                 reclaimed_tx: 0,
                 transmitted_frames: 1,
+                deferred_tx: false,
+            },
+            NetworkPollProgress {
+                received_frames: 0,
+                reclaimed_tx: 0,
+                transmitted_frames: 0,
+                deferred_tx: true,
             },
         ] {
             assert!(!progress.is_idle());
@@ -7497,6 +7532,7 @@ mod tests {
             received_frames: 1,
             reclaimed_tx: 0,
             transmitted_frames: 0,
+            deferred_tx: false,
         };
         let budget = NetworkPollBudget {
             rx_frames: 8,
@@ -7524,11 +7560,13 @@ mod tests {
             received_frames: 0,
             reclaimed_tx: 1,
             transmitted_frames: 0,
+            deferred_tx: false,
         };
         let idle = NetworkPollProgress {
             received_frames: 0,
             reclaimed_tx: 0,
             transmitted_frames: 0,
+            deferred_tx: false,
         };
         let budget = NetworkPollBudget {
             rx_frames: 8,
@@ -7763,6 +7801,499 @@ mod tests {
         assert_eq!(
             queue.rx_device_refusals, 1,
             "the refusal must be counted where the loss can be seen"
+        );
+    }
+
+    /// #651: a driver-refused receive drain still lets the poll drive
+    /// TCP timers and transmit queued egress rather than returning
+    /// early out of the receive loop.
+    #[test]
+    fn a_refused_receive_drain_still_drives_tcp_and_transmits_egress() {
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let peer = Ipv4Address::new([192, 0, 2, 20]);
+        let device = RecordingNetworkInterface::accepting_transmissions(1);
+        let service = test_network_service_on(device.clone());
+        let state = &service.inner.state;
+        let owner = super::DEFAULT_SHARD_IDX;
+
+        let stream = {
+            let mut shard = state.shard_at(owner).lock();
+            shard
+                .stack
+                .add_ipv4_address(Ipv4Cidr::new(local, 24))
+                .expect("test address should be accepted");
+            shard.stack.learn_neighbor(NeighborEntry {
+                ip: IpAddress::Ipv4(peer),
+                mac: PEER_MAC,
+                state: NeighborState::Reachable,
+                updated_at: StackInstant::from_nanos(0),
+            });
+            service.inner.control.publish_from_shard(&shard);
+            let socket = shard
+                .stack
+                .open_tcp_connect(
+                    TcpEndpoint {
+                        address: IpAddress::Ipv4(local),
+                        port: 49_152,
+                    },
+                    TcpEndpoint {
+                        address: IpAddress::Ipv4(peer),
+                        port: 80,
+                    },
+                    7,
+                )
+                .expect("the test connection should allocate a socket");
+            shard.insert_tcp_stream(socket)
+        };
+        let (syn_ack, syn_ack_len) = ipv4_tcp_frame(
+            peer,
+            local,
+            TcpHeader {
+                source_port: 80,
+                destination_port: 49_152,
+                sequence: 100,
+                acknowledgement: 8,
+                flags: TcpFlags::SYN.union(TcpFlags::ACK),
+                window_size: u16::MAX,
+            },
+            &[],
+        );
+        state
+            .shard_at(owner)
+            .lock()
+            .stack
+            .receive_frame(&syn_ack[..syn_ack_len], StackInstant::from_nanos(1))
+            .expect("the SYN-ACK should establish the connection");
+        while state.shard_at(owner).lock().stack.take_outbound().is_some() {}
+
+        // Queue outbound TCP data that needs `drive_tcp` to segment and
+        // `submit_network_transmit` to put on the wire, then deliver an
+        // ARP request followed by a receive refusal on pair 0.
+        let mut payload = Bytes::from_static(b"after-refusal");
+        state
+            .with_handle(stream, |shard| {
+                shard.try_write_tcp_bytes(stream, &mut payload)
+            })
+            .expect("the established socket should queue outbound bytes");
+        assert!(payload.is_empty());
+
+        let (arp, arp_len) = arp_request_frame(peer, local);
+        device.deliver_on(0, &arp[..arp_len]);
+        device.refuse_on(0, helios_hal::io::IoError::DeviceFault);
+
+        let poll = NetworkPollState::new(
+            service.inner.poll.base_rx_budget,
+            service.inner.poll.base_tx_completion_budget,
+            service.inner.poll.base_tx_frame_budget,
+        );
+        let Err(error) = block_on(service.poll_network_once_with_tcp_read(
+            NetworkPollSource::Pump,
+            None,
+            true,
+            NetworkPollScope::Pair {
+                pair: 0,
+                interface_wide: true,
+            },
+            &poll,
+        )) else {
+            panic!("a pump still sees a refusal on its own pair");
+        };
+        assert_eq!(error, helios_hal::io::IoError::DeviceFault);
+
+        let queue = service.stats().queues[owner];
+        assert_eq!(queue.rx_frames, 1);
+        assert_eq!(queue.rx_device_refusals, 1);
+
+        let transmitted = device.transmitted_frames();
+        assert!(
+            transmitted.iter().any(|frame| {
+                EthernetFrame::parse(frame)
+                    .filter(|eth| eth.protocol == EthernetProtocol::Arp)
+                    .and_then(|eth| ArpPacket::parse(eth.payload))
+                    .is_some_and(|arp| arp.operation == ArpOperation::Reply)
+            }),
+            "the ARP reply generated before the refusal must still be transmitted"
+        );
+        assert!(
+            transmitted.iter().any(|frame| {
+                EthernetFrame::parse(frame)
+                    .filter(|eth| eth.protocol == EthernetProtocol::Ipv4)
+                    .and_then(|eth| Ipv4Packet::parse(eth.payload))
+                    .filter(|ip| ip.protocol == IpProtocol::Tcp)
+                    .and_then(|ip| TcpPacket::parse(ip.payload))
+                    .is_some_and(|tcp| tcp.payload == b"after-refusal")
+            }),
+            "TCP timers and transmit must still run after a refused receive drain"
+        );
+    }
+
+    /// #651: a driver-refused receive drain on pair 1 is counted
+    /// against pair 1 and does not fail a stream whose own shard lives
+    /// on pair 0, while a stream on pair 1 still observes its own
+    /// pair's refusal.
+    #[test]
+    fn a_refused_receive_drain_only_reaches_operations_on_the_refusing_pair() {
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let peer = Ipv4Address::new([198, 51, 100, 20]);
+        let device = RecordingNetworkInterface::accepting_transmissions(2);
+        let service = test_network_service_smp(2, device.clone());
+        let state = &service.inner.state;
+
+        let open_established = |owner: usize| {
+            let local_port = (49_152u16..)
+                .find(|port| {
+                    super::shard_idx_for_flow(
+                        IpAddress::Ipv4(local),
+                        *port,
+                        IpAddress::Ipv4(peer),
+                        80,
+                        2,
+                    ) == owner
+                })
+                .expect("some ephemeral port hashes to the target shard");
+            let mut shard = state.shard_at(owner).lock();
+            shard
+                .stack
+                .add_ipv4_address(Ipv4Cidr::new(local, 24))
+                .expect("test address should be accepted");
+            shard.stack.learn_neighbor(NeighborEntry {
+                ip: IpAddress::Ipv4(peer),
+                mac: PEER_MAC,
+                state: NeighborState::Reachable,
+                updated_at: StackInstant::from_nanos(0),
+            });
+            service.inner.control.publish_from_shard(&shard);
+            let socket = shard
+                .stack
+                .open_tcp_connect(
+                    TcpEndpoint {
+                        address: IpAddress::Ipv4(local),
+                        port: local_port,
+                    },
+                    TcpEndpoint {
+                        address: IpAddress::Ipv4(peer),
+                        port: 80,
+                    },
+                    7,
+                )
+                .expect("the test connection should allocate a socket");
+            let stream = shard.insert_tcp_stream(socket);
+            let (syn_ack, syn_ack_len) = ipv4_tcp_frame(
+                peer,
+                local,
+                TcpHeader {
+                    source_port: 80,
+                    destination_port: local_port,
+                    sequence: 100,
+                    acknowledgement: 8,
+                    flags: TcpFlags::SYN.union(TcpFlags::ACK),
+                    window_size: u16::MAX,
+                },
+                &[],
+            );
+            shard
+                .stack
+                .receive_frame(&syn_ack[..syn_ack_len], StackInstant::from_nanos(1))
+                .expect("the SYN-ACK should establish the connection");
+            while shard.stack.take_outbound().is_some() {}
+            stream
+        };
+
+        let stream_pair_0 = open_established(0);
+        let stream_pair_1 = open_established(1);
+
+        // Pair 1 faults while pair 0's stream writes: pair 0 must
+        // succeed and transmit its data, and pair 1's refusal is still
+        // counted against pair 1.
+        device.refuse_on(1, helios_hal::io::IoError::DeviceFault);
+        let written = block_on(service.tcp_write_some_bytes(
+            stream_pair_0,
+            Bytes::from_static(b"pair-zero-ok"),
+            u64::MAX,
+        ))
+        .expect("a refusal on pair 1 must not fail a stream on pair 0");
+        assert_eq!(written, b"pair-zero-ok".len());
+        let stats = service.stats();
+        assert_eq!(stats.queues[0].rx_device_refusals, 0);
+        assert_eq!(stats.queues[1].rx_device_refusals, 1);
+        assert!(
+            device.transmitted_frames().iter().any(|frame| {
+                EthernetFrame::parse(frame)
+                    .filter(|eth| eth.protocol == EthernetProtocol::Ipv4)
+                    .and_then(|eth| Ipv4Packet::parse(eth.payload))
+                    .filter(|ip| ip.protocol == IpProtocol::Tcp)
+                    .and_then(|ip| TcpPacket::parse(ip.payload))
+                    .is_some_and(|tcp| tcp.payload == b"pair-zero-ok")
+            }),
+            "pair 0's write still reaches the wire"
+        );
+
+        // A refusal on pair 1 DOES reach a stream whose own pair is 1.
+        device.refuse_on(1, helios_hal::io::IoError::DeviceFault);
+        let err = block_on(service.drive_tcp_for_stream(stream_pair_1))
+            .expect_err("a stream on pair 1 must observe a refusal on pair 1");
+        assert_eq!(err.detail, NetworkErrorDetail::VirtioAdvanceFailed);
+        assert_eq!(service.stats().queues[1].rx_device_refusals, 2);
+    }
+
+    /// #651: frames dispatched as `RxFrameDispatch::Backpressured` are
+    /// already off the ring and must consume the poll's RX budget so a
+    /// peer flooding a full receive queue cannot spin the drain loop
+    /// without yielding, while refusals remain counted separately in
+    /// `rx_refused_frames`.
+    #[test]
+    fn backpressured_receive_frames_consume_the_poll_rx_budget() {
+        const SEGMENT_BYTES: usize = 64;
+
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let peer = Ipv4Address::new([192, 0, 2, 20]);
+        let device = RecordingNetworkInterface::accepting_transmissions(1);
+        let service = test_network_service_on(device.clone());
+        let state = &service.inner.state;
+        let owner = super::DEFAULT_SHARD_IDX;
+
+        let _stream = {
+            let mut shard = state.shard_at(owner).lock();
+            shard
+                .stack
+                .add_ipv4_address(Ipv4Cidr::new(local, 24))
+                .expect("test address should be accepted");
+            service.inner.control.publish_from_shard(&shard);
+            let socket = shard
+                .stack
+                .open_tcp_connect(
+                    TcpEndpoint {
+                        address: IpAddress::Ipv4(local),
+                        port: 49_152,
+                    },
+                    TcpEndpoint {
+                        address: IpAddress::Ipv4(peer),
+                        port: 80,
+                    },
+                    7,
+                )
+                .expect("the test connection should allocate a socket");
+            shard.insert_tcp_stream(socket)
+        };
+        let (syn_ack, syn_ack_len) = ipv4_tcp_frame(
+            peer,
+            local,
+            TcpHeader {
+                source_port: 80,
+                destination_port: 49_152,
+                sequence: 100,
+                acknowledgement: 8,
+                flags: TcpFlags::SYN.union(TcpFlags::ACK),
+                window_size: u16::MAX,
+            },
+            &[],
+        );
+        state
+            .shard_at(owner)
+            .lock()
+            .stack
+            .receive_frame(&syn_ack[..syn_ack_len], StackInstant::from_nanos(1))
+            .expect("the SYN-ACK should establish the connection");
+
+        // Fill the socket's out-of-order receive queue with
+        // non-contiguous segments inside the open window until the
+        // stack refuses the next one with `ReceiveBackpressure`.
+        let payload = [0u8; SEGMENT_BYTES];
+        let mut sequence = 101u32 + SEGMENT_BYTES as u32;
+        let mut segments = 0usize;
+        loop {
+            assert!(
+                segments <= 128,
+                "out-of-order receive queue should saturate within its bounded capacity"
+            );
+            let (segment, segment_len) = ipv4_tcp_frame(
+                peer,
+                local,
+                TcpHeader {
+                    source_port: 80,
+                    destination_port: 49_152,
+                    sequence,
+                    acknowledgement: 8,
+                    flags: TcpFlags::ACK,
+                    window_size: u16::MAX,
+                },
+                &payload,
+            );
+            match state.shard_at(owner).lock().stack.receive_frame(
+                &segment[..segment_len],
+                StackInstant::from_nanos(2 + segments as u64),
+            ) {
+                Ok(_) => {
+                    sequence = sequence.wrapping_add((SEGMENT_BYTES * 2) as u32);
+                    segments += 1;
+                }
+                Err(StackError::ReceiveBackpressure) => break,
+                Err(error) => panic!("unexpected receive error while filling queue: {error:?}"),
+            }
+        }
+        while state.shard_at(owner).lock().stack.take_outbound().is_some() {}
+
+        let rx_budget = service
+            .inner
+            .poll
+            .budget()
+            .rx_frames
+            .min(service.inner.stack_rx_budget);
+        let overflow = 5usize;
+        let (segment, segment_len) = ipv4_tcp_frame(
+            peer,
+            local,
+            TcpHeader {
+                source_port: 80,
+                destination_port: 49_152,
+                sequence,
+                acknowledgement: 8,
+                flags: TcpFlags::ACK,
+                window_size: u16::MAX,
+            },
+            &payload,
+        );
+        for _ in 0..(rx_budget + overflow) {
+            device.deliver_on(0, &segment[..segment_len]);
+        }
+
+        let (progress, budget) =
+            block_on(service.poll_network_receive_once(NetworkPollSource::Pump))
+                .expect("the poll should stop at its receive budget");
+        assert_eq!(
+            progress.received_frames, rx_budget,
+            "every backpressured frame taken off the ring consumes the poll's RX budget"
+        );
+        let stats = service.stats().queues[owner];
+        assert_eq!(
+            stats.rx_frames, 0,
+            "refused frames must stay out of rx_frames"
+        );
+        assert_eq!(
+            stats.rx_refused_frames, rx_budget as u64,
+            "refusals stay counted separately in rx_refused_frames"
+        );
+        let mut cadence = NetworkPumpCadence::new();
+        assert_ne!(
+            cadence.complete(progress, budget),
+            NetworkPumpAction::Wait,
+            "a backpressured drain is not idle"
+        );
+
+        // The remaining frames past the budget stayed on the ring for
+        // the next poll round.
+        let (second, _) = block_on(service.poll_network_receive_once(NetworkPollSource::Pump))
+            .expect("the second poll drains the remaining backpressured frames");
+        assert_eq!(second.received_frames, overflow);
+        assert_eq!(
+            service.stats().queues[owner].rx_refused_frames,
+            (rx_budget + overflow) as u64
+        );
+    }
+
+    /// #651: when transmit comes back `OutboundBatchStatus::Deferred`
+    /// because another processor holds the pair's TX ring lock, a pump
+    /// must not treat the round as idle and park on its timer; it
+    /// yields to retry, and an operation that hits deferral wakes the
+    /// pair's parked pump.
+    #[test]
+    fn deferred_egress_keeps_the_pump_from_parking_and_wakes_it_from_operations() {
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let peer = Ipv4Address::new([192, 0, 2, 20]);
+        let device = RecordingNetworkInterface::accepting_transmissions(2);
+        let service = test_network_service_smp(2, device.clone());
+        let state = &service.inner.state;
+        let owner = super::DEFAULT_SHARD_IDX;
+
+        {
+            let mut shard = state.shard_at(owner).lock();
+            shard
+                .stack
+                .add_ipv4_address(Ipv4Cidr::new(local, 24))
+                .expect("test address should be accepted");
+            service.inner.control.publish_from_shard(&shard);
+            // Queue an outbound ARP reply on shard 0 without sending it.
+            let (arp, arp_len) = arp_request_frame(peer, local);
+            shard
+                .stack
+                .receive_frame(&arp[..arp_len], StackInstant::from_nanos(1))
+                .expect("ARP request should queue a reply");
+        }
+
+        let poll = NetworkPollState::new(
+            service.inner.poll.base_rx_budget,
+            service.inner.poll.base_tx_completion_budget,
+            service.inner.poll.base_tx_frame_budget,
+        );
+        let mut cadence = NetworkPumpCadence::new();
+
+        // Another processor holds pair 0's TX lock (e.g. reclaiming
+        // completions in a receive-only burst).
+        let tx_hold = device.hold_tx(0);
+        let deferred = block_on(service.poll_network_once_with_tcp_read(
+            NetworkPollSource::Pump,
+            None,
+            true,
+            NetworkPollScope::Pair {
+                pair: 0,
+                interface_wide: true,
+            },
+            &poll,
+        ))
+        .expect("a deferred submit is not a device error");
+        assert_eq!(deferred.progress.transmitted_frames, 0);
+        assert!(deferred.progress.deferred_tx);
+        assert!(!deferred.progress.is_idle());
+        assert_eq!(
+            cadence.complete(deferred.progress, deferred.budget),
+            NetworkPumpAction::Yield,
+            "a pump with deferred egress yields to retry instead of parking on its timer"
+        );
+        assert!(device.transmitted_frames().is_empty());
+
+        // An interface-scoped operation that hits `Deferred` on pair 0
+        // wakes pair 0's parked pump so the queued frame is not left
+        // behind when the operation returns.
+        let pump_wait = service.pump_shard_wait(0, true);
+        let mut parked_pump = core::pin::pin!(
+            service.wait_for_shard_progress(pump_wait, core::time::Duration::from_secs(3600))
+        );
+        assert!(block_on(poll_once(parked_pump.as_mut())).is_none());
+
+        let (op_progress, _) = block_on(service.poll_network_once(NetworkPollSource::Tcp))
+            .expect("the operation poll handles deferred egress cleanly");
+        assert!(op_progress.deferred_tx);
+        assert!(
+            block_on(poll_once(parked_pump.as_mut())).is_some(),
+            "a deferred submit from an operation must wake the pair's parked pump"
+        );
+
+        // Once the TX lock holder releases it, the next pump round
+        // transmits the queued ARP reply and stops reporting deferred.
+        drop(tx_hold);
+        let sent = block_on(service.poll_network_once_with_tcp_read(
+            NetworkPollSource::Pump,
+            None,
+            true,
+            NetworkPollScope::Pair {
+                pair: 0,
+                interface_wide: true,
+            },
+            &poll,
+        ))
+        .expect("the pump transmits once the TX lock is released");
+        assert!(sent.progress.transmitted_frames >= 1);
+        assert!(!sent.progress.deferred_tx);
+        let transmitted = device.transmitted_frames();
+        assert_eq!(transmitted.len(), sent.progress.transmitted_frames);
+        assert!(
+            transmitted.iter().any(|frame| {
+                EthernetFrame::parse(frame)
+                    .filter(|eth| eth.protocol == EthernetProtocol::Arp)
+                    .and_then(|eth| ArpPacket::parse(eth.payload))
+                    .is_some_and(|arp| arp.operation == ArpOperation::Reply)
+            }),
+            "the deferred ARP reply must be transmitted once the TX lock is released"
         );
     }
 
