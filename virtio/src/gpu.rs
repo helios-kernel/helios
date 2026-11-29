@@ -232,7 +232,7 @@ struct FramebufferRecord {
 /// until the device has released the resource.
 struct FramebufferEntry<T: VirtioTransport> {
     record: FramebufferRecord,
-    _backing: ArrayVec<TransportForeignMapping<T>, MAX_BACKING_RANGES>,
+    _backing: Box<[TransportForeignMapping<T>]>,
 }
 
 /// Buffers or foreign mappings lent to the control queue until the device
@@ -269,7 +269,7 @@ struct ResourceRestore {
     mode: DisplayMode,
     format: PixelFormat,
     /// The `virtio_gpu_mem_entry` table the backing was attached with.
-    entries: MemEntryTable,
+    entries: Box<[u8]>,
     /// Whether the attach has been sent: a creation that was between
     /// its two commands when the machine froze is restored as far as it
     /// had got, and its own next command finishes it.
@@ -319,7 +319,7 @@ enum CursorCommand {
 /// frozen.
 #[derive(Clone, Debug)]
 struct Restorable {
-    resources: ArrayVec<ResourceRestore, MAX_FRAMEBUFFERS>,
+    resources: Vec<ResourceRestore>,
     scanouts: [Option<ScanoutAssignment>; MAX_SCANOUTS],
     cursors: [Option<CursorPlacement>; MAX_SCANOUTS],
 }
@@ -327,7 +327,7 @@ struct Restorable {
 impl Restorable {
     const fn new() -> Self {
         Self {
-            resources: ArrayVec::new_const(),
+            resources: Vec::new(),
             scanouts: [None; MAX_SCANOUTS],
             cursors: [None; MAX_SCANOUTS],
         }
@@ -495,7 +495,7 @@ pub struct VirtioGpuDevice<T: VirtioTransport> {
     display_events: Notify,
     /// Frame buffers this device holds, and the geometry each was
     /// created with.
-    framebuffers: Mutex<ArrayVec<FramebufferEntry<T>, MAX_FRAMEBUFFERS>>,
+    framebuffers: Mutex<Vec<FramebufferEntry<T>>>,
     /// Next resource id to hand out. Resource ids are the driver's to
     /// choose and `0` is reserved, so the counter starts at one and
     /// never reuses: a stale id then names nothing rather than naming
@@ -635,14 +635,14 @@ impl<T: VirtioTransport> VirtioGpuDevice<T> {
             cursor_slots: cursor_table,
             completions: Notify::new(),
             display_events: Notify::new(),
-            framebuffers: Mutex::new(ArrayVec::new()),
+            framebuffers: Mutex::new(Vec::new()),
             next_resource: AtomicU32::new(1),
             scanout_count,
             capset_count,
             features,
             next_context: AtomicU32::new(1),
-            contexts: Mutex::new(ArrayVec::new()),
-            blobs: Mutex::new(ArrayVec::new()),
+            contexts: Mutex::new(Vec::new()),
+            blobs: Mutex::new(Vec::new()),
             fences_signalled: Notify::new(),
             host_visible,
             blob_alignment,
@@ -1332,7 +1332,7 @@ impl<T: VirtioTransport> helios_hal::display::DisplayDevice for VirtioGpuDevice<
         // leave a resource the device holds and this table does not.
         {
             let mut framebuffers = self.framebuffers.lock();
-            if framebuffers.is_full() {
+            if framebuffers.len() >= MAX_FRAMEBUFFERS {
                 drop(framebuffers);
                 drop(backing_mappings);
                 return Err(DisplayError::TooManyFramebuffers {
@@ -1358,7 +1358,7 @@ impl<T: VirtioTransport> helios_hal::display::DisplayDevice for VirtioGpuDevice<
                     id,
                     mode,
                     format,
-                    entries: entries.clone(),
+                    entries: entries.as_slice().into(),
                     backed: false,
                 })),
                 RequestSubject::framebuffer(id),
@@ -1745,6 +1745,10 @@ pub(crate) enum MemEntryError {
     Unrepresentable,
 }
 
+/// Encoded `virtio_gpu_mem_entry` bytes paired with the foreign DMA mappings
+/// backing them.
+pub(crate) type EncodedMemEntries<M> = (MemEntryTable, Box<[M]>);
+
 /// The `struct virtio_gpu_mem_entry` table that follows an attach or
 /// blob-creation request.
 ///
@@ -1755,20 +1759,14 @@ pub(crate) fn encode_mem_entries<P: DmaMemory>(
     dma: &P,
     backing: &[PhysFrameRange],
     access: DmaAccess,
-) -> Result<
-    (
-        MemEntryTable,
-        ArrayVec<P::ForeignMapping, MAX_BACKING_RANGES>,
-    ),
-    MemEntryError,
-> {
+) -> Result<EncodedMemEntries<P::ForeignMapping>, MemEntryError> {
     assert!(
         backing.len() <= MAX_BACKING_RANGES,
         "a backing store of {} ranges reached the encoder past the {MAX_BACKING_RANGES}-range check",
         backing.len()
     );
     let mut table = MemEntryTable::new();
-    let mut mappings = ArrayVec::new();
+    let mut mappings = Vec::with_capacity(backing.len());
     for range in backing {
         if range.is_empty() {
             return Err(MemEntryError::Empty);
@@ -1787,11 +1785,9 @@ pub(crate) fn encode_mem_entries<P: DmaMemory>(
         table
             .try_extend_from_slice(&entry)
             .expect("the range count is bounded by MAX_BACKING_RANGES");
-        mappings
-            .try_push(mapping)
-            .expect("the range count is bounded by MAX_BACKING_RANGES");
+        mappings.push(mapping);
     }
-    Ok((table, mappings))
+    Ok((table, mappings.into_boxed_slice()))
 }
 
 fn encode_set_scanout(
