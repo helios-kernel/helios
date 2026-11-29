@@ -813,6 +813,161 @@ fn extract_inherited_sockets(
     })
 }
 
+struct PreparedManagedSpawn<CpuImpl, Net, StorageImpl>
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+{
+    service: UserProgramService<CpuImpl, Net, StorageImpl>,
+    compile_authority: CompileAuthority,
+    context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
+    source: ProgramSource,
+    launch: ProgramLaunch<Net, StorageImpl>,
+}
+
+async fn prepare_managed_spawn<CpuImpl, Net, StorageImpl, U>(
+    accessor: &Accessor<U, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>,
+    request: rs_wit::ManagedSpawnRequest,
+) -> wasmtime::Result<
+    Result<PreparedManagedSpawn<CpuImpl, Net, StorageImpl>, rs_wit::SupervisorError>,
+>
+where
+    U: 'static,
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+{
+    let rs_wit::ManagedSpawnRequest {
+        name,
+        args,
+        env,
+        path,
+        cwd,
+        sockets,
+        capability_grants,
+        named_devices,
+        oom_policy,
+    } = request;
+    let requested_policy = from_wit_oom_policy(oom_policy);
+    let snapshot = accessor.with(|mut access| {
+        let data = access.get();
+        // Always drain owned IPC and socket handles from the caller's
+        // resource table before any validation error can return early.
+        let (remaining_grants, ipc_grants, _had_ipc) =
+            extract_program_ipc_grants(&mut data.table, capability_grants)?;
+        let inherited_sockets = extract_inherited_sockets(&mut data.table, sockets)?;
+        if let Err(error) = require_root_supervisor(data) {
+            return Ok::<_, wasmtime::Error>(Err(error));
+        }
+        let caller_policy = data.instance().oom_policy();
+        if let Err(error) = check_oom_ceiling(caller_policy, requested_policy) {
+            return Ok(Err(error));
+        }
+        let ipc_grants = match ipc_grants {
+            Ok(grants) => grants,
+            Err(error) => return Ok(Err(map_exec_error(error))),
+        };
+        let inherited_sockets = match inherited_sockets {
+            Ok(sockets) => sockets,
+            Err(error) => return Ok(Err(error)),
+        };
+        let service = data.runtime_state.program_service();
+        let context = ProgramExecContext::from_store(data);
+        let caller_authority = data.process_authority().clone();
+        let caller_id = data.instance().id();
+        let caller_filesystem = data.filesystem().clone();
+        let caller_default_linux_image = data.default_linux_image();
+        let runtime_state = data.runtime_state.clone();
+        Ok(Ok((
+            service,
+            context,
+            caller_authority,
+            caller_id,
+            caller_filesystem,
+            caller_default_linux_image,
+            runtime_state,
+            ipc_grants,
+            remaining_grants,
+            inherited_sockets,
+        )))
+    })?;
+    let (
+        service,
+        context,
+        caller_authority,
+        caller_id,
+        caller_filesystem,
+        caller_default_linux_image,
+        runtime_state,
+        ipc_grants,
+        remaining_grants,
+        inherited_sockets,
+    ) = match snapshot {
+        Ok(values) => values,
+        Err(error) => return Ok(Err(error)),
+    };
+    let Some(service) = service else {
+        return Ok(Err(supervisor_error(
+            rs_wit::SupervisorErrorKind::Unavailable,
+            "program service is unavailable on this machine",
+        )));
+    };
+    let spawn_authority = match caller_authority.derive_spawn_authority() {
+        Ok(auth) => auth,
+        Err(error) => {
+            return Ok(Err(permission_denied(error.to_string())));
+        }
+    };
+    let compile_authority = CompileAuthority::from(&spawn_authority);
+    let child_instance = context.instance_registry().register_child_with_policy(
+        context.parent_instance_id(),
+        name,
+        context.now_uptime_nanos(),
+        requested_policy,
+    );
+    let mut child_authority = match build_program_child_authority(
+        &caller_authority,
+        caller_id,
+        Some(child_instance.id()),
+        context.instance_registry(),
+        remaining_grants,
+    ) {
+        Ok(authority) => authority,
+        Err(error) => return Ok(Err(map_exec_error(error))),
+    };
+    if let Err(error) = grant_named_devices(&runtime_state, &mut child_authority, &named_devices) {
+        return Ok(Err(error));
+    }
+    let source = match crate::exec::box_outlined(|| {
+        read_supervisor_program_source(accessor, &path, &caller_authority)
+    })
+    .await?
+    {
+        Ok(source) => source,
+        Err(error) => return Ok(Err(error)),
+    };
+    let launch = ProgramLaunch::new(
+        ProgramArgv::launched(path, args),
+        env,
+        child_authority,
+        Some(caller_filesystem.descend()),
+    )
+    .with_launched_instance(child_instance)
+    .with_oom_policy(requested_policy)
+    .with_ipc_grants(ipc_grants)
+    .with_default_linux_image(caller_default_linux_image)
+    .with_inherited_sockets(inherited_sockets)
+    .with_cwd(cwd);
+    Ok(Ok(PreparedManagedSpawn {
+        service,
+        compile_authority,
+        context,
+        source,
+        launch,
+    }))
+}
+
 impl<CpuImpl, Net, StorageImpl, U> rs_wit::HostWithStore<U>
     for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
 where
@@ -837,131 +992,20 @@ where
         accessor: &Accessor<U, Self>,
         request: rs_wit::ManagedSpawnRequest,
     ) -> wasmtime::Result<Result<Resource<ChildHandle>, rs_wit::SupervisorError>> {
-        let rs_wit::ManagedSpawnRequest {
-            name,
-            args,
-            env,
-            path,
-            cwd,
-            sockets,
-            capability_grants,
-            named_devices,
-            oom_policy,
-        } = request;
-        let requested_policy = from_wit_oom_policy(oom_policy);
-        let snapshot = accessor.with(|mut access| {
-            let data = access.get();
-            // Always drain owned IPC and socket handles from the caller's
-            // resource table before any validation error can return early.
-            let (remaining_grants, ipc_grants, _had_ipc) =
-                extract_program_ipc_grants(&mut data.table, capability_grants)?;
-            let inherited_sockets = extract_inherited_sockets(&mut data.table, sockets)?;
-            if let Err(error) = require_root_supervisor(data) {
-                return Ok::<_, wasmtime::Error>(Err(error));
-            }
-            let caller_policy = data.instance().oom_policy();
-            if let Err(error) = check_oom_ceiling(caller_policy, requested_policy) {
-                return Ok(Err(error));
-            }
-            let ipc_grants = match ipc_grants {
-                Ok(grants) => grants,
-                Err(error) => return Ok(Err(map_exec_error(error))),
-            };
-            let inherited_sockets = match inherited_sockets {
-                Ok(sockets) => sockets,
-                Err(error) => return Ok(Err(error)),
-            };
-            let service = data.runtime_state.program_service();
-            let context = ProgramExecContext::from_store(data);
-            let caller_authority = data.process_authority().clone();
-            let caller_id = data.instance().id();
-            let caller_filesystem = data.filesystem().clone();
-            let caller_default_linux_image = data.default_linux_image();
-            let runtime_state = data.runtime_state.clone();
-            Ok(Ok((
-                service,
-                context,
-                caller_authority,
-                caller_id,
-                caller_filesystem,
-                caller_default_linux_image,
-                runtime_state,
-                ipc_grants,
-                remaining_grants,
-                inherited_sockets,
-            )))
-        })?;
-        let (
-            service,
-            context,
-            caller_authority,
-            caller_id,
-            caller_filesystem,
-            caller_default_linux_image,
-            runtime_state,
-            ipc_grants,
-            remaining_grants,
-            inherited_sockets,
-        ) = match snapshot {
-            Ok(values) => values,
+        let prepared = match crate::exec::box_outlined(|| prepare_managed_spawn(accessor, request))
+            .await?
+        {
+            Ok(prepared) => prepared,
             Err(error) => return Ok(Err(error)),
         };
-        let Some(service) = service else {
-            return Ok(Err(supervisor_error(
-                rs_wit::SupervisorErrorKind::Unavailable,
-                "program service is unavailable on this machine",
-            )));
-        };
-        let spawn_authority = match caller_authority.derive_spawn_authority() {
-            Ok(auth) => auth,
-            Err(error) => {
-                return Ok(Err(permission_denied(error.to_string())));
-            }
-        };
-        let compile_authority = CompileAuthority::from(&spawn_authority);
-        let child_instance = context.instance_registry().register_child_with_policy(
-            context.parent_instance_id(),
-            name.clone(),
-            context.now_uptime_nanos(),
-            requested_policy,
-        );
-        let mut child_authority = match build_program_child_authority(
-            &caller_authority,
-            caller_id,
-            Some(child_instance.id()),
-            context.instance_registry(),
-            remaining_grants,
-        ) {
-            Ok(authority) => authority,
-            Err(error) => return Ok(Err(map_exec_error(error))),
-        };
-        if let Err(error) =
-            grant_named_devices(&runtime_state, &mut child_authority, &named_devices)
-        {
-            return Ok(Err(error));
-        }
-        let source = match crate::exec::box_outlined(|| {
-            read_supervisor_program_source(accessor, &path, &caller_authority)
-        })
-        .await?
-        {
-            Ok(source) => source,
-            Err(error) => return Ok(Err(error)),
-        };
-        let launch = ProgramLaunch::new(
-            ProgramArgv::launched(name, args),
-            env,
-            child_authority,
-            Some(caller_filesystem.descend()),
-        )
-        .with_launched_instance(child_instance)
-        .with_oom_policy(requested_policy)
-        .with_ipc_grants(ipc_grants)
-        .with_default_linux_image(caller_default_linux_image)
-        .with_inherited_sockets(inherited_sockets)
-        .with_cwd(cwd);
         let child = match crate::exec::box_outlined(|| {
-            service.spawn(&compile_authority, context, source, None, launch)
+            prepared.service.spawn(
+                &prepared.compile_authority,
+                prepared.context,
+                prepared.source,
+                None,
+                prepared.launch,
+            )
         })
         .await
         {
@@ -1384,7 +1428,11 @@ where
     if let Err(error) = grant_named_devices(&runtime_state, &mut authority, &named_devices) {
         return Ok(Err(error));
     }
-    let source = match read_supervisor_program_source(accessor, &path, &caller_authority).await? {
+    let source = match crate::exec::box_outlined(|| {
+        read_supervisor_program_source(accessor, &path, &caller_authority)
+    })
+    .await?
+    {
         Ok(source) => source,
         Err(error) => return Ok(Err(error)),
     };
@@ -3259,5 +3307,176 @@ mod tests {
                 .is_err(),
             "early spawn error must drain owned IPC handle from resource table"
         );
+    }
+
+    #[test]
+    fn managed_spawn_passes_program_path_as_argv0_while_preserving_instance_name() {
+        use helios_hal::fs::{FileSystem, FsPath};
+        use wasmtime::Store;
+
+        let backing: &'static mut [u8] =
+            alloc::boxed::Box::leak(alloc::vec![0u8; 64 * 1024 * 1024].into_boxed_slice());
+        // SAFETY: `backing` is an exclusively owned, leaked `'static` mutable slice for the test allocator region.
+        let region = unsafe {
+            helios_hal::memory::MemoryRegion::new(
+                core::ptr::NonNull::from(backing),
+                helios_hal::numa::NodeId::FIRST,
+            )
+        };
+        let bootstrap = ProcessorId::new(0);
+        crate::test_processor_identity::set(bootstrap);
+        crate::prime_bootstrap_allocator(core::iter::once(region), &SingleNode::new(1), bootstrap);
+
+        let cpu = TestCpu::with_entropy(0x93);
+        #[derive(Default)]
+        struct NullConsole;
+        impl core::fmt::Write for NullConsole {
+            fn write_str(&mut self, _: &str) -> core::fmt::Result {
+                Ok(())
+            }
+        }
+        let platform = Platform::new(NullConsole, cpu)
+            .with_topology(
+                ProcessorTopology::start_all_secondaries(bootstrap, 1)
+                    .with_startup_policy(ProcessorStartupPolicy::BootstrapOnly),
+            )
+            .with_dma_model(DmaModel::Translated)
+            .with_devices(DeviceInventory::new());
+        let kernel = crate::init(platform);
+        let state: HostRuntimeState<TestCpu, TestNetworkService, UnsupportedStorage> =
+            crate::RuntimeState::new(
+                cpu.timebase(),
+                1,
+                0,
+                crate::BootPayload::for_tests(),
+                GuestIsa::for_build_target(cpu.native_feature_probe()),
+            );
+        let generation = crate::MachineGeneration::new(None);
+        state.install_machine_generation(generation.clone());
+        state.install_root_entropy(crate::seed_root_entropy(
+            &cpu,
+            None,
+            None::<&crate::NoEntropyDevice>,
+            generation,
+        ));
+        let service = install_program_service(
+            &kernel,
+            &cpu,
+            &state,
+            |_, _| {},
+            DebugSerialWriter::of::<test_store::DiscardPort>(),
+        );
+
+        let caller_ns = state.root_namespace().descend();
+        let payer = crate::StoragePayer::for_test();
+        {
+            let root_dir = caller_ns.resolve("/").expect("root resolves");
+            block_on(
+                root_dir
+                    .fs()
+                    .create_directory(FsPath::new("bin").unwrap(), 0, &payer),
+            )
+            .expect("mkdir /bin");
+        }
+        let minimal_wasm = wasm_encoder::Module::new().finish();
+        for path in ["/bin/cat", "/bin/ls", "/bin/inspector-host"] {
+            block_on(crate::wasmtime_adapter::wasi::write_program_file(
+                &caller_ns,
+                path,
+                &minimal_wasm,
+                0,
+                &payer,
+            ))
+            .expect("write test binary");
+        }
+
+        let mut root_auth = ProcessAuthority::root();
+        root_auth.grant_root_supervisor();
+        let root_instance = state.instance_registry().register("root-supervisor", 0);
+        let root_spawner = kernel
+            .spawner()
+            .instance_spawner(crate::TaskFunding::Kernel, &root_instance);
+        let store_data = StoreData::new(
+            wasmtime::component::ResourceTable::new(),
+            cpu,
+            kernel.timer(),
+            root_spawner,
+            state.clone(),
+            state.instance_registry(),
+            root_instance,
+            caller_ns,
+            alloc::vec![String::from("/bin/init")],
+            Vec::new(),
+            root_auth,
+            OutputMode::Serial,
+            |_, _| {},
+            DebugSerialWriter::of::<test_store::DiscardPort>(),
+        );
+        let mut store = Store::new(service.engine().raw(), store_data);
+
+        for (instance_name, program_path, args) in [
+            (
+                "cat-image-hello",
+                "/bin/cat",
+                alloc::vec![String::from("/image/hello.txt")],
+            ),
+            ("ls-root", "/bin/ls", Vec::new()),
+            (
+                "inspector-host",
+                "/bin/inspector-host",
+                alloc::vec![String::from("--listen")],
+            ),
+        ] {
+            let expected_argv: Vec<String> = core::iter::once(String::from(program_path))
+                .chain(args.iter().cloned())
+                .collect();
+            let prepared = block_on(store.run_concurrent(async move |accessor| {
+                prepare_managed_spawn(
+                    accessor,
+                    rs_wit::ManagedSpawnRequest {
+                        name: String::from(instance_name),
+                        args,
+                        env: Vec::new(),
+                        path: String::from(program_path),
+                        cwd: None,
+                        sockets: Vec::new(),
+                        capability_grants: Vec::new(),
+                        named_devices: Vec::new(),
+                        oom_policy: rs_wit::OomPolicy::UserProgram,
+                    },
+                )
+                .await
+            }))
+            .expect("run_concurrent succeeds")
+            .expect("prepare_managed_spawn host call succeeds")
+            .expect("prepare_managed_spawn succeeds");
+
+            let child_id = prepared
+                .launch
+                .launched_instance
+                .as_ref()
+                .expect("child instance must be pre-registered")
+                .id();
+            let registered = state
+                .instance_registry()
+                .snapshot(0)
+                .into_iter()
+                .find(|entry| entry.id == child_id)
+                .expect("spawned child must appear in instance registry");
+            assert_eq!(
+                registered.name, instance_name,
+                "instance registry must retain the component instance name"
+            );
+            assert_eq!(
+                prepared.launch.argv.program_name(),
+                program_path,
+                "argv[0] must be the executable program path"
+            );
+            assert_eq!(
+                prepared.launch.argv.into_vec(),
+                expected_argv,
+                "argv must match POSIX execve(path, [path, ...args])"
+            );
+        }
     }
 }
