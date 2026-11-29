@@ -827,7 +827,7 @@ fn atomic_snapshot_reservation_exhaustion_thaws_and_releases_frames() {
         fn bootstrap_processor(&self) -> ProcessorId {
             ProcessorId::new(0)
         }
-        fn park_current(&self) {}
+        fn park_current(&self, _masked: helios_hal::critical_section::LocalInterruptsMasked) {}
         type WakeOnlyMask = ();
         fn mask_to_wake_only(&self) {}
         fn park_wake_only(&self, _: &AtomicU8, _: u8) {}
@@ -881,11 +881,7 @@ fn atomic_snapshot_reservation_exhaustion_thaws_and_releases_frames() {
     let span = NonNull::slice_from_raw_parts(backing.ptr, end - start);
     // SAFETY: `backing` stays alive for the rest of this test process.
     let region = unsafe { MemoryRegion::new(span, NodeId::FIRST) };
-    let pool = crate::prime_bootstrap_allocator(
-        core::iter::once(region),
-        &SingleNode::new(1),
-        ProcessorId::new(0),
-    );
+    let pool = crate::prime_bootstrap_allocator(core::iter::once(region), &SingleNode::new(1));
     let mut boot_memory = BootMemoryMetadata {
         physical_memory_offset: start,
         ..BootMemoryMetadata::default()
@@ -1979,7 +1975,7 @@ fn hibernate_to_disk_keeps_capture_frame_live_across_encode_write_error_and_resu
         fn bootstrap_processor(&self) -> ProcessorId {
             ProcessorId::new(0)
         }
-        fn park_current(&self) {}
+        fn park_current(&self, _masked: helios_hal::critical_section::LocalInterruptsMasked) {}
         type WakeOnlyMask = ();
         fn mask_to_wake_only(&self) {}
         fn park_wake_only(&self, _: &AtomicU8, _: u8) {}
@@ -2148,11 +2144,7 @@ fn hibernate_to_disk_keeps_capture_frame_live_across_encode_write_error_and_resu
     let span = NonNull::slice_from_raw_parts(backing.ptr, end - start);
     // SAFETY: `backing` is kept alive via `mem::forget` for the process lifetime.
     let region = unsafe { MemoryRegion::new(span, NodeId::FIRST) };
-    let pool = crate::prime_bootstrap_allocator(
-        core::iter::once(region),
-        &SingleNode::new(1),
-        ProcessorId::new(0),
-    );
+    let pool = crate::prime_bootstrap_allocator(core::iter::once(region), &SingleNode::new(1));
     let mut boot_memory = BootMemoryMetadata {
         physical_memory_offset: start,
         ..BootMemoryMetadata::default()

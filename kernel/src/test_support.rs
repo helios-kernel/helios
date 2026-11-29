@@ -9,32 +9,58 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use helios_hal::cpu::{Cpu, Instant, ProcessorId, Timebase, TimerInterrupt};
+use helios_hal::critical_section::LocalInterruptsMasked;
 use helios_hal::numa::{MemoryAffinity, NodeDistance, NodeId, NumaTopology};
 
 use crate::memory::{Locality, NodeRun, UserMemoryPool};
 
 /// The processor-local interrupt mask for the kernel's own unit tests.
 ///
-/// `with_local_interrupts_masked` reaches its implementation by
-/// linkage, so a binary that links this crate has to install one. A
-/// bare-metal backend installs its `InterruptOps`; a test binary runs
-/// as a host process, where nothing preempts a thread and then
-/// allocates, so there is nothing to mask and the spin lock inside each
-/// `IrqSafeMutex` is the whole exclusion. This is the same arrangement
-/// the `critical-section` dev-dependency's `std` feature provides for
-/// `critical_section::with` here.
+/// `with_local_interrupts_masked` and [`LocalInterruptsMasked`] reach their
+/// implementation by linkage, so a binary that links this crate has to install
+/// one. Tracking the per-thread nesting depth mirrors a real backend's
+/// interrupt flag: `mask` returns `true` on the outermost acquisition and
+/// `restore` checks that guards drop in strict LIFO order, allowing tests to
+/// observe nesting, unwind restoration, and whether interrupts are masked
+/// across the idle re-test and `park_current`.
 struct TestInterruptMask;
+
+std::thread_local! {
+    static LOCAL_MASK_DEPTH: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Whether the calling test thread currently holds a [`LocalInterruptsMasked`]
+/// guard.
+pub(crate) fn local_interrupts_masked() -> bool {
+    LOCAL_MASK_DEPTH.with(|depth| depth.get() > 0)
+}
+
+/// Whether interrupts are currently enabled on the calling test thread.
+pub(crate) fn test_interrupts_enabled() -> bool {
+    !local_interrupts_masked()
+}
 
 impl helios_hal::critical_section::LocalInterruptMask for TestInterruptMask {
     fn mask() -> bool {
-        false
+        LOCAL_MASK_DEPTH.with(|depth| {
+            let previous = depth.get();
+            depth.set(previous + 1);
+            previous == 0
+        })
     }
 
     unsafe fn restore(was_enabled: bool) {
-        debug_assert!(
-            !was_enabled,
-            "the host test mask never reports interrupts as enabled"
-        );
+        LOCAL_MASK_DEPTH.with(|depth| {
+            let previous = depth.get();
+            assert!(previous > 0, "test local interrupt mask depth underflowed");
+            let next = previous - 1;
+            depth.set(next);
+            assert_eq!(
+                was_enabled,
+                next == 0,
+                "test local interrupt mask restore token did not match nesting depth"
+            );
+        });
     }
 }
 
@@ -101,7 +127,7 @@ impl Cpu for TestCpu {
         ProcessorId::new(0)
     }
 
-    fn park_current(&self) {}
+    fn park_current(&self, _masked: LocalInterruptsMasked) {}
 
     type WakeOnlyMask = ();
 
@@ -414,7 +440,7 @@ impl Cpu for ManualClockCpu {
         ProcessorId::new(0)
     }
 
-    fn park_current(&self) {}
+    fn park_current(&self, _masked: LocalInterruptsMasked) {}
 
     type WakeOnlyMask = ();
 
@@ -530,8 +556,8 @@ impl Cpu for RecordingSmpCpu {
         ProcessorId::new(0)
     }
 
-    fn park_current(&self) {
-        self.base.park_current();
+    fn park_current(&self, masked: LocalInterruptsMasked) {
+        self.base.park_current(masked);
     }
 
     type WakeOnlyMask = <TestCpu as Cpu>::WakeOnlyMask;
@@ -1732,6 +1758,7 @@ mod network {
 
         fn udp_join_multicast_v4(
             &self,
+            _: Self::UdpSocket,
             _: crate::Ipv4Address,
             _: crate::Ipv4Address,
         ) -> impl core::future::Future<Output = Result<(), crate::UdpError>> + Send + '_ {
@@ -1740,6 +1767,7 @@ mod network {
 
         fn udp_leave_multicast_v4(
             &self,
+            _: Self::UdpSocket,
             _: crate::Ipv4Address,
             _: crate::Ipv4Address,
         ) -> impl core::future::Future<Output = Result<(), crate::UdpError>> + Send + '_ {

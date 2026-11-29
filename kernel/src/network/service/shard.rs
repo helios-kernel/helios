@@ -291,6 +291,10 @@ pub(super) struct NetworkShard {
     /// address to hash a flow with, so it demuxes there.
     pub(super) dhcp: DhcpClient,
     pub(super) dns_servers: DhcpDnsServers,
+    /// Number of full control-plane table copies this shard has applied.
+    /// Used by unit tests to prove unchanged polls perform zero copies.
+    #[cfg(test)]
+    pub(super) control_plane_syncs: u64,
 }
 
 /// One shard's stack and the per-shard words beside it.
@@ -337,6 +341,12 @@ pub(super) struct ShardCell {
     /// the frame signals after it has released the lock, and a waiter
     /// parks on the signal without taking the lock at all.
     pub(super) arrival: ProgressSignal,
+    /// Control-plane generation last applied to this shard's `Stack`.
+    ///
+    /// Written only while holding `inner` and read with `Acquire` before
+    /// taking `inner`, so an unchanged control plane skips both locking
+    /// the shard and copying any tables.
+    pub(super) applied_generation: AtomicU64,
 }
 
 /// Shards that took a frame during one receive batch.
@@ -657,6 +667,7 @@ impl NetworkShardSet {
                 rx_refused_frames: AtomicU64::new(0),
                 rx_device_refusals: AtomicU64::new(0),
                 arrival: ProgressSignal::new(),
+                applied_generation: AtomicU64::new(0),
             }),
         };
         Self {
@@ -772,7 +783,14 @@ impl NetworkShardSet {
     /// shard, etc.).
     #[inline]
     pub(super) fn shard_for_default(&self) -> &SpinMutex<NetworkShard> {
-        &self.shards[self.default_shard_idx()].inner
+        &self.default_shard_cell().inner
+    }
+
+    /// Cell of the default shard, exposing its `applied_generation`
+    /// alongside its lock.
+    #[inline]
+    pub(super) fn default_shard_cell(&self) -> &ShardCell {
+        &self.shards[self.default_shard_idx()]
     }
 
     /// Index of the shard [`Self::shard_for_default`] resolves to.
@@ -1247,6 +1265,8 @@ impl NetworkShard {
             udp_sockets,
             dhcp,
             dns_servers: DhcpDnsServers::new(),
+            #[cfg(test)]
+            control_plane_syncs: 0,
         }
     }
 
@@ -1370,27 +1390,6 @@ impl NetworkShard {
         )
     }
 
-    pub(super) fn add_ipv4_address(
-        &mut self,
-        cidr: KernelIpv4Cidr,
-    ) -> Result<(), NetworkControlError> {
-        self.stack
-            .add_ipv4_address(map_kernel_ipv4_cidr(cidr))
-            .map_err(|_| NetworkControlError::InvalidAddress)
-    }
-
-    pub(super) fn remove_ipv4_address(&mut self, cidr: KernelIpv4Cidr) {
-        self.stack.remove_ipv4_address(map_kernel_ipv4_cidr(cidr));
-    }
-
-    pub(super) fn clear_ipv4_addresses(&mut self) {
-        self.stack.clear_ipv4_addresses();
-    }
-
-    pub(super) fn list_ipv4_addresses(&self) -> Vec<KernelIpv4Cidr> {
-        self.stack.ipv4_addresses().map(map_ipv4_cidr).collect()
-    }
-
     pub(super) fn set_default_ipv4_gateway(
         &mut self,
         gateway: KernelIpv4Address,
@@ -1403,28 +1402,6 @@ impl NetworkShard {
                 expires_at: None,
             })
             .map_err(|_| NetworkControlError::InvalidRoute)
-    }
-
-    pub(super) fn add_ipv4_route(
-        &mut self,
-        route: KernelIpv4Route,
-    ) -> Result<(), NetworkControlError> {
-        self.stack
-            .routes_mut()
-            .add(Route {
-                destination: IpCidr::Ipv4(map_kernel_ipv4_cidr(route.destination())),
-                gateway: Some(IpAddress::Ipv4(map_kernel_ipv4_address(route.gateway()))),
-                expires_at: route.expires_at_nanos().map(StackInstant::from_nanos),
-            })
-            .map_err(|_| NetworkControlError::InvalidRoute)
-    }
-
-    pub(super) fn remove_ipv4_route(&mut self, route: KernelIpv4Route) {
-        self.stack.routes_mut().remove(Route {
-            destination: IpCidr::Ipv4(map_kernel_ipv4_cidr(route.destination())),
-            gateway: Some(IpAddress::Ipv4(map_kernel_ipv4_address(route.gateway()))),
-            expires_at: route.expires_at_nanos().map(StackInstant::from_nanos),
-        });
     }
 
     pub(super) fn clear_ipv4_routes(&mut self) {

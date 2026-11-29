@@ -266,6 +266,12 @@ impl<File: Clone, Net: SocketNetwork, Data: Clone> FileDescriptorEntry<File, Net
     pub fn open_description(&self) -> OpenDescriptionToken {
         self.description.token()
     }
+    /// Clones the shared open file description for a consumer outside this
+    /// table (such as a component's redirected stdout/stderr) that must observe
+    /// live `O_APPEND` updates on the same open file description.
+    pub fn shared_description(&self) -> OpenDescription {
+        self.description.clone()
+    }
     /// True when both slots refer to the same open file description.
     pub fn same_description(&self, other: &Self) -> bool {
         self.description.ptr_eq(&other.description)
