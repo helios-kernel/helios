@@ -2,7 +2,9 @@ use std::ffi::CString;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{self as unix_fs, FileExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{
+    self as unix_fs, DirEntryExt, FileExt, FileTypeExt, MetadataExt, PermissionsExt,
+};
 use std::path::{Component, Path, PathBuf};
 
 use helios_hal::fs::{Landed, NodeKind, WritePosition, WriteProgress};
@@ -377,9 +379,10 @@ fn read_dir_impl(path: &Path, limit: HostDirLimit) -> Result<Vec<HostDirEntry>, 
                 NodeKind::Socket
             }
         });
+        let inode = entry.ino();
         name_bytes = name_bytes.saturating_add(name.len());
         limit.check(result.len() + 1, name_bytes)?;
-        result.push(HostDirEntry { name, kind });
+        result.push(HostDirEntry { name, kind, inode });
     }
     Ok(result)
 }
@@ -998,6 +1001,24 @@ mod tests {
                 .await
                 .expect("alias stat must succeed");
             assert_eq!(alias.identity, metadata.identity);
+
+            let entries = filesystem
+                .read_dir(
+                    "/",
+                    HostDirLimit {
+                        max_entries: 64,
+                        max_name_bytes: 4096,
+                    },
+                )
+                .await
+                .expect("read_dir must succeed");
+            for name in ["source", "alias"] {
+                let entry = entries
+                    .iter()
+                    .find(|entry| entry.name == name)
+                    .unwrap_or_else(|| panic!("{name} must be listed"));
+                assert_eq!(entry.inode, metadata.identity.local(), "{name}");
+            }
         });
     }
 

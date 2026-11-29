@@ -1256,6 +1256,10 @@ fn real_workspace_inspector_system_wit_world_generates_and_streams_child_stdio()
             })
         }
 
+        async fn child_resident_bytes(&self, _self_: &Self::Child) -> u64 {
+            0
+        }
+
         async fn container_spawn(
             &self,
             _self_: &Self::Container,

@@ -44,8 +44,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use helios_hal::cpu::ProcessorId;
 
 use super::{
-    _hart_restart, _hart_restart_virtual, MAX_TRACKED_HARTS, ONLINE_HARTS, hart_bit, hart_status,
-    helios_current_processor, mark_hart_online, trap, vmm,
+    _hart_restart, _hart_restart_virtual, MAX_TRACKED_HARTS, ONLINE_HARTS, hart_bit,
+    hart_id_for_processor, hart_map, hart_status, helios_current_processor, mark_hart_online, trap,
+    vmm,
 };
 
 global_asm!(include_str!("hart_lifecycle.S"));
@@ -210,7 +211,7 @@ extern "C" fn helios_hart_stop(context: *const SavedContext) -> ! {
 #[unsafe(no_mangle)]
 extern "C" fn helios_hart_resume(hart_id: usize, context: &SavedContext) -> ! {
     let hart = helios_current_processor();
-    debug_assert_eq!(usize::from(hart.id()), hart_id);
+    debug_assert_eq!(hart_id_for_processor(hart), hart_id);
     // Rejoin the running mask before the flush: see the module docs.
     mark_hart_online(hart);
     // SAFETY: the root table was installed at boot, before any hart
@@ -289,6 +290,7 @@ pub(super) fn restart_processor(hart: ProcessorId) {
     let restart_satp = vmm::build_restart_satp(restart_phys);
     let kernel_satp = vmm::kernel_satp();
     let slot_index = usize::from(hart.id());
+    let hart_id = hart_id_for_processor(hart);
     let restart_slot = &RESTART_ARGS[slot_index];
     // SAFETY: `hart` is `STOPPED` in SBI HSM and has not been started again,
     // so this restarter has exclusive access to `RESTART_ARGS[slot_index]`.
@@ -302,10 +304,10 @@ pub(super) fn restart_processor(hart: ProcessorId) {
     }
     core::sync::atomic::fence(Ordering::SeqCst);
     let restart_args_phys = vmm::kernel_virt_to_phys(restart_slot.0.get().addr());
-    let ret = sbi_rt::hart_start(slot_index, restart_phys, restart_args_phys);
+    let ret = sbi_rt::hart_start(hart_id, restart_phys, restart_args_phys);
     assert!(
         ret.is_ok(),
-        "failed to restart hart {} via SBI HSM: error={} value={}",
+        "failed to restart processor {} (hart {hart_id}) via SBI HSM: error={} value={}",
         hart.id(),
         ret.error,
         ret.value
@@ -317,28 +319,41 @@ pub(super) fn restart_processor(hart: ProcessorId) {
 ///
 /// The mask is [`ONLINE_HARTS`], not every hart: SBI refuses a fence that
 /// names a hart that is not started, and a stopped hart flushes its whole
-/// TLB before rejoining. A hart can leave between reading the mask and the
-/// call, which SBI reports as an invalid parameter; the mask is then read
-/// again, and an error that survives an unchanged mask is a real one.
+/// TLB before rejoining. Logical processor bits are translated into physical
+/// SBI `HartMask` batches at this boundary. A hart can leave between reading
+/// the mask and the call, which SBI reports as an invalid parameter; the mask
+/// is then read again, and an error that survives an unchanged mask is a real
+/// one.
 pub(super) fn remote_sfence_vma(start: usize, len: usize) {
     let own = hart_bit(helios_current_processor());
+    let map = hart_map();
     let mut previous = 0;
-    loop {
+    'retry: loop {
         let mask = ONLINE_HARTS.load(Ordering::SeqCst) & !own;
         if mask == 0 {
             return;
         }
-        let ret = sbi_rt::remote_sfence_vma(sbi_rt::HartMask::from_mask_base(mask, 0), start, len);
-        if ret.is_ok() {
-            return;
+        for batch in map.sbi_hart_mask_batches(mask) {
+            let ret = sbi_rt::remote_sfence_vma(
+                sbi_rt::HartMask::from_mask_base(batch.mask, batch.base),
+                start,
+                len,
+            );
+            if ret.is_ok() {
+                continue;
+            }
+            assert!(
+                ret.error == sbi_spec::binary::RET_ERR_INVALID_PARAM && mask != previous,
+                "SBI remote_sfence_vma failed for user VA {start:#x}+{len:#x} on logical mask \
+                 {mask:#x} (hart mask={:#x} base={:#x}): error={} value={}",
+                batch.mask,
+                batch.base,
+                ret.error,
+                ret.value
+            );
+            previous = mask;
+            continue 'retry;
         }
-        assert!(
-            ret.error == sbi_spec::binary::RET_ERR_INVALID_PARAM && mask != previous,
-            "SBI remote_sfence_vma failed for user VA {start:#x}+{len:#x} on harts {mask:#x}: \
-             error={} value={}",
-            ret.error,
-            ret.value
-        );
-        previous = mask;
+        return;
     }
 }
