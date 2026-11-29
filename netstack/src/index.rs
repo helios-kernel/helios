@@ -99,6 +99,16 @@ impl<Key: IndexKey, const SLOTS: usize> SocketIndex<Key, SLOTS> {
         }
     }
 
+    pub(crate) fn remove_if_eq(&mut self, key: Key, socket_index: usize) -> bool {
+        if let Some(slot) = self.find(key)
+            && self.occupied(slot).socket_index == socket_index
+        {
+            self.remove_at(slot);
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn lookup(&self, key: Key) -> Option<usize> {
         self.find(key).map(|slot| self.occupied(slot).socket_index)
     }
@@ -242,6 +252,25 @@ mod tests {
         assert_eq!(index.lookup(TestKey(1)), None);
         assert_eq!(index.lookup(TestKey(2)), Some(20));
         index.remove(TestKey(3));
+    }
+
+    #[test]
+    fn remove_if_eq_only_removes_a_matching_socket_index() {
+        let mut index = index();
+        let keys = keys_homed_at(&index, 5, 3);
+        index.insert(keys[0], 10);
+        index.insert(keys[1], 20);
+        index.insert(keys[2], 30);
+
+        assert!(!index.remove_if_eq(keys[0], 99));
+        assert_eq!(index.lookup(keys[0]), Some(10));
+        assert!(!index.remove_if_eq(TestKey(u32::MAX), 10));
+
+        assert!(index.remove_if_eq(keys[0], 10));
+        assert_eq!(index.lookup(keys[0]), None);
+        assert_eq!(index.lookup(keys[1]), Some(20));
+        assert_eq!(index.lookup(keys[2]), Some(30));
+        assert_probe_paths_unbroken(&index);
     }
 
     #[test]
