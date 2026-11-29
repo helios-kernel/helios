@@ -48,13 +48,14 @@ pub(super) enum WriteRefusal {
 }
 
 /// The proof that the caller may write settings.
-fn write_settings<CpuImpl, Net, StorageImpl>(
-    data: &StoreData<CpuImpl, Net, StorageImpl>,
+fn write_settings<CpuImpl, Net, StorageImpl, VsockImpl>(
+    data: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
 ) -> Result<WriteSettingsCap, WriteRefusal>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     data.process_authority()
         .derive_write_settings_cap()
@@ -62,33 +63,35 @@ where
 }
 
 /// `settings.list`.
-pub(super) fn list<CpuImpl, Net, StorageImpl>(
-    data: &StoreData<CpuImpl, Net, StorageImpl>,
+pub(super) fn list<CpuImpl, Net, StorageImpl, VsockImpl>(
+    data: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
 ) -> [SettingEntry; SETTING_COUNT]
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     data.runtime_state.settings().entries()
 }
 
 /// `settings.read`, after the name is decoded.
-pub(super) fn read<CpuImpl, Net, StorageImpl>(
-    data: &StoreData<CpuImpl, Net, StorageImpl>,
+pub(super) fn read<CpuImpl, Net, StorageImpl, VsockImpl>(
+    data: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
     name: &str,
 ) -> Option<SettingEntry>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     data.runtime_state.settings().read_by_name(name)
 }
 
 /// `settings.write`, after the name is decoded.
-pub(super) fn write<CpuImpl, Net, StorageImpl>(
-    data: &StoreData<CpuImpl, Net, StorageImpl>,
+pub(super) fn write<CpuImpl, Net, StorageImpl, VsockImpl>(
+    data: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
     name: &str,
     value: SettingValue,
 ) -> Result<SettingValue, WriteRefusal>
@@ -96,6 +99,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let proof = write_settings(data)?;
     data.runtime_state
@@ -199,13 +203,14 @@ impl From<WriteRefusal> for WriteErrorView {
 }
 
 /// The listing as the one list the call hands back.
-pub(super) fn listing<CpuImpl, Net, StorageImpl>(
-    data: &StoreData<CpuImpl, Net, StorageImpl>,
+pub(super) fn listing<CpuImpl, Net, StorageImpl, VsockImpl>(
+    data: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
 ) -> Vec<SettingView>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     list(data).into_iter().map(SettingView::from).collect()
 }

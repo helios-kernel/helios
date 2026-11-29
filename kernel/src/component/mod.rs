@@ -44,7 +44,7 @@ pub use resources::{
 };
 pub use retire::{
     RetiredNetworkHandle, SnapshotRetirementSender, SocketRetirementQueue, SocketRetirementSender,
-    StoreSocketRetirement, retire_queued_handles,
+    StoreSocketRetirement, retire_queued_handles, retire_queued_handles_with_vsock,
 };
 pub use runtime::{
     COMPONENT_ASYNC_STACK_SIZE, ComponentInputRoute, ComponentOutputMode, ComponentOutputRoute,

@@ -63,13 +63,14 @@ pub(super) fn drain_write<T: 'static>(
     }
 }
 
-pub(super) struct SerialStreamConsumer<T, CpuImpl, Net, StorageImpl>
+pub(super) struct SerialStreamConsumer<T, CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    pub(super) getter: fn(&mut T) -> &mut StoreData<CpuImpl, Net, StorageImpl>,
+    pub(super) getter: fn(&mut T) -> &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
     pub(super) stream: OutputStreamKind,
     pub(super) result: Option<oneshot::Sender<core::result::Result<(), cli_types::ErrorCode>>>,
     /// Batch that the sink could not take yet. Held here — never dropped
@@ -81,22 +82,26 @@ where
     pub(super) serial_wait: Option<crate::NotifyWaiter>,
 }
 
-impl<T, CpuImpl, Net, StorageImpl> Unpin for SerialStreamConsumer<T, CpuImpl, Net, StorageImpl>
+impl<T, CpuImpl, Net, StorageImpl, VsockImpl> Unpin
+    for SerialStreamConsumer<T, CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
 }
 
-impl<T, CpuImpl, Net, StorageImpl> SerialStreamConsumer<T, CpuImpl, Net, StorageImpl>
+impl<T, CpuImpl, Net, StorageImpl, VsockImpl>
+    SerialStreamConsumer<T, CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     pub(super) fn new(
-        getter: fn(&mut T) -> &mut StoreData<CpuImpl, Net, StorageImpl>,
+        getter: fn(&mut T) -> &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
         result: oneshot::Sender<core::result::Result<(), cli_types::ErrorCode>>,
         stream: OutputStreamKind,
     ) -> Self {
@@ -117,23 +122,26 @@ where
     }
 }
 
-impl<T, CpuImpl, Net, StorageImpl> Drop for SerialStreamConsumer<T, CpuImpl, Net, StorageImpl>
+impl<T, CpuImpl, Net, StorageImpl, VsockImpl> Drop
+    for SerialStreamConsumer<T, CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn drop(&mut self) {
         self.complete(Ok(()));
     }
 }
 
-impl<T: 'static, CpuImpl, Net, StorageImpl> StreamConsumer<T>
-    for SerialStreamConsumer<T, CpuImpl, Net, StorageImpl>
+impl<T: 'static, CpuImpl, Net, StorageImpl, VsockImpl> StreamConsumer<T>
+    for SerialStreamConsumer<T, CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     type Item = u8;
 

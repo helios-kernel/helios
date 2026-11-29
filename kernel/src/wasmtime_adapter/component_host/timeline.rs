@@ -13,28 +13,33 @@ fn lower_error(error: TimelineError) -> sync::Error {
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> sync::HostTimeline for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> sync::HostTimeline
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
 }
 
-impl<CpuImpl, Net, StorageImpl> sync::HostSignalSource for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> sync::HostSignalSource
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
 }
 
-impl<CpuImpl, Net, StorageImpl, U> HostTimelineWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> HostTimelineWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn value(
         mut access: Access<'_, U, Self>,
@@ -57,12 +62,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, U> HostSignalSourceWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> HostSignalSourceWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn new(
         mut access: Access<'_, U, Self>,
@@ -110,12 +116,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, U> HostWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> HostWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     async fn wait(
         accessor: &Accessor<U, Self>,
@@ -148,16 +155,17 @@ where
     }
 }
 
-pub(super) fn add_to_linker<CpuImpl, Net, StorageImpl>(
-    instance: &mut LinkerInstance<'_, StoreData<CpuImpl, Net, StorageImpl>>,
+pub(super) fn add_to_linker<CpuImpl, Net, StorageImpl, VsockImpl>(
+    instance: &mut LinkerInstance<'_, StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> wasmtime::Result<()>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     instance.resource_concurrent("timeline", ResourceType::host::<SharedTimeline>(), |accessor, rep| {
-        Box::pin(async move { accessor.with(|access| <HasSelf<StoreData<CpuImpl, Net, StorageImpl>> as HostTimelineWithStore<_>>::drop(access, Resource::new_own(rep))) })
+        Box::pin(async move { accessor.with(|access| <HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>> as HostTimelineWithStore<_>>::drop(access, Resource::new_own(rep))) })
     })?;
     instance.resource_concurrent(
         "signal-source",
@@ -165,7 +173,7 @@ where
         |accessor, rep| {
             Box::pin(async move {
                 accessor.with(|access| {
-                    <HasSelf<StoreData<CpuImpl, Net, StorageImpl>> as HostSignalSourceWithStore<
+                    <HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>> as HostSignalSourceWithStore<
                         _,
                     >>::drop(access, Resource::new_own(rep))
                 })
@@ -174,14 +182,14 @@ where
     )?;
     instance.func_wrap(
         "[constructor]signal-source",
-        |mut caller: StoreContextMut<'_, StoreData<CpuImpl, Net, StorageImpl>>,
+        |mut caller: StoreContextMut<'_, StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (initial,): (u64,)| {
             Ok((caller.data_mut().table.push(TimelineSource::new(initial))?,))
         },
     )?;
     instance.func_wrap(
         "[method]signal-source.reader",
-        |mut caller: StoreContextMut<'_, StoreData<CpuImpl, Net, StorageImpl>>,
+        |mut caller: StoreContextMut<'_, StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (resource,): (Resource<TimelineSource>,)| {
             let data = caller.data_mut();
             let reader = data.table.get(&resource)?.reader();
@@ -190,7 +198,7 @@ where
     )?;
     instance.func_wrap(
         "[method]signal-source.signal",
-        |caller: StoreContextMut<'_, StoreData<CpuImpl, Net, StorageImpl>>,
+        |caller: StoreContextMut<'_, StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (resource, value): (Resource<TimelineSource>, u64)| {
             Ok((caller
                 .data()
@@ -202,7 +210,7 @@ where
     )?;
     instance.func_wrap(
         "[method]signal-source.fail",
-        |caller: StoreContextMut<'_, StoreData<CpuImpl, Net, StorageImpl>>,
+        |caller: StoreContextMut<'_, StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (resource,): (Resource<TimelineSource>,)| {
             caller.data().table.get(&resource)?.fail();
             Ok(())
@@ -210,7 +218,7 @@ where
     )?;
     instance.func_wrap(
         "[method]timeline.value",
-        |caller: StoreContextMut<'_, StoreData<CpuImpl, Net, StorageImpl>>,
+        |caller: StoreContextMut<'_, StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (resource,): (Resource<SharedTimeline>,)| {
             Ok((caller
                 .data()
@@ -225,9 +233,9 @@ where
         |accessor, (points, wait_all, deadline): (Vec<sync::TimelinePoint>, bool, Option<u64>)| {
             Box::pin(async move {
                 Ok((
-                    <HasSelf<StoreData<CpuImpl, Net, StorageImpl>> as HostWithStore<_>>::wait(
-                        accessor, points, wait_all, deadline,
-                    )
+                    <HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>> as HostWithStore<
+                        _,
+                    >>::wait(accessor, points, wait_all, deadline)
                     .await?,
                 ))
             })

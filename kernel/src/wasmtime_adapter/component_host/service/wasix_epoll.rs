@@ -1,19 +1,20 @@
 use super::*;
 use crate::memory::SwapFaultError;
 
-pub(super) fn add_wasix_epoll_imports<CpuImpl, Net, StorageImpl>(
-    linker: &mut CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn add_wasix_epoll_imports<CpuImpl, Net, StorageImpl, VsockImpl>(
+    linker: &mut CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> Result<(), ProgramExecError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     linker
         .func_wrap(
             WASIX_MODULE,
             "epoll_create",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              ret_fd: i32|
              -> i32 { wasix_epoll_create(&mut caller, ret_fd as u32) },
         )
@@ -22,7 +23,7 @@ where
         .func_wrap(
             WASIX_MODULE,
             "epoll_ctl",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              epfd: i32,
              op: i32,
              fd: i32,
@@ -34,7 +35,7 @@ where
         .func_wrap_async(
             WASIX_MODULE,
             "epoll_wait",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (epfd, events, maxevents, timeout, ret_nevents): (i32, i32, i32, i64, i32)| {
                 Box::new(async move {
                     // A page of the guest's that could not be read back is
@@ -58,14 +59,15 @@ where
     Ok(())
 }
 
-pub(super) fn wasix_epoll_create<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn wasix_epoll_create<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     ret_fd: u32,
 ) -> i32
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_memory(caller) else {
         return p1::errno::FAULT;
@@ -81,8 +83,8 @@ where
     p1_write_u32(caller, memory, GuestAddress::wasm32(ret_fd), fd)
 }
 
-pub(super) fn wasix_epoll_ctl<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn wasix_epoll_ctl<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     epfd: i32,
     op: i32,
     fd: i32,
@@ -92,6 +94,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let precheck = caller.data().descriptors.with(|descriptors| {
         match descriptors.get(epfd) {
@@ -136,8 +139,8 @@ where
     })
 }
 
-pub(super) async fn wasix_epoll_wait<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn wasix_epoll_wait<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     epfd: i32,
     events: u32,
     maxevents: i32,
@@ -148,6 +151,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if maxevents <= 0 {
         return Ok(p1::errno::INVAL);
@@ -279,14 +283,15 @@ pub(super) fn poll_epoll_wait_targets(
 /// with an infinite timeout it parked forever, and with a timeout it always
 /// timed out. `p1_add_wait_target` covers every descriptor kind, flagging the
 /// poll-driven ones for re-probing.
-pub(super) fn wasix_epoll_wait_set<CpuImpl, Net, StorageImpl>(
-    caller: &Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn wasix_epoll_wait_set<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     epfd: i32,
 ) -> Result<P1WaitSet, i32>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let interests = caller
         .data()
@@ -374,8 +379,8 @@ pub(super) fn wasix_encode_epoll_event(event: &EpollInterest, record: &mut [u8])
     );
 }
 
-pub(super) async fn wasix_collect_epoll_events<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn wasix_collect_epoll_events<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     epfd: i32,
     maxevents: u32,
 ) -> Vec<EpollInterest>
@@ -383,6 +388,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let interests = caller
         .data()
@@ -430,8 +436,8 @@ where
 /// readable, so they never raised `EPOLLIN`. The tri-state readiness makes
 /// "ready with nothing buffered" (end-of-stream, a drained regular file)
 /// distinguishable from "would block".
-pub(super) async fn wasix_epoll_ready_mask<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn wasix_epoll_ready_mask<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     interest: u32,
 ) -> u32
@@ -439,6 +445,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if caller
         .data()

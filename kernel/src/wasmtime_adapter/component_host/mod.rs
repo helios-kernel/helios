@@ -118,11 +118,16 @@ pub use vsock::{ComponentVsockListener, ComponentVsockStream};
 
 pub type NetworkUdpBackend<Net> = crate::ComponentUdpBackend<Net>;
 pub type SbiUdpSocket<Net> = crate::ComponentUdpSocket<NetworkUdpBackend<Net>>;
-pub type HostRuntimeState<CpuImpl, Net, StorageImpl> =
-    crate::RuntimeState<UserProgramService<CpuImpl, Net, StorageImpl>, Net, StorageImpl>;
-pub type StoreData<CpuImpl, Net, StorageImpl> = ComponentStoreData<
+pub type HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl = crate::NoVsock> =
+    crate::RuntimeState<
+        UserProgramService<CpuImpl, Net, StorageImpl, VsockImpl>,
+        Net,
+        StorageImpl,
+        VsockImpl,
+    >;
+pub type StoreData<CpuImpl, Net, StorageImpl, VsockImpl = crate::NoVsock> = ComponentStoreData<
     CpuImpl,
-    HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     crate::Namespace<StorageImpl>,
     ResourceTable,
 >;
@@ -248,31 +253,34 @@ macro_rules! impl_program_bindings {
         $convert_container_config:ident,
         $convert_container_credentials:ident
     ) => {
-        impl<CpuImpl, Net, StorageImpl> $bindings::helios::system::programs::Host
-            for StoreData<CpuImpl, Net, StorageImpl>
+        impl<CpuImpl, Net, StorageImpl, VsockImpl> $bindings::helios::system::programs::Host
+            for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
         where
             CpuImpl: Cpu + Clone,
             Net: ComponentHostNetwork,
             StorageImpl: crate::Storage,
+            VsockImpl: crate::ComponentVsockService,
         {
         }
 
-        impl<CpuImpl, Net, StorageImpl> $bindings::helios::system::programs::HostContainer
-            for StoreData<CpuImpl, Net, StorageImpl>
+        impl<CpuImpl, Net, StorageImpl, VsockImpl> $bindings::helios::system::programs::HostContainer
+            for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
         where
             CpuImpl: Cpu + Clone,
             Net: ComponentHostNetwork,
             StorageImpl: crate::Storage,
+            VsockImpl: crate::ComponentVsockService,
         {
         }
 
-        impl<CpuImpl, Net, StorageImpl, U>
+        impl<CpuImpl, Net, StorageImpl, VsockImpl, U>
             $bindings::helios::system::programs::HostContainerWithStore<U>
-            for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+            for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
         where
             CpuImpl: Cpu + Clone,
             Net: ComponentHostNetwork,
             StorageImpl: crate::Storage,
+            VsockImpl: crate::ComponentVsockService,
         {
             fn drop(
                 mut access: Access<'_, U, Self>,
@@ -368,12 +376,12 @@ macro_rules! impl_program_bindings {
                                         .delete(res)
                                         .map_err(wasmtime::Error::from)?;
                                     if socket_error.is_none() {
+                                        let retire = listener.retirement();
                                         match listener.take() {
-                                            Some((vsock_service, id)) => {
+                                            Some(id) => {
                                                 extracted_sockets.push(
                                                     crate::InheritedSocket::from_vsock_listener(
-                                                        vsock_service,
-                                                        id,
+                                                        id, retire,
                                                     ),
                                                 );
                                             }
@@ -417,12 +425,12 @@ macro_rules! impl_program_bindings {
                                         .delete(res)
                                         .map_err(wasmtime::Error::from)?;
                                     if socket_error.is_none() {
+                                        let retire = stream.retirement();
                                         match stream.take() {
-                                            Some((vsock_service, id)) => {
+                                            Some(id) => {
                                                 extracted_sockets.push(
                                                     crate::InheritedSocket::from_vsock_stream(
-                                                        vsock_service,
-                                                        id,
+                                                        id, retire,
                                                     ),
                                                 );
                                             }
@@ -670,22 +678,24 @@ macro_rules! impl_program_bindings {
             }
         }
 
-        impl<CpuImpl, Net, StorageImpl> $bindings::helios::system::programs::HostChild
-            for StoreData<CpuImpl, Net, StorageImpl>
+        impl<CpuImpl, Net, StorageImpl, VsockImpl> $bindings::helios::system::programs::HostChild
+            for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
         where
             CpuImpl: Cpu + Clone,
             Net: ComponentHostNetwork,
             StorageImpl: crate::Storage,
+            VsockImpl: crate::ComponentVsockService,
         {
         }
 
-        impl<CpuImpl, Net, StorageImpl, U>
+        impl<CpuImpl, Net, StorageImpl, VsockImpl, U>
             $bindings::helios::system::programs::HostChildWithStore<U>
-            for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+            for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
         where
             CpuImpl: Cpu + Clone,
             Net: ComponentHostNetwork,
             StorageImpl: crate::Storage,
+            VsockImpl: crate::ComponentVsockService,
         {
             fn drop(
                 mut access: Access<'_, U, Self>,
@@ -907,12 +917,13 @@ macro_rules! impl_program_bindings {
             }
         }
 
-        impl<CpuImpl, Net, StorageImpl, U> $bindings::helios::system::programs::HostWithStore<U>
-            for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+        impl<CpuImpl, Net, StorageImpl, VsockImpl, U> $bindings::helios::system::programs::HostWithStore<U>
+            for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
         where
             CpuImpl: Cpu + Clone,
             Net: ComponentHostNetwork,
             StorageImpl: crate::Storage,
+            VsockImpl: crate::ComponentVsockService,
         {
             fn set_default_image(
                 accessor: &Accessor<U, Self>,
@@ -1066,12 +1077,12 @@ macro_rules! impl_program_bindings {
                         result.push($bindings::helios::system::programs::InheritedSocket::Tcp(
                             res,
                         ));
-                    } else if let Some((vsock_service, listener_id)) = sock.take_vsock() {
+                    } else if let Some(listener_id) = sock.take_vsock() {
                         let res = store
                             .table
                             .push(vsock::ComponentVsockListener::new(
-                                vsock_service,
                                 listener_id,
+                                retire.clone(),
                             ))
                             .map_err(wasmtime::Error::from)?;
                         result.push(
@@ -1085,10 +1096,10 @@ macro_rules! impl_program_bindings {
                         result.push(
                             $bindings::helios::system::programs::InheritedSocket::TcpStream(res),
                         );
-                    } else if let Some((vsock_service, stream_id)) = sock.take_vsock_stream() {
+                    } else if let Some(stream_id) = sock.take_vsock_stream() {
                         let res = store
                             .table
-                            .push(vsock::ComponentVsockStream::new(vsock_service, stream_id))
+                            .push(vsock::ComponentVsockStream::new(stream_id, retire.clone()))
                             .map_err(wasmtime::Error::from)?;
                         result.push(
                             $bindings::helios::system::programs::InheritedSocket::VsockStream(res),
@@ -1276,12 +1287,12 @@ macro_rules! impl_program_bindings {
                                     .delete(res)
                                     .map_err(wasmtime::Error::from)?;
                                 if socket_error.is_none() {
+                                    let retire = listener.retirement();
                                     match listener.take() {
-                                        Some((vsock_service, id)) => {
+                                        Some(id) => {
                                             extracted_sockets.push(
                                                 crate::InheritedSocket::from_vsock_listener(
-                                                    vsock_service,
-                                                    id,
+                                                    id, retire,
                                                 ),
                                             );
                                         }
@@ -1323,12 +1334,12 @@ macro_rules! impl_program_bindings {
                                     .delete(res)
                                     .map_err(wasmtime::Error::from)?;
                                 if socket_error.is_none() {
+                                    let retire = stream.retirement();
                                     match stream.take() {
-                                        Some((vsock_service, id)) => {
+                                        Some(id) => {
                                             extracted_sockets.push(
                                                 crate::InheritedSocket::from_vsock_stream(
-                                                    vsock_service,
-                                                    id,
+                                                    id, retire,
                                                 ),
                                             );
                                         }
@@ -3445,8 +3456,8 @@ mod authority_tests {
     }
 }
 
-async fn read_program_source<T, CpuImpl, Net, StorageImpl>(
-    accessor: &Accessor<T, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>,
+async fn read_program_source<T, CpuImpl, Net, StorageImpl, VsockImpl>(
+    accessor: &Accessor<T, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     path: &str,
     authority: &ProcessAuthority,
 ) -> wasmtime::Result<Result<ProgramSource, crate::ProgramExecError>>
@@ -3454,6 +3465,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let absolute =
         crate::resolve_guest_path("/", path).map_err(map_component_fs_path_error_to_wasmtime)?;
@@ -3533,8 +3545,8 @@ async fn apply_requested_cwd<StorageImpl: crate::Storage>(
 }
 
 #[cfg(feature = "linux")]
-async fn resolve_host_shebang_source<T, CpuImpl, Net, StorageImpl>(
-    accessor: &Accessor<T, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>,
+async fn resolve_host_shebang_source<T, CpuImpl, Net, StorageImpl, VsockImpl>(
+    accessor: &Accessor<T, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     initial_path: &str,
     caller_authority: &ProcessAuthority,
     mut source: ProgramSource,
@@ -3545,6 +3557,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let mut current_path = initial_path.to_owned();
     for depth in 0..=service::MAX_SHEBANG_DEPTH {
@@ -3575,8 +3588,8 @@ where
     })
 }
 
-async fn read_program_source_bounded<T, CpuImpl, Net, StorageImpl>(
-    accessor: &Accessor<T, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>,
+async fn read_program_source_bounded<T, CpuImpl, Net, StorageImpl, VsockImpl>(
+    accessor: &Accessor<T, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     path: &str,
     authority: &ProcessAuthority,
     max_bytes: u64,
@@ -3585,6 +3598,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let absolute =
         crate::resolve_guest_path("/", path).map_err(map_component_fs_path_error_to_wasmtime)?;
@@ -3689,16 +3703,17 @@ fn map_program_host_error(
 }
 
 /// The kernel handles a system component borrows for its whole run.
-pub(super) struct SystemComponentHost<CpuImpl, Net, StorageImpl>
+pub(super) struct SystemComponentHost<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     pub(super) cpu: CpuImpl,
     pub(super) timer: crate::Timer<CpuImpl>,
     pub(super) spawner: crate::Spawner<CpuImpl>,
-    pub(super) debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    pub(super) debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     pub(super) read_serial: crate::SerialReader,
     pub(super) write_serial: crate::DebugSerialWriter,
 }
@@ -3723,15 +3738,16 @@ pub(crate) fn root_component_output_mode(has_debug_serial: bool) -> OutputMode {
     }
 }
 
-async fn run_root_component<CpuImpl, Net, StorageImpl>(
+async fn run_root_component<CpuImpl, Net, StorageImpl, VsockImpl>(
     init: crate::EmbeddedInit,
-    host: SystemComponentHost<CpuImpl, Net, StorageImpl>,
+    host: SystemComponentHost<CpuImpl, Net, StorageImpl, VsockImpl>,
     has_debug_serial: bool,
 ) -> Result<(), RootComponentError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     use crate::{
         ComponentExecContext, ComponentExecutor, ComponentExitStatus, ComponentRuntimeFactory,
@@ -3855,17 +3871,18 @@ where
     }
 }
 
-pub(crate) fn component_linker<CpuImpl, Net, StorageImpl>(
+pub(crate) fn component_linker<CpuImpl, Net, StorageImpl, VsockImpl>(
     engine: &Engine,
     world: ComponentBindingSet,
     component: &Component,
-) -> wasmtime::Result<Linker<StoreData<CpuImpl, Net, StorageImpl>>>
+) -> wasmtime::Result<Linker<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    let mut linker = Linker::<StoreData<CpuImpl, Net, StorageImpl>>::new(engine);
+    let mut linker = Linker::<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>::new(engine);
     let wasi_imports =
         crate::wasmtime_adapter::wasi::WasiImportSet::from_component(engine, component);
     linker.allow_shadowing(true);
@@ -3895,13 +3912,14 @@ where
 /// installed there is none. A system component runs on an engine of its
 /// own, which nothing interrupts: it meets a condemnation where its call
 /// completes.
-pub(crate) fn deliver_kill<CpuImpl, Net, StorageImpl>(
-    runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl>,
+pub(crate) fn deliver_kill<CpuImpl, Net, StorageImpl, VsockImpl>(
+    runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     victim: InstanceId,
 ) where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if let Some(service) = runtime_state.program_service() {
         service.interrupt_instance(victim);
@@ -3984,37 +4002,42 @@ where
     }
 }
 
+pub(crate) type HostStore<CpuImpl, Net, StorageImpl, VsockImpl> =
+    Store<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>;
+
 /// A component store on `engine`, with the interrupt route the
 /// end of a time slice, a kill and the drive of its calls go through.
-pub(crate) fn store_with_state<CpuImpl, Net, StorageImpl>(
+pub(crate) fn store_with_state<CpuImpl, Net, StorageImpl, VsockImpl>(
     engine: &crate::wasmtime_adapter::WasmtimeEngine,
-    state: StoreData<CpuImpl, Net, StorageImpl>,
+    state: StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
 ) -> (
-    Store<StoreData<CpuImpl, Net, StorageImpl>>,
+    HostStore<CpuImpl, Net, StorageImpl, VsockImpl>,
     crate::wasmtime_adapter::preemption::StoreInterrupts<CpuImpl>,
 )
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     store_with_signal_state(engine, state, None)
 }
 
 /// A component store on `engine` that also answers to `signal_state` when
 /// launched as a child program.
-pub(crate) fn store_with_signal_state<CpuImpl, Net, StorageImpl>(
+pub(crate) fn store_with_signal_state<CpuImpl, Net, StorageImpl, VsockImpl>(
     engine: &crate::wasmtime_adapter::WasmtimeEngine,
-    mut state: StoreData<CpuImpl, Net, StorageImpl>,
+    mut state: StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
     signal_state: Option<WasixSignalState>,
 ) -> (
-    Store<StoreData<CpuImpl, Net, StorageImpl>>,
+    HostStore<CpuImpl, Net, StorageImpl, VsockImpl>,
     crate::wasmtime_adapter::preemption::StoreInterrupts<CpuImpl>,
 )
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     state.configure_resource_table();
     let instance = state.instance().id();
@@ -4056,24 +4079,27 @@ where
     (store, interrupts)
 }
 
-struct ComponentHostProfile<CpuImpl, Net, StorageImpl>
+struct ComponentHostProfile<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    runtime_state: HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    runtime_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     cpu: CpuImpl,
     started_ticks: u64,
     counters: helios_hal::cpu::HardwarePerfCounters,
     started_heap: HeapStats,
 }
 
-impl<CpuImpl, Net, StorageImpl> ComponentHostProfile<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl>
+    ComponentHostProfile<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn restarted(&self) -> Self {
         Self {
@@ -4086,13 +4112,14 @@ where
     }
 }
 
-fn component_host_profile<CpuImpl, Net, StorageImpl>(
-    store: &StoreData<CpuImpl, Net, StorageImpl>,
-) -> Option<ComponentHostProfile<CpuImpl, Net, StorageImpl>>
+fn component_host_profile<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
+) -> Option<ComponentHostProfile<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     store
         .runtime_state
@@ -4106,13 +4133,14 @@ where
         })
 }
 
-fn record_component_host_kernel_profile<CpuImpl, Net, StorageImpl>(
-    profile: Option<ComponentHostProfile<CpuImpl, Net, StorageImpl>>,
+fn record_component_host_kernel_profile<CpuImpl, Net, StorageImpl, VsockImpl>(
+    profile: Option<ComponentHostProfile<CpuImpl, Net, StorageImpl, VsockImpl>>,
     phase: &'static str,
 ) where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if let Some(profile) = profile {
         profile.runtime_state.record_profile_stack_parts(
@@ -4128,8 +4156,8 @@ fn record_component_host_kernel_profile<CpuImpl, Net, StorageImpl>(
     }
 }
 
-fn record_component_host_kernel_profile_events_bytes<CpuImpl, Net, StorageImpl>(
-    profile: Option<ComponentHostProfile<CpuImpl, Net, StorageImpl>>,
+fn record_component_host_kernel_profile_events_bytes<CpuImpl, Net, StorageImpl, VsockImpl>(
+    profile: Option<ComponentHostProfile<CpuImpl, Net, StorageImpl, VsockImpl>>,
     phase: &'static str,
     events: u64,
     bytes: u64,
@@ -4137,6 +4165,7 @@ fn record_component_host_kernel_profile_events_bytes<CpuImpl, Net, StorageImpl>(
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if let Some(profile) = profile {
         let ended_ticks = profile.cpu.now().ticks();
@@ -4197,8 +4226,8 @@ fn record_component_host_kernel_profile_events_bytes<CpuImpl, Net, StorageImpl>(
     }
 }
 
-fn record_component_host_heap_delta<CpuImpl, Net, StorageImpl>(
-    runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl>,
+fn record_component_host_heap_delta<CpuImpl, Net, StorageImpl, VsockImpl>(
+    runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     phase: &'static str,
     kind: &'static str,
     events: u64,
@@ -4207,6 +4236,7 @@ fn record_component_host_heap_delta<CpuImpl, Net, StorageImpl>(
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if events == 0 && bytes == 0 {
         return;
@@ -4234,19 +4264,20 @@ fn component_host_usize_to_u64(value: usize, label: &'static str) -> u64 {
     u64::try_from(value).unwrap_or_else(|_| panic!("{label} does not fit into u64"))
 }
 
-pub(crate) fn add_program_world_to_linker<CpuImpl, Net, StorageImpl>(
-    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl>>,
+pub(crate) fn add_program_world_to_linker<CpuImpl, Net, StorageImpl, VsockImpl>(
+    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> wasmtime::Result<()>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     add_programs_to_program_linker(linker)?;
     mounts::add_mounts_to_program_linker(linker)?;
     service::add_btrfs_to_linker(linker)?;
     add_net_to_program_linker(linker)?;
-    vsock::add_vsock_to_linker::<vsock::ProgramVsock, _, _, _>(linker)?;
+    vsock::add_vsock_to_linker::<vsock::ProgramVsock, _, _, _, _>(linker)?;
     device::add_device_to_linker(linker)?;
     service::add_display_to_linker(linker)?;
     service::add_input_to_linker(linker)?;
@@ -4261,28 +4292,30 @@ where
     Ok(())
 }
 
-pub(crate) fn add_serial_to_linker<CpuImpl, Net, StorageImpl>(
-    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl>>,
+pub(crate) fn add_serial_to_linker<CpuImpl, Net, StorageImpl, VsockImpl>(
+    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> wasmtime::Result<()>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    program_wit::serial::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>(
-        linker,
-        |state| state,
-    )?;
+    program_wit::serial::add_to_linker::<
+        _,
+        HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
+    >(linker, |state| state)?;
     Ok(())
 }
 
-pub(crate) fn add_sync_to_linker<CpuImpl, Net, StorageImpl>(
-    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl>>,
+pub(crate) fn add_sync_to_linker<CpuImpl, Net, StorageImpl, VsockImpl>(
+    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> wasmtime::Result<()>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let mut instance = linker.instance(SYNC_INSTANCE)?;
     instance.resource(
@@ -4332,7 +4365,8 @@ where
     )?;
     instance.func_wrap(
         "[constructor]raw-mutex",
-        |mut caller: StoreContextMut<'_, StoreData<CpuImpl, Net, StorageImpl>>, (): ()| {
+        |mut caller: StoreContextMut<'_, StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
+         (): ()| {
             let resource = caller.data_mut().table.push(SbiRawMutex {
                 resource: RawMutexResource {
                     inner: Arc::new(RawMutex::new()),
@@ -4343,7 +4377,7 @@ where
     )?;
     instance.func_wrap_concurrent(
         "[method]raw-mutex.lock",
-        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl>>,
+        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (resource,): (Resource<SbiRawMutex>,)| {
             Box::pin(async move {
                 let mutex = accessor.with(|mut access| {
@@ -4363,7 +4397,8 @@ where
     )?;
     instance.func_wrap(
         "[constructor]raw-rw-lock",
-        |mut caller: StoreContextMut<'_, StoreData<CpuImpl, Net, StorageImpl>>, (): ()| {
+        |mut caller: StoreContextMut<'_, StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
+         (): ()| {
             let resource = caller.data_mut().table.push(SbiRawRwLock {
                 resource: RawRwLockResource {
                     inner: Arc::new(RawRwLock::new()),
@@ -4374,7 +4409,7 @@ where
     )?;
     instance.func_wrap_concurrent(
         "[method]raw-rw-lock.read",
-        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl>>,
+        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (resource,): (Resource<SbiRawRwLock>,)| {
             Box::pin(async move {
                 let rwlock = accessor.with(|mut access| {
@@ -4394,7 +4429,7 @@ where
     )?;
     instance.func_wrap_concurrent(
         "[method]raw-rw-lock.write",
-        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl>>,
+        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (resource,): (Resource<SbiRawRwLock>,)| {
             Box::pin(async move {
                 let rwlock = accessor.with(|mut access| {
@@ -4415,18 +4450,19 @@ where
     timeline::add_to_linker(&mut instance)
 }
 
-fn add_programs_to_program_linker<CpuImpl, Net, StorageImpl>(
-    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl>>,
+fn add_programs_to_program_linker<CpuImpl, Net, StorageImpl, VsockImpl>(
+    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> wasmtime::Result<()>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    program_wit::programs::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>(
-        linker,
-        |state| state,
-    )?;
+    program_wit::programs::add_to_linker::<
+        _,
+        HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
+    >(linker, |state| state)?;
     Ok(())
 }
 
@@ -4472,13 +4508,14 @@ fn udp_bind_network_rights(local_port: u16) -> NetworkAuthorityRights {
     NetworkAuthorityRights::UDP.bind_rights(local_port)
 }
 
-fn add_net_to_program_linker<CpuImpl, Net, StorageImpl>(
-    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl>>,
+fn add_net_to_program_linker<CpuImpl, Net, StorageImpl, VsockImpl>(
+    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> wasmtime::Result<()>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let mut instance = linker.instance(NET_INSTANCE)?;
     instance.resource(
@@ -4512,7 +4549,7 @@ where
     )?;
     instance.func_wrap_concurrent(
         "ping",
-        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl>>,
+        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (host, timeout): (String, u64)| {
             Box::pin(async move {
                 let has_authority = accessor.with(|mut access| {
@@ -4550,7 +4587,7 @@ where
     )?;
     instance.func_wrap_concurrent(
         "tcp-connect",
-        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl>>,
+        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (host, port, timeout): (String, u16, u64)| {
             Box::pin(async move {
                 let has_authority = accessor.with(|mut access| {
@@ -4599,7 +4636,8 @@ where
     )?;
     instance.func_wrap_concurrent(
         "udp-bind",
-        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl>>, (local_port,): (u16,)| {
+        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
+         (local_port,): (u16,)| {
             Box::pin(async move {
                 let required = udp_bind_network_rights(local_port);
                 let has_authority = accessor.with(|mut access| {
@@ -4647,7 +4685,7 @@ where
     )?;
     instance.func_wrap_concurrent(
         "resolve-https",
-        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl>>,
+        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (host, port, timeout): (String, u16, u64)| {
             Box::pin(async move {
                 let (has_authority, service) = accessor.with(|mut access| {
@@ -4668,7 +4706,7 @@ where
     )?;
     instance.func_wrap_concurrent(
         "[method]tcp-stream.read",
-        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl>>,
+        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (resource, max_bytes, timeout): (Resource<crate::ComponentTcpStreamHandle>, u32, u64)| {
             Box::pin(async move {
                 let (service, raw, profile) = accessor.with(|mut access| {
@@ -4722,7 +4760,7 @@ where
     )?;
     instance.func_wrap_concurrent(
         "[method]tcp-stream.write",
-        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl>>,
+        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (resource, bytes, timeout): (
             Resource<crate::ComponentTcpStreamHandle>,
             WasmList<u8>,
@@ -4766,7 +4804,7 @@ where
     )?;
     instance.func_wrap_concurrent_immediate(
         "[method]tcp-stream.close",
-        |mut caller: Access<'_, StoreData<CpuImpl, Net, StorageImpl>>,
+        |mut caller: Access<'_, StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (resource,): (Resource<crate::ComponentTcpStreamHandle>,)| {
             let socket = caller.data_mut().table.get_mut(&resource)?;
             socket.close();
@@ -4776,7 +4814,7 @@ where
     )?;
     instance.func_wrap_concurrent(
         "tcp-listen",
-        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl>>,
+        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (local_address, local_port, backlog): (program_wit::net::IpAddress, u16, u16)| {
             Box::pin(async move {
                 let required = tcp_bind_network_rights(local_port);
@@ -4830,7 +4868,7 @@ where
     )?;
     instance.func_wrap(
         "[method]tcp-listener.local-address",
-        |caller: wasmtime::StoreContextMut<'_, StoreData<CpuImpl, Net, StorageImpl>>,
+        |caller: wasmtime::StoreContextMut<'_, StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (resource,): (Resource<crate::ComponentTcpListener>,)| {
             let listener = caller.data().table.get(&resource)?;
             Ok(((
@@ -4841,7 +4879,7 @@ where
     )?;
     instance.func_wrap_concurrent(
         "[method]tcp-listener.wait-readable",
-        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl>>,
+        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (resource, timeout): (Resource<crate::ComponentTcpListener>, u64)| {
             Box::pin(async move {
                 let (service, raw) = accessor.with(|mut access| {
@@ -4869,7 +4907,7 @@ where
     )?;
     instance.func_wrap_concurrent(
         "[method]tcp-listener.accept",
-        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl>>,
+        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (resource, timeout): (Resource<crate::ComponentTcpListener>, u64)| {
             Box::pin(async move {
                 let (service, raw) = accessor.with(|mut access| {
@@ -4907,7 +4945,7 @@ where
     )?;
     instance.func_wrap_concurrent_immediate(
         "[method]tcp-listener.close",
-        |mut caller: Access<'_, StoreData<CpuImpl, Net, StorageImpl>>,
+        |mut caller: Access<'_, StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (resource,): (Resource<crate::ComponentTcpListener>,)| {
             let listener = caller.data_mut().table.get_mut(&resource)?;
             listener.close();
@@ -4917,7 +4955,7 @@ where
     )?;
     instance.func_wrap_concurrent(
         "[method]udp-socket.receive",
-        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl>>,
+        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (resource, max_bytes, timeout): (Resource<SbiUdpSocket<Net>>, u32, u64)| {
             Box::pin(async move {
                 let socket = accessor.with(|mut access| {
@@ -4942,7 +4980,7 @@ where
     )?;
     instance.func_wrap_concurrent(
         "[method]udp-socket.send",
-        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl>>,
+        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (resource, host, port, bytes, timeout): (
             Resource<SbiUdpSocket<Net>>,
             String,
@@ -4972,7 +5010,7 @@ where
     )?;
     instance.func_wrap_concurrent_immediate(
         "[method]udp-socket.close",
-        |mut caller: Access<'_, StoreData<CpuImpl, Net, StorageImpl>>,
+        |mut caller: Access<'_, StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (resource,): (Resource<SbiUdpSocket<Net>>,)| {
             let socket = caller.data_mut().table.get_mut(&resource)?;
             socket.resource.backend.close();
@@ -4986,13 +5024,14 @@ where
 ///
 /// The listing, a row and the value cross as the views in `settings`, which
 /// name the interface's records by their component model shape.
-fn add_settings_to_linker<CpuImpl, Net, StorageImpl>(
-    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl>>,
+fn add_settings_to_linker<CpuImpl, Net, StorageImpl, VsockImpl>(
+    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> wasmtime::Result<()>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     use settings::{SettingView, ValueView, WriteErrorView};
     use wasmtime::AsContext;
@@ -5038,13 +5077,14 @@ macro_rules! impl_profiling_bindings {
         mod $module {
             use super::*;
 
-            pub(super) fn add_to_linker<CpuImpl, Net, StorageImpl>(
-                linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl>>,
+            pub(super) fn add_to_linker<CpuImpl, Net, StorageImpl, VsockImpl>(
+                linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
             ) -> wasmtime::Result<()>
             where
                 CpuImpl: Cpu + Clone,
                 Net: ComponentHostNetwork,
                 StorageImpl: crate::Storage,
+                VsockImpl: crate::ComponentVsockService,
             {
                 let mut instance = linker.instance(PROFILING_INSTANCE)?;
                 instance.resource(
@@ -5278,13 +5318,14 @@ fn read_raw_profile(offset: u64, length: u32) -> Result<Vec<u8>, crate::LlvmProf
     Ok(bytes)
 }
 
-fn add_tracing_to_program_linker<CpuImpl, Net, StorageImpl>(
-    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl>>,
+fn add_tracing_to_program_linker<CpuImpl, Net, StorageImpl, VsockImpl>(
+    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> wasmtime::Result<()>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let mut instance = linker.instance(TRACING_INSTANCE)?;
     instance.func_wrap_data_memory(
@@ -5617,20 +5658,23 @@ struct SerialPermissionDenied {
     operation: &'static str,
 }
 
-impl<CpuImpl, Net, StorageImpl> program_wit::serial::Host for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> program_wit::serial::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
 }
 
-impl<CpuImpl, Net, StorageImpl, U> program_wit::serial::HostWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> program_wit::serial::HostWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn debug_port(
         mut access: Access<'_, U, Self>,
@@ -5660,21 +5704,23 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> program_wit::serial::HostSerialPort
-    for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> program_wit::serial::HostSerialPort
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
 }
 
-impl<CpuImpl, Net, StorageImpl, U> program_wit::serial::HostSerialPortWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> program_wit::serial::HostSerialPortWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn rights(
         mut access: Access<'_, U, Self>,
@@ -5771,29 +5817,33 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> program_wit::sync::Host for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> program_wit::sync::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
 }
 
-impl<CpuImpl, Net, StorageImpl> program_wit::sync::HostRawMutex
-    for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> program_wit::sync::HostRawMutex
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
 }
 
-impl<CpuImpl, Net, StorageImpl, U> program_wit::sync::HostRawMutexWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> program_wit::sync::HostRawMutexWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn new(mut access: Access<'_, U, Self>) -> wasmtime::Result<Resource<SbiRawMutex>> {
         let pushed = access.get().table.push(SbiRawMutex {
@@ -5828,21 +5878,23 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> program_wit::sync::HostRawMutexGuard
-    for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> program_wit::sync::HostRawMutexGuard
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
 }
 
-impl<CpuImpl, Net, StorageImpl, U> program_wit::sync::HostRawMutexGuardWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> program_wit::sync::HostRawMutexGuardWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn drop(
         mut access: Access<'_, U, Self>,
@@ -5853,21 +5905,23 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> program_wit::sync::HostRawRwLock
-    for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> program_wit::sync::HostRawRwLock
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
 }
 
-impl<CpuImpl, Net, StorageImpl, U> program_wit::sync::HostRawRwLockWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> program_wit::sync::HostRawRwLockWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn new(mut access: Access<'_, U, Self>) -> wasmtime::Result<Resource<SbiRawRwLock>> {
         let pushed = access.get().table.push(SbiRawRwLock {
@@ -5917,21 +5971,23 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> program_wit::sync::HostRawRwLockReadGuard
-    for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> program_wit::sync::HostRawRwLockReadGuard
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
 }
 
-impl<CpuImpl, Net, StorageImpl, U> program_wit::sync::HostRawRwLockReadGuardWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> program_wit::sync::HostRawRwLockReadGuardWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn drop(
         mut access: Access<'_, U, Self>,
@@ -5942,21 +5998,23 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> program_wit::sync::HostRawRwLockWriteGuard
-    for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> program_wit::sync::HostRawRwLockWriteGuard
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
 }
 
-impl<CpuImpl, Net, StorageImpl, U> program_wit::sync::HostRawRwLockWriteGuardWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> program_wit::sync::HostRawRwLockWriteGuardWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn drop(
         mut access: Access<'_, U, Self>,
@@ -5993,13 +6051,15 @@ impl<Scope> ProgramTracingStreamProducer<Scope> {
     }
 }
 
-impl<Scope, CpuImpl, Net, StorageImpl> StreamProducer<StoreData<CpuImpl, Net, StorageImpl>>
+impl<Scope, CpuImpl, Net, StorageImpl, VsockImpl>
+    StreamProducer<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
     for ProgramTracingStreamProducer<Scope>
 where
     Scope: crate::ObservationScope + Send + Unpin + 'static,
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     type Item = program_wit::tracing::Event;
     type Buffer = Option<Self::Item>;
@@ -6007,7 +6067,7 @@ where
     fn poll_produce<'a>(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        store: StoreContextMut<'_, StoreData<CpuImpl, Net, StorageImpl>>,
+        store: StoreContextMut<'_, StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
         mut destination: Destination<'a, Self::Item, Self::Buffer>,
         finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {

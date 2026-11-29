@@ -34,29 +34,31 @@ use crate::{ComponentHostNetwork, Kernel};
 use super::HostRuntimeState;
 
 /// This processor's packet pump and the hand-off of its queue pair.
-pub(super) struct NetworkStep<CpuImpl, Net, StorageImpl>
+pub(super) struct NetworkStep<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     /// The running pump while the processor is online.
     pump: RefCell<Option<LocalJoinHandle<()>>>,
 }
 
-impl<CpuImpl, Net, StorageImpl> NetworkStep<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> NetworkStep<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     /// The processor's first bring-up: starts its pump. The routing
     /// table's boot layout already names the pair it drains, so nothing
     /// is handed over.
     pub(super) fn start<KernelCpu, WatchdogImpl, MeasuredBootImpl>(
         kernel: &Kernel<KernelCpu, WatchdogImpl, MeasuredBootImpl>,
-        debug_state: &HostRuntimeState<CpuImpl, Net, StorageImpl>,
+        debug_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     ) -> Self
     where
         KernelCpu: Cpu + Clone,
@@ -100,11 +102,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> ProcessorStep for NetworkStep<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> ProcessorStep
+    for NetworkStep<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     /// Takes up a pair when the device has one that is not live, then
     /// starts the pump that drains it.

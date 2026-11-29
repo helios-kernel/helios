@@ -504,11 +504,16 @@ impl SharedCwd {
 /// atomic `fdflags`, and shared `Socket` handles) are cloned out under the
 /// lock so concurrent I/O across threads shares offsets, status flags, and
 /// socket state without holding the table spin lock across `.await`.
-pub(super) struct SharedDescriptorTable<Net: ComponentHostNetwork> {
-    inner: Arc<Mutex<Preview1DescriptorTable<Net>>>,
+pub(super) struct SharedDescriptorTable<
+    Net: ComponentHostNetwork,
+    VsockImpl: crate::ComponentVsockService = crate::NoVsock,
+> {
+    inner: Arc<Mutex<Preview1DescriptorTable<Net, VsockImpl>>>,
 }
 
-impl<Net: ComponentHostNetwork> Clone for SharedDescriptorTable<Net> {
+impl<Net: ComponentHostNetwork, VsockImpl: crate::ComponentVsockService> Clone
+    for SharedDescriptorTable<Net, VsockImpl>
+{
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
@@ -516,49 +521,60 @@ impl<Net: ComponentHostNetwork> Clone for SharedDescriptorTable<Net> {
     }
 }
 
-impl<Net: ComponentHostNetwork> SharedDescriptorTable<Net> {
-    pub(super) fn new(table: Preview1DescriptorTable<Net>) -> Self {
+impl<Net: ComponentHostNetwork, VsockImpl: crate::ComponentVsockService>
+    SharedDescriptorTable<Net, VsockImpl>
+{
+    pub(super) fn new(table: Preview1DescriptorTable<Net, VsockImpl>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(table)),
         }
     }
 
-    pub(super) fn with<R>(&self, f: impl FnOnce(&Preview1DescriptorTable<Net>) -> R) -> R {
+    pub(super) fn with<R>(
+        &self,
+        f: impl FnOnce(&Preview1DescriptorTable<Net, VsockImpl>) -> R,
+    ) -> R {
         f(&self.inner.lock())
     }
 
-    pub(super) fn with_mut<R>(&self, f: impl FnOnce(&mut Preview1DescriptorTable<Net>) -> R) -> R {
+    pub(super) fn with_mut<R>(
+        &self,
+        f: impl FnOnce(&mut Preview1DescriptorTable<Net, VsockImpl>) -> R,
+    ) -> R {
         f(&mut self.inner.lock())
     }
 
     /// Clones a descriptor handle out of slot `fd` and drops the table lock
     /// immediately so callers can await I/O on the handle without holding the
     /// spin lock.
-    pub(super) fn get_cloned(&self, fd: i32) -> Option<Preview1Descriptor<Net>> {
+    pub(super) fn get_cloned(&self, fd: i32) -> Option<Preview1Descriptor<Net, VsockImpl>> {
         self.inner.lock().get(fd).cloned()
     }
 
     /// Point-in-time snapshot of the process's descriptor table (preserving
     /// open-file-description sharing on every slot) for `fork`, `proc_snapshot`,
     /// or `proc_spawn2` fd-op evaluation.
-    pub(super) fn snapshot(&self) -> Preview1DescriptorTable<Net> {
+    pub(super) fn snapshot(&self) -> Preview1DescriptorTable<Net, VsockImpl> {
         self.inner.lock().clone()
     }
 
     /// Snapshot with `close_on_exec` slots cleared for `proc_exec*` from any
     /// thread of the process.
-    pub(super) fn clone_for_exec(&self) -> Preview1DescriptorTable<Net> {
+    pub(super) fn clone_for_exec(&self) -> Preview1DescriptorTable<Net, VsockImpl> {
         self.inner.lock().clone_for_exec()
     }
 
-    pub(super) fn insert(&self, descriptor: Preview1Descriptor<Net>) -> Result<u32, i32> {
+    pub(super) fn insert(
+        &self,
+        descriptor: Preview1Descriptor<Net, VsockImpl>,
+    ) -> Result<u32, i32> {
         self.inner.lock().insert(descriptor)
     }
 
     #[cfg(test)]
     pub(super) fn insert_with_close_on_exec(
         &self,
-        descriptor: Preview1Descriptor<Net>,
+        descriptor: Preview1Descriptor<Net, VsockImpl>,
         close_on_exec: bool,
     ) -> Result<u32, i32> {
         self.inner
@@ -568,7 +584,7 @@ impl<Net: ComponentHostNetwork> SharedDescriptorTable<Net> {
 
     pub(super) fn insert_with_fdflags(
         &self,
-        descriptor: Preview1Descriptor<Net>,
+        descriptor: Preview1Descriptor<Net, VsockImpl>,
         close_on_exec: bool,
         fdflags: u16,
     ) -> Result<u32, i32> {
@@ -620,17 +636,24 @@ impl<Net: ComponentHostNetwork> SharedDescriptorTable<Net> {
 }
 
 #[derive(Clone)]
-pub(super) struct Preview1DescriptorTable<Net: ComponentHostNetwork> {
-    slots: helios_unix::DescriptorSlots<Preview1DescriptorEntry<Net>>,
+pub(super) struct Preview1DescriptorTable<
+    Net: ComponentHostNetwork,
+    VsockImpl: crate::ComponentVsockService = crate::NoVsock,
+> {
+    slots: helios_unix::DescriptorSlots<Preview1DescriptorEntry<Net, VsockImpl>>,
 }
 
-impl<Net: ComponentHostNetwork> core::ops::Deref for Preview1DescriptorTable<Net> {
-    type Target = helios_unix::DescriptorSlots<Preview1DescriptorEntry<Net>>;
+impl<Net: ComponentHostNetwork, VsockImpl: crate::ComponentVsockService> core::ops::Deref
+    for Preview1DescriptorTable<Net, VsockImpl>
+{
+    type Target = helios_unix::DescriptorSlots<Preview1DescriptorEntry<Net, VsockImpl>>;
     fn deref(&self) -> &Self::Target {
         &self.slots
     }
 }
-impl<Net: ComponentHostNetwork> core::ops::DerefMut for Preview1DescriptorTable<Net> {
+impl<Net: ComponentHostNetwork, VsockImpl: crate::ComponentVsockService> core::ops::DerefMut
+    for Preview1DescriptorTable<Net, VsockImpl>
+{
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.slots
     }
@@ -639,7 +662,10 @@ impl<Net: ComponentHostNetwork> core::ops::DerefMut for Preview1DescriptorTable<
 /// Where a process's descriptor table comes from. Every place that builds
 /// a process names one, because the case decides which descriptor limit the
 /// process runs with.
-pub(super) enum DescriptorOrigin<Net: ComponentHostNetwork> {
+pub(super) enum DescriptorOrigin<
+    Net: ComponentHostNetwork,
+    VsockImpl: crate::ComponentVsockService = crate::NoVsock,
+> {
     /// A process that inherits nothing: its table holds the standard
     /// streams and the authority's directories, under the machine's
     /// current limit.
@@ -648,21 +674,24 @@ pub(super) enum DescriptorOrigin<Net: ComponentHostNetwork> {
     /// parent's descriptors. It is a new process, so it takes the machine's
     /// current limit, not its parent's; descriptors it inherits at or past
     /// that limit stay open.
-    NewProcess(Preview1DescriptorTable<Net>),
+    NewProcess(Preview1DescriptorTable<Net, VsockImpl>),
     /// The same process continuing in a new image, store or thread (exec,
     /// a new thread). It keeps the limit it has.
-    SameProcess(Preview1DescriptorTable<Net>),
+    SameProcess(Preview1DescriptorTable<Net, VsockImpl>),
 }
 
 /// The descriptor table a process starts with, under the limit its origin
 /// gives it. A spawn's descriptor actions read the setting once more,
 /// earlier, because they run on the child's table before it reaches here.
-pub(super) fn process_descriptors<Net: ComponentHostNetwork>(
-    origin: DescriptorOrigin<Net>,
+pub(super) fn process_descriptors<
+    Net: ComponentHostNetwork,
+    VsockImpl: crate::ComponentVsockService,
+>(
+    origin: DescriptorOrigin<Net, VsockImpl>,
     authority: &ProcessAuthority,
     settings: &Settings,
-    inherited_sockets: Vec<UnixSocket<Net>>,
-) -> Preview1DescriptorTable<Net> {
+    inherited_sockets: Vec<UnixSocket<Net, VsockImpl>>,
+) -> Preview1DescriptorTable<Net, VsockImpl> {
     match origin {
         DescriptorOrigin::Fresh => Preview1DescriptorTable::from_authority_with_sockets(
             authority,
@@ -681,9 +710,12 @@ pub(super) fn process_descriptors<Net: ComponentHostNetwork>(
     }
 }
 
-pub(super) fn install_preview1_inherited_sockets<Net: ComponentHostNetwork>(
-    table: &mut Preview1DescriptorTable<Net>,
-    sockets: Vec<UnixSocket<Net>>,
+pub(super) fn install_preview1_inherited_sockets<
+    Net: ComponentHostNetwork,
+    VsockImpl: crate::ComponentVsockService,
+>(
+    table: &mut Preview1DescriptorTable<Net, VsockImpl>,
+    sockets: Vec<UnixSocket<Net, VsockImpl>>,
 ) {
     if sockets.is_empty() {
         return;
@@ -715,20 +747,31 @@ fn descriptor_errno(error: helios_unix::DescriptorTableError) -> i32 {
         helios_unix::DescriptorTableError::RightsWidening => p1::errno::NOTCAPABLE,
     }
 }
-pub(super) type Preview1DescriptorEntry<Net> =
-    helios_unix::FileDescriptorEntry<FsDescriptor, crate::UnixNetwork<Net>, EpollUserData>;
-pub(super) type Preview1Descriptor<Net> =
-    helios_unix::FileDescriptor<FsDescriptor, crate::UnixNetwork<Net>, EpollUserData>;
+pub(super) type Preview1DescriptorEntry<Net, VsockImpl = crate::NoVsock> =
+    helios_unix::FileDescriptorEntry<
+        FsDescriptor,
+        crate::UnixNetwork<Net, VsockImpl>,
+        EpollUserData,
+    >;
+pub(super) type Preview1Descriptor<Net, VsockImpl = crate::NoVsock> =
+    helios_unix::FileDescriptor<FsDescriptor, crate::UnixNetwork<Net, VsockImpl>, EpollUserData>;
 
 /// The shared UNIX socket objects on the machine's network, as every
 /// descriptor table in this host (WASIX's and the Linux host's) holds them.
-pub(super) type UnixSocket<Net> = helios_unix::Socket<crate::UnixNetwork<Net>>;
-pub(super) type UnixTcpSocket<Net> = helios_unix::TcpSocket<crate::UnixNetwork<Net>>;
-pub(super) type UnixUdpSocket<Net> = helios_unix::UdpSocket<crate::UnixNetwork<Net>>;
-pub(super) type UnixSocketHandle<Net> = helios_unix::SocketHandle<crate::UnixNetwork<Net>>;
+pub(super) type UnixSocket<Net, VsockImpl = crate::NoVsock> =
+    helios_unix::Socket<crate::UnixNetwork<Net, VsockImpl>>;
+pub(super) type UnixTcpSocket<Net, VsockImpl = crate::NoVsock> =
+    helios_unix::TcpSocket<crate::UnixNetwork<Net, VsockImpl>>;
+pub(super) type UnixUdpSocket<Net, VsockImpl = crate::NoVsock> =
+    helios_unix::UdpSocket<crate::UnixNetwork<Net, VsockImpl>>;
+pub(super) type UnixSocketHandle<Net, VsockImpl = crate::NoVsock> =
+    helios_unix::SocketHandle<crate::UnixNetwork<Net, VsockImpl>>;
 /// The options a new socket on the machine's network starts with.
-pub(super) const fn unix_socket_options<Net: ComponentHostNetwork>() -> SocketOptions {
-    SocketOptions::for_network::<crate::UnixNetwork<Net>>()
+pub(super) const fn unix_socket_options<
+    Net: ComponentHostNetwork,
+    VsockImpl: crate::ComponentVsockService,
+>() -> SocketOptions {
+    SocketOptions::for_network::<crate::UnixNetwork<Net, VsockImpl>>()
 }
 #[cfg(feature = "linux")]
 pub(super) use helios_unix::OwnedVsockStream;
@@ -907,8 +950,8 @@ where
 /// Descriptors backed by a kernel channel register a real waiter, and
 /// serial-backed stdin parks on the console's receive signal. Network
 /// sockets have no wakeup source, so they only set the re-probe flag.
-pub(super) fn p1_add_wait_target<CpuImpl, Net, StorageImpl>(
-    store: &Preview1ProgramStore<CpuImpl, Net, StorageImpl>,
+pub(super) fn p1_add_wait_target<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>,
     fd: i32,
     event_type: u8,
     wait: &mut P1WaitSet,
@@ -916,6 +959,7 @@ pub(super) fn p1_add_wait_target<CpuImpl, Net, StorageImpl>(
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     store
         .descriptors
@@ -994,8 +1038,8 @@ pub(super) fn p1_add_wait_target<CpuImpl, Net, StorageImpl>(
 
 /// Resolve a descriptor's readiness, consulting the network service when the
 /// descriptor is a socket and the console when it is serial-backed stdin.
-pub(super) async fn p1_descriptor_readiness<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_descriptor_readiness<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     event_type: u8,
 ) -> Result<P1Readiness, i32>
@@ -1003,6 +1047,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if event_type == P1_EVENTTYPE_FD_READ
         && caller.data().descriptors.with(|descriptors| {
@@ -1020,7 +1065,7 @@ where
         P1Probe::Network(probe) => probe,
     };
     let readiness = match probe {
-        UnixSocketHandle::<Net>::TcpStream(stream) => {
+        UnixSocketHandle::<Net, VsockImpl>::TcpStream(stream) => {
             let Some(service) = caller.data().runtime_state.network_service() else {
                 return Err(p1::errno::NETDOWN);
             };
@@ -1029,7 +1074,7 @@ where
                 .await
                 .map_err(p1_errno_from_tcp_error)?
         }
-        UnixSocketHandle::<Net>::TcpListener(listener) => {
+        UnixSocketHandle::<Net, VsockImpl>::TcpListener(listener) => {
             let Some(service) = caller.data().runtime_state.network_service() else {
                 return Err(p1::errno::NETDOWN);
             };
@@ -1038,7 +1083,7 @@ where
                 .await
                 .map_err(p1_errno_from_tcp_error)?
         }
-        UnixSocketHandle::<Net>::UdpSocket(socket) => {
+        UnixSocketHandle::<Net, VsockImpl>::UdpSocket(socket) => {
             let Some(service) = caller.data().runtime_state.network_service() else {
                 return Err(p1::errno::NETDOWN);
             };
@@ -1047,7 +1092,7 @@ where
                 .await
                 .map_err(p1_errno_from_udp_error)?
         }
-        UnixSocketHandle::<Net>::PacketSocket(socket) => {
+        UnixSocketHandle::<Net, VsockImpl>::PacketSocket(socket) => {
             let Some(service) = caller.data().runtime_state.network_service() else {
                 return Err(p1::errno::NETDOWN);
             };
@@ -1056,7 +1101,7 @@ where
                 .await
                 .map_err(p1_errno_from_udp_error)?
         }
-        UnixSocketHandle::<Net>::IcmpSocket(socket) => {
+        UnixSocketHandle::<Net, VsockImpl>::IcmpSocket(socket) => {
             let Some(service) = caller.data().runtime_state.network_service() else {
                 return Err(p1::errno::NETDOWN);
             };
@@ -1065,7 +1110,7 @@ where
                 .await
                 .map_err(p1_errno_from_udp_error)?
         }
-        UnixSocketHandle::<Net>::VsockListener(listener) => {
+        UnixSocketHandle::<Net, VsockImpl>::VsockListener(listener) => {
             let Some(vsock) = caller.data().runtime_state.vsock_service() else {
                 return Err(p1::errno::NETDOWN);
             };
@@ -1078,7 +1123,7 @@ where
                 hangup: false,
             }
         }
-        UnixSocketHandle::<Net>::VsockStream(stream) => {
+        UnixSocketHandle::<Net, VsockImpl>::VsockStream(stream) => {
             let Some(vsock) = caller.data().runtime_state.vsock_service() else {
                 return Err(p1::errno::NETDOWN);
             };
@@ -1508,11 +1553,13 @@ pub(super) fn guest_path_suffix<'a>(path: &'a str, preopen: &str) -> &'a str {
     }
 }
 
-impl<Net: ComponentHostNetwork> Preview1DescriptorTable<Net> {
+impl<Net: ComponentHostNetwork, VsockImpl: crate::ComponentVsockService>
+    Preview1DescriptorTable<Net, VsockImpl>
+{
     pub(super) fn from_authority_with_sockets(
         authority: &ProcessAuthority,
         limit: DescriptorLimit,
-        inherited_sockets: Vec<UnixSocket<Net>>,
+        inherited_sockets: Vec<UnixSocket<Net, VsockImpl>>,
     ) -> Self {
         let preopens = authority.directory_preopens();
         let mut entries = Vec::with_capacity(3 + inherited_sockets.len() + preopens.len());
@@ -1559,7 +1606,7 @@ impl<Net: ComponentHostNetwork> Preview1DescriptorTable<Net> {
 
     /// A table of `entries` whose numbers are admitted below `limit`.
     pub(super) fn from_entries_with_limit(
-        entries: Vec<Option<Preview1DescriptorEntry<Net>>>,
+        entries: Vec<Option<Preview1DescriptorEntry<Net, VsockImpl>>>,
         limit: DescriptorLimit,
     ) -> Self {
         let mut slots = helios_unix::DescriptorSlots::from_entries(entries);
@@ -1570,7 +1617,9 @@ impl<Net: ComponentHostNetwork> Preview1DescriptorTable<Net> {
     /// A fixture table of `entries` under the default limit. Production
     /// tables take their limit from the machine's setting.
     #[cfg(test)]
-    pub(super) fn from_entries(entries: Vec<Option<Preview1DescriptorEntry<Net>>>) -> Self {
+    pub(super) fn from_entries(
+        entries: Vec<Option<Preview1DescriptorEntry<Net, VsockImpl>>>,
+    ) -> Self {
         Self::from_entries_with_limit(entries, DescriptorLimit::DEFAULT)
     }
 
@@ -1582,7 +1631,7 @@ impl<Net: ComponentHostNetwork> Preview1DescriptorTable<Net> {
         self
     }
 
-    pub(super) fn get(&self, fd: i32) -> Option<&Preview1Descriptor<Net>> {
+    pub(super) fn get(&self, fd: i32) -> Option<&Preview1Descriptor<Net, VsockImpl>> {
         usize::try_from(fd)
             .ok()
             .and_then(|index| self.slots.entries.get(index))
@@ -1590,7 +1639,7 @@ impl<Net: ComponentHostNetwork> Preview1DescriptorTable<Net> {
             .map(|entry| &entry.descriptor)
     }
 
-    pub(super) fn get_mut(&mut self, fd: i32) -> Option<&mut Preview1Descriptor<Net>> {
+    pub(super) fn get_mut(&mut self, fd: i32) -> Option<&mut Preview1Descriptor<Net, VsockImpl>> {
         usize::try_from(fd)
             .ok()
             .and_then(|index| self.slots.entries.get_mut(index))
@@ -1598,13 +1647,16 @@ impl<Net: ComponentHostNetwork> Preview1DescriptorTable<Net> {
             .map(|entry| &mut entry.descriptor)
     }
 
-    pub(super) fn insert(&mut self, descriptor: Preview1Descriptor<Net>) -> Result<u32, i32> {
+    pub(super) fn insert(
+        &mut self,
+        descriptor: Preview1Descriptor<Net, VsockImpl>,
+    ) -> Result<u32, i32> {
         self.insert_with_close_on_exec(descriptor, false)
     }
 
     pub(super) fn insert_with_close_on_exec(
         &mut self,
-        descriptor: Preview1Descriptor<Net>,
+        descriptor: Preview1Descriptor<Net, VsockImpl>,
         close_on_exec: bool,
     ) -> Result<u32, i32> {
         self.insert_entry(Preview1DescriptorEntry::new(descriptor, close_on_exec))
@@ -1612,7 +1664,7 @@ impl<Net: ComponentHostNetwork> Preview1DescriptorTable<Net> {
 
     pub(super) fn insert_with_fdflags(
         &mut self,
-        descriptor: Preview1Descriptor<Net>,
+        descriptor: Preview1Descriptor<Net, VsockImpl>,
         close_on_exec: bool,
         fdflags: u16,
     ) -> Result<u32, i32> {
@@ -1621,7 +1673,10 @@ impl<Net: ComponentHostNetwork> Preview1DescriptorTable<Net> {
         self.insert_entry(entry)
     }
 
-    pub(super) fn insert_entry(&mut self, entry: Preview1DescriptorEntry<Net>) -> Result<u32, i32> {
+    pub(super) fn insert_entry(
+        &mut self,
+        entry: Preview1DescriptorEntry<Net, VsockImpl>,
+    ) -> Result<u32, i32> {
         self.slots.insert_entry(entry).map_err(descriptor_errno)
     }
 
@@ -1649,18 +1704,21 @@ impl<Net: ComponentHostNetwork> Preview1DescriptorTable<Net> {
     pub(super) fn insert_entry_at(
         &mut self,
         fd: i32,
-        entry: Preview1DescriptorEntry<Net>,
+        entry: Preview1DescriptorEntry<Net, VsockImpl>,
     ) -> Result<u32, i32> {
         self.slots
             .insert_entry_at(fd, entry)
             .map_err(descriptor_errno)
     }
 
-    pub(super) fn get_entry(&self, fd: i32) -> Option<&Preview1DescriptorEntry<Net>> {
+    pub(super) fn get_entry(&self, fd: i32) -> Option<&Preview1DescriptorEntry<Net, VsockImpl>> {
         self.slots.get_entry(fd)
     }
 
-    pub(super) fn get_entry_mut(&mut self, fd: i32) -> Option<&mut Preview1DescriptorEntry<Net>> {
+    pub(super) fn get_entry_mut(
+        &mut self,
+        fd: i32,
+    ) -> Option<&mut Preview1DescriptorEntry<Net, VsockImpl>> {
         self.slots.get_entry_mut(fd)
     }
 
@@ -1704,7 +1762,9 @@ impl<Net: ComponentHostNetwork> Preview1DescriptorTable<Net> {
     /// The descriptor slots themselves, for a process of another ABI that
     /// takes this table over whole.
     #[cfg(feature = "linux")]
-    pub(super) fn into_slots(self) -> helios_unix::DescriptorSlots<Preview1DescriptorEntry<Net>> {
+    pub(super) fn into_slots(
+        self,
+    ) -> helios_unix::DescriptorSlots<Preview1DescriptorEntry<Net, VsockImpl>> {
         self.slots
     }
 
@@ -1712,7 +1772,7 @@ impl<Net: ComponentHostNetwork> Preview1DescriptorTable<Net> {
     /// slots when a Linux process executes a Wasm/WASIX image (`execve`).
     #[cfg(feature = "linux")]
     pub(super) fn from_slots(
-        slots: helios_unix::DescriptorSlots<Preview1DescriptorEntry<Net>>,
+        slots: helios_unix::DescriptorSlots<Preview1DescriptorEntry<Net, VsockImpl>>,
     ) -> Self {
         Self { slots }
     }
@@ -1740,7 +1800,7 @@ impl<Net: ComponentHostNetwork> Preview1DescriptorTable<Net> {
     pub(super) fn get_owned_entry(
         &mut self,
         fd: i32,
-    ) -> Result<(usize, Preview1DescriptorEntry<Net>), i32> {
+    ) -> Result<(usize, Preview1DescriptorEntry<Net, VsockImpl>), i32> {
         let index = usize::try_from(fd).map_err(|_| p1::errno::BADF)?;
         let entry = self
             .slots
@@ -1870,8 +1930,8 @@ impl<Net: ComponentHostNetwork> Preview1DescriptorTable<Net> {
 }
 
 /// What a descriptor that cannot be a component's standard stream holds.
-fn unbindable_stdio<Net: ComponentHostNetwork>(
-    descriptor: &Preview1Descriptor<Net>,
+fn unbindable_stdio<Net: ComponentHostNetwork, VsockImpl: crate::ComponentVsockService>(
+    descriptor: &Preview1Descriptor<Net, VsockImpl>,
 ) -> UnbindableStdio {
     match descriptor {
         Preview1Descriptor::Stdin { carry } if !carry.is_empty() => UnbindableStdio::ReadAhead,
@@ -1947,8 +2007,11 @@ pub(super) fn descriptor_flags_to_directory_authority(
     rights
 }
 
-pub(super) fn p1_descriptor_rights<Net: ComponentHostNetwork>(
-    descriptor: &Preview1Descriptor<Net>,
+pub(super) fn p1_descriptor_rights<
+    Net: ComponentHostNetwork,
+    VsockImpl: crate::ComponentVsockService,
+>(
+    descriptor: &Preview1Descriptor<Net, VsockImpl>,
 ) -> u64 {
     match descriptor {
         Preview1Descriptor::Stdin { .. } => P1_RIGHT_FD_READ | P1_RIGHT_POLL_FD_READWRITE,
@@ -2063,8 +2126,11 @@ pub(super) fn p1_null_device_identity() -> crate::ObjectIdentity {
 /// (`/dev/null`, standard streams, and pipes), so `fstat(0..=2)` in Preview 1
 /// runtimes (`wasi-libc` / CPython `init_sys_streams`) sees valid character
 /// descriptors rather than `EBADF`.
-pub(super) fn p1_synthetic_descriptor_stat<Net: ComponentHostNetwork>(
-    descriptor: &Preview1Descriptor<Net>,
+pub(super) fn p1_synthetic_descriptor_stat<
+    Net: ComponentHostNetwork,
+    VsockImpl: crate::ComponentVsockService,
+>(
+    descriptor: &Preview1Descriptor<Net, VsockImpl>,
 ) -> Option<(crate::ObjectIdentity, fs_types::DescriptorStat)> {
     let identity = match descriptor {
         Preview1Descriptor::NullDevice => p1_null_device_identity(),
@@ -2085,8 +2151,11 @@ pub(super) fn p1_synthetic_descriptor_stat<Net: ComponentHostNetwork>(
     Some((identity, p1_null_device_stat()))
 }
 
-pub(super) fn p1_directory_descriptor<Net: ComponentHostNetwork>(
-    descriptor: Option<&Preview1Descriptor<Net>>,
+pub(super) fn p1_directory_descriptor<
+    Net: ComponentHostNetwork,
+    VsockImpl: crate::ComponentVsockService,
+>(
+    descriptor: Option<&Preview1Descriptor<Net, VsockImpl>>,
 ) -> Option<&FsDescriptor> {
     p1_fs_descriptor(descriptor).filter(|descriptor| descriptor.kind == FsNodeKind::Directory)
 }
@@ -2134,18 +2203,24 @@ impl P1Readiness {
 /// their readiness has to be resolved through the async network service.
 /// Making that an explicit variant keeps a caller from silently reading a
 /// socket as "not ready" when it simply never asked the network.
-pub(super) enum P1Probe<Net: ComponentHostNetwork> {
+pub(super) enum P1Probe<
+    Net: ComponentHostNetwork,
+    VsockImpl: crate::ComponentVsockService = crate::NoVsock,
+> {
     Local(P1Readiness),
-    Network(UnixSocketHandle<Net>),
+    Network(UnixSocketHandle<Net, VsockImpl>),
 }
 
 /// Probe every descriptor whose readiness is answerable from local state.
 ///
 /// `event_type` is one of `P1_EVENTTYPE_FD_READ` / `P1_EVENTTYPE_FD_WRITE`.
-pub(super) fn p1_probe_descriptor<Net: ComponentHostNetwork>(
-    descriptor: Option<&Preview1Descriptor<Net>>,
+pub(super) fn p1_probe_descriptor<
+    Net: ComponentHostNetwork,
+    VsockImpl: crate::ComponentVsockService,
+>(
+    descriptor: Option<&Preview1Descriptor<Net, VsockImpl>>,
     event_type: u8,
-) -> Result<P1Probe<Net>, i32> {
+) -> Result<P1Probe<Net, VsockImpl>, i32> {
     let local = |readiness| Ok(P1Probe::Local(readiness));
     match (descriptor, event_type) {
         (Some(Preview1Descriptor::Stdin { carry }), P1_EVENTTYPE_FD_READ) => {

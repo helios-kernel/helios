@@ -36,10 +36,15 @@ mod debug_state {
     /// The network service this machine's virtio-net function backs.
     pub(crate) type NetworkService =
         helios_kernel::NetworkService<crate::X86Cpu, crate::net::VirtioNetworkDevice>;
+    /// The vsock service this machine's virtio-vsock function backs.
+    pub(crate) type VsockService = helios_kernel::VsockService<
+        crate::X86Cpu,
+        alloc::sync::Arc<crate::vsock::X86VirtioVsockDevice>,
+    >;
     pub(crate) type RuntimeState =
-        helios_kernel::HostRuntimeState<crate::X86Cpu, NetworkService, Storage>;
+        helios_kernel::HostRuntimeState<crate::X86Cpu, NetworkService, Storage, VsockService>;
     pub(crate) type ProgramService =
-        helios_kernel::UserProgramService<crate::X86Cpu, NetworkService, Storage>;
+        helios_kernel::UserProgramService<crate::X86Cpu, NetworkService, Storage, VsockService>;
 
     /// This machine's storage: the virtio-9p host share and the
     /// virtio-blk disks.

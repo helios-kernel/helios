@@ -117,23 +117,26 @@ impl ComponentRuntimeEngine for WasmtimeEngine {
 }
 
 /// A running Wasmtime component instance.
-pub struct WasmtimeExecutor<CpuImpl, Net, StorageImpl>
+pub struct WasmtimeExecutor<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    store: wasmtime::Store<StoreData<CpuImpl, Net, StorageImpl>>,
+    store: wasmtime::Store<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
     interrupts: StoreInterrupts<CpuImpl>,
     run_func: wasmtime::component::TypedFunc<(), (core::result::Result<(), ()>,)>,
     signal_state: Option<component_host::WasixSignalState>,
 }
 
-impl<CpuImpl, Net, StorageImpl> ComponentExecutor for WasmtimeExecutor<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> ComponentExecutor
+    for WasmtimeExecutor<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     type Error = wasmtime::Error;
 
@@ -168,14 +171,15 @@ where
 /// Runtime traps that correspond to `wasi:cli/exit` requests are treated as
 /// a clean exit with the code the guest supplied; signals, kills and other
 /// traps bubble up as `wasmtime::Error`.
-fn interpret_run_result<CpuImpl, Net, StorageImpl>(
+fn interpret_run_result<CpuImpl, Net, StorageImpl, VsockImpl>(
     raw: wasmtime::Result<wasmtime::Result<(Result<(), ()>,)>>,
-    store_data: &mut StoreData<CpuImpl, Net, StorageImpl>,
+    store_data: &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
 ) -> wasmtime::Result<(ComponentExitStatus, u32)>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     match raw {
         Ok(Ok((Ok(()),))) => Ok((ComponentExitStatus::Ok, 0)),
@@ -218,17 +222,21 @@ impl<P: Cpu + Clone> WasmtimeComponentRuntime<P> {
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, P>
-    ComponentRuntimeFactory<CpuImpl, HostRuntimeState<CpuImpl, Net, StorageImpl>, StorageImpl>
-    for WasmtimeComponentRuntime<P>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, P>
+    ComponentRuntimeFactory<
+        CpuImpl,
+        HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
+        StorageImpl,
+    > for WasmtimeComponentRuntime<P>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: Storage,
+    VsockImpl: crate::ComponentVsockService,
     P: Cpu + Clone,
 {
     type Engine = WasmtimeEngine;
-    type Executor = WasmtimeExecutor<CpuImpl, Net, StorageImpl>;
+    type Executor = WasmtimeExecutor<CpuImpl, Net, StorageImpl, VsockImpl>;
     type CreateEngineError = wasmtime::Error;
     type InstantiateError = wasmtime::Error;
 
@@ -250,7 +258,7 @@ where
         world: ComponentWorld,
         context: ComponentExecContext<
             CpuImpl,
-            HostRuntimeState<CpuImpl, Net, StorageImpl>,
+            HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
             StorageImpl,
         >,
     ) -> Result<Self::Executor, Self::InstantiateError> {
@@ -275,7 +283,7 @@ where
 
         let (mut store, interrupts) = store_with_state(
             engine,
-            StoreData::<CpuImpl, Net, StorageImpl>::new(
+            StoreData::<CpuImpl, Net, StorageImpl, VsockImpl>::new(
                 wasmtime::component::ResourceTable::new(),
                 context.cpu,
                 context.timer,

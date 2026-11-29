@@ -36,12 +36,14 @@ impl Setting for DescriptorLimitSetting {
 /// on. It names the service's handle types and forwards the close calls,
 /// and adds nothing of its own.
 #[derive(Clone)]
-pub(crate) struct UnixNetwork<Service> {
+pub(crate) struct UnixNetwork<Service, Vsock = crate::NoVsock> {
     service: Option<Service>,
-    vsock: Option<crate::ComponentHostVsockService>,
+    vsock: Option<Vsock>,
 }
 
-impl<Service: ComponentNetworkService> UnixNetwork<Service> {
+impl<Service: ComponentNetworkService, Vsock: crate::ComponentVsockService>
+    UnixNetwork<Service, Vsock>
+{
     pub(crate) const fn new(service: Service) -> Self {
         Self {
             service: Some(service),
@@ -49,15 +51,14 @@ impl<Service: ComponentNetworkService> UnixNetwork<Service> {
         }
     }
 
-    pub(crate) const fn with_vsock(
-        service: Option<Service>,
-        vsock: Option<crate::ComponentHostVsockService>,
-    ) -> Self {
+    pub(crate) const fn with_vsock(service: Option<Service>, vsock: Option<Vsock>) -> Self {
         Self { service, vsock }
     }
 }
 
-impl<Service: ComponentNetworkService> SocketNetwork for UnixNetwork<Service> {
+impl<Service: ComponentNetworkService, Vsock: crate::ComponentVsockService> SocketNetwork
+    for UnixNetwork<Service, Vsock>
+{
     type Address = NetworkIpAddress;
     type TcpStream = Service::TcpStream;
     type TcpListener = Service::TcpListener;

@@ -71,9 +71,7 @@ where
     let device = Arc::new(device);
     let service = helios_kernel::install_vsock_device(kernel, cpu, device.clone());
     let guest_cid = service.guest_cid();
-    debug_state.install_vsock_service(helios_kernel::ComponentHostVsockService::from_service(
-        service,
-    ));
+    debug_state.install_vsock_service(service);
     tracing::info!(
         guest_cid,
         "virtio vsock online transport=pci function={address} msix_vector={vector:#x}"

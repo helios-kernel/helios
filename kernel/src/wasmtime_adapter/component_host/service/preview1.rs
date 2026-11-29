@@ -1,15 +1,16 @@
 use super::*;
 
-pub(super) struct Preview1ProgramStore<CpuImpl, Net, StorageImpl>
+pub(super) struct Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl = crate::NoVsock>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     pub(super) cpu: CpuImpl,
     pub(super) timer: crate::Timer<CpuImpl>,
     pub(super) spawner: crate::InstanceSpawner<CpuImpl>,
-    pub(super) runtime_state: HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    pub(super) runtime_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     /// The interrupt routes of the engine this store runs on, which its
     /// threads' stores register with too.
     pub(super) interrupts: Arc<GuestInterrupts>,
@@ -17,7 +18,8 @@ where
     pub(super) identity: helios_unix::ProcessIdentity,
     pub(super) parent_instance_id: Option<crate::InstanceId>,
     pub(super) filesystem: Namespace<StorageImpl>,
-    pub(super) clock: crate::KernelClock<CpuImpl, HostRuntimeState<CpuImpl, Net, StorageImpl>>,
+    pub(super) clock:
+        crate::KernelClock<CpuImpl, HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>>,
     pub(super) wall_clock_cap: Option<crate::SetWallClockCap>,
     /// The process's working directory, shared by every store of the process.
     pub(super) cwd: SharedCwd,
@@ -57,30 +59,32 @@ where
     pub(super) signal_interval: Option<crate::JoinHandle<()>>,
     pub(super) signal_dispositions: Vec<WasixSignalDisposition>,
     /// The process's descriptor table, shared by every store of the process.
-    pub(super) descriptors: SharedDescriptorTable<Net>,
-    pub(super) asyncify: WasixAsyncifyState<Net>,
+    pub(super) descriptors: SharedDescriptorTable<Net, VsockImpl>,
+    pub(super) asyncify: WasixAsyncifyState<Net, VsockImpl>,
     /// The process's child table, shared by every store of the process.
     pub(super) children: WasixChildren,
     pub(super) thread_id: u32,
     /// The threads of this store's process, shared by every store of it.
-    pub(super) threads: WasixImageThreads<CpuImpl, Net, StorageImpl>,
+    pub(super) threads: WasixImageThreads<CpuImpl, Net, StorageImpl, VsockImpl>,
     pub(super) requested_exit: Option<u32>,
-    pub(super) exec_replacement: Option<WasixExecReplacement<CpuImpl, Net, StorageImpl>>,
+    pub(super) exec_replacement: Option<WasixExecReplacement<CpuImpl, Net, StorageImpl, VsockImpl>>,
     pub(super) default_linux_image: Option<crate::DefaultLinuxImage<StorageImpl>>,
 }
 
-impl<CpuImpl, Net, StorageImpl> Preview1ProgramStore<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl>
+    Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         cpu: CpuImpl,
         timer: crate::Timer<CpuImpl>,
         spawner: crate::InstanceSpawner<CpuImpl>,
-        runtime_state: HostRuntimeState<CpuImpl, Net, StorageImpl>,
+        runtime_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
         interrupts: Arc<GuestInterrupts>,
         instance: crate::RegisteredInstance,
         parent_instance_id: Option<crate::InstanceId>,
@@ -92,13 +96,13 @@ where
         write_serial: crate::DebugSerialWriter,
         imported_memory: Option<SharedMemory>,
         filesystem: Option<Namespace<StorageImpl>>,
-        descriptors: DescriptorOrigin<Net>,
+        descriptors: DescriptorOrigin<Net, VsockImpl>,
         signal_state: WasixSignalState,
         thread_signals: WasixSignalState,
         signal_dispositions: Vec<WasixSignalDisposition>,
         current_core_module: Option<Arc<WasmtimeCompiledCoreModule>>,
         wasix_abi: bool,
-        threads: WasixImageThreads<CpuImpl, Net, StorageImpl>,
+        threads: WasixImageThreads<CpuImpl, Net, StorageImpl, VsockImpl>,
     ) -> Self {
         let filesystem = filesystem.unwrap_or_else(|| runtime_state.root_namespace().descend());
         let identity = helios_unix::ProcessIdentity::new(
@@ -173,7 +177,7 @@ where
         self
     }
 
-    pub(super) fn with_inherited_sockets(self, sockets: Vec<UnixSocket<Net>>) -> Self {
+    pub(super) fn with_inherited_sockets(self, sockets: Vec<UnixSocket<Net, VsockImpl>>) -> Self {
         if !sockets.is_empty() {
             self.descriptors
                 .with_mut(|table| install_preview1_inherited_sockets(table, sockets));
@@ -421,14 +425,14 @@ where
 
     pub(super) fn request_exec_replacement(
         &mut self,
-        replacement: WasixExecReplacement<CpuImpl, Net, StorageImpl>,
+        replacement: WasixExecReplacement<CpuImpl, Net, StorageImpl, VsockImpl>,
     ) {
         self.exec_replacement = Some(replacement);
     }
 
     pub(super) fn take_exec_replacement(
         &mut self,
-    ) -> Option<WasixExecReplacement<CpuImpl, Net, StorageImpl>> {
+    ) -> Option<WasixExecReplacement<CpuImpl, Net, StorageImpl, VsockImpl>> {
         self.exec_replacement.take()
     }
 
@@ -450,7 +454,7 @@ where
         preview1_process_end(error, self.requested_exit.take())
     }
 
-    pub(super) fn exec_context(&self) -> ProgramExecContext<CpuImpl, Net, StorageImpl> {
+    pub(super) fn exec_context(&self) -> ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl> {
         ProgramExecContext {
             cpu: self.cpu.clone(),
             timer: self.timer.clone(),
@@ -495,7 +499,7 @@ where
         &self,
     ) -> crate::component::GuestTurns<
         CpuImpl,
-        HostRuntimeState<CpuImpl, Net, StorageImpl>,
+        HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
         WasixStoreSignals,
     > {
         crate::component::GuestTurns::new(
@@ -1020,19 +1024,20 @@ where
     }
 }
 
-pub(super) fn add_wasi_p1_imports<CpuImpl, Net, StorageImpl>(
-    linker: &mut CoreLinker<CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn add_wasi_p1_imports<CpuImpl, Net, StorageImpl, VsockImpl>(
+    linker: &mut CoreLinker<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> Result<(), ProgramExecError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     linker
         .func_wrap(
             "wasi_snapshot_preview1",
             "random_get",
-            |caller: Caller<'_, CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+            |caller: Caller<'_, CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              ptr: i32,
              len: i32|
              -> i32 {
@@ -1055,7 +1060,7 @@ where
         .func_wrap(
             "wasi_snapshot_preview1",
             "clock_time_get",
-            |caller: Caller<'_, CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+            |caller: Caller<'_, CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              _id: i32,
              _precision: i64,
              ptr: i32|
@@ -1072,7 +1077,7 @@ where
         .func_wrap(
             "wasi_snapshot_preview1",
             "fd_write",
-            |caller: Caller<'_, CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+            |caller: Caller<'_, CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              fd: i32,
              iovs: i32,
              iovs_len: i32,
@@ -1102,7 +1107,7 @@ where
         .func_wrap(
             "wasi_snapshot_preview1",
             "environ_get",
-            |caller: Caller<'_, CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+            |caller: Caller<'_, CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              environ: i32,
              buf: i32|
              -> i32 { compiler_environ_get(caller, environ as u32, buf as u32) },
@@ -1112,7 +1117,7 @@ where
         .func_wrap(
             "wasi_snapshot_preview1",
             "environ_sizes_get",
-            |caller: Caller<'_, CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+            |caller: Caller<'_, CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              count: i32,
              size: i32|
              -> i32 {
@@ -1129,7 +1134,7 @@ where
         .func_wrap(
             "wasi_snapshot_preview1",
             "fd_fdstat_get",
-            |caller: Caller<'_, CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+            |caller: Caller<'_, CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              fd: i32,
              stat: i32|
              -> i32 { compiler_fd_fdstat_get(caller, fd, stat as u32) },
@@ -1139,7 +1144,7 @@ where
         .func_wrap(
             "wasi_snapshot_preview1",
             "fd_close",
-            |mut caller: Caller<'_, CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              fd: i32|
              -> i32 { caller.data_mut().preview1_descriptors.close(fd) },
         )
@@ -1166,19 +1171,20 @@ where
     Ok(())
 }
 
-pub(super) fn add_wasi_thread_spawn<CpuImpl, Net, StorageImpl>(
-    linker: &mut CoreLinker<CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn add_wasi_thread_spawn<CpuImpl, Net, StorageImpl, VsockImpl>(
+    linker: &mut CoreLinker<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> Result<(), ProgramExecError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     linker
         .func_wrap(
             "wasi",
             "thread-spawn",
-            |caller: Caller<'_, CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+            |caller: Caller<'_, CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              start_arg: i32|
              -> i32 {
                 let context = caller.data().context.clone();
@@ -1265,13 +1271,14 @@ where
 /// Installs the store's interrupt callback, registers the store for
 /// kills and makes it the target of its process's signals, for as long as
 /// the returned registration lives.
-pub(super) fn configure_preview1_program_store<CpuImpl, Net, StorageImpl>(
-    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn configure_preview1_program_store<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> StoreInterrupts<CpuImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     // No call hook: see `store_with_state`. Turns are accounted where
     // the call that drives this store is polled, and signals and kills
@@ -1296,32 +1303,34 @@ where
     registration
 }
 
-pub(super) fn preview1_program_linker<CpuImpl, Net, StorageImpl>(
+pub(super) fn preview1_program_linker<CpuImpl, Net, StorageImpl, VsockImpl>(
     engine: &wasmtime::Engine,
-) -> Result<CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>, ProgramExecError>
+) -> Result<CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>, ProgramExecError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let mut linker = CoreLinker::new(engine);
     add_preview1_program_imports(&mut linker)?;
     Ok(linker)
 }
 
-pub(super) fn add_preview1_program_imports<CpuImpl, Net, StorageImpl>(
-    linker: &mut CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn add_preview1_program_imports<CpuImpl, Net, StorageImpl, VsockImpl>(
+    linker: &mut CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> Result<(), ProgramExecError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     linker
         .func_wrap(
             "wasi_snapshot_preview1",
             "args_sizes_get",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              argc: i32,
              argv_buf_size: i32|
              -> i32 {
@@ -1333,7 +1342,7 @@ where
         .func_wrap(
             "wasi_snapshot_preview1",
             "args_get",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              argv: i32,
              argv_buf: i32|
              -> i32 { p1_args_get(&mut caller, argv as u32, argv_buf as u32) },
@@ -1343,7 +1352,7 @@ where
         .func_wrap(
             "wasi_snapshot_preview1",
             "environ_sizes_get",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              count: i32,
              size: i32|
              -> i32 { p1_environ_sizes_get(&mut caller, count as u32, size as u32) },
@@ -1353,7 +1362,7 @@ where
         .func_wrap(
             "wasi_snapshot_preview1",
             "environ_get",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              environ: i32,
              environ_buf: i32|
              -> i32 { p1_environ_get(&mut caller, environ as u32, environ_buf as u32) },
@@ -1363,7 +1372,7 @@ where
         .func_wrap(
             "wasi_snapshot_preview1",
             "clock_res_get",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              id: i32,
              resolution: i32|
              -> i32 { p1_clock_res_get(&mut caller, id, resolution as u32) },
@@ -1373,7 +1382,7 @@ where
         .func_wrap(
             "wasi_snapshot_preview1",
             "clock_time_get",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              id: i32,
              _precision: i64,
              timestamp: i32|
@@ -1384,7 +1393,8 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "sched_yield",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>, ()| {
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
+             ()| {
                 Box::new(async move {
                     crate::yield_now().await;
                     p1_finish_errno_call(&mut caller, p1::errno::SUCCESS).await
@@ -1396,7 +1406,7 @@ where
         .func_wrap(
             "wasi_snapshot_preview1",
             "random_get",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              ptr: i32,
              len: i32|
              -> i32 { p1_random_get(&mut caller, ptr as u32, len as u32) },
@@ -1406,7 +1416,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "fd_write",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (fd, iovs, iovs_len, nwritten): (i32, i32, i32, i32)| {
                 Box::new(async move {
                     let answer = p1_fd_write(
@@ -1426,7 +1436,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "fd_read",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (fd, iovs, iovs_len, nread): (i32, i32, i32, i32)| {
                 Box::new(async move {
                     let answer =
@@ -1441,7 +1451,7 @@ where
         .func_wrap(
             "wasi_snapshot_preview1",
             "fd_close",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              fd: i32|
              -> i32 { caller.data_mut().descriptors.close(fd) },
         )
@@ -1450,7 +1460,7 @@ where
         .func_wrap(
             "wasi_snapshot_preview1",
             "fd_prestat_get",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              fd: i32,
              buf: i32|
              -> i32 { p1_fd_prestat_get(&mut caller, fd, buf as u32) },
@@ -1460,7 +1470,7 @@ where
         .func_wrap(
             "wasi_snapshot_preview1",
             "fd_prestat_dir_name",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              fd: i32,
              path: i32,
              len: i32|
@@ -1473,7 +1483,7 @@ where
         .func_wrap(
             "wasi_snapshot_preview1",
             "fd_fdstat_get",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              fd: i32,
              stat: i32|
              -> i32 { p1_fd_fdstat_get(&mut caller, fd, stat as u32) },
@@ -1483,7 +1493,7 @@ where
         .func_wrap(
             "wasi_snapshot_preview1",
             "fd_fdstat_set_flags",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              fd: i32,
              fdflags: i32|
              -> i32 { p1_fd_fdstat_set_flags(&mut caller, fd, fdflags as u16) },
@@ -1493,7 +1503,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "fd_fdstat_set_rights",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (fd, rights_base, rights_inheriting): (i32, i64, i64)| {
                 Box::new(async move {
                     p1_fd_fdstat_set_rights(
@@ -1511,7 +1521,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "fd_filestat_get",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (fd, stat): (i32, i32)| {
                 Box::new(
                     async move { p1_reply(p1_fd_filestat_get(&mut caller, fd, stat as u32).await) },
@@ -1523,7 +1533,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "fd_filestat_set_size",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (fd, size): (i32, i64)| {
                 Box::new(async move { p1_fd_filestat_set_size(&mut caller, fd, size as u64).await })
             },
@@ -1533,7 +1543,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "fd_filestat_set_times",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (fd, atim, mtim, fstflags): (i32, i64, i64, i32)| {
                 Box::new(async move {
                     p1_fd_filestat_set_times(
@@ -1552,7 +1562,7 @@ where
         .func_wrap(
             "wasi_snapshot_preview1",
             "fd_advise",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              fd: i32,
              _offset: i64,
              _len: i64,
@@ -1564,7 +1574,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "fd_allocate",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (fd, offset, len): (i32, i64, i64)| {
                 Box::new(
                     async move { p1_fd_allocate(&mut caller, fd, offset as u64, len as u64).await },
@@ -1576,7 +1586,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "fd_datasync",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (fd,): (i32,)| {
                 Box::new(async move { p1_fd_datasync(&mut caller, fd).await })
             },
@@ -1586,7 +1596,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "fd_sync",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (fd,): (i32,)| {
                 Box::new(async move { p1_fd_sync(&mut caller, fd).await })
             },
@@ -1596,7 +1606,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "fd_pread",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (fd, iovs, iovs_len, offset, nread): (i32, i32, i32, i64, i32)| {
                 Box::new(async move {
                     p1_reply(
@@ -1618,7 +1628,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "fd_pwrite",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (fd, iovs, iovs_len, offset, nwritten): (i32, i32, i32, i64, i32)| {
                 Box::new(async move {
                     p1_reply(
@@ -1640,7 +1650,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "fd_readdir",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (fd, buf, buf_len, cookie, bufused): (i32, i32, i32, i64, i32)| {
                 Box::new(async move {
                     p1_reply(
@@ -1662,7 +1672,7 @@ where
         .func_wrap(
             "wasi_snapshot_preview1",
             "fd_renumber",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              from: i32,
              to: i32|
              -> i32 { p1_fd_renumber(&mut caller, from, to) },
@@ -1672,7 +1682,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "fd_seek",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (fd, offset, whence, new_offset): (i32, i64, i32, i32)| {
                 Box::new(async move {
                     p1_reply(
@@ -1686,7 +1696,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "fd_tell",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (fd, offset): (i32, i32)| {
                 Box::new(async move { p1_reply(p1_fd_tell(&mut caller, fd, offset as u32).await) })
             },
@@ -1696,7 +1706,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "path_open",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (
                 fd,
                 dirflags,
@@ -1733,7 +1743,7 @@ where
         .func_wrap(
             "wasi_snapshot_preview1",
             "proc_exit",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              code: i32|
              -> wasmtime::Result<()> {
                 caller.data_mut().request_exit(code as u32);
@@ -1747,19 +1757,20 @@ where
     Ok(())
 }
 
-pub(super) fn add_preview1_program_remaining_imports<CpuImpl, Net, StorageImpl>(
-    linker: &mut CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn add_preview1_program_remaining_imports<CpuImpl, Net, StorageImpl, VsockImpl>(
+    linker: &mut CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> Result<(), ProgramExecError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     linker
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "path_create_directory",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (fd, path, path_len): (i32, i32, i32)| {
                 Box::new(async move {
                     p1_reply(
@@ -1774,7 +1785,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "path_filestat_get",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (fd, flags, path, path_len, stat): (i32, i32, i32, i32, i32)| {
                 Box::new(async move {
                     p1_reply(
@@ -1796,7 +1807,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "path_filestat_set_times",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (fd, flags, path, path_len, atim, mtim, fstflags): (
                 i32,
                 i32,
@@ -1828,7 +1839,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "path_link",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (old_fd, old_flags, old_path, old_path_len, new_fd, new_path, new_path_len): (
                 i32,
                 i32,
@@ -1860,7 +1871,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "path_readlink",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (fd, path, path_len, buf, buf_len, bufused): (
                 i32,
                 i32,
@@ -1890,7 +1901,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "path_remove_directory",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (fd, path, path_len): (i32, i32, i32)| {
                 Box::new(async move {
                     p1_reply(
@@ -1905,7 +1916,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "path_rename",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (old_fd, old_path, old_path_len, new_fd, new_path, new_path_len): (
                 i32,
                 i32,
@@ -1935,7 +1946,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "path_symlink",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (old_path, old_path_len, fd, new_path, new_path_len): (
                 i32,
                 i32,
@@ -1963,7 +1974,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "path_unlink_file",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (fd, path, path_len): (i32, i32, i32)| {
                 Box::new(async move {
                     p1_reply(
@@ -1977,7 +1988,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "poll_oneoff",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (subscriptions, events, nsubscriptions, nevents): (i32, i32, i32, i32)| {
                 Box::new(async move {
                     let answer = p1_poll_oneoff(
@@ -1997,7 +2008,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "proc_raise",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (signal,): (i32,)| {
                 Box::new(async move { p1_proc_raise(&mut caller, signal).await })
             },
@@ -2007,7 +2018,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "sock_accept",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (fd, fdflags, fd_out): (i32, i32, i32)| {
                 Box::new(async move {
                     p1_reply(p1_sock_accept(&mut caller, fd, fdflags, fd_out as u32).await)
@@ -2019,7 +2030,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "sock_recv",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (fd, ri_data, ri_data_len, ri_flags, ro_datalen, ro_flags): (
                 i32,
                 i32,
@@ -2049,7 +2060,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "sock_send",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (fd, si_data, si_data_len, si_flags, so_datalen): (
                 i32,
                 i32,
@@ -2077,7 +2088,7 @@ where
         .func_wrap_async(
             "wasi_snapshot_preview1",
             "sock_shutdown",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (fd, how): (i32, i32)| {
                 Box::new(async move { p1_sock_shutdown(&mut caller, fd, how as u8).await })
             },
@@ -2086,8 +2097,8 @@ where
     Ok(())
 }
 
-pub(super) fn p1_args_sizes_get<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn p1_args_sizes_get<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     argc: u32,
     argv_buf_size: u32,
 ) -> i32
@@ -2095,6 +2106,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let count = match u32::try_from(caller.data().arguments.len()) {
         Ok(count) => count,
@@ -2115,8 +2127,8 @@ where
     ))
 }
 
-pub(super) fn p1_args_get<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn p1_args_get<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     argv: u32,
     argv_buf: u32,
 ) -> i32
@@ -2124,6 +2136,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let values = caller.data().arguments.clone();
     p1_write_string_array(
@@ -2134,8 +2147,8 @@ where
     )
 }
 
-pub(super) fn p1_environ_sizes_get<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn p1_environ_sizes_get<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     count: u32,
     size: u32,
 ) -> i32
@@ -2143,6 +2156,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let env = p1_environment_strings(caller.data());
     let env_count = match u32::try_from(env.len()) {
@@ -2164,8 +2178,8 @@ where
     ))
 }
 
-pub(super) fn p1_environ_get<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn p1_environ_get<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     environ: u32,
     environ_buf: u32,
 ) -> i32
@@ -2173,6 +2187,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let env = p1_environment_strings(caller.data());
     p1_write_string_array(
@@ -2183,8 +2198,8 @@ where
     )
 }
 
-pub(super) fn p1_clock_res_get<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn p1_clock_res_get<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     id: i32,
     resolution: u32,
 ) -> i32
@@ -2192,6 +2207,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     match id {
         0 | 1 => {
@@ -2204,8 +2220,8 @@ where
     }
 }
 
-pub(super) fn p1_clock_time_get<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn p1_clock_time_get<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     id: i32,
     timestamp: u32,
 ) -> i32
@@ -2213,6 +2229,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let value = match id {
         0 => caller.data().system_time_nanos(),
@@ -2225,8 +2242,8 @@ where
     p1_write_u64(caller, memory, GuestAddress::wasm32(timestamp), value)
 }
 
-pub(super) fn p1_random_get<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn p1_random_get<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     ptr: u32,
     len: u32,
 ) -> i32
@@ -2234,6 +2251,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_memory(caller) else {
         return p1::errno::FAULT;
@@ -2246,14 +2264,15 @@ where
     })
 }
 
-pub(super) fn p1_record_kernel_profile<CpuImpl, Net, StorageImpl>(
-    store: &Preview1ProgramStore<CpuImpl, Net, StorageImpl>,
+pub(super) fn p1_record_kernel_profile<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>,
     syscall: &'static str,
     started_ticks: u64,
 ) where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if store.runtime_state.profiling_enabled() {
         store.runtime_state.record_profile_stack_parts(
@@ -2265,13 +2284,14 @@ pub(super) fn p1_record_kernel_profile<CpuImpl, Net, StorageImpl>(
     }
 }
 
-pub(super) fn p1_kernel_profile_start<CpuImpl, Net, StorageImpl>(
-    store: &Preview1ProgramStore<CpuImpl, Net, StorageImpl>,
+pub(super) fn p1_kernel_profile_start<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>,
 ) -> Option<u64>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     store
         .runtime_state
@@ -2279,22 +2299,23 @@ where
         .then(|| store.cpu.now().ticks())
 }
 
-pub(super) fn p1_record_optional_kernel_profile<CpuImpl, Net, StorageImpl>(
-    store: &Preview1ProgramStore<CpuImpl, Net, StorageImpl>,
+pub(super) fn p1_record_optional_kernel_profile<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>,
     syscall: &'static str,
     started_ticks: Option<u64>,
 ) where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if let Some(started_ticks) = started_ticks {
         p1_record_kernel_profile(store, syscall, started_ticks);
     }
 }
 
-pub(super) async fn p1_fd_write<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_fd_write<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     iovs: u32,
     iovs_len: u32,
@@ -2304,6 +2325,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let started = caller.data().cpu.now().ticks();
     let result = p1_fd_write_inner(
@@ -2318,8 +2340,8 @@ where
     result
 }
 
-pub(super) async fn p1_fd_write_inner<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_fd_write_inner<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     iovs: GuestAddress,
     iovs_len: u32,
@@ -2329,6 +2351,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_async_memory(caller) else {
         return Ok(p1::errno::FAULT);
@@ -2339,8 +2362,8 @@ where
     Ok(p1::errno::SUCCESS)
 }
 
-pub(super) async fn p1_fd_read<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_fd_read<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     iovs: u32,
     iovs_len: u32,
@@ -2350,6 +2373,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let started = caller.data().cpu.now().ticks();
     let result = p1_fd_read_inner(
@@ -2364,8 +2388,8 @@ where
     result
 }
 
-pub(super) async fn p1_fd_read_inner<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_fd_read_inner<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     iovs: GuestAddress,
     iovs_len: u32,
@@ -2375,6 +2399,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_async_memory(caller) else {
         return Ok(p1::errno::FAULT);
@@ -2404,8 +2429,8 @@ where
     Ok(p1::errno::SUCCESS)
 }
 
-pub(super) fn p1_fd_prestat_get<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn p1_fd_prestat_get<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     buf: u32,
 ) -> i32
@@ -2413,6 +2438,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(guest_name_len) = caller.data().descriptors.with(|descriptors| {
         let Some(Preview1Descriptor::Preopen { guest_name, .. }) = descriptors.get(fd) else {
@@ -2433,8 +2459,8 @@ where
     p1_write_u8(caller, memory, buf, 0).max(p1_write_u32(caller, memory, buf.offset(4), len))
 }
 
-pub(super) fn p1_fd_prestat_dir_name<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn p1_fd_prestat_dir_name<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     path: u32,
     len: u32,
@@ -2443,6 +2469,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_memory(caller) else {
         return p1::errno::FAULT;
@@ -2471,8 +2498,8 @@ pub(super) fn p1_fdstat_bytes(filetype: u8, fdflags: u16, rights: u64) -> [u8; 2
     bytes
 }
 
-pub(super) fn p1_fd_fdstat_get<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn p1_fd_fdstat_get<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     stat: u32,
 ) -> i32
@@ -2480,6 +2507,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some((filetype, fdflags, rights)) = caller.data().descriptors.with(|descriptors| {
         let descriptor = descriptors.get(fd)?;
@@ -2516,8 +2544,8 @@ where
     )
 }
 
-pub(super) fn p1_fd_fdstat_set_flags<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn p1_fd_fdstat_set_flags<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     fdflags: u16,
 ) -> i32
@@ -2525,6 +2553,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     caller
         .data()
@@ -2544,8 +2573,8 @@ where
         })
 }
 
-pub(super) async fn p1_fd_fdstat_set_rights<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_fd_fdstat_set_rights<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     rights_base: u64,
     rights_inheriting: u64,
@@ -2554,6 +2583,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let requested = rights_base | rights_inheriting;
     let file_to_tell = match caller.data().descriptors.with(|descriptors| {
@@ -2610,8 +2640,8 @@ where
     })
 }
 
-pub(super) async fn p1_fd_filestat_get<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_fd_filestat_get<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     stat: u32,
 ) -> Result<i32, P1Stop>
@@ -2619,6 +2649,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let stat = GuestAddress::wasm32(stat);
     let inspected = caller.data().descriptors.with(|descriptors| {
@@ -2648,8 +2679,8 @@ where
 /// Resolves `path` below the directory `base` to its object identity and
 /// descriptor stat, the way `stat-at` does: `base` must be readable, which
 /// is proved before the path is resolved.
-pub(super) async fn p1_stat_below<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_stat_below<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     base: &FsDescriptor,
     path_flags: fs_types::PathFlags,
     path: &str,
@@ -2658,6 +2689,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let base = p1_grant(base)?;
     let namespace = p1_namespace(caller);
@@ -2672,21 +2704,25 @@ where
 
 /// The namespace the store's filesystem calls resolve through, owned so a
 /// call can await on it while the store stays borrowable.
-pub(super) fn p1_namespace<CpuImpl, Net, StorageImpl>(
-    caller: &Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn p1_namespace<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> Namespace<StorageImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     caller.data().filesystem.clone()
 }
 
 /// The filesystem descriptor behind a preview1 descriptor: an open file or
 /// directory, or a preopen.
-pub(super) fn p1_fs_descriptor<Net: ComponentHostNetwork>(
-    descriptor: Option<&Preview1Descriptor<Net>>,
+pub(super) fn p1_fs_descriptor<
+    Net: ComponentHostNetwork,
+    VsockImpl: crate::ComponentVsockService,
+>(
+    descriptor: Option<&Preview1Descriptor<Net, VsockImpl>>,
 ) -> Option<&FsDescriptor> {
     match descriptor {
         Some(Preview1Descriptor::Preopen { descriptor, .. }) => Some(descriptor),
@@ -2695,8 +2731,8 @@ pub(super) fn p1_fs_descriptor<Net: ComponentHostNetwork>(
     }
 }
 
-pub(super) async fn p1_fd_filestat_set_size<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_fd_filestat_set_size<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     size: u64,
 ) -> i32
@@ -2704,6 +2740,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(descriptor) = caller.data().descriptors.with(|descriptors| {
         let Some(Preview1Descriptor::File(file)) = descriptors.get(fd) else {
@@ -2725,8 +2762,8 @@ where
         .map_or_else(p1_errno_from_fs, |()| p1::errno::SUCCESS)
 }
 
-pub(super) async fn p1_fd_filestat_set_times<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_fd_filestat_set_times<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     atim: u64,
     mtim: u64,
@@ -2736,6 +2773,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(descriptor) = caller
         .data()
@@ -2759,8 +2797,8 @@ where
 /// The access time, the modification time and the current time, in
 /// nanoseconds, that `fstflags` asks `fd_filestat_set_times` and
 /// `path_filestat_set_times` to set.
-fn p1_set_times_arguments<CpuImpl, Net, StorageImpl>(
-    caller: &Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+fn p1_set_times_arguments<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     atim: u64,
     mtim: u64,
     fstflags: u16,
@@ -2769,6 +2807,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let now_nanos = caller.data().system_time_nanos();
     let access = p1_timestamp_from_fstflags(
@@ -2788,14 +2827,15 @@ where
     (access, modified, now_nanos)
 }
 
-pub(super) fn p1_fd_advise<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn p1_fd_advise<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
 ) -> i32
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     caller.data().descriptors.with(|descriptors| {
         descriptors
@@ -2804,8 +2844,8 @@ where
     })
 }
 
-pub(super) async fn p1_fd_allocate<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_fd_allocate<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     offset: u64,
     len: u64,
@@ -2814,6 +2854,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let end = match offset.checked_add(len) {
         Some(end) => end,
@@ -2846,26 +2887,28 @@ where
         .map_or_else(p1_errno_from_fs, |()| p1::errno::SUCCESS)
 }
 
-pub(super) async fn p1_fd_datasync<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_fd_datasync<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
 ) -> i32
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     p1_fd_sync_impl(caller, fd, true).await
 }
 
-pub(super) async fn p1_fd_sync<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_fd_sync<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
 ) -> i32
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     p1_fd_sync_impl(caller, fd, false).await
 }
@@ -2874,8 +2917,8 @@ where
 /// by the filesystem that serves it. Stdio, pipes and `/dev/null` have no
 /// write-back stage to flush, so success there is an accurate answer and
 /// not a silent skip.
-async fn p1_fd_sync_impl<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+async fn p1_fd_sync_impl<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     data_only: bool,
 ) -> i32
@@ -2883,6 +2926,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let descriptor = match caller.data().descriptors.with(|descriptors| {
         let Some(descriptor) = descriptors.get(fd) else {
@@ -2900,8 +2944,8 @@ where
         .map_or_else(p1_errno_from_fs, |()| p1::errno::SUCCESS)
 }
 
-pub(super) async fn p1_fd_pread<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_fd_pread<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     iovs: u32,
     iovs_len: u32,
@@ -2912,6 +2956,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_async_memory(caller) else {
         return Ok(p1::errno::FAULT);
@@ -2968,8 +3013,8 @@ async fn p1_read_open_file<StorageImpl: crate::Storage>(
     Ok(bytes)
 }
 
-pub(super) async fn p1_fd_pwrite<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_fd_pwrite<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     iovs: u32,
     iovs_len: u32,
@@ -2980,6 +3025,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_async_memory(caller) else {
         return Ok(p1::errno::FAULT);
@@ -2997,8 +3043,8 @@ where
 /// given (`fd_pwrite`, which leaves the offset alone), else at the
 /// descriptor's offset or, in append mode, at the end of the file, moving
 /// the offset past them.
-async fn p1_write_file<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+async fn p1_write_file<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     memory: &Preview1AsyncMemory,
     layout: &Preview1IovLayout,
@@ -3008,6 +3054,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let (open, append) = caller.data().descriptors.with(|descriptors| {
         let Some(Preview1Descriptor::File(file)) = descriptors.get(fd) else {
@@ -3125,8 +3172,8 @@ impl<StorageImpl: crate::Storage> Preview1ChunkedFile for ResolvedFileChunks<'_,
     }
 }
 
-pub(super) async fn p1_fd_readdir<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_fd_readdir<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     buf: u32,
     buf_len: u32,
@@ -3137,6 +3184,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let (buf, bufused) = (GuestAddress::wasm32(buf), GuestAddress::wasm32(bufused));
     let Some(descriptor) = caller
@@ -3209,8 +3257,8 @@ pub(super) fn p1_fd_readdir_records(
     Ok(records)
 }
 
-pub(super) fn p1_fd_renumber<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn p1_fd_renumber<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     from: i32,
     to: i32,
 ) -> i32
@@ -3218,12 +3266,13 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     caller.data_mut().descriptors.renumber(from, to)
 }
 
-pub(super) async fn p1_fd_seek<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_fd_seek<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     offset: i64,
     whence: u8,
@@ -3233,6 +3282,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let file = match caller
         .data()
@@ -3295,8 +3345,8 @@ async fn p1_tell_open_file(open: &OpenFile<FsDescriptor>) -> u64 {
     open.lock_position().await.get()
 }
 
-pub(super) async fn p1_fd_tell<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_fd_tell<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     offset_out: u32,
 ) -> Result<i32, P1Stop>
@@ -3304,6 +3354,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let file = match caller
         .data()
@@ -3327,8 +3378,8 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn p1_path_open<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_path_open<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     dirflags: u32,
     path: u32,
@@ -3342,6 +3393,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_async_memory(caller) else {
         return Ok(p1::errno::FAULT);
@@ -3374,8 +3426,8 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn p1_path_open_resolved<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_path_open_resolved<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     memory: &Preview1AsyncMemory,
     base: FsDescriptor,
     path: String,
@@ -3389,6 +3441,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     match p1_open_null_device(&base, &path, open_flags) {
         Ok(true) => {
@@ -3456,8 +3509,8 @@ pub(super) fn p1_open_null_device(
     Ok(true)
 }
 
-pub(super) async fn p1_open_descriptor_resolved<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_open_descriptor_resolved<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     base: &FsDescriptor,
     path_flags: fs_types::PathFlags,
     path: &str,
@@ -3468,6 +3521,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let base = p1_grant(base)?;
     let namespace = p1_namespace(caller);
@@ -3487,8 +3541,8 @@ where
     .map_err(p1_errno_from_fs)
 }
 
-pub(super) async fn p1_path_create_directory<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_path_create_directory<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     path: u32,
     path_len: u32,
@@ -3497,6 +3551,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_async_memory(caller) else {
         return Ok(p1::errno::FAULT);
@@ -3507,8 +3562,8 @@ where
     Ok(p1_path_create_directory_at(caller, fd, &path).await)
 }
 
-async fn p1_path_create_directory_at<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+async fn p1_path_create_directory_at<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     path: &str,
 ) -> i32
@@ -3516,6 +3571,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let (base, path, _) = match caller.data().resolve_preview1_path(fd, path) {
         Ok(resolved) => resolved,
@@ -3533,8 +3589,8 @@ where
         .map_or_else(p1_errno_from_fs, |()| p1::errno::SUCCESS)
 }
 
-pub(super) async fn p1_path_filestat_get<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_path_filestat_get<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     flags: u32,
     path: u32,
@@ -3545,6 +3601,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_async_memory(caller) else {
         return Ok(p1::errno::FAULT);
@@ -3561,8 +3618,8 @@ where
     clippy::too_many_arguments,
     reason = "the parameter list is the guest ABI of this call, so grouping it would hide the contract and break the one-to-one match with the linker registration"
 )]
-pub(super) async fn p1_path_filestat_set_times<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_path_filestat_set_times<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     flags: u32,
     path: u32,
@@ -3575,6 +3632,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_async_memory(caller) else {
         return Ok(p1::errno::FAULT);
@@ -3594,8 +3652,8 @@ where
     .await)
 }
 
-async fn p1_path_filestat_set_times_at<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+async fn p1_path_filestat_set_times_at<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     path_flags: fs_types::PathFlags,
     path: &str,
@@ -3607,6 +3665,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     caller
         .data()
@@ -3618,8 +3677,8 @@ where
     clippy::too_many_arguments,
     reason = "the parameter list is the guest ABI of this call, so grouping it would hide the contract and break the one-to-one match with the linker registration"
 )]
-pub(super) async fn p1_path_link<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_path_link<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     old_fd: i32,
     _old_flags: u32,
     old_path: u32,
@@ -3632,6 +3691,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_async_memory(caller) else {
         return Ok(p1::errno::FAULT);
@@ -3645,8 +3705,8 @@ where
     Ok(p1_path_link_at(caller, old_fd, &old_path, new_fd, &new_path).await)
 }
 
-async fn p1_path_link_at<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+async fn p1_path_link_at<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     old_fd: i32,
     old_path: &str,
     new_fd: i32,
@@ -3656,6 +3716,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let status = caller.data().require_hardlink_authority();
     if status != p1::errno::SUCCESS {
@@ -3686,8 +3747,8 @@ where
         .map_or_else(p1_errno_from_fs, |()| p1::errno::SUCCESS)
 }
 
-pub(super) async fn p1_path_readlink<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_path_readlink<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     path: u32,
     path_len: u32,
@@ -3699,6 +3760,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_async_memory(caller) else {
         return Ok(p1::errno::FAULT);
@@ -3735,8 +3797,8 @@ where
     Ok(p1::errno::SUCCESS)
 }
 
-pub(super) async fn p1_path_remove_directory<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_path_remove_directory<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     path: u32,
     path_len: u32,
@@ -3745,6 +3807,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_async_memory(caller) else {
         return Ok(p1::errno::FAULT);
@@ -3755,8 +3818,8 @@ where
     Ok(p1_path_remove_directory_at(caller, fd, &path).await)
 }
 
-async fn p1_path_remove_directory_at<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+async fn p1_path_remove_directory_at<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     path: &str,
 ) -> i32
@@ -3764,6 +3827,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let (base, path, _) = match caller.data().resolve_preview1_path(fd, path) {
         Ok(resolved) => resolved,
@@ -3786,8 +3850,8 @@ where
     .map_or_else(p1_errno_from_fs, |()| p1::errno::SUCCESS)
 }
 
-pub(super) async fn p1_path_rename<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_path_rename<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     old_fd: i32,
     old_path: u32,
     old_path_len: u32,
@@ -3799,6 +3863,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_async_memory(caller) else {
         return Ok(p1::errno::FAULT);
@@ -3812,8 +3877,8 @@ where
     Ok(p1_path_rename_at(caller, old_fd, &old_path, new_fd, &new_path).await)
 }
 
-async fn p1_path_rename_at<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+async fn p1_path_rename_at<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     old_fd: i32,
     old_path: &str,
     new_fd: i32,
@@ -3823,6 +3888,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let (source_base, old_path, _) = match caller.data().resolve_preview1_path(old_fd, old_path) {
         Ok(resolved) => resolved,
@@ -3850,8 +3916,8 @@ where
         .map_or_else(p1_errno_from_fs, |()| p1::errno::SUCCESS)
 }
 
-pub(super) async fn p1_path_symlink<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_path_symlink<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     old_path: u32,
     old_path_len: u32,
     fd: i32,
@@ -3862,6 +3928,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_async_memory(caller) else {
         return Ok(p1::errno::FAULT);
@@ -3875,8 +3942,8 @@ where
     Ok(p1_path_symlink_at(caller, &target, fd, &new_path).await)
 }
 
-async fn p1_path_symlink_at<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+async fn p1_path_symlink_at<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     target: &str,
     fd: i32,
     new_path: &str,
@@ -3885,6 +3952,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let status = caller.data().require_symlink_create_authority();
     if status != p1::errno::SUCCESS {
@@ -3906,8 +3974,8 @@ where
         .map_or_else(p1_errno_from_fs, |()| p1::errno::SUCCESS)
 }
 
-pub(super) async fn p1_path_unlink_file<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_path_unlink_file<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     path: u32,
     path_len: u32,
@@ -3916,6 +3984,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_async_memory(caller) else {
         return Ok(p1::errno::FAULT);
@@ -3926,8 +3995,8 @@ where
     Ok(p1_path_unlink_file_at(caller, fd, &path).await)
 }
 
-async fn p1_path_unlink_file_at<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+async fn p1_path_unlink_file_at<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     path: &str,
 ) -> i32
@@ -3935,6 +4004,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let (base, path, _) = match caller.data().resolve_preview1_path(fd, path) {
         Ok(resolved) => resolved,
@@ -4002,8 +4072,8 @@ struct P1ReadyEvent {
 /// whether or not it was ready. A guest polling "socket readable, or 5s
 /// timeout" therefore always waited the whole 5 seconds, and then could not
 /// tell which of the two events had actually fired.
-pub(super) async fn p1_poll_oneoff<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_poll_oneoff<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     subscriptions: u32,
     events: u32,
     nsubscriptions: u32,
@@ -4013,6 +4083,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if nsubscriptions == 0 {
         return Ok(p1::errno::INVAL);
@@ -4321,41 +4392,44 @@ async fn p1_read_subscriptions(
     Ok(parsed)
 }
 
-pub(super) async fn p1_finish_async_call<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_finish_async_call<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     answer: Result<i32, P1Stop>,
 ) -> wasmtime::Result<i32>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let errno = p1_reply(answer)?;
     wasix_deliver_pending_signals(caller).await?;
     Ok(errno)
 }
 
-pub(super) async fn p1_finish_errno_call<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_finish_errno_call<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     errno: i32,
 ) -> wasmtime::Result<i32>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     wasix_deliver_pending_signals(caller).await?;
     Ok(errno)
 }
 
-pub(super) fn p1_caller_export<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn p1_caller_export<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     name: &str,
 ) -> Option<wasmtime::Extern>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if let Some(export) = caller.get_export(name) {
         return Some(export);
@@ -4376,14 +4450,15 @@ where
     None
 }
 
-pub(super) fn p1_store_export<CpuImpl, Net, StorageImpl>(
-    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn p1_store_export<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     name: &str,
 ) -> Option<wasmtime::Extern>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if let Some(instance) = store.data().guest_instance {
         return instance.get_export(&mut *store, name);
@@ -4428,13 +4503,14 @@ fn missing_catch_fallback_stop(
 /// Delivers pending signals at a host-call safe point when asyncify is idle,
 /// invoking the registered `callback_signal` export `(i32) -> ()` for caught
 /// signals and stopping the thread or process on fatal ones.
-pub(super) async fn wasix_deliver_pending_signals<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn wasix_deliver_pending_signals<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> wasmtime::Result<()>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if !caller.data().asyncify.is_idle() {
         if let Some(stop) = caller.data().signals().owed_stop() {
@@ -4482,14 +4558,15 @@ where
 
 /// Delivers pending signals on `store` after a top-level guest export returns
 /// cleanly with asyncify idle.
-pub(super) async fn wasix_deliver_pending_signals_on_store<CpuImpl, Net, StorageImpl>(
-    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn wasix_deliver_pending_signals_on_store<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     interrupts: &StoreInterrupts<CpuImpl>,
 ) -> wasmtime::Result<()>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     while store.data().asyncify.is_idle() {
         let signals = store.data().signals();
@@ -4532,14 +4609,15 @@ where
     Ok(())
 }
 
-pub(super) async fn p1_proc_raise<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_proc_raise<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     signal: i32,
 ) -> wasmtime::Result<i32>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if !(0..=31).contains(&signal) {
         return Ok(p1::errno::INVAL);
@@ -4581,8 +4659,8 @@ pub(super) fn p1_errno_from_program_exec_error(error: &ProgramExecError) -> i32 
     }
 }
 
-pub(super) async fn p1_sock_accept<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_sock_accept<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     fdflags: i32,
     fd_out: u32,
@@ -4591,6 +4669,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let accepted_fd = match p1_sock_accepted_fd(caller, fd, fdflags).await {
         Ok(accepted_fd) => accepted_fd,
@@ -4613,8 +4692,8 @@ where
 
 /// Accepts a connection on the listening socket `fd` and installs it as a
 /// descriptor, whose number it answers.
-async fn p1_sock_accepted_fd<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+async fn p1_sock_accepted_fd<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     fdflags: i32,
 ) -> Result<u32, i32>
@@ -4622,6 +4701,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let fdflags = match u16::try_from(fdflags) {
         Ok(fdflags) if p1_socket_fdflags_supported(fdflags) => fdflags,
@@ -4662,7 +4742,7 @@ where
         stream: OwnedTcpStream::new(crate::UnixNetwork::new(service.clone()), accepted.stream),
         peer_address: accepted.address,
         peer_port: accepted.port,
-        options: unix_socket_options::<Net>(),
+        options: unix_socket_options::<Net, VsockImpl>(),
     }));
     caller
         .data_mut()
@@ -4670,14 +4750,15 @@ where
         .insert_with_fdflags(descriptor, false, fdflags)
 }
 
-pub(super) fn p1_connected_tcp_stream<CpuImpl, Net, StorageImpl>(
-    caller: &Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn p1_connected_tcp_stream<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
 ) -> Result<Net::TcpStream, i32>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     caller
         .data()
@@ -4692,8 +4773,8 @@ where
         })
 }
 
-pub(super) async fn p1_sock_recv<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_sock_recv<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     ri_data: u32,
     ri_data_len: u32,
@@ -4705,6 +4786,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let started = caller
         .data()
@@ -4727,8 +4809,8 @@ where
     result
 }
 
-pub(super) async fn p1_sock_recv_inner<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_sock_recv_inner<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     ri_data: u32,
     ri_data_len: u32,
@@ -4740,6 +4822,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_async_memory(caller) else {
         return Ok(p1::errno::FAULT);
@@ -4853,8 +4936,8 @@ pub(super) async fn p1_write_received(
     Ok(p1::errno::SUCCESS)
 }
 
-pub(super) async fn p1_sock_send<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_sock_send<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     si_data: u32,
     si_data_len: u32,
@@ -4865,6 +4948,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let started = caller
         .data()
@@ -4878,8 +4962,8 @@ where
     result
 }
 
-pub(super) async fn p1_sock_send_inner<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_sock_send_inner<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     si_data: u32,
     si_data_len: u32,
@@ -4890,6 +4974,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_async_memory(caller) else {
         return Ok(p1::errno::FAULT);
@@ -4948,8 +5033,8 @@ where
     Ok(p1::errno::SUCCESS)
 }
 
-pub(super) async fn p1_sock_shutdown<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_sock_shutdown<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     how: u8,
 ) -> i32
@@ -4957,6 +5042,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if how == 0 || how & !P1_SDFLAGS_SUPPORTED != 0 {
         return p1::errno::INVAL;
@@ -5033,13 +5119,14 @@ where
     }
 }
 
-pub(super) fn p1_environment_strings<CpuImpl, Net, StorageImpl>(
-    store: &Preview1ProgramStore<CpuImpl, Net, StorageImpl>,
+pub(super) fn p1_environment_strings<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>,
 ) -> Vec<String>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     store
         .environment
@@ -5164,8 +5251,8 @@ impl<Net: crate::ComponentNetworkService> Preview1ChunkedStream for Preview1TcpS
 /// a non-blocking one reports `EAGAIN` and keeps its bytes. A reader that
 /// has gone away is not an error — the bytes go nowhere, exactly like a
 /// POSIX write to a closed pipe with SIGPIPE suppressed.
-async fn p1_write_stdio<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+async fn p1_write_stdio<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     stream: crate::ComponentOutputStreamKind,
     bytes: &[u8],
     nonblocking: bool,
@@ -5174,6 +5261,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let written = u32::try_from(bytes.len()).map_err(|_| p1::errno::OVERFLOW)?;
     let serial = caller.data().write_serial;
@@ -5231,8 +5319,8 @@ pub(super) enum RoutedOutput {
     Child(crate::ByteWriter),
 }
 
-pub(super) async fn p1_write_descriptor<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_write_descriptor<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     memory: &Preview1AsyncMemory,
     layout: &Preview1IovLayout,
@@ -5241,6 +5329,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     // Every sink takes the guest's bytes gathered, one bounded chunk at a
     // time.
@@ -5282,8 +5371,8 @@ where
 
 /// One chunk of a gathered write to the non-file descriptor `fd`, and how
 /// many of its bytes the sink took.
-async fn p1_write_sink_chunk<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+async fn p1_write_sink_chunk<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     bytes: &[u8],
     nonblocking: bool,
@@ -5292,6 +5381,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     match caller.data().descriptors.get_cloned(fd) {
         Some(Preview1Descriptor::Stdout) => {
@@ -5350,8 +5440,8 @@ where
     }
 }
 
-pub(super) async fn p1_read_descriptor<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_read_descriptor<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     capacity: u32,
 ) -> Result<Bytes, i32>
@@ -5359,6 +5449,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     match caller.data().descriptors.get_cloned(fd) {
         Some(Preview1Descriptor::Stdin { .. }) => {
@@ -5470,8 +5561,8 @@ pub(super) fn p1_fdflags_nonblocking(fdflags: u16) -> bool {
 /// local id is the inode. Programs that de-duplicate files by `(dev, ino)` —
 /// `cp -r`, `find`, `rsync`, tar — need both to be real and stable, so no
 /// field here may be a placeholder zero.
-pub(super) async fn p1_write_filestat<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn p1_write_filestat<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     stat: GuestAddress,
     identity: crate::ObjectIdentity,
     value: fs_types::DescriptorStat,
@@ -5480,6 +5571,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_async_memory(caller) else {
         return Ok(p1::errno::FAULT);
@@ -5989,7 +6081,7 @@ mod tests {
                     127, 0, 0, 1,
                 ])),
                 peer_port: 80,
-                options: unix_socket_options::<Net>(),
+                options: unix_socket_options::<Net, crate::NoVsock>(),
             })),
             false,
         )
@@ -6005,7 +6097,7 @@ mod tests {
                 listener: OwnedTcpListener::new(crate::UnixNetwork::new(service), listener),
                 local_address: crate::unix::unspecified_address(SocketFamily::Ipv4),
                 local_port: 8080,
-                options: unix_socket_options::<Net>(),
+                options: unix_socket_options::<Net, crate::NoVsock>(),
             })),
             false,
         )
@@ -6204,7 +6296,7 @@ mod tests {
                 local_address: crate::unix::unspecified_address(SocketFamily::Ipv4),
                 local_port: 5353,
                 peer: None,
-                options: unix_socket_options::<Net>(),
+                options: unix_socket_options::<Net, crate::NoVsock>(),
             })),
             false,
         )
@@ -6264,7 +6356,8 @@ mod tests {
             ),
             peer_address: crate::NetworkIpAddress::Ipv4(crate::Ipv4Address::new([127, 0, 0, 1])),
             peer_port: 80,
-            options: unix_socket_options::<crate::test_support::TestNetworkService>(),
+            options: unix_socket_options::<crate::test_support::TestNetworkService, crate::NoVsock>(
+            ),
         }))
     }
 

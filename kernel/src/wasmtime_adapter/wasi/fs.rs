@@ -24,24 +24,26 @@ use crate::{
 
 use super::*;
 
-pub(super) struct ComponentFsProfile<CpuImpl, Net, StorageImpl>
+pub(super) struct ComponentFsProfile<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    pub(super) runtime_state: HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    pub(super) runtime_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     pub(super) cpu: CpuImpl,
     pub(super) started_ticks: u64,
 }
 
-pub(super) fn component_fs_profile<CpuImpl, Net, StorageImpl>(
-    store: &StoreData<CpuImpl, Net, StorageImpl>,
-) -> Option<ComponentFsProfile<CpuImpl, Net, StorageImpl>>
+pub(super) fn component_fs_profile<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
+) -> Option<ComponentFsProfile<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     store
         .runtime_state
@@ -53,13 +55,14 @@ where
         })
 }
 
-pub(super) fn record_component_fs_profile<CpuImpl, Net, StorageImpl>(
-    profile: Option<ComponentFsProfile<CpuImpl, Net, StorageImpl>>,
+pub(super) fn record_component_fs_profile<CpuImpl, Net, StorageImpl, VsockImpl>(
+    profile: Option<ComponentFsProfile<CpuImpl, Net, StorageImpl, VsockImpl>>,
     operation: &'static str,
 ) where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if let Some(profile) = profile {
         profile.runtime_state.record_profile_stack_parts(
@@ -336,11 +339,12 @@ where
     })
 }
 
-pub struct PreparedOpenAt<CpuImpl, Net, StorageImpl>
+pub struct PreparedOpenAt<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     target: FsOpResult<(OpenGrant<FsDescriptor>, Namespace<StorageImpl>, String)>,
     path_flags: fs_types::PathFlags,
@@ -348,21 +352,22 @@ where
     flags: FsDescriptorFlags,
     now: u64,
     payer: crate::StoragePayer,
-    profile: Option<ComponentFsProfile<CpuImpl, Net, StorageImpl>>,
+    profile: Option<ComponentFsProfile<CpuImpl, Net, StorageImpl, VsockImpl>>,
 }
 
-pub(crate) fn prepare_open<CpuImpl, Net, StorageImpl>(
-    store: &mut StoreData<CpuImpl, Net, StorageImpl>,
+pub(crate) fn prepare_open<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
     descriptor: Resource<FsDescriptor>,
     path_flags: fs_types::PathFlags,
     path: &str,
     open_flags: fs_types::OpenFlags,
     flags: FsDescriptorFlags,
-) -> PreparedOpenAt<CpuImpl, Net, StorageImpl>
+) -> PreparedOpenAt<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let profile = component_fs_profile(store);
     let now = store.now_nanos();
@@ -383,13 +388,14 @@ where
     }
 }
 
-pub(crate) async fn execute_open<CpuImpl, Net, StorageImpl>(
-    prepared: PreparedOpenAt<CpuImpl, Net, StorageImpl>,
+pub(crate) async fn execute_open<CpuImpl, Net, StorageImpl, VsockImpl>(
+    prepared: PreparedOpenAt<CpuImpl, Net, StorageImpl, VsockImpl>,
 ) -> FsOpResult<FsDescriptor>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let (grant, namespace, absolute) = prepared.target?;
     let opened = open_prepared(
@@ -515,27 +521,29 @@ where
     stat_path(namespace, &absolute, follow_within(base, path_flags)).await
 }
 
-pub struct PreparedStat<CpuImpl, Net, StorageImpl>
+pub struct PreparedStat<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     target: FsOpResult<(FsDescriptor, Namespace<StorageImpl>, String)>,
     path_flags: fs_types::PathFlags,
-    profile: Option<ComponentFsProfile<CpuImpl, Net, StorageImpl>>,
+    profile: Option<ComponentFsProfile<CpuImpl, Net, StorageImpl, VsockImpl>>,
 }
 
-pub(crate) fn prepare_stat<CpuImpl, Net, StorageImpl>(
-    store: &mut StoreData<CpuImpl, Net, StorageImpl>,
+pub(crate) fn prepare_stat<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
     descriptor: Resource<FsDescriptor>,
     path_flags: fs_types::PathFlags,
     path: &str,
-) -> PreparedStat<CpuImpl, Net, StorageImpl>
+) -> PreparedStat<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let profile = component_fs_profile(store);
     let target = descriptor_in(store, &descriptor).and_then(|(base, namespace)| {
@@ -550,14 +558,15 @@ where
     }
 }
 
-pub(crate) async fn stat_prepared<CpuImpl, Net, StorageImpl>(
-    prepared: PreparedStat<CpuImpl, Net, StorageImpl>,
+pub(crate) async fn stat_prepared<CpuImpl, Net, StorageImpl, VsockImpl>(
+    prepared: PreparedStat<CpuImpl, Net, StorageImpl, VsockImpl>,
     operation: &'static str,
 ) -> FsOpResult<Metadata>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let (base, namespace, absolute) = prepared.target?;
     let result = stat_path(
@@ -1630,15 +1639,16 @@ pin_project! {
 pin_project! {
     /// A file stream fills filesystem-owned destinations between awaits.
     /// The held resolution keeps its mount busy throughout the stream.
-    pub(super) struct FileWriteConsumer<T, CpuImpl, Net, StorageImpl, W, Prepare, Submit>
+    pub(super) struct FileWriteConsumer<T, CpuImpl, Net, StorageImpl, VsockImpl, W, Prepare, Submit>
     where
         CpuImpl: Cpu,
         CpuImpl: Clone,
         Net: ComponentHostNetwork,
         StorageImpl: crate::Storage,
+        VsockImpl: crate::ComponentVsockService,
         W: PreparedWrite,
     {
-        getter: fn(&mut T) -> &mut StoreData<CpuImpl, Net, StorageImpl>,
+        getter: fn(&mut T) -> &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
         held: HeldPath<StorageImpl>,
         mode: WritePosition,
         payer: crate::StoragePayer,
@@ -1649,13 +1659,14 @@ pin_project! {
         result: Option<oneshot::Sender<FsOpResult<()>>>,
     }
 
-    impl<T, CpuImpl, Net, StorageImpl, W, Prepare, Submit> PinnedDrop
-        for FileWriteConsumer<T, CpuImpl, Net, StorageImpl, W, Prepare, Submit>
+    impl<T, CpuImpl, Net, StorageImpl, VsockImpl, W, Prepare, Submit> PinnedDrop
+        for FileWriteConsumer<T, CpuImpl, Net, StorageImpl, VsockImpl, W, Prepare, Submit>
     where
         CpuImpl: Cpu,
         CpuImpl: Clone,
         Net: ComponentHostNetwork,
         StorageImpl: crate::Storage,
+        VsockImpl: crate::ComponentVsockService,
         W: PreparedWrite,
     {
         fn drop(this: Pin<&mut Self>) {
@@ -1665,8 +1676,8 @@ pin_project! {
 }
 
 /// The `write-via-stream` and `append-via-stream` sink for `held`.
-pub(super) fn file_write_consumer<T, CpuImpl, Net, StorageImpl>(
-    getter: fn(&mut T) -> &mut StoreData<CpuImpl, Net, StorageImpl>,
+pub(super) fn file_write_consumer<T, CpuImpl, Net, StorageImpl, VsockImpl>(
+    getter: fn(&mut T) -> &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
     held: HeldPath<StorageImpl>,
     mode: WritePosition,
     payer: crate::StoragePayer,
@@ -1677,6 +1688,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     FileWriteConsumer {
         getter,
@@ -1690,12 +1702,13 @@ where
     }
 }
 
-impl<T: 'static, CpuImpl, Net, StorageImpl, W, Prepare, Submit> StreamConsumer<T>
-    for FileWriteConsumer<T, CpuImpl, Net, StorageImpl, W, Prepare, Submit>
+impl<T: 'static, CpuImpl, Net, StorageImpl, VsockImpl, W, Prepare, Submit> StreamConsumer<T>
+    for FileWriteConsumer<T, CpuImpl, Net, StorageImpl, VsockImpl, W, Prepare, Submit>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
     W: PreparedWrite + 'static,
     Prepare: core::future::Future<Output = FsOpResult<W>> + Send + 'static,
     Submit: core::future::Future<Output = FsOpResult<WriteProgress<W>>> + Send + 'static,
@@ -1948,22 +1961,23 @@ pub(crate) fn effective_open_descriptor_flags(
 
 /// A descriptor of the store's table and the store's namespace, for an
 /// operation to run on after the store is released.
-pub(crate) fn descriptor_in<CpuImpl, Net, StorageImpl>(
-    store: &mut StoreData<CpuImpl, Net, StorageImpl>,
+pub(crate) fn descriptor_in<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
     resource: &Resource<FsDescriptor>,
 ) -> FsOpResult<(FsDescriptor, Namespace<StorageImpl>)>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let descriptor = get_fs_descriptor(store, resource)?;
     Ok((descriptor, store.filesystem().clone()))
 }
 
 /// Two descriptors of the store's table and the store's namespace.
-pub(crate) fn descriptor_pair_in<CpuImpl, Net, StorageImpl>(
-    store: &mut StoreData<CpuImpl, Net, StorageImpl>,
+pub(crate) fn descriptor_pair_in<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
     first: &Resource<FsDescriptor>,
     second: &Resource<FsDescriptor>,
 ) -> FsOpResult<(FsDescriptor, FsDescriptor, Namespace<StorageImpl>)>
@@ -1971,6 +1985,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let first = get_fs_descriptor(store, first)?;
     let second = get_fs_descriptor(store, second)?;
@@ -1996,12 +2011,13 @@ fn failed_transfer<S: wasmtime::AsContextMut>(
     FutureReader::new(store, async move { Ok::<_, wasmtime::Error>(Err(error)) })
 }
 
-impl<CpuImpl, Net, StorageImpl> wasi::filesystem::preopens::Host
-    for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> wasi::filesystem::preopens::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn get_directories(&mut self) -> Result<Vec<(Resource<FsDescriptor>, String)>> {
         let preopens = self.process_authority().directory_preopens().to_vec();
@@ -2016,24 +2032,26 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> wasi::filesystem::types::Host
-    for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> wasi::filesystem::types::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn convert_error_code(&mut self, error: FsError) -> Result<fs_types::ErrorCode> {
         error.downcast()
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> wasi::filesystem::types::HostDescriptor
-    for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> wasi::filesystem::types::HostDescriptor
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn drop(&mut self, descriptor: Resource<FsDescriptor>) -> Result<()> {
         self.table.delete(descriptor)?;
@@ -2041,12 +2059,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, U> wasi::filesystem::types::HostDescriptorWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> wasi::filesystem::types::HostDescriptorWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn read_via_stream(
         mut accessor: Access<'_, U, Self>,
@@ -2217,7 +2236,7 @@ where
 
     type CreateDirectoryAtPrepared = FsOpResult<PreparedCreateDirectoryAt<StorageImpl>>;
     fn prepare_create_directory_at(
-        store: &mut &mut StoreData<CpuImpl, Net, StorageImpl>,
+        store: &mut &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
         descriptor: Resource<FsDescriptor>,
         path: &str,
     ) -> Result<Self::CreateDirectoryAtPrepared> {
@@ -2252,10 +2271,10 @@ where
         Ok(result?)
     }
 
-    type StatAtPrepared = PreparedStat<CpuImpl, Net, StorageImpl>;
+    type StatAtPrepared = PreparedStat<CpuImpl, Net, StorageImpl, VsockImpl>;
 
     fn prepare_stat_at(
-        store: &mut &mut StoreData<CpuImpl, Net, StorageImpl>,
+        store: &mut &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
         descriptor: Resource<FsDescriptor>,
         path_flags: fs_types::PathFlags,
         path: &str,
@@ -2272,7 +2291,7 @@ where
 
     type SetTimesAtPrepared = FsOpResult<PreparedSetTimesAt<StorageImpl>>;
     fn prepare_set_times_at(
-        store: &mut &mut StoreData<CpuImpl, Net, StorageImpl>,
+        store: &mut &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
         descriptor: Resource<FsDescriptor>,
         path_flags: fs_types::PathFlags,
         path: &str,
@@ -2316,7 +2335,7 @@ where
 
     type LinkAtPrepared = FsOpResult<PreparedLinkAt<StorageImpl>>;
     fn prepare_link_at(
-        store: &mut &mut StoreData<CpuImpl, Net, StorageImpl>,
+        store: &mut &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
         source_descriptor: Resource<FsDescriptor>,
         _: fs_types::PathFlags,
         source_path: &str,
@@ -2354,10 +2373,10 @@ where
         Ok(prepared?.execute().await?)
     }
 
-    type OpenAtPrepared = PreparedOpenAt<CpuImpl, Net, StorageImpl>;
+    type OpenAtPrepared = PreparedOpenAt<CpuImpl, Net, StorageImpl, VsockImpl>;
 
     fn prepare_open_at(
-        store: &mut &mut StoreData<CpuImpl, Net, StorageImpl>,
+        store: &mut &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
         descriptor: Resource<FsDescriptor>,
         path_flags: fs_types::PathFlags,
         path: &str,
@@ -2386,7 +2405,7 @@ where
 
     type ReadlinkAtPrepared = FsOpResult<PreparedReadlinkAt<StorageImpl>>;
     fn prepare_readlink_at(
-        store: &mut &mut StoreData<CpuImpl, Net, StorageImpl>,
+        store: &mut &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
         descriptor: Resource<FsDescriptor>,
         path: &str,
     ) -> Result<Self::ReadlinkAtPrepared> {
@@ -2409,7 +2428,7 @@ where
 
     type RemoveDirectoryAtPrepared = FsOpResult<PreparedRemoveDirectoryAt<StorageImpl>>;
     fn prepare_remove_directory_at(
-        store: &mut &mut StoreData<CpuImpl, Net, StorageImpl>,
+        store: &mut &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
         descriptor: Resource<FsDescriptor>,
         path: &str,
     ) -> Result<Self::RemoveDirectoryAtPrepared> {
@@ -2429,7 +2448,7 @@ where
 
     type RenameAtPrepared = FsOpResult<PreparedRenameAt<StorageImpl>>;
     fn prepare_rename_at(
-        store: &mut &mut StoreData<CpuImpl, Net, StorageImpl>,
+        store: &mut &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
         source_descriptor: Resource<FsDescriptor>,
         source_path: &str,
         destination_descriptor: Resource<FsDescriptor>,
@@ -2465,7 +2484,7 @@ where
 
     type SymlinkAtPrepared = FsOpResult<PreparedSymlinkAt<StorageImpl>>;
     fn prepare_symlink_at(
-        store: &mut &mut StoreData<CpuImpl, Net, StorageImpl>,
+        store: &mut &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
         descriptor: Resource<FsDescriptor>,
         old_path: &str,
         new_path: &str,
@@ -2496,7 +2515,7 @@ where
 
     type UnlinkFileAtPrepared = FsOpResult<PreparedUnlinkFileAt<StorageImpl>>;
     fn prepare_unlink_file_at(
-        store: &mut &mut StoreData<CpuImpl, Net, StorageImpl>,
+        store: &mut &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
         descriptor: Resource<FsDescriptor>,
         path: &str,
     ) -> Result<Self::UnlinkFileAtPrepared> {
@@ -2543,10 +2562,10 @@ where
         Ok(result?)
     }
 
-    type MetadataHashAtPrepared = PreparedStat<CpuImpl, Net, StorageImpl>;
+    type MetadataHashAtPrepared = PreparedStat<CpuImpl, Net, StorageImpl, VsockImpl>;
 
     fn prepare_metadata_hash_at(
-        store: &mut &mut StoreData<CpuImpl, Net, StorageImpl>,
+        store: &mut &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
         descriptor: Resource<FsDescriptor>,
         path_flags: fs_types::PathFlags,
         path: &str,
@@ -2566,8 +2585,8 @@ where
 
 /// Pipes the guest's `data` into the file `descriptor` names, at an
 /// offset or at the end of file as `mode` says.
-fn pipe_into_file<U, CpuImpl, Net, StorageImpl>(
-    mut accessor: Access<'_, U, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>,
+fn pipe_into_file<U, CpuImpl, Net, StorageImpl, VsockImpl>(
+    mut accessor: Access<'_, U, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     descriptor: Resource<FsDescriptor>,
     mut data: StreamReader<u8>,
     mode: WritePosition,
@@ -2576,6 +2595,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let payer = accessor.get().instance().storage_payer();
     let runtime_state = accessor.get().runtime_state.clone();
@@ -2613,14 +2633,15 @@ where
     }
 }
 
-pub(super) fn get_fs_descriptor<CpuImpl, Net, StorageImpl>(
-    store: &mut StoreData<CpuImpl, Net, StorageImpl>,
+pub(super) fn get_fs_descriptor<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
     resource: &Resource<FsDescriptor>,
 ) -> FsOpResult<FsDescriptor>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     store
         .table

@@ -67,6 +67,9 @@ impl OwnedNetworkHandle {
             RetiredNetworkHandle::TcpStream(raw)
             | RetiredNetworkHandle::TcpListener(raw)
             | RetiredNetworkHandle::UdpSocket(raw) => raw,
+            RetiredNetworkHandle::VsockListener(_) | RetiredNetworkHandle::VsockStream(_) => {
+                unreachable!("OwnedNetworkHandle only wraps TCP and UDP handles")
+            }
         }
     }
 }
@@ -549,17 +552,18 @@ fn complete_socket_transfer(
 /// resource, and its accept dies with it when the guest drops the
 /// stream. Everything it reads from the socket was copied when the
 /// listen began; the socket cannot be rebound while it listens.
-pub(super) struct TcpListenStreamProducer<T, CpuImpl, Net, StorageImpl>
+pub(super) struct TcpListenStreamProducer<T, CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     /// The service every accept this stream starts runs on, taken from
     /// the store when the listen began.
     pub(super) service: Net,
     pub(super) get_store_data:
-        for<'a> fn(&'a mut T) -> &'a mut StoreData<CpuImpl, Net, StorageImpl>,
+        for<'a> fn(&'a mut T) -> &'a mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
     pub(super) spawner: crate::InstanceSpawner<CpuImpl>,
     /// Where the accepted sockets' handles go when they die.
     pub(super) retire: SocketRetirementSender,
@@ -583,11 +587,13 @@ pub(super) enum P3ListenState {
     Failed,
 }
 
-impl<T, CpuImpl, Net, StorageImpl> Unpin for TcpListenStreamProducer<T, CpuImpl, Net, StorageImpl>
+impl<T, CpuImpl, Net, StorageImpl, VsockImpl> Unpin
+    for TcpListenStreamProducer<T, CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
 }
 
@@ -1000,11 +1006,13 @@ impl TcpSocket {
     }
 }
 
-impl<T, CpuImpl, Net, StorageImpl> TcpListenStreamProducer<T, CpuImpl, Net, StorageImpl>
+impl<T, CpuImpl, Net, StorageImpl, VsockImpl>
+    TcpListenStreamProducer<T, CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     /// A listen stream on `socket`, waiting on `listen` for the
     /// listener the listen task opens.
@@ -1012,7 +1020,10 @@ where
         socket: &TcpSocket,
         listen: TcpAnswer<Arc<OwnedTcpListener>>,
         service: Net,
-        get_store_data: for<'a> fn(&'a mut T) -> &'a mut StoreData<CpuImpl, Net, StorageImpl>,
+        get_store_data: for<'a> fn(
+            &'a mut T,
+        )
+            -> &'a mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
         spawner: crate::InstanceSpawner<CpuImpl>,
     ) -> Self {
         Self {
@@ -1036,13 +1047,14 @@ fn listen_stream_error(
     wasmtime::Error::new(P3TcpListenStreamError { operation, source })
 }
 
-impl<T, CpuImpl, Net, StorageImpl> StreamProducer<T>
-    for TcpListenStreamProducer<T, CpuImpl, Net, StorageImpl>
+impl<T, CpuImpl, Net, StorageImpl, VsockImpl> StreamProducer<T>
+    for TcpListenStreamProducer<T, CpuImpl, Net, StorageImpl, VsockImpl>
 where
     T: 'static,
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     type Item = Resource<TcpSocket>;
     type Buffer = Option<Self::Item>;
@@ -1833,19 +1845,22 @@ pub(super) fn network_ip_address_is_unspecified(address: crate::NetworkIpAddress
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> wasi::sockets::types::Host for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> wasi::sockets::types::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
 }
-impl<CpuImpl, Net, StorageImpl> wasi::sockets::types::HostTcpSocket
-    for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> wasi::sockets::types::HostTcpSocket
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     async fn bind(
         &mut self,
@@ -2059,12 +2074,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> wasi::sockets::types::HostUdpSocket
-    for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> wasi::sockets::types::HostUdpSocket
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     async fn bind(
         &mut self,
@@ -2254,12 +2270,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, U> wasi::sockets::types::HostTcpSocketWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> wasi::sockets::types::HostTcpSocketWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     async fn connect(
         accessor: &Accessor<U, Self>,
@@ -2423,12 +2440,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, U> wasi::sockets::types::HostUdpSocketWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> wasi::sockets::types::HostUdpSocketWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     async fn send(
         accessor: &Accessor<U, Self>,
@@ -2749,21 +2767,23 @@ pub(super) fn map_p3_udp_socket_error(error: WasiUdpSocketError) -> socket_types
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> wasi::sockets::ip_name_lookup::Host
-    for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> wasi::sockets::ip_name_lookup::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
 }
 
-impl<CpuImpl, Net, StorageImpl, U> wasi::sockets::ip_name_lookup::HostWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> wasi::sockets::ip_name_lookup::HostWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     async fn resolve_addresses(
         accessor: &Accessor<U, Self>,

@@ -4259,7 +4259,7 @@ mod linux_tests {
         use super::super::program_bindings::helios::system::programs::{
             self as wit, HostWithStore,
         };
-        use crate::vsock::{ComponentHostVsockService, VsockService};
+        use crate::vsock::VsockService;
         use helios_hal::vsock::{
             VsockAddress, VsockDelivery, VsockDevice, VsockOp, VsockPacketHeader, VsockReceived,
         };
@@ -4352,8 +4352,7 @@ mod linux_tests {
             }
         }
 
-        let raw_vsock = VsockService::new(cpu, timer, ArcVsockDevice(dev.clone()));
-        let vsock_svc = ComponentHostVsockService::from_service(raw_vsock.clone());
+        let vsock_svc = VsockService::new(cpu, timer, ArcVsockDevice(dev.clone()));
 
         // 1. Bind a vsock listener on port 9000; inject an incoming peer connect
         //    packet + data payload BEFORE hand-off and pump one receive step.
@@ -4377,7 +4376,7 @@ mod linux_tests {
         dev.enqueue(vsock_hdr(50000, 9000, VsockOp::Data, 5), b"hello".to_vec());
         // Drive the vsock pump just enough to ingest both queued packets.
         block_on(async {
-            let mut pump = core::pin::pin!(raw_vsock.clone().run_forever());
+            let mut pump = core::pin::pin!(vsock_svc.clone().run_forever());
             let waker = futures::task::noop_waker_ref();
             let mut cx = Context::from_waker(waker);
             let _ = pump.as_mut().poll(&mut cx);
@@ -4402,11 +4401,10 @@ mod linux_tests {
                 crate::NetworkIpAddress::Ipv4(crate::Ipv4Address::new([127, 0, 0, 1])),
                 8080,
                 64,
-                retire,
+                retire.clone(),
             ))
             .unwrap();
-        let vsock_inherited =
-            crate::InheritedSocket::from_vsock_listener(vsock_svc.clone(), listener_id);
+        let vsock_inherited = crate::InheritedSocket::from_vsock_listener(listener_id, retire);
         let mut child_store = wasmtime::Store::new(
             &engine,
             store_data.with_inherited_sockets(crate::InheritedSockets::from_vec(vec![
@@ -4442,7 +4440,7 @@ mod linux_tests {
             .table
             .delete(wasmtime::component::Resource::new_own(vsock_res.rep()))
             .unwrap();
-        let (reclaimed_svc, reclaimed_id) = comp_vsock.take().unwrap();
+        let reclaimed_id = comp_vsock.take().unwrap();
 
         // 3. Preview1 / WASIX hand-off: inherited sockets occupy fd = 3+,
         //    shifting preopened directories right behind them.
@@ -4450,15 +4448,21 @@ mod linux_tests {
         wasix_auth.insert_directory_preopen(
             crate::DirectoryPreopen::new("/", "/", crate::DirectoryAuthorityRights::READ).unwrap(),
         );
-        let p1_sock = UnixSocket::<TestNetworkService>::from_vsock(VsockSocket::Listening {
-            listener: OwnedVsockListener::new(
-                crate::UnixNetwork::with_vsock(None, Some(reclaimed_svc.clone())),
-                reclaimed_id.as_u64(),
-            ),
-            local_cid: 7,
-            local_port: 9000,
-            options: unix_socket_options::<TestNetworkService>(),
-        });
+        let p1_sock =
+            UnixSocket::<TestNetworkService, VsockService<TestCpu, ArcVsockDevice>>::from_vsock(
+                VsockSocket::Listening {
+                    listener: OwnedVsockListener::new(
+                        crate::UnixNetwork::with_vsock(None, Some(vsock_svc.clone())),
+                        reclaimed_id.as_u64(),
+                    ),
+                    local_cid: 7,
+                    local_port: 9000,
+                    options: unix_socket_options::<
+                        TestNetworkService,
+                        VsockService<TestCpu, ArcVsockDevice>,
+                    >(),
+                },
+            );
         let p1_table = Preview1DescriptorTable::from_authority_with_sockets(
             &wasix_auth,
             crate::DescriptorLimit::DEFAULT,
@@ -4481,7 +4485,7 @@ mod linux_tests {
         dev.enqueue(vsock_hdr(50001, 9001, VsockOp::Request, 0), Vec::new());
         dev.enqueue(vsock_hdr(50001, 9001, VsockOp::Data, 5), b"hello".to_vec());
         block_on(async {
-            let mut pump = core::pin::pin!(raw_vsock.clone().run_forever());
+            let mut pump = core::pin::pin!(vsock_svc.clone().run_forever());
             let waker = futures::task::noop_waker_ref();
             let mut cx = Context::from_waker(waker);
             let _ = pump.as_mut().poll(&mut cx);
@@ -4540,7 +4544,12 @@ mod linux_tests {
             ),
             4,
         ));
-        let runtime_state = HostRuntimeState::<_, TestNetworkService, UnsupportedStorage>::new(
+        let runtime_state = HostRuntimeState::<
+            _,
+            TestNetworkService,
+            UnsupportedStorage,
+            VsockService<TestCpu, ArcVsockDevice>,
+        >::new(
             linux_cpu.timebase(),
             1,
             0,
@@ -4598,8 +4607,8 @@ mod linux_tests {
             None,
             None,
             crate::InheritedSockets::from_vec(vec![crate::InheritedSocket::from_vsock_listener(
-                vsock_svc.clone(),
                 linux_listener,
+                crate::SocketRetirementQueue::new().sender(),
             )]),
             DescriptorOrigin::Fresh,
             WasixSignalState::new(),

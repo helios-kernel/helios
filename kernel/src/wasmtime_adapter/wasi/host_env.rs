@@ -30,12 +30,13 @@ pub(crate) fn random_bytes(len: u64, limit: u64, fill: impl FnOnce(&mut [u8])) -
 
 pub struct TerminalInput;
 pub struct TerminalOutput;
-impl<CpuImpl, Net, StorageImpl> wasi::clocks::monotonic_clock::Host
-    for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> wasi::clocks::monotonic_clock::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn now(&mut self) -> Result<wasi::clocks::monotonic_clock::Mark> {
         Ok(self.now_nanos())
@@ -46,12 +47,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, U> wasi::clocks::monotonic_clock::HostWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> wasi::clocks::monotonic_clock::HostWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     async fn wait_until(
         accessor: &Accessor<U, Self>,
@@ -79,12 +81,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> wasi::clocks::system_clock::Host
-    for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> wasi::clocks::system_clock::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn now(&mut self) -> Result<wasi::clocks::system_clock::Instant> {
         Ok(system_time_from_nanos(self.system_time_nanos()))
@@ -120,12 +123,13 @@ impl HostTimezone {
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> wasi::clocks::timezone::Host
-    for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> wasi::clocks::timezone::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn iana_id(&mut self) -> Result<Option<String>> {
         Ok(HostTimezone::iana_id())
@@ -140,12 +144,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> wasi::cli::environment::Host
-    for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> wasi::cli::environment::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn get_arguments(&mut self) -> Result<Vec<String>> {
         Ok(self.arguments().to_vec())
@@ -163,11 +168,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> wasi::cli::exit::Host for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> wasi::cli::exit::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn exit(&mut self, status: core::result::Result<(), ()>) -> Result<()> {
         let code = match status {
@@ -188,20 +195,23 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> wasi::cli::stdin::Host for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> wasi::cli::stdin::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
 }
 
-impl<CpuImpl, Net, StorageImpl, U> wasi::cli::stdin::HostWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> wasi::cli::stdin::HostWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn read_via_stream(
         mut access: Access<'_, U, Self>,
@@ -230,20 +240,23 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> wasi::cli::stdout::Host for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> wasi::cli::stdout::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
 }
 
-impl<CpuImpl, Net, StorageImpl, U> wasi::cli::stdout::HostWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> wasi::cli::stdout::HostWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn write_via_stream(
         mut access: Access<'_, U, Self>,
@@ -264,20 +277,23 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> wasi::cli::stderr::Host for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> wasi::cli::stderr::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
 }
 
-impl<CpuImpl, Net, StorageImpl, U> wasi::cli::stderr::HostWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> wasi::cli::stderr::HostWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn write_via_stream(
         mut access: Access<'_, U, Self>,
@@ -298,20 +314,22 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> wasi::cli::terminal_input::Host
-    for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> wasi::cli::terminal_input::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
 }
-impl<CpuImpl, Net, StorageImpl> wasi::cli::terminal_input::HostTerminalInput
-    for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> wasi::cli::terminal_input::HostTerminalInput
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn drop(&mut self, resource: Resource<TerminalInput>) -> Result<()> {
         self.table.delete(resource)?;
@@ -319,20 +337,22 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> wasi::cli::terminal_output::Host
-    for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> wasi::cli::terminal_output::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
 }
-impl<CpuImpl, Net, StorageImpl> wasi::cli::terminal_output::HostTerminalOutput
-    for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> wasi::cli::terminal_output::HostTerminalOutput
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn drop(&mut self, resource: Resource<TerminalOutput>) -> Result<()> {
         self.table.delete(resource)?;
@@ -340,12 +360,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> wasi::cli::terminal_stdin::Host
-    for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> wasi::cli::terminal_stdin::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn get_terminal_stdin(&mut self) -> Result<Option<Resource<TerminalInput>>> {
         if !stdin_is_terminal(self.output_mode()) {
@@ -355,12 +376,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> wasi::cli::terminal_stdout::Host
-    for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> wasi::cli::terminal_stdout::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn get_terminal_stdout(&mut self) -> Result<Option<Resource<TerminalOutput>>> {
         if !output_is_terminal(self.output_mode(), ComponentOutputStreamKind::Stdout) {
@@ -370,12 +392,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> wasi::cli::terminal_stderr::Host
-    for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> wasi::cli::terminal_stderr::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn get_terminal_stderr(&mut self) -> Result<Option<Resource<TerminalOutput>>> {
         if !output_is_terminal(self.output_mode(), ComponentOutputStreamKind::Stderr) {
@@ -385,11 +408,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> wasi::random::random::Host for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> wasi::random::random::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn get_random_bytes(&mut self, len: u64) -> Result<Vec<u8>> {
         let limit = self
@@ -404,12 +429,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> wasi::random::insecure::Host
-    for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> wasi::random::insecure::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn get_insecure_random_bytes(&mut self, len: u64) -> Result<Vec<u8>> {
         let limit = self
@@ -424,12 +450,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> wasi::random::insecure_seed::Host
-    for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> wasi::random::insecure_seed::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn get_insecure_seed(&mut self) -> Result<(u64, u64)> {
         Ok(self.insecure_seed())

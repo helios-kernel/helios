@@ -2,33 +2,37 @@ use super::*;
 
 /// A component that is compiled, linked and ready to instantiate, shared by
 /// every launch of the same executable.
-pub(super) type PreparedComponent<CpuImpl, Net, StorageImpl> =
-    Arc<ComponentInstancePre<StoreData<CpuImpl, Net, StorageImpl>>>;
+pub(super) type PreparedComponent<CpuImpl, Net, StorageImpl, VsockImpl> =
+    Arc<ComponentInstancePre<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>;
 
-pub(super) enum ProgramExecutable<CpuImpl, Net, StorageImpl>
+pub(super) enum ProgramExecutable<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    Component(PreparedComponent<CpuImpl, Net, StorageImpl>),
+    Component(PreparedComponent<CpuImpl, Net, StorageImpl, VsockImpl>),
     CoreModule(Arc<WasmtimeCompiledCoreModule>),
     ForkedCoreModule {
         compiled: Arc<WasmtimeCompiledCoreModule>,
         /// Boxed because a fork's restore state dwarfs the two
         /// refcounted handles the other variants carry, and the
         /// executable itself is moved through every launch path.
-        restore: Box<CoreModuleRestore<Net>>,
+        restore: Box<CoreModuleRestore<Net, VsockImpl>>,
     },
     /// A Linux executable (`ET_EXEC` or `ET_DYN`) the native host runs.
     #[cfg(feature = "linux")]
     Linux(LinuxExecutable),
 }
 
-pub(super) struct CoreModuleRestore<Net: ComponentHostNetwork> {
+pub(super) struct CoreModuleRestore<
+    Net: ComponentHostNetwork,
+    VsockImpl: crate::ComponentVsockService = crate::NoVsock,
+> {
     pub(super) memory: SharedMemory,
     pub(super) memory_spec: SharedMemorySpec,
-    pub(super) descriptors: Preview1DescriptorTable<Net>,
+    pub(super) descriptors: Preview1DescriptorTable<Net, VsockImpl>,
     pub(super) signal_dispositions: Vec<WasixSignalDisposition>,
     pub(super) signal_callback: Option<Arc<str>>,
     pub(super) stack_snapshots: Vec<WasixStackSnapshot>,
@@ -68,21 +72,23 @@ pub(super) enum WasixRewindRecords {
 }
 
 /// Pre-instantiated core modules shared across launches.
-pub(super) type CoreModuleInstancePreCache<CpuImpl, Net, StorageImpl> =
-    Arc<Mutex<ComponentCache<InstancePre<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>>>>;
+pub(super) type CoreModuleInstancePreCache<CpuImpl, Net, StorageImpl, VsockImpl> = Arc<
+    Mutex<ComponentCache<InstancePre<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>>>,
+>;
 
-pub(super) struct WasixExecReplacement<CpuImpl, Net, StorageImpl>
+pub(super) struct WasixExecReplacement<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     pub(super) argv: ProgramArgv,
     pub(super) env: Vec<(String, String)>,
-    pub(super) executable: ProgramExecutable<CpuImpl, Net, StorageImpl>,
+    pub(super) executable: ProgramExecutable<CpuImpl, Net, StorageImpl, VsockImpl>,
     pub(super) authority: ProcessAuthority,
     pub(super) filesystem: Option<Namespace<StorageImpl>>,
-    pub(super) descriptors: DescriptorOrigin<Net>,
+    pub(super) descriptors: DescriptorOrigin<Net, VsockImpl>,
     pub(super) signal_state: WasixSignalState,
     pub(super) signal_dispositions: Vec<WasixSignalDisposition>,
     /// The replacement launch's phase timeline — the calling task runs
@@ -92,36 +98,41 @@ where
 
 /// The thread table of a core-module process, whose spawned threads can
 /// hand main the image an exec of theirs asked for.
-pub(super) type WasixImageThreads<CpuImpl, Net, StorageImpl> =
-    WasixProcessThreads<Box<WasixExecReplacement<CpuImpl, Net, StorageImpl>>>;
+pub(super) type WasixImageThreads<CpuImpl, Net, StorageImpl, VsockImpl> =
+    WasixProcessThreads<Box<WasixExecReplacement<CpuImpl, Net, StorageImpl, VsockImpl>>>;
 
-pub(super) struct CoreModuleReplacementState<CpuImpl, Net, StorageImpl>
+pub(super) struct CoreModuleReplacementState<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    pub(super) exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
+    pub(super) exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
     pub(super) instance: crate::RegisteredInstance,
     pub(super) output_mode: OutputMode,
-    pub(super) core_linker: CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+    pub(super) core_linker: CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
 }
 
-pub(super) enum CoreModuleRunCompletion<CpuImpl, Net, StorageImpl>
+pub(super) enum CoreModuleRunCompletion<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     Exit(Result<ChildExit, ProgramExecError>),
     /// Boxed: an exec replacement carries the whole next program,
     /// and the common completion is a plain exit code.
-    Exec(Box<WasixExecReplacement<CpuImpl, Net, StorageImpl>>),
+    Exec(Box<WasixExecReplacement<CpuImpl, Net, StorageImpl, VsockImpl>>),
 }
 
-pub(super) struct WasixAsyncifyState<Net: ComponentHostNetwork> {
+pub(super) struct WasixAsyncifyState<
+    Net: ComponentHostNetwork,
+    VsockImpl: crate::ComponentVsockService = crate::NoVsock,
+> {
     pub(super) snapshots: Vec<WasixStackSnapshot>,
-    pub(super) process_snapshots: Vec<WasixProcessSnapshot<Net>>,
+    pub(super) process_snapshots: Vec<WasixProcessSnapshot<Net, VsockImpl>>,
     pub(super) phase: WasixAsyncifyPhase,
     pub(super) rewind_value: Option<u64>,
     /// The errno the call being rewound returns in place of its value, set
@@ -192,8 +203,8 @@ pub(super) struct StackWindow {
 /// Copies the shadow-stack window `[stack_pointer, stack_upper)` into charged
 /// user pages for `store`, asking the shared OOM killer and returning `NOMEM`
 /// when the user pool cannot hold it.
-pub(super) async fn wasix_capture_stack_window<CpuImpl, Net, StorageImpl>(
-    store: &Preview1ProgramStore<CpuImpl, Net, StorageImpl>,
+pub(super) async fn wasix_capture_stack_window<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>,
     memory: &Preview1AsyncMemory,
     stack_pointer: u32,
     stack_upper: u32,
@@ -202,12 +213,13 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let len = usize::try_from(stack_upper - stack_pointer)
         .map_err(|_| P1Stop::Errno(p1::errno::OVERFLOW))?;
     match memory
         .capture_window(
-            Preview1ProgramStore::<CpuImpl, Net, StorageImpl>::user_pool(),
+            Preview1ProgramStore::<CpuImpl, Net, StorageImpl, VsockImpl>::user_pool(),
             store.instance(),
             GuestAddress::wasm32(stack_pointer),
             len,
@@ -317,10 +329,13 @@ pub(super) struct WasixStackSnapshot {
 /// A process snapshot: linear memory in charged pages with its all-zero
 /// pages left as holes, and the window and records its call captured,
 /// shared with the rewind that resumed the guest.
-pub(super) struct WasixProcessSnapshot<Net: ComponentHostNetwork> {
+pub(super) struct WasixProcessSnapshot<
+    Net: ComponentHostNetwork,
+    VsockImpl: crate::ComponentVsockService = crate::NoVsock,
+> {
     pub(super) memory: ChargedPages,
     pub(super) memory_pages: u32,
-    pub(super) descriptors: Preview1DescriptorTable<Net>,
+    pub(super) descriptors: Preview1DescriptorTable<Net, VsockImpl>,
     pub(super) filesystem: MemoryFs,
     pub(super) authority: ProcessAuthority,
     pub(super) cwd: Option<Preview1Cwd>,
@@ -334,7 +349,9 @@ pub(super) struct WasixProcessSnapshot<Net: ComponentHostNetwork> {
     pub(super) rewind_stack: SharedPages,
 }
 
-impl<Net: ComponentHostNetwork> WasixAsyncifyState<Net> {
+impl<Net: ComponentHostNetwork, VsockImpl: crate::ComponentVsockService>
+    WasixAsyncifyState<Net, VsockImpl>
+{
     pub(super) const fn new() -> Self {
         Self {
             snapshots: Vec::new(),
@@ -381,8 +398,8 @@ impl From<ProgramExecError> for AsyncifyError {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn run_program_executable<CpuImpl, Net, StorageImpl>(
-    exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
+pub(super) async fn run_program_executable<CpuImpl, Net, StorageImpl, VsockImpl>(
+    exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
     argv: ProgramArgv,
     env: Vec<(String, String)>,
     authority: ProcessAuthority,
@@ -398,18 +415,23 @@ pub(super) async fn run_program_executable<CpuImpl, Net, StorageImpl>(
     )]
     cwd: Option<String>,
     filesystem: Option<Namespace<StorageImpl>>,
-    descriptors: DescriptorOrigin<Net>,
+    descriptors: DescriptorOrigin<Net, VsockImpl>,
     signal_state: WasixSignalState,
     signal_dispositions: Vec<WasixSignalDisposition>,
     #[cfg(feature = "linux")] container: Option<LinuxContainerLaunch<StorageImpl>>,
     spawner: crate::InstanceSpawner<CpuImpl>,
     progress: helios_hal::watchdog::ProgressCounter,
-    executable: ProgramExecutable<CpuImpl, Net, StorageImpl>,
+    executable: ProgramExecutable<CpuImpl, Net, StorageImpl, VsockImpl>,
     engine: &crate::wasmtime_adapter::WasmtimeEngine,
     runtime: &crate::wasmtime_adapter::WasmtimeComponentRuntime<CpuImpl>,
-    preview1_core_linker: CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+    preview1_core_linker: CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     shared_memory_pool: Arc<Mutex<SharedMemoryPool>>,
-    core_module_instance_pre_cache: CoreModuleInstancePreCache<CpuImpl, Net, StorageImpl>,
+    core_module_instance_pre_cache: CoreModuleInstancePreCache<
+        CpuImpl,
+        Net,
+        StorageImpl,
+        VsockImpl,
+    >,
     launched_instance: crate::RegisteredInstance,
     output_mode: OutputMode,
     timeline: phases::Timeline,
@@ -418,6 +440,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     // The line's owner: marks the run's terminal and emits when this
     // run ends — on any exit — but only when the caller marked the
@@ -568,15 +591,15 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn run_program_core_module<CpuImpl, Net, StorageImpl>(
-    exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
+pub(super) async fn run_program_core_module<CpuImpl, Net, StorageImpl, VsockImpl>(
+    exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
     argv: ProgramArgv,
     env: Vec<(String, String)>,
     authority: ProcessAuthority,
     default_linux_image: Option<crate::DefaultLinuxImage<StorageImpl>>,
     inherited_sockets: crate::InheritedSockets,
     filesystem: Option<Namespace<StorageImpl>>,
-    descriptors: DescriptorOrigin<Net>,
+    descriptors: DescriptorOrigin<Net, VsockImpl>,
     signal_state: WasixSignalState,
     signal_dispositions: Vec<WasixSignalDisposition>,
     spawner: crate::InstanceSpawner<CpuImpl>,
@@ -584,9 +607,14 @@ pub(super) async fn run_program_core_module<CpuImpl, Net, StorageImpl>(
     compiled: Arc<WasmtimeCompiledCoreModule>,
     engine: &crate::wasmtime_adapter::WasmtimeEngine,
     runtime: &crate::wasmtime_adapter::WasmtimeComponentRuntime<CpuImpl>,
-    preview1_core_linker: CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+    preview1_core_linker: CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     shared_memory_pool: Arc<Mutex<SharedMemoryPool>>,
-    core_module_instance_pre_cache: CoreModuleInstancePreCache<CpuImpl, Net, StorageImpl>,
+    core_module_instance_pre_cache: CoreModuleInstancePreCache<
+        CpuImpl,
+        Net,
+        StorageImpl,
+        VsockImpl,
+    >,
     launched_instance: crate::RegisteredInstance,
     output_mode: OutputMode,
     timeline: &phases::Timeline,
@@ -595,6 +623,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     // The name feeds only the named kernel-profile records, which are
     // gated on `profiling_enabled` — the `String` it owns exists only
@@ -642,7 +671,7 @@ where
             inherited_sockets_to_unix_sockets(&exec_context.runtime_state, inherited_sockets)?;
         let mut store = wasmtime::Store::new(
             engine.raw(),
-            Preview1ProgramStore::<CpuImpl, Net, StorageImpl>::new(
+            Preview1ProgramStore::<CpuImpl, Net, StorageImpl, VsockImpl>::new(
                 exec_context.cpu,
                 exec_context.timer,
                 spawner.clone(),
@@ -858,8 +887,8 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn run_program_core_module_with_restore<CpuImpl, Net, StorageImpl>(
-    exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
+pub(super) async fn run_program_core_module_with_restore<CpuImpl, Net, StorageImpl, VsockImpl>(
+    exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
     argv: ProgramArgv,
     env: Vec<(String, String)>,
     authority: ProcessAuthority,
@@ -869,12 +898,17 @@ pub(super) async fn run_program_core_module_with_restore<CpuImpl, Net, StorageIm
     spawner: crate::InstanceSpawner<CpuImpl>,
     progress: helios_hal::watchdog::ProgressCounter,
     compiled: Arc<WasmtimeCompiledCoreModule>,
-    restore: Box<CoreModuleRestore<Net>>,
+    restore: Box<CoreModuleRestore<Net, VsockImpl>>,
     engine: &crate::wasmtime_adapter::WasmtimeEngine,
     runtime: &crate::wasmtime_adapter::WasmtimeComponentRuntime<CpuImpl>,
-    preview1_core_linker: CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+    preview1_core_linker: CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     shared_memory_pool: Arc<Mutex<SharedMemoryPool>>,
-    core_module_instance_pre_cache: CoreModuleInstancePreCache<CpuImpl, Net, StorageImpl>,
+    core_module_instance_pre_cache: CoreModuleInstancePreCache<
+        CpuImpl,
+        Net,
+        StorageImpl,
+        VsockImpl,
+    >,
     launched_instance: crate::RegisteredInstance,
     output_mode: OutputMode,
     timeline: &phases::Timeline,
@@ -883,6 +917,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     // The name feeds only the named kernel-profile records, which are
     // gated on `profiling_enabled` — the `String` it owns exists only
@@ -914,7 +949,7 @@ where
         let store_prepare_profile = start_program_kernel_profile(&profile_runtime_state, &run_cpu);
         let mut store = wasmtime::Store::new(
             engine.raw(),
-            Preview1ProgramStore::<CpuImpl, Net, StorageImpl>::new(
+            Preview1ProgramStore::<CpuImpl, Net, StorageImpl, VsockImpl>::new(
                 exec_context.cpu,
                 exec_context.timer,
                 spawner.clone(),
@@ -1088,14 +1123,15 @@ where
 }
 
 /// The `_start` export of a core-module image.
-fn resolve_core_module_start<CpuImpl, Net, StorageImpl>(
-    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+fn resolve_core_module_start<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     instance: &wasmtime::Instance,
 ) -> Result<wasmtime::TypedFunc<(), ()>, ProgramExecError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     instance
         .get_typed_func::<(), ()>(store, "_start")
@@ -1108,18 +1144,19 @@ where
 /// What a core-module image's run reports through, and under which
 /// kernel-profile phases: a fresh image and a rewound fork record under
 /// names of their own.
-struct CoreModuleImageRun<'a, CpuImpl, Net, StorageImpl>
+struct CoreModuleImageRun<'a, CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     spawner: &'a crate::InstanceSpawner<CpuImpl>,
     progress: &'a helios_hal::watchdog::ProgressCounter,
     cpu: &'a CpuImpl,
     timer: &'a crate::Timer<CpuImpl>,
     write_serial: crate::DebugSerialWriter,
-    runtime_state: &'a HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    runtime_state: &'a HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     profile_name: &'a str,
     timeline: &'a phases::Timeline,
     started_at: u64,
@@ -1132,16 +1169,17 @@ where
 /// main thread to its end, through every asyncify unwind and rewind, and
 /// turns that end into the image's completion: an exit status, or the
 /// next image an exec asked for.
-async fn run_core_module_image<CpuImpl, Net, StorageImpl>(
-    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+async fn run_core_module_image<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     interrupts: &StoreInterrupts<CpuImpl>,
     start: wasmtime::TypedFunc<(), ()>,
-    run: CoreModuleImageRun<'_, CpuImpl, Net, StorageImpl>,
-) -> Result<CoreModuleRunCompletion<CpuImpl, Net, StorageImpl>, ProgramExecError>
+    run: CoreModuleImageRun<'_, CpuImpl, Net, StorageImpl, VsockImpl>,
+) -> Result<CoreModuleRunCompletion<CpuImpl, Net, StorageImpl, VsockImpl>, ProgramExecError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let run_heartbeat = super::spawn_component_phase_heartbeat(
         run.spawner,
@@ -1230,31 +1268,34 @@ where
 /// How a core-module image ended: its completion, and the kernel-profile
 /// sample that times the teardown of its store, started before the store
 /// drops.
-struct CoreModuleImageEnd<CpuImpl, Net, StorageImpl>
+struct CoreModuleImageEnd<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    completion: CoreModuleRunCompletion<CpuImpl, Net, StorageImpl>,
-    store_teardown_profile: Option<ProgramKernelProfile<CpuImpl, Net, StorageImpl>>,
+    completion: CoreModuleRunCompletion<CpuImpl, Net, StorageImpl, VsockImpl>,
+    store_teardown_profile: Option<ProgramKernelProfile<CpuImpl, Net, StorageImpl, VsockImpl>>,
 }
 
 /// What a core-module process hands on when its image ends: the runtime
 /// an exec's next image launches on, and the pool its memory returns to.
-struct CoreModuleSuccession<'a, CpuImpl, Net, StorageImpl>
+struct CoreModuleSuccession<'a, CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    replacement_state: Option<CoreModuleReplacementState<CpuImpl, Net, StorageImpl>>,
+    replacement_state: Option<CoreModuleReplacementState<CpuImpl, Net, StorageImpl, VsockImpl>>,
     spawner: crate::InstanceSpawner<CpuImpl>,
     progress: helios_hal::watchdog::ProgressCounter,
     engine: &'a crate::wasmtime_adapter::WasmtimeEngine,
     runtime: &'a crate::wasmtime_adapter::WasmtimeComponentRuntime<CpuImpl>,
     shared_memory_pool: Arc<Mutex<SharedMemoryPool>>,
-    core_module_instance_pre_cache: CoreModuleInstancePreCache<CpuImpl, Net, StorageImpl>,
+    core_module_instance_pre_cache:
+        CoreModuleInstancePreCache<CpuImpl, Net, StorageImpl, VsockImpl>,
 }
 
 /// Ends a core-module process once its image has: stops every thread the
@@ -1268,12 +1309,12 @@ where
 /// pool takes back. The image's own completion is decided before the
 /// threads are stopped, so their end never changes the process's exit
 /// status.
-async fn finish_core_module_process<CpuImpl, Net, StorageImpl>(
-    threads: WasixImageThreads<CpuImpl, Net, StorageImpl>,
-    image: Result<CoreModuleImageEnd<CpuImpl, Net, StorageImpl>, ProgramExecError>,
+async fn finish_core_module_process<CpuImpl, Net, StorageImpl, VsockImpl>(
+    threads: WasixImageThreads<CpuImpl, Net, StorageImpl, VsockImpl>,
+    image: Result<CoreModuleImageEnd<CpuImpl, Net, StorageImpl, VsockImpl>, ProgramExecError>,
     teardown_phase: &'static str,
     recycle: Option<(SharedMemorySpec, SharedMemory)>,
-    succession: CoreModuleSuccession<'_, CpuImpl, Net, StorageImpl>,
+    succession: CoreModuleSuccession<'_, CpuImpl, Net, StorageImpl, VsockImpl>,
     timeline: &phases::Timeline,
     run_cpu: &CpuImpl,
 ) -> Result<ChildExit, ProgramExecError>
@@ -1281,6 +1322,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let image = image.map(|end| {
         record_program_kernel_profile_sample(end.store_teardown_profile, teardown_phase);
@@ -1377,8 +1419,8 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn run_program_component<CpuImpl, Net, StorageImpl>(
-    exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
+pub(super) async fn run_program_component<CpuImpl, Net, StorageImpl, VsockImpl>(
+    exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
     argv: ProgramArgv,
     env: Vec<(String, String)>,
     authority: ProcessAuthority,
@@ -1389,7 +1431,7 @@ pub(super) async fn run_program_component<CpuImpl, Net, StorageImpl>(
     signal_state: WasixSignalState,
     spawner: crate::InstanceSpawner<CpuImpl>,
     progress: helios_hal::watchdog::ProgressCounter,
-    instance_pre: PreparedComponent<CpuImpl, Net, StorageImpl>,
+    instance_pre: PreparedComponent<CpuImpl, Net, StorageImpl, VsockImpl>,
     engine: &crate::wasmtime_adapter::WasmtimeEngine,
     _runtime: &crate::wasmtime_adapter::WasmtimeComponentRuntime<CpuImpl>,
     launched_instance: crate::RegisteredInstance,
@@ -1400,6 +1442,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     use crate::ComponentExecutor;
 
@@ -1429,7 +1472,7 @@ where
         filesystem.unwrap_or_else(|| exec_context.runtime_state.root_namespace().descend());
     let (mut store, interrupts) = super::super::store_with_signal_state(
         engine,
-        StoreData::<CpuImpl, Net, StorageImpl>::new(
+        StoreData::<CpuImpl, Net, StorageImpl, VsockImpl>::new(
             wasmtime::component::ResourceTable::new(),
             exec_context.cpu,
             exec_context.timer,
@@ -1599,14 +1642,15 @@ where
 /// starts an asyncify unwind (such as `stack_restore`), loops so that unwind
 /// is processed through [`handle_wasix_asyncify_completion`] before rewinding
 /// back into the entry point.
-pub(super) async fn finish_wasix_guest_call<CpuImpl, Net, StorageImpl>(
-    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn finish_wasix_guest_call<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     interrupts: &StoreInterrupts<CpuImpl>,
 ) -> Result<AsyncifyOutcome, AsyncifyError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     loop {
         match handle_wasix_asyncify_completion(store, interrupts).await? {
@@ -1623,14 +1667,15 @@ where
     }
 }
 
-pub(super) async fn handle_wasix_asyncify_completion<CpuImpl, Net, StorageImpl>(
-    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn handle_wasix_asyncify_completion<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     interrupts: &StoreInterrupts<CpuImpl>,
 ) -> Result<AsyncifyOutcome, AsyncifyError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let phase = core::mem::replace(
         &mut store.data_mut().asyncify.phase,
@@ -1684,7 +1729,7 @@ where
                     // The checkpoint is still this call's alone, so it can
                     // take the hash; once it is shared nothing writes it.
                     memory_stack.patch(
-                        Preview1ProgramStore::<CpuImpl, Net, StorageImpl>::user_pool(),
+                        Preview1ProgramStore::<CpuImpl, Net, StorageImpl, VsockImpl>::user_pool(),
                         offset,
                         &snapshot_bytes,
                     );
@@ -1908,8 +1953,8 @@ pub(super) struct UnwindRecords {
 /// When the user pool cannot hold them, asks the shared OOM killer for the
 /// memory and answers `Ok((unwind, None))` so the caller can rewind in place
 /// and fail the call with `NOMEM`.
-async fn wasix_capture_unwound_stack<CpuImpl, Net, StorageImpl>(
-    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+async fn wasix_capture_unwound_stack<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     stack_lower: u32,
     unwind_stack_begin: u32,
     stack_pointer: u32,
@@ -1918,13 +1963,14 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let bounds_invalid = ProgramExecError {
         kind: ProgramExecErrorKind::InvalidBinary,
         detail: ProgramExecErrorDetail::StackBoundsInvalid,
     };
     let memory = Preview1AsyncMemory::of_store(store)?;
-    let pool = Preview1ProgramStore::<CpuImpl, Net, StorageImpl>::user_pool();
+    let pool = Preview1ProgramStore::<CpuImpl, Net, StorageImpl, VsockImpl>::user_pool();
     let instance = store.data().instance().clone();
     let captured = in_wasix_guest_turn(store.data().guest_turns(), async {
         let unwind_stack_finish = memory.read_u32(GuestAddress::wasm32(stack_lower)).await?;
@@ -1962,8 +2008,8 @@ where
     }
 }
 
-pub(super) async fn wasix_begin_rewind<CpuImpl, Net, StorageImpl>(
-    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn wasix_begin_rewind<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     interrupts: &StoreInterrupts<CpuImpl>,
     rewind: WasixRewind,
 ) -> Result<(), AsyncifyError>
@@ -1971,6 +2017,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let WasixRewind {
         stack_lower,
@@ -2053,18 +2100,19 @@ where
 ///
 /// Answers `None` when the user pool cannot hold the pages, after asking
 /// the OOM killer for the memory.
-pub(super) async fn wasix_capture_process_snapshot<CpuImpl, Net, StorageImpl>(
-    store: &wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn wasix_capture_process_snapshot<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     stack_lower: u32,
     stack_upper: u32,
     stack_pointer: u32,
     memory_stack: SharedPages,
     rewind_stack: SharedPages,
-) -> Result<Option<WasixProcessSnapshot<Net>>, AsyncifyError>
+) -> Result<Option<WasixProcessSnapshot<Net, VsockImpl>>, AsyncifyError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let snapshot_started = store
         .data()
@@ -2086,7 +2134,7 @@ where
         kind: ProgramExecErrorKind::OutOfMemory,
         detail: ProgramExecErrorDetail::ImportedSharedMemoryBudgetExceeded,
     })?;
-    let pool = Preview1ProgramStore::<CpuImpl, Net, StorageImpl>::user_pool();
+    let pool = Preview1ProgramStore::<CpuImpl, Net, StorageImpl, VsockImpl>::user_pool();
     let instance = store.data().instance();
     let memory_bytes = match in_wasix_guest_turn(
         store.data().guest_turns(),
@@ -2130,8 +2178,11 @@ where
     }))
 }
 
-pub(super) fn trace_wasix_process_snapshot<Net: ComponentHostNetwork>(
-    snapshot: &WasixProcessSnapshot<Net>,
+pub(super) fn trace_wasix_process_snapshot<
+    Net: ComponentHostNetwork,
+    VsockImpl: crate::ComponentVsockService,
+>(
+    snapshot: &WasixProcessSnapshot<Net, VsockImpl>,
     snapshot_count: usize,
 ) {
     let cwd = snapshot
@@ -2160,8 +2211,8 @@ pub(super) fn trace_wasix_process_snapshot<Net: ComponentHostNetwork>(
     );
 }
 
-pub(super) async fn spawn_wasix_fork_child<CpuImpl, Net, StorageImpl>(
-    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn spawn_wasix_fork_child<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     stack_lower: u32,
     stack_upper: u32,
     stack_pointer: u32,
@@ -2172,6 +2223,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let memory = store
         .data()
@@ -2319,13 +2371,14 @@ where
     Ok(pid)
 }
 
-pub(super) fn wasix_next_stack_hash<CpuImpl, Net, StorageImpl>(
-    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn wasix_next_stack_hash<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> u128
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let data = store.data_mut();
     let lower = data.entropy.insecure_u64(data.runtime_state.root_entropy());
@@ -2342,8 +2395,8 @@ pub(super) fn wasix_stack_snapshot_bytes(user: u32, hash: u128) -> [u8; WASIX_ST
     bytes
 }
 
-pub(super) async fn wasix_call_instance_func0<CpuImpl, Net, StorageImpl>(
-    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn wasix_call_instance_func0<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     interrupts: &StoreInterrupts<CpuImpl>,
     name: &str,
 ) -> Result<(), AsyncifyError>
@@ -2351,6 +2404,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let function = p1_store_export(store, name)
         .and_then(wasmtime::Extern::into_func)
@@ -2366,8 +2420,8 @@ where
         .map_err(AsyncifyError::GuestStop)
 }
 
-pub(super) async fn wasix_call_instance_func1<CpuImpl, Net, StorageImpl>(
-    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn wasix_call_instance_func1<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     interrupts: &StoreInterrupts<CpuImpl>,
     name: &str,
     value: u32,
@@ -2376,6 +2430,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let function = p1_store_export(store, name)
         .and_then(wasmtime::Extern::into_func)
@@ -2391,14 +2446,15 @@ where
         .map_err(AsyncifyError::GuestStop)
 }
 
-pub(super) fn wasix_global_u32_from_store<CpuImpl, Net, StorageImpl>(
-    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn wasix_global_u32_from_store<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     name: &str,
 ) -> Result<u32, ProgramExecError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let global = p1_store_export(store, name)
         .and_then(wasmtime::Extern::into_global)
@@ -2415,8 +2471,8 @@ where
     }
 }
 
-pub(super) fn wasix_set_global_u32_from_store<CpuImpl, Net, StorageImpl>(
-    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn wasix_set_global_u32_from_store<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     name: &str,
     value: u32,
 ) -> Result<(), ProgramExecError>
@@ -2424,6 +2480,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let global = p1_store_export(store, name)
         .and_then(wasmtime::Extern::into_global)
