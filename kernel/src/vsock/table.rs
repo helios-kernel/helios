@@ -8,13 +8,14 @@
 //! ordering testable without a virtual machine.
 //!
 //! Concurrency contract: the table is owned by one spin mutex in the
-//! service. Every method is short, allocation-free apart from a
-//! connection's one receive ring, and never awaits.
+//! service. Every method is short, never awaits, and allocates only a
+//! connection's receive ring or the exact byte buffer a read returns.
 
 extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::vec;
+use alloc::vec::Vec;
 
 use helios_hal::vsock::{VsockAddress, VsockOp, VsockPacketHeader, VsockShutdown};
 
@@ -163,25 +164,39 @@ impl ReceiveRing {
     /// Appends `payload`, which the caller has already checked fits.
     fn push(&mut self, payload: &[u8]) {
         debug_assert!(payload.len() <= self.free());
+        if payload.is_empty() {
+            return;
+        }
         let capacity = self.capacity();
-        let mut position = (self.head + self.len) % capacity;
-        for byte in payload {
-            self.bytes[position] = *byte;
-            position = (position + 1) % capacity;
+        let tail = (self.head + self.len) % capacity;
+        let first_len = payload.len().min(capacity - tail);
+        self.bytes[tail..tail + first_len].copy_from_slice(&payload[..first_len]);
+        if first_len < payload.len() {
+            let remaining = payload.len() - first_len;
+            self.bytes[..remaining].copy_from_slice(&payload[first_len..]);
         }
         self.len += payload.len();
     }
 
-    /// Copies at most `out.len()` bytes out, returning how many.
-    fn drain(&mut self, out: &mut [u8]) -> usize {
+    /// Removes at most `max_bytes` bytes into a freshly sized buffer,
+    /// copying across at most two contiguous ring segments without
+    /// pre-zeroing.
+    fn drain_vec(&mut self, max_bytes: usize) -> Vec<u8> {
+        let count = max_bytes.min(self.len);
+        if count == 0 {
+            return Vec::new();
+        }
         let capacity = self.capacity();
-        let count = out.len().min(self.len);
-        for (index, slot) in out[..count].iter_mut().enumerate() {
-            *slot = self.bytes[(self.head + index) % capacity];
+        let first_len = count.min(capacity - self.head);
+        let mut out = Vec::with_capacity(count);
+        out.extend_from_slice(&self.bytes[self.head..self.head + first_len]);
+        if first_len < count {
+            let remaining = count - first_len;
+            out.extend_from_slice(&self.bytes[..remaining]);
         }
         self.head = (self.head + count) % capacity;
         self.len -= count;
-        count
+        out
     }
 }
 
@@ -313,7 +328,7 @@ pub enum VsockReadProgress {
     /// Bytes were copied out. A window announcement rides along when
     /// the peer needs to hear that space was freed.
     Ready {
-        len: usize,
+        bytes: Vec<u8>,
         credit_update: Option<VsockReply>,
     },
     /// The peer closed its transmit side and the buffer is drained.
@@ -403,13 +418,28 @@ impl VsockTable {
         Ok(self.listener_mut(listener)?.queued.pop_front())
     }
 
-    /// Releases a bound port. Connections it already produced stay open;
-    /// they belong to whoever accepted them.
-    pub fn close_listener(&mut self, listener: VsockListenerId) -> Result<(), VsockError> {
+    /// Releases a bound port and removes every unaccepted connection queued
+    /// in its backlog, returning a `Reset` packet for each one that was still
+    /// live. Connections already accepted stay open; they belong to whoever
+    /// accepted them.
+    pub fn close_listener(
+        &mut self,
+        listener: VsockListenerId,
+    ) -> Result<heapless::Vec<VsockReply, MAX_VSOCK_BACKLOG>, VsockError> {
         let index = listener.index();
         self.listener(listener)?;
-        self.listeners[index] = None;
-        Ok(())
+        let removed = self.listeners[index]
+            .take()
+            .expect("the listener was just validated");
+        let mut resets = heapless::Vec::new();
+        for stream in removed.queued {
+            if let Ok(Some(reset)) = self.close(stream) {
+                resets
+                    .push(reset)
+                    .expect("a listener queues at most MAX_VSOCK_BACKLOG connections");
+            }
+        }
+        Ok(resets)
     }
 
     /// Opens a connection to `peer`, returning the handle and the
@@ -542,18 +572,24 @@ impl VsockTable {
         Ok(Some(connection.header(VsockOp::CreditRequest)))
     }
 
-    /// Copies out at most `out.len()` received bytes.
+    /// Removes up to `max_bytes` received bytes into an exactly sized buffer.
     pub fn read(
         &mut self,
         stream: VsockStreamId,
-        out: &mut [u8],
+        max_bytes: usize,
     ) -> Result<VsockReadProgress, VsockError> {
         let connection = self.connection_mut(stream)?;
         if connection.local_shutdown.receive {
             return Err(VsockError::Closed);
         }
-        let len = connection.receive.drain(out);
-        if len == 0 {
+        if max_bytes == 0 {
+            return Ok(VsockReadProgress::Ready {
+                bytes: Vec::new(),
+                credit_update: None,
+            });
+        }
+        let bytes = connection.receive.drain_vec(max_bytes);
+        if bytes.is_empty() {
             // A connection the peer closed cleanly ends in an end of
             // file; one it reset ends in that error, and the reader has
             // to be told which of the two happened.
@@ -566,7 +602,7 @@ impl VsockTable {
         }
         connection.fwd_cnt = connection
             .fwd_cnt
-            .wrapping_add(u32::try_from(len).expect("a bounded read fits a u32"));
+            .wrapping_add(u32::try_from(bytes.len()).expect("a bounded read fits a u32"));
         // Announce the freed window once it is worth a packet. Telling
         // the peer after every read would put a control packet on the
         // wire per read; never telling it would stall the connection
@@ -578,7 +614,10 @@ impl VsockTable {
             .expect("half a receive window fits a u32");
         let credit_update =
             (unannounced >= threshold).then(|| connection.header(VsockOp::CreditUpdate));
-        Ok(VsockReadProgress::Ready { len, credit_update })
+        Ok(VsockReadProgress::Ready {
+            bytes,
+            credit_update,
+        })
     }
 
     /// Announces that this end closes `shutdown`'s directions.
@@ -647,13 +686,23 @@ impl VsockTable {
         }
     }
 
-    /// Closes every connection, as a transport reset requires.
+    /// Closes every connection, as a transport reset requires, and frees
+    /// every unaccepted connection still queued on a listener.
     pub fn reset_all(&mut self) {
+        for listener in self.listeners.iter_mut().flatten() {
+            while let Some(stream) = listener.queued.pop_front() {
+                if self
+                    .connections
+                    .get(stream.index())
+                    .and_then(Option::as_ref)
+                    .is_some_and(|connection| connection.generation == stream.generation())
+                {
+                    self.connections[stream.index()] = None;
+                }
+            }
+        }
         for connection in self.connections.iter_mut().flatten() {
             connection.state = ConnectionState::Closed(VsockError::ConnectionReset);
-        }
-        for listener in self.listeners.iter_mut().flatten() {
-            listener.queued.clear();
         }
     }
 
@@ -888,8 +937,8 @@ impl VsockTable {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_VSOCK_CONNECTIONS, VSOCK_RECEIVE_WINDOW_BYTES, VsockError, VsockReadProgress,
-        VsockTable, VsockWriteProgress,
+        MAX_VSOCK_BACKLOG, MAX_VSOCK_CONNECTIONS, ReceiveRing, VSOCK_RECEIVE_WINDOW_BYTES,
+        VsockError, VsockReadProgress, VsockTable, VsockWriteProgress,
     };
     use alloc::vec;
     use helios_hal::vsock::{VsockAddress, VsockOp, VsockPacketHeader, VsockShutdown};
@@ -1049,11 +1098,7 @@ mod tests {
             &from_host(VsockOp::Reset, guest(SERVICE_PORT), 0, 0, 0),
             &[],
         );
-        let mut out = [0_u8; 8];
-        assert_eq!(
-            table.read(stream, &mut out),
-            Err(VsockError::ConnectionReset)
-        );
+        assert_eq!(table.read(stream, 8), Err(VsockError::ConnectionReset));
     }
 
     #[test]
@@ -1069,14 +1114,16 @@ mod tests {
             b" world",
         );
 
-        let mut out = [0_u8; 32];
-        let progress = table
-            .read(stream, &mut out)
-            .expect("the connection is open");
-        let VsockReadProgress::Ready { len, credit_update } = progress else {
+        let progress = table.read(stream, 32).expect("the connection is open");
+        let VsockReadProgress::Ready {
+            bytes,
+            credit_update,
+        } = progress
+        else {
             panic!("bytes have arrived: {progress:?}");
         };
-        assert_eq!(&out[..len], b"hello world");
+        assert_eq!(bytes, b"hello world");
+        assert_eq!(bytes.capacity(), b"hello world".len());
         assert_eq!(
             credit_update, None,
             "eleven bytes out of a 64 KiB window is not worth a packet"
@@ -1101,11 +1148,7 @@ mod tests {
             )
             .expect("an overrun is answered");
         assert_eq!(reply.op, VsockOp::Reset);
-        let mut out = [0_u8; 8];
-        assert_eq!(
-            table.read(stream, &mut out),
-            Err(VsockError::ConnectionReset)
-        );
+        assert_eq!(table.read(stream, 8), Err(VsockError::ConnectionReset));
     }
 
     #[test]
@@ -1119,14 +1162,15 @@ mod tests {
             &payload,
         );
 
-        let mut out = vec![0_u8; half];
-        let progress = table
-            .read(stream, &mut out)
-            .expect("the connection is open");
-        let VsockReadProgress::Ready { len, credit_update } = progress else {
+        let progress = table.read(stream, half).expect("the connection is open");
+        let VsockReadProgress::Ready {
+            bytes,
+            credit_update,
+        } = progress
+        else {
             panic!("bytes have arrived: {progress:?}");
         };
-        assert_eq!(len, half);
+        assert_eq!(bytes.len(), half);
         let update = credit_update.expect("half a window is worth announcing");
         assert_eq!(update.op, VsockOp::CreditUpdate);
         assert_eq!(update.fwd_cnt, half as u32);
@@ -1255,8 +1299,7 @@ mod tests {
             &from_host(VsockOp::Data, guest(SERVICE_PORT), 100, 4096, 0),
             &payload,
         );
-        let mut out = [0_u8; 100];
-        table.read(stream, &mut out).expect("bytes arrived");
+        table.read(stream, 100).expect("bytes arrived");
 
         let update = table
             .handle_packet(
@@ -1291,15 +1334,12 @@ mod tests {
 
         // Buffered bytes still reach the reader; only a drained buffer
         // is an end of file.
-        let mut out = [0_u8; 8];
-        let progress = table
-            .read(stream, &mut out)
-            .expect("the connection is open");
-        let VsockReadProgress::Ready { len, .. } = progress else {
+        let progress = table.read(stream, 8).expect("the connection is open");
+        let VsockReadProgress::Ready { bytes, .. } = progress else {
             panic!("the buffered bytes are still there: {progress:?}");
         };
-        assert_eq!(&out[..len], b"bye");
-        assert_eq!(table.read(stream, &mut out), Ok(VsockReadProgress::Eof));
+        assert_eq!(bytes, b"bye");
+        assert_eq!(table.read(stream, 8), Ok(VsockReadProgress::Eof));
     }
 
     #[test]
@@ -1313,8 +1353,7 @@ mod tests {
             .expect("a full shutdown is answered");
         assert_eq!(reply.op, VsockOp::Reset);
 
-        let mut out = [0_u8; 8];
-        assert_eq!(table.read(stream, &mut out), Ok(VsockReadProgress::Eof));
+        assert_eq!(table.read(stream, 8), Ok(VsockReadProgress::Eof));
         assert_eq!(table.begin_write(stream, 8), Err(VsockError::Closed));
     }
 
@@ -1436,10 +1475,95 @@ mod tests {
         let mut table = table();
         let stream = accepted(&mut table, 4096);
         table.reset_all();
-        let mut out = [0_u8; 8];
-        assert_eq!(
-            table.read(stream, &mut out),
-            Err(VsockError::ConnectionReset)
-        );
+        assert_eq!(table.read(stream, 8), Err(VsockError::ConnectionReset));
+    }
+
+    #[test]
+    fn closing_a_listener_with_a_full_backlog_frees_slots_and_resets_live_peers() {
+        let mut table = table();
+        let listener = table
+            .listen(SERVICE_PORT, MAX_VSOCK_BACKLOG)
+            .expect("the port is free");
+
+        for offset in 0..MAX_VSOCK_BACKLOG as u32 {
+            let mut request = from_host(VsockOp::Request, guest(SERVICE_PORT), 0, 4096, 0);
+            request.source = VsockAddress::host(HOST_PORT + offset);
+            let response = table
+                .handle_packet(&request, &[])
+                .expect("every backlog slot answers");
+            assert_eq!(response.op, VsockOp::Response);
+        }
+
+        // One queued peer resets before the listener closes; closing the
+        // listener must still free its slot without sending a second reset.
+        let mut peer_reset = from_host(VsockOp::Reset, guest(SERVICE_PORT), 0, 0, 0);
+        peer_reset.source = VsockAddress::host(HOST_PORT);
+        assert_eq!(table.handle_packet(&peer_reset, &[]), None);
+
+        let resets = table
+            .close_listener(listener)
+            .expect("the listener is live");
+        assert_eq!(resets.len(), MAX_VSOCK_BACKLOG - 1);
+        for (index, reset) in resets.iter().enumerate() {
+            assert_eq!(reset.op, VsockOp::Reset);
+            assert_eq!(reset.source, guest(SERVICE_PORT));
+            assert_eq!(
+                reset.destination,
+                VsockAddress::host(HOST_PORT + 1 + index as u32)
+            );
+        }
+
+        // Every table slot is free again, so a full table of new connections
+        // can be opened.
+        for _ in 0..MAX_VSOCK_CONNECTIONS {
+            table
+                .connect(host())
+                .expect("every table slot was reclaimed");
+        }
+    }
+
+    #[test]
+    fn transport_reset_reclaims_unaccepted_backlog_slots() {
+        let mut table = table();
+        let listener = table
+            .listen(SERVICE_PORT, MAX_VSOCK_BACKLOG)
+            .expect("the port is free");
+
+        for offset in 0..MAX_VSOCK_BACKLOG as u32 {
+            let mut request = from_host(VsockOp::Request, guest(SERVICE_PORT), 0, 4096, 0);
+            request.source = VsockAddress::host(HOST_PORT + offset);
+            let response = table
+                .handle_packet(&request, &[])
+                .expect("every backlog slot answers");
+            assert_eq!(response.op, VsockOp::Response);
+        }
+
+        table.reset_all();
+        assert_eq!(table.accept(listener), Ok(None));
+
+        for _ in 0..MAX_VSOCK_CONNECTIONS {
+            table
+                .connect(host())
+                .expect("every unaccepted backlog slot was reclaimed");
+        }
+    }
+
+    #[test]
+    fn receive_ring_copies_cleanly_across_the_wrap_boundary() {
+        let mut ring = ReceiveRing::new(16);
+        ring.push(b"0123456789");
+        assert_eq!(ring.drain_vec(6), b"012345");
+        // head = 6, len = 4, tail = 10; pushing 10 bytes wraps past index 16.
+        ring.push(b"abcdefghij");
+        assert_eq!(ring.len(), 14);
+
+        let first = ring.drain_vec(12);
+        assert_eq!(first, b"6789abcdefgh");
+        assert_eq!(first.capacity(), 12);
+
+        let rest = ring.drain_vec(64);
+        assert_eq!(rest, b"ij");
+        assert_eq!(rest.capacity(), 2);
+        assert_eq!(ring.len(), 0);
     }
 }

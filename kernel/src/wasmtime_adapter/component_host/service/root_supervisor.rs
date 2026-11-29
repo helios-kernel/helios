@@ -65,13 +65,14 @@ const FATAL_MOUNT_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Carries all standard root rights, every device class, every discovered raw
 /// `DeviceName` grant, full machine observation/control/settings/virtualize
 /// rights, and the non-delegable `root_supervisor` capability.
-pub(crate) fn root_supervisor_authority<CpuImpl, Net, StorageImpl>(
-    runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl>,
+pub(crate) fn root_supervisor_authority<CpuImpl, Net, StorageImpl, VsockImpl>(
+    runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
 ) -> ProcessAuthority
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let mut authority = ProcessAuthority::root();
     authority.grant_device_classes(DeviceClassRights::all());
@@ -101,15 +102,20 @@ pub(in crate::wasmtime_adapter::component_host) fn add_root_supervisor_to_linker
     CpuImpl,
     Net,
     StorageImpl,
+    VsockImpl,
 >(
-    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl>>,
+    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> wasmtime::Result<()>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    rs_wit::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>(linker, |state| state)
+    rs_wit::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>(
+        linker,
+        |state| state,
+    )
 }
 
 /// Why a root-supervisor-managed provider ended.
@@ -342,11 +348,12 @@ pub(super) struct SurfaceProviderRegistration {
 
 /// Active per-processor `wasi:http/client` provider registration owned by
 /// [`UserProgramService`].
-pub(super) struct HttpProviderRegistration<CpuImpl, Net, StorageImpl>
+pub(super) struct HttpProviderRegistration<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     pub(super) generation: u64,
     pub(super) name: String,
@@ -355,7 +362,7 @@ where
     pub(super) oom_policy: OomPolicy,
     pub(super) parent_instance_id: Option<InstanceId>,
     pub(super) _root_instance: crate::RegisteredInstance,
-    pub(super) precompiled: PreparedComponent<CpuImpl, Net, StorageImpl>,
+    pub(super) precompiled: PreparedComponent<CpuImpl, Net, StorageImpl, VsockImpl>,
     pub(super) control: Arc<ProviderControl>,
 }
 
@@ -371,8 +378,8 @@ pub(super) struct CompilerProviderRegistration {
     pub(super) control: Arc<ProviderControl>,
 }
 
-async fn read_supervisor_program_source<CpuImpl, Net, StorageImpl, U>(
-    accessor: &Accessor<U, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>,
+async fn read_supervisor_program_source<CpuImpl, Net, StorageImpl, VsockImpl, U>(
+    accessor: &Accessor<U, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     path: &str,
     caller_authority: &ProcessAuthority,
 ) -> wasmtime::Result<Result<ProgramSource, rs_wit::SupervisorError>>
@@ -381,6 +388,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     match read_program_source(accessor, path, caller_authority).await {
         Ok(Ok(source)) => Ok(Ok(source)),
@@ -432,13 +440,14 @@ fn map_exec_error(error: ProgramExecError) -> rs_wit::SupervisorError {
     supervisor_error(kind, error.detail.as_str())
 }
 
-fn require_root_supervisor<CpuImpl, Net, StorageImpl>(
-    data: &StoreData<CpuImpl, Net, StorageImpl>,
+fn require_root_supervisor<CpuImpl, Net, StorageImpl, VsockImpl>(
+    data: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
 ) -> Result<crate::RootSupervisorCap, rs_wit::SupervisorError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     data.process_authority()
         .derive_root_supervisor_cap()
@@ -458,14 +467,15 @@ fn check_oom_ceiling(
     }
 }
 
-fn snapshot_hardware_inventory<CpuImpl, Net, StorageImpl>(
+fn snapshot_hardware_inventory<CpuImpl, Net, StorageImpl, VsockImpl>(
     cpu: &CpuImpl,
-    runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
 ) -> rs_wit::HardwareInventory
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let devices = runtime_state
         .device_grants()
@@ -498,8 +508,8 @@ where
     }
 }
 
-fn grant_named_devices<CpuImpl, Net, StorageImpl>(
-    runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl>,
+fn grant_named_devices<CpuImpl, Net, StorageImpl, VsockImpl>(
+    runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     child_authority: &mut ProcessAuthority,
     named_devices: &[String],
 ) -> Result<(), rs_wit::SupervisorError>
@@ -507,6 +517,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     for raw_name in named_devices {
         let name = DeviceName::new(raw_name).map_err(|_| {
@@ -537,34 +548,40 @@ where
 
 /// Async stream yielding the initial [`rs_wit::HardwareInventory`] immediately
 /// and a fresh snapshot whenever hardware services or device grants change.
-struct HardwareInventoryStreamProducer<T, CpuImpl, Net, StorageImpl>
+struct HardwareInventoryStreamProducer<T, CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    getter: fn(&mut T) -> &mut StoreData<CpuImpl, Net, StorageImpl>,
+    getter: fn(&mut T) -> &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
     emitted_initial: bool,
     seen_generation: u64,
     waiters: Option<(NotifyWaiter, NotifyWaiter)>,
 }
 
-impl<T, CpuImpl, Net, StorageImpl> Unpin
-    for HardwareInventoryStreamProducer<T, CpuImpl, Net, StorageImpl>
+impl<T, CpuImpl, Net, StorageImpl, VsockImpl> Unpin
+    for HardwareInventoryStreamProducer<T, CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
 }
 
-impl<T, CpuImpl, Net, StorageImpl> HardwareInventoryStreamProducer<T, CpuImpl, Net, StorageImpl>
+impl<T, CpuImpl, Net, StorageImpl, VsockImpl>
+    HardwareInventoryStreamProducer<T, CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    const fn new(getter: fn(&mut T) -> &mut StoreData<CpuImpl, Net, StorageImpl>) -> Self {
+    const fn new(
+        getter: fn(&mut T) -> &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
+    ) -> Self {
         Self {
             getter,
             emitted_initial: false,
@@ -574,13 +591,14 @@ where
     }
 }
 
-impl<T, CpuImpl, Net, StorageImpl> StreamProducer<T>
-    for HardwareInventoryStreamProducer<T, CpuImpl, Net, StorageImpl>
+impl<T, CpuImpl, Net, StorageImpl, VsockImpl> StreamProducer<T>
+    for HardwareInventoryStreamProducer<T, CpuImpl, Net, StorageImpl, VsockImpl>
 where
     T: 'static,
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     type Item = rs_wit::HardwareInventory;
     type Buffer = Option<Self::Item>;
@@ -628,14 +646,15 @@ where
     }
 }
 
-fn stop_provider_in_store<CpuImpl, Net, StorageImpl>(
-    data: &StoreData<CpuImpl, Net, StorageImpl>,
+fn stop_provider_in_store<CpuImpl, Net, StorageImpl, VsockImpl>(
+    data: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
     kind: ProviderSlotKind,
     control: &ProviderControl,
 ) where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     control.request_stop();
     control.record_exit(ProviderExitReason::Stopped);
@@ -655,11 +674,13 @@ fn stop_provider_in_store<CpuImpl, Net, StorageImpl>(
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> rs_wit::HostProviderHandle for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> rs_wit::HostProviderHandle
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn instance_id(&mut self, handle: Resource<ProviderHandle>) -> wasmtime::Result<Option<u64>> {
         let provider = self.table.get(&handle)?;
@@ -681,13 +702,14 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, U> rs_wit::HostProviderHandleWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> rs_wit::HostProviderHandleWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     U: 'static,
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     async fn wait_exit(
         accessor: &Accessor<U, Self>,
@@ -706,11 +728,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> rs_wit::Host for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> rs_wit::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn get_hardware_inventory(
         &mut self,
@@ -752,12 +776,11 @@ fn extract_inherited_sockets(
             program_bindings::helios::system::programs::InheritedSocket::Vsock(res) => {
                 let mut listener = table.delete(res)?;
                 if first_error.is_none() {
+                    let retire = listener.retirement();
                     match listener.take() {
-                        Some((vsock_service, id)) => {
-                            extracted_sockets.push(crate::InheritedSocket::from_vsock_listener(
-                                vsock_service,
-                                id,
-                            ));
+                        Some(id) => {
+                            extracted_sockets
+                                .push(crate::InheritedSocket::from_vsock_listener(id, retire));
                         }
                         None => {
                             first_error = Some(supervisor_error(
@@ -785,10 +808,11 @@ fn extract_inherited_sockets(
             program_bindings::helios::system::programs::InheritedSocket::VsockStream(res) => {
                 let mut stream = table.delete(res)?;
                 if first_error.is_none() {
+                    let retire = stream.retirement();
                     match stream.take() {
-                        Some((vsock_service, id)) => {
+                        Some(id) => {
                             extracted_sockets
-                                .push(crate::InheritedSocket::from_vsock_stream(vsock_service, id));
+                                .push(crate::InheritedSocket::from_vsock_stream(id, retire));
                         }
                         None => {
                             first_error = Some(supervisor_error(
@@ -813,30 +837,32 @@ fn extract_inherited_sockets(
     })
 }
 
-struct PreparedManagedSpawn<CpuImpl, Net, StorageImpl>
+struct PreparedManagedSpawn<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    service: UserProgramService<CpuImpl, Net, StorageImpl>,
+    service: UserProgramService<CpuImpl, Net, StorageImpl, VsockImpl>,
     compile_authority: CompileAuthority,
-    context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
+    context: ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
     source: ProgramSource,
-    launch: ProgramLaunch<Net, StorageImpl>,
+    launch: ProgramLaunch<Net, StorageImpl, VsockImpl>,
 }
 
-async fn prepare_managed_spawn<CpuImpl, Net, StorageImpl, U>(
-    accessor: &Accessor<U, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>,
+async fn prepare_managed_spawn<CpuImpl, Net, StorageImpl, VsockImpl, U>(
+    accessor: &Accessor<U, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     request: rs_wit::ManagedSpawnRequest,
 ) -> wasmtime::Result<
-    Result<PreparedManagedSpawn<CpuImpl, Net, StorageImpl>, rs_wit::SupervisorError>,
+    Result<PreparedManagedSpawn<CpuImpl, Net, StorageImpl, VsockImpl>, rs_wit::SupervisorError>,
 >
 where
     U: 'static,
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let rs_wit::ManagedSpawnRequest {
         name,
@@ -968,13 +994,14 @@ where
     }))
 }
 
-impl<CpuImpl, Net, StorageImpl, U> rs_wit::HostWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> rs_wit::HostWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     U: 'static,
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn subscribe_hardware(
         mut access: Access<'_, U, Self>,
@@ -1233,10 +1260,10 @@ where
     clippy::too_many_arguments,
     reason = "fatal escalation binds platform handles alongside structured report fields"
 )]
-pub(crate) async fn execute_fatal_escalation<CpuImpl, Net, StorageImpl>(
+pub(crate) async fn execute_fatal_escalation<CpuImpl, Net, StorageImpl, VsockImpl>(
     cpu: &CpuImpl,
     timer: &crate::Timer<CpuImpl>,
-    runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     write_serial: crate::DebugSerialWriter,
     component: String,
     instance_id: Option<InstanceId>,
@@ -1248,6 +1275,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let action_label = match action {
         FatalEscalationAction::Halt => "halt",
@@ -1304,35 +1332,40 @@ where
     }
 }
 
-struct PreparedComponentProvider<CpuImpl, Net, StorageImpl>
+struct PreparedComponentProvider<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    service: UserProgramService<CpuImpl, Net, StorageImpl>,
-    context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
+    service: UserProgramService<CpuImpl, Net, StorageImpl, VsockImpl>,
+    context: ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
     name: String,
     path: String,
     authority: ProcessAuthority,
     oom_policy: OomPolicy,
     provider_instance: crate::RegisteredInstance,
     ipc_grants: crate::IpcEndpointGrants,
-    precompiled: PreparedComponent<CpuImpl, Net, StorageImpl>,
+    precompiled: PreparedComponent<CpuImpl, Net, StorageImpl, VsockImpl>,
 }
 
-async fn prepare_component_provider<CpuImpl, Net, StorageImpl, U>(
-    accessor: &Accessor<U, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>,
+async fn prepare_component_provider<CpuImpl, Net, StorageImpl, VsockImpl, U>(
+    accessor: &Accessor<U, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     request: rs_wit::ProviderRequest,
     allow_ipc: bool,
 ) -> wasmtime::Result<
-    Result<PreparedComponentProvider<CpuImpl, Net, StorageImpl>, rs_wit::SupervisorError>,
+    Result<
+        PreparedComponentProvider<CpuImpl, Net, StorageImpl, VsockImpl>,
+        rs_wit::SupervisorError,
+    >,
 >
 where
     U: 'static,
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let rs_wit::ProviderRequest {
         name,
@@ -1468,11 +1501,12 @@ where
     }))
 }
 
-impl<CpuImpl, Net, StorageImpl> UserProgramService<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> UserProgramService<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     pub(super) fn verify_compiler_provider_source(
         &self,
@@ -1599,7 +1633,7 @@ where
 
     fn install_http_provider(
         &self,
-        prepared: PreparedComponentProvider<CpuImpl, Net, StorageImpl>,
+        prepared: PreparedComponentProvider<CpuImpl, Net, StorageImpl, VsockImpl>,
     ) -> ProviderHandle {
         let PreparedComponentProvider {
             service: _,
@@ -1653,7 +1687,7 @@ where
 
     pub(super) fn http_provider_registration(
         &self,
-    ) -> Option<Arc<HttpProviderRegistration<CpuImpl, Net, StorageImpl>>> {
+    ) -> Option<Arc<HttpProviderRegistration<CpuImpl, Net, StorageImpl, VsockImpl>>> {
         let mut slot = self.inner.http_provider.lock();
         if slot
             .as_ref()
@@ -1667,7 +1701,7 @@ where
 
     pub(super) fn stop_http_provider(
         &self,
-        runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl>,
+        runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
         generation: u64,
     ) {
         let removed = runtime_state.http_client().deactivate_with(generation, || {
@@ -1690,7 +1724,7 @@ where
 
     pub(super) fn fault_http_provider(
         &self,
-        runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl>,
+        runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
         generation: u64,
         detail: String,
     ) {
@@ -1716,14 +1750,14 @@ where
     )]
     pub(super) async fn install_surface_provider(
         &self,
-        exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
+        exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
         name: String,
         path: String,
         authority: ProcessAuthority,
         oom_policy: OomPolicy,
         provider_instance: crate::RegisteredInstance,
         ipc_grants: crate::IpcEndpointGrants,
-        precompiled: PreparedComponent<CpuImpl, Net, StorageImpl>,
+        precompiled: PreparedComponent<CpuImpl, Net, StorageImpl, VsockImpl>,
     ) -> Result<ProviderHandle, rs_wit::SupervisorError> {
         if precompiled
             .component()
@@ -1874,7 +1908,7 @@ where
 
     pub(super) fn stop_surface_provider(
         &self,
-        runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl>,
+        runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
         generation: u64,
     ) {
         let removed = {
@@ -1910,8 +1944,8 @@ where
 /// Drives one instantiated `world compositor` store until `desktop.run`
 /// returns, traps, or the provider channel closes. Never restarts on its own:
 /// restart policy lives in the root supervisor.
-async fn run_surface_provider_instance<CpuImpl, Net, StorageImpl>(
-    mut store: wasmtime::Store<StoreData<CpuImpl, Net, StorageImpl>>,
+async fn run_surface_provider_instance<CpuImpl, Net, StorageImpl, VsockImpl>(
+    mut store: wasmtime::Store<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
     interrupts: StoreInterrupts<CpuImpl>,
     guest: exports::helios::system::compositor::Guest,
     memory: Option<wasmtime::Memory>,
@@ -1922,6 +1956,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let serve_registry = registry.clone();
     let serve_guest = guest.clone();
@@ -1931,12 +1966,13 @@ where
             let desktop = guest.desktop().call_constructor(accessor).await?;
             let run_guest = guest.clone();
             accessor.spawn(async move |accessor| {
-                run_desktop::<CpuImpl, Net, StorageImpl>(accessor, run_guest, desktop).await
+                run_desktop::<CpuImpl, Net, StorageImpl, VsockImpl>(accessor, run_guest, desktop)
+                    .await
             })?;
             let drain_guest = guest.clone();
             let drain_registry = serve_registry.clone();
             accessor.spawn(async move |accessor| {
-                drain_returned_surfaces::<CpuImpl, Net, StorageImpl>(
+                drain_returned_surfaces::<CpuImpl, Net, StorageImpl, VsockImpl>(
                     accessor,
                     drain_guest,
                     desktop,
@@ -1962,8 +1998,8 @@ where
         .map_err(map_program_runtime_error)
 }
 
-async fn serve_surface_request<CpuImpl, Net, StorageImpl>(
-    accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl>>,
+async fn serve_surface_request<CpuImpl, Net, StorageImpl, VsockImpl>(
+    accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
     guest: &exports::helios::system::compositor::Guest,
     desktop: ResourceAny,
     memory: Option<wasmtime::Memory>,
@@ -1974,6 +2010,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     match request {
         SurfaceRequest::CreateImage(create) => {
@@ -2057,8 +2094,8 @@ where
     }
 }
 
-async fn serve_surface_create<CpuImpl, Net, StorageImpl>(
-    accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl>>,
+async fn serve_surface_create<CpuImpl, Net, StorageImpl, VsockImpl>(
+    accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
     guest: &exports::helios::system::compositor::Guest,
     desktop: ResourceAny,
     memory: Option<wasmtime::Memory>,
@@ -2069,6 +2106,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let SurfaceCreate {
         id,
@@ -2137,8 +2175,8 @@ where
     Ok(())
 }
 
-async fn destroy_surface<CpuImpl, Net, StorageImpl>(
-    accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl>>,
+async fn destroy_surface<CpuImpl, Net, StorageImpl, VsockImpl>(
+    accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
     guest: &exports::helios::system::compositor::Guest,
     desktop: ResourceAny,
     id: SurfaceId,
@@ -2147,6 +2185,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     accessor
         .with(|mut access| {
@@ -2179,8 +2218,8 @@ const fn from_guest_surface_error(
     }
 }
 
-async fn run_desktop<CpuImpl, Net, StorageImpl>(
-    accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl>>,
+async fn run_desktop<CpuImpl, Net, StorageImpl, VsockImpl>(
+    accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
     guest: exports::helios::system::compositor::Guest,
     desktop: ResourceAny,
 ) -> wasmtime::Result<()>
@@ -2188,6 +2227,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let outcome = guest.desktop().call_run(accessor, desktop).await?;
     Err(match outcome {
@@ -2198,8 +2238,8 @@ where
     })
 }
 
-async fn drain_returned_surfaces<CpuImpl, Net, StorageImpl>(
-    accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl>>,
+async fn drain_returned_surfaces<CpuImpl, Net, StorageImpl, VsockImpl>(
+    accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
     guest: exports::helios::system::compositor::Guest,
     desktop: ResourceAny,
     registry: SurfaceService,
@@ -2208,6 +2248,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let mut waiter = registry.returns_waiter();
     loop {

@@ -29,6 +29,8 @@ pub enum RetiredNetworkHandle {
     TcpStream(u64),
     TcpListener(u64),
     UdpSocket(u64),
+    VsockListener(crate::VsockListenerId),
+    VsockStream(crate::VsockStreamId),
 }
 
 fn push_unbounded_handle(
@@ -68,19 +70,44 @@ fn drain_handle_queue(
     retired
 }
 
-fn close_retired_handle<Service>(service: &Service, handle: RetiredNetworkHandle)
-where
+fn close_retired_handle<Service, Vsock>(
+    network: Option<&Service>,
+    vsock: Option<&Vsock>,
+    handle: RetiredNetworkHandle,
+) where
     Service: crate::ComponentNetworkService,
+    Vsock: crate::ComponentVsockService,
 {
     match handle {
         RetiredNetworkHandle::TcpStream(stream) => {
+            let service = network.expect(
+                "a socket resource retired a network handle on a machine with no network service",
+            );
             service.tcp_close(crate::NetworkHandle::from_raw(stream));
         }
         RetiredNetworkHandle::TcpListener(listener) => {
+            let service = network.expect(
+                "a socket resource retired a network handle on a machine with no network service",
+            );
             service.tcp_listener_close(crate::NetworkHandle::from_raw(listener));
         }
         RetiredNetworkHandle::UdpSocket(socket) => {
+            let service = network.expect(
+                "a socket resource retired a network handle on a machine with no network service",
+            );
             service.udp_close(crate::NetworkHandle::from_raw(socket));
+        }
+        RetiredNetworkHandle::VsockListener(listener) => {
+            let service = vsock.expect(
+                "a socket resource retired a vsock handle on a machine with no vsock service",
+            );
+            let _ = service.close_listener(listener);
+        }
+        RetiredNetworkHandle::VsockStream(stream) => {
+            let service = vsock.expect(
+                "a socket resource retired a vsock handle on a machine with no vsock service",
+            );
+            service.close_sync(stream);
         }
     }
 }
@@ -133,12 +160,25 @@ impl RuntimeSocketRetirement {
         drain_handle_queue(&self.inner.handles, retire)
     }
 
+    /// Closes every queued orphaned handle through `network` and `vsock`.
+    pub fn retire_into_with_vsock<Service, Vsock>(
+        &self,
+        network: Option<&Service>,
+        vsock: Option<&Vsock>,
+    ) -> usize
+    where
+        Service: crate::ComponentNetworkService,
+        Vsock: crate::ComponentVsockService,
+    {
+        self.drain(|handle| close_retired_handle(network, vsock, handle))
+    }
+
     /// Closes every queued orphaned handle through `service`.
     pub fn retire_into<Service>(&self, service: &Service) -> usize
     where
         Service: crate::ComponentNetworkService,
     {
-        self.drain(|handle| close_retired_handle(service, handle))
+        self.retire_into_with_vsock(Some(service), Option::<&crate::NoVsock>::None)
     }
 
     /// Claims the one-time spawn of the background retirement reaper for
@@ -154,10 +194,20 @@ impl RuntimeSocketRetirement {
     where
         Service: crate::ComponentNetworkService,
     {
+        self.run_reaper_with(|| {
+            self.retire_into(service);
+        })
+        .await
+    }
+
+    /// Drives post-teardown socket retirement indefinitely using `retire` to
+    /// drain queued handles whenever the sink is non-empty, parking on
+    /// [`ProgressSignal`] when idle.
+    pub async fn run_reaper_with(&self, mut retire: impl FnMut()) -> ! {
         loop {
             let mark = self.inner.changed.mark();
             if !self.is_empty() {
-                self.retire_into(service);
+                retire();
                 continue;
             }
             self.inner.changed.changed(mark).await;
@@ -370,11 +420,23 @@ impl SnapshotRetirementSender {
 /// closes and nothing more.
 ///
 /// Answers how many handles it closed.
+pub fn retire_queued_handles_with_vsock<Service, Vsock>(
+    retired: &SocketRetirementQueue,
+    network: Option<&Service>,
+    vsock: Option<&Vsock>,
+) -> usize
+where
+    Service: crate::ComponentNetworkService,
+    Vsock: crate::ComponentVsockService,
+{
+    retired.drain(|handle| close_retired_handle(network, vsock, handle))
+}
+
 pub fn retire_queued_handles<Service>(retired: &SocketRetirementQueue, service: &Service) -> usize
 where
     Service: crate::ComponentNetworkService,
 {
-    retired.drain(|handle| close_retired_handle(service, handle))
+    retire_queued_handles_with_vsock(retired, Some(service), Option::<&crate::NoVsock>::None)
 }
 
 /// The store's end of the retirement queue.

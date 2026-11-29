@@ -70,9 +70,7 @@ where
     let (device, line) = discover_vsock_device(cpu, fdt, pci, pci_virtio, arenas, confinement)?;
     let service = helios_kernel::install_vsock_device(kernel, cpu, device.inner.clone());
     let guest_cid = service.guest_cid();
-    debug_state.install_vsock_service(helios_kernel::ComponentHostVsockService::from_service(
-        service,
-    ));
+    debug_state.install_vsock_service(service);
     tracing::info!(guest_cid, irq = line.number(), "virtio vsock online");
     Some(VsockInterrupt { line, device })
 }

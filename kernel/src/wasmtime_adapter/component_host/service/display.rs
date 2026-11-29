@@ -68,15 +68,17 @@ pub(in crate::wasmtime_adapter::component_host) fn add_display_to_linker<
     CpuImpl,
     Net,
     StorageImpl,
+    VsockImpl,
 >(
-    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl>>,
+    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> wasmtime::Result<()>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    display_wit::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>(
+    display_wit::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>(
         linker,
         |state| state,
     )
@@ -172,11 +174,12 @@ const fn from_wit_mode(mode: display_wit::Mode) -> DisplayMode {
     DisplayMode::new(mode.width, mode.height)
 }
 
-impl<CpuImpl, Net, StorageImpl> StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     /// The queue into the display owner, checked against `generation`.
     fn display_sender(&self, generation: u64) -> Result<DisplaySender, DisplayServiceError> {
@@ -196,8 +199,8 @@ where
 /// would refuse never costs the instance a run, and before the owner
 /// task is told anything. The run is pinned from the calling instance's
 /// own pool, inside its host call. Nothing is shown here.
-fn prepare_frame<U, CpuImpl, Net, StorageImpl>(
-    mut access: Access<'_, U, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>,
+fn prepare_frame<U, CpuImpl, Net, StorageImpl, VsockImpl>(
+    mut access: Access<'_, U, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     span: Span,
     bytes: u64,
 ) -> Result<(Buffer, crate::InstanceSpawner<CpuImpl>), DisplayServiceError>
@@ -206,6 +209,7 @@ where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let memory = caller_memory(&access)?;
     let data = access.get();
@@ -220,8 +224,8 @@ where
 ///
 /// The span is checked again: another call may have shown something
 /// overlapping it while the engine was creating the resource.
-fn show_frame<U, CpuImpl, Net, StorageImpl>(
-    mut access: Access<'_, U, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>,
+fn show_frame<U, CpuImpl, Net, StorageImpl, VsockImpl>(
+    mut access: Access<'_, U, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     span: Span,
     buffer: &Buffer,
     surface: impl FnOnce(ViewId) -> SurfaceHandle,
@@ -231,6 +235,7 @@ where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     // The memory belongs to the call, so every step of it answers the
     // same, and `prepare_frame` already read it.
@@ -314,11 +319,13 @@ fn write_cursor(buffer: &Buffer, image: &[u8]) {
     unsafe { core::ptr::copy_nonoverlapping(image.as_ptr(), destination, image.len()) };
 }
 
-impl<CpuImpl, Net, StorageImpl> display_wit::Host for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> display_wit::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn claim(&mut self) -> wasmtime::Result<Result<Resource<DisplayHandle>, display_wit::Error>> {
         let Some(service) = self.runtime_state.display_service() else {
@@ -353,11 +360,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> display_wit::HostDisplay for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> display_wit::HostDisplay
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn drop(&mut self, handle: Resource<DisplayHandle>) -> wasmtime::Result<()> {
         let handle = self.table.delete(handle)?;
@@ -377,11 +386,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> display_wit::HostSurface for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> display_wit::HostSurface
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn resolution(
         &mut self,
@@ -429,8 +440,8 @@ where
 /// store is given back before anything is awaited: an `Access` guard
 /// held across a wait would hold the store for as long as the display
 /// engine takes.
-fn claim_of<U, CpuImpl, Net, StorageImpl>(
-    mut access: Access<'_, U, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>,
+fn claim_of<U, CpuImpl, Net, StorageImpl, VsockImpl>(
+    mut access: Access<'_, U, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     handle: &Resource<DisplayHandle>,
 ) -> wasmtime::Result<Result<(u64, DisplaySender), display_wit::Error>>
 where
@@ -438,6 +449,7 @@ where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let data = access.get();
     let generation = data.table.get(handle)?.generation();
@@ -448,8 +460,8 @@ where
 }
 
 /// What a surface call needs from the store before it waits.
-fn surface_claim<U, CpuImpl, Net, StorageImpl>(
-    mut access: Access<'_, U, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>,
+fn surface_claim<U, CpuImpl, Net, StorageImpl, VsockImpl>(
+    mut access: Access<'_, U, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     handle: &Resource<SurfaceHandle>,
 ) -> wasmtime::Result<Result<(u64, ScanoutId, DisplaySender), display_wit::Error>>
 where
@@ -457,6 +469,7 @@ where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let data = access.get();
     let surface = data.table.get(handle)?;
@@ -542,13 +555,14 @@ impl<T: 'static> StreamProducer<T> for DisplayChangeStreamProducer {
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, U> display_wit::HostDisplayWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> display_wit::HostDisplayWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     U: 'static,
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     async fn scanouts(
         accessor: &Accessor<U, Self>,
@@ -786,13 +800,14 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, U> display_wit::HostSurfaceWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> display_wit::HostSurfaceWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     U: 'static,
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     async fn set_cursor(
         accessor: &Accessor<U, Self>,

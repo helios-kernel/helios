@@ -85,13 +85,14 @@ pub(super) enum Visibility {
 }
 
 impl Visibility {
-    pub(super) fn trace_of<CpuImpl, Net, StorageImpl>(
-        data: &StoreData<CpuImpl, Net, StorageImpl>,
+    pub(super) fn trace_of<CpuImpl, Net, StorageImpl, VsockImpl>(
+        data: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
     ) -> Self
     where
         CpuImpl: Cpu + Clone,
         Net: ComponentHostNetwork,
         StorageImpl: crate::Storage,
+        VsockImpl: crate::ComponentVsockService,
     {
         match data.process_authority().derive_trace_read_cap() {
             Err(_) => Self::None(NoObservation),
@@ -99,13 +100,14 @@ impl Visibility {
         }
     }
 
-    pub(super) fn profile_of<CpuImpl, Net, StorageImpl>(
-        data: &StoreData<CpuImpl, Net, StorageImpl>,
+    pub(super) fn profile_of<CpuImpl, Net, StorageImpl, VsockImpl>(
+        data: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
     ) -> Self
     where
         CpuImpl: Cpu + Clone,
         Net: ComponentHostNetwork,
         StorageImpl: crate::Storage,
+        VsockImpl: crate::ComponentVsockService,
     {
         match data.process_authority().derive_profile_read_cap() {
             Err(_) => Self::None(NoObservation),
@@ -113,14 +115,15 @@ impl Visibility {
         }
     }
 
-    fn from_scope<CpuImpl, Net, StorageImpl>(
+    fn from_scope<CpuImpl, Net, StorageImpl, VsockImpl>(
         scope: AuthorityScope,
-        data: &StoreData<CpuImpl, Net, StorageImpl>,
+        data: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
     ) -> Self
     where
         CpuImpl: Cpu + Clone,
         Net: ComponentHostNetwork,
         StorageImpl: crate::Storage,
+        VsockImpl: crate::ComponentVsockService,
     {
         match scope {
             AuthorityScope::Own => Self::Own(OwnInstance::new(data.instance().id())),
@@ -133,26 +136,28 @@ impl Visibility {
     }
 }
 
-fn diagnostics_control<CpuImpl, Net, StorageImpl>(
-    data: &StoreData<CpuImpl, Net, StorageImpl>,
+fn diagnostics_control<CpuImpl, Net, StorageImpl, VsockImpl>(
+    data: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
 ) -> Result<DiagnosticsControlCap, Denied>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     data.process_authority()
         .derive_diagnostics_control_cap()
         .map_err(|_| Denied)
 }
 
-fn machine_profile_read<CpuImpl, Net, StorageImpl>(
-    data: &StoreData<CpuImpl, Net, StorageImpl>,
+fn machine_profile_read<CpuImpl, Net, StorageImpl, VsockImpl>(
+    data: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
 ) -> Result<(), Denied>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     match data.process_authority().derive_profile_read_cap() {
         Ok(cap) if cap.scope() == AuthorityScope::Machine => Ok(()),
@@ -161,8 +166,8 @@ where
 }
 
 /// `tracing.set-target-enabled`.
-pub(super) fn set_target_enabled<CpuImpl, Net, StorageImpl>(
-    data: &StoreData<CpuImpl, Net, StorageImpl>,
+pub(super) fn set_target_enabled<CpuImpl, Net, StorageImpl, VsockImpl>(
+    data: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
     target: &str,
     enabled: bool,
 ) -> Result<(), TargetRefusal>
@@ -170,6 +175,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let caller_id = data.instance().id();
     if diagnostics_control(data).is_err() {
@@ -187,8 +193,8 @@ where
 }
 
 /// `tracing.recent`, after the filter is lifted.
-pub(super) fn recent_events<CpuImpl, Net, StorageImpl>(
-    data: &StoreData<CpuImpl, Net, StorageImpl>,
+pub(super) fn recent_events<CpuImpl, Net, StorageImpl, VsockImpl>(
+    data: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
     filter: &TraceFilter,
     limit: u32,
 ) -> Vec<Arc<TraceEvent>>
@@ -196,6 +202,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     match Visibility::trace_of(data) {
         Visibility::None(scope) => data.runtime_state.recent(&scope, filter, limit),
@@ -206,8 +213,8 @@ where
 }
 
 /// `tracing.after`, after the filter is lifted.
-pub(super) fn events_after<CpuImpl, Net, StorageImpl>(
-    data: &StoreData<CpuImpl, Net, StorageImpl>,
+pub(super) fn events_after<CpuImpl, Net, StorageImpl, VsockImpl>(
+    data: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
     filter: &TraceFilter,
     after: Option<u64>,
     limit: u32,
@@ -216,6 +223,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     match Visibility::trace_of(data) {
         Visibility::None(_) => TraceCursorPage {
@@ -237,14 +245,15 @@ where
 }
 
 /// `profiling.set-enabled`.
-pub(super) fn set_profiling_enabled<CpuImpl, Net, StorageImpl>(
-    data: &StoreData<CpuImpl, Net, StorageImpl>,
+pub(super) fn set_profiling_enabled<CpuImpl, Net, StorageImpl, VsockImpl>(
+    data: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
     enabled: bool,
 ) -> Result<(), Denied>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let caller_id = data.instance().id();
     if diagnostics_control(data).is_err() {
@@ -262,13 +271,14 @@ where
 }
 
 /// `profiling.clear`.
-pub(super) fn clear_profile<CpuImpl, Net, StorageImpl>(
-    data: &StoreData<CpuImpl, Net, StorageImpl>,
+pub(super) fn clear_profile<CpuImpl, Net, StorageImpl, VsockImpl>(
+    data: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
 ) -> Result<(), Denied>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let caller_id = data.instance().id();
     if diagnostics_control(data).is_err() {
@@ -281,8 +291,8 @@ where
 }
 
 /// `profiling.folded`, after the filter is lifted.
-pub(super) fn folded_samples<CpuImpl, Net, StorageImpl>(
-    data: &StoreData<CpuImpl, Net, StorageImpl>,
+pub(super) fn folded_samples<CpuImpl, Net, StorageImpl, VsockImpl>(
+    data: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
     filter: &ProfileFilter,
     limit: u32,
 ) -> Vec<FoldedProfileSample>
@@ -290,6 +300,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let ticks = data.cpu.now().ticks();
     match Visibility::profile_of(data) {
@@ -309,8 +320,8 @@ where
 }
 
 /// `profiling.metrics`, after the filter is lifted.
-pub(super) fn metric_samples<CpuImpl, Net, StorageImpl>(
-    data: &StoreData<CpuImpl, Net, StorageImpl>,
+pub(super) fn metric_samples<CpuImpl, Net, StorageImpl, VsockImpl>(
+    data: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
     filter: &PerfMetricFilter,
     limit: u32,
 ) -> Vec<PerfMetricSample>
@@ -318,6 +329,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     match Visibility::profile_of(data) {
         Visibility::None(scope) => data.runtime_state.perf_metrics(&scope, filter, limit),
@@ -328,13 +340,14 @@ where
 }
 
 /// `profiling.start-instruction-sampling`.
-pub(super) fn start_instruction_sampling<CpuImpl, Net, StorageImpl>(
-    data: &StoreData<CpuImpl, Net, StorageImpl>,
+pub(super) fn start_instruction_sampling<CpuImpl, Net, StorageImpl, VsockImpl>(
+    data: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
 ) -> Result<ComponentSamplingSession, Refused<InstructionProfileError>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let caller_id = data.instance().id();
     if diagnostics_control(data).is_err() {
@@ -373,13 +386,14 @@ where
 /// The outer error is a bring-up ordering defect, not a refusal: only the
 /// program service knows the wasm code that can run, so a read before it
 /// exists is not an empty profile.
-pub(super) fn instruction_samples<CpuImpl, Net, StorageImpl>(
-    data: &StoreData<CpuImpl, Net, StorageImpl>,
+pub(super) fn instruction_samples<CpuImpl, Net, StorageImpl, VsockImpl>(
+    data: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
 ) -> wasmtime::Result<Result<InstructionProfile, Refused<InstructionProfileError>>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if machine_profile_read(data).is_err() {
         return Ok(Err(Refused::Denied));
@@ -397,21 +411,22 @@ where
 }
 
 /// `profiling.raw-profile-size`.
-pub(super) fn raw_profile_size<CpuImpl, Net, StorageImpl>(
-    data: &StoreData<CpuImpl, Net, StorageImpl>,
+pub(super) fn raw_profile_size<CpuImpl, Net, StorageImpl, VsockImpl>(
+    data: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
 ) -> Result<u64, Refused<LlvmProfileError>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     machine_profile_read(data)?;
     KernelLlvmProfile.size().map_err(Refused::Failed)
 }
 
 /// `profiling.raw-profile-read`.
-pub(super) fn raw_profile_read<CpuImpl, Net, StorageImpl>(
-    data: &StoreData<CpuImpl, Net, StorageImpl>,
+pub(super) fn raw_profile_read<CpuImpl, Net, StorageImpl, VsockImpl>(
+    data: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
     offset: u64,
     length: u32,
 ) -> Result<Vec<u8>, Refused<LlvmProfileError>>
@@ -419,6 +434,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     machine_profile_read(data)?;
     super::read_raw_profile(offset, length).map_err(Refused::Failed)

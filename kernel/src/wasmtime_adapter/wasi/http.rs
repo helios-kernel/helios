@@ -284,24 +284,27 @@ fn kernel_scheme(scheme: http_types::Scheme) -> core::result::Result<HttpScheme,
 /// The guest resolves its trailers future with an owned `trailers` resource;
 /// this deletes that resource from the store table and hands the fields to
 /// whoever is reading the body on the far side.
-pub(crate) struct TrailersConsumer<T, CpuImpl, Net, StorageImpl>
+pub(crate) struct TrailersConsumer<T, CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    getter: fn(&mut T) -> &mut StoreData<CpuImpl, Net, StorageImpl>,
+    getter: fn(&mut T) -> &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
     sender: Option<oneshot::Sender<core::result::Result<Option<HttpFields>, HttpErrorCode>>>,
 }
 
-impl<T, CpuImpl, Net, StorageImpl> TrailersConsumer<T, CpuImpl, Net, StorageImpl>
+impl<T, CpuImpl, Net, StorageImpl, VsockImpl>
+    TrailersConsumer<T, CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn new(
-        getter: fn(&mut T) -> &mut StoreData<CpuImpl, Net, StorageImpl>,
+        getter: fn(&mut T) -> &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
         sender: oneshot::Sender<core::result::Result<Option<HttpFields>, HttpErrorCode>>,
     ) -> Self {
         Self {
@@ -311,12 +314,13 @@ where
     }
 }
 
-impl<T: 'static, CpuImpl, Net, StorageImpl> FutureConsumer<T>
-    for TrailersConsumer<T, CpuImpl, Net, StorageImpl>
+impl<T: 'static, CpuImpl, Net, StorageImpl, VsockImpl> FutureConsumer<T>
+    for TrailersConsumer<T, CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     type Item = core::result::Result<Option<Resource<HttpFields>>, http_types::ErrorCode>;
 
@@ -388,36 +392,40 @@ impl<T: 'static> FutureConsumer<T> for BodyResultConsumer {
 ///
 /// Pushing the fields into the store table needs store access, which is why
 /// this is a [`FutureProducer`] rather than a plain async block.
-pub(crate) struct TrailersProducer<T, CpuImpl, Net, StorageImpl>
+pub(crate) struct TrailersProducer<T, CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    getter: fn(&mut T) -> &mut StoreData<CpuImpl, Net, StorageImpl>,
+    getter: fn(&mut T) -> &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
     receiver: oneshot::Receiver<core::result::Result<Option<HttpFields>, HttpErrorCode>>,
 }
 
-impl<T, CpuImpl, Net, StorageImpl> TrailersProducer<T, CpuImpl, Net, StorageImpl>
+impl<T, CpuImpl, Net, StorageImpl, VsockImpl>
+    TrailersProducer<T, CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn new(
-        getter: fn(&mut T) -> &mut StoreData<CpuImpl, Net, StorageImpl>,
+        getter: fn(&mut T) -> &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
         receiver: oneshot::Receiver<core::result::Result<Option<HttpFields>, HttpErrorCode>>,
     ) -> Self {
         Self { getter, receiver }
     }
 }
 
-impl<T: 'static, CpuImpl, Net, StorageImpl> FutureProducer<T>
-    for TrailersProducer<T, CpuImpl, Net, StorageImpl>
+impl<T: 'static, CpuImpl, Net, StorageImpl, VsockImpl> FutureProducer<T>
+    for TrailersProducer<T, CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     type Item = core::result::Result<Option<Resource<HttpFields>>, http_types::ErrorCode>;
 
@@ -465,8 +473,8 @@ pub(crate) enum WasiBody {
 impl WasiBody {
     /// Wrap the stream and trailers future a guest passed to `request.new` or
     /// `response.new`, returning the future that reports transmission back.
-    fn new_guest<T, CpuImpl, Net, StorageImpl>(
-        access: &mut Access<'_, T, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>,
+    fn new_guest<T, CpuImpl, Net, StorageImpl, VsockImpl>(
+        access: &mut Access<'_, T, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>,
         contents: Option<StreamReader<u8>>,
         trailers: GuestTrailers,
     ) -> Result<(Self, GuestBodyResult)>
@@ -475,6 +483,7 @@ impl WasiBody {
         CpuImpl: Cpu + Clone,
         Net: ComponentHostNetwork,
         StorageImpl: crate::Storage,
+        VsockImpl: crate::ComponentVsockService,
     {
         let (result, result_rx) = oneshot::channel();
         let body = Self::Guest {
@@ -495,15 +504,16 @@ impl WasiBody {
     ///
     /// A guest body is piped into a fresh byte channel and a trailers oneshot;
     /// a host body is already in that form and passes straight through.
-    fn into_host<T, CpuImpl, Net, StorageImpl>(
+    fn into_host<T, CpuImpl, Net, StorageImpl, VsockImpl>(
         self,
-        access: &mut Access<'_, T, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>,
+        access: &mut Access<'_, T, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     ) -> Result<HttpBody>
     where
         T: 'static,
         CpuImpl: Cpu + Clone,
         Net: ComponentHostNetwork,
         StorageImpl: crate::Storage,
+        VsockImpl: crate::ComponentVsockService,
     {
         match self {
             Self::Host { body } => Ok(body),
@@ -537,9 +547,9 @@ impl WasiBody {
     ///
     /// `fut` is how the caller will report back how the body was handled; it
     /// is wired to whichever result channel this body carries.
-    fn consume<T, CpuImpl, Net, StorageImpl>(
+    fn consume<T, CpuImpl, Net, StorageImpl, VsockImpl>(
         self,
-        access: &mut Access<'_, T, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>,
+        access: &mut Access<'_, T, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>,
         fut: GuestBodyResult,
     ) -> Result<(StreamReader<u8>, GuestTrailers)>
     where
@@ -547,6 +557,7 @@ impl WasiBody {
         CpuImpl: Cpu + Clone,
         Net: ComponentHostNetwork,
         StorageImpl: crate::Storage,
+        VsockImpl: crate::ComponentVsockService,
     {
         match self {
             Self::Guest {
@@ -578,15 +589,16 @@ impl WasiBody {
     }
 
     /// Release everything this body still owns in the store.
-    fn close<T, CpuImpl, Net, StorageImpl>(
+    fn close<T, CpuImpl, Net, StorageImpl, VsockImpl>(
         self,
-        access: &mut Access<'_, T, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>,
+        access: &mut Access<'_, T, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     ) -> Result<()>
     where
         T: 'static,
         CpuImpl: Cpu + Clone,
         Net: ComponentHostNetwork,
         StorageImpl: crate::Storage,
+        VsockImpl: crate::ComponentVsockService,
     {
         if let Self::Guest {
             contents,
@@ -636,15 +648,16 @@ impl WasiResponse {
 
     /// Move a response the plugin just produced out of the plugin's store and
     /// onto kernel channels, ready to travel back to the calling program.
-    pub(crate) fn into_host_response<T, CpuImpl, Net, StorageImpl>(
+    pub(crate) fn into_host_response<T, CpuImpl, Net, StorageImpl, VsockImpl>(
         self,
-        access: &mut Access<'_, T, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>,
+        access: &mut Access<'_, T, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     ) -> Result<HttpResponse>
     where
         T: 'static,
         CpuImpl: Cpu + Clone,
         Net: ComponentHostNetwork,
         StorageImpl: crate::Storage,
+        VsockImpl: crate::ComponentVsockService,
     {
         let Self { head, body } = self;
         Ok(HttpResponse {
@@ -672,11 +685,13 @@ fn plugin_unavailable() -> HttpError {
     http_types::ErrorCode::InternalError(Some(String::from("http plugin restarted"))).into()
 }
 
-impl<CpuImpl, Net, StorageImpl> http_types::Host for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> http_types::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn convert_error_code(&mut self, error: HttpError) -> Result<http_types::ErrorCode> {
         error.downcast()
@@ -697,11 +712,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> http_types::HostFields for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> http_types::HostFields
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn new(&mut self) -> Result<Resource<HttpFields>> {
         Ok(self.table.push(HttpFields::new_mutable())?)
@@ -805,12 +822,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> http_types::HostRequestOptions
-    for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> http_types::HostRequestOptions
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn new(&mut self) -> Result<Resource<HttpRequestOptions>> {
         Ok(self.table.push(HttpRequestOptions::new_mutable())?)
@@ -887,11 +905,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> http_types::HostRequest for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> http_types::HostRequest
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn get_method(&mut self, request: Resource<WasiRequest>) -> Result<http_types::Method> {
         Ok(wit_method(&self.table.get(&request)?.head.method))
@@ -985,11 +1005,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> http_types::HostResponse for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> http_types::HostResponse
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn get_status_code(&mut self, response: Resource<WasiResponse>) -> Result<u16> {
         Ok(self.table.get(&response)?.head.status)
@@ -1013,12 +1035,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, U> http_types::HostRequestWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> http_types::HostRequestWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn new(
         mut access: Access<'_, U, Self>,
@@ -1058,12 +1081,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, U> http_types::HostResponseWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> http_types::HostResponseWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn new(
         mut access: Access<'_, U, Self>,
@@ -1100,20 +1124,23 @@ where
 // `wasi:http/client`
 // ---------------------------------------------------------------------------
 
-impl<CpuImpl, Net, StorageImpl> http_client::Host for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> http_client::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
 }
 
-impl<CpuImpl, Net, StorageImpl, U> http_client::HostWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> http_client::HostWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     /// Forward the request to the `http-client` kernel plugin and wait.
     ///
@@ -1186,12 +1213,12 @@ linked_interfaces! {
     linker, imports;
     "wasi:http/types"
         when imports.has("wasi:http/types", "0.3") || imports.has("wasi:http/client", "0.3") =>
-        http_types::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>(
+        http_types::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>(
             linker,
             |state| state,
         );
     "wasi:http/client" when imports.has("wasi:http/client", "0.3") =>
-        http_client::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>(
+        http_client::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>(
             linker,
             |state| state,
         );

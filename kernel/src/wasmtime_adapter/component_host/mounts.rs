@@ -133,20 +133,22 @@ macro_rules! impl_mount_bindings {
                 })
             }
 
-            impl<CpuImpl, Net, StorageImpl> wit::Host for StoreData<CpuImpl, Net, StorageImpl>
+            impl<CpuImpl, Net, StorageImpl, VsockImpl> wit::Host for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
             where
                 CpuImpl: Cpu + Clone,
                 Net: ComponentHostNetwork,
                 StorageImpl: crate::Storage,
+                VsockImpl: crate::ComponentVsockService,
             {
             }
 
-            impl<CpuImpl, Net, StorageImpl, U> wit::HostWithStore<U>
-                for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+            impl<CpuImpl, Net, StorageImpl, VsockImpl, U> wit::HostWithStore<U>
+                for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
             where
                 CpuImpl: Cpu + Clone,
                 Net: ComponentHostNetwork,
                 StorageImpl: crate::Storage,
+                VsockImpl: crate::ComponentVsockService,
             {
                 async fn mount(
                     accessor: &Accessor<U, Self>,
@@ -256,15 +258,17 @@ macro_rules! impl_mount_bindings {
                 CpuImpl,
                 Net,
                 StorageImpl,
+                VsockImpl,
             >(
-                linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl>>,
+                linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
             ) -> wasmtime::Result<()>
             where
                 CpuImpl: Cpu + Clone,
                 Net: ComponentHostNetwork,
                 StorageImpl: crate::Storage,
+                VsockImpl: crate::ComponentVsockService,
             {
-                wit::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>(
+                wit::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>(
                     linker,
                     |state| state,
                 )
