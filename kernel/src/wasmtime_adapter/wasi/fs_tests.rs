@@ -2051,20 +2051,23 @@ impl MemoryHostFileSystem {
             FsError::NotEmpty => IoError::DirectoryNotEmpty,
             FsError::ReadOnly => IoError::ReadOnly,
             FsError::NotPermitted => IoError::PermissionDenied,
-            FsError::Unsupported | FsError::Invalid | FsError::Loop | FsError::CrossDevice => {
-                IoError::Unsupported
-            }
-            FsError::NoSpace => return crate::HostFsError::Protocol("no space"),
-            FsError::OutOfMemory => return crate::HostFsError::Protocol("out of memory"),
+            FsError::Unsupported => IoError::Unsupported,
+            FsError::Access => return crate::HostFsError::Server(13),
+            FsError::Invalid => return crate::HostFsError::Server(22),
+            FsError::Loop => return crate::HostFsError::Server(40),
+            FsError::CrossDevice => return crate::HostFsError::Server(18),
+            FsError::NoSpace => return crate::HostFsError::Server(28),
+            FsError::OutOfMemory => return crate::HostFsError::Server(12),
+            FsError::Busy => return crate::HostFsError::Server(16),
+            FsError::Overflow => return crate::HostFsError::Server(75),
+            FsError::IllegalByteSequence => return crate::HostFsError::Utf8,
             FsError::NameTooLong => {
                 return crate::HostFsError::NameTooLong {
                     len: 256,
                     max_len: 255,
                 };
             }
-            FsError::Overflow | FsError::IllegalByteSequence | FsError::Busy | FsError::Io => {
-                IoError::DeviceFault
-            }
+            _ => IoError::DeviceFault,
         };
         crate::HostFsError::Transport(io)
     }

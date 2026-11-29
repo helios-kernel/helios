@@ -916,3 +916,441 @@ fn thread_spawn_requires_process_instance_pre_and_shares_process_state() {
         .expect("worker shares imported memory");
     assert_eq!(read_guest_u32(worker_mem, 64), 0xCAFE_BABE);
 }
+
+fn write_wasix_epoll_event(memory: &SharedMemory, offset: usize, events: u32, fd: u32, data2: u64) {
+    let mut record = [0_u8; WASIX_EPOLL_EVENT_SIZE as usize];
+    record[0..4].copy_from_slice(&events.to_le_bytes());
+    record
+        [WASIX_EPOLL_EVENT_DATA_FD_OFFSET as usize..WASIX_EPOLL_EVENT_DATA_FD_OFFSET as usize + 4]
+        .copy_from_slice(&fd.to_le_bytes());
+    record[WASIX_EPOLL_EVENT_DATA2_OFFSET as usize..WASIX_EPOLL_EVENT_DATA2_OFFSET as usize + 8]
+        .copy_from_slice(&data2.to_le_bytes());
+    write_guest_bytes(memory, offset, &record);
+}
+
+fn read_wasix_epoll_event(memory: &SharedMemory, offset: usize) -> (u32, u64) {
+    let record = read_guest_bytes(memory, offset, WASIX_EPOLL_EVENT_SIZE as usize);
+    let events = u32::from_le_bytes(record[0..4].try_into().expect("events slice"));
+    let data2 = u64::from_le_bytes(
+        record
+            [WASIX_EPOLL_EVENT_DATA2_OFFSET as usize..WASIX_EPOLL_EVENT_DATA2_OFFSET as usize + 8]
+            .try_into()
+            .expect("data2 slice"),
+    );
+    (events, data2)
+}
+
+#[test]
+fn wasix_epoll_oneshot_disables_until_mod_and_allows_del() {
+    let fixture = SharedStateFixture::new();
+    let (mut store, memory) = fixture.make_process_store(
+        "epoll-oneshot",
+        fixture.authority.clone(),
+        DescriptorOrigin::Fresh,
+        None,
+    );
+
+    let (sock, peer) = UnixSocket::<TestNetworkService>::pair(SocketKind::Stream);
+    let peer_writer = peer.pair_writer().expect("pair peer has writer");
+    assert_eq!(
+        peer_writer.try_write(Bytes::from_static(b"hello")),
+        crate::TryWrite::Written
+    );
+    let sock_fd = store
+        .data()
+        .descriptors
+        .insert(Preview1Descriptor::Socket(sock))
+        .expect("insert socketpair") as i32;
+
+    fixture.run_in_caller(&mut store, move |mut caller| {
+        Box::pin(async move {
+            assert_eq!(wasix_epoll_create(&mut caller, 0), p1::errno::SUCCESS);
+            let epfd = read_guest_u32(&memory, 0) as i32;
+
+            write_wasix_epoll_event(
+                &memory,
+                64,
+                WASIX_EPOLL_TYPE_EPOLLIN | WASIX_EPOLL_TYPE_EPOLLONESHOT,
+                sock_fd as u32,
+                0x101,
+            );
+            assert_eq!(
+                wasix_epoll_ctl(&mut caller, epfd, WASIX_EPOLL_CTL_ADD, sock_fd, 64),
+                p1::errno::SUCCESS
+            );
+
+            // First wait delivers the one-shot event.
+            assert_eq!(
+                wasix_epoll_wait(&mut caller, epfd, 128, 4, 0, 16).await,
+                Ok(p1::errno::SUCCESS)
+            );
+            assert_eq!(read_guest_u32(&memory, 16), 1);
+            assert_eq!(
+                read_wasix_epoll_event(&memory, 128),
+                (WASIX_EPOLL_TYPE_EPOLLIN, 0x101)
+            );
+
+            // Second wait sees nothing while disabled, and ADD still sees EXIST.
+            assert_eq!(
+                wasix_epoll_wait(&mut caller, epfd, 128, 4, 0, 16).await,
+                Ok(p1::errno::SUCCESS)
+            );
+            assert_eq!(read_guest_u32(&memory, 16), 0);
+            assert_eq!(
+                wasix_epoll_ctl(&mut caller, epfd, WASIX_EPOLL_CTL_ADD, sock_fd, 64),
+                p1::errno::EXIST
+            );
+
+            // EPOLL_CTL_MOD re-arms the disabled interest with updated user data.
+            write_wasix_epoll_event(
+                &memory,
+                64,
+                WASIX_EPOLL_TYPE_EPOLLIN | WASIX_EPOLL_TYPE_EPOLLONESHOT,
+                sock_fd as u32,
+                0x202,
+            );
+            assert_eq!(
+                wasix_epoll_ctl(&mut caller, epfd, WASIX_EPOLL_CTL_MOD, sock_fd, 64),
+                p1::errno::SUCCESS
+            );
+            assert_eq!(
+                wasix_epoll_wait(&mut caller, epfd, 128, 4, 0, 16).await,
+                Ok(p1::errno::SUCCESS)
+            );
+            assert_eq!(read_guest_u32(&memory, 16), 1);
+            assert_eq!(
+                read_wasix_epoll_event(&memory, 128),
+                (WASIX_EPOLL_TYPE_EPOLLIN, 0x202)
+            );
+
+            // EPOLL_CTL_DEL removes the disabled interest cleanly.
+            assert_eq!(
+                wasix_epoll_ctl(&mut caller, epfd, WASIX_EPOLL_CTL_DEL, sock_fd, 0),
+                p1::errno::SUCCESS
+            );
+            assert_eq!(
+                wasix_epoll_ctl(&mut caller, epfd, WASIX_EPOLL_CTL_MOD, sock_fd, 64),
+                p1::errno::NOENT
+            );
+        })
+    });
+}
+
+#[test]
+fn wasix_epoll_drops_closed_fd_and_ignores_reused_fd_number() {
+    let fixture = SharedStateFixture::new();
+    let (mut store, memory) = fixture.make_process_store(
+        "epoll-close-reuse",
+        fixture.authority.clone(),
+        DescriptorOrigin::Fresh,
+        None,
+    );
+
+    let (sock_a, peer_a) = UnixSocket::<TestNetworkService>::pair(SocketKind::Stream);
+    let peer_a_writer = peer_a.pair_writer().expect("pair A writer");
+    assert_eq!(
+        peer_a_writer.try_write(Bytes::from_static(b"aaa")),
+        crate::TryWrite::Written
+    );
+    let fd_a = store
+        .data()
+        .descriptors
+        .insert(Preview1Descriptor::Socket(sock_a))
+        .expect("insert socket A") as i32;
+
+    fixture.run_in_caller(&mut store, move |mut caller| {
+        Box::pin(async move {
+            assert_eq!(wasix_epoll_create(&mut caller, 0), p1::errno::SUCCESS);
+            let epfd = read_guest_u32(&memory, 0) as i32;
+
+            write_wasix_epoll_event(&memory, 64, WASIX_EPOLL_TYPE_EPOLLIN, fd_a as u32, 0xAAA);
+            assert_eq!(
+                wasix_epoll_ctl(&mut caller, epfd, WASIX_EPOLL_CTL_ADD, fd_a, 64),
+                p1::errno::SUCCESS
+            );
+
+            // Close fd_a: epoll_wait must report nothing (never EPOLLERR|EPOLLHUP).
+            assert_eq!(caller.data().descriptors.close(fd_a), p1::errno::SUCCESS);
+            assert_eq!(
+                wasix_epoll_wait(&mut caller, epfd, 128, 4, 0, 16).await,
+                Ok(p1::errno::SUCCESS)
+            );
+            assert_eq!(read_guest_u32(&memory, 16), 0);
+
+            // Reuse the same descriptor number for a new readable socketpair.
+            let (sock_b, peer_b) = UnixSocket::<TestNetworkService>::pair(SocketKind::Stream);
+            let peer_b_writer = peer_b.pair_writer().expect("pair B writer");
+            assert_eq!(
+                peer_b_writer.try_write(Bytes::from_static(b"bbb")),
+                crate::TryWrite::Written
+            );
+            let fd_b = caller
+                .data()
+                .descriptors
+                .insert(Preview1Descriptor::Socket(sock_b))
+                .expect("reuse fd slot") as i32;
+            assert_eq!(fd_b, fd_a);
+
+            // The reused fd starts with no registration.
+            assert_eq!(
+                wasix_epoll_wait(&mut caller, epfd, 128, 4, 0, 16).await,
+                Ok(p1::errno::SUCCESS)
+            );
+            assert_eq!(read_guest_u32(&memory, 16), 0);
+
+            // Registering the reused fd succeeds instead of failing with EXIST.
+            write_wasix_epoll_event(&memory, 64, WASIX_EPOLL_TYPE_EPOLLIN, fd_b as u32, 0xBBB);
+            assert_eq!(
+                wasix_epoll_ctl(&mut caller, epfd, WASIX_EPOLL_CTL_ADD, fd_b, 64),
+                p1::errno::SUCCESS
+            );
+            assert_eq!(
+                wasix_epoll_wait(&mut caller, epfd, 128, 4, 0, 16).await,
+                Ok(p1::errno::SUCCESS)
+            );
+            assert_eq!(read_guest_u32(&memory, 16), 1);
+            assert_eq!(
+                read_wasix_epoll_event(&memory, 128),
+                (WASIX_EPOLL_TYPE_EPOLLIN, 0xBBB)
+            );
+        })
+    });
+}
+
+#[test]
+fn wasix_epoll_tracks_open_file_across_dup_until_last_fd_closes() {
+    let fixture = SharedStateFixture::new();
+    let (mut store, memory) = fixture.make_process_store(
+        "epoll-dup-close",
+        fixture.authority.clone(),
+        DescriptorOrigin::Fresh,
+        None,
+    );
+
+    let (sock_a, peer_a) = UnixSocket::<TestNetworkService>::pair(SocketKind::Stream);
+    let peer_a_writer = peer_a.pair_writer().expect("pair A writer");
+    let fd_a = store
+        .data()
+        .descriptors
+        .insert(Preview1Descriptor::Socket(sock_a))
+        .expect("insert socket A") as i32;
+    let fd_dup = store.data().descriptors.dup(fd_a).expect("dup socket A") as i32;
+
+    fixture.run_in_caller(&mut store, move |mut caller| {
+        Box::pin(async move {
+            assert_eq!(wasix_epoll_create(&mut caller, 0), p1::errno::SUCCESS);
+            let epfd = read_guest_u32(&memory, 0) as i32;
+
+            write_wasix_epoll_event(&memory, 64, WASIX_EPOLL_TYPE_EPOLLIN, fd_a as u32, 0xD00D);
+            assert_eq!(
+                wasix_epoll_ctl(&mut caller, epfd, WASIX_EPOLL_CTL_ADD, fd_a, 64),
+                p1::errno::SUCCESS
+            );
+
+            // Close original fd_a while fd_dup remains open, then reuse slot fd_a
+            // for an unrelated readable socketpair.
+            assert_eq!(caller.data().descriptors.close(fd_a), p1::errno::SUCCESS);
+            let (sock_b, peer_b) = UnixSocket::<TestNetworkService>::pair(SocketKind::Stream);
+            let peer_b_writer = peer_b.pair_writer().expect("pair B writer");
+            assert_eq!(
+                peer_b_writer.try_write(Bytes::from_static(b"other")),
+                crate::TryWrite::Written
+            );
+            let reused = caller
+                .data()
+                .descriptors
+                .insert(Preview1Descriptor::Socket(sock_b))
+                .expect("reuse fd_a slot") as i32;
+            assert_eq!(reused, fd_a);
+
+            // Reused fd_a (open file B) must NOT trigger open file A's registration.
+            assert_eq!(
+                wasix_epoll_wait(&mut caller, epfd, 128, 4, 0, 16).await,
+                Ok(p1::errno::SUCCESS)
+            );
+            assert_eq!(read_guest_u32(&memory, 16), 0);
+
+            // Writing to peer A still delivers via the surviving duplicate fd_dup.
+            assert_eq!(
+                peer_a_writer.try_write(Bytes::from_static(b"orig")),
+                crate::TryWrite::Written
+            );
+            assert_eq!(
+                wasix_epoll_wait(&mut caller, epfd, 128, 4, 0, 16).await,
+                Ok(p1::errno::SUCCESS)
+            );
+            assert_eq!(read_guest_u32(&memory, 16), 1);
+            assert_eq!(
+                read_wasix_epoll_event(&memory, 128),
+                (WASIX_EPOLL_TYPE_EPOLLIN, 0xD00D)
+            );
+
+            // Closing the last descriptor (fd_dup) drops the registration.
+            assert_eq!(caller.data().descriptors.close(fd_dup), p1::errno::SUCCESS);
+            assert_eq!(
+                wasix_epoll_wait(&mut caller, epfd, 128, 4, 0, 16).await,
+                Ok(p1::errno::SUCCESS)
+            );
+            assert_eq!(read_guest_u32(&memory, 16), 0);
+        })
+    });
+}
+
+#[test]
+fn wasix_epoll_edge_triggered_socket_left_undrained() {
+    let fixture = SharedStateFixture::new();
+    let (mut store, memory) = fixture.make_process_store(
+        "epoll-et",
+        fixture.authority.clone(),
+        DescriptorOrigin::Fresh,
+        None,
+    );
+
+    let (sock, peer) = UnixSocket::<TestNetworkService>::pair(SocketKind::Stream);
+    let peer_writer = peer.pair_writer().expect("pair peer has writer");
+    assert_eq!(
+        peer_writer.try_write(Bytes::from_static(b"abcdef")),
+        crate::TryWrite::Written
+    );
+    let sock_fd = store
+        .data()
+        .descriptors
+        .insert(Preview1Descriptor::Socket(sock))
+        .expect("insert socketpair") as i32;
+
+    fixture.run_in_caller(&mut store, move |mut caller| {
+        Box::pin(async move {
+            assert_eq!(wasix_epoll_create(&mut caller, 0), p1::errno::SUCCESS);
+            let epfd = read_guest_u32(&memory, 0) as i32;
+
+            write_wasix_epoll_event(
+                &memory,
+                64,
+                WASIX_EPOLL_TYPE_EPOLLIN | WASIX_EPOLL_TYPE_EPOLLET,
+                sock_fd as u32,
+                0xE701,
+            );
+            assert_eq!(
+                wasix_epoll_ctl(&mut caller, epfd, WASIX_EPOLL_CTL_ADD, sock_fd, 64),
+                p1::errno::SUCCESS
+            );
+
+            // Initial wait delivers the buffered data once.
+            assert_eq!(
+                wasix_epoll_wait(&mut caller, epfd, 128, 4, 0, 16).await,
+                Ok(p1::errno::SUCCESS)
+            );
+            assert_eq!(read_guest_u32(&memory, 16), 1);
+            assert_eq!(
+                read_wasix_epoll_event(&memory, 128),
+                (WASIX_EPOLL_TYPE_EPOLLIN, 0xE701)
+            );
+
+            // Read only 2 of the 6 bytes, leaving the socket undrained.
+            let partial = caller
+                .data_mut()
+                .recv_socket_pair(sock_fd, 2, true, false)
+                .await
+                .expect("partial read succeeds");
+            assert_eq!(&partial[..], b"ab");
+
+            // Undrained edge-triggered socket must NOT fire again.
+            assert_eq!(
+                wasix_epoll_wait(&mut caller, epfd, 128, 4, 0, 16).await,
+                Ok(p1::errno::SUCCESS)
+            );
+            assert_eq!(read_guest_u32(&memory, 16), 0);
+
+            // A blocking wait on the undrained socket parks instead of spinning,
+            // and wakes once the peer writes new bytes.
+            {
+                let wakes = Arc::new(CountingWaker::default());
+                let waker = Waker::from(wakes.clone());
+                let mut cx = Context::from_waker(&waker);
+                let mut wait =
+                    core::pin::pin!(wasix_epoll_wait(&mut caller, epfd, 128, 4, -1, 16,));
+                assert!(wait.as_mut().poll(&mut cx).is_pending());
+                let before = wakes.wakes();
+                assert_eq!(
+                    peer_writer.try_write(Bytes::from_static(b"gh")),
+                    crate::TryWrite::Written
+                );
+                assert!(wakes.wakes() > before);
+                assert_eq!(
+                    wait.as_mut().poll(&mut cx),
+                    Poll::Ready(Ok(p1::errno::SUCCESS))
+                );
+            }
+            assert_eq!(read_guest_u32(&memory, 16), 1);
+            assert_eq!(
+                read_wasix_epoll_event(&memory, 128),
+                (WASIX_EPOLL_TYPE_EPOLLIN, 0xE701)
+            );
+
+            // Still undrained: suppressed again until EPOLL_CTL_MOD re-arms.
+            assert_eq!(
+                wasix_epoll_wait(&mut caller, epfd, 128, 4, 0, 16).await,
+                Ok(p1::errno::SUCCESS)
+            );
+            assert_eq!(read_guest_u32(&memory, 16), 0);
+
+            write_wasix_epoll_event(
+                &memory,
+                64,
+                WASIX_EPOLL_TYPE_EPOLLIN | WASIX_EPOLL_TYPE_EPOLLET,
+                sock_fd as u32,
+                0xE702,
+            );
+            assert_eq!(
+                wasix_epoll_ctl(&mut caller, epfd, WASIX_EPOLL_CTL_MOD, sock_fd, 64),
+                p1::errno::SUCCESS
+            );
+            assert_eq!(
+                wasix_epoll_wait(&mut caller, epfd, 128, 4, 0, 16).await,
+                Ok(p1::errno::SUCCESS)
+            );
+            assert_eq!(read_guest_u32(&memory, 16), 1);
+            assert_eq!(
+                read_wasix_epoll_event(&memory, 128),
+                (WASIX_EPOLL_TYPE_EPOLLIN, 0xE702)
+            );
+
+            // Drain completely (carry chunk, queued chunk, then AGAIN),
+            // confirm quiet, then observe a fresh rising edge.
+            let mut drained = Vec::new();
+            loop {
+                match caller
+                    .data_mut()
+                    .recv_socket_pair(sock_fd, 64, true, false)
+                    .await
+                {
+                    Ok(chunk) => drained.extend_from_slice(&chunk),
+                    Err(errno) => {
+                        assert_eq!(errno, p1::errno::AGAIN);
+                        break;
+                    }
+                }
+            }
+            assert_eq!(&drained[..], b"cdefgh");
+            assert_eq!(
+                wasix_epoll_wait(&mut caller, epfd, 128, 4, 0, 16).await,
+                Ok(p1::errno::SUCCESS)
+            );
+            assert_eq!(read_guest_u32(&memory, 16), 0);
+
+            assert_eq!(
+                peer_writer.try_write(Bytes::from_static(b"ij")),
+                crate::TryWrite::Written
+            );
+            assert_eq!(
+                wasix_epoll_wait(&mut caller, epfd, 128, 4, 0, 16).await,
+                Ok(p1::errno::SUCCESS)
+            );
+            assert_eq!(read_guest_u32(&memory, 16), 1);
+            assert_eq!(
+                read_wasix_epoll_event(&memory, 128),
+                (WASIX_EPOLL_TYPE_EPOLLIN, 0xE702)
+            );
+        })
+    });
+}

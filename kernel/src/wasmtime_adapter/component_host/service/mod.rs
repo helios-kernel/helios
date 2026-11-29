@@ -3826,6 +3826,7 @@ const WASIX_EPOLL_TYPE_EPOLLIN: u32 = 1 << 0;
 const WASIX_EPOLL_TYPE_EPOLLOUT: u32 = 1 << 1;
 const WASIX_EPOLL_TYPE_EPOLLERR: u32 = 1 << 4;
 const WASIX_EPOLL_TYPE_EPOLLHUP: u32 = 1 << 5;
+const WASIX_EPOLL_TYPE_EPOLLET: u32 = 1 << 6;
 const WASIX_EPOLL_TYPE_EPOLLONESHOT: u32 = 1 << 7;
 const WASIX_EPOLL_CTL_ADD: i32 = 0;
 const WASIX_EPOLL_CTL_MOD: i32 = 1;
@@ -5463,7 +5464,7 @@ mod tests {
     /// Ready mask for a descriptor whose readiness needs no network service.
     fn local_epoll_mask(descriptor: Option<&TestDescriptor>, interest: u32) -> u32 {
         if descriptor.is_none() {
-            return WASIX_EPOLL_TYPE_EPOLLERR | WASIX_EPOLL_TYPE_EPOLLHUP;
+            return 0;
         }
         let event_type = if interest & WASIX_EPOLL_TYPE_EPOLLOUT != 0 {
             P1_EVENTTYPE_FD_WRITE
@@ -5528,10 +5529,7 @@ mod tests {
             WASIX_EPOLL_TYPE_EPOLLIN
         );
 
-        assert_eq!(
-            local_epoll_mask(None, WASIX_EPOLL_TYPE_EPOLLIN),
-            WASIX_EPOLL_TYPE_EPOLLERR | WASIX_EPOLL_TYPE_EPOLLHUP
-        );
+        assert_eq!(local_epoll_mask(None, WASIX_EPOLL_TYPE_EPOLLIN), 0);
     }
 
     #[test]

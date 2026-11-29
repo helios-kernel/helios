@@ -172,9 +172,9 @@ use helios_hal::boot::{
     FirmwareKind, KernelImageSections, KernelSectionRange, usable_node_regions,
 };
 use helios_hal::cpu::{
-    BspSnapshotContext, Cpu, GUEST_STACK_LIMIT_OFFSET, Instant, ProcessorId, ResumeHandoff,
-    ResumeHandoffWire, Riscv64SnapshotContext, SnapshotPoint, SnapshotUnsupported, Timebase,
-    TimerInterrupt, current_processor,
+    BspSnapshotContext, BspSuspendSlot, Cpu, GUEST_STACK_LIMIT_OFFSET, Instant, ProcessorId,
+    ResumeHandoff, ResumeHandoffWire, Riscv64SnapshotContext, SnapshotPoint, SnapshotUnsupported,
+    Timebase, TimerInterrupt, current_processor,
 };
 use helios_hal::critical_section::ProcessorIdentity;
 use helios_hal::pmm::PhysFrame;
@@ -766,10 +766,13 @@ impl Cpu for RiscvCpu {
         true
     }
 
-    fn capture_bsp_state(
+    fn capture_bsp_state<T, F>(
         &self,
-        context: &mut BspSnapshotContext,
-    ) -> Result<SnapshotPoint, SnapshotUnsupported> {
+        on_captured: F,
+    ) -> Result<SnapshotPoint<T>, SnapshotUnsupported>
+    where
+        F: FnOnce(BspSnapshotContext) -> T,
+    {
         let sscratch: u64;
         let sie: u64;
         let satp: u64;
@@ -798,13 +801,20 @@ impl Cpu for RiscvCpu {
             sstatus: riscv::register::sstatus::read().bits() as u64,
             ..Riscv64SnapshotContext::default()
         };
+        let mut slot = BspSuspendSlot::new(on_captured);
 
         // SAFETY: `&raw mut raw` is a valid, aligned `Riscv64SnapshotContext`
-        // matching the offsets pinned for `__helios_riscv_capture_bsp_state`.
-        let result = unsafe { __helios_riscv_capture_bsp_state(&raw mut raw) };
+        // matching the offsets pinned for `__helios_riscv_capture_and_suspend`,
+        // and `&raw mut slot` stays live on this frame across the callback.
+        let result = unsafe {
+            __helios_riscv_capture_and_suspend(
+                &raw mut raw,
+                riscv_suspend_trampoline::<F, T>,
+                (&raw mut slot).cast(),
+            )
+        };
         if result.status == 0 {
-            *context = BspSnapshotContext::from_riscv64(&raw);
-            Ok(SnapshotPoint::Captured)
+            Ok(SnapshotPoint::Captured(slot.take_output()))
         } else {
             let handoff_virt = vmm::phys_to_virt(result.handoff_phys as usize);
             let handoff_ptr =
@@ -823,13 +833,21 @@ impl Cpu for RiscvCpu {
     }
 
     fn shutdown(&self) -> ! {
-        sbi_rt::system_reset(sbi_rt::Shutdown, sbi_rt::NoReason);
-        halt_forever()
+        mask_interrupts();
+        let ret = sbi_rt::system_reset(sbi_rt::Shutdown, sbi_rt::NoReason);
+        panic!(
+            "RISC-V shutdown failed: SBI SRST system_reset(Shutdown) returned error={} value={}",
+            ret.error, ret.value
+        );
     }
 
     fn reboot(&self) -> ! {
-        sbi_rt::system_reset(sbi_rt::ColdReboot, sbi_rt::NoReason);
-        halt_forever()
+        mask_interrupts();
+        let ret = sbi_rt::system_reset(sbi_rt::ColdReboot, sbi_rt::NoReason);
+        panic!(
+            "RISC-V reboot failed: SBI SRST system_reset(ColdReboot) returned error={} value={}",
+            ret.error, ret.value
+        );
     }
 }
 
@@ -1676,7 +1694,25 @@ unsafe extern "C" {
     static _hart_restart: u8;
     static _hart_restart_virtual: u8;
     fn _limine_secondary_entry(mp_info: &MpInfo) -> !;
-    fn __helios_riscv_capture_bsp_state(ctx: *mut Riscv64SnapshotContext) -> RiscvCaptureResult;
+    fn __helios_riscv_capture_and_suspend(
+        ctx: *mut Riscv64SnapshotContext,
+        callback: extern "C" fn(*const Riscv64SnapshotContext, *mut core::ffi::c_void),
+        opaque: *mut core::ffi::c_void,
+    ) -> RiscvCaptureResult;
+}
+
+extern "C" fn riscv_suspend_trampoline<F, T>(
+    raw: *const Riscv64SnapshotContext,
+    opaque: *mut core::ffi::c_void,
+) where
+    F: FnOnce(BspSnapshotContext) -> T,
+{
+    // SAFETY: `__helios_riscv_capture_and_suspend` populates `raw` before
+    // invoking this trampoline strictly below `raw.sp`.
+    let context = unsafe { BspSnapshotContext::from_riscv64(&*raw) };
+    // SAFETY: `opaque` is the unique live `BspSuspendSlot<F, T>` owned by
+    // `RiscvCpu::capture_bsp_state`, invoked once on the initial capture path.
+    unsafe { BspSuspendSlot::<F, T>::invoke(opaque, context) };
 }
 
 const _: () = {

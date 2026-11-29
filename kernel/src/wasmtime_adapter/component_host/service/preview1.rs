@@ -4812,7 +4812,17 @@ where
     p1_record_optional_kernel_profile(caller.data(), "sock_recv_tcp_read", service_started);
     let received = match received? {
         Ok(received) => received,
-        Err(error) => return Ok(p1_errno_from_tcp_error_for_fdflags(error, fdflags)),
+        Err(error) => {
+            let errno = p1_errno_from_tcp_error_for_fdflags(error, fdflags);
+            if errno == p1::errno::AGAIN {
+                caller.data().descriptors.with(|descriptors| {
+                    if let Some(Preview1Descriptor::Socket(socket)) = descriptors.get(fd) {
+                        socket.note_read_drained();
+                    }
+                });
+            }
+            return Ok(errno);
+        }
     };
     let write_started = p1_kernel_profile_start(caller.data());
     memory.write_u32(ro_datalen, received).await?;
@@ -5570,23 +5580,41 @@ pub(super) fn p1_grant<K: wasi_fs::Kind, R: wasi_fs::Right>(
 pub(super) fn p1_errno_from_fs(error: fs_types::ErrorCode) -> i32 {
     match error {
         fs_types::ErrorCode::Access => p1::errno::ACCES,
-        fs_types::ErrorCode::Already => p1::errno::EXIST,
+        fs_types::ErrorCode::Already => p1::errno::ALREADY,
+        fs_types::ErrorCode::BadDescriptor => p1::errno::BADF,
+        fs_types::ErrorCode::Busy => p1::errno::BUSY,
+        fs_types::ErrorCode::Deadlock => p1::errno::DEADLK,
+        fs_types::ErrorCode::Quota => p1::errno::DQUOT,
+        fs_types::ErrorCode::Exist => p1::errno::EXIST,
+        fs_types::ErrorCode::FileTooLarge => p1::errno::FBIG,
+        fs_types::ErrorCode::IllegalByteSequence => p1::errno::ILSEQ,
+        fs_types::ErrorCode::InProgress => p1::errno::INPROGRESS,
+        fs_types::ErrorCode::Interrupted => p1::errno::INTR,
         fs_types::ErrorCode::Invalid => p1::errno::INVAL,
-        fs_types::ErrorCode::Io => p1::errno::IO,
+        fs_types::ErrorCode::Io | fs_types::ErrorCode::Other(_) => p1::errno::IO,
         fs_types::ErrorCode::IsDirectory => p1::errno::ISDIR,
         fs_types::ErrorCode::Loop => p1::errno::LOOP,
+        fs_types::ErrorCode::TooManyLinks => p1::errno::MLINK,
+        fs_types::ErrorCode::MessageSize => p1::errno::MSGSIZE,
         fs_types::ErrorCode::NameTooLong => p1::errno::NAMETOOLONG,
+        fs_types::ErrorCode::NoDevice => p1::errno::NODEV,
         fs_types::ErrorCode::NoEntry => p1::errno::NOENT,
+        fs_types::ErrorCode::NoLock => p1::errno::NOLCK,
+        fs_types::ErrorCode::InsufficientMemory => p1::errno::NOMEM,
+        fs_types::ErrorCode::InsufficientSpace => p1::errno::NOSPC,
         fs_types::ErrorCode::NotDirectory => p1::errno::NOTDIR,
         fs_types::ErrorCode::NotEmpty => p1::errno::NOTEMPTY,
+        fs_types::ErrorCode::NotRecoverable => p1::errno::NOTRECOVERABLE,
         fs_types::ErrorCode::Unsupported => p1::errno::NOTSUP,
+        fs_types::ErrorCode::NoTty => p1::errno::NOTTY,
+        fs_types::ErrorCode::NoSuchDevice => p1::errno::NXIO,
         fs_types::ErrorCode::Overflow => p1::errno::OVERFLOW,
         fs_types::ErrorCode::NotPermitted => p1::errno::PERM,
+        fs_types::ErrorCode::Pipe => p1::errno::PIPE,
         fs_types::ErrorCode::ReadOnly => p1::errno::ROFS,
+        fs_types::ErrorCode::InvalidSeek => p1::errno::SPIPE,
+        fs_types::ErrorCode::TextFileBusy => p1::errno::TXTBSY,
         fs_types::ErrorCode::CrossDevice => p1::errno::XDEV,
-        fs_types::ErrorCode::InsufficientSpace => p1::errno::NOSPC,
-        fs_types::ErrorCode::InsufficientMemory => p1::errno::NOMEM,
-        _ => p1::errno::IO,
     }
 }
 
@@ -8017,6 +8045,316 @@ mod open_file_offset_tests {
         assert_eq!(
             p1_errno_from_fs(fs_types::ErrorCode::InsufficientMemory),
             p1::errno::NOMEM
+        );
+    }
+
+    #[test]
+    fn host_fs_linux_errnos_round_trip_through_vfs_p3_and_preview1() {
+        use crate::{HostFsError, HostFsErrorKind};
+        use helios_hal::fs::FsError;
+        use helios_hal::io::IoError;
+
+        let cases = [
+            (
+                1,
+                HostFsErrorKind::NotPermitted,
+                FsError::NotPermitted,
+                fs_types::ErrorCode::NotPermitted,
+                p1::errno::PERM,
+            ),
+            (
+                2,
+                HostFsErrorKind::NoEntry,
+                FsError::NoEntry,
+                fs_types::ErrorCode::NoEntry,
+                p1::errno::NOENT,
+            ),
+            (
+                4,
+                HostFsErrorKind::Interrupted,
+                FsError::Interrupted,
+                fs_types::ErrorCode::Interrupted,
+                p1::errno::INTR,
+            ),
+            (
+                5,
+                HostFsErrorKind::Io,
+                FsError::Io,
+                fs_types::ErrorCode::Io,
+                p1::errno::IO,
+            ),
+            (
+                6,
+                HostFsErrorKind::NoSuchDevice,
+                FsError::NoSuchDevice,
+                fs_types::ErrorCode::NoSuchDevice,
+                p1::errno::NXIO,
+            ),
+            (
+                9,
+                HostFsErrorKind::BadDescriptor,
+                FsError::BadDescriptor,
+                fs_types::ErrorCode::BadDescriptor,
+                p1::errno::BADF,
+            ),
+            (
+                12,
+                HostFsErrorKind::OutOfMemory,
+                FsError::OutOfMemory,
+                fs_types::ErrorCode::InsufficientMemory,
+                p1::errno::NOMEM,
+            ),
+            (
+                13,
+                HostFsErrorKind::Access,
+                FsError::Access,
+                fs_types::ErrorCode::Access,
+                p1::errno::ACCES,
+            ),
+            (
+                16,
+                HostFsErrorKind::Busy,
+                FsError::Busy,
+                fs_types::ErrorCode::Busy,
+                p1::errno::BUSY,
+            ),
+            (
+                17,
+                HostFsErrorKind::Exist,
+                FsError::Exists,
+                fs_types::ErrorCode::Exist,
+                p1::errno::EXIST,
+            ),
+            (
+                18,
+                HostFsErrorKind::CrossDevice,
+                FsError::CrossDevice,
+                fs_types::ErrorCode::CrossDevice,
+                p1::errno::XDEV,
+            ),
+            (
+                19,
+                HostFsErrorKind::NoDevice,
+                FsError::NoDevice,
+                fs_types::ErrorCode::NoDevice,
+                p1::errno::NODEV,
+            ),
+            (
+                20,
+                HostFsErrorKind::NotDirectory,
+                FsError::NotDirectory,
+                fs_types::ErrorCode::NotDirectory,
+                p1::errno::NOTDIR,
+            ),
+            (
+                21,
+                HostFsErrorKind::IsDirectory,
+                FsError::IsDirectory,
+                fs_types::ErrorCode::IsDirectory,
+                p1::errno::ISDIR,
+            ),
+            (
+                22,
+                HostFsErrorKind::Invalid,
+                FsError::Invalid,
+                fs_types::ErrorCode::Invalid,
+                p1::errno::INVAL,
+            ),
+            (
+                25,
+                HostFsErrorKind::NoTty,
+                FsError::NoTty,
+                fs_types::ErrorCode::NoTty,
+                p1::errno::NOTTY,
+            ),
+            (
+                26,
+                HostFsErrorKind::TextFileBusy,
+                FsError::TextFileBusy,
+                fs_types::ErrorCode::TextFileBusy,
+                p1::errno::TXTBSY,
+            ),
+            (
+                27,
+                HostFsErrorKind::FileTooLarge,
+                FsError::FileTooLarge,
+                fs_types::ErrorCode::FileTooLarge,
+                p1::errno::FBIG,
+            ),
+            (
+                28,
+                HostFsErrorKind::NoSpace,
+                FsError::NoSpace,
+                fs_types::ErrorCode::InsufficientSpace,
+                p1::errno::NOSPC,
+            ),
+            (
+                29,
+                HostFsErrorKind::InvalidSeek,
+                FsError::InvalidSeek,
+                fs_types::ErrorCode::InvalidSeek,
+                p1::errno::SPIPE,
+            ),
+            (
+                30,
+                HostFsErrorKind::ReadOnly,
+                FsError::ReadOnly,
+                fs_types::ErrorCode::ReadOnly,
+                p1::errno::ROFS,
+            ),
+            (
+                31,
+                HostFsErrorKind::TooManyLinks,
+                FsError::TooManyLinks,
+                fs_types::ErrorCode::TooManyLinks,
+                p1::errno::MLINK,
+            ),
+            (
+                32,
+                HostFsErrorKind::Pipe,
+                FsError::Pipe,
+                fs_types::ErrorCode::Pipe,
+                p1::errno::PIPE,
+            ),
+            (
+                35,
+                HostFsErrorKind::Deadlock,
+                FsError::Deadlock,
+                fs_types::ErrorCode::Deadlock,
+                p1::errno::DEADLK,
+            ),
+            (
+                36,
+                HostFsErrorKind::NameTooLong,
+                FsError::NameTooLong,
+                fs_types::ErrorCode::NameTooLong,
+                p1::errno::NAMETOOLONG,
+            ),
+            (
+                37,
+                HostFsErrorKind::NoLock,
+                FsError::NoLock,
+                fs_types::ErrorCode::NoLock,
+                p1::errno::NOLCK,
+            ),
+            (
+                38,
+                HostFsErrorKind::Unsupported,
+                FsError::Unsupported,
+                fs_types::ErrorCode::Unsupported,
+                p1::errno::NOTSUP,
+            ),
+            (
+                39,
+                HostFsErrorKind::NotEmpty,
+                FsError::NotEmpty,
+                fs_types::ErrorCode::NotEmpty,
+                p1::errno::NOTEMPTY,
+            ),
+            (
+                40,
+                HostFsErrorKind::Loop,
+                FsError::Loop,
+                fs_types::ErrorCode::Loop,
+                p1::errno::LOOP,
+            ),
+            (
+                75,
+                HostFsErrorKind::Overflow,
+                FsError::Overflow,
+                fs_types::ErrorCode::Overflow,
+                p1::errno::OVERFLOW,
+            ),
+            (
+                84,
+                HostFsErrorKind::IllegalByteSequence,
+                FsError::IllegalByteSequence,
+                fs_types::ErrorCode::IllegalByteSequence,
+                p1::errno::ILSEQ,
+            ),
+            (
+                90,
+                HostFsErrorKind::MessageSize,
+                FsError::MessageSize,
+                fs_types::ErrorCode::MessageSize,
+                p1::errno::MSGSIZE,
+            ),
+            (
+                95,
+                HostFsErrorKind::Unsupported,
+                FsError::Unsupported,
+                fs_types::ErrorCode::Unsupported,
+                p1::errno::NOTSUP,
+            ),
+            (
+                114,
+                HostFsErrorKind::Already,
+                FsError::Already,
+                fs_types::ErrorCode::Already,
+                p1::errno::ALREADY,
+            ),
+            (
+                115,
+                HostFsErrorKind::InProgress,
+                FsError::InProgress,
+                fs_types::ErrorCode::InProgress,
+                p1::errno::INPROGRESS,
+            ),
+            (
+                116,
+                HostFsErrorKind::Stale,
+                FsError::Stale,
+                fs_types::ErrorCode::NoEntry,
+                p1::errno::NOENT,
+            ),
+            (
+                122,
+                HostFsErrorKind::Quota,
+                FsError::Quota,
+                fs_types::ErrorCode::Quota,
+                p1::errno::DQUOT,
+            ),
+            (
+                131,
+                HostFsErrorKind::NotRecoverable,
+                FsError::NotRecoverable,
+                fs_types::ErrorCode::NotRecoverable,
+                p1::errno::NOTRECOVERABLE,
+            ),
+            (
+                999,
+                HostFsErrorKind::Io,
+                FsError::Io,
+                fs_types::ErrorCode::Io,
+                p1::errno::IO,
+            ),
+        ];
+
+        for (errno, expected_kind, expected_fs, expected_p3, expected_p1) in cases {
+            let host = HostFsError::Server(errno);
+            assert_eq!(host.kind(), expected_kind, "linux errno {errno}");
+            let vfs = crate::vfs::fs_error_from_host(host);
+            assert_eq!(vfs, expected_fs, "linux errno {errno}");
+            let p3 = wasi_fs::fs_error_code(vfs);
+            assert_eq!(
+                core::mem::discriminant(&p3),
+                core::mem::discriminant(&expected_p3),
+                "linux errno {errno}: got {p3:?}, expected {expected_p3:?}"
+            );
+            assert_eq!(p1_errno_from_fs(p3), expected_p1, "linux errno {errno}");
+        }
+
+        assert_eq!(
+            HostFsError::Transport(IoError::PermissionDenied).kind(),
+            HostFsErrorKind::NotPermitted
+        );
+        assert_eq!(
+            HostFsError::Transport(IoError::ReadOnly).kind(),
+            HostFsErrorKind::ReadOnly
+        );
+        assert_eq!(
+            HostFsError::Utf8.kind(),
+            HostFsErrorKind::IllegalByteSequence
         );
     }
 }
