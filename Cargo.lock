@@ -3518,6 +3518,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -3789,6 +3790,8 @@ name = "helios-perf"
 version = "0.1.0"
 dependencies = [
  "helios-api",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
