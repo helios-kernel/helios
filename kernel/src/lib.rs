@@ -297,9 +297,9 @@ pub use runtime::{
     HostFsErrorKind, HostMetadata, HostShareRestore, HostWrite, HttpsRecord, IcmpEchoDatagram,
     Ipv4Address, NetworkErrorDetail, NetworkHandle, NetworkIpAddress, NetworkPacketPump,
     ObjectIdentity, PacketFrame, PingError, PingErrorKind, PingReply, RegisteredTcpReadBuffer,
-    RuntimeState, SnapshotHold, SnapshotHoldBusy, SocketReadiness, TcpAccepted, TcpConnectPoll,
-    TcpError, TcpErrorKind, TcpListener, TcpPayloadPieces, TcpReadInto, TcpReadProgress,
-    TcpWriteProgress, UdpBinding, UdpDatagram, UdpError, UdpErrorKind,
+    RuntimeState, SnapshotHold, SnapshotHoldBusy, SocketReadiness, TcpAccepted, TcpBytesPieces,
+    TcpConnectPoll, TcpError, TcpErrorKind, TcpListener, TcpPayloadPieces, TcpReadInto,
+    TcpReadProgress, TcpWriteProgress, UdpBinding, UdpDatagram, UdpError, UdpErrorKind,
 };
 pub use settings::{
     Holds, SETTING_COUNT, Setting, SettingCell, SettingEntry, SettingUnit, SettingValue,

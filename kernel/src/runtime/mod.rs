@@ -18,7 +18,7 @@ pub use types::{
     HostFileSystem, HostFilledWrite, HostFsError, HostFsErrorKind, HostMetadata, HostShareRestore,
     HostWrite, HttpsRecord, IcmpEchoDatagram, Ipv4Address, NetworkErrorDetail, NetworkHandle,
     NetworkIpAddress, NetworkPacketPump, ObjectIdentity, PacketFrame, PingError, PingErrorKind,
-    PingReply, RegisteredTcpReadBuffer, SocketReadiness, TcpAccepted, TcpConnectPoll, TcpError,
-    TcpErrorKind, TcpListener, TcpPayloadPieces, TcpReadInto, TcpReadProgress, TcpWriteProgress,
-    UdpBinding, UdpDatagram, UdpError, UdpErrorKind,
+    PingReply, RegisteredTcpReadBuffer, SocketReadiness, TcpAccepted, TcpBytesPieces,
+    TcpConnectPoll, TcpError, TcpErrorKind, TcpListener, TcpPayloadPieces, TcpReadInto,
+    TcpReadProgress, TcpWriteProgress, UdpBinding, UdpDatagram, UdpError, UdpErrorKind,
 };

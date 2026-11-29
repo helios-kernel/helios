@@ -83,11 +83,14 @@ pub(crate) mod errno {
     /// an `AF_INET6` peer address and vice versa.
     pub(crate) const AFNOSUPPORT: i32 = 5;
     pub(crate) const AGAIN: i32 = 6;
+    /// `__WASI_ERRNO_ALREADY`: connection already in progress.
     pub(crate) const ALREADY: i32 = 7;
     pub(crate) const BADF: i32 = 8;
     pub(crate) const BUSY: i32 = 10;
     /// `__WASI_ERRNO_CONNABORTED`.
     pub(crate) const CONNABORTED: i32 = 13;
+    /// `__WASI_ERRNO_CONNREFUSED`.
+    pub(crate) const CONNREFUSED: i32 = 14;
     /// `__WASI_ERRNO_CONNRESET`.
     pub(crate) const CONNRESET: i32 = 15;
     pub(crate) const DEADLK: i32 = 16;
@@ -97,11 +100,14 @@ pub(crate) mod errno {
     pub(crate) const FBIG: i32 = 22;
     pub(crate) const HOSTUNREACH: i32 = 23;
     pub(crate) const ILSEQ: i32 = 25;
+    /// `__WASI_ERRNO_INPROGRESS`: operation in progress.
     pub(crate) const INPROGRESS: i32 = 26;
     /// `__WASI_ERRNO_INTR`: interrupted function.
     pub(crate) const INTR: i32 = 27;
     pub(crate) const INVAL: i32 = 28;
     pub(crate) const IO: i32 = 29;
+    /// `__WASI_ERRNO_ISCONN`: socket is connected.
+    pub(crate) const ISCONN: i32 = 30;
     pub(crate) const ISDIR: i32 = 31;
     pub(crate) const LOOP: i32 = 32;
     /// `__WASI_ERRNO_MFILE`: the process has no free descriptor number
@@ -113,6 +119,8 @@ pub(crate) mod errno {
     /// `__WASI_ERRNO_NAMETOOLONG`: filename too long.
     pub(crate) const NAMETOOLONG: i32 = 37;
     pub(crate) const NETDOWN: i32 = 38;
+    /// `__WASI_ERRNO_NETUNREACH`: network unreachable.
+    pub(crate) const NETUNREACH: i32 = 40;
     pub(crate) const NODEV: i32 = 43;
     pub(crate) const NOENT: i32 = 44;
     pub(crate) const NOLCK: i32 = 46;
@@ -128,6 +136,7 @@ pub(crate) mod errno {
     pub(crate) const NXIO: i32 = 60;
     pub(crate) const OVERFLOW: i32 = 61;
     pub(crate) const PERM: i32 = 63;
+    /// `__WASI_ERRNO_PIPE`: broken pipe.
     pub(crate) const PIPE: i32 = 64;
     pub(crate) const RANGE: i32 = 68;
     pub(crate) const ROFS: i32 = 69;
