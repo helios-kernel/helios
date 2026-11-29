@@ -141,6 +141,7 @@ pub(super) async fn follow_display_topology<Device, CpuImpl>(
     Device: DisplayDevice,
     CpuImpl: Cpu,
 {
+    let mut mark = device.display_change_mark();
     match device.scanouts().await {
         Ok(scanouts) => {
             shared
@@ -162,7 +163,8 @@ pub(super) async fn follow_display_topology<Device, CpuImpl>(
         ),
     }
     loop {
-        device.display_changed().await;
+        device.display_changed(mark).await;
+        mark = device.display_change_mark();
         match device.scanouts().await {
             Ok(scanouts) => {
                 let enabled = scanouts.iter().filter(|info| info.enabled).count();

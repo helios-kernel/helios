@@ -195,27 +195,37 @@ macro_rules! impl_mount_bindings {
                                 runtime_state.wait_for_block_discovery().await;
                             }
                             let attached = runtime_state.attached_storage();
-                            crate::request_mount(
-                                &authority,
-                                &namespace,
-                                attached,
-                                crate::MountRequest {
-                                    source,
-                                    point: &request.path,
-                                    read_only: request.read_only,
-                                    sharing: match request.sharing {
-                                        wit::MountSharing::Private => MountSharing::Private,
-                                        wit::MountSharing::Shared => MountSharing::Shared,
+                            let sharing = match request.sharing {
+                                wit::MountSharing::Private => MountSharing::Private,
+                                wit::MountSharing::Shared => MountSharing::Shared,
+                            };
+                            let point = request.path.as_str();
+                            crate::exec::box_outlined(|| {
+                                crate::request_mount(
+                                    &authority,
+                                    &namespace,
+                                    attached,
+                                    crate::MountRequest {
+                                        source,
+                                        point,
+                                        read_only: request.read_only,
+                                        sharing,
+                                        write,
                                     },
-                                    write,
-                                },
-                            )
+                                )
+                            })
                             .await
                         }
                         Err(error) => Err(error),
                     };
                     let outcome = outcome.map(|service| {
-                        if let Some(service) = service { spawner.spawn_detached(service.run(timer)); }
+                        if let Some(service) = service {
+                            // Construct `BtrfsService::run` on the detached executor
+                            // task rather than the caller's fiber stack.
+                            spawner.spawn_detached(async move {
+                                crate::exec::box_outlined(|| service.run(timer)).await;
+                            });
+                        }
                     });
                     Ok(outcome.map_err(|error| {
                         tracing::debug!(%error, path = %request.path, "mount refused");

@@ -7,15 +7,17 @@
 //! hooks install, so a test can also see when a frame buffer's run was
 //! taken and when it went back.
 
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::pin;
+use core::sync::atomic::Ordering;
 
 use futures::channel::oneshot;
-use futures_lite::future::block_on;
+use futures_lite::future::{block_on, poll_once};
 use helios_hal::display::{
-    BlobId, BlobScanout, CursorImage, DisplayDevice, DisplayError, DisplayMode, DisplayResult,
-    FramebufferId, PixelFormat, Point, Rect, ScanoutId, ScanoutInfo, ScanoutList,
+    BlobId, BlobScanout, CursorImage, DisplayChangeMark, DisplayDevice, DisplayError, DisplayMode,
+    DisplayResult, FramebufferId, PixelFormat, Point, Rect, ScanoutId, ScanoutInfo, ScanoutList,
 };
 use helios_hal::io::IoError;
 use helios_hal::pmm::PhysFrameRange;
@@ -25,11 +27,12 @@ use triomphe::Arc;
 use crate::buffer::Buffer;
 use crate::component::ProviderReceiver;
 use crate::device::test_hooks;
+use crate::exec::{ProgressMark, ProgressSignal};
 use crate::gpu::BlobHold;
 use crate::process::test_caps;
 use crate::test_support::TestCpu;
 
-use super::owner::{display_channels, serve_control};
+use super::owner::{display_channels, follow_display_topology, serve_control};
 use super::service::{ControlRequest, DisplayService, DisplayShared, SurfaceSource};
 use super::{DisplayOwnership, DisplayServiceError};
 
@@ -77,6 +80,29 @@ struct FakeDisplay {
     abandon_on_create: Mutex<Option<CreateAnswer>>,
     /// How every `create_framebuffer` fails, while a test wants it to.
     create_failure: Mutex<Option<RequestFailure>>,
+    /// The topology `scanouts` currently reports.
+    scanouts: Mutex<ScanoutList>,
+    /// How many times `scanouts` has been called.
+    scanout_reads: Mutex<usize>,
+    /// Topology changes to inject while `scanouts` is in flight: each entry
+    /// replaces `scanouts` and signals `topology_changes` before the current
+    /// `scanouts` call returns the pre-change snapshot.
+    changes_during_scanouts: Mutex<VecDeque<ScanoutList>>,
+    /// Monotonic topology-change signal observed through `display_change_mark`
+    /// and `display_changed`.
+    topology_changes: ProgressSignal,
+}
+
+fn scanout_list(count: u32) -> ScanoutList {
+    let mut list = ScanoutList::new();
+    for index in 0..count {
+        list.push(ScanoutInfo {
+            id: ScanoutId::new(index),
+            geometry: Rect::new(index * SMALL.width, 0, SMALL.width, SMALL.height),
+            enabled: true,
+        });
+    }
+    list
 }
 
 /// The two ways a request can fail, which differ in what the engine may
@@ -100,7 +126,15 @@ impl FakeDisplay {
             blob_failure: None,
             abandon_on_create: Mutex::new(None),
             create_failure: Mutex::new(None),
+            scanouts: Mutex::new(scanout_list(1)),
+            scanout_reads: Mutex::new(0),
+            changes_during_scanouts: Mutex::new(VecDeque::new()),
+            topology_changes: ProgressSignal::new(),
         }
+    }
+
+    fn scanout_reads(&self) -> usize {
+        *self.scanout_reads.lock().expect("no test panics here")
     }
 
     fn fail_creates(&self, failure: RequestFailure) {
@@ -125,13 +159,18 @@ impl FakeDisplay {
 
 impl DisplayDevice for FakeDisplay {
     async fn scanouts(&self) -> DisplayResult<ScanoutList> {
-        let mut list = ScanoutList::new();
-        list.push(ScanoutInfo {
-            id: ScanoutId::new(0),
-            geometry: Rect::new(0, 0, SMALL.width, SMALL.height),
-            enabled: true,
-        });
-        Ok(list)
+        *self.scanout_reads.lock().expect("no test panics here") += 1;
+        let current = self.scanouts.lock().expect("no test panics here").clone();
+        if let Some(next) = self
+            .changes_during_scanouts
+            .lock()
+            .expect("no test panics here")
+            .pop_front()
+        {
+            *self.scanouts.lock().expect("no test panics here") = next;
+            self.topology_changes.signal();
+        }
+        Ok(current)
     }
 
     async fn preferred_mode(&self, _scanout: ScanoutId) -> DisplayResult<DisplayMode> {
@@ -230,10 +269,14 @@ impl DisplayDevice for FakeDisplay {
         Ok(())
     }
 
-    async fn display_changed(&self) {
-        // Nothing announces a change in these tests, and a fake that
-        // resolved immediately would spin the topology follower.
-        core::future::pending::<()>().await;
+    fn display_change_mark(&self) -> DisplayChangeMark {
+        DisplayChangeMark::new(self.topology_changes.mark().generation())
+    }
+
+    async fn display_changed(&self, mark: DisplayChangeMark) {
+        self.topology_changes
+            .changed(ProgressMark::from_generation(mark.get()))
+            .await;
     }
 }
 
@@ -560,6 +603,74 @@ fn destroying_a_replaced_framebuffer_keeps_the_new_scanout() {
             .unwrap();
         assert!(device.calls().contains(&Call::Destroy(first)));
         assert!(!device.calls().contains(&Call::Blank(ScanoutId::new(0))));
+
+        // Destroying the live surface blanks the scanout before releasing it.
+        claim
+            .sender()
+            .control_oneway(ControlRequest::DestroySurface {
+                generation: claim.generation(),
+                surface: SurfaceSource::Framebuffer(second),
+            })
+            .await
+            .unwrap();
+        let (reply, answer) = oneshot::channel();
+        claim
+            .sender()
+            .control(
+                ControlRequest::Scanouts {
+                    generation: claim.generation(),
+                    reply,
+                },
+                answer,
+            )
+            .await
+            .unwrap();
+        let calls = device.calls();
+        let blank = calls
+            .iter()
+            .position(|call| *call == Call::Blank(ScanoutId::new(0)))
+            .expect("destroying the live surface blanks its scanout");
+        let destroy = calls
+            .iter()
+            .position(|call| *call == Call::Destroy(second))
+            .expect("the live surface is destroyed");
+        assert!(
+            blank < destroy,
+            "the scanout is blanked before the live framebuffer is destroyed"
+        );
+    });
+}
+
+/// A topology change raised while `scanouts` is in flight — whether during
+/// bring-up or during a follow-up read — must not be missed by the follower.
+#[test]
+fn a_topology_change_during_scanouts_is_observed_by_the_follower() {
+    test_hooks::install();
+    let (shared, _control, _cursor) = display_channels();
+    let device = FakeDisplay::new();
+    {
+        let mut scripted = device
+            .changes_during_scanouts
+            .lock()
+            .expect("no test panics here");
+        scripted.push_back(scanout_list(2));
+        scripted.push_back(scanout_list(3));
+    }
+    let cpu = TestCpu::without_entropy();
+
+    block_on(async {
+        let mut follower = pin!(follow_display_topology(&device, &shared, &cpu));
+        assert!(
+            poll_once(follower.as_mut()).await.is_none(),
+            "the follower parks once it has caught up with both in-flight changes"
+        );
+        assert_eq!(device.scanout_reads(), 3);
+        assert_eq!(shared.scanout_count.load(Ordering::Acquire), 3);
+        assert_eq!(shared.changes.sequence(), 2);
+
+        // Once caught up, polling again without another change stays parked.
+        assert!(poll_once(follower.as_mut()).await.is_none());
+        assert_eq!(device.scanout_reads(), 3);
     });
 }
 

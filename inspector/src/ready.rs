@@ -1,12 +1,12 @@
 use std::io;
 use std::pin::Pin;
-use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use futures_io::AsyncRead;
 use futures_lite::io::{AsyncReadExt, Cursor};
 use helios_inspector_protocol::auth::{AuthError, ClientIdentity, TransportKind, client_handshake};
+use helios_inspector_protocol::wire::ConsoleLineSink;
 use helios_wit_rpc::RpcError;
 use helios_wit_rpc::inspector::helios::system::inspect;
 
@@ -513,17 +513,33 @@ fn stage_detail(stage: &str) -> &str {
 /// that waits on the far end of that pipe is time the serial socket is
 /// not being read — which costs guest bytes, not just ordering. Lines
 /// are queued here and rendered in the order they were framed.
-struct ConsoleEcho {
-    lines: Option<mpsc::Sender<String>>,
+pub(crate) struct ConsoleEcho {
+    lines: Option<async_channel::Sender<String>>,
     render: Option<JoinHandle<()>>,
 }
 
 impl ConsoleEcho {
-    fn new() -> Self {
-        let (lines, queued) = mpsc::channel::<String>();
+    pub(crate) fn new() -> Self {
+        Self::spawn_with_prefix("")
+    }
+
+    /// Creates a console renderer paired with a non-blocking [`ConsoleLineSink`]
+    /// for interleaved guest console lines seen between RPC frames.
+    pub(crate) fn remote_serial() -> (Self, ConsoleLineSink) {
+        let echo = Self::spawn_with_prefix("helios-inspector: remote serial: ");
+        let sender = echo
+            .lines
+            .as_ref()
+            .expect("the console echo queue is open on creation")
+            .clone();
+        (echo, ConsoleLineSink::new(sender))
+    }
+
+    fn spawn_with_prefix(prefix: &'static str) -> Self {
+        let (lines, queued) = async_channel::unbounded::<String>();
         let render = std::thread::spawn(move || {
-            for line in queued {
-                eprintln!("{line}");
+            while let Ok(line) = queued.recv_blocking() {
+                eprintln!("{prefix}{line}");
             }
         });
         Self {
@@ -544,7 +560,7 @@ impl ConsoleEcho {
         let Some(lines) = &self.lines else {
             unreachable!("the console echo queue outlives every line sent through it");
         };
-        if lines.send(line).is_err() {
+        if lines.try_send(line).is_err() {
             unreachable!("the console echo renderer outlives the queue it drains");
         }
     }
@@ -552,10 +568,12 @@ impl ConsoleEcho {
 
 impl Drop for ConsoleEcho {
     fn drop(&mut self) {
-        // Closing the queue is what ends the renderer's loop, so it has
-        // to happen before the join, and the join is what keeps the
-        // last framed lines from disappearing with the session.
-        drop(self.lines.take());
+        // Closing the queue ends the renderer's loop even if a cloned
+        // `ConsoleLineSink` outlives this guard, while draining every line
+        // already queued before the join returns.
+        if let Some(lines) = self.lines.take() {
+            lines.close();
+        }
         let Some(render) = self.render.take() else {
             unreachable!("the console echo renderer is joined exactly once");
         };

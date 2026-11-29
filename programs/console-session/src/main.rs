@@ -8,8 +8,8 @@
 //!
 //! 1. **`--console-shell` mode** (`/etc/helios/console-shell` exists):
 //!    Sends `Mode { console_shell: true }` and spawns a fresh `/bin/nu` shell on
-//!    every `Attach` (including compositor restarts), echoing typed bytes and
-//!    forwarding stdout/stderr back over IPC.
+//!    every `Attach` (including compositor restarts), running a canonical-mode
+//!    line discipline for shell input and forwarding stdout/stderr back over IPC.
 //! 2. **Authenticated operator login mode** (`/etc/helios/accounts.postcard`
 //!    present and non-empty):
 //!    Prompts `helios login`, publishes a `MachineIdentity`-bound
@@ -24,6 +24,7 @@
 //!    operator account with `helios account create`.
 
 mod grants;
+mod line;
 
 use std::fs;
 use std::io;
@@ -48,6 +49,7 @@ use helios_inspector_protocol::auth::{
 };
 
 use crate::grants::{console_shell_ceiling, session_grants_to_kernel};
+use crate::line::{ShellInputAction, ShellLineDiscipline};
 
 const SHELL_PATH: &str = "/bin/nu";
 const IPC_READ_CHUNK: u32 = 4096;
@@ -75,7 +77,8 @@ enum SessionEvent {
 struct ActiveShell {
     session_id: u64,
     child: Child,
-    stdin: helios_api::wit_bindgen::StreamWriter<u8>,
+    stdin: Option<helios_api::wit_bindgen::StreamWriter<u8>>,
+    line: ShellLineDiscipline,
 }
 
 /// Interactive line editor for the VT2 `helios login` prompt.
@@ -319,8 +322,36 @@ async fn spawn_shell(
     Ok(ActiveShell {
         session_id,
         child,
-        stdin,
+        stdin: Some(stdin),
+        line: ShellLineDiscipline::default(),
     })
+}
+
+async fn handle_shell_input(
+    endpoint: &Endpoint,
+    shell: &mut ActiveShell,
+    bytes: &[u8],
+) -> Result<(), String> {
+    if shell.stdin.is_none() {
+        return Ok(());
+    }
+    for action in shell.line.feed(bytes) {
+        match action {
+            ShellInputAction::Echo(out) => {
+                send_server_msg(endpoint, &TtyServerMsg::Output(out)).await?;
+            }
+            ShellInputAction::Stdin(data) => {
+                if let Some(stdin) = shell.stdin.as_mut() {
+                    let _ = stdin.write_all(data).await;
+                }
+            }
+            ShellInputAction::Eof => {
+                shell.stdin = None;
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn read_shell_stream(
@@ -521,8 +552,7 @@ async fn run_console_shell_mode(
             }
             SessionEvent::Client(TtyClientMsg::Input(bytes)) => {
                 if let Some(shell) = active_shell.as_mut() {
-                    send_server_msg(endpoint, &TtyServerMsg::Output(bytes.clone())).await?;
-                    let _ = shell.stdin.write_all(bytes).await;
+                    handle_shell_input(endpoint, shell, &bytes).await?;
                 }
             }
             SessionEvent::Client(TtyClientMsg::Resize { .. }) => {}
@@ -588,8 +618,7 @@ async fn run_account_login_mode(
             }
             SessionEvent::Client(TtyClientMsg::Input(bytes)) => {
                 if let Some(shell) = active_shell.as_mut() {
-                    send_server_msg(endpoint, &TtyServerMsg::Output(bytes.clone())).await?;
-                    let _ = shell.stdin.write_all(bytes).await;
+                    handle_shell_input(endpoint, shell, &bytes).await?;
                     continue;
                 }
 
