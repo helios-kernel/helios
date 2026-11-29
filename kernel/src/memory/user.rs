@@ -82,9 +82,8 @@ pub struct UserMemoryPool {
     arenas: NodeArenas,
     /// Where each processor and each byte of the pool sits.
     locality: Locality,
-    /// The processor that primed the pool. The kernel heap's boot share
-    /// sits on its node, and the heap grows from that node's memory
-    /// order.
+    /// The processor that primed the pool. `kernel::init` checks it
+    /// against the platform topology's bootstrap processor.
     bootstrap: ProcessorId,
     /// The lowest address and one past the highest address of the regions
     /// [`Self::new`] was given: every block the pool lends lies in between.
@@ -367,13 +366,9 @@ impl UserMemoryPool {
     /// transfer is one-way. A lender that can give a block back, such as
     /// a device's DMA arena, returns it with [`Self::take_back`].
     ///
-    /// The kernel heap is one heap for the whole machine, so the block
-    /// comes from the bootstrap processor's memory order — where the
-    /// heap's boot share already sits — rather than from whichever
-    /// processor's allocation happened to need it. That also keeps this
-    /// path free of the executing processor's identity, which a backend
-    /// publishes only once its processor runtime exists, after the heap
-    /// is already serving allocations.
+    /// The block comes from the executing processor's memory order
+    /// ([`current_processor`]), which every backend seeds in its boot path
+    /// before the allocator serves its first call.
     ///
     /// `bytes` must be a power of two, and the block comes back aligned
     /// to its own size, so the pool loses one buddy rather than a
@@ -392,7 +387,8 @@ impl UserMemoryPool {
     }
 
     /// Lends one power-of-two buddy block of at least `min_bytes` and at
-    /// most `preferred_bytes` from the bootstrap processor's memory order.
+    /// most `preferred_bytes` from the executing processor's memory order
+    /// ([`current_processor`]).
     ///
     /// Tries `preferred_bytes` first and falls back to the largest
     /// available buddy block down to `min_bytes`, so kernel heap growth
@@ -416,7 +412,7 @@ impl UserMemoryPool {
         let preferred_size =
             buddy_allocation_size(Layout::from_size_align(preferred_bytes, preferred_bytes).ok()?)
                 .max(min_size);
-        let home = self.locality.node_of(self.bootstrap);
+        let home = self.locality.node_of(current_processor());
         let order = self.locality.memory_order(home);
 
         if order.len() == 1 {
@@ -1212,13 +1208,19 @@ impl PhysFrameAllocator for UserMemoryPool {
                         )
                     })
             },
-            |range| PhysFrameAllocator::deallocate(self, range),
+            |range| {
+                // SAFETY: `range` was just reserved from `self` by
+                // `allocate_on_node` above for this free-page report visit,
+                // was never mapped or referenced, and is returned once after
+                // the visit finishes.
+                unsafe { PhysFrameAllocator::deallocate(self, range) }
+            },
             visit,
         )
         .await
     }
 
-    fn deallocate(&self, range: PhysFrameRange) {
+    unsafe fn deallocate(&self, range: PhysFrameRange) {
         if range.is_empty() {
             return;
         }
@@ -1227,7 +1229,7 @@ impl PhysFrameAllocator for UserMemoryPool {
         self.deallocate_bytes(ptr, frame_layout(range.frame_count));
     }
 
-    fn deallocate_reported(&self, range: PhysFrameRange) {
+    unsafe fn deallocate_reported(&self, range: PhysFrameRange) {
         if range.is_empty() {
             return;
         }
@@ -1237,7 +1239,8 @@ impl PhysFrameAllocator for UserMemoryPool {
         // the run lies on, the one `deallocate` returns it to.
         let node = self.locality.node_of_address(range.start.phys_addr());
         self.owning_pool(node).reported.mark(range);
-        PhysFrameAllocator::deallocate(self, range);
+        // SAFETY: forwarded from the caller's `deallocate_reported` contract.
+        unsafe { PhysFrameAllocator::deallocate(self, range) };
     }
 
     fn stats(&self, node: NodeId) -> FrameAllocStats {
@@ -1756,7 +1759,9 @@ mod tests {
         assert_eq!(range.frame_count, 64);
         assert!(PhysFrameAllocator::stats(&pool, NodeId::FIRST).free_frames() < free_before);
 
-        PhysFrameAllocator::deallocate(&pool, range);
+        // SAFETY: `range` was allocated from `&pool` above, never mapped or
+        // referenced, and is returned once here.
+        unsafe { PhysFrameAllocator::deallocate(&pool, range) };
         assert_eq!(
             PhysFrameAllocator::stats(&pool, NodeId::FIRST).free_frames(),
             free_before,
@@ -2185,29 +2190,67 @@ mod tests {
         );
     }
 
-    /// The kernel heap grows out of the bootstrap processor's node, and the
-    /// memory it takes stops counting towards that node's frame cache.
+    /// A kernel-heap lend follows the executing processor's memory order —
+    /// its own node first, then its nearest node when its own is exhausted —
+    /// and the memory it takes stops counting towards the serving node's
+    /// frame cache.
     #[test]
-    fn a_lend_comes_from_the_bootstrap_node() {
+    fn a_lend_follows_the_executing_processors_memory_order() {
         let (pool, ranges) = machine_pool(&Machine {
-            processor_nodes: alloc::vec![1, 0],
+            processor_nodes: alloc::vec![1, 0, 2],
             #[rustfmt::skip]
             distances: alloc::vec![
-                10, 20,
-                20, 10,
+                10, 30, 20,
+                30, 10, 20,
+                20, 20, 10,
             ],
         });
+        let node_0 = pool.owning_pool(NodeId::new(0));
         let node_1 = pool.owning_pool(NodeId::new(1));
-        let before = node_1.total_bytes.load(Ordering::Acquire);
+        let node_2 = pool.owning_pool(NodeId::new(2));
 
-        let (start, end) = pool.lend_to_kernel_heap(64 * 1024).expect("a lend");
+        crate::test_processor_identity::set(P0);
+        let before_1 = node_1.total_bytes.load(Ordering::Acquire);
+        let (start, end) = pool.lend_to_kernel_heap(64 * 1024).expect("a P0 lend");
         let lent = NonNull::new(start as *mut u8).expect("lend start");
-        assert_eq!(node_of(&ranges, lent), 1, "P0, the bootstrap, is on node 1");
+        assert_eq!(node_of(&ranges, lent), 1, "P0 is on node 1");
         assert_eq!(end - start, 64 * 1024);
         assert_eq!(
             node_1.total_bytes.load(Ordering::Acquire),
-            before - 64 * 1024
+            before_1 - 64 * 1024
         );
+
+        crate::test_processor_identity::set(P1);
+        let before_0 = node_0.total_bytes.load(Ordering::Acquire);
+        let (start, end) = pool.lend_to_kernel_heap(64 * 1024).expect("a P1 lend");
+        let lent = NonNull::new(start as *mut u8).expect("lend start");
+        assert_eq!(node_of(&ranges, lent), 0, "P1 is on node 0");
+        assert_eq!(end - start, 64 * 1024);
+        assert_eq!(
+            node_0.total_bytes.load(Ordering::Acquire),
+            before_0 - 64 * 1024
+        );
+
+        // Exhaust node 0: P1's next lend must follow P1's memory order to
+        // node 2 (distance 20) rather than node 1 (distance 30, bootstrap's).
+        let _held = exhaust(&pool, NodeId::new(0));
+        let before_2 = node_2.total_bytes.load(Ordering::Acquire);
+        let (start, end) = pool
+            .lend_to_kernel_heap(64 * 1024)
+            .expect("a fallback lend");
+        let lent = NonNull::new(start as *mut u8).expect("fallback lend start");
+        assert_eq!(
+            node_of(&ranges, lent),
+            2,
+            "node 2 is nearer to P1's node 0 than node 1 is"
+        );
+        assert_eq!(end - start, 64 * 1024);
+        assert_eq!(
+            node_2.total_bytes.load(Ordering::Acquire),
+            before_2 - 64 * 1024
+        );
+
+        crate::test_processor_identity::set(P0);
     }
 
     /// A lender that gives its block back leaves the pool as it found it:
@@ -2336,7 +2379,10 @@ mod tests {
         unsafe {
             core::ptr::write_bytes(run.start.phys_addr() as *mut u8, 0xc3, run.byte_size());
         }
-        PhysFrameAllocator::deallocate_reported(&pool, run);
+        // SAFETY: `run` was allocated from `&pool` above, has no live
+        // mappings or references after the write_bytes completes, and is
+        // returned once here.
+        unsafe { PhysFrameAllocator::deallocate_reported(&pool, run) };
         let stats = PhysFrameAllocator::stats(&pool, node);
         assert_eq!(stats.free_frames(), free_before, "the run is free again");
         assert_eq!(stats.reported_frames, run.frame_count);
@@ -2462,7 +2508,9 @@ mod tests {
             "zero_first_use = false must not write to reported frames"
         );
 
-        PhysFrameAllocator::deallocate_reported(&pool, unzeroed);
+        // SAFETY: `unzeroed` was allocated from `pool` above, has no live
+        // mappings or references, and is returned once here.
+        unsafe { PhysFrameAllocator::deallocate_reported(&pool, unzeroed) };
         assert_eq!(
             PhysFrameAllocator::stats(&pool, NodeId::FIRST).reported_frames,
             run_frames
@@ -2481,6 +2529,8 @@ mod tests {
             0,
             "zero_first_use = true zeroes returned frames"
         );
-        PhysFrameAllocator::deallocate(&pool, zeroed);
+        // SAFETY: `zeroed` was allocated from `pool` above, has no live
+        // mappings or references, and is returned once here.
+        unsafe { PhysFrameAllocator::deallocate(&pool, zeroed) };
     }
 }

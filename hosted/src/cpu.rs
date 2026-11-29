@@ -7,6 +7,7 @@ use helios_hal::cpu::{
     BspSnapshotContext, Cpu, Instant, ProcessorId, SnapshotPoint, SnapshotUnsupported, Timebase,
     TimerInterrupt, current_processor,
 };
+use helios_hal::critical_section::LocalInterruptsMasked;
 use helios_hal::entropy::{EntropyQuality, EntropyUnavailable};
 use helios_kernel::Timer;
 
@@ -99,7 +100,8 @@ impl Cpu for HostedCpu {
     /// so a raise between the check and the park leaves its unpark
     /// token, the park returns at once and the interrupt is taken on the
     /// way out. Either way the interrupt step runs here, on the owner.
-    fn park_current(&self) {
+    fn park_current(&self, masked: LocalInterruptsMasked) {
+        drop(masked);
         let processor = current_processor();
         self.machine.take_timer_interrupt(processor);
         thread::park();
@@ -273,8 +275,29 @@ pub(crate) fn detect_host_native_feature(_feature: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use helios_artifact::cwasm_target_isa_levels;
+    use helios_hal::cpu::{ProcessorId, current_processor};
 
-    use super::detect_host_native_feature;
+    use super::{detect_host_native_feature, set_current_processor};
+
+    /// A hosted processor thread answers `current_processor()` as soon as its
+    /// identity is seeded — before priming the allocator — and fails fast if
+    /// asked before seeding.
+    #[test]
+    fn current_processor_answers_once_seeded_and_panics_before() {
+        let unseeded = std::thread::spawn(current_processor).join();
+        assert!(
+            unseeded.is_err(),
+            "asking current_processor on an unseeded hosted thread must panic"
+        );
+
+        let seeded = std::thread::spawn(|| {
+            set_current_processor(ProcessorId::new(3));
+            current_processor()
+        })
+        .join()
+        .expect("seeded hosted thread answers current_processor");
+        assert_eq!(seeded, ProcessorId::new(3));
+    }
 
     /// The probe has to answer every feature of every level of the host's
     /// own target, or the level selection stage 3 adds fails at boot.

@@ -2469,7 +2469,7 @@ mod tests {
         };
         let bootstrap = ProcessorId::new(0);
         crate::test_processor_identity::set(bootstrap);
-        crate::prime_bootstrap_allocator(core::iter::once(region), &SingleNode::new(1), bootstrap);
+        crate::prime_bootstrap_allocator(core::iter::once(region), &SingleNode::new(1));
 
         let cpu = TestCpu::with_entropy(0x55);
         #[derive(Default)]
@@ -2616,8 +2616,8 @@ mod tests {
         fn set_deadline(&self, deadline: Instant) {
             self.inner.set_deadline(deadline);
         }
-        fn park_current(&self) {
-            self.inner.park_current();
+        fn park_current(&self, masked: helios_hal::critical_section::LocalInterruptsMasked) {
+            self.inner.park_current(masked);
         }
         fn mask_to_wake_only(&self) -> Self::WakeOnlyMask {
             self.inner.mask_to_wake_only()
@@ -2919,7 +2919,7 @@ mod tests {
         };
         let bootstrap = ProcessorId::new(0);
         crate::test_processor_identity::set(bootstrap);
-        crate::prime_bootstrap_allocator(core::iter::once(region), &SingleNode::new(1), bootstrap);
+        crate::prime_bootstrap_allocator(core::iter::once(region), &SingleNode::new(1));
 
         let cpu = TestCpu::with_entropy(0x91);
         #[derive(Default)]
@@ -3015,7 +3015,7 @@ mod tests {
         };
         let bootstrap = ProcessorId::new(0);
         crate::test_processor_identity::set(bootstrap);
-        crate::prime_bootstrap_allocator(core::iter::once(region), &SingleNode::new(1), bootstrap);
+        crate::prime_bootstrap_allocator(core::iter::once(region), &SingleNode::new(1));
 
         let cpu = TestCpu::with_entropy(0x92);
         #[derive(Default)]
@@ -3324,7 +3324,7 @@ mod tests {
         };
         let bootstrap = ProcessorId::new(0);
         crate::test_processor_identity::set(bootstrap);
-        crate::prime_bootstrap_allocator(core::iter::once(region), &SingleNode::new(1), bootstrap);
+        crate::prime_bootstrap_allocator(core::iter::once(region), &SingleNode::new(1));
 
         let cpu = TestCpu::with_entropy(0x93);
         #[derive(Default)]

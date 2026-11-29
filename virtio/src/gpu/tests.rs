@@ -2945,3 +2945,16 @@ fn a_resource_the_device_refused_during_the_freeze_is_not_restored() {
         Some(Err(DisplayError::OutOfMemory))
     );
 }
+
+/// `VirtioGpuDevice` is returned by value during bring-up before the backend
+/// moves it into an `Arc`; keeping the variable-sized blob, context,
+/// framebuffer, and DMA-backing tables off the inline struct prevents
+/// unoptimized debug builds from overflowing the kernel boot stack.
+#[test]
+fn virtio_gpu_device_stays_compact_on_the_stack() {
+    let bytes = core::mem::size_of::<VirtioGpuDevice<FakeTransport>>();
+    assert!(
+        bytes <= 16 * 1024,
+        "VirtioGpuDevice<FakeTransport> grew to {bytes} bytes"
+    );
+}

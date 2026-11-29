@@ -244,7 +244,6 @@ mod tests {
         helios_kernel::prime_bootstrap_allocator(
             machine.bootstrap_memory_regions(),
             &SingleNode::new(1),
-            bootstrap,
         );
         let platform = Platform::new(HostedConsole::new(), cpu.clone())
             .with_topology(

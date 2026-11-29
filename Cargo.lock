@@ -3839,6 +3839,7 @@ version = "0.1.0"
 dependencies = [
  "arrayvec",
  "critical-section",
+ "crossbeam-utils",
  "fdt",
  "helios-firmware",
  "helios-hal",

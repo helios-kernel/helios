@@ -334,6 +334,31 @@ impl LocalInterruptsMasked {
             _processor: core::marker::PhantomData,
         }
     }
+
+    /// Reports whether interrupts were enabled on this processor when this
+    /// guard masked them.
+    #[inline]
+    pub fn was_enabled(&self) -> bool {
+        self.was_enabled
+    }
+
+    /// Disarms the guard's drop restore and returns whether interrupts were
+    /// enabled before masking.
+    ///
+    /// For a backend whose halt instruction atomically re-enables interrupts
+    /// (`sti; hlt` on x86-64): the caller takes ownership of restoring the
+    /// processor's interrupt state itself.
+    ///
+    /// # Safety
+    ///
+    /// The caller must restore this processor's interrupt state to match the
+    /// returned value before returning.
+    #[inline]
+    pub unsafe fn into_was_enabled(self) -> bool {
+        let was_enabled = self.was_enabled;
+        core::mem::forget(self);
+        was_enabled
+    }
 }
 
 impl Default for LocalInterruptsMasked {

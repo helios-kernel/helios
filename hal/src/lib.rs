@@ -375,7 +375,7 @@ mod tests {
             ProcessorId::new(1)
         }
 
-        fn park_current(&self) {
+        fn park_current(&self, _masked: critical_section::LocalInterruptsMasked) {
             panic!("test CPU should not park")
         }
 

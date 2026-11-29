@@ -85,6 +85,8 @@ pub use buffer::{
     BYTES_PER_PIXEL, Buffer, BufferError, GuestMemory, MAX_VIEWS, Span, ViewError, ViewGroup,
     ViewId, ViewTable, WASM_PAGE_BYTES,
 };
+#[cfg(feature = "unix")]
+pub use component::ComponentFileOutput;
 pub use component::{
     COMPONENT_ASYNC_STACK_SIZE, CompiledComponent, ComponentExecContext, ComponentExecutor,
     ComponentExitStatus, ComponentFsNodeKind, ComponentFsPathError, ComponentFsResourceError,
@@ -1778,12 +1780,12 @@ where
 fn init_allocator<Regions, Numa>(
     memory_regions: Regions,
     numa: &Numa,
-    bootstrap: ProcessorId,
 ) -> &'static memory::UserMemoryPool
 where
     Regions: IntoIterator<Item = MemoryRegion>,
     Numa: NumaTopology,
 {
+    let bootstrap = current_processor();
     let processor_count = numa.processor_count();
     assert!(
         usize::from(bootstrap.id()) < processor_count,
@@ -1868,15 +1870,13 @@ where
 /// bootstrap processor before anything else runs.
 ///
 /// This is the one way memory enters the kernel. `numa` is read here,
-/// once, and the kernel keeps its own copy of the answers. `bootstrap`
-/// is the processor making this call: the backend names it because
-/// [`helios_hal::cpu::current_processor`] is published only once the
-/// backend's processor runtime exists, which is after the heap this call
-/// creates. `init` checks it against the platform topology.
+/// once, and the kernel keeps its own copy of the answers. The backend
+/// must have already seeded [`helios_hal::cpu::current_processor`], which
+/// names the bootstrap processor making this call and which `init` checks
+/// against the platform topology.
 pub fn prime_bootstrap_allocator<Regions, Numa>(
     memory_regions: Regions,
     numa: &Numa,
-    bootstrap: ProcessorId,
 ) -> &'static memory::UserMemoryPool
 where
     Regions: IntoIterator<Item = MemoryRegion>,
@@ -1888,7 +1888,7 @@ where
         Ordering::AcqRel,
         Ordering::Acquire,
     ) {
-        Ok(_) => init_allocator(memory_regions, numa, bootstrap),
+        Ok(_) => init_allocator(memory_regions, numa),
         Err(state) => panic!("bootstrap allocator observed invalid boot state {state}"),
     }
 }
@@ -1973,10 +1973,11 @@ fn finish_bootstrap<Console, CpuImpl>(
 
 fn wait_for_bootstrap<CpuImpl: Cpu>(cpu: &CpuImpl) {
     loop {
+        let masked = helios_hal::critical_section::LocalInterruptsMasked::new();
         if BOOT_STATE.load(Ordering::Acquire) == BOOT_READY {
             return;
         }
-        cpu.park_current();
+        cpu.park_current(masked);
     }
 }
 
