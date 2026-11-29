@@ -318,6 +318,13 @@ mod tests {
         }
     }
 
+    const fn tcp6(octets: [u8; 16], port: u16) -> WasiTcpSocketAddress {
+        WasiTcpSocketAddress {
+            address: WasiTcpIpAddress::Ipv6(helios_netstack::Ipv6Address::new(octets)),
+            port,
+        }
+    }
+
     const fn udp4(octets: [u8; 4], port: u16) -> WasiUdpSocketAddress {
         WasiUdpSocketAddress {
             address: crate::NetworkIpAddress::Ipv4(crate::Ipv4Address::new(octets)),
@@ -1389,6 +1396,15 @@ mod tests {
             socket.start_p3_connect(),
             Err(socket_types::ErrorCode::InvalidState)
         ));
+        assert!(matches!(
+            socket.bind_local(&service, tcp4([127, 0, 0, 1], 8080)),
+            Err(socket_types::ErrorCode::InvalidState)
+        ));
+        assert!(!socket.may_listen());
+        assert!(matches!(
+            socket.set_listen_backlog_size(16),
+            Err(socket_types::ErrorCode::InvalidState)
+        ));
 
         drop(first);
         let again = socket
@@ -1398,6 +1414,7 @@ mod tests {
         socket
             .finish_p3_connect(guard, remote, outcome)
             .expect("the test service always connects");
+        assert_eq!(socket.local_address().unwrap(), tcp4([127, 0, 0, 1], 40000));
         assert_eq!(socket.remote_address().unwrap(), remote);
         assert!(matches!(
             socket.start_p3_connect(),
@@ -1472,15 +1489,257 @@ mod tests {
 
     #[test]
     fn tcp_socket_bind_local_tracks_authorized_local_address() {
-        let retirement = TestSocketRetirement::new(TestNetworkService::new());
+        let service = TestNetworkService::new();
+        let retirement = TestSocketRetirement::new(service.clone());
         let mut socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
         let local = tcp4([127, 0, 0, 1], 8080);
 
         socket
-            .bind_local(local)
+            .bind_local(&service, local)
             .expect("unconnected socket must accept a local bind");
         assert_eq!(socket.local_address().unwrap(), local);
         assert!(!socket.is_listening());
+    }
+
+    #[test]
+    fn p3_tcp_connect_refuses_listening_and_pending_listen_sockets() {
+        let service = TestNetworkService::new();
+        let retirement = TestSocketRetirement::new(service.clone());
+        let mut socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
+        socket
+            .bind_local(&service, tcp4([127, 0, 0, 1], 0))
+            .expect("unbound socket admits bind to owned loopback with ephemeral port");
+
+        let (answer, receiver) = futures::channel::oneshot::channel();
+        socket.pending_listen = Some(receiver);
+
+        assert!(socket.is_listening());
+        assert!(!socket.may_listen());
+        assert!(matches!(
+            socket.start_p3_connect(),
+            Err(socket_types::ErrorCode::InvalidState)
+        ));
+        assert!(matches!(
+            socket.bind_local(&service, tcp4([0, 0, 0, 0], 8080)),
+            Err(socket_types::ErrorCode::InvalidState)
+        ));
+        assert!(matches!(
+            socket.set_listen_backlog_size(16),
+            Err(socket_types::ErrorCode::InvalidState)
+        ));
+
+        let listener = Arc::new(OwnedTcpListener::new(
+            retirement.sender(),
+            crate::TcpListener {
+                listener: 55,
+                local_port: 49152,
+            },
+        ));
+        assert!(answer.send(Ok(listener)).is_ok());
+
+        // Settling adopts the listener and resolves the ephemeral port while
+        // preserving the bound IP.
+        assert_eq!(socket.local_address().unwrap(), tcp4([127, 0, 0, 1], 49152));
+        assert!(socket.is_listening());
+        assert!(!socket.may_listen());
+        assert!(matches!(
+            socket.start_p3_connect(),
+            Err(socket_types::ErrorCode::InvalidState)
+        ));
+        assert!(matches!(
+            socket.bind_local(&service, tcp4([0, 0, 0, 0], 8081)),
+            Err(socket_types::ErrorCode::InvalidState)
+        ));
+        assert!(matches!(
+            socket.set_listen_backlog_size(16),
+            Err(socket_types::ErrorCode::InvalidState)
+        ));
+    }
+
+    #[test]
+    fn p3_tcp_unbound_connect_records_local_address_from_service() {
+        let service = TestNetworkService::new();
+        let retirement = TestSocketRetirement::new(service.clone());
+        let mut socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
+        let remote = tcp4([203, 0, 113, 10], 443);
+
+        assert!(matches!(
+            socket.local_address(),
+            Err(socket_types::ErrorCode::InvalidState)
+        ));
+        assert!(matches!(
+            socket.remote_address(),
+            Err(socket_types::ErrorCode::InvalidState)
+        ));
+
+        block_on(socket.connect(&service, remote)).expect("test TCP backend should connect");
+
+        assert_eq!(socket.local_address().unwrap(), tcp4([127, 0, 0, 1], 40000));
+        assert_eq!(socket.remote_address().unwrap(), remote);
+        assert!(matches!(
+            socket.bind_local(&service, tcp4([127, 0, 0, 1], 8080)),
+            Err(socket_types::ErrorCode::InvalidState)
+        ));
+        assert!(matches!(
+            socket.start_p3_connect(),
+            Err(socket_types::ErrorCode::InvalidState)
+        ));
+        assert!(!socket.may_listen());
+        assert!(matches!(
+            socket.set_listen_backlog_size(16),
+            Err(socket_types::ErrorCode::InvalidState)
+        ));
+    }
+
+    #[test]
+    fn p3_tcp_failed_connect_and_listen_transition_to_closed() {
+        let service = TestNetworkService::new();
+        let retirement = TestSocketRetirement::new(service.clone());
+        let mut socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
+        let remote = tcp4([203, 0, 113, 10], 443);
+
+        socket
+            .bind_local(&service, tcp4([127, 0, 0, 1], 8080))
+            .expect("unbound socket admits bind");
+        let connect = socket
+            .start_p3_connect()
+            .expect("bound socket admits connect");
+        assert!(matches!(
+            socket.finish_p3_connect(
+                connect.into_guard(),
+                remote,
+                Err(socket_types::ErrorCode::ConnectionRefused),
+            ),
+            Err(socket_types::ErrorCode::ConnectionRefused)
+        ));
+
+        assert!(!socket.is_listening());
+        assert!(!socket.may_listen());
+        assert!(matches!(
+            socket.start_p3_connect(),
+            Err(socket_types::ErrorCode::InvalidState)
+        ));
+        assert!(matches!(
+            socket.bind_local(&service, tcp4([0, 0, 0, 0], 8081)),
+            Err(socket_types::ErrorCode::InvalidState)
+        ));
+        assert!(matches!(
+            socket.local_address(),
+            Err(socket_types::ErrorCode::InvalidState)
+        ));
+        assert!(matches!(
+            socket.remote_address(),
+            Err(socket_types::ErrorCode::InvalidState)
+        ));
+        assert!(matches!(
+            socket.set_listen_backlog_size(16),
+            Err(socket_types::ErrorCode::InvalidState)
+        ));
+
+        let mut failed_listen = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
+        let (answer, receiver) = futures::channel::oneshot::channel();
+        failed_listen.pending_listen = Some(receiver);
+        assert!(
+            answer
+                .send(Err(crate::TcpError {
+                    kind: crate::TcpErrorKind::Unavailable,
+                    detail: crate::NetworkErrorDetail::TcpListenStartFailed,
+                }))
+                .is_ok()
+        );
+        assert!(!failed_listen.is_listening());
+        assert!(!failed_listen.may_listen());
+        assert!(matches!(
+            failed_listen.start_p3_connect(),
+            Err(socket_types::ErrorCode::InvalidState)
+        ));
+        assert!(matches!(
+            failed_listen.bind_local(&service, tcp4([0, 0, 0, 0], 8082)),
+            Err(socket_types::ErrorCode::InvalidState)
+        ));
+    }
+
+    #[test]
+    fn p3_tcp_bind_rejects_double_bind_and_validates_local_address() {
+        let service = TestNetworkService::new();
+        let retirement = TestSocketRetirement::new(service.clone());
+        let mut ipv4 = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
+
+        assert!(matches!(
+            ipv4.bind_local(&service, tcp6([0; 16], 8080)),
+            Err(socket_types::ErrorCode::NotSupported)
+        ));
+        assert!(matches!(
+            ipv4.bind_local(&service, tcp4([224, 0, 0, 1], 8080)),
+            Err(socket_types::ErrorCode::InvalidArgument)
+        ));
+        assert!(matches!(
+            ipv4.bind_local(&service, tcp4([255, 255, 255, 255], 8080)),
+            Err(socket_types::ErrorCode::InvalidArgument)
+        ));
+        assert!(matches!(
+            ipv4.bind_local(&service, tcp4([192, 0, 2, 1], 8080)),
+            Err(socket_types::ErrorCode::AddressNotBindable)
+        ));
+        assert!(matches!(
+            ipv4.local_address(),
+            Err(socket_types::ErrorCode::InvalidState)
+        ));
+
+        // Failed binds leave the socket unbound so a valid bind still succeeds.
+        let bound = tcp4([127, 0, 0, 1], 8080);
+        ipv4.bind_local(&service, bound)
+            .expect("owned loopback address must bind");
+        assert_eq!(ipv4.local_address().unwrap(), bound);
+
+        // Once bound, a second bind is invalid-state and leaves the binding intact.
+        assert!(matches!(
+            ipv4.bind_local(&service, tcp4([0, 0, 0, 0], 8081)),
+            Err(socket_types::ErrorCode::InvalidState)
+        ));
+        assert_eq!(ipv4.local_address().unwrap(), bound);
+
+        let mut ipv6 = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv6);
+        assert!(matches!(
+            ipv6.bind_local(&service, tcp4([127, 0, 0, 1], 8080)),
+            Err(socket_types::ErrorCode::NotSupported)
+        ));
+        assert!(matches!(
+            ipv6.bind_local(
+                &service,
+                tcp6([0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 8080),
+            ),
+            Err(socket_types::ErrorCode::InvalidArgument)
+        ));
+        assert!(matches!(
+            ipv6.bind_local(
+                &service,
+                tcp6(
+                    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1],
+                    8080
+                ),
+            ),
+            Err(socket_types::ErrorCode::InvalidArgument)
+        ));
+        assert!(matches!(
+            ipv6.bind_local(
+                &service,
+                tcp6(
+                    [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+                    8080
+                ),
+            ),
+            Err(socket_types::ErrorCode::AddressNotBindable)
+        ));
+
+        let ipv6_unspecified = tcp6([0; 16], 8080);
+        ipv6.bind_local(&service, ipv6_unspecified)
+            .expect("IPv6 unspecified address must bind");
+        assert_eq!(ipv6.local_address().unwrap(), ipv6_unspecified);
+        assert!(matches!(
+            ipv6.bind_local(&service, tcp6([0; 16], 8081)),
+            Err(socket_types::ErrorCode::InvalidState)
+        ));
     }
 
     #[test]

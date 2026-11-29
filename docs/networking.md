@@ -376,7 +376,7 @@ every run and the negotiated feature set is printed into the job log.
 **That lane is the multi-queue network baseline**, and it is the only
 `bench` lane there is: nearly everything a helios benchmark measures
 lives in the cross-platform kernel, so performance is
-single-architecture by decision (AGENTS.md §3.5). It names `--accel kvm`
+single-architecture by decision (AGENTS.md §3.6). It names `--accel kvm`
 rather than probing for it, because a benchmark that quietly measured
 the emulator would be worse than no benchmark.
 
