@@ -64,6 +64,10 @@ const TCP_RECEIVE_BYTES: usize = MAX_TCP_RECEIVE_SEGMENTS * TCP_RECEIVE_SEGMENT_
 const TCP_RECEIVE_BACKPRESSURE_BYTES: usize =
     TCP_RECEIVE_BACKPRESSURE_SEGMENTS * TCP_RECEIVE_SEGMENT_BYTES;
 const TCP_DELAYED_ACK_SEGMENTS: u8 = 2;
+/// RFC 5681 section 3.2 and RFC 6675 section 2 `DupThresh`: duplicate
+/// acknowledgements (or SACKed segments / `(DupThresh - 1) * SMSS`
+/// SACKed bytes above an unacknowledged segment) that declare a loss.
+const TCP_DUPLICATE_ACK_THRESHOLD: u8 = 3;
 // A peer that coalesces its small writes (a Linux sender without
 // TCP_NODELAY) holds its next write until the segment in flight is
 // acknowledged, so leaving a fresh connection's first segments to the
@@ -304,6 +308,11 @@ struct TcpInFlightSegment {
     delivered: bool,
     /// Declared lost and not retransmitted since.
     lost: bool,
+    /// Retransmitted speculatively by RFC 6675 section 4 rule (3) before
+    /// `IsLost` declared the original lost. Both copies remain counted in
+    /// `pipe_bytes` until `IsLost`, a SACK, a cumulative ACK, or an RTO
+    /// resolves the original.
+    speculative_retransmit: bool,
 }
 
 impl TcpInFlightSegment {
@@ -325,6 +334,7 @@ impl TcpInFlightSegment {
             sacked: false,
             delivered: false,
             lost: false,
+            speculative_retransmit: false,
         }
     }
 
@@ -354,19 +364,31 @@ struct TcpRecovery {
 /// retransmission timer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TcpRecoveryPhase {
-    /// Fast retransmit and fast recovery (RFC 5681 section 3.2, RFC 6582
-    /// section 3.2).
+    /// Fast retransmit and fast recovery without SACK (RFC 5681
+    /// section 3.2, RFC 6582 section 3.2).
     Fast(TcpFastRecoveryTimer),
+    /// SACK-based multi-hole loss recovery (RFC 6675).
+    Sack(TcpSackRecovery),
     /// The retransmission timer expired. Everything outstanding was
     /// declared lost, and is resent from `SND.UNA` as the congestion
     /// window opens (RFC 5681 section 3.1).
     Timeout,
 }
 
+/// RFC 6675 scoreboard cursor for an active SACK loss-recovery episode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TcpSackRecovery {
+    /// Exclusive end of the highest sequence range retransmitted during
+    /// this episode (RFC 6675 `HighRxt`, initialized to `SND.UNA`).
+    /// Any segment with `sequence_leq(high_rxt, segment.header.sequence)`
+    /// has not yet been retransmitted in this episode.
+    high_rxt: u32,
+}
+
 impl TcpRecoveryPhase {
     const fn trigger(self) -> RecoveryTrigger {
         match self {
-            Self::Fast(_) => RecoveryTrigger::FastRetransmit,
+            Self::Fast(_) | Self::Sack(_) => RecoveryTrigger::FastRetransmit,
             Self::Timeout => RecoveryTrigger::RetransmissionTimeout,
         }
     }
@@ -491,11 +513,19 @@ enum TcpRetransmissionCause {
     /// The retransmission timer expired, and RFC 6298 section 5.4 resends
     /// the earliest unacknowledged segment.
     Timeout,
-    /// The third duplicate ACK (RFC 5681 section 3.2) or a partial ACK
-    /// (RFC 6582 section 3.2 step 3) named this hole.
+    /// The third duplicate ACK (RFC 5681 section 3.2), a partial ACK
+    /// without SACK (RFC 6582 section 3.2 step 3), or RFC 6675 section 5
+    /// step (4.3) on entering SACK loss recovery named this hole.
     FastRetransmit,
     /// A smaller path MTU left this segment too large to arrive.
     PathMtu,
+    /// RFC 6675 `NextSeg` rule (1): a segment `IsLost` declared lost
+    /// during SACK recovery, resent as `cwnd - pipe` and pacing allow.
+    SackLost,
+    /// RFC 6675 `NextSeg` rule (3): an unsacked segment below the
+    /// highest SACKed octet, resent when no lost segment or new data
+    /// can be sent and `cwnd - pipe` and pacing allow.
+    SackUnsacked,
     /// The last timeout declared this segment lost, and the congestion
     /// window has room for it (RFC 5681 section 3.1).
     LostAfterTimeout,
@@ -876,6 +906,7 @@ impl TcpInFlightQueue {
                         sacked: segment.sacked,
                         delivered: segment.delivered,
                         lost: segment.lost,
+                        speculative_retransmit: segment.speculative_retransmit,
                     });
                     chunk_sequence = chunk_sequence.wrapping_add(chunk_seq_len);
                 }
@@ -1182,6 +1213,10 @@ where
     /// Bytes of the in-flight segments declared lost and not
     /// retransmitted since.
     lost_bytes: u32,
+    /// Bytes of in-flight segments retransmitted speculatively by RFC 6675
+    /// section 4 rule (3) while their original transmission is not yet
+    /// known lost or SACKed.
+    speculative_retransmit_bytes: u32,
     /// What duplicate ACKs from a peer that sends no SACK say has left
     /// the network past the hole, as the pipe counts it.
     reno_left_network: TcpRenoLeftNetwork,
@@ -1398,6 +1433,7 @@ where
             recovery: None,
             recover: None,
             lost_bytes: 0,
+            speculative_retransmit_bytes: 0,
             reno_left_network: TcpRenoLeftNetwork::default(),
             reno_delivered_credit: TcpRenoDeliveredCredit::default(),
             sacked_bytes: 0,
@@ -2105,14 +2141,8 @@ where
             self.pacing
                 .map(TcpPacingBudget::drained_at_nanos)
                 .filter(|_| {
-                    self.lost_resend_open()
-                        || (!self.awaiting_lost_resend()
-                            && !self.transmit_queue_is_empty()
-                            && self.available_send_window() != 0
-                            && !self
-                                .in_flight
-                                .as_ref()
-                                .is_some_and(TcpInFlightQueue::is_full))
+                    self.paced_retransmission_candidate().is_some()
+                        || (!self.awaiting_lost_resend() && self.can_send_new_data())
                 })
         });
         let persist_deadline = self.persist_timer.map(TcpPersistTimer::deadline_nanos);
@@ -2320,9 +2350,10 @@ where
     /// An expired timer comes first: RFC 6298 section 5.4 resends the
     /// earliest unacknowledged segment, whatever else is pending. A hole
     /// fast retransmit or a partial ACK named comes next, then a segment
-    /// a smaller path MTU left too large. After a timeout, the segments
-    /// it declared lost go out front first while the congestion window
-    /// exceeds the pipe, at the pacing rate, ahead of any new data.
+    /// a smaller path MTU left too large. During SACK recovery (RFC 6675
+    /// `NextSeg`) or after a timeout, pending lost segments go out front
+    /// first while the congestion window exceeds the pipe, at the pacing
+    /// rate, ahead of any new data.
     fn next_retransmission(
         &self,
         now_nanos: u64,
@@ -2347,15 +2378,105 @@ where
                 .find(|segment| segment.pmtu_retransmit && !segment.sacked)
                 .map(|segment| (TcpRetransmissionCause::PathMtu, segment));
         }
-        if self.lost_resend_open() && self.pacing.is_none_or(|pacing| pacing.is_open(now_nanos)) {
-            return self
-                .in_flight
-                .as_ref()?
-                .iter()
-                .find(|segment| segment.lost)
-                .map(|segment| (TcpRetransmissionCause::LostAfterTimeout, segment));
+        if self.pacing.is_none_or(|pacing| pacing.is_open(now_nanos)) {
+            return self.paced_retransmission_candidate();
         }
         None
+    }
+
+    /// A retransmission governed by `cwnd - pipe` and the pacing schedule:
+    /// RFC 6675 `NextSeg` rules (1) and (3) during SACK recovery, or
+    /// post-timeout loss recovery (`LostAfterTimeout`).
+    fn paced_retransmission_candidate(
+        &self,
+    ) -> Option<(TcpRetransmissionCause, &TcpInFlightSegment)> {
+        match self.recovery.map(|recovery| recovery.phase) {
+            Some(TcpRecoveryPhase::Timeout) => {
+                if !self.lost_resend_open() {
+                    return None;
+                }
+                self.in_flight
+                    .as_ref()?
+                    .iter()
+                    .find(|segment| segment.lost)
+                    .map(|segment| (TcpRetransmissionCause::LostAfterTimeout, segment))
+            }
+            Some(TcpRecoveryPhase::Sack(sack)) => self.sack_next_retransmission(sack),
+            Some(TcpRecoveryPhase::Fast(_)) | None => None,
+        }
+    }
+
+    /// RFC 6675 section 4 `NextSeg` retransmission selection (rules 1 and 3;
+    /// rule 2 hands off to [`Self::take_transmit_segment`] for new data).
+    fn sack_next_retransmission(
+        &self,
+        sack: TcpSackRecovery,
+    ) -> Option<(TcpRetransmissionCause, &TcpInFlightSegment)> {
+        let in_flight = self.in_flight.as_ref()?;
+        // Rule (1): smallest unsacked segment past `HighRxt` that `IsLost`
+        // marked lost, within the peer's advertised receive window.
+        if let Some(segment) = in_flight.iter().find(|segment| {
+            segment.lost
+                && !segment.sacked
+                && sequence_leq(sack.high_rxt, segment.header.sequence)
+                && self.in_send_window(segment)
+        }) {
+            return self
+                .cwnd_allows_retransmit(segment)
+                .then_some((TcpRetransmissionCause::SackLost, segment));
+        }
+        // Rule (2): if new data can be transmitted, let `take_transmit_segment`
+        // send it before falling back to speculative retransmission.
+        if self.can_send_new_data() {
+            return None;
+        }
+        // Rule (3): no lost segment and no new data can be sent; resend
+        // the smallest unsacked segment past `HighRxt` below `HighSack`.
+        let high_sack = self.high_sack_sequence()?;
+        let segment = in_flight.iter().find(|segment| {
+            !segment.sacked
+                && !segment.lost
+                && sequence_leq(sack.high_rxt, segment.header.sequence)
+                && sequence_lt(segment.header.sequence, high_sack)
+                && self.in_send_window(segment)
+        })?;
+        self.cwnd_allows_retransmit(segment)
+            .then_some((TcpRetransmissionCause::SackUnsacked, segment))
+    }
+
+    fn in_send_window(&self, segment: &TcpInFlightSegment) -> bool {
+        segment_end(segment).wrapping_sub(self.send_unacknowledged) <= self.peer_receive_window
+    }
+
+    fn cwnd_allows_retransmit(&self, segment: &TcpInFlightSegment) -> bool {
+        let pipe = self.pipe_bytes();
+        let cwnd = self.congestion.congestion_window().bytes();
+        pipe == 0 || cwnd.saturating_sub(pipe) >= segment.sequence_len
+    }
+
+    fn can_send_new_data(&self) -> bool {
+        matches!(
+            self.state,
+            TcpState::Established | TcpState::CloseWait | TcpState::FinWait1 | TcpState::LastAck
+        ) && !self.fin_queued
+            && !self.transmit_queue_is_empty()
+            && self.available_send_window() != 0
+            && !self
+                .in_flight
+                .as_ref()
+                .is_some_and(TcpInFlightQueue::is_full)
+    }
+
+    fn high_sack_sequence(&self) -> Option<u32> {
+        if self.sacked_bytes == 0 {
+            return None;
+        }
+        self.in_flight
+            .as_ref()?
+            .iter()
+            .filter(|segment| segment.sacked)
+            .last()
+            .map(segment_end)
     }
 
     /// When the connection-level retransmission timer expires, if armed
@@ -2419,17 +2540,18 @@ where
         )
     }
 
-    /// The socket is in a timeout's episode and still holds segments the
-    /// timeout declared lost that it has not resent. New data waits for
-    /// them (RFC 5681 section 3.1's retransmission from `SND.UNA`).
+    /// The socket is in a timeout or SACK recovery episode and still holds
+    /// segments declared lost that it has not resent. New data waits for
+    /// them (RFC 5681 section 3.1 and RFC 6675 section 4 rule 1).
     fn awaiting_lost_resend(&self) -> bool {
-        self.lost_bytes != 0 && self.in_timeout_recovery()
+        self.lost_bytes != 0 && (self.in_timeout_recovery() || self.in_sack_recovery())
     }
 
     /// A segment a timeout declared lost may be resent now: the
     /// congestion window exceeds the pipe, which excludes what is lost.
     fn lost_resend_open(&self) -> bool {
-        self.awaiting_lost_resend()
+        self.lost_bytes != 0
+            && self.in_timeout_recovery()
             && self.pipe_bytes() < self.congestion.congestion_window().bytes()
     }
 
@@ -2465,6 +2587,7 @@ where
             self.set_state(TcpState::Closed, TcpStateChangeReason::RetransmissionLimit);
             self.bytes_in_flight = 0;
             self.lost_bytes = 0;
+            self.speculative_retransmit_bytes = 0;
             self.reno_left_network = TcpRenoLeftNetwork::default();
             self.reno_delivered_credit = TcpRenoDeliveredCredit::default();
             self.sacked_bytes = 0;
@@ -2494,9 +2617,28 @@ where
                     .find(|segment| segment.header.sequence == sequence)
             })
             .expect("declaring losses removes nothing from the in-flight queue");
+        let segment_len = in_flight.sequence_len;
+        let end_sequence = segment_end(in_flight);
         if in_flight.lost {
             in_flight.lost = false;
-            self.lost_bytes -= in_flight.sequence_len;
+            self.lost_bytes -= segment_len;
+        }
+        if cause == TcpRetransmissionCause::SackUnsacked && !in_flight.speculative_retransmit {
+            in_flight.speculative_retransmit = true;
+            self.speculative_retransmit_bytes += segment_len;
+        }
+        if matches!(
+            cause,
+            TcpRetransmissionCause::FastRetransmit
+                | TcpRetransmissionCause::SackLost
+                | TcpRetransmissionCause::SackUnsacked
+        ) && let Some(TcpRecovery {
+            phase: TcpRecoveryPhase::Sack(sack),
+            ..
+        }) = self.recovery.as_mut()
+            && sequence_lt(sack.high_rxt, end_sequence)
+        {
+            sack.high_rxt = end_sequence;
         }
         let pipe = self.pipe_bytes();
         let outstanding = self.bytes_in_flight;
@@ -2525,7 +2667,9 @@ where
             }
             // It takes the place of new data, so it takes new data's
             // place in the pacing schedule too.
-            TcpRetransmissionCause::LostAfterTimeout => {
+            TcpRetransmissionCause::LostAfterTimeout
+            | TcpRetransmissionCause::SackLost
+            | TcpRetransmissionCause::SackUnsacked => {
                 self.arm_rto_if_stopped(now_nanos);
                 self.charge_pacing(packet.bytes, packet.bytes as usize, now_nanos);
             }
@@ -2715,7 +2859,8 @@ where
     }
 
     /// Whether `packet` would move this connection out of `SYN-RECEIVED`:
-    /// an ACK, not a RST, of exactly the SYN-ACK this socket sent.
+    /// an acceptable ACK, neither RST nor SYN, of exactly the SYN-ACK this
+    /// socket sent.
     ///
     /// Lets the stack decide whether it can take the connection on before
     /// the segment is applied, since applying it is irreversible.
@@ -2723,6 +2868,8 @@ where
         self.state == TcpState::SynReceived
             && packet.flags.contains(TcpFlags::ACK)
             && !packet.flags.contains(TcpFlags::RST)
+            && !packet.flags.contains(TcpFlags::SYN)
+            && self.receive_sequence_acceptable(packet.sequence, receive_sequence_len(packet))
             && packet.acknowledgement == self.send_next
     }
 
@@ -2799,12 +2946,29 @@ where
                 TcpSegmentOutcome::default()
             }
             TcpState::SynReceived if packet.flags.contains(TcpFlags::ACK) => {
+                if !self.receive_sequence_acceptable(packet.sequence, receive_sequence_len(packet))
+                {
+                    // RFC 9293 3.10.7.4: an unacceptable segment is answered
+                    // with an acknowledgement and dropped without leaving
+                    // SYN-RECEIVED.
+                    self.request_ack();
+                    return TcpSegmentOutcome::default();
+                }
+                if packet.flags.contains(TcpFlags::SYN) {
+                    // RFC 5961 section 4.2.
+                    self.request_challenge_ack(now_nanos);
+                    return TcpSegmentOutcome::default();
+                }
                 if !self.completes_handshake(packet) {
                     return TcpSegmentOutcome {
                         reset: self.unacceptable_ack_reset(packet.acknowledgement),
                         ..TcpSegmentOutcome::default()
                     };
                 }
+                self.last_segment_received = Some(TcpSegmentSnapshot {
+                    sequence: packet.sequence,
+                    payload_len: u32::try_from(packet.payload.len()).unwrap_or(u32::MAX),
+                });
                 self.update_peer_receive_window(packet.window_size);
                 self.record_peer_timestamp(packet.options.timestamp());
                 let action = self.acknowledge_sent(
@@ -2818,12 +2982,10 @@ where
                     TcpState::Established,
                     TcpStateChangeReason::SynReceivedEstablished,
                 );
-                TcpSegmentOutcome {
-                    recovery: action,
-                    readable: false,
-                    receive_backpressure: false,
-                    reset: None,
-                }
+                // RFC 9293 3.10.7.4: once the ACK moves the connection to
+                // ESTABLISHED, continue processing the segment's payload and
+                // FIN as a synchronised segment.
+                self.process_synchronized_payload_and_fin(packet, payload_bytes, now_nanos, action)
             }
             TcpState::Established
             | TcpState::FinWait1
@@ -2897,40 +3059,7 @@ where
                         newly_sacked,
                     )
                 };
-                let mut readable = false;
-                if !packet.payload.is_empty()
-                    && matches!(
-                        self.state,
-                        TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
-                    )
-                {
-                    match self.receive_payload(packet.sequence, payload_bytes, now_nanos) {
-                        Ok(payload_readable) => readable |= payload_readable,
-                        Err(()) => {
-                            self.refresh_advertised_window();
-                            // The segment was dropped for want of queue
-                            // space, so it is a hole to the peer just
-                            // like a lost one.
-                            self.request_duplicate_ack();
-                            return TcpSegmentOutcome {
-                                recovery: action,
-                                readable: false,
-                                receive_backpressure: true,
-                                reset: None,
-                            };
-                        }
-                    }
-                }
-                if packet.flags.contains(TcpFlags::FIN) {
-                    readable |=
-                        self.note_receive_fin(packet.sequence, packet.payload.len(), now_nanos);
-                }
-                TcpSegmentOutcome {
-                    recovery: action,
-                    readable,
-                    receive_backpressure: false,
-                    reset: None,
-                }
+                self.process_synchronized_payload_and_fin(packet, payload_bytes, now_nanos, action)
             }
             // A RST is ignored whatever its sequence number: honouring
             // one would end TIME-WAIT early (RFC 1337's hazard 1), so a
@@ -2948,16 +3077,66 @@ where
                 TcpSegmentOutcome::default()
             }
             TcpState::TimeWait => {
+                let seq_len = receive_sequence_len(packet);
                 if packet.flags.contains(TcpFlags::FIN)
-                    && self
-                        .receive_sequence_acceptable(packet.sequence, receive_sequence_len(packet))
+                    && packet.flags.contains(TcpFlags::ACK)
+                    && packet.sequence.wrapping_add(seq_len) == self.receive_next
                 {
+                    // RFC 9293 3.10.7.4: a retransmitted FIN ends at
+                    // `RCV.NXT` because the first copy already advanced past
+                    // it; acknowledge it and restart the 2MSL timer.
                     self.enter_time_wait(now_nanos);
+                    self.request_ack();
+                } else if !self.receive_sequence_acceptable(packet.sequence, seq_len) {
+                    // RFC 9293 3.10.7.4: every other unacceptable segment
+                    // receives an ACK without restarting 2MSL.
                     self.request_ack();
                 }
                 TcpSegmentOutcome::default()
             }
             _ => TcpSegmentOutcome::default(),
+        }
+    }
+
+    fn process_synchronized_payload_and_fin(
+        &mut self,
+        packet: TcpPacket<'_>,
+        payload_bytes: Bytes,
+        now_nanos: u64,
+        recovery: Option<RecoveryAction>,
+    ) -> TcpSegmentOutcome {
+        let mut readable = false;
+        if !packet.payload.is_empty()
+            && matches!(
+                self.state,
+                TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
+            )
+        {
+            match self.receive_payload(packet.sequence, payload_bytes, now_nanos) {
+                Ok(payload_readable) => readable |= payload_readable,
+                Err(()) => {
+                    self.refresh_advertised_window();
+                    // The segment was dropped for want of queue
+                    // space, so it is a hole to the peer just
+                    // like a lost one.
+                    self.request_duplicate_ack();
+                    return TcpSegmentOutcome {
+                        recovery,
+                        readable: false,
+                        receive_backpressure: true,
+                        reset: None,
+                    };
+                }
+            }
+        }
+        if packet.flags.contains(TcpFlags::FIN) {
+            readable |= self.note_receive_fin(packet.sequence, packet.payload.len(), now_nanos);
+        }
+        TcpSegmentOutcome {
+            recovery,
+            readable,
+            receive_backpressure: false,
+            reset: None,
         }
     }
 
@@ -3012,6 +3191,7 @@ where
         self.transmit_queue = None;
         self.in_flight = None;
         self.lost_bytes = 0;
+        self.speculative_retransmit_bytes = 0;
         self.reno_left_network = TcpRenoLeftNetwork::default();
         self.reno_delivered_credit = TcpRenoDeliveredCredit::default();
         self.sacked_bytes = 0;
@@ -3049,6 +3229,12 @@ where
                 if front.pmtu_retransmit {
                     self.pmtu_retransmit_pending -= 1;
                 }
+                if front.lost {
+                    self.lost_bytes -= front.sequence_len;
+                }
+                if front.speculative_retransmit {
+                    self.speculative_retransmit_bytes -= front.sequence_len;
+                }
                 let Some(in_flight) = self.in_flight.as_mut() else {
                     return;
                 };
@@ -3076,6 +3262,12 @@ where
                 front.sequence_len = front.sequence_len.saturating_sub(trim);
                 if front.sacked {
                     self.sacked_bytes -= trim;
+                }
+                if front.lost {
+                    self.lost_bytes -= trim;
+                }
+                if front.speculative_retransmit {
+                    self.speculative_retransmit_bytes -= trim;
                 }
             }
             return;
@@ -3228,23 +3420,31 @@ where
         if sequence_leq(acknowledgement, self.send_unacknowledged) {
             let newest_original =
                 self.deliver_acknowledged(None, newly_sacked, &mut delivery, now_nanos);
-            let duplicate = acknowledgement == self.send_unacknowledged && duplicate_ack_eligible;
-            // After a timeout the sender resends segments the peer may
-            // already hold, and each such resend draws a duplicate that
-            // reports no new delivery (RFC 6582 section 4). Linux's
-            // `tcp_process_loss` counts a duplicate delivered only for new
-            // data sent past the episode; this sender sends none until
-            // the episode's losses are resent, so a duplicate at or below
-            // the timeout's `recover` counts nothing.
-            let answers_timeout_resend = self.recover.is_some_and(|recover| {
-                recover.after_timeout && recover.covers(self.send_unacknowledged)
-            });
-            if duplicate && !self.peer_sack_permitted && !answers_timeout_resend {
-                self.count_reno_sack(&mut delivery, now_nanos);
-            }
-            let loss = duplicate
-                .then(|| self.note_duplicate_ack(now_nanos))
-                .flatten();
+            // RFC 6675 section 2: a segment carrying a SACK block that
+            // marks previously unsacked octets above HighACK is also a
+            // duplicate ACK even when it carries data or a window update.
+            let duplicate = acknowledgement == self.send_unacknowledged
+                && (duplicate_ack_eligible || (self.peer_sack_permitted && newly_sacked));
+            let loss = if self.peer_sack_permitted {
+                self.update_sack_loss_recovery(duplicate, now_nanos)
+            } else {
+                // After a timeout the sender resends segments the peer may
+                // already hold, and each such resend draws a duplicate that
+                // reports no new delivery (RFC 6582 section 4). Linux's
+                // `tcp_process_loss` counts a duplicate delivered only for new
+                // data sent past the episode; this sender sends none until
+                // the episode's losses are resent, so a duplicate at or below
+                // the timeout's `recover` counts nothing.
+                let answers_timeout_resend = self.recover.is_some_and(|recover| {
+                    recover.after_timeout && recover.covers(self.send_unacknowledged)
+                });
+                if duplicate && !answers_timeout_resend {
+                    self.count_reno_sack(&mut delivery, now_nanos);
+                }
+                duplicate
+                    .then(|| self.note_duplicate_ack(now_nanos))
+                    .flatten()
+            };
             // A window update carried by an ACK that acknowledges
             // nothing new still reopens the window the probe asked about.
             self.refresh_persist_after_ack(now_nanos);
@@ -3296,9 +3496,12 @@ where
         // RFC 6298 sections 5.2 and 5.3: turn off the retransmission timer
         // once all outstanding data is acknowledged; otherwise restart it for
         // the current RTO whenever new data is acknowledged, subject to RFC
-        // 6582 section 3.2 step 3 during fast recovery (only the first
+        // 6582 section 3.2 step 3 during non-SACK fast recovery (only the first
         // partial ACK of the episode restarts the timer, while every partial
-        // ACK resends the next hole).
+        // ACK resends the next hole). With SACK (RFC 6675 section 5),
+        // scoreboard `IsLost` detects every remaining hole past `HighRxt`
+        // without spuriously resending holes already retransmitted in this
+        // episode.
         let has_in_flight = self
             .in_flight
             .as_ref()
@@ -3321,12 +3524,30 @@ where
                     self.declare_first_unsacked_lost(now_nanos)
                 }
                 Some(TcpRecovery {
+                    phase: TcpRecoveryPhase::Sack(sack),
+                    ..
+                }) => {
+                    if sequence_lt(sack.high_rxt, self.send_unacknowledged) {
+                        sack.high_rxt = self.send_unacknowledged;
+                    }
+                    let high_rxt = sack.high_rxt;
+                    self.restart_rto_timer(now_nanos);
+                    self.mark_sack_lost_segments(high_rxt, now_nanos)
+                }
+                Some(TcpRecovery {
                     phase: TcpRecoveryPhase::Timeout,
                     ..
-                })
-                | None => {
+                }) => {
                     self.restart_rto_timer(now_nanos);
                     None
+                }
+                None => {
+                    self.restart_rto_timer(now_nanos);
+                    if self.peer_sack_permitted && self.sacked_bytes != 0 {
+                        self.update_sack_loss_recovery(false, now_nanos)
+                    } else {
+                        None
+                    }
                 }
             }
         };
@@ -3474,23 +3695,22 @@ where
         Some(action)
     }
 
-    /// RFC 5681 section 3.2: the third duplicate ACK retransmits the
-    /// first unacknowledged segment, once. Every duplicate after it
-    /// reports a segment that left the network and resends nothing; a
-    /// further hole is repaired by the partial ACK the retransmission
-    /// draws (RFC 6582 section 3.2, step 3). Without SACK, duplicates
-    /// that do not acknowledge past [`TcpRecover`] start nothing (step
-    /// 2); a SACK sender's loss detection is its scoreboard's.
+    /// RFC 5681 section 3.2 (without SACK): the third duplicate ACK
+    /// retransmits the first unacknowledged segment, once. Every
+    /// duplicate after it reports a segment that left the network and
+    /// resends nothing; a further hole is repaired by the partial ACK
+    /// the retransmission draws (RFC 6582 section 3.2, step 3).
+    /// Duplicates that do not acknowledge past [`TcpRecover`] start
+    /// nothing (step 2).
     fn note_duplicate_ack(&mut self, now_nanos: u64) -> Option<RecoveryAction> {
         self.first_unsacked_in_flight()?;
         self.duplicate_ack_count = self.duplicate_ack_count.saturating_add(1);
-        if self.duplicate_ack_count != 3 || self.fast_retransmit_pending {
+        if self.duplicate_ack_count != TCP_DUPLICATE_ACK_THRESHOLD || self.fast_retransmit_pending {
             return None;
         }
-        if !self.peer_sack_permitted
-            && self
-                .recover
-                .is_some_and(|recover| recover.covers(self.send_unacknowledged))
+        if self
+            .recover
+            .is_some_and(|recover| recover.covers(self.send_unacknowledged))
         {
             return None;
         }
@@ -3503,6 +3723,141 @@ where
             )
         });
         started.or(lost)
+    }
+
+    /// RFC 6675 section 5: SACK-based loss detection and recovery entry.
+    ///
+    /// Enters SACK loss recovery when either `IsLost(SND.UNA)` holds or
+    /// `DupThresh` duplicate ACKs arrive, marks every unsacked segment
+    /// satisfying `IsLost` past `HighRxt` as lost, and queues the
+    /// section 5 step (4.3) entry retransmission of `SND.UNA`. Once in
+    /// SACK recovery, later ACKs keep scanning the scoreboard so newly
+    /// detected holes are retransmitted in the same round trip.
+    fn update_sack_loss_recovery(
+        &mut self,
+        duplicate: bool,
+        now_nanos: u64,
+    ) -> Option<RecoveryAction> {
+        if duplicate {
+            self.duplicate_ack_count = self.duplicate_ack_count.saturating_add(1);
+        }
+        match self.recovery.map(|recovery| recovery.phase) {
+            Some(TcpRecoveryPhase::Timeout | TcpRecoveryPhase::Fast(_)) => None,
+            Some(TcpRecoveryPhase::Sack(sack)) => {
+                self.mark_sack_lost_segments(sack.high_rxt, now_nanos)
+            }
+            None => {
+                let head_lost = self.is_head_sack_lost();
+                let dup_thresh_reached = duplicate
+                    && self.duplicate_ack_count >= TCP_DUPLICATE_ACK_THRESHOLD
+                    && self.first_unsacked_in_flight().is_some();
+                if !head_lost && !dup_thresh_reached {
+                    return None;
+                }
+                let high_rxt = self.send_unacknowledged;
+                let mut lost = self.mark_sack_lost_segments(high_rxt, now_nanos);
+                // If DupThresh duplicates arrived with fewer than DupThresh
+                // SACKed segments above SND.UNA (for example, no SACK blocks
+                // were carried), still declare SND.UNA lost for step (4.3).
+                if self
+                    .in_flight
+                    .as_ref()
+                    .and_then(TcpInFlightQueue::front)
+                    .is_some_and(|segment| !segment.sacked && !segment.lost)
+                {
+                    lost = self.declare_first_unsacked_lost(now_nanos).or(lost);
+                }
+                let started = self.start_recovery(
+                    TcpRecoveryPhase::Sack(TcpSackRecovery { high_rxt }),
+                    now_nanos,
+                );
+                self.fast_retransmit_pending = true;
+                Some(started).or(lost)
+            }
+        }
+    }
+
+    /// RFC 6675 section 4 `IsLost` predicate for the head segment
+    /// (`SND.UNA`). Because SACKed counts above a segment decrease
+    /// monotonically with sequence number, `SND.UNA` is lost whenever
+    /// any segment in the scoreboard satisfies `IsLost`.
+    fn is_head_sack_lost(&self) -> bool {
+        if self.sacked_bytes == 0 {
+            return false;
+        }
+        let Some(in_flight) = self.in_flight.as_ref() else {
+            return false;
+        };
+        let Some(front) = in_flight.front() else {
+            return false;
+        };
+        if front.sacked {
+            return false;
+        }
+        let sacked_packets_above = in_flight.iter().filter(|segment| segment.sacked).count();
+        self.is_sack_lost(sacked_packets_above, self.sacked_bytes)
+    }
+
+    fn is_sack_lost(&self, sacked_packets_above: usize, sacked_bytes_above: u32) -> bool {
+        let smss = u32::try_from(self.peer_max_segment_size).unwrap_or(u32::MAX);
+        is_sack_lost_threshold(sacked_packets_above, sacked_bytes_above, smss)
+    }
+
+    /// Scans the scoreboard in sequence order and declares lost every
+    /// unsacked segment past `high_rxt` that satisfies RFC 6675 `IsLost`.
+    /// Also resolves any earlier rule (3) speculative retransmission whose
+    /// original is now proven lost, dropping its duplicate pipe charge.
+    fn mark_sack_lost_segments(&mut self, high_rxt: u32, now_nanos: u64) -> Option<RecoveryAction> {
+        if self.sacked_bytes == 0 {
+            return None;
+        }
+        let smss = u32::try_from(self.peer_max_segment_size).unwrap_or(u32::MAX);
+        let in_flight = self.in_flight.as_mut()?;
+        let mut sacked_packets_above = in_flight.iter().filter(|segment| segment.sacked).count();
+        let mut sacked_bytes_above = self.sacked_bytes;
+        let mut last_action = None;
+        for segment in in_flight.iter_mut() {
+            if segment.sacked {
+                sacked_packets_above -= 1;
+                sacked_bytes_above -= segment.sequence_len;
+                continue;
+            }
+            if !is_sack_lost_threshold(sacked_packets_above, sacked_bytes_above, smss) {
+                break;
+            }
+            if segment.speculative_retransmit {
+                segment.speculative_retransmit = false;
+                self.speculative_retransmit_bytes -= segment.sequence_len;
+                if !segment.delivered {
+                    let lost = self.rate.mark_lost(segment.sequence_len);
+                    last_action = Some(self.congestion.on_congestion_event(
+                        CongestionEvent::PacketLost(LostPacket {
+                            bytes: segment.sequence_len,
+                            sent: segment.sent,
+                            lost,
+                            delivered: self.rate.delivered(),
+                            has_selective_acks: self.peer_sack_permitted,
+                            now_nanos,
+                        }),
+                    ));
+                }
+                continue;
+            }
+            if sequence_lt(segment.header.sequence, high_rxt) {
+                continue;
+            }
+            if let Some(action) = Self::declare_lost(
+                segment,
+                &mut self.rate,
+                &mut self.congestion,
+                &mut self.lost_bytes,
+                self.peer_sack_permitted,
+                now_nanos,
+            ) {
+                last_action = Some(action);
+            }
+        }
+        last_action
     }
 
     /// Declares lost the segment fast retransmit is about to resend.
@@ -3541,8 +3896,10 @@ where
         }
     }
 
-    /// Marks one segment lost, counts it into `C.lost` and reports it,
-    /// unless it was delivered or is already marked.
+    /// Marks one unsacked segment lost for pipe accounting (`segment.lost`
+    /// and `lost_bytes`), and counts it into `C.lost` and reports it unless
+    /// it was already counted as delivered (such as a segment whose SACK
+    /// was cleared on RTO for RFC 2018 reneging).
     fn declare_lost(
         segment: &mut TcpInFlightSegment,
         rate: &mut DeliveryRateSampler,
@@ -3551,11 +3908,14 @@ where
         has_selective_acks: bool,
         now_nanos: u64,
     ) -> Option<RecoveryAction> {
-        if segment.delivered || segment.lost {
+        if segment.sacked || segment.lost {
             return None;
         }
         segment.lost = true;
         *lost_bytes += segment.sequence_len;
+        if segment.delivered {
+            return None;
+        }
         let lost = rate.mark_lost(segment.sequence_len);
         Some(
             congestion.on_congestion_event(CongestionEvent::PacketLost(LostPacket {
@@ -3665,6 +4025,14 @@ where
                         self.pmtu_retransmit_pending -= 1;
                     }
                     self.sacked_bytes += segment.sequence_len;
+                    if segment.lost {
+                        segment.lost = false;
+                        self.lost_bytes -= segment.sequence_len;
+                    }
+                    if segment.speculative_retransmit {
+                        segment.speculative_retransmit = false;
+                        self.speculative_retransmit_bytes -= segment.sequence_len;
+                    }
                 }
             }
         }
@@ -3683,9 +4051,11 @@ where
         if let Some(in_flight) = self.in_flight.as_mut() {
             for segment in in_flight.iter_mut() {
                 segment.sacked = false;
+                segment.speculative_retransmit = false;
             }
         }
         self.sacked_bytes = 0;
+        self.speculative_retransmit_bytes = 0;
         // `tcp_timeout_mark_lost`: everything outstanding is about to be
         // declared lost, which the estimate would otherwise overlap.
         self.reno_left_network = TcpRenoLeftNetwork::default();
@@ -3694,8 +4064,9 @@ where
     /// `C.inflight`, RFC 6675's pipe: what was sent and is still
     /// believed in the network. Outstanding data less what the peer
     /// selectively acknowledged, what was declared lost and not resent,
-    /// and, from a peer that sends no SACK, what its duplicate ACKs
-    /// reported delivered.
+    /// plus any rule (3) speculative retransmissions whose originals are
+    /// not yet proven lost, and, from a peer that sends no SACK, less
+    /// what its duplicate ACKs reported delivered.
     ///
     /// The duplicate-ACK estimate is bounded against the losses known
     /// when each duplicate arrived, and losses declared after it may
@@ -3703,12 +4074,18 @@ where
     /// `tcp_packets_in_flight` relies on `tcp_limit_reno_sacked` to.
     fn pipe_bytes(&self) -> u32 {
         (self.bytes_in_flight - self.sacked_bytes - self.lost_bytes)
+            .saturating_add(self.speculative_retransmit_bytes)
             .saturating_sub(self.reno_left_network.bytes())
     }
 
     fn in_timeout_recovery(&self) -> bool {
         self.recovery
             .is_some_and(|recovery| recovery.phase == TcpRecoveryPhase::Timeout)
+    }
+
+    fn in_sack_recovery(&self) -> bool {
+        self.recovery
+            .is_some_and(|recovery| matches!(recovery.phase, TcpRecoveryPhase::Sack(_)))
     }
 
     /// The round trip the retransmission timer learns from an
@@ -4478,6 +4855,13 @@ fn segment_end(segment: &TcpInFlightSegment) -> u32 {
     segment.header.sequence.wrapping_add(segment.sequence_len)
 }
 
+/// RFC 6675 section 4 `IsLost`: at least `DupThresh` SACKed segments or
+/// more than `(DupThresh - 1) * SMSS` SACKed bytes lie above the segment.
+fn is_sack_lost_threshold(sacked_packets_above: usize, sacked_bytes_above: u32, smss: u32) -> bool {
+    sacked_packets_above >= usize::from(TCP_DUPLICATE_ACK_THRESHOLD)
+        || sacked_bytes_above > u32::from(TCP_DUPLICATE_ACK_THRESHOLD - 1).saturating_mul(smss)
+}
+
 fn segment_end_from_parts(sequence: u32, len: usize) -> u32 {
     sequence.wrapping_add(u32::try_from(len).unwrap_or(u32::MAX))
 }
@@ -4964,6 +5348,101 @@ mod tests {
         assert_eq!(reset.header.sequence, 101);
         assert_eq!(reset.header.acknowledgement, 0);
         assert_eq!(reset.header.flags, TcpFlags::RST);
+    }
+
+    #[test]
+    fn syn_received_completing_ack_delivers_piggybacked_payload() {
+        let mut socket = TcpSocket::accept(endpoint(8080), peer(49152), 11, 99, BbrV3::new(1460));
+        socket.mark_syn_ack_queued(0);
+
+        let outcome = deliver_segment(
+            &mut socket,
+            TcpPacket {
+                source_port: 49152,
+                destination_port: 8080,
+                sequence: 11,
+                acknowledgement: 100,
+                flags: TcpFlags::ACK,
+                window_size: u16::MAX,
+                options: TcpOptions::empty(),
+                payload: b"hello",
+            },
+            TCP_INITIAL_RTO_NANOS,
+        );
+
+        assert_eq!(socket.state(), TcpState::Established);
+        assert!(outcome.readable);
+        assert_eq!(outcome.reset, None);
+        let ack = socket
+            .pending_ack()
+            .expect("piggybacked payload on completing ACK must be acknowledged");
+        assert_eq!(ack.acknowledgement, 16);
+        assert_eq!(
+            socket.receive(16, TCP_INITIAL_RTO_NANOS + 1),
+            Some(Bytes::from_static(b"hello"))
+        );
+    }
+
+    #[test]
+    fn syn_received_completing_ack_delivers_payload_and_fin() {
+        let mut socket = TcpSocket::accept(endpoint(8080), peer(49152), 11, 99, BbrV3::new(1460));
+        socket.mark_syn_ack_queued(0);
+
+        let outcome = deliver_segment(
+            &mut socket,
+            TcpPacket {
+                source_port: 49152,
+                destination_port: 8080,
+                sequence: 11,
+                acknowledgement: 100,
+                flags: TcpFlags::ACK.union(TcpFlags::FIN),
+                window_size: u16::MAX,
+                options: TcpOptions::empty(),
+                payload: b"bye",
+            },
+            TCP_INITIAL_RTO_NANOS,
+        );
+
+        assert_eq!(socket.state(), TcpState::CloseWait);
+        assert!(outcome.readable);
+        assert_eq!(outcome.reset, None);
+        let ack = socket
+            .pending_ack()
+            .expect("payload and FIN on completing ACK must be acknowledged");
+        assert_eq!(ack.acknowledgement, 15);
+        assert_eq!(
+            socket.receive(16, TCP_INITIAL_RTO_NANOS + 1),
+            Some(Bytes::from_static(b"bye"))
+        );
+        assert_eq!(socket.receive(16, TCP_INITIAL_RTO_NANOS + 2), None);
+    }
+
+    #[test]
+    fn syn_received_unacceptable_sequence_ack_does_not_establish() {
+        let mut socket = TcpSocket::accept(endpoint(8080), peer(49152), 11, 99, BbrV3::new(1460));
+        socket.mark_syn_ack_queued(0);
+
+        let outcome = deliver_segment(
+            &mut socket,
+            TcpPacket {
+                source_port: 49152,
+                destination_port: 8080,
+                sequence: 10,
+                acknowledgement: 100,
+                flags: TcpFlags::ACK,
+                window_size: u16::MAX,
+                options: TcpOptions::empty(),
+                payload: &[],
+            },
+            TCP_INITIAL_RTO_NANOS,
+        );
+
+        assert_eq!(outcome, TcpSegmentOutcome::default());
+        assert_eq!(socket.state(), TcpState::SynReceived);
+        let ack = socket
+            .pending_ack()
+            .expect("unacceptable segment in SYN-RECEIVED must draw an ACK");
+        assert_eq!(ack.acknowledgement, 11);
     }
 
     #[test]
@@ -5568,6 +6047,400 @@ mod tests {
         assert_eq!(segment.header.sequence, hole + 4 * mss);
     }
 
+    fn sack_options_multi(blocks: &[TcpSackBlock]) -> alloc::vec::Vec<u8> {
+        let unpadded = 2 + blocks.len() * 8;
+        let padded = unpadded.div_ceil(4) * 4;
+        let mut bytes = alloc::vec![1u8; padded];
+        bytes[0] = 5;
+        bytes[1] = u8::try_from(unpadded).expect("SACK option length fits u8");
+        for (index, block) in blocks.iter().enumerate() {
+            let offset = 2 + index * 8;
+            bytes[offset..offset + 4].copy_from_slice(&block.left_edge.to_be_bytes());
+            bytes[offset + 4..offset + 8].copy_from_slice(&block.right_edge.to_be_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn sack_resends_three_non_adjacent_holes_before_any_cumulative_ack() {
+        // Flight of 10 segments (0..10); segments 0, 2 and 4 are dropped
+        // while 1, 3, 5, 6, 7, 8, 9 arrive at the peer. Every hole is
+        // declared lost by RFC 6675 `IsLost` and resent before any
+        // cumulative ACK advances past segment 0.
+        let mss = TCP_RECEIVE_SEGMENT_BYTES as u32;
+        let sack_permitted = TcpOptions::parse(&[4, 2, 0, 0]).expect("SACK-permitted should parse");
+        let mut socket = established_window_socket(10, sack_permitted);
+        let sent_at = TCP_INITIAL_RTO_NANOS + 1;
+        let base = send_flight(&mut socket, 10, sent_at);
+        let rto = socket.retransmission_timer.timeout_nanos();
+
+        let ack_schedule = [
+            // Segment 1 arrives -> 1 SACK above seg 0 (not lost yet).
+            alloc::vec![TcpSackBlock {
+                left_edge: base + mss,
+                right_edge: base + 2 * mss,
+            }],
+            // Segment 3 arrives -> 2 SACKs above seg 0 (not lost yet).
+            alloc::vec![
+                TcpSackBlock {
+                    left_edge: base + 3 * mss,
+                    right_edge: base + 4 * mss,
+                },
+                TcpSackBlock {
+                    left_edge: base + mss,
+                    right_edge: base + 2 * mss,
+                },
+            ],
+            // Segment 5 arrives -> 3 SACKs above seg 0 (`IsLost(0)` true!).
+            alloc::vec![
+                TcpSackBlock {
+                    left_edge: base + 5 * mss,
+                    right_edge: base + 6 * mss,
+                },
+                TcpSackBlock {
+                    left_edge: base + 3 * mss,
+                    right_edge: base + 4 * mss,
+                },
+                TcpSackBlock {
+                    left_edge: base + mss,
+                    right_edge: base + 2 * mss,
+                },
+            ],
+            // Segment 6 arrives -> 3 SACKs above seg 2 (`IsLost(2)` true!).
+            alloc::vec![
+                TcpSackBlock {
+                    left_edge: base + 5 * mss,
+                    right_edge: base + 7 * mss,
+                },
+                TcpSackBlock {
+                    left_edge: base + 3 * mss,
+                    right_edge: base + 4 * mss,
+                },
+                TcpSackBlock {
+                    left_edge: base + mss,
+                    right_edge: base + 2 * mss,
+                },
+            ],
+            // Segment 7 arrives -> 3 SACKs above seg 4 (`IsLost(4)` true!).
+            alloc::vec![
+                TcpSackBlock {
+                    left_edge: base + 5 * mss,
+                    right_edge: base + 8 * mss,
+                },
+                TcpSackBlock {
+                    left_edge: base + 3 * mss,
+                    right_edge: base + 4 * mss,
+                },
+                TcpSackBlock {
+                    left_edge: base + mss,
+                    right_edge: base + 2 * mss,
+                },
+            ],
+        ];
+
+        let mut resent = alloc::vec::Vec::new();
+        for (index, blocks) in ack_schedule.iter().enumerate() {
+            let now = sent_at + 10 + index as u64;
+            let raw = sack_options_multi(blocks);
+            let _ = deliver_segment(
+                &mut socket,
+                TcpPacket {
+                    options: TcpOptions::parse(&raw).expect("SACK blocks should parse"),
+                    ..peer_ack(base, u16::MAX)
+                },
+                now,
+            );
+            while let Some(retransmit) = socket.pending_retransmission(now) {
+                resent.push(retransmit.header.sequence);
+                socket.mark_retransmission_queued(retransmit.header.sequence, now);
+            }
+        }
+
+        assert_eq!(
+            resent,
+            alloc::vec![base, base + 2 * mss, base + 4 * mss],
+            "all three non-adjacent holes must be resent before any cumulative ACK"
+        );
+        assert_eq!(socket.send_unacknowledged, base);
+        assert_eq!(socket.lost_bytes, 0);
+        // None of the SACK retransmissions backed off RTO (RFC 6298 §5.5).
+        assert_eq!(socket.next_deadline_nanos(), Some(sent_at + 12 + rto));
+    }
+
+    #[test]
+    fn sack_is_lost_triggers_all_holes_from_one_ack_without_three_dup_acks() {
+        // Even if earlier duplicate ACKs were lost or coalesced, a single
+        // ACK whose SACK blocks place >= 3 segments above all three holes
+        // enters SACK recovery and resends every hole at once.
+        let mss = TCP_RECEIVE_SEGMENT_BYTES as u32;
+        let sack_permitted = TcpOptions::parse(&[4, 2, 0, 0]).expect("SACK-permitted should parse");
+        let mut socket = established_window_socket(10, sack_permitted);
+        let sent_at = TCP_INITIAL_RTO_NANOS + 1;
+        let base = send_flight(&mut socket, 10, sent_at);
+
+        let now = sent_at + 10;
+        let raw = sack_options_multi(&[
+            TcpSackBlock {
+                left_edge: base + 5 * mss,
+                right_edge: base + 10 * mss,
+            },
+            TcpSackBlock {
+                left_edge: base + 3 * mss,
+                right_edge: base + 4 * mss,
+            },
+            TcpSackBlock {
+                left_edge: base + mss,
+                right_edge: base + 2 * mss,
+            },
+        ]);
+        let _ = deliver_segment(
+            &mut socket,
+            TcpPacket {
+                options: TcpOptions::parse(&raw).expect("SACK blocks should parse"),
+                ..peer_ack(base, u16::MAX)
+            },
+            now,
+        );
+        let mut resent = alloc::vec::Vec::new();
+        while let Some(retransmit) = socket.pending_retransmission(now) {
+            resent.push(retransmit.header.sequence);
+            socket.mark_retransmission_queued(retransmit.header.sequence, now);
+        }
+        assert_eq!(resent, alloc::vec![base, base + 2 * mss, base + 4 * mss]);
+    }
+
+    #[test]
+    fn sack_next_seg_respects_cwnd_minus_pipe_and_snd_wnd() {
+        // Send 10 segments, drop 0, 2 and 4; SACK 1, 3, 5, 6, 7 while 8 and
+        // 9 remain in flight (pipe = 2 MSS). With cwnd = 4 MSS, cwnd - pipe
+        // holds only 2 retransmissions (0 and 2); segment 4 waits until
+        // segment 8 is SACKed, and new data cannot jump ahead of segment 4.
+        let mss = TCP_RECEIVE_SEGMENT_BYTES as u32;
+        let sack_permitted = TcpOptions::parse(&[4, 2, 0, 0]).expect("SACK-permitted should parse");
+        let mut socket = established_window_socket(10, sack_permitted);
+        let sent_at = TCP_INITIAL_RTO_NANOS + 1;
+        let base = send_flight(&mut socket, 10, sent_at);
+        let extra = alloc::vec![0x5a; 2 * TCP_RECEIVE_SEGMENT_BYTES];
+        assert_eq!(
+            socket.queue_send_bytes(&mut Bytes::copy_from_slice(&extra)),
+            extra.len()
+        );
+        socket.congestion = FixedPacing::new(CongestionWindow::new(4 * mss), None);
+
+        let now = sent_at + 10;
+        let raw = sack_options_multi(&[
+            TcpSackBlock {
+                left_edge: base + 5 * mss,
+                right_edge: base + 8 * mss,
+            },
+            TcpSackBlock {
+                left_edge: base + 3 * mss,
+                right_edge: base + 4 * mss,
+            },
+            TcpSackBlock {
+                left_edge: base + mss,
+                right_edge: base + 2 * mss,
+            },
+        ]);
+        let _ = deliver_segment(
+            &mut socket,
+            TcpPacket {
+                options: TcpOptions::parse(&raw).expect("SACK blocks should parse"),
+                ..peer_ack(base, u16::MAX)
+            },
+            now,
+        );
+
+        let mut first_pass = alloc::vec::Vec::new();
+        while let Some(retransmit) = socket.pending_retransmission(now) {
+            first_pass.push(retransmit.header.sequence);
+            socket.mark_retransmission_queued(retransmit.header.sequence, now);
+        }
+        assert_eq!(first_pass, alloc::vec![base, base + 2 * mss]);
+        assert_eq!(socket.pipe_bytes(), 4 * mss);
+        assert_eq!(socket.lost_bytes, mss);
+        assert_eq!(
+            socket.take_transmit_segment(now, full_segment_budget()),
+            None,
+            "new data waits while a lost hole is still unsent"
+        );
+
+        // Shrink snd_wnd below segment 4's end while SACKing segment 8
+        // (opening cwnd - pipe to 1 MSS): segment 4 must still wait for
+        // snd_wnd to cover it.
+        let now = sent_at + 11;
+        let raw = sack_options_multi(&[
+            TcpSackBlock {
+                left_edge: base + 5 * mss,
+                right_edge: base + 9 * mss,
+            },
+            TcpSackBlock {
+                left_edge: base + 3 * mss,
+                right_edge: base + 4 * mss,
+            },
+            TcpSackBlock {
+                left_edge: base + mss,
+                right_edge: base + 2 * mss,
+            },
+        ]);
+        let _ = deliver_segment(
+            &mut socket,
+            TcpPacket {
+                options: TcpOptions::parse(&raw).expect("SACK blocks should parse"),
+                ..peer_ack(base, (4 * mss) as u16)
+            },
+            now,
+        );
+        assert_eq!(socket.pipe_bytes(), 3 * mss);
+        assert_eq!(
+            socket.pending_retransmission(now),
+            None,
+            "segment 4 ends at 5 MSS > snd_wnd (4 MSS)"
+        );
+
+        // Reopen snd_wnd: segment 4 is now retransmitted immediately.
+        let now = sent_at + 12;
+        let _ = deliver_segment(
+            &mut socket,
+            TcpPacket {
+                options: TcpOptions::parse(&raw).expect("SACK blocks should parse"),
+                ..peer_ack(base, u16::MAX)
+            },
+            now,
+        );
+        let third = socket
+            .pending_retransmission(now)
+            .expect("opening snd_wnd releases the waiting lost hole");
+        assert_eq!(third.header.sequence, base + 4 * mss);
+        socket.mark_retransmission_queued(third.header.sequence, now);
+        assert_eq!(socket.lost_bytes, 0);
+        assert_eq!(socket.pipe_bytes(), 4 * mss);
+    }
+
+    #[test]
+    fn sack_partial_ack_does_not_retransmit_already_resent_hole() {
+        let mss = TCP_RECEIVE_SEGMENT_BYTES as u32;
+        let sack_permitted = TcpOptions::parse(&[4, 2, 0, 0]).expect("SACK-permitted should parse");
+        let mut socket = established_window_socket(8, sack_permitted);
+        let sent_at = TCP_INITIAL_RTO_NANOS + 1;
+        let base = send_flight(&mut socket, 8, sent_at);
+        let rto = socket.retransmission_timer.timeout_nanos();
+
+        // Drop segments 0 and 2; SACK 1, 3, 4, 5, 6, 7.
+        let resend_at = sent_at + 10;
+        let raw = sack_options_multi(&[
+            TcpSackBlock {
+                left_edge: base + 3 * mss,
+                right_edge: base + 8 * mss,
+            },
+            TcpSackBlock {
+                left_edge: base + mss,
+                right_edge: base + 2 * mss,
+            },
+        ]);
+        let _ = deliver_segment(
+            &mut socket,
+            TcpPacket {
+                options: TcpOptions::parse(&raw).expect("SACK blocks should parse"),
+                ..peer_ack(base, u16::MAX)
+            },
+            resend_at,
+        );
+        let mut resent = alloc::vec::Vec::new();
+        while let Some(retransmit) = socket.pending_retransmission(resend_at) {
+            resent.push(retransmit.header.sequence);
+            socket.mark_retransmission_queued(retransmit.header.sequence, resend_at);
+        }
+        assert_eq!(resent, alloc::vec![base, base + 2 * mss]);
+
+        // Segment 0 arrives and draws a partial cumulative ACK covering
+        // 0 and 1 (advancing SND.UNA to segment 2). Because segment 2 was
+        // already retransmitted in this episode, it is not sent again.
+        let partial_at = resend_at + 20;
+        let raw = sack_options_multi(&[TcpSackBlock {
+            left_edge: base + 3 * mss,
+            right_edge: base + 8 * mss,
+        }]);
+        let _ = deliver_segment(
+            &mut socket,
+            TcpPacket {
+                options: TcpOptions::parse(&raw).expect("SACK blocks should parse"),
+                ..peer_ack(base + 2 * mss, u16::MAX)
+            },
+            partial_at,
+        );
+        assert_eq!(
+            socket.pending_retransmission(partial_at),
+            None,
+            "already-retransmitted segment 2 must not be resent on the partial ACK"
+        );
+        // RFC 6298 section 5.3: the partial cumulative ACK acknowledged new
+        // data while unacknowledged data remains, restarting the connection
+        // RTO timer for one unbacked-off RTO from `partial_at`.
+        assert_eq!(socket.next_deadline_nanos(), Some(partial_at + rto));
+    }
+
+    #[test]
+    fn sack_rule_three_resends_unsacked_hole_below_high_sack_when_app_limited() {
+        // Send 6 segments (0..6) with no new data queued; drop 0 and 3,
+        // SACK 1, 2, 4, 5. Segment 0 is `IsLost` (4 SACKs above); segment
+        // 3 has only 2 SACKs above (not `IsLost`), but RFC 6675 rule (3)
+        // resends it once because no new data is available, counting both
+        // copies in `pipe_bytes` until SACK/ACK resolves it.
+        let mss = TCP_RECEIVE_SEGMENT_BYTES as u32;
+        let sack_permitted = TcpOptions::parse(&[4, 2, 0, 0]).expect("SACK-permitted should parse");
+        let mut socket = established_window_socket(6, sack_permitted);
+        let sent_at = TCP_INITIAL_RTO_NANOS + 1;
+        let base = send_flight(&mut socket, 6, sent_at);
+
+        let now = sent_at + 10;
+        let raw = sack_options_multi(&[
+            TcpSackBlock {
+                left_edge: base + 4 * mss,
+                right_edge: base + 6 * mss,
+            },
+            TcpSackBlock {
+                left_edge: base + mss,
+                right_edge: base + 3 * mss,
+            },
+        ]);
+        let _ = deliver_segment(
+            &mut socket,
+            TcpPacket {
+                options: TcpOptions::parse(&raw).expect("SACK blocks should parse"),
+                ..peer_ack(base, u16::MAX)
+            },
+            now,
+        );
+
+        let mut resent = alloc::vec::Vec::new();
+        while let Some(retransmit) = socket.pending_retransmission(now) {
+            resent.push(retransmit.header.sequence);
+            socket.mark_retransmission_queued(retransmit.header.sequence, now);
+        }
+        assert_eq!(resent, alloc::vec![base, base + 3 * mss]);
+        assert_eq!(socket.speculative_retransmit_bytes, mss);
+        // Pipe holds seg 0 (1x) + seg 3 original and speculative copy (2x).
+        assert_eq!(socket.pipe_bytes(), 3 * mss);
+
+        // Once segment 3 is SACKed, both its in-flight and speculative
+        // charges leave the pipe.
+        let raw = sack_options_multi(&[TcpSackBlock {
+            left_edge: base + mss,
+            right_edge: base + 6 * mss,
+        }]);
+        let _ = deliver_segment(
+            &mut socket,
+            TcpPacket {
+                options: TcpOptions::parse(&raw).expect("SACK blocks should parse"),
+                ..peer_ack(base, u16::MAX)
+            },
+            now + 1,
+        );
+        assert_eq!(socket.speculative_retransmit_bytes, 0);
+        assert_eq!(socket.pipe_bytes(), mss);
+    }
+
     #[test]
     fn duplicates_without_sack_count_one_segment_delivered_each() {
         let mss = TCP_RECEIVE_SEGMENT_BYTES as u32;
@@ -6032,18 +6905,27 @@ mod tests {
             );
         }
         // RFC 6582 section 4: duplicates that arrive before the cumulative
-        // ACK passes what was outstanding at the timeout infer no drop,
-        // so they resend nothing; the second segment, its SACK mark
-        // cleared, is still resent, by its own timer.
-        assert_eq!(socket.pending_retransmission(retransmit_at + 5), None);
+        // ACK passes what was outstanding at the timeout do not enter fast
+        // retransmit; `second`, whose SACK mark was cleared on RTO (RFC 2018
+        // section 8 / RFC 6675 section 5.1), is resent under post-timeout
+        // loss recovery instead.
+        assert!(!socket.fast_retransmit_pending);
+        assert!(socket.in_timeout_recovery());
+        let retransmit = socket
+            .pending_retransmission(retransmit_at + 5)
+            .expect("second segment should remain eligible for post-timeout retransmission");
+        assert_eq!(retransmit.header.sequence, second.header.sequence);
+        assert_eq!(retransmit.payload, second.payload);
+        socket.mark_retransmission_queued(retransmit.header.sequence, retransmit_at + 5);
+        assert_eq!(socket.pending_retransmission(retransmit_at + 6), None);
         let second_expiry = socket
             .next_deadline_nanos()
             .expect("the second segment is still timed");
-        let retransmit = socket
+        let timed_out = socket
             .pending_retransmission(second_expiry)
-            .expect("second segment should remain eligible for retransmission after RTO");
-        assert_eq!(retransmit.header.sequence, second.header.sequence);
-        assert_eq!(retransmit.payload, second.payload);
+            .expect("second segment should still time out if its resend is lost");
+        assert_eq!(timed_out.header.sequence, second.header.sequence);
+        assert_eq!(timed_out.payload, second.payload);
     }
 
     #[test]
@@ -6759,9 +7641,8 @@ mod tests {
         assert_eq!(socket.pending_retransmission(t1), None);
 
         // ACK for the first segment arrives: RFC 6298 section 5.3 restarts the
-        // connection RTO timer, NewReno opens cwnd to 2 MSS (1 MSS of which is
-        // occupied by segment 3 after its SACK was cleared), so segment 1 goes
-        // as LostAfterTimeout rather than a fresh timeout.
+        // connection RTO timer, NewReno opens cwnd to 2 MSS, and segment 1
+        // goes as LostAfterTimeout rather than a fresh timeout.
         let t2 = t1 + 50_000_000;
         let _ = deliver_segment(&mut socket, peer_ack(first + mss, u16::MAX), t2);
         assert_eq!(
@@ -6791,11 +7672,17 @@ mod tests {
         assert_eq!(socket.congestion.rto_events, 1);
 
         // ACK covering segment 2 leaves segment 3 (whose SACK was cleared by
-        // the RTO) unacknowledged: it must NOT fire a fresh timeout because the
-        // connection timer restarted at `t4`.
+        // the RTO and was not re-SACKed) unacknowledged: it resends as
+        // `LostAfterTimeout` rather than firing a fresh timeout, and the
+        // connection timer stays at `t4 + RTO`.
         let t4 = t3 + 50_000_000;
         let _ = deliver_segment(&mut socket, peer_ack(first + 3 * mss, u16::MAX), t4);
-        assert_eq!(socket.pending_retransmission(t4), None);
+        let fourth = socket
+            .pending_retransmission(t4)
+            .expect("the fourth segment (SACK cleared on RTO) should resend as LostAfterTimeout");
+        assert_eq!(fourth.header.sequence, first + 3 * mss);
+        socket.mark_retransmission_queued(fourth.header.sequence, t4);
+        assert_eq!(socket.congestion.rto_events, 1);
         assert_eq!(
             socket.next_deadline_nanos(),
             Some(t4 + socket.retransmission_timer.timeout_nanos())
@@ -8247,6 +9134,118 @@ mod tests {
         assert_eq!(outcome, TcpSegmentOutcome::default());
         assert_eq!(socket.state(), TcpState::TimeWait);
         assert_eq!(socket.next_deadline_nanos(), Some(original_deadline));
+        let ack = socket
+            .pending_ack()
+            .expect("unacceptable out-of-window FIN in TIME-WAIT must still be acknowledged");
+        assert_eq!(ack.acknowledgement, socket.receive_next);
+    }
+
+    #[test]
+    fn time_wait_retransmitted_fin_restarts_deadline_and_acks() {
+        let mut socket = time_wait_socket();
+        let receive_next = socket.receive_next;
+        let send_next = socket.send_next;
+        let first_retransmit_at = TCP_INITIAL_RTO_NANOS + 50;
+
+        // Retransmitted bare FIN at RCV.NXT - 1.
+        let outcome = deliver_segment(
+            &mut socket,
+            TcpPacket {
+                source_port: 80,
+                destination_port: 49152,
+                sequence: receive_next.wrapping_sub(1),
+                acknowledgement: send_next,
+                flags: TcpFlags::ACK.union(TcpFlags::FIN),
+                window_size: u16::MAX,
+                options: TcpOptions::empty(),
+                payload: &[],
+            },
+            first_retransmit_at,
+        );
+
+        assert_eq!(outcome, TcpSegmentOutcome::default());
+        assert_eq!(socket.state(), TcpState::TimeWait);
+        assert_eq!(
+            socket.next_deadline_nanos(),
+            Some(first_retransmit_at + TCP_TIME_WAIT_NANOS)
+        );
+        let ack = socket
+            .pending_ack()
+            .expect("retransmitted FIN in TIME-WAIT must be acknowledged");
+        assert_eq!(ack.acknowledgement, receive_next);
+        socket.mark_ack_queued();
+
+        // Retransmitted data + FIN ending at RCV.NXT.
+        let second_retransmit_at = first_retransmit_at + 50;
+        let outcome = deliver_segment(
+            &mut socket,
+            TcpPacket {
+                source_port: 80,
+                destination_port: 49152,
+                sequence: receive_next.wrapping_sub(5),
+                acknowledgement: send_next,
+                flags: TcpFlags::ACK.union(TcpFlags::FIN),
+                window_size: u16::MAX,
+                options: TcpOptions::empty(),
+                payload: b"last",
+            },
+            second_retransmit_at,
+        );
+
+        assert_eq!(outcome, TcpSegmentOutcome::default());
+        assert_eq!(socket.state(), TcpState::TimeWait);
+        let restarted_deadline = second_retransmit_at + TCP_TIME_WAIT_NANOS;
+        assert_eq!(socket.next_deadline_nanos(), Some(restarted_deadline));
+        let ack = socket
+            .pending_ack()
+            .expect("retransmitted payload+FIN in TIME-WAIT must be acknowledged");
+        assert_eq!(ack.acknowledgement, receive_next);
+        socket.mark_ack_queued();
+
+        // An unacceptable non-FIN segment gets an ACK without restarting 2MSL.
+        let stale_at = second_retransmit_at + 50;
+        let outcome = deliver_segment(
+            &mut socket,
+            TcpPacket {
+                source_port: 80,
+                destination_port: 49152,
+                sequence: receive_next.wrapping_sub(4),
+                acknowledgement: send_next,
+                flags: TcpFlags::ACK,
+                window_size: u16::MAX,
+                options: TcpOptions::empty(),
+                payload: b"old",
+            },
+            stale_at,
+        );
+
+        assert_eq!(outcome, TcpSegmentOutcome::default());
+        assert_eq!(socket.next_deadline_nanos(), Some(restarted_deadline));
+        let ack = socket
+            .pending_ack()
+            .expect("unacceptable non-FIN segment in TIME-WAIT must draw an ACK");
+        assert_eq!(ack.acknowledgement, receive_next);
+        socket.mark_ack_queued();
+
+        // An acceptable pure ACK at RCV.NXT draws no ACK and keeps the deadline.
+        let pure_ack_at = stale_at + 50;
+        let outcome = deliver_segment(
+            &mut socket,
+            TcpPacket {
+                source_port: 80,
+                destination_port: 49152,
+                sequence: receive_next,
+                acknowledgement: send_next,
+                flags: TcpFlags::ACK,
+                window_size: u16::MAX,
+                options: TcpOptions::empty(),
+                payload: &[],
+            },
+            pure_ack_at,
+        );
+
+        assert_eq!(outcome, TcpSegmentOutcome::default());
+        assert_eq!(socket.next_deadline_nanos(), Some(restarted_deadline));
         assert!(socket.pending_ack().is_none());
     }
 

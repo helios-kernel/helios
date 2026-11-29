@@ -88,13 +88,13 @@ tempfile = "3.27.0"
 [target.'cfg(not(target_os = "none"))'.dependencies]
 helios-hosted.workspace = true
 
-[target.'cfg(target_arch = "riscv64")'.dependencies]
+[target.'cfg(all(target_os = "none", target_arch = "riscv64"))'.dependencies]
 helios-riscv.workspace = true
 
-[target.'cfg(target_arch = "aarch64")'.dependencies]
+[target.'cfg(all(target_os = "none", target_arch = "aarch64"))'.dependencies]
 helios-aarch64.workspace = true
 
-[target.'cfg(target_arch = "x86_64")'.dependencies]
+[target.'cfg(all(target_os = "none", target_arch = "x86_64"))'.dependencies]
 helios-x86.workspace = true
 
 [dev-dependencies]
