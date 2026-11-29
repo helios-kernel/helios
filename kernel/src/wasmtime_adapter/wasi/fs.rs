@@ -2920,6 +2920,83 @@ mod direct_write_tests {
 }
 
 #[cfg(test)]
+mod direct_read_tests {
+    use super::*;
+    use crate::test_support::UnsupportedStorage;
+    use crate::wasmtime_adapter::component_host::service::test_store;
+    use futures_lite::future::{block_on, yield_now};
+
+    type TestHeld = HeldPath<UnsupportedStorage>;
+
+    const PAYLOAD: &[u8] = "alpha-中文-日本語-한국어-omega".as_bytes();
+    const SHORT_CHUNK_LIMIT: usize = 7;
+
+    async fn read_short_chunks(_: TestHeld, offset: u64, max_bytes: usize) -> ChunkReadResult {
+        yield_now().await;
+        let start = usize::try_from(offset).expect("offset fits in usize");
+        if start >= PAYLOAD.len() {
+            return Ok(Bytes::new());
+        }
+        let len = max_bytes.min(SHORT_CHUNK_LIMIT).min(PAYLOAD.len() - start);
+        Ok(Bytes::copy_from_slice(&PAYLOAD[start..start + len]))
+    }
+
+    #[test]
+    fn short_reads_continue_until_zero_length_eof() {
+        let mut config = wasmtime::Config::new();
+        config
+            .wasm_component_model(true)
+            .wasm_component_model_async(true);
+        let engine = wasmtime::Engine::new(&config).expect("stream engine");
+        let mut store = wasmtime::Store::new(&engine, test_store::store_data_with(|_| {}));
+        let held = store
+            .data()
+            .runtime_state
+            .root_namespace()
+            .resolve("/file")
+            .expect("resolution")
+            .held();
+        let (result_tx, result_rx) = oneshot::channel();
+        let producer = FileReadStreamProducer {
+            held,
+            offset: 0,
+            // Larger than `SHORT_CHUNK_LIMIT` so every read returns fewer bytes
+            // than requested, matching a 9p chunk-capped host-share read.
+            chunk_bytes: 64,
+            start: read_short_chunks,
+            pending: None,
+            result: Some(result_tx),
+        };
+        let (writer, reader) = crate::byte_channel();
+
+        let (received, chunks, outcome) = block_on(store.run_concurrent(async |accessor| {
+            accessor
+                .with(|mut store| {
+                    StreamReader::new(&mut store, producer)?
+                        .pipe(store, ChannelStreamConsumer::detached(writer))
+                })
+                .expect("connect stream");
+            let mut received = Vec::new();
+            let mut chunks = 0_usize;
+            while let Some(chunk) = reader.read().await {
+                received.extend_from_slice(&chunk);
+                chunks += 1;
+            }
+            let outcome = result_rx.await.expect("completion sent");
+            (received, chunks, outcome)
+        }))
+        .expect("stream event loop");
+
+        outcome.expect("stream completed cleanly");
+        assert_eq!(received, PAYLOAD);
+        assert!(
+            chunks > 1,
+            "file must span several short reads before end of stream"
+        );
+    }
+}
+
+#[cfg(test)]
 mod borrowed_request_tests {
     use super::*;
     use crate::wasmtime_adapter::component_host::service::test_store;

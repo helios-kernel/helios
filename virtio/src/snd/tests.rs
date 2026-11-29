@@ -1778,6 +1778,10 @@ impl VirtioTransport for RespondingTransport {
         self.inner.ack_interrupt()
     }
 
+    fn config_generation(&self) -> u8 {
+        self.inner.config_generation()
+    }
+
     fn read_config_u16(&self, offset: usize) -> u16 {
         self.inner.read_config_u16(offset)
     }

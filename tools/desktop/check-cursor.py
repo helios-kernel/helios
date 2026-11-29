@@ -12,10 +12,13 @@ one carried.
 A guest that drives the pointer prints the position it moved the cursor
 to on every frame it presents — `display-test` and the compositor both
 do. The check is that each of those positions is one the
-device logged as a move, and that the device saw the cursor image
-(`UPDATE_CURSOR`, logged as `update` with a non-zero resource) before
-any of them — which is what "the cursor is at the injected coordinates"
-means for a device with no window.
+device logged as a move carrying a non-zero resource, and that the device
+saw the cursor image (`UPDATE_CURSOR`, logged as `update` with a non-zero
+resource) before any of them — which is what "the cursor is at the
+injected coordinates" means for a device with no window. QEMU's
+`update_cursor()` passes `cursor->resource_id` as the display frontend's
+visibility flag on `MOVE_CURSOR` too, so a `move` with `res 0x0` hides
+the pointer and fails the check.
 
 Usage: check-cursor.py <inspector.log> <qemu-trace.log>
 """
@@ -91,14 +94,34 @@ def check(inspector_log: Path, trace_log: Path) -> list[str]:
         problems.append(f"{trace_log}: no `update` with a cursor resource; the device never received the cursor image")
         first_update = 0
 
-    moves = {(x, y) for _, x, y, kind, _ in events[first_update:] if kind == "move"}
+    moves: set[tuple[int, int]] = set()
+    zero_resource_moves: list[tuple[int, int]] = []
+    visible = False
+    for _, x, y, kind, resource in events[first_update:]:
+        if kind == "update":
+            visible = resource != 0
+        elif kind == "move":
+            if resource != 0:
+                moves.add((x, y))
+            elif visible:
+                zero_resource_moves.append((x, y))
+
+    if zero_resource_moves:
+        sample_x, sample_y = zero_resource_moves[0]
+        problems.append(
+            f"{trace_log}: {len(zero_resource_moves)} `move` event(s) after the cursor image carried `res 0x0` "
+            f"(first at {sample_x},{sample_y}); QEMU hides the pointer when `resource_id` is zero"
+        )
+
     missing = [(sequence, x, y) for sequence, x, y in frames if (x, y) not in moves]
     for sequence, x, y in missing:
-        problems.append(f"frame {sequence}: the guest moved the cursor to {x},{y} and the device logged no move there")
+        problems.append(
+            f"frame {sequence}: the guest moved the cursor to {x},{y} and the device logged no move there with a non-zero cursor resource"
+        )
 
     if not problems:
         print(
-            f"{len(frames)} guest positions, all among the {len(moves)} distinct moves the device logged after the cursor image"
+            f"{len(frames)} guest positions, all among the {len(moves)} distinct moves with a cursor resource the device logged after the cursor image"
         )
     return problems
 
