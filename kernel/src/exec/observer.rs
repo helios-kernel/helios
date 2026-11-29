@@ -1,6 +1,6 @@
 extern crate alloc;
 
-use alloc::borrow::ToOwned;
+use alloc::borrow::{Cow, ToOwned};
 use alloc::collections::{BinaryHeap, VecDeque};
 use alloc::string::String;
 use alloc::vec;
@@ -1518,37 +1518,102 @@ fn level_priority(level: TraceLevel) -> u8 {
     }
 }
 
-fn strip_ansi(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut output = String::with_capacity(text.len());
-    let mut index = 0;
+fn strip_ansi(text: &str) -> Cow<'_, str> {
+    let Some(first_esc) = text.find('\x1b') else {
+        return Cow::Borrowed(text);
+    };
 
-    while index < bytes.len() {
-        if bytes[index] == 0x1b {
-            index += 1;
-            if index < bytes.len() && bytes[index] == b'[' {
-                index += 1;
-                while index < bytes.len() {
-                    let byte = bytes[index];
-                    index += 1;
-                    if byte.is_ascii_alphabetic() {
+    let mut output = String::with_capacity(text.len());
+    output.push_str(&text[..first_esc]);
+    let mut rest = &text[first_esc..];
+
+    while let Some(esc_pos) = rest.find('\x1b') {
+        output.push_str(&rest[..esc_pos]);
+        // Advance past ESC (`0x1b`, a single UTF-8 byte).
+        rest = &rest[esc_pos + 1..];
+
+        let Some(next) = rest.chars().next() else {
+            // Trailing bare ESC at the end of the input.
+            break;
+        };
+
+        match next {
+            // CSI: `ESC [` followed by parameter/intermediate bytes (`0x20..=0x3F`)
+            // and terminated by a final byte (`0x40..=0x7E`, ECMA-48 §5.4).
+            '[' => {
+                rest = &rest[1..];
+                let mut end = 0;
+                for (offset, ch) in rest.char_indices() {
+                    match ch {
+                        ' '..='?' => end = offset + ch.len_utf8(),
+                        '@'..='~' => {
+                            end = offset + ch.len_utf8();
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                rest = &rest[end..];
+            }
+            // OSC: `ESC ]` terminated by BEL (`0x07`) or ST (`ESC \`).
+            ']' => {
+                rest = &rest[1..];
+                let mut end = rest.len();
+                for (offset, ch) in rest.char_indices() {
+                    if ch == '\x07' {
+                        end = offset + 1;
+                        break;
+                    }
+                    if ch == '\n' {
+                        end = offset;
+                        break;
+                    }
+                    if ch == '\x1b' {
+                        if rest[offset + 1..].starts_with('\\') {
+                            end = offset + 2;
+                        } else {
+                            // Unterminated OSC followed by another escape sequence:
+                            // leave the new ESC for the next outer iteration.
+                            end = offset;
+                        }
                         break;
                     }
                 }
-                continue;
+                rest = &rest[end..];
             }
+            // Two-byte escape sequence (`ESC` + final byte `0x30..=0x7E`, ECMA-48 §5.3.2).
+            '0'..='~' => {
+                rest = &rest[1..];
+            }
+            // nF escape sequence: intermediate bytes (`0x20..=0x2F`) followed
+            // by a final byte (`0x30..=0x7E`, ECMA-48 §5.3.2).
+            ' '..='/' => {
+                let mut end = 0;
+                for (offset, ch) in rest.char_indices() {
+                    match ch {
+                        ' '..='/' => end = offset + ch.len_utf8(),
+                        '0'..='~' => {
+                            end = offset + ch.len_utf8();
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                rest = &rest[end..];
+            }
+            // Bare ESC before a control or non-ASCII character: drop the ESC
+            // and keep the following character intact.
+            _ => {}
         }
-
-        output.push(bytes[index] as char);
-        index += 1;
     }
 
-    output
+    output.push_str(rest);
+    Cow::Owned(output)
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::borrow::ToOwned;
+    use alloc::borrow::{Cow, ToOwned};
     use alloc::string::{String, ToString};
     use alloc::vec;
     use alloc::vec::Vec;
@@ -1558,7 +1623,7 @@ mod tests {
         OwnInstance, PerfMetricFilter, PerfMetricHistory, PerfMetricSample, PerfSample, PrefixSet,
         PrefixSetError, ProfileFilter, ProfileHistory, ProfileScope, ProfileSink,
         ProfileStackParts, TRACE_STREAM_BATCH, TraceEvent, TraceField, TraceFilter, TraceLevel,
-        TraceLog, TraceValue, matches_trace_filter, parse_console_text,
+        TraceLog, TraceValue, matches_trace_filter, parse_console_text, strip_ansi,
     };
     use crate::InstanceId;
     use crate::test_support::test_observe_machine_cap as machine;
@@ -2823,5 +2888,60 @@ mod tests {
             }
             Poll::Pending => panic!("event past the first batch budget must be delivered next"),
         }
+    }
+
+    #[test]
+    fn strip_ansi_preserves_ascii_and_strips_csi_and_osc_sequences() {
+        let plain = "INFO [helios_kernel] plain ascii line";
+        let stripped = strip_ansi(plain);
+        assert!(matches!(stripped, Cow::Borrowed(_)));
+        assert_eq!(stripped, plain);
+
+        assert_eq!(
+            strip_ansi("\x1b[1;32mINFO \x1b[0m [helios_kernel] \x1b[38;5;196mred\x1b[0m\x1b[?25h"),
+            "INFO  [helios_kernel] red"
+        );
+        assert_eq!(
+            strip_ansi(
+                "before\x1b]0;window title\x07middle\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\after"
+            ),
+            "beforemiddlelinkafter"
+        );
+    }
+
+    #[test]
+    fn strip_ansi_handles_trailing_esc_and_truncated_sequences_without_panicking() {
+        assert_eq!(strip_ansi("\x1b"), "");
+        assert_eq!(strip_ansi("trailing esc\x1b"), "trailing esc");
+        assert_eq!(strip_ansi("truncated csi\x1b["), "truncated csi");
+        assert_eq!(strip_ansi("truncated csi\x1b[31"), "truncated csi");
+        assert_eq!(strip_ansi("truncated csi\x1b[38;5;"), "truncated csi");
+        assert_eq!(strip_ansi("line1\x1b[31\nline2"), "line1\nline2");
+        assert_eq!(strip_ansi("prefix\x1b[31\x1b[0msuffix"), "prefixsuffix");
+        assert_eq!(strip_ansi("truncated osc\x1b]"), "truncated osc");
+        assert_eq!(strip_ansi("truncated osc\x1b]0;title"), "truncated osc");
+        assert_eq!(strip_ansi("truncated osc\x1b]0;title\x1b"), "truncated osc");
+        assert_eq!(strip_ansi("line1\x1b]0;cut\nline2"), "line1\nline2");
+        assert_eq!(strip_ansi("prefix\x1b]0;cut\x1b[32mok\x1b[0m"), "prefixok");
+    }
+
+    #[test]
+    fn strip_ansi_and_trace_log_preserve_cjk_utf8_with_escapes_and_trailing_esc() {
+        // Cover Chinese, Japanese, and Korean UTF-8 text alongside CSI/OSC
+        // escape sequences, truncated CSI before UTF-8, and a trailing ESC.
+        let raw = "\x1b[1;32mINFO \x1b[0m [helios_kernel] 中文路径/测试 \x1b[33m日本語メッセージ\x1b[0m \x1b]0;제목\x07한국어 로그\x1b[31中文\x1b";
+        let expected_message = "中文路径/测试 日本語メッセージ 한국어 로그中文";
+        assert_eq!(
+            strip_ansi(raw),
+            alloc::format!("INFO  [helios_kernel] {expected_message}")
+        );
+
+        let log = TraceLog::new(8);
+        log.record_console_text(123, None, raw);
+        let events = log.recent(&machine(), &everything(), 8);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].level, TraceLevel::Info);
+        assert_eq!(events[0].target, "helios_kernel");
+        assert_eq!(message(&events[0]), expected_message);
     }
 }
