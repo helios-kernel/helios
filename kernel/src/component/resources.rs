@@ -342,16 +342,16 @@ pub enum InheritedSocket {
         retire: crate::SocketRetirementSender,
     },
     Vsock {
-        service: crate::ComponentHostVsockService,
         listener: Option<crate::VsockListenerId>,
+        retire: crate::SocketRetirementSender,
     },
     TcpStream {
         raw: Option<u64>,
         retire: crate::SocketRetirementSender,
     },
     VsockStream {
-        service: crate::ComponentHostVsockService,
         stream: Option<crate::VsockStreamId>,
+        retire: crate::SocketRetirementSender,
     },
     Serial {
         port: Option<ComponentSerialPort>,
@@ -371,12 +371,12 @@ impl InheritedSocket {
     }
 
     pub fn from_vsock_listener(
-        service: crate::ComponentHostVsockService,
         listener: crate::VsockListenerId,
+        retire: crate::SocketRetirementSender,
     ) -> Self {
         Self::Vsock {
-            service,
             listener: Some(listener),
+            retire,
         }
     }
 
@@ -389,12 +389,12 @@ impl InheritedSocket {
     }
 
     pub fn from_vsock_stream(
-        service: crate::ComponentHostVsockService,
         stream: crate::VsockStreamId,
+        retire: crate::SocketRetirementSender,
     ) -> Self {
         Self::VsockStream {
-            service,
             stream: Some(stream),
+            retire,
         }
     }
 
@@ -404,10 +404,13 @@ impl InheritedSocket {
 
     pub fn rebind_retirement(&mut self, new_retire: crate::SocketRetirementSender) {
         match self {
-            Self::Tcp { retire, .. } | Self::TcpStream { retire, .. } => {
+            Self::Tcp { retire, .. }
+            | Self::TcpStream { retire, .. }
+            | Self::Vsock { retire, .. }
+            | Self::VsockStream { retire, .. } => {
                 *retire = new_retire;
             }
-            Self::Vsock { .. } | Self::VsockStream { .. } | Self::Serial { .. } => {}
+            Self::Serial { .. } => {}
         }
     }
 
@@ -429,11 +432,9 @@ impl InheritedSocket {
         }
     }
 
-    pub fn take_vsock(
-        &mut self,
-    ) -> Option<(crate::ComponentHostVsockService, crate::VsockListenerId)> {
+    pub fn take_vsock(&mut self) -> Option<crate::VsockListenerId> {
         match self {
-            Self::Vsock { service, listener } => listener.take().map(|id| (service.clone(), id)),
+            Self::Vsock { listener, .. } => listener.take(),
             Self::Tcp { .. }
             | Self::TcpStream { .. }
             | Self::VsockStream { .. }
@@ -451,11 +452,9 @@ impl InheritedSocket {
         }
     }
 
-    pub fn take_vsock_stream(
-        &mut self,
-    ) -> Option<(crate::ComponentHostVsockService, crate::VsockStreamId)> {
+    pub fn take_vsock_stream(&mut self) -> Option<crate::VsockStreamId> {
         match self {
-            Self::VsockStream { service, stream } => stream.take().map(|id| (service.clone(), id)),
+            Self::VsockStream { stream, .. } => stream.take(),
             Self::Tcp { .. }
             | Self::Vsock { .. }
             | Self::TcpStream { .. }
@@ -482,9 +481,9 @@ impl Drop for InheritedSocket {
                     retire.push(crate::RetiredNetworkHandle::TcpListener(id));
                 }
             }
-            Self::Vsock { service, listener } => {
+            Self::Vsock { listener, retire } => {
                 if let Some(id) = listener.take() {
-                    let _ = service.close_listener(id);
+                    retire.push(crate::RetiredNetworkHandle::VsockListener(id));
                 }
             }
             Self::TcpStream { raw, retire } => {
@@ -492,9 +491,9 @@ impl Drop for InheritedSocket {
                     retire.push(crate::RetiredNetworkHandle::TcpStream(id));
                 }
             }
-            Self::VsockStream { service, stream } => {
+            Self::VsockStream { stream, retire } => {
                 if let Some(id) = stream.take() {
-                    service.close_sync(id);
+                    retire.push(crate::RetiredNetworkHandle::VsockStream(id));
                 }
             }
             Self::Serial { port } => {

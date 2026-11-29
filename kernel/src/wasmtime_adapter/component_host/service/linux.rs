@@ -371,11 +371,15 @@ fn native_error(error: NativeError) -> ProgramExecError {
 }
 
 /// The objects a Linux process's descriptors share with WASIX programs.
-pub(super) struct LinuxResources<Net>(core::marker::PhantomData<fn() -> Net>);
+pub(super) struct LinuxResources<Net, VsockImpl = crate::NoVsock>(
+    core::marker::PhantomData<fn() -> (Net, VsockImpl)>,
+);
 
-impl<Net: ComponentHostNetwork> Resources for LinuxResources<Net> {
+impl<Net: ComponentHostNetwork, VsockImpl: crate::ComponentVsockService> Resources
+    for LinuxResources<Net, VsockImpl>
+{
     type File = FsDescriptor;
-    type Network = crate::UnixNetwork<Net>;
+    type Network = crate::UnixNetwork<Net, VsockImpl>;
     type Data = EpollUserData;
 }
 
@@ -1322,27 +1326,31 @@ impl<Space: UserSpace> LinuxMemory<'_, Space> {
 
 /// Wasm/WASIX execution handles forwarded from the program service so a Linux
 /// process can `execve`/`execveat` into a Wasm module or component.
-pub(super) struct LinuxWasmRuntime<CpuImpl, Net, StorageImpl>
+pub(super) struct LinuxWasmRuntime<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     pub(super) filesystem: Option<Namespace<StorageImpl>>,
     pub(super) progress: helios_hal::watchdog::ProgressCounter,
     pub(super) engine: crate::wasmtime_adapter::WasmtimeEngine,
     pub(super) runtime: crate::wasmtime_adapter::WasmtimeComponentRuntime<CpuImpl>,
-    pub(super) preview1_core_linker: CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+    pub(super) preview1_core_linker:
+        CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     pub(super) shared_memory_pool: Arc<Mutex<SharedMemoryPool>>,
     pub(super) core_module_instance_pre_cache:
-        CoreModuleInstancePreCache<CpuImpl, Net, StorageImpl>,
+        CoreModuleInstancePreCache<CpuImpl, Net, StorageImpl, VsockImpl>,
 }
 
-impl<CpuImpl, Net, StorageImpl> Clone for LinuxWasmRuntime<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> Clone
+    for LinuxWasmRuntime<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn clone(&self) -> Self {
         Self {
@@ -1360,23 +1368,26 @@ where
 /// Runtime handles forwarded from the program service into a Linux process so
 /// `fork` can register child instances and `execve`/`execveat` can replace the
 /// image with either a Linux ELF or a Wasm/WASIX program.
-pub(super) struct LinuxExecRuntime<CpuImpl, Net, StorageImpl>
+pub(super) struct LinuxExecRuntime<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    pub(super) exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
+    pub(super) exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
     pub(super) native_spaces:
         crate::NativeSpaceRegistry<<CpuImpl::Native as NativeExecution>::Space>,
-    pub(super) wasm: Option<LinuxWasmRuntime<CpuImpl, Net, StorageImpl>>,
+    pub(super) wasm: Option<LinuxWasmRuntime<CpuImpl, Net, StorageImpl, VsockImpl>>,
 }
 
-impl<CpuImpl, Net, StorageImpl> Clone for LinuxExecRuntime<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> Clone
+    for LinuxExecRuntime<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn clone(&self) -> Self {
         Self {
@@ -1389,11 +1400,12 @@ where
 
 /// Validated replacement image prepared by `ContextThread::prepare_exec`
 /// before committing the point-of-no-return `execve`/`execveat` transition.
-enum PreparedExec<CpuImpl, Net, StorageImpl>
+enum PreparedExec<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     Linux {
         executable: LinuxExecutable,
@@ -1404,7 +1416,7 @@ where
         secure: bool,
     },
     Wasm {
-        executable: ProgramExecutable<CpuImpl, Net, StorageImpl>,
+        executable: ProgramExecutable<CpuImpl, Net, StorageImpl, VsockImpl>,
         argv: ProgramArgv,
         env: Vec<(String, String)>,
     },
@@ -1412,24 +1424,25 @@ where
 
 /// A prepared `execve`/`execveat` payload handed from the calling thread to
 /// the process lifecycle driver.
-type ExecHandoff<CpuImpl, Net, StorageImpl> = (
-    Box<PreparedExec<CpuImpl, Net, StorageImpl>>,
-    Process<LinuxResources<Net>>,
+type ExecHandoff<CpuImpl, Net, StorageImpl, VsockImpl> = (
+    Box<PreparedExec<CpuImpl, Net, StorageImpl, VsockImpl>>,
+    Process<LinuxResources<Net, VsockImpl>>,
 );
 
 /// Process-wide host state shared across every thread task of one Linux
 /// process.
-struct LinuxShared<CpuImpl, Net, StorageImpl, Space>
+struct LinuxShared<CpuImpl, Net, StorageImpl, VsockImpl, Space>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     cpu: CpuImpl,
     timer: crate::Timer<CpuImpl>,
     spawner: crate::InstanceSpawner<CpuImpl>,
-    runtime_state: HostRuntimeState<CpuImpl, Net, StorageImpl>,
-    exec_runtime: LinuxExecRuntime<CpuImpl, Net, StorageImpl>,
+    runtime_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
+    exec_runtime: LinuxExecRuntime<CpuImpl, Net, StorageImpl, VsockImpl>,
     read_serial: crate::SerialReader,
     write_serial: crate::DebugSerialWriter,
     output_mode: OutputMode,
@@ -1443,7 +1456,7 @@ where
     argv: Vec<String>,
     env: Vec<String>,
     cwd_handle: Arc<spin::Mutex<String>>,
-    descriptors_handle: Arc<spin::Mutex<Descriptors<LinuxResources<Net>>>>,
+    descriptors_handle: Arc<spin::Mutex<Descriptors<LinuxResources<Net, VsockImpl>>>>,
     credentials_handle: Arc<spin::Mutex<syscall::Credentials>>,
     proc_signals: Arc<ProcessSignals>,
     /// Process-wide terminal state (`termios`, window size, stream TTY flags).
@@ -1455,7 +1468,9 @@ where
     serial_peek: spin::Mutex<Vec<u8>>,
     /// The process's view of wall time, which `clock_settime` moves as
     /// WASIX's `clock_time_set` moves a program's. Never held across `.await`.
-    clock: spin::Mutex<crate::KernelClock<CpuImpl, HostRuntimeState<CpuImpl, Net, StorageImpl>>>,
+    clock: spin::Mutex<
+        crate::KernelClock<CpuImpl, HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>>,
+    >,
     abi: Abi,
     registers: abi::SystemCallRegisters,
     user: VirtRange,
@@ -1497,18 +1512,20 @@ where
     /// Prepared `execve`/`execveat` handoff submitted by any thread of the
     /// process; first caller wins, condemns sibling threads, and the process
     /// driver commits the replacement once every thread task has drained.
-    exec_handoff: spin::Mutex<Option<ExecHandoff<CpuImpl, Net, StorageImpl>>>,
+    exec_handoff: spin::Mutex<Option<ExecHandoff<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     /// Detached thread tasks still executing or dropping their process/space
     /// handles.
     running_tasks: AtomicUsize,
     tasks_drained: helios_sync::Notify,
 }
 
-impl<CpuImpl, Net, StorageImpl, Space> LinuxShared<CpuImpl, Net, StorageImpl, Space>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, Space>
+    LinuxShared<CpuImpl, Net, StorageImpl, VsockImpl, Space>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     /// Where the initial stack may grow down into: from its initial pages
     /// down as far as the process's current `RLIMIT_STACK` allows, stopping
@@ -1598,11 +1615,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, Space: UserSpace> LinuxShared<CpuImpl, Net, StorageImpl, Space>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, Space: UserSpace>
+    LinuxShared<CpuImpl, Net, StorageImpl, VsockImpl, Space>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn current_rss_kib(&self) -> u64 {
         let mut cursor = self.user.start.raw() as u64;
@@ -1637,19 +1656,22 @@ where
 /// Decrements [`LinuxShared::running_tasks`] after a spawned thread task has
 /// finished [`drive_linux_thread`] and dropped its `Process`, `UserContext`
 /// and `LinuxThreadPlatform`.
-struct TaskDrainGuard<CpuImpl, Net, StorageImpl, Space>(
-    Arc<LinuxShared<CpuImpl, Net, StorageImpl, Space>>,
+struct TaskDrainGuard<CpuImpl, Net, StorageImpl, VsockImpl, Space>(
+    Arc<LinuxShared<CpuImpl, Net, StorageImpl, VsockImpl, Space>>,
 )
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    StorageImpl: crate::Storage;
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService;
 
-impl<CpuImpl, Net, StorageImpl, Space> Drop for TaskDrainGuard<CpuImpl, Net, StorageImpl, Space>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, Space> Drop
+    for TaskDrainGuard<CpuImpl, Net, StorageImpl, VsockImpl, Space>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn drop(&mut self) {
         if self.0.running_tasks.fetch_sub(1, Ordering::SeqCst) == 1 {
@@ -1660,26 +1682,32 @@ where
 
 /// Per-thread host state: per-thread DRBG stream and per-thread slice tick
 /// counter (`CLOCK_THREAD_CPUTIME_ID`).
-struct LinuxThreadPlatform<CpuImpl, Net, StorageImpl, Space>
+struct LinuxThreadPlatform<CpuImpl, Net, StorageImpl, VsockImpl, Space>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    shared: Arc<LinuxShared<CpuImpl, Net, StorageImpl, Space>>,
+    shared: Arc<LinuxShared<CpuImpl, Net, StorageImpl, VsockImpl, Space>>,
     tid: NonZeroU32,
     entropy: crate::EntropyPool,
     thread_cpu_ticks: u64,
     thread_sys_ticks: u64,
 }
 
-impl<CpuImpl, Net, StorageImpl, Space> LinuxThreadPlatform<CpuImpl, Net, StorageImpl, Space>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, Space>
+    LinuxThreadPlatform<CpuImpl, Net, StorageImpl, VsockImpl, Space>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    fn new(shared: Arc<LinuxShared<CpuImpl, Net, StorageImpl, Space>>, tid: NonZeroU32) -> Self {
+    fn new(
+        shared: Arc<LinuxShared<CpuImpl, Net, StorageImpl, VsockImpl, Space>>,
+        tid: NonZeroU32,
+    ) -> Self {
         let personalization = shared.launched_instance.id().raw() ^ (u64::from(tid.get()) << 32);
         let entropy =
             crate::EntropyPool::derive(shared.runtime_state.root_entropy(), personalization);
@@ -1901,8 +1929,8 @@ fn process_comm_from_exe(exe: &str) -> String {
     base.chars().take(15).collect()
 }
 
-fn snapshot_process_fds<Net: ComponentHostNetwork>(
-    descriptors: &Descriptors<LinuxResources<Net>>,
+fn snapshot_process_fds<Net: ComponentHostNetwork, VsockImpl: crate::ComponentVsockService>(
+    descriptors: &Descriptors<LinuxResources<Net, VsockImpl>>,
 ) -> Vec<crate::ProcFdEntry> {
     let mut out = Vec::new();
     for (idx, slot) in descriptors.entries.iter().enumerate() {
@@ -1978,12 +2006,13 @@ impl Drop for ProcThreadGuard {
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, Space: UserSpace> Stdio
-    for LinuxThreadPlatform<CpuImpl, Net, StorageImpl, Space>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, Space: UserSpace> Stdio
+    for LinuxThreadPlatform<CpuImpl, Net, StorageImpl, VsockImpl, Space>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     async fn write(&mut self, stream: Stream, bytes: &[u8]) -> Result<usize, WriteError> {
         let kind = match stream {
@@ -2452,12 +2481,13 @@ fn container_resolved_fs_stat<S: crate::Storage>(
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, Space: UserSpace> Tty
-    for LinuxThreadPlatform<CpuImpl, Net, StorageImpl, Space>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, Space: UserSpace> Tty
+    for LinuxThreadPlatform<CpuImpl, Net, StorageImpl, VsockImpl, Space>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn is_tty(&self, stream: TtyStream) -> bool {
         self.shared.tty.lock().is_tty(stream)
@@ -2521,12 +2551,14 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, Space: UserSpace> Filesystem<LinuxResources<Net>>
-    for LinuxThreadPlatform<CpuImpl, Net, StorageImpl, Space>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, Space: UserSpace>
+    Filesystem<LinuxResources<Net, VsockImpl>>
+    for LinuxThreadPlatform<CpuImpl, Net, StorageImpl, VsockImpl, Space>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn file_access(&self, file: &FsDescriptor) -> FileAccess {
         let read = file.flags.contains(FsDescriptorFlags::READ);
@@ -2574,7 +2606,7 @@ where
         path: &str,
         request: OpenRequest,
         creds: &syscall::Credentials,
-    ) -> Result<Option<OpenOutcome<LinuxResources<Net>>>, syscall::FsOpError> {
+    ) -> Result<Option<OpenOutcome<LinuxResources<Net, VsockImpl>>>, syscall::FsOpError> {
         let base_dir = base.map_or(cwd, |f| f.path.as_str());
         self.refresh_proc_if_needed(base_dir, path).await;
         let now = self.shared.clock.lock().system_time_nanos();
@@ -3937,12 +3969,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, Space: UserSpace> syscall::Clock
-    for LinuxThreadPlatform<CpuImpl, Net, StorageImpl, Space>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, Space: UserSpace> syscall::Clock
+    for LinuxThreadPlatform<CpuImpl, Net, StorageImpl, VsockImpl, Space>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     /// The uptime clock, the one WASIX's `clock_time_get` reads.
     fn now_nanos(&self) -> u64 {
@@ -3960,12 +3993,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, Space: UserSpace> System
-    for LinuxThreadPlatform<CpuImpl, Net, StorageImpl, Space>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, Space: UserSpace> System
+    for LinuxThreadPlatform<CpuImpl, Net, StorageImpl, VsockImpl, Space>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn realtime_nanos(&self) -> u64 {
         self.shared.clock.lock().system_time_nanos()
@@ -4199,12 +4233,14 @@ fn linux_errno_from_udp_error(error: crate::UdpError) -> u64 {
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, Space: UserSpace> syscall::Network<crate::UnixNetwork<Net>>
-    for LinuxThreadPlatform<CpuImpl, Net, StorageImpl, Space>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, Space: UserSpace>
+    syscall::Network<crate::UnixNetwork<Net, VsockImpl>>
+    for LinuxThreadPlatform<CpuImpl, Net, StorageImpl, VsockImpl, Space>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn to_ip(&self, address: crate::NetworkIpAddress) -> syscall::IpAddr {
         network_to_linux_ip(address)
@@ -4259,7 +4295,13 @@ where
         local: syscall::SocketAddr,
         backlog: u16,
         hop_limit: u8,
-    ) -> Result<(Arc<OwnedTcpListener<crate::UnixNetwork<Net>>>, u16), u64> {
+    ) -> Result<
+        (
+            Arc<OwnedTcpListener<crate::UnixNetwork<Net, VsockImpl>>>,
+            u16,
+        ),
+        u64,
+    > {
         self.check_tcp_bind(local.port)?;
         let service = self
             .shared
@@ -4285,7 +4327,7 @@ where
         timeout_nanos: u64,
     ) -> Result<
         (
-            Arc<OwnedTcpStream<crate::UnixNetwork<Net>>>,
+            Arc<OwnedTcpStream<crate::UnixNetwork<Net, VsockImpl>>>,
             syscall::SocketAddr,
         ),
         u64,
@@ -4317,7 +4359,7 @@ where
         local_port: u16,
         hop_limit: u8,
         timeout_nanos: u64,
-    ) -> Result<Arc<OwnedTcpStream<crate::UnixNetwork<Net>>>, u64> {
+    ) -> Result<Arc<OwnedTcpStream<crate::UnixNetwork<Net, VsockImpl>>>, u64> {
         self.check_tcp_open()?;
         let service = self
             .shared
@@ -4347,7 +4389,7 @@ where
         hop_limit: u8,
     ) -> Result<
         (
-            Arc<OwnedTcpStream<crate::UnixNetwork<Net>>>,
+            Arc<OwnedTcpStream<crate::UnixNetwork<Net, VsockImpl>>>,
             syscall::ConnectProgress,
         ),
         u64,
@@ -4575,7 +4617,7 @@ where
         &self,
         local: syscall::SocketAddr,
         hop_limit: u8,
-    ) -> Result<(Arc<OwnedUdpSocket<crate::UnixNetwork<Net>>>, u16), u64> {
+    ) -> Result<(Arc<OwnedUdpSocket<crate::UnixNetwork<Net, VsockImpl>>>, u16), u64> {
         self.check_udp_bind(local.port)?;
         let service = self
             .shared
@@ -4891,7 +4933,7 @@ where
     fn packet_open(
         &self,
         protocol: u16,
-    ) -> Result<Arc<helios_unix::OwnedPacketSocket<crate::UnixNetwork<Net>>>, u64> {
+    ) -> Result<Arc<helios_unix::OwnedPacketSocket<crate::UnixNetwork<Net, VsockImpl>>>, u64> {
         self.check_net_admin()?;
         let service = self
             .shared
@@ -4998,7 +5040,7 @@ where
         is_raw: bool,
     ) -> Result<
         (
-            Arc<helios_unix::OwnedIcmpSocket<crate::UnixNetwork<Net>>>,
+            Arc<helios_unix::OwnedIcmpSocket<crate::UnixNetwork<Net, VsockImpl>>>,
             u16,
         ),
         u64,
@@ -5100,7 +5142,7 @@ where
         &self,
         listener: u64,
         timeout_nanos: u64,
-    ) -> Result<syscall::AcceptedVsockStream<crate::UnixNetwork<Net>>, u64> {
+    ) -> Result<syscall::AcceptedVsockStream<crate::UnixNetwork<Net, VsockImpl>>, u64> {
         let vsock = self
             .shared
             .runtime_state
@@ -5328,11 +5370,11 @@ fn apply_chroot_to_exec_path(root: &str, raw_path: &str) -> String {
     }
 }
 
-fn resolve_exec_spec_base<Net: ComponentHostNetwork>(
+fn resolve_exec_spec_base<Net: ComponentHostNetwork, VsockImpl: crate::ComponentVsockService>(
     spec: &ExecSpec,
     cwd: &Arc<spin::Mutex<String>>,
     root: &Arc<spin::Mutex<String>>,
-    descriptors: &Arc<spin::Mutex<Descriptors<LinuxResources<Net>>>>,
+    descriptors: &Arc<spin::Mutex<Descriptors<LinuxResources<Net, VsockImpl>>>>,
 ) -> Result<ExecTarget, ExecError> {
     const AT_FDCWD: i32 = -100;
     if spec.path.starts_with('/') {
@@ -5385,18 +5427,25 @@ fn resolve_exec_spec_base<Net: ComponentHostNetwork>(
     })
 }
 
-async fn prepare_exec_in_container<CpuImpl, Net, StorageImpl>(
-    shared: &LinuxShared<CpuImpl, Net, StorageImpl, <CpuImpl::Native as NativeExecution>::Space>,
+async fn prepare_exec_in_container<CpuImpl, Net, StorageImpl, VsockImpl>(
+    shared: &LinuxShared<
+        CpuImpl,
+        Net,
+        StorageImpl,
+        VsockImpl,
+        <CpuImpl::Native as NativeExecution>::Space,
+    >,
     cwd: &Arc<spin::Mutex<String>>,
     root: &Arc<spin::Mutex<String>>,
-    descriptors: &Arc<spin::Mutex<Descriptors<LinuxResources<Net>>>>,
+    descriptors: &Arc<spin::Mutex<Descriptors<LinuxResources<Net, VsockImpl>>>>,
     credentials: &Arc<spin::Mutex<syscall::Credentials>>,
     spec: ExecSpec,
-) -> Result<PreparedExec<CpuImpl, Net, StorageImpl>, ExecError>
+) -> Result<PreparedExec<CpuImpl, Net, StorageImpl, VsockImpl>, ExecError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     const MAX_SHEBANG_DEPTH: usize = 4;
     let current_creds = credentials.lock().clone();
@@ -5585,27 +5634,36 @@ where
 
 /// Calling thread's context view for `arch_prctl`, `clone` / `clone3`, `fork`,
 /// `vfork`, `execve`, and `execveat`.
-struct ContextThread<'a, CpuImpl, Net, StorageImpl, Context: UserContext>
+struct ContextThread<'a, CpuImpl, Net, StorageImpl, VsockImpl, Context: UserContext>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     context: &'a mut Context,
-    shared: &'a Arc<LinuxShared<CpuImpl, Net, StorageImpl, Context::Space>>,
+    shared: &'a Arc<LinuxShared<CpuImpl, Net, StorageImpl, VsockImpl, Context::Space>>,
     cwd: Arc<spin::Mutex<String>>,
     root: Arc<spin::Mutex<String>>,
-    descriptors: Arc<spin::Mutex<Descriptors<LinuxResources<Net>>>>,
+    descriptors: Arc<spin::Mutex<Descriptors<LinuxResources<Net, VsockImpl>>>>,
     credentials: Arc<spin::Mutex<syscall::Credentials>>,
-    prepared_exec: &'a mut Option<Box<PreparedExec<CpuImpl, Net, StorageImpl>>>,
+    prepared_exec: &'a mut Option<Box<PreparedExec<CpuImpl, Net, StorageImpl, VsockImpl>>>,
 }
 
-impl<CpuImpl, Net, StorageImpl> Thread<LinuxResources<Net>>
-    for ContextThread<'_, CpuImpl, Net, StorageImpl, <CpuImpl::Native as NativeExecution>::Context>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> Thread<LinuxResources<Net, VsockImpl>>
+    for ContextThread<
+        '_,
+        CpuImpl,
+        Net,
+        StorageImpl,
+        VsockImpl,
+        <CpuImpl::Native as NativeExecution>::Context,
+    >
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn thread_pointer(&self) -> u64 {
         self.context.thread_pointer().raw() as u64
@@ -5625,7 +5683,7 @@ where
 
     fn spawn_thread(
         &mut self,
-        child: Process<LinuxResources<Net>>,
+        child: Process<LinuxResources<Net, VsockImpl>>,
         state: SpawnedThread,
     ) -> Result<(), SpawnError> {
         let mut child_context = self
@@ -5697,7 +5755,7 @@ where
 
     async fn spawn_process(
         &mut self,
-        spawned: SpawnedProcess<LinuxResources<Net>>,
+        spawned: SpawnedProcess<LinuxResources<Net, VsockImpl>>,
     ) -> Result<(), SpawnError> {
         let mut child_context = self
             .context
@@ -5867,22 +5925,31 @@ where
     }
 }
 
+type NativeLinuxShared<CpuImpl, Net, StorageImpl, VsockImpl> = Arc<
+    LinuxShared<
+        CpuImpl,
+        Net,
+        StorageImpl,
+        VsockImpl,
+        <<CpuImpl as Cpu>::Native as NativeExecution>::Space,
+    >,
+>;
+
 /// Spawns the forked child's root lifecycle task outside `async fn spawn_process`
 /// so rustc does not form an RPITIT type cycle through `drive_linux_process_lifecycle_boxed`.
-fn spawn_forked_child_task<CpuImpl, Net, StorageImpl>(
+fn spawn_forked_child_task<CpuImpl, Net, StorageImpl, VsockImpl>(
     child_spawner: crate::InstanceSpawner<CpuImpl>,
     container: Arc<crate::LinuxContainer<StorageImpl>>,
     parent_instance_id: crate::InstanceId,
     child_context: <CpuImpl::Native as NativeExecution>::Context,
-    child_proc: Process<LinuxResources<Net>>,
-    child_shared: Arc<
-        LinuxShared<CpuImpl, Net, StorageImpl, <CpuImpl::Native as NativeExecution>::Space>,
-    >,
+    child_proc: Process<LinuxResources<Net, VsockImpl>>,
+    child_shared: NativeLinuxShared<CpuImpl, Net, StorageImpl, VsockImpl>,
 ) -> Result<(), SpawnError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let child_pid = child_proc.pid();
     child_spawner
@@ -5920,27 +5987,34 @@ where
         })
 }
 
-type PreparedExecResult<CpuImpl, Net, StorageImpl> =
-    Result<PreparedExec<CpuImpl, Net, StorageImpl>, ExecError>;
+type PreparedExecResult<CpuImpl, Net, StorageImpl, VsockImpl> =
+    Result<PreparedExec<CpuImpl, Net, StorageImpl, VsockImpl>, ExecError>;
 
 #[inline(never)]
-fn prepare_exec_in_container_boxed<'a, CpuImpl, Net, StorageImpl>(
-    shared: &'a LinuxShared<CpuImpl, Net, StorageImpl, <CpuImpl::Native as NativeExecution>::Space>,
+fn prepare_exec_in_container_boxed<'a, CpuImpl, Net, StorageImpl, VsockImpl>(
+    shared: &'a LinuxShared<
+        CpuImpl,
+        Net,
+        StorageImpl,
+        VsockImpl,
+        <CpuImpl::Native as NativeExecution>::Space,
+    >,
     cwd: &'a Arc<spin::Mutex<String>>,
     root: &'a Arc<spin::Mutex<String>>,
-    descriptors: &'a Arc<spin::Mutex<syscall::Descriptors<LinuxResources<Net>>>>,
+    descriptors: &'a Arc<spin::Mutex<syscall::Descriptors<LinuxResources<Net, VsockImpl>>>>,
     credentials: &'a Arc<spin::Mutex<syscall::Credentials>>,
     spec: ExecSpec,
 ) -> core::pin::Pin<
     Box<
-        impl core::future::Future<Output = PreparedExecResult<CpuImpl, Net, StorageImpl>>
-        + use<'a, CpuImpl, Net, StorageImpl>,
+        impl core::future::Future<Output = PreparedExecResult<CpuImpl, Net, StorageImpl, VsockImpl>>
+        + use<'a, CpuImpl, Net, StorageImpl, VsockImpl>,
     >,
 >
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     Box::pin(prepare_exec_in_container(
         shared,
@@ -5970,16 +6044,17 @@ impl Drop for ChildExitSafetyGuard {
 }
 
 /// What ended a thread's execution loop.
-enum ThreadRunEnd<CpuImpl, Net, StorageImpl>
+enum ThreadRunEnd<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     Exited,
     Exec(
-        Box<PreparedExec<CpuImpl, Net, StorageImpl>>,
-        Process<LinuxResources<Net>>,
+        Box<PreparedExec<CpuImpl, Net, StorageImpl, VsockImpl>>,
+        Process<LinuxResources<Net, VsockImpl>>,
     ),
 }
 
@@ -5997,14 +6072,15 @@ fn forward_external_signals(process_signals: &ProcessSignals, external_signals: 
     }
 }
 
-fn check_thread_stop<CpuImpl, Net, StorageImpl, Space>(
-    process: &mut Process<LinuxResources<Net>>,
-    shared: &LinuxShared<CpuImpl, Net, StorageImpl, Space>,
+fn check_thread_stop<CpuImpl, Net, StorageImpl, VsockImpl, Space>(
+    process: &mut Process<LinuxResources<Net, VsockImpl>>,
+    shared: &LinuxShared<CpuImpl, Net, StorageImpl, VsockImpl, Space>,
 ) -> bool
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if let Some(reason) = shared.launched_instance.pending_kill() {
         match reason {
@@ -6031,15 +6107,16 @@ where
 
 /// Parks the thread while its process is stopped (`SIGSTOP`/`SIGTSTP`/etc.)
 /// until `SIGCONT`, `SIGKILL`, group termination, or an instance kill arrives.
-async fn wait_while_stopped<CpuImpl, Net, StorageImpl, Space>(
-    process: &mut Process<LinuxResources<Net>>,
-    shared: &LinuxShared<CpuImpl, Net, StorageImpl, Space>,
+async fn wait_while_stopped<CpuImpl, Net, StorageImpl, VsockImpl, Space>(
+    process: &mut Process<LinuxResources<Net, VsockImpl>>,
+    shared: &LinuxShared<CpuImpl, Net, StorageImpl, VsockImpl, Space>,
     observer: &syscall::ProcessObserver,
 ) -> bool
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let proc_signals = process.process_signals();
     loop {
@@ -6082,16 +6159,17 @@ where
 
 /// Applies signal delivery on return to user mode. Returns `true` when the
 /// thread group was terminated and the driving loop should exit.
-async fn deliver_and_apply<CpuImpl, Net, StorageImpl, Context>(
-    process: &mut Process<LinuxResources<Net>>,
+async fn deliver_and_apply<CpuImpl, Net, StorageImpl, VsockImpl, Context>(
+    process: &mut Process<LinuxResources<Net, VsockImpl>>,
     context: &mut Context,
-    shared: &LinuxShared<CpuImpl, Net, StorageImpl, Context::Space>,
+    shared: &LinuxShared<CpuImpl, Net, StorageImpl, VsockImpl, Context::Space>,
     restart: Option<SyscallRestart>,
 ) -> bool
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
     Context: UserContext,
 {
     let mut memory = shared.linux_memory(Some(
@@ -6122,10 +6200,10 @@ where
 
 /// Delivers an unresolvable hardware fault as a Linux signal (`force_sig_fault`
 /// semantics). Returns `true` when the thread group terminated.
-async fn handle_unresolvable_fault<CpuImpl, Net, StorageImpl, Context>(
-    process: &mut Process<LinuxResources<Net>>,
+async fn handle_unresolvable_fault<CpuImpl, Net, StorageImpl, VsockImpl, Context>(
+    process: &mut Process<LinuxResources<Net, VsockImpl>>,
     context: &mut Context,
-    shared: &LinuxShared<CpuImpl, Net, StorageImpl, Context::Space>,
+    shared: &LinuxShared<CpuImpl, Net, StorageImpl, VsockImpl, Context::Space>,
     instance_id: crate::InstanceId,
     mut fault: UserFault,
 ) -> bool
@@ -6133,6 +6211,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
     Context: UserContext,
 {
     // Linux decides `SEGV_MAPERR` vs `SEGV_ACCERR` from VMA presence rather
@@ -6183,10 +6262,10 @@ where
 
 /// Delivers `SIGBUS` (`BUS_ADRERR`) for an access beyond the backing file's end.
 /// Returns `true` when the thread group terminated.
-async fn handle_bus_fault<CpuImpl, Net, StorageImpl, Context>(
-    process: &mut Process<LinuxResources<Net>>,
+async fn handle_bus_fault<CpuImpl, Net, StorageImpl, VsockImpl, Context>(
+    process: &mut Process<LinuxResources<Net, VsockImpl>>,
     context: &mut Context,
-    shared: &LinuxShared<CpuImpl, Net, StorageImpl, Context::Space>,
+    shared: &LinuxShared<CpuImpl, Net, StorageImpl, VsockImpl, Context::Space>,
     instance_id: crate::InstanceId,
     address: VirtAddr,
 ) -> bool
@@ -6194,6 +6273,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
     Context: UserContext,
 {
     let mut memory = shared.linux_memory(Some(
@@ -6234,14 +6314,21 @@ where
 /// uncommitted `MAP_SHARED` or file-backed VMA page, delivering `SIGBUS` when
 /// the page lies beyond the backing file's end. Returns `true` when the thread
 /// group terminated.
-async fn handle_backing_fault<CpuImpl, Net, StorageImpl>(
-    process: &mut Process<LinuxResources<Net>>,
+async fn handle_backing_fault<CpuImpl, Net, StorageImpl, VsockImpl>(
+    process: &mut Process<LinuxResources<Net, VsockImpl>>,
     context: &mut <CpuImpl::Native as NativeExecution>::Context,
-    shared: &LinuxShared<CpuImpl, Net, StorageImpl, <CpuImpl::Native as NativeExecution>::Space>,
+    shared: &LinuxShared<
+        CpuImpl,
+        Net,
+        StorageImpl,
+        VsockImpl,
+        <CpuImpl::Native as NativeExecution>::Space,
+    >,
     platform: &LinuxThreadPlatform<
         CpuImpl,
         Net,
         StorageImpl,
+        VsockImpl,
         <CpuImpl::Native as NativeExecution>::Space,
     >,
     instance_id: crate::InstanceId,
@@ -6252,6 +6339,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let page_va = address.page_floor();
     match process.lookup_vma(address.raw() as u64) {
@@ -6391,26 +6479,36 @@ where
 }
 
 #[inline(never)]
-fn handle_backing_fault_boxed<'a, CpuImpl, Net, StorageImpl>(
-    process: &'a mut Process<LinuxResources<Net>>,
+fn handle_backing_fault_boxed<'a, CpuImpl, Net, StorageImpl, VsockImpl>(
+    process: &'a mut Process<LinuxResources<Net, VsockImpl>>,
     context: &'a mut <CpuImpl::Native as NativeExecution>::Context,
-    shared: &'a LinuxShared<CpuImpl, Net, StorageImpl, <CpuImpl::Native as NativeExecution>::Space>,
+    shared: &'a LinuxShared<
+        CpuImpl,
+        Net,
+        StorageImpl,
+        VsockImpl,
+        <CpuImpl::Native as NativeExecution>::Space,
+    >,
     platform: &'a LinuxThreadPlatform<
         CpuImpl,
         Net,
         StorageImpl,
+        VsockImpl,
         <CpuImpl::Native as NativeExecution>::Space,
     >,
     instance_id: crate::InstanceId,
     fault: UserFault,
     address: VirtAddr,
 ) -> core::pin::Pin<
-    Box<impl core::future::Future<Output = bool> + Send + use<'a, CpuImpl, Net, StorageImpl>>,
+    Box<
+        impl core::future::Future<Output = bool> + Send + use<'a, CpuImpl, Net, StorageImpl, VsockImpl>,
+    >,
 >
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     Box::pin(handle_backing_fault(
         process,
@@ -6424,68 +6522,73 @@ where
 }
 
 #[inline(never)]
-fn flush_shared_mappings_boxed<'a, CpuImpl, Net, StorageImpl>(
-    process: &'a Process<LinuxResources<Net>>,
+fn flush_shared_mappings_boxed<'a, CpuImpl, Net, StorageImpl, VsockImpl>(
+    process: &'a Process<LinuxResources<Net, VsockImpl>>,
     memory: &'a LinuxMemory<'a, <CpuImpl::Native as NativeExecution>::Space>,
     platform: &'a mut LinuxThreadPlatform<
         CpuImpl,
         Net,
         StorageImpl,
+        VsockImpl,
         <CpuImpl::Native as NativeExecution>::Space,
     >,
-) -> core::pin::Pin<Box<impl core::future::Future<Output = ()> + use<'a, CpuImpl, Net, StorageImpl>>>
+) -> core::pin::Pin<
+    Box<impl core::future::Future<Output = ()> + use<'a, CpuImpl, Net, StorageImpl, VsockImpl>>,
+>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     Box::pin(process.flush_shared_mappings(memory, platform))
 }
 
 #[inline(never)]
-fn drive_linux_thread_boxed<CpuImpl, Net, StorageImpl>(
+fn drive_linux_thread_boxed<CpuImpl, Net, StorageImpl, VsockImpl>(
     context: <CpuImpl::Native as NativeExecution>::Context,
-    process: Process<LinuxResources<Net>>,
+    process: Process<LinuxResources<Net, VsockImpl>>,
     platform: LinuxThreadPlatform<
         CpuImpl,
         Net,
         StorageImpl,
+        VsockImpl,
         <CpuImpl::Native as NativeExecution>::Space,
     >,
 ) -> core::pin::Pin<
     Box<
-        impl core::future::Future<Output = ThreadRunEnd<CpuImpl, Net, StorageImpl>>
+        impl core::future::Future<Output = ThreadRunEnd<CpuImpl, Net, StorageImpl, VsockImpl>>
         + Send
-        + use<CpuImpl, Net, StorageImpl>,
+        + use<CpuImpl, Net, StorageImpl, VsockImpl>,
     >,
 >
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     Box::pin(drive_linux_thread(context, process, platform))
 }
 
 #[inline(never)]
-fn drive_linux_process_lifecycle_boxed<CpuImpl, Net, StorageImpl>(
+fn drive_linux_process_lifecycle_boxed<CpuImpl, Net, StorageImpl, VsockImpl>(
     context: <CpuImpl::Native as NativeExecution>::Context,
-    process: Process<LinuxResources<Net>>,
-    shared: Arc<
-        LinuxShared<CpuImpl, Net, StorageImpl, <CpuImpl::Native as NativeExecution>::Space>,
-    >,
+    process: Process<LinuxResources<Net, VsockImpl>>,
+    shared: NativeLinuxShared<CpuImpl, Net, StorageImpl, VsockImpl>,
     root_guard: Option<crate::ContainerProcessGuard>,
     timeline: phases::Timeline,
 ) -> core::pin::Pin<
     Box<
         impl core::future::Future<Output = Result<ChildExit, ProgramExecError>>
-        + use<CpuImpl, Net, StorageImpl>,
+        + use<CpuImpl, Net, StorageImpl, VsockImpl>,
     >,
 >
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     Box::pin(drive_linux_process_lifecycle(
         context, process, shared, root_guard, timeline,
@@ -6496,20 +6599,22 @@ where
 /// thread exits (`exit`), condemns the group (`exit_group`, unhandled fault,
 /// OOM), commits an `execve`/`execveat` replacement, or observes condemnation
 /// from a sibling, signal or kill.
-async fn drive_linux_thread<CpuImpl, Net, StorageImpl>(
+async fn drive_linux_thread<CpuImpl, Net, StorageImpl, VsockImpl>(
     mut context: <CpuImpl::Native as NativeExecution>::Context,
-    mut process: Process<LinuxResources<Net>>,
+    mut process: Process<LinuxResources<Net, VsockImpl>>,
     mut platform: LinuxThreadPlatform<
         CpuImpl,
         Net,
         StorageImpl,
+        VsockImpl,
         <CpuImpl::Native as NativeExecution>::Space,
     >,
-) -> ThreadRunEnd<CpuImpl, Net, StorageImpl>
+) -> ThreadRunEnd<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let shared = platform.shared.clone();
     let observer = process.observer();
@@ -6883,16 +6988,17 @@ where
 /// Drives a process's `ITIMER_REAL` (`alarm` / `setitimer`) asynchronously
 /// until every thread of the process has exited, without holding any spin lock
 /// across `.await`.
-async fn drive_real_timer<CpuImpl, Net, StorageImpl>(
+async fn drive_real_timer<CpuImpl, Net, StorageImpl, VsockImpl>(
     cpu: CpuImpl,
     timer: crate::Timer<CpuImpl>,
-    runtime_state: HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    runtime_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     proc_signals: Arc<ProcessSignals>,
     observer: syscall::ProcessObserver,
 ) where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     loop {
         let mut group_wait = observer.waiter();
@@ -7170,12 +7276,10 @@ fn map_linux_image<Native: NativeExecution>(
 /// Drives a Linux process (either a root launch or a forked child) across its
 /// initial image and any subsequent `execve`/`execveat` replacements — whether
 /// Linux ELF or Wasm/WASIX — until the process terminates.
-async fn drive_linux_process_lifecycle<CpuImpl, Net, StorageImpl>(
+async fn drive_linux_process_lifecycle<CpuImpl, Net, StorageImpl, VsockImpl>(
     mut context: <CpuImpl::Native as NativeExecution>::Context,
-    mut process: Process<LinuxResources<Net>>,
-    mut shared: Arc<
-        LinuxShared<CpuImpl, Net, StorageImpl, <CpuImpl::Native as NativeExecution>::Space>,
-    >,
+    mut process: Process<LinuxResources<Net, VsockImpl>>,
+    mut shared: NativeLinuxShared<CpuImpl, Net, StorageImpl, VsockImpl>,
     root_guard: Option<crate::ContainerProcessGuard>,
     timeline: phases::Timeline,
 ) -> Result<ChildExit, ProgramExecError>
@@ -7183,6 +7287,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let _root_guard = root_guard;
     let _proc_guard = ProcProcessGuard {
@@ -7223,7 +7328,7 @@ where
             proc_signals.clone(),
             observer.clone(),
         );
-        let mut main_exec: Option<ExecHandoff<CpuImpl, Net, StorageImpl>> = None;
+        let mut main_exec: Option<ExecHandoff<CpuImpl, Net, StorageImpl, VsockImpl>> = None;
         let main_and_siblings = async {
             match drive_linux_thread_boxed(context, process, main_platform).await {
                 ThreadRunEnd::Exec(prepared, exec_proc) => {
@@ -7478,21 +7583,22 @@ where
     }
 }
 
-struct WasmExecHandoff<CpuImpl, Net, StorageImpl>
+struct WasmExecHandoff<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
+    exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
     argv: ProgramArgv,
     env: Vec<(String, String)>,
     authority: crate::ProcessAuthority,
-    descriptors: Preview1DescriptorTable<Net>,
+    descriptors: Preview1DescriptorTable<Net, VsockImpl>,
     signal_dispositions: Vec<WasixSignalDisposition>,
     spawner: crate::InstanceSpawner<CpuImpl>,
-    executable: ProgramExecutable<CpuImpl, Net, StorageImpl>,
-    wasm_runtime: LinuxWasmRuntime<CpuImpl, Net, StorageImpl>,
+    executable: ProgramExecutable<CpuImpl, Net, StorageImpl, VsockImpl>,
+    wasm_runtime: LinuxWasmRuntime<CpuImpl, Net, StorageImpl, VsockImpl>,
     launched_instance: crate::RegisteredInstance,
     output_mode: OutputMode,
     timeline: phases::Timeline,
@@ -7501,18 +7607,19 @@ where
 }
 
 #[inline(never)]
-fn exec_wasm_handoff_boxed<CpuImpl, Net, StorageImpl>(
-    handoff: WasmExecHandoff<CpuImpl, Net, StorageImpl>,
+fn exec_wasm_handoff_boxed<CpuImpl, Net, StorageImpl, VsockImpl>(
+    handoff: WasmExecHandoff<CpuImpl, Net, StorageImpl, VsockImpl>,
 ) -> core::pin::Pin<
     Box<
         impl core::future::Future<Output = Result<ChildExit, ProgramExecError>>
-        + use<CpuImpl, Net, StorageImpl>,
+        + use<CpuImpl, Net, StorageImpl, VsockImpl>,
     >,
 >
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     Box::pin(async move {
         let WasmExecHandoff {
@@ -7635,15 +7742,15 @@ where
 /// forked children, and `execve`/`execveat` replacements (Linux ELF or Wasm),
 /// and returns once the process has exited and released its resources.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn run_linux_process<CpuImpl, Net, StorageImpl>(
-    exec_runtime: LinuxExecRuntime<CpuImpl, Net, StorageImpl>,
+pub(super) async fn run_linux_process<CpuImpl, Net, StorageImpl, VsockImpl>(
+    exec_runtime: LinuxExecRuntime<CpuImpl, Net, StorageImpl, VsockImpl>,
     argv: ProgramArgv,
     env: Vec<(String, String)>,
     container: Arc<crate::LinuxContainer<StorageImpl>>,
     credentials: Option<syscall::Credentials>,
     cwd: Option<String>,
     inherited_sockets: crate::InheritedSockets,
-    descriptors: DescriptorOrigin<Net>,
+    descriptors: DescriptorOrigin<Net, VsockImpl>,
     signal_state: WasixSignalState,
     spawner: crate::InstanceSpawner<CpuImpl>,
     launched_instance: crate::RegisteredInstance,
@@ -7655,6 +7762,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let exec_context = exec_runtime.exec_context.clone();
     let instance_id = launched_instance.id();
@@ -7721,7 +7829,7 @@ where
     let pid = process_guard.pid();
     let mut table = match descriptors {
         DescriptorOrigin::Fresh => {
-            let mut table = syscall::standard_streams::<LinuxResources<Net>>();
+            let mut table = syscall::standard_streams::<LinuxResources<Net, VsockImpl>>();
             table.limit = exec_context
                 .runtime_state
                 .settings()
@@ -7756,7 +7864,7 @@ where
             .cwd()
             .map(|preopen| String::from(preopen.guest_name()))
     });
-    let process = Process::<LinuxResources<Net>>::with_descriptors(
+    let process = Process::<LinuxResources<Net, VsockImpl>>::with_descriptors(
         executable.abi,
         pid,
         mapped.program_break,

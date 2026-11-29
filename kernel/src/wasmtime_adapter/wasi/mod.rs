@@ -25,14 +25,15 @@ macro_rules! linked_interfaces {
         #[cfg(test)]
         pub(crate) const LINKED_INTERFACES: &[&str] = &[$($name),+];
 
-        pub(crate) fn add_to_linker<CpuImpl, Net, StorageImpl>(
-            $linker: &mut wasmtime::component::Linker<StoreData<CpuImpl, Net, StorageImpl>>,
+        pub(crate) fn add_to_linker<CpuImpl, Net, StorageImpl, VsockImpl>(
+            $linker: &mut wasmtime::component::Linker<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
             $imports: &WasiImportSet,
         ) -> Result<()>
         where
             CpuImpl: Cpu + Clone,
             Net: ComponentHostNetwork,
             StorageImpl: crate::Storage,
+            VsockImpl: crate::ComponentVsockService,
         {
             $(
                 if linked_interfaces!(@cond $imports, $name $(, $cond)?) {

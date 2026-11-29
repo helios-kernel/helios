@@ -33,17 +33,24 @@ use crate::wasmtime_adapter::bindings::gpu::bindings::helios::system::gpu as gpu
 use super::super::{StoreData, caller_memory, view_trap};
 
 /// Register `helios:system/gpu` in a linker.
-pub(in crate::wasmtime_adapter::component_host) fn add_gpu_to_linker<CpuImpl, Net, StorageImpl>(
-    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl>>,
+pub(in crate::wasmtime_adapter::component_host) fn add_gpu_to_linker<
+    CpuImpl,
+    Net,
+    StorageImpl,
+    VsockImpl,
+>(
+    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> wasmtime::Result<()>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    gpu_wit::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>(linker, |state| {
-        state
-    })
+    gpu_wit::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>(
+        linker,
+        |state| state,
+    )
 }
 
 /// One of a plugin's `gpu` handles, as its store records it.
@@ -135,11 +142,12 @@ fn to_context_name(name: &str) -> ContextName {
     label
 }
 
-impl<CpuImpl, Net, StorageImpl> StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn gpu_client(&self, session: SessionId) -> Result<GpuClient, Gpu3dServiceError> {
         self.device.gpu().client_of(session)
@@ -232,26 +240,28 @@ where
     }
 }
 
-fn memory_of<U, CpuImpl, Net, StorageImpl>(
-    access: &mut Access<'_, U, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>,
+fn memory_of<U, CpuImpl, Net, StorageImpl, VsockImpl>(
+    access: &mut Access<'_, U, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>,
 ) -> Result<GuestMemory, Gpu3dServiceError>
 where
     U: 'static,
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     Ok(caller_memory(&*access)?)
 }
 
-fn checked_memory<U, CpuImpl, Net, StorageImpl>(
-    access: &mut Access<'_, U, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>,
+fn checked_memory<U, CpuImpl, Net, StorageImpl, VsockImpl>(
+    access: &mut Access<'_, U, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>,
 ) -> GuestMemory
 where
     U: 'static,
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     memory_of(access).expect("a store whose memory took the span in the call's first step has one")
 }
@@ -289,11 +299,13 @@ fn image_layout(image: &GpuImage) -> gpu_wit::ImageLayout {
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> gpu_wit::HostImage for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> gpu_wit::HostImage
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn drop(&mut self, image: Resource<GpuImage>) -> wasmtime::Result<()> {
         self.table.delete(image)?;
@@ -301,11 +313,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> gpu_wit::Host for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> gpu_wit::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn describe_image(
         &mut self,
@@ -335,11 +349,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> gpu_wit::HostGpu for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> gpu_wit::HostGpu
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn drop(&mut self, handle: Resource<GpuHandle>) -> wasmtime::Result<()> {
         let handle = self.table.delete(handle)?;
@@ -350,11 +366,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> gpu_wit::HostContext for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> gpu_wit::HostContext
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn drop(&mut self, handle: Resource<ContextHandle>) -> wasmtime::Result<()> {
         self.table.delete(handle)?;
@@ -362,11 +380,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> gpu_wit::HostCommandBuffer for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> gpu_wit::HostCommandBuffer
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn drop(&mut self, handle: Resource<CommandBufferHandle>) -> wasmtime::Result<()> {
         let commands = self.table.delete(handle)?;
@@ -374,11 +394,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> gpu_wit::HostBlob for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> gpu_wit::HostBlob
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn image(
         &mut self,
@@ -420,8 +442,8 @@ where
     }
 }
 
-fn client_of<U, CpuImpl, Net, StorageImpl>(
-    mut access: Access<'_, U, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>,
+fn client_of<U, CpuImpl, Net, StorageImpl, VsockImpl>(
+    mut access: Access<'_, U, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     handle: &Resource<GpuHandle>,
 ) -> wasmtime::Result<Result<GpuClient, gpu_wit::Error>>
 where
@@ -429,14 +451,15 @@ where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let data = access.get();
     let session = data.table.get(handle)?.session;
     Ok(data.gpu_client(session).map_err(to_wit_error))
 }
 
-fn context_of<U, CpuImpl, Net, StorageImpl>(
-    mut access: Access<'_, U, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>,
+fn context_of<U, CpuImpl, Net, StorageImpl, VsockImpl>(
+    mut access: Access<'_, U, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     handle: &Resource<ContextHandle>,
 ) -> wasmtime::Result<Result<GpuContext, gpu_wit::Error>>
 where
@@ -444,6 +467,7 @@ where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let data = access.get();
     let context = data.table.get(handle)?.context.clone();
@@ -484,13 +508,14 @@ impl<T: 'static> StreamProducer<T> for FenceStreamProducer {
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, U> gpu_wit::HostGpuWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> gpu_wit::HostGpuWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     U: 'static,
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     async fn capsets(
         accessor: &Accessor<U, Self>,
@@ -643,13 +668,14 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, U> gpu_wit::HostContextWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> gpu_wit::HostContextWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     U: 'static,
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     async fn commands(
         accessor: &Accessor<U, Self>,
@@ -804,8 +830,8 @@ where
     }
 }
 
-async fn attach_or_detach<U, CpuImpl, Net, StorageImpl>(
-    accessor: &Accessor<U, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>,
+async fn attach_or_detach<U, CpuImpl, Net, StorageImpl, VsockImpl>(
+    accessor: &Accessor<U, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     handle: Resource<ContextHandle>,
     resource: Resource<BlobHandle>,
     attach: bool,
@@ -815,6 +841,7 @@ where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let context = match accessor.with(|access| context_of(access, &handle))? {
         Ok(context) => context,
@@ -831,13 +858,14 @@ where
     Ok(outcome.map_err(to_wit_error))
 }
 
-impl<CpuImpl, Net, StorageImpl, U> gpu_wit::HostBlobWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> gpu_wit::HostBlobWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     U: 'static,
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     async fn map_blob(
         accessor: &Accessor<U, Self>,

@@ -31,15 +31,24 @@ use crate::{BtrfsManagementError, BtrfsVolumeRequest, ComponentHostNetwork};
 use super::super::StoreData;
 
 /// Register `helios:system/btrfs` in a linker.
-pub(in crate::wasmtime_adapter::component_host) fn add_btrfs_to_linker<CpuImpl, Net, StorageImpl>(
-    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl>>,
+pub(in crate::wasmtime_adapter::component_host) fn add_btrfs_to_linker<
+    CpuImpl,
+    Net,
+    StorageImpl,
+    VsockImpl,
+>(
+    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> wasmtime::Result<()>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    wit::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>(linker, |state| state)
+    wit::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>(
+        linker,
+        |state| state,
+    )
 }
 
 fn wit_error(error: &BtrfsManagementError) -> wit::BtrfsError {
@@ -224,8 +233,8 @@ fn wit_quota_status(status: QuotaStatus) -> wit::QuotaStatus {
     }
 }
 
-fn extract_context<CpuImpl, Net, StorageImpl, U>(
-    accessor: &Accessor<U, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>,
+fn extract_context<CpuImpl, Net, StorageImpl, VsockImpl, U>(
+    accessor: &Accessor<U, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>,
 ) -> (
     crate::ProcessAuthority,
     crate::Namespace<StorageImpl>,
@@ -237,6 +246,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     accessor.with(|mut access| {
         let store = access.get();
@@ -249,21 +259,24 @@ where
     })
 }
 
-impl<CpuImpl, Net, StorageImpl> wit::Host for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> wit::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
 }
 
-impl<CpuImpl, Net, StorageImpl, U> wit::HostWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> wit::HostWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     U: 'static,
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     async fn create_subvolume(
         accessor: &Accessor<U, Self>,

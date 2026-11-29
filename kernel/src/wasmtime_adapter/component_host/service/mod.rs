@@ -149,8 +149,10 @@ const DEFAULT_WASIX_EXEC_SEARCH_PATHS: &[&str] = &["/usr/local/bin", "/bin", "/u
 type Preview1Iovs = SmallVec<[(u32, u32); 8]>;
 type CompilerThreadTasks = SmallVec<[crate::JoinHandle<SharedMemoryThreadReport>; 8]>;
 type CompilerThreadReports = SmallVec<[SharedMemoryThreadReport; 8]>;
-type CompilerPluginHandle<CpuImpl, Net, StorageImpl> =
-    Arc<CompilerPluginRuntime<CpuImpl, Net, StorageImpl>>;
+type HttpProviderHandle<CpuImpl, Net, StorageImpl, VsockImpl> =
+    Arc<HttpProviderRegistration<CpuImpl, Net, StorageImpl, VsockImpl>>;
+type CompilerPluginHandle<CpuImpl, Net, StorageImpl, VsockImpl> =
+    Arc<CompilerPluginRuntime<CpuImpl, Net, StorageImpl, VsockImpl>>;
 
 /// What one compile session takes from its requester: the registered compiler
 /// provider's metadata and artifact, the input, how to compile it, and where
@@ -241,13 +243,14 @@ fn kernel_processor_profile_stack(processor: u16) -> String {
 }
 
 #[derive(Clone)]
-pub struct UserProgramService<CpuImpl, Net, StorageImpl>
+pub struct UserProgramService<CpuImpl, Net, StorageImpl, VsockImpl = crate::NoVsock>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    inner: Arc<UserProgramServiceInner<CpuImpl, Net, StorageImpl>>,
+    inner: Arc<UserProgramServiceInner<CpuImpl, Net, StorageImpl, VsockImpl>>,
 }
 
 /// The program a launch runs and the credentials it runs under.
@@ -261,7 +264,11 @@ pub(super) struct LinuxContainerLaunch<StorageImpl: crate::Storage> {
     pub(super) credentials: Option<helios_linux::syscall::Credentials>,
 }
 
-pub(super) struct ProgramLaunch<Net: ComponentHostNetwork, StorageImpl: crate::Storage> {
+pub(super) struct ProgramLaunch<
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService = crate::NoVsock,
+> {
     argv: ProgramArgv,
     env: LaunchEnvironment,
     authority: ProcessAuthority,
@@ -284,7 +291,7 @@ pub(super) struct ProgramLaunch<Net: ComponentHostNetwork, StorageImpl: crate::S
     filesystem: Option<Namespace<StorageImpl>>,
     /// Where the process's preview1 descriptors come from. Only core
     /// modules have a descriptor table; a component ignores one.
-    descriptors: DescriptorOrigin<Net>,
+    descriptors: DescriptorOrigin<Net, VsockImpl>,
     signal_dispositions: Vec<WasixSignalDisposition>,
     /// Explicit Linux container for launches started through a container
     /// handle. Direct Linux ELF launches wrap themselves in an ephemeral
@@ -299,7 +306,12 @@ pub(super) struct ProgramLaunch<Net: ComponentHostNetwork, StorageImpl: crate::S
     timeline: phases::Timeline,
 }
 
-impl<Net: ComponentHostNetwork, StorageImpl: crate::Storage> ProgramLaunch<Net, StorageImpl> {
+impl<
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
+> ProgramLaunch<Net, StorageImpl, VsockImpl>
+{
     /// A launch that inherits nothing: no descriptors, no signal
     /// dispositions. `env` is the caller's environment; the kernel owns
     /// `HELIOS_PROCESS_ID` and replaces any entry for it (see
@@ -412,27 +424,29 @@ pub(super) struct ChildStdio {
 }
 
 #[derive(Clone)]
-pub(crate) struct ProgramExecContext<CpuImpl, Net, StorageImpl>
+pub(crate) struct ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     cpu: CpuImpl,
     timer: crate::Timer<CpuImpl>,
     spawner: crate::Spawner<CpuImpl>,
-    runtime_state: HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    runtime_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     instance_registry: crate::InstanceRegistry,
     parent_instance_id: Option<crate::InstanceId>,
     read_serial: crate::SerialReader,
     write_serial: crate::DebugSerialWriter,
 }
 
-impl<CpuImpl, Net, StorageImpl> ProgramExecContext<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     pub(crate) fn spawner(&self) -> crate::Spawner<CpuImpl> {
         self.spawner.clone()
@@ -451,22 +465,24 @@ where
     }
 }
 
-struct UserProgramServiceInner<CpuImpl, Net, StorageImpl>
+struct UserProgramServiceInner<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     runtime: crate::wasmtime_adapter::WasmtimeComponentRuntime<CpuImpl>,
     engine: crate::wasmtime_adapter::WasmtimeEngine,
-    preview1_core_linker: CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+    preview1_core_linker: CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     shared_memory_pool: Arc<Mutex<SharedMemoryPool>>,
-    component_cache: Mutex<ComponentCache<ProgramComponent<CpuImpl, Net, StorageImpl>>>,
+    component_cache: Mutex<ComponentCache<ProgramComponent<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     core_module_cache: Mutex<ComponentCache<WasmtimeCompiledCoreModule>>,
     // Release AArch64/HVF quickjs-loop evidence: caching the Preview1 core
     // InstancePre moved the median from 53 ms to 50-51 ms. Cache only modules
     // whose imports are independent of per-process shared-memory binding.
-    core_module_instance_pre_cache: CoreModuleInstancePreCache<CpuImpl, Net, StorageImpl>,
+    core_module_instance_pre_cache:
+        CoreModuleInstancePreCache<CpuImpl, Net, StorageImpl, VsockImpl>,
     /// Monotonic generation counter for root-supervisor provider registrations.
     next_provider_generation: core::sync::atomic::AtomicU64,
     /// Serialises concurrent `install_surface_provider` calls across async
@@ -476,7 +492,7 @@ where
     /// Active singleton `surface` (compositor) provider installed by the root supervisor.
     surface_provider: Arc<Mutex<Option<SurfaceProviderRegistration>>>,
     /// Active per-processor `wasi:http/client` provider installed by the root supervisor.
-    http_provider: Mutex<Option<Arc<HttpProviderRegistration<CpuImpl, Net, StorageImpl>>>>,
+    http_provider: Mutex<Option<HttpProviderHandle<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     /// Active AOT `compiler` provider installed by the root supervisor.
     compiler_registration: Arc<Mutex<Option<CompilerProviderRegistration>>>,
     /// The key the compiler plugin's output is signed with, and the only
@@ -489,7 +505,7 @@ where
     /// `wasmtime::Module`, `InstancePre`, and 512 MiB `SharedMemory` are
     /// allocated on first compile and reused for subsequent calls of the
     /// same provider generation.
-    compiler_plugin: Mutex<Option<Arc<CompilerPluginRuntime<CpuImpl, Net, StorageImpl>>>>,
+    compiler_plugin: Mutex<Option<CompilerPluginHandle<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     /// Serialises compile calls. The cached `SharedMemory` is the
     /// plugin's only scratch surface; concurrent calls would race on
     /// the bump allocator and corrupt each other's request/response
@@ -520,13 +536,14 @@ where
 /// A program component as the cache holds it: the pre-linked instance
 /// template and the entry that names its code to the instruction sampler
 /// while it lives.
-struct ProgramComponent<CpuImpl, Net, StorageImpl>
+struct ProgramComponent<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    instance_pre: PreparedComponent<CpuImpl, Net, StorageImpl>,
+    instance_pre: PreparedComponent<CpuImpl, Net, StorageImpl, VsockImpl>,
     _code: CodeRegistration,
 }
 
@@ -578,14 +595,15 @@ pub(super) fn merge_default_image_env(
 
 /// Converts transferred [`crate::InheritedSockets`] into shared UNIX socket
 /// objects installed at `fd = 3, 4, ...` for Linux and WASIX processes.
-pub(super) fn inherited_sockets_to_unix_sockets<CpuImpl, Net, StorageImpl>(
-    runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl>,
+pub(super) fn inherited_sockets_to_unix_sockets<CpuImpl, Net, StorageImpl, VsockImpl>(
+    runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     sockets: crate::InheritedSockets,
-) -> Result<Vec<UnixSocket<Net>>, ProgramExecError>
+) -> Result<Vec<UnixSocket<Net, VsockImpl>>, ProgramExecError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let items = sockets.take_all();
     if items.is_empty() {
@@ -602,21 +620,27 @@ where
                 crate::NetworkIpAddress::Ipv4(_) => SocketFamily::Ipv4,
                 crate::NetworkIpAddress::Ipv6(_) => SocketFamily::Ipv6,
             };
-            let options = unix_socket_options::<Net>();
+            let options = unix_socket_options::<Net, VsockImpl>();
             let listener = OwnedTcpListener::new(
                 crate::UnixNetwork::with_vsock(Some(service), runtime_state.vsock_service()),
                 <Net::TcpListener as crate::NetworkHandle>::from_raw(raw),
             );
-            let sock = UnixSocket::<Net>::from_tcp(UnixTcpSocket::<Net>::Listening {
-                family,
-                listener,
-                local_address,
-                local_port,
-                options,
-            });
+            let sock = UnixSocket::<Net, VsockImpl>::from_tcp(
+                UnixTcpSocket::<Net, VsockImpl>::Listening {
+                    family,
+                    listener,
+                    local_address,
+                    local_port,
+                    options,
+                },
+            );
             let _ = sock.set_size(SocketSize::Ttl, u64::from(hop_limit));
             result.push(sock);
-        } else if let Some((vsock_service, listener_id)) = item.take_vsock() {
+        } else if let Some(listener_id) = item.take_vsock() {
+            let vsock_service = runtime_state.vsock_service().ok_or(ProgramExecError {
+                kind: ProgramExecErrorKind::Unavailable,
+                detail: ProgramExecErrorDetail::HostOperationFailed,
+            })?;
             let local_cid = vsock_service.guest_cid() as u32;
             let local_port =
                 vsock_service
@@ -632,11 +656,11 @@ where
                 ),
                 listener_id.as_u64(),
             );
-            let sock = UnixSocket::<Net>::from_vsock(VsockSocket::Listening {
+            let sock = UnixSocket::<Net, VsockImpl>::from_vsock(VsockSocket::Listening {
                 listener: owned,
                 local_cid,
                 local_port,
-                options: unix_socket_options::<Net>(),
+                options: unix_socket_options::<Net, VsockImpl>(),
             });
             result.push(sock);
         } else {
@@ -1036,10 +1060,10 @@ impl Drop for ChildHandle {
 /// the bound, it is condemned and interrupted immediately, the pipe readers are
 /// dropped so the child observes closed streams, the child is reaped, and the
 /// caller receives [`ProgramExecErrorDetail::OutputLimitExceeded`].
-async fn drain_child_output_bounded<CpuImpl, Net, StorageImpl>(
+async fn drain_child_output_bounded<CpuImpl, Net, StorageImpl, VsockImpl>(
     mut child: ChildHandle,
     max_output_bytes: usize,
-    runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     instance_registry: &crate::InstanceRegistry,
     cpu: &CpuImpl,
 ) -> Result<(ExecResult, Option<MemoryFs>), ProgramExecError>
@@ -1047,6 +1071,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let child_id = child.instance_id;
     let stdout_reader = child.take_stdout();
@@ -1146,17 +1171,25 @@ pub struct ChildExit {
     filesystem: Option<MemoryFs>,
 }
 
-pub fn install_program_service<CpuImpl, Net, StorageImpl, WatchdogImpl, MeasuredBootImpl>(
+pub fn install_program_service<
+    CpuImpl,
+    Net,
+    StorageImpl,
+    VsockImpl,
+    WatchdogImpl,
+    MeasuredBootImpl,
+>(
     kernel: &crate::Kernel<CpuImpl, WatchdogImpl, MeasuredBootImpl>,
     cpu: &CpuImpl,
-    debug_state: &HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    debug_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     read_serial: crate::SerialReader,
     write_serial: crate::DebugSerialWriter,
-) -> UserProgramService<CpuImpl, Net, StorageImpl>
+) -> UserProgramService<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
     WatchdogImpl: Watchdog + Clone,
     MeasuredBootImpl: MeasuredBoot,
 {
@@ -1167,19 +1200,21 @@ pub fn install_component_host_program_service<
     CpuImpl,
     Net,
     StorageImpl,
+    VsockImpl,
     WatchdogImpl,
     MeasuredBootImpl,
 >(
     kernel: &crate::Kernel<CpuImpl, WatchdogImpl, MeasuredBootImpl>,
     cpu: &CpuImpl,
-    debug_state: &HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    debug_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     read_serial: crate::SerialReader,
     write_serial: crate::DebugSerialWriter,
-) -> Option<UserProgramService<CpuImpl, Net, StorageImpl>>
+) -> Option<UserProgramService<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
     WatchdogImpl: Watchdog + Clone,
     MeasuredBootImpl: MeasuredBoot,
 {
@@ -1197,17 +1232,25 @@ where
     ))
 }
 
-fn install_program_service_inner<CpuImpl, Net, StorageImpl, WatchdogImpl, MeasuredBootImpl>(
+fn install_program_service_inner<
+    CpuImpl,
+    Net,
+    StorageImpl,
+    VsockImpl,
+    WatchdogImpl,
+    MeasuredBootImpl,
+>(
     kernel: &crate::Kernel<CpuImpl, WatchdogImpl, MeasuredBootImpl>,
     cpu: &CpuImpl,
-    debug_state: &HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    debug_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     read_serial: crate::SerialReader,
     write_serial: crate::DebugSerialWriter,
-) -> UserProgramService<CpuImpl, Net, StorageImpl>
+) -> UserProgramService<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
     WatchdogImpl: Watchdog + Clone,
     MeasuredBootImpl: MeasuredBoot,
 {
@@ -1254,7 +1297,7 @@ where
     let shared_memory_pool_budget =
         user_heap_stats().available_bytes() / SHARED_MEMORY_POOL_FRACTION;
     let runtime = crate::wasmtime_adapter::WasmtimeComponentRuntime::new(cpu.clone());
-    let engine = <crate::wasmtime_adapter::WasmtimeComponentRuntime<CpuImpl> as crate::ComponentRuntimeFactory<CpuImpl, HostRuntimeState<CpuImpl, Net, StorageImpl>, StorageImpl>>::create_engine(&runtime)
+    let engine = <crate::wasmtime_adapter::WasmtimeComponentRuntime<CpuImpl> as crate::ComponentRuntimeFactory<CpuImpl, HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>, StorageImpl>>::create_engine(&runtime)
         .unwrap_or_else(|error| panic!("failed to create launched-program engine: {error:#}"));
     let preview1_core_linker = preview1_program_linker(engine.raw())
         .unwrap_or_else(|error| panic!("failed to create preview1 program linker: {error:#}"));
@@ -1304,14 +1347,22 @@ where
 /// the rings are drained every [`crate::SAMPLE_DRAIN_INTERVAL_MILLIS`]
 /// rather than once when the profile is read. Between profiles the task
 /// parks on the sampler's start signal and costs nothing.
-fn spawn_instruction_sample_drain<CpuImpl, Net, StorageImpl, WatchdogImpl, MeasuredBootImpl>(
+fn spawn_instruction_sample_drain<
+    CpuImpl,
+    Net,
+    StorageImpl,
+    VsockImpl,
+    WatchdogImpl,
+    MeasuredBootImpl,
+>(
     kernel: &crate::Kernel<CpuImpl, WatchdogImpl, MeasuredBootImpl>,
-    service: &UserProgramService<CpuImpl, Net, StorageImpl>,
-    debug_state: &HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    service: &UserProgramService<CpuImpl, Net, StorageImpl, VsockImpl>,
+    debug_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
 ) where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
     WatchdogImpl: Watchdog + Clone,
     MeasuredBootImpl: MeasuredBoot,
 {
@@ -1337,11 +1388,18 @@ fn spawn_instruction_sample_drain<CpuImpl, Net, StorageImpl, WatchdogImpl, Measu
 /// Bare-metal and hosted boots invoke [`run_root_component_forever`]; hosted
 /// integration tests call this entry directly to observe the root component's
 /// full bring-up and exit without shutting down the test process.
-pub fn run_root_component_once<CpuImpl, Net, StorageImpl, WatchdogImpl, MeasuredBootImpl>(
+pub fn run_root_component_once<
+    CpuImpl,
+    Net,
+    StorageImpl,
+    VsockImpl,
+    WatchdogImpl,
+    MeasuredBootImpl,
+>(
     init: crate::EmbeddedInit,
     cpu: CpuImpl,
     kernel: &crate::Kernel<CpuImpl, WatchdogImpl, MeasuredBootImpl>,
-    debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     read_serial: crate::SerialReader,
     write_serial: crate::DebugSerialWriter,
 ) -> Result<(), RootComponentError>
@@ -1349,6 +1407,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
     WatchdogImpl: Watchdog + Clone,
     MeasuredBootImpl: MeasuredBoot,
 {
@@ -1379,11 +1438,18 @@ where
     result
 }
 
-pub fn run_root_component_forever<CpuImpl, Net, StorageImpl, WatchdogImpl, MeasuredBootImpl>(
+pub fn run_root_component_forever<
+    CpuImpl,
+    Net,
+    StorageImpl,
+    VsockImpl,
+    WatchdogImpl,
+    MeasuredBootImpl,
+>(
     init: crate::EmbeddedInit,
     cpu: CpuImpl,
     kernel: &crate::Kernel<CpuImpl, WatchdogImpl, MeasuredBootImpl>,
-    debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     read_serial: crate::SerialReader,
     write_serial: crate::DebugSerialWriter,
 ) -> !
@@ -1391,6 +1457,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
     WatchdogImpl: Watchdog + Clone,
     MeasuredBootImpl: MeasuredBoot,
 {
@@ -1424,28 +1491,31 @@ where
     cpu.shutdown()
 }
 
-struct ProfiledSystemComponentFuture<CpuImpl, Net, StorageImpl, Fut>
+struct ProfiledSystemComponentFuture<CpuImpl, Net, StorageImpl, VsockImpl, Fut>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     inner: Fut,
     cpu: CpuImpl,
-    debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     stack: String,
 }
 
-impl<CpuImpl, Net, StorageImpl, Fut> ProfiledSystemComponentFuture<CpuImpl, Net, StorageImpl, Fut>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, Fut>
+    ProfiledSystemComponentFuture<CpuImpl, Net, StorageImpl, VsockImpl, Fut>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn new(
         inner: Fut,
         cpu: CpuImpl,
-        debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl>,
+        debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
         stack: String,
     ) -> Self {
         Self {
@@ -1457,12 +1527,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, Fut> Future
-    for ProfiledSystemComponentFuture<CpuImpl, Net, StorageImpl, Fut>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, Fut> Future
+    for ProfiledSystemComponentFuture<CpuImpl, Net, StorageImpl, VsockImpl, Fut>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
     Fut: Future,
 {
     type Output = Fut::Output;
@@ -1484,15 +1555,23 @@ where
     }
 }
 
-pub fn run_program_workers_forever<CpuImpl, Net, StorageImpl, WatchdogImpl, MeasuredBootImpl>(
+pub fn run_program_workers_forever<
+    CpuImpl,
+    Net,
+    StorageImpl,
+    VsockImpl,
+    WatchdogImpl,
+    MeasuredBootImpl,
+>(
     cpu: CpuImpl,
     kernel: crate::Kernel<CpuImpl, WatchdogImpl, MeasuredBootImpl>,
-    debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
 ) -> !
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
     WatchdogImpl: Watchdog + Clone,
     MeasuredBootImpl: MeasuredBoot,
 {
@@ -1509,12 +1588,13 @@ pub fn run_component_host_processor_forever<
     CpuImpl,
     Net,
     StorageImpl,
+    VsockImpl,
     WatchdogImpl,
     MeasuredBootImpl,
 >(
     cpu: CpuImpl,
     kernel: crate::Kernel<CpuImpl, WatchdogImpl, MeasuredBootImpl>,
-    debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     read_serial: crate::SerialReader,
     write_serial: crate::DebugSerialWriter,
 ) -> !
@@ -1522,6 +1602,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
     WatchdogImpl: Watchdog + Clone,
     MeasuredBootImpl: MeasuredBoot,
 {
@@ -1604,16 +1685,25 @@ fn report_fiber_stack_commits<CpuImpl: Cpu>(cpu: &CpuImpl) {
     );
 }
 
-fn run_kernel_processor_forever<CpuImpl, Net, StorageImpl, WatchdogImpl, MeasuredBootImpl, Steps>(
+fn run_kernel_processor_forever<
+    CpuImpl,
+    Net,
+    StorageImpl,
+    VsockImpl,
+    WatchdogImpl,
+    MeasuredBootImpl,
+    Steps,
+>(
     cpu: CpuImpl,
     kernel: crate::Kernel<CpuImpl, WatchdogImpl, MeasuredBootImpl>,
-    debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     steps: &Steps,
 ) -> !
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
     WatchdogImpl: Watchdog + Clone,
     MeasuredBootImpl: MeasuredBoot,
     Steps: crate::exec::ProcessorStep,
@@ -1645,9 +1735,9 @@ where
     }
 }
 
-fn record_executor_metrics<CpuImpl, Net, StorageImpl>(
+fn record_executor_metrics<CpuImpl, Net, StorageImpl, VsockImpl>(
     cpu: &CpuImpl,
-    debug_state: &HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    debug_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     stack: &str,
     started: u64,
     counters: helios_hal::cpu::HardwarePerfCounters,
@@ -1656,6 +1746,7 @@ fn record_executor_metrics<CpuImpl, Net, StorageImpl>(
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let progress = stats.progress_count();
     let ended = cpu.now().ticks();
@@ -1704,13 +1795,14 @@ fn record_executor_metrics<CpuImpl, Net, StorageImpl>(
 /// `kernel;executor;idle-poll`, the parked span under
 /// `kernel;executor;idle-parked`, and a hit/miss event so a profile
 /// can weigh IPI-and-halt-exit wakes against polled ones.
-fn record_executor_idle_metrics<CpuImpl, Net, StorageImpl>(
-    debug_state: &HostRuntimeState<CpuImpl, Net, StorageImpl>,
+fn record_executor_idle_metrics<CpuImpl, Net, StorageImpl, VsockImpl>(
+    debug_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     outcome: crate::IdleOutcome,
 ) where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let (polled_ticks, parked_ticks) = match outcome {
         crate::IdleOutcome::Polled { polled_ticks } => {
@@ -1739,14 +1831,15 @@ fn record_executor_idle_metrics<CpuImpl, Net, StorageImpl>(
     }
 }
 
-fn record_executor_event_metric<CpuImpl, Net, StorageImpl>(
-    runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl>,
+fn record_executor_event_metric<CpuImpl, Net, StorageImpl, VsockImpl>(
+    runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     name: &'static str,
     events: usize,
 ) where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if events == 0 {
         return;
@@ -1768,8 +1861,8 @@ fn usize_to_u64(value: usize, label: &'static str) -> u64 {
     u64::try_from(value).unwrap_or_else(|_| panic!("{label} does not fit into u64"))
 }
 
-fn record_program_kernel_profile<CpuImpl, Net, StorageImpl>(
-    runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl>,
+fn record_program_kernel_profile<CpuImpl, Net, StorageImpl, VsockImpl>(
+    runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     cpu: &CpuImpl,
     phase: &'static str,
     started_ticks: u64,
@@ -1777,6 +1870,7 @@ fn record_program_kernel_profile<CpuImpl, Net, StorageImpl>(
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if runtime_state.profiling_enabled() {
         runtime_state.record_profile_stack_parts(
@@ -1788,8 +1882,8 @@ fn record_program_kernel_profile<CpuImpl, Net, StorageImpl>(
     }
 }
 
-fn record_named_program_kernel_profile<CpuImpl, Net, StorageImpl>(
-    runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl>,
+fn record_named_program_kernel_profile<CpuImpl, Net, StorageImpl, VsockImpl>(
+    runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     cpu: &CpuImpl,
     phase: &'static str,
     name: &str,
@@ -1798,6 +1892,7 @@ fn record_named_program_kernel_profile<CpuImpl, Net, StorageImpl>(
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if runtime_state.profiling_enabled() {
         let mut stack = String::with_capacity("kernel;program;;".len() + phase.len() + name.len());
@@ -1813,27 +1908,29 @@ fn record_named_program_kernel_profile<CpuImpl, Net, StorageImpl>(
     }
 }
 
-struct ProgramKernelProfile<CpuImpl, Net, StorageImpl>
+struct ProgramKernelProfile<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    runtime_state: HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    runtime_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     cpu: CpuImpl,
     started_ticks: u64,
     counters: helios_hal::cpu::HardwarePerfCounters,
     started_heap: crate::HeapStats,
 }
 
-fn start_program_kernel_profile<CpuImpl, Net, StorageImpl>(
-    runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl>,
+fn start_program_kernel_profile<CpuImpl, Net, StorageImpl, VsockImpl>(
+    runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     cpu: &CpuImpl,
-) -> Option<ProgramKernelProfile<CpuImpl, Net, StorageImpl>>
+) -> Option<ProgramKernelProfile<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     runtime_state
         .profiling_enabled()
@@ -1846,13 +1943,14 @@ where
         })
 }
 
-fn record_program_kernel_profile_sample<CpuImpl, Net, StorageImpl>(
-    profile: Option<ProgramKernelProfile<CpuImpl, Net, StorageImpl>>,
+fn record_program_kernel_profile_sample<CpuImpl, Net, StorageImpl, VsockImpl>(
+    profile: Option<ProgramKernelProfile<CpuImpl, Net, StorageImpl, VsockImpl>>,
     phase: &'static str,
 ) where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if let Some(profile) = profile {
         let ended_ticks = profile.cpu.now().ticks();
@@ -1914,8 +2012,8 @@ fn record_program_kernel_profile_sample<CpuImpl, Net, StorageImpl>(
     }
 }
 
-fn record_program_heap_delta<CpuImpl, Net, StorageImpl>(
-    runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl>,
+fn record_program_heap_delta<CpuImpl, Net, StorageImpl, VsockImpl>(
+    runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     phase: &'static str,
     kind: &'static str,
     events: u64,
@@ -1924,6 +2022,7 @@ fn record_program_heap_delta<CpuImpl, Net, StorageImpl>(
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if events == 0 && bytes == 0 {
         return;
@@ -1947,11 +2046,12 @@ fn record_program_heap_delta<CpuImpl, Net, StorageImpl>(
     );
 }
 
-impl<CpuImpl, Net, StorageImpl> UserProgramService<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> UserProgramService<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     /// Borrows the shared component runtime owned by this program service.
     pub(super) fn runtime(&self) -> &crate::wasmtime_adapter::WasmtimeComponentRuntime<CpuImpl> {
@@ -2139,9 +2239,9 @@ where
     #[cfg(feature = "linux")]
     pub(super) async fn spawn_in_container(
         &self,
-        exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
+        exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
         path: &str,
-        mut launch: ProgramLaunch<Net, StorageImpl>,
+        mut launch: ProgramLaunch<Net, StorageImpl, VsockImpl>,
     ) -> Result<ChildHandle, ProgramExecError> {
         let container_launch = launch
             .container
@@ -2185,10 +2285,10 @@ where
     #[cfg(feature = "linux")]
     pub(super) async fn exec_in_container(
         &self,
-        exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
+        exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
         path: &str,
         stdin: Vec<u8>,
-        mut launch: ProgramLaunch<Net, StorageImpl>,
+        mut launch: ProgramLaunch<Net, StorageImpl, VsockImpl>,
     ) -> Result<ExecResult, ProgramExecError> {
         let container_launch = launch
             .container
@@ -2293,10 +2393,10 @@ where
     #[cfg(feature = "linux")]
     pub(super) async fn spawn_in_overlay_container(
         &self,
-        exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
+        exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
         path: &str,
         fallback_bytes: Option<Bytes>,
-        mut launch: ProgramLaunch<Net, StorageImpl>,
+        mut launch: ProgramLaunch<Net, StorageImpl, VsockImpl>,
     ) -> Result<ChildHandle, ProgramExecError> {
         let container_launch = launch
             .container
@@ -2341,11 +2441,11 @@ where
     #[cfg(feature = "linux")]
     pub(super) async fn exec_in_overlay_container(
         &self,
-        exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
+        exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
         path: &str,
         fallback_bytes: Option<Bytes>,
         stdin: Vec<u8>,
-        mut launch: ProgramLaunch<Net, StorageImpl>,
+        mut launch: ProgramLaunch<Net, StorageImpl, VsockImpl>,
     ) -> Result<ExecResult, ProgramExecError> {
         let container_launch = launch
             .container
@@ -2398,10 +2498,10 @@ where
     pub(super) async fn spawn(
         &self,
         compile: &CompileAuthority,
-        exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
+        exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
         source: ProgramSource,
         hint: Option<AotCompileHint>,
-        launch: ProgramLaunch<Net, StorageImpl>,
+        launch: ProgramLaunch<Net, StorageImpl, VsockImpl>,
     ) -> Result<ChildHandle, ProgramExecError> {
         super::emit_program_stage_marker(exec_context.write_serial, "program:spawn-begin");
         let executable = crate::exec::box_outlined(|| {
@@ -2427,9 +2527,9 @@ where
     async fn spawn_with_output_mode(
         &self,
         compile: &CompileAuthority,
-        exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
+        exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
         source: ProgramSource,
-        launch: ProgramLaunch<Net, StorageImpl>,
+        launch: ProgramLaunch<Net, StorageImpl, VsockImpl>,
         output_mode: OutputMode,
         stdio: ChildStdio,
     ) -> Result<ChildHandle, ProgramExecError> {
@@ -2450,9 +2550,9 @@ where
 
     fn spawn_loaded(
         &self,
-        exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
-        executable: ProgramExecutable<CpuImpl, Net, StorageImpl>,
-        launch: ProgramLaunch<Net, StorageImpl>,
+        exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
+        executable: ProgramExecutable<CpuImpl, Net, StorageImpl, VsockImpl>,
+        launch: ProgramLaunch<Net, StorageImpl, VsockImpl>,
     ) -> Result<ChildHandle, ProgramExecError> {
         let (stdin_writer, stdin_reader) = crate::byte_channel();
         let (stdout_writer, stdout_reader) = crate::byte_channel();
@@ -2477,9 +2577,9 @@ where
     #[inline(never)]
     fn spawn_loaded_with_output_mode(
         &self,
-        exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
-        executable: ProgramExecutable<CpuImpl, Net, StorageImpl>,
-        launch: ProgramLaunch<Net, StorageImpl>,
+        exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
+        executable: ProgramExecutable<CpuImpl, Net, StorageImpl, VsockImpl>,
+        launch: ProgramLaunch<Net, StorageImpl, VsockImpl>,
         output_mode: OutputMode,
         stdio: ChildStdio,
     ) -> Result<ChildHandle, ProgramExecError> {
@@ -2651,11 +2751,11 @@ where
     pub(super) async fn exec_buffered(
         &self,
         compile: &CompileAuthority,
-        exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
+        exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
         source: ProgramSource,
         hint: Option<AotCompileHint>,
         stdin: Vec<u8>,
-        launch: ProgramLaunch<Net, StorageImpl>,
+        launch: ProgramLaunch<Net, StorageImpl, VsockImpl>,
     ) -> Result<ExecResult, ProgramExecError> {
         self.exec_buffered_with_snapshot(compile, exec_context, source, hint, stdin, launch)
             .await
@@ -2665,11 +2765,11 @@ where
     async fn exec_buffered_with_snapshot(
         &self,
         compile: &CompileAuthority,
-        exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
+        exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
         source: ProgramSource,
         hint: Option<AotCompileHint>,
         stdin: Vec<u8>,
-        launch: ProgramLaunch<Net, StorageImpl>,
+        launch: ProgramLaunch<Net, StorageImpl, VsockImpl>,
     ) -> Result<(ExecResult, Option<MemoryFs>), ProgramExecError> {
         let executable = crate::exec::box_outlined(|| {
             self.load_executable(
@@ -2690,10 +2790,10 @@ where
 
     async fn exec_loaded_buffered(
         &self,
-        exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl>,
-        executable: ProgramExecutable<CpuImpl, Net, StorageImpl>,
+        exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
+        executable: ProgramExecutable<CpuImpl, Net, StorageImpl, VsockImpl>,
         stdin: Vec<u8>,
-        launch: ProgramLaunch<Net, StorageImpl>,
+        launch: ProgramLaunch<Net, StorageImpl, VsockImpl>,
     ) -> Result<(ExecResult, Option<MemoryFs>), ProgramExecError> {
         let runtime_state = exec_context.runtime_state.clone();
         let instance_registry = exec_context.instance_registry.clone();
@@ -2728,7 +2828,7 @@ where
     pub(crate) async fn aot_to_file(
         &self,
         compile: &CompileAuthority,
-        exec_context: &ProgramExecContext<CpuImpl, Net, StorageImpl>,
+        exec_context: &ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
         wasm: &Bytes,
         hint: AotCompileHint,
         profile: bool,
@@ -2756,12 +2856,12 @@ where
     async fn load_executable(
         &self,
         compile: &CompileAuthority,
-        exec_context: &ProgramExecContext<CpuImpl, Net, StorageImpl>,
+        exec_context: &ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
         program: &str,
         source: ProgramSource,
         hint: Option<AotCompileHint>,
         timeline: &phases::Timeline,
-    ) -> Result<ProgramExecutable<CpuImpl, Net, StorageImpl>, ProgramExecError> {
+    ) -> Result<ProgramExecutable<CpuImpl, Net, StorageImpl, VsockImpl>, ProgramExecError> {
         let write_serial = exec_context.write_serial;
         let started_at = monotonic_nanos(&self.inner.clock_cpu);
         timeline.record(&self.inner.clock_cpu, LaunchPhase::LoadBegin);
@@ -2833,7 +2933,7 @@ where
         write_serial: crate::DebugSerialWriter,
         started_at: u64,
         timeline: &phases::Timeline,
-    ) -> Result<ProgramExecutable<CpuImpl, Net, StorageImpl>, ProgramExecError> {
+    ) -> Result<ProgramExecutable<CpuImpl, Net, StorageImpl, VsockImpl>, ProgramExecError> {
         match WasmtimePrecompiledKind::detect(&payload) {
             Some(WasmtimePrecompiledKind::Component) => self
                 .load_precompiled_component(program, payload, write_serial, started_at, timeline)
@@ -2855,7 +2955,7 @@ where
         write_serial: crate::DebugSerialWriter,
         started_at: u64,
         timeline: &phases::Timeline,
-    ) -> Result<PreparedComponent<CpuImpl, Net, StorageImpl>, ProgramExecError> {
+    ) -> Result<PreparedComponent<CpuImpl, Net, StorageImpl, VsockImpl>, ProgramExecError> {
         let payload_len = payload.len();
         let payload = match self.inner.component_cache.lock().get_owned(payload) {
             CacheLookup::Hit(component) => {
@@ -3034,7 +3134,7 @@ where
     async fn compile_raw_component(
         &self,
         compile: &CompileAuthority,
-        exec_context: &ProgramExecContext<CpuImpl, Net, StorageImpl>,
+        exec_context: &ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
         wasm: &Bytes,
         hint: AotCompileHint,
         profile: bool,
@@ -3105,7 +3205,7 @@ where
     /// if its requester leaves, and replies with the output.
     async fn compile_session(
         &self,
-        exec_context: &ProgramExecContext<CpuImpl, Net, StorageImpl>,
+        exec_context: &ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
         job: CompileJob<StorageImpl>,
         phases: CompilerPhaseTimestamps,
         reply: futures::channel::oneshot::Sender<Result<(CompileOutput, u32), ProgramExecError>>,
@@ -3157,7 +3257,7 @@ where
     /// Reports compile phases and hands back the compiled output.
     fn finish_compiled(
         &self,
-        exec_context: &ProgramExecContext<CpuImpl, Net, StorageImpl>,
+        exec_context: &ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
         profile: bool,
         end: CompileEnd,
     ) -> Result<(CompileOutput, u32), ProgramExecError> {
@@ -3187,7 +3287,7 @@ where
     /// slot is never released while one still runs on the plugin's memory.
     async fn run_compile(
         &self,
-        exec_context: &ProgramExecContext<CpuImpl, Net, StorageImpl>,
+        exec_context: &ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
         job: CompileJob<StorageImpl>,
         instance: crate::RegisteredInstance,
         mut phases: CompilerPhaseTimestamps,
@@ -3287,8 +3387,8 @@ where
 
     async fn invoke_compiler_inner(
         &self,
-        exec_context: &ProgramExecContext<CpuImpl, Net, StorageImpl>,
-        plugin: &CompilerPluginHandle<CpuImpl, Net, StorageImpl>,
+        exec_context: &ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
+        plugin: &CompilerPluginHandle<CpuImpl, Net, StorageImpl, VsockImpl>,
         compiler_instance: crate::RegisteredInstance,
         request: CompileRequest<StorageImpl>,
         affinity_plan: CoreAffinityPlan,
@@ -3338,9 +3438,9 @@ where
     /// the `compile` call, whose rayon workers run on stores of their own.
     async fn run_main_thread(
         &self,
-        exec_context: &ProgramExecContext<CpuImpl, Net, StorageImpl>,
-        plugin: &CompilerPluginHandle<CpuImpl, Net, StorageImpl>,
-        context: CompilerCompileContext<CpuImpl, Net, StorageImpl>,
+        exec_context: &ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
+        plugin: &CompilerPluginHandle<CpuImpl, Net, StorageImpl, VsockImpl>,
+        context: CompilerCompileContext<CpuImpl, Net, StorageImpl, VsockImpl>,
         request: CompileRequest<StorageImpl>,
         phases: &mut CompilerPhaseTimestamps,
     ) -> Result<CompileOutput, ProgramExecError> {
@@ -3432,7 +3532,7 @@ where
     async fn call_compiler(
         &self,
         drive: &CompilerStoreDrive<CpuImpl>,
-        store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+        store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
         exports: &CompilerExports,
         allocations: &mut CompilerAllocations,
         request: CompileRequest<StorageImpl>,
@@ -3566,12 +3666,18 @@ where
     /// lock is never held across the build's awaits.
     async fn ensure_compiler_plugin(
         &self,
-        exec_context: &ProgramExecContext<CpuImpl, Net, StorageImpl>,
+        exec_context: &ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
         compiler_generation: u64,
         compiler_path: &str,
         compiler_payload: &Bytes,
         worker_threads: u32,
-    ) -> Result<(CompilerPluginHandle<CpuImpl, Net, StorageImpl>, bool), ProgramExecError> {
+    ) -> Result<
+        (
+            CompilerPluginHandle<CpuImpl, Net, StorageImpl, VsockImpl>,
+            bool,
+        ),
+        ProgramExecError,
+    > {
         let cached = self.inner.compiler_plugin.lock().clone();
         if let Some(plugin) = cached
             && plugin.generation == compiler_generation
@@ -3610,7 +3716,7 @@ where
             self.inner.engine.interrupts().clone(),
             worker_threads,
         ));
-        let mut linker: CoreLinker<CompilerCoreStore<CpuImpl, Net, StorageImpl>> =
+        let mut linker: CoreLinker<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>> =
             CoreLinker::new(engine);
         add_compiler_core_imports(&mut linker, shared_memory.clone())?;
 
@@ -3684,13 +3790,14 @@ where
     }
 }
 
-async fn await_compiler_thread_tasks<CpuImpl, Net, StorageImpl>(
-    plugin: &CompilerPluginHandle<CpuImpl, Net, StorageImpl>,
+async fn await_compiler_thread_tasks<CpuImpl, Net, StorageImpl, VsockImpl>(
+    plugin: &CompilerPluginHandle<CpuImpl, Net, StorageImpl, VsockImpl>,
 ) -> CompilerThreadReports
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let mut reports = CompilerThreadReports::new();
     loop {
@@ -3757,13 +3864,14 @@ fn signed_phase_us(started_ns: u64, finished_ns: u64) -> i64 {
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> ProgramExecContext<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    pub(crate) fn from_store(store: &StoreData<CpuImpl, Net, StorageImpl>) -> Self {
+    pub(crate) fn from_store(store: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>) -> Self {
         Self {
             cpu: store.cpu.clone(),
             timer: store.timer(),
@@ -5358,27 +5466,31 @@ mod tests {
 
     #[test]
     fn wasix_socket_operations_select_network_authority_by_socket_kind() {
-        let tcp = Preview1Descriptor::Socket(UnixSocket::from_tcp(UnixTcpSocket::Connected {
-            family: SocketFamily::Ipv4,
-            stream: OwnedTcpStream::new(
-                crate::UnixNetwork::new(crate::test_support::test_network_service()),
-                1,
-            ),
-            peer_address: crate::NetworkIpAddress::Ipv4(crate::Ipv4Address::new([127, 0, 0, 1])),
-            peer_port: 80,
-            options: unix_socket_options::<TestNet>(),
-        }));
-        let udp_bound = Preview1Descriptor::Socket(UnixSocket::from_udp(UnixUdpSocket::Bound {
-            family: SocketFamily::Ipv4,
-            socket: OwnedUdpSocket::new(
-                crate::UnixNetwork::new(crate::test_support::test_network_service()),
-                2,
-            ),
-            local_address: crate::unix::unspecified_address(SocketFamily::Ipv4),
-            local_port: 5353,
-            peer: None,
-            options: unix_socket_options::<TestNet>(),
-        }));
+        let tcp: TestDescriptor =
+            Preview1Descriptor::Socket(UnixSocket::from_tcp(UnixTcpSocket::Connected {
+                family: SocketFamily::Ipv4,
+                stream: OwnedTcpStream::new(
+                    crate::UnixNetwork::new(crate::test_support::test_network_service()),
+                    1,
+                ),
+                peer_address: crate::NetworkIpAddress::Ipv4(crate::Ipv4Address::new([
+                    127, 0, 0, 1,
+                ])),
+                peer_port: 80,
+                options: unix_socket_options::<TestNet, crate::NoVsock>(),
+            }));
+        let udp_bound: TestDescriptor =
+            Preview1Descriptor::Socket(UnixSocket::from_udp(UnixUdpSocket::Bound {
+                family: SocketFamily::Ipv4,
+                socket: OwnedUdpSocket::new(
+                    crate::UnixNetwork::new(crate::test_support::test_network_service()),
+                    2,
+                ),
+                local_address: crate::unix::unspecified_address(SocketFamily::Ipv4),
+                local_port: 5353,
+                peer: None,
+                options: unix_socket_options::<TestNet, crate::NoVsock>(),
+            }));
         let udp_unbound: TestDescriptor =
             Preview1Descriptor::Socket(UnixSocket::udp(SocketFamily::Ipv4));
         let pair: TestDescriptor =
@@ -5446,15 +5558,15 @@ mod tests {
             Err(p1::errno::NOTSOCK)
         );
         assert_eq!(
-            wasix_sock_recv_authority::<TestNet>(None),
+            wasix_sock_recv_authority::<TestNet, crate::NoVsock>(None),
             Err(p1::errno::BADF)
         );
         assert_eq!(
-            wasix_sock_send_authority::<TestNet>(None),
+            wasix_sock_send_authority::<TestNet, crate::NoVsock>(None),
             Err(p1::errno::BADF)
         );
         assert_eq!(
-            wasix_sock_listen_authority::<TestNet>(None),
+            wasix_sock_listen_authority::<TestNet, crate::NoVsock>(None),
             Err(p1::errno::BADF)
         );
     }
@@ -5478,7 +5590,7 @@ mod tests {
             p1::errno::NOTSOCK
         );
         assert_eq!(
-            wasix_udp_socket_descriptor_status::<TestNet>(None),
+            wasix_udp_socket_descriptor_status::<TestNet, crate::NoVsock>(None),
             p1::errno::BADF
         );
     }

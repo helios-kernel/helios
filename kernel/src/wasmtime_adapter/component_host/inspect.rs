@@ -76,15 +76,16 @@ impl InspectQueryView {
     }
 }
 
-pub(super) fn add_inspect_to_linker<CpuImpl, Net, StorageImpl>(
-    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl>>,
+pub(super) fn add_inspect_to_linker<CpuImpl, Net, StorageImpl, VsockImpl>(
+    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> wasmtime::Result<()>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    inspect_wit::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>(
+    inspect_wit::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>(
         linker,
         |state| state,
     )?;
@@ -108,8 +109,8 @@ where
     Ok(())
 }
 
-pub(crate) fn snapshot_for_store<CpuImpl, Net, StorageImpl>(
-    data: &StoreData<CpuImpl, Net, StorageImpl>,
+pub(crate) fn snapshot_for_store<CpuImpl, Net, StorageImpl, VsockImpl>(
+    data: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
     prefixes: &PrefixSet,
     limit: u32,
 ) -> InspectSnapshot
@@ -117,6 +118,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let ticks = data.cpu.now().ticks();
     let timestamp = data.runtime_state.uptime_nanos(ticks);
@@ -213,11 +215,13 @@ fn convert_snapshot(snapshot: InspectSnapshot) -> inspect_wit::SnapshotResult {
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> inspect_wit::Host for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> inspect_wit::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn snapshot(
         &mut self,
@@ -235,13 +239,14 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, U> inspect_wit::HostWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> inspect_wit::HostWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     U: 'static,
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn publish(
         mut access: Access<'_, U, Self>,
@@ -296,12 +301,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> inspect_wit::HostPublication
-    for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> inspect_wit::HostPublication
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn drop(&mut self, publication: Resource<InspectPublicationHandle>) -> wasmtime::Result<()> {
         let InspectPublicationHandle { publication, pin } = self.table.delete(publication)?;

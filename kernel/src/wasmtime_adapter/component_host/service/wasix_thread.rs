@@ -1,13 +1,14 @@
 use super::*;
 
-pub(super) async fn wasix_thread_sleep<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn wasix_thread_sleep<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     duration: i64,
 ) -> i32
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Ok(duration) = u64::try_from(duration) else {
         return p1::errno::INVAL;
@@ -36,14 +37,15 @@ where
     .await
 }
 
-pub(super) fn wasix_thread_id<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn wasix_thread_id<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     ret_tid: u32,
 ) -> i32
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_memory(caller) else {
         return p1::errno::FAULT;
@@ -52,8 +54,8 @@ where
     p1_write_u32(caller, memory, GuestAddress::wasm32(ret_tid), thread_id)
 }
 
-pub(super) async fn wasix_thread_spawn_v2<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn wasix_thread_spawn_v2<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     args: u32,
     ret_tid: u32,
 ) -> Result<i32, P1Stop>
@@ -61,6 +63,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_async_memory(caller) else {
         return Ok(p1::errno::FAULT);
@@ -143,10 +146,12 @@ where
 /// publishes. A call that ends the process ends it here, while the
 /// thread's store still exists, so the thread's end is published only
 /// after the process's end is recorded.
-pub(super) async fn run_wasix_thread<CpuImpl, Net, StorageImpl>(
+pub(super) async fn run_wasix_thread<CpuImpl, Net, StorageImpl, VsockImpl>(
     engine: wasmtime::Engine,
-    instance_pre: Arc<wasmtime::InstancePre<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>>,
-    store_data: Preview1ProgramStore<CpuImpl, Net, StorageImpl>,
+    instance_pre: Arc<
+        wasmtime::InstancePre<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
+    >,
+    store_data: Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>,
     tid: u32,
     args: u32,
 ) -> u32
@@ -154,6 +159,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let mut store = wasmtime::Store::new(&engine, store_data);
     let interrupts = configure_preview1_program_store(&mut store);
@@ -193,20 +199,23 @@ where
 /// `InstancePre` and calls its `wasi_thread_start` through every asyncify
 /// unwind and rewind, and says what the call's end ends. Bringing the thread
 /// up fails the way bringing main's image up does.
-async fn call_wasix_thread<CpuImpl, Net, StorageImpl>(
-    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+async fn call_wasix_thread<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     interrupts: &StoreInterrupts<CpuImpl>,
-    instance_pre: &wasmtime::InstancePre<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+    instance_pre: &wasmtime::InstancePre<
+        Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>,
+    >,
     tid: u32,
     args: u32,
 ) -> Result<
-    WasixThreadCallEnd<Box<WasixExecReplacement<CpuImpl, Net, StorageImpl>>>,
+    WasixThreadCallEnd<Box<WasixExecReplacement<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     ProgramExecError,
 >
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let turns = store.data().guest_turns();
     let instance = match interrupts
@@ -304,14 +313,15 @@ pub(super) fn wasix_thread_call_end<Image>(
     })
 }
 
-pub(super) async fn wasix_thread_join<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn wasix_thread_join<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     tid: u32,
 ) -> i32
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if tid == caller.data().thread_id {
         return p1::errno::INVAL;
@@ -353,14 +363,15 @@ where
     p1::errno::SUCCESS
 }
 
-pub(super) fn wasix_thread_parallelism<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn wasix_thread_parallelism<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     ret_parallelism: u32,
 ) -> i32
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_memory(caller) else {
         return p1::errno::FAULT;
@@ -377,8 +388,8 @@ where
     )
 }
 
-pub(super) async fn wasix_thread_signal<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn wasix_thread_signal<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     tid: i32,
     signal: i32,
 ) -> wasmtime::Result<i32>
@@ -386,6 +397,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if !(0..=31).contains(&signal) {
         return Ok(p1::errno::INVAL);
@@ -420,26 +432,28 @@ where
     Ok(p1::errno::SUCCESS)
 }
 
-pub(super) fn wasix_thread_exit<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn wasix_thread_exit<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     code: u32,
 ) -> wasmtime::Result<()>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     caller.data_mut().request_exit(code);
     Err(wasmtime::Error::new(WasixThreadExitRequested))
 }
 
-pub(super) fn wasix_stack_bounds_from_caller<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn wasix_stack_bounds_from_caller<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> Result<(u32, u32, u32), ProgramExecError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let stack_lower = wasix_global_u32_from_caller(caller, "__data_end")?;
     let stack_upper = wasix_global_u32_from_caller(caller, "__heap_base")?;
@@ -447,14 +461,15 @@ where
     Ok((stack_lower, stack_upper, stack_pointer))
 }
 
-pub(super) fn wasix_global_u32_from_caller<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn wasix_global_u32_from_caller<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     name: &str,
 ) -> Result<u32, ProgramExecError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let global = p1_caller_export(caller, name)
         .and_then(|export| export.into_global())
@@ -471,14 +486,15 @@ where
     }
 }
 
-pub(super) async fn wasix_call_asyncify_start_unwind<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn wasix_call_asyncify_start_unwind<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     data: u32,
 ) -> wasmtime::Result<i32>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(function) =
         p1_caller_export(caller, "asyncify_start_unwind").and_then(|export| export.into_func())
@@ -492,13 +508,14 @@ where
     Ok(p1::errno::SUCCESS)
 }
 
-pub(super) async fn wasix_call_asyncify_stop_rewind<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn wasix_call_asyncify_stop_rewind<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> wasmtime::Result<i32>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(function) =
         p1_caller_export(caller, "asyncify_stop_rewind").and_then(|export| export.into_func())
@@ -512,8 +529,8 @@ where
     Ok(p1::errno::SUCCESS)
 }
 
-pub(super) async fn wasix_stack_checkpoint<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn wasix_stack_checkpoint<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     snapshot: u32,
     ret_value: u32,
 ) -> wasmtime::Result<i32>
@@ -521,6 +538,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let ret_value_address = GuestAddress::wasm32(ret_value);
     if let Some(value) = caller.data().asyncify.rewind_value {
@@ -605,8 +623,8 @@ where
     }
 }
 
-pub(super) async fn wasix_stack_restore<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn wasix_stack_restore<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     snapshot: u32,
     value: u64,
 ) -> wasmtime::Result<()>
@@ -614,6 +632,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_async_memory(caller) else {
         return Err(wasmtime::Error::new(ProgramExecError {
@@ -687,8 +706,8 @@ fn wasix_stack_restore_trap(error: GuestAccessError) -> wasmtime::Error {
     }
 }
 
-pub(super) async fn wasix_futex_wait<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn wasix_futex_wait<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     futex: u32,
     expected: u32,
     timeout: u32,
@@ -698,6 +717,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_async_memory(caller) else {
         return Ok(p1::errno::FAULT);
@@ -800,8 +820,8 @@ pub(super) async fn wasix_futex_armed_word<Armed>(
         .await
 }
 
-pub(super) fn wasix_futex_wake<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn wasix_futex_wake<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     futex: u32,
     ret_woken: u32,
 ) -> i32
@@ -809,6 +829,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_memory(caller) else {
         return p1::errno::FAULT;
@@ -821,8 +842,8 @@ where
     p1_write_wasix_bool(caller, memory, GuestAddress::wasm32(ret_woken), woken)
 }
 
-pub(super) fn wasix_futex_wake_all<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn wasix_futex_wake_all<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     futex: u32,
     ret_woken: u32,
 ) -> i32
@@ -830,6 +851,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_memory(caller) else {
         return p1::errno::FAULT;

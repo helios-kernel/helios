@@ -33,11 +33,11 @@ linked_interfaces! {
     linker, imports;
     "wasi:clocks/monotonic-clock" => wasi::clocks::monotonic_clock::add_to_linker::<
         _,
-        HasSelf<StoreData<CpuImpl, Net, StorageImpl>>,
+        HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
     >(linker, |state| state);
     "wasi:clocks/system-clock" => wasi::clocks::system_clock::add_to_linker::<
         _,
-        HasSelf<StoreData<CpuImpl, Net, StorageImpl>>,
+        HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
     >(linker, |state| state);
     "wasi:clocks/timezone" => {
         // Every member of `wasi:clocks/timezone` is gated behind the
@@ -45,7 +45,7 @@ linked_interfaces! {
         // must opt in or the interface links with no functions at all.
         let mut options = wasi::clocks::timezone::LinkOptions::default();
         options.clocks_timezone(true);
-        wasi::clocks::timezone::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>(
+        wasi::clocks::timezone::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>(
             linker,
             &options,
             |state| state,
@@ -53,71 +53,71 @@ linked_interfaces! {
     };
     "wasi:cli/environment" => wasi::cli::environment::add_to_linker::<
         _,
-        HasSelf<StoreData<CpuImpl, Net, StorageImpl>>,
+        HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
     >(linker, |state| state);
     "wasi:cli/exit" => wasi::cli::exit::add_to_linker::<
         _,
-        HasSelf<StoreData<CpuImpl, Net, StorageImpl>>,
+        HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
     >(linker, |state| state);
     "wasi:cli/stdin" => wasi::cli::stdin::add_to_linker::<
         _,
-        HasSelf<StoreData<CpuImpl, Net, StorageImpl>>,
+        HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
     >(linker, |state| state);
     "wasi:cli/stdout" => wasi::cli::stdout::add_to_linker::<
         _,
-        HasSelf<StoreData<CpuImpl, Net, StorageImpl>>,
+        HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
     >(linker, |state| state);
     "wasi:cli/stderr" => wasi::cli::stderr::add_to_linker::<
         _,
-        HasSelf<StoreData<CpuImpl, Net, StorageImpl>>,
+        HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
     >(linker, |state| state);
     "wasi:cli/terminal-input" => wasi::cli::terminal_input::add_to_linker::<
         _,
-        HasSelf<StoreData<CpuImpl, Net, StorageImpl>>,
+        HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
     >(linker, |state| state);
     "wasi:cli/terminal-output" => wasi::cli::terminal_output::add_to_linker::<
         _,
-        HasSelf<StoreData<CpuImpl, Net, StorageImpl>>,
+        HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
     >(linker, |state| state);
     "wasi:cli/terminal-stdin" => wasi::cli::terminal_stdin::add_to_linker::<
         _,
-        HasSelf<StoreData<CpuImpl, Net, StorageImpl>>,
+        HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
     >(linker, |state| state);
     "wasi:cli/terminal-stdout" => wasi::cli::terminal_stdout::add_to_linker::<
         _,
-        HasSelf<StoreData<CpuImpl, Net, StorageImpl>>,
+        HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
     >(linker, |state| state);
     "wasi:cli/terminal-stderr" => wasi::cli::terminal_stderr::add_to_linker::<
         _,
-        HasSelf<StoreData<CpuImpl, Net, StorageImpl>>,
+        HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
     >(linker, |state| state);
     "wasi:random/random" => wasi::random::random::add_to_linker::<
         _,
-        HasSelf<StoreData<CpuImpl, Net, StorageImpl>>,
+        HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
     >(linker, |state| state);
     "wasi:random/insecure" => wasi::random::insecure::add_to_linker::<
         _,
-        HasSelf<StoreData<CpuImpl, Net, StorageImpl>>,
+        HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
     >(linker, |state| state);
     "wasi:random/insecure-seed" => wasi::random::insecure_seed::add_to_linker::<
         _,
-        HasSelf<StoreData<CpuImpl, Net, StorageImpl>>,
+        HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
     >(linker, |state| state);
     "wasi:filesystem/types" => wasi::filesystem::types::add_to_linker::<
         _,
-        HasSelf<StoreData<CpuImpl, Net, StorageImpl>>,
+        HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
     >(linker, |state| state);
     "wasi:filesystem/preopens" => wasi::filesystem::preopens::add_to_linker::<
         _,
-        HasSelf<StoreData<CpuImpl, Net, StorageImpl>>,
+        HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
     >(linker, |state| state);
     "wasi:sockets/types" => wasi::sockets::types::add_to_linker::<
         _,
-        HasSelf<StoreData<CpuImpl, Net, StorageImpl>>,
+        HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
     >(linker, |state| state);
     "wasi:sockets/ip-name-lookup" => wasi::sockets::ip_name_lookup::add_to_linker::<
         _,
-        HasSelf<StoreData<CpuImpl, Net, StorageImpl>>,
+        HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
     >(linker, |state| state);
 }
 
