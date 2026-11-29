@@ -162,8 +162,8 @@ interface programs {
     /// Read component and machine state (`helios:system/instances.snapshot`
     /// and `helios:system/inspect`) within the scope.
     inspect-read(authority-scope),
-    /// Read tracing events (`helios:system/tracing.recent` and `subscribe`)
-    /// within the scope.
+    /// Read tracing events (`helios:system/tracing.recent`, `after`, and
+    /// `subscribe`) within the scope.
     trace-read(authority-scope),
     /// Read profile samples (`helios:system/profiling.folded`, `metrics`,
     /// `instruction-samples`, and `raw-profile-*`) within the scope.

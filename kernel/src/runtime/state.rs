@@ -13,7 +13,7 @@ use crate::{
     HOST_SHARE_GUEST_MOUNT_PATH, HeapStats, HostShare, InstanceId, InstanceRegistry,
     InstructionSampler, MountTable, MountedFs, Namespace, Notify, NotifyWaiter, PerfMetricFilter,
     PerfMetricHistory, PerfMetricSample, PerfSample, ProfileFilter, ProfileScope, ProfileSink,
-    Settings, TraceEvent, TraceFilter, TraceLog,
+    Settings, TraceCursorPage, TraceEvent, TraceFilter, TraceLog,
 };
 use crate::{MachineGeneration, MachineGenerationHandle, RootEntropy, RootEntropyHandle};
 use crate::{MountGrant, MountSharing};
@@ -507,6 +507,18 @@ where
         limit: u32,
     ) -> alloc::vec::Vec<Arc<TraceEvent>> {
         self.inner.tracing.recent(scope, filter, limit)
+    }
+
+    /// Reads at most `limit` matching events after `after`, reporting how many
+    /// ring entries were evicted past the cursor; see [`TraceLog::after`].
+    pub fn events_after(
+        &self,
+        scope: &impl crate::ObservationScope,
+        filter: &TraceFilter,
+        after: Option<u64>,
+        limit: u32,
+    ) -> TraceCursorPage {
+        self.inner.tracing.after(scope, filter, after, limit)
     }
 
     /// The next event after `*cursor` that `scope` admits and `filter`
