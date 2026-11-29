@@ -4006,6 +4006,7 @@ mod tests {
             stdout: None,
             stderr: None,
             exit: None,
+            teardown: None,
         }
     }
 
