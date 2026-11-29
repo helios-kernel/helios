@@ -1566,7 +1566,7 @@ fn render_network_counters(
             for queue in network.queues {
                 let _ = writeln!(
                     sink,
-                    "shard {} rx={} tx={} irq={} refused={} device-refused={} \
+                    "shard {} rx={} tx={} irq={} refused={} device-refused={} length-errors={} \
                      sockets={} orphan-sockets={} orphan-fin-wait-1={} orphan-fin-wait-2={} \
                      orphan-closing={} orphan-last-ack={} orphan-time-wait={} \
                      orphan-other-state={} orphan-retransmit-armed={} \
@@ -1579,6 +1579,7 @@ fn render_network_counters(
                     queue.interrupts,
                     queue.rx_refused_frames,
                     queue.rx_device_refusals,
+                    queue.rx_length_errors,
                     queue.tcp_sockets,
                     queue.tcp_orphan_sockets,
                     queue.tcp_orphan_fin_wait_1,
@@ -1846,6 +1847,7 @@ mod tests {
             interrupts: 0,
             rx_refused_frames: 0,
             rx_device_refusals: 0,
+            rx_length_errors: 0,
             tcp_acks_sent: 0,
             tcp_window_updates_sent: 0,
             tcp_retransmits_sent: 0,
