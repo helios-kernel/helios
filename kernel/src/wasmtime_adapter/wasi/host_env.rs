@@ -224,8 +224,7 @@ where
         };
         let future = FutureReader::new(&mut access, async {
             Ok::<_, wasmtime::Error>(Ok::<(), cli_types::ErrorCode>(()))
-        })
-        .map_err(FsError::trap)?;
+        })?;
         Ok((stream, future))
     }
 }

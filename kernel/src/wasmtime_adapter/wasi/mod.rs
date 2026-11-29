@@ -238,9 +238,9 @@ pub struct TrappableError<T> {
 pub type FsError = TrappableError<fs_types::ErrorCode>;
 
 impl<T> TrappableError<T> {
-    fn trap(err: impl Into<wasmtime::Error>) -> Self {
+    fn trap(err: wasmtime::Error) -> Self {
         Self {
-            err: err.into(),
+            err,
             _marker: PhantomData,
         }
     }
@@ -258,7 +258,10 @@ where
     T: core::error::Error + Send + Sync + 'static,
 {
     fn from(error: T) -> Self {
-        Self::trap(error)
+        Self {
+            err: error.into(),
+            _marker: PhantomData,
+        }
     }
 }
 
@@ -289,13 +292,13 @@ mod tests {
     use futures_lite::future::block_on;
 
     use super::net::{
-        OwnedTcpListener, TcpConnection, TcpSocket, UdpSend, UdpSendBinding, UdpSocket,
-        WasiTcpIpAddress, WasiTcpSocketAddress, WasiTcpSocketFamily, WasiUdpSocketAddress,
-        WasiUdpSocketError, WasiUdpSocketFamily, format_p3_tcp_socket_address,
-        format_p3_udp_socket_address, has_wasi_network_rights, map_p3_dns_error, map_p3_tcp_error,
-        map_p3_udp_family, map_p3_udp_socket_error, parse_p3_tcp_socket_address,
-        parse_p3_udp_socket_address, read_socket, send_on, wasi_tcp_bind_rights,
-        wasi_udp_bind_rights, write_socket,
+        OwnedTcpListener, PendingListen, TcpConnection, TcpSocket, UdpSend, UdpSendBinding,
+        UdpSocket, WasiTcpIpAddress, WasiTcpSocketAddress, WasiTcpSocketFamily,
+        WasiUdpSocketAddress, WasiUdpSocketError, WasiUdpSocketFamily,
+        format_p3_tcp_socket_address, format_p3_udp_socket_address, has_wasi_network_rights,
+        map_p3_dns_error, map_p3_tcp_error, map_p3_udp_family, map_p3_udp_socket_error,
+        parse_p3_tcp_socket_address, parse_p3_udp_socket_address, read_socket, send_on,
+        wasi_tcp_bind_rights, wasi_udp_bind_rights, write_socket,
     };
     use super::{
         DEFAULT_WASI_TCP_HOP_LIMIT, DEFAULT_WASI_TCP_KEEP_ALIVE_COUNT,
@@ -927,6 +930,80 @@ mod tests {
     }
 
     #[test]
+    fn p3_network_error_mapping_preserves_specific_tcp_and_udp_error_codes() {
+        assert!(matches!(
+            map_p3_tcp_error(crate::TcpError {
+                kind: crate::TcpErrorKind::Unavailable,
+                detail: crate::NetworkErrorDetail::AddressNotAvailable,
+            }),
+            socket_types::ErrorCode::AddressNotBindable
+        ));
+        assert!(matches!(
+            map_p3_tcp_error(crate::TcpError {
+                kind: crate::TcpErrorKind::Unavailable,
+                detail: crate::NetworkErrorDetail::TcpRemotePortUnreachable,
+            }),
+            socket_types::ErrorCode::ConnectionRefused
+        ));
+        assert!(matches!(
+            map_p3_tcp_error(crate::TcpError {
+                kind: crate::TcpErrorKind::Unavailable,
+                detail: crate::NetworkErrorDetail::TcpListenStartFailed,
+            }),
+            socket_types::ErrorCode::AddressInUse
+        ));
+        assert!(matches!(
+            map_p3_tcp_error(crate::TcpError {
+                kind: crate::TcpErrorKind::Unavailable,
+                detail: crate::NetworkErrorDetail::TcpNoLongerWritable,
+            }),
+            socket_types::ErrorCode::ConnectionBroken
+        ));
+        assert!(matches!(
+            map_p3_udp_socket_error(WasiUdpSocketError::Backend(crate::UdpError {
+                kind: crate::UdpErrorKind::Unavailable,
+                detail: crate::NetworkErrorDetail::AddressNotAvailable,
+            })),
+            socket_types::ErrorCode::AddressNotBindable
+        ));
+        assert!(matches!(
+            map_p3_udp_socket_error(WasiUdpSocketError::Backend(crate::UdpError {
+                kind: crate::UdpErrorKind::Unavailable,
+                detail: crate::NetworkErrorDetail::UdpPortInUse,
+            })),
+            socket_types::ErrorCode::AddressInUse
+        ));
+        assert!(matches!(
+            map_p3_udp_socket_error(WasiUdpSocketError::Backend(crate::UdpError {
+                kind: crate::UdpErrorKind::Unavailable,
+                detail: crate::NetworkErrorDetail::UdpDatagramTooLarge,
+            })),
+            socket_types::ErrorCode::DatagramTooLarge
+        ));
+        assert!(matches!(
+            map_p3_udp_socket_error(WasiUdpSocketError::Backend(crate::UdpError {
+                kind: crate::UdpErrorKind::PermissionDenied,
+                detail: crate::NetworkErrorDetail::NetworkAuthorityMissing,
+            })),
+            socket_types::ErrorCode::AccessDenied
+        ));
+        assert!(matches!(
+            map_p3_udp_socket_error(WasiUdpSocketError::Backend(crate::UdpError {
+                kind: crate::UdpErrorKind::Unsupported,
+                detail: crate::NetworkErrorDetail::UnsupportedAddressFamily,
+            })),
+            socket_types::ErrorCode::NotSupported
+        ));
+        assert!(matches!(
+            map_p3_udp_socket_error(WasiUdpSocketError::Backend(crate::UdpError {
+                kind: crate::UdpErrorKind::UnresolvedHost,
+                detail: crate::NetworkErrorDetail::DnsLookupFailed,
+            })),
+            socket_types::ErrorCode::RemoteUnreachable
+        ));
+    }
+
+    #[test]
     fn p3_tcp_ipv6_addresses_roundtrip_while_family_mismatches_fail() {
         assert_eq!(
             map_p3_udp_family(socket_types::IpAddressFamily::Ipv6)
@@ -1221,7 +1298,7 @@ mod tests {
 
         let mut unsettled = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
         let (answer, receiver) = futures::channel::oneshot::channel();
-        unsettled.pending_listen = Some(receiver);
+        unsettled.pending_listen = Some(PendingListen::from_answer(receiver));
         assert!(answer.send(Ok(listener(42))).is_ok());
         drop(unsettled);
         assert_eq!(
@@ -1510,7 +1587,7 @@ mod tests {
             .expect("unbound socket admits bind to owned loopback with ephemeral port");
 
         let (answer, receiver) = futures::channel::oneshot::channel();
-        socket.pending_listen = Some(receiver);
+        socket.pending_listen = Some(PendingListen::from_answer(receiver));
 
         assert!(socket.is_listening());
         assert!(!socket.may_listen());
@@ -1637,7 +1714,7 @@ mod tests {
 
         let mut failed_listen = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
         let (answer, receiver) = futures::channel::oneshot::channel();
-        failed_listen.pending_listen = Some(receiver);
+        failed_listen.pending_listen = Some(PendingListen::from_answer(receiver));
         assert!(
             answer
                 .send(Err(crate::TcpError {
@@ -1781,5 +1858,638 @@ mod tests {
             .unwrap()
             .expect("test TCP backend should read bytes");
         assert_eq!(bytes.as_ref(), [4, 2]);
+    }
+
+    type FixtureNetworkService = crate::network::NetworkService<
+        crate::test_support::ManualClockCpu,
+        crate::test_support::RecordingNetworkInterface,
+    >;
+    type FixtureStoreData = crate::wasmtime_adapter::component_host::StoreData<
+        crate::test_support::TestCpu,
+        FixtureNetworkService,
+        crate::test_support::UnsupportedStorage,
+    >;
+
+    struct DiscardDebugPort;
+
+    impl helios_hal::serial::ByteSerial for DiscardDebugPort {
+        fn try_read_byte(&self) -> Option<u8> {
+            None
+        }
+
+        fn write_bytes(&self, _bytes: &[u8]) {}
+
+        fn enable_receive_interrupt(&self) {}
+
+        fn disable_receive_interrupt(&self) {}
+    }
+
+    static DISCARD_DEBUG_CONSOLE: crate::DebugConsole = crate::DebugConsole::new();
+
+    impl crate::DebugSerialAccess for DiscardDebugPort {
+        type Port = Self;
+
+        fn port() -> Self {
+            Self
+        }
+
+        fn console() -> &'static crate::DebugConsole {
+            &DISCARD_DEBUG_CONSOLE
+        }
+    }
+
+    fn read_nothing_serial(_: &mut alloc::vec::Vec<u8>, _: u32) {}
+
+    fn async_component_engine() -> wasmtime::Engine {
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model(true);
+        config.wasm_component_model_async(true);
+        wasmtime::Engine::new(&config).expect("an engine with component model async enabled")
+    }
+
+    fn fixture_store_and_executor(
+        fixture: &crate::network::EstablishedTcpFixture,
+    ) -> (
+        wasmtime::Store<FixtureStoreData>,
+        crate::exec::Executor,
+        crate::Timer<crate::test_support::TestCpu>,
+    ) {
+        use helios_hal::cpu::{Cpu as _, ProcessorId};
+
+        let cpu = crate::test_support::TestCpu::with_entropy(0x5a);
+        let runtime_state: crate::wasmtime_adapter::component_host::HostRuntimeState<
+            crate::test_support::TestCpu,
+            FixtureNetworkService,
+            crate::test_support::UnsupportedStorage,
+        > = crate::RuntimeState::new(
+            cpu.timebase(),
+            1,
+            0,
+            crate::BootPayload::for_tests(),
+            crate::GuestIsa::for_build_target(cpu.native_feature_probe()),
+        );
+        runtime_state.install_root_entropy(Arc::new(
+            crate::RootEntropy::from_platform(
+                &cpu,
+                None,
+                None,
+                crate::MachineGeneration::new(None),
+            )
+            .expect("the fixture CPU has an entropy source"),
+        ));
+        runtime_state.install_network_service(fixture.service());
+        let executor = crate::exec::Executor::new(
+            crate::ProgressCounter::new(),
+            crate::test_support::single_node_pool(1),
+            ProcessorId::new(0),
+        );
+        let timer = executor.timer(cpu);
+        let registry = crate::InstanceRegistry::new();
+        let instance = registry.register("wasi-tcp-listener-test", 0);
+        let mut authority = crate::ProcessAuthority::empty();
+        authority.grant_network_rights(
+            crate::NetworkAuthorityRights::TCP | crate::NetworkAuthorityRights::PRIVILEGED_BIND,
+        );
+        let data = crate::ComponentStoreData::new(
+            wasmtime::component::ResourceTable::new(),
+            cpu,
+            timer.clone(),
+            executor
+                .spawner(cpu)
+                .instance_spawner(crate::exec::TaskFunding::Instance, &instance),
+            runtime_state.clone(),
+            registry,
+            instance,
+            runtime_state.root_namespace().descend(),
+            alloc::vec::Vec::new(),
+            alloc::vec::Vec::new(),
+            authority,
+            crate::ComponentOutputMode::Serial,
+            read_nothing_serial,
+            crate::DebugSerialWriter::of::<DiscardDebugPort>(),
+        );
+        let engine = async_component_engine();
+        (wasmtime::Store::new(&engine, data), executor, timer)
+    }
+
+    fn tcp_syn_refused(
+        fixture: &crate::network::EstablishedTcpFixture,
+        source_port: u16,
+        destination_port: u16,
+        sequence: u32,
+    ) -> bool {
+        use helios_netstack::{TcpFlags, TcpHeader};
+
+        fixture.deliver(
+            TcpHeader {
+                source_port,
+                destination_port,
+                sequence,
+                acknowledgement: 0,
+                flags: TcpFlags::SYN,
+                window_size: u16::MAX,
+            },
+            &[],
+        );
+        fixture
+            .drive()
+            .iter()
+            .any(|segment| segment.flags.contains(TcpFlags::RST))
+    }
+
+    /// Consumes accepted `Resource<TcpSocket>` items from a p3 listen stream
+    /// until `cancel` resolves (or until `stop_after_one` completes one accept).
+    struct TestAcceptConsumer {
+        accepted:
+            Option<futures::channel::oneshot::Sender<wasmtime::component::Resource<TcpSocket>>>,
+        cancel: Option<futures::channel::oneshot::Receiver<()>>,
+        stop_after_one: bool,
+    }
+
+    impl wasmtime::component::StreamConsumer<FixtureStoreData> for TestAcceptConsumer {
+        type Item = wasmtime::component::Resource<TcpSocket>;
+
+        fn poll_consume(
+            mut self: core::pin::Pin<&mut Self>,
+            cx: &mut core::task::Context<'_>,
+            mut store: wasmtime::StoreContextMut<'_, FixtureStoreData>,
+            mut source: wasmtime::component::Source<'_, Self::Item>,
+            finish: bool,
+        ) -> core::task::Poll<wasmtime::Result<wasmtime::component::StreamResult>> {
+            use core::future::Future as _;
+            use wasmtime::component::StreamResult;
+
+            if finish {
+                return core::task::Poll::Ready(Ok(StreamResult::Cancelled));
+            }
+            if let Some(cancel) = &mut self.cancel
+                && core::pin::Pin::new(cancel).poll(cx).is_ready()
+            {
+                return core::task::Poll::Ready(Ok(StreamResult::Dropped));
+            }
+            let mut items = alloc::vec::Vec::with_capacity(1);
+            source.read(&mut store, &mut items)?;
+            if let Some(resource) = items.into_iter().next() {
+                if let Some(sender) = self.accepted.take() {
+                    let _ = sender.send(resource);
+                }
+                let result = if self.stop_after_one {
+                    StreamResult::Dropped
+                } else {
+                    StreamResult::Completed
+                };
+                return core::task::Poll::Ready(Ok(result));
+            }
+            core::task::Poll::Ready(Ok(StreamResult::Completed))
+        }
+    }
+
+    /// Dropping a listening socket (and its listen stream) while an accepted
+    /// connection is still open succeeds cleanly — the accepted socket is a
+    /// root resource, not a child of the listener — retires the listener so
+    /// new connects are refused, and leaves the accepted connection working.
+    #[test]
+    fn dropping_a_listener_while_accepted_connections_are_open_succeeds_and_keeps_them_working() {
+        use helios_netstack::{TcpFlags, TcpHeader};
+        use socket_types::{HostTcpSocket, HostTcpSocketWithStore};
+        use wasmtime::component::HasSelf;
+
+        let _guard = crate::exec::executor_test_guard();
+        let fixture = crate::network::EstablishedTcpFixture::new();
+        let (mut store, executor, timer) = fixture_store_and_executor(&fixture);
+        let listen_port = 8080;
+
+        let listener = HostTcpSocket::create(store.data_mut(), socket_types::IpAddressFamily::Ipv4)
+            .expect("create must not trap")
+            .expect("create must succeed");
+        block_on(HostTcpSocket::bind(
+            store.data_mut(),
+            wasmtime::component::Resource::new_borrow(listener.rep()),
+            socket_types::IpSocketAddress::Ipv4(socket_types::Ipv4SocketAddress {
+                port: listen_port,
+                address: (0, 0, 0, 0),
+            }),
+        ))
+        .expect("bind must not trap")
+        .expect("bind must succeed");
+
+        let (accepted_tx, accepted_rx) = futures::channel::oneshot::channel();
+        let fixture_ref = &fixture;
+        let accepted_resource = block_on(store.run_concurrent(async move |accessor| {
+            let listen_stream = accessor
+                .with(|access| {
+                    <HasSelf<FixtureStoreData> as HostTcpSocketWithStore<FixtureStoreData>>::listen(
+                        access,
+                        wasmtime::component::Resource::new_borrow(listener.rep()),
+                    )
+                })
+                .expect("listen must not trap")
+                .expect("listen must succeed");
+
+            // Drive the executor so `spawn_listen` installs the listener.
+            let _ = executor.run_until_stalled_with_stats(&timer);
+
+            // Perform a real 3-way TCP handshake to port 8080.
+            let client_port = 41_000;
+            let client_seq = 500;
+            fixture_ref.deliver(
+                TcpHeader {
+                    source_port: client_port,
+                    destination_port: listen_port,
+                    sequence: client_seq,
+                    acknowledgement: 0,
+                    flags: TcpFlags::SYN,
+                    window_size: u16::MAX,
+                },
+                &[],
+            );
+            let syn_ack = fixture_ref
+                .drive()
+                .into_iter()
+                .find(|segment| {
+                    segment.flags.contains(TcpFlags::SYN) && segment.flags.contains(TcpFlags::ACK)
+                })
+                .expect("live listener must answer SYN with SYN-ACK");
+            fixture_ref.deliver(
+                TcpHeader {
+                    source_port: client_port,
+                    destination_port: listen_port,
+                    sequence: client_seq.wrapping_add(1),
+                    acknowledgement: syn_ack.sequence.wrapping_add(1),
+                    flags: TcpFlags::ACK,
+                    window_size: u16::MAX,
+                },
+                &[],
+            );
+            let _ = fixture_ref.drive();
+
+            accessor.with(|mut access| {
+                listen_stream
+                    .pipe(
+                        &mut access,
+                        TestAcceptConsumer {
+                            accepted: Some(accepted_tx),
+                            cancel: None,
+                            stop_after_one: true,
+                        },
+                    )
+                    .expect("piping listen stream must succeed");
+            });
+
+            let accepted = accepted_rx
+                .await
+                .expect("listen stream must yield the accepted socket");
+
+            // Drop the listening socket while the accepted connection is open.
+            // Because the accepted socket is a root resource (not a child of
+            // the listener), deleting the listener succeeds without trapping.
+            accessor
+                .with(|mut access| HostTcpSocket::drop(access.get(), listener))
+                .expect("dropping listener while accepted connection lives must not trap");
+
+            // The listen stream already dropped after accepting one connection,
+            // and the listener resource is now gone, so new connects must be
+            // refused immediately.
+            assert!(
+                tcp_syn_refused(fixture_ref, 41_001, listen_port, 900),
+                "a retired listener must refuse subsequent SYN packets with RST"
+            );
+
+            // The accepted connection must remain functional: write out and read
+            // in real TCP payload bytes over the established stream.
+            let accepted_conn = accessor
+                .with(|mut access| {
+                    access
+                        .get()
+                        .table
+                        .get_mut(&accepted)
+                        .expect("accepted socket must still be in the resource table")
+                        .connection()
+                })
+                .expect("accepted socket must hold a live TCP connection");
+
+            write_socket(
+                Some(accepted_conn.clone()),
+                fixture_ref.service(),
+                Bytes::from_static(b"pong"),
+            )
+            .await
+            .expect("accepted connection must remain writable after listener drop");
+            let outbound = fixture_ref.drive();
+            assert!(
+                outbound.iter().any(|segment| segment.payload_len == 4),
+                "accepted connection must transmit payload after listener drop"
+            );
+
+            fixture_ref.deliver(
+                TcpHeader {
+                    source_port: client_port,
+                    destination_port: listen_port,
+                    sequence: client_seq.wrapping_add(1),
+                    acknowledgement: syn_ack.sequence.wrapping_add(5),
+                    flags: TcpFlags::ACK.union(TcpFlags::PSH),
+                    window_size: u16::MAX,
+                },
+                b"ping",
+            );
+            let _ = fixture_ref.drive();
+            let received = read_socket(Some(accepted_conn), fixture_ref.service(), 16)
+                .await
+                .expect("accepted connection must remain readable after listener drop")
+                .expect("peer payload must arrive");
+            assert_eq!(received.as_ref(), b"ping");
+
+            accepted
+        }))
+        .expect("concurrent run must succeed");
+
+        // Dropping the accepted socket closes its stream with a FIN.
+        HostTcpSocket::drop(store.data_mut(), accepted_resource)
+            .expect("dropping accepted socket must succeed");
+        let closing = fixture.drive();
+        assert!(
+            closing
+                .iter()
+                .any(|segment| segment.flags.contains(TcpFlags::FIN)),
+            "dropping the accepted socket must send FIN"
+        );
+    }
+
+    /// Dropping a listening socket and cancelling/dropping its listen stream
+    /// while an accept is actively parked in `tcp_accept(..., u64::MAX)` cancels
+    /// the accept and retires the listener immediately while the store stays
+    /// alive, so a subsequent connect to its port is refused.
+    #[test]
+    fn dropping_a_listener_with_a_pending_accept_cancels_the_accept_and_refuses_new_connects() {
+        use core::pin::Pin;
+        use core::sync::atomic::{AtomicBool, Ordering};
+        use core::task::{Context, Poll};
+        use socket_types::HostTcpSocket;
+        use wasmtime::AsContextMut as _;
+        use wasmtime::component::{
+            Destination, Resource, StreamProducer, StreamReader, StreamResult,
+        };
+
+        pin_project_lite::pin_project! {
+            struct CancelAfterPendingAccept<P> {
+                #[pin]
+                inner: P,
+                parked: Arc<AtomicBool>,
+                done: Option<futures::channel::oneshot::Sender<()>>,
+            }
+        }
+
+        impl<P> StreamProducer<FixtureStoreData> for CancelAfterPendingAccept<P>
+        where
+            P: StreamProducer<
+                    FixtureStoreData,
+                    Item = Resource<TcpSocket>,
+                    Buffer = Option<Resource<TcpSocket>>,
+                >,
+        {
+            type Item = Resource<TcpSocket>;
+            type Buffer = Option<Resource<TcpSocket>>;
+
+            fn poll_produce<'a>(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                mut store: wasmtime::StoreContextMut<'a, FixtureStoreData>,
+                mut destination: Destination<'a, Self::Item, Self::Buffer>,
+                _finish: bool,
+            ) -> Poll<wasmtime::Result<StreamResult>> {
+                let mut this = self.project();
+                assert!(
+                    this.inner
+                        .as_mut()
+                        .poll_produce(cx, store.as_context_mut(), destination.reborrow(), false)
+                        .is_pending(),
+                    "listen producer must park in tcp_accept when no peer has connected"
+                );
+                this.parked.store(true, Ordering::Release);
+                assert!(matches!(
+                    this.inner
+                        .as_mut()
+                        .poll_produce(cx, store, destination, true),
+                    Poll::Ready(Ok(StreamResult::Cancelled))
+                ));
+                if let Some(done) = this.done.take() {
+                    let _ = done.send(());
+                }
+                Poll::Ready(Ok(StreamResult::Dropped))
+            }
+        }
+
+        let _guard = crate::exec::executor_test_guard();
+        let fixture = crate::network::EstablishedTcpFixture::new();
+        let (mut store, executor, timer) = fixture_store_and_executor(&fixture);
+        let listen_port = 8081;
+
+        let listener = HostTcpSocket::create(store.data_mut(), socket_types::IpAddressFamily::Ipv4)
+            .expect("create must not trap")
+            .expect("create must succeed");
+        block_on(HostTcpSocket::bind(
+            store.data_mut(),
+            Resource::new_borrow(listener.rep()),
+            socket_types::IpSocketAddress::Ipv4(socket_types::Ipv4SocketAddress {
+                port: listen_port,
+                address: (0, 0, 0, 0),
+            }),
+        ))
+        .expect("bind must not trap")
+        .expect("bind must succeed");
+
+        let (request, retire, spawner, retirement) = {
+            let data = store.data();
+            let socket = data
+                .table
+                .get(&listener)
+                .expect("listener must be in table");
+            (
+                socket.listen_request(),
+                socket.retire.clone(),
+                data.spawner().clone(),
+                data.retirement.turn_queue(),
+            )
+        };
+        let (socket_listen, stream_listen) =
+            super::net::spawn_listen(&spawner, fixture.service(), retire, request)
+                .expect("spawn_listen must succeed");
+        store
+            .data_mut()
+            .table
+            .get_mut(&listener)
+            .expect("listener must be in table")
+            .pending_listen = Some(socket_listen);
+
+        let _ = executor.run_until_stalled_with_stats(&timer);
+        assert!(
+            store
+                .data_mut()
+                .table
+                .get_mut(&listener)
+                .expect("listener must be in table")
+                .is_listening(),
+            "listener must have settled into listening state"
+        );
+
+        let producer = {
+            let socket = store
+                .data()
+                .table
+                .get(&listener)
+                .expect("listener must be in table");
+            super::net::tcp_listen_producer(
+                socket,
+                stream_listen,
+                fixture.service(),
+                |data: &mut FixtureStoreData| data,
+                retirement,
+            )
+        };
+
+        // Drop the listening socket resource first; the listen stream keeps
+        // the listener alive until its in-flight accept is cancelled and the
+        // stream drops.
+        HostTcpSocket::drop(store.data_mut(), listener)
+            .expect("dropping listener socket must succeed");
+
+        let parked = Arc::new(AtomicBool::new(false));
+        let parked_check = parked.clone();
+        let (done_tx, done_rx) = futures::channel::oneshot::channel();
+        block_on(store.run_concurrent(async move |accessor| {
+            accessor
+                .with(|mut access| {
+                    let stream = StreamReader::new(
+                        &mut access,
+                        CancelAfterPendingAccept {
+                            inner: producer,
+                            parked,
+                            done: Some(done_tx),
+                        },
+                    )?;
+                    stream.pipe(
+                        &mut access,
+                        TestAcceptConsumer {
+                            accepted: None,
+                            cancel: None,
+                            stop_after_one: true,
+                        },
+                    )
+                })
+                .expect("piping cancel-after-pending listen stream must succeed");
+            done_rx.await.expect(
+                "cancel-after-pending producer must be polled before run_concurrent returns",
+            );
+        }))
+        .expect("concurrent run must succeed");
+
+        assert!(
+            parked_check.load(Ordering::Acquire),
+            "listen producer must have entered and parked in tcp_accept before cancellation"
+        );
+        // The store is still alive, and both the listening socket and its
+        // listen stream have dropped: the listener must already be retired so
+        // a subsequent SYN to its port is refused with RST.
+        assert!(
+            tcp_syn_refused(&fixture, 42_000, listen_port, 1_000),
+            "cancelling and dropping the listen stream after dropping the socket must refuse new connects with RST"
+        );
+    }
+
+    /// Tearing down a store while a listening socket has an accept parked in
+    /// flight cancels the accept and retires the listener immediately without
+    /// waiting for a client connection or any further store poll.
+    #[test]
+    fn tearing_down_a_store_with_a_pending_accept_cancels_the_accept_and_refuses_new_connects() {
+        use core::future::Future as _;
+        use core::pin::pin;
+        use core::task::{Context, Waker};
+        use socket_types::{HostTcpSocket, HostTcpSocketWithStore};
+        use wasmtime::component::HasSelf;
+
+        let _guard = crate::exec::executor_test_guard();
+        let fixture = crate::network::EstablishedTcpFixture::new();
+        let (mut store, executor, timer) = fixture_store_and_executor(&fixture);
+        let listen_port = 8082;
+
+        let listener = HostTcpSocket::create(store.data_mut(), socket_types::IpAddressFamily::Ipv4)
+            .expect("create must not trap")
+            .expect("create must succeed");
+        block_on(HostTcpSocket::bind(
+            store.data_mut(),
+            wasmtime::component::Resource::new_borrow(listener.rep()),
+            socket_types::IpSocketAddress::Ipv4(socket_types::Ipv4SocketAddress {
+                port: listen_port,
+                address: (0, 0, 0, 0),
+            }),
+        ))
+        .expect("bind must not trap")
+        .expect("bind must succeed");
+
+        let (_cancel_tx, cancel_rx) = futures::channel::oneshot::channel();
+        let (accepted_tx, accepted_rx) = futures::channel::oneshot::channel();
+        let (parked_tx, mut parked_rx) = futures::channel::oneshot::channel();
+
+        {
+            type FixtureTcpHost = HasSelf<FixtureStoreData>;
+            let mut run = pin!(store.run_concurrent(async move |accessor| {
+                let listen_stream = accessor
+                    .with(|access| {
+                        <FixtureTcpHost as HostTcpSocketWithStore<_>>::listen(
+                            access,
+                            wasmtime::component::Resource::new_borrow(listener.rep()),
+                        )
+                    })
+                    .expect("listen must not trap")
+                    .expect("listen must succeed");
+
+                let _ = executor.run_until_stalled_with_stats(&timer);
+
+                accessor.with(|mut access| {
+                    listen_stream
+                        .pipe(
+                            &mut access,
+                            TestAcceptConsumer {
+                                accepted: Some(accepted_tx),
+                                cancel: Some(cancel_rx),
+                                stop_after_one: false,
+                            },
+                        )
+                        .expect("piping listen stream must succeed");
+                });
+
+                let _ = parked_tx.send(());
+                let _ = accepted_rx.await;
+            }));
+
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(
+                run.as_mut().poll(&mut cx).is_pending(),
+                "run_concurrent must park while awaiting an inbound connection"
+            );
+            assert!(
+                parked_rx.try_recv().ok().flatten().is_some(),
+                "listen stream must have started accepting before store teardown"
+            );
+            assert!(
+                block_on(fixture.service().tcp_listen(
+                    crate::NetworkIpAddress::Ipv4(crate::Ipv4Address::new([0, 0, 0, 0])),
+                    listen_port,
+                    4,
+                    helios_netstack::DEFAULT_HOP_LIMIT,
+                ))
+                .is_err(),
+                "listener must still hold its port while the store is alive"
+            );
+        }
+
+        // Tear down the entire store while both the listener resource and its
+        // parked listen stream (with an in-flight `tcp_accept`) are still open.
+        drop(store);
+
+        assert!(
+            tcp_syn_refused(&fixture, 43_000, listen_port, 2_000),
+            "tearing down the store with a pending accept must retire the listener and refuse connects with RST"
+        );
     }
 }

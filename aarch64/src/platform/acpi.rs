@@ -33,7 +33,7 @@ use acpi::aml::resource::{self, AddressSpaceResourceType, MemoryRangeDescriptor,
 use acpi::platform::PciConfigRegions;
 use acpi::sdt::Signature;
 use acpi::sdt::fadt::Fadt;
-use acpi::sdt::madt::{Madt, MadtEntry};
+use acpi::sdt::madt::Madt;
 use acpi::sdt::spcr::Spcr;
 use acpi::{AcpiTables, Handle, Handler, PciAddress, RawPhysicalMapping};
 use alloc::string::String;
@@ -41,8 +41,8 @@ use alloc::vec::Vec;
 use arm_gic::Trigger;
 use core::str::FromStr;
 use helios_firmware::{
-    AcpiNuma, FirmwareIommuError, FirmwareNumaError, GiccUidKey, ProcessorIdentities,
-    VIOT_SIGNATURE, VirtioIommuTopology, parse_viot,
+    AcpiNuma, FirmwareIommuError, FirmwareNumaError, GiccUidKey, MadtGicError, ProcessorIdentities,
+    VIOT_SIGNATURE, VirtioIommuTopology, parse_madt_gic, parse_viot,
 };
 use helios_hal::cpu::Timebase;
 use helios_tpm::{AcpiTpm2, AcpiTpm2Locality, InterfaceDescription};
@@ -91,8 +91,8 @@ pub(crate) enum AcpiError {
          kernel has no other way to reach one"
     )]
     ConsoleAddressSpace(AddressSpace),
-    #[error("the MADT declares no {0}")]
-    MadtMissing(&'static str),
+    #[error(transparent)]
+    MadtGic(#[from] MadtGicError),
     #[error("interpreting the DSDT failed: {0:?}")]
     Aml(AmlError),
     #[error(transparent)]
@@ -535,42 +535,36 @@ fn gic(tables: &AcpiPlatformTables) -> Result<GicDescription, AcpiError> {
         .tables
         .find_table::<Madt>()
         .ok_or(AcpiError::MissingTable(Signature::MADT))?;
-    let mut distributor = None;
-    let mut redistributor = None;
+    let parsed = parse_madt_gic(madt.get())?;
+    let mut redistributor_regions = Slots::new();
+    for region in parsed.redistributor_regions {
+        redistributor_regions.push(
+            MmioRegion {
+                base: region.base as usize,
+                size: region.size as usize,
+            },
+            "GIC redistributor discovery ranges",
+        );
+    }
     let mut redistributors = Slots::new();
-    for entry in madt.get().entries() {
-        match entry {
-            MadtEntry::Gicd(gicd) => {
-                distributor = Some(MmioRegion {
-                    base: gicd.physical_base_address as usize,
-                    // The MADT gives the distributor's base but not its
-                    // length: GICD_* registers occupy a fixed 64KiB
-                    // frame in every GIC architecture version.
-                    size: GICD_FRAME_BYTES,
-                });
-            }
-            MadtEntry::GicRedistributor(gicr) => {
-                redistributor = Some(MmioRegion {
-                    base: gicr.discovery_range_base_address as usize,
-                    size: gicr.discovery_range_length as usize,
-                });
-            }
-            MadtEntry::Gicc(gicc) => {
-                redistributors.push(
-                    RedistributorAffinity {
-                        mpidr: gicc.mpidr,
-                        base: gicc.gicr_base_address as usize,
-                    },
-                    "processors",
-                );
-            }
-            _ => {}
-        }
+    for entry in parsed.redistributors {
+        redistributors.push(
+            RedistributorAffinity {
+                mpidr: entry.mpidr,
+                base: entry.base as usize,
+            },
+            "processors",
+        );
     }
     Ok(GicDescription {
-        distributor: distributor.ok_or(AcpiError::MadtMissing("GIC distributor"))?,
-        redistributor: redistributor
-            .ok_or(AcpiError::MadtMissing("GIC redistributor discovery range"))?,
+        distributor: MmioRegion {
+            base: parsed.distributor_base as usize,
+            // The MADT gives the distributor's base but not its
+            // length: GICD_* registers occupy a fixed 64KiB
+            // frame in every GIC architecture version.
+            size: GICD_FRAME_BYTES,
+        },
+        redistributor_regions,
         redistributors,
     })
 }

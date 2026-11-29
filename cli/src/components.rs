@@ -28,9 +28,9 @@ use thiserror::Error;
 
 use crate::artifact_cache::{PrecompileCache, precompile};
 use crate::{
-    BOOTFS_IMAGE_FILE, BootAsset, BootAssetKind, BootBuild, CacheArgs, ComponentBuildProfile,
-    DEFAULT_BOOT_ARTIFACTS_MANIFEST, DEFAULT_INIT_ARGV0, Hint, INIT_COMMAND, INIT_WASM,
-    PrebuildError, PreparedRootKey, WasmBuildError, WasmBuilder, WasmSource,
+    BOOTFS_IMAGE_FILE, BootAsset, BootAssetKind, BootBuild, BuildProfile, CacheArgs,
+    ComponentBuildProfile, DEFAULT_BOOT_ARTIFACTS_MANIFEST, DEFAULT_INIT_ARGV0, Hint, INIT_COMMAND,
+    INIT_WASM, PrebuildError, PreparedRootKey, WasmBuildError, WasmBuilder, WasmSource,
     build_boot_program_assets, build_compiler_plugin_asset, encode_component, prepare_root_key,
     resolve_bootfs_source, selected_boot_programs, validate_external_boot_artifact_sources,
     write_bootfs_image,
@@ -198,8 +198,8 @@ pub(crate) struct ImageBuildCommand {
     #[arg(long)]
     pub(crate) target: Option<String>,
     /// Build profile (`debug` or `release`).
-    #[arg(long, default_value = "debug", value_parser = ["debug", "release"])]
-    pub(crate) profile: String,
+    #[arg(long, value_enum, default_value_t = BuildProfile::Debug)]
+    pub(crate) profile: BuildProfile,
     /// Cargo binary path.
     #[arg(long, default_value = "cargo")]
     pub(crate) cargo: PathBuf,
@@ -367,7 +367,7 @@ pub(crate) fn run_image_build(
     let init_manifest = workspace_root.join(Path::new("programs/init/Cargo.toml"));
     let manager_builder = WasmBuilder {
         cargo: &command.cargo,
-        profile: &command.profile,
+        profile: command.profile,
         out_dir: &command.out_dir,
         workspace_root: &workspace_root,
         cache: None,
@@ -437,10 +437,10 @@ pub(crate) fn run_image_build(
     .map_err(PrebuildError::from)?;
 
     let wasm_source = match command.prebuilt_wasm.as_deref() {
-        Some(dir) => WasmSource::prebuilt(workspace_root.join(dir), &command.profile)?,
+        Some(dir) => WasmSource::prebuilt(workspace_root.join(dir), command.profile)?,
         None => WasmSource::Build(WasmBuilder {
             cargo: &command.cargo,
-            profile: &command.profile,
+            profile: command.profile,
             out_dir: &command.out_dir,
             workspace_root: &workspace_root,
             cache: cache.as_ref(),
@@ -561,7 +561,7 @@ pub(crate) fn run_image_build(
     let manifest = ThreePartImageManifest {
         schema_version: THREE_PART_MANIFEST_SCHEMA_VERSION,
         target: target_triple,
-        profile: command.profile,
+        profile: command.profile.as_str().to_owned(),
         dynamic_components: command.dynamic_components,
         root_public_key: root_public_path
             .file_name()

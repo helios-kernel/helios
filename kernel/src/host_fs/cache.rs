@@ -743,6 +743,7 @@ mod tests {
             &[HostDirEntry {
                 name: "greeting.txt".to_string(),
                 kind: Some(helios_hal::fs::NodeKind::File),
+                inode: 1,
             }],
             0,
         );
@@ -791,6 +792,7 @@ mod tests {
             &[HostDirEntry {
                 name: "beta".to_string(),
                 kind: Some(helios_hal::fs::NodeKind::File),
+                inode: 2,
             }],
             0,
         );
@@ -813,6 +815,7 @@ mod tests {
             &[HostDirEntry {
                 name: "beta".to_string(),
                 kind: Some(helios_hal::fs::NodeKind::File),
+                inode: 2,
             }],
             0,
         );
@@ -891,6 +894,7 @@ mod tests {
             .map(|index| HostDirEntry {
                 name: index.to_string(),
                 kind: Some(helios_hal::fs::NodeKind::File),
+                inode: index as u64 + 1,
             })
             .collect();
 
@@ -910,6 +914,7 @@ mod tests {
         let entry = |name: &str, kind| HostDirEntry {
             name: name.to_string(),
             kind: Some(kind),
+            inode: 1,
         };
         cache.insert_attributes("/", &metadata(0), 0);
         cache.insert_attributes("/dir", &metadata(0), 0);

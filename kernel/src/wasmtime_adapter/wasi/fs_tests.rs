@@ -8,9 +8,9 @@ use helios_hal::fs::{FileSystemRights, NodeKind, WritePosition};
 
 use super::{
     FsDescriptor, FsNodeKind, Granted, Kind, RegularFile, Right, Write, create_directory_at,
-    fs_types, link_at, metadata_hash, open_at, read, read_directory, read_program_file,
-    read_stream_target, readlink_at, remove_directory_at, rename_at, set_size, set_times,
-    set_times_at, stat_at, stat_path, symlink_at, unlink_file_at, write_program_file,
+    directory_entry, fs_types, link_at, metadata_hash, open_at, read, read_directory,
+    read_program_file, read_stream_target, readlink_at, remove_directory_at, rename_at, set_size,
+    set_times, set_times_at, stat_at, stat_path, symlink_at, unlink_file_at, write_program_file,
     write_stream_target,
 };
 use crate::test_support::{UnsupportedHostFileSystem, UnsupportedStorage};
@@ -1548,7 +1548,13 @@ fn list(
     namespace: &TestNamespace,
     directory: &FsDescriptor,
 ) -> Result<alloc::vec::Vec<fs_types::DirectoryEntry>, fs_types::ErrorCode> {
-    block_on(async { read_directory(namespace, directory.grant()?).await })
+    block_on(async {
+        Ok(read_directory(namespace, directory.grant()?)
+            .await?
+            .into_iter()
+            .map(directory_entry)
+            .collect())
+    })
 }
 
 fn missing(namespace: &TestNamespace, path: &str) -> bool {
@@ -2045,20 +2051,23 @@ impl MemoryHostFileSystem {
             FsError::NotEmpty => IoError::DirectoryNotEmpty,
             FsError::ReadOnly => IoError::ReadOnly,
             FsError::NotPermitted => IoError::PermissionDenied,
-            FsError::Unsupported | FsError::Invalid | FsError::Loop | FsError::CrossDevice => {
-                IoError::Unsupported
-            }
-            FsError::NoSpace => return crate::HostFsError::Protocol("no space"),
-            FsError::OutOfMemory => return crate::HostFsError::Protocol("out of memory"),
+            FsError::Unsupported => IoError::Unsupported,
+            FsError::Access => return crate::HostFsError::Server(13),
+            FsError::Invalid => return crate::HostFsError::Server(22),
+            FsError::Loop => return crate::HostFsError::Server(40),
+            FsError::CrossDevice => return crate::HostFsError::Server(18),
+            FsError::NoSpace => return crate::HostFsError::Server(28),
+            FsError::OutOfMemory => return crate::HostFsError::Server(12),
+            FsError::Busy => return crate::HostFsError::Server(16),
+            FsError::Overflow => return crate::HostFsError::Server(75),
+            FsError::IllegalByteSequence => return crate::HostFsError::Utf8,
             FsError::NameTooLong => {
                 return crate::HostFsError::NameTooLong {
                     len: 256,
                     max_len: 255,
                 };
             }
-            FsError::Overflow | FsError::IllegalByteSequence | FsError::Busy | FsError::Io => {
-                IoError::DeviceFault
-            }
+            _ => IoError::DeviceFault,
         };
         crate::HostFsError::Transport(io)
     }
@@ -2143,6 +2152,7 @@ impl crate::HostFileSystem for MemoryHostFileSystem {
             .map(|entry| crate::HostDirEntry {
                 name: entry.name,
                 kind: Some(entry.kind),
+                inode: entry.inode,
             })
             .collect())
     }
@@ -3481,9 +3491,10 @@ fn host_directory_read_directory_reflects_additions_deletions_and_type_changes()
     )
     .expect("open host directory");
 
-    let summarise = |entries: alloc::vec::Vec<fs_types::DirectoryEntry>| {
+    let summarise = |entries: alloc::vec::Vec<helios_hal::fs::DirEntry>| {
         entries
             .into_iter()
+            .map(directory_entry)
             .map(|entry| {
                 let kind = match entry.type_ {
                     fs_types::DescriptorType::Directory => "dir",
