@@ -1815,6 +1815,7 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
                 let qid_type = read_u8(&response, cursor)?;
                 cursor += 1;
                 cursor += 4;
+                let qid_path = read_u64_le(&response, cursor)?;
                 cursor += 8;
                 // The offset is the cookie the next `Treaddir` resumes from.
                 // One that does not move past the offset this batch was
@@ -1842,6 +1843,7 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
                 entries.push(HostDirEntry {
                     name,
                     kind: dirent_kind(qid_type, type_),
+                    inode: qid_path,
                 });
             }
         }
@@ -3336,15 +3338,20 @@ mod tests {
         typed_dirent(offset, 8, name) // DT_REG
     }
 
-    /// One `Treaddir` entry of dirent type `d_type`.
-    fn typed_dirent(offset: u64, d_type: u8, name: &str) -> Vec<u8> {
+    /// One `Treaddir` entry of dirent type `d_type` with a distinct `qid.path`.
+    fn typed_dirent_with_inode(qid_path: u64, offset: u64, d_type: u8, name: &str) -> Vec<u8> {
         let mut entry = Vec::new();
-        entry.extend_from_slice(&qid(0, offset));
+        entry.extend_from_slice(&qid(0, qid_path));
         entry.extend_from_slice(&offset.to_le_bytes());
         entry.push(d_type);
         entry.extend_from_slice(&(name.len() as u16).to_le_bytes());
         entry.extend_from_slice(name.as_bytes());
         entry
+    }
+
+    /// One `Treaddir` entry of dirent type `d_type`.
+    fn typed_dirent(offset: u64, d_type: u8, name: &str) -> Vec<u8> {
+        typed_dirent_with_inode(offset, offset, d_type, name)
     }
 
     /// An `Rreaddir` body carrying `entries`.
@@ -3589,7 +3596,8 @@ mod tests {
                         let mut entries = Vec::new();
                         if asked == 0 {
                             for (index, (d_type, name)) in MIXED_DIRECTORY.iter().enumerate() {
-                                entries.extend_from_slice(&typed_dirent(
+                                entries.extend_from_slice(&typed_dirent_with_inode(
+                                    1_000 + index as u64,
                                     index as u64 + 1,
                                     *d_type,
                                     name,
@@ -5254,22 +5262,22 @@ mod tests {
         let dir = block_on(share.open_dir(FsPath::ROOT)).expect("the directory opens");
         let entries = block_on(dir.read(DirCookie::new(0), 64)).expect("the directory lists");
 
-        let listed: Vec<(&str, NodeKind)> = entries
+        let listed: Vec<(&str, NodeKind, u64)> = entries
             .iter()
-            .map(|entry| (entry.name.as_str(), entry.kind))
+            .map(|entry| (entry.name.as_str(), entry.kind, entry.inode))
             .collect();
         assert_eq!(
             listed,
             [
-                ("fifo", NodeKind::Fifo),
-                ("tty", NodeKind::CharacterDevice),
-                ("disk", NodeKind::BlockDevice),
-                ("sock", NodeKind::Socket),
-                ("file", NodeKind::File),
+                ("fifo", NodeKind::Fifo, 1_000),
+                ("tty", NodeKind::CharacterDevice, 1_001),
+                ("disk", NodeKind::BlockDevice, 1_002),
+                ("sock", NodeKind::Socket, 1_003),
+                ("file", NodeKind::File, 1_004),
                 // Resolved by `Tgetattr`: the fake answers a regular file.
-                ("unknown", NodeKind::File),
-                ("dir", NodeKind::Directory),
-                ("link", NodeKind::Symlink),
+                ("unknown", NodeKind::File, 1_005),
+                ("dir", NodeKind::Directory, 1_006),
+                ("link", NodeKind::Symlink, 1_007),
             ]
         );
         assert_eq!(
