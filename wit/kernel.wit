@@ -2,31 +2,18 @@ package helios:kernel@0.1.0;
 
 world init {
   include wasi:cli/command@0.3.0;
+  import helios:hv/virtualization@0.1.0;
   import helios:system/programs@0.1.0;
+  import helios:system/ipc@0.1.0;
+  import helios:system/machine-identity@0.1.0;
+  import helios:system/mounts@0.1.0;
+  import helios:system/btrfs@0.1.0;
   import helios:system/net@0.1.0;
   import helios:system/vsock@0.1.0;
-  import helios:system/stats@0.1.0;
+  import helios:system/inspect@0.1.0;
   import helios:system/tracing@0.1.0;
   import helios:system/profiling@0.1.0;
-  import helios:system/sync@0.1.0;
-  import helios:system/serial@0.1.0;
-  import helios:system/display@0.1.0;
-  import helios:system/input@0.1.0;
-  import helios:system/surface@0.1.0;
-  import helios:system/gpu@0.1.0;
-  import helios:system/audio@0.1.0;
-  import wasi:http/types@0.3.0;
-  import wasi:http/client@0.3.0;
-}
-
-world debugger{
-  include wasi:cli/command@0.3.0;
-  import helios:system/programs@0.1.0;
-  import helios:system/net@0.1.0;
-  import helios:system/vsock@0.1.0;
-  import helios:system/stats@0.1.0;
-  import helios:system/tracing@0.1.0;
-  import helios:system/profiling@0.1.0;
+  import helios:system/settings@0.1.0;
   import helios:system/sync@0.1.0;
   import helios:system/serial@0.1.0;
   import helios:system/instances@0.1.0;
@@ -36,18 +23,35 @@ world debugger{
   import helios:system/surface@0.1.0;
   import helios:system/gpu@0.1.0;
   import helios:system/audio@0.1.0;
+  import helios:system/processors@0.1.0;
   import wasi:http/types@0.3.0;
   import wasi:http/client@0.3.0;
 }
 
+world root-supervisor {
+  include init;
+  import helios:system/root-supervisor@0.1.0;
+}
+
+/// World the kernel generates its own `helios:system/root-supervisor`
+/// bindings from, keeping bindgen scoped to the one root-only interface.
+world root-supervisor-host {
+  import helios:system/root-supervisor@0.1.0;
+}
+
 /// World implemented by the `http-client` kernel plugin: it speaks HTTP over
 /// the kernel's sockets and answers exchanges the kernel forwards to it.
+/// `wasi:sockets` carries its connections and name lookups, which is what
+/// the `http-kit-io` implementation in `helios-api` is written on.
 ///
 /// The plugin must not import `wasi:http/client` — it *is* the client.
 world http-handler {
   include wasi:cli/imports@0.3.0;
+  import helios:system/inspect@0.1.0;
   import helios:system/net@0.1.0;
   import helios:system/sync@0.1.0;
+  import wasi:sockets/types@0.3.0;
+  import wasi:sockets/ip-name-lookup@0.3.0;
   import wasi:http/types@0.3.0;
   export wasi:http/handler@0.3.0;
 }
@@ -69,7 +73,7 @@ world http-host {
 world remote-system {
   export helios:system/programs@0.1.0;
   export helios:system/net@0.1.0;
-  export helios:system/stats@0.1.0;
+  export helios:system/inspect@0.1.0;
   export helios:system/tracing@0.1.0;
   export helios:system/profiling@0.1.0;
   export helios:system/sync@0.1.0;
@@ -87,6 +91,7 @@ world remote-system {
 world device-driver {
   include wasi:cli/imports@0.3.0;
   import helios:system/device@0.1.0;
+  import helios:system/inspect@0.1.0;
   import helios:system/sync@0.1.0;
   import helios:system/tracing@0.1.0;
 }
@@ -135,9 +140,10 @@ world input-host {
 /// calls into it are concurrent inside one instance.
 world compositor {
   include wasi:cli/imports@0.3.0;
-  import helios:system/programs@0.1.0;
+  import helios:system/ipc@0.1.0;
   import helios:system/display@0.1.0;
   import helios:system/input@0.1.0;
+  import helios:system/inspect@0.1.0;
   import helios:system/surface@0.1.0;
   import helios:system/gpu@0.1.0;
   import helios:system/sync@0.1.0;
@@ -167,6 +173,12 @@ world gpu-host {
   import helios:system/gpu@0.1.0;
 }
 
+/// Imports used by Vulkan's synchronous canonical ABI boundary.
+world venus-host {
+  include gpu-host;
+  import helios:system/sync@0.1.0;
+}
+
 /// World the kernel generates the compositor plugin's *export* bindings
 /// from, the way `http-host` carries `wasi:http/handler`.
 world compositor-host {
@@ -181,4 +193,95 @@ world compositor-host {
 /// instead of regenerating every `wasi:cli` import a player also has.
 world audio-host {
   import helios:system/audio@0.1.0;
+}
+
+/// World the kernel generates its own `helios:system/processors`
+/// bindings from.
+///
+/// Separate from the program worlds for the reason `audio-host` is: the
+/// kernel serves this one interface across the `init` and `root-supervisor`
+/// worlds, and one generated type set keeps the lifecycle's result mapped once.
+world processors-host {
+  import helios:system/processors@0.1.0;
+}
+
+/// World the kernel generates its own `helios:system/btrfs` bindings from.
+///
+/// Separate from the program worlds for the same reason `processors-host` is:
+/// the kernel serves this one interface across the `init` and `root-supervisor`
+/// worlds, and one generated type set keeps results mapped once.
+world btrfs-host {
+  import helios:system/btrfs@0.1.0;
+}
+
+/// A program that draws through `wasi:webgpu` on a platform canvas: the
+/// build plugs `webgpu-provider` into its two WebGPU imports.
+world webgpu {
+  include wasi:cli/command@0.3.0;
+  import wasi:webgpu/webgpu@0.3.0-rc.2;
+  import helios:webgpu/canvas@0.1.0;
+  import helios:system/tracing@0.1.0;
+}
+
+/// A per-program WebGPU library, composed into its consumer's store.
+world webgpu-provider {
+  include wasi:cli/imports@0.3.0;
+  import helios:system/gpu@0.1.0;
+  import helios:system/surface@0.1.0;
+  import helios:system/sync@0.1.0;
+  import helios:system/tracing@0.1.0;
+  export wasi:webgpu/webgpu@0.3.0-rc.2;
+  export helios:webgpu/canvas@0.1.0;
+}
+
+world hv-host {
+  import helios:hv/virtualization@0.1.0;
+}
+
+world ipc-host {
+  import helios:system/ipc@0.1.0;
+}
+
+world machine-identity-host {
+  import helios:system/machine-identity@0.1.0;
+}
+
+world instances-host {
+  import helios:system/instances@0.1.0;
+}
+
+world snapshot-host {
+  import helios:system/snapshot@0.1.0;
+}
+
+world inspect-host {
+  import helios:system/inspect@0.1.0;
+}
+
+/// Interfaces whose values cross the inspector's serialized RPC transport.
+world inspector-system {
+  import helios:system/programs@0.1.0;
+  import helios:system/inspect@0.1.0;
+  import helios:system/tracing@0.1.0;
+  import helios:system/profiling@0.1.0;
+  import helios:system/instances@0.1.0;
+  import helios:system/processors@0.1.0;
+}
+
+/// Full WIT-RPC world served by per-session `inspector-worker` components.
+world inspector-rpc {
+  import helios:system/programs@0.1.0;
+  import helios:system/mounts@0.1.0;
+  import helios:system/btrfs@0.1.0;
+  import helios:system/inspect@0.1.0;
+  import helios:system/tracing@0.1.0;
+  import helios:system/profiling@0.1.0;
+  import helios:system/instances@0.1.0;
+  import helios:system/snapshot@0.1.0;
+  import helios:system/processors@0.1.0;
+  import helios:system/net@0.1.0;
+  import helios:system/serial@0.1.0;
+  import helios:system/component-control@0.1.0;
+  import wasi:filesystem/types@0.3.0;
+  import wasi:filesystem/preopens@0.3.0;
 }

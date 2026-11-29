@@ -29,9 +29,9 @@ use std::num::ParseIntError;
 use std::time::Instant;
 
 use helios_api::channel;
-use helios_api::programs::{self, Child, ExecRequest, SpawnRequest};
+use helios_api::programs::{self, Child, ChildTermination, ExecRequest, SpawnRequest};
 use helios_api::wit_bindgen::{FutureReader, StreamReader};
-use helios_api::{stats, task};
+use helios_api::{inspect, task};
 use helios_bench_metrics::{LatencySamples, mib_per_second, report_metric};
 use thiserror::Error;
 
@@ -66,10 +66,10 @@ enum ProcbenchError {
         kind: programs::ExecErrorKind,
         detail: String,
     },
-    #[error("child {path} exited with code {code}; its stderr said: {stderr}")]
+    #[error("child {path} {termination}; its stderr said: {stderr}")]
     ChildFailed {
         path: String,
-        code: u32,
+        termination: ChildTermination,
         stderr: String,
     },
     #[error("child {path} closed its stdout before producing output")]
@@ -161,6 +161,8 @@ impl ChildSpec {
             args: self.args.clone(),
             env: Vec::new(),
             path: self.path.clone(),
+            cwd: None,
+            sockets: Vec::new(),
             capability_grants: Vec::new(),
         }
     }
@@ -234,8 +236,23 @@ struct HeldChild {
     _stdout_done: FutureReader<Result<(), ()>>,
 }
 
+fn available_memory_bytes() -> u64 {
+    inspect::snapshot_prefixes(&["/kernel/memory/available-bytes"], 4)
+        .ok()
+        .and_then(|snap| {
+            snap.entries.into_iter().find_map(|entry| {
+                (entry.path == "/kernel/memory/available-bytes").then_some(entry.value)
+            })
+        })
+        .and_then(|value| match value {
+            inspect::Value::Unsigned64(bytes) => Some(bytes),
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
 async fn startup(count: u64, child: ChildSpec) -> Result<(), ProcbenchError> {
-    let memory_before = stats::snapshot().memory.available_bytes;
+    let memory_before = available_memory_bytes();
     let (tx, rx) = channel::bounded(usize::try_from(count).expect("count fits usize"));
     let batch_started = Instant::now();
     for _ in 0..count {
@@ -266,7 +283,7 @@ async fn startup(count: u64, child: ChildSpec) -> Result<(), ProcbenchError> {
     // the privileged debugger world, and the batch is proven alive by
     // construction, since every child has written its first line and none
     // has had its stdin closed yet.
-    let memory_after = stats::snapshot().memory.available_bytes;
+    let memory_after = available_memory_bytes();
 
     // The batch is dismantled from this one task, so the hundred instances
     // are destroyed one after another on whichever processor this task runs
@@ -337,7 +354,7 @@ async fn wait_child(child: Child, path: &str) -> Result<(), ProcbenchError> {
         kind: error.kind,
         detail: error.detail,
     })?;
-    if status.code != 0 {
+    if status.termination != ChildTermination::Exited(0) {
         let mut captured = Vec::new();
         loop {
             let (result, chunk) = stderr.read(Vec::with_capacity(READ_CHUNK_BYTES)).await;
@@ -348,7 +365,7 @@ async fn wait_child(child: Child, path: &str) -> Result<(), ProcbenchError> {
         }
         return Err(ProcbenchError::ChildFailed {
             path: path.to_owned(),
-            code: status.code,
+            termination: status.termination,
             stderr: String::from_utf8_lossy(&captured).trim().to_owned(),
         });
     }
@@ -365,6 +382,7 @@ async fn spawn_wait(count: u64, child: ChildSpec) -> Result<(), ProcbenchError> 
             args: child.args.clone(),
             env: Vec::new(),
             path: child.path.clone(),
+            cwd: None,
             stdin: Vec::new(),
             hint: None,
             capability_grants: Vec::new(),
@@ -379,7 +397,7 @@ async fn spawn_wait(count: u64, child: ChildSpec) -> Result<(), ProcbenchError> 
         if result.exit_code != 0 {
             return Err(ProcbenchError::ChildFailed {
                 path: child.path.clone(),
-                code: result.exit_code,
+                termination: ChildTermination::Exited(result.exit_code),
                 stderr: String::from_utf8_lossy(&result.output.stderr)
                     .trim()
                     .to_owned(),

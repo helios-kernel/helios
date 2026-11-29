@@ -1,7 +1,87 @@
 use core::fmt::{self, Write};
 
 use arrayvec::ArrayString;
+use helios_hal::fs::FsError;
+use helios_hal::native::NativeUnavailable;
 use thiserror::Error;
+
+use crate::{Setting, SettingUnit};
+
+/// Operator setting for the maximum number of live component resource-table
+/// entries per store (`process.max-component-handles`).
+pub struct ComponentHandleLimitSetting;
+
+impl ComponentHandleLimitSetting {
+    /// Default per-store component resource-table entry limit.
+    pub const DEFAULT_LIMIT: usize = 4096;
+}
+
+impl Setting for ComponentHandleLimitSetting {
+    const NAME: &'static str = "process.max-component-handles";
+    const DESCRIPTION: &'static str = "Maximum live component resource handles a store may hold.";
+    const UNIT: SettingUnit = SettingUnit::Count;
+    type Value = usize;
+    const DEFAULT: usize = Self::DEFAULT_LIMIT;
+
+    fn to_raw(value: usize) -> u64 {
+        value as u64
+    }
+
+    fn from_raw(raw: u64) -> usize {
+        usize::try_from(raw).unwrap_or(usize::MAX)
+    }
+}
+
+/// Operator setting for the maximum combined stdout+stderr bytes buffered by
+/// `helios:system/programs.exec` (`programs.max-buffered-exec-bytes`).
+pub struct BufferedExecOutputLimitSetting;
+
+impl BufferedExecOutputLimitSetting {
+    /// Default combined stdout+stderr buffer limit for buffered `exec` (4 MiB).
+    pub const DEFAULT_LIMIT: usize = 4 * 1024 * 1024;
+}
+
+impl Setting for BufferedExecOutputLimitSetting {
+    const NAME: &'static str = "programs.max-buffered-exec-bytes";
+    const DESCRIPTION: &'static str =
+        "Maximum combined stdout and stderr bytes buffered by a single exec call.";
+    const UNIT: SettingUnit = SettingUnit::Bytes;
+    type Value = usize;
+    const DEFAULT: usize = Self::DEFAULT_LIMIT;
+
+    fn to_raw(value: usize) -> u64 {
+        value as u64
+    }
+
+    fn from_raw(raw: u64) -> usize {
+        usize::try_from(raw).unwrap_or(usize::MAX)
+    }
+}
+
+/// Default upper bound on a raw WebAssembly input handed to the in-kernel
+/// compiler (64 MiB), adjustable at runtime through [`CompilerMaxInputBytesSetting`].
+pub const DEFAULT_COMPILER_MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Machine-wide limit on the raw WebAssembly input accepted by the in-kernel
+/// compiler (`programs.aot` and raw-wasm `exec`/`spawn`).
+pub struct CompilerMaxInputBytesSetting;
+
+impl Setting for CompilerMaxInputBytesSetting {
+    const NAME: &'static str = "compiler.max-input-bytes";
+    const DESCRIPTION: &'static str =
+        "Largest raw WebAssembly input accepted by the in-kernel compiler.";
+    const UNIT: SettingUnit = SettingUnit::Bytes;
+    type Value = u64;
+    const DEFAULT: u64 = DEFAULT_COMPILER_MAX_INPUT_BYTES;
+
+    fn to_raw(value: u64) -> u64 {
+        value
+    }
+
+    fn from_raw(raw: u64) -> u64 {
+        raw
+    }
+}
 
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum ProgramExecErrorKind {
@@ -17,7 +97,7 @@ pub enum ProgramExecErrorKind {
     InvalidPath,
     #[error("the requested operation is not allowed by process authority")]
     PermissionDenied,
-    #[error("the requested AOT hint is invalid for this input")]
+    #[error("the requested AOT hint is unsupported, or invalid for this input")]
     InvalidHint,
     #[error("the program exhausted its memory budget")]
     OutOfMemory,
@@ -25,12 +105,16 @@ pub enum ProgramExecErrorKind {
     Unavailable,
     #[error("the kernel rejected the program for an internal reason")]
     Internal,
+    #[error("the program file does not exist")]
+    NotFound,
+    #[error("reading the program file failed with an I/O error")]
+    Io,
 }
 
 impl ProgramExecErrorKind {
     /// Every kind, in one order — the launch timeline's `error_kind`
     /// slot stores the index into it.
-    pub(crate) const ALL: [Self; 10] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::InvalidBinary,
         Self::MissingEntry,
         Self::UnsupportedImport,
@@ -41,6 +125,8 @@ impl ProgramExecErrorKind {
         Self::OutOfMemory,
         Self::Unavailable,
         Self::Internal,
+        Self::NotFound,
+        Self::Io,
     ];
 
     /// The `error_kind` name the launch-phase line prints.
@@ -56,6 +142,8 @@ impl ProgramExecErrorKind {
             Self::OutOfMemory => "out-of-memory",
             Self::Unavailable => "unavailable",
             Self::Internal => "internal",
+            Self::NotFound => "not-found",
+            Self::Io => "io",
         }
     }
 
@@ -74,6 +162,8 @@ impl ProgramExecErrorKind {
             Self::OutOfMemory => 7,
             Self::Unavailable => 8,
             Self::Internal => 9,
+            Self::NotFound => 10,
+            Self::Io => 11,
         }
     }
 }
@@ -159,8 +249,14 @@ pub enum ProgramExecErrorDetail {
     ChildExitChannelDropped,
     #[error("child exit result was already consumed")]
     ChildExitAlreadyConsumed,
+    #[error("the child program trapped")]
+    ChildTrapped,
+    #[error("the child program was killed")]
+    ChildKilled,
     #[error("compile hint is not allowed for precompiled artifacts")]
     HintNotAllowedForPrecompiledArtifact,
+    #[error("the fast AOT hint is not supported")]
+    UnsupportedAotHint,
     #[error("artifact payload is missing")]
     MissingArtifactPayload,
     #[error("artifact is not executable by the selected runtime")]
@@ -181,6 +277,8 @@ pub enum ProgramExecErrorDetail {
     ProcessAuthorityDenied,
     #[error("filesystem operation failed")]
     FilesystemOperationFailed,
+    #[error("program file could not be read: {0}")]
+    ProgramSourceUnreadable(FsError),
     #[error("host filesystem service is unavailable")]
     HostFilesystemUnavailable,
     #[error("artifact signature verification failed")]
@@ -219,10 +317,16 @@ pub enum ProgramExecErrorDetail {
     CompilerBuffersOutstanding,
     #[error("compiler plugin rejected the input")]
     CompilerRejectedInput,
+    #[error("compiler input of {bytes} bytes exceeds compiler.max-input-bytes ({limit})")]
+    CompilerInputTooLarge { bytes: u64, limit: u64 },
+    #[error("compiler buffer length overflows the 32-bit plugin ABI")]
+    CompilerAbiLengthOverflow,
     #[error("compiler plugin allocation failed")]
     CompilerAllocationFailed,
     #[error("compiler plugin thread pointer overflowed")]
     CompilerThreadPointerOverflow,
+    #[error("the compile session ended without a result")]
+    CompileSessionEnded,
     #[error("guest memory access overflowed")]
     GuestMemoryAccessOverflow,
     #[error("guest memory access is out of bounds")]
@@ -231,8 +335,67 @@ pub enum ProgramExecErrorDetail {
     GuestMemoryTypeMismatch,
     #[error("the executor has no task capacity left for another instance")]
     ExecutorTaskCapacityExhausted,
+    #[error("buffered child output exceeded the configured limit")]
+    OutputLimitExceeded,
     #[error("internal invariant was violated")]
     InternalInvariant,
+    #[error("{0}")]
+    ComponentStdioUnbindable(ComponentStdioRefusal),
+    #[error("{0}")]
+    NativeExecutionUnavailable(NativeUnavailable),
+    #[error("no Linux ABI is decoded for this platform's instruction set")]
+    LinuxAbiUnsupported,
+    #[error("the Linux executable is not an ELF image this kernel loads: {0}")]
+    LinuxImageInvalid(LinuxImageRefusal),
+    #[error("user memory for a native process is exhausted")]
+    NativeMemoryExhausted,
+    #[error("the Linux subsystem is not enabled in this kernel")]
+    LinuxSubsystemUnavailable,
+    #[error("{0}")]
+    ContainerRefused(RuntimeMessage),
+}
+
+/// Why a Linux executable was refused before any of it was mapped.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum LinuxImageRefusal {
+    #[error("it is not a well-formed ELF file")]
+    Malformed,
+    #[error("it is not a little-endian ET_EXEC or ET_DYN image for this architecture")]
+    Unsupported,
+    #[error("its interpreter segment or interpreter image is invalid")]
+    Interpreter,
+    #[error("a load segment's range, alignment or permissions are invalid")]
+    Segment,
+    #[error("its entry point is not in executable file-backed bytes")]
+    Entry,
+}
+
+/// A standard descriptor a launching process hands to a component
+/// program that the component's stdin, stdout or stderr cannot carry.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[error("descriptor {fd} is {held}, which a component's standard stream cannot carry")]
+pub struct ComponentStdioRefusal {
+    pub fd: u8,
+    pub held: UnbindableStdio,
+}
+
+/// What an unbindable standard descriptor holds.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum UnbindableStdio {
+    #[error("a file")]
+    File,
+    #[error("a directory")]
+    Directory,
+    #[error("a socket")]
+    Socket,
+    #[error("an event descriptor")]
+    Event,
+    #[error("an epoll descriptor")]
+    Epoll,
+    #[error("a stream open in the other direction")]
+    WrongDirection,
+    #[error("an input stream holding bytes already read from it")]
+    ReadAhead,
 }
 
 impl ProgramExecErrorDetail {
@@ -240,9 +403,12 @@ impl ProgramExecErrorDetail {
         match self {
             Self::ChildExitChannelDropped => "child exit channel closed before completion",
             Self::ChildExitAlreadyConsumed => "child exit result was already consumed",
+            Self::ChildTrapped => "the child program trapped",
+            Self::ChildKilled => "the child program was killed",
             Self::HintNotAllowedForPrecompiledArtifact => {
                 "compile hint is not allowed for precompiled artifacts"
             }
+            Self::UnsupportedAotHint => "the fast AOT hint is not supported",
             Self::MissingArtifactPayload => "artifact payload is missing",
             Self::InvalidRuntimeArtifact => "artifact is not executable by the selected runtime",
             Self::InvalidEntryPoint => "program entry point is missing or has an invalid type",
@@ -254,7 +420,12 @@ impl ProgramExecErrorDetail {
                 "program artifact destination is not granted by process authority"
             }
             Self::ProcessAuthorityDenied => "process authority rejected the requested grant",
+            // The filesystem error is in the error's `Display` and the
+            // kernel log; `as_str` has no storage to format it into.
             Self::FilesystemOperationFailed => "filesystem operation failed",
+            // The filesystem error is in the error's `Display` and the
+            // kernel log; `as_str` has no storage to format it into.
+            Self::ProgramSourceUnreadable(_) => "program file could not be read",
             Self::HostFilesystemUnavailable => "host filesystem service is unavailable",
             Self::ArtifactSignatureInvalid => "artifact signature verification failed",
             Self::ArtifactProfileInvalid => "artifact profile is unsupported",
@@ -286,15 +457,42 @@ impl ProgramExecErrorDetail {
                 "compiler plugin buffers were not all returned after a compile"
             }
             Self::CompilerRejectedInput => "compiler plugin rejected the input",
+            // The lengths are in the error's `Display`; `as_str` has no
+            // storage to format them into.
+            Self::CompilerInputTooLarge { .. } => "compiler input exceeds compiler.max-input-bytes",
+            Self::CompilerAbiLengthOverflow => {
+                "compiler buffer length overflows the 32-bit plugin ABI"
+            }
             Self::CompilerAllocationFailed => "compiler plugin allocation failed",
             Self::CompilerThreadPointerOverflow => "compiler plugin thread pointer overflowed",
+            Self::CompileSessionEnded => "the compile session ended without a result",
             Self::GuestMemoryAccessOverflow => "guest memory access overflowed",
             Self::GuestMemoryAccessOutOfBounds => "guest memory access is out of bounds",
             Self::GuestMemoryTypeMismatch => "guest memory value has an invalid type",
             Self::ExecutorTaskCapacityExhausted => {
                 "the executor has no task capacity left for another instance"
             }
+            Self::OutputLimitExceeded => "buffered child output exceeded the configured limit",
             Self::InternalInvariant => "internal invariant was violated",
+            // The descriptor and what it holds are in the error's
+            // `Display`; `as_str` has no storage to format them into.
+            Self::ComponentStdioUnbindable(_) => {
+                "a standard descriptor cannot be a component's standard stream"
+            }
+            // What is missing is in the error's `Display`; `as_str` has no
+            // storage to format it into.
+            Self::NativeExecutionUnavailable(_) => "native user execution is unavailable",
+            Self::LinuxAbiUnsupported => {
+                "no Linux ABI is decoded for this platform's instruction set"
+            }
+            // The refusal is in the error's `Display`; `as_str` has no
+            // storage to format it into.
+            Self::LinuxImageInvalid(_) => {
+                "the Linux executable is not an ELF image this kernel loads"
+            }
+            Self::NativeMemoryExhausted => "user memory for a native process is exhausted",
+            Self::LinuxSubsystemUnavailable => "the Linux subsystem is not enabled in this kernel",
+            Self::ContainerRefused(message) => message.as_str(),
         }
     }
 }
@@ -304,6 +502,52 @@ impl ProgramExecErrorDetail {
 pub struct ProgramExecError {
     pub kind: ProgramExecErrorKind,
     pub detail: ProgramExecErrorDetail,
+}
+
+impl ProgramExecError {
+    /// The error a failed read of a program file becomes.
+    ///
+    /// Every [`FsError`] is named: a missing file is
+    /// [`ProgramExecErrorKind::NotFound`] and a failing device
+    /// [`ProgramExecErrorKind::Io`], so a guest reads `ENOENT` and `EIO`
+    /// where each happened, and the filesystem's own error travels in the
+    /// detail. The one refusal a read itself makes,
+    /// [`FsError::NotPermitted`] for a symbolic link that leads out of the
+    /// directory whose grant admitted the load, is process authority
+    /// refusing the path and stays
+    /// [`ProgramExecErrorDetail::ProgramSourceNotGranted`].
+    pub(crate) fn from_source_read_error(error: FsError) -> Self {
+        // Not a kernel fault: a `PATH` search misses on most candidates.
+        tracing::debug!(?error, "program file read failed during exec");
+        let kind = match error {
+            FsError::NotPermitted => {
+                return Self {
+                    kind: ProgramExecErrorKind::PermissionDenied,
+                    detail: ProgramExecErrorDetail::ProgramSourceNotGranted,
+                };
+            }
+            FsError::NoEntry => ProgramExecErrorKind::NotFound,
+            FsError::OutOfMemory => ProgramExecErrorKind::OutOfMemory,
+            FsError::Io | FsError::NoSpace => ProgramExecErrorKind::Io,
+            FsError::NotDirectory
+            | FsError::IsDirectory
+            | FsError::ReadOnly
+            | FsError::Exists
+            | FsError::IllegalByteSequence
+            | FsError::Invalid
+            | FsError::Overflow => ProgramExecErrorKind::InvalidPath,
+            FsError::NotEmpty
+            | FsError::CrossDevice
+            | FsError::Busy
+            | FsError::Loop
+            | FsError::NameTooLong
+            | FsError::Unsupported => ProgramExecErrorKind::Internal,
+        };
+        Self {
+            kind,
+            detail: ProgramExecErrorDetail::ProgramSourceUnreadable(error),
+        }
+    }
 }
 
 /// Every fallible program operation returns this by value, so its size is a

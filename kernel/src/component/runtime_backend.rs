@@ -4,8 +4,8 @@ use alloc::vec::Vec;
 use core::future::Future;
 
 use crate::{
-    ComponentOutputMode, ComponentRuntimeState, HostFileSystem, InstanceId, InstanceRegistry,
-    ProcessAuthority, RegisteredInstance, Timer,
+    ComponentOutputMode, ComponentRuntimeState, InstanceId, InstanceRegistry, ProcessAuthority,
+    RegisteredInstance, Storage, Timer,
 };
 use helios_hal::cpu::Cpu;
 
@@ -13,11 +13,12 @@ use helios_hal::cpu::Cpu;
 /// component.
 #[derive(Clone, Copy, Debug)]
 pub enum ComponentWorld {
-    /// The system (debugger) world — includes programs, net, stats, tracing,
-    /// profiling, instances, serial, sync.
-    System,
-    /// The launched-program world — includes programs, net, stats, tracing,
-    /// profiling, serial, sync, but not instances.
+    /// The single root supervisor world — includes every program interface
+    /// plus the exclusive, non-delegable `helios:system/root-supervisor`
+    /// interface.
+    RootSupervisor,
+    /// The ordinary launched-program world — never binds
+    /// `helios:system/root-supervisor`.
     Program,
 }
 
@@ -30,11 +31,11 @@ pub enum ComponentExitStatus {
 
 /// Kernel-owned execution context passed to the runtime when launching a
 /// component.  Contains no runtime-specific types.
-pub struct ComponentExecContext<CpuImpl, RuntimeStateImpl, HostFs>
+pub struct ComponentExecContext<CpuImpl, RuntimeStateImpl, StorageImpl>
 where
     CpuImpl: Cpu + Clone,
     RuntimeStateImpl: ComponentRuntimeState,
-    HostFs: HostFileSystem,
+    StorageImpl: Storage,
 {
     pub cpu: CpuImpl,
     pub timer: Timer<CpuImpl>,
@@ -42,22 +43,23 @@ where
     pub runtime_state: RuntimeStateImpl,
     pub instance_registry: InstanceRegistry,
     pub instance: RegisteredInstance,
-    pub has_debug_port: bool,
     pub host_filesystem_state: RuntimeStateImpl,
     pub arguments: Vec<alloc::string::String>,
     pub environment: Vec<(alloc::string::String, alloc::string::String)>,
     pub process_authority: ProcessAuthority,
+    pub ipc_grants: crate::IpcEndpointGrants,
     pub output_mode: ComponentOutputMode,
     pub serial_reader: crate::SerialReader,
     pub serial_writer: crate::DebugSerialWriter,
-    _host_fs: core::marker::PhantomData<HostFs>,
+    _host_fs: core::marker::PhantomData<StorageImpl>,
 }
 
-impl<CpuImpl, RuntimeStateImpl, HostFs> ComponentExecContext<CpuImpl, RuntimeStateImpl, HostFs>
+impl<CpuImpl, RuntimeStateImpl, StorageImpl>
+    ComponentExecContext<CpuImpl, RuntimeStateImpl, StorageImpl>
 where
     CpuImpl: Cpu + Clone,
     RuntimeStateImpl: ComponentRuntimeState,
-    HostFs: HostFileSystem,
+    StorageImpl: Storage,
 {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -67,7 +69,6 @@ where
         runtime_state: RuntimeStateImpl,
         instance_registry: InstanceRegistry,
         instance: RegisteredInstance,
-        has_debug_port: bool,
         host_filesystem_state: RuntimeStateImpl,
         arguments: Vec<alloc::string::String>,
         environment: Vec<(alloc::string::String, alloc::string::String)>,
@@ -83,28 +84,40 @@ where
             runtime_state,
             instance_registry,
             instance,
-            has_debug_port,
             host_filesystem_state,
             arguments,
             environment,
             process_authority,
+            ipc_grants: crate::IpcEndpointGrants::new(),
             output_mode,
             serial_reader,
             serial_writer,
             _host_fs: core::marker::PhantomData,
         }
     }
+
+    pub fn with_ipc_grants(mut self, ipc_grants: crate::IpcEndpointGrants) -> Self {
+        self.ipc_grants = ipc_grants;
+        self
+    }
 }
 
 /// An opaque compiled component artifact.
 pub trait CompiledComponent: Send + Sync + 'static {}
 
-/// A runtime engine that compiles component bytes into reusable artifacts.
+/// A runtime engine that loads precompiled component artifacts.
 pub trait ComponentRuntimeEngine: Clone + Send + Sync + 'static {
     type Compiled: CompiledComponent;
     type Error: core::fmt::Display + Send + 'static;
 
-    fn compile(&self, bytes: &[u8]) -> Result<Self::Compiled, Self::Error>;
+    /// Deserializes a precompiled component artifact into this engine.
+    ///
+    /// # Safety
+    ///
+    /// `bytes` must be a trusted precompiled artifact produced for this
+    /// engine's target and configuration (for example, a bootfs payload or an
+    /// artifact whose cryptographic signature was verified by the kernel).
+    unsafe fn compile(&self, bytes: &[u8]) -> Result<Self::Compiled, Self::Error>;
 }
 
 /// Result of running a component to completion.
@@ -135,12 +148,12 @@ pub trait ComponentExecutor: Send + 'static {
 ///
 /// Each associated error type is runtime-specific and avoids heap-allocated
 /// strings.
-pub trait ComponentRuntimeFactory<CpuImpl, RuntimeStateImpl, HostFs>:
+pub trait ComponentRuntimeFactory<CpuImpl, RuntimeStateImpl, StorageImpl>:
     Clone + Send + Sync + 'static
 where
     CpuImpl: Cpu + Clone,
     RuntimeStateImpl: ComponentRuntimeState,
-    HostFs: HostFileSystem,
+    StorageImpl: Storage,
 {
     type Engine: ComponentRuntimeEngine;
     type Executor: ComponentExecutor;
@@ -159,6 +172,6 @@ where
         engine: &Self::Engine,
         compiled: &<Self::Engine as ComponentRuntimeEngine>::Compiled,
         world: ComponentWorld,
-        context: ComponentExecContext<CpuImpl, RuntimeStateImpl, HostFs>,
+        context: ComponentExecContext<CpuImpl, RuntimeStateImpl, StorageImpl>,
     ) -> impl Future<Output = Result<Self::Executor, Self::InstantiateError>> + Send;
 }

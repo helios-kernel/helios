@@ -20,6 +20,11 @@ package helios:system@0.1.0;
 /// interface boundary so the common case does not need to express
 /// streams in its wire format.
 interface programs {
+  use ipc.{endpoint};
+  use net.{tcp-listener, tcp-stream};
+  use serial.{serial-port};
+  use vsock.{vsock-listener, vsock-stream};
+
   /// Stable identifier for a live program instance, used by the observer.
   type instance-id = u64;
 
@@ -110,6 +115,18 @@ interface programs {
     rights: list<link-right>,
   }
 
+  enum mount-right {
+    mount,
+    unmount,
+  }
+
+  record mount-grant {
+    /// Mount-table rights granted to the child. These must be a subset of
+    /// the caller's mount authority; where the child may mount is still
+    /// bounded by its directory grants.
+    rights: list<mount-right>,
+  }
+
   /// A machine-wide device class a program may claim. A program that
   /// holds none of them sees the same answers as a machine without that
   /// hardware: `available` lists nothing and `claim` reports the device
@@ -129,6 +146,73 @@ interface programs {
     classes: list<device-class>,
   }
 
+  /// Visibility or control scope for an instance-scoped capability.
+  variant authority-scope {
+    /// Only the holding instance itself.
+    %own,
+    /// The subtree rooted at the named instance, or at the newly spawned
+    /// child instance itself when `none`.
+    subtree(option<instance-id>),
+    /// The entire machine, including kernel records and all instances.
+    machine,
+  }
+
+  /// Orthogonal observation and diagnostic-control grants.
+  variant diagnostics-grant {
+    /// Read component and machine state (`helios:system/instances.snapshot`
+    /// and `helios:system/inspect`) within the scope.
+    inspect-read(authority-scope),
+    /// Read tracing events (`helios:system/tracing.recent` and `subscribe`)
+    /// within the scope.
+    trace-read(authority-scope),
+    /// Read profile samples (`helios:system/profiling.folded`, `metrics`,
+    /// `instruction-samples`, and `raw-profile-*`) within the scope.
+    profile-read(authority-scope),
+    /// Mutate global diagnostic gates and profilers
+    /// (`tracing.set-target-enabled`, `profiling.set-enabled`,
+    /// `profiling.clear`, `profiling.start-instruction-sampling`).
+    control,
+  }
+
+  /// A right over the machine-wide settings. Reading a setting needs
+  /// none; a program that holds none cannot change one.
+  enum settings-right {
+    /// Change the machine-wide settings.
+    write,
+  }
+
+  record settings-grant {
+    /// Settings rights granted to the child. These must be a subset of
+    /// the caller's settings authority.
+    rights: list<settings-right>,
+  }
+
+  /// A right over the machine itself rather than over individual instances.
+  enum machine-right {
+    /// Control machine-level execution and lifecycle (`helios:system/processors`
+    /// online/offline transitions and `helios:system/snapshot.prepare`).
+    control,
+    /// Sign domain-separated challenges with this boot's Ed25519 machine
+    /// identity key (`helios:system/machine-identity`).
+    identity,
+    /// Create hardware virtual machines (`helios:hv/virtualization`).
+    virtualize,
+  }
+
+  record machine-grant {
+    /// Machine rights granted to the child. These must be a subset of
+    /// the caller's machine authority.
+    rights: list<machine-right>,
+  }
+
+  /// An IPC channel endpoint transferred to the child at launch.
+  record ipc-grant {
+    /// Name under which the child claims the endpoint via `helios:system/ipc.take`.
+    name: string,
+    /// Endpoint moved out of the caller into the child.
+    endpoint: endpoint,
+  }
+
   variant capability-grant {
     directory(directory-grant),
     network(network-grant),
@@ -136,7 +220,39 @@ interface programs {
     terminal(terminal-grant),
     process(process-grant),
     link(link-grant),
+    mount(mount-grant),
     device(device-grant),
+    diagnostics(diagnostics-grant),
+    /// Stop live instances (`helios:system/instances.kill`) within the scope.
+    instance-control(authority-scope),
+    settings(settings-grant),
+    machine(machine-grant),
+    ipc(ipc-grant),
+  }
+
+  /// A pre-bound socket or connected stream transferred into a spawned child
+  /// at launch. Linux and WASIX children receive listening sockets at
+  /// deterministic descriptor slots starting at `fd = 3`; Wasm components
+  /// claim all transferred handles via `take-inherited-sockets`.
+  variant inherited-socket {
+    tcp(tcp-listener),
+    vsock(vsock-listener),
+    tcp-stream(tcp-stream),
+    vsock-stream(vsock-stream),
+    serial(serial-port),
+  }
+
+  /// Per-instance default Linux root image used when `exec` or `spawn` launches
+  /// a Linux binary or `#!` script directly. Inherited automatically across
+  /// every child launch.
+  record default-linux-image {
+    /// Path to a read-only root directory in the caller's namespace (requires
+    /// only `read` and `execute` authority).
+    root-path: string,
+    /// Base environment defaults merged underneath explicit launch `env`.
+    env: list<tuple<string, string>>,
+    /// Default Linux credentials for direct Linux launches.
+    credentials: option<container-credentials>,
   }
 
   record spawn-request {
@@ -150,6 +266,12 @@ interface programs {
     env: list<tuple<string, string>>,
     /// Path to an executable the caller is allowed to access.
     path: string,
+    /// Optional working directory for the child process.
+    cwd: option<string>,
+    /// Pre-bound listening sockets handed off to the child (`fd = 3+` for
+    /// Linux/WASIX processes, or claimed via `take-inherited-sockets` for
+    /// Wasm components).
+    sockets: list<inherited-socket>,
     /// Explicit capabilities granted to the child. Empty means the
     /// child starts with no filesystem authority beyond its private
     /// stdio pipes.
@@ -162,6 +284,8 @@ interface programs {
     args: list<string>,
     env: list<tuple<string, string>>,
     path: string,
+    /// Optional working directory for the child process.
+    cwd: option<string>,
     /// Bytes piped into the child's stdin. Empty means "stdin closes
     /// immediately".
     stdin: list<u8>,
@@ -182,6 +306,10 @@ interface programs {
 
   record aot-result {
     destination-path: string,
+    /// How many worker threads the compiler plugin was told to compile
+    /// with: the kernel-role processor count, which it reads as
+    /// `RAYON_NUM_THREADS`.
+    worker-threads: u32,
   }
 
   record exec-output {
@@ -193,11 +321,31 @@ interface programs {
     instance-id: instance-id,
     exit-code: u32,
     output: exec-output,
+    /// The launch's own duration in nanoseconds on the kernel's
+    /// monotonic clock: from the `exec` call's arrival in the kernel
+    /// to its result being in hand (the child exited and both output
+    /// pipes drained), the interval the launch-phase timeline brackets
+    /// from `rpc-arrival` to `reply`. Nothing outside the guest is
+    /// inside it, so a caller across a transport reads the launch
+    /// without the transport.
+    launch-nanos: u64,
+  }
+
+  record signal-termination {
+    signal: u8,
+    core-dumped: bool,
+  }
+
+  variant child-termination {
+    exited(u32),
+    signaled(signal-termination),
+    trapped,
+    killed,
   }
 
   record exit-status {
     instance-id: instance-id,
-    code: u32,
+    termination: child-termination,
   }
 
   enum spawn-error-kind {
@@ -211,6 +359,10 @@ interface programs {
     out-of-memory,
     unavailable,
     internal,
+    /// The program file does not exist.
+    not-found,
+    /// Reading the program file failed with an I/O error.
+    io,
   }
 
   record spawn-error {
@@ -221,6 +373,106 @@ interface programs {
   /// `exec` and `spawn` share the same error shape.
   type exec-error-kind = spawn-error-kind;
   type exec-error = spawn-error;
+
+  /// Whether a container mount belongs exclusively to one container or may be
+  /// shared with other containers and WASI programs. Must match the backing
+  /// mount's sharing kind (`helios:system/mounts.mount-sharing`), which never
+  /// changes while the mount exists.
+  enum container-mount-sharing {
+    /// Belongs exclusively to this container, which sees stored Unix ownership,
+    /// modes, set-id bits and file capabilities within the mount's rights.
+    private,
+    /// Shared across containers and WASI programs; every node appears owned by
+    /// the container's shared-mount identity, modes follow the mount's rights,
+    /// and the mount is nosuid and nodev with file capabilities ignored.
+    shared,
+    /// Pinned read-only lower directory paired with a fresh private in-memory
+    /// upper layer backed by user memory. Writes stay isolated to this
+    /// container with full Unix metadata and never touch the lower tree.
+    ephemeral-overlay,
+  }
+
+  /// One filesystem mount inside a Linux container.
+  record container-mount {
+    /// Directory path in the caller's namespace and authority to mount.
+    source-path: string,
+    /// Normalized absolute mount point inside the container (`"/"` for the
+    /// container's root, or a normalized path below `"/"`).
+    target-path: string,
+    /// Rights granted to the container on this mount. Must be a subset of the
+    /// caller's rights for `source-path` and bounded by the backing mount.
+    rights: list<filesystem-right>,
+    /// Whether this mount is private to the container or shared.
+    sharing: container-mount-sharing,
+  }
+
+  /// Owner and group IDs presented for every node on a shared mount inside
+  /// a container.
+  record container-identity {
+    uid: u32,
+    gid: u32,
+  }
+
+  /// Linux credentials a process starts with inside a container.
+  record container-credentials {
+    uid: u32,
+    gid: u32,
+    supplementary-groups: list<u32>,
+  }
+
+  /// Configuration of a new Linux container, bounded by the authority its
+  /// `capability-grants` derive from the caller.
+  record container-config {
+    /// Container root mount (`target-path` must be `"/"`).
+    root: container-mount,
+    /// Additional mounts inside the container (`target-path` below `"/"`).
+    mounts: list<container-mount>,
+    /// Owner and group presented on every shared mount in this container.
+    shared-owner: container-identity,
+    /// Default credentials for processes started in this container.
+    credentials: container-credentials,
+    /// Initial UTS hostname (`uname().nodename`). Empty uses Linux's `"(none)"`.
+    hostname: string,
+    /// Initial UTS domain name (`uname().domainname`). Empty uses Linux's `"(none)"`.
+    domainname: string,
+    /// Non-filesystem capabilities granted to the container, derived as a
+    /// subset of the caller's authority. Directory grants are refused here;
+    /// filesystem authority comes solely from `root` and `mounts`.
+    capability-grants: list<capability-grant>,
+  }
+
+  record container-spawn-request {
+    /// Name the process is launched under (`argv[0]`).
+    name: string,
+    /// Argument vector (`argv[1..]`).
+    args: list<string>,
+    /// Environment variables.
+    env: list<tuple<string, string>>,
+    /// Path to a Linux executable inside the container's filesystem.
+    path: string,
+    /// Optional working directory inside the container.
+    cwd: option<string>,
+    /// Pre-bound listening sockets installed at `fd = 3+` inside the child.
+    sockets: list<inherited-socket>,
+    /// Optional credentials override for this process; defaults to the
+    /// container's configured credentials.
+    credentials: option<container-credentials>,
+  }
+
+  record container-exec-request {
+    /// Name the process is launched under (`argv[0]`).
+    name: string,
+    args: list<string>,
+    env: list<tuple<string, string>>,
+    /// Path to a Linux executable inside the container's filesystem.
+    path: string,
+    /// Optional working directory inside the container.
+    cwd: option<string>,
+    stdin: list<u8>,
+    /// Optional credentials override for this process; defaults to the
+    /// container's configured credentials.
+    credentials: option<container-credentials>,
+  }
 
   /// Handle to a running child program. Each stream accessor may be
   /// called at most once; subsequent calls return empty streams.
@@ -236,9 +488,42 @@ interface programs {
     /// Read the child's `wasi:cli/stderr` as a byte stream.
     stderr: func() -> tuple<stream<u8>, future<result>>;
 
+    /// Stable kernel instance identifier for this child process.
+    instance-id: func() -> instance-id;
+
+    /// Deliver a POSIX signal number (`1..=64`) to the child process.
+    signal: func(signal: u8) -> result<_, spawn-error>;
+
     /// Await child completion and return its exit status.
     wait: async func() -> result<exit-status, spawn-error>;
   }
+
+  /// Handle to a kernel Linux container. Processes started in this container
+  /// share its root, mounts, PID namespace (starting at 1), hostname and
+  /// domain name, and are bounded by the container's `ProcessAuthority`.
+  resource container {
+    /// Spawn a Linux program inside this container and return its child handle.
+    spawn: async func(request: container-spawn-request) -> result<child, spawn-error>;
+
+    /// Run a Linux program to completion inside this container, collecting its
+    /// buffered stdout and stderr.
+    exec: async func(request: container-exec-request) -> result<exec-result, exec-error>;
+  }
+
+  /// Set or clear this instance's default Linux root image. Setting an image
+  /// requires only `read` and `execute` authority on `root-path`, pins the
+  /// read-only directory on this instance, and inherits across child launches.
+  set-default-image: async func(image: option<default-linux-image>) -> result<_, spawn-error>;
+
+  /// Return this instance's current default Linux root image, if any.
+  get-default-image: func() -> option<default-linux-image>;
+
+  /// Claim pre-bound listening sockets passed to this instance at spawn.
+  /// Returns them once; subsequent calls return an empty list.
+  take-inherited-sockets: func() -> list<inherited-socket>;
+
+  /// Create a new Linux container bounded by the caller's authority.
+  create-container: async func(config: container-config) -> result<container, spawn-error>;
 
   /// Spawn a new program and return a handle for streaming its IO.
   spawn: async func(request: spawn-request) -> result<child, spawn-error>;

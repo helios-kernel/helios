@@ -14,6 +14,7 @@ runs:
   steps:
     - uses: actions/checkout@v4
       with:
-        repository: lexoliu/wasmtime
-        ref: 1ed7678a8ee4f57cbe4a4e89ade7f7fda6092055
+        repository: helios-kernel/wasmtime
+        # Branch `helios/security-52`.
+        ref: b3d6003675b47b86a089dc7e741a3a25cd8e2061
         path: ${{ inputs.path }}

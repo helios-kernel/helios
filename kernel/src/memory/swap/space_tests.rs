@@ -22,7 +22,7 @@ use helios_hal::vmm::{AddressSpaceError, PageAge, PageFlags, SwapToken, VirtAddr
 
 use super::{AGE_BATCH_PAGES, SwapLeafFormat, SwapSpace};
 use crate::memory::{
-    MemoryOwner, ReservationTracker, allocate_user_frame_zeroed_on, allocate_user_memory_pool,
+    MemoryOwner, ReservationTracker, UserMemoryPool, allocate_user_frame_zeroed_on,
     deallocate_user_frame_on, install_user_memory_pool, user_heap_stats,
 };
 
@@ -66,9 +66,7 @@ fn serialise() -> MutexGuard<'static, ()> {
         // SAFETY: the layout has a non-zero size.
         let base = unsafe { alloc_zeroed(layout) } as usize;
         assert!(base != 0, "pool backing");
-        let pool = install_user_memory_pool(allocate_user_memory_pool());
-        pool.initialize(&[(base, base + POOL_BYTES)]);
-        pool.configure_processors(1);
+        install_user_memory_pool(UserMemoryPool::single_node(1, &[(base, base + POOL_BYTES)]));
     });
     guard
 }
@@ -171,11 +169,12 @@ impl SwapLeafFormat for ModelFormat {
         let frame = self.frame_of(page);
         self.set_leaf(page, swap_word(token));
         if let Some(byte) = self.late_store.take() {
-            // SAFETY: the frame is still allocated; it is the test's.
-            unsafe {
-                frame.as_ptr().write(byte);
-                frame.as_ptr().add(PAGE - 1).write(byte);
-            }
+            // SAFETY: `frame` is still allocated and exclusively owned by this test.
+            unsafe { frame.as_ptr().write(byte) };
+            // SAFETY: `PAGE - 1 < PAGE`, so the offset stays within `frame`.
+            let tail = unsafe { frame.as_ptr().add(PAGE - 1) };
+            // SAFETY: `tail` points to the last byte of the live `frame`.
+            unsafe { tail.write(byte) };
         }
         self.allocated_at_detach.set(allocated_bytes());
         Ok(frame)

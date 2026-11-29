@@ -48,8 +48,10 @@ use crate::pmm::PhysFrameRange;
 mod gpu3d;
 
 pub use gpu3d::{
-    BlobId, BlobMemory, BlobRequest, BlobUsage, CapsetId, CapsetInfo, CapsetList, ContextId,
-    ContextName, FenceId, Gpu3d, Gpu3dError, Gpu3dResult, MAX_CAPSETS, MAX_CONTEXT_NAME,
+    BlobCaching, BlobId, BlobMemory, BlobRequest, BlobScanout, BlobUsage, CapsetId, CapsetInfo,
+    CapsetList, CommandStream, ContextId, ContextName, FenceId, Gpu3d, Gpu3dCapabilities,
+    Gpu3dError, Gpu3dResult, Gpu3dTable, MAX_CAPSETS, MAX_CONTEXT_NAME, MAX_RINGS, RingCount,
+    RingIndex, Submission,
 };
 
 /// Largest number of scanouts a display device may present.
@@ -218,6 +220,26 @@ pub struct ScanoutInfo {
 /// Every scanout a device presents, in scanout order.
 pub type ScanoutList = ArrayVec<ScanoutInfo, MAX_SCANOUTS>;
 
+/// A sample of a [`DisplayDevice`]'s topology-change signal.
+///
+/// The signal is a generation that only moves forward: a mark names the
+/// generation a caller observed before calling [`DisplayDevice::scanouts`],
+/// and [`DisplayDevice::display_changed`] resolves once the device has
+/// announced a change after it. The value is meaningful only to the device
+/// that produced it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayChangeMark(u64);
+
+impl DisplayChangeMark {
+    pub const fn new(generation: u64) -> Self {
+        Self(generation)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
 /// The pointer image on the hardware cursor plane.
 ///
 /// The plane's dimensions are fixed by the hardware rather than chosen
@@ -297,6 +319,25 @@ pub enum DisplayError {
     /// The device holds as many frame buffers as it has room to track.
     #[error("the display device already holds its maximum of {limit} frame buffers")]
     TooManyFramebuffers { limit: usize },
+    /// The device cannot scan a blob out: it negotiated no blob
+    /// resources.
+    #[error("this display device cannot scan out a blob resource")]
+    BlobScanoutUnsupported,
+    /// No such blob on this device.
+    #[error("blob {} does not exist on this device", .0.raw())]
+    UnknownBlob(BlobId),
+    /// The layout names rows narrower than the mode, or a frame that
+    /// ends past the blob it is read from.
+    #[error(
+        "a {width}x{height} frame at offset {offset} with stride {stride} does not lie inside a {blob_bytes}-byte blob"
+    )]
+    BlobLayout {
+        width: u32,
+        height: u32,
+        offset: u32,
+        stride: u32,
+        blob_bytes: u64,
+    },
     /// The transport underneath the display engine failed.
     #[error("display transport: {0}")]
     Transport(#[from] IoError),
@@ -369,6 +410,31 @@ pub trait DisplayDevice: Send + Sync + 'static {
         source: Rect,
     ) -> impl Future<Output = DisplayResult<()>> + Send + '_;
 
+    /// Points `scanout` at a frame read straight out of a blob.
+    ///
+    /// The blob is one a renderer context filled — the bytes stay where
+    /// the renderer put them, and nothing is copied into a frame buffer
+    /// — so the layout says how to read them. A device that negotiated
+    /// no blob resources answers
+    /// [`DisplayError::BlobScanoutUnsupported`]; a layout that does not
+    /// fit the blob is refused before it reaches the wire.
+    fn set_scanout_blob(
+        &self,
+        scanout: ScanoutId,
+        layout: BlobScanout,
+    ) -> impl Future<Output = DisplayResult<()>> + Send + '_;
+
+    /// Tells the scanouts showing `blob` that `region` of it changed.
+    ///
+    /// The blob is the device's own resource, so there is nothing to
+    /// copy first: this is the flush half of [`DisplayDevice::flush`]
+    /// alone.
+    fn flush_blob(
+        &self,
+        blob: BlobId,
+        region: Rect,
+    ) -> impl Future<Output = DisplayResult<()>> + Send + '_;
+
     /// Takes whatever `scanout` is showing off it.
     ///
     /// The output keeps its geometry and stays a scanout the device
@@ -425,11 +491,23 @@ pub trait DisplayDevice: Send + Sync + 'static {
         position: Point,
     ) -> impl Future<Output = DisplayResult<()>> + Send + '_;
 
-    /// Resolves when the device's set of scanouts changes.
+    /// Samples the topology-change signal's current generation.
+    ///
+    /// A caller that follows the device's topology takes a mark *before*
+    /// calling [`DisplayDevice::scanouts`] and passes that mark to
+    /// [`DisplayDevice::display_changed`] afterwards. Any change announced
+    /// while `scanouts` was in flight or before the wait begins has already
+    /// moved the generation past the mark, so `display_changed` resolves
+    /// immediately rather than sleeping through it.
+    fn display_change_mark(&self) -> DisplayChangeMark;
+
+    /// Resolves once the device has announced a topology change after `mark`.
     ///
     /// A monitor plugged in, unplugged, or resized by the host is the
     /// event; what changed is read back with [`DisplayDevice::scanouts`].
-    fn display_changed(&self) -> impl Future<Output = ()> + Send + '_;
+    /// Ready immediately when a change was already announced after `mark`
+    /// was sampled with [`DisplayDevice::display_change_mark`].
+    fn display_changed(&self, mark: DisplayChangeMark) -> impl Future<Output = ()> + Send + '_;
 }
 
 /// A shared display device is a display device.
@@ -437,7 +515,7 @@ pub trait DisplayDevice: Send + Sync + 'static {
 /// A backend hands the same driver to two owners at once — the kernel
 /// task that follows the display topology and the interrupt route that
 /// wakes it — so the shared handle satisfies the contract without every
-/// backend writing the same eleven forwarding methods.
+/// backend writing the same forwarding methods.
 impl<Device: DisplayDevice + ?Sized> DisplayDevice for alloc::sync::Arc<Device> {
     fn scanouts(&self) -> impl Future<Output = DisplayResult<ScanoutList>> + Send + '_ {
         Device::scanouts(self)
@@ -473,6 +551,22 @@ impl<Device: DisplayDevice + ?Sized> DisplayDevice for alloc::sync::Arc<Device> 
         source: Rect,
     ) -> impl Future<Output = DisplayResult<()>> + Send + '_ {
         Device::set_scanout(self, scanout, framebuffer, source)
+    }
+
+    fn set_scanout_blob(
+        &self,
+        scanout: ScanoutId,
+        layout: BlobScanout,
+    ) -> impl Future<Output = DisplayResult<()>> + Send + '_ {
+        Device::set_scanout_blob(self, scanout, layout)
+    }
+
+    fn flush_blob(
+        &self,
+        blob: BlobId,
+        region: Rect,
+    ) -> impl Future<Output = DisplayResult<()>> + Send + '_ {
+        Device::flush_blob(self, blob, region)
     }
 
     fn blank_scanout(
@@ -514,8 +608,12 @@ impl<Device: DisplayDevice + ?Sized> DisplayDevice for alloc::sync::Arc<Device> 
         Device::move_cursor(self, scanout, position)
     }
 
-    fn display_changed(&self) -> impl Future<Output = ()> + Send + '_ {
-        Device::display_changed(self)
+    fn display_change_mark(&self) -> DisplayChangeMark {
+        Device::display_change_mark(self)
+    }
+
+    fn display_changed(&self, mark: DisplayChangeMark) -> impl Future<Output = ()> + Send + '_ {
+        Device::display_changed(self, mark)
     }
 }
 

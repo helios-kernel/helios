@@ -5,7 +5,10 @@ use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
 
 use helios_hal::vmm::VirtAddr as UserVirtAddr;
-use helios_kernel::{KernelException, KernelExceptionCause, KernelExceptionDispatch, StackFault};
+use helios_kernel::{
+    KernelException, KernelExceptionCause, KernelExceptionDispatch, StackFault, UserPageFault,
+};
+use spin::Once;
 use x86_64::VirtAddr;
 use x86_64::instructions::segmentation::{CS, DS, ES, SS, Segment};
 use x86_64::instructions::tables::load_tss;
@@ -16,9 +19,22 @@ use x86_64::structures::tss::TaskStateSegment;
 
 use crate::smp;
 
+const PAGE_FAULT_PRESENT: u64 = 1 << 0;
 const PAGE_FAULT_INSTRUCTION_FETCH: u64 = 1 << 4;
 const DOUBLE_FAULT_VECTOR: u64 = 8;
 const PAGE_FAULT_VECTOR: u64 = 14;
+/// System V red zone kept untouched below an interrupted stack pointer when
+/// placing a swap-fault frame and XSAVE area on the faulting stack.
+const RED_ZONE_BYTES: usize = 128;
+/// `XSAVE64` and `XRSTOR64` require a 64-byte-aligned buffer (Intel SDM Vol. 2C).
+const XSAVE_ALIGNMENT: usize = 64;
+/// Offset and length of the XSAVE header (`XSTATE_BV`, `XCOMP_BV`, reserved);
+/// zeroed before `XSAVE64` so `XRSTOR64` never faults on stack garbage.
+const XSAVE_HEADER_OFFSET: usize = 512;
+const XSAVE_HEADER_BYTES: usize = 64;
+/// Active `XCR0` XSAVE area size, rounded up to [`XSAVE_ALIGNMENT`], recorded
+/// once at processor bring-up so swap faults avoid a `CPUID` VM exit.
+static XSAVE_AREA_BYTES: Once<usize> = Once::new();
 /// Interrupt-stack-table slots, as `set_stack_index` counts them.
 const PAGE_FAULT_IST_INDEX: u16 = 0;
 const DOUBLE_FAULT_IST_INDEX: u16 = 1;
@@ -39,9 +55,68 @@ pub(crate) const EXCEPTION_STACK_BYTES: usize = 64 * 1024;
 /// page-fault probe has been resolved, distinct from every page address.
 const PROBE_RESOLVED: usize = usize::MAX;
 pub(crate) const TIMER_INTERRUPT_VECTOR: u8 = 0x20;
-pub(crate) const WAKE_INTERRUPT_VECTOR: u8 = 0x21;
-pub(crate) const TLB_SHOOTDOWN_INTERRUPT_VECTOR: u8 = 0x22;
+/// The wake IPI and the TLB-shootdown IPI sit in priority class 14
+/// (vector bits 7:4), above every device vector, the timer and the APIC
+/// error vector, which all sit below class 4. The local APIC delivers a
+/// vector only when its class is above the task-priority register's, so
+/// a processor can hold off everything but these two by raising the
+/// register to [`WAKE_ONLY_TASK_PRIORITY`] (`Cpu::mask_to_wake_only`).
+/// The stubs in `exceptions.S` push these constants, passed to the
+/// assembler as `const` operands, so the stub and the dispatcher cannot
+/// disagree; a const assertion below puts every other vector the IDT
+/// installs at or below the mask.
+pub(crate) const WAKE_INTERRUPT_VECTOR: u8 = 0xe1;
+pub(crate) const TLB_SHOOTDOWN_INTERRUPT_VECTOR: u8 = 0xe2;
+/// The `CR8` value that passes only priority class 14 and above: `CR8`
+/// holds the task-priority class in bits 3:0, and a vector is delivered
+/// when its class is greater than it.
+pub(crate) const WAKE_ONLY_TASK_PRIORITY: u64 = 0xd;
 pub(crate) const APIC_ERROR_INTERRUPT_VECTOR: u8 = 0x23;
+/// Local-APIC spurious-interrupt vector, programmed into `XAPIC_SVR` and
+/// `IA32_X2APIC_SIVR`.
+///
+/// The IDT entry points at `helios_x86_interrupt_spurious`, which executes
+/// `iretq` directly without issuing an EOI (Intel SDM Vol. 3A §10.9). Bits
+/// 3:0 are all set (`0xff`) for compatibility with local APICs that hardwire
+/// the low nibble of SVR to `0xf`. Spurious deliveries bypass TPR (`CR8`).
+pub(crate) const SPURIOUS_INTERRUPT_VECTOR: u8 = 0xff;
+/// Whether the local APIC holds every one of `vectors` pending while
+/// `CR8` is [`WAKE_ONLY_TASK_PRIORITY`]: a vector is delivered only when
+/// its priority class (bits 7:4) is greater than `CR8`.
+const fn held_by_wake_only_mask(vectors: &[u8]) -> bool {
+    let mut index = 0;
+    while index < vectors.len() {
+        if (vectors[index] >> 4) as u64 > WAKE_ONLY_TASK_PRIORITY {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+const _: () = {
+    assert!((WAKE_INTERRUPT_VECTOR >> 4) as u64 > WAKE_ONLY_TASK_PRIORITY);
+    assert!((TLB_SHOOTDOWN_INTERRUPT_VECTOR >> 4) as u64 > WAKE_ONLY_TASK_PRIORITY);
+    assert!(SPURIOUS_INTERRUPT_VECTOR as u16 >= 0x20);
+    assert!(SPURIOUS_INTERRUPT_VECTOR & 0x0f == 0x0f);
+    assert!(SPURIOUS_INTERRUPT_VECTOR != WAKE_INTERRUPT_VECTOR);
+    assert!(SPURIOUS_INTERRUPT_VECTOR != TLB_SHOOTDOWN_INTERRUPT_VECTOR);
+    // Every other external vector the IDT installs below.
+    assert!(held_by_wake_only_mask(&[
+        TIMER_INTERRUPT_VECTOR,
+        APIC_ERROR_INTERRUPT_VECTOR,
+        NETWORK_INTERRUPT_VECTOR,
+        HOST_FS_INTERRUPT_VECTOR,
+        ENTROPY_INTERRUPT_VECTOR,
+        VSOCK_INTERRUPT_VECTOR,
+        DISPLAY_INTERRUPT_VECTOR,
+        SOUND_INTERRUPT_VECTOR,
+        DEBUG_SERIAL_INTERRUPT_VECTOR,
+        SCI_INTERRUPT_VECTOR,
+    ]));
+    assert!(held_by_wake_only_mask(&NETWORK_QUEUE_INTERRUPT_VECTORS));
+    assert!(held_by_wake_only_mask(&INPUT_INTERRUPT_VECTORS));
+    assert!(held_by_wake_only_mask(&BLOCK_INTERRUPT_VECTORS));
+};
 /// MSI-X vectors for the PCI devices the kernel drives. One vector per
 /// device keeps dispatch a direct lookup in [`DeviceInterruptRoutes`]
 /// without a shared interrupt-status scan.
@@ -74,6 +149,12 @@ pub(crate) const SOUND_INTERRUPT_VECTOR: u8 = 0x3d;
 /// message: the UART raises ISA IRQ 4 and an I/O APIC redirection entry
 /// translates that line into this local-APIC vector.
 pub(crate) const DEBUG_SERIAL_INTERRUPT_VECTOR: u8 = 0x3e;
+/// The ACPI SCI, the other line an I/O APIC entry translates: firmware
+/// raises it for a general-purpose event, which is how a hypervisor
+/// announces a hot-added or hot-removed vCPU. It is routed to the
+/// bootstrap processor and dispatched beside, not through, the device
+/// routes (`smp::handle_sci_interrupt`).
+pub(crate) const SCI_INTERRUPT_VECTOR: u8 = 0x3f;
 /// One vector per block device the routing table can hold: the platform
 /// exposes the boot image and the kernel's own disk as separate
 /// functions, and each of them delivers its completions on its own
@@ -100,8 +181,32 @@ pub(crate) type DeviceInterruptRoutes = helios_kernel::ExternalInterruptRoutes<
     helios_kernel::DebugSerialInterrupt<crate::DebugSerial>,
 >;
 
-global_asm!(include_str!("exceptions.S"));
+global_asm!(
+    include_str!("exceptions.S"),
+    wake_vector = const WAKE_INTERRUPT_VECTOR,
+    tlb_shootdown_vector = const TLB_SHOOTDOWN_INTERRUPT_VECTOR,
+    rflags_offset = const EXCEPTION_FRAME_RFLAGS_OFFSET,
+    rflags_if = const RFLAGS_INTERRUPT_FLAG,
+    native_users = const cfg!(feature = "native-users") as u8,
+);
 
+// SAFETY: these symbols are defined in `exceptions.S` with the C ABI expected
+// by the IDT exception stubs.
+#[cfg(feature = "native-users")]
+unsafe extern "C" {
+    fn helios_x86_exception_debug();
+    fn helios_x86_exception_overflow();
+    fn helios_x86_exception_bound();
+    fn helios_x86_exception_device_unavailable();
+    fn helios_x86_exception_invalid_tss();
+    fn helios_x86_exception_segment_missing();
+    fn helios_x86_exception_stack_segment();
+    fn helios_x86_exception_alignment();
+    fn helios_x86_exception_control_protection();
+}
+
+// SAFETY: these symbols are defined in `exceptions.S` with the C ABI expected
+// by the IDT exception and interrupt stubs.
 unsafe extern "C" {
     fn helios_x86_exception_divide_error();
     fn helios_x86_exception_breakpoint();
@@ -138,12 +243,19 @@ unsafe extern "C" {
     fn helios_x86_interrupt_block_2();
     fn helios_x86_interrupt_block_3();
     fn helios_x86_interrupt_debug_serial();
+    fn helios_x86_interrupt_sci();
+    fn helios_x86_interrupt_spurious();
+    fn helios_x86_swap_fault_entry();
+    fn helios_x86_swap_fault_resume(frame: *mut ExceptionFrame, xsave_area: *const u8) -> !;
 }
 
 pub(crate) struct ProcessorIdt {
     table: UnsafeCell<InterruptDescriptorTable>,
 }
 
+// SAFETY: each `ProcessorIdt` belongs to one `ProcessorRuntime` and is
+// mutated and loaded only by its owning processor inside
+// `install_for_current_processor` with interrupts disabled.
 unsafe impl Sync for ProcessorIdt {}
 
 impl ProcessorIdt {
@@ -154,114 +266,228 @@ impl ProcessorIdt {
     }
 
     pub(crate) fn install(&self) {
+        // SAFETY: this runs on the owning processor with interrupts disabled
+        // inside `install_for_current_processor`, and nothing else reaches
+        // `self.table`.
         let table = unsafe { &mut *self.table.get() };
         *table = InterruptDescriptorTable::new();
+        // SAFETY: `helios_x86_exception_divide_error` is a valid IDT entry
+        // stub defined in `exceptions.S`.
         unsafe {
             table
                 .divide_error
                 .set_handler_addr(handler_address(helios_x86_exception_divide_error));
+        }
+        // SAFETY: `helios_x86_exception_breakpoint` is a valid IDT entry stub
+        // defined in `exceptions.S`.
+        unsafe {
             table
                 .breakpoint
                 .set_handler_addr(handler_address(helios_x86_exception_breakpoint));
+        }
+        // SAFETY: `helios_x86_exception_invalid_opcode` is a valid IDT entry
+        // stub defined in `exceptions.S`.
+        unsafe {
             table
                 .invalid_opcode
                 .set_handler_addr(handler_address(helios_x86_exception_invalid_opcode));
+        }
+        // SAFETY: `helios_x86_exception_general_protection` is a valid IDT
+        // entry stub defined in `exceptions.S`.
+        unsafe {
             table
                 .general_protection_fault
                 .set_handler_addr(handler_address(helios_x86_exception_general_protection));
-            // A page fault raised by a push below `rsp` cannot be taken
-            // on the interrupted stack: the processor's own push of the
-            // exception frame lands in the same unmapped page and faults
-            // during delivery, which is a double fault, and a double
-            // fault without a stack of its own is a triple fault and a
-            // reset. Both take a stack the TSS names.
+        }
+        // A page fault raised by a push below `rsp` cannot be taken
+        // on the interrupted stack: the processor's own push of the
+        // exception frame lands in the same unmapped page and faults
+        // during delivery, which is a double fault, and a double
+        // fault without a stack of its own is a triple fault and a
+        // reset. Both take a stack the TSS names.
+        //
+        // SAFETY: `helios_x86_exception_page_fault` is a valid IDT entry stub
+        // defined in `exceptions.S`.
+        let page_fault = unsafe {
             table
                 .page_fault
                 .set_handler_addr(handler_address(helios_x86_exception_page_fault))
-                .set_stack_index(PAGE_FAULT_IST_INDEX);
+        };
+        // SAFETY: `PAGE_FAULT_IST_INDEX` refers to a valid, 16-byte-aligned
+        // exception stack installed in this processor's TSS before this IDT is
+        // loaded.
+        unsafe {
+            page_fault.set_stack_index(PAGE_FAULT_IST_INDEX);
+        }
+        // SAFETY: `helios_x86_exception_double_fault` is a valid IDT entry stub
+        // defined in `exceptions.S`.
+        let double_fault = unsafe {
             table
                 .double_fault
                 .set_handler_addr(handler_address(helios_x86_exception_double_fault))
-                .set_stack_index(DOUBLE_FAULT_IST_INDEX);
+        };
+        // SAFETY: `DOUBLE_FAULT_IST_INDEX` refers to a valid, 16-byte-aligned
+        // exception stack installed in this processor's TSS before this IDT is
+        // loaded.
+        unsafe {
+            double_fault.set_stack_index(DOUBLE_FAULT_IST_INDEX);
+        }
+        // SAFETY: `helios_x86_exception_x87_floating_point` is a valid IDT
+        // entry stub defined in `exceptions.S`.
+        unsafe {
             table
                 .x87_floating_point
                 .set_handler_addr(handler_address(helios_x86_exception_x87_floating_point));
+        }
+        // SAFETY: `helios_x86_exception_simd_floating_point` is a valid IDT
+        // entry stub defined in `exceptions.S`.
+        unsafe {
             table
                 .simd_floating_point
                 .set_handler_addr(handler_address(helios_x86_exception_simd_floating_point));
-            install_interrupt(table, TIMER_INTERRUPT_VECTOR, helios_x86_interrupt_timer);
-            install_interrupt(table, WAKE_INTERRUPT_VECTOR, helios_x86_interrupt_wake);
-            install_interrupt(
-                table,
-                APIC_ERROR_INTERRUPT_VECTOR,
-                helios_x86_interrupt_apic_error,
-            );
-            install_interrupt(
-                table,
+        }
+        let fixed_interrupts: [(u8, unsafe extern "C" fn()); 13] = [
+            (TIMER_INTERRUPT_VECTOR, helios_x86_interrupt_timer),
+            (WAKE_INTERRUPT_VECTOR, helios_x86_interrupt_wake),
+            (APIC_ERROR_INTERRUPT_VECTOR, helios_x86_interrupt_apic_error),
+            (
                 TLB_SHOOTDOWN_INTERRUPT_VECTOR,
                 helios_x86_interrupt_tlb_shootdown,
-            );
-            install_interrupt(
-                table,
-                NETWORK_INTERRUPT_VECTOR,
-                helios_x86_interrupt_network,
-            );
-            let network_queue_stubs: [unsafe extern "C" fn(); MAX_NETWORK_QUEUE_VECTORS] = [
-                helios_x86_interrupt_network_queue_0,
-                helios_x86_interrupt_network_queue_1,
-                helios_x86_interrupt_network_queue_2,
-                helios_x86_interrupt_network_queue_3,
-                helios_x86_interrupt_network_queue_4,
-                helios_x86_interrupt_network_queue_5,
-                helios_x86_interrupt_network_queue_6,
-                helios_x86_interrupt_network_queue_7,
-            ];
-            for (vector, stub) in NETWORK_QUEUE_INTERRUPT_VECTORS
-                .iter()
-                .zip(network_queue_stubs)
-            {
-                install_interrupt(table, *vector, stub);
-            }
-            install_interrupt(
-                table,
-                HOST_FS_INTERRUPT_VECTOR,
-                helios_x86_interrupt_host_fs,
-            );
-            install_interrupt(
-                table,
-                ENTROPY_INTERRUPT_VECTOR,
-                helios_x86_interrupt_entropy,
-            );
-            install_interrupt(table, VSOCK_INTERRUPT_VECTOR, helios_x86_interrupt_vsock);
-            install_interrupt(
-                table,
-                DISPLAY_INTERRUPT_VECTOR,
-                helios_x86_interrupt_display,
-            );
-            let input_stubs: [unsafe extern "C" fn(); helios_kernel::MAX_INPUT_DEVICES] = [
-                helios_x86_interrupt_input_0,
-                helios_x86_interrupt_input_1,
-                helios_x86_interrupt_input_2,
-                helios_x86_interrupt_input_3,
-            ];
-            for (vector, stub) in INPUT_INTERRUPT_VECTORS.iter().zip(input_stubs) {
-                install_interrupt(table, *vector, stub);
-            }
-            install_interrupt(table, SOUND_INTERRUPT_VECTOR, helios_x86_interrupt_sound);
-            let block_stubs: [unsafe extern "C" fn(); helios_kernel::MAX_BLOCK_DEVICES] = [
-                helios_x86_interrupt_block_0,
-                helios_x86_interrupt_block_1,
-                helios_x86_interrupt_block_2,
-                helios_x86_interrupt_block_3,
-            ];
-            for (vector, stub) in BLOCK_INTERRUPT_VECTORS.iter().zip(block_stubs) {
-                install_interrupt(table, *vector, stub);
-            }
-            install_interrupt(
-                table,
+            ),
+            (NETWORK_INTERRUPT_VECTOR, helios_x86_interrupt_network),
+            (HOST_FS_INTERRUPT_VECTOR, helios_x86_interrupt_host_fs),
+            (ENTROPY_INTERRUPT_VECTOR, helios_x86_interrupt_entropy),
+            (VSOCK_INTERRUPT_VECTOR, helios_x86_interrupt_vsock),
+            (DISPLAY_INTERRUPT_VECTOR, helios_x86_interrupt_display),
+            (SOUND_INTERRUPT_VECTOR, helios_x86_interrupt_sound),
+            (
                 DEBUG_SERIAL_INTERRUPT_VECTOR,
                 helios_x86_interrupt_debug_serial,
-            );
+            ),
+            (SCI_INTERRUPT_VECTOR, helios_x86_interrupt_sci),
+            (SPURIOUS_INTERRUPT_VECTOR, helios_x86_interrupt_spurious),
+        ];
+        let network_queue_stubs: [unsafe extern "C" fn(); MAX_NETWORK_QUEUE_VECTORS] = [
+            helios_x86_interrupt_network_queue_0,
+            helios_x86_interrupt_network_queue_1,
+            helios_x86_interrupt_network_queue_2,
+            helios_x86_interrupt_network_queue_3,
+            helios_x86_interrupt_network_queue_4,
+            helios_x86_interrupt_network_queue_5,
+            helios_x86_interrupt_network_queue_6,
+            helios_x86_interrupt_network_queue_7,
+        ];
+        let input_stubs: [unsafe extern "C" fn(); helios_kernel::MAX_INPUT_DEVICES] = [
+            helios_x86_interrupt_input_0,
+            helios_x86_interrupt_input_1,
+            helios_x86_interrupt_input_2,
+            helios_x86_interrupt_input_3,
+        ];
+        let block_stubs: [unsafe extern "C" fn(); helios_kernel::MAX_BLOCK_DEVICES] = [
+            helios_x86_interrupt_block_0,
+            helios_x86_interrupt_block_1,
+            helios_x86_interrupt_block_2,
+            helios_x86_interrupt_block_3,
+        ];
+        for (vector, stub) in fixed_interrupts
+            .into_iter()
+            .chain(
+                NETWORK_QUEUE_INTERRUPT_VECTORS
+                    .into_iter()
+                    .zip(network_queue_stubs),
+            )
+            .chain(INPUT_INTERRUPT_VECTORS.into_iter().zip(input_stubs))
+            .chain(BLOCK_INTERRUPT_VECTORS.into_iter().zip(block_stubs))
+        {
+            // SAFETY: each `stub` is a valid interrupt entry stub in
+            // `exceptions.S` and `INTERRUPT_IST_INDEX` refers to a valid,
+            // 16-byte-aligned stack in this processor's TSS.
+            unsafe {
+                install_interrupt(table, vector, stub);
+            }
+        }
+        #[cfg(feature = "native-users")]
+        {
+            // Ring-3 `int3` (`0xCC`) checks `CPL <= IDT[3].DPL` before
+            // delivering `#BP`, matching Linux `arch/x86/kernel/idt.c`
+            // (`SYSG(X86_TRAP_BP, ...)`).
+            //
+            // SAFETY: `helios_x86_exception_breakpoint` is a valid IDT entry
+            // stub defined in `exceptions.S`.
+            let breakpoint = unsafe {
+                table
+                    .breakpoint
+                    .set_handler_addr(handler_address(helios_x86_exception_breakpoint))
+            };
+            breakpoint.set_privilege_level(x86_64::PrivilegeLevel::Ring3);
+            // SAFETY: `helios_x86_exception_debug` is a valid IDT entry stub
+            // defined in `exceptions.S`.
+            unsafe {
+                table
+                    .debug
+                    .set_handler_addr(handler_address(helios_x86_exception_debug));
+            }
+            // SAFETY: `helios_x86_exception_overflow` is a valid IDT entry stub
+            // defined in `exceptions.S`.
+            unsafe {
+                table
+                    .overflow
+                    .set_handler_addr(handler_address(helios_x86_exception_overflow));
+            }
+            // SAFETY: `helios_x86_exception_bound` is a valid IDT entry stub
+            // defined in `exceptions.S`.
+            unsafe {
+                table
+                    .bound_range_exceeded
+                    .set_handler_addr(handler_address(helios_x86_exception_bound));
+            }
+            // SAFETY: `helios_x86_exception_device_unavailable` is a valid IDT
+            // entry stub defined in `exceptions.S`.
+            unsafe {
+                table
+                    .device_not_available
+                    .set_handler_addr(handler_address(helios_x86_exception_device_unavailable));
+            }
+            // SAFETY: `helios_x86_exception_invalid_tss` is a valid IDT entry
+            // stub defined in `exceptions.S`.
+            unsafe {
+                table
+                    .invalid_tss
+                    .set_handler_addr(handler_address(helios_x86_exception_invalid_tss));
+            }
+            // SAFETY: `helios_x86_exception_segment_missing` is a valid IDT
+            // entry stub defined in `exceptions.S`.
+            unsafe {
+                table
+                    .segment_not_present
+                    .set_handler_addr(handler_address(helios_x86_exception_segment_missing));
+            }
+            // SAFETY: `helios_x86_exception_stack_segment` is a valid IDT
+            // entry stub defined in `exceptions.S`.
+            unsafe {
+                table
+                    .stack_segment_fault
+                    .set_handler_addr(handler_address(helios_x86_exception_stack_segment));
+            }
+            // SAFETY: `helios_x86_exception_alignment` is a valid IDT entry
+            // stub defined in `exceptions.S`.
+            unsafe {
+                table
+                    .alignment_check
+                    .set_handler_addr(handler_address(helios_x86_exception_alignment));
+            }
+            // SAFETY: `helios_x86_exception_control_protection` is a valid IDT
+            // entry stub defined in `exceptions.S`.
+            unsafe {
+                table
+                    .cp_protection_exception
+                    .set_handler_addr(handler_address(helios_x86_exception_control_protection));
+            }
+        }
+        // SAFETY: `table` lives in `ProcessorRuntime` for the lifetime of the
+        // processor, every entry installed above points to a valid stub, and
+        // interrupts are disabled while loading IDTR.
+        unsafe {
             table.load_unsafe();
         }
     }
@@ -328,8 +554,10 @@ impl ProcessorSegments {
             "x86 IST stack tops must be 16-byte aligned"
         );
         // SAFETY: this runs once per processor, on that processor, with
-        // interrupts disabled, and nothing else reaches these cells.
+        // interrupts disabled, and nothing else reaches this cell.
         let tss = unsafe { &mut *self.tss.get() };
+        // SAFETY: this runs once per processor, on that processor, with
+        // interrupts disabled, and nothing else reaches this cell.
         let gdt = unsafe { &mut *self.gdt.get() };
         *tss = TaskStateSegment::new();
         tss.interrupt_stack_table[usize::from(PAGE_FAULT_IST_INDEX)] =
@@ -341,25 +569,66 @@ impl ProcessorSegments {
         *gdt = GlobalDescriptorTable::new();
         let code = gdt.append(Descriptor::kernel_code_segment());
         let data = gdt.append(Descriptor::kernel_data_segment());
+        #[cfg(feature = "native-users")]
+        {
+            let user_data = gdt.append(Descriptor::user_data_segment());
+            let user_code = gdt.append(Descriptor::user_code_segment());
+            assert_eq!(user_data.0, crate::native::USER_DATA);
+            assert_eq!(user_code.0, crate::native::USER_CODE);
+            tss.privilege_stack_table[0] = VirtAddr::new(self.interrupt_stack.end as u64);
+        }
         // SAFETY: the TSS lives in a `ProcessorRuntime` that
         // `publish_anchor_identities` pinned at its final address before
         // any processor was activated, so the descriptor's base stays
         // valid for as long as the processor runs.
-        let tss_selector = gdt.append(unsafe { Descriptor::tss_segment_unchecked(tss) });
-        // SAFETY: the table outlives the processor for the reason above;
-        // the selectors loaded are the ones this table just produced.
+        let tss_descriptor = unsafe { Descriptor::tss_segment_unchecked(tss) };
+        let tss_selector = gdt.append(tss_descriptor);
+        // SAFETY: `gdt` outlives the processor for the reason above and holds
+        // the selectors loaded below.
         unsafe {
             gdt.load_unsafe();
+        }
+        // SAFETY: `code` is the valid kernel code segment selector from the
+        // GDT loaded above.
+        unsafe {
             CS::set_reg(code);
+        }
+        // SAFETY: `data` is the valid kernel data segment selector from the
+        // GDT loaded above.
+        unsafe {
             SS::set_reg(data);
+        }
+        // SAFETY: `data` is the valid kernel data segment selector from the
+        // GDT loaded above.
+        unsafe {
             DS::set_reg(data);
+        }
+        // SAFETY: `data` is the valid kernel data segment selector from the
+        // GDT loaded above.
+        unsafe {
             ES::set_reg(data);
+        }
+        // SAFETY: `tss_selector` selects the valid TSS descriptor in the GDT
+        // loaded above, and its IST stacks are initialized and aligned.
+        unsafe {
             load_tss(tss_selector);
         }
     }
 }
 
 pub(crate) fn install_for_current_processor() {
+    let raw_xsave = usize::try_from(crate::extended_state::xsave_sizes().0)
+        .expect("x86 XSAVE area size fits in usize");
+    assert!(
+        raw_xsave >= XSAVE_HEADER_OFFSET + XSAVE_HEADER_BYTES,
+        "x86 XSAVE area size {raw_xsave} is smaller than the 576-byte XSAVE header"
+    );
+    let aligned_xsave = (raw_xsave + XSAVE_ALIGNMENT - 1) & !(XSAVE_ALIGNMENT - 1);
+    let recorded = *XSAVE_AREA_BYTES.call_once(|| aligned_xsave);
+    assert_eq!(
+        recorded, aligned_xsave,
+        "x86 processor XSAVE area size {aligned_xsave} differs from bootstrap {recorded}"
+    );
     let runtime = smp::current_runtime();
     runtime.segments.install();
     runtime.exception_idt.install();
@@ -493,15 +762,24 @@ fn assert_frame_on_interrupt_stack(frame: &ExceptionFrame) {
 /// IST. Every external interrupt installs through here so none can be
 /// delivered on the interrupted stack; what that delivery loses is on
 /// [`INTERRUPT_IST_INDEX`].
+///
+/// # Safety
+///
+/// `stub` must be a valid IDT interrupt entry stub matching the kernel's
+/// interrupt dispatch ABI, and [`INTERRUPT_IST_INDEX`] must refer to a valid
+/// IST entry in the active processor's TSS before interrupts are enabled.
 unsafe fn install_interrupt(
     table: &mut InterruptDescriptorTable,
     vector: u8,
     stub: unsafe extern "C" fn(),
 ) {
+    let entry = &mut table[vector];
+    // SAFETY: caller guarantees `stub` is a valid interrupt entry stub.
+    let options = unsafe { entry.set_handler_addr(handler_address(stub)) };
+    // SAFETY: caller guarantees `INTERRUPT_IST_INDEX` names a valid TSS IST
+    // slot before interrupts are enabled.
     unsafe {
-        table[vector]
-            .set_handler_addr(handler_address(stub))
-            .set_stack_index(INTERRUPT_IST_INDEX);
+        options.set_stack_index(INTERRUPT_IST_INDEX);
     }
 }
 
@@ -531,9 +809,22 @@ pub(crate) struct ExceptionFrame {
     rip: u64,
     cs: u64,
     rflags: u64,
+    rsp: u64,
+    ss: u64,
 }
 
-const RFLAGS_INTERRUPT_FLAG: u64 = 1 << 9;
+/// Byte offset of `rflags` within [`ExceptionFrame`], pinned by the const
+/// assertion below and kept as a literal for `x86/tests/interrupt_state.py`.
+const EXCEPTION_FRAME_RFLAGS_OFFSET: usize = 152;
+/// `RFLAGS.IF` (bit 9), kept as a hex literal for `x86/tests/interrupt_state.py`.
+const RFLAGS_INTERRUPT_FLAG: u64 = 0x200;
+const RFLAGS_DIRECTION_FLAG: u64 = 1 << 10;
+
+const _: () = {
+    assert!(core::mem::size_of::<ExceptionFrame>().is_multiple_of(16));
+    assert!(core::mem::offset_of!(ExceptionFrame, rflags) == EXCEPTION_FRAME_RFLAGS_OFFSET);
+    assert!(RFLAGS_INTERRUPT_FLAG == 1 << 9);
+};
 
 /// Puts the interrupted context's interrupt flag back before an
 /// exception is handed to the runtime's trap handler.
@@ -566,15 +857,44 @@ extern "C" fn helios_x86_exception_dispatch(frame: &mut ExceptionFrame) {
     if frame.vector == PAGE_FAULT_VECTOR {
         assert_frame_on_exception_stack(frame);
         let faulting_address = Cr2::read_raw() as usize;
+        // The isolation check reaches each user page through a `call`, so
+        // the refused access resumes its caller as a return would.
+        #[cfg(feature = "native-users")]
+        if frame.cs & 3 == 0
+            && smp::current_runtime()
+                .isolation_probe
+                .claim(faulting_address, frame.error_code)
+        {
+            // SAFETY: the faulting code is the check's own, running on a
+            // kernel stack whose top word is the return address its `call`
+            // pushed.
+            frame.rip = unsafe { (frame.rsp as *const u64).read() };
+            frame.rsp += 8;
+            return;
+        }
         if resolve_probe_fault(faulting_address) {
             return;
         }
-        // A reserved page inside a live fiber stack is a demand commit
-        // the kernel resolves here, with no lock and no allocation; the
-        // guard page below one is a stack overflow and stays a fault.
-        stack_fault = helios_kernel::resolve_stack_fault(UserVirtAddr::new(faulting_address));
-        if stack_fault == StackFault::Committed {
-            return;
+        // Fiber stacks commit ahead of the guest through the stack-reserve
+        // callback; a fault on an uncommitted page inside one fails fast
+        // inside `classify_user_page_fault`, and a not-present fault on a
+        // swapped-out page redirects onto the faulting fiber's stack.
+        if frame.error_code & PAGE_FAULT_PRESENT == 0 {
+            match helios_kernel::classify_user_page_fault(UserVirtAddr::new(faulting_address)) {
+                UserPageFault::Swapped => {
+                    // SAFETY: `frame` is the complete exception frame on this
+                    // processor's IST stack, and `enter_swap_fault_trampoline`
+                    // copies it onto the faulting stack and rewrites it to land
+                    // in `helios_x86_swap_fault_entry`.
+                    unsafe {
+                        enter_swap_fault_trampoline(frame, faulting_address);
+                    }
+                    return;
+                }
+                UserPageFault::Unclaimed(fault) => stack_fault = fault,
+            }
+        } else {
+            stack_fault = helios_kernel::classify_stack_fault(UserVirtAddr::new(faulting_address));
         }
     }
     if frame.vector == DOUBLE_FAULT_VECTOR {
@@ -603,8 +923,108 @@ extern "C" fn helios_x86_exception_dispatch(frame: &mut ExceptionFrame) {
     );
 }
 
+/// Rewrites a page-fault frame so the exception epilogue returns into
+/// [`helios_x86_swap_fault_entry`] on the faulting stack instead of retrying
+/// the faulting instruction.
+///
+/// Leaves the 128-byte SysV red zone untouched below `frame.rsp`, places a
+/// 64-byte-aligned XSAVE area below it (with its 64-byte XSAVE header zeroed
+/// so `XRSTOR64` never faults on stack garbage), and copies the complete
+/// interrupted [`ExceptionFrame`] immediately below that so `landing` is
+/// 16-byte aligned regardless of the interrupted `RSP`. Clears `IF` and `DF`
+/// in the return `RFLAGS` so the assembly entry captures every enabled `XCR0`
+/// component before restoring the interrupted context's `IF` and calling Rust.
+///
+/// # Safety
+///
+/// `frame` must be the complete exception frame written by
+/// `helios_x86_exception_common`, and `frame.rsp` must point into a live
+/// writable stack with room below it for the red zone, XSAVE area, and copied
+/// frame.
+unsafe fn enter_swap_fault_trampoline(frame: &mut ExceptionFrame, faulting_address: usize) {
+    let xsave_size = *XSAVE_AREA_BYTES
+        .get()
+        .expect("x86 swap fault taken before XSAVE area size was recorded");
+    let interrupted_rsp = frame.rsp as usize;
+    let xsave_top = interrupted_rsp
+        .checked_sub(RED_ZONE_BYTES)
+        .and_then(|top| top.checked_sub(xsave_size))
+        .unwrap_or_else(|| {
+            panic!(
+                "x86 swap fault interrupted stack {interrupted_rsp:#x} has no room for \
+                 {xsave_size}-byte XSAVE area"
+            )
+        });
+    let xsave_addr = xsave_top & !(XSAVE_ALIGNMENT - 1);
+    let landing = xsave_addr
+        .checked_sub(core::mem::size_of::<ExceptionFrame>())
+        .unwrap_or_else(|| {
+            panic!("x86 swap fault interrupted stack {interrupted_rsp:#x} underflowed frame")
+        });
+    // SAFETY: `xsave_addr + 512..xsave_addr + 576` is the XSAVE header inside
+    // the faulting stack's live space below `interrupted_rsp`, disjoint from
+    // `frame` on the IST stack.
+    unsafe {
+        core::ptr::write_bytes(
+            (xsave_addr + XSAVE_HEADER_OFFSET) as *mut u8,
+            0,
+            XSAVE_HEADER_BYTES,
+        );
+    }
+    // SAFETY: `landing` is 16-byte aligned inside the faulting stack below
+    // `xsave_addr` and disjoint from `frame` on the IST stack.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            core::ptr::from_ref(frame),
+            landing as *mut ExceptionFrame,
+            1,
+        );
+    }
+    frame.rdi = landing as u64;
+    frame.rsi = xsave_addr as u64;
+    frame.rdx = faulting_address as u64;
+    frame.rcx = helios_x86_swap_fault_trampoline as *const () as usize as u64;
+    frame.rip = helios_x86_swap_fault_entry as *const () as usize as u64;
+    frame.rsp = landing as u64;
+    frame.rflags &= !(RFLAGS_INTERRUPT_FLAG | RFLAGS_DIRECTION_FLAG);
+}
+
+/// Resolves a swapped-out page from the faulting context's own stack.
+///
+/// Entered from `helios_x86_swap_fault_entry` after every enabled `XCR0`
+/// extended-state component has been saved to `xsave_area` and the
+/// interrupted context's `IF` has been restored.
+extern "C" fn helios_x86_swap_fault_trampoline(
+    frame: *mut ExceptionFrame,
+    xsave_area: *const u8,
+    faulting_address: usize,
+) -> ! {
+    // SAFETY: `frame` is the complete copy `enter_swap_fault_trampoline`
+    // placed on this stack, readable for the lifetime of this trampoline.
+    let saved = unsafe { &*frame };
+    let cause = if saved.error_code & PAGE_FAULT_INSTRUCTION_FETCH != 0 {
+        KernelExceptionCause::InstructionFault
+    } else {
+        KernelExceptionCause::DataFault
+    };
+    let interrupted = KernelException {
+        cause,
+        instruction_pointer: saved.rip as usize,
+        frame_pointer: saved.rbp as usize,
+        faulting_address: Some(faulting_address),
+    };
+    helios_kernel::run_swap_fault_trampoline(
+        UserVirtAddr::new(faulting_address),
+        interrupted,
+        // SAFETY: `frame` and `xsave_area` are the saved context and XSAVE
+        // image placed on this fiber's stack by `enter_swap_fault_trampoline`
+        // and `helios_x86_swap_fault_entry`.
+        || unsafe { helios_x86_swap_fault_resume(frame, xsave_area) },
+    )
+}
+
 #[unsafe(no_mangle)]
-extern "C" fn helios_x86_interrupt_dispatch(frame: &mut ExceptionFrame) {
+pub(crate) extern "C" fn helios_x86_interrupt_dispatch(frame: &mut ExceptionFrame) {
     let runtime = smp::current_runtime();
     assert_frame_on_interrupt_stack(frame);
     runtime.begin_interrupt_dispatch(frame.vector);
@@ -624,6 +1044,9 @@ extern "C" fn helios_x86_interrupt_dispatch(frame: &mut ExceptionFrame) {
         Ok(TLB_SHOOTDOWN_INTERRUPT_VECTOR) => {
             smp::handle_tlb_shootdown_interrupt();
         }
+        Ok(SCI_INTERRUPT_VECTOR) => {
+            smp::handle_sci_interrupt();
+        }
         Ok(vector) if is_device_interrupt(vector) => {
             smp::handle_device_interrupt(vector);
         }
@@ -633,7 +1056,7 @@ extern "C" fn helios_x86_interrupt_dispatch(frame: &mut ExceptionFrame) {
              entropy={ENTROPY_INTERRUPT_VECTOR:#x} vsock={VSOCK_INTERRUPT_VECTOR:#x} \
              display={DISPLAY_INTERRUPT_VECTOR:#x} input={INPUT_INTERRUPT_VECTORS:#x?} \
              sound={SOUND_INTERRUPT_VECTOR:#x} block={BLOCK_INTERRUPT_VECTORS:#x?} \
-             debug-serial={DEBUG_SERIAL_INTERRUPT_VECTOR:#x}",
+             debug-serial={DEBUG_SERIAL_INTERRUPT_VECTOR:#x} sci={SCI_INTERRUPT_VECTOR:#x}",
             frame.vector, frame.rip
         ),
     }

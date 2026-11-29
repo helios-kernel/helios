@@ -11,16 +11,24 @@ mod entropy;
 mod exceptions;
 mod extended_state;
 mod gpu;
+mod hibernate;
 mod host_fs;
+mod hotplug;
 mod input;
 mod ioapic;
 mod iommu;
+mod isolation;
 mod memory_type;
+mod mtrr;
+#[cfg(feature = "native-users")]
+mod native;
 mod net;
 mod pci;
 mod rtc;
 mod smp;
 mod snd;
+mod tpm;
+mod vmgenid;
 mod vsock;
 mod watchdog;
 
@@ -28,29 +36,46 @@ mod debug_state {
     /// The network service this machine's virtio-net function backs.
     pub(crate) type NetworkService =
         helios_kernel::NetworkService<crate::X86Cpu, crate::net::VirtioNetworkDevice>;
-    pub(crate) type RuntimeState = helios_kernel::HostRuntimeState<
-        crate::X86Cpu,
-        NetworkService,
-        crate::host_fs::HostFileSystemService,
-    >;
-    pub(crate) type ProgramService = helios_kernel::UserProgramService<
-        crate::X86Cpu,
-        NetworkService,
-        crate::host_fs::HostFileSystemService,
-    >;
+    pub(crate) type RuntimeState =
+        helios_kernel::HostRuntimeState<crate::X86Cpu, NetworkService, Storage>;
+    pub(crate) type ProgramService =
+        helios_kernel::UserProgramService<crate::X86Cpu, NetworkService, Storage>;
+
+    /// This machine's storage: the virtio-9p host share and the
+    /// virtio-blk disks.
+    #[derive(Clone, Copy)]
+    pub(crate) struct Storage;
+
+    impl helios_kernel::Storage for Storage {
+        type HostShare = crate::host_fs::HostFileSystemService;
+        type Disk = crate::block::X86VirtioBlockDevice;
+    }
 }
 
+use acpi::sdt::madt::Madt;
+use acpi::{AcpiTables, PhysicalMapping};
 use alloc::sync::Arc;
 use core::arch::asm;
 use core::arch::global_asm;
 use core::arch::x86_64::{__cpuid, __cpuid_count, _rdrand64_step, _rdtsc};
 use core::ops::Range;
-use core::sync::atomic::{Ordering, compiler_fence};
-use helios_hal::boot::{BootMemoryMap, BootReservedRanges, usable_region_segments};
-use helios_hal::cpu::{Cpu, Instant, ProcessorId, Timebase, TimerInterrupt, current_processor};
+use core::sync::atomic::{AtomicU8, Ordering, compiler_fence};
+use helios_artifact::{ProbeAnswers, cwasm_target_isa_levels};
+use helios_firmware::{AcpiNuma, LocalApicKey, ProcessorIdentities};
+use helios_hal::boot::{
+    BootMemoryKind, BootMemoryMap, BootMemoryMetadata, BootModules, BootPayloadMetadata,
+    BootPhysicalRange, BootReservedRanges, KernelImageSections, KernelSectionRange,
+    usable_node_regions, usable_region_segments,
+};
+use helios_hal::cpu::{
+    BspSnapshotContext, Cpu, Instant, ProcessorId, ResumeHandoff, ResumeHandoffWire, SnapshotPoint,
+    SnapshotUnsupported, Timebase, TimerInterrupt, X86_64SnapshotContext, current_processor,
+};
 use helios_hal::critical_section::ProcessorIdentity;
 use helios_hal::entropy::{EntropyQuality, EntropyUnavailable};
 use helios_hal::memory::MemoryRegion;
+use helios_hal::numa::NumaTopology;
+use helios_hal::pmm::PhysFrame;
 use helios_hal::serial::ByteSerial;
 use helios_hal::watchdog::Watchdog;
 use helios_hal::{
@@ -137,14 +162,27 @@ critical_section::set_impl!(X86CriticalSection);
 // and need only to keep this processor's interrupt handler out.
 helios_hal::critical_section::set_local_interrupt_mask_impl!(X86InterruptOps);
 
+// SAFETY: `CRITICAL_SECTION_STATE` masks interrupts on the current processor
+// and serializes cross-processor entry via a re-entrant spinlock keyed by
+// `X86InterruptOps::current_identity()`, upholding `critical_section::Impl`.
 unsafe impl critical_section::Impl for X86CriticalSection {
     unsafe fn acquire() -> usize {
+        // SAFETY: `critical_section` pairs every `acquire` with a matching
+        // `release` carrying the returned token.
         unsafe { CRITICAL_SECTION_STATE.acquire::<X86InterruptOps>() }
     }
 
     unsafe fn release(restore_state: usize) {
+        // SAFETY: `critical_section` guarantees `restore_state` came from the
+        // matching `acquire` on `CRITICAL_SECTION_STATE`.
         unsafe { CRITICAL_SECTION_STATE.release::<X86InterruptOps>(restore_state) }
     }
+}
+
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+extern "C" fn _start() -> ! {
+    core::arch::naked_asm!("jmp {start}", start = sym start);
 }
 
 /// Kernel entry from the bootloader. The kernel is compiled with SSE
@@ -155,9 +193,11 @@ unsafe impl critical_section::Impl for X86CriticalSection {
 /// boot code. This naked stub is the only pre-SSE code in the kernel;
 /// `x86_kernel_main` enables OSXSAVE and the CPUID-reported XCR0 in Rust
 /// after it has configured COM1.
-#[unsafe(no_mangle)]
+///
+/// # Safety
+/// Called only by the bootloader entry, with the Limine handoff installed.
 #[unsafe(naked)]
-extern "C" fn _start() -> ! {
+unsafe extern "C" fn start() -> ! {
     core::arch::naked_asm!(
         "mov rax, cr0",
         "and eax, {cr0_clear}",
@@ -183,12 +223,22 @@ fn x86_kernel_main() -> ! {
     smp::install_bootstrap_anchor();
     // The one place COM1 is configured; see `serial_uart_init`.
     serial_uart_init();
+    // Before anything can map device memory write-combined; every
+    // secondary processor programs the same table on its own way in.
+    memory_type::program_page_attribute_table();
     let xcr0 = extended_state::enable_on_bootstrap_processor();
+    let user_isolation = isolation::UserIsolation::enable_on_bootstrap_processor();
     assert!(
         boot::base_revision_supported(),
         "Limine bootloader does not support the required base protocol revision"
     );
     let handoff = boot::limine_boot_handoff();
+    // Publish the firmware linear framebuffer for early panic output without
+    // writing a pixel during normal bring-up so Limine's splash remains on
+    // screen until `virtio-gpu` claims scanout.
+    if let Some(framebuffer) = handoff.framebuffer {
+        helios_kernel::attach_panic_framebuffer(framebuffer);
+    }
     let physical_memory_offset = boot::physical_memory_offset();
     let reserved_ranges = boot_reserved_ranges(&handoff);
     let reserved_wakeup_page = reserve_wakeup_page(&handoff, &reserved_ranges);
@@ -196,36 +246,43 @@ fn x86_kernel_main() -> ! {
         .tables
         .acpi_rsdp
         .unwrap_or_else(|| panic!("Limine handoff did not include an ACPI RSDP address"));
-    let processor_count = processor_count(rsdp_address, physical_memory_offset);
-    helios_kernel::prime_bootstrap_allocator(
+    // The MADT and the SRAT/SLIT are read in place before the bootstrap
+    // allocator is primed: the processor count and each processor's and
+    // each memory range's node size its per-processor and per-node
+    // structures.
+    // The processor count is the MADT's possible set, so a processor
+    // firmware hot-adds later was counted, and placed on its SRAT node,
+    // here.
+    let pre_heap_tables = pre_heap_acpi_tables(rsdp_address, physical_memory_offset);
+    let processors = MadtProcessors::new(&pre_heap_tables);
+    let processor_count = processors.processor_count();
+    let numa = AcpiNuma::new(&pre_heap_tables, processors, LocalApicKey)
+        .unwrap_or_else(|error| panic!("x86 NUMA discovery failed: {error}"));
+    let pool = helios_kernel::prime_bootstrap_allocator(
         boot_memory_regions(
             &handoff,
             physical_memory_offset,
             &reserved_ranges,
             Some(reserved_wakeup_page.clone()),
+            &numa,
         ),
-        processor_count,
+        &numa,
+        // `smp` numbers processors in MADT order, whose first entry is
+        // this one, the bootstrap processor.
+        ProcessorId::new(0),
     );
+    let wakeup_page_phys = reserved_wakeup_page.start as u64;
     let wakeup_page = (processor_count > 1).then_some(reserved_wakeup_page);
-    let memory_regions = boot_memory_regions(
-        &handoff,
-        physical_memory_offset,
-        &reserved_ranges,
-        wakeup_page.clone(),
-    );
-    // The memory a confined device is allowed to reach is exactly what
-    // the allocator was primed with, captured here while the boot
-    // handoff is still in hand.
-    let dma_memory = dma_capable_ranges(
-        &handoff,
-        physical_memory_offset,
-        &reserved_ranges,
-        wakeup_page.clone(),
-    );
     let timebase = Timebase::new(detect_tsc_frequency_hz());
     let tsc_base = read_tsc();
     let payload = helios_kernel::BootPayload::from_boot_modules(&handoff.modules);
-    let debug_state = debug_state::RuntimeState::new(timebase, processor_count, 0, payload);
+    let debug_state = debug_state::RuntimeState::new(
+        timebase,
+        processor_count,
+        0,
+        payload,
+        helios_kernel::GuestIsa::for_build_target(Some(detect_x86_native_feature)),
+    );
     // Every processor's periodic timer samples the instruction it
     // interrupted while instruction sampling runs
     // (`smp::handle_local_timer_interrupt`).
@@ -234,12 +291,16 @@ fn x86_kernel_main() -> ! {
         .install_capture(smp::instruction_sample_capture(handoff.kernel.virtual_base));
     let boot = smp::build_boot_context(
         rsdp_address,
-        physical_memory_offset,
+        smp::PhysicalOffsetAcpiHandler {
+            physical_memory_offset,
+            tsc_base,
+            timebase,
+        },
         wakeup_page,
-        tsc_base,
-        timebase,
         debug_state.clone(),
         xcr0,
+        user_isolation,
+        pool,
     );
     smp::activate_runtime(boot.bootstrap_runtime());
     // The local APIC is enabled once, here, and never re-attached on the
@@ -257,15 +318,25 @@ fn x86_kernel_main() -> ! {
     // may publish, and that has to be settled before the first ring is
     // allocated.
     let iommu_topology = iommu::discover(rsdp_address, physical_memory_offset);
-    let network_function = net::discover(&pci);
-    let host_share_function = host_fs::discover(&pci);
-    let entropy_function = entropy::discover(&pci);
-    let balloon_function = balloon::discover(&pci);
-    let vsock_function = vsock::discover(&pci);
-    let display_function = gpu::discover(&pci);
-    let input_functions = input::discover(&pci);
-    let sound_function = snd::discover(&pci);
-    let block_functions = block::discover(&pci);
+    let virtio = pci.virtio_functions();
+    let network_function = net::discover(&virtio);
+    let host_share_function = host_fs::discover(&virtio);
+    let entropy_function = entropy::discover(&virtio);
+    let balloon_function = balloon::discover(&virtio);
+    let vsock_function = vsock::discover(&virtio);
+    let display_function = gpu::discover(&virtio);
+    let input_functions = input::discover(&virtio);
+    let sound_function = snd::discover(&virtio);
+    let block_functions = block::discover(&virtio);
+    // The TPM is checked before the kernel exists, because whether the
+    // kernel is handed one is part of the platform it is built from; the
+    // outcome is reported once the logger is up.
+    let (measured_boot, measured_boot_discovery) = tpm::discover(
+        rsdp_address,
+        physical_memory_offset,
+        cpu.clone(),
+        handoff.tables.measurement_log,
+    );
     let mut devices = DeviceInventory::new().with_debug_serial();
     if network_function.is_some() {
         devices = devices.with_network();
@@ -285,8 +356,14 @@ fn x86_kernel_main() -> ! {
     if !block_functions.is_empty() {
         devices = devices.with_block_devices(block_functions.len());
     }
+    cpu.platform_state().install_devices(devices);
+    let boot_memory = collect_boot_memory_metadata(
+        &handoff,
+        physical_memory_offset,
+        &debug_state.payload_digest(),
+    );
     let kernel = helios_kernel::init_with_watchdog(
-        Platform::with_watchdog(console, memory_regions, cpu.clone(), cpu.watchdog())
+        Platform::with_watchdog(console, cpu.clone(), cpu.watchdog())
             .with_topology(
                 ProcessorTopology::start_all_secondaries(
                     cpu.bootstrap_processor(),
@@ -294,8 +371,14 @@ fn x86_kernel_main() -> ! {
                 )
                 .with_startup_policy(ProcessorStartupPolicy::BootstrapOnly),
             )
-            .with_dma_model(DmaModel::Translated)
-            .with_devices(devices),
+            .with_dma_model(if iommu_topology.is_some() {
+                DmaModel::Iommu
+            } else {
+                DmaModel::Translated
+            })
+            .with_devices(devices)
+            .with_measured_boot(measured_boot)
+            .with_boot_memory(boot_memory),
     );
     smp::current_runtime().install_timer(kernel.timer());
     // The first line the logger can carry. The bootloader decides where
@@ -308,6 +391,15 @@ fn x86_kernel_main() -> ! {
         physical_base = format_args!("{:#x}", handoff.kernel.physical_base),
         "kernel image loaded"
     );
+    if measured_boot_discovery.is_refusal() {
+        tracing::warn!("{measured_boot_discovery}");
+    } else {
+        tracing::info!("{measured_boot_discovery}");
+    }
+    // Once the logger is up, so the bootstrap processor's result is in the
+    // log beside every secondary's; still before any user code can run.
+    #[cfg(feature = "native-users")]
+    native::verify_user_isolation(user_isolation);
     let (xsave_standard_bytes, xsave_max_bytes) = extended_state::xsave_sizes();
     let supervisor_state = extended_state::supervisor_state_support();
     tracing::info!(
@@ -332,10 +424,63 @@ fn x86_kernel_main() -> ! {
     // before it is programmed, and that pass also programs the block
     // device, which needs the root DRBG this call produces. It joins
     // through the reseed task once the executor runs.
-    // No VM generation ID window is discovered on this platform yet, so
-    // the machine generation moves only through `advance`.
-    let machine_generation = helios_kernel::MachineGeneration::new(None);
+    // QEMU's `vmgenid` device publishes the VM generation ID window
+    // through an ACPI SSDT. It is found before the root DRBG is seeded so
+    // that the identifier the machine boots with is the one every later
+    // observation is compared against.
+    // The machine's one AML namespace: vmgenid is found in it here, and
+    // the processor-hotplug task owns it once the SCI is routed.
+    let acpi_handler = smp::PhysicalOffsetAcpiHandler {
+        physical_memory_offset,
+        tsc_base,
+        timebase,
+    };
+    // SAFETY: the RSDP address comes from the bootloader's handoff and the
+    // handler maps through the direct map it left in place.
+    let acpi_tables = unsafe { acpi::AcpiTables::from_rsdp(acpi_handler.clone(), rsdp_address) }
+        .unwrap_or_else(|error| panic!("failed to parse ACPI tables: {error:?}"));
+    let acpi_recorder = helios_acpi::NotifyRecorder::new(acpi_handler);
+    let acpi_namespace = helios_acpi::load_namespace(&acpi_tables, &acpi_recorder)
+        .unwrap_or_else(|error| panic!("x86 ACPI: {error}"));
+    match discover_acpi_s5(&acpi_tables, &acpi_namespace) {
+        Some(s5) => {
+            tracing::info!(
+                pm1a_cnt_port = format_args!("{:#x}", s5.pm1a_cnt_port),
+                pm1b_cnt_port = ?s5.pm1b_cnt_port,
+                slp_typ_a = s5.slp_typ_a,
+                slp_typ_b = s5.slp_typ_b,
+                "ACPI S5 soft-off discovered"
+            );
+            cpu.platform_state().install_acpi_s5(s5);
+        }
+        None => {
+            tracing::warn!(
+                "ACPI S5 soft-off parameters (FADT PM1a_CNT_BLK / \\_S5) not found; \
+                 shutdown will halt in cli; hlt"
+            );
+        }
+    }
+    let vmgenid_window = vmgenid::discover(&acpi_namespace, physical_memory_offset);
+    let machine_generation =
+        helios_kernel::MachineGeneration::new(vmgenid_window.map(|found| found.window));
+    match vmgenid_window {
+        Some(found) => tracing::info!(
+            address = format_args!("{:#x}", found.address.get()),
+            // The 16 bytes in the order they sit in the window.
+            generation = format_args!(
+                "{:032x}",
+                u128::from_be_bytes(*found.window.read().as_bytes())
+            ),
+            "vmgenid online"
+        ),
+        None => tracing::info!(
+            "no VM generation ID device; restores of this machine are invisible to it"
+        ),
+    }
     debug_state.install_machine_generation(machine_generation.clone());
+    // Entropy observes the generation on every draw; this task bounds how
+    // late the other reactions to a restore notice it.
+    helios_kernel::spawn_generation_probe(&kernel, &machine_generation);
     let root_entropy = helios_kernel::seed_root_entropy(
         &cpu,
         None,
@@ -343,6 +488,9 @@ fn x86_kernel_main() -> ! {
         machine_generation,
     );
     debug_state.install_root_entropy(root_entropy.clone());
+    // Settle the TPM-sealed machine seed early so `HibernateAuthKey` is
+    // available for the early-boot resume probe without settling TPM twice.
+    helios_kernel::settle_boot_signing_keys(&kernel, &debug_state);
     // The calendar is read once, here, before any component can ask
     // what time it is. The TSC carries wall time forward from that
     // reading; only a machine restore re-reads it, which the reactions
@@ -356,17 +504,16 @@ fn x86_kernel_main() -> ! {
             tracing::warn!("the FADT points at no readable CMOS clock; wall time reads as uptime");
         }
     }
-    helios_kernel::install_generation_reactions(&kernel, debug_state.clone(), rtc);
     // Devices are brought up while the bootstrap processor still runs
     // with interrupts masked, so their MSI-X routes are published before
     // the first message can be delivered.
-    install_pci_devices(
+    let mut hibernate_devices = install_pci_devices(
         &cpu,
         &kernel,
         &pci,
+        pool,
         physical_memory_offset,
         iommu_topology,
-        &dma_memory,
         network_function,
         host_share_function,
         entropy_function,
@@ -377,10 +524,43 @@ fn x86_kernel_main() -> ! {
         sound_function,
         &block_functions,
         &debug_state,
-        root_entropy,
+        root_entropy.clone(),
     );
+    // Early-boot hibernate resume probe: runs synchronously on the BSP with
+    // interrupts still masked, BEFORE starting secondaries, enabling swap, or
+    // launching `init`. Diverges into the restore trampoline on a valid image.
+    let wakeup_page_range =
+        wakeup_page_phys..wakeup_page_phys + helios_hal::pmm::PhysFrame::SIZE as u64;
+    hibernate::probe_and_resume_if_present(
+        &cpu,
+        &kernel,
+        &debug_state,
+        pool,
+        &root_entropy,
+        rtc.as_ref(),
+        &mut hibernate_devices,
+        physical_memory_offset,
+        core::slice::from_ref(&wakeup_page_range),
+    );
+    let hibernate_receiver = debug_state.install_hibernate_service();
+    kernel.spawn_local_detached(hibernate::serve_hibernate_requests(
+        cpu.clone(),
+        kernel.hibernate_handle(),
+        debug_state.clone(),
+        pool,
+        hibernate_devices,
+        hibernate_receiver,
+        DEBUG_SERIAL_WRITER,
+    ));
+    helios_kernel::install_generation_reactions(&kernel, debug_state.clone(), rtc);
+    // The SCI is routed with this processor's interrupts still masked,
+    // after its latch is installed, so no delivery precedes its handler.
+    let processor_hotplug = hotplug::install(&cpu, &acpi_tables, acpi_namespace, acpi_recorder);
     smp::join_shootdown_targets();
     x86_64::instructions::interrupts::enable();
+    if let Some(firmware) = processor_hotplug {
+        kernel.spawn_processor_hotplug(firmware);
+    }
     let program_service = helios_kernel::install_component_host_program_service(
         &kernel,
         &cpu,
@@ -396,7 +576,11 @@ fn x86_kernel_main() -> ! {
             cpu.processor_count(),
             cpu.bootstrap_processor(),
         ) {
-            cpu.start_processor(processor);
+            // A possible processor that is not present stays offline: its
+            // slot is built, and `ProcessorControl::online` starts it.
+            if cpu.state.present_at_boot(processor) {
+                cpu.start_processor(processor);
+            }
         }
     }
     run_current_processor(cpu, kernel, debug_state)
@@ -415,13 +599,13 @@ fn x86_kernel_main() -> ! {
 /// an interrupt from a device the kernel never claimed fails loudly
 /// instead of being silently acknowledged.
 #[allow(clippy::too_many_arguments)]
-fn install_pci_devices<WatchdogImpl>(
+fn install_pci_devices<WatchdogImpl, MeasuredBootImpl>(
     cpu: &X86Cpu,
-    kernel: &helios_kernel::Kernel<X86Cpu, WatchdogImpl>,
+    kernel: &helios_kernel::Kernel<X86Cpu, WatchdogImpl, MeasuredBootImpl>,
     pci: &pci::PciRoot,
+    pool: &'static helios_kernel::UserMemoryPool,
     physical_memory_offset: usize,
     iommu_topology: Option<iommu::IommuTopology>,
-    dma_memory: &[helios_hal::iommu::PhysicalRange],
     network_function: Option<pci_types::PciAddress>,
     host_share_function: Option<pci_types::PciAddress>,
     entropy_function: Option<pci_types::PciAddress>,
@@ -433,24 +617,34 @@ fn install_pci_devices<WatchdogImpl>(
     block_functions: &[pci_types::PciAddress],
     debug_state: &debug_state::RuntimeState,
     root_entropy: helios_kernel::RootEntropyHandle,
-) where
+) -> hibernate::X86HibernateDevices
+where
     WatchdogImpl: Watchdog + Clone,
+    MeasuredBootImpl: helios_hal::measured_boot::MeasuredBoot,
 {
     let destination_apic_id = cpu.bootstrap_apic_id();
+    let processors = cpu.processor_count();
     let mut routes = exceptions::DeviceInterruptRoutes::new();
+    let mut hibernate_devices =
+        hibernate::X86HibernateDevices::new(cpu.clone(), debug_state.machine_generation_handle());
     // Every virtio function the kernel is about to drive has to be in a
     // domain before it is programmed, so the whole set is confined in
-    // one pass first.
+    // one pass from the same discovered inventory.
     let confined: alloc::vec::Vec<pci_types::PciAddress> = host_share_function
         .into_iter()
         .chain(network_function)
         .chain(entropy_function)
+        .chain(balloon_function)
+        .chain(vsock_function)
+        .chain(display_function)
+        .chain(input_functions.iter().copied())
+        .chain(sound_function)
         .chain(block_functions.iter().copied())
         .collect();
-    let confinement = iommu_topology.map(|topology| {
-        iommu::confine_devices(pci, topology, physical_memory_offset, dma_memory, &confined)
-    });
+    let mut confinement = iommu_topology
+        .map(|topology| iommu::confine_devices(pci, topology, physical_memory_offset, &confined));
     if let Some(confinement) = &confinement {
+        hibernate_devices.iommu = Some(confinement.device());
         let report = confinement.report();
         debug_state.install_iommu_report(report.clone());
         // The unit has no interrupt of its own to report a fault on, so
@@ -465,31 +659,46 @@ fn install_pci_devices<WatchdogImpl>(
             "no virtio-iommu in the ACPI topology; device DMA reaches all of physical memory"
         );
     }
-    let dma_pool = |address: pci_types::PciAddress| {
-        iommu::dma_pool(confinement.as_ref(), address, physical_memory_offset)
-    };
+    let mut dma_arenas = iommu::X86DmaArenas::new(helios_kernel::UserPoolChunks::new(pool));
     if let Some(address) = host_share_function {
+        let dma = iommu::dma_pool(
+            &mut dma_arenas,
+            confinement.as_mut(),
+            address,
+            physical_memory_offset,
+            iommu::LARGE_DMA_CHUNK_BYTES,
+            processors,
+        );
         let transport = host_fs::install(
             cpu,
             pci,
             address,
-            dma_pool(address),
+            dma,
             exceptions::HOST_FS_INTERRUPT_VECTOR,
             destination_apic_id,
             debug_state,
         );
+        hibernate_devices.host_fs = Some(transport.clone());
         routes.set_host_fs(exceptions::HOST_FS_INTERRUPT_VECTOR, transport);
     } else {
         tracing::warn!("virtio 9p device was not discovered on the PCI bus");
     }
     if let Some(address) = network_function {
+        let dma = iommu::dma_pool(
+            &mut dma_arenas,
+            confinement.as_mut(),
+            address,
+            physical_memory_offset,
+            iommu::LARGE_DMA_CHUNK_BYTES,
+            processors,
+        );
         let interrupts = net::install(
             cpu,
             kernel,
             net::PciFunction {
                 root: pci,
                 address,
-                dma: dma_pool(address),
+                dma,
             },
             net::MsixDelivery {
                 vector: exceptions::NETWORK_INTERRUPT_VECTOR,
@@ -497,6 +706,7 @@ fn install_pci_devices<WatchdogImpl>(
             },
             debug_state,
         );
+        hibernate_devices.network = Some(interrupts.configuration.device().clone());
         for (vector, handler) in interrupts.queues {
             routes.add_network(vector, handler);
         }
@@ -508,52 +718,94 @@ fn install_pci_devices<WatchdogImpl>(
         tracing::warn!("virtio network device was not discovered on the PCI bus");
     }
     if let Some(address) = entropy_function {
+        let dma = iommu::dma_pool(
+            &mut dma_arenas,
+            confinement.as_mut(),
+            address,
+            physical_memory_offset,
+            iommu::SMALL_DMA_CHUNK_BYTES,
+            processors,
+        );
         let device = entropy::install(
             kernel,
             pci,
             address,
-            dma_pool(address),
+            dma,
             exceptions::ENTROPY_INTERRUPT_VECTOR,
             destination_apic_id,
             root_entropy.clone(),
         );
+        hibernate_devices.entropy = Some(device.device().clone());
         routes.set_entropy(exceptions::ENTROPY_INTERRUPT_VECTOR, device);
     } else {
         tracing::warn!("virtio entropy device was not discovered on the PCI bus");
     }
     if let Some(address) = vsock_function {
+        let dma = iommu::dma_pool(
+            &mut dma_arenas,
+            confinement.as_mut(),
+            address,
+            physical_memory_offset,
+            iommu::LARGE_DMA_CHUNK_BYTES,
+            processors,
+        );
         let device = vsock::install(
             cpu,
             kernel,
             pci,
             address,
-            physical_memory_offset,
+            dma,
             exceptions::VSOCK_INTERRUPT_VECTOR,
             destination_apic_id,
             debug_state,
         );
+        hibernate_devices.vsock = Some(device.device().clone());
         routes.set_vsock(exceptions::VSOCK_INTERRUPT_VECTOR, device);
     } else {
         tracing::warn!("virtio vsock device was not discovered on the PCI bus");
     }
     if let Some(address) = display_function {
+        let dma = iommu::dma_pool(
+            &mut dma_arenas,
+            confinement.as_mut(),
+            address,
+            physical_memory_offset,
+            iommu::LARGE_DMA_CHUNK_BYTES,
+            processors,
+        );
         let device = gpu::install(
             cpu,
             kernel,
             pci,
             address,
-            dma_pool(address),
+            dma,
             exceptions::DISPLAY_INTERRUPT_VECTOR,
             destination_apic_id,
             debug_state,
         );
+        hibernate_devices.display = Some(device.device().clone());
         routes.set_display(exceptions::DISPLAY_INTERRUPT_VECTOR, device);
     } else {
         tracing::info!("no virtio-gpu function on the PCI bus; this machine has no display");
     }
     if let Some(address) = balloon_function {
-        let handle = balloon::install(kernel, pci, address, physical_memory_offset);
-        debug_state.install_memory_balloon(handle);
+        let dma = iommu::dma_pool(
+            &mut dma_arenas,
+            confinement.as_mut(),
+            address,
+            physical_memory_offset,
+            iommu::SMALL_DMA_CHUNK_BYTES,
+            processors,
+        );
+        let installed = balloon::install(
+            kernel,
+            pci,
+            address,
+            dma,
+            debug_state.machine_generation_handle(),
+        );
+        hibernate_devices.balloon = Some(installed.device);
+        debug_state.install_memory_balloon(installed.handle);
     }
     if input_functions.is_empty() {
         tracing::info!("no virtio-input function on the PCI bus; this machine has no input device");
@@ -561,7 +813,17 @@ fn install_pci_devices<WatchdogImpl>(
     let input_devices: alloc::vec::Vec<(pci_types::PciAddress, iommu::X86DmaPool)> =
         input_functions
             .iter()
-            .map(|address| (*address, dma_pool(*address)))
+            .map(|address| {
+                let dma = iommu::dma_pool(
+                    &mut dma_arenas,
+                    confinement.as_mut(),
+                    *address,
+                    physical_memory_offset,
+                    iommu::SMALL_DMA_CHUNK_BYTES,
+                    processors,
+                );
+                (*address, dma)
+            })
             .collect();
     for device in input::install(
         kernel,
@@ -570,35 +832,51 @@ fn install_pci_devices<WatchdogImpl>(
         destination_apic_id,
         debug_state,
     ) {
+        hibernate_devices
+            .inputs
+            .push(device.device.device().clone());
         routes.add_input(device.vector, device.device);
     }
     if let Some(address) = sound_function {
+        let dma = iommu::dma_pool(
+            &mut dma_arenas,
+            confinement.as_mut(),
+            address,
+            physical_memory_offset,
+            iommu::SMALL_DMA_CHUNK_BYTES,
+            processors,
+        );
         let device = snd::install(
             kernel,
             pci,
             address,
-            dma_pool(address),
+            dma,
             exceptions::SOUND_INTERRUPT_VECTOR,
             destination_apic_id,
             debug_state,
         );
+        hibernate_devices.sound = Some(device.device().clone());
         routes.set_sound(exceptions::SOUND_INTERRUPT_VECTOR, device);
     } else {
         tracing::info!("no virtio-snd function on the PCI bus; this machine has no sound device");
     }
-    // The x86 address space reserves and commits lazily, so a page could
-    // be taken away here — but the backend has not wired the other half:
-    // no `SwapVmHooks` table, so a not-present four-level entry carries no
-    // swap token and the fault handler has nothing to look the page up by.
-    // Extending swap to this backend is #25's follow-up to #59.
-    helios_kernel::disable_swap(helios_kernel::SwapDisabled::NoSwapHooks);
     if block_functions.is_empty() {
         tracing::warn!("virtio block device was not discovered on the PCI bus");
     }
     let block_devices: alloc::vec::Vec<(pci_types::PciAddress, iommu::X86DmaPool)> =
         block_functions
             .iter()
-            .map(|address| (*address, dma_pool(*address)))
+            .map(|address| {
+                let dma = iommu::dma_pool(
+                    &mut dma_arenas,
+                    confinement.as_mut(),
+                    *address,
+                    physical_memory_offset,
+                    iommu::LARGE_DMA_CHUNK_BYTES,
+                    processors,
+                );
+                (*address, dma)
+            })
             .collect();
     for block in block::install(
         cpu,
@@ -609,8 +887,13 @@ fn install_pci_devices<WatchdogImpl>(
         debug_state,
         root_entropy,
     ) {
+        hibernate_devices.blocks.push(block.device.device().clone());
         routes.add_block(block.vector, block.device);
     }
+    kernel.spawn_detached(helios_kernel::maintain_dma_arenas(
+        dma_arenas,
+        kernel.timer(),
+    ));
     // COM1 interrupts through the I/O APIC, not MSI-X, but its vector
     // registers beside the message-signalled routes. The redirection
     // entry is armed only once the table is installed, so no delivery
@@ -620,46 +903,245 @@ fn install_pci_devices<WatchdogImpl>(
         DebugSerial::console().interrupt_handler::<DebugSerial>(),
     );
     cpu.platform_state().install_device_interrupts(routes);
-    cpu.platform_state().io_apic().program_redirection(
+    cpu.platform_state().io_apics().program_redirection(
+        ioapic::COM1,
         exceptions::DEBUG_SERIAL_INTERRUPT_VECTOR,
         destination_apic_id,
     );
+    hibernate_devices
 }
 
-/// Counts usable processors from the MADT. Runs before the bootstrap
-/// allocator is primed (the count sizes the allocator's per-processor
-/// structures), so it must not allocate: iterate MADT entries directly
-/// instead of building `AcpiPlatform` processor info.
-fn processor_count(rsdp_address: usize, physical_memory_offset: usize) -> usize {
-    use acpi::sdt::madt::{Madt, MadtEntry};
-
-    const LAPIC_ENABLED: u32 = 1 << 0;
-    const LAPIC_ONLINE_CAPABLE: u32 = 1 << 1;
-    const LAPIC_USABLE: u32 = LAPIC_ENABLED | LAPIC_ONLINE_CAPABLE;
-
+/// The ACPI tables, opened before the bootstrap allocator is primed.
+/// Nothing read through them may allocate: MADT and SRAT entries are
+/// walked in place rather than collected into `AcpiPlatform`.
+fn pre_heap_acpi_tables(
+    rsdp_address: usize,
+    physical_memory_offset: usize,
+) -> AcpiTables<smp::PhysicalOffsetAcpiHandler> {
     let handler = smp::PhysicalOffsetAcpiHandler {
         physical_memory_offset,
         tsc_base: 0,
         timebase: Timebase::new(1),
     };
-    let tables =
-        unsafe { acpi::AcpiTables::from_rsdp(handler, rsdp_address) }.unwrap_or_else(|error| {
-            panic!("failed to parse ACPI tables for processor count: {error:?}")
+    // SAFETY: `rsdp_address` comes from the bootloader's Limine handoff and
+    // `handler` maps physical ACPI tables via the bootloader's direct physical map.
+    unsafe { AcpiTables::from_rsdp(handler, rsdp_address) }
+        .unwrap_or_else(|error| panic!("failed to parse ACPI tables before the heap: {error:?}"))
+}
+
+/// Each possible processor's local APIC id, present or not
+/// ([`smp::possible_processors`]), in MADT entry order: the order `smp`
+/// numbers processors in, whose first entry is the bootstrap processor.
+/// The possible set, not the present one, sizes every per-processor and
+/// per-node structure, so a processor firmware hot-adds later already
+/// has its slot on the node the SRAT gives it. Read in place, so it
+/// answers before the heap exists.
+struct MadtProcessors {
+    madt: PhysicalMapping<smp::PhysicalOffsetAcpiHandler, Madt>,
+}
+
+impl MadtProcessors {
+    fn new(tables: &AcpiTables<smp::PhysicalOffsetAcpiHandler>) -> Self {
+        let madt = tables
+            .find_table::<Madt>()
+            .unwrap_or_else(|| panic!("ACPI tables did not expose an MADT"));
+        let processors = Self { madt };
+        assert!(
+            processors.apic_ids().next().is_some(),
+            "MADT did not list any possible processors"
+        );
+        processors
+    }
+
+    fn apic_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        smp::possible_processors(self.madt.get()).map(|processor| processor.apic_id)
+    }
+}
+
+impl ProcessorIdentities for MadtProcessors {
+    fn processor_count(&self) -> usize {
+        self.apic_ids().count()
+    }
+
+    fn hardware_id(&self, processor: ProcessorId) -> u64 {
+        let index = usize::from(processor.id());
+        self.apic_ids()
+            .nth(index)
+            .map(u64::from)
+            .unwrap_or_else(|| panic!("the MADT names no possible processor {index}"))
+    }
+}
+
+#[cfg(target_os = "none")]
+global_asm!(include_str!("snapshot.S"));
+
+#[repr(C)]
+struct X86CaptureResult {
+    status: u64,
+    handoff_phys: u64,
+}
+
+unsafe extern "C" {
+    static __helios_text_start: u8;
+    static __helios_text_end: u8;
+    static __helios_rodata_start: u8;
+    static __helios_rodata_end: u8;
+    static __helios_data_start: u8;
+    static __helios_data_end: u8;
+    static __helios_bss_start: u8;
+    static __helios_bss_end: u8;
+    fn helios_x86_capture_bsp_state(ctx: *mut X86_64SnapshotContext) -> X86CaptureResult;
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(X86_64SnapshotContext, rbx) == 0x00);
+    assert!(core::mem::offset_of!(X86_64SnapshotContext, rbp) == 0x08);
+    assert!(core::mem::offset_of!(X86_64SnapshotContext, r12) == 0x10);
+    assert!(core::mem::offset_of!(X86_64SnapshotContext, r13) == 0x18);
+    assert!(core::mem::offset_of!(X86_64SnapshotContext, r14) == 0x20);
+    assert!(core::mem::offset_of!(X86_64SnapshotContext, r15) == 0x28);
+    assert!(core::mem::offset_of!(X86_64SnapshotContext, rsp) == 0x30);
+    assert!(core::mem::offset_of!(X86_64SnapshotContext, rip) == 0x38);
+    assert!(core::mem::offset_of!(X86_64SnapshotContext, rflags) == 0x40);
+    assert!(core::mem::offset_of!(X86_64SnapshotContext, cr3) == 0x48);
+    assert!(core::mem::offset_of!(X86_64SnapshotContext, cr0) == 0x50);
+    assert!(core::mem::offset_of!(X86_64SnapshotContext, cr4) == 0x58);
+    assert!(core::mem::offset_of!(X86_64SnapshotContext, efer) == 0x60);
+    assert!(core::mem::offset_of!(X86_64SnapshotContext, fs_base) == 0x68);
+    assert!(core::mem::offset_of!(X86_64SnapshotContext, gs_base) == 0x70);
+    assert!(core::mem::offset_of!(X86_64SnapshotContext, mxcsr) == 0x78);
+    assert!(core::mem::offset_of!(X86_64SnapshotContext, fcw) == 0x7c);
+};
+
+fn x86_section_range(
+    start_sym: *const u8,
+    end_sym: *const u8,
+    handoff: &boot::LimineBootHandoff,
+) -> KernelSectionRange {
+    let vstart = start_sym.addr() as u64;
+    let vend = end_sym.addr() as u64;
+    let len = vend
+        .checked_sub(vstart)
+        .unwrap_or_else(|| panic!("x86 kernel section end {vend:#x} precedes start {vstart:#x}"));
+    let offset = vstart
+        .checked_sub(handoff.kernel.virtual_base)
+        .unwrap_or_else(|| {
+            panic!(
+                "x86 kernel section {vstart:#x} precedes virtual base {:#x}",
+                handoff.kernel.virtual_base
+            )
         });
-    let madt = tables
-        .find_table::<Madt>()
-        .unwrap_or_else(|| panic!("ACPI tables did not expose an MADT"));
-    let count = madt
-        .get()
-        .entries()
-        .filter(|entry| match entry {
-            MadtEntry::LocalApic(apic) => apic.flags & LAPIC_USABLE != 0,
-            MadtEntry::LocalX2Apic(apic) => apic.flags & LAPIC_USABLE != 0,
-            _ => false,
-        })
-        .count();
-    assert!(count > 0, "MADT did not list any usable processors");
-    count
+    let pstart = handoff
+        .kernel
+        .physical_base
+        .checked_add(offset)
+        .expect("x86 kernel section physical address overflow");
+    KernelSectionRange::new(pstart, vstart, len)
+}
+
+fn collect_boot_memory_metadata(
+    handoff: &boot::LimineBootHandoff,
+    physical_memory_offset: usize,
+    payload_sha256: &[u8; 32],
+) -> BootMemoryMetadata {
+    let text = x86_section_range(
+        &raw const __helios_text_start,
+        &raw const __helios_text_end,
+        handoff,
+    );
+    let rodata = x86_section_range(
+        &raw const __helios_rodata_start,
+        &raw const __helios_rodata_end,
+        handoff,
+    );
+    let data = x86_section_range(
+        &raw const __helios_data_start,
+        &raw const __helios_data_end,
+        handoff,
+    );
+    let bss = x86_section_range(
+        &raw const __helios_bss_start,
+        &raw const __helios_bss_end,
+        handoff,
+    );
+    let image_end_virt = [
+        text.virtual_end(),
+        rodata.virtual_end(),
+        data.virtual_end(),
+        bss.virtual_end(),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(handoff.kernel.virtual_base);
+    let image_len = image_end_virt
+        .saturating_sub(handoff.kernel.virtual_base)
+        .next_multiple_of(PhysFrame::SIZE as u64);
+    let mut metadata = BootMemoryMetadata {
+        kernel_sections: KernelImageSections {
+            image: Some(KernelSectionRange::new(
+                handoff.kernel.physical_base,
+                handoff.kernel.virtual_base,
+                image_len,
+            )),
+            text,
+            rodata,
+            data,
+            bss,
+            uninit: None,
+            stack: None,
+        },
+        physical_memory_offset,
+        ..BootMemoryMetadata::default()
+    };
+
+    for region in handoff.memory_map.regions() {
+        let _ = metadata.firmware_memory_map.try_push(region);
+        if region.kind == BootMemoryKind::BootloaderReclaimable {
+            let _ = metadata
+                .bootloader_reclaimable
+                .try_push(BootPhysicalRange::new(region.start, region.end));
+        }
+    }
+
+    if let Some(dtb_addr) = handoff.tables.device_tree_blob {
+        // Flattened Device Tree header starts with big-endian magic 0xd00dfeed
+        // followed by big-endian totalsize at byte offset 4.
+        // SAFETY: Limine provided a mapped readable DTB header at `dtb_addr`.
+        let header = unsafe { core::slice::from_raw_parts(dtb_addr as *const u8, 8) };
+        let magic = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        if magic == 0xd00d_feed {
+            let total_size = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+            let phys = dtb_addr
+                .checked_sub(physical_memory_offset)
+                .unwrap_or(dtb_addr) as u64;
+            metadata.device_tree_blob = Some(BootPhysicalRange::from_start_len(
+                phys,
+                u64::from(total_size),
+            ));
+        }
+    }
+
+    for module in handoff.modules.modules() {
+        let is_bootfs = module
+            .path
+            .rsplit(|&byte| byte == b'/')
+            .next()
+            .is_some_and(|name| name == b"helios-bootfs");
+        if is_bootfs {
+            let phys = module
+                .address
+                .checked_sub(physical_memory_offset)
+                .unwrap_or(module.address) as u64;
+            metadata.boot_payload = Some(BootPayloadMetadata {
+                physical_address: phys,
+                len: module.size as u64,
+                sha256: *payload_sha256,
+            });
+            break;
+        }
+    }
+
+    metadata
 }
 
 fn boot_reserved_ranges(handoff: &boot::LimineBootHandoff) -> BootReservedRanges {
@@ -717,49 +1199,24 @@ fn reserve_wakeup_page(
         .unwrap_or_else(|| panic!("failed to reserve a low-memory wakeup page for x86 AP startup"))
 }
 
-fn boot_memory_regions(
+/// The usable memory the kernel may own, each region on its node.
+fn boot_memory_regions<'n, Numa: NumaTopology>(
     handoff: &boot::LimineBootHandoff,
     physical_memory_offset: usize,
     reserved_ranges: &BootReservedRanges,
     excluded: Option<Range<usize>>,
-) -> impl IntoIterator<Item = MemoryRegion> {
+    numa: &'n Numa,
+) -> impl Iterator<Item = MemoryRegion> + use<'n, Numa> {
     let mut reserved_ranges = reserved_ranges.clone();
     if let Some(excluded) = excluded {
         reserved_ranges.reserve(excluded);
     }
     handoff.memory_map.regions().flat_map(move |region| {
-        usable_region_segments(region, &reserved_ranges)
-            .into_iter()
-            .flatten()
-            .map(move |segment| {
-                let start = segment.start + physical_memory_offset;
-                let len = segment.end - segment.start;
-                let slice = core::ptr::slice_from_raw_parts_mut(start as *mut u8, len);
-                core::ptr::NonNull::new(slice).unwrap_or_else(|| {
-                    panic!("usable memory segment had a null start: {segment:?}")
-                })
-            })
+        // SAFETY: Limine's usable entries are RAM nothing else owns, mapped
+        // in the higher-half direct map at `physical_memory_offset`, and
+        // the kernel image, modules and the wakeup page are reserved out.
+        unsafe { usable_node_regions(region, &reserved_ranges, physical_memory_offset, numa) }
     })
-}
-
-/// The physical memory the kernel allocates its DMA buffers from.
-///
-/// It is exactly what the bootstrap allocator was primed with: every
-/// buffer a driver hands to a device is a kernel heap allocation, so a
-/// domain that maps these runs reaches every buffer and nothing else.
-fn dma_capable_ranges(
-    handoff: &boot::LimineBootHandoff,
-    physical_memory_offset: usize,
-    reserved_ranges: &BootReservedRanges,
-    excluded: Option<Range<usize>>,
-) -> alloc::vec::Vec<helios_hal::iommu::PhysicalRange> {
-    boot_memory_regions(handoff, physical_memory_offset, reserved_ranges, excluded)
-        .into_iter()
-        .map(|region| {
-            let start = region.as_ptr().cast::<u8>() as usize - physical_memory_offset;
-            helios_hal::iommu::PhysicalRange::new(start as u64, region.len() as u64)
-        })
-        .collect()
 }
 
 /// The kernel console: every record is retained for the debugger and
@@ -785,7 +1242,7 @@ fn serial_console(
 }
 
 #[derive(Clone)]
-pub(crate) struct X86Cpu {
+pub struct X86Cpu {
     state: Arc<smp::X86PlatformState>,
 }
 
@@ -838,7 +1295,62 @@ extern "Rust" fn helios_current_processor() -> ProcessorId {
     smp::current_processor()
 }
 
+/// Reads `CR8`, the local APIC's task-priority class.
+fn read_cr8() -> u64 {
+    let value: u64;
+    // SAFETY: reading CR8 has no side effect.
+    unsafe {
+        asm!("mov {}, cr8", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+/// Writes `CR8`, the local APIC's task-priority class.
+///
+/// # Safety
+///
+/// The class decides which interrupts the processor takes: the caller
+/// restores the previous value before it relies on an interrupt that the
+/// new one withholds.
+unsafe fn write_cr8(value: u64) {
+    // SAFETY: forwarded to the caller.
+    unsafe {
+        asm!("mov cr8, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// `CR8` raised to [`exceptions::WAKE_ONLY_TASK_PRIORITY`] on the
+/// processor that took it, and put back to what it was when dropped.
+///
+/// The local APIC then holds every vector below class 14 pending (the
+/// timer, the device vectors, the APIC error) and still delivers the
+/// wake and shootdown IPIs, which sit in class 14. It leaves the
+/// interrupt flag alone. `CR8` is the processor's own register, so the
+/// value is not `Send`.
+pub struct X86WakeOnlyMask {
+    previous: u64,
+    _processor_local: core::marker::PhantomData<*mut ()>,
+}
+
+impl Drop for X86WakeOnlyMask {
+    fn drop(&mut self) {
+        compiler_fence(Ordering::SeqCst);
+        // SAFETY: restores the value read when the mask was raised.
+        unsafe { write_cr8(self.previous) };
+    }
+}
+
 impl Cpu for X86Cpu {
+    type Hypervisor = core::convert::Infallible;
+    #[cfg(feature = "native-users")]
+    type Native = native::X86Native;
+    #[cfg(not(feature = "native-users"))]
+    type Native = core::convert::Infallible;
+    #[cfg(feature = "native-users")]
+    fn native(&self) -> Result<&Self::Native, helios_hal::native::NativeUnavailable> {
+        self.state.user_isolation().require()?;
+        Ok(&native::X86Native)
+    }
     // The local APIC timer runs in periodic mode at the scheduler tick;
     // `set_deadline` only starts it.
     const TIMER_INTERRUPT: TimerInterrupt = TimerInterrupt::Periodic;
@@ -880,14 +1392,83 @@ impl Cpu for X86Cpu {
             x86_64::instructions::interrupts::enable();
             return;
         }
+        // SAFETY: interrupts were disabled above after checking `wake_pending`,
+        // and `sti; hlt` atomically enables interrupts and halts until the next
+        // unmasked interrupt arrives.
         unsafe {
             core::arch::asm!("sti; hlt", options(nomem, nostack));
         }
     }
 
+    type WakeOnlyMask = X86WakeOnlyMask;
+
+    fn mask_to_wake_only(&self) -> X86WakeOnlyMask {
+        // Raise the task-priority register so the local APIC holds every
+        // vector below class 14 pending: the timer, the device vectors,
+        // the APIC error. The wake and shootdown IPIs sit in class 14 and
+        // still get through (`exceptions::WAKE_INTERRUPT_VECTOR`).
+        // `mov cr8` is the 64-bit form of the TPR write and works in
+        // xAPIC and x2APIC mode alike.
+        let previous = read_cr8();
+        // SAFETY: CR8 is the task-priority register, and raising it only
+        // withholds interrupts; the guard puts the previous value back.
+        unsafe { write_cr8(exceptions::WAKE_ONLY_TASK_PRIORITY) };
+        compiler_fence(Ordering::SeqCst);
+        X86WakeOnlyMask {
+            previous,
+            _processor_local: core::marker::PhantomData,
+        }
+    }
+
+    fn park_wake_only(&self, word: &AtomicU8, held: u8) {
+        assert!(
+            !x86_64::instructions::interrupts::are_enabled(),
+            "x86 park_wake_only was entered with interrupts enabled, before the finer mask \
+             was in place"
+        );
+        let mask = self.mask_to_wake_only();
+        while word.load(Ordering::Acquire) == held {
+            // `sti; hlt` is atomic: a wake IPI already pending, or one
+            // that arrives during the halt, completes it, and the
+            // handler runs in the instruction shadow before `cli`.
+            // Nothing else can be taken, because the register above
+            // withholds it. The word was tested with interrupts masked,
+            // so a store made after the test raises a wake that this
+            // halt completes on.
+            //
+            // SAFETY: interrupts were masked on entry and are masked
+            // again before the next test.
+            unsafe {
+                core::arch::asm!("sti; hlt; cli", options(nomem, nostack));
+            }
+        }
+        drop(mask);
+        // The wake the loop took, or one that raced it, leaves its latch
+        // set; `park_current` would take it as a wake for work it does
+        // not have.
+        smp::current_runtime().take_wake_pending();
+    }
+
     fn start_processor(&self, processor: ProcessorId) {
         self.state
             .start_processor(processor, secondary_start_rust as *const () as usize);
+    }
+
+    /// Saves the callee-saved context, leaves the shootdown set, masks the
+    /// local APIC timer and halts with interrupts masked until
+    /// [`Cpu::restart_processor`] sends INIT/SIPI; the handshake and what
+    /// is re-seeded on the way back are in `smp::stop_current_processor`.
+    fn stop_current(&self) {
+        smp::stop_current_processor();
+    }
+
+    /// May land at any point after the kernel published the stop: the
+    /// restart waits for the processor to reach its halt, then claims the
+    /// stop with a compare-exchange, so it restarts the processor exactly
+    /// once (`smp::X86PlatformState::restart_processor`).
+    fn restart_processor(&self, processor: ProcessorId) {
+        self.state
+            .restart_processor(processor, smp::resume_current_rust as *const () as usize);
     }
 
     fn wake_processor(&self, processor: ProcessorId) {
@@ -900,7 +1481,13 @@ impl Cpu for X86Cpu {
     }
 
     fn now(&self) -> Instant {
-        Instant::new(read_tsc().saturating_sub(self.state.tsc_base()))
+        let offset = self.state.timebase_offset();
+        let base = self.state.tsc_base();
+        Instant::new(read_tsc().saturating_sub(base).saturating_add(offset))
+    }
+
+    fn continue_timebase(&self, floor: Instant) {
+        self.state.continue_timebase(read_tsc(), floor.ticks());
     }
 
     fn timebase(&self) -> Timebase {
@@ -941,13 +1528,95 @@ impl Cpu for X86Cpu {
         Ok(EntropyQuality::Cryptographic)
     }
 
-    fn shutdown(&self) -> ! {
-        loop {
+    fn capture_bsp_state(
+        &self,
+        context: &mut BspSnapshotContext,
+    ) -> Result<SnapshotPoint, SnapshotUnsupported> {
+        const IA32_EFER: u32 = 0xc000_0080;
+        const IA32_FS_BASE: u32 = 0xc000_0100;
+        const IA32_GS_BASE: u32 = 0xc000_0101;
+        // SAFETY: `IA32_EFER` is always present in 64-bit long mode and reading it has no side effects.
+        let efer = unsafe { x86_64::registers::model_specific::Msr::new(IA32_EFER).read() };
+        // SAFETY: `IA32_FS_BASE` is always present in 64-bit long mode and reading it has no side effects.
+        let fs_base = unsafe { x86_64::registers::model_specific::Msr::new(IA32_FS_BASE).read() };
+        // SAFETY: `IA32_GS_BASE` is always present in 64-bit long mode and reading it has no side effects.
+        let gs_base = unsafe { x86_64::registers::model_specific::Msr::new(IA32_GS_BASE).read() };
+        let mut raw = X86_64SnapshotContext {
+            efer,
+            fs_base,
+            gs_base,
+            ..X86_64SnapshotContext::default()
+        };
+        // SAFETY: `&raw mut raw` is a valid, aligned `X86_64SnapshotContext`
+        // matching the offsets pinned for `helios_x86_capture_bsp_state`.
+        let result = unsafe { helios_x86_capture_bsp_state(&raw mut raw) };
+        if result.status == 0 {
+            *context = BspSnapshotContext::from_x86_64(&raw);
+            Ok(SnapshotPoint::Captured)
+        } else {
+            let handoff_virt = (result.handoff_phys as usize)
+                .checked_add(self.state.physical_memory_offset())
+                .expect("hibernate resume handoff address overflows HHDM");
+            let wire_ptr =
+                core::ptr::with_exposed_provenance_mut::<ResumeHandoffWire>(handoff_virt);
+            // SAFETY: `result.handoff_phys` points to the `ResumeHandoffWire`
+            // placed on the safe trampoline page by the boot kernel, readable
+            // in the image kernel's HHDM while the machine is still frozen.
+            let wire = unsafe { core::ptr::read_volatile(wire_ptr) };
+            // SAFETY: wipe fresh entropy from the free trampoline page after reading.
+            unsafe {
+                core::ptr::write_bytes(wire_ptr, 0, 1);
+            }
+            Ok(SnapshotPoint::Resumed(ResumeHandoff::from_wire(wire)))
+        }
+    }
+
+    fn wait_processor_stopped(&self, processor: ProcessorId) {
+        while !self.state.has_stopped(processor) {
             core::hint::spin_loop();
         }
     }
 
+    fn restore_bsp_post_resume_state(&self) {
+        self.state.restore_bsp_post_resume_state();
+        // Keep `CR8` at wake-only priority while enabling `IF=1`, matching
+        // `FrozenMachine`'s contract until `thaw()` drops the wake-only mask.
+        // SAFETY: `CR8` is the task-priority register; raising it holds off
+        // device and timer interrupts while admitting wake/shootdown IPIs.
+        unsafe { write_cr8(exceptions::WAKE_ONLY_TASK_PRIORITY) };
+        x86_64::instructions::interrupts::enable();
+    }
+
+    fn shutdown(&self) -> ! {
+        x86_64::instructions::interrupts::disable();
+        if let Some(s5) = self.state.acpi_s5() {
+            // SAFETY: `pm1a_cnt_port` is the ACPI FADT PM1a_CNT_BLK I/O port
+            // validated during ACPI bring-up; writing `(SLP_TYPa << 10) | SLP_EN`
+            // triggers an ACPI S5 soft-off (ACPI 6.5 §4.8.3.2.1).
+            unsafe {
+                PortWriteOnly::<u16>::new(s5.pm1a_cnt_port).write(s5.pm1a_value());
+            }
+            if let Some(pm1b_port) = s5.pm1b_cnt_port {
+                // SAFETY: `pm1b_port` is the ACPI FADT PM1b_CNT_BLK I/O port
+                // validated during ACPI bring-up; writing `(SLP_TYPb << 10) | SLP_EN`
+                // completes the ACPI S5 soft-off transition.
+                unsafe {
+                    PortWriteOnly::<u16>::new(pm1b_port).write(s5.pm1b_value());
+                }
+            }
+        }
+        loop {
+            // SAFETY: interrupts are disabled and the machine is powered down
+            // or awaiting external power removal; `cli; hlt` halts indefinitely.
+            unsafe {
+                core::arch::asm!("cli; hlt", options(nomem, nostack));
+            }
+        }
+    }
+
     fn reboot(&self) -> ! {
+        // SAFETY: `0x64` is the standard x86 8042 keyboard-controller command
+        // port, and writing `0xfe` pulses the CPU reset line to reboot.
         unsafe {
             PortWriteOnly::new(0x64).write(0xfe_u8);
         }
@@ -957,17 +1626,59 @@ impl Cpu for X86Cpu {
     }
 }
 
+/// Parses the FADT `PM1a_CNT_BLK` (and optional `PM1b_CNT_BLK`) I/O ports
+/// and evaluates the AML `\_S5` sleep-type package so [`X86Cpu::shutdown`]
+/// can power off the machine cleanly via ACPI S5.
+fn discover_acpi_s5<H: acpi::Handler>(
+    tables: &AcpiTables<H>,
+    namespace: &smp::AcpiNamespace,
+) -> Option<smp::AcpiS5Shutdown> {
+    use core::str::FromStr;
+
+    let fadt = tables.find_table::<acpi::sdt::fadt::Fadt>()?;
+    let pm1a = fadt.pm1a_control_block().ok()?;
+    if pm1a.address_space != acpi::address::AddressSpace::SystemIo || pm1a.address == 0 {
+        return None;
+    }
+    let pm1a_cnt_port = u16::try_from(pm1a.address).ok()?;
+
+    let pm1b_cnt_port = fadt.pm1b_control_block().ok().flatten().and_then(|gas| {
+        (gas.address_space == acpi::address::AddressSpace::SystemIo && gas.address != 0)
+            .then(|| u16::try_from(gas.address).ok())
+            .flatten()
+    });
+
+    let s5_name = acpi::aml::namespace::AmlName::from_str("\\_S5").ok()?;
+    let s5_obj = namespace
+        .evaluate_if_present(s5_name, alloc::vec::Vec::new())
+        .ok()??;
+    let acpi::aml::object::Object::Package(elements) = &*s5_obj else {
+        return None;
+    };
+    let slp_typ_a = (elements.first()?.as_integer().ok()? & 0x7) as u8;
+    let slp_typ_b = elements
+        .get(1)
+        .and_then(|element| element.as_integer().ok())
+        .map_or(slp_typ_a, |value| (value & 0x7) as u8);
+
+    Some(smp::AcpiS5Shutdown {
+        pm1a_cnt_port,
+        pm1b_cnt_port,
+        slp_typ_a,
+        slp_typ_b,
+    })
+}
+
 fn x86_has_rdrand() -> bool {
     __cpuid(1).ecx & (1 << 30) != 0
 }
 
 fn fill_with_rdrand(buffer: &mut [u8]) {
-    let mut chunks = buffer.chunks_exact_mut(core::mem::size_of::<u64>());
-    for chunk in chunks.by_ref() {
-        chunk.copy_from_slice(&rdrand64().to_le_bytes());
+    let (words, remainder) = buffer.as_chunks_mut::<{ core::mem::size_of::<u64>() }>();
+    for word in words {
+        *word = rdrand64().to_le_bytes();
     }
 
-    let remainder = chunks.into_remainder();
     if !remainder.is_empty() {
         let word = rdrand64().to_le_bytes();
         remainder.copy_from_slice(&word[..remainder.len()]);
@@ -986,16 +1697,19 @@ unsafe fn rdrand64_enabled() -> Option<u64> {
 }
 
 fn rdrand64() -> u64 {
+    // SAFETY: `fill_entropy` checked `x86_has_rdrand()` (CPUID.01H:ECX[30])
+    // before calling `fill_with_rdrand`.
     unsafe { rdrand64_enabled() }.expect("x86 RDRAND failed after retries")
 }
 
-fn run_current_processor<WatchdogImpl>(
+fn run_current_processor<WatchdogImpl, MeasuredBootImpl>(
     cpu: X86Cpu,
-    kernel: helios_kernel::Kernel<X86Cpu, WatchdogImpl>,
+    kernel: helios_kernel::Kernel<X86Cpu, WatchdogImpl, MeasuredBootImpl>,
     debug_state: debug_state::RuntimeState,
 ) -> !
 where
     WatchdogImpl: Watchdog + Clone,
+    MeasuredBootImpl: helios_hal::measured_boot::MeasuredBoot,
 {
     helios_kernel::run_component_host_processor_forever(
         cpu,
@@ -1011,6 +1725,9 @@ extern "C" fn secondary_start_rust(
     boot: *const smp::BootContext,
     runtime: *const smp::ProcessorRuntime,
 ) -> ! {
+    // SAFETY: the secondary wakeup trampoline passes the immutable static
+    // `BootContext` pointer initialized by the bootstrap processor before
+    // starting secondaries.
     let boot = unsafe { &*boot };
     // CR0 and the FPU/SSE control bits are set by the secondary wakeup
     // trampoline; this checks the CR0 it left.
@@ -1027,21 +1744,44 @@ extern "C" fn secondary_start_rust(
     // configured it before it woke anyone, and configuring it again is
     // destructive rather than idempotent. See `serial_uart_init`.
     extended_state::enable_on_secondary_processor(boot.xcr0());
+    // SMEP and SMAP before this processor can run anything a user page
+    // could hold.
+    boot.user_isolation().enable_on_secondary_processor();
+    // The same page-attribute table the bootstrap processor runs with,
+    // before this processor can touch a write-combined mapping.
+    memory_type::program_page_attribute_table();
+    // And the bootstrap processor's MTRRs, which a started processor
+    // leaves reset without.
+    boot.mtrrs().apply();
+    // Guest code is compiled once for the ISA level the bootstrap processor
+    // satisfies and runs on any processor, so every processor must answer
+    // every level feature the same way. XCR0 is programmed, which the AVX
+    // answers depend on.
+    let isa_answers = probe_isa_answers();
+    assert_eq!(
+        isa_answers,
+        boot.isa_answers(),
+        "x86 processor with initial APIC ID {} answers the ISA level features differently from \
+         the bootstrap processor; Helios requires every processor to offer the same features",
+        __cpuid(1).ebx >> 24
+    );
+    // SAFETY: the secondary wakeup trampoline passes this processor's
+    // per-processor `ProcessorRuntime` allocated for the kernel's lifetime.
     let runtime = unsafe { &*runtime };
     smp::activate_runtime(runtime);
     smp::current_runtime().attach_local_apic();
     exceptions::install_for_current_processor();
     exceptions::verify_page_fault_returns();
+    #[cfg(feature = "native-users")]
+    native::verify_user_isolation(boot.user_isolation());
 
     let debug_state = boot.platform().debug_state();
     let console = serial_console(debug_state.clone());
     let cpu = X86Cpu::new(boot.platform());
-    let kernel = helios_kernel::init_with_watchdog(Platform::with_watchdog(
-        console,
-        core::iter::empty::<MemoryRegion>(),
-        cpu.clone(),
-        cpu.watchdog(),
-    ));
+    let kernel = helios_kernel::init_with_watchdog(
+        Platform::with_watchdog(console, cpu.clone(), cpu.watchdog())
+            .with_devices(cpu.platform_state().devices()),
+    );
     smp::current_runtime().install_timer(kernel.timer());
     smp::join_shootdown_targets();
     x86_64::instructions::interrupts::enable();
@@ -1052,10 +1792,20 @@ extern "C" fn secondary_start_rust(
     run_current_processor(cpu, kernel, debug_state)
 }
 
+/// What `detect_x86_native_feature` answers for every ISA level feature on
+/// the executing processor.
+pub(crate) fn probe_isa_answers() -> ProbeAnswers {
+    cwasm_target_isa_levels("x86_64-unknown-none")
+        .probe_answers(detect_x86_native_feature)
+        .unwrap_or_else(|error| panic!("x86 native feature probe is incomplete: {error}"))
+}
+
 fn detect_x86_native_feature(feature: &str) -> Option<bool> {
     fn xgetbv0() -> u64 {
         let eax: u32;
         let edx: u32;
+        // SAFETY: the caller checked CPUID.01H:ECX[27] (OSXSAVE) so `xgetbv`
+        // with `ecx = 0` is supported and reads XCR0 without side effects.
         unsafe {
             asm!(
                 "xgetbv",
@@ -1106,7 +1856,9 @@ fn detect_x86_native_feature(feature: &str) -> Option<bool> {
     }
 }
 
-fn read_tsc() -> u64 {
+pub(crate) fn read_tsc() -> u64 {
+    // SAFETY: x86_64 always provides the `rdtsc` instruction, and reading the
+    // timestamp counter has no memory side effects.
     unsafe { _rdtsc() }
 }
 
@@ -1142,38 +1894,61 @@ fn calibrate_tsc_via_pit() -> u64 {
     let pit_count = u16::try_from(PIT_BASE_HZ / PIT_CALIBRATION_HZ)
         .expect("PIT calibration divisor overflowed u16");
 
+    let mut speaker: Port<u8> = Port::new(PIT_SPEAKER_GATE);
+    // SAFETY: `PIT_SPEAKER_GATE` (`0x61`) is the standard x86 system control
+    // port B for PIT channel 2 gating, and calibration runs once on the
+    // bootstrap processor before APs start.
+    let speaker_state = unsafe { speaker.read() };
+
+    // Route PIT channel 2 output to the gate without enabling the speaker.
+    // SAFETY: `PIT_SPEAKER_GATE` (`0x61`) gates PIT channel 2; preserving the
+    // remaining bits keeps unrelated system control lines unchanged.
     unsafe {
-        let mut speaker: Port<u8> = Port::new(PIT_SPEAKER_GATE);
-        let speaker_state = speaker.read();
-
-        // Route PIT channel 2 output to the gate without enabling the speaker.
         speaker.write((speaker_state | 0x01) & !0x02);
-
-        let mut command: PortWriteOnly<u8> = PortWriteOnly::new(PIT_COMMAND);
-        let mut channel2: PortWriteOnly<u8> = PortWriteOnly::new(PIT_CHANNEL2_DATA);
-        command.write(0xB0);
-        channel2.write((pit_count & 0x00ff) as u8);
-        channel2.write((pit_count >> 8) as u8);
-
-        let start = read_tsc();
-        loop {
-            let state = speaker.read();
-            if state & 0x20 != 0 {
-                break;
-            }
-            core::hint::spin_loop();
-        }
-        let elapsed = read_tsc().saturating_sub(start);
-
-        speaker.write(speaker_state);
-
-        let tsc_hz = elapsed.saturating_mul(PIT_CALIBRATION_HZ);
-        assert!(
-            tsc_hz != 0,
-            "PIT-based TSC calibration produced zero frequency"
-        );
-        tsc_hz
     }
+
+    let mut command: PortWriteOnly<u8> = PortWriteOnly::new(PIT_COMMAND);
+    let mut channel2: PortWriteOnly<u8> = PortWriteOnly::new(PIT_CHANNEL2_DATA);
+    // SAFETY: `PIT_COMMAND` (`0x43`) is the standard 8254 PIT mode/command port;
+    // `0xb0` selects channel 2, lobyte/hibyte, mode 0.
+    unsafe {
+        command.write(0xB0);
+    }
+    // SAFETY: `PIT_CHANNEL2_DATA` (`0x42`) is the 8254 PIT channel 2 data port,
+    // expecting the low byte of the count after the `0xb0` command.
+    unsafe {
+        channel2.write((pit_count & 0x00ff) as u8);
+    }
+    // SAFETY: `PIT_CHANNEL2_DATA` (`0x42`) expects the high byte of the count
+    // after the low byte written above.
+    unsafe {
+        channel2.write((pit_count >> 8) as u8);
+    }
+
+    let start = read_tsc();
+    loop {
+        // SAFETY: `PIT_SPEAKER_GATE` (`0x61`) bit 5 reflects PIT channel 2
+        // output state.
+        let state = unsafe { speaker.read() };
+        if state & 0x20 != 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let elapsed = read_tsc().saturating_sub(start);
+
+    // SAFETY: restores the `PIT_SPEAKER_GATE` (`0x61`) state read before
+    // calibration.
+    unsafe {
+        speaker.write(speaker_state);
+    }
+
+    let tsc_hz = elapsed.saturating_mul(PIT_CALIBRATION_HZ);
+    assert!(
+        tsc_hz != 0,
+        "PIT-based TSC calibration produced zero frequency"
+    );
+    tsc_hz
 }
 
 /// Configures COM1, exactly once, on the bootstrap processor before it
@@ -1195,18 +1970,26 @@ fn calibrate_tsc_via_pit() -> u64 {
 /// marker that reached the inspector as `"[KDBG engine:o"` because the
 /// `k]\n` behind it was cleared out of the FIFO.
 fn serial_uart_init() {
-    unsafe {
-        PortWriteOnly::new(COM1_INTERRUPT_ENABLE).write(0x00_u8);
-        PortWriteOnly::new(COM1_LINE_CONTROL).write(0x80_u8);
-        PortWriteOnly::new(COM1_DATA).write(0x01_u8);
-        PortWriteOnly::new(COM1_INTERRUPT_ENABLE).write(0x00_u8);
-        PortWriteOnly::new(COM1_LINE_CONTROL).write(0x03_u8);
+    let setup_writes = [
+        (COM1_INTERRUPT_ENABLE, 0x00_u8),
+        (COM1_LINE_CONTROL, 0x80_u8),
+        (COM1_DATA, 0x01_u8),
+        (COM1_INTERRUPT_ENABLE, 0x00_u8),
+        (COM1_LINE_CONTROL, 0x03_u8),
         // The divisor latch is closed, so this reaches the real IER. The
         // receive interrupt stays off until the first input waiter arms
         // it through `ByteSerial::enable_receive_interrupt`.
-        PortWriteOnly::new(COM1_INTERRUPT_ENABLE).write(0x00_u8);
-        PortWriteOnly::new(COM1_FIFO_CONTROL).write(0xc7_u8);
-        PortWriteOnly::new(COM1_MODEM_CONTROL).write(0x0b_u8);
+        (COM1_INTERRUPT_ENABLE, 0x00_u8),
+        (COM1_FIFO_CONTROL, 0xc7_u8),
+        (COM1_MODEM_CONTROL, 0x0b_u8),
+    ];
+    for (port, value) in setup_writes {
+        // SAFETY: `port` is a standard COM1 16550 UART register (`0x3f8..=0x3fc`),
+        // and `serial_uart_init` runs once on the bootstrap processor before
+        // any other processor or console writer accesses the UART.
+        unsafe {
+            PortWriteOnly::new(port).write(value);
+        }
     }
 }
 
@@ -1215,13 +1998,15 @@ pub(crate) struct DebugSerial;
 
 impl ByteSerial for DebugSerial {
     fn try_read_byte(&self) -> Option<u8> {
-        unsafe {
-            let mut status: PortReadOnly<u8> = PortReadOnly::new(COM1_LINE_STATUS);
-            if status.read() & LSR_DATA_READY == 0 {
-                return None;
-            }
-            Some(Port::new(COM1_DATA).read())
+        let mut status: PortReadOnly<u8> = PortReadOnly::new(COM1_LINE_STATUS);
+        // SAFETY: `COM1_LINE_STATUS` (`0x3fd`) is the standard COM1 16550 LSR port.
+        let lsr = unsafe { status.read() };
+        if lsr & LSR_DATA_READY == 0 {
+            return None;
         }
+        // SAFETY: `COM1_DATA` (`0x3f8`) is the COM1 receive buffer register (DLAB
+        // is closed after `serial_uart_init`) and LSR reported data ready.
+        Some(unsafe { Port::new(COM1_DATA).read() })
     }
 
     fn write_bytes(&self, bytes: &[u8]) {
@@ -1234,12 +2019,16 @@ impl ByteSerial for DebugSerial {
     /// `serial_uart_init`, so the interrupt-enable register is the one
     /// at this offset; nothing else on the machine writes it.
     fn enable_receive_interrupt(&self) {
+        // SAFETY: `COM1_INTERRUPT_ENABLE` (`0x3f9`) is the COM1 16550 IER port,
+        // DLAB is closed after `serial_uart_init`, and no other code writes it.
         unsafe {
             PortWriteOnly::new(COM1_INTERRUPT_ENABLE).write(IER_RECEIVED_DATA);
         }
     }
 
     fn disable_receive_interrupt(&self) {
+        // SAFETY: `COM1_INTERRUPT_ENABLE` (`0x3f9`) is the COM1 16550 IER port,
+        // DLAB is closed after `serial_uart_init`, and no other code writes it.
         unsafe {
             PortWriteOnly::new(COM1_INTERRUPT_ENABLE).write(0x00_u8);
         }
@@ -1250,6 +2039,9 @@ fn serial_write_byte(byte: u8) {
     while !serial_tx_ready() {
         core::hint::spin_loop();
     }
+    // SAFETY: `COM1_DATA` (`0x3f8`) is the COM1 transmit holding register (DLAB
+    // is closed after `serial_uart_init`) and `serial_tx_ready` confirmed it
+    // is empty.
     unsafe {
         PortWriteOnly::new(COM1_DATA).write(byte);
     }
@@ -1271,10 +2063,9 @@ impl helios_kernel::PanicSerial for PanicConsolePort {
 }
 
 fn serial_tx_ready() -> bool {
-    unsafe {
-        let mut status: PortReadOnly<u8> = PortReadOnly::new(COM1_LINE_STATUS);
-        status.read() & LSR_TX_EMPTY != 0
-    }
+    let mut status: PortReadOnly<u8> = PortReadOnly::new(COM1_LINE_STATUS);
+    // SAFETY: `COM1_LINE_STATUS` (`0x3fd`) is the standard COM1 16550 LSR port.
+    unsafe { status.read() & LSR_TX_EMPTY != 0 }
 }
 
 /// The console that owns the right to write to COM1.

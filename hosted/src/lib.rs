@@ -5,18 +5,28 @@ mod cpu;
 mod device;
 #[cfg(test)]
 mod device_tests;
+#[cfg(test)]
+mod executor_storm_tests;
+#[cfg(test)]
+mod fiber_stack_tests;
+mod freeze_tests;
+mod hibernate_tests;
 mod host_fs;
 #[cfg(test)]
 mod init_program;
+mod lifecycle_tests;
 mod memory_policy_tests;
 mod net;
 mod oom_killer_tests;
-mod pmm_tests;
 mod rtc;
 mod runtime;
 mod swap;
 #[cfg(test)]
 mod swap_tests;
+mod test_pool;
+#[cfg(test)]
+mod timer_cross_processor_tests;
+mod timer_tests;
 mod vmm;
 
 pub use device::{
@@ -48,6 +58,12 @@ impl helios_hal::critical_section::LocalInterruptMask for HostedInterruptMask {
         false
     }
 
+    /// Restores the hosted interrupt state from [`Self::mask`].
+    ///
+    /// # Safety
+    ///
+    /// `was_enabled` must be the value returned by the matching
+    /// [`Self::mask`] call on this thread (`false` on hosted).
     unsafe fn restore(was_enabled: bool) {
         debug_assert!(
             !was_enabled,

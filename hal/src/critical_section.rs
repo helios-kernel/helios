@@ -208,6 +208,8 @@ impl CriticalSectionState {
         }
 
         if interrupts_were_enabled {
+            // SAFETY: `restore_state` recorded that interrupts were enabled
+            // before the matching `acquire` disabled them.
             unsafe { I::enable_interrupts() };
         }
     }
@@ -302,6 +304,54 @@ unsafe extern "Rust" {
     fn _helios_local_interrupt_restore(was_enabled: bool);
 }
 
+/// Interrupts masked on the calling processor, until the guard drops.
+///
+/// The same mask as [`with_local_interrupts_masked`], for a span that is
+/// not one closure: a processor that holds the machine still while it
+/// works alone keeps its own interrupts off from the point it begins
+/// until it lets the others go.
+///
+/// The guard is `!Send`: the token it restores belongs to the processor
+/// that took it, so a task that migrates cannot carry it to another one.
+/// Dropping restores what the constructor found, so nested guards unwind
+/// in order and only the outermost one re-enables interrupts.
+///
+/// Like the closure form it gives no exclusion against another
+/// processor.
+#[must_use = "interrupts are unmasked again when the guard drops"]
+pub struct LocalInterruptsMasked {
+    was_enabled: bool,
+    /// Pins the guard to the processor that masked.
+    _processor: core::marker::PhantomData<*mut ()>,
+}
+
+impl LocalInterruptsMasked {
+    /// Masks interrupts on the calling processor.
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            was_enabled: _helios_local_interrupt_mask(),
+            _processor: core::marker::PhantomData,
+        }
+    }
+}
+
+impl Default for LocalInterruptsMasked {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for LocalInterruptsMasked {
+    #[inline(always)]
+    fn drop(&mut self) {
+        // SAFETY: `was_enabled` came from the `mask` this guard was
+        // built from, on this processor (the guard is `!Send`), and
+        // nothing between the two touches the interrupt state.
+        unsafe { _helios_local_interrupt_restore(self.was_enabled) };
+    }
+}
+
 /// Runs `act` with interrupts masked on the calling processor.
 ///
 /// The mask is the one a backend installed with
@@ -319,24 +369,30 @@ unsafe extern "Rust" {
 /// cannot leave a processor masked.
 #[inline]
 pub fn with_local_interrupts_masked<R>(act: impl FnOnce() -> R) -> R {
-    struct Restore {
-        was_enabled: bool,
-    }
-
-    impl Drop for Restore {
-        #[inline(always)]
-        fn drop(&mut self) {
-            // SAFETY: `was_enabled` came from the `mask` this guard was
-            // built from, and nothing between the two touches the
-            // interrupt state.
-            unsafe { _helios_local_interrupt_restore(self.was_enabled) };
-        }
-    }
-
-    let _restore = Restore {
-        was_enabled: _helios_local_interrupt_mask(),
-    };
+    let _masked = LocalInterruptsMasked::new();
     act()
+}
+
+/// A [`LocalInterruptMask`] for platforms and host test binaries that have no
+/// hardware interrupts to mask.
+///
+/// The spin lock inside each per-object IRQ-safe lock remains the whole of the
+/// cross-processor exclusion.
+pub struct NoopInterruptMask;
+
+impl LocalInterruptMask for NoopInterruptMask {
+    #[inline]
+    fn mask() -> bool {
+        false
+    }
+
+    #[inline]
+    unsafe fn restore(was_enabled: bool) {
+        debug_assert!(
+            !was_enabled,
+            "NoopInterruptMask::mask never reports interrupts as enabled"
+        );
+    }
 }
 
 /// Installs `$t` as the processor-local interrupt mask for the final
@@ -455,15 +511,19 @@ mod tests {
         let state = CriticalSectionState::new();
         run_as(ProcessorIdentity::bootstrapping(0));
 
+        // SAFETY: `outer` is paired with `release` below on this single-threaded test hart.
         let outer = unsafe { state.acquire::<TestInterruptOps>() };
         assert!(decode_is_outermost(outer));
+        // SAFETY: nested acquire paired with `release(inner)` below.
         let inner = unsafe { state.acquire::<TestInterruptOps>() };
         assert!(
             !decode_is_outermost(inner),
             "a processor re-entering its own section must nest"
         );
 
+        // SAFETY: `inner` was returned by the inner `acquire` on `state`.
         unsafe { state.release::<TestInterruptOps>(inner) };
+        // SAFETY: `outer` was returned by the outer `acquire` on `state`.
         unsafe { state.release::<TestInterruptOps>(outer) };
     }
 
@@ -483,11 +543,13 @@ mod tests {
 
         for hardware_id in 0..8 {
             run_as(ProcessorIdentity::bootstrapping(hardware_id));
+            // SAFETY: paired with `release(token)` at the end of this iteration.
             let token = unsafe { state.acquire::<TestInterruptOps>() };
             assert!(
                 decode_is_outermost(token),
                 "processor {hardware_id} was mistaken for a nested re-acquire                  by whichever processor held the section before it"
             );
+            // SAFETY: `token` came from the matching `acquire` on `state`.
             unsafe { state.release::<TestInterruptOps>(token) };
         }
     }
@@ -509,14 +571,17 @@ mod tests {
         let shared = ProcessorIdentity::bootstrapping(0);
 
         run_as(shared);
+        // SAFETY: paired with `release(first)` below (which intentionally panics on nested depth).
         let first = unsafe { state.acquire::<TestInterruptOps>() };
         assert!(decode_is_outermost(first));
 
         // A different processor, indistinguishable because it answers with the
         // same identity. It enters the section the first one still holds.
+        // SAFETY: simulates a second processor erroneously sharing `shared`; `release(first)` panics before unwinding.
         let second = unsafe { state.acquire::<TestInterruptOps>() };
         assert!(!decode_is_outermost(second));
 
+        // SAFETY: `first` came from the outermost `acquire` above and triggers the expected depth check panic.
         unsafe { state.release::<TestInterruptOps>(first) };
     }
 
@@ -525,16 +590,20 @@ mod tests {
         let state = CriticalSectionState::new();
 
         run_as(ProcessorIdentity::bootstrapping(1));
+        // SAFETY: paired with `release(bootstrapping)` on the next line.
         let bootstrapping = unsafe { state.acquire::<TestInterruptOps>() };
         assert!(decode_is_outermost(bootstrapping));
+        // SAFETY: `bootstrapping` came from the matching `acquire` on `state`.
         unsafe { state.release::<TestInterruptOps>(bootstrapping) };
 
         run_as(ProcessorIdentity::installed(&FIRST_RUNTIME));
+        // SAFETY: paired with `release(installed)` below.
         let installed = unsafe { state.acquire::<TestInterruptOps>() };
         assert!(
             decode_is_outermost(installed),
             "installing a runtime must not make a processor look like the              bootstrapping owner that came before it"
         );
+        // SAFETY: `installed` came from the matching `acquire` on `state`.
         unsafe { state.release::<TestInterruptOps>(installed) };
     }
 }

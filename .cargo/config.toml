@@ -2,13 +2,14 @@
 
 [target.riscv64gc-unknown-none-elf]
 rustflags = [
-  "-C", "link-arg=-Tmemory.x",
-  "-C", "link-arg=-Tlink.x",
+  "-C", "link-arg=-Triscv/linker.ld",
+  "-C", "link-arg=-zmax-page-size=0x1000",
 ]
 
 [target.x86_64-unknown-none]
 rustflags = [
   "-C", "target-feature=+sse,+sse2,-soft-float",
+  "-C", "link-arg=-Tx86/linker.ld",
 ]
 
 [target.aarch64-unknown-none]
@@ -20,4 +21,14 @@ rustflags = [
   # ARMv8.4 LSE2 lifts alignment requirements on atomics. Apple
   # Silicon, Ampere Altra, AWS Graviton 2+ all support this baseline.
   "-C", "target-feature=+lse,+rcpc,+lse2",
+  # Every function that saves LR signs it (`paciasp`/`autiasp`) and every
+  # indirect-branch target starts with a BTI landing pad (`bti c`/`bti j`,
+  # HINT-space encodings that do nothing until the kernel enables key A and
+  # marks executable pages guarded). rustc treats the flag as a target
+  # modifier, so `core`, `alloc` and `compiler_builtins` must carry it too:
+  # every build of this target passes `-Zbuild-std=core,alloc` (the
+  # Justfile's `check-target` and `clippy-target`, the inspector's kernel
+  # build). `aarch64/build.rs` refuses to compile the backend without this
+  # flag.
+  "-Zbranch-protection=bti,pac-ret",
 ]

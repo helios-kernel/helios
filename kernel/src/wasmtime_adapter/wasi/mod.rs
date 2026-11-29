@@ -1,29 +1,69 @@
 mod fs;
 pub(crate) use fs::*;
+mod rights;
+pub(crate) use rights::*;
+#[cfg(test)]
+mod fs_tests;
 pub(in crate::wasmtime_adapter) mod net;
-pub(crate) use net::*;
 mod stream;
 pub(crate) use stream::*;
 mod host_env;
 pub(crate) use host_env::*;
+
+/// Defines `add_to_linker` and, for tests, `LINKED_INTERFACES` from one
+/// table, so the list of interfaces the linker serves is the list the code
+/// links and cannot drift from it.
+///
+/// By default each entry is linked only when `imports.has(name, "0.3")`;
+/// `when <cond>` overrides that predicate (for example when `wasi:http/client`
+/// also requires `wasi:http/types`).
+macro_rules! linked_interfaces {
+    (
+        $linker:ident, $imports:ident;
+        $($name:literal $(when $cond:expr)? => $link:expr;)+
+    ) => {
+        #[cfg(test)]
+        pub(crate) const LINKED_INTERFACES: &[&str] = &[$($name),+];
+
+        pub(crate) fn add_to_linker<CpuImpl, Net, StorageImpl>(
+            $linker: &mut wasmtime::component::Linker<StoreData<CpuImpl, Net, StorageImpl>>,
+            $imports: &WasiImportSet,
+        ) -> Result<()>
+        where
+            CpuImpl: Cpu + Clone,
+            Net: ComponentHostNetwork,
+            StorageImpl: crate::Storage,
+        {
+            $(
+                if linked_interfaces!(@cond $imports, $name $(, $cond)?) {
+                    $link?;
+                }
+            )+
+            Ok(())
+        }
+    };
+    (@cond $imports:ident, $name:literal) => {
+        $imports.has($name, "0.3")
+    };
+    (@cond $imports:ident, $name:literal, $cond:expr) => {
+        $cond
+    };
+}
+
 pub(crate) mod http;
 pub(crate) use http::*;
 
 // The bindgen `with:` mappings re-export these resource types with `pub use`,
 // which requires a fully `pub` path; the globs above are only crate-visible.
-pub use fs::FsDescriptor;
+pub use crate::FsDescriptor;
 pub use host_env::{TerminalInput, TerminalOutput};
 pub use http::{WasiRequest, WasiResponse};
-pub use net::{
-    P2IncomingDatagramStream, P2Network, P2OutgoingDatagramStream, P2ResolveAddressStream,
-    TcpSocket, UdpSocket,
-};
+pub use net::{TcpSocket, UdpSocket};
 
 extern crate alloc;
 
 use alloc::borrow::ToOwned;
-use alloc::string::{String, ToString};
-use alloc::vec;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
@@ -31,15 +71,13 @@ use core::pin::Pin;
 use core::task::{Context, Poll};
 
 use crate::{
-    AuthorityDomain, ComponentOutputMode, ComponentOutputRoute, ComponentOutputStreamKind,
-    EmbeddedBootFs, HostFsErrorKind, ObjectIdentity,
+    ComponentOutputMode, ComponentOutputRoute, ComponentOutputStreamKind, FsDescriptorFlags,
+    ObjectIdentity,
 };
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures::channel::oneshot;
-use hashbrown::HashMap;
 use helios_hal::cpu::Cpu;
 use helios_netstack::Ipv6Address;
-use spin::Mutex;
 use thiserror::Error;
 use triomphe::Arc;
 use wasmtime::component::{
@@ -68,22 +106,16 @@ const DEFAULT_WASI_TCP_LISTEN_BACKLOG: u16 = 128;
 const DEFAULT_WASI_TCP_KEEP_ALIVE_IDLE_NANOS: u64 = 7_200_000_000_000;
 const DEFAULT_WASI_TCP_KEEP_ALIVE_INTERVAL_NANOS: u64 = 75_000_000_000;
 const DEFAULT_WASI_TCP_KEEP_ALIVE_COUNT: u32 = 9;
-const MAX_WASI_UDP_DATAGRAM_BYTES: usize = u16::MAX as usize;
-const MAX_SYMLINK_DEPTH: usize = 16;
-/// 9p `QTDIR`: the qid type bit that marks a host-share object as a directory.
-pub(crate) const P9_QID_TYPE_DIRECTORY: u8 = 0x80;
-
-#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
-#[error("guest requested wasi preview2 exit code {code}")]
-pub(crate) struct Preview2GuestExit {
-    code: u32,
-}
-
-impl Preview2GuestExit {
-    pub(crate) const fn new(code: u32) -> Self {
-        Self { code }
-    }
-}
+pub(crate) const MAX_WASI_UDP_DATAGRAM_BYTES: usize = u16::MAX as usize;
+/// The most guest bytes one host call or one stream poll holds in kernel
+/// memory at once when it has to copy them out of linear memory. A transfer
+/// larger than this moves in successive chunks, so what is held never grows
+/// with the guest's length. A stream consumer takes the chunks one after
+/// another within its poll and reports the write complete only when none is
+/// left, because a `stream.write` ends at that report. 64 KiB is the largest UDP payload
+/// (`u16::MAX` rounded to a power of two) and the WASI UDP default buffer
+/// size ([`DEFAULT_WASI_UDP_BUFFER_BYTES`]).
+pub(crate) const GUEST_IO_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 #[error("guest requested wasi preview3 exit code {code}")]
@@ -101,12 +133,14 @@ impl Preview3GuestExit {
 pub(crate) enum WasiAdapterTrap {
     #[error("random byte length exceeds usize")]
     RandomLengthOverflow,
+    #[error("random byte list of {len} bytes exceeds the {limit}-byte limit")]
+    RandomBytesLimitExceeded { len: u64, limit: u64 },
+    #[error("the kernel heap cannot serve a random byte list of {len} bytes")]
+    RandomBytesUnavailable { len: u64 },
     #[error("file read offset overflowed u64")]
     FileReadOffsetOverflow,
     #[error("file write offset does not fit into usize")]
     FileWriteOffsetOverflow,
-    #[error("udp send exceeded the permit returned by check-send")]
-    UdpSendPermitExceeded,
 }
 
 pub(crate) struct WasiImportSet {
@@ -150,12 +184,7 @@ impl WasiImportSet {
 /// rather than the wasi stdin stream, which stays empty; the terminal
 /// resource describes the attachment, not that stream.
 pub(crate) fn stdin_is_terminal(mode: &ComponentOutputMode) -> bool {
-    match mode {
-        ComponentOutputMode::Serial => true,
-        ComponentOutputMode::Trace
-        | ComponentOutputMode::Child { .. }
-        | ComponentOutputMode::RoutedChild { .. } => false,
-    }
+    matches!(mode.stdin_route(), crate::ComponentInputRoute::Serial)
 }
 
 /// Whether the requested output stream is attached to the interactive serial
@@ -186,7 +215,6 @@ pub(crate) fn output_is_terminal(
 }
 
 pub(crate) mod preview1;
-pub(crate) mod preview2;
 pub(crate) mod preview3;
 
 pub(crate) mod bindings;
@@ -252,33 +280,36 @@ impl<T> core::error::Error for TrappableError<T> {}
 #[cfg(test)]
 mod tests {
     use crate::test_support::{TestNetworkService, TestSocketRetirement};
-    use alloc::boxed::Box;
+
     use alloc::collections::BTreeSet;
     use alloc::string::String;
     use alloc::vec;
 
-    use crate::{
-        AuthorityDomain, ComponentHostFilesystemState, EmbeddedBootDirectory, EmbeddedBootFile,
-        EmbeddedBootFs, ObjectIdentity, UnsupportedHostFileSystem,
-    };
+    use crate::{AuthorityDomain, ObjectIdentity};
     use bytes::Bytes;
     use futures_lite::future::block_on;
 
-    use crate::wasmtime_adapter::component_host::ProgramSource;
-    use crate::wasmtime_adapter::cwasm::{self, UntrustedCwasm};
-
+    use super::net::{
+        OwnedTcpListener, TcpConnection, TcpSocket, UdpSend, UdpSendBinding, UdpSocket,
+        WasiTcpIpAddress, WasiTcpSocketAddress, WasiTcpSocketFamily, WasiUdpSocketAddress,
+        WasiUdpSocketError, WasiUdpSocketFamily, format_p3_tcp_socket_address,
+        format_p3_udp_socket_address, has_wasi_network_rights, map_p3_dns_error, map_p3_tcp_error,
+        map_p3_udp_family, map_p3_udp_socket_error, parse_p3_tcp_socket_address,
+        parse_p3_udp_socket_address, read_socket, send_on, wasi_tcp_bind_rights,
+        wasi_udp_bind_rights, write_socket,
+    };
     use super::{
         DEFAULT_WASI_TCP_HOP_LIMIT, DEFAULT_WASI_TCP_KEEP_ALIVE_COUNT,
         DEFAULT_WASI_TCP_KEEP_ALIVE_IDLE_NANOS, DEFAULT_WASI_TCP_KEEP_ALIVE_INTERVAL_NANOS,
-        DEFAULT_WASI_TCP_LISTEN_BACKLOG, DebugFileSystem, FileContents, FsDescriptor, FsNodeKind,
-        P2ResolveAddressStream, TcpSocket, UdpSocket, WasiTcpIpAddress, WasiTcpSocketAddress,
-        WasiTcpSocketFamily, WasiUdpSocketAddress, WasiUdpSocketError, WasiUdpSocketFamily,
-        format_p3_tcp_socket_address, format_p3_udp_socket_address, fs_types,
-        has_wasi_network_rights, http, ip_name_lookup, map_p3_dns_error, map_p3_tcp_error,
-        map_p3_udp_family, map_p3_udp_socket_error, parse_p3_tcp_socket_address,
-        parse_p3_udp_socket_address, preview3, socket_types, stdin_is_terminal,
-        wasi_tcp_bind_rights, wasi_udp_bind_rights,
+        DEFAULT_WASI_TCP_LISTEN_BACKLOG, http, ip_name_lookup, preview3, socket_types,
+        stdin_is_terminal,
     };
+    use triomphe::Arc;
+
+    /// A connection on stream `raw`, owned the way a socket owns one.
+    fn connection(retire: crate::SocketRetirementSender, raw: u64) -> Arc<TcpConnection> {
+        Arc::new(TcpConnection::new(retire, raw))
+    }
 
     const fn tcp4(octets: [u8; 4], port: u16) -> WasiTcpSocketAddress {
         WasiTcpSocketAddress {
@@ -294,38 +325,49 @@ mod tests {
         }
     }
 
-    #[derive(Clone)]
-    struct TestRuntimeState;
-
-    impl ComponentHostFilesystemState<UnsupportedHostFileSystem> for TestRuntimeState {
-        fn host_filesystem_service(&self) -> Option<UnsupportedHostFileSystem> {
-            None
-        }
-
-        fn bootfs(&self) -> Option<EmbeddedBootFs> {
-            None
+    #[test]
+    fn a_random_length_the_address_space_cannot_hold_traps_without_filling() {
+        // Both exceed `isize::MAX`, the most a single allocation can span, so
+        // even when an operator lifts the limit to `u64::MAX`, the reservation
+        // refuses them on every host without allocating.
+        for len in [u64::MAX, isize::MAX as u64 + 1] {
+            let mut filled = false;
+            let error = super::random_bytes(len, u64::MAX, |_| filled = true)
+                .expect_err("a list larger than the address space cannot be built");
+            assert_eq!(
+                error.downcast_ref::<super::WasiAdapterTrap>(),
+                Some(&super::WasiAdapterTrap::RandomBytesUnavailable { len })
+            );
+            assert!(!filled, "fill ran for an unservable length {len}");
         }
     }
 
-    type TestFileSystem = DebugFileSystem<TestRuntimeState, UnsupportedHostFileSystem>;
+    #[test]
+    fn a_random_length_above_the_setting_traps_without_filling() {
+        use crate::settings::Setting;
 
-    fn test_filesystem() -> TestFileSystem {
-        DebugFileSystem::new(TestRuntimeState)
+        let limit = crate::RandomBytesLimitSetting::DEFAULT;
+        let len = limit + 1;
+        let mut filled = false;
+        let error = super::random_bytes(len, limit, |_| filled = true)
+            .expect_err("a list one byte above the limit must trap");
+        assert_eq!(
+            error.downcast_ref::<super::WasiAdapterTrap>(),
+            Some(&super::WasiAdapterTrap::RandomBytesLimitExceeded { len, limit })
+        );
+        assert!(!filled, "fill ran for a length above the limit");
     }
 
-    fn test_bootfs() -> EmbeddedBootFs {
-        let directories = Box::leak(Box::new([EmbeddedBootDirectory::new("bin/empty", 43)]));
-        let files = Box::leak(Box::new([EmbeddedBootFile::new("bin/tool", b"tool", 42)]));
-        EmbeddedBootFs::new(directories, files)
-    }
-
-    fn readonly_root_descriptor() -> FsDescriptor {
-        FsDescriptor {
-            path: "/".into(),
-            kind: FsNodeKind::Directory,
-            flags: fs_types::DescriptorFlags::READ,
-            identity: Some(ObjectIdentity::new(AuthorityDomain::GUEST_BOOTFS, 1)),
-        }
+    #[test]
+    fn a_small_random_length_is_filled_once_to_exactly_that_length() {
+        let mut calls = 0_u32;
+        let bytes = super::random_bytes(37, 37, |buffer| {
+            calls += 1;
+            buffer.fill(0xa5);
+        })
+        .expect("a list at the limit is served");
+        assert_eq!(bytes, vec![0xa5_u8; 37]);
+        assert_eq!(calls, 1);
     }
 
     #[test]
@@ -427,13 +469,27 @@ mod tests {
 
         let (routed_stdout_tx, _routed_stdout_rx) = crate::byte_channel();
         let routed = ComponentOutputMode::RoutedChild {
-            stdin_rx,
+            stdin: crate::ComponentInputRoute::Child(stdin_rx),
             stdout: ComponentOutputRoute::Child(routed_stdout_tx),
             stderr: ComponentOutputRoute::Serial,
         };
         assert!(!stdin_is_terminal(&routed));
         assert!(!output_is_terminal(&routed, Stdout));
         assert!(output_is_terminal(&routed, Stderr));
+
+        let serial_stdin = ComponentOutputMode::RoutedChild {
+            stdin: crate::ComponentInputRoute::Serial,
+            stdout: ComponentOutputRoute::Discard,
+            stderr: ComponentOutputRoute::Discard,
+        };
+        assert!(stdin_is_terminal(&serial_stdin));
+
+        let closed_stdin = ComponentOutputMode::RoutedChild {
+            stdin: crate::ComponentInputRoute::Closed,
+            stdout: ComponentOutputRoute::Discard,
+            stderr: ComponentOutputRoute::Discard,
+        };
+        assert!(!stdin_is_terminal(&closed_stdin));
     }
 
     #[test]
@@ -535,192 +591,6 @@ mod tests {
                 "wasi:sockets/types.udp-socket.set-unicast-hop-limit",
             ],
             "Preview3",
-        );
-    }
-
-    #[test]
-    fn preview2_linked_interfaces_exist_in_wasmtime_wit() {
-        let wit_interfaces =
-            wit_interface_names(crate::wasmtime_adapter::wasi::preview2::PREVIEW2_WIT_PACKAGES);
-        for interface in crate::wasmtime_adapter::wasi::preview2::PREVIEW2_LINKED_INTERFACES {
-            assert!(
-                wit_interfaces.contains(interface),
-                "Preview2 adapter maps {interface}, but Wasmtime WIT does not declare it"
-            );
-        }
-    }
-
-    #[test]
-    fn preview2_linked_interfaces_cover_required_subsystems() {
-        assert_interface_set_eq(
-            crate::wasmtime_adapter::wasi::preview2::PREVIEW2_LINKED_INTERFACES,
-            &[
-                "wasi:cli/environment",
-                "wasi:cli/exit",
-                "wasi:cli/stdin",
-                "wasi:cli/stdout",
-                "wasi:cli/stderr",
-                "wasi:cli/terminal-input",
-                "wasi:cli/terminal-output",
-                "wasi:cli/terminal-stdin",
-                "wasi:cli/terminal-stdout",
-                "wasi:cli/terminal-stderr",
-                "wasi:clocks/monotonic-clock",
-                "wasi:clocks/system-clock",
-                "wasi:filesystem/preopens",
-                "wasi:filesystem/types",
-                "wasi:random/random",
-                "wasi:random/insecure",
-                "wasi:random/insecure-seed",
-                "wasi:io/error",
-                "wasi:io/poll",
-                "wasi:io/streams",
-                "wasi:sockets/network",
-                "wasi:sockets/instance-network",
-                "wasi:sockets/udp",
-                "wasi:sockets/udp-create-socket",
-                "wasi:sockets/tcp",
-                "wasi:sockets/tcp-create-socket",
-                "wasi:sockets/ip-name-lookup",
-            ],
-            "Preview2",
-        );
-    }
-
-    #[test]
-    fn preview2_linked_functions_cover_required_subsystems() {
-        assert_function_set_eq(
-            &wit_function_names(
-                crate::wasmtime_adapter::wasi::preview2::PREVIEW2_WIT_PACKAGES,
-                crate::wasmtime_adapter::wasi::preview2::PREVIEW2_LINKED_INTERFACES,
-            ),
-            &[
-                "wasi:cli/environment.get-arguments",
-                "wasi:cli/environment.get-environment",
-                "wasi:cli/environment.initial-cwd",
-                "wasi:cli/exit.exit",
-                "wasi:cli/exit.exit-with-code",
-                "wasi:cli/stderr.get-stderr",
-                "wasi:cli/stdin.get-stdin",
-                "wasi:cli/stdout.get-stdout",
-                "wasi:cli/terminal-stderr.get-terminal-stderr",
-                "wasi:cli/terminal-stdin.get-terminal-stdin",
-                "wasi:cli/terminal-stdout.get-terminal-stdout",
-                "wasi:clocks/monotonic-clock.now",
-                "wasi:clocks/monotonic-clock.resolution",
-                "wasi:clocks/monotonic-clock.subscribe-duration",
-                "wasi:clocks/monotonic-clock.subscribe-instant",
-                "wasi:clocks/system-clock.now",
-                "wasi:clocks/system-clock.resolution",
-                "wasi:filesystem/preopens.get-directories",
-                "wasi:filesystem/types.descriptor.advise",
-                "wasi:filesystem/types.descriptor.append-via-stream",
-                "wasi:filesystem/types.descriptor.create-directory-at",
-                "wasi:filesystem/types.descriptor.get-flags",
-                "wasi:filesystem/types.descriptor.get-type",
-                "wasi:filesystem/types.descriptor.is-same-object",
-                "wasi:filesystem/types.descriptor.link-at",
-                "wasi:filesystem/types.descriptor.metadata-hash",
-                "wasi:filesystem/types.descriptor.metadata-hash-at",
-                "wasi:filesystem/types.descriptor.open-at",
-                "wasi:filesystem/types.descriptor.read",
-                "wasi:filesystem/types.descriptor.read-directory",
-                "wasi:filesystem/types.descriptor.read-via-stream",
-                "wasi:filesystem/types.descriptor.readlink-at",
-                "wasi:filesystem/types.descriptor.remove-directory-at",
-                "wasi:filesystem/types.descriptor.rename-at",
-                "wasi:filesystem/types.descriptor.set-size",
-                "wasi:filesystem/types.descriptor.set-times",
-                "wasi:filesystem/types.descriptor.set-times-at",
-                "wasi:filesystem/types.descriptor.stat",
-                "wasi:filesystem/types.descriptor.stat-at",
-                "wasi:filesystem/types.descriptor.symlink-at",
-                "wasi:filesystem/types.descriptor.sync",
-                "wasi:filesystem/types.descriptor.sync-data",
-                "wasi:filesystem/types.descriptor.unlink-file-at",
-                "wasi:filesystem/types.descriptor.write",
-                "wasi:filesystem/types.descriptor.write-via-stream",
-                "wasi:filesystem/types.directory-entry-stream.read-directory-entry",
-                "wasi:filesystem/types.filesystem-error-code",
-                "wasi:io/error.error.to-debug-string",
-                "wasi:io/poll.poll",
-                "wasi:io/poll.pollable.block",
-                "wasi:io/poll.pollable.ready",
-                "wasi:io/streams.input-stream.blocking-read",
-                "wasi:io/streams.input-stream.blocking-skip",
-                "wasi:io/streams.input-stream.read",
-                "wasi:io/streams.input-stream.skip",
-                "wasi:io/streams.input-stream.subscribe",
-                "wasi:io/streams.output-stream.blocking-flush",
-                "wasi:io/streams.output-stream.blocking-splice",
-                "wasi:io/streams.output-stream.blocking-write-and-flush",
-                "wasi:io/streams.output-stream.blocking-write-zeroes-and-flush",
-                "wasi:io/streams.output-stream.check-write",
-                "wasi:io/streams.output-stream.flush",
-                "wasi:io/streams.output-stream.splice",
-                "wasi:io/streams.output-stream.subscribe",
-                "wasi:io/streams.output-stream.write",
-                "wasi:io/streams.output-stream.write-zeroes",
-                "wasi:random/insecure-seed.insecure-seed",
-                "wasi:random/insecure.get-insecure-random-bytes",
-                "wasi:random/insecure.get-insecure-random-u64",
-                "wasi:random/random.get-random-bytes",
-                "wasi:random/random.get-random-u64",
-                "wasi:sockets/instance-network.instance-network",
-                "wasi:sockets/ip-name-lookup.resolve-address-stream.resolve-next-address",
-                "wasi:sockets/ip-name-lookup.resolve-address-stream.subscribe",
-                "wasi:sockets/ip-name-lookup.resolve-addresses",
-                "wasi:sockets/network.network-error-code",
-                "wasi:sockets/tcp-create-socket.create-tcp-socket",
-                "wasi:sockets/tcp.tcp-socket.accept",
-                "wasi:sockets/tcp.tcp-socket.address-family",
-                "wasi:sockets/tcp.tcp-socket.finish-bind",
-                "wasi:sockets/tcp.tcp-socket.finish-connect",
-                "wasi:sockets/tcp.tcp-socket.finish-listen",
-                "wasi:sockets/tcp.tcp-socket.hop-limit",
-                "wasi:sockets/tcp.tcp-socket.is-listening",
-                "wasi:sockets/tcp.tcp-socket.keep-alive-count",
-                "wasi:sockets/tcp.tcp-socket.keep-alive-enabled",
-                "wasi:sockets/tcp.tcp-socket.keep-alive-idle-time",
-                "wasi:sockets/tcp.tcp-socket.keep-alive-interval",
-                "wasi:sockets/tcp.tcp-socket.local-address",
-                "wasi:sockets/tcp.tcp-socket.receive-buffer-size",
-                "wasi:sockets/tcp.tcp-socket.remote-address",
-                "wasi:sockets/tcp.tcp-socket.send-buffer-size",
-                "wasi:sockets/tcp.tcp-socket.set-hop-limit",
-                "wasi:sockets/tcp.tcp-socket.set-keep-alive-count",
-                "wasi:sockets/tcp.tcp-socket.set-keep-alive-enabled",
-                "wasi:sockets/tcp.tcp-socket.set-keep-alive-idle-time",
-                "wasi:sockets/tcp.tcp-socket.set-keep-alive-interval",
-                "wasi:sockets/tcp.tcp-socket.set-listen-backlog-size",
-                "wasi:sockets/tcp.tcp-socket.set-receive-buffer-size",
-                "wasi:sockets/tcp.tcp-socket.set-send-buffer-size",
-                "wasi:sockets/tcp.tcp-socket.shutdown",
-                "wasi:sockets/tcp.tcp-socket.start-bind",
-                "wasi:sockets/tcp.tcp-socket.start-connect",
-                "wasi:sockets/tcp.tcp-socket.start-listen",
-                "wasi:sockets/tcp.tcp-socket.subscribe",
-                "wasi:sockets/udp-create-socket.create-udp-socket",
-                "wasi:sockets/udp.incoming-datagram-stream.receive",
-                "wasi:sockets/udp.incoming-datagram-stream.subscribe",
-                "wasi:sockets/udp.outgoing-datagram-stream.check-send",
-                "wasi:sockets/udp.outgoing-datagram-stream.send",
-                "wasi:sockets/udp.outgoing-datagram-stream.subscribe",
-                "wasi:sockets/udp.udp-socket.address-family",
-                "wasi:sockets/udp.udp-socket.finish-bind",
-                "wasi:sockets/udp.udp-socket.local-address",
-                "wasi:sockets/udp.udp-socket.receive-buffer-size",
-                "wasi:sockets/udp.udp-socket.remote-address",
-                "wasi:sockets/udp.udp-socket.send-buffer-size",
-                "wasi:sockets/udp.udp-socket.set-receive-buffer-size",
-                "wasi:sockets/udp.udp-socket.set-send-buffer-size",
-                "wasi:sockets/udp.udp-socket.set-unicast-hop-limit",
-                "wasi:sockets/udp.udp-socket.start-bind",
-                "wasi:sockets/udp.udp-socket.stream",
-                "wasi:sockets/udp.udp-socket.subscribe",
-                "wasi:sockets/udp.udp-socket.unicast-hop-limit",
-            ],
-            "Preview2",
         );
     }
 
@@ -895,14 +765,9 @@ mod tests {
             "wasi:clocks" => match name {
                 "types" => "wasi:clocks/types",
                 "monotonic-clock" => "wasi:clocks/monotonic-clock",
-                "system-clock" | "wall-clock" => "wasi:clocks/system-clock",
+                "system-clock" => "wasi:clocks/system-clock",
+                "wall-clock" => "wasi:clocks/wall-clock",
                 "timezone" => "wasi:clocks/timezone",
-                _ => return None,
-            },
-            "wasi:io" => match name {
-                "error" => "wasi:io/error",
-                "poll" => "wasi:io/poll",
-                "streams" => "wasi:io/streams",
                 _ => return None,
             },
             "wasi:filesystem" => match name {
@@ -973,370 +838,6 @@ mod tests {
         opens - closes
     }
 
-    #[test]
-    fn create_directory_adds_node() {
-        let mut filesystem = test_filesystem();
-        let root = filesystem.root_descriptor();
-
-        filesystem
-            .create_directory_at(&root, "tmp", 7)
-            .expect("directory creation must succeed");
-
-        let node = filesystem
-            .get_node("/tmp")
-            .expect("directory node must exist after creation");
-        assert_eq!(node.kind, FsNodeKind::Directory);
-        assert_eq!(node.modified_nanos, 7);
-    }
-
-    #[test]
-    fn create_directory_rejects_existing_path() {
-        let mut filesystem = test_filesystem();
-        let root = filesystem.root_descriptor();
-
-        filesystem
-            .create_directory_at(&root, "tmp", 1)
-            .expect("initial directory creation must succeed");
-
-        let error = filesystem
-            .create_directory_at(&root, "tmp", 2)
-            .expect_err("creating the same directory twice must fail");
-        assert!(matches!(error, fs_types::ErrorCode::Exist));
-    }
-
-    #[test]
-    fn bootfs_seed_adds_readonly_programs() {
-        let mut filesystem = test_filesystem();
-        filesystem.seed_bootfs(test_bootfs());
-
-        let program = filesystem
-            .get_node("/bin/tool")
-            .expect("bootfs program must be present");
-        assert_eq!(program.kind, FsNodeKind::File);
-        assert!(program.readonly);
-        assert_eq!(program.modified_nanos, 42);
-
-        let directory = filesystem
-            .get_node("/bin")
-            .expect("bootfs program directory must be present");
-        assert_eq!(directory.kind, FsNodeKind::Directory);
-        assert!(directory.readonly);
-
-        let empty = filesystem
-            .get_node("/bin/empty")
-            .expect("bootfs empty directory must be present");
-        assert_eq!(empty.kind, FsNodeKind::Directory);
-        assert!(empty.readonly);
-        assert_eq!(empty.modified_nanos, 43);
-    }
-
-    #[test]
-    fn readonly_bootfs_file_rejects_writes() {
-        let mut filesystem = test_filesystem();
-        filesystem.seed_bootfs(test_bootfs());
-        let root = filesystem.root_descriptor();
-
-        let descriptor = filesystem
-            .open_at(
-                &root,
-                fs_types::PathFlags::empty(),
-                "bin/tool",
-                fs_types::OpenFlags::empty(),
-                fs_types::DescriptorFlags::WRITE,
-                0,
-            )
-            .expect("opening readonly bootfs file must succeed for lookup");
-
-        let error = filesystem
-            .write_at(&descriptor, 0, b"x", 1)
-            .expect_err("readonly bootfs file must reject writes");
-        assert!(matches!(error, fs_types::ErrorCode::ReadOnly));
-    }
-
-    /// A cwasm signed by a key the kernel does not trust: it parses as
-    /// an artifact, and only a signature check tells it apart.
-    fn foreign_signed_cwasm() -> &'static [u8] {
-        let signed = helios_artifact::sign_payload_with_secret_key_bytes(b"payload", &[7; 32])
-            .expect("signing a test payload must succeed");
-        Box::leak(signed.into_boxed_slice())
-    }
-
-    /// A filesystem whose bootfs carries `foreign_signed_cwasm` at
-    /// `/bin/prog`.
-    fn filesystem_with_bootfs_cwasm() -> TestFileSystem {
-        let mut filesystem = test_filesystem();
-        let files = Box::leak(Box::new([EmbeddedBootFile::new(
-            "bin/prog",
-            foreign_signed_cwasm(),
-            42,
-        )]));
-        filesystem.seed_bootfs(EmbeddedBootFs::new(&[], files));
-        filesystem
-    }
-
-    fn program_source(filesystem: &TestFileSystem, path: &str) -> ProgramSource {
-        ProgramSource::from_file(
-            filesystem
-                .read_program_file(path)
-                .expect("program file must be readable"),
-        )
-    }
-
-    #[test]
-    fn bootfs_cwasm_loads_without_signature_verification() {
-        let filesystem = filesystem_with_bootfs_cwasm();
-
-        let ProgramSource::BootfsArtifact(bytes) = program_source(&filesystem, "/bin/prog") else {
-            panic!("a bootfs cwasm must classify as a bootfs artifact");
-        };
-        // The signature would not verify, so accepting it proves the
-        // bootfs path pays no verification.
-        assert!(cwasm::verify_signed_artifact(UntrustedCwasm::new(bytes.as_slice())).is_err());
-        let trusted =
-            cwasm::trust_bootfs_artifact(&bytes).expect("a bootfs artifact loads unverified");
-        assert_eq!(trusted.payload(), b"payload");
-    }
-
-    #[test]
-    fn guest_written_cwasm_must_verify() {
-        let mut filesystem = filesystem_with_bootfs_cwasm();
-        let root = filesystem.root_descriptor();
-        filesystem
-            .create_directory_at(&root, "tmp", 1)
-            .expect("creating /tmp must succeed");
-
-        // The bytes of a bootfs artifact, copied by a guest through an
-        // ordinary WASI write: the copy has no bootfs provenance.
-        let copied = filesystem
-            .read_program_file("/bin/prog")
-            .expect("bootfs program must be readable")
-            .as_slice()
-            .to_vec();
-        let descriptor = filesystem
-            .open_at(
-                &root,
-                fs_types::PathFlags::empty(),
-                "tmp/copy",
-                fs_types::OpenFlags::CREATE,
-                fs_types::DescriptorFlags::READ | fs_types::DescriptorFlags::WRITE,
-                2,
-            )
-            .expect("creating a guest file must succeed");
-        filesystem
-            .write_at(&descriptor, 0, &copied, 3)
-            .expect("writing a guest file must succeed");
-        let ProgramSource::SignedArtifact(bytes) = program_source(&filesystem, "/tmp/copy") else {
-            panic!("a guest-written cwasm must classify as a signed artifact");
-        };
-        assert!(matches!(
-            cwasm::verify_signed_artifact(UntrustedCwasm::new(&bytes)),
-            Err(cwasm::ArtifactTrustError::Trailer(
-                helios_artifact::TrailerError::UntrustedSigner
-            ))
-        ));
-
-        // A kernel-signed artifact with one signature byte flipped, as
-        // `write_program_file` would store it, is refused too.
-        let mut tampered = cwasm::sign_trusted_artifact_payload(b"payload")
-            .expect("signing with the trusted root must succeed");
-        let last_signature_byte = tampered.len() - 13;
-        tampered[last_signature_byte] ^= 1;
-        filesystem
-            .write_program_file("/tmp/tampered", &tampered, 4)
-            .expect("writing a program file must succeed");
-        let ProgramSource::SignedArtifact(bytes) = program_source(&filesystem, "/tmp/tampered")
-        else {
-            panic!("a guest-written cwasm must classify as a signed artifact");
-        };
-        assert!(matches!(
-            cwasm::verify_signed_artifact(UntrustedCwasm::new(&bytes)),
-            Err(cwasm::ArtifactTrustError::Trailer(
-                helios_artifact::TrailerError::InvalidPayloadSignature
-            ))
-        ));
-
-        // What the in-kernel compiler writes is signed by the trusted
-        // root, and that is what lets a guest exec it from anywhere.
-        let signed = cwasm::sign_trusted_artifact_payload(b"payload")
-            .expect("signing with the trusted root must succeed");
-        filesystem
-            .write_program_file("/tmp/compiled", &signed, 5)
-            .expect("writing a program file must succeed");
-        let ProgramSource::SignedArtifact(bytes) = program_source(&filesystem, "/tmp/compiled")
-        else {
-            panic!("a guest-written cwasm must classify as a signed artifact");
-        };
-        let trusted = cwasm::verify_signed_artifact(UntrustedCwasm::new(&bytes))
-            .expect("a kernel-signed artifact must verify");
-        assert_eq!(trusted.payload(), b"payload");
-    }
-
-    #[test]
-    fn writing_a_bootfs_node_drops_its_provenance() {
-        let mut filesystem = filesystem_with_bootfs_cwasm();
-        let root = filesystem.root_descriptor();
-        // Bootfs nodes are read-only, so no guest reaches this state;
-        // lifting the flag here shows provenance does not rest on it:
-        // every write path stores written bytes, whatever the node held.
-        let bootfs_bytes = |filesystem: &TestFileSystem| {
-            matches!(
-                filesystem.read_program_file("/bin/prog"),
-                Ok(FileContents::Bootfs(_))
-            )
-        };
-        let make_writable = |filesystem: &TestFileSystem| {
-            let mut state = filesystem.snapshot.inner.lock();
-            let node = state.node_mut("/bin/prog").expect("bootfs node must exist");
-            node.readonly = false;
-        };
-        make_writable(&filesystem);
-        assert!(bootfs_bytes(&filesystem));
-        let descriptor = filesystem
-            .open_at(
-                &root,
-                fs_types::PathFlags::empty(),
-                "bin/prog",
-                fs_types::OpenFlags::empty(),
-                fs_types::DescriptorFlags::READ | fs_types::DescriptorFlags::WRITE,
-                1,
-            )
-            .expect("opening the node for writing must succeed");
-        filesystem
-            .write_at(&descriptor, 0, b"p", 2)
-            .expect("writing the node must succeed");
-        assert!(!bootfs_bytes(&filesystem));
-        assert!(matches!(
-            program_source(&filesystem, "/bin/prog"),
-            ProgramSource::SignedArtifact(_)
-        ));
-
-        let mut replaced = filesystem_with_bootfs_cwasm();
-        make_writable(&replaced);
-        replaced
-            .write_program_file("/bin/prog", foreign_signed_cwasm(), 2)
-            .expect("replacing the node must succeed");
-        assert!(!bootfs_bytes(&replaced));
-
-        let mut resized = filesystem_with_bootfs_cwasm();
-        make_writable(&resized);
-        let root = resized.root_descriptor();
-        let descriptor = resized
-            .open_at(
-                &root,
-                fs_types::PathFlags::empty(),
-                "bin/prog",
-                fs_types::OpenFlags::empty(),
-                fs_types::DescriptorFlags::READ | fs_types::DescriptorFlags::WRITE,
-                1,
-            )
-            .expect("opening the node for writing must succeed");
-        let length = resized
-            .read_program_file("/bin/prog")
-            .expect("bootfs program must be readable")
-            .as_slice()
-            .len() as u64;
-        resized
-            .set_size(&descriptor, length, 2)
-            .expect("resizing the node must succeed");
-        assert!(!bootfs_bytes(&resized));
-    }
-
-    #[test]
-    fn open_at_rejects_descriptor_right_widening() {
-        let mut filesystem = test_filesystem();
-        filesystem.seed_bootfs(test_bootfs());
-        let root = readonly_root_descriptor();
-
-        let error = match filesystem.open_at(
-            &root,
-            fs_types::PathFlags::empty(),
-            "bin/tool",
-            fs_types::OpenFlags::empty(),
-            fs_types::DescriptorFlags::READ | fs_types::DescriptorFlags::WRITE,
-            0,
-        ) {
-            Ok(_) => panic!("open_at must not grant write through a read-only base descriptor"),
-            Err(error) => error,
-        };
-        assert!(matches!(error, fs_types::ErrorCode::ReadOnly));
-    }
-
-    #[test]
-    fn opening_existing_directory_without_directory_flag_fails() {
-        let mut filesystem = test_filesystem();
-        let root = filesystem.root_descriptor();
-
-        filesystem
-            .create_directory_at(&root, "tmp", 1)
-            .expect("directory creation must succeed");
-
-        let error = match filesystem.open_at(
-            &root,
-            fs_types::PathFlags::empty(),
-            "tmp",
-            fs_types::OpenFlags::CREATE,
-            fs_types::DescriptorFlags::WRITE,
-            2,
-        ) {
-            Ok(_) => panic!("opening an existing directory as a file must fail"),
-            Err(error) => error,
-        };
-        assert!(matches!(error, fs_types::ErrorCode::IsDirectory));
-    }
-
-    fn host_metadata(identity: ObjectIdentity, qid_type: u8) -> crate::HostMetadata {
-        crate::HostMetadata {
-            identity,
-            qid_path: identity.local(),
-            qid_type,
-            mode: 0o100_644,
-            size: 17,
-            link_count: 2,
-            access_nanos: 3_000_000_004,
-            modified_nanos: 5_000_000_006,
-            status_nanos: 7_000_000_008,
-        }
-    }
-
-    /// Host-share stat must carry the host's real timestamps and link count.
-    ///
-    /// They used to be reported as absent and `1`, which makes `make`, `rsync`,
-    /// and every other mtime-driven tool treat a shared file as ageless.
-    #[test]
-    fn host_stat_reports_host_timestamps_and_link_count() {
-        let identity = ObjectIdentity::new(AuthorityDomain::HOST_SHARE_9P, 4242);
-
-        let stat = super::descriptor_stat_from_host_metadata(&host_metadata(identity, 0));
-
-        assert!(matches!(stat.type_, fs_types::DescriptorType::RegularFile));
-        assert_eq!(stat.link_count, 2);
-        assert_eq!(stat.size, 17);
-        let access = stat
-            .data_access_timestamp
-            .expect("host stat must report an access timestamp");
-        let modified = stat
-            .data_modification_timestamp
-            .expect("host stat must report a modification timestamp");
-        let status = stat
-            .status_change_timestamp
-            .expect("host stat must report a status timestamp");
-        assert_eq!((access.seconds, access.nanoseconds), (3, 4));
-        assert_eq!((modified.seconds, modified.nanoseconds), (5, 6));
-        assert_eq!((status.seconds, status.nanoseconds), (7, 8));
-    }
-
-    #[test]
-    fn host_directory_metadata_maps_to_a_directory_descriptor_type() {
-        let identity = ObjectIdentity::new(AuthorityDomain::HOST_SHARE_9P, 9);
-
-        let stat = super::descriptor_stat_from_host_metadata(&host_metadata(
-            identity,
-            super::P9_QID_TYPE_DIRECTORY,
-        ));
-
-        assert!(matches!(stat.type_, fs_types::DescriptorType::Directory));
-    }
-
     /// `st_dev`/`st_ino` are derived from object identity, so neither half may
     /// be zero for a host-share file: programs de-duplicate by that pair.
     #[test]
@@ -1351,514 +852,6 @@ mod tests {
             AuthorityDomain::GUEST_BOOTFS.raw(),
             "the host share must not share a device id with bootfs"
         );
-    }
-
-    /// Embedded nodes need the same guarantee: a distinct, nonzero inode per
-    /// object within one device.
-    #[test]
-    fn embedded_nodes_report_nonzero_distinct_inodes() {
-        let mut filesystem = test_filesystem();
-        filesystem.seed_bootfs(test_bootfs());
-
-        let root = filesystem
-            .identity_at_path("/")
-            .expect("root identity must resolve");
-        let program = filesystem
-            .identity_at_path("/bin/tool")
-            .expect("bootfs program identity must resolve");
-
-        assert_eq!(root.domain(), AuthorityDomain::GUEST_BOOTFS);
-        assert_eq!(program.domain(), root.domain());
-        assert_ne!(root.local(), 0);
-        assert_ne!(program.local(), 0);
-        assert_ne!(root.local(), program.local());
-    }
-
-    #[test]
-    fn descriptors_carry_stable_object_identity() {
-        let mut filesystem = test_filesystem();
-        filesystem.seed_bootfs(test_bootfs());
-        let root = filesystem.root_descriptor();
-
-        let first = filesystem
-            .open_at(
-                &root,
-                fs_types::PathFlags::empty(),
-                "bin/tool",
-                fs_types::OpenFlags::empty(),
-                fs_types::DescriptorFlags::READ,
-                0,
-            )
-            .expect("first open must succeed");
-        let second = filesystem
-            .open_at(
-                &root,
-                fs_types::PathFlags::empty(),
-                "bin/tool",
-                fs_types::OpenFlags::empty(),
-                fs_types::DescriptorFlags::READ,
-                0,
-            )
-            .expect("second open must succeed");
-
-        assert_eq!(first.identity, second.identity);
-    }
-
-    #[test]
-    fn rename_preserves_object_identity_local_part() {
-        let mut filesystem = test_filesystem();
-        let root = filesystem.root_descriptor();
-        let descriptor = filesystem
-            .open_at(
-                &root,
-                fs_types::PathFlags::empty(),
-                "tmp",
-                fs_types::OpenFlags::CREATE,
-                fs_types::DescriptorFlags::WRITE,
-                1,
-            )
-            .expect("file creation must succeed");
-        filesystem
-            .write_at(&descriptor, 0, b"data", 1)
-            .expect("file write must succeed");
-        let before = filesystem
-            .metadata_hash("/tmp")
-            .expect("metadata hash before rename must succeed");
-
-        filesystem
-            .rename_at(&root, "tmp", &root, "renamed", 2)
-            .expect("rename must succeed");
-        let after = filesystem
-            .metadata_hash("/renamed")
-            .expect("metadata hash after rename must succeed");
-
-        assert_eq!(before.lower, after.lower);
-    }
-
-    #[test]
-    fn rename_rejects_cross_authority_domain() {
-        let mut filesystem = test_filesystem();
-        let root = filesystem.root_descriptor();
-        let other_domain = FsDescriptor {
-            path: "/".into(),
-            kind: FsNodeKind::Directory,
-            flags: fs_types::DescriptorFlags::READ
-                | fs_types::DescriptorFlags::WRITE
-                | fs_types::DescriptorFlags::MUTATE_DIRECTORY,
-            identity: Some(ObjectIdentity::new(AuthorityDomain::HOST_SHARE_9P, 1)),
-        };
-        let descriptor = filesystem
-            .open_at(
-                &root,
-                fs_types::PathFlags::empty(),
-                "tmp",
-                fs_types::OpenFlags::CREATE,
-                fs_types::DescriptorFlags::WRITE,
-                1,
-            )
-            .expect("file creation must succeed");
-        filesystem
-            .write_at(&descriptor, 0, b"data", 1)
-            .expect("file write must succeed");
-
-        let error = filesystem
-            .rename_at(&root, "tmp", &other_domain, "tmp", 2)
-            .expect_err("rename across authority domains must fail");
-
-        assert!(matches!(error, fs_types::ErrorCode::NotPermitted));
-    }
-
-    #[test]
-    fn rename_rejects_unresolvable_authority_domain() {
-        let mut filesystem = test_filesystem();
-        let root = filesystem.root_descriptor();
-        let stale = FsDescriptor {
-            path: "/stale".into(),
-            kind: FsNodeKind::Directory,
-            flags: fs_types::DescriptorFlags::READ
-                | fs_types::DescriptorFlags::WRITE
-                | fs_types::DescriptorFlags::MUTATE_DIRECTORY,
-            identity: None,
-        };
-        let descriptor = filesystem
-            .open_at(
-                &root,
-                fs_types::PathFlags::empty(),
-                "tmp",
-                fs_types::OpenFlags::CREATE,
-                fs_types::DescriptorFlags::WRITE,
-                1,
-            )
-            .expect("file creation must succeed");
-        filesystem
-            .write_at(&descriptor, 0, b"data", 1)
-            .expect("file write must succeed");
-
-        let error = filesystem
-            .rename_at(&root, "tmp", &stale, "tmp", 2)
-            .expect_err("rename through an unresolvable domain must fail");
-
-        assert!(matches!(error, fs_types::ErrorCode::NoEntry));
-    }
-
-    #[test]
-    fn hardlink_preserves_identity_and_shared_contents() {
-        let mut filesystem = test_filesystem();
-        let root = filesystem.root_descriptor();
-        let original = filesystem
-            .open_at(
-                &root,
-                fs_types::PathFlags::empty(),
-                "tmp",
-                fs_types::OpenFlags::CREATE,
-                fs_types::DescriptorFlags::READ | fs_types::DescriptorFlags::WRITE,
-                1,
-            )
-            .expect("file creation must succeed");
-        filesystem
-            .write_at(&original, 0, b"data", 1)
-            .expect("write must succeed");
-        filesystem
-            .link_at(&root, "tmp", &root, "alias", 2)
-            .expect("hardlink must succeed");
-        let alias = filesystem
-            .open_at(
-                &root,
-                fs_types::PathFlags::empty(),
-                "alias",
-                fs_types::OpenFlags::empty(),
-                fs_types::DescriptorFlags::READ,
-                2,
-            )
-            .expect("alias open must succeed");
-
-        assert_eq!(original.identity, alias.identity);
-        assert_eq!(
-            filesystem
-                .stat("/tmp")
-                .expect("stat must succeed")
-                .link_count,
-            2
-        );
-
-        filesystem
-            .write_at(&original, 0, b"bolt", 3)
-            .expect("linked write must succeed");
-        assert_eq!(
-            filesystem
-                .read_file_chunk(&alias, 0, 4)
-                .expect("alias read must succeed")
-                .as_ref(),
-            b"bolt"
-        );
-    }
-
-    #[test]
-    fn hardlink_resolves_preopen_identity_without_widening_rights() {
-        let mut filesystem = test_filesystem();
-        let mut root = filesystem.root_descriptor();
-        root.identity = None;
-        let original = filesystem
-            .open_at(
-                &root,
-                fs_types::PathFlags::empty(),
-                "tmp",
-                fs_types::OpenFlags::CREATE,
-                fs_types::DescriptorFlags::READ | fs_types::DescriptorFlags::WRITE,
-                1,
-            )
-            .expect("file creation must succeed");
-        filesystem
-            .write_at(&original, 0, b"data", 1)
-            .expect("write must succeed");
-
-        filesystem
-            .link_at(&root, "tmp", &root, "alias", 2)
-            .expect("preopen-like root descriptor must resolve to its stable identity");
-        let alias = filesystem
-            .open_at(
-                &root,
-                fs_types::PathFlags::empty(),
-                "alias",
-                fs_types::OpenFlags::empty(),
-                fs_types::DescriptorFlags::READ,
-                2,
-            )
-            .expect("alias open must succeed");
-
-        assert_eq!(original.identity, alias.identity);
-        assert!(!alias.flags.contains(fs_types::DescriptorFlags::WRITE));
-    }
-
-    #[test]
-    fn set_size_resizes_all_links_without_widening_descriptor_rights() {
-        let mut filesystem = test_filesystem();
-        let root = filesystem.root_descriptor();
-        let original = filesystem
-            .open_at(
-                &root,
-                fs_types::PathFlags::empty(),
-                "tmp",
-                fs_types::OpenFlags::CREATE,
-                fs_types::DescriptorFlags::READ | fs_types::DescriptorFlags::WRITE,
-                1,
-            )
-            .expect("file creation must succeed");
-        filesystem
-            .write_at(&original, 0, b"data", 2)
-            .expect("write must succeed");
-        filesystem
-            .link_at(&root, "tmp", &root, "alias", 3)
-            .expect("hardlink must succeed");
-        filesystem
-            .set_size(&original, 6, 4)
-            .expect("set-size must grow the file");
-
-        let alias = filesystem
-            .open_at(
-                &root,
-                fs_types::PathFlags::empty(),
-                "alias",
-                fs_types::OpenFlags::empty(),
-                fs_types::DescriptorFlags::READ,
-                4,
-            )
-            .expect("alias open must succeed");
-        assert_eq!(
-            filesystem
-                .read_file_chunk(&alias, 0, 6)
-                .expect("alias read must succeed")
-                .as_ref(),
-            b"data\0\0"
-        );
-        assert_eq!(filesystem.stat("/tmp").expect("stat must succeed").size, 6);
-
-        let read_only = FsDescriptor {
-            path: "/tmp".into(),
-            kind: FsNodeKind::File,
-            flags: fs_types::DescriptorFlags::READ,
-            identity: original.identity,
-        };
-        let error = filesystem
-            .set_size(&read_only, 1, 5)
-            .expect_err("set-size through a read-only descriptor must fail");
-        assert!(matches!(error, fs_types::ErrorCode::ReadOnly));
-    }
-
-    #[test]
-    fn set_times_updates_stat_and_metadata_hash() {
-        let mut filesystem = test_filesystem();
-        let root = filesystem.root_descriptor();
-        let descriptor = filesystem
-            .open_at(
-                &root,
-                fs_types::PathFlags::empty(),
-                "tmp",
-                fs_types::OpenFlags::CREATE,
-                fs_types::DescriptorFlags::READ | fs_types::DescriptorFlags::WRITE,
-                1,
-            )
-            .expect("file creation must succeed");
-        let before = filesystem
-            .metadata_hash("/tmp")
-            .expect("metadata hash before set-times must succeed");
-
-        filesystem
-            .set_times(&descriptor, Some(11), Some(17), 19)
-            .expect("set-times must succeed");
-        let stat = filesystem.stat("/tmp").expect("stat must succeed");
-        assert_eq!(
-            stat.data_access_timestamp
-                .expect("access timestamp must exist")
-                .nanoseconds,
-            11
-        );
-        assert_eq!(
-            stat.data_modification_timestamp
-                .expect("modified timestamp must exist")
-                .nanoseconds,
-            17
-        );
-        assert_eq!(
-            stat.status_change_timestamp
-                .expect("status timestamp must exist")
-                .nanoseconds,
-            19
-        );
-        let after = filesystem
-            .metadata_hash("/tmp")
-            .expect("metadata hash after set-times must succeed");
-        assert_ne!(before.upper, after.upper);
-    }
-
-    #[test]
-    fn hardlink_rejects_directory_and_cross_domain() {
-        let mut filesystem = test_filesystem();
-        let root = filesystem.root_descriptor();
-        filesystem
-            .create_directory_at(&root, "dir", 1)
-            .expect("directory creation must succeed");
-        filesystem
-            .open_at(
-                &root,
-                fs_types::PathFlags::empty(),
-                "tmp",
-                fs_types::OpenFlags::CREATE,
-                fs_types::DescriptorFlags::READ,
-                1,
-            )
-            .expect("file creation must succeed");
-        let other_domain = FsDescriptor {
-            path: "/".into(),
-            kind: FsNodeKind::Directory,
-            flags: fs_types::DescriptorFlags::READ
-                | fs_types::DescriptorFlags::WRITE
-                | fs_types::DescriptorFlags::MUTATE_DIRECTORY,
-            identity: Some(ObjectIdentity::new(AuthorityDomain::HOST_SHARE_9P, 1)),
-        };
-
-        let directory_error = filesystem
-            .link_at(&root, "dir", &root, "dir-link", 1)
-            .expect_err("hardlinking directories must fail");
-        assert!(matches!(directory_error, fs_types::ErrorCode::NotPermitted));
-
-        let file_error = filesystem
-            .link_at(&root, "tmp", &other_domain, "tool", 1)
-            .expect_err("hardlink across authority domains must fail");
-        assert!(matches!(file_error, fs_types::ErrorCode::NotPermitted));
-    }
-
-    #[test]
-    fn hardlink_rejects_unresolvable_authority_domain() {
-        let mut filesystem = test_filesystem();
-        let root = filesystem.root_descriptor();
-        let stale = FsDescriptor {
-            path: "/stale".into(),
-            kind: FsNodeKind::Directory,
-            flags: fs_types::DescriptorFlags::READ
-                | fs_types::DescriptorFlags::WRITE
-                | fs_types::DescriptorFlags::MUTATE_DIRECTORY,
-            identity: None,
-        };
-        filesystem
-            .open_at(
-                &root,
-                fs_types::PathFlags::empty(),
-                "tmp",
-                fs_types::OpenFlags::CREATE,
-                fs_types::DescriptorFlags::READ,
-                1,
-            )
-            .expect("file creation must succeed");
-
-        let error = filesystem
-            .link_at(&root, "tmp", &stale, "alias", 1)
-            .expect_err("hardlink through an unresolvable domain must fail");
-
-        assert!(matches!(error, fs_types::ErrorCode::NoEntry));
-    }
-
-    #[test]
-    fn symlink_payload_is_read_without_normalization() {
-        let mut filesystem = test_filesystem();
-        let root = filesystem.root_descriptor();
-        filesystem
-            .symlink_at(&root, "tool-link", "bin/tool", 1)
-            .expect("symlink creation must succeed");
-
-        assert_eq!(
-            filesystem
-                .readlink_at(&root, "tool-link")
-                .expect("readlink must succeed"),
-            "bin/tool"
-        );
-        match filesystem
-            .stat("/tool-link")
-            .expect("symlink stat must succeed")
-            .type_
-        {
-            fs_types::DescriptorType::SymbolicLink => {}
-            _ => panic!("symlink stat must report symbolic-link type"),
-        }
-    }
-
-    #[test]
-    fn readlink_payload_validation_rejects_host_absolute_and_parent_escape() {
-        assert!(matches!(
-            super::resolve_symlink_payload("/host/link", "/Users/lexoliu/private"),
-            Err(fs_types::ErrorCode::NotPermitted)
-        ));
-        assert!(matches!(
-            super::resolve_symlink_payload("/host/link", "share/../../private"),
-            Err(fs_types::ErrorCode::NotPermitted)
-        ));
-        assert_eq!(
-            super::resolve_symlink_payload("/host/link", "share/target")
-                .expect("confined relative payload should resolve"),
-            "/host/share/target"
-        );
-    }
-
-    #[test]
-    fn symlink_rejects_rooted_and_parent_escape_payloads() {
-        let mut filesystem = test_filesystem();
-        let root = filesystem.root_descriptor();
-
-        let absolute = filesystem
-            .symlink_at(&root, "absolute", "/bin/tool", 1)
-            .expect_err("absolute symlink payload must be rejected");
-        assert!(matches!(absolute, fs_types::ErrorCode::NotPermitted));
-
-        let parent = filesystem
-            .symlink_at(&root, "escape", "../bin/tool", 1)
-            .expect_err("parent escape symlink payload must be rejected");
-        assert!(matches!(parent, fs_types::ErrorCode::NotPermitted));
-    }
-
-    #[test]
-    fn symlink_follow_is_confined_and_loop_limited() {
-        let mut filesystem = test_filesystem();
-        filesystem.seed_bootfs(test_bootfs());
-        let root = filesystem.root_descriptor();
-        filesystem
-            .symlink_at(&root, "tool-link", "bin/tool", 1)
-            .expect("symlink creation must succeed");
-        let opened = filesystem
-            .open_at(
-                &root,
-                fs_types::PathFlags::SYMLINK_FOLLOW,
-                "tool-link",
-                fs_types::OpenFlags::empty(),
-                fs_types::DescriptorFlags::READ,
-                1,
-            )
-            .expect("symlink follow must open target");
-        assert_eq!(
-            filesystem
-                .read_file_chunk(&opened, 0, 4)
-                .expect("target read must succeed")
-                .as_ref(),
-            b"tool"
-        );
-
-        filesystem
-            .symlink_at(&root, "loop-a", "loop-b", 1)
-            .expect("loop symlink a must be created");
-        filesystem
-            .symlink_at(&root, "loop-b", "loop-a", 1)
-            .expect("loop symlink b must be created");
-        let error = match filesystem.open_at(
-            &root,
-            fs_types::PathFlags::SYMLINK_FOLLOW,
-            "loop-a",
-            fs_types::OpenFlags::empty(),
-            fs_types::DescriptorFlags::READ,
-            1,
-        ) {
-            Ok(_) => panic!("symlink loop must be rejected"),
-            Err(error) => error,
-        };
-        assert!(matches!(error, fs_types::ErrorCode::Loop));
     }
 
     #[test]
@@ -1988,21 +981,6 @@ mod tests {
     }
 
     #[test]
-    fn p2_resolve_stream_yields_both_address_families_in_resolver_order() {
-        let mut stream = P2ResolveAddressStream::pending();
-        let v4 = crate::NetworkIpAddress::Ipv4(crate::Ipv4Address::new([93, 184, 215, 14]));
-        let v6 = crate::NetworkIpAddress::Ipv6(helios_netstack::Ipv6Address::new([
-            0x26, 0x06, 0x28, 0x00, 0x02, 0x1f, 0xcb, 0x07, 0x68, 0x20, 0x80, 0xda, 0x00, 0xaf,
-            0x6b, 0x08,
-        ]));
-        stream.complete(Ok(vec![v4, v6]));
-
-        assert_eq!(stream.next_address().unwrap(), Some(v4));
-        assert_eq!(stream.next_address().unwrap(), Some(v6));
-        assert_eq!(stream.next_address().unwrap(), None);
-    }
-
-    #[test]
     fn p3_ip_address_formatting_preserves_the_address_family() {
         use crate::wasmtime_adapter::wasi::net::format_p3_ip_address;
 
@@ -2024,33 +1002,22 @@ mod tests {
     }
 
     #[test]
-    fn p2_resolve_stream_yields_addresses_after_background_completion() {
-        let mut stream = P2ResolveAddressStream::pending();
-        assert!(!stream.is_ready());
-        assert!(matches!(
-            stream
-                .next_address()
-                .expect_err("pending stream has no address"),
-            crate::DnsError {
-                kind: crate::DnsErrorKind::Unavailable,
-                ..
-            }
-        ));
-
-        let address = crate::NetworkIpAddress::Ipv4(crate::Ipv4Address::new([192, 0, 2, 1]));
-        stream.complete(Ok(vec![address]));
-        assert!(stream.is_ready());
-        assert_eq!(stream.next_address().unwrap(), Some(address));
-        assert_eq!(stream.next_address().unwrap(), None);
-    }
-
-    #[test]
     fn udp_socket_send_uses_typed_address_path() {
         let service = TestNetworkService::new();
         let retirement = TestSocketRetirement::new(service.clone());
-        let socket = UdpSocket::new(retirement.sender(), WasiUdpSocketFamily::Ipv4);
+        let mut socket = UdpSocket::new(retirement.sender(), WasiUdpSocketFamily::Ipv4);
 
-        block_on(socket.send_datagram(&service, b"hello", Some(udp4([192, 0, 2, 4], 53)), 0))
+        let UdpSend { target, binding } = socket
+            .start_send(5, Some(udp4([192, 0, 2, 4], 53)))
+            .expect("an unbound socket admits a send to a valid target");
+        let UdpSendBinding::Unbound(bind) = binding else {
+            panic!("an unbound socket binds implicitly on its first send");
+        };
+        let (guard, outcome) = block_on(bind.run(&service));
+        let binding = socket
+            .finish_implicit_bind(guard, outcome)
+            .expect("the test service binds");
+        block_on(send_on(&service, &binding, target, b"hello", 0))
             .expect("UDP send should use typed backend address");
     }
 
@@ -2062,7 +1029,7 @@ mod tests {
     /// program that exited with its socket still open. In #184 that
     /// left connections in their shards — eleven of them on one shard,
     /// each still advertising a receive window — after the programs
-    /// that opened them had gone. Ownership lives on the socket state
+    /// that opened them had gone. Ownership lives on the connection
     /// instead, so whatever ends the resource's life ends the stream's.
     ///
     /// The socket resource holds no service (#219), so its drop queues
@@ -2073,7 +1040,7 @@ mod tests {
     fn a_wasi_tcp_socket_retires_its_stream_when_its_resource_is_dropped() {
         let (service, closed) = crate::test_support::recording_network_service();
         let retirement = TestSocketRetirement::new(service.clone());
-        let socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
+        let mut socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
         block_on(socket.connect(&service, tcp4([127, 0, 0, 1], 80)))
             .expect("the test service always connects");
 
@@ -2113,25 +1080,27 @@ mod tests {
         assert_eq!(closed.count(), 0);
     }
 
-    /// A socket handed to a stream producer outlives the resource
-    /// table, and the stream is retired only once the last holder is
-    /// gone. Retiring on the first drop would close a connection the
-    /// read side is still using, and the slab slot it frees is handed
+    /// A connection handed to a stream outlives the socket resource,
+    /// and the stream is retired only once the last holder is gone.
+    /// Retiring on the socket's drop would close a connection the read
+    /// side is still using, and the slab slot it frees is handed
     /// straight to the next connection.
     #[test]
     fn a_wasi_tcp_socket_retires_its_stream_only_once_every_holder_is_gone() {
         let (service, closed) = crate::test_support::recording_network_service();
         let retirement = TestSocketRetirement::new(service.clone());
-        let socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
+        let mut socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
         block_on(socket.connect(&service, tcp4([127, 0, 0, 1], 80)))
             .expect("the test service always connects");
-        let borrowed = socket.clone();
+        let borrowed = socket
+            .connection()
+            .expect("a connected socket has a connection");
 
         drop(socket);
         assert_eq!(
             retirement.drain(),
             0,
-            "a stream still held by another clone must stay open"
+            "a stream another holder still uses must stay open"
         );
         drop(borrowed);
         assert_eq!(retirement.drain(), 1, "the last holder retires the stream");
@@ -2141,8 +1110,8 @@ mod tests {
     /// The retirement reaches the wire: the last holder of a
     /// `wasi:sockets` socket puts its FIN on it.
     ///
-    /// #184 moved the stream's ownership onto `TcpSocketState`, and the
-    /// tests above prove the drop retires it. What retirement meant
+    /// #184 moved the stream's ownership onto the socket, and the tests
+    /// above prove the drop retires it. What retirement meant
     /// inside the stack was dropping the socket, clearing its timers
     /// and freeing its slot with nothing sent, so a component that
     /// exited holding a connection was invisible to its peer, which
@@ -2154,8 +1123,11 @@ mod tests {
 
         let fixture = EstablishedTcpFixture::new();
         let retirement = crate::SocketRetirementQueue::new();
-        let socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
-        socket.inner.lock().stream = Some(crate::NetworkHandle::into_raw(fixture.stream()));
+        let mut socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
+        socket.connection = Some(connection(
+            retirement.sender(),
+            crate::NetworkHandle::into_raw(fixture.stream()),
+        ));
 
         assert!(
             fixture.drive().is_empty(),
@@ -2184,379 +1156,10 @@ mod tests {
         );
     }
 
-    /// The reply a connected socket would read back, as the peer's
-    /// segment header. `acked_len` is how many bytes this side sent —
-    /// the acknowledgement may not outrun it.
-    fn peer_data_segment(acked_len: u32) -> helios_netstack::TcpHeader {
-        use crate::network::EstablishedTcpFixture;
-        use helios_netstack::TcpFlags;
-        helios_netstack::TcpHeader {
-            source_port: EstablishedTcpFixture::PEER_PORT,
-            destination_port: EstablishedTcpFixture::LOCAL_PORT,
-            // The handshake consumed one sequence number on each side;
-            // the peer's next payload rides on `PEER_SEQUENCE + 1`, and
-            // its acknowledgement covers this side's SYN plus what the
-            // test sent.
-            sequence: EstablishedTcpFixture::PEER_SEQUENCE + 1,
-            acknowledgement: EstablishedTcpFixture::LOCAL_SEQUENCE + 1 + acked_len,
-            flags: TcpFlags::ACK.union(TcpFlags::PSH),
-            window_size: u16::MAX,
-        }
-    }
-
-    /// The `wasi:io` streams on a connected TCP socket run the whole
-    /// exchange on the task that polls them (#354).
-    ///
-    /// Both halves prove it the same way: nothing between the stream and
-    /// the socket can run a task — the types hold no spawner — so the
-    /// write's segment reaching the device's transmit ring and the read
-    /// answering from the receive queue happen inside this test's own
-    /// `block_on`. The bridge they replaced needed two detached tasks for
-    /// the same round trip.
-    #[test]
-    fn p2_tcp_socket_streams_run_the_exchange_on_the_calling_task() {
-        use crate::network::EstablishedTcpFixture;
-        use wasmtime_wasi_io::poll::Pollable;
-        use wasmtime_wasi_io::streams::{InputStream, OutputStream};
-
-        let device = crate::test_support::RecordingNetworkInterface::accepting_transmissions(1);
-        let fixture = EstablishedTcpFixture::with_interface(device.clone());
-        let retirement = crate::SocketRetirementQueue::new();
-        let socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
-        socket.inner.lock().stream = Some(crate::NetworkHandle::into_raw(fixture.stream()));
-        let service = fixture.service();
-        let mut input = super::net::TcpSocketInputStream::new(socket.clone(), service.clone());
-        let mut output = super::net::TcpSocketOutputStream::new(socket, service);
-
-        // `write` is queue, segment, submit and doorbell on this poll —
-        // the frame on the device's ring is the proof.
-        block_on(output.ready());
-        assert!(
-            output
-                .check_write()
-                .expect("a fresh connection has send room")
-                > 0,
-            "the permit must cover at least one byte"
-        );
-        output
-            .write(Bytes::from_static(b"ping"))
-            .expect("the write queues onto the send path");
-        let wire = device.transmitted_frames();
-        assert!(
-            wire.iter()
-                .any(|frame| frame.windows(4).any(|window| window == b"ping")),
-            "the write's payload reached the wire inside the write call"
-        );
-
-        // `read` drains the socket's queue synchronously: the reply the
-        // stack already accepted comes back from the same call.
-        fixture.deliver(peer_data_segment(4), b"pong");
-        let bytes = input.read(4).expect("the queued reply reads back");
-        assert_eq!(&bytes[..], b"pong");
-    }
-
-    /// A segment landing between `ready`'s queue probe and its park
-    /// still wakes the reader — the arm-before-test rule.
-    ///
-    /// The first `poll` finds an empty queue and parks on the shard's
-    /// wait with the signal already armed; `deliver_rx` then puts the
-    /// reply on the device's ring and raises the completion event — the
-    /// arrive-between-test-and-park window, reproduced exactly. The next
-    /// poll must resolve: sleeping through it is the defect §4 exists to
-    /// prevent.
-    #[test]
-    fn p2_tcp_input_stream_wakes_when_a_segment_arrives_between_probe_and_park() {
-        use crate::network::EstablishedTcpFixture;
-        use futures_lite::future::poll_once;
-        use wasmtime_wasi_io::poll::Pollable;
-        use wasmtime_wasi_io::streams::InputStream;
-
-        let fixture = EstablishedTcpFixture::new();
-        let retirement = crate::SocketRetirementQueue::new();
-        let socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
-        socket.inner.lock().stream = Some(crate::NetworkHandle::into_raw(fixture.stream()));
-        let mut input = super::net::TcpSocketInputStream::new(socket, fixture.service());
-
-        let mut ready = input.ready();
-        assert!(
-            block_on(poll_once(ready.as_mut())).is_none(),
-            "an empty receive queue parks the readiness wait"
-        );
-        fixture.deliver_rx(peer_data_segment(0), b"pong");
-        assert!(
-            block_on(poll_once(ready.as_mut())).is_some(),
-            "the segment that arrived between probe and park resolves the wait"
-        );
-        drop(ready);
-        let bytes = input.read(4).expect("the parked reader's reply reads back");
-        assert_eq!(&bytes[..], b"pong");
-    }
-
-    /// `shutdown(Send)` makes the output stream permanently ready, and
-    /// the accessors that follow report `closed`.
-    ///
-    /// The flag and the stack's FIN are both exercised: the readiness
-    /// wait resolves on the flag, and the send probe reports the socket
-    /// the shutdown left behind — a `FinWait1` connection cannot send
-    /// (#358 review: a zero-room answer conflated this with a full
-    /// queue, and the wait never resolved).
-    #[test]
-    fn p2_tcp_output_stream_reports_closed_after_send_shutdown() {
-        use crate::network::EstablishedTcpFixture;
-        use futures_lite::future::poll_once;
-        use wasmtime_wasi_io::poll::Pollable;
-        use wasmtime_wasi_io::streams::{OutputStream, StreamError};
-
-        let fixture = EstablishedTcpFixture::new();
-        let service = fixture.service();
-        let retirement = crate::SocketRetirementQueue::new();
-        let socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
-        socket.inner.lock().stream = Some(crate::NetworkHandle::into_raw(fixture.stream()));
-        let mut output = super::net::TcpSocketOutputStream::new(socket.clone(), service.clone());
-
-        socket
-            .shutdown_send_state()
-            .expect("a connected socket shuts its send side");
-        block_on(service.tcp_shutdown_send(fixture.stream())).expect("the shutdown queues the FIN");
-        assert!(
-            matches!(
-                service.tcp_send_room(fixture.stream()),
-                Ok(crate::TcpWriteProgress::Closed(_))
-            ),
-            "the send probe reports the close, not a full queue"
-        );
-
-        assert!(
-            block_on(poll_once(output.ready().as_mut())).is_some(),
-            "a shut-down send side resolves the readiness wait"
-        );
-        assert!(
-            matches!(output.check_write(), Err(StreamError::Closed)),
-            "check-write reports the closed send side"
-        );
-        assert!(
-            matches!(
-                output.write(Bytes::from_static(b"ping")),
-                Err(StreamError::Closed)
-            ),
-            "write reports the closed send side"
-        );
-    }
-
-    /// The peer's reset ends the send side the same way: `ready`
-    /// resolves and `check_write`/`write` answer `closed`.
-    #[test]
-    fn p2_tcp_output_stream_reports_closed_after_peer_reset() {
-        use crate::network::EstablishedTcpFixture;
-        use futures_lite::future::poll_once;
-        use helios_netstack::TcpFlags;
-        use wasmtime_wasi_io::poll::Pollable;
-        use wasmtime_wasi_io::streams::{OutputStream, StreamError};
-
-        let fixture = EstablishedTcpFixture::new();
-        let retirement = crate::SocketRetirementQueue::new();
-        let socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
-        socket.inner.lock().stream = Some(crate::NetworkHandle::into_raw(fixture.stream()));
-        let mut output = super::net::TcpSocketOutputStream::new(socket, fixture.service());
-
-        fixture.deliver(
-            helios_netstack::TcpHeader {
-                source_port: EstablishedTcpFixture::PEER_PORT,
-                destination_port: EstablishedTcpFixture::LOCAL_PORT,
-                sequence: EstablishedTcpFixture::PEER_SEQUENCE + 1,
-                acknowledgement: EstablishedTcpFixture::LOCAL_SEQUENCE + 1,
-                flags: TcpFlags::RST.union(TcpFlags::ACK),
-                window_size: 0,
-            },
-            &[],
-        );
-
-        assert!(
-            block_on(poll_once(output.ready().as_mut())).is_some(),
-            "a reset send side resolves the readiness wait"
-        );
-        assert!(
-            matches!(output.check_write(), Err(StreamError::Closed)),
-            "check-write reports the reset send side as closed"
-        );
-        assert!(
-            matches!(
-                output.write(Bytes::from_static(b"ping")),
-                Err(StreamError::Closed)
-            ),
-            "write reports the reset send side as closed"
-        );
-    }
-
-    /// A `ready` parked behind a full send queue is woken by the peer's
-    /// ACK — the send half of the arm-before-test rule.
-    ///
-    /// The queue is filled through the service directly so `pending`
-    /// stays empty and the wait is `tcp_write_ready`'s own loop: probe,
-    /// arm, park. The ACK then arrives the way the device delivers one
-    /// — ring plus completion event — and the armed wait resolves.
-    #[test]
-    fn p2_tcp_output_stream_wakes_when_an_ack_arrives_between_probe_and_park() {
-        use crate::network::EstablishedTcpFixture;
-        use futures_lite::future::poll_once;
-        use helios_netstack::TcpFlags;
-        use wasmtime_wasi_io::poll::Pollable;
-        use wasmtime_wasi_io::streams::OutputStream;
-
-        let fixture = EstablishedTcpFixture::new();
-        let service = fixture.service();
-        let retirement = crate::SocketRetirementQueue::new();
-        let socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
-        socket.inner.lock().stream = Some(crate::NetworkHandle::into_raw(fixture.stream()));
-        let mut output = super::net::TcpSocketOutputStream::new(socket, service.clone());
-
-        // The peer advertised a 64 KiB window and never ACKs, so enough
-        // queued bytes fill it and then the send queue behind it.
-        let mut fill = Bytes::from(vec![0xAB; 2 * 1024 * 1024]);
-        loop {
-            service
-                .tcp_try_write(fixture.stream(), &mut fill)
-                .expect("the fill write queues");
-            match service
-                .tcp_send_room(fixture.stream())
-                .expect("the probe answers")
-            {
-                crate::TcpWriteProgress::Pending => break,
-                crate::TcpWriteProgress::Room(_) => {}
-                crate::TcpWriteProgress::Closed(_) => {
-                    panic!("a live connection cannot report a closed send side")
-                }
-            }
-            assert!(
-                !fill.is_empty(),
-                "the send queue must fill before the fill buffer runs out"
-            );
-        }
-        // How far the send sequence actually ran is what the peer may
-        // acknowledge — the window, the congestion window and the
-        // socket's own segmentation decide it, so read it off the
-        // wire: the refused device's ring kept the segments staged,
-        // and `drive` reports them.
-        let sent = fixture
-            .drive()
-            .iter()
-            .map(|segment| segment.payload_len as u32)
-            .fold(
-                EstablishedTcpFixture::LOCAL_SEQUENCE.wrapping_add(1),
-                u32::wrapping_add,
-            );
-        assert_ne!(
-            sent,
-            EstablishedTcpFixture::LOCAL_SEQUENCE.wrapping_add(1),
-            "the fill's drive put data on the wire"
-        );
-
-        let mut ready = output.ready();
-        assert!(
-            block_on(poll_once(ready.as_mut())).is_none(),
-            "a full send queue parks the readiness wait"
-        );
-        // A full ACK reopens the window; the drive the woken wait runs
-        // then moves queued bytes into flight and frees the queue.
-        fixture.deliver_rx(
-            helios_netstack::TcpHeader {
-                source_port: EstablishedTcpFixture::PEER_PORT,
-                destination_port: EstablishedTcpFixture::LOCAL_PORT,
-                sequence: EstablishedTcpFixture::PEER_SEQUENCE + 1,
-                acknowledgement: sent,
-                flags: TcpFlags::ACK,
-                window_size: u16::MAX,
-            },
-            &[],
-        );
-        assert!(
-            block_on(poll_once(ready.as_mut())).is_some(),
-            "the ACK that arrived after the park resolves the wait"
-        );
-        drop(ready);
-        assert!(
-            output
-                .check_write()
-                .expect("the freed send queue reports room")
-                > 0,
-            "the drained queue reopens the write permit"
-        );
-    }
-
-    /// A device fault inside `ready`'s drive is not reproducible by
-    /// `read`'s non-parking probe, so the stream keeps it and the next
-    /// `read` reports it — `last-operation-failed`, not an empty read
-    /// that would spin a `poll` loop forever.
-    #[test]
-    fn p2_tcp_input_stream_reports_the_failure_ready_saw() {
-        use wasmtime_wasi_io::poll::Pollable;
-        use wasmtime_wasi_io::streams::{InputStream, StreamError};
-
-        let service = TestNetworkService::new();
-        service.fail_drives();
-        let retirement = crate::SocketRetirementQueue::new();
-        let socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
-        socket.inner.lock().stream = Some(7);
-        let mut input = super::net::TcpSocketInputStream::new(socket, service);
-
-        // `ready` resolves — the pollable must, so the accessor can
-        // report what happened — and records the failure it saw.
-        block_on(input.ready());
-        assert!(
-            matches!(input.read(4), Err(StreamError::LastOperationFailed(_))),
-            "the read reports the drive failure"
-        );
-    }
-
-    /// The output half of the same contract: a parked `pending` batch
-    /// whose completion fails is kept, and the failure is what
-    /// `check_write`/`flush`/`write` then report — not a silently
-    /// dropped batch behind a fresh permit.
-    #[test]
-    fn p2_tcp_output_stream_keeps_the_batch_whose_write_failed() {
-        use wasmtime_wasi_io::poll::Pollable;
-        use wasmtime_wasi_io::streams::{OutputStream, StreamError};
-
-        let service = TestNetworkService::new();
-        let retirement = crate::SocketRetirementQueue::new();
-        let socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
-        socket.inner.lock().stream = Some(7);
-        let mut output = super::net::TcpSocketOutputStream::new(socket, service.clone());
-
-        // With the drive broken the send queue reads as full, so the
-        // write parks its batch in `pending`.
-        service.fail_drives();
-        output
-            .write(Bytes::from_static(b"ping"))
-            .expect("the write parks the batch it cannot queue");
-        block_on(output.ready());
-        assert!(
-            matches!(
-                output.check_write(),
-                Err(StreamError::LastOperationFailed(_))
-            ),
-            "check-write reports the failed batch write"
-        );
-        assert!(
-            matches!(output.flush(), Err(StreamError::LastOperationFailed(_))),
-            "flush reports the failed batch write"
-        );
-
-        // The batch survived: once the drive heals, `ready` retries it
-        // and the service takes the bytes it was never allowed to drop.
-        service.heal_drives();
-        block_on(output.ready());
-        assert_eq!(
-            service.bytes_written(),
-            4,
-            "the parked batch is retried, not dropped"
-        );
-    }
-
     /// A `wasi:sockets` socket's kernel listener dies with the socket.
     ///
     /// Nothing retired it before: the resource destructor deleted the
-    /// table entry, `TcpSocketState`'s `Drop` retired only the stream
+    /// table entry, the socket state's `Drop` retired only the stream
     /// beside it, and the network service offered no
     /// `tcp_listener_close` at all — so every listener a component
     /// opened stayed installed on every shard with its local port bound
@@ -2565,8 +1168,14 @@ mod tests {
     fn a_wasi_tcp_socket_retires_its_listener_when_its_resource_is_dropped() {
         let (service, closed) = crate::test_support::recording_listener_network_service();
         let retirement = TestSocketRetirement::new(service);
-        let socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
-        socket.inner.lock().listener = Some(41);
+        let mut socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
+        socket.listener = Some(Arc::new(OwnedTcpListener::new(
+            retirement.sender(),
+            crate::TcpListener {
+                listener: 41,
+                local_port: 8080,
+            },
+        )));
 
         assert!(
             !retirement.queued(),
@@ -2584,120 +1193,52 @@ mod tests {
 
     /// A listener that was opened but never adopted is retired too.
     ///
-    /// `tcp_listen` completes on a detached task and parks its answer in
-    /// `listen_result`; the listen stream moves it into `listener` the
-    /// next time it is polled. A socket dropped in that window holds a
-    /// listener in the shards with nothing pointing at it, which is the
-    /// same leak by a narrower door.
+    /// `tcp_listen` completes on a detached task and answers through a
+    /// oneshot the socket keeps; the socket takes the answer in on its
+    /// next accessor. A socket dropped before that holds a listener in
+    /// the shards with nothing pointing at it, which is the same leak by
+    /// a narrower door: the answer still in the channel is retired with
+    /// the socket.
     #[test]
     fn a_wasi_tcp_socket_retires_a_listener_it_never_adopted() {
         let (service, closed) = crate::test_support::recording_listener_network_service();
         let retirement = TestSocketRetirement::new(service);
-        let socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
-        socket.inner.lock().listen_result = Some(Ok(crate::TcpListener {
-            listener: 42,
-            local_port: 8080,
-        }));
+        let listener = |raw| {
+            Arc::new(OwnedTcpListener::new(
+                retirement.sender(),
+                crate::TcpListener {
+                    listener: raw,
+                    local_port: 8080,
+                },
+            ))
+        };
 
-        drop(socket);
+        let mut unsettled = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
+        let (answer, receiver) = futures::channel::oneshot::channel();
+        unsettled.pending_listen = Some(receiver);
+        assert!(answer.send(Ok(listener(42))).is_ok());
+        drop(unsettled);
         assert_eq!(
             retirement.drain(),
             1,
-            "a listener still sitting in the listen result is retired"
+            "a listener still in the listen task's answer is retired"
         );
         assert_eq!(closed.count(), 1);
         assert_eq!(closed.last(), 42);
-    }
-
-    /// The socket a completed accept parks, as `PendingAccept`'s task
-    /// builds it.
-    fn accepted_connection(retire: crate::SocketRetirementSender, stream: u64) -> TcpSocket {
-        TcpSocket::from_accepted(
-            retire,
-            WasiTcpSocketFamily::Ipv4,
-            tcp4([127, 0, 0, 1], 8080),
-            crate::TcpAccepted {
-                stream,
-                address: crate::NetworkIpAddress::Ipv4(crate::Ipv4Address::new([127, 0, 0, 1])),
-                port: 4040,
-            },
-        )
-    }
-
-    /// A connection that was accepted but never adopted is retired too.
-    ///
-    /// The accept completes on a detached task and parks its answer in
-    /// `accept_result`; the accept path turns it into a guest resource
-    /// the next time the guest asks. While that answer was a bare
-    /// stream id, a socket dropped in the window between the two left a
-    /// connected stream in its shard with nothing pointing at it, which
-    /// is #184's leak through a narrower door (#225). The parked value
-    /// is the accepted socket itself, so it dies with the listening one.
-    #[test]
-    fn a_wasi_tcp_socket_retires_a_connection_it_never_adopted() {
-        let (service, closed) = crate::test_support::recording_network_service();
-        let retirement = TestSocketRetirement::new(service);
-        let socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
-        socket.inner.lock().accept_result = Some(Ok(accepted_connection(retirement.sender(), 43)));
-
-        drop(socket);
-        assert_eq!(
-            retirement.drain(),
-            1,
-            "a connection still sitting in the accept result is retired"
-        );
-        assert_eq!(closed.count(), 1);
-        assert_eq!(closed.last(), 43);
-    }
-
-    /// A connection accepted after the socket died is retired too.
-    ///
-    /// The detached accept task holds the listening socket's state,
-    /// because that is where it parks its answer, so the state outlives
-    /// the guest resource whenever the two race. What the task parks
-    /// owns its stream, and the state's own drop — the moment the task
-    /// lets go of it — retires the connection nobody will ever adopt.
-    #[test]
-    fn a_wasi_tcp_socket_retires_a_connection_accepted_after_it_died() {
-        let (service, closed) = crate::test_support::recording_network_service();
-        let retirement = TestSocketRetirement::new(service);
-        let socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
-        let task_state = socket.inner.clone();
-        socket.inner.lock().accept_in_progress = true;
-
-        drop(socket);
-        assert!(
-            !retirement.queued(),
-            "the accept task still holds the listening socket's state"
-        );
-
-        {
-            let mut state = task_state.lock();
-            state.accept_in_progress = false;
-            state.accept_result = Some(Ok(accepted_connection(retirement.sender(), 43)));
-        }
-        drop(task_state);
-        assert_eq!(
-            retirement.drain(),
-            1,
-            "the state the accept task released retires the connection it accepted"
-        );
-        assert_eq!(closed.count(), 1);
-        assert_eq!(closed.last(), 43);
     }
 
     /// A `wasi:sockets` datagram socket's kernel socket dies with the
     /// socket.
     ///
     /// Nothing retired it before: the resource destructor deleted the
-    /// table entry and `UdpSocketState` had no `Drop`, so every program
+    /// table entry and the socket state had no `Drop`, so every program
     /// that bound a `udp-socket` left a replica on every shard and a
     /// slot in `udp_slots` behind it (#190).
     #[test]
     fn a_wasi_udp_socket_retires_its_socket_when_its_resource_is_dropped() {
         let (service, closed) = crate::test_support::recording_udp_network_service();
         let retirement = TestSocketRetirement::new(service.clone());
-        let socket = UdpSocket::new(retirement.sender(), WasiUdpSocketFamily::Ipv4);
+        let mut socket = UdpSocket::new(retirement.sender(), WasiUdpSocketFamily::Ipv4);
         block_on(socket.bind(&service, udp4([0, 0, 0, 0], 5353)))
             .expect("the test service always binds");
 
@@ -2715,47 +1256,27 @@ mod tests {
         assert_eq!(closed.last(), 9, "the retired socket is the one bound");
     }
 
-    /// A bind the guest started and never finished is retired too. The
-    /// kernel socket is allocated by `start-bind`, and a program is
-    /// free to exit before `finish-bind` promotes it.
-    #[test]
-    fn a_wasi_udp_socket_retires_a_bind_that_never_finished() {
-        let (service, closed) = crate::test_support::recording_udp_network_service();
-        let retirement = TestSocketRetirement::new(service.clone());
-        let socket = UdpSocket::new(retirement.sender(), WasiUdpSocketFamily::Ipv4);
-        block_on(socket.start_bind_p2(&service, udp4([0, 0, 0, 0], 5353)))
-            .expect("the test service always binds");
-
-        assert!(!retirement.queued());
-        drop(socket);
-        assert_eq!(
-            retirement.drain(),
-            1,
-            "a pending bind holds a kernel socket and must retire it"
-        );
-        assert_eq!(closed.count(), 1);
-        assert_eq!(closed.last(), 9);
-    }
-
-    /// A socket handed to the p2 datagram streams outlives the resource
-    /// table, and the binding is retired only once the last holder is
-    /// gone. Retiring on the first drop would unbind a socket the
-    /// incoming stream is still reading, and the slab slot it frees is
-    /// handed straight to the next bind.
+    /// A binding a p3 send or receive took with the socket released
+    /// outlives the socket, and the kernel socket is retired only once
+    /// the last holder is gone. Retiring on the socket's drop would
+    /// unbind a socket the operation is still using, and the slab slot
+    /// it frees is handed straight to the next bind.
     #[test]
     fn a_wasi_udp_socket_retires_its_socket_only_once_every_holder_is_gone() {
         let (service, closed) = crate::test_support::recording_udp_network_service();
         let retirement = TestSocketRetirement::new(service.clone());
-        let socket = UdpSocket::new(retirement.sender(), WasiUdpSocketFamily::Ipv4);
+        let mut socket = UdpSocket::new(retirement.sender(), WasiUdpSocketFamily::Ipv4);
         block_on(socket.bind(&service, udp4([0, 0, 0, 0], 5353)))
             .expect("the test service always binds");
-        let borrowed = socket.clone();
+        let borrowed = socket
+            .start_receive(None)
+            .expect("a bound socket admits a receive");
 
         drop(socket);
         assert_eq!(
             retirement.drain(),
             0,
-            "a binding still held by another clone must stay open"
+            "a binding an operation still holds must stay open"
         );
         drop(borrowed);
         assert_eq!(retirement.drain(), 1, "the last holder retires the binding");
@@ -2766,7 +1287,7 @@ mod tests {
     fn p3_tcp_socket_hop_limit_is_descriptor_local_state() {
         let service = TestNetworkService::new();
         let retirement = TestSocketRetirement::new(service.clone());
-        let socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
+        let mut socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
 
         assert_eq!(socket.hop_limit().unwrap(), DEFAULT_WASI_TCP_HOP_LIMIT);
         socket
@@ -2790,7 +1311,7 @@ mod tests {
     #[test]
     fn tcp_socket_rejects_enabling_unsupported_keep_alive() {
         let retirement = TestSocketRetirement::new(TestNetworkService::new());
-        let socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
+        let mut socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
 
         assert!(!socket.keep_alive_enabled().unwrap());
         assert_eq!(
@@ -2845,47 +1366,114 @@ mod tests {
         assert_eq!(socket.keep_alive_count().unwrap(), 3);
     }
 
+    /// A second p3 `connect` while one is running answers
+    /// `invalid-state`, the code `wasi:sockets` documents for "The
+    /// socket is already in the `connecting` state. (EALREADY)".
+    ///
+    /// The connect runs with the socket released, so the second call
+    /// used to find nothing marking the first: both connected, and the
+    /// later to finish overwrote the earlier's stream. A cancelled
+    /// connect leaves no mark behind, and a connected socket refuses
+    /// another connect as it always has.
     #[test]
-    fn tcp_socket_shutdown_directions_are_idempotent_local_state() {
-        let service = TestNetworkService::new();
+    fn p3_tcp_connect_refuses_a_second_connect_while_one_runs() {
+        let (service, closed) = crate::test_support::recording_network_service();
         let retirement = TestSocketRetirement::new(service.clone());
-        let socket = TcpSocket::accepted(
-            retirement.sender(),
-            WasiTcpSocketFamily::Ipv4,
-            7,
-            tcp4([127, 0, 0, 1], 8080),
-            tcp4([127, 0, 0, 1], 4040),
-        );
+        let mut socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
+        let remote = tcp4([127, 0, 0, 1], 80);
 
-        socket
-            .shutdown_receive()
-            .expect("connected receive shutdown must be accepted");
-        socket
-            .shutdown_receive()
-            .expect("receive shutdown must be idempotent");
-        assert_eq!(
-            block_on(socket.read(&service, 8)).expect("receive shutdown read must succeed"),
-            None
-        );
-
-        let stream = socket
-            .shutdown_send_state()
-            .expect("connected send shutdown must be accepted");
-        assert_eq!(stream, 7);
-        let stream = socket
-            .shutdown_send_state()
-            .expect("send shutdown must be idempotent");
-        assert_eq!(stream, 7);
+        let first = socket
+            .start_p3_connect()
+            .expect("an unconnected socket admits a connect");
         assert!(matches!(
-            block_on(socket.write_all_bytes(&service, Bytes::from_static(b"x"))),
+            socket.start_p3_connect(),
             Err(socket_types::ErrorCode::InvalidState)
         ));
+
+        drop(first);
+        let again = socket
+            .start_p3_connect()
+            .expect("a cancelled connect leaves the socket free");
+        let (guard, outcome) = block_on(again.run(&service, remote));
+        socket
+            .finish_p3_connect(guard, remote, outcome)
+            .expect("the test service always connects");
+        assert_eq!(socket.remote_address().unwrap(), remote);
+        assert!(matches!(
+            socket.start_p3_connect(),
+            Err(socket_types::ErrorCode::InvalidState)
+        ));
+
+        drop(socket);
+        assert_eq!(retirement.drain(), 1, "one connect made one stream");
+        assert_eq!(closed.count(), 1);
+    }
+
+    /// A bind while a p3 `send`'s implicit bind is running answers
+    /// `invalid-state`, the code `wasi:sockets` documents for "The
+    /// socket is already bound. (EINVAL)".
+    ///
+    /// The send binds with the socket released. Before the socket kept
+    /// a mark of it, a second send, a `bind` or a `connect` bound the
+    /// socket again meanwhile, and the later of the two to finish failed
+    /// the assertion "udp bind raced with a concurrent state
+    /// transition". A cancelled implicit bind leaves no mark behind.
+    #[test]
+    fn a_udp_bind_while_an_implicit_bind_runs_is_invalid_state() {
+        let (service, closed) = crate::test_support::recording_udp_network_service();
+        let retirement = TestSocketRetirement::new(service.clone());
+        let mut socket = UdpSocket::new(retirement.sender(), WasiUdpSocketFamily::Ipv4);
+        let peer = Some(udp4([192, 0, 2, 4], 53));
+
+        let Ok(UdpSend {
+            binding: UdpSendBinding::Unbound(first),
+            ..
+        }) = socket.start_send(5, peer)
+        else {
+            panic!("a send on an unbound socket binds it first");
+        };
+        assert!(matches!(
+            socket.start_send(5, peer),
+            Err(WasiUdpSocketError::InvalidState)
+        ));
+        assert!(matches!(
+            block_on(socket.bind(&service, udp4([0, 0, 0, 0], 5353))),
+            Err(WasiUdpSocketError::InvalidState)
+        ));
+        assert!(matches!(
+            block_on(socket.connect(&service, udp4([192, 0, 2, 4], 53))),
+            Err(WasiUdpSocketError::InvalidState)
+        ));
+
+        drop(first);
+        let Ok(UdpSend {
+            binding: UdpSendBinding::Unbound(bind),
+            ..
+        }) = socket.start_send(5, peer)
+        else {
+            panic!("a cancelled implicit bind leaves the socket unbound");
+        };
+        let (guard, outcome) = block_on(bind.run(&service));
+        socket
+            .finish_implicit_bind(guard, outcome)
+            .expect("the test service always binds");
+        assert!(matches!(
+            socket.start_send(5, peer),
+            Ok(UdpSend {
+                binding: UdpSendBinding::Bound(_),
+                ..
+            })
+        ));
+
+        drop(socket);
+        assert_eq!(retirement.drain(), 1, "one implicit bind made one socket");
+        assert_eq!(closed.count(), 1);
     }
 
     #[test]
     fn tcp_socket_bind_local_tracks_authorized_local_address() {
         let retirement = TestSocketRetirement::new(TestNetworkService::new());
-        let socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
+        let mut socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
         let local = tcp4([127, 0, 0, 1], 8080);
 
         socket
@@ -2898,7 +1486,7 @@ mod tests {
     #[test]
     fn tcp_socket_listen_backlog_is_descriptor_local_state() {
         let retirement = TestSocketRetirement::new(TestNetworkService::new());
-        let socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
+        let mut socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
 
         assert_eq!(socket.listen_backlog(), DEFAULT_WASI_TCP_LISTEN_BACKLOG);
         socket
@@ -2920,14 +1508,18 @@ mod tests {
     fn p3_tcp_socket_uses_network_backend_without_widening_rights() {
         let service = TestNetworkService::new();
         let retirement = TestSocketRetirement::new(service.clone());
-        let socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
+        let mut socket = TcpSocket::new(retirement.sender(), WasiTcpSocketFamily::Ipv4);
         let remote = tcp4([203, 0, 113, 10], 443);
 
         block_on(socket.connect(&service, remote)).expect("test TCP backend should connect");
         assert_eq!(socket.remote_address().unwrap(), remote);
-        block_on(socket.write_all_bytes(&service, Bytes::from_static(b"hello")))
-            .expect("test TCP backend should write");
-        let bytes = block_on(socket.read(&service, 16))
+        block_on(write_socket(
+            socket.connection(),
+            service.clone(),
+            Bytes::from_static(b"hello"),
+        ))
+        .expect("test TCP backend should write");
+        let bytes = block_on(read_socket(socket.connection(), service.clone(), 16))
             .unwrap()
             .expect("test TCP backend should read bytes");
         assert_eq!(bytes.as_ref(), [4, 2]);

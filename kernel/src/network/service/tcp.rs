@@ -39,6 +39,39 @@ impl Iterator for ReceivePairOrder {
     }
 }
 
+/// What one receive batch's frames became, gathered by the drain's sink
+/// while the device holds each frame's pair and read by the poll once
+/// the device has let go.
+///
+/// Owned by the polling task alone: the sink runs synchronously on the
+/// processor that called the drain, so nothing here is shared.
+pub(super) struct RxBatchDelivery {
+    /// Shards that took a frame, signalled once the batch is done.
+    pub(super) arrivals: ShardArrivals,
+    /// Frames a shard consumed — delivered or unparseable — which is
+    /// what the poll's receive budget counts.
+    pub(super) delivered: usize,
+    pub(super) delivered_bytes: usize,
+    /// Bytes of every frame the device lent, refused ones included:
+    /// the ring phase's byte count.
+    pub(super) lent_bytes: usize,
+    /// Time spent demuxing inside the device's hold, summed over the
+    /// batch's frames, which the ring phase is reported without.
+    pub(super) dispatch: NetworkPerfSpan,
+}
+
+impl RxBatchDelivery {
+    pub(super) fn new() -> Self {
+        Self {
+            arrivals: ShardArrivals::new(),
+            delivered: 0,
+            delivered_bytes: 0,
+            lent_bytes: 0,
+            dispatch: NetworkPerfSpan::default(),
+        }
+    }
+}
+
 pub(super) struct TcpListenerState {
     pub(super) stack_socket: helios_netstack::SocketId,
     pub(super) local_port: u16,
@@ -55,6 +88,20 @@ pub(super) enum TcpReadIntoProgress {
     Pending,
     Data(usize),
     Eof,
+    /// Bytes are queued, but the page of the buffer they land on next is
+    /// swapped out, so the stack handed over none of them.
+    PageAbsent,
+}
+
+/// Whether `error` is the interface's transmit memory refusing a piece,
+/// whether it is still on its way or cannot grow: the two refusals a
+/// write waits out on one signal.
+fn is_transmit_memory_refusal(error: &TcpError) -> bool {
+    matches!(
+        error.detail,
+        NetworkErrorDetail::TransmitMemoryReplenishing
+            | NetworkErrorDetail::TransmitMemoryExhausted
+    )
 }
 
 /// The kernel-side reading of a netstack close kind.
@@ -133,6 +180,84 @@ where
         .await
     }
 
+    /// Starts a non-blocking TCP connection attempt and drives the stack once.
+    pub async fn tcp_connect_start(
+        &self,
+        remote_address: NetworkIpAddress,
+        port: u16,
+        local_port: u16,
+        hop_limit: u8,
+    ) -> Result<(TcpStreamId, TcpConnectPoll), TcpError> {
+        let destination = map_network_ip_address(remote_address);
+        let local = self.local_address_for(destination).ok_or(TcpError {
+            kind: TcpErrorKind::Unavailable,
+            detail: NetworkErrorDetail::NetworkServiceUnavailable,
+        })?;
+        let shard_count = self.inner.state.shard_count();
+        let opened_at = StackInstant::from_nanos(self.now_nanos());
+        let stream = if local_port == 0 {
+            self.inner.state.open_ephemeral_tcp_connect(
+                self.accepting_shard_idx(),
+                TcpConnectRequest {
+                    local,
+                    destination,
+                    port,
+                    hop_limit,
+                    opened_at,
+                },
+            )?
+        } else {
+            let owner = shard_idx_for_flow(local, local_port, destination, port, shard_count);
+            self.inner
+                .state
+                .shard_at(owner)
+                .lock()
+                .start_tcp_connect(local, destination, port, local_port, hop_limit, opened_at)
+                .map_err(TcpConnectStartError::into_tcp_error)?
+        };
+        if let Err(error) = self.drive_tcp().await {
+            self.tcp_close(stream);
+            return Err(error);
+        }
+        // Linux non-blocking TCP `connect(2)` always returns `EINPROGRESS`
+        // once the handshake has been initiated, deferring both loopback
+        // completion and peer-side refusals to the subsequent `poll` /
+        // `SO_ERROR` check (`tcp_connect_poll`).
+        Ok((stream, TcpConnectPoll::Pending))
+    }
+
+    /// Drives the stack and polls an in-flight non-blocking TCP connection.
+    pub async fn tcp_connect_poll(&self, stream: TcpStreamId) -> Result<TcpConnectPoll, TcpError> {
+        self.drive_tcp().await?;
+        self.inner
+            .state
+            .with_handle(stream, |state| match state.poll_tcp_connect(stream) {
+                Ok(TcpConnectProgress::Connected) => Ok(TcpConnectPoll::Connected),
+                Ok(TcpConnectProgress::Pending) => Ok(TcpConnectPoll::Pending),
+                Err(error) => Err(error),
+            })
+    }
+
+    /// Returns the local IP address and port bound to `stream`, if any.
+    pub fn tcp_local_endpoint(
+        &self,
+        stream: TcpStreamId,
+    ) -> Result<Option<(NetworkIpAddress, u16)>, TcpError> {
+        self.inner.state.with_handle(stream, |state| {
+            let socket = state.tcp_socket(stream)?;
+            state
+                .stack
+                .tcp_local_endpoint(socket)
+                .map(|endpoint| {
+                    endpoint.map(|endpoint| (map_ip_address(endpoint.address), endpoint.port))
+                })
+                .map_err(|_| TcpError {
+                    kind: TcpErrorKind::Unavailable,
+                    detail: NetworkErrorDetail::UnknownTcpStream,
+                })
+        })
+    }
+
     pub async fn tcp_listen(
         &self,
         local_address: NetworkIpAddress,
@@ -175,23 +300,152 @@ where
         self.execute_tcp_accept(listener, timeout_nanos).await
     }
 
-    pub async fn tcp_write_all(
-        &self,
-        stream: TcpStreamId,
-        bytes: &[u8],
-        timeout_nanos: u64,
-    ) -> Result<(), TcpError> {
-        self.execute_tcp_write_all_bytes(stream, Bytes::copy_from_slice(bytes), timeout_nanos)
-            .await
+    /// At least `bytes` of memory the interface transmits from in place.
+    ///
+    /// A refusal that clears with time is
+    /// [`NetworkErrorDetail::TransmitMemoryReplenishing`], and one that
+    /// does not is [`NetworkErrorDetail::TransmitMemoryExhausted`]; both
+    /// are what [`Self::tcp_write_all`] waits out.
+    pub fn tcp_transmit_payload(&self, bytes: usize) -> Result<DeviceImpl::TxPayload, TcpError> {
+        self.inner
+            .device
+            .transmit_payload(bytes)
+            .map_err(|error| TcpError {
+                kind: TcpErrorKind::Unavailable,
+                detail: match error {
+                    IoError::Replenishing => NetworkErrorDetail::TransmitMemoryReplenishing,
+                    IoError::Exhausted => NetworkErrorDetail::TransmitMemoryExhausted,
+                    _ => NetworkErrorDetail::TcpWriteQueueFailed,
+                },
+            })
     }
 
+    /// Writes every piece `pieces` yields to `stream`, in order; each is
+    /// frozen from [`Self::tcp_transmit_payload`] memory.
+    ///
+    /// A piece is drawn only after the one before it is queued, so a lazy
+    /// iterator holds one piece of transmit memory beyond the send queue
+    /// at a time. The timeout covers the whole write, not each piece.
+    ///
+    /// A piece that fails with
+    /// [`NetworkErrorDetail::TransmitMemoryReplenishing`] or
+    /// [`NetworkErrorDetail::TransmitMemoryExhausted`] holds the write
+    /// back, as a full send queue does, and the write fails only by its
+    /// deadline or with the stream's own close error. The write declares
+    /// its wait ([`NetworkDevice::want_transmit_space`]), draws the
+    /// piece again, and parks on the interface's space signal only if that
+    /// is refused too; see [`Self::wait_for_transmit_space`]. An iterator
+    /// therefore yields the same piece again after either failure, as
+    /// [`crate::TcpPayloadPieces`] does.
+    pub async fn tcp_write_all<Pieces>(
+        &self,
+        stream: TcpStreamId,
+        mut pieces: Pieces,
+        timeout_nanos: u64,
+    ) -> Result<(), TcpError>
+    where
+        Pieces: Iterator<Item = Result<Bytes, TcpError>>,
+    {
+        let deadline_nanos = self.now_nanos().saturating_add(timeout_nanos);
+        loop {
+            // Sampled before the piece is drawn, so a payload that leaves
+            // the wire between the refusal and the park releases it.
+            let wait = self.shard_wait_for_handle(stream);
+            let Some(piece) = pieces.next() else {
+                return Ok(());
+            };
+            let piece = match piece {
+                Err(refusal) if is_transmit_memory_refusal(&refusal) => {
+                    // Declared before the piece is drawn again: memory
+                    // that comes back after this point moves the signal
+                    // past `space`, and memory that came back before it
+                    // is found by this draw.
+                    let space = self.inner.device.want_transmit_space();
+                    let Some(piece) = pieces.next() else {
+                        return Ok(());
+                    };
+                    match piece {
+                        Err(refusal) if is_transmit_memory_refusal(&refusal) => {
+                            self.wait_for_transmit_space(stream, wait, space, deadline_nanos)
+                                .await?;
+                            continue;
+                        }
+                        piece => piece,
+                    }
+                }
+                piece => piece,
+            };
+            self.execute_tcp_write_until(stream, piece?, deadline_nanos)
+                .await?;
+        }
+    }
+
+    /// Holds a write back until transmit memory may be available again,
+    /// the stream can no longer send, or the write's deadline passes.
+    ///
+    /// `space` is what [`NetworkDevice::want_transmit_space`] returned
+    /// before the draw that was refused again, and `wait` was sampled
+    /// before the first one. In order:
+    ///
+    /// 1. the stack is driven, which reaps the local transmit completions
+    ///    and takes the ACKs that release queued payloads;
+    /// 2. a send side that is closed ends the write with its close error,
+    ///    so a reset is not waited out;
+    /// 3. the park: the interface's space signal after `space`, raced
+    ///    against the stream's shard, its queue pair's event and the next
+    ///    protocol timer — memory comes back through the first on any
+    ///    processor, and through the others once the payload's segment is
+    ///    acknowledged or its descriptor reaped;
+    /// 4. a deadline that has passed is the write's timeout.
+    async fn wait_for_transmit_space(
+        &self,
+        stream: TcpStreamId,
+        wait: NetworkWait,
+        space: DmaSpaceMark,
+        deadline_nanos: u64,
+    ) -> Result<(), TcpError> {
+        self.drive_tcp().await?;
+        if let TcpWriteProgress::Closed(error) = self.tcp_send_room(stream)? {
+            return Err(error);
+        }
+        let mut changed = core::pin::pin!(self.inner.device.transmit_space_changed(space));
+        let mut progress = core::pin::pin!(self.wait_for_tcp_progress(wait, deadline_nanos));
+        core::future::poll_fn(|cx| {
+            if changed.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(());
+            }
+            progress.as_mut().poll(cx)
+        })
+        .await;
+        if self.now_nanos() >= deadline_nanos {
+            return Err(TcpError {
+                kind: TcpErrorKind::Timeout,
+                detail: NetworkErrorDetail::TcpWriteTimeout,
+            });
+        }
+        Ok(())
+    }
+
+    /// Writes `bytes`, which the caller froze from memory the interface
+    /// can transmit from ([`Self::tcp_transmit_payload`]).
     pub async fn tcp_write_all_bytes(
         &self,
         stream: TcpStreamId,
         bytes: Bytes,
         timeout_nanos: u64,
     ) -> Result<(), TcpError> {
-        self.execute_tcp_write_all_bytes(stream, bytes, timeout_nanos)
+        let deadline_nanos = self.now_nanos().saturating_add(timeout_nanos);
+        self.execute_tcp_write_until(stream, bytes, deadline_nanos)
+            .await
+    }
+
+    pub async fn tcp_write_some_bytes(
+        &self,
+        stream: TcpStreamId,
+        bytes: Bytes,
+        timeout_nanos: u64,
+    ) -> Result<usize, TcpError> {
+        self.execute_tcp_write_some_bytes(stream, bytes, timeout_nanos)
             .await
     }
 
@@ -208,10 +462,20 @@ where
     pub async fn tcp_read_into(
         &self,
         stream: TcpStreamId,
-        buffer: RegisteredTcpReadBuffer<'_>,
+        buffer: &mut RegisteredTcpReadBuffer<'_>,
         timeout_nanos: u64,
-    ) -> Result<Option<usize>, TcpError> {
-        self.execute_tcp_read_into(stream, buffer, timeout_nanos)
+    ) -> Result<TcpReadInto, TcpError> {
+        self.execute_tcp_read_into(stream, buffer, timeout_nanos, false)
+            .await
+    }
+
+    pub async fn tcp_peek_into(
+        &self,
+        stream: TcpStreamId,
+        buffer: &mut RegisteredTcpReadBuffer<'_>,
+        timeout_nanos: u64,
+    ) -> Result<TcpReadInto, TcpError> {
+        self.execute_tcp_read_into(stream, buffer, timeout_nanos, true)
             .await
     }
 
@@ -263,10 +527,23 @@ where
     /// is a send side that cannot take bytes again — the answer that
     /// resolves a parked `ready` instead of letting it sleep through the
     /// close.
+    ///
+    /// `Pending` also covers an interface whose transmit memory is short
+    /// ([`NetworkDevice::transmit_short_of_space`]): the memory is the
+    /// interface's, so every stream on it reports the same until some
+    /// comes back. The hint is read after the send queue is, and `Closed`
+    /// is never hidden by it.
     pub fn tcp_send_room(&self, stream: TcpStreamId) -> Result<TcpWriteProgress, TcpError> {
-        self.inner
+        let room = self
+            .inner
             .state
-            .with_handle(stream, |state| state.tcp_send_room(stream))
+            .with_handle(stream, |state| state.tcp_send_room(stream))?;
+        Ok(match room {
+            TcpWriteProgress::Room(_) if self.inner.device.transmit_short_of_space() => {
+                TcpWriteProgress::Pending
+            }
+            room => room,
+        })
     }
 
     /// Queues what `bytes` gives `stream`'s send queue and publishes it
@@ -302,9 +579,11 @@ where
             // What was queued becomes a segment on this shard's egress
             // while the lock is already held; nothing else has to run
             // for the write to reach the wire.
-            state.stack.drive_tcp(now).unwrap_or_else(|error| {
-                tracing::debug!(?error, "failed to drive TCP after stream write")
-            });
+            state
+                .drive_tcp(now, &self.inner.control)
+                .unwrap_or_else(|error| {
+                    tracing::debug!(?error, "failed to drive TCP after stream write")
+                });
             Ok(progress)
         })?;
         let (transmitted, _) = self
@@ -345,9 +624,15 @@ where
     /// reset — another processor drains between the probe and the park
     /// resolves the wait rather than being slept through. The drive in
     /// between is what consumes the segments that change the answer.
+    ///
+    /// Transmit memory is part of the answer ([`Self::tcp_send_room`]), so
+    /// the park also ends when the interface's space signal is raised. Its
+    /// mark is taken with the shard wait, before the probe: memory that
+    /// comes back after the hint was read has moved the signal past it.
     pub async fn tcp_write_ready(&self, stream: TcpStreamId) -> Result<(), TcpError> {
         loop {
             let wait = self.shard_wait_for_handle(stream);
+            let space = self.inner.device.transmit_space_mark();
             if !matches!(self.tcp_send_room(stream)?, TcpWriteProgress::Pending) {
                 return Ok(());
             }
@@ -355,10 +640,17 @@ where
             if !matches!(self.tcp_send_room(stream)?, TcpWriteProgress::Pending) {
                 return Ok(());
             }
-            self.wait_for_tcp_progress(wait, u64::MAX).await;
+            let mut changed = core::pin::pin!(self.inner.device.transmit_space_changed(space));
+            let mut progress = core::pin::pin!(self.wait_for_tcp_progress(wait, u64::MAX));
+            core::future::poll_fn(|cx| {
+                if changed.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(());
+                }
+                progress.as_mut().poll(cx)
+            })
+            .await;
         }
     }
-
     /// Probe a listener's accept queue without consuming a connection.
     pub async fn tcp_listener_readiness(
         &self,
@@ -387,6 +679,43 @@ where
             writable: false,
             hangup: false,
         })
+    }
+
+    /// Waits until `listener` has a queued connection ready to accept without
+    /// consuming it, returning `Ok(false)` when `timeout_nanos` elapses first.
+    pub async fn tcp_listener_wait_readable(
+        &self,
+        listener: TcpListenerId,
+        timeout_nanos: u64,
+    ) -> Result<bool, TcpError> {
+        let deadline_nanos = self.now_nanos().saturating_add(timeout_nanos);
+        loop {
+            let wait = self.any_shard_wait();
+            let start = self.accepting_shard_idx();
+            self.drive_tcp().await?;
+            let readable = self
+                .inner
+                .state
+                .find_in_replicas(start, |state| {
+                    let stack_socket = state.tcp_listener(listener)?.stack_socket;
+                    state
+                        .stack
+                        .tcp_accept_pending(stack_socket)
+                        .map(|pending| pending.then_some(()))
+                        .map_err(|_| TcpError {
+                            kind: TcpErrorKind::Unavailable,
+                            detail: NetworkErrorDetail::TcpListenerClosedUnexpectedly,
+                        })
+                })?
+                .is_some();
+            if readable {
+                return Ok(true);
+            }
+            if self.now_nanos() >= deadline_nanos {
+                return Ok(false);
+            }
+            self.wait_for_tcp_progress(wait, deadline_nanos).await;
+        }
     }
 
     /// The shard an accept walk starts at: this processor's own, which
@@ -418,7 +747,7 @@ where
     /// reset on the outbound queue, and neither puts a frame anywhere a
     /// shard's own arrival signal would see. Without the kick the
     /// segment waits for the pump's next park to expire — up to
-    /// `DHCP_RETRANSMIT_NANOS` on a guest with nothing else to send —
+    /// `CONFIGURATION_POLL_NANOS` on a guest with nothing else to send —
     /// so a peer learns of the close a second after the guest made it.
     /// The kick belongs here rather than at the call sites: #232 put it
     /// on the component host's retirement drain, and the owners that
@@ -529,7 +858,7 @@ where
         hop_limit: u8,
         deadline_nanos: u64,
     ) -> Result<TcpStreamId, TcpError> {
-        if matches!(destination, IpAddress::Ipv4(_)) {
+        if matches!(destination, IpAddress::Ipv4(ip) if !ip.is_loopback()) {
             self.wait_for_ipv4_tcp(deadline_nanos).await?;
         }
         // The source address is the same on every shard — the control
@@ -541,29 +870,33 @@ where
             detail: NetworkErrorDetail::NetworkServiceUnavailable,
         })?;
         let shard_count = self.inner.state.shard_count();
-        let local_port = if local_port == 0 {
-            // Allocating from this processor's own shard, preferring a
-            // port whose answers hash back to it, is what keeps a
-            // connection opened here from being received somewhere
-            // else. Ownership follows the hash either way.
+        let opened_at = StackInstant::from_nanos(self.now_nanos());
+        let stream = if local_port == 0 {
+            // Choosing the port and opening the connection are one
+            // step: a four-tuple a lingering connection still holds
+            // (TIME-WAIT included) can only be seen by opening, so the
+            // walk moves on at that conflict instead of failing.
+            self.inner.state.open_ephemeral_tcp_connect(
+                self.accepting_shard_idx(),
+                TcpConnectRequest {
+                    local,
+                    destination,
+                    port,
+                    hop_limit,
+                    opened_at,
+                },
+            )?
+        } else {
+            // A program-bound port is one attempt; a conflict is the
+            // program's to see.
+            let owner = shard_idx_for_flow(local, local_port, destination, port, shard_count);
             self.inner
                 .state
-                .shard_at(self.accepting_shard_idx())
+                .shard_at(owner)
                 .lock()
-                .allocate_tcp_local_port_for(local, destination, port, shard_count)?
-        } else {
-            local_port
+                .start_tcp_connect(local, destination, port, local_port, hop_limit, opened_at)
+                .map_err(TcpConnectStartError::into_tcp_error)?
         };
-        let owner = shard_idx_for_flow(local, local_port, destination, port, shard_count);
-        let opened_at = StackInstant::from_nanos(self.now_nanos());
-        let stream = self.inner.state.shard_at(owner).lock().start_tcp_connect(
-            local,
-            destination,
-            port,
-            local_port,
-            hop_limit,
-            opened_at,
-        )?;
 
         loop {
             // Sampled before the handshake state is inspected, so a SYN-ACK
@@ -606,6 +939,13 @@ where
         backlog: u16,
         hop_limit: u8,
     ) -> Result<TcpListener<TcpListenerId>, TcpError> {
+        if !local_address.is_unspecified() && !self.owns_ip_address(local_address) {
+            return Err(TcpError {
+                kind: TcpErrorKind::Unavailable,
+                detail: NetworkErrorDetail::AddressNotAvailable,
+            });
+        }
+        self.synchronize_control_plane();
         let backlog = TcpListenBacklog::try_new(backlog).map_err(|_| TcpError {
             kind: TcpErrorKind::Unavailable,
             detail: NetworkErrorDetail::TcpListenStartFailed,
@@ -688,13 +1028,14 @@ where
         }
     }
 
-    pub(super) async fn execute_tcp_write_all_bytes(
+    /// Queues all of `bytes` on `stream`, parking on a full send queue
+    /// until `deadline_nanos`.
+    pub(super) async fn execute_tcp_write_until(
         &self,
         stream: TcpStreamId,
         mut bytes: Bytes,
-        timeout_nanos: u64,
+        deadline_nanos: u64,
     ) -> Result<(), TcpError> {
-        let deadline_nanos = self.now_nanos().saturating_add(timeout_nanos);
         while !bytes.is_empty() {
             // A blocked write is unblocked by the peer's window opening,
             // which arrives as an ACK on this stream's shard.
@@ -712,7 +1053,7 @@ where
             //
             // Left to the packet pump instead, the segment waits for
             // the pump's next wake, and an idle pump parks for
-            // `DHCP_RETRANSMIT_NANOS`. A request/response exchange then
+            // `CONFIGURATION_POLL_NANOS`. A request/response exchange then
             // pays a second per round trip, which is #158: 5000 echo
             // round trips could not finish inside the benchmark's 180 s
             // iteration deadline.
@@ -743,6 +1084,51 @@ where
             self.wait_for_tcp_progress(wait, deadline_nanos).await;
         }
         Ok(())
+    }
+
+    pub(super) async fn execute_tcp_write_some_bytes(
+        &self,
+        stream: TcpStreamId,
+        mut bytes: Bytes,
+        timeout_nanos: u64,
+    ) -> Result<usize, TcpError> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let deadline_nanos = self.now_nanos().saturating_add(timeout_nanos);
+        let mut written = 0usize;
+        while !bytes.is_empty() {
+            let wait = self.shard_wait_for_handle(stream);
+            let progress = self.inner.state.with_handle(stream, |state| {
+                state.try_write_tcp_bytes(stream, &mut bytes)
+            })?;
+            self.drive_tcp().await?;
+            match progress {
+                TcpWriteProgress::Room(queued) => {
+                    written += queued;
+                    if bytes.is_empty() || timeout_nanos == 0 {
+                        return Ok(written);
+                    }
+                    continue;
+                }
+                TcpWriteProgress::Pending => {
+                    if written > 0 {
+                        return Ok(written);
+                    }
+                }
+                TcpWriteProgress::Closed(error) => {
+                    return if written > 0 { Ok(written) } else { Err(error) };
+                }
+            }
+            if self.now_nanos() >= deadline_nanos {
+                return Err(TcpError {
+                    kind: TcpErrorKind::Timeout,
+                    detail: NetworkErrorDetail::TcpWriteTimeout,
+                });
+            }
+            self.wait_for_tcp_progress(wait, deadline_nanos).await;
+        }
+        Ok(written)
     }
 
     pub(super) async fn execute_tcp_read(
@@ -790,44 +1176,41 @@ where
         }
     }
 
+    /// The read behind [`Self::tcp_read_into`].
+    ///
+    /// Every copy into `buffer` happens inside a synchronous step of this
+    /// future's own poll — the caller's host call, a turn of the instance
+    /// that owns the buffer — never in a task of the network service. A
+    /// page of the buffer that is out is faulted in here, which ends the
+    /// turn, and the read starts over without counting the wait against
+    /// the deadline: the bytes it is for are already queued.
     pub(super) async fn execute_tcp_read_into(
         &self,
         stream: TcpStreamId,
-        mut buffer: RegisteredTcpReadBuffer<'_>,
+        buffer: &mut RegisteredTcpReadBuffer<'_>,
         timeout_nanos: u64,
-    ) -> Result<Option<usize>, TcpError> {
+        peek: bool,
+    ) -> Result<TcpReadInto, TcpError> {
         let deadline_nanos = self.now_nanos().saturating_add(timeout_nanos);
-        let max_bytes = buffer.capacity();
         loop {
             let wait = self.shard_wait_for_handle(stream);
-            match self.poll_tcp_read_into_once(
-                stream,
-                &mut buffer,
-                TcpReadPhasePrefix::IntoInitial,
-            )? {
-                TcpReadIntoProgress::Data(bytes) => return Ok(Some(bytes)),
-                TcpReadIntoProgress::Eof => return Ok(None),
-                TcpReadIntoProgress::Pending => {}
-            }
-
-            let drive_started = self.profile_start();
-            self.drive_tcp_read_network_burst(max_bytes).await?;
-            self.record_network_profile("tcp-read-into-drive-network", drive_started);
-            match self.poll_tcp_read_into_once(
-                stream,
-                &mut buffer,
-                TcpReadPhasePrefix::IntoAfterDrive,
-            )? {
-                TcpReadIntoProgress::Data(bytes) => return Ok(Some(bytes)),
-                TcpReadIntoProgress::Eof => return Ok(None),
-                TcpReadIntoProgress::Pending => {}
-            }
             match self
-                .poll_tcp_read_into_without_interrupt_sleep(stream, &mut buffer, deadline_nanos)
+                .poll_tcp_read_into_round(stream, buffer, deadline_nanos, peek)
                 .await?
             {
-                TcpReadIntoProgress::Data(bytes) => return Ok(Some(bytes)),
-                TcpReadIntoProgress::Eof => return Ok(None),
+                TcpReadIntoProgress::Data(bytes) => {
+                    return self.finish_tcp_read_into(stream, buffer, bytes, peek).await;
+                }
+                TcpReadIntoProgress::Eof => return Ok(TcpReadInto::Eof),
+                TcpReadIntoProgress::PageAbsent => {
+                    let fault_started = self.profile_start();
+                    let fault = buffer.bring_in_next_page().await;
+                    self.record_network_profile("tcp-read-into-page-in", fault_started);
+                    match fault {
+                        Ok(()) => continue,
+                        Err(error) => return Ok(TcpReadInto::PageLost(error)),
+                    }
+                }
                 TcpReadIntoProgress::Pending => {}
             }
             if self.now_nanos() >= deadline_nanos {
@@ -841,6 +1224,93 @@ where
             self.wait_for_tcp_progress(wait, deadline_nanos).await;
             self.record_network_profile("tcp-read-into-wait", wait_started);
         }
+    }
+
+    /// Completes a read that has delivered `delivered` bytes.
+    ///
+    /// A copy that stopped in front of a page of the buffer that is out,
+    /// with bytes still queued behind it, takes them once the page is
+    /// back, the way a read that meets a page fault in place carries on:
+    /// the read still never waits for bytes that have not arrived. A page
+    /// that cannot come back ends the read with its loss, which traps the
+    /// guest whose memory it was.
+    async fn finish_tcp_read_into(
+        &self,
+        stream: TcpStreamId,
+        buffer: &mut RegisteredTcpReadBuffer<'_>,
+        mut delivered: usize,
+        peek: bool,
+    ) -> Result<TcpReadInto, TcpError> {
+        while buffer.awaits_page() && self.tcp_receive_has_more(stream, buffer.written(), peek)? {
+            if let Err(error) = buffer.bring_in_next_page().await {
+                return Ok(TcpReadInto::PageLost(error));
+            }
+            match self.poll_tcp_read_into_once(
+                stream,
+                buffer,
+                TcpReadPhasePrefix::IntoInitial,
+                peek,
+            )? {
+                TcpReadIntoProgress::Data(more) => delivered += more,
+                // Taken again before this poll; the loop brings it back.
+                TcpReadIntoProgress::PageAbsent => {}
+                TcpReadIntoProgress::Pending | TcpReadIntoProgress::Eof => break,
+            }
+        }
+        Ok(TcpReadInto::Data(delivered))
+    }
+
+    /// Whether `stream`'s receive queue still has unread bytes past `already_peeked`
+    /// without consuming them or driving the device.
+    fn tcp_receive_has_more(
+        &self,
+        stream: TcpStreamId,
+        already_peeked: usize,
+        peek: bool,
+    ) -> Result<bool, TcpError> {
+        self.inner.state.with_handle(stream, |state| {
+            let socket = state.tcp_socket(stream)?;
+            let queued = state
+                .stack
+                .tcp_receive_queued_bytes(socket)
+                .map_err(|_| TcpError {
+                    kind: TcpErrorKind::Unavailable,
+                    detail: NetworkErrorDetail::TcpReceiveFailed,
+                })?;
+            Ok(if peek {
+                queued > already_peeked
+            } else {
+                queued > 0
+            })
+        })
+    }
+
+    /// One round of [`Self::execute_tcp_read_into`] short of parking: the
+    /// receive queue as it stands, then after one drive of the device,
+    /// then, on a device with no interrupts, the polling rounds. The
+    /// first answer that is not `Pending` ends the round.
+    async fn poll_tcp_read_into_round(
+        &self,
+        stream: TcpStreamId,
+        buffer: &mut RegisteredTcpReadBuffer<'_>,
+        deadline_nanos: u64,
+        peek: bool,
+    ) -> Result<TcpReadIntoProgress, TcpError> {
+        let read =
+            self.poll_tcp_read_into_once(stream, buffer, TcpReadPhasePrefix::IntoInitial, peek)?;
+        if !matches!(read, TcpReadIntoProgress::Pending) {
+            return Ok(read);
+        }
+        let drive_started = self.profile_start();
+        self.drive_tcp_read_network_burst(buffer.capacity()).await?;
+        self.record_network_profile("tcp-read-into-drive-network", drive_started);
+        let read =
+            self.poll_tcp_read_into_once(stream, buffer, TcpReadPhasePrefix::IntoAfterDrive, peek)?;
+        if !matches!(read, TcpReadIntoProgress::Pending) {
+            return Ok(read);
+        }
+        self.poll_tcp_read_into_without_interrupt_sleep(stream, buffer, deadline_nanos, peek)
+            .await
     }
 
     /// Names the receive state a read gave up on.
@@ -888,11 +1358,12 @@ where
     ) -> Result<TcpReadProgress, TcpError> {
         let started = self.profile_start();
         let now = StackInstant::from_nanos(self.now_nanos());
-        let read = self.inner.state.with_handle_receive_drain(
-            stream,
-            self.inner.device.queue_pair_count().max(1),
-            |state| state.poll_tcp_read(stream, max_bytes, now),
-        )?;
+        let read =
+            self.inner
+                .state
+                .with_handle_receive_drain(stream, &self.inner.pairs, |state| {
+                    state.poll_tcp_read(stream, max_bytes, now)
+                })?;
         self.record_tcp_read_progress(profile_prefix, started, &read);
         Ok(read)
     }
@@ -902,14 +1373,21 @@ where
         stream: TcpStreamId,
         buffer: &mut RegisteredTcpReadBuffer<'_>,
         profile_prefix: TcpReadPhasePrefix,
+        peek: bool,
     ) -> Result<TcpReadIntoProgress, TcpError> {
         let started = self.profile_start();
         let now = StackInstant::from_nanos(self.now_nanos());
-        let read = self.inner.state.with_handle_receive_drain(
-            stream,
-            self.inner.device.queue_pair_count().max(1),
-            |state| state.poll_tcp_read_into(stream, buffer, now),
-        )?;
+        let read = if peek {
+            self.inner
+                .state
+                .with_handle(stream, |state| state.poll_tcp_peek_into(stream, buffer))?
+        } else {
+            self.inner
+                .state
+                .with_handle_receive_drain(stream, &self.inner.pairs, |state| {
+                    state.poll_tcp_read_into(stream, buffer, now)
+                })?
+        };
         self.record_tcp_read_into_progress(profile_prefix, started, &read);
         Ok(read)
     }
@@ -975,6 +1453,7 @@ where
         stream: TcpStreamId,
         buffer: &mut RegisteredTcpReadBuffer<'_>,
         deadline_nanos: u64,
+        peek: bool,
     ) -> Result<TcpReadIntoProgress, TcpError> {
         let capabilities = self.inner.device.capabilities().events;
         if !capabilities.polling || capabilities.interrupts {
@@ -997,8 +1476,15 @@ where
                     TcpError::from_io(error, NetworkErrorDetail::VirtioAdvanceFailed)
                 })?;
             self.record_network_profile("tcp-read-into-polling-drive-network", drive_started);
-            match self.poll_tcp_read_into_once(stream, buffer, TcpReadPhasePrefix::IntoPolling)? {
-                ready @ (TcpReadIntoProgress::Data(_) | TcpReadIntoProgress::Eof) => {
+            match self.poll_tcp_read_into_once(
+                stream,
+                buffer,
+                TcpReadPhasePrefix::IntoPolling,
+                peek,
+            )? {
+                ready @ (TcpReadIntoProgress::Data(_)
+                | TcpReadIntoProgress::Eof
+                | TcpReadIntoProgress::PageAbsent) => {
                     return Ok(ready);
                 }
                 TcpReadIntoProgress::Pending => {}
@@ -1124,9 +1610,11 @@ where
     ///
     /// An operation sweeps every pair — it is the stack's whole driver
     /// while it runs — while a pump reclaims only the pair it owns:
-    /// every other pair has a pump of its own parked on it. A pair
-    /// another processor currently holds is skipped either way: that
-    /// processor is draining it, and this poll has nothing to add.
+    /// every other pair has a pump of its own parked on it. The sweep
+    /// covers every pair brought up, live or not, so what a pair held
+    /// when it stopped being live is still collected. A pair another
+    /// processor currently holds is skipped either way: that processor
+    /// is draining it, and this poll has nothing to add.
     fn reclaim_transmit_completions(
         &self,
         budget: usize,
@@ -1151,6 +1639,70 @@ where
         Ok(reclaimed)
     }
 
+    /// Demuxes one frame the device lent to the shard that owns its
+    /// flow, and records what became of it in `batch`.
+    ///
+    /// This is the receive drain's sink, so it runs with the frame's
+    /// queue pair held: the pair's receive state ranks above the shard
+    /// lock `dispatch_rx_frame` takes, and nothing here waits for the
+    /// pair. The shard that took the frame is remembered rather than
+    /// signalled: the signal belongs after every lock is released, and
+    /// a batch that lands several frames in the same shard should
+    /// release its waiters once.
+    ///
+    /// Each frame takes its owning shard's lock on its own, so frames
+    /// for different flows are processed in parallel by other
+    /// processors and each shard's stack only sees the connections it
+    /// owns.
+    pub(super) fn deliver_rx_frame(
+        &self,
+        frame: &RxFrame,
+        received_at: StackInstant,
+        batch: &mut RxBatchDelivery,
+    ) {
+        let dispatch_started = self.profile_start();
+        let frame_len = frame.len();
+        batch.lent_bytes = batch.lent_bytes.saturating_add(frame_len);
+        if self
+            .inner
+            .packet_taps
+            .tap_rx_frame(IFINDEX_ETH0, frame.bytes.as_ref())
+        {
+            self.inner.state.any_arrival.signal();
+        }
+        if self.inner.icmp_sockets.tap_rx_frame(frame.bytes.as_ref()) {
+            self.inner.state.any_arrival.signal();
+        }
+        match self
+            .inner
+            .state
+            .dispatch_rx_frame(frame, received_at, &self.inner.control)
+        {
+            RxFrameDispatch::Delivered { shard_idx } => {
+                batch.arrivals.record(shard_idx);
+                self.inner.state.record_received(shard_idx, 1);
+                batch.delivered += 1;
+                batch.delivered_bytes = batch.delivered_bytes.saturating_add(frame_len);
+            }
+            // The frame is already off the ring and cannot be put back,
+            // so it is lost — which is what a closed receive window
+            // means and what the peer's retransmission is for. The rest
+            // of the batch belongs to other shards and is delivered
+            // regardless: one saturated flow does not get to drop
+            // another flow's segments, nor an ARP request.
+            RxFrameDispatch::Backpressured { shard_idx } => {
+                self.inner.state.record_receive_refused(shard_idx, 1);
+            }
+            RxFrameDispatch::Malformed => {
+                batch.delivered += 1;
+                batch.delivered_bytes = batch.delivered_bytes.saturating_add(frame_len);
+            }
+        }
+        if let Some(dispatch) = NetworkPerfSpan::between(dispatch_started, self.profile_start()) {
+            batch.dispatch.add(dispatch);
+        }
+    }
+
     /// Drains received frames from the queue pairs this poll scope
     /// owns, which is what puts a reply into the shard that is waiting
     /// for it.
@@ -1163,37 +1715,45 @@ where
     /// A pump visits only the pair it owns; every other pair has a pump
     /// of its own parked on it, so a frame is never without a drainer.
     ///
+    /// Each frame reaches `sink` while the device still holds the pair
+    /// it came from, so frames of one pair are delivered in ring order
+    /// however many processors drain it: a second drainer cannot take
+    /// the frames behind a batch and deliver them before the batch
+    /// lands.
+    ///
     /// The local pair is visited first, so a processor drains its own
     /// ring before it looks at anyone else's, and a pair another
     /// processor already holds is skipped by the device's `try_lock` —
-    /// that processor is draining it and this poll has nothing to add.
-    /// `None` means every pair the scope covers was held, which is the
-    /// same "come back later" a single-pair drain reports.
+    /// that processor is delivering it, and wakes the pair's waiters if
+    /// it lets go with frames still on the ring, so this poll has
+    /// nothing to add. `None` means every pair the scope covers was
+    /// held, which is the same "come back later" a single-pair drain
+    /// reports.
+    ///
+    /// `limit` bounds the frames the whole sweep hands to `sink`, and
+    /// with it how long any one pair is held.
     ///
     /// A pair that refuses ends the sweep, and the refusal travels back
-    /// beside the frames the sweep had already collected rather than in
-    /// place of them. Those frames are off the ring and no used entry
-    /// can be put back, so dropping them to report the error costs up
-    /// to a whole batch of good frames per malformed chain and makes
-    /// the peer retransmit data the guest did receive. The refusal is
-    /// counted against the pair that produced it here, because this is
-    /// the last place that knows which pair that was.
+    /// beside the count of frames the sweep had already delivered. The
+    /// refusal is counted against the pair that produced it here,
+    /// because this is the last place that knows which pair that was.
     fn receive_frames_immediate(
         &self,
         pairs: impl Iterator<Item = usize>,
-        frames: &mut [Option<RxFrame>],
+        limit: usize,
+        mut sink: impl FnMut(&RxFrame),
     ) -> Option<RxDrain> {
         let mut received = 0usize;
         let mut drained_a_pair = false;
         for pair_idx in pairs {
-            if received >= frames.len() {
+            if received >= limit {
                 break;
             }
-            let Some(drain) = self
-                .inner
-                .device
-                .try_receive_frames_immediate_on(pair_idx, &mut frames[received..])
-            else {
+            let Some(drain) = self.inner.device.try_receive_frames_immediate_on(
+                pair_idx,
+                limit - received,
+                &mut sink,
+            ) else {
                 continue;
             };
             drained_a_pair = true;
@@ -1221,7 +1781,7 @@ where
         // configuration the control plane is about to push into the
         // shards. Both are interface-wide duties — an operation driving
         // the stack itself keeps them, and of the pumps only the one on
-        // the bootstrap processor's pair does, since a link or
+        // pair 0 does, since a link or
         // configuration event arrives on no pair. That pump also runs
         // the configuration state machines themselves, between the link
         // check that may have restarted them and the publication of
@@ -1281,148 +1841,78 @@ where
             }
 
             let receive_limit = remaining_rx_budget.min(NETWORK_RX_BATCH_FRAMES);
-            let mut frames: [Option<RxFrame>; NETWORK_RX_BATCH_FRAMES] =
-                core::array::from_fn(|_| None);
+            let received_at = StackInstant::from_nanos(self.now_nanos());
+            let mut batch = RxBatchDelivery::new();
+            // Each frame is demuxed to its shard from inside the drain,
+            // while the device still holds the pair it came from. That
+            // is what keeps two drainers of one pair — its pump and an
+            // operation sweeping every pair — from delivering its frames
+            // in an order the ring never had. A drain that popped a
+            // batch and released the pair before demuxing it let the
+            // other drainer pop the frames behind the batch and land
+            // them first, and the stack read every overtaken segment as
+            // a hole: it queued the earlier segment out of order and
+            // owed the peer a duplicate acknowledgement, and the peer
+            // fast-retransmitted data that was never lost (#776).
             let ring_started = self.profile_start();
             let drain = self.receive_frames_immediate(
                 scope.pairs(local_pair, pair_count),
-                &mut frames[..receive_limit],
+                receive_limit,
+                |frame| self.deliver_rx_frame(frame, received_at, &mut batch),
             );
-            // Only the immediate path's frames count as ring events: a
-            // fallback's frames come from pair zero's async receive and
-            // belong to `rx-fallback`.
-            let ring_frames = drain.as_ref().map_or(0, |drain| drain.received);
-            self.record_network_profile_events_bytes(
+            let ring_finished = self.profile_start();
+            // The hold interleaves the driver's ring work with the demux
+            // frame by frame, so the two phases are the hold split by
+            // the demux time summed inside it: `rx-dispatch` is that
+            // sum, and `rx-ring` the rest of the hold — popping, chain
+            // assembly, and posting the pass's buffers back.
+            let received_batch = drain.as_ref().map_or(0, |drain| drain.received);
+            let hold = NetworkPerfSpan::between(ring_started, ring_finished);
+            self.record_network_profile_span(
                 source.rx_ring_phase(),
-                ring_started,
-                ring_frames,
-                frames[..ring_frames]
-                    .iter()
-                    .flatten()
-                    .map(RxFrame::len)
-                    .sum(),
-            );
-            let RxDrain {
-                received: received_batch,
-                refusal,
-            } = match drain {
-                Some(drain) => drain,
-                // The immediate path found every pair it covers held
-                // mid-drain by somebody else. The pair-agnostic receive
-                // is pair zero's async lock — worth taking only when
-                // this scope owns pair zero; any other held pair is
-                // being drained by its pump and needs nothing from us.
-                None if scope.covers_pair_zero() => {
-                    let mut received_batch = 0usize;
-                    for frame in &mut frames[..receive_limit] {
-                        let Some(received_frame) = self.inner.device.try_receive_frame().await?
-                        else {
-                            break;
-                        };
-                        // The lock wait inside `try_receive_frame` is
-                        // outside this span: only the synchronous
-                        // hand-off of the frame it produced is measured.
-                        let fallback_started = self.profile_start();
-                        *frame = Some(received_frame);
-                        received_batch += 1;
-                        self.record_network_profile_events(
-                            source.rx_fallback_phase(),
-                            fallback_started,
-                            1,
-                        );
-                    }
-                    RxDrain::completed(received_batch)
-                }
-                None => break,
-            };
-            // A refused drain still falls through the demux below, so
-            // the frames it did take reach their shards and their
-            // receive slots go back to the device before the error is
-            // reported at the bottom of the iteration.
-            if received_batch == 0 && refusal.is_none() {
-                break;
-            }
-
-            let received_at = StackInstant::from_nanos(self.now_nanos());
-            // Demux each frame to the shard owning its destination
-            // port. The previous single-shard path locked
-            // `shard_for_default` once per batch; under multi-shard
-            // we lock the owning shard per-frame so different
-            // ports can be processed in parallel by other CPUs and
-            // each shard's Stack only sees the connections it
-            // actually owns.
-            //
-            // The shard that took a frame is remembered rather than
-            // signalled here: the signal belongs after the lock is
-            // released, and a batch that lands several frames in the
-            // same shard should release its waiters once.
-            let mut arrivals = ShardArrivals::new();
-            let dispatch_started = self.profile_start();
-            for frame in frames[..received_batch].iter().flatten() {
-                let frame_len = frame.len();
-                match self
-                    .inner
-                    .state
-                    .dispatch_rx_frame(frame, received_at, &self.inner.control)
-                {
-                    RxFrameDispatch::Delivered { shard_idx } => {
-                        arrivals.record(shard_idx);
-                        self.inner.state.record_received(shard_idx, 1);
-                        received += 1;
-                        received_bytes = received_bytes.saturating_add(frame_len);
-                    }
-                    // The frame is already off the ring and cannot be
-                    // put back, so it is lost — which is what a closed
-                    // receive window means and what the peer's
-                    // retransmission is for. The rest of the batch
-                    // belongs to other shards and is delivered
-                    // regardless: one saturated flow does not get to
-                    // drop another flow's segments, nor an ARP request.
-                    RxFrameDispatch::Backpressured { shard_idx } => {
-                        self.inner.state.record_receive_refused(shard_idx, 1);
-                    }
-                    RxFrameDispatch::Malformed => {
-                        received += 1;
-                        received_bytes = received_bytes.saturating_add(frame_len);
-                    }
-                }
-            }
-            self.record_network_profile_events(
-                source.rx_dispatch_phase(),
-                dispatch_started,
+                hold.map(|hold| hold.excluding(batch.dispatch)),
                 received_batch,
+                batch.lent_bytes,
             );
-            // Every shard that took a frame is released here. Without
-            // this a reply demuxed into a foreign shard would sit there
-            // until its waiter's own deadline expired.
+            if received_batch != 0 {
+                self.record_network_profile_span(
+                    source.rx_dispatch_phase(),
+                    hold.map(|_| batch.dispatch),
+                    received_batch,
+                    0,
+                );
+            }
+            // `None`: every pair this scope covers is held by somebody
+            // else, who is delivering it and wakes the pair's waiters
+            // if it lets go with frames left on the ring. The caller
+            // parks on the wait it armed before this poll.
+            let Some(RxDrain { refusal, .. }) = drain else {
+                break;
+            };
+            received += batch.delivered;
+            received_bytes = received_bytes.saturating_add(batch.delivered_bytes);
+            // Every shard that took a frame is released here, after the
+            // ring and shard locks are gone, so a woken waiter never
+            // contends with the drain that woke it. Without this a reply
+            // demuxed into a foreign shard would sit there until its
+            // waiter's own deadline expired.
             let signal_started = self.profile_start();
-            self.inner.state.notify_arrivals(&arrivals);
+            self.inner.state.notify_arrivals(&batch.arrivals);
             self.record_network_profile_events(
                 source.rx_signal_phase(),
                 signal_started,
-                arrivals.len(),
+                batch.arrivals.len(),
             );
 
-            let repost_started = self.profile_start();
-            let reposted = self
-                .inner
-                .device
-                .repost_rx_frames_immediate(&mut frames[..received_batch])?;
-            // Returning the batch's slots is the same driver receive the
-            // ring phase covers; it records no frames of its own.
-            self.record_network_profile_events(source.rx_ring_phase(), repost_started, 0);
-            if reposted.is_none() {
-                for frame in &mut frames[..received_batch] {
-                    drop(frame.take());
-                }
-            }
-
-            // The drain that produced this batch was refused. Its
-            // frames have reached their shards and their receive slots
-            // are back with the device, so the error is what is left to
-            // report.
+            // The drain that produced this batch was refused. The frames
+            // in front of the refusal have reached their shards and
+            // their receive slots are back with the device, so the error
+            // is what is left to report.
             if let Some(refusal) = refusal {
                 return Err(refusal);
+            }
+            if received_batch == 0 {
+                break;
             }
         }
         self.record_network_profile_events_bytes(
@@ -1443,23 +1933,23 @@ where
         // the pump's pair for a pump.
         let drive_tcp = |state: &mut NetworkShard| {
             state
-                .stack
-                .drive_tcp(now)
+                .drive_tcp(now, &self.inner.control)
                 .unwrap_or_else(|error| tracing::debug!(?error, "failed to drive TCP control"));
         };
         match scope {
             NetworkPollScope::Interface => self.inner.state.for_each(drive_tcp),
-            NetworkPollScope::Pair { pair, .. } => self
-                .inner
-                .state
-                .for_each_on_pair(pair, pair_count, drive_tcp),
+            NetworkPollScope::Pair { pair, .. } => {
+                self.inner
+                    .state
+                    .for_each_on_pair(pair, self.inner.pairs.layout(), drive_tcp)
+            }
         }
         let tcp_finished = self.profile_start();
         if let Some(probe) = tcp_read_probe {
             tcp_read_started = self.profile_start();
             tcp_read = Some(self.inner.state.with_handle_receive_drain(
                 probe.stream,
-                pair_count,
+                &self.inner.pairs,
                 |state| state.poll_tcp_read(probe.stream, probe.max_bytes, now),
             ));
             tcp_read_finished = self.profile_start();
@@ -1572,7 +2062,8 @@ where
         read: &TcpReadIntoProgress,
     ) {
         let (phase, bytes) = match read {
-            TcpReadIntoProgress::Pending => (
+            // A read that waits for a page of its buffer moved nothing yet.
+            TcpReadIntoProgress::Pending | TcpReadIntoProgress::PageAbsent => (
                 tcp_read_profile_phase(prefix, TcpReadPhaseOutcome::Pending),
                 0,
             ),
@@ -1588,9 +2079,175 @@ where
     }
 }
 
+/// Why a connection could not be started on a shard.
+///
+/// A caller that chooses the local port tells the two apart: only
+/// [`Self::PortInUse`] is cured by another port. A program-bound port
+/// sees either as the same [`TcpError`].
+#[derive(Debug)]
+pub(super) enum TcpConnectStartError {
+    /// A listener holds the local port, or a non-closed socket
+    /// (TIME-WAIT included) holds the four-tuple.
+    PortInUse,
+    /// Anything another local port would not change.
+    Failed(TcpError),
+}
+
+impl TcpConnectStartError {
+    /// The error a caller that did not choose the port sees.
+    pub(super) fn into_tcp_error(self) -> TcpError {
+        match self {
+            Self::PortInUse => TcpError {
+                kind: TcpErrorKind::Unavailable,
+                detail: NetworkErrorDetail::TcpConnectStartFailed,
+            },
+            Self::Failed(error) => error,
+        }
+    }
+}
+
+/// What a connect without a bound port knows before it has one.
+#[derive(Clone, Copy)]
+pub(super) struct TcpConnectRequest {
+    pub(super) local: IpAddress,
+    pub(super) destination: IpAddress,
+    pub(super) port: u16,
+    pub(super) hop_limit: u8,
+    pub(super) opened_at: StackInstant,
+}
+
+impl TcpConnectRequest {
+    /// The shard each local port's flow hashes to, on `shard_count`
+    /// shards.
+    pub(super) fn port_owners(&self, shard_count: usize) -> PortOwners {
+        PortOwners::new(self.local, self.destination, self.port, shard_count)
+    }
+
+    /// Opens the connection from `local_port` on `shard`, which must be
+    /// the flow's owner.
+    fn start_on(
+        &self,
+        shard: &mut NetworkShard,
+        local_port: u16,
+    ) -> Result<TcpStreamId, TcpConnectStartError> {
+        shard.start_tcp_connect(
+            self.local,
+            self.destination,
+            self.port,
+            local_port,
+            self.hop_limit,
+            self.opened_at,
+        )
+    }
+}
+
+/// A connection an ephemeral-port connect opened, and the candidate it
+/// took: an [`OwnCandidate`] or a [`ForeignCandidate`], which advance
+/// different counters of the destination.
+#[derive(Clone, Copy)]
+pub(super) struct OpenedTcpConnect<Taken> {
+    pub(super) stream: TcpStreamId,
+    pub(super) taken: Taken,
+}
+
+impl NetworkShardSet {
+    /// Chooses an ephemeral port and opens the connection from it, as
+    /// one step, from the window of shard `accepting`.
+    ///
+    /// The start depends on the destination (RFC 6056 §3.3.3,
+    /// [`ConnectPortSelector`]) and the walk runs over the accepting
+    /// shard's own ports in rank order ([`EphemeralCandidates`]): every
+    /// own port is first for an equal share of the keyed starts, and
+    /// successive connects to one destination take successive own ports,
+    /// so a four-tuple a peer may still hold is not drawn again before a
+    /// lap of them. A port whose flow hashes back to the accepting shard
+    /// is preferred because the connection is then also received on the
+    /// processor that opened it, with no cross-processor hop for its
+    /// whole life. Only with every own port in use are the ports that
+    /// hash elsewhere tried, on their owning shards, in window order
+    /// from the keyed start plus the destination's foreign count. Once a
+    /// candidate opens, the count of its kind advances past it.
+    ///
+    /// Locks: the accepting shard's lock is held to read its window, the
+    /// key and the destination's counters, released while the window is
+    /// classified, taken again for the own half and for recording an own
+    /// take, and once more to record a foreign take. Each foreign
+    /// candidate is tried under its owner's lock alone; no two shard
+    /// locks are ever held, and none across an await.
+    ///
+    /// Two connects to one destination may read the same counters
+    /// before either records its take and so start at the same rank.
+    /// The one that tries a port second finds it in use, because the
+    /// test and the open both run under the lock of the port's owner,
+    /// and moves on to the next; each then advances the count by the
+    /// ranks it passed plus one, and since the advances add, the count
+    /// ends past both ports. A race only moves a destination's start
+    /// further on, never back onto a port just taken.
+    ///
+    /// A candidate in use ([`TcpConnectStartError::PortInUse`]) moves
+    /// on to the next; any other failure ends the search. Only a window
+    /// with every candidate in use fails with
+    /// [`NetworkErrorDetail::TcpNoEphemeralPorts`].
+    pub(super) fn open_ephemeral_tcp_connect(
+        &self,
+        accepting: usize,
+        request: TcpConnectRequest,
+    ) -> Result<TcpStreamId, TcpError> {
+        let owners = request.port_owners(self.shard_count());
+        let (start, slot) = self.shard_at(accepting).lock().connect_start(&request);
+        let candidates =
+            EphemeralCandidates::classify(start, |port| owners.owner_of(port) == accepting);
+        {
+            let mut shard = self.shard_at(accepting).lock();
+            if let Some(opened) = shard.open_tcp_connect_along_own_flows(&candidates, request)? {
+                shard.connect_ports.took_own(slot, opened.taken);
+                return Ok(opened.stream);
+            }
+        }
+        let opened = self.open_tcp_connect_along_foreign_flows(&candidates, &owners, request)?;
+        self.shard_at(accepting)
+            .lock()
+            .connect_ports
+            .took_foreign(slot, opened.taken);
+        Ok(opened.stream)
+    }
+
+    /// The second half of [`Self::open_ephemeral_tcp_connect`]: the
+    /// ports of `candidates` that hash to a shard other than the
+    /// accepting one, each opened on its owner under `owners`.
+    pub(super) fn open_tcp_connect_along_foreign_flows(
+        &self,
+        candidates: &EphemeralCandidates,
+        owners: &PortOwners,
+        request: TcpConnectRequest,
+    ) -> Result<OpenedTcpConnect<ForeignCandidate>, TcpError> {
+        for candidate in candidates.foreign_ports() {
+            let owner = owners.owner_of(candidate.port);
+            match request.start_on(&mut self.shard_at(owner).lock(), candidate.port) {
+                Ok(stream) => {
+                    return Ok(OpenedTcpConnect {
+                        stream,
+                        taken: candidate,
+                    });
+                }
+                Err(TcpConnectStartError::PortInUse) => {}
+                Err(TcpConnectStartError::Failed(error)) => return Err(error),
+            }
+        }
+        Err(TcpError {
+            kind: TcpErrorKind::Unavailable,
+            detail: NetworkErrorDetail::TcpNoEphemeralPorts,
+        })
+    }
+}
+
 impl NetworkShard {
     /// Opens a connection on this shard, which the caller has already
     /// established is the one the flow hashes to.
+    ///
+    /// A port a listener holds, or a four-tuple a non-closed socket
+    /// (TIME-WAIT included) holds, is [`TcpConnectStartError::PortInUse`]:
+    /// the only failure a different local port can cure.
     pub(super) fn start_tcp_connect(
         &mut self,
         local: IpAddress,
@@ -1599,12 +2256,13 @@ impl NetworkShard {
         local_port: u16,
         hop_limit: u8,
         now: StackInstant,
-    ) -> Result<TcpStreamId, TcpError> {
+    ) -> Result<TcpStreamId, TcpConnectStartError> {
+        const START_FAILED: TcpError = TcpError {
+            kind: TcpErrorKind::Unavailable,
+            detail: NetworkErrorDetail::TcpConnectStartFailed,
+        };
         if !self.is_tcp_local_port_free(local_port) {
-            return Err(TcpError {
-                kind: TcpErrorKind::Unavailable,
-                detail: NetworkErrorDetail::TcpConnectStartFailed,
-            });
+            return Err(TcpConnectStartError::PortInUse);
         }
         let local = TcpEndpoint {
             address: local,
@@ -1619,18 +2277,49 @@ impl NetworkShard {
         let socket = self
             .stack
             .open_tcp_connect(local, remote, initial_sequence)
-            .map_err(|error| {
-                map_tcp_open_error(error, NetworkErrorDetail::TcpConnectStartFailed)
+            .map_err(|error| match error {
+                StackError::AddressInUse => TcpConnectStartError::PortInUse,
+                other => TcpConnectStartError::Failed(map_tcp_open_error(
+                    other,
+                    NetworkErrorDetail::TcpConnectStartFailed,
+                )),
             })?;
         // Applied before the connect loop drives the stack, so the SYN itself
         // already carries the caller's TTL.
         self.stack
             .set_tcp_hop_limit(socket, hop_limit)
-            .map_err(|_| TcpError {
-                kind: TcpErrorKind::Unavailable,
-                detail: NetworkErrorDetail::TcpConnectStartFailed,
-            })?;
+            .map_err(|_| TcpConnectStartError::Failed(START_FAILED))?;
         Ok(self.insert_tcp_stream(socket))
+    }
+
+    /// Opens an ephemeral-port connection on this shard from the own
+    /// ports of `candidates`, this shard's own window.
+    ///
+    /// Only a port whose flow hashes to this shard is tried here, which
+    /// is what makes a connection opened on this processor also
+    /// received on it. A port that is in use is skipped; any other
+    /// failure is returned. `None` means no port of this shard opened,
+    /// and the caller tries the rest on their owning shards.
+    ///
+    /// Runs under this shard's lock, which the caller holds.
+    pub(super) fn open_tcp_connect_along_own_flows(
+        &mut self,
+        candidates: &EphemeralCandidates,
+        request: TcpConnectRequest,
+    ) -> Result<Option<OpenedTcpConnect<OwnCandidate>>, TcpError> {
+        for candidate in candidates.own_ports() {
+            match request.start_on(self, candidate.port) {
+                Ok(stream) => {
+                    return Ok(Some(OpenedTcpConnect {
+                        stream,
+                        taken: candidate,
+                    }));
+                }
+                Err(TcpConnectStartError::PortInUse) => {}
+                Err(TcpConnectStartError::Failed(error)) => return Err(error),
+            }
+        }
+        Ok(None)
     }
 
     /// Installs this shard's replica of a listener into `slot`.
@@ -1646,12 +2335,6 @@ impl NetworkShard {
         backlog: TcpListenBacklog,
         hop_limit: u8,
     ) -> Result<(), TcpError> {
-        if !self.is_tcp_local_port_free(local_port) {
-            return Err(TcpError {
-                kind: TcpErrorKind::Unavailable,
-                detail: NetworkErrorDetail::TcpListenStartFailed,
-            });
-        }
         let stack_socket = self
             .stack
             .open_tcp_listen(
@@ -1847,20 +2530,30 @@ impl NetworkShard {
         now: StackInstant,
     ) -> Result<TcpReadIntoProgress, TcpError> {
         let socket = self.tcp_socket(stream)?;
-        match self
+        let read = self
             .stack
             .tcp_read_into(socket, buffer, now)
             .map_err(|_| TcpError {
                 kind: TcpErrorKind::Unavailable,
                 detail: NetworkErrorDetail::TcpReceiveFailed,
-            })? {
-            TcpReadIntoState::Pending => Ok(TcpReadIntoProgress::Pending),
-            TcpReadIntoState::Data(bytes) => Ok(TcpReadIntoProgress::Data(bytes)),
-            TcpReadIntoState::Closed(close) => match tcp_close_error(close) {
-                Some(error) => Err(error),
-                None => Ok(TcpReadIntoProgress::Eof),
-            },
-        }
+            })?;
+        map_tcp_read_into_state(read, buffer)
+    }
+
+    pub(super) fn poll_tcp_peek_into(
+        &self,
+        stream: TcpStreamId,
+        buffer: &mut RegisteredTcpReadBuffer<'_>,
+    ) -> Result<TcpReadIntoProgress, TcpError> {
+        let socket = self.tcp_socket(stream)?;
+        let read = self
+            .stack
+            .tcp_peek_into(socket, buffer.written(), buffer)
+            .map_err(|_| TcpError {
+                kind: TcpErrorKind::Unavailable,
+                detail: NetworkErrorDetail::TcpReceiveFailed,
+            })?;
+        map_tcp_read_into_state(read, buffer)
     }
 
     /// Retires `stream` and hands what is left of the connection to the
@@ -1939,43 +2632,179 @@ impl NetworkShard {
         })
     }
 
-    /// Allocates an ephemeral port for a flow to a known peer,
-    /// preferring one whose answers hash back to this shard.
-    ///
-    /// Ownership follows the hash whatever port is chosen, so this is
-    /// not a correctness requirement — it is what makes steering pay:
-    /// a connection opened on this processor is then also received on
-    /// it, with no cross-processor hop for its whole life. The walk is
-    /// bounded by the shard's own window, and falls back to the first
-    /// free port it saw, which the caller then places by its hash.
-    pub(super) fn allocate_tcp_local_port_for(
-        &mut self,
-        local: IpAddress,
-        remote: IpAddress,
-        remote_port: u16,
-        shard_count: usize,
-    ) -> Result<u16, TcpError> {
-        let mut fallback = None;
-        for candidate in self.ephemeral_walk() {
-            if !self.is_tcp_local_port_free(candidate) {
-                continue;
-            }
-            if shard_idx_for_flow(local, candidate, remote, remote_port, shard_count)
-                == self.shard_idx
-            {
-                return Ok(candidate);
-            }
-            fallback.get_or_insert(candidate);
-        }
-        fallback.ok_or(TcpError {
-            kind: TcpErrorKind::Unavailable,
-            detail: NetworkErrorDetail::TcpNoEphemeralPorts,
-        })
-    }
-
     pub(super) fn is_tcp_local_port_free(&self, port: u16) -> bool {
         self.tcp_listeners
             .iter()
             .all(|state| state.local_port != port)
+    }
+}
+
+fn map_tcp_read_into_state(
+    read: TcpReadIntoState,
+    buffer: &RegisteredTcpReadBuffer<'_>,
+) -> Result<TcpReadIntoProgress, TcpError> {
+    match read {
+        TcpReadIntoState::Pending => Ok(TcpReadIntoProgress::Pending),
+        // The stack hands over nothing, though bytes are queued, only
+        // when the buffer reported no room: full, or its next page out.
+        TcpReadIntoState::Data(0) if buffer.awaits_page() => Ok(TcpReadIntoProgress::PageAbsent),
+        TcpReadIntoState::Data(bytes) => Ok(TcpReadIntoProgress::Data(bytes)),
+        TcpReadIntoState::Closed(close) => match tcp_close_error(close) {
+            Some(error) => Err(error),
+            None => Ok(TcpReadIntoProgress::Eof),
+        },
+    }
+}
+
+/// The zero-copy receive against guest pages swap has taken: bytes go
+/// from the stream's receive queue into guest memory once, and only into
+/// a page the copying step saw present.
+#[cfg(test)]
+mod read_into_tests {
+    use alloc::vec::Vec;
+    use core::future::Future;
+    use core::pin::{Pin, pin};
+    use core::task::{Context, Poll, Waker};
+
+    use helios_netstack::{TcpFlags, TcpHeader};
+
+    use crate::memory::{GUEST_SWAP_PAGE, GuestSwap, SwapFaultError};
+    use crate::network::EstablishedTcpFixture;
+    use crate::{RegisteredTcpReadBuffer, TcpReadInto};
+
+    const PAGE: usize = GUEST_SWAP_PAGE;
+
+    /// The bytes of one segment the peer sends.
+    const SEGMENT: usize = 1_400;
+
+    fn poll_once<F: Future>(future: Pin<&mut F>) -> Option<F::Output> {
+        match future.poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(output) => Some(output),
+            Poll::Pending => None,
+        }
+    }
+
+    /// What a read finished with, if it finished in this poll; the stream
+    /// is live, so it never fails.
+    fn read_result(
+        read: Pin<&mut impl Future<Output = Result<TcpReadInto, crate::TcpError>>>,
+    ) -> Option<TcpReadInto> {
+        poll_once(read).map(|read| read.expect("the stream is live"))
+    }
+
+    /// Text in Chinese, Japanese and Korean, repeated to `len` bytes.
+    fn cjk_bytes(len: usize) -> Vec<u8> {
+        "数据データ데이터".bytes().cycle().take(len).collect()
+    }
+
+    /// The peer sends `payload` as segments of [`SEGMENT`] bytes, in order.
+    fn deliver(fixture: &EstablishedTcpFixture, payload: &[u8]) {
+        for (index, segment) in payload.chunks(SEGMENT).enumerate() {
+            fixture.deliver(
+                TcpHeader {
+                    source_port: EstablishedTcpFixture::PEER_PORT,
+                    destination_port: EstablishedTcpFixture::LOCAL_PORT,
+                    // The handshake took one sequence number on each side.
+                    sequence: EstablishedTcpFixture::PEER_SEQUENCE + 1 + (index * SEGMENT) as u32,
+                    acknowledgement: EstablishedTcpFixture::LOCAL_SEQUENCE + 1,
+                    flags: TcpFlags::ACK.union(TcpFlags::PSH),
+                    window_size: u16::MAX,
+                },
+                segment,
+            );
+        }
+    }
+
+    fn buffer<'a>(swap: &GuestSwap, ranges: &'a [(usize, usize)]) -> RegisteredTcpReadBuffer<'a> {
+        // SAFETY: every range lies inside the test memory, which outlives
+        // the buffer, and nothing else writes it while the read runs.
+        unsafe { RegisteredTcpReadBuffer::new(swap.base(), ranges, Some(swap.residency())) }
+    }
+
+    /// Bytes that arrived while the page they land on was out stay queued
+    /// until the page is back, then land on it intact.
+    #[test]
+    fn bytes_for_an_evicted_page_land_intact_once_it_is_back() {
+        let fixture = EstablishedTcpFixture::new();
+        let service = fixture.service();
+        let mut swap = GuestSwap::new(2);
+        swap.evict(1);
+        let payload = cjk_bytes(SEGMENT);
+        deliver(&fixture, &payload);
+
+        let ranges = [(PAGE, SEGMENT)];
+        let mut buffer = buffer(&swap, &ranges);
+        let mut read = pin!(service.tcp_read_into(fixture.stream(), &mut buffer, 0));
+        assert!(
+            poll_once(read.as_mut()).is_none(),
+            "the read waits for the page instead of writing it"
+        );
+        assert_eq!(swap.queued_faults(), 1, "the page was asked for");
+        assert!(swap.is_out(1), "nothing has read the page back yet");
+
+        swap.serve();
+        assert_eq!(read_result(read.as_mut()), Some(TcpReadInto::Data(SEGMENT)));
+        assert!(swap.bytes()[PAGE..PAGE + SEGMENT] == payload[..]);
+    }
+
+    /// One read over two segments whose buffer starts on a present page
+    /// and runs onto an evicted one: what fits before the page that is
+    /// out lands at once, the rest once that page is back, all in one
+    /// read and in order.
+    #[test]
+    fn a_read_spanning_a_present_and_an_evicted_page_lands_whole() {
+        let fixture = EstablishedTcpFixture::new();
+        let service = fixture.service();
+        let mut swap = GuestSwap::new(2);
+        swap.evict(1);
+        let payload = cjk_bytes(2 * SEGMENT);
+        deliver(&fixture, &payload);
+
+        let head = 1_000;
+        let ranges = [(PAGE - head, head), (PAGE, 2 * SEGMENT - head)];
+        let mut buffer = buffer(&swap, &ranges);
+        let mut read = pin!(service.tcp_read_into(fixture.stream(), &mut buffer, 0));
+        assert!(poll_once(read.as_mut()).is_none());
+        assert!(
+            swap.bytes()[PAGE - head..PAGE] == payload[..head],
+            "the bytes for the present page landed in the first poll"
+        );
+        assert_eq!(swap.queued_faults(), 1);
+
+        swap.serve();
+        assert_eq!(
+            read_result(read.as_mut()),
+            Some(TcpReadInto::Data(2 * SEGMENT))
+        );
+        assert!(swap.bytes()[PAGE - head..PAGE - head + 2 * SEGMENT] == payload[..]);
+    }
+
+    /// A page that cannot come back ends the read with its loss, and the
+    /// bytes it was for stay queued on the stream.
+    #[test]
+    fn a_lost_page_ends_the_read_and_leaves_the_bytes_queued() {
+        let fixture = EstablishedTcpFixture::new();
+        let service = fixture.service();
+        let mut swap = GuestSwap::new(2);
+        swap.evict(1);
+        swap.fail_reads(1);
+        let payload = cjk_bytes(SEGMENT);
+        deliver(&fixture, &payload);
+
+        let ranges = [(PAGE, SEGMENT)];
+        let mut lost = buffer(&swap, &ranges);
+        let mut read = pin!(service.tcp_read_into(fixture.stream(), &mut lost, 0));
+        assert!(poll_once(read.as_mut()).is_none());
+        swap.serve();
+        assert_eq!(
+            read_result(read.as_mut()),
+            Some(TcpReadInto::PageLost(SwapFaultError::Backend))
+        );
+
+        let ranges = [(0, SEGMENT)];
+        let mut present = buffer(&swap, &ranges);
+        let mut read = pin!(service.tcp_read_into(fixture.stream(), &mut present, 0));
+        assert_eq!(read_result(read.as_mut()), Some(TcpReadInto::Data(SEGMENT)));
+        assert!(swap.bytes()[..SEGMENT] == payload[..]);
     }
 }

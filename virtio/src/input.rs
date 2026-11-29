@@ -33,7 +33,7 @@
 //! `next_event` serialises on the event ring's own async mutex, parks
 //! on the device interrupt when the ring is empty, and never holds the
 //! lock across an await. `set_led` goes the other way on the status
-//! queue, through the shared `submit_chain`/`await_completion` pair, so
+//! queue, through the shared `submit_control`/`await_completion` pair, so
 //! several tasks may have a status event in flight at once and neither
 //! direction waits behind the other. Both are safe to call from any
 //! processor. `handle_interrupt` runs in interrupt context: it
@@ -48,10 +48,16 @@ use helios_hal::input::{
 };
 use helios_hal::io::{IoError, IoResult};
 
-use crate::features::{NegotiatedFeatures, RING_FEATURES, negotiate};
-use crate::inflight::{InFlight, await_completion, submit_chain};
+use crate::bus::DeviceBus;
+use crate::features::{NegotiatedFeatures, RING_FEATURES, negotiate, renegotiate};
+use crate::inflight::{
+    InFlight, await_completion, drain_to_idle, reinitialize_requests, submit_control,
+};
 use crate::notify::Notify;
-use crate::queue::{VirtQueue, negotiated_queue_size};
+use crate::queue::{
+    ControlSlots, Part, SlotPool, TransportBuffer, VirtQueue, control_slots, negotiated_queue_size,
+};
+use crate::resume::{DeviceReset, QuiesceError, ReinitError, conclude, driver_ok};
 use crate::transport::{DeviceStatus, DeviceType, VirtioTransport};
 
 /// The queue the device reports events on (virtio 1.2 §5.8.2).
@@ -119,10 +125,11 @@ const ABSINFO_BYTES: usize = 20;
 /// reposted before the lock is released.
 struct EventRing<T: VirtioTransport> {
     queue: VirtQueue<T>,
-    /// One `EVENT_BYTES` slot per descriptor, in one allocation:
-    /// the pool is fixed at bring-up and every slot has the same size,
-    /// so there is nothing for a per-slot allocation to express.
-    slots: Box<[u8]>,
+    /// One `EVENT_BYTES` slot per descriptor, in one device-reachable
+    /// allocation: the pool is fixed at bring-up and every slot has the
+    /// same size, so there is nothing for a per-slot allocation to
+    /// express.
+    slots: SlotPool<TransportBuffer<T>>,
     /// Which slot each outstanding descriptor identifier carries.
     slot_for_token: Box<[u16]>,
 }
@@ -133,6 +140,8 @@ pub struct VirtioInputDevice<T: VirtioTransport> {
     events: AsyncMutex<EventRing<T>>,
     status_queue: AsyncMutex<VirtQueue<T>>,
     status_inflight: InFlight<{ STATUS_QUEUE_SIZE as usize }>,
+    /// The indicator event the device reads, one slot per descriptor.
+    status_slots: ControlSlots<TransportBuffer<T>>,
     interrupts: Notify,
     features: NegotiatedFeatures,
 }
@@ -163,10 +172,12 @@ impl<T: VirtioTransport> VirtioInputDevice<T> {
             features,
         )?;
 
-        let mut slots = vec![0_u8; usize::from(event_size) * EVENT_BYTES].into_boxed_slice();
+        let status_slots = control_slots(&transport, &status_queue, EVENT_BYTES, 0)?;
+
+        let mut slots = SlotPool::new(transport.bus().dma(), usize::from(event_size), EVENT_BYTES)?;
         let mut slot_for_token = vec![0_u16; usize::from(event_size)].into_boxed_slice();
         for index in 0..usize::from(event_size) {
-            let slot = &mut slots[index * EVENT_BYTES..(index + 1) * EVENT_BYTES];
+            let slot = slots.slot_mut(index);
             let token = event_queue.submit_output_deferred(&transport, slot)?;
             slot_for_token[usize::from(token)] =
                 u16::try_from(index).map_err(|_| IoError::DeviceFault)?;
@@ -196,6 +207,7 @@ impl<T: VirtioTransport> VirtioInputDevice<T> {
             }),
             status_queue: AsyncMutex::new(status_queue),
             status_inflight: InFlight::new(),
+            status_slots,
             interrupts: Notify::new(),
             features,
         })
@@ -211,6 +223,85 @@ impl<T: VirtioTransport> VirtioInputDevice<T> {
     pub fn handle_interrupt(&self) {
         self.transport.ack_interrupt();
         self.interrupts.notify_all();
+    }
+
+    /// Waits for every event the device owns on the status queue to
+    /// complete, so the device may be reset. See [`crate::resume`] for
+    /// the contract; `expired` says when the caller's deadline has
+    /// passed.
+    ///
+    /// The event queue holds buffers posted for the device to fill when
+    /// somebody presses a key, so it is not waited on.
+    pub fn quiesce(&self, mut expired: impl FnMut() -> bool) -> Result<(), QuiesceError> {
+        drain_to_idle(
+            &self.status_inflight,
+            &self.status_queue,
+            &self.transport,
+            STATUS_QUEUE_INDEX,
+            &mut expired,
+        )
+    }
+
+    /// Brings a reset device back with the features it had, after
+    /// [`Self::quiesce`].
+    ///
+    /// The configuration register file is read again, once, and must
+    /// describe the device the driver brought up: a different name, ids
+    /// or set of axes is a different device, and everything above this
+    /// driver was built on what the first read said. The event ring is
+    /// stocked again, and any event it held is discarded.
+    pub fn reinitialize(&self) -> Result<DeviceReset, ReinitError> {
+        conclude(&self.transport, self.restore(), |resumed| {
+            self.status_inflight.resume(resumed);
+        })
+    }
+
+    fn restore(&self) -> Result<DeviceReset, ReinitError> {
+        let device = DeviceType::Input;
+        renegotiate(&self.transport, self.features)?;
+        reinitialize_requests(&self.status_queue, &self.transport, STATUS_QUEUE_INDEX)?;
+        {
+            let mut events = self.events.try_lock().ok_or(ReinitError::QueueBusy {
+                device,
+                queue: EVENT_QUEUE_INDEX,
+            })?;
+            let EventRing {
+                queue,
+                slots,
+                slot_for_token,
+            } = &mut *events;
+            queue.reinitialize_discarding(&self.transport)?;
+            queue
+                .restock(&self.transport, slots.slots_mut(), slot_for_token)
+                .map_err(|error| ReinitError::Restore {
+                    device,
+                    what: "the event buffers",
+                    error,
+                })?;
+        }
+        // The register file is read before `DRIVER_OK`, exactly as at
+        // bring-up, by the one processor that can reach the device.
+        let capabilities =
+            read_capabilities(&self.transport).map_err(|error| ReinitError::Restore {
+                device,
+                what: "the device description",
+                error,
+            })?;
+        if capabilities != self.capabilities {
+            return Err(ReinitError::DeviceChanged {
+                device,
+                what: "the device description",
+            });
+        }
+        driver_ok(&self.transport);
+        self.events
+            .try_lock()
+            .expect("the event lock was just released")
+            .queue
+            .notify(&self.transport);
+        // A reader parked on an empty ring has nothing new to be woken
+        // for, and the next event arrives through the device's interrupt.
+        Ok(DeviceReset { device })
     }
 
     /// Takes one event out of the ring, if the device has published
@@ -229,9 +320,7 @@ impl<T: VirtioTransport> VirtioInputDevice<T> {
                 .get(usize::from(token))
                 .ok_or(IoError::DeviceFault)?,
         );
-        let slot = slots
-            .get_mut(index * EVENT_BYTES..(index + 1) * EVENT_BYTES)
-            .ok_or(IoError::DeviceFault)?;
+        let slot = slots.slot_mut(index);
         // The slot goes back to the device whatever the event turns out
         // to be: a fault that also leaked a buffer would shrink the ring
         // on top of dropping the event.
@@ -293,18 +382,16 @@ impl<T: VirtioTransport> InputDevice for VirtioInputDevice<T> {
             return Err(IoError::Unsupported);
         }
         let event = encode_event(InputEvent::new(codes::EV_LED, code, i32::from(on)));
-        let token = submit_chain(
+        let ticket = submit_control(
             &self.status_inflight,
             &self.status_queue,
             &self.transport,
-            &[&event],
-            &mut [],
+            &self.status_slots,
+            &[Part::Request(&event)],
         )
         .await?;
-        await_completion(&self.status_inflight, &self.status_queue, token, || {
-            self.interrupts.notified()
-        })
-        .await?;
+        let _reply =
+            await_completion(&self.status_queue, ticket, || self.interrupts.notified()).await?;
         Ok(())
     }
 }
@@ -499,7 +586,9 @@ mod tests {
         CFG_ABS_INFO, CFG_ID_DEVIDS, CFG_ID_NAME, CFG_ID_SERIAL, CFG_PROP_BITS, DeviceType,
         EVENT_BYTES, IoError, VirtioInputDevice, encode_event,
     };
-    use crate::testing::{FakeTransport, FakeTransportConfig};
+    use super::{DeviceReset, QuiesceError, ReinitError};
+    use crate::features::RenegotiateError;
+    use crate::testing::{ConfinedTransport, FakeTransport, FakeTransportConfig};
     use crate::transport::VirtioFeatures;
     use alloc::format;
     use alloc::vec::Vec;
@@ -515,7 +604,7 @@ mod tests {
     /// presents: a name, the device ids it shares with the other HID
     /// devices, autorepeat declared with no codes at all, the three
     /// keyboard indicators, and a key bitmap.
-    fn keyboard() -> FakeTransport {
+    fn keyboard() -> ConfinedTransport {
         let transport = transport();
         transport.set_config_block(CFG_ID_NAME, 0, b"QEMU Virtio Keyboard\0");
         transport.set_config_block(CFG_ID_DEVIDS, 0, &devids(0x0006, 0x0627, 0x0001, 0x0001));
@@ -535,7 +624,7 @@ mod tests {
 
     /// QEMU's `virtio-tablet`: pointer buttons, a wheel, and the two
     /// absolute axes whose ranges are what make it a tablet.
-    fn tablet() -> FakeTransport {
+    fn tablet() -> ConfinedTransport {
         let transport = transport();
         transport.set_config_block(CFG_ID_NAME, 0, b"QEMU Virtio Tablet\0");
         transport.set_config_block(CFG_ID_DEVIDS, 0, &devids(0x0006, 0x0627, 0x0003, 0x0002));
@@ -558,7 +647,7 @@ mod tests {
 
     /// QEMU's `virtio-mouse`: the same buttons, relative axes, and no
     /// absolute axis at all.
-    fn mouse() -> FakeTransport {
+    fn mouse() -> ConfinedTransport {
         let transport = transport();
         transport.set_config_block(CFG_ID_NAME, 0, b"QEMU Virtio Mouse\0");
         transport.set_config_block(CFG_ID_SERIAL, 0, b"mouse-0\0");
@@ -576,8 +665,10 @@ mod tests {
         transport
     }
 
-    fn transport() -> FakeTransport {
-        FakeTransport::new(FakeTransportConfig {
+    /// A transport whose device reaches only memory its own pool handed
+    /// out: a slot or a ring, never a driver's local.
+    fn transport() -> ConfinedTransport {
+        FakeTransport::confined(FakeTransportConfig {
             device_type: DeviceType::Input,
             offered_features: VirtioFeatures::VERSION_1.bits(),
             queue_size: 8,
@@ -615,13 +706,15 @@ mod tests {
 
     /// Plays the device: writes `event` into the slot descriptor `token`
     /// carries, publishes the completion, and raises the interrupt.
-    fn report(device: &VirtioInputDevice<FakeTransport>, token: u16, event: InputEvent) {
+    fn report(device: &VirtioInputDevice<ConfinedTransport>, token: u16, event: InputEvent) {
         let mut state = device
             .events
             .try_lock()
             .expect("a parked driver does not hold the event queue lock");
         let index = usize::from(state.slot_for_token[usize::from(token)]);
-        state.slots[index * EVENT_BYTES..(index + 1) * EVENT_BYTES]
+        state
+            .slots
+            .slot_mut(index)
             .copy_from_slice(&encode_event(event));
         state.queue.device_complete(token, EVENT_BYTES as u32);
         drop(state);
@@ -828,6 +921,153 @@ mod tests {
         assert_eq!(
             block_on(poll_once(pin!(device.set_led(codes::LED_KANA, true)))),
             Some(Err(IoError::Unsupported))
+        );
+    }
+
+    /// The indicator event is copied into the request's slot, so the
+    /// device still finds it intact after the request that sent it has
+    /// been dropped, and the slot is released by the device's answer.
+    #[test]
+    fn an_indicator_event_survives_its_dropped_request() {
+        let device = VirtioInputDevice::new(keyboard()).expect("a keyboard initializes");
+        let lit = InputEvent::new(codes::EV_LED, codes::LED_CAPSL, 1);
+        {
+            let mut set = pin!(device.set_led(codes::LED_CAPSL, true));
+            assert!(block_on(poll_once(set.as_mut())).is_none());
+        }
+        assert_eq!(
+            device
+                .status_queue
+                .try_lock()
+                .expect("nothing holds the status queue")
+                .device_request(0),
+            encode_event(lit)
+        );
+        assert!(
+            !device.status_inflight.is_idle(0),
+            "the device has not answered, so the slot is still its"
+        );
+
+        device
+            .status_queue
+            .try_lock()
+            .expect("nothing holds the status queue")
+            .device_complete(0, 0);
+        device.handle_interrupt();
+        let mut next = pin!(device.set_led(codes::LED_CAPSL, false));
+        assert!(block_on(poll_once(next.as_mut())).is_none());
+        assert!(
+            block_on(poll_once(next.as_mut())).is_none(),
+            "the second request is its own"
+        );
+        assert!(
+            device.status_inflight.is_idle(0),
+            "the answer to the dropped request released its slot"
+        );
+    }
+
+    fn complete_status(device: &VirtioInputDevice<ConfinedTransport>, token: u16) {
+        device
+            .status_queue
+            .try_lock()
+            .expect("nobody holds the status queue")
+            .device_complete(token, 0);
+    }
+
+    #[test]
+    fn quiesce_waits_for_an_indicator_update_in_flight() {
+        let device = VirtioInputDevice::new(keyboard()).expect("a keyboard initializes");
+        let mut led = pin!(device.set_led(codes::LED_CAPSL, true));
+        assert!(block_on(poll_once(led.as_mut())).is_none());
+
+        let mut passes = 0;
+        device
+            .quiesce(|| {
+                passes += 1;
+                complete_status(&device, 0);
+                false
+            })
+            .expect("the device answers inside the deadline");
+        assert_eq!(passes, 1);
+        assert_eq!(block_on(poll_once(led.as_mut())), Some(Ok(())));
+    }
+
+    #[test]
+    fn quiesce_gives_up_when_the_deadline_passes() {
+        let device = VirtioInputDevice::new(keyboard()).expect("a keyboard initializes");
+        let mut led = pin!(device.set_led(codes::LED_CAPSL, true));
+        assert!(block_on(poll_once(led.as_mut())).is_none());
+
+        assert_eq!(
+            device.quiesce(|| true),
+            Err(QuiesceError::RequestsStillInFlight {
+                device: DeviceType::Input,
+                queue: 1,
+                count: 1,
+            })
+        );
+    }
+
+    /// The events the device had not been asked for stay in the ring
+    /// when it is quiesced, and the reset discards them: the pool is
+    /// posted again whole, so the first event after the reset is read
+    /// from a slot the device was handed after it came back.
+    #[test]
+    fn a_reset_device_is_stocked_again_with_the_features_it_had() {
+        let device = VirtioInputDevice::new(tablet()).expect("a tablet initializes");
+        let event = InputEvent::new(codes::EV_ABS, codes::ABS_X, 7);
+        report(&device, 0, event);
+        device.quiesce(|| false).expect("nothing is in flight");
+
+        device.transport.reset_behind_the_driver();
+        assert_eq!(
+            device.reinitialize(),
+            Ok(DeviceReset {
+                device: DeviceType::Input
+            })
+        );
+        assert_eq!(device.transport.driver_features(), device.features().bits());
+        assert_eq!(device.transport.driver_reset_count(), 2);
+
+        // The completion from before the reset belonged to a ring that
+        // no longer exists.
+        assert!(block_on(poll_once(pin!(device.next_event()))).is_none());
+        report(&device, 0, event);
+        assert_eq!(
+            block_on(poll_once(pin!(device.next_event()))),
+            Some(Ok(event))
+        );
+    }
+
+    #[test]
+    fn a_device_that_offers_fewer_features_after_the_reset_is_refused() {
+        let device = VirtioInputDevice::new(tablet()).expect("a tablet initializes");
+        device
+            .transport
+            .withdraw_features(VirtioFeatures::VERSION_1.bits());
+        assert_eq!(
+            device.reinitialize(),
+            Err(ReinitError::Renegotiate(
+                RenegotiateError::FeatureWithdrawn {
+                    device: DeviceType::Input,
+                    bit: 32,
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn a_device_that_describes_itself_differently_is_refused() {
+        let device = VirtioInputDevice::new(keyboard()).expect("a keyboard initializes");
+        device
+            .transport
+            .set_config_block(CFG_ID_NAME, 0, b"another keyboard\0");
+        assert_eq!(
+            device.reinitialize(),
+            Err(ReinitError::DeviceChanged {
+                device: DeviceType::Input,
+                what: "the device description",
+            })
         );
     }
 

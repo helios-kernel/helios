@@ -3,7 +3,15 @@
 extern crate alloc;
 
 pub mod bootfs;
+mod isa;
 
+pub use isa::{
+    CwasmIsaLevels, CwasmTarget, IsaFeature, IsaLevel, IsaLevelError, NativeFeatureProbe,
+    ProbeAnswers, cwasm_target_isa_levels,
+};
+
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -60,36 +68,79 @@ pub fn cwasm_target_guest_stack_limit_offset(target: &str) -> Option<i32> {
     (os == Some("none")).then_some(GUEST_STACK_LIMIT_OFFSET)
 }
 
-/// Returns the ISA flags shared by host prebuilds and in-kernel compilation.
-pub fn cwasm_target_cranelift_flags(target: &str) -> &'static [&'static str] {
-    if target.starts_with("aarch64-") {
-        return &["has_lse", "has_fp16"];
+/// The frame size above which compiled code checks the stack in the
+/// function's prologue, before the frame is allocated.
+///
+/// The stack-limit checks the kernel's guests make otherwise run after the
+/// prologue has allocated and probed the frame, so a frame much larger than
+/// what the kernel has committed past the limit touches memory it has not
+/// committed. A function whose frame (fixed frame, clobber saves, outgoing
+/// arguments and frame setup area) exceeds this threshold compares the
+/// lowest address of its frame with the limit first, and the kernel commits
+/// the stack below it before any byte of the frame is written. A smaller
+/// frame is covered by the host reserve the kernel keeps committed under
+/// every checked stack pointer (`FIBER_STACK_HOST_RESERVE`), which is
+/// sized with this number in it: the reserve less this threshold is what
+/// host code called from a guest function may use.
+///
+/// 16 KiB is the size chosen in helios#535: a smaller one puts the prologue
+/// check on more functions, a larger one needs a larger reserve. The
+/// compiler and the kernel engine both set it, and Wasmtime refuses a
+/// `cwasm` compiled with another threshold, or with none, when it is
+/// loaded. A Winch compile cannot carry it, so the kernel engine refuses
+/// its output.
+pub const CWASM_STACK_LIMIT_LARGE_FRAME: u32 = 16 * 1024;
+/// The code protection the machine code of a cwasm artifact carries.
+///
+/// It is part of an artifact's compatibility: the compiler records it in the
+/// artifact's version string through [`Self::module_version`], and the kernel
+/// engine, which requires the protection [`cwasm_target_code_protection`]
+/// names for its target, refuses an artifact whose string differs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CwasmCodeProtection {
+    /// Every function that sets up a frame signs its return address and
+    /// authenticates it before returning.
+    pub return_addresses_signed: bool,
+    /// Every indirect-branch target begins with a BTI landing pad and
+    /// indirect tail calls route through `x16`.
+    pub branch_targets_identified: bool,
+}
+
+impl CwasmCodeProtection {
+    /// Code that carries no protection.
+    pub const NONE: Self = Self {
+        return_addresses_signed: false,
+        branch_targets_identified: false,
+    };
+
+    /// The version string a Wasmtime engine records in, and requires of, an
+    /// artifact with this protection, given the string it uses without one
+    /// (`wasmtime`). `None` means the engine keeps its default strategy, so
+    /// an unprotected artifact is byte-identical to one built before the
+    /// protection was recorded.
+    ///
+    /// The string is a compatibility key compared for byte equality, not a
+    /// document.
+    pub fn module_version(self, wasmtime: &str) -> Option<String> {
+        match (self.return_addresses_signed, self.branch_targets_identified) {
+            (false, false) => None,
+            (true, false) => Some(format!("{wasmtime}+return-address-signing")),
+            (false, true) => Some(format!("{wasmtime}+bti")),
+            (true, true) => Some(format!("{wasmtime}+return-address-signing+bti")),
+        }
     }
-    if target.starts_with("x86_64-") {
-        return &[
-            "has_cmpxchg16b",
-            "has_sse3",
-            "has_ssse3",
-            "has_sse41",
-            "has_sse42",
-            "has_popcnt",
-            "has_bmi1",
-            "has_bmi2",
-            "has_lzcnt",
-            // This is x86-64-v3 (AVX2/FMA/BMI/LZCNT), exposed by every x86
-            // cloud KVM instance type. AVX-512 is excluded because artifacts
-            // are compiled once for host prebuild/bootfs and the in-kernel
-            // compiler plugin with this same set, while much of the x86 KVM
-            // fleet lacks AVX-512. Kernel engines call
-            // Config::detect_host_feature(detect_x86_native_feature), and
-            // Wasmtime rejects unavailable enabled ISA flags before mapping
-            // an artifact's code.
-            "has_avx",
-            "has_avx2",
-            "has_fma",
-        ];
+}
+
+/// The code protection every Cranelift-compiled cwasm artifact for `target`
+/// carries, at any of its ISA levels. It is derived from the settings every
+/// level's Cranelift flags include
+/// ([`CwasmIsaLevels::cranelift_settings`]), so the two cannot drift apart.
+pub fn cwasm_target_code_protection(target: &str) -> CwasmCodeProtection {
+    let settings = cwasm_target_isa_levels(target).cranelift_settings();
+    CwasmCodeProtection {
+        return_addresses_signed: settings.contains(&isa::SIGN_RETURN_ADDRESS),
+        branch_targets_identified: settings.contains(&isa::USE_BTI),
     }
-    &[]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,17 +224,28 @@ impl<'a> ParsedArtifact<'a> {
     }
 }
 
+/// Encodes `trailer` followed by its 4-byte little-endian length and
+/// [`TRAILER_MAGIC`]. Appending these bytes to the payload yields the same
+/// signed artifact [`append_signature_trailer`] produces, without copying the
+/// payload on the caller's heap.
+pub fn encode_signature_trailer(trailer: &SignatureTrailer) -> Result<Vec<u8>, TrailerError> {
+    let encoded = postcard::to_allocvec(trailer).map_err(TrailerError::Encode)?;
+    let encoded_len = u32::try_from(encoded.len()).map_err(|_| TrailerError::LengthOverflow)?;
+    let mut bytes = Vec::with_capacity(encoded.len() + 12);
+    bytes.extend_from_slice(&encoded);
+    bytes.extend_from_slice(&encoded_len.to_le_bytes());
+    bytes.extend_from_slice(TRAILER_MAGIC);
+    Ok(bytes)
+}
+
 pub fn append_signature_trailer(
     payload: &[u8],
     trailer: &SignatureTrailer,
 ) -> Result<Vec<u8>, TrailerError> {
-    let encoded = postcard::to_allocvec(trailer).map_err(TrailerError::Encode)?;
-    let encoded_len = u32::try_from(encoded.len()).map_err(|_| TrailerError::LengthOverflow)?;
-    let mut bytes = Vec::with_capacity(payload.len() + encoded.len() + 12);
+    let trailer_bytes = encode_signature_trailer(trailer)?;
+    let mut bytes = Vec::with_capacity(payload.len() + trailer_bytes.len());
     bytes.extend_from_slice(payload);
-    bytes.extend_from_slice(&encoded);
-    bytes.extend_from_slice(&encoded_len.to_le_bytes());
-    bytes.extend_from_slice(TRAILER_MAGIC);
+    bytes.extend_from_slice(&trailer_bytes);
     Ok(bytes)
 }
 
@@ -224,25 +286,36 @@ pub fn strip_signature_trailer(bytes: &[u8]) -> Result<&[u8], TrailerError> {
     parse_signed_artifact(bytes).map(|artifact| artifact.payload())
 }
 
+fn build_signature_trailer(payload: &[u8], signing_key: &SigningKey) -> SignatureTrailer {
+    let public_key = VerifyingKey::from(signing_key).to_bytes();
+    SignatureTrailer::new(
+        SignatureAlgorithm::Ed25519,
+        SignerCertificate {
+            public_key,
+            issuer_public_key: public_key,
+            issuer_signature: signing_key
+                .sign(&certificate_message(&public_key))
+                .to_bytes(),
+        },
+        signing_key.sign(payload).to_bytes(),
+    )
+}
+
+/// Signs `payload` and returns only the encoded signature trailer and footer
+/// bytes, allowing callers to stream `payload` directly followed by the
+/// returned trailer without copying `payload`.
+pub fn sign_payload_trailer_with_key(
+    payload: &[u8],
+    signing_key: &SigningKey,
+) -> Result<Vec<u8>, TrailerError> {
+    encode_signature_trailer(&build_signature_trailer(payload, signing_key))
+}
+
 pub fn sign_payload_with_key(
     payload: &[u8],
     signing_key: &SigningKey,
 ) -> Result<Vec<u8>, TrailerError> {
-    let public_key = VerifyingKey::from(signing_key).to_bytes();
-    append_signature_trailer(
-        payload,
-        &SignatureTrailer::new(
-            SignatureAlgorithm::Ed25519,
-            SignerCertificate {
-                public_key,
-                issuer_public_key: public_key,
-                issuer_signature: signing_key
-                    .sign(&certificate_message(&public_key))
-                    .to_bytes(),
-            },
-            signing_key.sign(payload).to_bytes(),
-        ),
-    )
+    append_signature_trailer(payload, &build_signature_trailer(payload, signing_key))
 }
 
 pub fn sign_payload_with_secret_key_bytes(
@@ -296,7 +369,87 @@ impl fmt::Display for SignatureAlgorithm {
 
 #[cfg(test)]
 mod tests {
-    use super::{GUEST_STACK_LIMIT_OFFSET, cwasm_target_guest_stack_limit_offset};
+    use alloc::vec::Vec;
+
+    use super::{
+        CwasmCodeProtection, CwasmTarget, GUEST_STACK_LIMIT_OFFSET, cwasm_target_code_protection,
+        cwasm_target_guest_stack_limit_offset, cwasm_target_isa_levels,
+    };
+
+    #[test]
+    fn aarch64_targets_sign_return_addresses_and_others_do_not() {
+        for target in [
+            "aarch64-unknown-none",
+            "aarch64-apple-darwin",
+            "aarch64-unknown-linux-gnu",
+        ] {
+            assert_eq!(
+                cwasm_target_code_protection(target),
+                CwasmCodeProtection {
+                    return_addresses_signed: true,
+                    branch_targets_identified: true,
+                },
+                "{target}"
+            );
+        }
+        for target in [
+            "x86_64-unknown-none",
+            "x86_64-unknown-linux-gnu",
+            "riscv64gc-unknown-none-elf",
+        ] {
+            assert_eq!(
+                cwasm_target_code_protection(target),
+                CwasmCodeProtection::NONE,
+                "{target}"
+            );
+        }
+    }
+
+    /// Only the HINT-space signing flag is enabled: `has_pauth` would allow
+    /// non-HINT instructions the kernel's feature probe does not answer for,
+    /// and the B key is not the one the kernel enables. Every level of the
+    /// target signs.
+    #[test]
+    fn aarch64_flags_sign_with_the_hint_forms_and_key_a_only() {
+        let triple = "aarch64-unknown-none";
+        for level in cwasm_target_isa_levels(triple).iter() {
+            let flags: Vec<_> = CwasmTarget::new(triple, level.name())
+                .expect("a defined level")
+                .cranelift_flags()
+                .collect();
+            assert!(flags.contains(&"sign_return_address"), "{flags:?}");
+            assert!(flags.contains(&"use_bti"), "{flags:?}");
+            assert!(!flags.contains(&"has_pauth"), "{flags:?}");
+            assert!(
+                !flags.contains(&"sign_return_address_with_bkey"),
+                "{flags:?}"
+            );
+            assert!(!flags.contains(&"sign_return_address_all"), "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn no_protection_keeps_the_default_version_strategy() {
+        assert_eq!(CwasmCodeProtection::NONE.module_version("48"), None);
+        assert_eq!(
+            CwasmCodeProtection {
+                return_addresses_signed: true,
+                branch_targets_identified: false,
+            }
+            .module_version("48")
+            .as_deref(),
+            Some("48+return-address-signing")
+        );
+        assert_eq!(
+            CwasmCodeProtection {
+                return_addresses_signed: true,
+                branch_targets_identified: true,
+            }
+            .module_version("48")
+            .as_deref(),
+            Some("48+return-address-signing+bti")
+        );
+    }
 
     /// Every bare-metal kernel target reads the processor's word; a hosted
     /// target keeps the limit in the store.
@@ -324,5 +477,24 @@ mod tests {
                 "{target}"
             );
         }
+    }
+
+    #[test]
+    fn trailer_only_signing_matches_full_signed_artifact() {
+        use super::{
+            SigningKey, VerifyingKey, sign_payload_trailer_with_key, sign_payload_with_key,
+            verify_signed_payload,
+        };
+        let key = SigningKey::from_bytes(&[0x3c; 32]);
+        let payload = b"compiled-wasm-artifact-payload";
+        let full = sign_payload_with_key(payload, &key).expect("full sign");
+        let trailer = sign_payload_trailer_with_key(payload, &key).expect("trailer sign");
+        let mut streamed = Vec::with_capacity(payload.len() + trailer.len());
+        streamed.extend_from_slice(payload);
+        streamed.extend_from_slice(&trailer);
+        assert_eq!(streamed, full);
+        let parsed = verify_signed_payload(&streamed, &[VerifyingKey::from(&key).to_bytes()])
+            .expect("verify");
+        assert_eq!(parsed.payload(), payload);
     }
 }
