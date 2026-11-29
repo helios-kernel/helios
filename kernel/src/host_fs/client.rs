@@ -16,19 +16,20 @@
 //!   machine restore can cause. [`HostFsClient::reset_session_forgotten`]
 //!   then runs under the same establishment lock, so it never splits a
 //!   handshake: it unpublishes the session, starts a new era in the fid
-//!   space and empties the caches, all without a `Tclunk`. Readers stay
-//!   lock-free. An operation in flight across the reset fails with its
-//!   own error; its fids are of the old era, which the allocator
-//!   recognises and ignores, and it caches nothing afterwards. The next
-//!   operation establishes a new session.
+//!   and tag spaces, discards any queued abandoned handles and empties the
+//!   caches, all without a `Tflush` or `Tclunk`. Readers stay lock-free.
+//!   An operation in flight across the reset fails with its own error; its
+//!   fids and tags are of the old era, which the allocators recognise and
+//!   ignore, and it caches nothing afterwards. The next operation
+//!   establishes a new session.
 //! * A VMM snapshot needs the share released: QEMU refuses to snapshot
 //!   a guest whose 9p root fid is attached. [`HostFsClient::prepare_snapshot`]
 //!   therefore closes a gate that every operation passes once, on entry
 //!   and for its whole duration, and waits for the operations already
 //!   inside to leave. Operations arriving at a closed gate park on the
-//!   gate's release signal; none fails. With nothing in flight it
-//!   clunks every pooled fid and the root fid, and the session stays
-//!   unpublished. The gate opens again exactly when
+//!   gate's release signal; none fails. With nothing in flight it drains
+//!   abandoned tags and fids, clunks every pooled fid and the root fid,
+//!   and leaves the session unpublished. The gate opens again exactly when
 //!   [`HostFsClient::snapshot_finished`] runs (the source machine
 //!   resumes) or a machine restore reaches
 //!   [`HostFileSystem::after_machine_restore`] (the restored copy); the
@@ -38,19 +39,21 @@
 //!   release nor the last operation leaving can be missed. The gate is
 //!   taken by the public operations only, never by the helpers they
 //!   call, so an operation never waits on a gate it is itself holding
-//!   open. The clunks the hold sends are not operations.
+//!   open. The flushes and clunks the hold sends are not operations.
 //! * Each operation owns its tags and fids: a tag for the lifetime of
 //!   one message, a fid for the lifetime of the operation, both handed
 //!   out by allocators behind a spin mutex that is taken only to
-//!   allocate or release and never held across an await. Fids are
-//!   returned on every exit path, error paths included, and the
-//!   session's own root fid is never opened, walked over or clunked by
-//!   an operation — every operation walks a fid of its own from it.
-//! * A staged write ([`HostFsWrite`]) is one operation from its prepare
-//!   to its last submit, inside the gate the whole time. Dropped before
-//!   it finishes, it cannot await a `Tclunk`, so its fid joins a list
-//!   the next operation, or a snapshot hold, clunks; the number stays
-//!   allocated until then, so no walk reuses a fid the server holds.
+//!   allocate or release and never held across an await. The session's
+//!   own root fid is never opened, walked over or clunked by an
+//!   operation — every operation walks a fid of its own from it.
+//! * An operation or staged write ([`HostFsWrite`]) dropped before its
+//!   in-flight request or server-side fid finishes cannot await `Tflush`
+//!   or `Tclunk` inside `Drop`. Any tag already handed to the transport
+//!   and any fid the server may hold therefore join the abandoned queues
+//!   and stay allocated until the next operation or a snapshot hold drains
+//!   them, sending `Tflush` for every abandoned tag before `Tclunk` for
+//!   any abandoned fid; no later request reuses a tag or fid the server
+//!   still holds.
 //! * A reply is matched against the tag and the message type of the
 //!   request it answers. A mismatch is a protocol error, not something
 //!   to parse anyway.
@@ -109,6 +112,7 @@ const P9_NOFID: u32 = u32::MAX;
 const P9_NOUID: u32 = u32::MAX;
 const P9_TVERSION: u8 = 100;
 const P9_TATTACH: u8 = 104;
+const P9_TFLUSH: u8 = 108;
 const P9_TWALK: u8 = 110;
 const P9_TREAD: u8 = 116;
 const P9_TWRITE: u8 = 118;
@@ -169,6 +173,11 @@ const P9_TWRITE_FIXED_BODY_BYTES: usize = 4 + 8 + 4;
 /// Where a `Twrite`'s payload starts: the header, then `fid[4]
 /// offset[8] count[4]`.
 const P9_TWRITE_HEADER_LEN: usize = P9_HEADER_LEN + P9_TWRITE_FIXED_BODY_BYTES;
+/// Bytes an `Rread` carries before its payload: the 7-byte header and
+/// `count[4]`. This also equals the 11-byte `Rlerror` frame, so a reply
+/// window sized from it always holds a server error even when `count` is
+/// zero.
+const P9_RREAD_HEADER_LEN: usize = P9_HEADER_LEN + 4;
 /// Reply sizes that the protocol fixes independently of the msize.
 /// Every one of them has to leave room for an `Rlerror`, which is
 /// 11 bytes: a reply the buffer cannot hold arrives truncated and is
@@ -185,6 +194,7 @@ const P9_SMALL_REPLY_LEN: usize = 64;
 enum P9Message {
     Version = P9_TVERSION,
     Attach = P9_TATTACH,
+    Flush = P9_TFLUSH,
     Walk = P9_TWALK,
     Read = P9_TREAD,
     Write = P9_TWRITE,
@@ -221,6 +231,7 @@ impl P9Message {
         match self {
             Self::Version => "msg-version",
             Self::Attach => "msg-attach",
+            Self::Flush => "msg-flush",
             Self::Walk => "msg-walk",
             Self::Read => "msg-read",
             Self::Write => "msg-write",
@@ -407,6 +418,16 @@ impl Session {
         usize::try_from(self.msize).expect("a 9p msize fits in usize")
     }
 
+    /// Response buffer size for a `Tread` asking for at most `max_bytes`
+    /// of payload: the `Rread` header plus the requested bytes, capped at
+    /// the session's msize.
+    fn read_reply_len(self, max_bytes: u32) -> usize {
+        usize::try_from(max_bytes)
+            .ok()
+            .and_then(|count| P9_RREAD_HEADER_LEN.checked_add(count))
+            .map_or(self.message_len(), |len| len.min(self.message_len()))
+    }
+
     /// The name bytes one `Twalk` may carry, length prefixes included.
     fn walk_name_budget(self) -> usize {
         self.message_len() - P9_TWALK_FIXED_LEN
@@ -510,25 +531,19 @@ impl HandleAllocator {
         }
     }
 
-    fn allocate(&self) -> Result<Handle<'_>, HostFsError> {
-        let value = {
-            let mut live = self.live.lock();
-            let key = live.slab.insert(());
-            match u32::try_from(key)
-                .ok()
-                .and_then(|key| live.base.checked_add(key))
-            {
-                Some(value) if value < self.reserved => value,
-                _ => {
-                    live.slab.remove(key);
-                    return Err(HostFsError::Protocol(self.exhausted));
-                }
+    fn allocate(&self) -> Result<u32, HostFsError> {
+        let mut live = self.live.lock();
+        let key = live.slab.insert(());
+        match u32::try_from(key)
+            .ok()
+            .and_then(|key| live.base.checked_add(key))
+        {
+            Some(value) if value < self.reserved => Ok(value),
+            _ => {
+                live.slab.remove(key);
+                Err(HostFsError::Protocol(self.exhausted))
             }
-        };
-        Ok(Handle {
-            allocator: self,
-            value,
-        })
+        }
     }
 
     fn release(&self, value: u32) {
@@ -572,35 +587,137 @@ impl HandleAllocator {
     }
 }
 
-/// A handle borrowed from one of the client's handle spaces.
+/// A fid borrowed from the client's fid space.
 ///
-/// Dropping it returns the number to its allocator. The server side of
-/// a fid is released by `Tclunk`, which is async and therefore stays an
-/// explicit step; the number itself is never leaked by an early return.
-struct Handle<'a> {
-    allocator: &'a HandleAllocator,
+/// While `attached` is `false`, the server has never seen this fid (or
+/// has confirmed it is unattached), so dropping returns the number
+/// straight to the allocator. Once `attached` is `true` — meaning a
+/// request that may attach it has been sent, or it is known attached —
+/// dropping hands the number to the abandoned list so the client sends
+/// `Tclunk` before any later operation can reuse it.
+struct FidGuard<'a> {
+    fids: &'a HandleAllocator,
+    abandoned: &'a AbandonedHandles,
     value: u32,
+    attached: bool,
 }
 
-impl Handle<'_> {
+impl FidGuard<'_> {
     fn value(&self) -> u32 {
         self.value
     }
 
-    /// Keeps this handle allocated for the client's lifetime.
-    ///
-    /// Only the session root fid uses this: it is attached once and
-    /// stays valid until the client goes away.
-    fn retain(self) -> u32 {
+    fn mark_attached(&mut self) {
+        self.attached = true;
+    }
+
+    fn mark_unattached(&mut self) {
+        self.attached = false;
+    }
+
+    /// Transfers ownership of an attached fid out of this guard without
+    /// releasing or abandoning it (for the session root, the read-fid
+    /// cache or [`HostFsWrite`]).
+    fn into_raw(self) -> u32 {
         let value = self.value;
         core::mem::forget(self);
         value
     }
+
+    /// Returns this fid to its allocator immediately, after the server
+    /// has confirmed release or the session era has moved on.
+    fn release_now(self) {
+        let value = self.value;
+        let fids = self.fids;
+        core::mem::forget(self);
+        fids.release(value);
+    }
 }
 
-impl Drop for Handle<'_> {
+impl Drop for FidGuard<'_> {
     fn drop(&mut self) {
-        self.allocator.release(self.value);
+        if self.attached {
+            if self.fids.is_current(self.value) {
+                self.abandoned.push_fid(self.value);
+            }
+        } else {
+            self.fids.release(self.value);
+        }
+    }
+}
+
+/// A 9p request tag borrowed from the client's tag space.
+///
+/// While `in_flight` is `false`, no message carrying this tag has been
+/// handed to the transport, so dropping returns the tag straight to the
+/// allocator. Once `in_flight` is `true`, dropping hands the tag to the
+/// abandoned list so the client sends `Tflush` before any later request
+/// can reuse it.
+struct TagGuard<'a> {
+    tags: &'a HandleAllocator,
+    abandoned: &'a AbandonedHandles,
+    value: u16,
+    in_flight: bool,
+}
+
+impl TagGuard<'_> {
+    fn value(&self) -> u16 {
+        self.value
+    }
+
+    fn mark_in_flight(&mut self) {
+        self.in_flight = true;
+    }
+
+    /// Returns this tag to its allocator immediately, after the server
+    /// has answered or flushed it, or the session era has moved on.
+    fn release_now(self) {
+        let value = u32::from(self.value);
+        let tags = self.tags;
+        core::mem::forget(self);
+        tags.release(value);
+    }
+}
+
+impl Drop for TagGuard<'_> {
+    fn drop(&mut self) {
+        let value = u32::from(self.value);
+        if self.in_flight {
+            if self.tags.is_current(value) {
+                self.abandoned.push_tag(self.value);
+            }
+        } else {
+            self.tags.release(value);
+        }
+    }
+}
+
+/// The tag carried by a single 9p request frame.
+enum FrameTag<'a> {
+    /// A tag allocated from the client's tag space.
+    Allocated(TagGuard<'a>),
+    /// `P9_NOTAG`, used exclusively by `Tversion`.
+    NoTag,
+}
+
+impl FrameTag<'_> {
+    fn wire(&self) -> u16 {
+        match self {
+            Self::Allocated(tag) => tag.value(),
+            Self::NoTag => P9_NOTAG,
+        }
+    }
+
+    fn mark_in_flight(&mut self) {
+        if let Self::Allocated(tag) = self {
+            tag.mark_in_flight();
+        }
+    }
+
+    fn settle(self) {
+        if let Self::Allocated(tag) = self {
+            tag.release_now();
+        }
     }
 }
 
@@ -749,19 +866,85 @@ struct ClientInner<Transport: HostFsTransport, CpuImpl: Cpu + Clone> {
     /// How many request buffers the pool keeps: the transport's pipeline
     /// depth, and the most frames one round of a staged write holds.
     request_depth: usize,
-    /// Fids of writes dropped before they finished, waiting for a clunk.
-    abandoned: AbandonedFids,
+    /// Tags and fids of dropped operations or writes, waiting for
+    /// `Tflush` and `Tclunk`.
+    abandoned: AbandonedHandles,
 }
 
-/// Fids whose write was dropped before it could clunk them.
+/// Tags and fids whose owning operation was dropped before the server
+/// released them.
 ///
-/// Any processor may push (a write is dropped wherever its task runs) and
-/// any operation drains; the spin lock is taken only to push or take the
-/// list and never held across an await. `pending` lets the operations
-/// that find nothing queued skip the lock with one shared load.
-struct AbandonedFids {
+/// Any processor may push (a future or write is dropped wherever its
+/// task runs) and operations drain under `draining` so every abandoned
+/// tag is settled by `Tflush` before any abandoned fid is clunked. The
+/// spin lock guards only queue push/pop and `pending` updates, and is
+/// never held across an await. `pending` lets the operations that find
+/// nothing queued skip both locks with one shared load.
+struct AbandonedHandles {
     pending: AtomicBool,
-    fids: SpinMutex<Vec<u32>>,
+    queues: SpinMutex<AbandonedQueues>,
+    /// Serialises draining so a `Tclunk` never overtakes a `Tflush`
+    /// for a cancelled request that still references that fid.
+    draining: RawMutex,
+}
+
+struct AbandonedQueues {
+    tags: Vec<u16>,
+    fids: Vec<u32>,
+}
+
+impl AbandonedHandles {
+    fn new() -> Self {
+        Self {
+            pending: AtomicBool::new(false),
+            queues: SpinMutex::new(AbandonedQueues {
+                tags: Vec::new(),
+                fids: Vec::new(),
+            }),
+            draining: RawMutex::new(),
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    fn push_tag(&self, tag: u16) {
+        let mut queues = self.queues.lock();
+        queues.tags.push(tag);
+        self.pending.store(true, Ordering::Release);
+    }
+
+    fn push_fid(&self, fid: u32) {
+        let mut queues = self.queues.lock();
+        queues.fids.push(fid);
+        self.pending.store(true, Ordering::Release);
+    }
+
+    fn pop_tag(&self) -> Option<u16> {
+        let mut queues = self.queues.lock();
+        let tag = queues.tags.pop();
+        if queues.tags.is_empty() && queues.fids.is_empty() {
+            self.pending.store(false, Ordering::Release);
+        }
+        tag
+    }
+
+    fn pop_fid(&self) -> Option<u32> {
+        let mut queues = self.queues.lock();
+        let fid = queues.fids.pop();
+        if queues.tags.is_empty() && queues.fids.is_empty() {
+            self.pending.store(false, Ordering::Release);
+        }
+        fid
+    }
+
+    fn clear(&self) {
+        let mut queues = self.queues.lock();
+        queues.tags.clear();
+        queues.fids.clear();
+        self.pending.store(false, Ordering::Release);
+    }
 }
 
 pub struct HostFsClient<Transport: HostFsTransport, CpuImpl: Cpu + Clone> {
@@ -798,14 +981,50 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
                 request_buffers: Arc::new(BufferPool::new(depth)),
                 response_buffers: Arc::new(BufferPool::new(depth)),
                 request_depth: depth,
-                abandoned: AbandonedFids {
-                    pending: AtomicBool::new(false),
-                    fids: SpinMutex::new(Vec::new()),
-                },
+                abandoned: AbandonedHandles::new(),
                 transport,
                 cpu,
                 profiles,
             }),
+        }
+    }
+
+    fn allocate_fid(&self) -> Result<FidGuard<'_>, HostFsError> {
+        let value = self.inner.fids.allocate()?;
+        Ok(FidGuard {
+            fids: &self.inner.fids,
+            abandoned: &self.inner.abandoned,
+            value,
+            attached: false,
+        })
+    }
+
+    fn wrap_attached_fid(&self, value: u32) -> FidGuard<'_> {
+        FidGuard {
+            fids: &self.inner.fids,
+            abandoned: &self.inner.abandoned,
+            value,
+            attached: true,
+        }
+    }
+
+    fn allocate_tag(&self) -> Result<TagGuard<'_>, HostFsError> {
+        let value =
+            u16::try_from(self.inner.tags.allocate()?).expect("a 9p tag is bounded below NOTAG");
+        Ok(TagGuard {
+            tags: &self.inner.tags,
+            abandoned: &self.inner.abandoned,
+            value,
+            in_flight: false,
+        })
+    }
+
+    fn wrap_abandoned_tag(&self, value: u16) -> TagGuard<'_> {
+        TagGuard {
+            tags: &self.inner.tags,
+            abandoned: &self.inner.abandoned,
+            value,
+            in_flight: true,
         }
     }
 
@@ -847,6 +1066,8 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
         let _establishing = self.inner.session.establishing.lock().await;
         self.inner.session.unpublish();
         self.inner.fids.reset();
+        self.inner.tags.reset();
+        self.inner.abandoned.clear();
         // The pooled read fids go unclunked: the server forgot them too.
         let forgotten = self.inner.cache.clear();
         tracing::info!(
@@ -862,28 +1083,36 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
     /// the call waits for those already inside to finish. The session
     /// lock is taken only after the drain, because an operation inside
     /// may itself be waiting for it to establish the session. With the
-    /// client quiet, every pooled read fid and then the root fid are
-    /// clunked, which is what lifts QEMU's snapshot blocker, and the
-    /// session is left unpublished. The hold ends in
-    /// [`Self::snapshot_finished`] or in a machine restore. A caller
-    /// that abandons this future after the gate closed leaves the hold
-    /// in force; ending it is still one of those two.
+    /// client quiet, every abandoned tag is flushed, every abandoned and
+    /// pooled read fid and then the root fid are clunked, which is what
+    /// lifts QEMU's snapshot blocker, and the session is left unpublished.
+    /// The hold ends in [`Self::snapshot_finished`] or in a machine
+    /// restore. A caller that abandons this future after the gate closed
+    /// leaves the hold in force; ending it is still one of those two.
     pub async fn prepare_snapshot(&self) {
         self.inner.gate.close_and_drain().await;
         let _establishing = self.inner.session.establishing.lock().await;
+        // A cancelled operation or dropped write may have left an
+        // in-flight tag or attached fid on the server even if the
+        // handshake never published a session, and QEMU snapshots no
+        // share with a fid attached.
+        self.drain_abandoned().await;
         let Some(session) = self.inner.session.get() else {
             tracing::info!("9p snapshot hold taken with no session attached");
             return;
         };
         self.inner.session.unpublish();
-        let parked = self.inner.cache.clear();
+        let parked: Vec<FidGuard<'_>> = self
+            .inner
+            .cache
+            .clear()
+            .into_iter()
+            .map(|fid| self.wrap_attached_fid(fid))
+            .collect();
         let parked_fids = parked.len();
         for fid in parked {
-            self.clunk_value(fid).await;
+            self.clunk(fid).await;
         }
-        // A write dropped before it finished left its fid open on the
-        // server, and QEMU snapshots no share with a fid attached.
-        self.clunk_abandoned().await;
         self.clunk_value(session.root_fid).await;
         tracing::info!(parked_fids, "9p session released for a snapshot");
     }
@@ -904,8 +1133,16 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
     /// A pooled read fid is still valid on the server, so it is
     /// clunked, not forgotten.
     pub async fn flush_cache(&self) {
-        for fid in self.inner.cache.clear() {
-            self.clunk_value(fid).await;
+        self.drain_abandoned().await;
+        let parked: Vec<FidGuard<'_>> = self
+            .inner
+            .cache
+            .clear()
+            .into_iter()
+            .map(|fid| self.wrap_attached_fid(fid))
+            .collect();
+        for fid in parked {
+            self.clunk(fid).await;
         }
     }
 
@@ -979,7 +1216,7 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
         payload: impl FnOnce(&T) -> usize + Send,
     ) -> Result<T, HostFsError> {
         let _inside = self.inner.gate.enter().await;
-        self.clunk_abandoned().await;
+        self.drain_abandoned().await;
         let start = self.profile_start();
         let result = operation.await;
         if let Some(start) = start {
@@ -1007,23 +1244,29 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
     /// Runs the `Tversion`/`Tattach` handshake that opens a session.
     async fn establish(&self) -> Result<Session, HostFsError> {
         let msize = self.version().await?;
-        let root = self.inner.fids.allocate()?;
+        let mut root = self.allocate_fid()?;
         let mount_tag = self.inner.transport.mount_tag().to_owned();
         let root_fid = root.value();
         let user = P9Str::new("root", msize)?;
         let mount = P9Str::new(&mount_tag, msize)?;
-        self.transact(
-            P9Message::Attach,
-            move |body| {
-                push_u32(body, root_fid);
-                push_u32(body, P9_NOFID);
-                push_string(body, user);
-                push_string(body, mount);
-                push_u32(body, P9_NOUID);
-            },
-            P9_SMALL_REPLY_LEN,
-        )
-        .await?;
+        root.mark_attached();
+        if let Err(error) = self
+            .transact(
+                P9Message::Attach,
+                move |body| {
+                    push_u32(body, root_fid);
+                    push_u32(body, P9_NOFID);
+                    push_string(body, user);
+                    push_string(body, mount);
+                    push_u32(body, P9_NOUID);
+                },
+                P9_SMALL_REPLY_LEN,
+            )
+            .await
+        {
+            root.mark_unattached();
+            return Err(error);
+        }
         tracing::info!(
             msize,
             root_fid,
@@ -1031,7 +1274,7 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
         );
         Ok(Session {
             msize,
-            root_fid: root.retain(),
+            root_fid: root.into_raw(),
         })
     }
 
@@ -1043,7 +1286,7 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
         let dialect = P9Str::new(P9_VERSION, P9_REQUESTED_MSIZE)?;
         let response = self
             .exchange(
-                P9_NOTAG,
+                FrameTag::NoTag,
                 P9Message::Version,
                 |body| {
                     push_u32(body, P9_REQUESTED_MSIZE);
@@ -1077,9 +1320,9 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
         body: impl FnOnce(&mut MessageWriter<'_>),
         response_len: usize,
     ) -> Result<P9Reply<Transport::Buffer>, HostFsError> {
-        let tag = self.inner.tags.allocate()?;
-        let value = u16::try_from(tag.value()).expect("a 9p tag is bounded below NOTAG");
-        self.exchange(value, ty, body, response_len).await
+        let tag = self.allocate_tag()?;
+        self.exchange(FrameTag::Allocated(tag), ty, body, response_len)
+            .await
     }
 
     /// Encodes one Tmessage, hands it to the transport and validates the
@@ -1092,7 +1335,7 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
     /// counted before the error is read out of the frame.
     async fn exchange(
         &self,
-        tag: u16,
+        tag: FrameTag<'_>,
         ty: P9Message,
         body: impl FnOnce(&mut MessageWriter<'_>),
         response_len: usize,
@@ -1105,7 +1348,7 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
         };
         writer.extend_from_slice(&0_u32.to_le_bytes());
         writer.extend_from_slice(&[ty.wire()]);
-        writer.extend_from_slice(&tag.to_le_bytes());
+        writer.extend_from_slice(&tag.wire().to_le_bytes());
         body(&mut writer);
         if writer.overflowed {
             return Err(HostFsError::Protocol("request too large"));
@@ -1123,7 +1366,7 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
     /// its pool as soon as the transport is done with it.
     async fn send_frame(
         &self,
-        tag: u16,
+        mut tag: FrameTag<'_>,
         ty: P9Message,
         request: Lease<Transport::Buffer>,
         request_len: usize,
@@ -1131,6 +1374,11 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
     ) -> Result<P9Reply<Transport::Buffer>, HostFsError> {
         let response = self.lease(&self.inner.response_buffers)?;
         let submitted = self.profile_start();
+        // Once the frame is handed to the transport, dropping this future
+        // leaves the request outstanding on the server, so `tag` must be
+        // settled by `Tflush` rather than returned straight to the slab.
+        tag.mark_in_flight();
+        let expected_tag = tag.wire();
         // Both buffers leave the pool for the length of the request: they
         // are the device's until it hands them back, and a request dropped
         // here leaves them with it.
@@ -1146,6 +1394,7 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
             .await;
         let (reply_len, response) = match outcome {
             Ok((reply_len, (request, response))) => {
+                tag.settle();
                 drop(Lease::returned(request, &self.inner.request_buffers));
                 (
                     reply_len,
@@ -1154,6 +1403,7 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
             }
             Err(failure) => {
                 if let Some((request, response)) = failure.buffers {
+                    tag.settle();
                     drop(Lease::returned(request, &self.inner.request_buffers));
                     drop(Lease::returned(response, &self.inner.response_buffers));
                 }
@@ -1182,9 +1432,9 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
         // once, and a transport that crossed two of them must not be
         // parsed as if it had not.
         let response_tag = read_u16_le(&response, P9_TAG_OFFSET)?;
-        if response_tag != tag {
+        if response_tag != expected_tag {
             tracing::error!(
-                expected = tag,
+                expected = expected_tag,
                 observed = response_tag,
                 "a 9p reply named another request's tag"
             );
@@ -1219,13 +1469,17 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
     /// produced, in place (`newfid` equal to `fid`, which 9p allows).
     /// Every element is checked before the first message is sent, so a
     /// name the wire cannot carry fails without touching the server.
-    async fn walk(&self, session: Session, path: &str) -> Result<Handle<'_>, HostFsError> {
+    async fn walk(&self, session: Session, path: &str) -> Result<FidGuard<'_>, HostFsError> {
         let path = session.path(path)?;
-        let target = self.inner.fids.allocate()?;
+        let mut target = self.allocate_fid()?;
         let new_fid = target.value();
         let budget = session.walk_name_budget();
         let mut segments = path.segments().peekable();
         let mut parent_fid = session.root_fid;
+        // Once the first `Twalk` is sent, dropping this future mid-flight
+        // may leave `new_fid` attached on the server, so `target` must be
+        // abandoned for `Tclunk` rather than returned directly.
+        target.mark_attached();
         loop {
             // How many of the remaining elements this step takes: as
             // many as `MAXWELEM` and the message size allow. A single
@@ -1255,11 +1509,13 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
                     // leaves it where that step put it, and the server
                     // still holds it.
                     self.clunk(target).await;
+                } else {
+                    // A first step that fails leaves `new_fid` unattached
+                    // (2000.L: "if any walked element doesn't exist the
+                    // final fid is not set"), so releasing the number
+                    // locally is enough.
+                    target.mark_unattached();
                 }
-                // A first step that fails leaves `new_fid` unattached
-                // (2000.L: "if any walked element doesn't exist the
-                // final fid is not set"), so dropping the handle is
-                // enough.
                 return Err(error);
             }
             if segments.peek().is_none() {
@@ -1300,39 +1556,43 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
         Ok(())
     }
 
-    /// Releases a fid on both sides: `Tclunk` for the server, the
-    /// handle's drop for the client's fid space.
+    /// Releases a fid on both sides: `Tclunk` for the server, then
+    /// returning the number to the client's fid space.
     ///
     /// A failed clunk cannot be acted on — the operation it belonged to
     /// has already produced its result — so it is logged rather than
-    /// returned.
-    async fn clunk(&self, fid: Handle<'_>) {
-        self.clunk_value(fid.retain()).await;
-    }
-
-    /// Releases a fid the client holds as a bare number rather than as a
-    /// handle.
-    ///
-    /// The read-fid pool parks fids that outlive the operation which
-    /// opened them, so their client-side number is retained past that
-    /// operation's stack frame and released here instead.
-    async fn clunk_value(&self, fid: u32) {
-        if !self.inner.fids.is_current(fid) {
+    /// returned. Dropping this future while `Tclunk` is in flight leaves
+    /// `fid` guarded so its tag is flushed and the clunk is retried before
+    /// the number is ever recycled.
+    async fn clunk(&self, fid: FidGuard<'_>) {
+        let value = fid.value();
+        if !self.inner.fids.is_current(value) {
             // Handed out before a session reset: the server forgot it
             // along with the session, so a `Tclunk` would name nothing.
+            fid.release_now();
             return;
         }
         if let Err(error) = self
             .transact(
                 P9Message::Clunk,
-                |body| push_u32(body, fid),
+                |body| push_u32(body, value),
                 P9_SMALL_REPLY_LEN,
             )
             .await
         {
-            tracing::warn!(fid, ?error, "9p clunk failed");
+            tracing::warn!(fid = value, ?error, "9p clunk failed");
         }
-        self.inner.fids.release(fid);
+        fid.release_now();
+    }
+
+    /// Releases a fid the client holds as a bare number rather than as a
+    /// [`FidGuard`].
+    ///
+    /// The read-fid pool, [`HostFsWrite`] and the abandoned queue carry
+    /// fids that outlive the stack frame that walked them; wrapping the
+    /// number here ensures cancellation mid-clunk re-queues it.
+    async fn clunk_value(&self, fid: u32) {
+        self.clunk(self.wrap_attached_fid(fid)).await;
     }
 
     /// A fid open for reading on `path`, from the pool where one is
@@ -1343,9 +1603,9 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
         session: Session,
         path: &str,
         known: Option<&HostMetadata>,
-    ) -> Result<(u32, Option<HostMetadata>), HostFsError> {
+    ) -> Result<(FidGuard<'_>, Option<HostMetadata>), HostFsError> {
         let retired = match self.inner.cache.take_read_fid(path, self.now_nanos()) {
-            PooledReadFid::Reusable(fid) => return Ok((fid, None)),
+            PooledReadFid::Reusable(fid) => return Ok((self.wrap_attached_fid(fid), None)),
             PooledReadFid::Retired(fid) => Some(fid),
             PooledReadFid::Absent => None,
         };
@@ -1357,7 +1617,7 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
             .open_checked(session, path, target.value(), P9_DOTL_RDONLY, known)
             .await
         {
-            Ok(metadata) => Ok((target.retain(), Some(metadata))),
+            Ok(metadata) => Ok((target, Some(metadata))),
             Err(error) => {
                 self.clunk(target).await;
                 Err(error)
@@ -1367,13 +1627,15 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
 
     /// Parks a read fid for the next read of `path`, clunking whatever
     /// the pool had to give up to make room for it.
-    async fn release_read_fid(&self, session: Session, path: &str, fid: u32) {
+    async fn release_read_fid(&self, session: Session, path: &str, fid: FidGuard<'_>) {
         if !self.is_current(session) {
             // The session was dropped while the fid was in use: the
             // server forgot it, so there is nothing to park or clunk.
+            fid.release_now();
             return;
         }
-        if let Some(orphaned) = self.inner.cache.park_read_fid(path, fid, self.now_nanos()) {
+        let raw = fid.into_raw();
+        if let Some(orphaned) = self.inner.cache.park_read_fid(path, raw, self.now_nanos()) {
             self.clunk_value(orphaned).await;
         }
     }
@@ -1439,19 +1701,9 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
         offset: u64,
         max_bytes: u32,
     ) -> Result<Vec<u8>, HostFsError> {
-        let response = self
-            .transact(
-                P9Message::Read,
-                |body| {
-                    push_u32(body, fid);
-                    push_u64(body, offset);
-                    push_u32(body, max_bytes);
-                },
-                session.message_len(),
-            )
-            .await?;
         let mut payload = Vec::new();
-        append_read_payload(&response, &mut payload)?;
+        self.read_chunk_into(session, fid, offset, max_bytes, &mut payload)
+            .await?;
         Ok(payload)
     }
 
@@ -1471,7 +1723,7 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
                     push_u64(body, offset);
                     push_u32(body, max_bytes);
                 },
-                session.message_len(),
+                session.read_reply_len(max_bytes),
             )
             .await?;
         append_read_payload(&response, output)
@@ -1563,6 +1815,7 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
                 let qid_type = read_u8(&response, cursor)?;
                 cursor += 1;
                 cursor += 4;
+                let qid_path = read_u64_le(&response, cursor)?;
                 cursor += 8;
                 // The offset is the cookie the next `Treaddir` resumes from.
                 // One that does not move past the offset this batch was
@@ -1590,6 +1843,7 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
                 entries.push(HostDirEntry {
                     name,
                     kind: dirent_kind(qid_type, type_),
+                    inode: qid_path,
                 });
             }
         }
@@ -1662,7 +1916,7 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
         len: usize,
     ) -> Result<HostFsWrite<Transport, CpuImpl>, HostFsError> {
         let inside = SnapshotGate::enter_owned(self.inner.gate.clone()).await;
-        self.clunk_abandoned().await;
+        self.drain_abandoned().await;
         let started = self.profile_start();
         let phase = match position {
             WritePosition::At(_) => "op-write",
@@ -1674,7 +1928,7 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
                     client: self.clone(),
                     path: String::from(path),
                     session,
-                    fid: Some(fid.retain()),
+                    fid: Some(fid.into_raw()),
                     _inside: inside,
                     started,
                     phase,
@@ -1706,7 +1960,7 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
         path: &str,
         position: WritePosition,
         len: usize,
-    ) -> Result<(Session, Handle<'_>, u64), HostFsError> {
+    ) -> Result<(Session, FidGuard<'_>, u64), HostFsError> {
         let session = self.session().await?;
         let file = self.walk(session, path).await?;
         let opened = async {
@@ -1749,20 +2003,52 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
     /// number stays allocated until the server has let it go, so no
     /// later walk can name a fid the server still holds open.
     fn abandon_fid(&self, fid: u32) {
-        self.inner.abandoned.fids.lock().push(fid);
-        self.inner.abandoned.pending.store(true, Ordering::Release);
+        if self.inner.fids.is_current(fid) {
+            self.inner.abandoned.push_fid(fid);
+        }
     }
 
-    /// Clunks every fid a dropped write left behind.
-    async fn clunk_abandoned(&self) {
-        if !self.inner.abandoned.pending.load(Ordering::Acquire)
-            || !self.inner.abandoned.pending.swap(false, Ordering::AcqRel)
-        {
+    /// Sends `Tflush` for an abandoned tag and returns `oldtag` to the tag
+    /// space only once the server answers. Dropping this future mid-flight
+    /// re-queues both `oldtag` and the `Tflush`'s own tag.
+    async fn flush_tag(&self, oldtag: u16) {
+        let guard = self.wrap_abandoned_tag(oldtag);
+        if !self.inner.tags.is_current(u32::from(oldtag)) {
+            guard.release_now();
             return;
         }
-        let fids = core::mem::take(&mut *self.inner.abandoned.fids.lock());
-        for fid in fids {
-            self.clunk_value(fid).await;
+        if let Err(error) = self
+            .transact(
+                P9Message::Flush,
+                |body| push_u16(body, oldtag),
+                P9_SMALL_REPLY_LEN,
+            )
+            .await
+        {
+            tracing::warn!(oldtag, ?error, "9p flush failed");
+        }
+        guard.release_now();
+    }
+
+    /// Settles every tag and fid a dropped operation or write left behind:
+    /// abandoned tags are flushed with `Tflush` before abandoned fids are
+    /// clunked with `Tclunk`, so a clunk never races an in-flight request
+    /// that still names the same fid.
+    async fn drain_abandoned(&self) {
+        if !self.inner.abandoned.has_pending() {
+            return;
+        }
+        let _draining = self.inner.abandoned.draining.lock().await;
+        loop {
+            if let Some(tag) = self.inner.abandoned.pop_tag() {
+                self.flush_tag(tag).await;
+                continue;
+            }
+            if let Some(fid) = self.inner.abandoned.pop_fid() {
+                self.clunk_value(fid).await;
+                continue;
+            }
+            break;
         }
     }
 
@@ -1834,13 +2120,13 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
             let size = match known_size {
                 Some(size) => size,
                 None => {
-                    let metadata = self.get_attr(fid).await?;
+                    let metadata = self.get_attr(fid.value()).await?;
                     let size = metadata.size;
                     self.record_stat(session, path, &Ok(metadata));
                     size
                 }
             };
-            self.read_file_all(session, fid, size).await
+            self.read_file_all(session, fid.value(), size).await
         }
         .await;
         if let Err(error) = &data {
@@ -1863,7 +2149,7 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
         // server would have to truncate.
         let bounded = max_bytes
             .min(u32::try_from(session.payload_chunk()).expect("a payload chunk fits in u32"));
-        let data = self.read_chunk(session, fid, offset, bounded).await;
+        let data = self.read_chunk(session, fid.value(), offset, bounded).await;
         if let Err(error) = &data {
             tracing::warn!(
                 "host-fs read_file_range(path={path}, offset={offset}, max_bytes={max_bytes}) failed: {error:?}"
@@ -2501,13 +2787,13 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsWrite<Transport, Cp
         let client = &self.client;
         for mut frame in self.frames.drain(..) {
             let count = frame.len - P9_TWRITE_HEADER_LEN;
-            let tag = client.inner.tags.allocate()?;
-            let value = u16::try_from(tag.value()).expect("a 9p tag is bounded below NOTAG");
+            let tag = client.allocate_tag()?;
+            let value = tag.value();
             frame.buffer.buffer_mut().as_mut()[P9_TAG_OFFSET..P9_HEADER_LEN]
                 .copy_from_slice(&value.to_le_bytes());
             let response = client
                 .send_frame(
-                    value,
+                    FrameTag::Allocated(tag),
                     P9Message::Write,
                     frame.buffer,
                     frame.len,
@@ -2568,6 +2854,7 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFilledWrite
 
     async fn submit(self) -> Result<WriteProgress<Self::Next>, HostFsError> {
         let mut write = self.write;
+        write.client.drain_abandoned().await;
         if let Err(error) = write.send_round().await {
             write.finish(false).await;
             return Err(error);
@@ -2825,11 +3112,9 @@ fn read_p9_timestamp(buf: &[u8], offset: usize) -> Result<u64, HostFsError> {
 }
 
 fn append_read_payload(response: &[u8], output: &mut Vec<u8>) -> Result<usize, HostFsError> {
-    let mut cursor = 7;
-    let count = usize::try_from(read_u32_le(response, cursor)?)
+    let count = usize::try_from(read_u32_le(response, P9_HEADER_LEN)?)
         .map_err(|_| HostFsError::Protocol("read payload count overflowed usize"))?;
-    cursor += 4;
-    output.extend_from_slice(read_slice(response, cursor, count)?);
+    output.extend_from_slice(read_slice(response, P9_RREAD_HEADER_LEN, count)?);
     Ok(count)
 }
 
@@ -3053,15 +3338,20 @@ mod tests {
         typed_dirent(offset, 8, name) // DT_REG
     }
 
-    /// One `Treaddir` entry of dirent type `d_type`.
-    fn typed_dirent(offset: u64, d_type: u8, name: &str) -> Vec<u8> {
+    /// One `Treaddir` entry of dirent type `d_type` with a distinct `qid.path`.
+    fn typed_dirent_with_inode(qid_path: u64, offset: u64, d_type: u8, name: &str) -> Vec<u8> {
         let mut entry = Vec::new();
-        entry.extend_from_slice(&qid(0, offset));
+        entry.extend_from_slice(&qid(0, qid_path));
         entry.extend_from_slice(&offset.to_le_bytes());
         entry.push(d_type);
         entry.extend_from_slice(&(name.len() as u16).to_le_bytes());
         entry.extend_from_slice(name.as_bytes());
         entry
+    }
+
+    /// One `Treaddir` entry of dirent type `d_type`.
+    fn typed_dirent(offset: u64, d_type: u8, name: &str) -> Vec<u8> {
+        typed_dirent_with_inode(offset, offset, d_type, name)
     }
 
     /// An `Rreaddir` body carrying `entries`.
@@ -3082,7 +3372,20 @@ mod tests {
         readdirs: usize,
         outstanding: Vec<u16>,
         peak_outstanding: usize,
+        flushed: Vec<u16>,
+        /// `(tag, oldtag)` of every `Tflush`, in arrival order.
+        flush_requests: Vec<(u16, u16)>,
+        /// Every `(type, tag)` request seen by the server, in arrival order.
+        requests: Vec<(u8, u16)>,
+        /// Fids currently attached on the server.
+        attached_fids: Vec<u32>,
         read_counts: Vec<u32>,
+        /// `response_len` offered to the transport for each `Tread`, in
+        /// arrival order.
+        read_response_lens: Vec<usize>,
+        /// `response_len` offered to the transport for each `Treaddir`, in
+        /// arrival order.
+        readdir_response_lens: Vec<usize>,
         clunked: Vec<u32>,
         /// The type of every request, in arrival order.
         types: Vec<u8>,
@@ -3157,12 +3460,19 @@ mod tests {
             );
             {
                 let mut log = self.log();
+                if ty == P9_TVERSION {
+                    // `Tversion` resets the 9p session, aborting outstanding
+                    // requests and clunking all fids.
+                    log.outstanding.clear();
+                    log.attached_fids.clear();
+                }
                 assert!(
                     !log.outstanding.contains(&tag),
                     "9p tag {tag} was used by two outstanding requests"
                 );
                 log.outstanding.push(tag);
                 log.peak_outstanding = log.peak_outstanding.max(log.outstanding.len());
+                log.requests.push((ty, tag));
                 // Counted where the request arrives rather than where it
                 // is answered, so a request the fault injector refuses
                 // still shows up as one the client chose to send.
@@ -3197,14 +3507,39 @@ mod tests {
                     reply.extend_from_slice(&(P9_VERSION.len() as u16).to_le_bytes());
                     reply.extend_from_slice(P9_VERSION.as_bytes());
                 }
-                P9_TATTACH => reply.extend_from_slice(&qid(P9_QTDIR, 1)),
+                P9_TATTACH => {
+                    let fid = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                    let mut log = self.log();
+                    assert!(
+                        !log.attached_fids.contains(&fid),
+                        "9p Tattach reused fid {fid} that the server still holds"
+                    );
+                    log.attached_fids.push(fid);
+                    reply.extend_from_slice(&qid(P9_QTDIR, 1));
+                }
+                P9_TFLUSH => {
+                    let oldtag = u16::from_le_bytes([body[0], body[1]]);
+                    let mut log = self.log();
+                    log.flushed.push(oldtag);
+                    log.flush_requests.push((tag, oldtag));
+                    if let Some(index) = log.outstanding.iter().position(|t| *t == oldtag) {
+                        log.outstanding.remove(index);
+                    }
+                }
                 P9_TWALK => {
+                    let fid = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                    let newfid = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
                     let names = u16::from_le_bytes([body[8], body[9]]);
-                    self.log().walk_requests.push((
-                        u32::from_le_bytes([body[0], body[1], body[2], body[3]]),
-                        u32::from_le_bytes([body[4], body[5], body[6], body[7]]),
-                        names,
-                    ));
+                    let mut log = self.log();
+                    if newfid != fid {
+                        assert!(
+                            !log.attached_fids.contains(&newfid),
+                            "9p Twalk reused fid {newfid} that the server still holds"
+                        );
+                        log.attached_fids.push(newfid);
+                    }
+                    log.walk_requests.push((fid, newfid, names));
+                    drop(log);
                     reply.extend_from_slice(&names.to_le_bytes());
                     for index in 0..names {
                         reply.extend_from_slice(&qid(0, u64::from(index) + 2));
@@ -3261,7 +3596,8 @@ mod tests {
                         let mut entries = Vec::new();
                         if asked == 0 {
                             for (index, (d_type, name)) in MIXED_DIRECTORY.iter().enumerate() {
-                                entries.extend_from_slice(&typed_dirent(
+                                entries.extend_from_slice(&typed_dirent_with_inode(
+                                    1_000 + index as u64,
                                     index as u64 + 1,
                                     *d_type,
                                     name,
@@ -3283,7 +3619,15 @@ mod tests {
                 },
                 P9_TCLUNK => {
                     let fid = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
-                    self.log().clunked.push(fid);
+                    let mut log = self.log();
+                    log.clunked.push(fid);
+                    if let Some(index) = log
+                        .attached_fids
+                        .iter()
+                        .position(|attached| *attached == fid)
+                    {
+                        log.attached_fids.remove(index);
+                    }
                 }
                 _ => {}
             }
@@ -3314,6 +3658,16 @@ mod tests {
             response_len: usize,
         ) -> impl Future<Output = BufResult<usize, (Vec<u8>, Vec<u8>)>> + Send + '_ {
             let bytes = &request[..request_len];
+            let ty = bytes[4];
+            if ty == P9_TREAD {
+                self.inner.log.lock().read_response_lens.push(response_len);
+            } else if ty == P9_TREADDIR {
+                self.inner
+                    .log
+                    .lock()
+                    .readdir_response_lens
+                    .push(response_len);
+            }
             let reply = self.answer(bytes);
             let tag = u16::from_le_bytes([bytes[5], bytes[6]]);
             async move {
@@ -4183,8 +4537,8 @@ mod tests {
     #[test]
     fn a_fid_handed_out_before_a_reset_cannot_be_confused_with_a_later_one() {
         let fids = HandleAllocator::new(4, P9_NOFID, "fid", "fids exhausted");
-        let before = fids.allocate().expect("a fid").retain();
-        let also_before = fids.allocate().expect("a fid").retain();
+        let before = fids.allocate().expect("a fid");
+        let also_before = fids.allocate().expect("a fid");
         assert!(fids.is_current(before));
 
         fids.reset();
@@ -4193,14 +4547,14 @@ mod tests {
 
         let after = fids.allocate().expect("a fid after the reset");
         assert!(
-            ![before, also_before].contains(&after.value()),
+            ![before, also_before].contains(&after),
             "a new fid never equals one an old operation still holds"
         );
         // An operation from before the reset returns its fid: ignored,
         // and the new fid stays live.
         fids.release(before);
         assert_eq!(fids.live_count(), 1);
-        drop(after);
+        fids.release(after);
         assert_eq!(fids.live_count(), 0);
     }
 
@@ -4651,6 +5005,7 @@ mod tests {
         for message in [
             P9Message::Version,
             P9Message::Attach,
+            P9Message::Flush,
             P9Message::Walk,
             P9Message::Read,
             P9Message::Write,
@@ -4677,6 +5032,7 @@ mod tests {
         }
         assert_eq!(P9Message::Version.phase(), "msg-version");
         assert_eq!(P9Message::Attach.phase(), "msg-attach");
+        assert_eq!(P9Message::Flush.phase(), "msg-flush");
         assert_eq!(P9Message::Walk.phase(), "msg-walk");
         assert_eq!(P9Message::Read.phase(), "msg-read");
         assert_eq!(P9Message::Lopen.phase(), "msg-lopen");
@@ -4906,22 +5262,22 @@ mod tests {
         let dir = block_on(share.open_dir(FsPath::ROOT)).expect("the directory opens");
         let entries = block_on(dir.read(DirCookie::new(0), 64)).expect("the directory lists");
 
-        let listed: Vec<(&str, NodeKind)> = entries
+        let listed: Vec<(&str, NodeKind, u64)> = entries
             .iter()
-            .map(|entry| (entry.name.as_str(), entry.kind))
+            .map(|entry| (entry.name.as_str(), entry.kind, entry.inode))
             .collect();
         assert_eq!(
             listed,
             [
-                ("fifo", NodeKind::Fifo),
-                ("tty", NodeKind::CharacterDevice),
-                ("disk", NodeKind::BlockDevice),
-                ("sock", NodeKind::Socket),
-                ("file", NodeKind::File),
+                ("fifo", NodeKind::Fifo, 1_000),
+                ("tty", NodeKind::CharacterDevice, 1_001),
+                ("disk", NodeKind::BlockDevice, 1_002),
+                ("sock", NodeKind::Socket, 1_003),
+                ("file", NodeKind::File, 1_004),
                 // Resolved by `Tgetattr`: the fake answers a regular file.
-                ("unknown", NodeKind::File),
-                ("dir", NodeKind::Directory),
-                ("link", NodeKind::Symlink),
+                ("unknown", NodeKind::File, 1_005),
+                ("dir", NodeKind::Directory, 1_006),
+                ("link", NodeKind::Symlink, 1_007),
             ]
         );
         assert_eq!(
@@ -4950,5 +5306,528 @@ mod tests {
         block_on(share.unlink(share_path("tty"), 0, &payer)).expect("unlink works on the entry");
 
         assert_eq!(transport.log().opens, 0);
+    }
+
+    #[test]
+    fn cancelling_a_walk_then_stat_retires_its_fid_and_tag_until_flush_and_clunk_settle() {
+        let Fixture {
+            client, transport, ..
+        } = fixture(P9_REQUESTED_MSIZE, FakeFault::default());
+
+        block_on(async {
+            client.session().await.expect("session opens");
+
+            // Poll once so `Twalk` is in flight, then poll a second time so
+            // `Twalk` completes and `Tgetattr` is in flight, then drop.
+            let (abandoned_fid, abandoned_tag) = {
+                let mut op = pin!(client.stat_path("/alpha"));
+                assert!(poll_once(op.as_mut()).await.is_none());
+                assert!(poll_once(op.as_mut()).await.is_none());
+                let log = transport.log();
+                assert_eq!(log.walks, 1);
+                assert_eq!(log.getattrs, 1);
+                assert!(log.clunked.is_empty());
+                let fid = log.walk_requests[0].1;
+                let tag = log.outstanding[0];
+                (fid, tag)
+            };
+
+            assert_eq!(
+                client.inner.fids.live_count(),
+                2,
+                "abandoned fid stays allocated beside the root fid"
+            );
+            assert_eq!(
+                client.inner.tags.live_count(),
+                1,
+                "abandoned tag stays allocated while its reply is outstanding"
+            );
+
+            // An operation that runs before the abandoned queue drains
+            // must pick a distinct fid and tag.
+            client
+                .stat_path_impl("/beta")
+                .await
+                .expect("concurrent-style stat does not collide");
+            {
+                let log = transport.log();
+                let beta_fid = log.walk_requests[1].1;
+                assert_ne!(
+                    beta_fid, abandoned_fid,
+                    "a new walk must not reuse an unclunked fid"
+                );
+                assert!(
+                    log.attached_fids.contains(&abandoned_fid),
+                    "the server still holds the abandoned fid"
+                );
+                assert!(
+                    log.outstanding.contains(&abandoned_tag),
+                    "the server still holds the abandoned tag"
+                );
+            }
+
+            // The next public operation drains abandoned handles: `Tflush`
+            // settles the cancelled request before `Tclunk` releases the fid.
+            let types_before = transport.log().types.len();
+            client
+                .stat_path("/gamma")
+                .await
+                .expect("draining stat succeeds");
+            let log = transport.log();
+            let drained_types = &log.types[types_before..];
+            let flush_pos = drained_types
+                .iter()
+                .position(|ty| *ty == P9_TFLUSH)
+                .expect("abandoned tag is flushed");
+            let clunk_pos = drained_types
+                .iter()
+                .position(|ty| *ty == P9_TCLUNK)
+                .expect("abandoned fid is clunked");
+            assert!(
+                flush_pos < clunk_pos,
+                "Tflush must precede Tclunk: {drained_types:?}"
+            );
+            assert_eq!(log.flushed, [abandoned_tag]);
+            assert!(
+                log.flush_requests
+                    .iter()
+                    .all(|(flush_tag, oldtag)| flush_tag != oldtag),
+                "Tflush must carry a tag distinct from the flushed tag"
+            );
+            assert!(log.clunked.contains(&abandoned_fid));
+            assert!(log.outstanding.is_empty());
+            assert_eq!(log.attached_fids.len(), 1, "only root fid stays attached");
+        });
+
+        assert_eq!(client.inner.fids.live_count(), 1);
+        assert_eq!(client.inner.tags.live_count(), 0);
+    }
+
+    #[test]
+    fn cancelling_during_twalk_flushes_the_tag_and_clunks_the_fid() {
+        let Fixture {
+            client, transport, ..
+        } = fixture(P9_REQUESTED_MSIZE, FakeFault::default());
+
+        block_on(async {
+            client.session().await.expect("session opens");
+
+            let (abandoned_fid, abandoned_tag) = {
+                let mut op = pin!(client.stat_path("/alpha"));
+                assert!(poll_once(op.as_mut()).await.is_none());
+                let log = transport.log();
+                assert_eq!(log.walks, 1);
+                assert_eq!(log.getattrs, 0);
+                (log.walk_requests[0].1, log.outstanding[0])
+            };
+
+            assert_eq!(client.inner.fids.live_count(), 2);
+            assert_eq!(client.inner.tags.live_count(), 1);
+
+            let types_before = transport.log().types.len();
+            client
+                .stat_path("/beta")
+                .await
+                .expect("next stat drains and succeeds");
+            let log = transport.log();
+            let after = &log.types[types_before..];
+            assert_eq!(&after[..2], [P9_TFLUSH, P9_TCLUNK]);
+            assert_eq!(log.flushed, [abandoned_tag]);
+            assert!(log.clunked.contains(&abandoned_fid));
+            assert!(log.outstanding.is_empty());
+        });
+
+        assert_eq!(client.inner.fids.live_count(), 1);
+        assert_eq!(client.inner.tags.live_count(), 0);
+    }
+
+    #[test]
+    fn cancelling_an_in_flight_transact_never_reuses_its_tag_before_tflush() {
+        let Fixture {
+            client, transport, ..
+        } = fixture(P9_REQUESTED_MSIZE, FakeFault::default());
+
+        block_on(async {
+            let session = client.session().await.expect("session opens");
+
+            let abandoned_tag = {
+                let mut rpc = pin!(client.get_attr(session.root_fid));
+                assert!(poll_once(rpc.as_mut()).await.is_none());
+                let log = transport.log();
+                assert_eq!(log.outstanding.len(), 1);
+                log.outstanding[0]
+            };
+
+            assert_eq!(client.inner.tags.live_count(), 1);
+
+            // A subsequent direct RPC runs while `abandoned_tag` is still
+            // outstanding on the server and must choose a different tag.
+            let reqs_before = transport.log().requests.len();
+            client
+                .get_attr(session.root_fid)
+                .await
+                .expect("second RPC succeeds under a distinct tag");
+            let second_tag = transport.log().requests[reqs_before].1;
+            assert_ne!(
+                second_tag, abandoned_tag,
+                "a cancelled request's tag must not be reused before Tflush"
+            );
+            assert_eq!(client.inner.tags.live_count(), 1);
+
+            client.drain_abandoned().await;
+            let log = transport.log();
+            assert_eq!(log.flushed, [abandoned_tag]);
+            assert_eq!(log.flush_requests.len(), 1);
+            assert_ne!(log.flush_requests[0].0, abandoned_tag);
+            assert!(log.outstanding.is_empty());
+        });
+
+        assert_eq!(client.inner.tags.live_count(), 0);
+    }
+
+    #[test]
+    fn cancelling_a_read_mid_flight_retires_its_open_fid_and_tag() {
+        let Fixture {
+            client, transport, ..
+        } = fixture(P9_REQUESTED_MSIZE, FakeFault::default());
+
+        block_on(async {
+            client.session().await.expect("session opens");
+
+            // Poll until `Twalk`, `Tgetattr`, `Tlopen` complete and `Tread`
+            // is in flight, then drop.
+            let (abandoned_fid, abandoned_tag) = {
+                let mut op = pin!(client.read_file("/alpha"));
+                let mut polls = 0;
+                loop {
+                    assert!(poll_once(op.as_mut()).await.is_none());
+                    let log = transport.log();
+                    if log.types.last() == Some(&P9_TREAD) {
+                        break (log.walk_requests[0].1, log.outstanding[0]);
+                    }
+                    polls += 1;
+                    assert!(polls < 16, "read never reached Tread");
+                }
+            };
+
+            assert_eq!(client.inner.fids.live_count(), 2);
+            assert_eq!(client.inner.tags.live_count(), 1);
+
+            client
+                .stat_path("/beta")
+                .await
+                .expect("next op drains read fid and tag");
+            let log = transport.log();
+            assert_eq!(log.flushed, [abandoned_tag]);
+            assert!(log.clunked.contains(&abandoned_fid));
+            assert!(log.outstanding.is_empty());
+        });
+
+        assert_eq!(client.inner.fids.live_count(), 1);
+        assert_eq!(client.inner.tags.live_count(), 0);
+    }
+
+    #[test]
+    fn cancelling_a_staged_write_submit_retires_both_write_tag_and_fid() {
+        let Fixture {
+            client, transport, ..
+        } = fixture(P9_REQUESTED_MSIZE, FakeFault::default());
+
+        block_on(async {
+            let staged = client
+                .prepare_write("/alpha", WritePosition::At(0), 16)
+                .await
+                .expect("prepare");
+            let write_fid = *staged.fid.as_ref().expect("staged write holds a fid");
+            let filled = staged.fill(|_, dst| dst.fill(b'w'));
+
+            let write_tag = {
+                let mut submit = pin!(filled.submit());
+                assert!(poll_once(submit.as_mut()).await.is_none());
+                let log = transport.log();
+                assert_eq!(log.types.last(), Some(&P9_TWRITE));
+                log.outstanding[0]
+            };
+
+            assert_eq!(client.inner.fids.live_count(), 2);
+            assert_eq!(client.inner.tags.live_count(), 1);
+
+            client
+                .stat_path("/beta")
+                .await
+                .expect("next op flushes Twrite tag and clunks write fid");
+            let log = transport.log();
+            assert_eq!(log.flushed, [write_tag]);
+            assert!(log.clunked.contains(&write_fid));
+            assert!(log.outstanding.is_empty());
+        });
+
+        assert_eq!(client.inner.fids.live_count(), 1);
+        assert_eq!(client.inner.tags.live_count(), 0);
+    }
+
+    #[test]
+    fn cancelling_during_tflush_requeues_both_tags_and_the_abandoned_fid() {
+        let Fixture {
+            client, transport, ..
+        } = fixture(P9_REQUESTED_MSIZE, FakeFault::default());
+
+        block_on(async {
+            client.session().await.expect("session opens");
+
+            let (abandoned_fid, first_tag) = {
+                let mut op = pin!(client.stat_path("/alpha"));
+                assert!(poll_once(op.as_mut()).await.is_none());
+                assert!(poll_once(op.as_mut()).await.is_none());
+                let log = transport.log();
+                (log.walk_requests[0].1, log.outstanding[0])
+            };
+
+            // Start a second op so it submits `Tflush` for `first_tag`,
+            // then cancel THAT op mid-`Tflush` too.
+            let flush_tag = {
+                let mut op = pin!(client.stat_path("/beta"));
+                assert!(poll_once(op.as_mut()).await.is_none());
+                let log = transport.log();
+                assert_eq!(log.types.last(), Some(&P9_TFLUSH));
+                log.flush_requests[0].0
+            };
+
+            assert_ne!(flush_tag, first_tag);
+            assert_eq!(
+                client.inner.tags.live_count(),
+                2,
+                "both the original tag and the cancelled Tflush tag stay allocated"
+            );
+            assert_eq!(
+                client.inner.fids.live_count(),
+                2,
+                "the abandoned fid stays queued"
+            );
+
+            client
+                .stat_path("/gamma")
+                .await
+                .expect("third op drains everything cleanly");
+            let log = transport.log();
+            assert!(log.flushed.contains(&first_tag));
+            assert!(log.flushed.contains(&flush_tag));
+            assert!(log.clunked.contains(&abandoned_fid));
+            assert!(log.outstanding.is_empty());
+        });
+
+        assert_eq!(client.inner.fids.live_count(), 1);
+        assert_eq!(client.inner.tags.live_count(), 0);
+    }
+
+    #[test]
+    fn preparing_a_snapshot_flushes_and_clunks_cancelled_operations() {
+        let Fixture {
+            client, transport, ..
+        } = fixture(P9_REQUESTED_MSIZE, FakeFault::default());
+
+        block_on(async {
+            client.session().await.expect("session opens");
+            let (abandoned_fid, abandoned_tag) = {
+                let mut op = pin!(client.stat_path("/alpha"));
+                assert!(poll_once(op.as_mut()).await.is_none());
+                assert!(poll_once(op.as_mut()).await.is_none());
+                let log = transport.log();
+                (log.walk_requests[0].1, log.outstanding[0])
+            };
+
+            client.prepare_snapshot().await;
+            let log = transport.log();
+            assert_eq!(log.flushed, [abandoned_tag]);
+            assert!(log.clunked.contains(&abandoned_fid));
+            assert!(log.outstanding.is_empty());
+            assert!(log.attached_fids.is_empty());
+        });
+
+        assert_eq!(client.inner.fids.live_count(), 0);
+        assert_eq!(client.inner.tags.live_count(), 0);
+    }
+
+    #[test]
+    fn resetting_a_forgotten_session_drops_abandoned_handles_without_flush_or_clunk() {
+        let Fixture {
+            client, transport, ..
+        } = fixture(P9_REQUESTED_MSIZE, FakeFault::default());
+
+        block_on(async {
+            client.session().await.expect("session opens");
+            {
+                let mut op = pin!(client.stat_path("/alpha"));
+                assert!(poll_once(op.as_mut()).await.is_none());
+                assert!(poll_once(op.as_mut()).await.is_none());
+            }
+            assert_eq!(client.inner.fids.live_count(), 2);
+            assert_eq!(client.inner.tags.live_count(), 1);
+
+            client.reset_session_forgotten().await;
+            assert_eq!(client.inner.fids.live_count(), 0);
+            assert_eq!(client.inner.tags.live_count(), 0);
+
+            client
+                .stat_path("/beta")
+                .await
+                .expect("fresh session attaches without flushing or clunking old handles");
+            let log = transport.log();
+            assert!(log.flushed.is_empty());
+            assert_eq!(log.clunked.len(), 1, "only /beta's own fid was clunked");
+            assert_eq!((log.versions, log.attaches), (2, 2));
+        });
+    }
+
+    #[test]
+    fn tread_reply_window_is_sized_to_header_plus_requested_count() {
+        let Fixture {
+            client, transport, ..
+        } = fixture(P9_REQUESTED_MSIZE, FakeFault::default());
+        let chunk = (P9_REQUESTED_MSIZE - P9_MAX_FIXED_HEADER_BYTES) as usize;
+
+        block_on(async {
+            assert_eq!(
+                client
+                    .read_file_range_impl("/alpha", 0, 16)
+                    .await
+                    .expect("16-byte range read")
+                    .len(),
+                16
+            );
+            assert_eq!(
+                client
+                    .read_file_range_impl("/alpha", 0, 4096)
+                    .await
+                    .expect("4 KiB range read")
+                    .len(),
+                4096
+            );
+            assert!(
+                client
+                    .read_file_range_impl("/alpha", 0, 0)
+                    .await
+                    .expect("zero-byte range read")
+                    .is_empty()
+            );
+            assert_eq!(
+                client
+                    .read_file_range_impl("/alpha", 0, u32::MAX)
+                    .await
+                    .expect("unbounded range read")
+                    .len(),
+                FILE_CONTENT_LEN
+            );
+            client
+                .read_dir_impl("/", TEST_DIR_LIMIT)
+                .await
+                .expect("readdir");
+        });
+
+        let log = transport.log();
+        assert_eq!(
+            log.read_response_lens,
+            [
+                P9_RREAD_HEADER_LEN + 16,
+                P9_RREAD_HEADER_LEN + 4096,
+                P9_RREAD_HEADER_LEN,
+                P9_RREAD_HEADER_LEN + chunk,
+            ],
+            "each Tread sizes its reply window to the Rread header plus the requested count"
+        );
+        assert_eq!(
+            log.readdir_response_lens,
+            [P9_REQUESTED_MSIZE as usize],
+            "Treaddir still offers a full msize reply buffer"
+        );
+
+        // Multi-chunk `read_file` sizes both full chunks and the short tail.
+        let granted = 16_384;
+        let Fixture {
+            client, transport, ..
+        } = fixture(granted, FakeFault::default());
+        let small_chunk = (granted - P9_MAX_FIXED_HEADER_BYTES) as usize;
+        let tail = FILE_CONTENT_LEN - 2 * small_chunk;
+        let bytes = block_on(client.read_file_impl("/alpha")).expect("multi-chunk read");
+        assert_eq!(bytes.len(), FILE_CONTENT_LEN);
+        assert_eq!(
+            transport.log().read_response_lens,
+            [
+                P9_RREAD_HEADER_LEN + small_chunk,
+                P9_RREAD_HEADER_LEN + small_chunk,
+                P9_RREAD_HEADER_LEN + tail,
+            ]
+        );
+
+        // `Session::read_reply_len` caps an oversized request at msize.
+        let session = Session {
+            msize: granted,
+            root_fid: 0,
+        };
+        assert_eq!(session.read_reply_len(u32::MAX), granted as usize);
+    }
+
+    #[test]
+    fn zero_byte_tread_reply_window_still_fits_rlerror() {
+        let Fixture {
+            client, transport, ..
+        } = fixture(
+            P9_REQUESTED_MSIZE,
+            FakeFault {
+                fail_type: Some(P9_TREAD),
+                ..FakeFault::default()
+            },
+        );
+
+        let error = block_on(client.read_file_range_impl("/alpha", 0, 0))
+            .expect_err("server error should decode cleanly");
+        assert!(matches!(error, HostFsError::Server(_)), "{error:?}");
+        assert_eq!(transport.log().read_response_lens, [P9_RREAD_HEADER_LEN]);
+    }
+
+    #[test]
+    fn cancelling_a_multi_step_walk_during_a_later_twalk_flushes_and_clunks() {
+        let Fixture {
+            client, transport, ..
+        } = fixture(P9_REQUESTED_MSIZE, FakeFault::default());
+        let deep = (0..20).fold(String::new(), |path, _| path + "/a");
+
+        block_on(async {
+            client.session().await.expect("session opens");
+
+            let (abandoned_fid, second_tag) = {
+                let mut op = pin!(client.stat_path(&deep));
+                // First poll submits the 16-component `Twalk`.
+                assert!(poll_once(op.as_mut()).await.is_none());
+                // Second poll finishes the first `Twalk` and submits the
+                // 4-component continuation `Twalk` on the same fid.
+                assert!(poll_once(op.as_mut()).await.is_none());
+                let log = transport.log();
+                assert_eq!(log.walks, 2);
+                assert_eq!(log.walk_requests[0].2, P9_MAXWELEM);
+                assert_eq!(log.walk_requests[1].2, 4);
+                assert_eq!(log.walk_requests[1].0, log.walk_requests[0].1);
+                assert_eq!(log.walk_requests[1].1, log.walk_requests[0].1);
+                (log.walk_requests[0].1, log.outstanding[0])
+            };
+
+            assert_eq!(client.inner.fids.live_count(), 2);
+            assert_eq!(client.inner.tags.live_count(), 1);
+
+            let types_before = transport.log().types.len();
+            client
+                .stat_path("/beta")
+                .await
+                .expect("next op drains cancelled multi-step walk");
+            let log = transport.log();
+            let after = &log.types[types_before..];
+            assert_eq!(&after[..2], [P9_TFLUSH, P9_TCLUNK]);
+            assert_eq!(log.flushed, [second_tag]);
+            assert!(log.clunked.contains(&abandoned_fid));
+            assert!(log.outstanding.is_empty());
+        });
+
+        assert_eq!(client.inner.fids.live_count(), 1);
+        assert_eq!(client.inner.tags.live_count(), 0);
     }
 }

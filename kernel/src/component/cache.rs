@@ -27,11 +27,15 @@
 //! Before a region is recorded, the cache drops every recorded region whose
 //! clone is the last handle to its memory, so the cache never pins a region
 //! past the next content lookup that follows its last outside owner going
-//! away. A static region is never the last handle and stays recorded, which
-//! costs nothing. An entry's own artifact is the region the entry owns and
-//! is charged to the budget; recorded regions are not charged, because they
-//! hold no runtime object and no memory beyond what their owners already
-//! hold.
+//! away. Callers that consume their `Bytes` on a hit use
+//! [`ComponentCache::get_owned`], which skips recording a unique buffer
+//! altogether — no outside owner holds it, so it drops immediately and is
+//! never pinned at all — while still recording shared and static regions for
+//! pointer hits and pruning dead regions. A static region is never the last
+//! handle and stays recorded, which costs nothing. An entry's own artifact is
+//! the region the entry owns and is charged to the budget; recorded regions
+//! are not charged, because they hold no runtime object and no memory beyond
+//! what their owners already hold.
 //!
 //! # Concurrency
 //!
@@ -99,6 +103,11 @@ impl RegionIdentity {
     }
 }
 
+pub enum CacheLookup<Component> {
+    Hit(Arc<Component>),
+    Miss(Bytes),
+}
+
 enum Lookup {
     Hit(EntryId),
     Miss { content_hash: u64 },
@@ -124,9 +133,22 @@ impl<Component, ContentHasher: BuildHasher> ComponentCache<Component, ContentHas
     }
 
     pub fn get(&mut self, artifact: &Bytes) -> Option<Arc<Component>> {
-        match self.lookup(artifact) {
+        match self.lookup(artifact, true) {
             Lookup::Hit(entry) => Some(self.promote(entry)),
             Lookup::Miss { .. } => None,
+        }
+    }
+
+    /// Looks up `artifact` while consuming it on a hit.
+    ///
+    /// Because the caller drops `artifact` on a hit, a unique buffer has no
+    /// outside owner that could present its address again and is dropped
+    /// immediately rather than recorded in `by_region`. Shared and static
+    /// buffers still have outside owners and are recorded for pointer hits.
+    pub fn get_owned(&mut self, artifact: Bytes) -> CacheLookup<Component> {
+        match self.lookup(&artifact, false) {
+            Lookup::Hit(entry) => CacheLookup::Hit(self.promote(entry)),
+            Lookup::Miss { .. } => CacheLookup::Miss(artifact),
         }
     }
 
@@ -135,7 +157,7 @@ impl<Component, ContentHasher: BuildHasher> ComponentCache<Component, ContentHas
         artifact: Bytes,
         component: Arc<Component>,
     ) -> Arc<Component> {
-        let content_hash = match self.lookup(&artifact) {
+        let content_hash = match self.lookup(&artifact, false) {
             Lookup::Hit(entry) => return self.promote(entry),
             Lookup::Miss { content_hash } => content_hash,
         };
@@ -175,9 +197,11 @@ impl<Component, ContentHasher: BuildHasher> ComponentCache<Component, ContentHas
     }
 
     /// Finds the entry for `artifact`, by region first and by content only
-    /// when the region is new. A content hit records the region, so the
-    /// next lookup from it never reaches the content path.
-    fn lookup(&mut self, artifact: &Bytes) -> Lookup {
+    /// when the region is new. A content hit records the region when the
+    /// caller retains it (`record_unique`) or an outside owner holds another
+    /// handle (`!artifact.is_unique()`), and otherwise prunes dead regions
+    /// without pinning `artifact`.
+    fn lookup(&mut self, artifact: &Bytes, record_unique: bool) -> Lookup {
         if let Some(region) = self.by_region.get(&RegionIdentity::of(artifact)) {
             return Lookup::Hit(region.entry);
         }
@@ -197,7 +221,11 @@ impl<Component, ContentHasher: BuildHasher> ComponentCache<Component, ContentHas
             .map(|slot| slot.entry);
         match matched {
             Some(entry) => {
-                self.record_region(artifact, entry);
+                if record_unique || !artifact.is_unique() {
+                    self.record_region(artifact, entry);
+                } else {
+                    self.prune_dead_regions();
+                }
                 Lookup::Hit(entry)
             }
             None => Lookup::Miss { content_hash },
@@ -212,9 +240,13 @@ impl<Component, ContentHasher: BuildHasher> ComponentCache<Component, ContentHas
             .clone()
     }
 
-    fn record_region(&mut self, region: &Bytes, entry: EntryId) {
+    fn prune_dead_regions(&mut self) {
         self.by_region
             .retain(|_, recorded| !recorded.bytes.is_unique());
+    }
+
+    fn record_region(&mut self, region: &Bytes, entry: EntryId) {
+        self.prune_dead_regions();
         let replaced = self.by_region.insert(
             RegionIdentity::of(region),
             Region {
@@ -417,5 +449,102 @@ mod tests {
             .expect("the recently used entry should stay resident");
         assert!(Arc::ptr_eq(&first_component, &hit));
         assert!(cache.get(&second).is_none());
+    }
+
+    #[test]
+    fn get_owned_releases_unique_fresh_buffers_without_recording() {
+        let (mut cache, hashes) = counting_cache(1024);
+        let canonical = Bytes::copy_from_slice(b"component-artifact");
+        let inserted = cache.insert_if_missing(canonical, Arc::new(1_u32));
+        assert_eq!(cache.recorded_regions(), 1);
+        assert_eq!(hashes.get(), 1);
+
+        for round in 0..32 {
+            let fresh = Bytes::copy_from_slice(b"component-artifact");
+            assert!(fresh.is_unique());
+            let CacheLookup::Hit(hit) = cache.get_owned(fresh) else {
+                panic!("round {round} should hit cached component by content");
+            };
+            assert!(Arc::ptr_eq(&inserted, &hit));
+            assert_eq!(
+                cache.recorded_regions(),
+                1,
+                "unique transient buffers must not stay pinned in the region table"
+            );
+        }
+    }
+
+    #[test]
+    fn get_owned_records_shared_and_static_regions_and_prunes_dropped_owners() {
+        static STATIC_ARTIFACT: [u8; 18] = *b"component-artifact";
+        let (mut cache, hashes) = counting_cache(1024);
+        let canonical = Bytes::copy_from_slice(b"component-artifact");
+        let inserted = cache.insert_if_missing(canonical, Arc::new(1_u32));
+        assert_eq!(hashes.get(), 1);
+
+        let shared = Bytes::copy_from_slice(b"component-artifact");
+        let CacheLookup::Hit(hit) = cache.get_owned(shared.clone()) else {
+            panic!("shared region should hit");
+        };
+        assert!(Arc::ptr_eq(&inserted, &hit));
+        assert_eq!(hashes.get(), 2);
+        assert_eq!(cache.recorded_regions(), 2);
+
+        for _ in 0..8 {
+            let CacheLookup::Hit(hit) = cache.get_owned(shared.clone()) else {
+                panic!("repeated shared region lookup should hit by pointer");
+            };
+            assert!(Arc::ptr_eq(&inserted, &hit));
+        }
+        assert_eq!(hashes.get(), 2, "shared region stays a pointer hit");
+
+        drop(shared);
+        let fresh = Bytes::copy_from_slice(b"component-artifact");
+        let CacheLookup::Hit(hit) = cache.get_owned(fresh) else {
+            panic!("fresh unique buffer should hit and prune the dropped shared region");
+        };
+        assert!(Arc::ptr_eq(&inserted, &hit));
+        assert_eq!(
+            cache.recorded_regions(),
+            1,
+            "the dropped shared region is pruned and the unique buffer is not pinned"
+        );
+
+        let static_before_hashes = hashes.get();
+        let CacheLookup::Hit(hit) = cache.get_owned(Bytes::from_static(&STATIC_ARTIFACT)) else {
+            panic!("static region should hit");
+        };
+        assert!(Arc::ptr_eq(&inserted, &hit));
+        assert_eq!(hashes.get(), static_before_hashes + 1);
+        for _ in 0..8 {
+            let CacheLookup::Hit(hit) = cache.get_owned(Bytes::from_static(&STATIC_ARTIFACT))
+            else {
+                panic!("repeated static region lookup should hit by pointer");
+            };
+            assert!(Arc::ptr_eq(&inserted, &hit));
+        }
+        assert_eq!(
+            hashes.get(),
+            static_before_hashes + 1,
+            "static region stays recorded for O(1) pointer hits"
+        );
+    }
+
+    #[test]
+    fn insert_if_missing_does_not_pin_unique_duplicate_buffer() {
+        let (mut cache, _hashes) = counting_cache(1024);
+        let inserted =
+            cache.insert_if_missing(Bytes::copy_from_slice(b"artifact"), Arc::new(1_u32));
+        assert_eq!(cache.recorded_regions(), 1);
+
+        let duplicate = Bytes::copy_from_slice(b"artifact");
+        assert!(duplicate.is_unique());
+        let kept = cache.insert_if_missing(duplicate, Arc::new(2_u32));
+        assert!(Arc::ptr_eq(&inserted, &kept));
+        assert_eq!(
+            cache.recorded_regions(),
+            1,
+            "a unique duplicate on a concurrent insert race must not stay pinned"
+        );
     }
 }

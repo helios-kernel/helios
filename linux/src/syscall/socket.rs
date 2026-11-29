@@ -2154,6 +2154,7 @@ async fn socket_recv_bounded<N: SocketNetwork, Net: Network<N>>(
                 Ok(_) => break,
                 Err(ETIMEDOUT) => {
                     if received.is_empty() {
+                        sock.note_read_drained();
                         return Err(EAGAIN);
                     }
                     break;
@@ -2216,6 +2217,7 @@ async fn socket_recv_bounded<N: SocketNetwork, Net: Network<N>>(
                 Ok(_) => break,
                 Err(ETIMEDOUT) => {
                     if received.is_empty() {
+                        sock.note_read_drained();
                         return Err(EAGAIN);
                     }
                     break;

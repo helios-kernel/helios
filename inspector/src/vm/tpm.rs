@@ -101,6 +101,11 @@ pub(crate) enum SwtpmError {
         #[source]
         source: io::Error,
     },
+    #[error("failed to start the parent-death watcher for swtpm: {source}")]
+    ArmParentDeathWatcher {
+        #[source]
+        source: io::Error,
+    },
     #[error("failed to poll swtpm: {source}")]
     Poll {
         #[source]
@@ -231,29 +236,25 @@ impl VmTpm {
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr));
         super::keep_off_the_terminal(&mut command);
-        let mut child = command
+        let child = command
             .spawn()
             .map_err(|source| SwtpmError::Spawn { source })?;
-        match super::poll_for_socket(socket, &mut child) {
-            Ok(super::SocketWait::Ready) => Ok(Swtpm {
-                child,
-                socket: socket.to_path_buf(),
-            }),
+        let mut swtpm = Swtpm::from_spawned(child, socket.to_path_buf())?;
+        match super::poll_for_socket(socket, || swtpm.child.try_wait()) {
+            Ok(super::SocketWait::Ready) => Ok(swtpm),
             Ok(super::SocketWait::Exited) => Err(SwtpmError::ExitedBeforeSocket {
                 socket: socket.display().to_string(),
                 log: log.display().to_string(),
                 report: fs::read_to_string(&log).unwrap_or_default(),
             }),
             Ok(super::SocketWait::TimedOut) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                swtpm.kill_immediately();
                 Err(SwtpmError::SocketTimedOut {
                     socket: socket.display().to_string(),
                 })
             }
             Err(source) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                swtpm.kill_immediately();
                 Err(SwtpmError::Poll { source })
             }
         }
@@ -264,12 +265,37 @@ impl VmTpm {
 pub(crate) struct Swtpm {
     child: Child,
     socket: PathBuf,
+    parent_death: super::ParentDeathGuard,
 }
 
 impl Swtpm {
+    fn from_spawned(mut child: Child, socket: PathBuf) -> Result<Self, SwtpmError> {
+        let parent_death = match super::ParentDeathGuard::arm(child.id()) {
+            Ok(guard) => guard,
+            Err(source) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(SwtpmError::ArmParentDeathWatcher { source });
+            }
+        };
+        Ok(Self {
+            child,
+            socket,
+            parent_death,
+        })
+    }
+
     /// The control socket QEMU's `emulator` backend connects to.
     pub(crate) fn socket(&self) -> &Path {
         &self.socket
+    }
+
+    fn kill_immediately(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        self.parent_death.disarm();
     }
 
     /// Ends the emulator, giving `--terminate` a brief grace window to flush
@@ -279,16 +305,23 @@ impl Swtpm {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
             match self.child.try_wait() {
-                Ok(Some(_)) => return,
+                Ok(Some(_)) => {
+                    self.parent_death.disarm();
+                    return;
+                }
                 Ok(None) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
                 Ok(None) => {
                     let _ = self.child.kill();
                     let _ = self.child.wait();
+                    self.parent_death.disarm();
                     return;
                 }
-                Err(_) => return,
+                Err(_) => {
+                    self.parent_death.disarm();
+                    return;
+                }
             }
         }
     }

@@ -339,18 +339,20 @@ where
         // Every replica carries the same binding, so the frame this
         // produces is identical whichever one sends it; the caller's own
         // shard is the one that costs no cross-processor traffic.
-        let written = self
-            .inner
-            .state
-            .shard_at(self.receiving_shard_idx())
-            .lock()
-            .try_send_udp(socket, destination, port, bytes, now)?;
+        let shard_idx = self.receiving_shard_idx();
+        let written = self.inner.state.shard_at(shard_idx).lock().try_send_udp(
+            socket,
+            destination,
+            port,
+            bytes,
+            now,
+        )?;
         // Queuing the datagram puts it in the shard's outbound queue and
         // raises no signal, so the sender publishes it to the device on
         // its own task rather than leaving it for the packet pump, whose
         // idle park would hold it for a second (#181, the UDP twin of
         // #158's TCP write).
-        self.drive_udp().await?;
+        self.drive_udp_for_shard(shard_idx).await?;
         Ok(u64::try_from(written).unwrap_or_else(|_| panic!("udp write length exceeds u64")))
     }
 
@@ -474,6 +476,15 @@ where
         self.drive_network(NetworkPollSource::Udp)
             .await
             .map_err(|error| UdpError::from_io(error, NetworkErrorDetail::VirtioAdvanceFailed))
+    }
+
+    pub(super) async fn drive_udp_for_shard(&self, shard_idx: usize) -> Result<(), UdpError> {
+        self.drive_network_for_pair(
+            NetworkPollSource::Udp,
+            self.inner.pairs.pair_of_shard(shard_idx),
+        )
+        .await
+        .map_err(|error| UdpError::from_io(error, NetworkErrorDetail::VirtioAdvanceFailed))
     }
 }
 

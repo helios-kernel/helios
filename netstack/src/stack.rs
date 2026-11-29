@@ -2384,10 +2384,10 @@ where
         };
         let (endpoint_key, listener_key) = tcp_socket_endpoint_keys(socket);
         if let Some(key) = endpoint_key {
-            self.endpoint_index.remove(key);
+            self.endpoint_index.remove_if_eq(key, index);
         }
         if let Some(key) = listener_key {
-            self.listener_index.remove(key);
+            self.listener_index.remove_if_eq(key, index);
         }
     }
 
@@ -7590,7 +7590,9 @@ where
     }
 
     /// Acts on the state a half-open entry's socket reached after a
-    /// segment: a reset ends it, the handshake-completing ACK promotes it,
+    /// segment: a reset ends it, the handshake-completing ACK promotes it
+    /// (whether the socket lands in `Established`, or straight in
+    /// `CloseWait` when the completing ACK also carried a `FIN`), and
     /// anything else leaves it where it is. Returns the slab index of a
     /// promoted connection, the only outcome that leaves it with an owner.
     fn settle_half_open(
@@ -7604,7 +7606,9 @@ where
                 self.remove_half_open(index);
                 None
             }
-            crate::TcpState::Established => Some(self.promote_half_open(index, remote)),
+            crate::TcpState::Established | crate::TcpState::CloseWait => {
+                Some(self.promote_half_open(index, remote))
+            }
             _ => {
                 self.schedule_tcp_timer(index);
                 None
@@ -14921,6 +14925,423 @@ mod tests {
                 port: 49152,
             }
         );
+    }
+
+    #[test]
+    fn removing_a_retired_socket_keeps_a_reused_four_tuple_indexed() {
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let peer = Ipv4Address::new([192, 0, 2, 20]);
+        let mut stack = Stack::new(StackConfig::new(
+            LOCAL_MAC,
+            crate::ETHERNET_FRAME_BYTES,
+            TEST_SECRET,
+        ));
+        stack
+            .add_ipv4_address(Ipv4Cidr::new(local, 24))
+            .expect("test address should be accepted");
+        stack.learn_neighbor(NeighborEntry {
+            ip: IpAddress::Ipv4(peer),
+            mac: PEER_MAC,
+            state: NeighborState::Reachable,
+            updated_at: StackInstant::from_nanos(0),
+        });
+        let listener = stack
+            .open_tcp_listen(
+                TcpEndpoint {
+                    address: IpAddress::Ipv4(local),
+                    port: 8080,
+                },
+                DEFAULT_TCP_LISTEN_BACKLOG,
+            )
+            .expect("TCP listener should allocate");
+
+        // Establish connection A on (local:8080, peer:49152).
+        let syn_ack_a = drive_passive_open_to_syn_ack(&mut stack, peer, local, 49152, 1);
+        let (ack_a, ack_a_len) = tcp_segment(
+            peer,
+            local,
+            TcpHeader {
+                source_port: 49152,
+                destination_port: 8080,
+                sequence: 11,
+                acknowledgement: syn_ack_a.sequence.wrapping_add(1),
+                flags: TcpFlags::ACK,
+                window_size: u16::MAX,
+            },
+        );
+        stack
+            .receive_tcp(
+                IpAddress::Ipv4(peer),
+                IpAddress::Ipv4(local),
+                &Bytes::copy_from_slice(&ack_a[..ack_a_len]),
+                RxFrameOffload::none(),
+                StackInstant::from_nanos(2),
+            )
+            .expect("first handshake ACK should succeed");
+        let first = stack
+            .take_tcp_accept(listener)
+            .expect("accept should succeed")
+            .expect("first connection should be queued")
+            .socket;
+
+        // Reset connection A so it is retired (de-indexed) while still in the slab.
+        let (rst_a, rst_a_len) = tcp_segment(
+            peer,
+            local,
+            TcpHeader {
+                source_port: 49152,
+                destination_port: 8080,
+                sequence: 11,
+                acknowledgement: 0,
+                flags: TcpFlags::RST,
+                window_size: 0,
+            },
+        );
+        stack
+            .receive_tcp(
+                IpAddress::Ipv4(peer),
+                IpAddress::Ipv4(local),
+                &Bytes::copy_from_slice(&rst_a[..rst_a_len]),
+                RxFrameOffload::none(),
+                StackInstant::from_nanos(3),
+            )
+            .expect("RST should retire the first connection");
+        assert_eq!(stack.tcp_state(first), Ok(crate::TcpState::Closed));
+
+        // Establish connection B on the exact same four-tuple before dropping A.
+        let syn_ack_b = drive_passive_open_to_syn_ack(&mut stack, peer, local, 49152, 4);
+        let (ack_b, ack_b_len) = tcp_segment(
+            peer,
+            local,
+            TcpHeader {
+                source_port: 49152,
+                destination_port: 8080,
+                sequence: 11,
+                acknowledgement: syn_ack_b.sequence.wrapping_add(1),
+                flags: TcpFlags::ACK,
+                window_size: u16::MAX,
+            },
+        );
+        stack
+            .receive_tcp(
+                IpAddress::Ipv4(peer),
+                IpAddress::Ipv4(local),
+                &Bytes::copy_from_slice(&ack_b[..ack_b_len]),
+                RxFrameOffload::none(),
+                StackInstant::from_nanos(5),
+            )
+            .expect("second handshake ACK should succeed");
+        let second = stack
+            .take_tcp_accept(listener)
+            .expect("accept should succeed")
+            .expect("second connection should be queued")
+            .socket;
+        assert_ne!(first, second);
+
+        // Dropping the retired socket must not de-index the newer connection.
+        stack
+            .remove_tcp_socket(first, StackInstant::from_nanos(6))
+            .expect("retired socket should be removed");
+
+        let (data, data_len) = tcp_segment_with_payload(
+            peer,
+            local,
+            TcpHeader {
+                source_port: 49152,
+                destination_port: 8080,
+                sequence: 11,
+                acknowledgement: syn_ack_b.sequence.wrapping_add(1),
+                flags: TcpFlags::ACK,
+                window_size: u16::MAX,
+            },
+            b"alive",
+        );
+        stack
+            .receive_tcp(
+                IpAddress::Ipv4(peer),
+                IpAddress::Ipv4(local),
+                &Bytes::copy_from_slice(&data[..data_len]),
+                RxFrameOffload::none(),
+                StackInstant::from_nanos(7),
+            )
+            .expect("segment for the newer connection must still route");
+        assert_eq!(
+            stack.tcp_read(second, 16, StackInstant::from_nanos(8)),
+            Ok(TcpReadState::Data(Bytes::from_static(b"alive")))
+        );
+    }
+
+    #[test]
+    fn passive_open_completing_ack_with_payload_and_fin_is_accepted_and_readable() {
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let peer = Ipv4Address::new([192, 0, 2, 20]);
+        let mut stack = Stack::new(StackConfig::new(
+            LOCAL_MAC,
+            crate::ETHERNET_FRAME_BYTES,
+            TEST_SECRET,
+        ));
+        stack
+            .add_ipv4_address(Ipv4Cidr::new(local, 24))
+            .expect("test address should be accepted");
+        stack.learn_neighbor(NeighborEntry {
+            ip: IpAddress::Ipv4(peer),
+            mac: PEER_MAC,
+            state: NeighborState::Reachable,
+            updated_at: StackInstant::from_nanos(0),
+        });
+        let listener = stack
+            .open_tcp_listen(
+                TcpEndpoint {
+                    address: IpAddress::Ipv4(local),
+                    port: 8080,
+                },
+                DEFAULT_TCP_LISTEN_BACKLOG,
+            )
+            .expect("TCP listener should allocate");
+
+        // Completing ACK carrying both payload and FIN.
+        let syn_ack = drive_passive_open_to_syn_ack(&mut stack, peer, local, 49152, 1);
+        let (ack_fin, ack_fin_len) = tcp_segment_with_payload(
+            peer,
+            local,
+            TcpHeader {
+                source_port: 49152,
+                destination_port: 8080,
+                sequence: 11,
+                acknowledgement: syn_ack.sequence.wrapping_add(1),
+                flags: TcpFlags::ACK.union(TcpFlags::FIN),
+                window_size: u16::MAX,
+            },
+            b"hello",
+        );
+        stack
+            .receive_tcp(
+                IpAddress::Ipv4(peer),
+                IpAddress::Ipv4(local),
+                &Bytes::copy_from_slice(&ack_fin[..ack_fin_len]),
+                RxFrameOffload::none(),
+                StackInstant::from_nanos(2),
+            )
+            .expect("completing ACK with payload and FIN should succeed");
+        stack
+            .drive_tcp(StackInstant::from_nanos(2))
+            .expect("ACK for piggybacked payload and FIN should be queued");
+
+        let frame = stack
+            .take_outbound()
+            .expect("stack must acknowledge piggybacked payload and FIN");
+        let ethernet = EthernetFrame::parse(frame.as_slice()).expect("Ethernet frame should parse");
+        let ipv4 = Ipv4Packet::parse(ethernet.payload).expect("IPv4 packet should parse");
+        let tcp = TcpPacket::parse(ipv4.payload).expect("TCP packet should parse");
+        assert_eq!(tcp.flags, TcpFlags::ACK);
+        assert_eq!(tcp.acknowledgement, 17);
+
+        let accepted = stack
+            .take_tcp_accept(listener)
+            .expect("accept should succeed")
+            .expect("connection completed with FIN must still be accepted");
+        assert_eq!(
+            stack.tcp_state(accepted.socket),
+            Ok(crate::TcpState::CloseWait)
+        );
+        assert_eq!(
+            stack.tcp_read(accepted.socket, 32, StackInstant::from_nanos(3)),
+            Ok(TcpReadState::Data(Bytes::from_static(b"hello")))
+        );
+        assert_eq!(
+            stack.tcp_read(accepted.socket, 32, StackInstant::from_nanos(4)),
+            Ok(TcpReadState::Closed(TcpCloseKind::Graceful))
+        );
+
+        // Completing ACK carrying payload without FIN stays Established.
+        let syn_ack_data = drive_passive_open_to_syn_ack(&mut stack, peer, local, 49153, 5);
+        let (ack_data, ack_data_len) = tcp_segment_with_payload(
+            peer,
+            local,
+            TcpHeader {
+                source_port: 49153,
+                destination_port: 8080,
+                sequence: 11,
+                acknowledgement: syn_ack_data.sequence.wrapping_add(1),
+                flags: TcpFlags::ACK,
+                window_size: u16::MAX,
+            },
+            b"ping",
+        );
+        stack
+            .receive_tcp(
+                IpAddress::Ipv4(peer),
+                IpAddress::Ipv4(local),
+                &Bytes::copy_from_slice(&ack_data[..ack_data_len]),
+                RxFrameOffload::none(),
+                StackInstant::from_nanos(6),
+            )
+            .expect("completing ACK with payload should succeed");
+        stack
+            .drive_tcp(StackInstant::from_nanos(6))
+            .expect("ACK for piggybacked payload should be queued");
+        let frame = stack
+            .take_outbound()
+            .expect("stack must acknowledge piggybacked payload");
+        let ethernet = EthernetFrame::parse(frame.as_slice()).expect("Ethernet frame should parse");
+        let ipv4 = Ipv4Packet::parse(ethernet.payload).expect("IPv4 packet should parse");
+        let tcp = TcpPacket::parse(ipv4.payload).expect("TCP packet should parse");
+        assert_eq!(tcp.flags, TcpFlags::ACK);
+        assert_eq!(tcp.acknowledgement, 15);
+
+        let accepted = stack
+            .take_tcp_accept(listener)
+            .expect("accept should succeed")
+            .expect("connection completed with payload must be accepted");
+        assert_eq!(
+            stack.tcp_state(accepted.socket),
+            Ok(crate::TcpState::Established)
+        );
+        assert_eq!(
+            stack.tcp_read(accepted.socket, 32, StackInstant::from_nanos(7)),
+            Ok(TcpReadState::Data(Bytes::from_static(b"ping")))
+        );
+    }
+
+    #[test]
+    fn time_wait_lost_final_ack_answers_retransmitted_fin_and_restarts_2msl() {
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let peer = Ipv4Address::new([192, 0, 2, 20]);
+        let mut stack = Stack::new(StackConfig::new(
+            LOCAL_MAC,
+            crate::ETHERNET_FRAME_BYTES,
+            TEST_SECRET,
+        ));
+        stack
+            .add_ipv4_address(Ipv4Cidr::new(local, 24))
+            .expect("test address should be accepted");
+        stack.learn_neighbor(NeighborEntry {
+            ip: IpAddress::Ipv4(peer),
+            mac: PEER_MAC,
+            state: NeighborState::Reachable,
+            updated_at: StackInstant::from_nanos(0),
+        });
+        let listener = stack
+            .open_tcp_listen(
+                TcpEndpoint {
+                    address: IpAddress::Ipv4(local),
+                    port: 8080,
+                },
+                DEFAULT_TCP_LISTEN_BACKLOG,
+            )
+            .expect("TCP listener should allocate");
+
+        let syn_ack = drive_passive_open_to_syn_ack(&mut stack, peer, local, 49152, 1);
+        let (ack, ack_len) = tcp_segment(
+            peer,
+            local,
+            TcpHeader {
+                source_port: 49152,
+                destination_port: 8080,
+                sequence: 11,
+                acknowledgement: syn_ack.sequence.wrapping_add(1),
+                flags: TcpFlags::ACK,
+                window_size: u16::MAX,
+            },
+        );
+        stack
+            .receive_tcp(
+                IpAddress::Ipv4(peer),
+                IpAddress::Ipv4(local),
+                &Bytes::copy_from_slice(&ack[..ack_len]),
+                RxFrameOffload::none(),
+                StackInstant::from_nanos(2),
+            )
+            .expect("handshake ACK should establish");
+        let accepted = stack
+            .take_tcp_accept(listener)
+            .expect("accept should succeed")
+            .expect("connection should be queued")
+            .socket;
+
+        // Active close: send FIN, peer ACKs and sends FIN -> enter TIME-WAIT.
+        stack
+            .tcp_shutdown_send(accepted)
+            .expect("shutdown_send should succeed");
+        stack
+            .drive_tcp(StackInstant::from_nanos(3))
+            .expect("FIN should be queued");
+        let fin_frame = stack.take_outbound().expect("FIN frame should be queued");
+        let fin_eth = EthernetFrame::parse(fin_frame.as_slice()).expect("Ethernet should parse");
+        let fin_ip = Ipv4Packet::parse(fin_eth.payload).expect("IPv4 should parse");
+        let fin_tcp = TcpPacket::parse(fin_ip.payload).expect("TCP should parse");
+        assert!(fin_tcp.flags.contains(TcpFlags::FIN));
+
+        let entered_time_wait_at = 10;
+        let (peer_fin, peer_fin_len) = tcp_segment(
+            peer,
+            local,
+            TcpHeader {
+                source_port: 49152,
+                destination_port: 8080,
+                sequence: 11,
+                acknowledgement: fin_tcp.sequence.wrapping_add(1),
+                flags: TcpFlags::ACK.union(TcpFlags::FIN),
+                window_size: u16::MAX,
+            },
+        );
+        stack
+            .receive_tcp(
+                IpAddress::Ipv4(peer),
+                IpAddress::Ipv4(local),
+                &Bytes::copy_from_slice(&peer_fin[..peer_fin_len]),
+                RxFrameOffload::none(),
+                StackInstant::from_nanos(entered_time_wait_at),
+            )
+            .expect("peer FIN should move socket to TIME-WAIT");
+        assert_eq!(stack.tcp_state(accepted), Ok(crate::TcpState::TimeWait));
+
+        // Drop the first final ACK to simulate network loss.
+        stack
+            .drive_tcp(StackInstant::from_nanos(entered_time_wait_at))
+            .expect("initial TIME-WAIT ACK should be queued");
+        let _lost_ack = stack
+            .take_outbound()
+            .expect("initial TIME-WAIT ACK should be emitted");
+
+        // Peer retransmits FIN at RCV.NXT - 1 (sequence 11).
+        let retransmitted_at = entered_time_wait_at + 1_000_000_000;
+        stack
+            .receive_tcp(
+                IpAddress::Ipv4(peer),
+                IpAddress::Ipv4(local),
+                &Bytes::copy_from_slice(&peer_fin[..peer_fin_len]),
+                RxFrameOffload::none(),
+                StackInstant::from_nanos(retransmitted_at),
+            )
+            .expect("retransmitted FIN in TIME-WAIT should be handled");
+        stack
+            .drive_tcp(StackInstant::from_nanos(retransmitted_at))
+            .expect("ACK for retransmitted FIN should be queued");
+
+        let retry_ack = stack
+            .take_outbound()
+            .expect("retransmitted FIN in TIME-WAIT must draw a fresh ACK");
+        let retry_eth = EthernetFrame::parse(retry_ack.as_slice()).expect("Ethernet should parse");
+        let retry_ip = Ipv4Packet::parse(retry_eth.payload).expect("IPv4 should parse");
+        let retry_tcp = TcpPacket::parse(retry_ip.payload).expect("TCP should parse");
+        assert_eq!(retry_tcp.flags, TcpFlags::ACK);
+        assert_eq!(retry_tcp.acknowledgement, 12);
+
+        // Original 2MSL deadline passes without closing; the restarted 2MSL closes it.
+        stack
+            .drive_tcp(StackInstant::from_nanos(
+                entered_time_wait_at + crate::tcp::TCP_TIME_WAIT_NANOS,
+            ))
+            .expect("drive at original 2MSL should succeed");
+        assert_eq!(stack.tcp_state(accepted), Ok(crate::TcpState::TimeWait));
+
+        stack
+            .drive_tcp(StackInstant::from_nanos(
+                retransmitted_at + crate::tcp::TCP_TIME_WAIT_NANOS,
+            ))
+            .expect("drive at restarted 2MSL should succeed");
+        assert_eq!(stack.tcp_state(accepted), Ok(crate::TcpState::Closed));
     }
 
     /// Closing a listener resets the connections its backlog still
