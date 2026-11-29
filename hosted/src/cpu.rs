@@ -193,16 +193,19 @@ impl Cpu for HostedCpu {
         true
     }
 
-    fn capture_bsp_state(
+    fn capture_bsp_state<T, F>(
         &self,
-        context: &mut BspSnapshotContext,
-    ) -> Result<SnapshotPoint, SnapshotUnsupported> {
-        *context = BspSnapshotContext::hosted(u64::from(current_processor().id()));
+        on_captured: F,
+    ) -> Result<SnapshotPoint<T>, SnapshotUnsupported>
+    where
+        F: FnOnce(BspSnapshotContext) -> T,
+    {
+        let context = BspSnapshotContext::hosted(u64::from(current_processor().id()));
         #[cfg(test)]
         if let Some(handoff) = self.machine.take_next_resume_handoff() {
             return Ok(SnapshotPoint::Resumed(handoff));
         }
-        Ok(SnapshotPoint::Captured)
+        Ok(SnapshotPoint::Captured(on_captured(context)))
     }
 
     #[cfg(test)]

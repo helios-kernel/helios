@@ -149,11 +149,141 @@ impl<Entry> DescriptorSlots<Entry> {
         self.free.release(index);
         Ok(entry)
     }
+
+    /// Moves the open entry at `from` to `to`, closing whatever `to` held and
+    /// releasing `from` (plus any sparse gaps below `to`) back to the free set.
+    ///
+    /// Returns a mutable reference to the moved entry at `to` so callers can
+    /// update ABI-specific flags (such as clearing `close_on_exec`).
+    pub fn renumber(&mut self, from: i32, to: i32) -> Result<&mut Entry, DescriptorTableError> {
+        let to_index = self.target_index(to)?;
+        let from_index =
+            usize::try_from(from).map_err(|_| DescriptorTableError::BadDescriptor(from as u32))?;
+        let entry = self
+            .entries
+            .get_mut(from_index)
+            .and_then(Option::take)
+            .ok_or(DescriptorTableError::BadDescriptor(from as u32))?;
+        if from_index != to_index {
+            if self.entries.len() <= to_index {
+                let previous_len = self.entries.len();
+                self.entries.resize_with(to_index + 1, || None);
+                self.free.release_range(previous_len..to_index);
+            }
+            self.free.release(from_index);
+        }
+        self.entries[to_index] = Some(entry);
+        Ok(self.entries[to_index]
+            .as_mut()
+            .expect("renumbered descriptor slot was just populated"))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn insert_reuses_lowest_closed_descriptor() {
+        let mut slots = DescriptorSlots::new();
+        let first = slots.insert_entry("first").unwrap();
+        let second = slots.insert_entry("second").unwrap();
+        let third = slots.insert_entry("third").unwrap();
+
+        slots.close(third as i32).unwrap();
+        slots.close(first as i32).unwrap();
+
+        let reused = slots.insert_entry("reused").unwrap();
+        assert_eq!(reused, first);
+        assert_eq!(slots.get_entry(second as i32), Some(&"second"));
+    }
+
+    #[test]
+    fn renumber_moves_descriptor_and_closes_target() {
+        let mut slots = DescriptorSlots::new();
+        let source = slots.insert_entry("read").unwrap() as i32;
+        let target = slots.insert_entry("write").unwrap() as i32;
+
+        slots.renumber(source, target).unwrap();
+
+        assert_eq!(slots.get_entry(source), None);
+        assert_eq!(slots.get_entry(target), Some(&"read"));
+    }
+
+    #[test]
+    fn renumber_to_sparse_target_reuses_lowest_intermediate_slot() {
+        let mut slots = DescriptorSlots::new();
+        let source = slots.insert_entry("read").unwrap() as i32;
+
+        slots.renumber(source, 9).unwrap();
+        let reused = slots.insert_entry("write").unwrap();
+
+        assert_eq!(reused as i32, source);
+        assert_eq!(slots.get_entry(9), Some(&"read"));
+    }
+
+    #[test]
+    fn renumber_past_the_limit_is_bad_descriptor_and_allocates_nothing() {
+        let mut slots = DescriptorSlots::new();
+        let source = slots.insert_entry("read").unwrap() as i32;
+
+        assert_eq!(
+            slots.renumber(source, i32::MAX),
+            Err(DescriptorTableError::BadDescriptor(i32::MAX as u32))
+        );
+        assert_eq!(slots.get_entry(source), Some(&"read"));
+        assert_eq!(slots.entries.len(), 1);
+    }
+
+    #[test]
+    fn renumber_to_the_last_slot_below_the_limit_succeeds() {
+        let mut slots = DescriptorSlots::new();
+        slots.limit = DescriptorLimit::new(16);
+        let source = slots.insert_entry("read").unwrap() as i32;
+
+        slots.renumber(source, 15).unwrap();
+        assert_eq!(
+            slots.renumber(15, 16),
+            Err(DescriptorTableError::BadDescriptor(16))
+        );
+    }
+
+    #[test]
+    fn insert_at_the_limit_is_too_many_descriptors() {
+        let mut slots = DescriptorSlots::new();
+        slots.limit = DescriptorLimit::new(2);
+        let first = slots.insert_entry("first").unwrap();
+        slots.insert_entry("second").unwrap();
+
+        assert_eq!(
+            slots.insert_entry("third"),
+            Err(DescriptorTableError::TooManyDescriptors { limit: 2 })
+        );
+        assert_eq!(slots.entries.len(), 2);
+
+        slots.close(first as i32).unwrap();
+        let reused = slots.insert_entry("reused").unwrap();
+        assert_eq!(reused, first);
+    }
+
+    #[test]
+    fn lowered_limit_keeps_open_descriptors_and_hands_out_no_number_past_it() {
+        let mut slots = DescriptorSlots::new();
+        for index in 0..4u32 {
+            slots.insert_entry(index).unwrap();
+        }
+        slots.close(3).unwrap();
+        slots.limit = DescriptorLimit::new(2);
+
+        assert_eq!(slots.get_entry(2), Some(&2));
+        assert_eq!(
+            slots.insert_entry(4),
+            Err(DescriptorTableError::TooManyDescriptors { limit: 2 })
+        );
+
+        slots.limit = DescriptorLimit::new(8);
+        assert_eq!(slots.insert_entry(4).unwrap(), 3);
+    }
 
     #[test]
     fn insert_entry_from_respects_floor_gaps_and_limit() {

@@ -385,18 +385,83 @@ impl ResumeHandoff {
     }
 }
 
-/// Result of capturing the bootstrap processor's architectural state at a
-/// double-return snapshot point.
+/// Result of capturing the bootstrap processor's architectural state and
+/// running a suspend continuation strictly below the saved stack frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SnapshotPoint {
-    /// Initial capture: the processor's architectural registers have been
-    /// written into [`BspSnapshotContext`] and execution continues to
-    /// finalize the snapshot.
-    Captured,
-    /// Resume path: control was restored by jumping back into the saved
-    /// context, carrying the boot kernel's [`ResumeHandoff`] into the
-    /// restored machine.
+pub enum SnapshotPoint<T> {
+    /// Initial capture path: the suspend continuation ran with the captured
+    /// [`BspSnapshotContext`] strictly below the saved stack frame and
+    /// returned `T` without powering off (for example, an error aborting
+    /// hibernation before shutdown, or a test hook that does not exit).
+    Captured(T),
+    /// Resume path: control was restored on a later boot by an architecture
+    /// restore trampoline jumping back into the saved live capture frame,
+    /// carrying the boot kernel's [`ResumeHandoff`] into the restored machine.
     Resumed(ResumeHandoff),
+}
+
+/// Stack-allocated continuation slot shared by bare-metal backends whose
+/// assembly capture stub keeps its caller's stack frame live while invoking an
+/// `extern "C"` trampoline strictly below the saved stack pointer.
+///
+/// The backend places a `BspSuspendSlot` on `capture_bsp_state`'s live stack
+/// frame, passes its raw pointer through the assembly stub's opaque argument
+/// to a monomorphized `extern "C"` trampoline, and calls
+/// [`BspSuspendSlot::invoke`] from inside that trampoline. Moving the closure
+/// out of the slot before calling it (ordered with a compiler fence) ensures
+/// that any RAM snapshot encoded inside the callback records an empty slot, so
+/// returning through the live frame on a future resume never drops `F` twice
+/// or reads an uninitialized `T`.
+pub struct BspSuspendSlot<F, T> {
+    func: Option<F>,
+    output: Option<T>,
+}
+
+impl<F, T> BspSuspendSlot<F, T>
+where
+    F: FnOnce(BspSnapshotContext) -> T,
+{
+    pub const fn new(func: F) -> Self {
+        Self {
+            func: Some(func),
+            output: None,
+        }
+    }
+
+    /// Invokes the stored closure from inside a backend's `extern "C"`
+    /// suspend trampoline and stores its return value when it returns.
+    ///
+    /// # Safety
+    ///
+    /// `slot` must point to a valid, exclusively owned [`BspSuspendSlot`]
+    /// created by the enclosing [`Cpu::capture_bsp_state`] call, and must be
+    /// invoked at most once.
+    pub unsafe fn invoke(slot: *mut core::ffi::c_void, context: BspSnapshotContext) {
+        let slot_ptr = slot.cast::<Self>();
+        // SAFETY: caller guarantees `slot_ptr` is the unique live
+        // `BspSuspendSlot` for this capture invocation. Releasing the
+        // temporary reference before calling `func` avoids holding an active
+        // `&mut` across the snapshot read of live RAM.
+        let func = unsafe { (*slot_ptr).func.take() }
+            .expect("BSP suspend trampoline invoked without a closure");
+        // Ensure `slot.func = None` is visible in memory before `func` reads
+        // live RAM through the direct map to encode a hibernate snapshot.
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        let output = func(context);
+        // SAFETY: `func` has returned and `slot_ptr` remains exclusively owned
+        // by the enclosing `capture_bsp_state` frame.
+        unsafe {
+            (*slot_ptr).output = Some(output);
+        }
+    }
+
+    /// Extracts the return value written by [`Self::invoke`] on the
+    /// non-resuming return path.
+    pub fn take_output(&mut self) -> T {
+        self.output
+            .take()
+            .expect("BSP suspend trampoline returned without producing an output")
+    }
 }
 
 /// Architecture tag carried inside [`BspSnapshotContext`].
@@ -1088,18 +1153,27 @@ pub trait Cpu: Send + Sync + 'static {
         }
     }
 
-    /// Captures the bootstrap processor's architectural state at a
-    /// double-return snapshot point.
+    /// Captures the bootstrap processor's architectural state on a live stack
+    /// frame and invokes `on_captured` strictly below that saved frame.
     ///
-    /// On the initial capture call, this saves the calling processor's
-    /// architectural context into `context` and returns
-    /// `Ok(SnapshotPoint::Captured)`. When a restore stub later restores
-    /// memory and jumps back into `context`, execution returns from this
-    /// call a second time with `Ok(SnapshotPoint::Resumed(handoff))`.
-    fn capture_bsp_state(
+    /// While `on_captured` executes (for example, to encode RAM into a
+    /// hibernate image, flush it to storage, and power the machine off), the
+    /// capture frame and every caller frame at or above the saved stack
+    /// pointer remain live and untouched on the stack.
+    ///
+    /// - If `on_captured` returns `T` without powering off (for example, an
+    ///   aborting error before shutdown or a returning test hook), this
+    ///   returns `Ok(SnapshotPoint::Captured(value))`.
+    /// - When a restore trampoline later restores RAM and jumps back into the
+    ///   saved context, execution resumes on the intact live frame and returns
+    ///   `Ok(SnapshotPoint::Resumed(handoff))`.
+    fn capture_bsp_state<T, F>(
         &self,
-        _context: &mut BspSnapshotContext,
-    ) -> Result<SnapshotPoint, SnapshotUnsupported> {
+        _on_captured: F,
+    ) -> Result<SnapshotPoint<T>, SnapshotUnsupported>
+    where
+        F: FnOnce(BspSnapshotContext) -> T,
+    {
         Err(SnapshotUnsupported)
     }
 
@@ -1376,5 +1450,96 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn invoke_slot<F, T>(slot: &mut super::BspSuspendSlot<F, T>, ctx: super::BspSnapshotContext)
+    where
+        F: FnOnce(super::BspSnapshotContext) -> T,
+    {
+        // SAFETY: `slot` is exclusively owned by the test and invoked once.
+        unsafe {
+            super::BspSuspendSlot::<F, T>::invoke((&raw mut *slot).cast(), ctx);
+        }
+    }
+
+    #[test]
+    fn bsp_suspend_slot_clears_closure_before_invoking_and_propagates_result() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::{BspSnapshotContext, BspSuspendSlot};
+
+        struct DropCounter<'a>(&'a AtomicUsize);
+        impl Drop for DropCounter<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let drops = AtomicUsize::new(0);
+        let guard = DropCounter(&drops);
+        let mut slot = BspSuspendSlot::new(move |ctx: BspSnapshotContext| -> Result<u64, u32> {
+            let _keep_guard = &guard;
+            assert_eq!(ctx, BspSnapshotContext::hosted(42));
+            Err(7)
+        });
+        assert!(slot.func.is_some());
+        assert!(slot.output.is_none());
+
+        invoke_slot(&mut slot, BspSnapshotContext::hosted(42));
+        assert!(slot.func.is_none());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(slot.take_output(), Err(7));
+        assert!(slot.output.is_none());
+        drop(slot);
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            1,
+            "dropping an already-invoked slot must never double-drop the closure"
+        );
+    }
+
+    #[test]
+    fn bsp_suspend_slot_is_empty_while_callback_runs_for_ram_snapshot() {
+        use core::cell::Cell;
+
+        use super::{BspSnapshotContext, BspSuspendSlot};
+
+        fn check_empty<F, T>(ptr: *const ()) -> (bool, bool) {
+            // SAFETY: `ptr` points to the live `BspSuspendSlot<F, T>` while
+            // `invoke` is executing the moved-out closure and holds no `&mut`.
+            let slot = unsafe { &*ptr.cast::<BspSuspendSlot<F, T>>() };
+            (slot.func.is_none(), slot.output.is_none())
+        }
+
+        type SlotChecker = fn(*const ()) -> (bool, bool);
+
+        let slot_ptr: Cell<*const ()> = Cell::new(core::ptr::null());
+        let checker: Cell<Option<SlotChecker>> = Cell::new(None);
+        let observed = Cell::new((false, false));
+
+        let closure = |ctx: BspSnapshotContext| -> u64 {
+            assert_eq!(ctx, BspSnapshotContext::hosted(9));
+            let check = checker.get().expect("checker initialized");
+            observed.set(check(slot_ptr.get()));
+            99
+        };
+        fn register_checker<F, T>(
+            _slot: &BspSuspendSlot<F, T>,
+            checker: &Cell<Option<SlotChecker>>,
+        ) {
+            checker.set(Some(check_empty::<F, T>));
+        }
+
+        let mut slot = BspSuspendSlot::new(closure);
+        register_checker(&slot, &checker);
+        slot_ptr.set((&raw const slot).cast());
+        invoke_slot(&mut slot, BspSnapshotContext::hosted(9));
+        assert_eq!(
+            observed.get(),
+            (true, true),
+            "both func and output must be None while the callback runs"
+        );
+        assert!(slot.func.is_none());
+        assert_eq!(slot.take_output(), 99);
     }
 }

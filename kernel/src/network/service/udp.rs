@@ -125,22 +125,26 @@ where
 
     pub async fn udp_join_multicast_v4(
         &self,
+        socket: UdpSocketId,
         group: KernelIpv4Address,
         interface: KernelIpv4Address,
     ) -> Result<(), UdpError> {
-        self.execute_udp_join_multicast_v4(group, interface).await
+        self.execute_udp_join_multicast_v4(socket, group, interface)
+            .await
     }
 
     pub async fn udp_leave_multicast_v4(
         &self,
+        socket: UdpSocketId,
         group: KernelIpv4Address,
         interface: KernelIpv4Address,
     ) -> Result<(), UdpError> {
-        self.execute_udp_leave_multicast_v4(group, interface).await
+        self.execute_udp_leave_multicast_v4(socket, group, interface)
+            .await
     }
 
-    /// Retires `socket`, freeing its slab slot and its replica on
-    /// every shard.
+    /// Retires `socket`, freeing its slab slot, its replica on every
+    /// shard, and any IPv4 multicast memberships it owned.
     ///
     /// Synchronous on purpose, exactly as `tcp_close` is: retirement is
     /// a shard-lock update with nothing to await, and the owner that
@@ -157,13 +161,20 @@ where
     /// have nothing to publish (#231).
     pub fn udp_close(&self, socket: UdpSocketId) {
         let slot = ReplicaHandle::from(socket).slot();
+        let mut multicast_changed = false;
         self.inner
             .state
             .for_each_replica("udp close", |state| {
                 state.remove_udp_replica(slot);
+                if state.shard_idx == DEFAULT_SHARD_IDX {
+                    multicast_changed = self.inner.control.release_socket_multicast_v4(slot);
+                }
                 Ok::<(), core::convert::Infallible>(())
             })
             .unwrap_or_else(|infallible| match infallible {});
+        if multicast_changed {
+            self.synchronize_control_plane();
+        }
         self.inner.state.udp_slots.release(slot);
     }
 
@@ -383,22 +394,44 @@ where
 
     pub(super) async fn execute_udp_join_multicast_v4(
         &self,
+        socket: UdpSocketId,
         group: KernelIpv4Address,
         interface: KernelIpv4Address,
     ) -> Result<(), UdpError> {
-        self.inner
-            .state
-            .with_mut(|state| state.join_multicast_v4(group, interface))
+        let slot = ReplicaHandle::from(socket).slot();
+        let changed = self.inner.state.with(|state| {
+            let _ = state.udp_socket(socket)?;
+            self.inner.control.join_multicast_v4(
+                slot,
+                map_kernel_ipv4_address(group),
+                map_kernel_ipv4_address(interface),
+            )
+        })?;
+        if changed {
+            self.synchronize_control_plane();
+        }
+        Ok(())
     }
 
     pub(super) async fn execute_udp_leave_multicast_v4(
         &self,
+        socket: UdpSocketId,
         group: KernelIpv4Address,
         interface: KernelIpv4Address,
     ) -> Result<(), UdpError> {
-        self.inner
-            .state
-            .with_mut(|state| state.leave_multicast_v4(group, interface))
+        let slot = ReplicaHandle::from(socket).slot();
+        let changed = self.inner.state.with(|state| {
+            let _ = state.udp_socket(socket)?;
+            self.inner.control.leave_multicast_v4(
+                slot,
+                map_kernel_ipv4_address(group),
+                map_kernel_ipv4_address(interface),
+            )
+        })?;
+        if changed {
+            self.synchronize_control_plane();
+        }
+        Ok(())
     }
 
     pub(super) async fn wait_for_ipv4_udp(&self, deadline_nanos: u64) -> Result<(), UdpError> {
@@ -778,53 +811,6 @@ impl NetworkShard {
             address,
             port: local_port,
         })
-    }
-
-    pub(super) fn join_multicast_v4(
-        &mut self,
-        group: KernelIpv4Address,
-        interface: KernelIpv4Address,
-    ) -> Result<(), UdpError> {
-        let group = map_kernel_ipv4_address(group);
-        let interface = self.require_multicast_interface(interface)?;
-        self.stack
-            .join_ipv4_multicast(group, interface)
-            .map_err(multicast_join_error)
-    }
-
-    pub(super) fn leave_multicast_v4(
-        &mut self,
-        group: KernelIpv4Address,
-        interface: KernelIpv4Address,
-    ) -> Result<(), UdpError> {
-        let group = map_kernel_ipv4_address(group);
-        let interface = self.require_multicast_interface(interface)?;
-        self.stack
-            .leave_ipv4_multicast(group, interface)
-            .map_err(multicast_leave_error)
-    }
-
-    pub(super) fn require_multicast_interface(
-        &self,
-        interface: KernelIpv4Address,
-    ) -> Result<Ipv4Address, UdpError> {
-        let Some(cidr) = self.stack.primary_ipv4_address() else {
-            return Err(UdpError {
-                kind: UdpErrorKind::Unavailable,
-                detail: NetworkErrorDetail::UdpMulticastInterfaceUnavailable,
-            });
-        };
-        if interface.octets() == [0, 0, 0, 0] {
-            return Ok(cidr.address());
-        }
-        let interface = map_kernel_ipv4_address(interface);
-        if cidr.address() != interface {
-            return Err(UdpError {
-                kind: UdpErrorKind::Unavailable,
-                detail: NetworkErrorDetail::UdpMulticastInterfaceUnavailable,
-            });
-        }
-        Ok(interface)
     }
 }
 
