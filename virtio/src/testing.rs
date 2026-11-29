@@ -15,7 +15,7 @@ use core::alloc::Layout;
 use core::cell::{RefCell, UnsafeCell};
 use core::future::poll_fn;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
 
 use helios_hal::dma::{DeviceAddress, DmaAddressing, DmaBuffer, DmaError, DmaMemory, DmaSpaceMark};
@@ -254,6 +254,18 @@ impl<const PROCESSORS: usize> crate::block::QueueAffinity for FakeAffinity<PROCE
     }
 }
 
+/// One-shot concurrent configuration update injected right after the
+/// driver reads `trigger_offset`, modeling a host resize landing between
+/// the two halves of a 64-bit configuration read.
+struct PendingConfigTear {
+    trigger_offset: usize,
+    low_offset: usize,
+    low_value: u32,
+    high_offset: usize,
+    high_value: u32,
+    next_generation: u8,
+}
+
 /// A virtio transport that records everything a driver does to it.
 pub(crate) struct FakeTransport<P = IdentityDmaPool> {
     bus: HeapBus<P>,
@@ -271,6 +283,10 @@ pub(crate) struct FakeTransport<P = IdentityDmaPool> {
     /// sees exactly what a driver reading a field with the wrong width
     /// would see.
     config_len: AtomicUsize,
+    /// Configuration atomicity counter (virtio 1.2 §2.4).
+    config_generation: AtomicU8,
+    /// Optional one-shot tear triggered when the driver reads a config word.
+    pending_tear: Mutex<Option<PendingConfigTear>>,
     /// The blocks a select/sub-select configuration register file
     /// answers with, keyed by the pair that selects them.
     ///
@@ -306,6 +322,8 @@ impl<P: DmaMemory> FakeTransport<P> {
             supports_queue_reset: config.supports_queue_reset,
             absent_queues: config.absent_queues,
             config_len: AtomicUsize::new(usize::MAX),
+            config_generation: AtomicU8::new(0),
+            pending_tear: Mutex::new(None),
             config_blocks: Mutex::new(Vec::new()),
             shared_memory: Mutex::new(Vec::new()),
             log: Mutex::new(FakeTransportLog::default()),
@@ -396,6 +414,35 @@ impl<P: DmaMemory> FakeTransport<P> {
     /// Number of interrupts the driver acknowledged.
     pub(crate) fn acknowledged_interrupts(&self) -> usize {
         self.log.lock().acknowledged_interrupts
+    }
+
+    /// Advances the device's configuration generation counter by one and
+    /// returns the new value (virtio 1.2 §2.4).
+    pub(crate) fn bump_config_generation(&self) -> u8 {
+        self.config_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    /// Arms a one-shot concurrent configuration change that fires
+    /// immediately after the driver reads `trigger_offset`.
+    pub(crate) fn arm_config_tear(
+        &self,
+        trigger_offset: usize,
+        low_offset: usize,
+        low_value: u32,
+        high_offset: usize,
+        high_value: u32,
+        next_generation: u8,
+    ) {
+        *self.pending_tear.lock() = Some(PendingConfigTear {
+            trigger_offset,
+            low_offset,
+            low_value,
+            high_offset,
+            high_value,
+            next_generation,
+        });
     }
 
     /// Presets one 32-bit device configuration field.
@@ -557,6 +604,10 @@ impl<P: DmaMemory> VirtioTransport for FakeTransport<P> {
         InterruptStatus::from_isr(core::mem::take(&mut log.pending_interrupt))
     }
 
+    fn config_generation(&self) -> u8 {
+        self.config_generation.load(Ordering::Acquire)
+    }
+
     fn read_config_u8(&self, offset: usize) -> u8 {
         if !self.config_access_fits(offset, 1) {
             return u8::MAX;
@@ -575,7 +626,19 @@ impl<P: DmaMemory> VirtioTransport for FakeTransport<P> {
         if !self.config_access_fits(offset, 4) {
             return u32::MAX;
         }
-        self.bus.read_u32(offset)
+        let value = self.bus.read_u32(offset);
+        let mut tear_slot = self.pending_tear.lock();
+        if tear_slot
+            .as_ref()
+            .is_some_and(|tear| tear.trigger_offset == offset)
+            && let Some(tear) = tear_slot.take()
+        {
+            self.bus.write_u32(tear.low_offset, tear.low_value);
+            self.bus.write_u32(tear.high_offset, tear.high_value);
+            self.config_generation
+                .store(tear.next_generation, Ordering::Release);
+        }
+        value
     }
 
     fn write_config_u32(&self, offset: usize, value: u32) {

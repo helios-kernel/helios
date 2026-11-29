@@ -112,6 +112,8 @@ tracing = { workspace = true, features = ["std"] }
 divan = { version = "0.1.21", default-features = false }
 futures-lite = "2.6.1"
 arc-swap = "1.7.1"
+serde = { version = "1.0.229", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0.154", default-features = false, features = ["std"] }
 wasm-encoder = { version = "0.263.0", default-features = false, features = ["component-model"] }
 
 [[bench]]

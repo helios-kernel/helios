@@ -70,7 +70,7 @@ use helios_hal::iommu::DmaAccess;
 use spin::Mutex;
 
 use crate::bus::DeviceBus;
-use crate::inflight::{InFlight, Ticket, submit_lent};
+use crate::inflight::{InFlight, Ticket, submit_lent, submit_request_on_ring};
 use crate::queue::{ControlSlots, Lend, MAX_CHAIN_BUFFERS, Part, TransportBuffer, VirtQueue};
 use crate::transport::VirtioTransport;
 
@@ -122,6 +122,11 @@ impl<C, T: VirtioTransport> Sent<C, T> {
 
 /// The record filed under one descriptor identifier, if any.
 type Filed<C, T> = Option<Arc<Sent<C, T>>>;
+
+/// What a journaled submission hands back: the filed record, its completion
+/// ticket, and any abandoned record its descriptor identifier displaced.
+type Submission<'a, C, T, const N: usize, L = ()> =
+    (Arc<Sent<C, T>>, Ticket<'a, N, L>, Displaced<C, T>);
 
 /// The record another command's filing displaced: its waiter is gone and
 /// the device answered it, so whoever files next settles it.
@@ -176,7 +181,7 @@ impl<C, T: VirtioTransport, const N: usize> Journal<C, T, N> {
         inputs: &[&[u8]],
         response_bytes: usize,
         change: C,
-    ) -> IoResult<(Arc<Sent<C, T>>, Ticket<'a, N, L>, Displaced<C, T>)> {
+    ) -> IoResult<Submission<'a, C, T, N, L>> {
         let response = if response_bytes == 0 {
             None
         } else {
@@ -207,6 +212,39 @@ impl<C, T: VirtioTransport, const N: usize> Journal<C, T, N> {
                 .await
                 .map_err(|error| error.into_error())?
         };
+        Ok(self.file(ticket, response, change))
+    }
+
+    /// Submits one no-response command whose request bytes are assembled under
+    /// the queue lock at submission time, and files `change` under the
+    /// published descriptor token.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a submission names the queue's completion table, ring, transport and control \
+                  slots as `send` does, and an on-ring command adds its builder, its post-publish \
+                  hook and its change; a struct would exist only to carry them here"
+    )]
+    pub(crate) async fn send_on_ring<'a, const BYTES: usize>(
+        &self,
+        inflight: &'a InFlight<N>,
+        queue: &AsyncMutex<VirtQueue<T>>,
+        transport: &T,
+        slots: &'a ControlSlots<TransportBuffer<T>>,
+        build: impl FnOnce() -> [u8; BYTES],
+        on_published: impl FnOnce(),
+        change: C,
+    ) -> IoResult<Submission<'a, C, T, N>> {
+        let ticket =
+            submit_request_on_ring(inflight, queue, transport, slots, build, on_published).await?;
+        Ok(self.file(ticket, None, change))
+    }
+
+    fn file<'a, L: Lend>(
+        &self,
+        ticket: Ticket<'a, N, L>,
+        response: Option<TransportBuffer<T>>,
+        change: C,
+    ) -> Submission<'a, C, T, N, L> {
         let sent = Arc::new(Sent {
             token: ticket.token(),
             change,
@@ -214,7 +252,7 @@ impl<C, T: VirtioTransport, const N: usize> Journal<C, T, N> {
             settled: Mutex::new(None),
         });
         let displaced = self.sent.lock()[usize::from(sent.token)].replace(sent.clone());
-        Ok((sent, ticket, Displaced(displaced)))
+        (sent, ticket, Displaced(displaced))
     }
 
     /// Settles every command the device has answered and nobody has
