@@ -2,7 +2,10 @@
 //! layout (section 5) inside the test, so no binary fixture is committed.
 
 use fdt::Fdt;
-use helios_firmware::{DeviceTreeNuma, FirmwareNumaError, ProcessorIdentities};
+use helios_firmware::{
+    DeviceTreeNuma, FirmwareNumaError, ProcessorIdentities, RiscvHartMap, RiscvHartMapError,
+    SbiHartMaskBatch,
+};
 use helios_hal::cpu::ProcessorId;
 use helios_hal::numa::{MAX_NODES, MemoryAffinity, NodeDistance, NodeId, NumaTopology, SingleNode};
 
@@ -688,4 +691,142 @@ fn a_backend_with_no_processors_is_refused() {
         refusal(two_node_tree(), Vec::new()),
         FirmwareNumaError::NoProcessors
     );
+}
+
+fn riscv_cpu(hart_id: u32, status: Option<&str>, numa_node: Option<u32>) -> Node {
+    let mut entry = node(&format!("cpu@{hart_id:x}"))
+        .string("device_type", "cpu")
+        .cells("reg", &[hart_id]);
+    if let Some(status) = status {
+        entry = entry.string("status", status);
+    }
+    if let Some(id) = numa_node {
+        entry = entry.cells("numa-node-id", &[id]);
+    }
+    entry
+}
+
+#[test]
+fn riscv_hart_map_maps_non_contiguous_harts_and_skips_disabled_nodes() {
+    // Hart 0 is a disabled monitor core; usable S-mode harts are 1, 2, 5, 8.
+    let tree = root(
+        1,
+        vec![
+            memory32(0x8000_0000, 0x4000_0000, Some(0)),
+            memory32(0xc000_0000, 0x4000_0000, Some(1)),
+            cpus(vec![
+                riscv_cpu(0, Some("disabled"), Some(0)),
+                riscv_cpu(1, Some("okay"), Some(0)),
+                riscv_cpu(2, None, Some(0)),
+                riscv_cpu(4, Some("reserved"), Some(1)),
+                riscv_cpu(5, Some("okay"), Some(1)),
+                riscv_cpu(8, Some("okay"), Some(1)),
+            ]),
+        ],
+    );
+    let bytes = blob(&tree);
+    let fdt = Fdt::new(&bytes).unwrap();
+    let map = RiscvHartMap::from_fdt(&fdt).expect("valid sparse hart map");
+
+    assert_eq!(map.len(), 4);
+    assert_eq!(map.processor_count(), 4);
+    assert_eq!(map.hart_id(ProcessorId::new(0)), Some(1));
+    assert_eq!(map.hart_id(ProcessorId::new(1)), Some(2));
+    assert_eq!(map.hart_id(ProcessorId::new(2)), Some(5));
+    assert_eq!(map.hart_id(ProcessorId::new(3)), Some(8));
+    assert_eq!(map.hart_id(ProcessorId::new(4)), None);
+
+    assert_eq!(map.processor_for_hart(0), None);
+    assert_eq!(map.processor_for_hart(1), Some(ProcessorId::new(0)));
+    assert_eq!(map.processor_for_hart(2), Some(ProcessorId::new(1)));
+    assert_eq!(map.processor_for_hart(4), None);
+    assert_eq!(map.processor_for_hart(5), Some(ProcessorId::new(2)));
+    assert_eq!(map.processor_for_hart(8), Some(ProcessorId::new(3)));
+
+    assert_eq!(map.bootstrap_processor(5), Ok(ProcessorId::new(2)));
+    assert_eq!(
+        map.bootstrap_processor(0),
+        Err(RiscvHartMapError::BootstrapHartMissing { hart_id: 0 })
+    );
+
+    // `RiscvHartMap` feeds `DeviceTreeNuma` with each dense processor's physical hart ID.
+    let numa = DeviceTreeNuma::new(&fdt, &map).expect("NUMA resolves through hart map");
+    let nodes: Vec<usize> = (0..numa.processor_count())
+        .map(|index| numa.processor_node(ProcessorId::new(index as u16)).index())
+        .collect();
+    assert_eq!(
+        nodes,
+        vec![0, 0, 1, 1],
+        "harts 1,2 on node 0 and harts 5,8 on node 1"
+    );
+}
+
+#[test]
+fn riscv_hart_map_rejects_duplicates_and_empty_usable_sets() {
+    let dup_tree = root(
+        1,
+        vec![cpus(vec![
+            riscv_cpu(2, Some("okay"), None),
+            riscv_cpu(2, None, None),
+        ])],
+    );
+    let bytes = blob(&dup_tree);
+    let fdt = Fdt::new(&bytes).unwrap();
+    assert_eq!(
+        RiscvHartMap::from_fdt(&fdt),
+        Err(RiscvHartMapError::DuplicateHartId { hart_id: 2 })
+    );
+
+    let disabled_tree = root(
+        1,
+        vec![cpus(vec![
+            riscv_cpu(0, Some("disabled"), None),
+            riscv_cpu(1, Some("fail"), None),
+        ])],
+    );
+    let bytes = blob(&disabled_tree);
+    let fdt = Fdt::new(&bytes).unwrap();
+    assert_eq!(
+        RiscvHartMap::from_fdt(&fdt),
+        Err(RiscvHartMapError::NoUsableHarts)
+    );
+}
+
+#[test]
+fn riscv_hart_map_packs_sbi_hart_masks_across_sparse_and_multi_window_harts() {
+    // Shifted single window (harts 1..=4), excluding logical processor 0 (hart 1).
+    let shifted = RiscvHartMap::from_hart_ids([1, 2, 3, 4]).unwrap();
+    let batches: Vec<_> = shifted.sbi_hart_mask_batches(0b1110).collect();
+    assert_eq!(
+        batches,
+        vec![SbiHartMaskBatch {
+            base: 2,
+            mask: 0b111,
+        }]
+    );
+
+    // Sparse and unsorted harts spanning more than one 64-bit SBI HartMask window.
+    let sparse = RiscvHartMap::from_hart_ids([10, 2, 100, 3, 165]).unwrap();
+    let batches: Vec<_> = sparse.sbi_hart_mask_batches(0b1_1111).collect();
+    assert_eq!(
+        batches,
+        vec![
+            SbiHartMaskBatch {
+                base: 2,
+                mask: (1 << 0) | (1 << 1) | (1 << 8),
+            },
+            SbiHartMaskBatch {
+                base: 100,
+                mask: 1 << 0,
+            },
+            SbiHartMaskBatch {
+                base: 165,
+                mask: 1 << 0,
+            },
+        ]
+    );
+
+    // Empty mask or bits above `len()` emit no SBI batches.
+    assert!(sparse.sbi_hart_mask_batches(0).next().is_none());
+    assert!(sparse.sbi_hart_mask_batches(1 << 10).next().is_none());
 }

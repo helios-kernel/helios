@@ -16,6 +16,7 @@ use core::sync::atomic::{
     fence,
 };
 use crossbeam_utils::CachePadded;
+use helios_acpi::power::{AcpiResetError, AcpiS5Error, AcpiS5Shutdown};
 use helios_artifact::ProbeAnswers;
 use helios_hal::DeviceInventory;
 use helios_hal::cpu::{GUEST_STACK_LIMIT_OFFSET, ProcessorId, Timebase};
@@ -507,29 +508,15 @@ pub(crate) struct BootContext {
     mtrrs: Mtrrs,
 }
 
-/// ACPI S5 soft-off register ports and sleep type values discovered from the
-/// FADT (`PM1a_CNT_BLK` / optional `PM1b_CNT_BLK`) and DSDT/AML `\_S5` package.
+/// Reset action prepared on the bootstrap processor from the ACPI FADT.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AcpiS5Shutdown {
-    pub(crate) pm1a_cnt_port: u16,
-    pub(crate) pm1b_cnt_port: Option<u16>,
-    pub(crate) slp_typ_a: u8,
-    pub(crate) slp_typ_b: u8,
-}
-
-impl AcpiS5Shutdown {
-    /// Bit shift of `SLP_TYP` in `PM1x_CNT` (ACPI 6.5 §4.8.3.2.1, bits 12:10).
-    const SLP_TYP_SHIFT: u16 = 10;
-    /// `SLP_EN` bit in `PM1x_CNT` (ACPI 6.5 §4.8.3.2.1, bit 13).
-    const SLP_EN: u16 = 1 << 13;
-
-    pub(crate) const fn pm1a_value(self) -> u16 {
-        (((self.slp_typ_a & 0x7) as u16) << Self::SLP_TYP_SHIFT) | Self::SLP_EN
-    }
-
-    pub(crate) const fn pm1b_value(self) -> u16 {
-        (((self.slp_typ_b & 0x7) as u16) << Self::SLP_TYP_SHIFT) | Self::SLP_EN
-    }
+pub(crate) enum X86ResetAction {
+    /// FADT `RESET_REG` in System I/O space (ACPI 6.5 §4.8.3.6).
+    SystemIo { port: u16, value: u8 },
+    /// FADT `RESET_REG` in System Memory space, mapped into HHDM at boot.
+    SystemMemory { virtual_address: usize, value: u8 },
+    /// Legacy 8042 keyboard-controller CPU reset pulse (`0x64` <- `0xfe`).
+    KeyboardController8042,
 }
 
 pub(crate) struct X86PlatformState {
@@ -558,8 +545,10 @@ pub(crate) struct X86PlatformState {
     /// it, sends INIT/SIPI and holds this until the target has read the
     /// patched words, so two launches never overwrite each other's.
     wakeup_lock: spin::Mutex<()>,
-    /// ACPI S5 soft-off parameters discovered on the bootstrap processor.
-    acpi_s5: spin::Once<AcpiS5Shutdown>,
+    /// ACPI S5 soft-off discovery outcome from the bootstrap processor.
+    acpi_s5: Once<Result<AcpiS5Shutdown, AcpiS5Error>>,
+    /// ACPI/legacy reset discovery outcome from the bootstrap processor.
+    acpi_reset: Once<Result<X86ResetAction, AcpiResetError>>,
     /// Platform device inventory discovered on the bootstrap processor before
     /// any secondary processor starts.
     devices: Once<DeviceInventory>,
@@ -763,7 +752,8 @@ pub(crate) fn build_boot_context(
         wakeup_page,
         boot_context: AtomicPtr::new(core::ptr::null_mut()),
         wakeup_lock: spin::Mutex::new(()),
-        acpi_s5: spin::Once::new(),
+        acpi_s5: Once::new(),
+        acpi_reset: Once::new(),
         devices: Once::new(),
     });
     if let Some(wakeup_page) = platform.wakeup_page.as_ref() {
@@ -1354,12 +1344,20 @@ impl X86PlatformState {
         self.debug_state.clone()
     }
 
-    pub(crate) fn install_acpi_s5(&self, s5: AcpiS5Shutdown) {
+    pub(crate) fn install_acpi_s5(&self, s5: Result<AcpiS5Shutdown, AcpiS5Error>) {
         self.acpi_s5.call_once(|| s5);
     }
 
-    pub(crate) fn acpi_s5(&self) -> Option<AcpiS5Shutdown> {
-        self.acpi_s5.get().copied()
+    pub(crate) fn acpi_s5(&self) -> Option<&Result<AcpiS5Shutdown, AcpiS5Error>> {
+        self.acpi_s5.get()
+    }
+
+    pub(crate) fn install_acpi_reset(&self, reset: Result<X86ResetAction, AcpiResetError>) {
+        self.acpi_reset.call_once(|| reset);
+    }
+
+    pub(crate) fn acpi_reset(&self) -> Option<&Result<X86ResetAction, AcpiResetError>> {
+        self.acpi_reset.get()
     }
 
     pub(crate) fn install_devices(&self, devices: DeviceInventory) {

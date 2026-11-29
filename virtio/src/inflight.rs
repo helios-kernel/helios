@@ -83,7 +83,9 @@ use helios_hal::io::{IoError, IoResult};
 use spin::Mutex;
 
 use crate::notify::Notify;
-use crate::queue::{ControlSlots, Lend, Part, ResponseWindow, TransportBuffer, VirtQueue};
+use crate::queue::{
+    ControlSlots, Lend, Part, ResponseSpan, ResponseWindow, TransportBuffer, VirtQueue,
+};
 use crate::resume::{QuiesceError, ReinitError, Resumed, settle};
 use crate::transport::VirtioTransport;
 
@@ -606,7 +608,69 @@ pub(crate) async fn submit_lent<'a, T, L, const N: usize>(
     transport: &T,
     slots: &'a ControlSlots<TransportBuffer<T>>,
     parts: &[Part<'_>],
+    lent: L,
+) -> Result<Ticket<'a, N, L>, BufError<L>>
+where
+    T: VirtioTransport,
+    L: Lend,
+{
+    submit_with(
+        inflight,
+        queue,
+        transport,
+        slots,
+        parts.len(),
+        lent,
+        |queue, lent| {
+            // SAFETY: the queue lock is held and the completion table
+            // reported the identifier the chain will be headed by
+            // idle, which is the ownership `submit_parts` asks for.
+            unsafe { queue.submit_parts(transport, slots, parts, lent) }
+        },
+    )
+    .await
+}
+
+/// Like [`submit_control`], for a single-descriptor request whose bytes must
+/// be built under the queue lock at the moment the chain enters the ring and
+/// whose driver-side state advances only once the chain is published.
+///
+/// Used when concurrent callers on the same queue must observe each other's
+/// state in exact ring submission order (for example `virtio-gpu` cursor
+/// updates and moves).
+pub(crate) async fn submit_request_on_ring<'a, T, const N: usize, const BYTES: usize>(
+    inflight: &'a InFlight<N>,
+    queue: &AsyncMutex<VirtQueue<T>>,
+    transport: &T,
+    slots: &'a ControlSlots<TransportBuffer<T>>,
+    build: impl FnOnce() -> [u8; BYTES],
+    on_published: impl FnOnce(),
+) -> IoResult<Ticket<'a, N>>
+where
+    T: VirtioTransport,
+{
+    submit_with(inflight, queue, transport, slots, 1, (), |queue, lent| {
+        let request = build();
+        // SAFETY: the queue lock is held and the completion table
+        // reported the identifier the chain will be headed by
+        // idle, which is the ownership `submit_parts` asks for.
+        let published =
+            unsafe { queue.submit_parts(transport, slots, &[Part::Request(&request)], lent) }?;
+        on_published();
+        Ok(published)
+    })
+    .await
+    .map_err(BufError::into_error)
+}
+
+async fn submit_with<'a, T, L, const N: usize>(
+    inflight: &'a InFlight<N, L>,
+    queue: &AsyncMutex<VirtQueue<T>>,
+    transport: &T,
+    slots: &'a ControlSlots<TransportBuffer<T>>,
+    descriptors: usize,
     mut lent: L,
+    submit: impl FnOnce(&mut VirtQueue<T>, &mut L) -> IoResult<(u16, ResponseSpan)>,
 ) -> Result<Ticket<'a, N, L>, BufError<L>>
 where
     T: VirtioTransport,
@@ -623,11 +687,8 @@ where
             if inflight.is_faulted() {
                 break Err(BufError::returned(IoError::DeviceFault, lent));
             }
-            if queue.has_room_for(parts.len()) && inflight.is_idle(queue.next_free_descriptor()) {
-                // SAFETY: the queue lock is held and the completion table
-                // reported the identifier the chain will be headed by
-                // idle, which is the ownership `submit_parts` asks for.
-                match unsafe { queue.submit_parts(transport, slots, parts, &mut lent) } {
+            if queue.has_room_for(descriptors) && inflight.is_idle(queue.next_free_descriptor()) {
+                match submit(&mut queue, &mut lent) {
                     Ok((token, span)) => {
                         queue.notify(transport);
                         inflight.register(token, lent);
