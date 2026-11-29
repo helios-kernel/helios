@@ -34,7 +34,9 @@ const MICROS_PER_SECOND: u64 = 1_000_000;
 pub(super) enum Wait {
     Event(EventFd, NotifyWaiter),
     Read(ByteReader, ByteReadWait),
+    ReadChanged(ByteReader, ByteReadWait),
     Write(ByteWriter, ByteWriteWait),
+    WriteChanged(ByteWriter, ByteWriteWait),
     FifoRead(FifoReader, NotifyWaiter),
     FifoWrite(FifoWriter, NotifyWaiter),
     FifoReadWrite(FifoReadWrite, NotifyWaiter),
@@ -43,14 +45,26 @@ pub(super) enum Wait {
 }
 
 impl Wait {
-    pub(super) fn arm<R: Resources>(entry: &Entry<R>, events: u32) -> Option<Self> {
+    pub(super) fn arm<R: Resources>(
+        entry: &Entry<R>,
+        events: u32,
+        edge_triggered: bool,
+    ) -> Option<Self> {
         match &entry.descriptor {
             FileDescriptor::Event(event) => Some(Self::Event(event.clone(), event.wait_state())),
             FileDescriptor::PipeRead { reader, .. } if events & (POLLIN | POLLRDNORM) != 0 => {
-                Some(Self::Read(reader.clone(), reader.wait_state()))
+                if edge_triggered {
+                    Some(Self::ReadChanged(reader.clone(), reader.wait_state()))
+                } else {
+                    Some(Self::Read(reader.clone(), reader.wait_state()))
+                }
             }
             FileDescriptor::PipeWrite { writer, .. } if events & (POLLOUT | POLLWRNORM) != 0 => {
-                Some(Self::Write(writer.clone(), writer.wait_state()))
+                if edge_triggered {
+                    Some(Self::WriteChanged(writer.clone(), writer.wait_state()))
+                } else {
+                    Some(Self::Write(writer.clone(), writer.wait_state()))
+                }
             }
             FileDescriptor::FifoRead(reader) => {
                 Some(Self::FifoRead(reader.clone(), reader.wait_state()))
@@ -75,7 +89,9 @@ impl Wait {
         match self {
             Self::Event(event, wait) => event.poll_changed(cx, wait),
             Self::Read(reader, wait) => reader.poll_readable(cx, wait),
+            Self::ReadChanged(reader, wait) => reader.poll_changed(cx, wait),
             Self::Write(writer, wait) => writer.poll_writable(cx, wait),
+            Self::WriteChanged(writer, wait) => writer.poll_changed(cx, wait),
             Self::FifoRead(reader, wait) => reader.poll_changed(cx, wait),
             Self::FifoWrite(writer, wait) => writer.poll_changed(cx, wait),
             Self::FifoReadWrite(rw, wait) => rw.poll_changed(cx, wait),
@@ -152,11 +168,13 @@ pub(super) fn ready_mask<R: Resources, O: Stdio>(
         }
         FileDescriptor::Epoll(epoll) => {
             if epoll.interests().iter().any(|interest| {
-                table.get_entry(interest.fd).is_some_and(|child| {
-                    ready_mask::<R, O>(process, child, table, stdio, true)
-                        & (interest.events | POLLERR | POLLHUP)
-                        != 0
-                })
+                table
+                    .resolve_description(interest.fd, &interest.description)
+                    .is_some_and(|(_, child)| {
+                        ready_mask::<R, O>(process, child, table, stdio, true)
+                            & (interest.events | POLLERR | POLLHUP)
+                            != 0
+                    })
             }) {
                 POLLIN | POLLRDNORM
             } else {
@@ -261,6 +279,7 @@ pub(super) fn arm_entry_wait<R: Resources, O: Stdio>(
     process: &Process<R>,
     entry: &Entry<R>,
     events: u32,
+    edge_triggered: bool,
     table: &Descriptors<R>,
     stdio: &O,
     waits: &mut Vec<Wait>,
@@ -290,21 +309,28 @@ pub(super) fn arm_entry_wait<R: Resources, O: Stdio>(
         }
         FileDescriptor::Socket(sock) => {
             if let Some((reader, carry_len)) = sock.pair_read_probe() {
-                if events & (POLLIN | POLLRDNORM | POLLRDHUP) != 0 && carry_len == 0 {
-                    waits.push(Wait::Read(reader.clone(), reader.wait_state()));
+                if events & (POLLIN | POLLRDNORM | POLLRDHUP) != 0 {
+                    if edge_triggered {
+                        waits.push(Wait::ReadChanged(reader.clone(), reader.wait_state()));
+                    } else if carry_len == 0 {
+                        waits.push(Wait::Read(reader.clone(), reader.wait_state()));
+                    }
                 }
                 if events & (POLLOUT | POLLWRNORM) != 0
                     && let Some(writer) = sock.pair_writer()
-                    && !writer.is_writable()
                 {
-                    waits.push(Wait::Write(writer.clone(), writer.wait_state()));
+                    if edge_triggered {
+                        waits.push(Wait::WriteChanged(writer.clone(), writer.wait_state()));
+                    } else if !writer.is_writable() {
+                        waits.push(Wait::Write(writer.clone(), writer.wait_state()));
+                    }
                 }
             } else if sock.handle().is_some() {
                 *repoll = true;
             }
         }
         _ => {
-            if let Some(wait) = Wait::arm::<R>(entry, events) {
+            if let Some(wait) = Wait::arm::<R>(entry, events, edge_triggered) {
                 waits.push(wait);
             }
         }
@@ -321,11 +347,12 @@ pub(super) fn arm_epoll_waits<R: Resources, O: Stdio>(
     repoll: &mut bool,
 ) {
     for interest in epoll.interests() {
-        if let Some(entry) = table.get_entry(interest.fd) {
+        if let Some((_, entry)) = table.resolve_description(interest.fd, &interest.description) {
             arm_entry_wait::<R, O>(
                 process,
                 entry,
                 interest.events,
+                interest.edge_triggered,
                 table,
                 stdio,
                 waits,
@@ -525,6 +552,7 @@ async fn poll_common<
                         process,
                         entry,
                         wanted,
+                        false,
                         &table,
                         io,
                         &mut waits,
@@ -544,6 +572,7 @@ async fn poll_common<
                         process,
                         entry,
                         wanted,
+                        false,
                         &table,
                         io,
                         &mut waits,
@@ -814,6 +843,7 @@ async fn select_common<
                         process,
                         entry,
                         events,
+                        false,
                         &table,
                         io,
                         &mut waits,
@@ -845,6 +875,7 @@ async fn select_common<
                         process,
                         entry,
                         events,
+                        false,
                         &table,
                         io,
                         &mut waits,

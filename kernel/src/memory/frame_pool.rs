@@ -6,7 +6,7 @@ use core::ptr::{NonNull, with_exposed_provenance_mut};
 
 use arrayvec::ArrayVec;
 use frame_alloc::{
-    AllocError, PageSize, PhysRange, PhysicalAllocator, Provenance, RegionInit,
+    AllocError, AllocatorStats, PageSize, PhysRange, PhysicalAllocator, Provenance, RegionInit,
     SummaryBuddyAllocator,
 };
 use helios_hal::pmm::PhysFrame;
@@ -128,6 +128,31 @@ impl FramePool {
         self.mark_range(address, bytes, true);
         Ok(NonNull::new(with_exposed_provenance_mut(address))
             .expect("user frame allocation is null"))
+    }
+
+    /// Allocates the largest available power-of-two buddy block in
+    /// `[min_bytes, max_bytes]`.
+    pub(super) fn allocate_largest_in(
+        &mut self,
+        min_bytes: usize,
+        max_bytes: usize,
+    ) -> Result<(NonNull<u8>, usize), AllocError> {
+        assert!(
+            min_bytes.is_power_of_two()
+                && max_bytes.is_power_of_two()
+                && min_bytes >= PhysFrame::SIZE
+                && min_bytes <= max_bytes,
+            "invalid user frame block range [{min_bytes}, {max_bytes}]"
+        );
+        if let Ok(ptr) = self.allocate(max_bytes) {
+            return Ok((ptr, max_bytes));
+        }
+        let largest = self.allocator.largest_free_bytes().min(max_bytes);
+        if largest < min_bytes {
+            return Err(AllocError::OutOfMemory);
+        }
+        let ptr = self.allocate(largest)?;
+        Ok((ptr, largest))
     }
 
     /// Returns a block previously allocated by [`Self::allocate`] to the pool.

@@ -2149,6 +2149,10 @@ mod tests {
                 })
             }
 
+            async fn child_resident_bytes(&self, _self_: &Self::Child) -> u64 {
+                0
+            }
+
             async fn container_spawn(
                 &self,
                 _self_: &Self::Container,
@@ -2376,6 +2380,10 @@ mod tests {
                     instance_id: 88,
                     termination: ChildTermination::Exited(0),
                 })
+            }
+
+            async fn child_resident_bytes(&self, _self_: &Self::Child) -> u64 {
+                0
             }
 
             async fn container_spawn(

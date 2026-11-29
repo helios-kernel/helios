@@ -101,6 +101,6 @@ pub use user::{
     largest_servable_user_bytes, locality, user_frame_node, user_heap_stats, user_node_stats,
 };
 pub(crate) use user::{
-    installed_user_memory_pool, lend_user_memory_to_kernel_heap, release_processor_frames,
+    installed_user_memory_pool, lend_user_memory_to_kernel_heap_in, release_processor_frames,
     try_user_node_stats, user_memory_pool, user_pool_available_bytes,
 };
