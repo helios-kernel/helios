@@ -460,13 +460,18 @@ where
                 .await
                 .map_err(|_| NetworkControlError::BackendFault)?;
             let now = StackInstant::from_nanos(self.now_nanos());
-            let (next, drive) = self.inner.state.with_mut(|state| {
+            let (next, drive) = {
+                let default_cell = self.inner.state.default_shard_cell();
+                let mut state = default_cell.inner.lock();
+                self.inner
+                    .control
+                    .synchronize_locked_shard(&mut state, &default_cell.applied_generation);
                 let drive = state.drive_dhcp(now);
                 if drive.lease_changed || state.is_configured() {
-                    self.inner.control.publish_from_shard(state);
+                    self.inner.control.publish_from_shard(&state);
                 }
                 (state.stack.primary_ipv4_address().map(map_ipv4_cidr), drive)
-            });
+            };
             if drive.lease_changed || next.is_some() {
                 self.synchronize_control_plane();
             }
@@ -793,18 +798,20 @@ where
 
     async fn udp_join_multicast_v4(
         &self,
+        socket: Self::UdpSocket,
         group: KernelIpv4Address,
         interface: KernelIpv4Address,
     ) -> Result<(), UdpError> {
-        NetworkService::udp_join_multicast_v4(self, group, interface).await
+        NetworkService::udp_join_multicast_v4(self, socket, group, interface).await
     }
 
     async fn udp_leave_multicast_v4(
         &self,
+        socket: Self::UdpSocket,
         group: KernelIpv4Address,
         interface: KernelIpv4Address,
     ) -> Result<(), UdpError> {
-        NetworkService::udp_leave_multicast_v4(self, group, interface).await
+        NetworkService::udp_leave_multicast_v4(self, socket, group, interface).await
     }
 
     fn udp_close(&self, socket: Self::UdpSocket) {
@@ -1033,30 +1040,11 @@ where
         address: KernelIpv4Cidr,
     ) -> Result<(), NetworkControlError> {
         require_local_network_port(port)?;
-        self.inner.control.update_ipv4_addresses(|addresses| {
-            addresses.add(map_kernel_ipv4_cidr(address));
-            Ok(())
-        })?;
-        let connected_route = Route {
-            destination: IpCidr::Ipv4(map_kernel_ipv4_cidr(address)),
-            gateway: None,
-            expires_at: None,
-        };
-        self.inner.control.update_routes(|routes| {
-            routes
-                .add(connected_route)
-                .map_err(|_| NetworkControlError::InvalidRoute)
-        })?;
-        let mut result = Ok(());
-        self.inner.state.for_each(|state| {
-            if result.is_ok() {
-                self.inner.control.synchronize_shard(state);
-                if let Err(error) = state.add_ipv4_address(address) {
-                    result = Err(error);
-                }
-            }
-        });
-        result
+        self.inner
+            .control
+            .add_ipv4_address(map_kernel_ipv4_cidr(address))?;
+        self.synchronize_control_plane();
+        Ok(())
     }
 
     async fn remove_address(
@@ -1065,44 +1053,17 @@ where
         address: KernelIpv4Cidr,
     ) -> Result<(), NetworkControlError> {
         require_local_network_port(port)?;
-        self.inner.control.update_ipv4_addresses(|addresses| {
-            addresses.remove(map_kernel_ipv4_cidr(address));
-            Ok(())
-        })?;
-        self.inner.control.update_routes(|routes| {
-            routes.remove(Route {
-                destination: IpCidr::Ipv4(map_kernel_ipv4_cidr(address)),
-                gateway: None,
-                expires_at: None,
-            });
-            Ok(())
-        })?;
-        self.inner.state.for_each(|state| {
-            self.inner.control.synchronize_shard(state);
-            state.remove_ipv4_address(address);
-        });
+        self.inner
+            .control
+            .remove_ipv4_address(map_kernel_ipv4_cidr(address));
+        self.synchronize_control_plane();
         Ok(())
     }
 
     async fn clear_addresses(&self, port: NetworkPortId) -> Result<(), NetworkControlError> {
         require_local_network_port(port)?;
-        self.inner.control.update_ipv4_addresses(|addresses| {
-            addresses.clear();
-            Ok(())
-        })?;
-        self.inner.control.update_routes(|routes| {
-            for cidr in self.inner.state.with(NetworkShard::list_ipv4_addresses) {
-                routes.remove(Route {
-                    destination: IpCidr::Ipv4(map_kernel_ipv4_cidr(cidr)),
-                    gateway: None,
-                    expires_at: None,
-                });
-            }
-            Ok(())
-        })?;
-        self.inner
-            .state
-            .for_each(NetworkShard::clear_ipv4_addresses);
+        self.inner.control.clear_ipv4_addresses();
+        self.synchronize_control_plane();
         Ok(())
     }
 
@@ -1134,16 +1095,8 @@ where
                 })
                 .map_err(|_| NetworkControlError::InvalidRoute)
         })?;
-        let mut result = Ok(());
-        self.inner.state.for_each(|state| {
-            if result.is_ok() {
-                self.inner.control.synchronize_shard(state);
-                if let Err(error) = state.set_default_ipv4_gateway(gateway) {
-                    result = Err(error);
-                }
-            }
-        });
-        result
+        self.synchronize_control_plane();
+        Ok(())
     }
 
     async fn add_route(
@@ -1161,16 +1114,8 @@ where
                 })
                 .map_err(|_| NetworkControlError::InvalidRoute)
         })?;
-        let mut result = Ok(());
-        self.inner.state.for_each(|state| {
-            if result.is_ok() {
-                self.inner.control.synchronize_shard(state);
-                if let Err(error) = state.add_ipv4_route(route) {
-                    result = Err(error);
-                }
-            }
-        });
-        result
+        self.synchronize_control_plane();
+        Ok(())
     }
 
     async fn remove_route(
@@ -1187,10 +1132,7 @@ where
             });
             Ok(())
         })?;
-        self.inner.state.for_each(|state| {
-            self.inner.control.synchronize_shard(state);
-            state.remove_ipv4_route(route);
-        });
+        self.synchronize_control_plane();
         Ok(())
     }
 
@@ -1200,7 +1142,7 @@ where
             routes.clear_ipv4();
             Ok(())
         })?;
-        self.inner.state.for_each(NetworkShard::clear_ipv4_routes);
+        self.synchronize_control_plane();
         Ok(())
     }
 

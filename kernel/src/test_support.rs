@@ -1700,6 +1700,7 @@ mod network {
 
         fn udp_join_multicast_v4(
             &self,
+            _: Self::UdpSocket,
             _: crate::Ipv4Address,
             _: crate::Ipv4Address,
         ) -> impl core::future::Future<Output = Result<(), crate::UdpError>> + Send + '_ {
@@ -1708,6 +1709,7 @@ mod network {
 
         fn udp_leave_multicast_v4(
             &self,
+            _: Self::UdpSocket,
             _: crate::Ipv4Address,
             _: crate::Ipv4Address,
         ) -> impl core::future::Future<Output = Result<(), crate::UdpError>> + Send + '_ {

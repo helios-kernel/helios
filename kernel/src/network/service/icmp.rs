@@ -12,7 +12,7 @@ use helios_netstack::{
 };
 use spin::Mutex as SpinMutex;
 
-use super::{NETWORK_RETRANSMIT_WAIT, NetworkService};
+use super::{NETWORK_RETRANSMIT_WAIT, NetworkService, map_ip_address};
 use crate::{
     IcmpEchoDatagram, Ipv4Address as KernelIpv4Address, NetworkErrorDetail, NetworkIpAddress,
     SocketReadiness, UdpError, UdpErrorKind,
@@ -370,32 +370,9 @@ where
     }
 
     fn is_self_or_loopback(&self, destination: IpAddress) -> bool {
-        match destination {
-            IpAddress::Ipv4(ipv4) => {
-                if ipv4.is_loopback() {
-                    return true;
-                }
-                self.inner
-                    .control
-                    .ipv4_addresses
-                    .load_full()
-                    .entries
-                    .iter()
-                    .any(|cidr| cidr.address() == ipv4)
-            }
-            IpAddress::Ipv6(ipv6) => {
-                if ipv6.is_loopback() {
-                    return true;
-                }
-                self.inner
-                    .control
-                    .ipv6_addresses
-                    .load_full()
-                    .entries
-                    .iter()
-                    .any(|entry| entry.cidr().address() == ipv6)
-            }
-        }
+        self.inner
+            .control
+            .owns_ip_address(map_ip_address(destination))
     }
 
     pub async fn icmp_send(

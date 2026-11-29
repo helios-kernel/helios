@@ -1792,6 +1792,8 @@ where
                 self.drive_interface_configuration();
             }
             self.synchronize_control_plane();
+        } else if let NetworkPollScope::Pair { pair, .. } = scope {
+            self.synchronize_pair_control_plane(pair);
         }
         let budget = poll.budget();
 

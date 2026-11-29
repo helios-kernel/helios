@@ -697,7 +697,7 @@ impl PendingResolutions {
 ///
 /// Concurrency: a plain value with no interior mutability. A stack owns one
 /// (so does exactly one shard), and the control plane keeps its own copy
-/// behind a snapshot cell.
+/// behind its lock.
 #[derive(Clone, Debug, Default)]
 pub struct NeighborCache {
     entries: ArrayVec<NeighborEntry, MAX_NEIGHBORS>,
@@ -780,7 +780,7 @@ enum RouteOrigin {
     Learned,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RouteEntry {
     route: Route,
     origin: RouteOrigin,
@@ -814,8 +814,8 @@ impl RouteEntry {
 /// instead.
 ///
 /// Concurrency: a plain value with no interior mutability. A stack owns
-/// one, and the control plane keeps its own copy behind a snapshot cell.
-#[derive(Clone, Debug)]
+/// one, and the control plane keeps its own copy behind its lock.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteTable {
     routes: ArrayVec<RouteEntry, MAX_ROUTES>,
 }
@@ -1079,6 +1079,22 @@ pub struct Ipv4MulticastMembership {
 }
 
 impl Ipv4MulticastMembership {
+    /// Builds a replicated IPv4 multicast membership entry.
+    ///
+    /// Panics if `group` is not a multicast address or `joins` is zero.
+    pub fn new(group: Ipv4Address, interface: Ipv4Address, joins: u32) -> Self {
+        assert!(group.is_multicast(), "multicast group must be class D");
+        assert!(
+            joins > 0,
+            "multicast membership join count must be non-zero"
+        );
+        Self {
+            group,
+            interface,
+            joins,
+        }
+    }
+
     pub const fn joins(self) -> u32 {
         self.joins
     }
@@ -3449,14 +3465,21 @@ where
     }
 
     /// Caches a resolved neighbor, answers any request for it and reports
-    /// it to whoever shares neighbors between stacks.
+    /// it to whoever shares neighbors between stacks when the address is
+    /// new or its link-layer address or state changed.
     pub fn learn_neighbor(&mut self, entry: NeighborEntry) {
+        let changed = self
+            .neighbors
+            .get(entry.ip)
+            .is_none_or(|existing| existing.mac != entry.mac || existing.state != entry.state);
         let routes = &self.routes;
         self.neighbors
             .learn(entry, |address| routes.is_gateway(address));
         // The address is resolved, so the requests for it are over.
         self.pending_resolutions.answer(entry.ip);
-        self.push_event(StackEvent::NeighborUpdated(entry));
+        if changed {
+            self.push_event(StackEvent::NeighborUpdated(entry));
+        }
     }
 
     fn push_event(&mut self, event: StackEvent) {
@@ -3577,6 +3600,27 @@ where
 
     pub fn ipv4_multicast_memberships(&self) -> impl Iterator<Item = Ipv4MulticastMembership> + '_ {
         self.ipv4_multicast_memberships.iter().copied()
+    }
+
+    /// Replaces this stack's IPv4 multicast memberships with the control
+    /// plane's active set, retaining only valid memberships for interfaces
+    /// currently configured on this stack.
+    pub fn replace_ipv4_multicast_memberships(
+        &mut self,
+        memberships: impl IntoIterator<Item = Ipv4MulticastMembership>,
+    ) {
+        self.ipv4_multicast_memberships.clear();
+        for membership in memberships {
+            if !membership.group.is_multicast()
+                || membership.joins == 0
+                || !self.owns_ip_address(IpAddress::Ipv4(membership.interface))
+            {
+                continue;
+            }
+            self.ipv4_multicast_memberships
+                .try_push(membership)
+                .unwrap_or_else(|_| panic!("IPv4 multicast membership table is full"));
+        }
     }
 
     /// Adds an address with no lifetime (a manual or link-local one) and
@@ -20915,6 +20959,49 @@ mod tests {
             );
         }
         assert!(reported.contains(&neighbor(299, 999)));
+    }
+
+    #[test]
+    fn timestamp_only_neighbor_refresh_emits_no_event() {
+        let mut stack = flow_stack(false);
+        let ip = IpAddress::Ipv4(Ipv4Address::new([10, 1, 0, 5]));
+        let mac = [0x02, 0, 0, 0, 0, 5];
+        stack.learn_neighbor(NeighborEntry {
+            ip,
+            mac,
+            state: NeighborState::Reachable,
+            updated_at: at(10),
+        });
+        assert!(matches!(
+            stack.take_event(),
+            Some(StackEvent::NeighborUpdated(_))
+        ));
+
+        // Same IP, MAC and state with a newer timestamp refreshes `updated_at`
+        // locally without emitting a redundant NeighborUpdated event.
+        stack.learn_neighbor(NeighborEntry {
+            ip,
+            mac,
+            state: NeighborState::Reachable,
+            updated_at: at(20),
+        });
+        assert!(stack.take_event().is_none());
+        assert_eq!(
+            stack.neighbors().find(|e| e.ip == ip).map(|e| e.updated_at),
+            Some(at(20))
+        );
+
+        // Changing MAC or state does emit NeighborUpdated.
+        stack.learn_neighbor(NeighborEntry {
+            ip,
+            mac: [0x02, 0, 0, 0, 0, 6],
+            state: NeighborState::Reachable,
+            updated_at: at(30),
+        });
+        assert!(matches!(
+            stack.take_event(),
+            Some(StackEvent::NeighborUpdated(_))
+        ));
     }
 
     /// More flows than the outbound queue holds, so that a drive that

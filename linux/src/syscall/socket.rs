@@ -440,21 +440,27 @@ pub trait Network<N: SocketNetwork> {
         core::future::ready(Err(ENETDOWN))
     }
 
+    fn check_multicast_v4(&self) -> Result<(), u64> {
+        Err(ENETDOWN)
+    }
+
     fn udp_join_multicast_v4(
         &self,
+        socket: N::UdpSocket,
         group: [u8; 4],
         interface: [u8; 4],
     ) -> impl Future<Output = Result<(), u64>> + Send + '_ {
-        let _ = (group, interface);
+        let _ = (socket, group, interface);
         core::future::ready(Err(ENETDOWN))
     }
 
     fn udp_leave_multicast_v4(
         &self,
+        socket: N::UdpSocket,
         group: [u8; 4],
         interface: [u8; 4],
     ) -> impl Future<Output = Result<(), u64>> + Send + '_ {
-        let _ = (group, interface);
+        let _ = (socket, group, interface);
         core::future::ready(Err(ENETDOWN))
     }
 
@@ -3455,9 +3461,9 @@ pub(crate) async fn setsockopt<R: Resources, M: UserMemory, Net: Network<R::Netw
             0
         }
         (IPPROTO_IP, IP_ADD_MEMBERSHIP) | (IPPROTO_IP, IP_DROP_MEMBERSHIP) => {
-            if !sock.is_udp() {
+            let Some(udp) = sock.udp_state() else {
                 return errno(ENOPROTOOPT);
-            }
+            };
             if (optlen as usize) < 8 {
                 return errno(EINVAL);
             }
@@ -3467,10 +3473,36 @@ pub(crate) async fn setsockopt<R: Resources, M: UserMemory, Net: Network<R::Netw
             }
             let group = [raw[0], raw[1], raw[2], raw[3]];
             let interface = [raw[4], raw[5], raw[6], raw[7]];
+            if let Err(err) = net.check_multicast_v4() {
+                return errno(err);
+            }
+            let udp_socket = match udp {
+                UdpSocket::Bound { socket, .. } => socket,
+                UdpSocket::Unbound { family, options } => {
+                    if optname == IP_DROP_MEMBERSHIP {
+                        return errno(EINVAL);
+                    }
+                    if let Err(err) = net.check_udp_bind(0) {
+                        return errno(err);
+                    }
+                    let local = SocketAddr {
+                        ip: IpAddr::unspecified(family),
+                        port: 0,
+                    };
+                    let (owned, local_port) = match net.udp_bind(local, options.hop_limit()).await {
+                        Ok(bound) => bound,
+                        Err(err) => return errno(err),
+                    };
+                    let local_address = net.encode_ip(local.ip);
+                    install_udp_lazy_bind(&sock, owned, local_address, local_port)
+                }
+            };
             let res = if optname == IP_ADD_MEMBERSHIP {
-                net.udp_join_multicast_v4(group, interface).await
+                net.udp_join_multicast_v4(udp_socket.id(), group, interface)
+                    .await
             } else {
-                net.udp_leave_multicast_v4(group, interface).await
+                net.udp_leave_multicast_v4(udp_socket.id(), group, interface)
+                    .await
             };
             match res {
                 Ok(()) => 0,
