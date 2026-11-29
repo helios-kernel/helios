@@ -279,13 +279,16 @@ impl Child {
         let (mut tx, rx) = wit_stream::new::<u8>();
         let future = self.inner.stdin(rx);
         let produce = async move {
-            if !bytes.is_empty() {
-                let _ = tx.write_all(bytes).await;
-            }
+            let unwritten = if bytes.is_empty() {
+                0
+            } else {
+                tx.write_all(bytes).await.len()
+            };
             drop(tx);
+            unwritten
         };
-        let ((), result) = zip(produce, std::future::IntoFuture::into_future(future)).await;
-        result.map_err(|()| StdinClosed)
+        let (unwritten, result) = zip(produce, std::future::IntoFuture::into_future(future)).await;
+        write_stdin_result(unwritten, result)
     }
 
     /// Collect the child's entire stdout as a `Vec<u8>`.
@@ -338,6 +341,14 @@ impl Child {
     pub async fn wait(self) -> Result<ExitStatus, SpawnError> {
         self.inner.wait().await
     }
+}
+
+fn write_stdin_result(unwritten: usize, result: Result<(), ()>) -> Result<(), StdinClosed> {
+    result.map_err(|()| StdinClosed)?;
+    if unwritten != 0 {
+        return Err(StdinClosed);
+    }
+    Ok(())
 }
 
 async fn drain_stream(pair: (StreamReader<u8>, FutureReader<Result<(), ()>>)) -> Vec<u8> {
@@ -1192,5 +1203,13 @@ mod tests {
         assert_eq!(spawn_req.name, "/bin/busybox");
         assert_eq!(spawn_req.cwd.as_deref(), Some("/tmp"));
         assert_eq!(spawn_req.capability_grants.len(), 1);
+    }
+
+    #[test]
+    fn write_stdin_result_reports_stdin_closed_on_undelivered_bytes_or_host_error() {
+        assert_eq!(write_stdin_result(0, Ok(())), Ok(()));
+        assert_eq!(write_stdin_result(1, Ok(())), Err(StdinClosed));
+        assert_eq!(write_stdin_result(0, Err(())), Err(StdinClosed));
+        assert_eq!(write_stdin_result(5, Err(())), Err(StdinClosed));
     }
 }

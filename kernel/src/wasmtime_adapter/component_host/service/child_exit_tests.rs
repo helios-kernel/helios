@@ -26,6 +26,7 @@ fn child_handle_with_result(
         stdout: Some(stdout_rx),
         stderr: Some(stderr_rx),
         exit: Some(rx),
+        teardown: None,
     }
 }
 
@@ -80,6 +81,7 @@ fn buffered_exec_kills_an_endless_writer_at_the_configured_output_limit() {
         stdout: Some(stdout_rx),
         stderr: Some(stderr_rx),
         exit: Some(exit_rx),
+        teardown: None,
     };
 
     let limit = 4096_usize;
@@ -920,6 +922,350 @@ fn runtime_end_classification_distinguishes_exits_signals_traps_owner_kills_and_
             signal: 15,
             core_dumped: false,
         }))
+    );
+}
+
+struct CaptureResultFuture(Option<futures::channel::oneshot::Sender<Result<(), ()>>>);
+
+impl<D: 'static> wasmtime::component::FutureConsumer<D> for CaptureResultFuture {
+    type Item = Result<(), ()>;
+
+    fn poll_consume(
+        mut self: core::pin::Pin<&mut Self>,
+        _: &mut core::task::Context<'_>,
+        mut store: wasmtime::StoreContextMut<'_, D>,
+        mut source: wasmtime::component::Source<'_, Self::Item>,
+        _: bool,
+    ) -> core::task::Poll<wasmtime::Result<()>> {
+        let mut out = Vec::with_capacity(1);
+        source.read(&mut store, &mut out)?;
+        if let Some(value) = out.pop()
+            && let Some(tx) = self.0.take()
+        {
+            let _ = tx.send(value);
+        }
+        core::task::Poll::Ready(Ok(()))
+    }
+}
+
+fn live_child_handle_with_teardown(
+    data: &test_store::TestStoreData,
+    name: &str,
+) -> (
+    crate::RegisteredInstance,
+    ChildHandle,
+    crate::ByteReader,
+    futures::channel::oneshot::Sender<Result<ChildExit, ProgramExecError>>,
+) {
+    let child_instance = data.instance_registry.register(name, 1);
+    let child_id = child_instance.id();
+    let interrupts = Arc::new(GuestInterrupts::new(1, data.cpu.timebase()));
+    let (stdin_tx, stdin_rx) = crate::byte_channel();
+    let (_stdout_tx, stdout_rx) = crate::byte_channel();
+    let (_stderr_tx, stderr_rx) = crate::byte_channel();
+    let (exit_tx, exit_rx) = futures::channel::oneshot::channel();
+    let handle = ChildHandle {
+        instance_id: child_id,
+        signal_state: WasixSignalState::new(),
+        stdin: Some(stdin_tx),
+        stdout: Some(stdout_rx),
+        stderr: Some(stderr_rx),
+        exit: Some(exit_rx),
+        teardown: Some(ChildTeardown {
+            instance_registry: data.instance_registry.clone(),
+            interrupts,
+            caller_id: Some(data.instance().id()),
+        }),
+    };
+    (child_instance, handle, stdin_rx, exit_tx)
+}
+
+#[test]
+fn child_stdin_already_taken_returns_error_and_closes_stream() {
+    use super::super::program_bindings::helios::system::programs::HostChildWithStore;
+    use wasmtime::component::StreamReader;
+
+    let engine = component_test_engine();
+    let data = test_store::store_data_authorized(ProcessAuthority::root(), |_| {});
+    let (_child_instance, mut handle, _stdin_rx, _exit_tx) =
+        live_child_handle_with_teardown(&data, "stdin-taken-child");
+    // Simulate a prior `stdin` call having already claimed the child's stdin.
+    let _first = handle.take_stdin();
+    handle.detach();
+
+    let mut store = wasmtime::Store::new(&engine, data);
+    let resource = store
+        .data_mut()
+        .table
+        .push(handle)
+        .expect("resource table admits child handle");
+
+    let (result_tx, result_rx) = futures::channel::oneshot::channel();
+    let outcome = block_on(store.run_concurrent(async move |accessor| {
+        let data_stream = accessor
+            .with(|mut access| StreamReader::new(&mut access, b"second write".to_vec()))
+            .expect("host stream created");
+        let future = accessor
+            .with(|access| {
+                <HasSelf<test_store::TestStoreData> as HostChildWithStore<_>>::stdin(
+                    access,
+                    resource,
+                    data_stream,
+                )
+            })
+            .expect("second stdin call succeeds at host boundary");
+        accessor
+            .with(|mut access| future.pipe(&mut access, CaptureResultFuture(Some(result_tx))))
+            .expect("pipe stdin future");
+        result_rx.await.expect("stdin future resolves")
+    }))
+    .expect("concurrent run completes");
+
+    assert_eq!(
+        outcome,
+        Err(()),
+        "calling stdin after it was already taken must resolve to Err(())"
+    );
+}
+
+#[test]
+fn child_stdin_returns_error_when_child_closes_stdin_early() {
+    use super::super::program_bindings::helios::system::programs::HostChildWithStore;
+    use wasmtime::component::StreamReader;
+
+    let engine = component_test_engine();
+    let data = test_store::store_data_authorized(ProcessAuthority::root(), |_| {});
+    let (_child_instance, mut handle, stdin_rx, _exit_tx) =
+        live_child_handle_with_teardown(&data, "stdin-closed-child");
+    handle.detach();
+    // Child closes stdin before the parent writes.
+    drop(stdin_rx);
+
+    let mut store = wasmtime::Store::new(&engine, data);
+    let resource = store
+        .data_mut()
+        .table
+        .push(handle)
+        .expect("resource table admits child handle");
+
+    let (result_tx, result_rx) = futures::channel::oneshot::channel();
+    let outcome = block_on(store.run_concurrent(async move |accessor| {
+        let data_stream = accessor
+            .with(|mut access| {
+                StreamReader::new(&mut access, "中文\n日本語\n한국어".as_bytes().to_vec())
+            })
+            .expect("host stream created");
+        let future = accessor
+            .with(|access| {
+                <HasSelf<test_store::TestStoreData> as HostChildWithStore<_>>::stdin(
+                    access,
+                    resource,
+                    data_stream,
+                )
+            })
+            .expect("stdin call succeeds at host boundary");
+        accessor
+            .with(|mut access| future.pipe(&mut access, CaptureResultFuture(Some(result_tx))))
+            .expect("pipe stdin future");
+        result_rx.await.expect("stdin future resolves")
+    }))
+    .expect("concurrent run completes");
+
+    assert_eq!(
+        outcome,
+        Err(()),
+        "writing to a child that closed stdin must resolve to Err(())"
+    );
+}
+
+#[test]
+fn dropping_unwaited_child_handle_kills_live_instance_via_host_drop() {
+    use super::super::program_bindings::helios::system::programs::HostChildWithStore;
+
+    let engine = component_test_engine();
+    let data = test_store::store_data_authorized(ProcessAuthority::root(), |_| {});
+    let (child_instance, handle, _stdin_rx, _exit_tx) =
+        live_child_handle_with_teardown(&data, "dropped-child");
+    let mut kill_wait = child_instance.arm_kill_wait();
+    assert_eq!(child_instance.pending_kill(), None);
+
+    let mut store = wasmtime::Store::new(&engine, data);
+    let resource = store
+        .data_mut()
+        .table
+        .push(handle)
+        .expect("resource table admits child handle");
+
+    block_on(store.run_concurrent(async move |accessor| {
+        accessor
+            .with(|access| {
+                <HasSelf<test_store::TestStoreData> as HostChildWithStore<_>>::drop(
+                    access, resource,
+                )
+            })
+            .expect("host drop succeeds");
+    }))
+    .expect("concurrent run completes");
+
+    assert_eq!(
+        child_instance.pending_kill(),
+        Some(crate::KillReason::RequesterGone),
+        "dropping an unwaited child handle must condemn the live child"
+    );
+    let waker = futures::task::noop_waker_ref();
+    let mut cx = core::task::Context::from_waker(waker);
+    assert!(
+        child_instance
+            .poll_kill_wait(&mut cx, &mut kill_wait)
+            .is_ready(),
+        "dropping an unwaited child handle must wake parked kill waiters"
+    );
+}
+
+#[test]
+fn dropping_store_with_unwaited_child_handle_kills_live_instance() {
+    let engine = component_test_engine();
+    let data = test_store::store_data_authorized(ProcessAuthority::root(), |_| {});
+    let (child_instance, handle, _stdin_rx, _exit_tx) =
+        live_child_handle_with_teardown(&data, "store-teardown-child");
+    assert_eq!(child_instance.pending_kill(), None);
+
+    let mut store = wasmtime::Store::new(&engine, data);
+    let _resource = store
+        .data_mut()
+        .table
+        .push(handle)
+        .expect("resource table admits child handle");
+
+    // Parent exits or traps without invoking WIT resource drop: store teardown
+    // drops the resource table directly.
+    drop(store);
+
+    assert_eq!(
+        child_instance.pending_kill(),
+        Some(crate::KillReason::RequesterGone),
+        "store teardown must condemn unwaited child handles remaining in the table"
+    );
+}
+
+#[test]
+fn dropping_child_handle_after_cancelled_wait_still_kills_live_instance() {
+    use super::super::program_bindings::helios::system::programs::HostChildWithStore;
+
+    let engine = component_test_engine();
+    let data = test_store::store_data_authorized(ProcessAuthority::root(), |_| {});
+    let (child_instance, handle, _stdin_rx, _exit_tx) =
+        live_child_handle_with_teardown(&data, "cancelled-wait-child");
+
+    let mut store = wasmtime::Store::new(&engine, data);
+    let resource = store
+        .data_mut()
+        .table
+        .push(handle)
+        .expect("resource table admits child handle");
+    let rep = resource.rep();
+
+    let child_check = child_instance.clone();
+    block_on(store.run_concurrent(async move |accessor| {
+        // Start `wait` (which consumes `take_wait`) and cancel it before the child exits.
+        {
+            let wait_fut = <HasSelf<test_store::TestStoreData> as HostChildWithStore<_>>::wait(
+                accessor,
+                wasmtime::component::Resource::new_borrow(rep),
+            );
+            let mut wait_fut = core::pin::pin!(wait_fut);
+            assert!(
+                futures_lite::future::poll_once(&mut wait_fut)
+                    .await
+                    .is_none(),
+                "wait parks while the child is still running"
+            );
+        }
+        assert_eq!(
+            child_check.pending_kill(),
+            None,
+            "cancelling wait alone does not kill before the handle drops"
+        );
+        accessor
+            .with(|access| {
+                <HasSelf<test_store::TestStoreData> as HostChildWithStore<_>>::drop(
+                    access, resource,
+                )
+            })
+            .expect("host drop succeeds");
+    }))
+    .expect("concurrent run completes");
+
+    assert_eq!(
+        child_instance.pending_kill(),
+        Some(crate::KillReason::RequesterGone),
+        "dropping a handle whose wait was cancelled must still condemn the child"
+    );
+}
+
+#[test]
+fn dropping_child_handle_after_completed_wait_does_not_kill() {
+    use super::super::program_bindings::helios::system::programs::HostChildWithStore;
+
+    let engine = component_test_engine();
+    let data = test_store::store_data_authorized(ProcessAuthority::root(), |_| {});
+    let (child_instance, handle, _stdin_rx, exit_tx) =
+        live_child_handle_with_teardown(&data, "waited-child");
+    let child_id = child_instance.id();
+
+    let mut store = wasmtime::Store::new(&engine, data);
+    let resource = store
+        .data_mut()
+        .table
+        .push(handle)
+        .expect("resource table admits child handle");
+    let rep = resource.rep();
+
+    let _ = exit_tx.send(Ok(ChildExit {
+        instance_id: child_id,
+        termination: ChildTermination::Exited(0),
+        filesystem: None,
+    }));
+
+    block_on(store.run_concurrent(async move |accessor| {
+        let status = <HasSelf<test_store::TestStoreData> as HostChildWithStore<_>>::wait(
+            accessor,
+            wasmtime::component::Resource::new_borrow(rep),
+        )
+        .await
+        .expect("wait host call succeeds")
+        .expect("child exited cleanly");
+        assert_eq!(status.instance_id, child_id.raw());
+
+        accessor
+            .with(|access| {
+                <HasSelf<test_store::TestStoreData> as HostChildWithStore<_>>::drop(
+                    access, resource,
+                )
+            })
+            .expect("host drop succeeds");
+    }))
+    .expect("concurrent run completes");
+
+    assert_eq!(
+        child_instance.pending_kill(),
+        None,
+        "dropping a handle after wait completed must not condemn the instance"
+    );
+}
+
+#[test]
+fn detached_child_handle_does_not_kill_on_drop() {
+    let data = test_store::store_data_authorized(ProcessAuthority::root(), |_| {});
+    let (child_instance, mut handle, _stdin_rx, _exit_tx) =
+        live_child_handle_with_teardown(&data, "detached-wasix-child");
+    handle.detach();
+    drop(handle);
+
+    assert_eq!(
+        child_instance.pending_kill(),
+        None,
+        "detaching a child handle transfers ownership without condemning the child"
     );
 }
 
@@ -4176,6 +4522,7 @@ mod linux_tests {
                 stdout: None,
                 stderr: None,
                 exit: Some(rx),
+                teardown: None,
             }
         };
 
