@@ -847,11 +847,14 @@ fn atomic_snapshot_reservation_exhaustion_thaws_and_releases_frames() {
         fn native_feature_probe(&self) -> Option<fn(&str) -> Option<bool>> {
             None
         }
-        fn capture_bsp_state(
+        fn capture_bsp_state<T, F>(
             &self,
-            context: &mut BspSnapshotContext,
-        ) -> Result<SnapshotPoint, SnapshotUnsupported> {
-            *context = BspSnapshotContext::hosted(7);
+            on_captured: F,
+        ) -> Result<SnapshotPoint<T>, SnapshotUnsupported>
+        where
+            F: FnOnce(BspSnapshotContext) -> T,
+        {
+            let context = BspSnapshotContext::hosted(7);
             if self.resume_mode {
                 Ok(SnapshotPoint::Resumed(ResumeHandoff {
                     image_id: [0x44; 16],
@@ -860,7 +863,7 @@ fn atomic_snapshot_reservation_exhaustion_thaws_and_releases_frames() {
                     boot_monotonic_ticks: 12345,
                 }))
             } else {
-                Ok(SnapshotPoint::Captured)
+                Ok(SnapshotPoint::Captured(on_captured(context)))
             }
         }
         fn shutdown(&self) -> ! {
@@ -1902,4 +1905,456 @@ fn plan_frame_placement_refuses_target_outside_dram_regions() {
         plan_frame_placement(&[], &bad_reloc, &usable, &dram, &[], 4),
         Err(HibernateError::FirmwareMemoryMapMismatch)
     );
+}
+
+#[test]
+fn hibernate_to_disk_keeps_capture_frame_live_across_encode_write_error_and_resume() {
+    use alloc::sync::Arc;
+    use core::fmt;
+    use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+    use core::time::Duration;
+
+    use helios_hal::Platform;
+    use helios_hal::boot::BootMemoryMetadata;
+    use helios_hal::cpu::{
+        Cpu, Instant, SnapshotPoint, SnapshotUnsupported, Timebase, TimerInterrupt,
+    };
+    use helios_hal::entropy::{EntropyQuality, EntropyUnavailable};
+    use helios_hal::io::IoError;
+    use helios_hal::memory::MemoryRegion;
+
+    use super::snapshot::AtomicSnapshotParams;
+    use super::storage::{
+        HIBERNATE_SECTOR_BYTES, HibernateDeviceController, HibernateDeviceError, HibernateOutcome,
+        HibernateStorage, HibernateStorageError, ResumeTargets, hibernate_to_disk_with_power_off,
+    };
+    use crate::machine::MachineGeneration;
+    use crate::memory::RootEntropy;
+
+    struct SinkConsole;
+    impl fmt::Write for SinkConsole {
+        fn write_str(&mut self, _: &str) -> fmt::Result {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Capture,
+        Resume,
+        Unsupported,
+    }
+
+    struct LiveFrameProbe {
+        in_capture_frame: AtomicBool,
+        capture_frame_sp: AtomicUsize,
+        post_resume_restores: AtomicUsize,
+    }
+
+    impl LiveFrameProbe {
+        fn new() -> Self {
+            Self {
+                in_capture_frame: AtomicBool::new(false),
+                capture_frame_sp: AtomicUsize::new(0),
+                post_resume_restores: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct LiveFrameTestCpu {
+        timebase: Timebase,
+        mode: Mode,
+        probe: Arc<LiveFrameProbe>,
+    }
+
+    impl Cpu for LiveFrameTestCpu {
+        type Hypervisor = core::convert::Infallible;
+        type Native = core::convert::Infallible;
+        const TIMER_INTERRUPT: TimerInterrupt = TimerInterrupt::Deadline;
+
+        fn processor_count(&self) -> usize {
+            1
+        }
+        fn bootstrap_processor(&self) -> ProcessorId {
+            ProcessorId::new(0)
+        }
+        fn park_current(&self) {}
+        type WakeOnlyMask = ();
+        fn mask_to_wake_only(&self) {}
+        fn park_wake_only(&self, _: &AtomicU8, _: u8) {}
+        fn start_processor(&self, _: ProcessorId) {}
+        fn wake_processor(&self, _: ProcessorId) {}
+        fn stop_current(&self) {}
+        fn restart_processor(&self, _: ProcessorId) {}
+        fn now(&self) -> Instant {
+            Instant::new(100)
+        }
+        fn timebase(&self) -> Timebase {
+            self.timebase
+        }
+        fn set_deadline(&self, _: Instant) {}
+        fn publish_executable(&self, _: *const u8, _: usize) {}
+        fn unpublish_executable(&self, _: *const u8, _: usize) {}
+        fn native_feature_probe(&self) -> Option<fn(&str) -> Option<bool>> {
+            None
+        }
+        fn fill_entropy(&self, buffer: &mut [u8]) -> Result<EntropyQuality, EntropyUnavailable> {
+            for (i, byte) in buffer.iter_mut().enumerate() {
+                *byte = (i as u8).wrapping_mul(31).wrapping_add(7);
+            }
+            Ok(EntropyQuality::Cryptographic)
+        }
+        #[inline(never)]
+        fn capture_bsp_state<T, F>(
+            &self,
+            on_captured: F,
+        ) -> Result<SnapshotPoint<T>, SnapshotUnsupported>
+        where
+            F: FnOnce(BspSnapshotContext) -> T,
+        {
+            match self.mode {
+                Mode::Unsupported => Err(SnapshotUnsupported),
+                Mode::Resume => Ok(SnapshotPoint::Resumed(ResumeHandoff {
+                    image_id: [0x6a; 16],
+                    fresh_entropy: [0x7b; 32],
+                    rtc_unix_nanos: Some(1_780_000_000_000_000_000),
+                    boot_monotonic_ticks: 42,
+                })),
+                Mode::Capture => {
+                    let frame_marker = 0x55aa_55aa_u64;
+                    let frame_addr = core::hint::black_box(&raw const frame_marker) as usize;
+                    self.probe
+                        .capture_frame_sp
+                        .store(frame_addr, Ordering::SeqCst);
+                    self.probe.in_capture_frame.store(true, Ordering::SeqCst);
+                    let output = invoke_below_frame(on_captured, BspSnapshotContext::hosted(0));
+                    self.probe.in_capture_frame.store(false, Ordering::SeqCst);
+                    Ok(SnapshotPoint::Captured(output))
+                }
+            }
+        }
+        fn restore_bsp_post_resume_state(&self) {
+            self.probe
+                .post_resume_restores
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        fn shutdown(&self) -> ! {
+            panic!("unexpected shutdown")
+        }
+        fn reboot(&self) -> ! {
+            panic!("unexpected reboot")
+        }
+    }
+
+    #[inline(never)]
+    fn invoke_below_frame<T, F: FnOnce(BspSnapshotContext) -> T>(
+        on_captured: F,
+        context: BspSnapshotContext,
+    ) -> T {
+        on_captured(context)
+    }
+
+    struct ProbeStorage {
+        data: Vec<u8>,
+        fail_writes: bool,
+        probe: Arc<LiveFrameProbe>,
+        writes_observed_in_live_frame: usize,
+        callback_below_capture_frame: bool,
+    }
+
+    impl HibernateStorage for ProbeStorage {
+        fn capacity_bytes(&self) -> u64 {
+            self.data.len() as u64
+        }
+        fn sector_size(&self) -> usize {
+            HIBERNATE_SECTOR_BYTES
+        }
+        fn max_write_bytes(&self) -> usize {
+            64 * 1024
+        }
+        fn reinitialize_for_write(&mut self) -> Result<(), HibernateStorageError> {
+            assert!(
+                self.probe.in_capture_frame.load(Ordering::SeqCst),
+                "reinitialize_for_write must execute while capture_bsp_state's frame is live"
+            );
+            Ok(())
+        }
+        fn write_sectors(
+            &mut self,
+            start_sector: u64,
+            data: &[u8],
+        ) -> Result<(), HibernateStorageError> {
+            if self.probe.in_capture_frame.load(Ordering::SeqCst) {
+                self.writes_observed_in_live_frame += 1;
+                let local_marker = 0_u64;
+                let local_addr = core::hint::black_box(&raw const local_marker) as usize;
+                let capture_addr = self.probe.capture_frame_sp.load(Ordering::SeqCst);
+                if local_addr < capture_addr {
+                    self.callback_below_capture_frame = true;
+                }
+            }
+            if self.fail_writes {
+                return Err(HibernateStorageError::Write {
+                    start_sector,
+                    byte_len: data.len(),
+                    error: IoError::DeviceFault,
+                });
+            }
+            let offset = (start_sector as usize) * HIBERNATE_SECTOR_BYTES;
+            self.data[offset..offset + data.len()].copy_from_slice(data);
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), HibernateStorageError> {
+            Ok(())
+        }
+        fn read_sectors(
+            &mut self,
+            start_sector: u64,
+            dst: &mut [u8],
+        ) -> Result<(), HibernateStorageError> {
+            let offset = (start_sector as usize) * HIBERNATE_SECTOR_BYTES;
+            dst.copy_from_slice(&self.data[offset..offset + dst.len()]);
+            Ok(())
+        }
+    }
+
+    struct ProbeDevices {
+        probe: Arc<LiveFrameProbe>,
+        iommu_reinits_in_live_frame: usize,
+        full_reinits: usize,
+    }
+
+    impl HibernateDeviceController for ProbeDevices {
+        fn quiesce_all(&mut self) -> Result<(), HibernateDeviceError> {
+            Ok(())
+        }
+        fn reinitialize_iommu(&mut self) -> Result<(), HibernateDeviceError> {
+            assert!(
+                self.probe.in_capture_frame.load(Ordering::SeqCst),
+                "reinitialize_iommu must execute while capture_bsp_state's frame is live"
+            );
+            self.iommu_reinits_in_live_frame += 1;
+            Ok(())
+        }
+        fn reinitialize_all(&mut self) -> Result<(), HibernateDeviceError> {
+            self.full_reinits += 1;
+            Ok(())
+        }
+    }
+
+    let backing = AlignedPoolBacking::new(8 * 1024 * 1024);
+    let (start, end) = backing.range();
+    let span = NonNull::slice_from_raw_parts(backing.ptr, end - start);
+    // SAFETY: `backing` is kept alive via `mem::forget` for the process lifetime.
+    let region = unsafe { MemoryRegion::new(span, NodeId::FIRST) };
+    let pool = crate::prime_bootstrap_allocator(
+        core::iter::once(region),
+        &SingleNode::new(1),
+        ProcessorId::new(0),
+    );
+    let mut boot_memory = BootMemoryMetadata {
+        physical_memory_offset: start,
+        ..BootMemoryMetadata::default()
+    };
+    boot_memory.firmware_memory_map.push(BootMemoryRegion {
+        start: 0,
+        end: (end - start) as u64,
+        kind: BootMemoryKind::Usable,
+    });
+    let probe = Arc::new(LiveFrameProbe::new());
+    let capture_cpu = LiveFrameTestCpu {
+        timebase: Timebase::new(1_000_000),
+        mode: Mode::Capture,
+        probe: probe.clone(),
+    };
+    let kernel =
+        crate::init(Platform::new(SinkConsole, capture_cpu.clone()).with_boot_memory(boot_memory));
+    let key = auth_key(0x5a);
+    let identity = sample_identity();
+
+    pool.drain_all_frame_slabs();
+    let allocated_before = pool.stats().allocated_bytes;
+
+    // 1. Success path: encoding, IOMMU reinit, storage write, and power_off all
+    //    run strictly inside capture_bsp_state's live stack frame.
+    let mut storage = ProbeStorage {
+        data: vec![0; 4 * 1024 * 1024],
+        fail_writes: false,
+        probe: probe.clone(),
+        writes_observed_in_live_frame: 0,
+        callback_below_capture_frame: false,
+    };
+    let mut devices = ProbeDevices {
+        probe: probe.clone(),
+        iommu_reinits_in_live_frame: 0,
+        full_reinits: 0,
+    };
+    let generation = MachineGeneration::new(None);
+    let entropy = RootEntropy::from_platform(&capture_cpu, None, None, generation.clone())
+        .expect("test entropy");
+    let power_off_in_live_frame = AtomicBool::new(false);
+    let outcome = futures_lite::future::block_on(hibernate_to_disk_with_power_off(
+        &kernel,
+        &capture_cpu,
+        pool,
+        AtomicSnapshotParams {
+            balloon: None,
+            auth_key: Some(&key),
+            identity,
+            reservation_bytes: 2 * 1024 * 1024,
+            arrival_deadline: Duration::from_secs(1),
+            config: SnapshotConfig::new([0x6a; 16]),
+        },
+        ResumeTargets {
+            machine_generation: &generation,
+            root_entropy: &entropy,
+            reseed_wall_clock: |_, _| {},
+        },
+        &mut storage,
+        &mut devices,
+        || {},
+        || {
+            power_off_in_live_frame.store(
+                probe.in_capture_frame.load(Ordering::SeqCst),
+                Ordering::SeqCst,
+            );
+        },
+    ))
+    .expect("live-frame hibernate write succeeds");
+    assert!(matches!(outcome, HibernateOutcome::PoweredOff { .. }));
+    assert!(
+        !probe.in_capture_frame.load(Ordering::SeqCst),
+        "capture_bsp_state frame must exit once callback returns"
+    );
+    assert!(
+        power_off_in_live_frame.load(Ordering::SeqCst),
+        "power_off must execute while capture_bsp_state's frame is live"
+    );
+    assert!(
+        storage.writes_observed_in_live_frame > 0,
+        "storage writes must execute inside capture_bsp_state's live frame"
+    );
+    assert!(
+        storage.callback_below_capture_frame,
+        "suspend callback stack frame must lie strictly below capture_bsp_state's frame"
+    );
+    assert_eq!(devices.iommu_reinits_in_live_frame, 1);
+
+    // 2. Error-return path inside the live capture callback: disk write error
+    //    unwinds cleanly, recovers devices, releases reserved frames, and thaws.
+    storage.fail_writes = true;
+    let power_off_called_on_error = AtomicBool::new(false);
+    let err = futures_lite::future::block_on(hibernate_to_disk_with_power_off(
+        &kernel,
+        &capture_cpu,
+        pool,
+        AtomicSnapshotParams {
+            balloon: None,
+            auth_key: Some(&key),
+            identity,
+            reservation_bytes: 2 * 1024 * 1024,
+            arrival_deadline: Duration::from_secs(1),
+            config: SnapshotConfig::new([0x6a; 16]),
+        },
+        ResumeTargets {
+            machine_generation: &generation,
+            root_entropy: &entropy,
+            reseed_wall_clock: |_, _| {},
+        },
+        &mut storage,
+        &mut devices,
+        || {},
+        || {
+            power_off_called_on_error.store(true, Ordering::SeqCst);
+        },
+    ))
+    .expect_err("storage write failure must abort hibernation");
+    assert!(matches!(err, HibernateError::Storage(_)));
+    assert!(!power_off_called_on_error.load(Ordering::SeqCst));
+    assert!(!probe.in_capture_frame.load(Ordering::SeqCst));
+    assert_eq!(devices.full_reinits, 1, "devices must recover after abort");
+    pool.drain_all_frame_slabs();
+    assert_eq!(pool.stats().allocated_bytes, allocated_before);
+
+    // 3. Resume path: returns Resumed without invoking the suspend callback or
+    //    power_off, runs post-resume restoration, invalidates disk header, and thaws.
+    storage.fail_writes = false;
+    let resume_cpu = LiveFrameTestCpu {
+        timebase: Timebase::new(1_000_000),
+        mode: Mode::Resume,
+        probe: probe.clone(),
+    };
+    let resumed = futures_lite::future::block_on(hibernate_to_disk_with_power_off(
+        &kernel,
+        &resume_cpu,
+        pool,
+        AtomicSnapshotParams {
+            balloon: None,
+            auth_key: Some(&key),
+            identity,
+            reservation_bytes: 2 * 1024 * 1024,
+            arrival_deadline: Duration::from_secs(1),
+            config: SnapshotConfig::new([0x6a; 16]),
+        },
+        ResumeTargets {
+            machine_generation: &generation,
+            root_entropy: &entropy,
+            reseed_wall_clock: |_, _| {},
+        },
+        &mut storage,
+        &mut devices,
+        || {},
+        || panic!("power_off must not run on resume"),
+    ))
+    .expect("resume path succeeds");
+    assert_eq!(resumed, HibernateOutcome::Resumed);
+    assert_eq!(probe.post_resume_restores.load(Ordering::SeqCst), 1);
+    assert_eq!(devices.full_reinits, 2);
+    assert_eq!(
+        &storage.data[..HIBERNATE_SECTOR_BYTES],
+        &[0_u8; HIBERNATE_SECTOR_BYTES],
+        "resume continuation must invalidate sector 0 header"
+    );
+    pool.drain_all_frame_slabs();
+    assert_eq!(pool.stats().allocated_bytes, allocated_before);
+
+    // 4. Unsupported backend path: cleans up reservation, devices, and thaw.
+    let unsupported_cpu = LiveFrameTestCpu {
+        timebase: Timebase::new(1_000_000),
+        mode: Mode::Unsupported,
+        probe,
+    };
+    let unsupported = futures_lite::future::block_on(hibernate_to_disk_with_power_off(
+        &kernel,
+        &unsupported_cpu,
+        pool,
+        AtomicSnapshotParams {
+            balloon: None,
+            auth_key: Some(&key),
+            identity,
+            reservation_bytes: 2 * 1024 * 1024,
+            arrival_deadline: Duration::from_secs(1),
+            config: SnapshotConfig::new([0x6a; 16]),
+        },
+        ResumeTargets {
+            machine_generation: &generation,
+            root_entropy: &entropy,
+            reseed_wall_clock: |_, _| {},
+        },
+        &mut storage,
+        &mut devices,
+        || {},
+        || panic!("power_off must not run when capture is unsupported"),
+    ))
+    .expect_err("unsupported backend must fail");
+    assert!(matches!(
+        unsupported,
+        HibernateError::SnapshotUnsupported(_)
+    ));
+    assert_eq!(devices.full_reinits, 3);
+    pool.drain_all_frame_slabs();
+    assert_eq!(pool.stats().allocated_bytes, allocated_before);
+
+    core::mem::forget(backing);
 }

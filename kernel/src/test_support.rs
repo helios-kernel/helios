@@ -656,6 +656,7 @@ pub(crate) fn test_uptime_clock() -> crate::UptimeClock {
 #[derive(Clone, Default)]
 pub(crate) struct TestRuntimeState {
     network: Option<TestNetworkService>,
+    orphaned_sockets: crate::RuntimeSocketRetirement,
 }
 
 #[cfg(feature = "wasmtime-runtime")]
@@ -663,7 +664,12 @@ impl TestRuntimeState {
     pub(crate) fn with_network(network: TestNetworkService) -> Self {
         Self {
             network: Some(network),
+            orphaned_sockets: crate::RuntimeSocketRetirement::new(),
         }
+    }
+
+    pub(crate) fn orphaned_socket_retirement(&self) -> crate::RuntimeSocketRetirement {
+        self.orphaned_sockets.clone()
     }
 }
 
@@ -739,12 +745,19 @@ impl crate::component::ComponentRuntimeState for TestRuntimeState {
         match self.network.as_ref() {
             Some(service) => {
                 crate::retire_queued_handles(retired, service);
+                if !self.orphaned_sockets.is_empty() {
+                    self.orphaned_sockets.retire_into(service);
+                }
             }
             None => assert!(
-                retired.is_empty(),
+                retired.is_empty() && self.orphaned_sockets.is_empty(),
                 "a network-less test runtime state was handed a socket to retire"
             ),
         }
+    }
+
+    fn orphaned_socket_retirement(&self) -> Option<crate::RuntimeSocketRetirement> {
+        Some(self.orphaned_sockets.clone())
     }
 
     fn release_snapshot_hold(&self, _: u64) {}

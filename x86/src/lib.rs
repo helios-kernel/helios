@@ -70,8 +70,9 @@ use helios_hal::boot::{
     usable_node_regions, usable_region_segments,
 };
 use helios_hal::cpu::{
-    BspSnapshotContext, Cpu, Instant, ProcessorId, ResumeHandoff, ResumeHandoffWire, SnapshotPoint,
-    SnapshotUnsupported, Timebase, TimerInterrupt, X86_64SnapshotContext, current_processor,
+    BspSnapshotContext, BspSuspendSlot, Cpu, Instant, ProcessorId, ResumeHandoff,
+    ResumeHandoffWire, SnapshotPoint, SnapshotUnsupported, Timebase, TimerInterrupt,
+    X86_64SnapshotContext, current_processor,
 };
 use helios_hal::critical_section::{LocalInterruptsMasked, ProcessorIdentity};
 use helios_hal::entropy::{EntropyQuality, EntropyUnavailable};
@@ -1026,7 +1027,25 @@ unsafe extern "C" {
     static __helios_data_end: u8;
     static __helios_bss_start: u8;
     static __helios_bss_end: u8;
-    fn helios_x86_capture_bsp_state(ctx: *mut X86_64SnapshotContext) -> X86CaptureResult;
+    fn helios_x86_capture_and_suspend(
+        ctx: *mut X86_64SnapshotContext,
+        callback: extern "C" fn(*const X86_64SnapshotContext, *mut core::ffi::c_void),
+        opaque: *mut core::ffi::c_void,
+    ) -> X86CaptureResult;
+}
+
+extern "C" fn x86_suspend_trampoline<F, T>(
+    raw: *const X86_64SnapshotContext,
+    opaque: *mut core::ffi::c_void,
+) where
+    F: FnOnce(BspSnapshotContext) -> T,
+{
+    // SAFETY: `helios_x86_capture_and_suspend` populates `raw` before invoking
+    // this trampoline strictly below `raw.rsp`.
+    let context = unsafe { BspSnapshotContext::from_x86_64(&*raw) };
+    // SAFETY: `opaque` is the unique live `BspSuspendSlot<F, T>` owned by
+    // `X86Cpu::capture_bsp_state`, invoked once on the initial capture path.
+    unsafe { BspSuspendSlot::<F, T>::invoke(opaque, context) };
 }
 
 const _: () = {
@@ -1564,10 +1583,13 @@ impl Cpu for X86Cpu {
         Ok(EntropyQuality::Cryptographic)
     }
 
-    fn capture_bsp_state(
+    fn capture_bsp_state<T, F>(
         &self,
-        context: &mut BspSnapshotContext,
-    ) -> Result<SnapshotPoint, SnapshotUnsupported> {
+        on_captured: F,
+    ) -> Result<SnapshotPoint<T>, SnapshotUnsupported>
+    where
+        F: FnOnce(BspSnapshotContext) -> T,
+    {
         const IA32_EFER: u32 = 0xc000_0080;
         const IA32_FS_BASE: u32 = 0xc000_0100;
         const IA32_GS_BASE: u32 = 0xc000_0101;
@@ -1583,12 +1605,19 @@ impl Cpu for X86Cpu {
             gs_base,
             ..X86_64SnapshotContext::default()
         };
+        let mut slot = BspSuspendSlot::new(on_captured);
         // SAFETY: `&raw mut raw` is a valid, aligned `X86_64SnapshotContext`
-        // matching the offsets pinned for `helios_x86_capture_bsp_state`.
-        let result = unsafe { helios_x86_capture_bsp_state(&raw mut raw) };
+        // matching the offsets pinned for `helios_x86_capture_and_suspend`,
+        // and `&raw mut slot` stays live on this frame across the callback.
+        let result = unsafe {
+            helios_x86_capture_and_suspend(
+                &raw mut raw,
+                x86_suspend_trampoline::<F, T>,
+                (&raw mut slot).cast(),
+            )
+        };
         if result.status == 0 {
-            *context = BspSnapshotContext::from_x86_64(&raw);
-            Ok(SnapshotPoint::Captured)
+            Ok(SnapshotPoint::Captured(slot.take_output()))
         } else {
             let handoff_virt = (result.handoff_phys as usize)
                 .checked_add(self.state.physical_memory_offset())
