@@ -49,7 +49,6 @@ fn platform(
         helios_kernel::prime_bootstrap_allocator(
             machine.bootstrap_memory_regions(),
             &SingleNode::new(processors),
-            processor,
         );
     }
     Platform::new(HostedConsole::new(), cpu)

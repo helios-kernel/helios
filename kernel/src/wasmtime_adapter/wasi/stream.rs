@@ -164,7 +164,7 @@ where
                     state.serial_writer(),
                     state.serial_trace_mirror(self.stream),
                 )),
-                crate::ComponentOutputSink::Child(_) => None,
+                crate::ComponentOutputSink::Child(_) | crate::ComponentOutputSink::File(_) => None,
             }
         };
         if let Some((sink, cpu, runtime, writer, line_mirror)) = local_output {
@@ -309,7 +309,8 @@ impl<T> StreamProducer<T> for ChannelStreamProducer {
         finish: bool,
     ) -> Poll<Result<StreamResult>> {
         if finish {
-            self.finish();
+            // Cancelling a read aborts only this read call; the stream
+            // remains open until EOF (`Poll::Ready(None)`) or drop.
             return Poll::Ready(Ok(StreamResult::Cancelled));
         }
 
@@ -385,7 +386,12 @@ impl ChannelStreamConsumer {
 
 impl Drop for ChannelStreamConsumer {
     fn drop(&mut self) {
-        self.finish(Ok(()));
+        let result = if self.pending.is_some() {
+            Err(())
+        } else {
+            Ok(())
+        };
+        self.finish(result);
     }
 }
 
@@ -401,9 +407,10 @@ impl<T: 'static> StreamConsumer<T> for ChannelStreamConsumer {
     /// chunk is [`GUEST_IO_CHUNK_BYTES`] at most and what the channel
     /// holds is that many bytes per slot. The guest's single `stream.write`
     /// takes all of the write: `Completed` is reported once the source is
-    /// empty. A closed channel ends the stream with `Dropped`, discarding
-    /// the chunk in hand and leaving the rest of the write unread. `finish`
-    /// is not consulted: the forwarding is allowed to run on.
+    /// empty. A closed channel completes the consumer with `Err(())` and
+    /// ends the stream with `Dropped`, discarding the chunk in hand and
+    /// leaving the rest of the write unread. `finish` is not consulted:
+    /// the forwarding is allowed to run on.
     fn poll_consume(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -414,7 +421,8 @@ impl<T: 'static> StreamConsumer<T> for ChannelStreamConsumer {
         let consumer = &mut *self;
         let writer = &consumer.writer;
         let write_wait = &mut consumer.write_wait;
-        drain_write(
+        let mut closed = false;
+        let polled = drain_write(
             &mut source,
             &mut store,
             &mut consumer.pending,
@@ -423,10 +431,17 @@ impl<T: 'static> StreamConsumer<T> for ChannelStreamConsumer {
                 match writer.poll_write(cx, wait, pending) {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(Ok(())) => Poll::Ready(None),
-                    Poll::Ready(Err(_closed)) => Poll::Ready(Some(StreamResult::Dropped)),
+                    Poll::Ready(Err(_closed)) => {
+                        closed = true;
+                        Poll::Ready(Some(StreamResult::Dropped))
+                    }
                 }
             },
-        )
+        );
+        if closed {
+            consumer.finish(Err(()));
+        }
+        polled
     }
 }
 
@@ -694,6 +709,391 @@ mod tests {
 
         assert_arrived_in_bounded_chunks(&chunks, &long_guest_write());
     }
+
+    #[test]
+    fn child_stdin_consumer_reports_error_when_child_closes_stdin_early() {
+        let engine = async_engine();
+        let mut store = wasmtime::Store::new(&engine, ());
+        let (writer, reader) = crate::byte_channel();
+        // Child closes stdin before any bytes are written.
+        drop(reader);
+        let (tx, rx) = oneshot::channel();
+
+        let completion = block_on(store.run_concurrent(async move |accessor| {
+            accessor.with(|mut access| {
+                let stream = StreamReader::new(&mut access, b"hello\n".to_vec())
+                    .expect("a host stream over stdin bytes");
+                stream
+                    .pipe(&mut access, ChannelStreamConsumer::new(writer, tx))
+                    .expect("the consumer takes the stream");
+            });
+            rx.await.expect("completion sent")
+        }))
+        .expect("the concurrent run completes");
+
+        assert_eq!(
+            completion,
+            Err(()),
+            "closing stdin before delivery must complete with Err(())"
+        );
+    }
+
+    #[test]
+    fn child_stdin_consumer_reports_error_when_child_closes_mid_write() {
+        let engine = async_engine();
+        let mut store = wasmtime::Store::new(&engine, ());
+        let (writer, reader) = crate::byte_channel();
+        // Fill the channel and free one slot so the consumer accepts the first
+        // chunk of `long_guest_write()` and parks on backpressure for the rest.
+        let mut prefilled = 0usize;
+        while matches!(
+            writer.try_write(Bytes::from_static(b"fill")),
+            crate::TryWrite::Written
+        ) {
+            prefilled += 1;
+        }
+        assert!(prefilled > 0);
+        let drained = block_on(reader.read()).expect("prefilled slot drains");
+        assert_eq!(drained.as_ref(), b"fill");
+
+        let guest = long_guest_write();
+        let (tx, rx) = oneshot::channel();
+
+        let completion = block_on(store.run_concurrent(async move |accessor| {
+            accessor.with(|mut access| {
+                let stream = StreamReader::new(&mut access, guest)
+                    .expect("a host stream over multi-chunk stdin bytes");
+                stream
+                    .pipe(&mut access, ChannelStreamConsumer::new(writer, tx))
+                    .expect("the consumer takes the stream");
+            });
+            // Close stdin while the consumer is parked with remaining chunks.
+            drop(reader);
+            rx.await.expect("completion sent")
+        }))
+        .expect("the concurrent run completes");
+
+        assert_eq!(
+            completion,
+            Err(()),
+            "closing stdin mid-write must report undelivered bytes as Err(())"
+        );
+    }
+
+    #[test]
+    fn child_stdin_consumer_reports_error_when_dropped_with_pending_chunk() {
+        let engine = async_engine();
+        let mut store = wasmtime::Store::new(&engine, ());
+        let (writer, _reader) = crate::byte_channel();
+        // Fill the channel to capacity so the consumer parks with `pending = Some(..)`.
+        while matches!(
+            writer.try_write(Bytes::from_static(b"fill")),
+            crate::TryWrite::Written
+        ) {}
+        let (tx, mut rx) = oneshot::channel();
+
+        {
+            let run = store.run_concurrent(async move |accessor| {
+                accessor.with(|mut access| {
+                    let stream = StreamReader::new(&mut access, b"blocked".to_vec())
+                        .expect("a host stream over stdin bytes");
+                    stream
+                        .pipe(&mut access, ChannelStreamConsumer::new(writer, tx))
+                        .expect("the consumer takes the stream");
+                });
+                futures_lite::future::pending::<()>().await;
+            });
+            let mut run = core::pin::pin!(run);
+            assert!(
+                block_on(futures_lite::future::poll_once(&mut run)).is_none(),
+                "consumer parks while channel is full"
+            );
+            assert_eq!(
+                rx.try_recv().expect("channel still open"),
+                None,
+                "completion stays pending while parked"
+            );
+        }
+        // Dropping the store drops the parked consumer with its undelivered chunk.
+        drop(store);
+        assert_eq!(
+            rx.try_recv().expect("completion sent on drop"),
+            Some(Err(())),
+            "dropping a consumer with an undelivered pending chunk must report Err(())"
+        );
+    }
+
+    #[test]
+    fn child_stdin_consumer_reports_ok_when_all_bytes_delivered() {
+        let engine = async_engine();
+        let mut store = wasmtime::Store::new(&engine, ());
+        let (writer, reader) = crate::byte_channel();
+        let payload = "中文\n日本語\n한국어\n".as_bytes().to_vec();
+        let total = payload.len();
+        let (tx, rx) = oneshot::channel();
+
+        let (chunks, completion) = block_on(store.run_concurrent(async move |accessor| {
+            accessor.with(|mut access| {
+                let stream = StreamReader::new(&mut access, payload)
+                    .expect("a host stream over stdin bytes");
+                stream
+                    .pipe(&mut access, ChannelStreamConsumer::new(writer, tx))
+                    .expect("the consumer takes the stream");
+            });
+            let chunks = chunks_until(&reader, total).await;
+            let completion = rx.await.expect("completion sent");
+            (chunks, completion)
+        }))
+        .expect("the concurrent run completes");
+
+        assert_eq!(completion, Ok(()));
+        let received: Vec<u8> = chunks
+            .iter()
+            .flat_map(|chunk| chunk.iter().copied())
+            .collect();
+        assert_eq!(received, "中文\n日本語\n한국어\n".as_bytes());
+    }
+
+    #[test]
+    fn channel_stream_producer_cancelled_read_does_not_complete_future_and_stays_readable() {
+        /// Exercises a cancelled read (`finish = true`) on a live
+        /// `ChannelStreamProducer`, then writes CJK bytes and drains to EOF.
+        struct CancelThenDrainProducer {
+            inner: ChannelStreamProducer,
+            writer: Option<crate::ByteWriter>,
+            completion_rx: oneshot::Receiver<()>,
+            phase: u8,
+        }
+
+        impl<T> StreamProducer<T> for CancelThenDrainProducer {
+            type Item = u8;
+            type Buffer = BytesStreamBuffer;
+
+            fn poll_produce(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                mut store: wasmtime::StoreContextMut<'_, T>,
+                mut destination: Destination<'_, Self::Item, Self::Buffer>,
+                finish: bool,
+            ) -> Poll<Result<StreamResult>> {
+                let this = &mut *self;
+                if this.phase == 0 {
+                    // Empty channel: read parks (`Pending`).
+                    assert!(matches!(
+                        Pin::new(&mut this.inner).poll_produce(
+                            cx,
+                            store.as_context_mut(),
+                            destination.reborrow(),
+                            false,
+                        ),
+                        Poll::Pending
+                    ));
+                    // Reader cancels the pending read (`finish = true`).
+                    assert!(matches!(
+                        Pin::new(&mut this.inner).poll_produce(
+                            cx,
+                            store.as_context_mut(),
+                            destination.reborrow(),
+                            true,
+                        ),
+                        Poll::Ready(Ok(StreamResult::Cancelled))
+                    ));
+                    // Completion future MUST NOT have resolved on a cancelled read.
+                    assert_eq!(
+                        this.completion_rx
+                            .try_recv()
+                            .expect("completion sender stays alive after cancelled read"),
+                        None,
+                        "cancelling a read must not resolve the stream completion future"
+                    );
+                    // Now deliver bytes into the still-open stream.
+                    assert!(matches!(
+                        this.writer
+                            .as_ref()
+                            .expect("writer still open")
+                            .try_write(Bytes::from_static("中文\n日本語\n한국어".as_bytes())),
+                        crate::TryWrite::Written
+                    ));
+                    this.phase = 1;
+                }
+                if this.phase == 1 {
+                    let polled = Pin::new(&mut this.inner).poll_produce(
+                        cx,
+                        store.as_context_mut(),
+                        destination.reborrow(),
+                        finish,
+                    );
+                    assert!(matches!(polled, Poll::Ready(Ok(StreamResult::Completed))));
+                    assert_eq!(
+                        this.completion_rx
+                            .try_recv()
+                            .expect("completion sender stays alive before EOF"),
+                        None,
+                        "completion future must stay pending until EOF"
+                    );
+                    // Close writer so the next poll observes true EOF.
+                    this.writer = None;
+                    this.phase = 2;
+                    return polled;
+                }
+                let polled = Pin::new(&mut this.inner).poll_produce(cx, store, destination, finish);
+                assert!(matches!(polled, Poll::Ready(Ok(StreamResult::Dropped))));
+                assert_eq!(
+                    this.completion_rx
+                        .try_recv()
+                        .expect("completion sent at EOF"),
+                    Some(()),
+                    "completion future resolves at EOF"
+                );
+                polled
+            }
+        }
+
+        struct CollectConsumer {
+            collected: Arc<Mutex<Vec<u8>>>,
+            done: Option<oneshot::Sender<()>>,
+        }
+
+        impl Drop for CollectConsumer {
+            fn drop(&mut self) {
+                if let Some(done) = self.done.take() {
+                    let _ = done.send(());
+                }
+            }
+        }
+
+        impl<T: 'static> StreamConsumer<T> for CollectConsumer {
+            type Item = u8;
+
+            fn poll_consume(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                mut store: wasmtime::StoreContextMut<'_, T>,
+                mut source: Source<'_, u8>,
+                _: bool,
+            ) -> Poll<Result<StreamResult>> {
+                let bytes = read_bounded_chunk(&mut source, &mut store, GUEST_IO_CHUNK_BYTES)?;
+                self.collected.lock().extend_from_slice(&bytes);
+                Poll::Ready(Ok(StreamResult::Completed))
+            }
+        }
+
+        let engine = async_engine();
+        let mut store = wasmtime::Store::new(&engine, ());
+        let (writer, reader) = crate::byte_channel();
+        let (tx, rx) = oneshot::channel();
+        let (done_tx, done_rx) = oneshot::channel();
+        let collected = Arc::new(Mutex::new(Vec::new()));
+        let producer = CancelThenDrainProducer {
+            inner: ChannelStreamProducer::new_with_completion(reader, tx),
+            writer: Some(writer),
+            completion_rx: rx,
+            phase: 0,
+        };
+
+        let sink = collected.clone();
+        block_on(store.run_concurrent(async move |accessor| {
+            accessor.with(|mut access| {
+                let stream = StreamReader::new(&mut access, producer)
+                    .expect("stream over ChannelStreamProducer");
+                stream
+                    .pipe(
+                        &mut access,
+                        CollectConsumer {
+                            collected: sink,
+                            done: Some(done_tx),
+                        },
+                    )
+                    .expect("pipe stream to collector");
+            });
+            done_rx.await.expect("collector reached EOF");
+        }))
+        .expect("concurrent stream run completes");
+
+        assert_eq!(
+            *collected.lock(),
+            "中文\n日本語\n한국어".as_bytes(),
+            "stream continues delivering bytes after a cancelled read"
+        );
+    }
+
+    #[test]
+    fn channel_stream_producer_drop_after_cancelled_read_completes_future() {
+        struct CancelThenDropProducer {
+            inner: Option<ChannelStreamProducer>,
+            completion_rx: oneshot::Receiver<()>,
+            ran: Option<oneshot::Sender<()>>,
+        }
+
+        impl<T> StreamProducer<T> for CancelThenDropProducer {
+            type Item = u8;
+            type Buffer = BytesStreamBuffer;
+
+            fn poll_produce(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                mut store: wasmtime::StoreContextMut<'_, T>,
+                mut destination: Destination<'_, Self::Item, Self::Buffer>,
+                _: bool,
+            ) -> Poll<Result<StreamResult>> {
+                let this = &mut *self;
+                let producer = this.inner.as_mut().expect("producer present");
+                assert!(matches!(
+                    Pin::new(&mut *producer).poll_produce(
+                        cx,
+                        store.as_context_mut(),
+                        destination.reborrow(),
+                        true,
+                    ),
+                    Poll::Ready(Ok(StreamResult::Cancelled))
+                ));
+                assert_eq!(
+                    this.completion_rx
+                        .try_recv()
+                        .expect("sender still alive after cancel"),
+                    None
+                );
+                // Dropping the stream producer resolves the completion future.
+                this.inner = None;
+                assert_eq!(
+                    this.completion_rx
+                        .try_recv()
+                        .expect("completion sent on producer drop"),
+                    Some(())
+                );
+                if let Some(ran) = this.ran.take() {
+                    let _ = ran.send(());
+                }
+                Poll::Ready(Ok(StreamResult::Dropped))
+            }
+        }
+
+        let engine = async_engine();
+        let mut store = wasmtime::Store::new(&engine, ());
+        let (_writer, reader) = crate::byte_channel();
+        let (tx, rx) = oneshot::channel();
+        let (ran_tx, ran_rx) = oneshot::channel();
+        let producer = CancelThenDropProducer {
+            inner: Some(ChannelStreamProducer::new_with_completion(reader, tx)),
+            completion_rx: rx,
+            ran: Some(ran_tx),
+        };
+
+        block_on(store.run_concurrent(async move |accessor| {
+            accessor.with(|mut access| {
+                let stream = StreamReader::new(&mut access, producer)
+                    .expect("stream over ChannelStreamProducer");
+                stream
+                    .pipe(
+                        &mut access,
+                        ChannelStreamConsumer::detached(crate::byte_channel().0),
+                    )
+                    .expect("pipe stream");
+            });
+            ran_rx.await.expect("producer poll_produce executed");
+        }))
+        .expect("concurrent run completes");
+    }
 }
 
 #[cfg(test)]
@@ -863,6 +1263,598 @@ mod direct_output_tests {
         owner.join().expect("port owner completed");
         assert_eq!(reads.skipped.load(Ordering::Relaxed), bytes.len());
         assert_eq!(reads.moved.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[cfg(test)]
+mod file_stdio_tests {
+    use super::*;
+    use crate::ProcessAuthority;
+    use crate::wasmtime_adapter::component_host::service::test_store::{
+        TestStoreData, store_data_routed,
+    };
+    use futures_lite::future::block_on;
+
+    fn async_engine() -> wasmtime::Engine {
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model(true);
+        config.wasm_component_model_async(true);
+        wasmtime::Engine::new(&config).expect("an engine with the component model async enabled")
+    }
+
+    fn long_guest_write() -> Vec<u8> {
+        (0..3 * GUEST_IO_CHUNK_BYTES + 17)
+            .map(|index| (index % 251) as u8)
+            .collect()
+    }
+
+    struct CaptureCliFuture {
+        tx: Option<oneshot::Sender<core::result::Result<(), cli_types::ErrorCode>>>,
+    }
+
+    impl<T: 'static> FutureConsumer<T> for CaptureCliFuture {
+        type Item = core::result::Result<(), cli_types::ErrorCode>;
+
+        fn poll_consume(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            mut store: wasmtime::StoreContextMut<'_, T>,
+            mut source: Source<'_, Self::Item>,
+            _: bool,
+        ) -> Poll<Result<()>> {
+            let mut item = None;
+            source.read(&mut store, &mut item)?;
+            if let Some(value) = item
+                && let Some(tx) = self.tx.take()
+            {
+                let _ = tx.send(value);
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct CollectBytesConsumer {
+        max_bytes: Option<usize>,
+        collected: Vec<u8>,
+        done: Option<oneshot::Sender<Vec<u8>>>,
+    }
+
+    impl Drop for CollectBytesConsumer {
+        fn drop(&mut self) {
+            if let Some(tx) = self.done.take() {
+                let _ = tx.send(core::mem::take(&mut self.collected));
+            }
+        }
+    }
+
+    impl<T: 'static> StreamConsumer<T> for CollectBytesConsumer {
+        type Item = u8;
+
+        fn poll_consume(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            mut store: wasmtime::StoreContextMut<'_, T>,
+            mut source: Source<'_, Self::Item>,
+            _: bool,
+        ) -> Poll<Result<StreamResult>> {
+            let remaining = source.remaining(&mut store)?;
+            let take = match self.max_bytes {
+                Some(limit) => remaining.min(limit.saturating_sub(self.collected.len())),
+                None => remaining,
+            };
+            if take != 0 {
+                let mut chunk = Vec::with_capacity(take);
+                source.read(&mut store, &mut chunk)?;
+                self.collected.extend_from_slice(&chunk);
+            }
+            if let Some(limit) = self.max_bytes
+                && self.collected.len() >= limit
+            {
+                if let Some(tx) = self.done.take() {
+                    let _ = tx.send(core::mem::take(&mut self.collected));
+                }
+                return Poll::Ready(Ok(StreamResult::Dropped));
+            }
+            Poll::Ready(Ok(StreamResult::Completed))
+        }
+    }
+
+    fn open_test_file(
+        store: &TestStoreData,
+        path: &str,
+        initial: Option<&[u8]>,
+        flags: FsDescriptorFlags,
+    ) -> helios_unix::OpenFile<FsDescriptor> {
+        let payer = crate::StoragePayer::for_test();
+        let namespace = store.filesystem().clone();
+        if let Some(bytes) = initial {
+            block_on(super::super::write_program_file(
+                &namespace, path, bytes, 1, &payer,
+            ))
+            .expect("seed test file");
+        }
+        let root = FsDescriptor {
+            path: alloc::string::String::from("/"),
+            kind: FsNodeKind::Directory,
+            flags: FsDescriptorFlags::READ
+                | FsDescriptorFlags::WRITE
+                | FsDescriptorFlags::MUTATE_DIRECTORY,
+            identity: None,
+            mount: None,
+            open: None,
+        };
+        let open_flags = if initial.is_some() {
+            fs_types::OpenFlags::empty()
+        } else {
+            fs_types::OpenFlags::CREATE
+        };
+        let rel = path.strip_prefix('/').unwrap_or(path);
+        let descriptor = block_on(super::super::open_at(
+            &namespace,
+            root.grant().expect("root grant"),
+            fs_types::PathFlags::empty(),
+            rel,
+            open_flags,
+            flags,
+            2,
+            &payer,
+        ))
+        .expect("open test file");
+        helios_unix::OpenFile::new(descriptor)
+    }
+
+    fn read_test_file(store: &TestStoreData, path: &str) -> Vec<u8> {
+        let namespace = store.filesystem().clone();
+        let resolved = namespace.resolve(path).expect("resolve test file");
+        block_on(super::super::read_resolved(&resolved, 0, 1024 * 1024))
+            .expect("read test file")
+            .to_vec()
+    }
+
+    fn file_output_route(
+        open: helios_unix::OpenFile<FsDescriptor>,
+        append: bool,
+    ) -> crate::ComponentOutputRoute {
+        let description = helios_unix::OpenDescription::new();
+        if append {
+            description.set_fdflags(helios_unix::FDFLAG_APPEND);
+        }
+        crate::ComponentOutputRoute::File(crate::ComponentFileOutput::new(open, description))
+    }
+
+    fn cli_write_stream(
+        store: &mut wasmtime::Store<TestStoreData>,
+        stream_kind: OutputStreamKind,
+        payload: Vec<u8>,
+    ) -> core::result::Result<(), cli_types::ErrorCode> {
+        block_on(store.run_concurrent(async move |accessor| {
+            let (tx, rx) = oneshot::channel();
+            let data = accessor
+                .with(|mut access| StreamReader::new(&mut access, payload))
+                .expect("create payload stream");
+            let future = accessor
+                .with(|access| match stream_kind {
+                    OutputStreamKind::Stdout => {
+                        <HasSelf<TestStoreData> as wasi::cli::stdout::HostWithStore<
+                            TestStoreData,
+                        >>::write_via_stream(access, data)
+                    }
+                    OutputStreamKind::Stderr => {
+                        <HasSelf<TestStoreData> as wasi::cli::stderr::HostWithStore<
+                            TestStoreData,
+                        >>::write_via_stream(access, data)
+                    }
+                })
+                .expect("start cli write-via-stream");
+            accessor
+                .with(|mut access| future.pipe(&mut access, CaptureCliFuture { tx: Some(tx) }))
+                .expect("pipe cli write future");
+            rx.await.expect("cli write future resolved")
+        }))
+        .expect("concurrent cli write")
+    }
+
+    #[test]
+    fn component_stdin_from_file_reads_respects_and_advances_shared_offset() {
+        let engine = async_engine();
+        let seed = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::Serial,
+            |_| {},
+        );
+        let payload = "prefix:中文-日本語-한국어:tail".as_bytes();
+        let open = open_test_file(&seed, "/in.txt", Some(payload), FsDescriptorFlags::READ);
+        let prefix_len = b"prefix:".len() as u64;
+        block_on(open.lock_position()).set(prefix_len);
+        let namespace = seed.filesystem().clone();
+
+        let mut data = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::RoutedChild {
+                stdin: crate::ComponentInputRoute::File(open.clone()),
+                stdout: crate::ComponentOutputRoute::Discard,
+                stderr: crate::ComponentOutputRoute::Discard,
+            },
+            |_| {},
+        );
+        *data.filesystem_mut() = namespace;
+
+        let mut store = wasmtime::Store::new(&engine, data);
+
+        // Partial read of 6 bytes (one bounded chunk) leaves the shared offset
+        // at `prefix_len + 6`.
+        let held = super::super::read_stream_target(
+            store.data().filesystem(),
+            open.node().grant().expect("readable file"),
+        )
+        .expect("resolve read target");
+        let (partial, partial_status) = block_on(store.run_concurrent(async |accessor| {
+            let (bytes_tx, bytes_rx) = oneshot::channel();
+            let (status_tx, status_rx) = oneshot::channel();
+            accessor
+                .with(|mut access| -> Result<()> {
+                    let stream = StreamReader::new(
+                        &mut access,
+                        super::super::file_stdio_read_producer(open.clone(), held, 6, status_tx),
+                    )?;
+                    stream.pipe(
+                        &mut access,
+                        CollectBytesConsumer {
+                            max_bytes: Some(6),
+                            collected: Vec::new(),
+                            done: Some(bytes_tx),
+                        },
+                    )
+                })
+                .expect("start partial file stdin read");
+            let bytes = bytes_rx.await.expect("partial bytes");
+            let status = status_rx.await.expect("partial status");
+            (bytes, status)
+        }))
+        .expect("partial concurrent run");
+        partial_status.expect("partial read succeeds");
+        assert_eq!(
+            partial,
+            &payload[prefix_len as usize..prefix_len as usize + 6]
+        );
+        assert_eq!(block_on(open.lock_position()).get(), prefix_len + 6);
+
+        // Reading the rest through `wasi:cli/stdin.read-via-stream` resumes at
+        // the updated shared offset and advances it to EOF.
+        let (rest, outcome) = block_on(store.run_concurrent(async |accessor| {
+            let (bytes_tx, bytes_rx) = oneshot::channel();
+            let (status_tx, status_rx) = oneshot::channel();
+            let (stream, future) = accessor
+                .with(|access| {
+                    <HasSelf<TestStoreData> as wasi::cli::stdin::HostWithStore<
+                        TestStoreData,
+                    >>::read_via_stream(access)
+                })
+                .expect("start cli stdin read-via-stream");
+            accessor
+                .with(|mut access| -> Result<()> {
+                    stream.pipe(
+                        &mut access,
+                        CollectBytesConsumer {
+                            max_bytes: None,
+                            collected: Vec::new(),
+                            done: Some(bytes_tx),
+                        },
+                    )?;
+                    future.pipe(
+                        &mut access,
+                        CaptureCliFuture {
+                            tx: Some(status_tx),
+                        },
+                    )
+                })
+                .expect("pipe cli stdin stream and future");
+            let bytes = bytes_rx.await.expect("stdin bytes");
+            let status = status_rx.await.expect("stdin status");
+            (bytes, status)
+        }))
+        .expect("stdin concurrent run");
+        outcome.expect("stdin stream succeeds");
+        assert_eq!(rest, &payload[prefix_len as usize + 6..]);
+        assert_eq!(block_on(open.lock_position()).get(), payload.len() as u64);
+    }
+
+    #[test]
+    fn component_stdin_from_write_only_file_fails_without_reading_or_advancing_offset() {
+        let engine = async_engine();
+        let mut data = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::Serial,
+            |_| {},
+        );
+        let open = open_test_file(&data, "/wo.txt", Some(b"secret"), FsDescriptorFlags::WRITE);
+        block_on(open.lock_position()).set(2);
+        let namespace = data.filesystem().clone();
+        data = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::RoutedChild {
+                stdin: crate::ComponentInputRoute::File(open.clone()),
+                stdout: crate::ComponentOutputRoute::Discard,
+                stderr: crate::ComponentOutputRoute::Discard,
+            },
+            |_| {},
+        );
+        *data.filesystem_mut() = namespace;
+
+        let mut store = wasmtime::Store::new(&engine, data);
+        let (bytes, outcome) = block_on(store.run_concurrent(async |accessor| {
+            let (bytes_tx, bytes_rx) = oneshot::channel();
+            let (status_tx, status_rx) = oneshot::channel();
+            let (stream, future) = accessor
+                .with(|access| {
+                    <HasSelf<TestStoreData> as wasi::cli::stdin::HostWithStore<
+                        TestStoreData,
+                    >>::read_via_stream(access)
+                })
+                .expect("start cli stdin read-via-stream");
+            accessor
+                .with(|mut access| -> Result<()> {
+                    stream.pipe(
+                        &mut access,
+                        CollectBytesConsumer {
+                            max_bytes: None,
+                            collected: Vec::new(),
+                            done: Some(bytes_tx),
+                        },
+                    )?;
+                    future.pipe(
+                        &mut access,
+                        CaptureCliFuture {
+                            tx: Some(status_tx),
+                        },
+                    )
+                })
+                .expect("pipe cli stdin stream and future");
+            let bytes = bytes_rx.await.expect("stdin bytes");
+            let status = status_rx.await.expect("stdin status");
+            (bytes, status)
+        }))
+        .expect("concurrent run");
+        assert!(bytes.is_empty());
+        assert_eq!(outcome, Err(cli_types::ErrorCode::Io));
+        assert_eq!(block_on(open.lock_position()).get(), 2);
+    }
+
+    #[test]
+    fn component_stdout_to_file_writes_respects_and_advances_shared_offset() {
+        let engine = async_engine();
+        let seed = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::Serial,
+            |_| {},
+        );
+        let open = open_test_file(
+            &seed,
+            "/out.txt",
+            Some(b"0123456789"),
+            FsDescriptorFlags::WRITE,
+        );
+        block_on(open.lock_position()).set(4);
+        let namespace = seed.filesystem().clone();
+        let mut data = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::RoutedChild {
+                stdin: crate::ComponentInputRoute::Closed,
+                stdout: file_output_route(open.clone(), false),
+                stderr: crate::ComponentOutputRoute::Discard,
+            },
+            |_| {},
+        );
+        *data.filesystem_mut() = namespace;
+
+        let mut store = wasmtime::Store::new(&engine, data);
+        cli_write_stream(&mut store, OutputStreamKind::Stdout, b"AB".to_vec())
+            .expect("first stdout write succeeds");
+        assert_eq!(block_on(open.lock_position()).get(), 6);
+        cli_write_stream(&mut store, OutputStreamKind::Stdout, b"CD".to_vec())
+            .expect("second stdout write succeeds");
+        assert_eq!(block_on(open.lock_position()).get(), 8);
+        assert_eq!(read_test_file(store.data(), "/out.txt"), b"0123ABCD89");
+    }
+
+    #[test]
+    fn component_stdout_to_file_multi_chunk_write_lands_all_bytes_in_order() {
+        let engine = async_engine();
+        let seed = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::Serial,
+            |_| {},
+        );
+        let open = open_test_file(&seed, "/big.txt", None, FsDescriptorFlags::WRITE);
+        let namespace = seed.filesystem().clone();
+        let mut data = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::RoutedChild {
+                stdin: crate::ComponentInputRoute::Closed,
+                stdout: file_output_route(open.clone(), false),
+                stderr: crate::ComponentOutputRoute::Discard,
+            },
+            |_| {},
+        );
+        *data.filesystem_mut() = namespace;
+
+        let payload = long_guest_write();
+        let mut store = wasmtime::Store::new(&engine, data);
+        cli_write_stream(&mut store, OutputStreamKind::Stdout, payload.clone())
+            .expect("multi-chunk stdout write succeeds");
+        assert_eq!(block_on(open.lock_position()).get(), payload.len() as u64);
+        assert_eq!(read_test_file(store.data(), "/big.txt"), payload);
+    }
+
+    #[test]
+    fn component_stdout_append_to_file_appends_at_eof_and_updates_shared_offset() {
+        let engine = async_engine();
+        let seed = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::Serial,
+            |_| {},
+        );
+        let open = open_test_file(
+            &seed,
+            "/append.txt",
+            Some(b"first\n"),
+            FsDescriptorFlags::WRITE,
+        );
+        assert_eq!(block_on(open.lock_position()).get(), 0);
+        let namespace = seed.filesystem().clone();
+        let mut data = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::RoutedChild {
+                stdin: crate::ComponentInputRoute::Closed,
+                stdout: file_output_route(open.clone(), true),
+                stderr: crate::ComponentOutputRoute::Discard,
+            },
+            |_| {},
+        );
+        *data.filesystem_mut() = namespace;
+
+        let mut store = wasmtime::Store::new(&engine, data);
+        cli_write_stream(&mut store, OutputStreamKind::Stdout, b"second\n".to_vec())
+            .expect("first append write succeeds");
+        assert_eq!(
+            read_test_file(store.data(), "/append.txt"),
+            b"first\nsecond\n"
+        );
+        assert_eq!(block_on(open.lock_position()).get(), 13);
+
+        // Another writer appends concurrently while this descriptor's stored
+        // offset is still 13; `O_APPEND` must land after the external write.
+        {
+            let resolved = store
+                .data()
+                .filesystem()
+                .resolve("/append.txt")
+                .expect("resolve append file");
+            let payer = crate::StoragePayer::for_test();
+            block_on(super::super::write_resolved(
+                &resolved,
+                helios_hal::fs::WritePosition::End,
+                b"external\n",
+                3,
+                &payer,
+            ))
+            .expect("external append");
+        }
+
+        let cjk = "中文-日本語-한국어\n".as_bytes();
+        cli_write_stream(&mut store, OutputStreamKind::Stdout, cjk.to_vec())
+            .expect("second append write succeeds");
+        let mut expected = b"first\nsecond\nexternal\n".to_vec();
+        expected.extend_from_slice(cjk);
+        assert_eq!(read_test_file(store.data(), "/append.txt"), expected);
+        assert_eq!(block_on(open.lock_position()).get(), expected.len() as u64);
+    }
+
+    #[test]
+    fn component_stderr_to_file_and_merged_stdout_stderr_share_offset() {
+        let engine = async_engine();
+        let seed = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::Serial,
+            |_| {},
+        );
+        let err_open = open_test_file(&seed, "/err.txt", None, FsDescriptorFlags::WRITE);
+        let merged_open = open_test_file(&seed, "/merged.txt", None, FsDescriptorFlags::WRITE);
+        let namespace = seed.filesystem().clone();
+
+        // Separate `2> /err.txt`.
+        let mut err_data = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::RoutedChild {
+                stdin: crate::ComponentInputRoute::Closed,
+                stdout: crate::ComponentOutputRoute::Discard,
+                stderr: file_output_route(err_open.clone(), false),
+            },
+            |_| {},
+        );
+        *err_data.filesystem_mut() = namespace.clone();
+        let mut err_store = wasmtime::Store::new(&engine, err_data);
+        cli_write_stream(
+            &mut err_store,
+            OutputStreamKind::Stderr,
+            b"err-line\n".to_vec(),
+        )
+        .expect("stderr file write succeeds");
+        assert_eq!(read_test_file(err_store.data(), "/err.txt"), b"err-line\n");
+        assert_eq!(block_on(err_open.lock_position()).get(), 9);
+
+        // Merged `> /merged.txt 2>&1`: stdout and stderr share one open file description.
+        let shared_route = file_output_route(merged_open.clone(), false);
+        let mut merged_data = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::RoutedChild {
+                stdin: crate::ComponentInputRoute::Closed,
+                stdout: shared_route.clone(),
+                stderr: shared_route,
+            },
+            |_| {},
+        );
+        *merged_data.filesystem_mut() = namespace;
+        let mut merged_store = wasmtime::Store::new(&engine, merged_data);
+        cli_write_stream(
+            &mut merged_store,
+            OutputStreamKind::Stdout,
+            b"out1\n".to_vec(),
+        )
+        .expect("stdout write 1");
+        cli_write_stream(
+            &mut merged_store,
+            OutputStreamKind::Stderr,
+            b"err1\n".to_vec(),
+        )
+        .expect("stderr write");
+        cli_write_stream(
+            &mut merged_store,
+            OutputStreamKind::Stdout,
+            b"out2\n".to_vec(),
+        )
+        .expect("stdout write 2");
+        assert_eq!(
+            read_test_file(merged_store.data(), "/merged.txt"),
+            b"out1\nerr1\nout2\n"
+        );
+        assert_eq!(block_on(merged_open.lock_position()).get(), 15);
+    }
+
+    #[test]
+    fn component_output_to_read_only_file_fails_without_writing_or_advancing_offset() {
+        let engine = async_engine();
+        let seed = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::Serial,
+            |_| {},
+        );
+        let open = open_test_file(&seed, "/ro.txt", Some(b"keep"), FsDescriptorFlags::READ);
+        block_on(open.lock_position()).set(1);
+        let namespace = seed.filesystem().clone();
+        let route = file_output_route(open.clone(), false);
+        let mut data = store_data_routed(
+            ProcessAuthority::empty(),
+            crate::ComponentOutputMode::RoutedChild {
+                stdin: crate::ComponentInputRoute::Closed,
+                stdout: route.clone(),
+                stderr: route,
+            },
+            |_| {},
+        );
+        *data.filesystem_mut() = namespace;
+
+        let mut store = wasmtime::Store::new(&engine, data);
+        assert_eq!(
+            cli_write_stream(&mut store, OutputStreamKind::Stdout, b"overwrite".to_vec()),
+            Err(cli_types::ErrorCode::Io)
+        );
+        assert_eq!(
+            cli_write_stream(&mut store, OutputStreamKind::Stderr, b"overwrite".to_vec()),
+            Err(cli_types::ErrorCode::Io)
+        );
+        assert_eq!(read_test_file(store.data(), "/ro.txt"), b"keep");
+        assert_eq!(block_on(open.lock_position()).get(), 1);
     }
 }
 

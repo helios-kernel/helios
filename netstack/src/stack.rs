@@ -64,8 +64,20 @@ pub const MAX_PATH_MTU_ENTRIES: usize = 128;
 pub const MAX_IPV4_REASSEMBLY_ENTRIES: usize = 32;
 pub const MAX_IPV4_REASSEMBLY_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_IPV4_REASSEMBLY_FRAGMENTS: usize = 8192;
+/// Minimum IPv4 link MTU (RFC 791 section 3.2): used for interface MTU
+/// validation, not as the floor for path MTU reductions.
 const IPV4_MINIMUM_LINK_MTU: usize = 68;
+/// Practical floor an IPv4 path MTU reduction may reach: 512 bytes of
+/// payload plus 20-byte IPv4 and 20-byte TCP headers, matching Linux's
+/// default `net.ipv4.route.min_pmtu`, rather than RFC 791 section 3.2's
+/// 68-byte link minimum.
+const IPV4_MINIMUM_PATH_MTU: usize = 552;
+/// Minimum IPv6 link MTU (RFC 8200 section 5, RFC 8201 section 4).
 const IPV6_MINIMUM_LINK_MTU: usize = 1280;
+/// How long a learned path MTU reduction stands before expiring back to
+/// the interface MTU so the path can be re-probed. RFC 1191 section 6.3
+/// and RFC 8201 section 5.3 set a 5-minute floor and recommend 10 minutes.
+const PATH_MTU_AGE_NANOS: u64 = 10 * 60 * 1_000_000_000;
 const MINIMUM_INTERFACE_FRAME_MTU: usize = 14 + IPV4_MINIMUM_LINK_MTU;
 const IPV4_MAX_HEADER_LEN: usize = 60;
 const IPV4_FRAGMENT_BLOCK_SIZE: usize = 8;
@@ -1709,12 +1721,18 @@ impl PathMtuKey {
         hash as usize
     }
 
-    const fn minimum_link_mtu(self) -> usize {
+    const fn minimum_path_mtu(self) -> usize {
         match (self.source, self.destination) {
-            (IpAddress::Ipv4(_), IpAddress::Ipv4(_)) => IPV4_MINIMUM_LINK_MTU,
+            (IpAddress::Ipv4(_), IpAddress::Ipv4(_)) => IPV4_MINIMUM_PATH_MTU,
             (IpAddress::Ipv6(_), IpAddress::Ipv6(_)) => IPV6_MINIMUM_LINK_MTU,
             _ => panic!("PMTU key address families must match"),
         }
+    }
+}
+
+impl PathMtuEntry {
+    fn expired(&self, now: StackInstant) -> bool {
+        now.nanos().saturating_sub(self.updated_at.nanos()) >= PATH_MTU_AGE_NANOS
     }
 }
 
@@ -1725,20 +1743,42 @@ impl PathMtuTable {
         }
     }
 
-    fn get(&self, key: PathMtuKey) -> Option<usize> {
+    fn get(&self, key: PathMtuKey, now: StackInstant) -> Option<usize> {
         self.entries
             .iter()
-            .find(|entry| entry.key == key)
+            .find(|entry| entry.key == key && !entry.expired(now))
             .map(|entry| entry.mtu)
     }
 
-    fn update_if_less(&mut self, key: PathMtuKey, new_mtu: usize, now: StackInstant) -> bool {
-        if new_mtu < key.minimum_link_mtu() {
+    fn expire(&mut self, now: StackInstant) {
+        let mut index = 0;
+        while index < self.entries.len() {
+            if self.entries[index].expired(now) {
+                self.entries.swap_remove(index);
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    fn update_if_less(
+        &mut self,
+        key: PathMtuKey,
+        new_mtu: usize,
+        interface_ip_mtu: usize,
+        now: StackInstant,
+    ) -> bool {
+        if new_mtu == 0 {
+            return false;
+        }
+        self.expire(now);
+        let clamped_mtu = new_mtu.max(key.minimum_path_mtu());
+        if clamped_mtu >= interface_ip_mtu {
             return false;
         }
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.key == key) {
-            if new_mtu < entry.mtu {
-                entry.mtu = new_mtu;
+            if clamped_mtu < entry.mtu {
+                entry.mtu = clamped_mtu;
                 entry.updated_at = now;
                 return true;
             }
@@ -1760,7 +1800,7 @@ impl PathMtuTable {
                 .expect("full PMTU table must contain at least one entry");
             self.entries[index] = PathMtuEntry {
                 key,
-                mtu: new_mtu,
+                mtu: clamped_mtu,
                 updated_at: now,
             };
             return true;
@@ -1768,18 +1808,24 @@ impl PathMtuTable {
         self.entries
             .try_push(PathMtuEntry {
                 key,
-                mtu: new_mtu,
+                mtu: clamped_mtu,
                 updated_at: now,
             })
             .unwrap_or_else(|_| panic!("PMTU table reported capacity but push failed"));
         true
     }
 
-    fn update_next_lower(&mut self, key: PathMtuKey, from: usize, now: StackInstant) -> bool {
+    fn update_next_lower(
+        &mut self,
+        key: PathMtuKey,
+        from: usize,
+        interface_ip_mtu: usize,
+        now: StackInstant,
+    ) -> bool {
         let Some(next) = next_lower_pmtu_plateau(from) else {
             return false;
         };
-        self.update_if_less(key, next, now)
+        self.update_if_less(key, next, interface_ip_mtu, now)
     }
 }
 
@@ -4413,6 +4459,7 @@ where
     /// still run. Nothing is marked sent before it has an outbound slot.
     pub fn drive_tcp(&mut self, now: StackInstant) -> Result<(), StackError> {
         self.ipv4_reassembly.expire(now);
+        self.path_mtu.expire(now);
         // Nothing below inserts into or removes from the active set
         // before the sweep, so a position names one socket for the whole
         // walk.
@@ -4463,7 +4510,7 @@ where
             socket
                 .local_endpoint()
                 .zip(socket.remote_endpoint())
-                .map(|(local, remote)| self.tcp_segment_budget_for(local, remote))
+                .map(|(local, remote)| self.tcp_segment_budget_for(local, remote, now))
         };
         let socket = self.active_tcp_socket_mut(index);
         let previous_state = socket.state();
@@ -5026,6 +5073,7 @@ where
             },
             datagram,
             identification,
+            now,
         )
     }
 
@@ -5090,6 +5138,7 @@ where
             path,
             EthernetFrame::HEADER_LEN + Ipv4Packet::MIN_HEADER_LEN,
             icmp_len,
+            now,
         )?;
         let local_mac = self.config.mac;
         let sent = self.queue_outbound_frame(|frame| {
@@ -5158,6 +5207,7 @@ where
             path,
             EthernetFrame::HEADER_LEN + Ipv6Packet::HEADER_LEN,
             icmp_len,
+            now,
         )?;
         let local_mac = self.config.mac;
         let sent = self.queue_outbound_frame(|frame| {
@@ -5324,6 +5374,7 @@ where
                 destination,
             },
             datagram,
+            now,
         )
     }
 
@@ -5332,6 +5383,7 @@ where
         path: FramePath<Ipv4Address>,
         datagram: UdpEgress<'_>,
         identification: u16,
+        now: StackInstant,
     ) -> Result<usize, StackError> {
         let payload = datagram.payload;
         let udp_len = UdpPacket::HEADER_LEN
@@ -5344,6 +5396,7 @@ where
             ),
             EthernetFrame::HEADER_LEN + Ipv4Packet::MIN_HEADER_LEN,
             udp_len,
+            now,
         )?;
         let checksum = self.transport_checksum();
         self.queue_outbound_frame(|frame| {
@@ -5391,6 +5444,7 @@ where
         &mut self,
         path: FramePath<Ipv6Address>,
         datagram: UdpEgress<'_>,
+        now: StackInstant,
     ) -> Result<usize, StackError> {
         let payload = datagram.payload;
         let udp_len = UdpPacket::HEADER_LEN
@@ -5403,6 +5457,7 @@ where
             ),
             EthernetFrame::HEADER_LEN + Ipv6Packet::HEADER_LEN,
             udp_len,
+            now,
         )?;
         let checksum = self.transport_checksum();
         self.queue_outbound_frame(|frame| {
@@ -5489,8 +5544,13 @@ where
     /// Segmentation rides on transmit checksum offload: the device
     /// finishes each segment's TCP checksum, so a frame it has to split
     /// must also be one it has to checksum (virtio 1.2 §5.1.6.2).
-    fn tcp_segment_budget_for(&self, local: TcpEndpoint, remote: TcpEndpoint) -> TcpSegmentBudget {
-        let wire_segment = self.tcp_segment_mtu_for(local, remote);
+    fn tcp_segment_budget_for(
+        &self,
+        local: TcpEndpoint,
+        remote: TcpEndpoint,
+        now: StackInstant,
+    ) -> TcpSegmentBudget {
+        let wire_segment = self.tcp_segment_mtu_for(local, remote, now);
         let (segments, packet_header_len) = match local.address {
             IpAddress::Ipv4(_) => (
                 self.config.segmentation.tx_tcp_ipv4,
@@ -5582,7 +5642,7 @@ where
         identification: u16,
         now: StackInstant,
     ) -> Result<bool, StackError> {
-        self.ensure_tcp_segment_fits(local, remote, &segment)?;
+        self.ensure_tcp_segment_fits(local, remote, &segment, now)?;
         let TcpLink::Resolved(destination_mac) =
             self.resolve_tcp_link_address(local, remote, now)?
         else {
@@ -5600,6 +5660,7 @@ where
         local: TcpEndpoint,
         remote: TcpEndpoint,
         segment: &TcpEgress<'_>,
+        now: StackInstant,
     ) -> Result<(), StackError> {
         let tcp_len = segment
             .options
@@ -5615,6 +5676,7 @@ where
             PathMtuKey::new(local.address, remote.address),
             header_len,
             tcp_len,
+            now,
         )
     }
 
@@ -6257,13 +6319,14 @@ where
         path: PathMtuKey,
         header_len: usize,
         payload_len: usize,
+        now: StackInstant,
     ) -> bool {
         header_len
             .checked_add(payload_len)
             .is_some_and(|frame_len| {
                 frame_len
                     <= self
-                        .effective_path_frame_mtu(path)
+                        .effective_path_frame_mtu(path, now)
                         .min(crate::ETHERNET_FRAME_BYTES)
             })
     }
@@ -7031,6 +7094,7 @@ where
             path,
             EthernetFrame::HEADER_LEN + Ipv6Packet::HEADER_LEN,
             icmp_len,
+            now,
         ) {
             tracing::debug!(
                 icmp_len,
@@ -7077,6 +7141,7 @@ where
             path,
             EthernetFrame::HEADER_LEN + Ipv4Packet::MIN_HEADER_LEN,
             icmp_len,
+            now,
         ) {
             tracing::debug!(
                 icmp_len,
@@ -7161,14 +7226,16 @@ where
         let Some(flow) = self.quoted_flow(quoted.protocol, key, quoted.payload) else {
             return;
         };
+        let interface_ip_mtu = self.interface_ip_mtu();
         let decreased = if next_hop_mtu == 0 {
-            self.path_mtu.update_next_lower(key, quoted.total_len, now)
+            self.path_mtu
+                .update_next_lower(key, quoted.total_len, interface_ip_mtu, now)
         } else {
             self.path_mtu
-                .update_if_less(key, usize::from(next_hop_mtu), now)
+                .update_if_less(key, usize::from(next_hop_mtu), interface_ip_mtu, now)
         };
         if decreased {
-            self.mark_tcp_path_mtu_reduced(flow);
+            self.mark_tcp_path_mtu_reduced(key, flow, now);
         }
     }
 
@@ -7190,8 +7257,12 @@ where
         let Some(flow) = self.quoted_flow(quoted.next_header, key, quoted.payload) else {
             return;
         };
-        if self.path_mtu.update_if_less(key, mtu, now) {
-            self.mark_tcp_path_mtu_reduced(flow);
+        let interface_ip_mtu = self.interface_ip_mtu();
+        if self
+            .path_mtu
+            .update_if_less(key, mtu, interface_ip_mtu, now)
+        {
+            self.mark_tcp_path_mtu_reduced(key, flow, now);
         }
     }
 
@@ -7250,15 +7321,39 @@ where
         }
     }
 
-    fn mark_tcp_path_mtu_reduced(&mut self, flow: QuotedFlow) {
-        let Some((index, sequence)) = flow.tcp_segment else {
-            return;
-        };
-        self.tcp
-            .get_mut(index)
-            .unwrap_or_else(|| panic!("TCP PMTU endpoint index referenced a missing socket"))
-            .mark_path_mtu_reduced(sequence);
-        self.schedule_tcp_timer(index);
+    fn mark_tcp_path_mtu_reduced(&mut self, key: PathMtuKey, flow: QuotedFlow, now: StackInstant) {
+        let tcp_segment_mtu = self.tcp_segment_mtu_for_path(key, now);
+        if let Some((quoted_index, sequence)) = flow.tcp_segment {
+            self.tcp
+                .get_mut(quoted_index)
+                .unwrap_or_else(|| panic!("TCP PMTU endpoint index referenced a missing socket"))
+                .mark_path_mtu_reduced(sequence, tcp_segment_mtu);
+            self.schedule_tcp_timer(quoted_index);
+        }
+        let quoted_index = flow.tcp_segment.map(|(index, _)| index);
+        for slot in 0..self.tcp.active_len() {
+            let index = self.tcp.active_index(slot);
+            if Some(index) == quoted_index {
+                continue;
+            }
+            let matches_path = self.tcp.get(index).is_some_and(|socket| {
+                socket
+                    .local_endpoint()
+                    .zip(socket.remote_endpoint())
+                    .is_some_and(|(local, remote)| {
+                        PathMtuKey::new(local.address, remote.address) == key
+                    })
+            });
+            if matches_path {
+                self.tcp
+                    .get_mut(index)
+                    .unwrap_or_else(|| {
+                        panic!("TCP active socket index referenced a missing socket")
+                    })
+                    .resegment_for_path_mtu(tcp_segment_mtu);
+                self.schedule_tcp_timer(index);
+            }
+        }
     }
 
     fn record_udp_remote_unreachable(&mut self, error: IcmpTransportError) {
@@ -8059,17 +8154,21 @@ where
         self.remove_tcp_accepts_for(socket);
     }
 
-    fn effective_path_frame_mtu(&self, key: PathMtuKey) -> usize {
+    fn interface_ip_mtu(&self) -> usize {
+        self.config.mtu.saturating_sub(EthernetFrame::HEADER_LEN)
+    }
+
+    fn effective_path_frame_mtu(&self, key: PathMtuKey, now: StackInstant) -> usize {
         let path_frame_mtu = self
             .path_mtu
-            .get(key)
+            .get(key, now)
             .and_then(|mtu| mtu.checked_add(EthernetFrame::HEADER_LEN))
             .unwrap_or(self.config.mtu);
         self.config.mtu.min(path_frame_mtu)
     }
 
-    fn tcp_segment_mtu_for(&self, local: TcpEndpoint, remote: TcpEndpoint) -> usize {
-        let packet_header_len = match (local.address, remote.address) {
+    fn tcp_segment_mtu_for_path(&self, key: PathMtuKey, now: StackInstant) -> usize {
+        let packet_header_len = match (key.source, key.destination) {
             (IpAddress::Ipv4(_), IpAddress::Ipv4(_)) => {
                 EthernetFrame::HEADER_LEN + Ipv4Packet::MIN_HEADER_LEN
             }
@@ -8078,9 +8177,18 @@ where
             }
             _ => panic!("TCP PMTU endpoints must have matching address families"),
         };
-        self.effective_path_frame_mtu(PathMtuKey::new(local.address, remote.address))
+        self.effective_path_frame_mtu(key, now)
             .checked_sub(packet_header_len)
             .unwrap_or_else(|| panic!("path MTU cannot hold IP and Ethernet headers"))
+    }
+
+    fn tcp_segment_mtu_for(
+        &self,
+        local: TcpEndpoint,
+        remote: TcpEndpoint,
+        now: StackInstant,
+    ) -> usize {
+        self.tcp_segment_mtu_for_path(PathMtuKey::new(local.address, remote.address), now)
     }
 
     fn ensure_path_packet_fits(
@@ -8088,11 +8196,12 @@ where
         key: PathMtuKey,
         header_len: usize,
         payload_len: usize,
+        now: StackInstant,
     ) -> Result<(), StackError> {
         let frame_len = header_len
             .checked_add(payload_len)
             .ok_or(StackError::PacketTooLarge)?;
-        if frame_len > self.effective_path_frame_mtu(key) {
+        if frame_len > self.effective_path_frame_mtu(key, now) {
             return Err(StackError::PacketTooLarge);
         }
         Ok(())
@@ -8654,9 +8763,8 @@ fn next_lower_pmtu_plateau(from: usize) -> Option<usize> {
         1_492,
         1_280,
         1_006,
-        508,
-        296,
-        IPV4_MINIMUM_LINK_MTU,
+        576,
+        IPV4_MINIMUM_PATH_MTU,
     ]
     .into_iter()
     .find(|plateau| *plateau < from)
@@ -10672,7 +10780,7 @@ mod tests {
                 .expect("ICMPv4 fragmentation-needed should be handled");
         }
 
-        assert_eq!(stack.path_mtu.get(key), None);
+        assert_eq!(stack.path_mtu.get(key, StackInstant::from_nanos(1)), None);
     }
 
     #[test]
@@ -10722,10 +10830,10 @@ mod tests {
             .expect("ICMPv4 fragmentation-needed should be handled");
 
         assert_eq!(
-            stack.path_mtu.get(PathMtuKey::new(
-                IpAddress::Ipv4(local),
-                IpAddress::Ipv4(peer)
-            )),
+            stack.path_mtu.get(
+                PathMtuKey::new(IpAddress::Ipv4(local), IpAddress::Ipv4(peer)),
+                StackInstant::from_nanos(1),
+            ),
             None
         );
     }
@@ -10752,10 +10860,10 @@ mod tests {
             .expect("ICMPv6 Packet Too Big should be handled");
 
         assert_eq!(
-            stack.path_mtu.get(PathMtuKey::new(
-                IpAddress::Ipv6(local),
-                IpAddress::Ipv6(peer)
-            )),
+            stack.path_mtu.get(
+                PathMtuKey::new(IpAddress::Ipv6(local), IpAddress::Ipv6(peer)),
+                StackInstant::from_nanos(1),
+            ),
             None
         );
     }
@@ -10814,7 +10922,7 @@ mod tests {
         stack
             .receive_frame(&icmp[..icmp_len], StackInstant::from_nanos(2))
             .expect("ICMPv4 fragmentation-needed should be handled");
-        assert_eq!(stack.path_mtu.get(key), None);
+        assert_eq!(stack.path_mtu.get(key, StackInstant::from_nanos(2)), None);
 
         let (icmp, icmp_len) = ipv4_icmp_unreachable_for_udp_frame(
             router,
@@ -10825,7 +10933,10 @@ mod tests {
         stack
             .receive_frame(&icmp[..icmp_len], StackInstant::from_nanos(3))
             .expect("ICMPv4 fragmentation-needed should be handled");
-        assert_eq!(stack.path_mtu.get(key), Some(576));
+        assert_eq!(
+            stack.path_mtu.get(key, StackInstant::from_nanos(3)),
+            Some(576)
+        );
     }
 
     #[test]
@@ -10874,14 +10985,17 @@ mod tests {
         stack
             .receive_frame(&icmp[..icmp_len], StackInstant::from_nanos(2))
             .expect("ICMPv6 Packet Too Big should be handled");
-        assert_eq!(stack.path_mtu.get(key), None);
+        assert_eq!(stack.path_mtu.get(key, StackInstant::from_nanos(2)), None);
 
         let (icmp, icmp_len) =
             ipv6_icmp_packet_too_big_for_frame(router, local, request.as_slice(), 1280);
         stack
             .receive_frame(&icmp[..icmp_len], StackInstant::from_nanos(3))
             .expect("ICMPv6 Packet Too Big should be handled");
-        assert_eq!(stack.path_mtu.get(key), Some(1280));
+        assert_eq!(
+            stack.path_mtu.get(key, StackInstant::from_nanos(3)),
+            Some(1280)
+        );
     }
 
     /// A stack with one resolved peer, for the echo exchange tests, in
@@ -16877,6 +16991,380 @@ mod tests {
                 - TcpPacket::MIN_HEADER_LEN
                 - retransmit.options.raw().len()
         );
+    }
+
+    #[test]
+    fn ipv4_path_mtu_ages_and_recovers_after_aging_interval() {
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let peer = Ipv4Address::new([192, 0, 2, 20]);
+        let router = Ipv4Address::new([192, 0, 2, 1]);
+        let key = PathMtuKey::new(IpAddress::Ipv4(local), IpAddress::Ipv4(peer));
+        let mut stack = Stack::new(StackConfig::new(
+            LOCAL_MAC,
+            crate::ETHERNET_FRAME_BYTES,
+            TEST_SECRET,
+        ));
+        stack
+            .add_ipv4_address(Ipv4Cidr::new(local, 24))
+            .expect("test address should be accepted");
+        stack.learn_neighbor(NeighborEntry {
+            ip: IpAddress::Ipv4(peer),
+            mac: PEER_MAC,
+            state: NeighborState::Reachable,
+            updated_at: StackInstant::from_nanos(0),
+        });
+        let socket = stack
+            .open_udp(UdpSocketBinding::wildcard(4040))
+            .expect("UDP socket should bind");
+        let payload = [0x5au8; 1000];
+        assert_eq!(
+            stack.send_udp(
+                socket,
+                IpAddress::Ipv4(peer),
+                53,
+                &payload,
+                1,
+                StackInstant::from_nanos(1),
+            ),
+            Ok(payload.len())
+        );
+        let quoted = stack
+            .take_outbound()
+            .expect("initial UDP datagram should be queued");
+        let (icmp, icmp_len) = ipv4_icmp_unreachable_for_udp_frame(
+            router,
+            local,
+            quoted.as_slice(),
+            Icmpv4DestinationUnreachableCode::FragmentationNeeded { next_hop_mtu: 576 },
+        );
+        let reduced_at = 3u64;
+        stack
+            .receive_frame(&icmp[..icmp_len], StackInstant::from_nanos(reduced_at))
+            .expect("ICMPv4 fragmentation-needed should update PMTU");
+
+        let before_expiry = StackInstant::from_nanos(reduced_at + PATH_MTU_AGE_NANOS - 1);
+        assert_eq!(stack.path_mtu.get(key, before_expiry), Some(576));
+        assert_eq!(
+            stack.send_udp(
+                socket,
+                IpAddress::Ipv4(peer),
+                53,
+                &payload,
+                2,
+                before_expiry,
+            ),
+            Err(StackError::PacketTooLarge)
+        );
+
+        let at_expiry = StackInstant::from_nanos(reduced_at + PATH_MTU_AGE_NANOS);
+        assert_eq!(stack.path_mtu.get(key, at_expiry), None);
+        assert_eq!(
+            stack.effective_path_frame_mtu(key, at_expiry),
+            crate::ETHERNET_FRAME_BYTES
+        );
+        stack
+            .drive_tcp(at_expiry)
+            .expect("drive_tcp should purge expired PMTU entries");
+        assert!(stack.path_mtu.entries.is_empty());
+        assert_eq!(
+            stack.send_udp(socket, IpAddress::Ipv4(peer), 53, &payload, 3, at_expiry),
+            Ok(payload.len())
+        );
+        assert!(stack.take_outbound().is_some());
+    }
+
+    #[test]
+    fn ipv6_path_mtu_ages_and_recovers_after_aging_interval() {
+        let local = Ipv6Address::new([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let peer = Ipv6Address::new([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        let router = Ipv6Address::new([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3]);
+        let key = PathMtuKey::new(IpAddress::Ipv6(local), IpAddress::Ipv6(peer));
+        let mut stack = Stack::new(StackConfig::new(
+            LOCAL_MAC,
+            crate::ETHERNET_FRAME_BYTES,
+            TEST_SECRET,
+        ));
+        stack
+            .add_ipv6_address(Ipv6Cidr::new(local, 64))
+            .expect("test address should be accepted");
+        stack.learn_neighbor(NeighborEntry {
+            ip: IpAddress::Ipv6(peer),
+            mac: PEER_MAC,
+            state: NeighborState::Reachable,
+            updated_at: StackInstant::from_nanos(0),
+        });
+        let socket = stack
+            .open_udp(UdpSocketBinding::wildcard(4040))
+            .expect("UDP socket should bind");
+        let payload = [0u8; 1233];
+        assert_eq!(
+            stack.send_udp(
+                socket,
+                IpAddress::Ipv6(peer),
+                53,
+                &payload,
+                1,
+                StackInstant::from_nanos(1),
+            ),
+            Ok(payload.len())
+        );
+        let quoted = stack
+            .take_outbound()
+            .expect("initial UDP datagram should be queued");
+        let (icmp, icmp_len) =
+            ipv6_icmp_packet_too_big_for_frame(router, local, quoted.as_slice(), 1280);
+        let reduced_at = 2u64;
+        stack
+            .receive_frame(&icmp[..icmp_len], StackInstant::from_nanos(reduced_at))
+            .expect("ICMPv6 Packet Too Big should update PMTU");
+
+        let before_expiry = StackInstant::from_nanos(reduced_at + PATH_MTU_AGE_NANOS - 1);
+        assert_eq!(stack.path_mtu.get(key, before_expiry), Some(1280));
+        assert_eq!(
+            stack.send_udp(
+                socket,
+                IpAddress::Ipv6(peer),
+                53,
+                &payload,
+                2,
+                before_expiry,
+            ),
+            Err(StackError::PacketTooLarge)
+        );
+
+        let at_expiry = StackInstant::from_nanos(reduced_at + PATH_MTU_AGE_NANOS);
+        assert_eq!(stack.path_mtu.get(key, at_expiry), None);
+        assert_eq!(
+            stack.send_udp(socket, IpAddress::Ipv6(peer), 53, &payload, 3, at_expiry),
+            Ok(payload.len())
+        );
+        assert!(stack.take_outbound().is_some());
+    }
+
+    #[test]
+    fn ipv4_fragmentation_needed_below_practical_floor_clamps_to_minimum_path_mtu() {
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let peer = Ipv4Address::new([192, 0, 2, 20]);
+        let router = Ipv4Address::new([192, 0, 2, 1]);
+        let key = PathMtuKey::new(IpAddress::Ipv4(local), IpAddress::Ipv4(peer));
+        let mut stack = Stack::new(StackConfig::new(
+            LOCAL_MAC,
+            crate::ETHERNET_FRAME_BYTES,
+            TEST_SECRET,
+        ));
+        stack
+            .add_ipv4_address(Ipv4Cidr::new(local, 24))
+            .expect("test address should be accepted");
+        stack.learn_neighbor(NeighborEntry {
+            ip: IpAddress::Ipv4(peer),
+            mac: PEER_MAC,
+            state: NeighborState::Reachable,
+            updated_at: StackInstant::from_nanos(0),
+        });
+        let socket = stack
+            .open_udp(UdpSocketBinding::wildcard(4040))
+            .expect("UDP socket should bind");
+        let payload = [0x3cu8; 800];
+        assert_eq!(
+            stack.send_udp(
+                socket,
+                IpAddress::Ipv4(peer),
+                53,
+                &payload,
+                1,
+                StackInstant::from_nanos(1),
+            ),
+            Ok(payload.len())
+        );
+        let quoted = stack
+            .take_outbound()
+            .expect("initial UDP datagram should be queued");
+        let (icmp, icmp_len) = ipv4_icmp_unreachable_for_udp_frame(
+            router,
+            local,
+            quoted.as_slice(),
+            Icmpv4DestinationUnreachableCode::FragmentationNeeded {
+                next_hop_mtu: IPV4_MINIMUM_LINK_MTU as u16,
+            },
+        );
+        let now = StackInstant::from_nanos(2);
+        stack
+            .receive_frame(&icmp[..icmp_len], now)
+            .expect("ICMPv4 fragmentation-needed should be handled");
+
+        assert_eq!(stack.path_mtu.get(key, now), Some(IPV4_MINIMUM_PATH_MTU));
+        // A datagram sized for the practical floor fits; one byte over does not.
+        let max_udp_payload =
+            IPV4_MINIMUM_PATH_MTU - Ipv4Packet::MIN_HEADER_LEN - UdpPacket::HEADER_LEN;
+        assert_eq!(
+            stack.send_udp(
+                socket,
+                IpAddress::Ipv4(peer),
+                53,
+                &payload[..max_udp_payload],
+                2,
+                now,
+            ),
+            Ok(max_udp_payload)
+        );
+        assert!(stack.take_outbound().is_some());
+        assert_eq!(
+            stack.send_udp(
+                socket,
+                IpAddress::Ipv4(peer),
+                53,
+                &payload[..max_udp_payload + 1],
+                3,
+                now,
+            ),
+            Err(StackError::PacketTooLarge)
+        );
+        // Plateau fallback also stops at the practical floor rather than 68.
+        assert_eq!(next_lower_pmtu_plateau(600), Some(576));
+        assert_eq!(next_lower_pmtu_plateau(576), Some(IPV4_MINIMUM_PATH_MTU));
+        assert_eq!(next_lower_pmtu_plateau(IPV4_MINIMUM_PATH_MTU), None);
+    }
+
+    #[test]
+    fn ipv4_fragmentation_needed_resegments_all_oversized_in_flight_tcp_records() {
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let peer = Ipv4Address::new([192, 0, 2, 20]);
+        let router = Ipv4Address::new([192, 0, 2, 1]);
+        let mut stack = Stack::new(StackConfig::new(
+            LOCAL_MAC,
+            crate::ETHERNET_FRAME_BYTES,
+            TEST_SECRET,
+        ));
+        stack
+            .add_ipv4_address(Ipv4Cidr::new(local, 24))
+            .expect("test address should be accepted");
+        stack.learn_neighbor(NeighborEntry {
+            ip: IpAddress::Ipv4(peer),
+            mac: PEER_MAC,
+            state: NeighborState::Reachable,
+            updated_at: StackInstant::from_nanos(0),
+        });
+        let socket = stack
+            .open_tcp_connect(
+                TcpEndpoint {
+                    address: IpAddress::Ipv4(local),
+                    port: 49152,
+                },
+                TcpEndpoint {
+                    address: IpAddress::Ipv4(peer),
+                    port: 80,
+                },
+                7,
+            )
+            .expect("test TCP connect should allocate a socket");
+        let (syn_ack, syn_ack_len) = tcp_segment(
+            peer,
+            local,
+            TcpHeader {
+                source_port: 80,
+                destination_port: 49152,
+                sequence: 100,
+                acknowledgement: 8,
+                flags: TcpFlags::SYN.union(TcpFlags::ACK),
+                window_size: u16::MAX,
+            },
+        );
+        stack
+            .receive_tcp(
+                IpAddress::Ipv4(peer),
+                IpAddress::Ipv4(local),
+                &Bytes::copy_from_slice(&syn_ack[..syn_ack_len]),
+                RxFrameOffload::none(),
+                StackInstant::from_nanos(1),
+            )
+            .expect("SYN-ACK should establish the socket");
+        stack
+            .drive_tcp(StackInstant::from_nanos(1))
+            .expect("handshake ACK should be queued");
+        let _ = stack
+            .take_outbound()
+            .expect("handshake ACK frame should be queued");
+
+        let total_len = 3 * 1460;
+        let payload: Vec<u8> = (0..total_len).map(|index| (index % 251) as u8).collect();
+        assert_eq!(
+            stack.tcp_send_bytes(socket, &mut Bytes::copy_from_slice(&payload)),
+            Ok(total_len)
+        );
+        // Advance pacing so all three full-sized segments are in flight.
+        let mut now_nanos = 2u64;
+        let mut originals = Vec::new();
+        while originals.len() < 3 {
+            stack
+                .drive_tcp(StackInstant::from_nanos(now_nanos))
+                .expect("full-size TCP data should be queued");
+            while let Some(frame) = stack.take_outbound() {
+                let ethernet =
+                    EthernetFrame::parse(frame.as_slice()).expect("Ethernet frame should parse");
+                let ipv4 = Ipv4Packet::parse(ethernet.payload).expect("IPv4 packet should parse");
+                let tcp = TcpPacket::parse(ipv4.payload).expect("TCP packet should parse");
+                originals.push((
+                    tcp.sequence,
+                    tcp.acknowledgement,
+                    tcp.flags,
+                    tcp.window_size,
+                    tcp.payload.len(),
+                ));
+            }
+            if originals.len() < 3 {
+                now_nanos = stack
+                    .next_tcp_deadline()
+                    .expect("pacing deadline should allow remaining segments")
+                    .nanos();
+            }
+        }
+        assert_eq!(originals.len(), 3);
+        assert!(originals.iter().all(|(_, _, _, _, len)| *len == 1460));
+
+        // Quote only the first in-flight segment; all three oversized records
+        // must be re-segmented and retransmitted before RTO.
+        let (first_seq, first_ack, first_flags, first_window, _) = originals[0];
+        let (icmp, icmp_len) = ipv4_icmp_unreachable_for_tcp(
+            router,
+            local,
+            local,
+            peer,
+            TcpHeader {
+                source_port: 49152,
+                destination_port: 80,
+                sequence: first_seq,
+                acknowledgement: first_ack,
+                flags: first_flags,
+                window_size: first_window,
+            },
+            Icmpv4DestinationUnreachableCode::FragmentationNeeded { next_hop_mtu: 576 },
+        );
+        let pmtu_at = StackInstant::from_nanos(now_nanos + 10);
+        stack
+            .receive_frame(&icmp[..icmp_len], pmtu_at)
+            .expect("ICMPv4 fragmentation-needed should update PMTU");
+        stack
+            .drive_tcp(pmtu_at)
+            .expect("PMTU update should retransmit all re-segmented records");
+
+        let mut expected_seq = first_seq;
+        let mut reassembled = Vec::new();
+        let max_ip_len = 576;
+        while let Some(frame) = stack.take_outbound() {
+            let ethernet =
+                EthernetFrame::parse(frame.as_slice()).expect("Ethernet frame should parse");
+            let ipv4 = Ipv4Packet::parse(ethernet.payload).expect("IPv4 packet should parse");
+            assert!(
+                ipv4.total_len <= max_ip_len,
+                "re-segmented IPv4 packet {} exceeded new PMTU {max_ip_len}",
+                ipv4.total_len
+            );
+            let tcp = TcpPacket::parse(ipv4.payload).expect("TCP packet should parse");
+            assert_eq!(tcp.sequence, expected_seq);
+            expected_seq = expected_seq.wrapping_add(tcp.payload.len() as u32);
+            reassembled.extend_from_slice(tcp.payload);
+        }
+        assert_eq!(reassembled, payload);
     }
 
     #[test]

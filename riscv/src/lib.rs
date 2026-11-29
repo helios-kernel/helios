@@ -1237,7 +1237,12 @@ extern "C" fn riscv_kernel_main() -> ! {
         // reserved out.
         unsafe { usable_node_regions(region, &reserved_ranges, hhdm_offset, &numa) }
     });
-    let pool = helios_kernel::prime_bootstrap_allocator(memory_regions, &numa, bootstrap_processor);
+    assert_eq!(
+        helios_hal::cpu::current_processor(),
+        bootstrap_processor,
+        "RISC-V bootstrap hart identity must be seeded before priming the allocator"
+    );
+    let pool = helios_kernel::prime_bootstrap_allocator(memory_regions, &numa);
 
     let payload = helios_kernel::BootPayload::from_boot_modules(&handoff.modules);
     let debug_state = debug_state::RuntimeState::new(
@@ -1603,6 +1608,11 @@ extern "C" fn riscv_secondary_main(mp_info: &'static MpInfo) -> ! {
     write_hart_identity(ProcessorIdentity::bootstrapping(usize::from(
         current_hart.id(),
     )));
+    assert_eq!(
+        helios_hal::cpu::current_processor(),
+        current_hart,
+        "RISC-V secondary hart identity must be seeded before its first allocation"
+    );
     // Join `ONLINE_HARTS` before flushing the local TLB so any remote fence
     // either preceded this join or targets this hart.
     mark_hart_online(current_hart);
