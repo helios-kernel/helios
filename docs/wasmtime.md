@@ -5,13 +5,19 @@ at `../wasmtime/crates/wasmtime`.
 
 ## Required revision
 
-The local checkout must be at (branch `helios/security-52`):
+The local checkout must be at (branch `helios/sync-main-52-2026-11`):
 
 ```text
-b3d6003675b47b86a089dc7e741a3a25cd8e2061
+effe8f3fdd127abaceb968941c188cf8ecf23770
 ```
 
-That revision is `helios/bti-52` at
+`helios/sync-main-52-2026-11` replays the 43 surviving Helios fork commits from
+`helios/security-52` (`b3d6003675b47b86a089dc7e741a3a25cd8e2061`) onto upstream
+`bytecodealliance/wasmtime` `main` at `b738a89287bb78e51c06ac9624014bbda3c1429f`
+(Wasmtime 52.0.0-dev, #1334), dropping the cherry-picked `56131f786d` that
+landed upstream in bytecodealliance/wasmtime#15350 (`6f943d5b0a`).
+
+`helios/security-52` (`b3d6003675b47b86a089dc7e741a3a25cd8e2061`) is `helios/bti-52` at
 `0980d541fce78a40acd2178602c9a8ca5b67620b` plus two additive commits for guest
 preemption safety and component resource-table accounting (#720, #708):
 
@@ -378,7 +384,7 @@ there and the revision here in the same change.
 This revision is based on upstream Wasmtime commit:
 
 ```text
-591684039699641a3ec725fbc86fc8c9f7681211
+b738a89287bb78e51c06ac9624014bbda3c1429f
 ```
 
 It corresponds to Wasmtime 52.0.0-dev and requires Rust 1.95 or newer. Helios
@@ -387,7 +393,7 @@ host, bare-metal, and WASI targets used by the workspace.
 
 ## Patch series
 
-The local `helios/sync-main-52` branch carries the remaining Helios fork commits
+The local `helios/sync-main-52-2026-11` branch carries the remaining Helios fork commits
 on top of upstream `main`:
 
 1. `no-std-threads` — host-provided synchronization primitives and no-std
@@ -426,6 +432,9 @@ their functionality:
 - Custom-VM `decommit_pages` and `no_std` `decommit_queue` cleanup from the
   no-std pooling series landed upstream in bytecodealliance/wasmtime#14774
   (`db82603b51`) and bytecodealliance/wasmtime#14874 (`c16fd4dee9`).
+- Host-written stream `dropped` event delivery (`56131f786d`, cherry-picked for
+  #1148) is now part of upstream `main` in bytecodealliance/wasmtime#15350
+  (`6f943d5b0a`).
 
 Do not submit replacement patches for those upstream implementations.
 
@@ -450,7 +459,7 @@ component with `XSAVE64` before entering Rust and restores it with
 `XRSTOR64` before `iretq`. Keeping `FXSAVE64` on ordinary interrupts and
 stack-limit checks is sound only while the fork's x64
 Cranelift backend keeps three properties, which hold at
-`56131f786d90a136fec6e80e143de18e5b38e8de` and which every move of the fork
+`effe8f3fdd127abaceb968941c188cf8ecf23770` and which every move of the fork
 must keep:
 
 - **A, 128-bit only.** Every EVEX instruction in the assembler is declared

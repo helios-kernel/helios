@@ -5557,8 +5557,10 @@ where
         remote: TcpEndpoint,
         segment: &TcpEgress<'_>,
     ) -> Result<(), StackError> {
-        let tcp_len = TcpPacket::MIN_HEADER_LEN
-            .checked_add(segment.options.encoded_len())
+        let tcp_len = segment
+            .options
+            .encoded_len()
+            .and_then(|options_len| TcpPacket::MIN_HEADER_LEN.checked_add(options_len))
             .and_then(|header_len| header_len.checked_add(segment.payload.wire_segment_len()))
             .ok_or(StackError::PacketTooLarge)?;
         let header_len = match local.address {
@@ -8274,10 +8276,11 @@ fn encode_tcp_ipv4_frame(
     let mut offset =
         EthernetFrame::encode_header(storage, destination_mac, local_mac, EthernetProtocol::Ipv4)
             .ok_or(StackError::OutputQueueFull)?;
-    let tcp_len = TcpPacket::MIN_HEADER_LEN
-        .checked_add(options.encoded_len())
+    let tcp_len = options
+        .encoded_len()
+        .and_then(|options_len| TcpPacket::MIN_HEADER_LEN.checked_add(options_len))
         .and_then(|header_len| header_len.checked_add(payload.len()))
-        .ok_or(StackError::OutputQueueFull)?;
+        .ok_or(StackError::PacketTooLarge)?;
     offset += Ipv4Packet::encode_header(
         &mut storage[offset..],
         source,
@@ -8364,10 +8367,11 @@ fn encode_tcp_ipv6_frame(
     let mut offset =
         EthernetFrame::encode_header(storage, destination_mac, local_mac, EthernetProtocol::Ipv6)
             .ok_or(StackError::OutputQueueFull)?;
-    let tcp_len = TcpPacket::MIN_HEADER_LEN
-        .checked_add(options.encoded_len())
+    let tcp_len = options
+        .encoded_len()
+        .and_then(|options_len| TcpPacket::MIN_HEADER_LEN.checked_add(options_len))
         .and_then(|header_len| header_len.checked_add(payload.len()))
-        .ok_or(StackError::OutputQueueFull)?;
+        .ok_or(StackError::PacketTooLarge)?;
     offset += Ipv6Packet::encode_header(
         &mut storage[offset..],
         source,
@@ -8659,7 +8663,7 @@ mod tests {
     use super::*;
     use crate::NewReno;
     use crate::TcpFlags;
-    use crate::{Ipv6AddressOrigin, Lifetime, TWO_HOURS_SECONDS};
+    use crate::{Ipv6AddressOrigin, Lifetime, TWO_HOURS_SECONDS, TcpSackBlock, TcpTimestampOption};
     use alloc::collections::BTreeSet;
     use alloc::vec;
 
@@ -9478,6 +9482,182 @@ mod tests {
             duplicates >= 3,
             "an out-of-order burst must leave at least three duplicate ACKs, got {duplicates}"
         );
+    }
+
+    #[test]
+    fn sack_acks_with_timestamps_stay_well_formed_on_the_wire() {
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let peer = Ipv4Address::new([192, 0, 2, 20]);
+        let setup_stack = || {
+            let mut stack = Stack::new(StackConfig::new(
+                LOCAL_MAC,
+                crate::ETHERNET_FRAME_BYTES,
+                TEST_SECRET,
+            ));
+            stack
+                .add_ipv4_address(Ipv4Cidr::new(local, 24))
+                .expect("test address should be accepted");
+            stack.learn_neighbor(NeighborEntry {
+                ip: IpAddress::Ipv4(peer),
+                mac: PEER_MAC,
+                state: NeighborState::Reachable,
+                updated_at: StackInstant::from_nanos(0),
+            });
+            let _socket = stack
+                .open_tcp_connect(
+                    TcpEndpoint {
+                        address: IpAddress::Ipv4(local),
+                        port: 49152,
+                    },
+                    TcpEndpoint {
+                        address: IpAddress::Ipv4(peer),
+                        port: 80,
+                    },
+                    7,
+                )
+                .expect("test TCP connect should allocate a socket");
+            stack
+                .drive_tcp(StackInstant::from_nanos(1))
+                .expect("SYN should be queued");
+            let _ = stack.take_outbound().expect("SYN frame should be queued");
+
+            let mut syn_ack = [0u8; 64];
+            let syn_ack_len = TcpPacket::encode_with_options(
+                &mut syn_ack,
+                IpAddress::Ipv4(peer),
+                IpAddress::Ipv4(local),
+                TcpHeader {
+                    source_port: 80,
+                    destination_port: 49152,
+                    sequence: 100,
+                    acknowledgement: 8,
+                    flags: TcpFlags::SYN.union(TcpFlags::ACK),
+                    window_size: u16::MAX,
+                },
+                TcpHeaderOptions::empty()
+                    .with_sack_permitted()
+                    .with_timestamp(TcpTimestampOption {
+                        value: 19,
+                        echo_reply: 0,
+                    }),
+                &[],
+                TransportChecksum::Software,
+            )
+            .expect("SYN-ACK with SACK and timestamp should encode");
+            stack
+                .receive_tcp(
+                    IpAddress::Ipv4(peer),
+                    IpAddress::Ipv4(local),
+                    &Bytes::copy_from_slice(&syn_ack[..syn_ack_len]),
+                    RxFrameOffload::none(),
+                    StackInstant::from_nanos(2),
+                )
+                .expect("SYN-ACK should be accepted");
+            stack
+                .drive_tcp(StackInstant::from_nanos(2))
+                .expect("handshake ACK should be queued");
+            while stack.take_outbound().is_some() {}
+            stack
+        };
+
+        let deliver = |stack: &mut Stack, sequence: u32, payload: &[u8], now: u64| {
+            let (segment, len) = tcp_segment_with_payload(
+                peer,
+                local,
+                TcpHeader {
+                    source_port: 80,
+                    destination_port: 49152,
+                    sequence,
+                    acknowledgement: 8,
+                    flags: TcpFlags::ACK,
+                    window_size: u16::MAX,
+                },
+                payload,
+            );
+            stack
+                .receive_tcp(
+                    IpAddress::Ipv4(peer),
+                    IpAddress::Ipv4(local),
+                    &Bytes::copy_from_slice(&segment[..len]),
+                    RxFrameOffload::none(),
+                    StackInstant::from_nanos(now),
+                )
+                .expect("test TCP segment should be accepted");
+        };
+
+        // Case 1: one hole [101..201] followed by four contiguous segments -> one SACK block.
+        let mut contiguous_stack = setup_stack();
+        let chunk = [0xabu8; 100];
+        for index in 0..4u32 {
+            deliver(
+                &mut contiguous_stack,
+                201 + index * 100,
+                &chunk,
+                10 + u64::from(index),
+            );
+        }
+        contiguous_stack
+            .drive_tcp(StackInstant::from_nanos(20))
+            .expect("coalesced SACK ACKs should be queued");
+        let mut contiguous_acks = 0;
+        while let Some(frame) = contiguous_stack.take_outbound() {
+            let ethernet =
+                EthernetFrame::parse(frame.as_slice()).expect("Ethernet frame should parse");
+            let ipv4 = Ipv4Packet::parse(ethernet.payload).expect("IPv4 packet should parse");
+            let data_offset_words = ipv4.payload[12] >> 4;
+            assert!((5..=15).contains(&data_offset_words));
+            let ack = TcpPacket::parse(ipv4.payload).expect("TCP ACK should parse");
+            assert_eq!(ack.acknowledgement, 101);
+            assert!(ack.options.timestamp().is_some());
+            assert_eq!(
+                ack.options.sack_blocks().as_slice(),
+                &[TcpSackBlock {
+                    left_edge: 201,
+                    right_edge: 601,
+                }]
+            );
+            contiguous_acks += 1;
+        }
+        assert!(contiguous_acks >= 1);
+
+        // Case 2: four separate holes -> three SACK blocks, most recent first.
+        let mut multi_hole_stack = setup_stack();
+        for (index, sequence) in [201u32, 401, 601, 801].into_iter().enumerate() {
+            deliver(&mut multi_hole_stack, sequence, &chunk, 10 + index as u64);
+        }
+        multi_hole_stack
+            .drive_tcp(StackInstant::from_nanos(20))
+            .expect("three-block SACK ACKs should be queued");
+        let mut multi_hole_acks = 0;
+        while let Some(frame) = multi_hole_stack.take_outbound() {
+            let ethernet =
+                EthernetFrame::parse(frame.as_slice()).expect("Ethernet frame should parse");
+            let ipv4 = Ipv4Packet::parse(ethernet.payload).expect("IPv4 packet should parse");
+            let data_offset_words = ipv4.payload[12] >> 4;
+            assert!((5..=15).contains(&data_offset_words));
+            let ack = TcpPacket::parse(ipv4.payload).expect("TCP ACK should parse");
+            assert_eq!(ack.acknowledgement, 101);
+            assert!(ack.options.timestamp().is_some());
+            assert_eq!(
+                ack.options.sack_blocks().as_slice(),
+                &[
+                    TcpSackBlock {
+                        left_edge: 801,
+                        right_edge: 901,
+                    },
+                    TcpSackBlock {
+                        left_edge: 601,
+                        right_edge: 701,
+                    },
+                    TcpSackBlock {
+                        left_edge: 401,
+                        right_edge: 501,
+                    },
+                ]
+            );
+            multi_hole_acks += 1;
+        }
+        assert!(multi_hole_acks >= 1);
     }
 
     #[test]
