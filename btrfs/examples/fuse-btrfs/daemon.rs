@@ -1,5 +1,6 @@
 //! Mounts a btrfs block device through FUSE and serves it with the writer.
 
+mod caller;
 mod control;
 mod device;
 mod errno;
