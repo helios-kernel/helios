@@ -22,7 +22,7 @@ mod runtime_backend;
 mod turn;
 mod types;
 
-pub(crate) use cache::ComponentCache;
+pub(crate) use cache::{CacheLookup, ComponentCache};
 pub use fs::{
     ComponentFsNodeKind, ComponentFsResourceError, ComponentResourceTableError,
     map_resource_table_error,
@@ -43,8 +43,8 @@ pub use resources::{
     DefaultLinuxImage, InheritedSocket, InheritedSockets,
 };
 pub use retire::{
-    RetiredNetworkHandle, SnapshotRetirementSender, SocketRetirementQueue, SocketRetirementSender,
-    StoreSocketRetirement, retire_queued_handles,
+    RetiredNetworkHandle, RuntimeSocketRetirement, SnapshotRetirementSender, SocketRetirementQueue,
+    SocketRetirementSender, StoreSocketRetirement, retire_queued_handles,
 };
 pub use runtime::{
     COMPONENT_ASYNC_STACK_SIZE, ComponentInputRoute, ComponentOutputMode, ComponentOutputRoute,

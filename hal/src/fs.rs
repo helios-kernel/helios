@@ -105,10 +105,18 @@ pub const HOST_SHARE_MOUNT_TAG: &str = "hostshare";
 /// with; a layer above maps each variant onto its own codes.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum FsError {
+    #[error("permission denied")]
+    Access,
+    #[error("operation already in progress")]
+    Already,
+    #[error("bad file descriptor")]
+    BadDescriptor,
     #[error("no such file or directory")]
     NoEntry,
     #[error("file exists")]
     Exists,
+    #[error("file too large")]
+    FileTooLarge,
     #[error("not a directory")]
     NotDirectory,
     #[error("is a directory")]
@@ -125,8 +133,20 @@ pub enum FsError {
     /// point, a directory holding one, or a mount something still holds.
     #[error("resource busy")]
     Busy,
+    #[error("resource deadlock would occur")]
+    Deadlock,
+    #[error("disk quota exceeded")]
+    Quota,
+    #[error("operation in progress")]
+    InProgress,
+    #[error("interrupted system call")]
+    Interrupted,
     #[error("too many levels of symbolic links")]
     Loop,
+    #[error("too many links")]
+    TooManyLinks,
+    #[error("message too large")]
+    MessageSize,
     #[error("invalid argument")]
     Invalid,
     #[error("value too large for the filesystem")]
@@ -136,6 +156,24 @@ pub enum FsError {
     /// A name longer than the filesystem can store or carry.
     #[error("file name too long")]
     NameTooLong,
+    #[error("no such device")]
+    NoDevice,
+    #[error("no locks available")]
+    NoLock,
+    #[error("state not recoverable")]
+    NotRecoverable,
+    #[error("inappropriate I/O control operation")]
+    NoTty,
+    #[error("no such device or address")]
+    NoSuchDevice,
+    #[error("broken pipe")]
+    Pipe,
+    #[error("illegal seek")]
+    InvalidSeek,
+    #[error("text file busy")]
+    TextFileBusy,
+    #[error("stale file handle")]
+    Stale,
     #[error("operation not supported by this filesystem")]
     Unsupported,
     /// The filesystem's storage budget is exhausted: the data would not fit.
@@ -517,8 +555,8 @@ impl DirCookie {
 pub struct DirEntry {
     pub name: String,
     pub kind: NodeKind,
-    /// The entry's inode number, or zero from a filesystem whose listing
-    /// does not carry one (a 9p share lists names and types only).
+    /// The entry's inode number, matching [`Metadata::id`]'s inode for the
+    /// same entry.
     pub inode: u64,
     /// The cookie that resumes the listing after this entry.
     pub next: DirCookie,

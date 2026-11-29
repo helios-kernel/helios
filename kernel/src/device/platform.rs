@@ -356,12 +356,38 @@ pub(crate) mod test_hooks {
         Ok(())
     }
 
+    /// Cross-thread interrupt-controller model for concurrency tests
+    /// racing `forward` and `unmask` on a dedicated source number.
+    struct TrackedController {
+        source: u32,
+        masked: bool,
+        redundant_transitions: usize,
+    }
+
+    static TRACKED_CONTROLLER: spin::Mutex<Option<TrackedController>> = spin::Mutex::new(None);
+
     fn mask(source: u32) {
         RECORDING.with(|recording| recording.borrow_mut().masked.push(source));
+        if let Some(tracked) = TRACKED_CONTROLLER.lock().as_mut()
+            && tracked.source == source
+        {
+            if tracked.masked {
+                tracked.redundant_transitions += 1;
+            }
+            tracked.masked = true;
+        }
     }
 
     fn unmask(source: u32) {
         RECORDING.with(|recording| recording.borrow_mut().unmasked.push(source));
+        if let Some(tracked) = TRACKED_CONTROLLER.lock().as_mut()
+            && tracked.source == source
+        {
+            if !tracked.masked {
+                tracked.redundant_transitions += 1;
+            }
+            tracked.masked = false;
+        }
     }
 
     fn mapping_granule() -> u64 {
@@ -439,5 +465,28 @@ pub(crate) mod test_hooks {
     /// The sources this test's thread has let through again.
     pub fn unmasked() -> Vec<u32> {
         RECORDING.with(|recording| recording.borrow().unmasked.clone())
+    }
+
+    /// Starts tracking cross-thread controller state for `source`.
+    pub fn track_controller(source: u32, initially_masked: bool) {
+        *TRACKED_CONTROLLER.lock() = Some(TrackedController {
+            source,
+            masked: initially_masked,
+            redundant_transitions: 0,
+        });
+    }
+
+    /// Returns `(controller_masked, redundant_transitions)` for the tracked source.
+    pub fn tracked_controller_state() -> (bool, usize) {
+        let guard = TRACKED_CONTROLLER.lock();
+        let tracked = guard
+            .as_ref()
+            .expect("track_controller must be called before querying state");
+        (tracked.masked, tracked.redundant_transitions)
+    }
+
+    /// Stops tracking cross-thread controller state.
+    pub fn clear_tracked_controller() {
+        *TRACKED_CONTROLLER.lock() = None;
     }
 }

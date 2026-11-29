@@ -285,13 +285,12 @@ impl<T: VirtioTransport> SplitRing<T> {
 
     /// VIRTIO_F_IN_ORDER completion (virtio 1.2 §2.7.9).
     ///
-    /// The device may report a whole batch of chains with one used entry
-    /// naming the last chain of the batch, skipping the ring entries in
-    /// front of it. The entry sitting at the driver's own position is
-    /// therefore only trustworthy when it names the chain the driver
-    /// submitted first; otherwise the authoritative entry is the one at
-    /// the end of what the device published, and the chains in between
-    /// are, per the specification, buffers the device used completely.
+    /// A device that batches chains writes a single used entry at its
+    /// current position (`last_used_idx`), naming the batch's last chain,
+    /// and advances `used.idx` by the number of chains in the batch,
+    /// leaving the skipped ring slots untouched. The driver reads the
+    /// entry at `last_used_idx` and expands it across every in-flight
+    /// chain up to and including that identifier.
     fn pop_used_in_order(&mut self) -> Result<Option<(u16, u32)>, VirtqueueError> {
         if self.core.batch.remaining == 0 {
             let used_idx = self.read_used_idx();
@@ -299,20 +298,12 @@ impl<T: VirtioTransport> SplitRing<T> {
                 return Ok(None);
             }
             fence(Ordering::Acquire);
+            if self.core.order.front().is_none() {
+                return Err(VirtqueueError::SpuriousCompletion);
+            }
             let mask = self.core.size - 1;
-            let front = self
-                .core
-                .order
-                .front()
-                .ok_or(VirtqueueError::SpuriousCompletion)?;
-            let here = self.read_used_elem(self.last_used_idx & mask);
-            let (final_id, final_len) = if here.id == u32::from(front) {
-                (here.id, here.len)
-            } else {
-                let tail = self.read_used_elem(used_idx.wrapping_sub(1) & mask);
-                (tail.id, tail.len)
-            };
-            self.core.begin_in_order_batch(final_id, final_len)?;
+            let elem = self.read_used_elem(self.last_used_idx & mask);
+            self.core.begin_in_order_batch(elem.id, elem.len)?;
         }
 
         let (id, len) = self.core.next_in_order_completion();
@@ -625,10 +616,15 @@ impl<T: VirtioTransport> SplitRing<T> {
     }
 
     /// Device side: report `chains` completions with a single used entry
-    /// naming the batch's last chain, as VIRTIO_F_IN_ORDER allows.
+    /// at the current `used.idx` naming the batch's last chain, then
+    /// advance `used.idx` by `chains` (virtio 1.2 §2.7.9).
     pub(super) fn device_complete_batch(&self, final_id: u16, len: u32, chains: u16) {
+        assert!(
+            chains > 0,
+            "an in-order batch must cover at least one chain"
+        );
         let used_idx = self.read_used_idx();
-        let slot = used_idx.wrapping_add(chains - 1) & (self.core.size - 1);
+        let slot = used_idx & (self.core.size - 1);
         let base = self.device_area.as_ptr();
         // SAFETY: `slot < self.core.size`, so
         // `4 + slot * size_of::<UsedElem>()` points to an element inside
@@ -648,5 +644,21 @@ impl<T: VirtioTransport> SplitRing<T> {
         // SAFETY: `idx_ptr` is valid and 2-byte-aligned inside
         // `device_area`.
         unsafe { idx_ptr.write_volatile(used_idx.wrapping_add(chains)) };
+    }
+
+    /// Test helper: writes a raw used element directly at `slot` without
+    /// advancing `used.idx`, used to verify skipped batch slots are not read.
+    #[cfg(test)]
+    pub(super) fn device_poison_used_slot(&self, slot: u16, id: u32, len: u32) {
+        let slot = slot & (self.core.size - 1);
+        let base = self.device_area.as_ptr();
+        // SAFETY: `slot < self.core.size`, so this offset stays inside `device_area`.
+        let elem_ptr = unsafe { base.add(4 + usize::from(slot) * size_of::<UsedElem>()) };
+        // SAFETY: `elem_ptr` is valid and 4-byte-aligned for `UsedElem`.
+        unsafe {
+            elem_ptr
+                .cast::<UsedElem>()
+                .write_volatile(UsedElem { id, len });
+        }
     }
 }

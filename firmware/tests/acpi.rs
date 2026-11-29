@@ -7,9 +7,11 @@
 use std::ptr::NonNull;
 
 use acpi::aml::AmlError;
+use acpi::sdt::madt::Madt;
 use acpi::{AcpiTables, Handle, Handler, PciAddress, RawPhysicalMapping};
 use helios_firmware::{
-    AcpiNuma, FirmwareNumaError, GiccUidKey, LocalApicKey, ProcessorIdentities, SratProcessorKey,
+    AcpiNuma, FirmwareMmioRegion, FirmwareNumaError, GiccUidKey, LocalApicKey, MadtGicError,
+    MadtGicRedistributorAffinity, ProcessorIdentities, SratProcessorKey, parse_madt_gic,
 };
 use helios_hal::cpu::ProcessorId;
 use helios_hal::numa::{MAX_NODES, MemoryAffinity, NodeDistance, NodeId, NumaTopology, SingleNode};
@@ -880,5 +882,112 @@ fn a_backend_with_no_processors_is_refused() {
     assert_eq!(
         x86_refusal(&q35_two_nodes(), Vec::new()),
         FirmwareNumaError::NoProcessors
+    );
+}
+
+/// GIC Distributor (GICD) Structure, 24 bytes: physical_base_address at 8, gic_version at 20.
+fn madt_gicd(physical_base_address: u64) -> Vec<u8> {
+    let mut entry = vec![0; 24];
+    entry[0] = 0x0c;
+    entry[1] = 24;
+    entry[8..16].copy_from_slice(&physical_base_address.to_le_bytes());
+    entry[20] = 3;
+    entry
+}
+
+/// GIC Redistributor (GICR) Structure, 16 bytes: discovery_range_base_address at 4,
+/// discovery_range_length at 12.
+fn madt_gicr(base: u64, length: u32) -> Vec<u8> {
+    let mut entry = vec![0; 16];
+    entry[0] = 0x0e;
+    entry[1] = 16;
+    entry[4..12].copy_from_slice(&base.to_le_bytes());
+    entry[12..16].copy_from_slice(&length.to_le_bytes());
+    entry
+}
+
+/// GICC entry with explicit redistributor frame base (offset 60) and MPIDR (offset 68).
+fn madt_gicc_with_gicr(processor_uid: u32, gicr_base: u64, mpidr: u64) -> Vec<u8> {
+    let mut entry = madt_gicc(processor_uid, mpidr);
+    entry[60..68].copy_from_slice(&gicr_base.to_le_bytes());
+    entry
+}
+
+#[test]
+fn madt_gic_collects_all_redistributor_discovery_ranges() {
+    let firmware = Firmware::new(vec![madt(&[
+        madt_gicd(0x0800_0000),
+        madt_gicr(0x080a_0000, 0x0004_0000),
+        madt_gicr(0x082a_0000, 0x0008_0000),
+        madt_gicr(0x084a_0000, 0x0004_0000),
+        madt_gicc_with_gicr(0, 0x080a_0000, 0x0000),
+        madt_gicc_with_gicr(1, 0x082a_0000, 0x0100),
+        madt_gicc_with_gicr(2, 0x084a_0000, 0x0200),
+    ])]);
+    let tables = firmware.open();
+    let madt = tables.find_table::<Madt>().expect("MADT present");
+    let gic = parse_madt_gic(madt.get()).expect("valid multi-range GIC MADT");
+
+    assert_eq!(gic.distributor_base, 0x0800_0000);
+    assert_eq!(
+        gic.redistributor_regions.as_slice(),
+        &[
+            FirmwareMmioRegion {
+                base: 0x080a_0000,
+                size: 0x0004_0000,
+            },
+            FirmwareMmioRegion {
+                base: 0x082a_0000,
+                size: 0x0008_0000,
+            },
+            FirmwareMmioRegion {
+                base: 0x084a_0000,
+                size: 0x0004_0000,
+            },
+        ]
+    );
+    assert_eq!(
+        gic.redistributors.as_slice(),
+        &[
+            MadtGicRedistributorAffinity {
+                mpidr: 0x0000,
+                base: 0x080a_0000,
+            },
+            MadtGicRedistributorAffinity {
+                mpidr: 0x0100,
+                base: 0x082a_0000,
+            },
+            MadtGicRedistributorAffinity {
+                mpidr: 0x0200,
+                base: 0x084a_0000,
+            },
+        ]
+    );
+}
+
+#[test]
+fn madt_gic_rejects_missing_distributor_or_redistributor_or_zero_length() {
+    let no_dist = Firmware::new(vec![madt(&[madt_gicr(0x080a_0000, 0x0004_0000)])]);
+    let tables = no_dist.open();
+    assert_eq!(
+        parse_madt_gic(tables.find_table::<Madt>().unwrap().get()),
+        Err(MadtGicError::MissingDistributor)
+    );
+
+    let no_gicr = Firmware::new(vec![madt(&[madt_gicd(0x0800_0000)])]);
+    let tables = no_gicr.open();
+    assert_eq!(
+        parse_madt_gic(tables.find_table::<Madt>().unwrap().get()),
+        Err(MadtGicError::MissingRedistributorRange)
+    );
+
+    let empty_gicr = Firmware::new(vec![madt(&[
+        madt_gicd(0x0800_0000),
+        madt_gicr(0x080a_0000, 0),
+    ])]);
+    let tables = empty_gicr.open();
+    assert_eq!(
+        parse_madt_gic(tables.find_table::<Madt>().unwrap().get()),
+        Err(MadtGicError::EmptyRedistributorRange { base: 0x080a_0000 })
     );
 }
