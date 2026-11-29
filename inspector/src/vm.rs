@@ -541,6 +541,11 @@ pub(crate) enum VmRuntimeError {
         #[source]
         source: io::Error,
     },
+    #[error("failed to start the parent-death watcher for QEMU: {source}")]
+    ArmParentDeathWatcher {
+        #[source]
+        source: io::Error,
+    },
     #[error("QEMU {pipe} pipe was not available for serial stdio")]
     ChildPipeMissing { pipe: &'static str },
     #[error("failed to poll QEMU process state: {source}")]
@@ -838,6 +843,22 @@ const DEFAULT_RISCV_SMP: u16 = 4;
 const DEFAULT_X86_SMP: u16 = 4;
 const DEFAULT_SOCKET_WAIT: Duration = Duration::from_secs(10);
 const SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How long an orderly QEMU shutdown waits for QMP `quit` or `SIGTERM`
+/// before escalating to `SIGKILL`.
+///
+/// QEMU finalises audiodev WAV headers, packet dumps, and chardev logs in its
+/// main-loop teardown; five seconds gives a loaded host headroom without
+/// stalling teardown on a wedged process.
+const QEMU_GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long an orderly shutdown spends attempting QMP `quit` before falling
+/// back to `SIGTERM`.
+///
+/// A QMP socket serves one client at a time, so a lingering monitor session
+/// or wedged main loop can accept the connection and never send a greeting;
+/// bounding the QMP attempt leaves most of the shutdown window for `SIGTERM`.
+const QMP_QUIT_TIMEOUT: Duration = Duration::from_secs(1);
+/// Poll interval while waiting for QEMU to exit during orderly shutdown.
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Size of the scratch disk every profile attaches.
 const DEFAULT_DATA_DISK_BYTES: u64 = 256 * 1024 * 1024;
 /// The serial the guest kernel identifies its own disk by. Nothing else
@@ -4962,7 +4983,7 @@ fn run_gui_session(client: RpcClient, runtime: &mut VmRuntime) -> Result<(), VmS
     );
     eprintln!("  {}          VT1 system log", theme.bold("Alt+F1"));
     eprintln!("  {} / close window to stop", theme.bold("Ctrl+C"));
-    crate::run_interruptible(async move {
+    crate::run_interactive_interruptible(async move {
         let mut broker = console_auth::ConsoleAuthBroker::new();
         loop {
             if runtime
@@ -7010,10 +7031,264 @@ struct VmRuntime {
     /// it, and QEMU is still bound to them until it exits.
     _socket_dir: VmSocketDir,
     qemu_log: PathBuf,
-    child: Child,
+    child: VmChild,
     /// The TPM emulator, when the session asked for a TPM; ended after
     /// QEMU, which holds its control channel.
     swtpm: Option<Swtpm>,
+}
+
+/// Keeps a child process from outliving the inspector on hosts without
+/// `PR_SET_PDEATHSIG` (such as macOS).
+///
+/// The inspector holds the write end of a `CLOEXEC` pipe and spawns a tiny
+/// `/bin/sh` watcher in its own process group reading from the read end.
+/// During orderly teardown, [`Self::disarm`] writes a line after the child is
+/// reaped so `read` succeeds and the watcher exits without signalling
+/// anything. If the inspector dies by any signal (including `SIGKILL`) in any
+/// phase, the kernel closes the write end, `read` sees EOF, and the watcher
+/// sends `SIGKILL` to `child_pid`.
+#[cfg(any(not(target_os = "linux"), test))]
+struct PipeDeathWatcher {
+    disarm_tx: Option<io::PipeWriter>,
+    watcher: Child,
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+impl PipeDeathWatcher {
+    fn arm(child_pid: u32) -> io::Result<Self> {
+        let (reader, writer) = io::pipe()?;
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("IFS= read -r _ || kill -s KILL \"$1\" 2>/dev/null")
+            .arg("_")
+            .arg(child_pid.to_string())
+            .stdin(Stdio::from(reader))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let watcher = command.spawn()?;
+        Ok(Self {
+            disarm_tx: Some(writer),
+            watcher,
+        })
+    }
+
+    fn disarm(&mut self) {
+        use std::io::Write as _;
+
+        if let Some(mut tx) = self.disarm_tx.take() {
+            let _ = tx.write_all(b"ok\n");
+            drop(tx);
+            let _ = self.watcher.wait();
+        }
+    }
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+impl Drop for PipeDeathWatcher {
+    fn drop(&mut self) {
+        self.disarm();
+    }
+}
+
+/// Ensures a spawned helper child (`QEMU`, `swtpm`) cannot outlive the
+/// inspector on any supported Unix host.
+///
+/// On Linux, `PR_SET_PDEATHSIG` in [`keep_off_the_terminal`] handles parent
+/// death inside the kernel with no helper process. On macOS (and other
+/// non-Linux Unix hosts), a [`PipeDeathWatcher`] kills the child if the
+/// inspector dies before disarming it.
+pub(super) struct ParentDeathGuard {
+    #[cfg(not(target_os = "linux"))]
+    watcher: PipeDeathWatcher,
+}
+
+impl ParentDeathGuard {
+    pub(super) fn arm(child_pid: u32) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = child_pid;
+            Ok(Self {})
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(Self {
+                watcher: PipeDeathWatcher::arm(child_pid)?,
+            })
+        }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        #[cfg(not(target_os = "linux"))]
+        self.watcher.disarm();
+    }
+}
+
+/// Owns a spawned QEMU process and guarantees it is ended and reaped on every
+/// exit path, including early setup errors inside [`VmRuntime::spawn`].
+struct VmChild {
+    child: Child,
+    qmp_socket: Option<PathBuf>,
+    parent_death: ParentDeathGuard,
+    reaped: bool,
+}
+
+impl VmChild {
+    fn spawn(
+        command: &mut Command,
+        program: &Path,
+        qmp_socket: Option<PathBuf>,
+    ) -> Result<Self, VmRuntimeError> {
+        let mut child = command
+            .spawn()
+            .map_err(|source| VmRuntimeError::SpawnQemu {
+                path: program.display().to_string(),
+                source,
+            })?;
+        let parent_death = match ParentDeathGuard::arm(child.id()) {
+            Ok(guard) => guard,
+            Err(source) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(VmRuntimeError::ArmParentDeathWatcher { source });
+            }
+        };
+        Ok(Self {
+            child,
+            qmp_socket,
+            parent_death,
+            reaped: false,
+        })
+    }
+
+    fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        if self.reaped {
+            return self.child.try_wait();
+        }
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            self.reaped = true;
+            self.parent_death.disarm();
+        }
+        Ok(status)
+    }
+
+    fn shutdown(&mut self) {
+        self.shutdown_with_timeouts(QMP_QUIT_TIMEOUT, QEMU_GRACEFUL_SHUTDOWN_TIMEOUT);
+    }
+
+    fn shutdown_with_timeouts(&mut self, qmp_timeout: Duration, graceful_timeout: Duration) {
+        if self.reaped {
+            return;
+        }
+        match self.child.try_wait() {
+            Ok(Some(_)) => {
+                self.reaped = true;
+                self.parent_death.disarm();
+                return;
+            }
+            Err(_) => {
+                self.reaped = true;
+                self.parent_death.disarm();
+                return;
+            }
+            Ok(None) => {}
+        }
+
+        let pid = self.child.id();
+        // A QEMU that crashed is still running while the kernel writes its
+        // core, and a signal then cuts the dump short; the core is the only
+        // account of where it crashed.
+        if qemu_is_dumping_core(pid) {
+            let _ = self.child.wait();
+            self.reaped = true;
+            self.parent_death.disarm();
+            return;
+        }
+
+        let deadline = Instant::now() + graceful_timeout;
+        // Ask QEMU to exit cleanly so it finalises WAV recordings, packet
+        // dumps, and chardev logs: try QMP `quit` first when the inspector
+        // owns a QMP socket, falling back to `SIGTERM` if QMP is absent or
+        // does not answer in time.
+        let qmp_quit_sent = self.qmp_socket.as_deref().is_some_and(|socket| {
+            let qmp_deadline = deadline.min(Instant::now() + qmp_timeout);
+            QmpClient::quit_until(socket, qmp_deadline).is_ok()
+        });
+        if !qmp_quit_sent {
+            send_sigterm(pid);
+        }
+
+        if self.wait_until_exited(deadline) {
+            self.parent_death.disarm();
+            return;
+        }
+
+        // Re-check before escalating in case QEMU crashed during teardown and
+        // the kernel is now writing its core.
+        if !qemu_is_dumping_core(pid) {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+        self.reaped = true;
+        self.parent_death.disarm();
+    }
+
+    fn wait_until_exited(&mut self, deadline: Instant) -> bool {
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => {
+                    self.reaped = true;
+                    return true;
+                }
+                Ok(None) => {
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        return false;
+                    };
+                    if remaining.is_zero() {
+                        return false;
+                    }
+                    std::thread::sleep(remaining.min(SHUTDOWN_POLL_INTERVAL));
+                }
+                Err(_) => {
+                    self.reaped = true;
+                    return true;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for VmChild {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn send_sigterm(pid: u32) {
+    if let Ok(pid) = libc::pid_t::try_from(pid)
+        && pid > 0
+    {
+        // SAFETY: `kill` takes no pointers. `pid` belongs to the unreaped
+        // `Child` owned by `VmChild`, so the kernel cannot recycle the PID
+        // until `wait` or `try_wait` reaps it.
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+    }
 }
 
 enum VmTransport {
@@ -7250,11 +7525,13 @@ impl VmRuntime {
         } else {
             qemu.arg("-monitor").arg("none");
         }
+        let qmp_socket = qmp_socket_path(command, socket_dir.path())?;
         if let Some(qmp) = qmp_endpoint(command, socket_dir.path())? {
             qemu.arg("-qmp").arg(qmp);
         }
-        if let Some(vnc) = vnc_socket_path(command, socket_dir.path())? {
-            qemu.arg("-vnc").arg(vnc_endpoint(&vnc));
+        let vnc_socket = vnc_socket_path(command, socket_dir.path())?;
+        if let Some(vnc) = &vnc_socket {
+            qemu.arg("-vnc").arg(vnc_endpoint(vnc));
         }
         qemu.arg("-machine")
             .arg(machine_options(command).to_string());
@@ -7353,19 +7630,14 @@ impl VmRuntime {
             tpm.apply(&mut qemu, qemu_option_path(swtpm.socket())?);
         }
 
-        let mut child = qemu.spawn().map_err(|source| VmRuntimeError::SpawnQemu {
-            path: command.qemu_bin.display().to_string(),
-            source,
-        })?;
+        let mut child = VmChild::spawn(&mut qemu, &command.qemu_bin, qmp_socket.clone())?;
         let mut serial_pty_slave = None;
         let transport = if command.serial_stdio {
             let stdout = child
-                .stdout
-                .take()
+                .take_stdout()
                 .ok_or(VmRuntimeError::ChildPipeMissing { pipe: "stdout" })?;
             let stdin = child
-                .stdin
-                .take()
+                .take_stdin()
                 .ok_or(VmRuntimeError::ChildPipeMissing { pipe: "stdin" })?;
             VmTransport::SerialIo(crate::serial::open_child_stdio(stdout, stdin)?)
         } else if let Some(serial_pty) = serial_pty {
@@ -7390,8 +7662,8 @@ impl VmRuntime {
         Ok(Self {
             transport: Some(transport),
             _serial_pty_slave: serial_pty_slave,
-            qmp_socket: qmp_socket_path(command, socket_dir.path())?,
-            vnc_socket: vnc_socket_path(command, socket_dir.path())?,
+            qmp_socket,
+            vnc_socket,
             debug_serial_log,
             qemu_log,
             runtime_dir,
@@ -7493,15 +7765,7 @@ impl VmRuntime {
     }
 
     fn shutdown(&mut self) {
-        if let Ok(None) = self.child.try_wait() {
-            // A QEMU that crashed is still running while the kernel
-            // writes its core, and a kill then cuts the dump short; the
-            // core is the only account of where it crashed.
-            if !qemu_is_dumping_core(self.child.id()) {
-                let _ = self.child.kill();
-            }
-            let _ = self.child.wait();
-        }
+        self.child.shutdown();
         if let Some(swtpm) = &mut self.swtpm {
             swtpm.shutdown();
         }
@@ -7694,28 +7958,38 @@ fn qemu_option_path(path: &Path) -> Result<&str, VmRuntimeError> {
 /// never reaches it and the shutdown in `VmRuntime::drop` is the one
 /// path that ends it. An inspector that dies by a signal runs no `Drop`,
 /// so on Linux the kernel ends the child with the thread that spawned it
-/// instead; `VmRuntime::spawn` runs on the main thread, which lives as
-/// long as the process. Bench run 34443906698 left nineteen guests
-/// running that way, one per timed-out boot, under every boot that
-/// followed.
+/// instead (`PR_SET_PDEATHSIG`, with a `getppid` check closing the window
+/// between `fork` and `prctl`); `VmRuntime::spawn` runs on the main thread,
+/// which lives as long as the process. On hosts without `PR_SET_PDEATHSIG`
+/// (macOS), [`ParentDeathGuard`] enforces the same invariant through a
+/// pipe-backed watcher. Bench run 34443906698 left nineteen guests running
+/// before parent-death tracking was added.
 fn keep_off_the_terminal(child: &mut Command) {
     child.process_group(0);
     #[cfg(target_os = "linux")]
     {
-        let set_pdeathsig = || {
+        let parent_pid = libc::pid_t::try_from(std::process::id()).expect("pid fits in pid_t");
+        let set_pdeathsig = move || {
             // SAFETY: `PR_SET_PDEATHSIG` takes a scalar signal (`SIGKILL`) and
             // no pointers, and `prctl` updates only the calling child task's
             // parent-death signal without allocating or locking.
-            if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } == 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
+            if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
+                return Err(io::Error::last_os_error());
             }
+            // SAFETY: `getppid` is async-signal-safe and takes no pointers.
+            // If the parent already died between `fork` and `prctl`,
+            // `PR_SET_PDEATHSIG` will not fire, so exit immediately.
+            if unsafe { libc::getppid() } != parent_pid {
+                // SAFETY: `_exit` is async-signal-safe, takes no pointers, and
+                // terminates only this freshly forked child before `exec`.
+                unsafe { libc::_exit(1) };
+            }
+            Ok(())
         };
         // SAFETY: the closure runs in the child between fork and exec; it
-        // calls only `prctl` and `last_os_error` (reading thread-local
-        // `errno`) and allocates nothing, takes no lock, and touches no memory
-        // the parent shares.
+        // calls only `prctl`, `getppid`, `_exit`, and `last_os_error` (reading
+        // thread-local `errno`) and allocates nothing, takes no lock, and
+        // touches no memory the parent shares.
         unsafe {
             child.pre_exec(set_pdeathsig);
         }
@@ -7729,15 +8003,26 @@ enum SocketWait {
     TimedOut,
 }
 
-/// Waits up to [`DEFAULT_SOCKET_WAIT`] for `child` to create
+/// Waits up to [`DEFAULT_SOCKET_WAIT`] for a child process to create
 /// `socket_path`, and notices when it exits first.
-fn poll_for_socket(socket_path: &Path, child: &mut Child) -> io::Result<SocketWait> {
+fn poll_for_socket(
+    socket_path: &Path,
+    try_wait: impl FnMut() -> io::Result<Option<std::process::ExitStatus>>,
+) -> io::Result<SocketWait> {
+    poll_for_socket_with_timeout(socket_path, DEFAULT_SOCKET_WAIT, try_wait)
+}
+
+fn poll_for_socket_with_timeout(
+    socket_path: &Path,
+    timeout: Duration,
+    mut try_wait: impl FnMut() -> io::Result<Option<std::process::ExitStatus>>,
+) -> io::Result<SocketWait> {
     let started = Instant::now();
-    while started.elapsed() < DEFAULT_SOCKET_WAIT {
+    while started.elapsed() < timeout {
         if socket_path.exists() {
             return Ok(SocketWait::Ready);
         }
-        if child.try_wait()?.is_some() {
+        if try_wait()?.is_some() {
             return Ok(SocketWait::Exited);
         }
         std::thread::sleep(SOCKET_POLL_INTERVAL);
@@ -7748,9 +8033,18 @@ fn poll_for_socket(socket_path: &Path, child: &mut Child) -> io::Result<SocketWa
 fn wait_for_socket(
     socket_path: &Path,
     qemu_log: &Path,
-    child: &mut Child,
+    child: &mut VmChild,
 ) -> Result<(), VmRuntimeError> {
-    match poll_for_socket(socket_path, child)
+    wait_for_socket_with_timeout(socket_path, qemu_log, child, DEFAULT_SOCKET_WAIT)
+}
+
+fn wait_for_socket_with_timeout(
+    socket_path: &Path,
+    qemu_log: &Path,
+    child: &mut VmChild,
+    timeout: Duration,
+) -> Result<(), VmRuntimeError> {
+    match poll_for_socket_with_timeout(socket_path, timeout, || child.try_wait())
         .map_err(|source| VmRuntimeError::PollQemu { source })?
     {
         SocketWait::Ready => Ok(()),
@@ -13214,6 +13508,273 @@ mod tests {
         assert_eq!(
             vnc_endpoint(Path::new("/tmp/a,b/vnc.sock")),
             "unix:/tmp/a,,b/vnc.sock"
+        );
+    }
+
+    fn pid_is_alive(pid: u32) -> bool {
+        let pid = libc::pid_t::try_from(pid).expect("pid fits in pid_t");
+        // SAFETY: `kill(pid, 0)` checks process existence without sending a
+        // signal or taking any pointers.
+        let rc = unsafe { libc::kill(pid, 0) };
+        if rc == 0 {
+            return true;
+        }
+        io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+
+    fn wait_for_file(path: &Path, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while !path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for test sentinel {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn vm_child_drop_guard_kills_and_reaps_child_on_early_setup_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_socket = dir.path().join("never-created.sock");
+        let qemu_log = dir.path().join("qemu.log");
+        fs::write(&qemu_log, "").unwrap();
+
+        let mut spawned_pid = None;
+        let result: Result<VmChild, VmRuntimeError> = (|| {
+            let mut command = Command::new("sleep");
+            command
+                .arg("60")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            keep_off_the_terminal(&mut command);
+            let mut child = VmChild::spawn(&mut command, Path::new("sleep"), None)?;
+            spawned_pid = Some(child.id());
+            wait_for_socket_with_timeout(
+                &missing_socket,
+                &qemu_log,
+                &mut child,
+                Duration::from_millis(60),
+            )?;
+            Ok(child)
+        })();
+
+        assert!(
+            matches!(result, Err(VmRuntimeError::SocketTimedOut { .. })),
+            "expected socket timeout error"
+        );
+        let pid = spawned_pid.expect("child should have spawned before socket wait");
+        assert!(
+            !pid_is_alive(pid),
+            "early setup error left child pid {pid} running or unreaped"
+        );
+    }
+
+    #[test]
+    fn vm_child_shutdown_sends_sigterm_for_graceful_exit_before_sigkill() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let marker = dir.path().join("finalized");
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(
+                "trap 'kill \"$sleeper\" 2>/dev/null; printf finalized > \"$1\"; exit 0' TERM; \
+                 sleep 60 & sleeper=$!; printf ready > \"$2\"; wait \"$sleeper\"",
+            )
+            .arg("_")
+            .arg(&marker)
+            .arg(&ready)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        keep_off_the_terminal(&mut command);
+        let mut child = VmChild::spawn(&mut command, Path::new("/bin/sh"), None).unwrap();
+        let pid = child.id();
+
+        wait_for_file(&ready, Duration::from_secs(2));
+        child.shutdown_with_timeouts(Duration::from_millis(100), Duration::from_secs(2));
+
+        assert_eq!(
+            fs::read_to_string(&marker).unwrap_or_default(),
+            "finalized",
+            "graceful shutdown must deliver SIGTERM and wait before SIGKILL"
+        );
+        assert!(
+            !pid_is_alive(pid),
+            "child pid {pid} should be reaped after graceful shutdown"
+        );
+    }
+
+    #[test]
+    fn vm_child_shutdown_escalates_to_sigkill_when_child_ignores_sigterm() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("trap '' TERM; printf ready > \"$1\"; exec sleep 60")
+            .arg("_")
+            .arg(&ready)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        keep_off_the_terminal(&mut command);
+        let mut child = VmChild::spawn(&mut command, Path::new("/bin/sh"), None).unwrap();
+        let pid = child.id();
+
+        wait_for_file(&ready, Duration::from_secs(2));
+        let started = Instant::now();
+        child.shutdown_with_timeouts(Duration::from_millis(100), Duration::from_millis(200));
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed >= Duration::from_millis(180),
+            "shutdown escalated before the graceful deadline elapsed ({elapsed:?})"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "shutdown did not escalate promptly after deadline ({elapsed:?})"
+        );
+        assert!(
+            !pid_is_alive(pid),
+            "child pid {pid} should be killed and reaped after SIGKILL escalation"
+        );
+    }
+
+    #[test]
+    fn vm_child_shutdown_uses_qmp_quit_before_sigterm() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let qmp_socket = dir.path().join("qmp.sock");
+        let ready = dir.path().join("ready");
+        let quit_flag = dir.path().join("quit-flag");
+        let outcome = dir.path().join("outcome");
+
+        let listener = UnixListener::bind(&qmp_socket).unwrap();
+        let flag_for_server = quit_flag.clone();
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            peer.write_all(b"{\"QMP\":{\"version\":{},\"capabilities\":[]}}\n")
+                .unwrap();
+            let mut reader = BufReader::new(peer.try_clone().unwrap());
+
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let caps: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(caps["execute"], "qmp_capabilities");
+            let reply = serde_json::json!({ "return": {}, "id": caps["id"] });
+            serde_json::to_writer(&mut peer, &reply).unwrap();
+            peer.write_all(b"\n").unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            let quit: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(quit["execute"], "quit");
+            let reply = serde_json::json!({ "return": {}, "id": quit["id"] });
+            serde_json::to_writer(&mut peer, &reply).unwrap();
+            peer.write_all(b"\n").unwrap();
+            fs::write(&flag_for_server, "quit").unwrap();
+        });
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(
+                "trap '' TERM; printf ready > \"$1\"; \
+                 while [ ! -f \"$2\" ]; do sleep 0.02; done; \
+                 printf qmp-clean > \"$3\"",
+            )
+            .arg("_")
+            .arg(&ready)
+            .arg(&quit_flag)
+            .arg(&outcome)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        keep_off_the_terminal(&mut command);
+        let mut child =
+            VmChild::spawn(&mut command, Path::new("/bin/sh"), Some(qmp_socket)).unwrap();
+        let pid = child.id();
+
+        wait_for_file(&ready, Duration::from_secs(2));
+        child.shutdown_with_timeouts(Duration::from_secs(1), Duration::from_secs(2));
+        server.join().unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&outcome).unwrap_or_default(),
+            "qmp-clean",
+            "QMP quit must shut the child down cleanly before SIGTERM or SIGKILL"
+        );
+        assert!(
+            !pid_is_alive(pid),
+            "child pid {pid} should be reaped after QMP quit"
+        );
+    }
+
+    #[test]
+    fn pipe_death_watcher_disarms_without_killing_child() {
+        let mut command = Command::new("sleep");
+        command
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let mut child = command.spawn().unwrap();
+        let mut watcher = PipeDeathWatcher::arm(child.id()).unwrap();
+
+        watcher.disarm();
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "disarming the watcher must not kill the watched child"
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn pipe_death_watcher_kills_child_when_pipe_closes_without_disarm() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let mut command = Command::new("sleep");
+        command
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let mut child = command.spawn().unwrap();
+        let mut watcher = PipeDeathWatcher::arm(child.id()).unwrap();
+
+        // Dropping the write end without writing the disarm line matches what
+        // the kernel does when the inspector dies by SIGKILL.
+        drop(watcher.disarm_tx.take());
+        let _ = watcher.watcher.wait();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "watcher did not kill child after pipe EOF"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGKILL),
+            "watcher must kill the orphaned child with SIGKILL"
         );
     }
 }

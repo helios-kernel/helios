@@ -15,7 +15,7 @@ use core::task::{Context, Poll};
 use bytes::Bytes;
 use helios_sync::{Notify, NotifyWaiter};
 
-use crate::Signal;
+use crate::{ReadinessEpoch, Signal};
 
 // Linux `include/uapi/asm-generic/termbits.h` flags used by the line discipline.
 const ICRNL: u32 = 0x0100;
@@ -502,6 +502,13 @@ impl PtyMaster {
         self.0.0.state.lock().slave_hung_up
     }
 
+    pub fn readiness_epoch(&self) -> ReadinessEpoch {
+        ReadinessEpoch {
+            read: self.0.0.master_notify.generation(),
+            write: 0,
+        }
+    }
+
     pub fn wait_state(&self) -> NotifyWaiter {
         self.0.0.master_notify.waiter()
     }
@@ -638,6 +645,13 @@ impl PtySlave {
 
     pub fn is_master_closed(&self) -> bool {
         self.0.0.state.lock().master_closed
+    }
+
+    pub fn readiness_epoch(&self) -> ReadinessEpoch {
+        ReadinessEpoch {
+            read: self.0.0.slave_notify.generation(),
+            write: 0,
+        }
     }
 
     pub fn wait_state(&self) -> NotifyWaiter {

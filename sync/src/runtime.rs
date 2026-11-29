@@ -549,6 +549,12 @@ impl Notify {
         Poll::Pending
     }
 
+    /// Current broadcast generation counter, incremented by each
+    /// [`Notify::notify_all`].
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
     /// Stores one permit, claimed by exactly one wait.
     ///
     /// The permit outlives the call: a wait that arrives later claims it

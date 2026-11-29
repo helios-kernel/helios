@@ -996,6 +996,13 @@ impl ChildHandle {
         }
     }
 
+    /// Bytes of the child's user memory a frame currently backs,
+    /// through the address space `hooks` name: the account the OOM
+    /// killer ranks owners by. A child that has exited owns nothing, so
+    /// it answers 0.
+    pub fn resident_bytes(&self, hooks: &crate::ResidencyVmHooks) -> u64 {
+        hooks.bytes_of_owner(crate::MemoryOwner::new(self.instance_id.raw()))
+    }
     /// Await child exit. Consumes the handle.
     pub async fn wait(mut self) -> Result<ChildExit, ProgramExecError> {
         match self.exit.take() {
@@ -3884,6 +3891,7 @@ const WASIX_EPOLL_TYPE_EPOLLIN: u32 = 1 << 0;
 const WASIX_EPOLL_TYPE_EPOLLOUT: u32 = 1 << 1;
 const WASIX_EPOLL_TYPE_EPOLLERR: u32 = 1 << 4;
 const WASIX_EPOLL_TYPE_EPOLLHUP: u32 = 1 << 5;
+const WASIX_EPOLL_TYPE_EPOLLET: u32 = 1 << 6;
 const WASIX_EPOLL_TYPE_EPOLLONESHOT: u32 = 1 << 7;
 const WASIX_EPOLL_CTL_ADD: i32 = 0;
 const WASIX_EPOLL_CTL_MOD: i32 = 1;
@@ -3982,6 +3990,30 @@ mod tests {
     type TestDescriptorTable = Preview1DescriptorTable<TestNet>;
     type TestSpawnFdSnapshot = WasixSpawnFdSnapshot<TestNet>;
     type TestSocketDescriptor = UnixSocket<TestNet>;
+
+    /// A hook table whose only live entry reports `owner` pages of 4 KiB,
+    /// so the figure shows which owner the handle asked about.
+    const OWNER_SCALED_HOOKS: crate::ResidencyVmHooks = crate::ResidencyVmHooks {
+        user_residency: || unreachable!("resident-bytes never walks every owner"),
+        owner_resident_bytes: |owner| owner * 4096,
+    };
+
+    fn test_child(instance: u64) -> ChildHandle {
+        ChildHandle {
+            instance_id: crate::InstanceId::from_raw(instance),
+            signal_state: WasixSignalState::new(),
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            exit: None,
+        }
+    }
+
+    #[test]
+    fn a_child_reports_the_resident_bytes_of_its_own_instance() {
+        assert_eq!(test_child(7).resident_bytes(&OWNER_SCALED_HOOKS), 7 * 4096);
+        assert_eq!(test_child(0).resident_bytes(&OWNER_SCALED_HOOKS), 0);
+    }
 
     #[test]
     fn preview1_program_linked_imports_match_manifest() {
@@ -5497,7 +5529,7 @@ mod tests {
     /// Ready mask for a descriptor whose readiness needs no network service.
     fn local_epoll_mask(descriptor: Option<&TestDescriptor>, interest: u32) -> u32 {
         if descriptor.is_none() {
-            return WASIX_EPOLL_TYPE_EPOLLERR | WASIX_EPOLL_TYPE_EPOLLHUP;
+            return 0;
         }
         let event_type = if interest & WASIX_EPOLL_TYPE_EPOLLOUT != 0 {
             P1_EVENTTYPE_FD_WRITE
@@ -5562,10 +5594,7 @@ mod tests {
             WASIX_EPOLL_TYPE_EPOLLIN
         );
 
-        assert_eq!(
-            local_epoll_mask(None, WASIX_EPOLL_TYPE_EPOLLIN),
-            WASIX_EPOLL_TYPE_EPOLLERR | WASIX_EPOLL_TYPE_EPOLLHUP
-        );
+        assert_eq!(local_epoll_mask(None, WASIX_EPOLL_TYPE_EPOLLIN), 0);
     }
 
     #[test]
