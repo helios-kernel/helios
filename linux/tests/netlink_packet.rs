@@ -1,5 +1,9 @@
 #![cfg(feature = "runtime")]
 
+helios_hal::critical_section::set_local_interrupt_mask_impl!(
+    helios_hal::critical_section::NoopInterruptMask
+);
+
 use bytes::Bytes;
 use core::future::Future;
 use core::num::NonZeroU32;

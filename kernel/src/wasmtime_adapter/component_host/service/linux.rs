@@ -5491,7 +5491,7 @@ where
                         &compile,
                         &shared.exec_runtime.exec_context,
                         program_argv.program_name(),
-                        &other,
+                        other,
                         None,
                         &timeline,
                     )

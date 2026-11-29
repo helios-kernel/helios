@@ -24,11 +24,12 @@ use crate::{
     TerminalAuthorityRights,
 };
 use crate::{
-    ComponentCache, ComponentOutputMode, ComponentOutputRoute, ComponentOutputStreamKind,
-    ComponentStoreData, ExecResult, InstanceId, ProgramExecError, ProgramExecErrorDetail,
-    ProgramExecErrorKind, RawMutex, RawMutexGuardResource, RawMutexResource, RawRwLock,
-    RawRwLockReadGuardResource, RawRwLockResource, RawRwLockWriteGuardResource, SerialPortResource,
-    elapsed_millis, largest_servable_user_bytes, monotonic_nanos, user_heap_stats,
+    CacheLookup, ComponentCache, ComponentOutputMode, ComponentOutputRoute,
+    ComponentOutputStreamKind, ComponentStoreData, ExecResult, InstanceId, ProgramExecError,
+    ProgramExecErrorDetail, ProgramExecErrorKind, RawMutex, RawMutexGuardResource,
+    RawMutexResource, RawRwLock, RawRwLockReadGuardResource, RawRwLockResource,
+    RawRwLockWriteGuardResource, SerialPortResource, elapsed_millis, largest_servable_user_bytes,
+    monotonic_nanos, user_heap_stats,
 };
 use helios_hal::cpu::Cpu;
 use smallvec::SmallVec;

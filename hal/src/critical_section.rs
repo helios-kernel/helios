@@ -373,6 +373,28 @@ pub fn with_local_interrupts_masked<R>(act: impl FnOnce() -> R) -> R {
     act()
 }
 
+/// A [`LocalInterruptMask`] for platforms and host test binaries that have no
+/// hardware interrupts to mask.
+///
+/// The spin lock inside each per-object IRQ-safe lock remains the whole of the
+/// cross-processor exclusion.
+pub struct NoopInterruptMask;
+
+impl LocalInterruptMask for NoopInterruptMask {
+    #[inline]
+    fn mask() -> bool {
+        false
+    }
+
+    #[inline]
+    unsafe fn restore(was_enabled: bool) {
+        debug_assert!(
+            !was_enabled,
+            "NoopInterruptMask::mask never reports interrupts as enabled"
+        );
+    }
+}
+
 /// Installs `$t` as the processor-local interrupt mask for the final
 /// binary.
 ///
