@@ -95,6 +95,7 @@ jobs:
         uses: release-plz/action@v0.5
         with:
           command: release
+          config: helios/release-plz.toml
           manifest_path: helios/Cargo.toml
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -128,6 +129,7 @@ jobs:
         uses: release-plz/action@v0.5
         with:
           command: release-pr
+          config: helios/release-plz.toml
           manifest_path: helios/Cargo.toml
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

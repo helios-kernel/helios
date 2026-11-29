@@ -253,6 +253,11 @@ class RunOptions:
     # count: each round times both sides once, and consecutive rounds swap
     # which goes first. None takes the lane's setting.
     rounds: int | None = None
+    # Subdirectory under `HELIOS_WORKLOAD_BENCH_RUNTIME_DIR` this options
+    # instance writes into, relative to the run's root: `.` for the top-level
+    # pass, `retry/` for a noise retry so its boots (and its own retake and
+    # reconfirm passes) never share a runtime directory with the first pass.
+    runtime_subdir: Path = Path()
 
     def __post_init__(self) -> None:
         if self.rounds is not None:
@@ -448,6 +453,21 @@ def driver_arguments(options: RunOptions, iterations: int, workloads: list[dict]
     return arguments
 
 
+def runtime_dir_for(options: RunOptions, out_root: Path) -> Path | None:
+    """The runtime directory one Helios invocation writes its per-boot
+    artifacts under, or None when the caller asked for none.
+
+    Mirrors ``out_root`` under the run's root (`round-1/`, `round-2/`,
+    `retake/`, `reconfirm/`, `retry/`), so a second round or a repeat pass
+    never overwrites an earlier boot's `net.pcap`, QEMU log, or raw
+    debug-serial capture (#903).
+    """
+    raw = os.environ.get("HELIOS_WORKLOAD_BENCH_RUNTIME_DIR")
+    if not raw:
+        return None
+    return Path(raw) / options.runtime_subdir / out_root.relative_to(options.out_dir)
+
+
 def helios_command(
     options: RunOptions,
     common: list[str],
@@ -475,6 +495,9 @@ def helios_command(
         "HELIOS_WORKLOAD_BENCH_NET_BACKEND": lane.net_backend,
         "HELIOS_WORKLOAD_BENCH_RPC_TRANSPORT": lane.rpc_transport,
     }
+    runtime_dir = runtime_dir_for(options, out_root)
+    if runtime_dir is not None:
+        env["HELIOS_WORKLOAD_BENCH_RUNTIME_DIR"] = str(runtime_dir)
     if options.network.ifname:
         env["HELIOS_WORKLOAD_BENCH_NET_IFNAME"] = options.network.ifname
     if options.network.bridge:
@@ -1503,6 +1526,7 @@ def retry(
         options,
         out_dir=options.out_dir / RETRY_OUT,
         sides=options.sides & HELIOS_SIDES,
+        runtime_subdir=options.runtime_subdir / RETRY_OUT,
     )
     orders = boot_orders(retry_options, workloads)
     execute(
