@@ -2,6 +2,7 @@
 name = "helios-inspector"
 version = "0.1.0"
 edition.workspace = true
+publish = false
 
 [[bin]]
 name = "helios"

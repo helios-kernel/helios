@@ -606,8 +606,14 @@ impl<T: VirtioTransport> VirtioSndDevice<T> {
         self.event_arrivals.notify_all();
     }
 
-    /// Runs one control command and checks the status it answers with.
-    async fn control_command(&self, request: &[u8], response: &mut [u8]) -> AudioResult<u32> {
+    /// Runs one control command, checks the status it answers with, and
+    /// ensures the device wrote every byte the caller asked for.
+    async fn control_command(
+        &self,
+        reply_name: &'static str,
+        request: &[u8],
+        response: &mut [u8],
+    ) -> AudioResult<usize> {
         let written = {
             let ticket = submit_control(
                 &self.control_inflight,
@@ -619,14 +625,27 @@ impl<T: VirtioTransport> VirtioSndDevice<T> {
             .await?;
             let reply =
                 await_completion(&self.control, ticket, || self.completions.notified()).await?;
-            response.copy_from_slice(reply.response());
-            reply.written()
+            let written = usize::try_from(reply.written()).map_err(|_| IoError::DeviceFault)?;
+            let copied = written.min(response.len());
+            response[..copied].copy_from_slice(&reply.response()[..copied]);
+            written
         };
-        if (written as usize) < HEADER_BYTES {
-            return Err(IoError::DeviceFault.into());
+        if written < HEADER_BYTES {
+            return Err(AudioError::ShortReply {
+                reply: reply_name,
+                expected: response.len(),
+                actual: written,
+            });
         }
-        check_status(status_of(response)?)?;
-        Ok(written)
+        check_status(status_of(&response[..HEADER_BYTES])?)?;
+        if written < response.len() {
+            return Err(AudioError::ShortReply {
+                reply: reply_name,
+                expected: response.len(),
+                actual: written,
+            });
+        }
+        Ok(written.min(response.len()))
     }
 
     /// Runs one command whose whole body is a PCM header.
@@ -1026,17 +1045,31 @@ impl<T: VirtioTransport> PlaybackDevice for VirtioSndDevice<T> {
     }
 
     async fn jacks(&self) -> AudioResult<JackList> {
-        let request = encode_query_info(R_JACK_INFO, self.topology.jacks.len(), JACK_INFO_BYTES);
+        let count = self.topology.jacks.len();
+        if count == 0 {
+            return Ok(JackList::new());
+        }
+        let expected = HEADER_BYTES + count * JACK_INFO_BYTES;
+        let request = encode_query_info(R_JACK_INFO, count, JACK_INFO_BYTES);
         let mut response = [0_u8; MAX_JACK_INFO_REPLY];
-        self.control_command(&request, &mut response).await?;
-        decode_jacks(&response, self.topology.jacks.len())
+        let written = self
+            .control_command("JACK_INFO", &request, &mut response[..expected])
+            .await?;
+        decode_jacks(&response[..written], count)
     }
 
     async fn channel_maps(&self) -> AudioResult<ChannelMapList> {
-        let request = encode_query_info(R_CHMAP_INFO, self.topology.chmaps.len(), CHMAP_INFO_BYTES);
+        let count = self.topology.chmaps.len();
+        if count == 0 {
+            return Ok(ChannelMapList::new());
+        }
+        let expected = HEADER_BYTES + count * CHMAP_INFO_BYTES;
+        let request = encode_query_info(R_CHMAP_INFO, count, CHMAP_INFO_BYTES);
         let mut response = [0_u8; MAX_CHMAP_INFO_REPLY];
-        self.control_command(&request, &mut response).await?;
-        decode_channel_maps(&response, self.topology.chmaps.len())
+        let written = self
+            .control_command("CHMAP_INFO", &request, &mut response[..expected])
+            .await?;
+        decode_channel_maps(&response[..written], count)
     }
 
     async fn set_params(&self, stream: StreamId, params: PcmParams) -> AudioResult<()> {
@@ -1169,7 +1202,17 @@ impl<T: VirtioTransport> PlaybackDevice for VirtioSndDevice<T> {
                 // asked, so it can raise its line before the platform has
                 // routed that line anywhere, and the reader's first park
                 // is what clears the raise nobody could deliver.
-                self.transport.ack_interrupt();
+                //
+                // Acknowledging reads and clears every cause across all
+                // queues on the device, so a used-buffer or configuration
+                // cause raised for a control command or transmit period
+                // may have been withdrawn here before `handle_interrupt`
+                // runs. Wake completion waiters whenever any cause was
+                // pending so none of them parks on a cause this reader
+                // cleared.
+                if self.transport.ack_interrupt().is_pending() {
+                    self.completions.notify_all();
+                }
                 // The device may have published between the drain above
                 // and that acknowledgement, in which case the line it
                 // raised has just been cleared and the ring holds an
@@ -1284,10 +1327,19 @@ fn read_topology<T: VirtioTransport>(
         jacks,
         chmaps,
     } = counts;
-    let mut ask = |request: &[u8], response_bytes: usize| {
-        query_blocking(transport, control, inflight, slots, request, response_bytes)
+    let mut ask = |reply: &'static str, request: &[u8], response_bytes: usize| {
+        query_blocking(
+            transport,
+            control,
+            inflight,
+            slots,
+            reply,
+            request,
+            response_bytes,
+        )
     };
     let reply = ask(
+        "PCM_INFO",
         &encode_query_info(R_PCM_INFO, streams, PCM_INFO_BYTES),
         HEADER_BYTES + streams * PCM_INFO_BYTES,
     )?;
@@ -1297,6 +1349,7 @@ fn read_topology<T: VirtioTransport>(
         JackList::new()
     } else {
         let reply = ask(
+            "JACK_INFO",
             &encode_query_info(R_JACK_INFO, jacks, JACK_INFO_BYTES),
             HEADER_BYTES + jacks * JACK_INFO_BYTES,
         )?;
@@ -1307,6 +1360,7 @@ fn read_topology<T: VirtioTransport>(
         ChannelMapList::new()
     } else {
         let reply = ask(
+            "CHMAP_INFO",
             &encode_query_info(R_CHMAP_INFO, chmaps, CHMAP_INFO_BYTES),
             HEADER_BYTES + chmaps * CHMAP_INFO_BYTES,
         )?;
@@ -1333,6 +1387,7 @@ fn query_blocking<T: VirtioTransport>(
     queue: &mut VirtQueue<T>,
     inflight: &InFlight<{ CONTROL_QUEUE_SIZE as usize }>,
     slots: &ControlSlots<TransportBuffer<T>>,
+    reply_name: &'static str,
     request: &[u8],
     response_bytes: usize,
 ) -> AudioResult<Vec<u8>> {
@@ -1345,10 +1400,23 @@ fn query_blocking<T: VirtioTransport>(
         &[Part::Request(request), Part::Response(response_bytes)],
         &mut response,
     )?;
-    if (written as usize) < HEADER_BYTES {
-        return Err(IoError::DeviceFault.into());
+    let written = usize::try_from(written).map_err(|_| IoError::DeviceFault)?;
+    if written < HEADER_BYTES {
+        return Err(AudioError::ShortReply {
+            reply: reply_name,
+            expected: response_bytes,
+            actual: written,
+        });
     }
-    check_status(status_of(&response)?)?;
+    check_status(status_of(&response[..HEADER_BYTES])?)?;
+    if written < response_bytes {
+        return Err(AudioError::ShortReply {
+            reply: reply_name,
+            expected: response_bytes,
+            actual: written,
+        });
+    }
+    response.truncate(written.min(response_bytes));
     Ok(response)
 }
 
@@ -1460,8 +1528,11 @@ fn decode_event(slot: &[u8], used_len: u32) -> AudioResult<AudioEvent> {
     // one means the ring and the device disagree about the buffer, and
     // guessing which half is real would report something that never
     // happened.
-    if usize::try_from(used_len).map_err(|_| IoError::DeviceFault)? != EVENT_BYTES {
-        return Err(IoError::DeviceFault.into());
+    if usize::try_from(used_len).ok() != Some(EVENT_BYTES) {
+        return Err(AudioError::MalformedEvent {
+            expected: EVENT_BYTES,
+            actual: used_len,
+        });
     }
     let code = word_at(slot, 0)?;
     let data = word_at(slot, 4)?;
@@ -1474,8 +1545,21 @@ fn decode_event(slot: &[u8], used_len: u32) -> AudioResult<AudioEvent> {
     }
 }
 
+/// Ensures an information reply covers its header plus every expected item.
+fn check_reply_len(reply: &'static str, response: &[u8], expected: usize) -> AudioResult<()> {
+    if response.len() < expected {
+        return Err(AudioError::ShortReply {
+            reply,
+            expected,
+            actual: response.len(),
+        });
+    }
+    Ok(())
+}
+
 /// Decodes the `struct virtio_snd_pcm_info` array of a `PCM_INFO` reply.
 fn decode_streams(response: &[u8], count: usize) -> AudioResult<StreamList> {
+    check_reply_len("PCM_INFO", response, HEADER_BYTES + count * PCM_INFO_BYTES)?;
     let mut streams = StreamList::new();
     for index in 0..count {
         let entry = item(response, index, PCM_INFO_BYTES)?;
@@ -1495,6 +1579,11 @@ fn decode_streams(response: &[u8], count: usize) -> AudioResult<StreamList> {
 /// Decodes the `struct virtio_snd_jack_info` array of a `JACK_INFO`
 /// reply.
 fn decode_jacks(response: &[u8], count: usize) -> AudioResult<JackList> {
+    check_reply_len(
+        "JACK_INFO",
+        response,
+        HEADER_BYTES + count * JACK_INFO_BYTES,
+    )?;
     let mut jacks = JackList::new();
     for index in 0..count {
         let entry = item(response, index, JACK_INFO_BYTES)?;
@@ -1513,6 +1602,11 @@ fn decode_jacks(response: &[u8], count: usize) -> AudioResult<JackList> {
 /// Decodes the `struct virtio_snd_chmap_info` array of a `CHMAP_INFO`
 /// reply.
 fn decode_channel_maps(response: &[u8], count: usize) -> AudioResult<ChannelMapList> {
+    check_reply_len(
+        "CHMAP_INFO",
+        response,
+        HEADER_BYTES + count * CHMAP_INFO_BYTES,
+    )?;
     let mut maps = ChannelMapList::new();
     for index in 0..count {
         let entry = item(response, index, CHMAP_INFO_BYTES)?;

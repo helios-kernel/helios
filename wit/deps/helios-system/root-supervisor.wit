@@ -90,9 +90,12 @@ interface root-supervisor {
   /// Spawn request for a managed component or native process with an explicit
   /// bounded `oom-policy` and optional named hardware device grants.
   record managed-spawn-request {
+    /// Instance-registry name for this component (e.g. `"cat-image-hello"`).
     name: string,
+    /// Command-line arguments passed as `argv[1..]`.
     args: list<string>,
     env: list<tuple<string, string>>,
+    /// Guest path to the executable; also passed to the child as `argv[0]`.
     path: string,
     cwd: option<string>,
     sockets: list<inherited-socket>,
