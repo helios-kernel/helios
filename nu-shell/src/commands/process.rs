@@ -56,7 +56,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for HeliosInspect {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let path: Option<String> = ctx.call.opt(ctx.engine_state, ctx.stack, 0)?;
         let entries = ctx
@@ -119,7 +119,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for Ps {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let long = ctx.call.has_flag(ctx.engine_state, ctx.stack, "long")?;
         let procs = ctx
@@ -199,7 +199,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for Kill {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let force = ctx.call.has_flag(ctx.engine_state, ctx.stack, "force")?;
         let signal: Option<String> = ctx.call.get_flag(ctx.engine_state, ctx.stack, "signal")?;
@@ -246,7 +246,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for Whoami {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let name = ctx
             .env
@@ -286,7 +286,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for Sleep {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let first: i64 = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
         let rest: Vec<i64> = ctx.call.rest(ctx.engine_state, ctx.stack, 1)?;
@@ -333,7 +333,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for Clear {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         ctx.env
             .clear()
@@ -372,7 +372,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for WithScope {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let scope: String = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
         let closure: Closure = ctx.call.req(ctx.engine_state, ctx.stack, 1)?;
@@ -446,7 +446,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for WithSnapshot {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let name: String = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
         let moniker: Option<String> = ctx.call.get_flag(ctx.engine_state, ctx.stack, "moniker")?;
@@ -538,7 +538,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for WithInstructionProfile {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let target: Option<String> = ctx.call.get_flag(ctx.engine_state, ctx.stack, "target")?;
         let closure: Closure = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;

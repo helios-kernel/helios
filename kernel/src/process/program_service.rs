@@ -193,7 +193,7 @@ pub struct ProgramOutOfMemory {
 /// failure paths — and small enough that `ProgramExecError` still fits the
 /// budget asserted below, since the error travels by value through every
 /// `Result` on the program path.
-const RUNTIME_MESSAGE_CAPACITY: usize = 112;
+const RUNTIME_MESSAGE_CAPACITY: usize = 104;
 
 /// What the runtime itself said about a failure the kernel has no name for.
 ///
@@ -570,11 +570,12 @@ impl ProgramExecError {
 }
 
 /// Every fallible program operation returns this by value, so its size is a
-/// property of the whole program path rather than of this type alone. 128
-/// bytes is `clippy::result_large_err`'s budget for an `Err` variant, and
-/// [`RUNTIME_MESSAGE_CAPACITY`] is what has to give if the struct grows.
+/// property of the whole program path rather than of this type alone. Clippy's
+/// `result_large_err` default flags any `Err` variant of 128 bytes or more, so
+/// the struct must stay strictly under 128 bytes, and
+/// [`RUNTIME_MESSAGE_CAPACITY`] is what has to give if it grows.
 const _: () = assert!(
-    size_of::<ProgramExecError>() <= 128,
+    size_of::<ProgramExecError>() < 128,
     "ProgramExecError outgrew the budget an Err variant is allowed to carry"
 );
 

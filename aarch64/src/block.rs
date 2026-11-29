@@ -23,11 +23,11 @@ use helios_virtio::{
     DeviceType, VirtioBlockDevice as RawVirtioBlockDevice, VirtioBlockResource, VirtioBusTransport,
 };
 
-use crate::Aarch64Cpu;
 use crate::debug_state::RuntimeState;
-use crate::iommu::{self, Aarch64DmaArenas, Aarch64VirtioTransport, Confinement};
-use crate::pci::{PciRoot, VirtioFunctions, VirtioPciFunction};
+use crate::iommu::{self, Aarch64VirtioTransport};
+use crate::pci::{VirtioFunctions, VirtioPciFunction};
 use crate::platform::{PlatformDescription, VirtioMmioSlot};
+use crate::{Aarch64Cpu, PlatformDevices};
 
 pub(crate) type Aarch64VirtioBlockDevice =
     VirtioBlockResource<Aarch64VirtioTransport, Aarch64Cpu, helios_kernel::BlockPages>;
@@ -82,17 +82,9 @@ impl fmt::Display for BlockCandidate {
 /// Brings up every block device on the PCI and platform buses and hands
 /// them to the kernel, which gives each the role its serial names and
 /// returns the scratch disk for swap.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn install<WatchdogImpl, MeasuredBootImpl>(
-    cpu: &Aarch64Cpu,
+    devices: &mut PlatformDevices<'_>,
     kernel: &helios_kernel::Kernel<Aarch64Cpu, WatchdogImpl, MeasuredBootImpl>,
-    platform: &PlatformDescription,
-    pci: Option<&PciRoot>,
-    pci_virtio: Option<&VirtioFunctions>,
-    arenas: &mut Aarch64DmaArenas,
-    confinement: Option<&mut Confinement>,
-    physical_memory_offset: usize,
-    handoff: &crate::LimineBootHandoff,
     debug_state: &RuntimeState,
     root: helios_kernel::RootEntropyHandle,
 ) -> Vec<BlockInterrupt>
@@ -100,17 +92,8 @@ where
     WatchdogImpl: helios_hal::watchdog::Watchdog + Clone,
     MeasuredBootImpl: helios_hal::measured_boot::MeasuredBoot,
 {
-    let discovered = discover_block_devices(
-        cpu,
-        platform,
-        pci,
-        pci_virtio,
-        arenas,
-        confinement,
-        physical_memory_offset,
-        handoff,
-    );
-    let devices: Vec<_> = discovered
+    let discovered = discover_block_devices(devices);
+    let block_devices: Vec<_> = discovered
         .iter()
         .map(|interrupt| interrupt.device.inner.clone())
         .collect();
@@ -118,14 +101,14 @@ where
     let spawner = kernel.spawner();
     let timer = kernel.timer();
     let native_spaces = kernel.native_spaces();
-    let swap_cpu = *cpu;
-    if !devices.is_empty() {
+    let swap_cpu = *devices.cpu;
+    if !block_devices.is_empty() {
         debug_state.begin_block_discovery();
     }
     helios_kernel::install_block_devices(
         kernel,
         root,
-        devices,
+        block_devices,
         move |service, scratch, mount_sources, hibernate| {
             state.install_block_service(service);
             if let Some(cache) = mount_sources {
@@ -155,17 +138,25 @@ where
     discovered
 }
 
-#[allow(clippy::too_many_arguments)]
-fn discover_block_devices(
-    cpu: &Aarch64Cpu,
-    platform: &PlatformDescription,
-    pci: Option<&PciRoot>,
-    pci_virtio: Option<&VirtioFunctions>,
-    arenas: &mut Aarch64DmaArenas,
-    mut confinement: Option<&mut Confinement>,
-    physical_memory_offset: usize,
-    handoff: &crate::LimineBootHandoff,
-) -> Vec<BlockInterrupt> {
+fn discover_block_devices(devices: &mut PlatformDevices<'_>) -> Vec<BlockInterrupt> {
+    let PlatformDevices {
+        cpu,
+        platform,
+        pci,
+        pci_virtio,
+        arenas,
+        confinement,
+        physical_memory_offset,
+        handoff,
+    } = devices;
+    let cpu = *cpu;
+    let platform = *platform;
+    let pci = *pci;
+    let pci_virtio = *pci_virtio;
+    let arenas = &mut **arenas;
+    let mut confinement = confinement.as_deref_mut();
+    let physical_memory_offset = *physical_memory_offset;
+    let handoff = *handoff;
     let mut candidates = Vec::new();
     if let Some(pci_virtio) = pci_virtio {
         candidates.extend(

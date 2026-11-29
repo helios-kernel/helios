@@ -71,6 +71,37 @@ where
     pub(super) default_linux_image: Option<crate::DefaultLinuxImage<StorageImpl>>,
 }
 
+pub(super) struct Preview1ProgramStoreInit<CpuImpl, Net, StorageImpl, VsockImpl = crate::NoVsock>
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
+{
+    pub(super) cpu: CpuImpl,
+    pub(super) timer: crate::Timer<CpuImpl>,
+    pub(super) spawner: crate::InstanceSpawner<CpuImpl>,
+    pub(super) runtime_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
+    pub(super) interrupts: Arc<GuestInterrupts>,
+    pub(super) instance: crate::RegisteredInstance,
+    pub(super) parent_instance_id: Option<crate::InstanceId>,
+    pub(super) arguments: Vec<String>,
+    pub(super) environment: Vec<(String, String)>,
+    pub(super) authority: ProcessAuthority,
+    pub(super) output_mode: OutputMode,
+    pub(super) read_serial: crate::SerialReader,
+    pub(super) write_serial: crate::DebugSerialWriter,
+    pub(super) imported_memory: Option<SharedMemory>,
+    pub(super) filesystem: Option<Namespace<StorageImpl>>,
+    pub(super) descriptors: DescriptorOrigin<Net, VsockImpl>,
+    pub(super) signal_state: WasixSignalState,
+    pub(super) thread_signals: WasixSignalState,
+    pub(super) signal_dispositions: Vec<WasixSignalDisposition>,
+    pub(super) current_core_module: Option<Arc<WasmtimeCompiledCoreModule>>,
+    pub(super) wasix_abi: bool,
+    pub(super) threads: WasixImageThreads<CpuImpl, Net, StorageImpl, VsockImpl>,
+}
+
 impl<CpuImpl, Net, StorageImpl, VsockImpl>
     Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>
 where
@@ -79,31 +110,33 @@ where
     StorageImpl: crate::Storage,
     VsockImpl: crate::ComponentVsockService,
 {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
-        cpu: CpuImpl,
-        timer: crate::Timer<CpuImpl>,
-        spawner: crate::InstanceSpawner<CpuImpl>,
-        runtime_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
-        interrupts: Arc<GuestInterrupts>,
-        instance: crate::RegisteredInstance,
-        parent_instance_id: Option<crate::InstanceId>,
-        arguments: Vec<String>,
-        environment: Vec<(String, String)>,
-        authority: ProcessAuthority,
-        output_mode: OutputMode,
-        read_serial: crate::SerialReader,
-        write_serial: crate::DebugSerialWriter,
-        imported_memory: Option<SharedMemory>,
-        filesystem: Option<Namespace<StorageImpl>>,
-        descriptors: DescriptorOrigin<Net, VsockImpl>,
-        signal_state: WasixSignalState,
-        thread_signals: WasixSignalState,
-        signal_dispositions: Vec<WasixSignalDisposition>,
-        current_core_module: Option<Arc<WasmtimeCompiledCoreModule>>,
-        wasix_abi: bool,
-        threads: WasixImageThreads<CpuImpl, Net, StorageImpl, VsockImpl>,
+        init: Preview1ProgramStoreInit<CpuImpl, Net, StorageImpl, VsockImpl>,
     ) -> Self {
+        let Preview1ProgramStoreInit {
+            cpu,
+            timer,
+            spawner,
+            runtime_state,
+            interrupts,
+            instance,
+            parent_instance_id,
+            arguments,
+            environment,
+            authority,
+            output_mode,
+            read_serial,
+            write_serial,
+            imported_memory,
+            filesystem,
+            descriptors,
+            signal_state,
+            thread_signals,
+            signal_dispositions,
+            current_core_module,
+            wasix_abi,
+            threads,
+        } = init;
         let filesystem = filesystem.unwrap_or_else(|| runtime_state.root_namespace().descend());
         let identity = helios_unix::ProcessIdentity::new(
             core::num::NonZeroU64::new(instance.id().raw()).expect("live instance ID is nonzero"),
@@ -1746,14 +1779,16 @@ where
                     p1_reply(
                         p1_path_open(
                             &mut caller,
-                            fd,
-                            dirflags as u32,
-                            path as u32,
-                            path_len as u32,
-                            oflags as u16,
-                            fs_rights_base as u64,
-                            fdflags as u16,
-                            opened_fd as u32,
+                            PathOpenArgs {
+                                fd,
+                                dirflags: dirflags as u32,
+                                path: path as u32,
+                                path_len: path_len as u32,
+                                oflags: oflags as u16,
+                                rights: fs_rights_base as u64,
+                                fdflags: fdflags as u16,
+                                opened_fd: opened_fd as u32,
+                            },
                         )
                         .await,
                     )
@@ -3105,7 +3140,10 @@ where
 /// Writes the bytes `layout` names through the open file description
 /// `open`, as [`p1_write_file`] describes; `append` is the description's
 /// `APPEND` status flag.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threads explicit namespace, guest memory, iov layout, clock, and storage payer alongside open-file state"
+)]
 async fn p1_write_open_file<StorageImpl: crate::Storage>(
     namespace: &Namespace<StorageImpl>,
     open: &OpenFile<FsDescriptor>,
@@ -3403,17 +3441,31 @@ where
     Ok(p1::errno::SUCCESS)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+pub(super) struct PathOpenArgs {
+    pub(super) fd: i32,
+    pub(super) dirflags: u32,
+    pub(super) path: u32,
+    pub(super) path_len: u32,
+    pub(super) oflags: u16,
+    pub(super) rights: u64,
+    pub(super) fdflags: u16,
+    pub(super) opened_fd: u32,
+}
+
+pub(super) struct ResolvedPathOpen {
+    pub(super) base: FsDescriptor,
+    pub(super) path: String,
+    pub(super) path_flags: fs_types::PathFlags,
+    pub(super) open_flags: fs_types::OpenFlags,
+    pub(super) descriptor_flags: FsDescriptorFlags,
+    pub(super) fdflags: u16,
+    pub(super) opened_fd: u32,
+}
+
 pub(super) async fn p1_path_open<CpuImpl, Net, StorageImpl, VsockImpl>(
     caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
-    fd: i32,
-    dirflags: u32,
-    path: u32,
-    path_len: u32,
-    oflags: u16,
-    rights: u64,
-    fdflags: u16,
-    opened_fd: u32,
+    args: PathOpenArgs,
 ) -> Result<i32, P1Stop>
 where
     CpuImpl: Cpu + Clone,
@@ -3421,6 +3473,16 @@ where
     StorageImpl: crate::Storage,
     VsockImpl: crate::ComponentVsockService,
 {
+    let PathOpenArgs {
+        fd,
+        dirflags,
+        path,
+        path_len,
+        oflags,
+        rights,
+        fdflags,
+        opened_fd,
+    } = args;
     let Some(memory) = p1_async_memory(caller) else {
         return Ok(p1::errno::FAULT);
     };
@@ -3440,28 +3502,23 @@ where
     p1_path_open_resolved(
         caller,
         &memory,
-        base,
-        path,
-        path_flags,
-        open_flags,
-        descriptor_flags,
-        fdflags,
-        opened_fd,
+        ResolvedPathOpen {
+            base,
+            path,
+            path_flags,
+            open_flags,
+            descriptor_flags,
+            fdflags,
+            opened_fd,
+        },
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn p1_path_open_resolved<CpuImpl, Net, StorageImpl, VsockImpl>(
     caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     memory: &Preview1AsyncMemory,
-    base: FsDescriptor,
-    path: String,
-    path_flags: fs_types::PathFlags,
-    open_flags: fs_types::OpenFlags,
-    descriptor_flags: FsDescriptorFlags,
-    fdflags: u16,
-    opened_fd: u32,
+    open: ResolvedPathOpen,
 ) -> Result<i32, P1Stop>
 where
     CpuImpl: Cpu + Clone,
@@ -3469,6 +3526,15 @@ where
     StorageImpl: crate::Storage,
     VsockImpl: crate::ComponentVsockService,
 {
+    let ResolvedPathOpen {
+        base,
+        path,
+        path_flags,
+        open_flags,
+        descriptor_flags,
+        fdflags,
+        opened_fd,
+    } = open;
     match p1_open_null_device(&base, &path, open_flags) {
         Ok(true) => {
             let fd = match caller

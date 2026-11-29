@@ -14,8 +14,9 @@ use helios_hal::cpu::Cpu;
 use helios_kernel::ExternalInterruptHandler;
 use helios_virtio::{DeviceType, VirtioBusTransport, VirtioInputDevice as RawVirtioInputDevice};
 
-use crate::iommu::{self, Aarch64DmaArenas, Aarch64VirtioTransport, Confinement};
-use crate::pci::{PciRoot, VirtioFunctions};
+use crate::PlatformDevices;
+use crate::iommu::{self, Aarch64VirtioTransport};
+use crate::pci::VirtioFunctions;
 use crate::platform::PlatformDescription;
 
 pub(crate) type Aarch64VirtioInputDevice = RawVirtioInputDevice<Aarch64VirtioTransport>;
@@ -56,33 +57,16 @@ pub(crate) fn count_input_devices(
 
 /// Brings up every input device on the PCI and platform buses, hands them
 /// all to the kernel, and publishes `helios:system/input`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn install<WatchdogImpl, MeasuredBootImpl>(
-    cpu: &crate::Aarch64Cpu,
+    devices: &mut PlatformDevices<'_>,
     kernel: &helios_kernel::Kernel<crate::Aarch64Cpu, WatchdogImpl, MeasuredBootImpl>,
-    platform: &PlatformDescription,
-    pci: Option<&PciRoot>,
-    pci_virtio: Option<&VirtioFunctions>,
-    arenas: &mut Aarch64DmaArenas,
-    confinement: Option<&mut Confinement>,
-    physical_memory_offset: usize,
-    handoff: &crate::LimineBootHandoff,
     debug_state: &crate::debug_state::RuntimeState,
 ) -> Vec<InputInterrupt>
 where
     WatchdogImpl: helios_hal::watchdog::Watchdog + Clone,
     MeasuredBootImpl: helios_hal::measured_boot::MeasuredBoot,
 {
-    let discovered = discover_input_devices(
-        cpu,
-        platform,
-        pci,
-        pci_virtio,
-        arenas,
-        confinement,
-        physical_memory_offset,
-        handoff,
-    );
+    let discovered = discover_input_devices(devices);
     let service = helios_kernel::install_input_devices(
         kernel,
         discovered
@@ -93,17 +77,25 @@ where
     discovered
 }
 
-#[allow(clippy::too_many_arguments)]
-fn discover_input_devices(
-    cpu: &crate::Aarch64Cpu,
-    platform: &PlatformDescription,
-    pci: Option<&PciRoot>,
-    pci_virtio: Option<&VirtioFunctions>,
-    arenas: &mut Aarch64DmaArenas,
-    mut confinement: Option<&mut Confinement>,
-    physical_memory_offset: usize,
-    handoff: &crate::LimineBootHandoff,
-) -> Vec<InputInterrupt> {
+fn discover_input_devices(devices: &mut PlatformDevices<'_>) -> Vec<InputInterrupt> {
+    let PlatformDevices {
+        cpu,
+        platform,
+        pci,
+        pci_virtio,
+        arenas,
+        confinement,
+        physical_memory_offset,
+        handoff,
+    } = devices;
+    let cpu = *cpu;
+    let platform = *platform;
+    let pci = *pci;
+    let pci_virtio = *pci_virtio;
+    let arenas = &mut **arenas;
+    let mut confinement = confinement.as_deref_mut();
+    let physical_memory_offset = *physical_memory_offset;
+    let handoff = *handoff;
     let mut devices = Vec::new();
     if let (Some(pci), Some(pci_virtio)) = (pci, pci_virtio) {
         for function in pci_virtio.of_type(DeviceType::Input) {

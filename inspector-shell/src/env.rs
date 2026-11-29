@@ -1734,7 +1734,7 @@ impl HeliosEnv for HostEnv {
         name: &'a str,
         ctx: &'a mut AsyncCommandContext<'_, Self>,
         input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         run_custom_command_boxed(self, name, ctx, input).await
     }
 }
@@ -1746,7 +1746,7 @@ fn run_custom_command_boxed<'a>(
     name: &'a str,
     ctx: &'a mut AsyncCommandContext<'_, HostEnv>,
     input: AsyncPipelineData,
-) -> Pin<Box<dyn Future<Output = Result<AsyncPipelineData, ShellError>> + Send + 'a>> {
+) -> Pin<Box<dyn Future<Output = Result<AsyncPipelineData, Box<ShellError>>> + Send + 'a>> {
     match name {
         "fleet" => Box::pin(run_fleet_overview(env, ctx)),
         "fleet inspect" => Box::pin(run_fleet_inspect(env, ctx)),
@@ -2011,7 +2011,7 @@ fn spec_host_save() -> CustomCommandSpec {
 async fn run_fleet_overview(
     env: &HostEnv,
     ctx: &mut AsyncCommandContext<'_, HostEnv>,
-) -> Result<AsyncPipelineData, ShellError> {
+) -> Result<AsyncPipelineData, Box<ShellError>> {
     let head = ctx.call.head;
     let fleet = env.effective_fleet();
     let rows: Vec<Value> = fleet
@@ -2035,7 +2035,7 @@ async fn run_fleet_overview(
 async fn run_fleet_inspect(
     env: &HostEnv,
     ctx: &mut AsyncCommandContext<'_, HostEnv>,
-) -> Result<AsyncPipelineData, ShellError> {
+) -> Result<AsyncPipelineData, Box<ShellError>> {
     let head = ctx.call.head;
     let prefix: Option<String> = ctx.call.opt(ctx.engine_state, ctx.stack, 0)?;
     let limit: Option<i64> = ctx.call.get_flag(ctx.engine_state, ctx.stack, "limit")?;
@@ -2076,7 +2076,7 @@ async fn run_fleet_inspect(
 async fn run_fleet_ps(
     env: &HostEnv,
     ctx: &mut AsyncCommandContext<'_, HostEnv>,
-) -> Result<AsyncPipelineData, ShellError> {
+) -> Result<AsyncPipelineData, Box<ShellError>> {
     let head = ctx.call.head;
     let outcomes = env.effective_fleet().ps().await;
     let mut rows = Vec::new();
@@ -2127,7 +2127,7 @@ async fn run_fleet_ps(
 async fn run_fleet_exec(
     env: &HostEnv,
     ctx: &mut AsyncCommandContext<'_, HostEnv>,
-) -> Result<AsyncPipelineData, ShellError> {
+) -> Result<AsyncPipelineData, Box<ShellError>> {
     let head = ctx.call.head;
     let path: String = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
     let args: Vec<String> = ctx.call.rest(ctx.engine_state, ctx.stack, 1)?;
@@ -2172,7 +2172,7 @@ async fn run_fleet_exec(
 async fn run_bundle(
     env: &HostEnv,
     ctx: &mut AsyncCommandContext<'_, HostEnv>,
-) -> Result<AsyncPipelineData, ShellError> {
+) -> Result<AsyncPipelineData, Box<ShellError>> {
     let head = ctx.call.head;
     let output: String = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
     let bundle = DiagnosticBundle::collect(&env.session)
@@ -2198,7 +2198,7 @@ async fn run_bundle(
 async fn run_trace(
     env: &HostEnv,
     ctx: &mut AsyncCommandContext<'_, HostEnv>,
-) -> Result<AsyncPipelineData, ShellError> {
+) -> Result<AsyncPipelineData, Box<ShellError>> {
     let head = ctx.call.head;
     let min_level_str: Option<String> =
         ctx.call
@@ -2278,7 +2278,7 @@ async fn run_trace(
 async fn run_host_ls(
     ctx: &mut AsyncCommandContext<'_, HostEnv>,
     input: AsyncPipelineData,
-) -> Result<AsyncPipelineData, ShellError> {
+) -> Result<AsyncPipelineData, Box<ShellError>> {
     let local = ctx.call.has_flag(ctx.engine_state, ctx.stack, "local")?;
     if !local {
         return helios_nu::commands::fs::Ls.run_async(ctx, input).await;
@@ -2340,7 +2340,7 @@ async fn run_host_ls(
 async fn run_host_open(
     ctx: &mut AsyncCommandContext<'_, HostEnv>,
     input: AsyncPipelineData,
-) -> Result<AsyncPipelineData, ShellError> {
+) -> Result<AsyncPipelineData, Box<ShellError>> {
     let local = ctx.call.has_flag(ctx.engine_state, ctx.stack, "local")?;
     if !local {
         return helios_nu::commands::fs::Open.run_async(ctx, input).await;
@@ -2349,10 +2349,10 @@ async fn run_host_open(
     let raw_flag = ctx.call.has_flag(ctx.engine_state, ctx.stack, "raw")?;
     let paths: Vec<Spanned<NuGlob>> = ctx.call.rest(ctx.engine_state, ctx.stack, 0)?;
     if paths.is_empty() {
-        return Err(ShellError::MissingParameter {
+        return Err(Box::new(ShellError::MissingParameter {
             param_name: "files".to_owned(),
             span: head,
-        });
+        }));
     }
     let mut outputs = Vec::with_capacity(paths.len());
     for p in paths {
@@ -2419,7 +2419,7 @@ async fn run_host_open(
 async fn run_host_save(
     ctx: &mut AsyncCommandContext<'_, HostEnv>,
     input: AsyncPipelineData,
-) -> Result<AsyncPipelineData, ShellError> {
+) -> Result<AsyncPipelineData, Box<ShellError>> {
     let local = ctx.call.has_flag(ctx.engine_state, ctx.stack, "local")?;
     if !local {
         return helios_nu::commands::fs::Save.run_async(ctx, input).await;
@@ -2576,8 +2576,12 @@ fn exec_error_kind_label(kind: rpc_programs::ExecErrorKind) -> &'static str {
     }
 }
 
-fn shell_err(title: impl Into<String>, msg: impl Into<String>, span: Span) -> ShellError {
-    ShellError::Generic(GenericError::new(title.into(), msg.into(), span))
+fn shell_err(title: impl Into<String>, msg: impl Into<String>, span: Span) -> Box<ShellError> {
+    Box::new(ShellError::Generic(GenericError::new(
+        title.into(),
+        msg.into(),
+        span,
+    )))
 }
 
 /// Convert a [`BTreeMap`] of labels into a formatted `k=v,...` string.
@@ -2882,11 +2886,11 @@ fn wire_ops_child_streams(
         tokio::spawn(async move {
             while let Ok(item) = child_stdout.recv().await {
                 let mapped = item.map_err(|err| {
-                    ShellError::Generic(GenericError::new(
+                    shell_err(
                         format!("{label} stdout error"),
                         err.to_string(),
                         Span::unknown(),
-                    ))
+                    )
                 });
                 if stdout_tx.send(mapped).await.is_err() {
                     break;
@@ -2915,11 +2919,11 @@ fn wire_ops_child_streams(
         tokio::spawn(async move {
             while let Ok(item) = child_stderr.recv().await {
                 let mapped = item.map_err(|err| {
-                    ShellError::Generic(GenericError::new(
+                    shell_err(
                         format!("{label} stderr error"),
                         err.to_string(),
                         Span::unknown(),
-                    ))
+                    )
                 });
                 if stderr_tx.send(mapped).await.is_err() {
                     break;

@@ -100,6 +100,18 @@ const MAIR_NORMAL_NC_ATTR_INDEX_SHIFT: u64 = PAGE_ATTR_NORMAL_NC_INDEX * 8;
 /// `0b0100_0100`: Normal memory, outer non-cacheable, inner
 /// non-cacheable (Arm ARM D19.2 "MAIR_EL1", the `Attr<n>` encoding).
 const MAIR_NORMAL_NON_CACHEABLE: u64 = 0x44;
+/// Platform discovery inputs threaded through virtio device bring-up.
+pub(crate) struct PlatformDevices<'a> {
+    pub(crate) cpu: &'a Aarch64Cpu,
+    pub(crate) platform: &'a platform::PlatformDescription,
+    pub(crate) pci: Option<&'a pci::PciRoot>,
+    pub(crate) pci_virtio: Option<&'a pci::VirtioFunctions>,
+    pub(crate) arenas: &'a mut iommu::Aarch64DmaArenas,
+    pub(crate) confinement: Option<&'a mut iommu::Confinement>,
+    pub(crate) physical_memory_offset: usize,
+    pub(crate) handoff: &'a LimineBootHandoff,
+}
+
 const PL011_DATA: usize = 0x000;
 const PL011_FLAG: usize = 0x018;
 const PL011_FLAG_RXFE: u32 = 1 << 4;
@@ -1061,16 +1073,16 @@ extern "C" fn aarch64_kernel_main() -> ! {
     // virtio-rng is never touched unconfined) and before the root DRBG is
     // seeded (so an ACPI-described machine without `FEAT_RNG` still seeds
     // from hardware entropy).
-    let entropy_device = entropy::bring_up(
-        &platform,
-        pci.as_ref(),
-        pci_virtio.as_ref(),
-        &mut dma_arenas,
-        confinement.as_mut(),
+    let entropy_device = entropy::bring_up(&mut PlatformDevices {
+        cpu: &cpu,
+        platform: &platform,
+        pci: pci.as_ref(),
+        pci_virtio: pci_virtio.as_ref(),
+        arenas: &mut dma_arenas,
+        confinement: confinement.as_mut(),
         physical_memory_offset,
-        &handoff,
-        cpu.processor_count(),
-    );
+        handoff: &handoff,
+    });
     // The root DRBG is seeded before any component can ask for random
     // bytes: `RNDR` where the processor implements it, whatever seed
     // the bootloader left behind, and a read of the entropy device.
@@ -1187,33 +1199,22 @@ extern "C" fn aarch64_kernel_main() -> ! {
         platform.console.interrupt.intid(),
         DebugSerial::console().interrupt_handler::<DebugSerial>(),
     );
-    if let Some(host_fs) = host_fs::install(
-        &cpu,
-        &platform,
-        pci.as_ref(),
-        pci_virtio.as_ref(),
-        &mut dma_arenas,
-        confinement.as_mut(),
+    let mut devices = PlatformDevices {
+        cpu: &cpu,
+        platform: &platform,
+        pci: pci.as_ref(),
+        pci_virtio: pci_virtio.as_ref(),
+        arenas: &mut dma_arenas,
+        confinement: confinement.as_mut(),
         physical_memory_offset,
-        &handoff,
-        &debug_state,
-    ) {
+        handoff: &handoff,
+    };
+    if let Some(host_fs) = host_fs::install(&mut devices, &debug_state) {
         hibernate_devices.host_fs = Some(host_fs.transport.clone());
         enable_spi(host_fs.interrupt, host_fs.trigger);
         routes.set_host_fs(host_fs.interrupt, host_fs.transport);
     }
-    if let Some(network) = net::install(
-        &cpu,
-        &kernel,
-        &platform,
-        pci.as_ref(),
-        pci_virtio.as_ref(),
-        &mut dma_arenas,
-        confinement.as_mut(),
-        physical_memory_offset,
-        &handoff,
-        &debug_state,
-    ) {
+    if let Some(network) = net::install(&mut devices, &kernel, &debug_state) {
         hibernate_devices.network = Some(network.device.device().clone());
         enable_spi(network.interrupt, network.trigger);
         routes.add_network(network.interrupt, network.device);
@@ -1225,15 +1226,8 @@ extern "C" fn aarch64_kernel_main() -> ! {
         routes.set_entropy(entropy.interrupt, entropy.device);
     }
     if let Some(balloon) = balloon::install(
-        &cpu,
+        &mut devices,
         &kernel,
-        &platform,
-        pci.as_ref(),
-        pci_virtio.as_ref(),
-        &mut dma_arenas,
-        confinement.as_mut(),
-        physical_memory_offset,
-        &handoff,
         debug_state.machine_generation_handle(),
     ) {
         hibernate_devices.balloon = Some(balloon.handler.device().clone());
@@ -1241,85 +1235,29 @@ extern "C" fn aarch64_kernel_main() -> ! {
         debug_state.install_memory_balloon(balloon.handle);
         routes.set_balloon(balloon.interrupt, balloon.handler);
     }
-    if let Some(vsock) = vsock::install(
-        &kernel,
-        &cpu,
-        &platform,
-        pci.as_ref(),
-        pci_virtio.as_ref(),
-        &mut dma_arenas,
-        confinement.as_mut(),
-        physical_memory_offset,
-        &handoff,
-        &debug_state,
-    ) {
+    if let Some(vsock) = vsock::install(&mut devices, &kernel, &debug_state) {
         hibernate_devices.vsock = Some(vsock.device.device().clone());
         enable_spi(vsock.interrupt, vsock.trigger);
         routes.set_vsock(vsock.interrupt, vsock.device);
     }
-    if let Some(display) = gpu::install(
-        &cpu,
-        &kernel,
-        &platform,
-        pci.as_ref(),
-        pci_virtio.as_ref(),
-        &mut dma_arenas,
-        confinement.as_mut(),
-        physical_memory_offset,
-        &handoff,
-        &debug_state,
-    ) {
+    if let Some(display) = gpu::install(&mut devices, &kernel, &debug_state) {
         hibernate_devices.display = Some(display.device.device().clone());
         enable_spi(display.interrupt, display.trigger);
         routes.set_display(display.interrupt, display.device);
     }
-    for device in input::install(
-        &cpu,
-        &kernel,
-        &platform,
-        pci.as_ref(),
-        pci_virtio.as_ref(),
-        &mut dma_arenas,
-        confinement.as_mut(),
-        physical_memory_offset,
-        &handoff,
-        &debug_state,
-    ) {
+    for device in input::install(&mut devices, &kernel, &debug_state) {
         hibernate_devices
             .inputs
             .push(device.device.device().clone());
         enable_spi(device.interrupt, device.trigger);
         routes.add_input(device.interrupt, device.device);
     }
-    if let Some(sound) = snd::install(
-        &cpu,
-        &kernel,
-        &platform,
-        pci.as_ref(),
-        pci_virtio.as_ref(),
-        &mut dma_arenas,
-        confinement.as_mut(),
-        physical_memory_offset,
-        &handoff,
-        &debug_state,
-    ) {
+    if let Some(sound) = snd::install(&mut devices, &kernel, &debug_state) {
         hibernate_devices.sound = Some(sound.device.device().clone());
         enable_spi(sound.interrupt, sound.trigger);
         routes.set_sound(sound.interrupt, sound.device);
     }
-    for block in block::install(
-        &cpu,
-        &kernel,
-        &platform,
-        pci.as_ref(),
-        pci_virtio.as_ref(),
-        &mut dma_arenas,
-        confinement.as_mut(),
-        physical_memory_offset,
-        &handoff,
-        &debug_state,
-        root_entropy.clone(),
-    ) {
+    for block in block::install(&mut devices, &kernel, &debug_state, root_entropy.clone()) {
         hibernate_devices.blocks.push(block.device.device().clone());
         enable_spi(block.interrupt, block.trigger);
         routes.add_block(block.interrupt, block.device);

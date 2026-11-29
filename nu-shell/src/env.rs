@@ -15,10 +15,10 @@ use crate::error::EnvError;
 
 /// Bounded stream of raw byte chunks transferred asynchronously across
 /// pipeline stages and external processes.
-pub type AsyncByteReceiver = async_channel::Receiver<Result<Vec<u8>, ShellError>>;
+pub type AsyncByteReceiver = async_channel::Receiver<Result<Vec<u8>, Box<ShellError>>>;
 
 /// Bounded sender paired with [`AsyncByteReceiver`].
-pub type AsyncByteSender = async_channel::Sender<Result<Vec<u8>, ShellError>>;
+pub type AsyncByteSender = async_channel::Sender<Result<Vec<u8>, Box<ShellError>>>;
 
 /// Default bounded capacity (in chunks or values) for async pipeline channels.
 pub const STREAM_CHANNEL_CAPACITY: usize = 64;
@@ -956,7 +956,7 @@ pub trait HeliosEnv: Send + Sync {
         _name: &'a str,
         _ctx: &'a mut crate::command::AsyncCommandContext<'_, Self>,
         _input: crate::pipeline::AsyncPipelineData,
-    ) -> impl Future<Output = Result<crate::pipeline::AsyncPipelineData, ShellError>> + Send + 'a
+    ) -> impl Future<Output = Result<crate::pipeline::AsyncPipelineData, Box<ShellError>>> + Send + 'a
     where
         Self: Sized,
     {

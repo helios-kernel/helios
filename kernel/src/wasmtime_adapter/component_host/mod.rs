@@ -3876,14 +3876,16 @@ where
         spawner,
         debug_state.clone(),
         instance_registry,
-        instance,
         debug_state.clone(),
-        alloc::vec![argv0.to_owned()],
-        Vec::new(),
-        authority,
-        root_component_output_mode(has_debug_serial),
-        read_serial,
-        write_serial,
+        crate::ComponentLaunchSpec {
+            instance,
+            arguments: alloc::vec![argv0.to_owned()],
+            environment: Vec::new(),
+            process_authority: authority,
+            output_mode: root_component_output_mode(has_debug_serial),
+            serial_reader: read_serial,
+            serial_writer: write_serial,
+        },
     );
 
     let executor = runtime.instantiate(engine, &compiled, ComponentWorld::RootSupervisor, context);

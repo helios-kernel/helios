@@ -51,25 +51,26 @@ pub(crate) fn has_display_device(fdt: &Fdt<'_>, pci_virtio: Option<&VirtioFuncti
 }
 
 /// Brings the platform's display engine up and hands it to the kernel.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn install<WatchdogImpl, MeasuredBootImpl>(
-    cpu: &crate::RiscvCpu,
+    devices: &mut crate::PlatformDevices<'_, '_>,
     kernel: &helios_kernel::Kernel<crate::RiscvCpu, WatchdogImpl, MeasuredBootImpl>,
-    fdt: &Fdt<'_>,
-    pci: Option<&PciHostController>,
-    pci_virtio: Option<&VirtioFunctions>,
-    arenas: &mut RiscvDmaArenas,
-    confinement: Option<&mut Confinement>,
     debug_state: &crate::debug_state::RuntimeState,
 ) -> Option<DisplayInterrupt>
 where
     WatchdogImpl: helios_hal::watchdog::Watchdog + Clone,
     MeasuredBootImpl: helios_hal::measured_boot::MeasuredBoot,
 {
-    let (device, line) = discover_display_device(cpu, fdt, pci, pci_virtio, arenas, confinement)?;
-    let service = helios_kernel::install_display_device(kernel, cpu, device.inner.clone());
+    let (device, line) = discover_display_device(
+        devices.cpu,
+        devices.fdt,
+        devices.pci,
+        devices.pci_virtio,
+        devices.arenas,
+        devices.confinement.as_deref_mut(),
+    )?;
+    let service = helios_kernel::install_display_device(kernel, devices.cpu, device.inner.clone());
     debug_state.install_display_service(service);
-    let service = helios_kernel::install_gpu3d_device(kernel, cpu, device.inner.clone());
+    let service = helios_kernel::install_gpu3d_device(kernel, devices.cpu, device.inner.clone());
     debug_state.install_gpu3d_service(service);
     Some(DisplayInterrupt { line, device })
 }

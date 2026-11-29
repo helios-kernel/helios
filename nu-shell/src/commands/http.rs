@@ -123,7 +123,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for Http {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let help = "HTTP subcommands: http get, http post, http put, http patch, http delete, http head, http options";
         Ok(AsyncPipelineData::value(
             Value::string(help, ctx.call.head),
@@ -158,7 +158,7 @@ macro_rules! define_http_cmd {
                 &'a self,
                 ctx: &'a mut AsyncCommandContext<'_, E>,
                 input: AsyncPipelineData,
-            ) -> Result<AsyncPipelineData, ShellError> {
+            ) -> Result<AsyncPipelineData, Box<ShellError>> {
                 run_http(ctx, $method, $has_body, input).await
             }
         }
@@ -257,7 +257,7 @@ async fn run_http<E: HeliosEnv>(
     method: &str,
     accepts_body: bool,
     input: AsyncPipelineData,
-) -> Result<AsyncPipelineData, ShellError> {
+) -> Result<AsyncPipelineData, Box<ShellError>> {
     let head = ctx.call.head;
     let url: String = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
     let raw_flag = ctx.call.has_flag(ctx.engine_state, ctx.stack, "raw")?;
@@ -384,7 +384,7 @@ async fn decode_response_body<E: HeliosEnv>(
     response: &HttpResponse,
     raw_flag: bool,
     span: Span,
-) -> Result<Value, ShellError> {
+) -> Result<Value, Box<ShellError>> {
     if !raw_flag
         && let Some(ct) = response
             .headers
@@ -433,7 +433,7 @@ fn converter_for_content_type(content_type: &str) -> Option<&'static str> {
 fn encode_request_body(
     val: &Value,
     span: Span,
-) -> Result<(Vec<u8>, Option<&'static str>), ShellError> {
+) -> Result<(Vec<u8>, Option<&'static str>), Box<ShellError>> {
     match val {
         Value::Nothing { .. } => Ok((Vec::new(), None)),
         Value::String { val, .. } => Ok((val.as_bytes().to_vec(), Some("text/plain"))),
@@ -478,7 +478,10 @@ fn nu_value_to_json(val: &Value) -> serde_json::Value {
     }
 }
 
-fn parse_headers(val: Option<&Value>, span: Span) -> Result<Vec<(String, String)>, ShellError> {
+fn parse_headers(
+    val: Option<&Value>,
+    span: Span,
+) -> Result<Vec<(String, String)>, Box<ShellError>> {
     let Some(val) = val else {
         return Ok(Vec::new());
     };

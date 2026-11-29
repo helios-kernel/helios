@@ -33,14 +33,26 @@ pub(crate) enum VsockUnsupported {
         "vsock needs an AF_VSOCK host socket, which only Linux provides; \
          run this session with --rpc-transport serial"
     )]
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    #[cfg_attr(
+        all(target_os = "linux", not(test)),
+        expect(
+            dead_code,
+            reason = "only constructed on non-Linux hosts where AF_VSOCK is absent"
+        )
+    )]
     HostOperatingSystem,
     #[error(
         "vsock needs {VHOST_VSOCK_DEVICE_NAME}, which this host does not expose; \
          load the vhost_vsock kernel module (modprobe vhost_vsock) or run this \
          session with --rpc-transport serial"
     )]
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(
+        all(not(target_os = "linux"), not(test)),
+        expect(
+            dead_code,
+            reason = "only constructed on Linux hosts probing /dev/vhost-vsock"
+        )
+    )]
     VhostDeviceMissing,
     #[error(
         "vsock needs {VHOST_VSOCK_DEVICE_NAME} to be readable and writable by this \
@@ -48,7 +60,13 @@ pub(crate) enum VsockUnsupported {
          so put this account in the kvm group or relax the node's mode, or run this \
          session with --rpc-transport serial"
     )]
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(
+        all(not(target_os = "linux"), not(test)),
+        expect(
+            dead_code,
+            reason = "only constructed on Linux hosts probing /dev/vhost-vsock"
+        )
+    )]
     VhostDeviceUnusable(#[source] std::io::Error),
 }
 

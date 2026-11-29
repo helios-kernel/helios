@@ -53,22 +53,23 @@ pub(crate) fn count_input_devices(fdt: &Fdt<'_>, pci_virtio: Option<&VirtioFunct
 
 /// Brings up every input device on the PCI and platform buses, hands them
 /// all to the kernel, and publishes `helios:system/input`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn install<WatchdogImpl, MeasuredBootImpl>(
-    cpu: &crate::RiscvCpu,
+    devices: &mut crate::PlatformDevices<'_, '_>,
     kernel: &helios_kernel::Kernel<crate::RiscvCpu, WatchdogImpl, MeasuredBootImpl>,
-    fdt: &Fdt<'_>,
-    pci: Option<&PciHostController>,
-    pci_virtio: Option<&VirtioFunctions>,
-    arenas: &mut RiscvDmaArenas,
-    confinement: Option<&mut Confinement>,
     debug_state: &crate::debug_state::RuntimeState,
 ) -> Vec<InputInterrupt>
 where
     WatchdogImpl: helios_hal::watchdog::Watchdog + Clone,
     MeasuredBootImpl: helios_hal::measured_boot::MeasuredBoot,
 {
-    let discovered = discover_input_devices(cpu, fdt, pci, pci_virtio, arenas, confinement);
+    let discovered = discover_input_devices(
+        devices.cpu,
+        devices.fdt,
+        devices.pci,
+        devices.pci_virtio,
+        devices.arenas,
+        devices.confinement.as_deref_mut(),
+    );
     let service = helios_kernel::install_input_devices(
         kernel,
         discovered

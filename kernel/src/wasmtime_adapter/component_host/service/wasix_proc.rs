@@ -237,19 +237,21 @@ where
                     p1_reply(
                         wasix_proc_spawn(
                             &mut caller,
-                            name as u32,
-                            name_len as u32,
-                            chroot,
-                            args as u32,
-                            args_len as u32,
-                            preopen as u32,
-                            preopen_len as u32,
-                            stdin,
-                            stdout,
-                            stderr,
-                            working_dir as u32,
-                            working_dir_len as u32,
-                            ret_handles as u32,
+                            WasixProcSpawnArgs {
+                                name: name as u32,
+                                name_len: name_len as u32,
+                                chroot,
+                                args: args as u32,
+                                args_len: args_len as u32,
+                                preopen: preopen as u32,
+                                preopen_len: preopen_len as u32,
+                                stdin,
+                                stdout,
+                                stderr,
+                                working_dir: working_dir as u32,
+                                working_dir_len: working_dir_len as u32,
+                                ret_handles: ret_handles as u32,
+                            },
                         )
                         .await,
                     )
@@ -282,20 +284,22 @@ where
                     p1_reply(
                         wasix_proc_spawn2(
                             &mut caller,
-                            name as u32,
-                            name_len as u32,
-                            args as u32,
-                            args_len as u32,
-                            env as u32,
-                            env_len as u32,
-                            fd_ops as u32,
-                            fd_ops_len as u32,
-                            signals as u32,
-                            signals_len as u32,
-                            search_path,
-                            path as u32,
-                            path_len as u32,
-                            ret_pid as u32,
+                            WasixProcSpawn2Args {
+                                name: name as u32,
+                                name_len: name_len as u32,
+                                args: args as u32,
+                                args_len: args_len as u32,
+                                env: env as u32,
+                                env_len: env_len as u32,
+                                fd_ops: fd_ops as u32,
+                                fd_ops_len: fd_ops_len as u32,
+                                signals: signals as u32,
+                                signals_len: signals_len as u32,
+                                search_path,
+                                path: path as u32,
+                                path_len: path_len as u32,
+                                ret_pid: ret_pid as u32,
+                            },
                         )
                         .await,
                     )
@@ -466,15 +470,17 @@ where
                     p1_reply(
                         wasix_path_open2(
                             &mut caller,
-                            fd,
-                            dirflags as u32,
-                            path as u32,
-                            path_len as u32,
-                            oflags as u16,
-                            fs_rights_base as u64,
-                            fdflags as u16,
+                            PathOpenArgs {
+                                fd,
+                                dirflags: dirflags as u32,
+                                path: path as u32,
+                                path_len: path_len as u32,
+                                oflags: oflags as u16,
+                                rights: fs_rights_base as u64,
+                                fdflags: fdflags as u16,
+                                opened_fd: opened_fd as u32,
+                            },
                             fdflagsext as u16,
-                            opened_fd as u32,
                         )
                         .await,
                     )
@@ -950,14 +956,16 @@ where
                     p1_reply(
                         wasix_path_open(
                             &mut caller,
-                            fd,
-                            dirflags as u32,
-                            path as u32,
-                            path_len as u32,
-                            oflags as u16,
-                            fs_rights_base as u64,
-                            fdflags as u16,
-                            opened_fd as u32,
+                            PathOpenArgs {
+                                fd,
+                                dirflags: dirflags as u32,
+                                path: path as u32,
+                                path_len: path_len as u32,
+                                oflags: oflags as u16,
+                                rights: fs_rights_base as u64,
+                                fdflags: fdflags as u16,
+                                opened_fd: opened_fd as u32,
+                            },
                         )
                         .await,
                     )
@@ -1005,17 +1013,9 @@ where
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn wasix_path_open<CpuImpl, Net, StorageImpl, VsockImpl>(
     caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
-    fd: i32,
-    dirflags: u32,
-    path: u32,
-    path_len: u32,
-    oflags: u16,
-    rights: u64,
-    fdflags: u16,
-    opened_fd: u32,
+    args: PathOpenArgs,
 ) -> Result<i32, P1Stop>
 where
     CpuImpl: Cpu + Clone,
@@ -1023,6 +1023,16 @@ where
     StorageImpl: crate::Storage,
     VsockImpl: crate::ComponentVsockService,
 {
+    let PathOpenArgs {
+        fd,
+        dirflags,
+        path,
+        path_len,
+        oflags,
+        rights,
+        fdflags,
+        opened_fd,
+    } = args;
     let Some(memory) = p1_async_memory(caller) else {
         return Ok(p1::errno::FAULT);
     };
@@ -1040,13 +1050,15 @@ where
     p1_path_open_resolved(
         caller,
         &memory,
-        base,
-        path,
-        path_flags,
-        open_flags,
-        descriptor_flags,
-        fdflags,
-        opened_fd,
+        ResolvedPathOpen {
+            base,
+            path,
+            path_flags,
+            open_flags,
+            descriptor_flags,
+            fdflags,
+            opened_fd,
+        },
     )
     .await
 }
@@ -1300,18 +1312,10 @@ where
     p1::errno::SUCCESS
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn wasix_path_open2<CpuImpl, Net, StorageImpl, VsockImpl>(
     caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
-    fd: i32,
-    dirflags: u32,
-    path: u32,
-    path_len: u32,
-    oflags: u16,
-    rights: u64,
-    fdflags: u16,
+    args: PathOpenArgs,
     fdflagsext: u16,
-    opened_fd: u32,
 ) -> Result<i32, P1Stop>
 where
     CpuImpl: Cpu + Clone,
@@ -1323,17 +1327,16 @@ where
         Ok(close_on_exec) => close_on_exec,
         Err(errno) => return Ok(errno),
     };
-    let status = wasix_path_open(
-        caller, fd, dirflags, path, path_len, oflags, rights, fdflags, opened_fd,
-    )
-    .await?;
+    let status = wasix_path_open(caller, args).await?;
     if status != p1::errno::SUCCESS {
         return Ok(status);
     }
     let Some(memory) = p1_async_memory(caller) else {
         return Ok(p1::errno::FAULT);
     };
-    let opened = memory.read_u32(GuestAddress::wasm32(opened_fd)).await?;
+    let opened = memory
+        .read_u32(GuestAddress::wasm32(args.opened_fd))
+        .await?;
     Ok(caller
         .data_mut()
         .descriptors
@@ -2150,22 +2153,25 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct WasixProcSpawnArgs {
+    pub(super) name: u32,
+    pub(super) name_len: u32,
+    pub(super) chroot: i32,
+    pub(super) args: u32,
+    pub(super) args_len: u32,
+    pub(super) preopen: u32,
+    pub(super) preopen_len: u32,
+    pub(super) stdin: i32,
+    pub(super) stdout: i32,
+    pub(super) stderr: i32,
+    pub(super) working_dir: u32,
+    pub(super) working_dir_len: u32,
+    pub(super) ret_handles: u32,
+}
+
 pub(super) async fn wasix_proc_spawn<CpuImpl, Net, StorageImpl, VsockImpl>(
     caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
-    name: u32,
-    name_len: u32,
-    chroot: i32,
-    args: u32,
-    args_len: u32,
-    preopen: u32,
-    preopen_len: u32,
-    stdin: i32,
-    stdout: i32,
-    stderr: i32,
-    working_dir: u32,
-    working_dir_len: u32,
-    ret_handles: u32,
+    spawn: WasixProcSpawnArgs,
 ) -> Result<i32, P1Stop>
 where
     CpuImpl: Cpu + Clone,
@@ -2174,8 +2180,22 @@ where
     VsockImpl: crate::ComponentVsockService,
 {
     let started = p1_kernel_profile_start(caller.data());
-    let result = wasix_proc_spawn_inner(
-        caller,
+    let result = wasix_proc_spawn_inner(caller, spawn).await;
+    p1_record_optional_kernel_profile(caller.data(), "proc_spawn", started);
+    result
+}
+
+pub(super) async fn wasix_proc_spawn_inner<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
+    spawn: WasixProcSpawnArgs,
+) -> Result<i32, P1Stop>
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
+{
+    let WasixProcSpawnArgs {
         name,
         name_len,
         chroot,
@@ -2189,35 +2209,7 @@ where
         working_dir,
         working_dir_len,
         ret_handles,
-    )
-    .await;
-    p1_record_optional_kernel_profile(caller.data(), "proc_spawn", started);
-    result
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn wasix_proc_spawn_inner<CpuImpl, Net, StorageImpl, VsockImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
-    name: u32,
-    name_len: u32,
-    chroot: i32,
-    args: u32,
-    args_len: u32,
-    preopen: u32,
-    preopen_len: u32,
-    stdin: i32,
-    stdout: i32,
-    stderr: i32,
-    working_dir: u32,
-    working_dir_len: u32,
-    ret_handles: u32,
-) -> Result<i32, P1Stop>
-where
-    CpuImpl: Cpu + Clone,
-    Net: ComponentHostNetwork,
-    StorageImpl: crate::Storage,
-    VsockImpl: crate::ComponentVsockService,
-{
+    } = spawn;
     let Some(memory) = p1_async_memory(caller) else {
         return Ok(p1::errno::FAULT);
     };
@@ -2539,23 +2531,26 @@ pub(super) fn wasix_authority_resolve_absolute_guest_path(
     Ok((source_path, directory_authority_to_descriptor_flags(rights)))
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct WasixProcSpawn2Args {
+    pub(super) name: u32,
+    pub(super) name_len: u32,
+    pub(super) args: u32,
+    pub(super) args_len: u32,
+    pub(super) env: u32,
+    pub(super) env_len: u32,
+    pub(super) fd_ops: u32,
+    pub(super) fd_ops_len: u32,
+    pub(super) signals: u32,
+    pub(super) signals_len: u32,
+    pub(super) search_path: i32,
+    pub(super) path: u32,
+    pub(super) path_len: u32,
+    pub(super) ret_pid: u32,
+}
+
 pub(super) async fn wasix_proc_spawn2<CpuImpl, Net, StorageImpl, VsockImpl>(
     caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
-    name: u32,
-    name_len: u32,
-    args: u32,
-    args_len: u32,
-    env: u32,
-    env_len: u32,
-    fd_ops: u32,
-    fd_ops_len: u32,
-    signals: u32,
-    signals_len: u32,
-    search_path: i32,
-    path: u32,
-    path_len: u32,
-    ret_pid: u32,
+    spawn: WasixProcSpawn2Args,
 ) -> Result<i32, P1Stop>
 where
     CpuImpl: Cpu + Clone,
@@ -2564,8 +2559,22 @@ where
     VsockImpl: crate::ComponentVsockService,
 {
     let started = p1_kernel_profile_start(caller.data());
-    let result = wasix_proc_spawn2_inner(
-        caller,
+    let result = wasix_proc_spawn2_inner(caller, spawn).await;
+    p1_record_optional_kernel_profile(caller.data(), "proc_spawn2", started);
+    result
+}
+
+pub(super) async fn wasix_proc_spawn2_inner<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
+    spawn: WasixProcSpawn2Args,
+) -> Result<i32, P1Stop>
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
+{
+    let WasixProcSpawn2Args {
         name,
         name_len,
         args,
@@ -2580,36 +2589,7 @@ where
         path,
         path_len,
         ret_pid,
-    )
-    .await;
-    p1_record_optional_kernel_profile(caller.data(), "proc_spawn2", started);
-    result
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn wasix_proc_spawn2_inner<CpuImpl, Net, StorageImpl, VsockImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
-    name: u32,
-    name_len: u32,
-    args: u32,
-    args_len: u32,
-    env: u32,
-    env_len: u32,
-    fd_ops: u32,
-    fd_ops_len: u32,
-    signals: u32,
-    signals_len: u32,
-    search_path: i32,
-    path: u32,
-    path_len: u32,
-    ret_pid: u32,
-) -> Result<i32, P1Stop>
-where
-    CpuImpl: Cpu + Clone,
-    Net: ComponentHostNetwork,
-    StorageImpl: crate::Storage,
-    VsockImpl: crate::ComponentVsockService,
-{
+    } = spawn;
     let Some(memory) = p1_async_memory(caller) else {
         return Ok(p1::errno::FAULT);
     };
@@ -3272,14 +3252,16 @@ where
             Ok(wasix_apply_spawn_open(
                 caller,
                 snapshot,
-                fd,
-                source_fd,
-                &path,
-                dirflags,
-                oflags,
-                rights,
-                fdflags,
-                close_on_exec,
+                WasixSpawnOpenArgs {
+                    fd,
+                    source_fd,
+                    path: &path,
+                    dirflags,
+                    oflags,
+                    rights,
+                    fdflags,
+                    close_on_exec,
+                },
             )
             .await?)
         }
@@ -3287,18 +3269,21 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct WasixSpawnOpenArgs<'a> {
+    pub(super) fd: i32,
+    pub(super) source_fd: i32,
+    pub(super) path: &'a str,
+    pub(super) dirflags: u32,
+    pub(super) oflags: u16,
+    pub(super) rights: u64,
+    pub(super) fdflags: u16,
+    pub(super) close_on_exec: bool,
+}
+
 pub(super) async fn wasix_apply_spawn_open<CpuImpl, Net, StorageImpl, VsockImpl>(
     caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     snapshot: &mut WasixSpawnFdSnapshot<Net, VsockImpl>,
-    fd: i32,
-    source_fd: i32,
-    path: &str,
-    dirflags: u32,
-    oflags: u16,
-    rights: u64,
-    fdflags: u16,
-    close_on_exec: bool,
+    open: WasixSpawnOpenArgs<'_>,
 ) -> Result<(), i32>
 where
     CpuImpl: Cpu + Clone,
@@ -3306,6 +3291,16 @@ where
     StorageImpl: crate::Storage,
     VsockImpl: crate::ComponentVsockService,
 {
+    let WasixSpawnOpenArgs {
+        fd,
+        source_fd,
+        path,
+        dirflags,
+        oflags,
+        rights,
+        fdflags,
+        close_on_exec,
+    } = open;
     if !p1_file_fdflags_supported(fdflags) {
         return Err(p1::errno::INVAL);
     }
@@ -4599,30 +4594,30 @@ mod spawn_descriptor_tests {
             let instance = self.registry.register(name, 0);
             let threads = WasixProcessThreads::new();
             let signal_state = WasixSignalState::new();
-            Preview1ProgramStore::new(
-                self.cpu,
-                self.timer.clone(),
-                self.spawner.clone(),
-                self.runtime_state.clone(),
-                self.interrupts.clone(),
+            Preview1ProgramStore::new(Preview1ProgramStoreInit {
+                cpu: self.cpu,
+                timer: self.timer.clone(),
+                spawner: self.spawner.clone(),
+                runtime_state: self.runtime_state.clone(),
+                interrupts: self.interrupts.clone(),
                 instance,
-                None,
-                alloc::vec![name.to_owned()],
-                Vec::new(),
+                parent_instance_id: None,
+                arguments: alloc::vec![name.to_owned()],
+                environment: Vec::new(),
                 authority,
-                OutputMode::Serial,
-                read_nothing,
-                crate::DebugSerialWriter::of::<DiscardPort>(),
-                None,
-                None,
+                output_mode: OutputMode::Serial,
+                read_serial: read_nothing,
+                write_serial: crate::DebugSerialWriter::of::<DiscardPort>(),
+                imported_memory: None,
+                filesystem: None,
                 descriptors,
                 signal_state,
-                threads.main_mailbox(),
-                Vec::new(),
-                None,
-                true,
+                thread_signals: threads.main_mailbox(),
+                signal_dispositions: Vec::new(),
+                current_core_module: None,
+                wasix_abi: true,
                 threads,
-            )
+            })
         }
 
         fn run_with_caller(

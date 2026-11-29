@@ -59,7 +59,7 @@ pub(crate) enum ProgramError {
     PrepareScratchDir {
         path: String,
         #[source]
-        source: inspector_fs::FsRpcError,
+        source: Box<inspector_fs::FsRpcError>,
     },
     #[error("{}: {detail}", exec_error_kind_label(*kind))]
     Refused { kind: ExecErrorKind, detail: String },
@@ -260,7 +260,7 @@ pub async fn exec_in_container(
             .await
             .map_err(|source| ProgramError::PrepareScratchDir {
                 path: scratch.clone(),
-                source,
+                source: Box::new(source),
             })?;
     }
     let root = ContainerMount {

@@ -274,7 +274,13 @@ pub(super) fn ready_mask<R: Resources, O: Stdio>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Default)]
+pub(super) struct WaitSet {
+    pub(super) waits: Vec<Wait>,
+    pub(super) watch_stdin: bool,
+    pub(super) repoll: bool,
+}
+
 pub(super) fn arm_entry_wait<R: Resources, O: Stdio>(
     process: &Process<R>,
     entry: &Entry<R>,
@@ -282,13 +288,11 @@ pub(super) fn arm_entry_wait<R: Resources, O: Stdio>(
     edge_triggered: bool,
     table: &Descriptors<R>,
     stdio: &O,
-    waits: &mut Vec<Wait>,
-    watch_stdin: &mut bool,
-    repoll: &mut bool,
+    wait_set: &mut WaitSet,
 ) {
     match &entry.descriptor {
         FileDescriptor::Epoll(child) if events & (POLLIN | POLLRDNORM) != 0 => {
-            arm_epoll_waits::<R, O>(process, child, table, stdio, waits, watch_stdin, repoll);
+            arm_epoll_waits::<R, O>(process, child, table, stdio, wait_set);
         }
         FileDescriptor::Stdin { .. } => {
             // Only arm stdin wait when stdin is currently quiet; if data or EOF
@@ -296,7 +300,7 @@ pub(super) fn arm_entry_wait<R: Resources, O: Stdio>(
             // even if the caller only asked for `POLLOUT`.
             let current = ready_mask::<R, O>(process, entry, table, stdio, false);
             if current & (POLLIN | POLLHUP | POLLERR) == 0 {
-                *watch_stdin = true;
+                wait_set.watch_stdin = true;
             }
         }
         FileDescriptor::PseudoDevice(dev)
@@ -304,34 +308,42 @@ pub(super) fn arm_entry_wait<R: Resources, O: Stdio>(
         {
             let current = ready_mask::<R, O>(process, entry, table, stdio, false);
             if events & (POLLIN | POLLRDNORM) != 0 && current & (POLLIN | POLLHUP | POLLERR) == 0 {
-                *watch_stdin = true;
+                wait_set.watch_stdin = true;
             }
         }
         FileDescriptor::Socket(sock) => {
             if let Some((reader, carry_len)) = sock.pair_read_probe() {
                 if events & (POLLIN | POLLRDNORM | POLLRDHUP) != 0 {
                     if edge_triggered {
-                        waits.push(Wait::ReadChanged(reader.clone(), reader.wait_state()));
+                        wait_set
+                            .waits
+                            .push(Wait::ReadChanged(reader.clone(), reader.wait_state()));
                     } else if carry_len == 0 {
-                        waits.push(Wait::Read(reader.clone(), reader.wait_state()));
+                        wait_set
+                            .waits
+                            .push(Wait::Read(reader.clone(), reader.wait_state()));
                     }
                 }
                 if events & (POLLOUT | POLLWRNORM) != 0
                     && let Some(writer) = sock.pair_writer()
                 {
                     if edge_triggered {
-                        waits.push(Wait::WriteChanged(writer.clone(), writer.wait_state()));
+                        wait_set
+                            .waits
+                            .push(Wait::WriteChanged(writer.clone(), writer.wait_state()));
                     } else if !writer.is_writable() {
-                        waits.push(Wait::Write(writer.clone(), writer.wait_state()));
+                        wait_set
+                            .waits
+                            .push(Wait::Write(writer.clone(), writer.wait_state()));
                     }
                 }
             } else if sock.handle().is_some() {
-                *repoll = true;
+                wait_set.repoll = true;
             }
         }
         _ => {
             if let Some(wait) = Wait::arm::<R>(entry, events, edge_triggered) {
-                waits.push(wait);
+                wait_set.waits.push(wait);
             }
         }
     }
@@ -342,9 +354,7 @@ pub(super) fn arm_epoll_waits<R: Resources, O: Stdio>(
     epoll: &Epoll<R::Data>,
     table: &Descriptors<R>,
     stdio: &O,
-    waits: &mut Vec<Wait>,
-    watch_stdin: &mut bool,
-    repoll: &mut bool,
+    wait_set: &mut WaitSet,
 ) {
     for interest in epoll.interests() {
         if let Some((_, entry)) = table.resolve_description(interest.fd, &interest.description) {
@@ -355,9 +365,7 @@ pub(super) fn arm_epoll_waits<R: Resources, O: Stdio>(
                 interest.edge_triggered,
                 table,
                 stdio,
-                waits,
-                watch_stdin,
-                repoll,
+                wait_set,
             );
         }
     }
@@ -527,9 +535,7 @@ async fn poll_common<
 
     let mut revents = alloc::vec![0u16; count];
     loop {
-        let mut waits = Vec::new();
-        let mut watch_stdin = false;
-        let mut repoll = false;
+        let mut wait_set = WaitSet::default();
         let mut ready_count = 0u64;
         let mut pending_sockets = Vec::new();
         {
@@ -555,9 +561,7 @@ async fn poll_common<
                         false,
                         &table,
                         io,
-                        &mut waits,
-                        &mut watch_stdin,
-                        &mut repoll,
+                        &mut wait_set,
                     );
                     pending_sockets.push((idx, entry.clone(), wanted));
                     continue;
@@ -575,9 +579,7 @@ async fn poll_common<
                         false,
                         &table,
                         io,
-                        &mut waits,
-                        &mut watch_stdin,
-                        &mut repoll,
+                        &mut wait_set,
                     );
                 }
             }
@@ -604,13 +606,21 @@ async fn poll_common<
             }
             return SyscallOutcome::Return(ready_count);
         }
-        let wake_at = match (deadline, repoll) {
+        let wake_at = match (deadline, wait_set.repoll) {
             (Some(end), true) => Some(end.min(now.saturating_add(NETWORK_REPOLL_NANOS))),
             (Some(end), false) => Some(end),
             (None, true) => Some(now.saturating_add(NETWORK_REPOLL_NANOS)),
             (None, false) => None,
         };
-        if wait_once(&process.signals, wake_at, &mut waits, watch_stdin, io).await {
+        if wait_once(
+            &process.signals,
+            wake_at,
+            &mut wait_set.waits,
+            wait_set.watch_stdin,
+            io,
+        )
+        .await
+        {
             // Leave `saved_mask` active (`TIF_RESTORE_SIGMASK`) so signal
             // delivery writes the original mask into `uc_sigmask`.
             return SyscallOutcome::RestartNoHand;
@@ -674,10 +684,12 @@ pub(super) async fn select<
     };
     let outcome = select_common(
         process,
-        args[0] as i32,
-        args[1],
-        args[2],
-        args[3],
+        SelectFdSets {
+            nfds: args[0] as i32,
+            read_ptr: args[1],
+            write_ptr: args[2],
+            except_ptr: args[3],
+        },
         deadline,
         None,
         memory,
@@ -732,10 +744,12 @@ pub(super) async fn pselect6<
     };
     select_common(
         process,
-        args[0] as i32,
-        args[1],
-        args[2],
-        args[3],
+        SelectFdSets {
+            nfds: args[0] as i32,
+            read_ptr: args[1],
+            write_ptr: args[2],
+            except_ptr: args[3],
+        },
         deadline,
         temp_mask,
         memory,
@@ -744,22 +758,31 @@ pub(super) async fn pselect6<
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+struct SelectFdSets {
+    nfds: i32,
+    read_ptr: u64,
+    write_ptr: u64,
+    except_ptr: u64,
+}
+
 async fn select_common<
     R: Resources,
     M: UserMemory,
     O: Stdio + Clock + socket::Network<R::Network>,
 >(
     process: &Process<R>,
-    nfds: i32,
-    read_ptr: u64,
-    write_ptr: u64,
-    except_ptr: u64,
+    sets: SelectFdSets,
     deadline: Option<u64>,
     temp_mask: Option<SignalSet>,
     memory: &mut M,
     io: &O,
 ) -> SyscallOutcome {
+    let SelectFdSets {
+        nfds,
+        read_ptr,
+        write_ptr,
+        except_ptr,
+    } = sets;
     if nfds < 0 {
         return SyscallOutcome::Return(errno(EINVAL));
     }
@@ -808,9 +831,7 @@ async fn select_common<
             Vec::new()
         };
 
-        let mut waits = Vec::new();
-        let mut watch_stdin = false;
-        let mut repoll = false;
+        let mut wait_set = WaitSet::default();
         let mut ready_bits = 0u64;
         let mut pending_sockets = Vec::new();
         {
@@ -846,9 +867,7 @@ async fn select_common<
                         false,
                         &table,
                         io,
-                        &mut waits,
-                        &mut watch_stdin,
-                        &mut repoll,
+                        &mut wait_set,
                     );
                     pending_sockets.push((fd, entry.clone(), want_r, want_w, want_x, events));
                     continue;
@@ -878,9 +897,7 @@ async fn select_common<
                         false,
                         &table,
                         io,
-                        &mut waits,
-                        &mut watch_stdin,
-                        &mut repoll,
+                        &mut wait_set,
                     );
                 }
             }
@@ -928,13 +945,21 @@ async fn select_common<
             }
             return SyscallOutcome::Return(ready_bits);
         }
-        let wake_at = match (deadline, repoll) {
+        let wake_at = match (deadline, wait_set.repoll) {
             (Some(end), true) => Some(end.min(now.saturating_add(NETWORK_REPOLL_NANOS))),
             (Some(end), false) => Some(end),
             (None, true) => Some(now.saturating_add(NETWORK_REPOLL_NANOS)),
             (None, false) => None,
         };
-        if wait_once(&process.signals, wake_at, &mut waits, watch_stdin, io).await {
+        if wait_once(
+            &process.signals,
+            wake_at,
+            &mut wait_set.waits,
+            wait_set.watch_stdin,
+            io,
+        )
+        .await
+        {
             return SyscallOutcome::RestartNoHand;
         }
     }

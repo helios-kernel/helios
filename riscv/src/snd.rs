@@ -51,22 +51,23 @@ pub(crate) fn has_sound_device(fdt: &Fdt<'_>, pci_virtio: Option<&VirtioFunction
 }
 
 /// Brings the platform's sound device up and hands it to the kernel.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn install<WatchdogImpl, MeasuredBootImpl>(
-    cpu: &crate::RiscvCpu,
+    devices: &mut crate::PlatformDevices<'_, '_>,
     kernel: &helios_kernel::Kernel<crate::RiscvCpu, WatchdogImpl, MeasuredBootImpl>,
-    fdt: &Fdt<'_>,
-    pci: Option<&PciHostController>,
-    pci_virtio: Option<&VirtioFunctions>,
-    arenas: &mut RiscvDmaArenas,
-    confinement: Option<&mut Confinement>,
     debug_state: &crate::debug_state::RuntimeState,
 ) -> Option<SoundInterrupt>
 where
     WatchdogImpl: helios_hal::watchdog::Watchdog + Clone,
     MeasuredBootImpl: helios_hal::measured_boot::MeasuredBoot,
 {
-    let (device, line) = discover_sound_device(cpu, fdt, pci, pci_virtio, arenas, confinement)?;
+    let (device, line) = discover_sound_device(
+        devices.cpu,
+        devices.fdt,
+        devices.pci,
+        devices.pci_virtio,
+        devices.arenas,
+        devices.confinement.as_deref_mut(),
+    )?;
     let service = helios_kernel::install_audio_device(kernel, device.inner.clone());
     debug_state.install_audio_service(service);
     Some(SoundInterrupt { line, device })

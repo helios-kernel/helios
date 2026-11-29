@@ -788,21 +788,25 @@ mod tests {
         let instance = registry.register("hv-store", 0);
         ComponentStoreData::new(
             ResourceTable::new(),
-            cpu.clone(),
-            executor.timer(cpu.clone()),
-            executor
-                .spawner(cpu)
-                .instance_spawner(TaskFunding::Instance, &instance),
-            runtime_state.clone(),
-            registry,
-            instance,
-            runtime_state.root_namespace().descend(),
-            Vec::new(),
-            Vec::new(),
-            authority,
-            ComponentOutputMode::Serial,
-            read_nothing,
-            crate::DebugSerialWriter::of::<DiscardPort>(),
+            crate::ComponentStoreServices {
+                cpu: cpu.clone(),
+                timer: executor.timer(cpu.clone()),
+                spawner: executor
+                    .spawner(cpu)
+                    .instance_spawner(TaskFunding::Instance, &instance),
+                runtime_state: runtime_state.clone(),
+                instance_registry: registry,
+                filesystem: runtime_state.root_namespace().descend(),
+            },
+            crate::ComponentLaunchSpec {
+                instance,
+                arguments: Vec::new(),
+                environment: Vec::new(),
+                process_authority: authority,
+                output_mode: ComponentOutputMode::Serial,
+                serial_reader: read_nothing,
+                serial_writer: crate::DebugSerialWriter::of::<DiscardPort>(),
+            },
         )
     }
 

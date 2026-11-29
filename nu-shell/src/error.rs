@@ -56,21 +56,25 @@ pub enum EnvError {
 }
 
 impl EnvError {
-    /// Convert an environment error into a Nushell [`ShellError`] attributed to `span`.
+    /// Convert an environment error into a boxed Nushell [`ShellError`] attributed to `span`.
     #[must_use]
-    pub fn into_shell_error(self, title: &str, span: Span) -> ShellError {
+    pub fn into_shell_error(self, title: &str, span: Span) -> Box<ShellError> {
         let detail = self.to_string();
-        ShellError::Generic(GenericError::new(
+        Box::new(ShellError::Generic(GenericError::new(
             format!("{title}: {detail}"),
             detail,
             span,
-        ))
+        )))
     }
 }
 
-/// Build a concise [`ShellError::Generic`] attributed to `span`.
+/// Build a concise boxed [`ShellError::Generic`] attributed to `span`.
 #[must_use]
-pub fn generic_error(title: impl Into<String>, msg: impl Into<String>, span: Span) -> ShellError {
+pub fn generic_error(
+    title: impl Into<String>,
+    msg: impl Into<String>,
+    span: Span,
+) -> Box<ShellError> {
     let title = title.into();
     let msg = msg.into();
     let headline = if msg.is_empty() || title == msg {
@@ -78,5 +82,5 @@ pub fn generic_error(title: impl Into<String>, msg: impl Into<String>, span: Spa
     } else {
         format!("{title}: {msg}")
     };
-    ShellError::Generic(GenericError::new(headline, msg, span))
+    Box::new(ShellError::Generic(GenericError::new(headline, msg, span)))
 }

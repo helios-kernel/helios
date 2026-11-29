@@ -1434,7 +1434,7 @@ pub async fn encode_client_value<T: RpcEncode<core::convert::Infallible>>(
     let mut encoder = Encoder::<core::convert::Infallible>::new(Some(&handle), None);
     if let Err(err) = value.rpc_encode(&mut encoder) {
         rollback_remote_handles(encoder.take_transferred_remote_handles());
-        return Err(RpcError::Wire(err));
+        return Err(RpcError::Wire(Box::new(err)));
     }
     let (bytes, subpaths) = encoder.finish();
     activate_outbound_subpaths(&handle, subpaths).await;
@@ -1452,7 +1452,7 @@ pub async fn send_client_value<T: RpcEncode<core::convert::Infallible>>(
     let mut encoder = Encoder::<core::convert::Infallible>::new(Some(&handle), None);
     if let Err(err) = value.rpc_encode(&mut encoder) {
         rollback_remote_handles(encoder.take_transferred_remote_handles());
-        return Err(RpcError::Wire(err));
+        return Err(RpcError::Wire(Box::new(err)));
     }
     let finished = encoder.finish_full();
     let mut guard =

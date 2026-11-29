@@ -15,8 +15,9 @@ use helios_hal::cpu::Cpu;
 use helios_kernel::ExternalInterruptHandler;
 use helios_virtio::{DeviceType, VirtioBusTransport, VirtioVsockDevice as RawVirtioVsockDevice};
 
-use crate::iommu::{self, Aarch64DmaArenas, Aarch64VirtioTransport, Confinement};
-use crate::pci::{PciRoot, VirtioFunctions};
+use crate::PlatformDevices;
+use crate::iommu::{self, Aarch64VirtioTransport};
+use crate::pci::VirtioFunctions;
 use crate::platform::PlatformDescription;
 
 pub(crate) type Aarch64VirtioVsockDevice = RawVirtioVsockDevice<Aarch64VirtioTransport>;
@@ -56,34 +57,18 @@ pub(crate) fn has_vsock_device(
 }
 
 /// Brings up the vsock device and publishes it as the machine's host link.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn install<WatchdogImpl, MeasuredBootImpl>(
+    devices: &mut PlatformDevices<'_>,
     kernel: &helios_kernel::Kernel<crate::Aarch64Cpu, WatchdogImpl, MeasuredBootImpl>,
-    cpu: &crate::Aarch64Cpu,
-    platform: &PlatformDescription,
-    pci: Option<&PciRoot>,
-    pci_virtio: Option<&VirtioFunctions>,
-    arenas: &mut Aarch64DmaArenas,
-    confinement: Option<&mut Confinement>,
-    physical_memory_offset: usize,
-    handoff: &crate::LimineBootHandoff,
     debug_state: &crate::debug_state::RuntimeState,
 ) -> Option<VsockInterrupt>
 where
     WatchdogImpl: helios_hal::watchdog::Watchdog + Clone,
     MeasuredBootImpl: helios_hal::measured_boot::MeasuredBoot,
 {
-    let vsock = discover_vsock_device(
-        cpu,
-        platform,
-        pci,
-        pci_virtio,
-        arenas,
-        confinement,
-        physical_memory_offset,
-        handoff,
-    )?;
-    let service = helios_kernel::install_vsock_device(kernel, cpu, vsock.device.device.clone());
+    let vsock = discover_vsock_device(devices)?;
+    let service =
+        helios_kernel::install_vsock_device(kernel, devices.cpu, vsock.device.device.clone());
     let guest_cid = service.guest_cid();
     debug_state.install_vsock_service(service);
     tracing::info!(
@@ -94,17 +79,25 @@ where
     Some(vsock)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn discover_vsock_device(
-    cpu: &crate::Aarch64Cpu,
-    platform: &PlatformDescription,
-    pci: Option<&PciRoot>,
-    pci_virtio: Option<&VirtioFunctions>,
-    arenas: &mut Aarch64DmaArenas,
-    confinement: Option<&mut Confinement>,
-    physical_memory_offset: usize,
-    handoff: &crate::LimineBootHandoff,
-) -> Option<VsockInterrupt> {
+fn discover_vsock_device(devices: &mut PlatformDevices<'_>) -> Option<VsockInterrupt> {
+    let PlatformDevices {
+        cpu,
+        platform,
+        pci,
+        pci_virtio,
+        arenas,
+        confinement,
+        physical_memory_offset,
+        handoff,
+    } = devices;
+    let cpu = *cpu;
+    let platform = *platform;
+    let pci = *pci;
+    let pci_virtio = *pci_virtio;
+    let arenas = &mut **arenas;
+    let confinement = confinement.as_deref_mut();
+    let physical_memory_offset = *physical_memory_offset;
+    let handoff = *handoff;
     if let (Some(pci), Some(function)) = (pci, pci_virtio.and_then(|v| v.first(DeviceType::Vsock)))
     {
         pci.assign_unassigned_memory_bars(function.address);

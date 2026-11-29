@@ -256,7 +256,10 @@ pub(crate) fn child_path(base: &FsDescriptor, path: &str) -> FsOpResult<String> 
 /// `write` as well. Both rights are demanded whether or not the file
 /// exists, and before the path is resolved: a refused open reaches no
 /// filesystem and leaves it as it was.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches wasi:filesystem/types.descriptor.open-at parameters plus explicit namespace, clock, and storage payer"
+)]
 pub(crate) async fn open_at<StorageImpl>(
     namespace: &Namespace<StorageImpl>,
     base: Granted<'_, Directory, Read>,
@@ -278,7 +281,10 @@ where
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches wasi:filesystem/types.descriptor.open-at parameters plus explicit namespace, clock, and storage payer"
+)]
 async fn open_prepared<StorageImpl, D>(
     namespace: &Namespace<StorageImpl>,
     grant: &OpenGrant<D>,
@@ -902,7 +908,10 @@ pub struct PreparedSetTimesAt<StorageImpl: crate::Storage> {
 }
 
 impl<StorageImpl: crate::Storage> PreparedSetTimesAt<StorageImpl> {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches wasi:filesystem/types.descriptor.set-times-at parameters plus explicit namespace, clock, and storage payer"
+    )]
     pub(crate) fn new(
         namespace: Namespace<StorageImpl>,
         base: Granted<'_, Directory, Retime>,
@@ -941,7 +950,10 @@ impl<StorageImpl: crate::Storage> PreparedSetTimesAt<StorageImpl> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches wasi:filesystem/types.descriptor.set-times-at parameters plus explicit namespace, clock, and storage payer"
+)]
 pub(crate) async fn set_times_at<StorageImpl: crate::Storage>(
     namespace: &Namespace<StorageImpl>,
     base: Granted<'_, Directory, Retime>,

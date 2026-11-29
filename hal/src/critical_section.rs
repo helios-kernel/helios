@@ -457,7 +457,13 @@ mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     #[repr(align(8))]
-    struct Runtime(#[allow(dead_code)] usize);
+    struct Runtime(
+        #[expect(
+            dead_code,
+            reason = "gives each static a non-zero size so their addresses stay distinct"
+        )]
+        usize,
+    );
 
     static FIRST_RUNTIME: Runtime = Runtime(0);
     static SECOND_RUNTIME: Runtime = Runtime(0);

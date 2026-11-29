@@ -951,8 +951,22 @@ where
     pending_memory_growth: Option<u64>,
 }
 
+/// Host services and filesystem handle bound into a new [`ComponentStoreData`].
+pub struct ComponentStoreServices<CpuImpl, RuntimeStateImpl, FileSystem>
+where
+    CpuImpl: Cpu + Clone,
+    RuntimeStateImpl: ComponentRuntimeState,
+    FileSystem: StoreFilesystem + Send,
+{
+    pub cpu: CpuImpl,
+    pub timer: Timer<CpuImpl>,
+    pub spawner: crate::InstanceSpawner<CpuImpl>,
+    pub runtime_state: RuntimeStateImpl,
+    pub instance_registry: InstanceRegistry,
+    pub filesystem: FileSystem,
+}
+
 impl<FileSystem: StoreFilesystem> ComponentExecutionContext<FileSystem> {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         instance: RegisteredInstance,
         store_kernel_heap_bytes: u64,
@@ -982,23 +996,28 @@ where
     RuntimeStateImpl: ComponentRuntimeState,
     FileSystem: StoreFilesystem + Send,
 {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         table: ResourceTableImpl,
-        cpu: CpuImpl,
-        timer: Timer<CpuImpl>,
-        spawner: crate::InstanceSpawner<CpuImpl>,
-        runtime_state: RuntimeStateImpl,
-        instance_registry: InstanceRegistry,
-        instance: RegisteredInstance,
-        filesystem: FileSystem,
-        arguments: Vec<String>,
-        environment: Vec<(String, String)>,
-        process_authority: ProcessAuthority,
-        output_mode: ComponentOutputMode,
-        serial_reader: crate::SerialReader,
-        serial_writer: crate::DebugSerialWriter,
+        services: ComponentStoreServices<CpuImpl, RuntimeStateImpl, FileSystem>,
+        launch: super::ComponentLaunchSpec,
     ) -> Self {
+        let ComponentStoreServices {
+            cpu,
+            timer,
+            spawner,
+            runtime_state,
+            instance_registry,
+            filesystem,
+        } = services;
+        let super::ComponentLaunchSpec {
+            instance,
+            arguments,
+            environment,
+            process_authority,
+            output_mode,
+            serial_reader,
+            serial_writer,
+        } = launch;
         let entropy = EntropyPool::derive(runtime_state.root_entropy(), instance.id().raw());
         let clock = KernelClock::new(cpu.clone(), runtime_state.clone());
         let serial_trace = SerialStreamTrace::new(

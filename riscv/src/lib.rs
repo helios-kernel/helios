@@ -52,6 +52,16 @@ use ns16550a::{Break, DLAB, ParityBit, ParitySelect, StickParity, StopBits, Uart
 const UART_IER: usize = 1;
 const UART_IER_RDI: u8 = 1 << 0;
 
+/// Platform discovery inputs threaded through virtio device bring-up.
+pub(crate) struct PlatformDevices<'a, 'fdt> {
+    pub(crate) cpu: &'a RiscvCpu,
+    pub(crate) fdt: &'a Fdt<'fdt>,
+    pub(crate) pci: Option<&'a pci::PciHostController>,
+    pub(crate) pci_virtio: Option<&'a pci::VirtioFunctions>,
+    pub(crate) arenas: &'a mut iommu::RiscvDmaArenas,
+    pub(crate) confinement: Option<&'a mut iommu::Confinement>,
+}
+
 /// Debugger byte transport backed by the machine's boot UART. Kernel tracing
 /// stays in memory so the line remains reserved for RPC traffic after boot.
 #[derive(Clone, Copy)]
@@ -1304,26 +1314,27 @@ extern "C" fn riscv_kernel_main() -> ! {
             DebugTransport::console().interrupt_handler::<DebugTransport>(),
         );
     }
-    if let Some(network) = net::install_network_service(
-        &cpu,
-        &kernel,
-        &fdt,
-        pci.as_ref(),
-        pci_virtio.as_ref(),
-        &mut dma_arenas,
-        confinement.as_mut(),
-        &debug_state,
-    ) {
+    let mut platform_devices = PlatformDevices {
+        cpu: &cpu,
+        fdt: &fdt,
+        pci: pci.as_ref(),
+        pci_virtio: pci_virtio.as_ref(),
+        arenas: &mut dma_arenas,
+        confinement: confinement.as_mut(),
+    };
+    if let Some(network) =
+        net::install_network_service(&mut platform_devices, &kernel, &debug_state)
+    {
         hibernate_devices.network = Some(network.device.device().clone());
         domains.attach_network(network);
     }
     if let Some(host_fs) = host_fs::install(
-        &cpu,
-        &fdt,
-        pci.as_ref(),
-        pci_virtio.as_ref(),
-        &mut dma_arenas,
-        confinement.as_mut(),
+        platform_devices.cpu,
+        platform_devices.fdt,
+        platform_devices.pci,
+        platform_devices.pci_virtio,
+        platform_devices.arenas,
+        platform_devices.confinement.as_deref_mut(),
         &debug_state,
     ) {
         hibernate_devices.host_fs = Some(host_fs.transport.clone());
@@ -1335,81 +1346,35 @@ extern "C" fn riscv_kernel_main() -> ! {
         domains.attach_entropy(entropy);
     }
     if let Some(balloon) = balloon::install(
-        &cpu,
+        &mut platform_devices,
         &kernel,
-        &fdt,
-        pci.as_ref(),
-        pci_virtio.as_ref(),
-        &mut dma_arenas,
-        confinement.as_mut(),
         debug_state.machine_generation_handle(),
     ) {
         hibernate_devices.balloon = Some(balloon.handler.device().clone());
         debug_state.install_memory_balloon(balloon.handle.clone());
         domains.attach_balloon(balloon);
     }
-    if let Some(vsock) = vsock::install(
-        &kernel,
-        &cpu,
-        &fdt,
-        pci.as_ref(),
-        pci_virtio.as_ref(),
-        &mut dma_arenas,
-        confinement.as_mut(),
-        &debug_state,
-    ) {
+    if let Some(vsock) = vsock::install(&mut platform_devices, &kernel, &debug_state) {
         hibernate_devices.vsock = Some(vsock.device.device().clone());
         domains.attach_vsock(vsock);
     }
-    if let Some(display) = gpu::install(
-        &cpu,
-        &kernel,
-        &fdt,
-        pci.as_ref(),
-        pci_virtio.as_ref(),
-        &mut dma_arenas,
-        confinement.as_mut(),
-        &debug_state,
-    ) {
+    if let Some(display) = gpu::install(&mut platform_devices, &kernel, &debug_state) {
         hibernate_devices.display = Some(display.device.device().clone());
         domains.attach_display(display);
     }
-    for device in input::install(
-        &cpu,
-        &kernel,
-        &fdt,
-        pci.as_ref(),
-        pci_virtio.as_ref(),
-        &mut dma_arenas,
-        confinement.as_mut(),
-        &debug_state,
-    ) {
+    for device in input::install(&mut platform_devices, &kernel, &debug_state) {
         hibernate_devices
             .inputs
             .push(device.device.device().clone());
         domains.attach_input(device);
     }
-    if let Some(sound) = snd::install(
-        &cpu,
-        &kernel,
-        &fdt,
-        pci.as_ref(),
-        pci_virtio.as_ref(),
-        &mut dma_arenas,
-        confinement.as_mut(),
-        &debug_state,
-    ) {
+    if let Some(sound) = snd::install(&mut platform_devices, &kernel, &debug_state) {
         hibernate_devices.sound = Some(sound.device.device().clone());
         domains.attach_sound(sound);
     }
     for block in block::install(
-        &cpu,
+        &mut platform_devices,
         &kernel,
-        &fdt,
-        pci.as_ref(),
-        pci_virtio.as_ref(),
-        &mut dma_arenas,
-        confinement.as_mut(),
         &debug_state,
         root_entropy.clone(),
     ) {

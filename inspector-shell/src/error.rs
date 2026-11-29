@@ -12,7 +12,7 @@ pub enum ReplError {
     #[error("{0}")]
     Nu(#[from] NuError),
     #[error("{0}")]
-    Ops(#[from] OpsError),
+    Ops(#[from] Box<OpsError>),
     #[error("failed to read script file {path}: {source}")]
     ReadScript {
         path: PathBuf,
@@ -37,4 +37,10 @@ pub enum ReplError {
         #[source]
         source: serde_json::Error,
     },
+}
+
+impl From<OpsError> for ReplError {
+    fn from(error: OpsError) -> Self {
+        Self::Ops(Box::new(error))
+    }
 }

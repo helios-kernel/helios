@@ -10,7 +10,7 @@ use helios_hal::serial::ByteSerial;
 use helios_hal::watchdog::ProgressCounter;
 
 use super::descriptor::{DescriptorOrigin, P1Readiness};
-use super::preview1::Preview1ProgramStore;
+use super::preview1::{Preview1ProgramStore, Preview1ProgramStoreInit};
 use super::wasix_proc::{WasixSpawnIo, WasixStdioMode, wasix_prepare_child_io};
 use super::{
     HostRuntimeState, OutputMode, OutputRoute, WasixImageThreads, WasixSignalDisposition,
@@ -111,32 +111,32 @@ fn new_program_store<Access: DebugSerialAccess>(
     let registry = InstanceRegistry::new();
     let instance = registry.register("stdin-inheritance-test", 0);
     let authority = ProcessAuthority::root();
-    Preview1ProgramStore::new(
+    Preview1ProgramStore::new(Preview1ProgramStoreInit {
         cpu,
-        executor.timer(cpu),
-        executor
+        timer: executor.timer(cpu),
+        spawner: executor
             .spawner(cpu)
             .instance_spawner(crate::TaskFunding::Instance, &instance),
         runtime_state,
-        SharedArc::new(GuestInterrupts::new(1, cpu.timebase())),
+        interrupts: SharedArc::new(GuestInterrupts::new(1, cpu.timebase())),
         instance,
-        None,
-        Vec::new(),
-        Vec::new(),
+        parent_instance_id: None,
+        arguments: Vec::new(),
+        environment: Vec::new(),
         authority,
         output_mode,
-        read_debug_serial::<Access>,
-        DebugSerialWriter::of::<Access>(),
-        None,
-        None,
+        read_serial: read_debug_serial::<Access>,
+        write_serial: DebugSerialWriter::of::<Access>(),
+        imported_memory: None,
+        filesystem: None,
         descriptors,
-        WasixSignalState::new(),
-        WasixSignalState::new(),
-        Vec::<WasixSignalDisposition>::new(),
-        None,
-        true,
-        WasixImageThreads::new(),
-    )
+        signal_state: WasixSignalState::new(),
+        thread_signals: WasixSignalState::new(),
+        signal_dispositions: Vec::<WasixSignalDisposition>::new(),
+        current_core_module: None,
+        wasix_abi: true,
+        threads: WasixImageThreads::new(),
+    })
 }
 
 fn read_stdin(store: &mut TestProgramStore, max_bytes: u32) -> Bytes {

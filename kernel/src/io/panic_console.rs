@@ -173,6 +173,12 @@ const HEADER_BG_RGB: (u8, u8, u8) = (0x99, 0x1B, 0x1B);
 const HEADER_FG_RGB: (u8, u8, u8) = (0xFF, 0xFF, 0xFF);
 const BODY_FG_RGB: (u8, u8, u8) = (0xF8, 0xFA, 0xFC);
 
+#[derive(Clone, Copy)]
+struct GlyphColor {
+    rgb: (u8, u8, u8),
+    pixel: u32,
+}
+
 /// Pure-integer linear framebuffer text renderer for fatal panic output.
 ///
 /// Uses only `u8`/`u32`/`usize` arithmetic (no floating-point or vector state)
@@ -227,21 +233,22 @@ impl PanicFramebufferWriter {
         );
         if header_h >= GLYPH_HEIGHT {
             let title_y = (header_h - GLYPH_HEIGHT) / 2;
+            let header_fg = GlyphColor {
+                rgb: HEADER_FG_RGB,
+                pixel: self
+                    .fb
+                    .pack_rgb(HEADER_FG_RGB.0, HEADER_FG_RGB.1, HEADER_FG_RGB.2),
+            };
+            let header_bg = GlyphColor {
+                rgb: HEADER_BG_RGB,
+                pixel: header_pixel,
+            };
             let mut x = margin_x;
             for ch in "HELIOS KERNEL PANIC".chars() {
                 if x + GLYPH_WIDTH > self.max_x {
                     break;
                 }
-                self.draw_glyph(
-                    x,
-                    title_y,
-                    ch,
-                    HEADER_FG_RGB,
-                    HEADER_BG_RGB,
-                    self.fb
-                        .pack_rgb(HEADER_FG_RGB.0, HEADER_FG_RGB.1, HEADER_FG_RGB.2),
-                    header_pixel,
-                );
+                self.draw_glyph(x, title_y, ch, header_fg, header_bg);
                 x += CELL_ADVANCE_X;
             }
         }
@@ -289,25 +296,19 @@ impl PanicFramebufferWriter {
             self.cursor_x,
             self.cursor_y,
             printable,
-            BODY_FG_RGB,
-            BG_RGB,
-            self.fg_pixel,
-            self.bg_pixel,
+            GlyphColor {
+                rgb: BODY_FG_RGB,
+                pixel: self.fg_pixel,
+            },
+            GlyphColor {
+                rgb: BG_RGB,
+                pixel: self.bg_pixel,
+            },
         );
         self.cursor_x = self.cursor_x.saturating_add(CELL_ADVANCE_X);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_glyph(
-        &mut self,
-        x0: usize,
-        y0: usize,
-        ch: char,
-        fg_rgb: (u8, u8, u8),
-        bg_rgb: (u8, u8, u8),
-        fg_pixel: u32,
-        bg_pixel: u32,
-    ) {
+    fn draw_glyph(&mut self, x0: usize, y0: usize, ch: char, fg: GlyphColor, bg: GlyphColor) {
         let Some(raster) = get_raster(ch, FONT_WEIGHT, FONT_HEIGHT)
             .or_else(|| get_raster('?', FONT_WEIGHT, FONT_HEIGHT))
             .or_else(|| get_raster(' ', FONT_WEIGHT, FONT_HEIGHT))
@@ -325,12 +326,12 @@ impl PanicFramebufferWriter {
                     break;
                 }
                 let pixel = match alpha {
-                    0 => bg_pixel,
-                    255 => fg_pixel,
+                    0 => bg.pixel,
+                    255 => fg.pixel,
                     intensity => self.fb.pack_rgb(
-                        blend_channel(fg_rgb.0, bg_rgb.0, intensity),
-                        blend_channel(fg_rgb.1, bg_rgb.1, intensity),
-                        blend_channel(fg_rgb.2, bg_rgb.2, intensity),
+                        blend_channel(fg.rgb.0, bg.rgb.0, intensity),
+                        blend_channel(fg.rgb.1, bg.rgb.1, intensity),
+                        blend_channel(fg.rgb.2, bg.rgb.2, intensity),
                     ),
                 };
                 self.write_pixel(px, py, pixel);

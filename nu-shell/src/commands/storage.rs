@@ -156,7 +156,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for Mount {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let source_raw: Option<String> = ctx.call.opt(ctx.engine_state, ctx.stack, 0)?;
         let path_raw: Option<String> = ctx.call.opt(ctx.engine_state, ctx.stack, 1)?;
@@ -276,7 +276,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for Umount {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let raw_path: String = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
         let cwd = current_cwd_async(ctx.engine_state, ctx.stack, ctx.env).await;
@@ -320,7 +320,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for Btrfs {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         BtrfsSubvolumeList.run_async(ctx, input).await
     }
 }
@@ -356,7 +356,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for BtrfsSubvolume {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         BtrfsSubvolumeList.run_async(ctx, input).await
     }
 }
@@ -388,7 +388,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for BtrfsSubvolumeCreate {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let raw_path: String = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
         let cwd = current_cwd_async(ctx.engine_state, ctx.stack, ctx.env).await;
@@ -429,7 +429,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for BtrfsSubvolumeDelete {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let raw_path: String = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
         let cwd = current_cwd_async(ctx.engine_state, ctx.stack, ctx.env).await;
@@ -475,7 +475,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for BtrfsSubvolumeSnapshot {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let read_only = ctx
             .call
@@ -529,7 +529,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for BtrfsSubvolumeList {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let raw_mp: Option<String> = ctx.call.opt(ctx.engine_state, ctx.stack, 0)?;
         let mount_point = match raw_mp {
@@ -579,7 +579,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for BtrfsSubvolumeShow {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let raw_path: String = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
         let cwd = current_cwd_async(ctx.engine_state, ctx.stack, ctx.env).await;
@@ -625,7 +625,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for BtrfsSubvolumeSetRo {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let raw_path: String = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
         let read_only: bool = ctx.call.req(ctx.engine_state, ctx.stack, 1)?;
@@ -679,7 +679,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for BtrfsSubvolumeSend {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let parent_raw: Option<String> =
             ctx.call.get_flag(ctx.engine_state, ctx.stack, "parent")?;
@@ -742,7 +742,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for BtrfsSubvolumeReceive {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let file_raw: Option<String> = ctx.call.get_flag(ctx.engine_state, ctx.stack, "file")?;
         let dst_raw: String = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
@@ -774,7 +774,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for BtrfsSubvolumeReceive {
     }
 }
 
-fn parse_mount_source(raw: &str, span: Span) -> Result<MountSourceSpec, ShellError> {
+fn parse_mount_source(raw: &str, span: Span) -> Result<MountSourceSpec, Box<ShellError>> {
     match raw {
         "memory" | "tmpfs" => Ok(MountSourceSpec::Memory),
         "boot-image" | "bootfs" => Ok(MountSourceSpec::BootImage),

@@ -281,6 +281,14 @@ impl WaitEvent {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct WaitOptions {
+    pub(super) exited: bool,
+    pub(super) stopped: bool,
+    pub(super) continued: bool,
+    pub(super) nowait: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WaitTarget {
     Any,
@@ -793,6 +801,15 @@ async fn read_c_string_array<M: UserMemory>(
     }
 }
 
+struct ExecveArgs {
+    dirfd: i32,
+    path_ptr: u64,
+    argv_ptr: u64,
+    envp_ptr: u64,
+    flags: u32,
+    is_execveat: bool,
+}
+
 /// `execve(pathname, argv, envp)` (`fs/exec.c`).
 pub(super) async fn execve<R: Resources, M: UserMemory, T: Thread<R>>(
     args: [u64; 6],
@@ -800,7 +817,16 @@ pub(super) async fn execve<R: Resources, M: UserMemory, T: Thread<R>>(
     thread: &mut T,
 ) -> SyscallOutcome {
     execve_common(
-        AT_FDCWD, args[0], args[1], args[2], 0, false, memory, thread,
+        ExecveArgs {
+            dirfd: AT_FDCWD,
+            path_ptr: args[0],
+            argv_ptr: args[1],
+            envp_ptr: args[2],
+            flags: 0,
+            is_execveat: false,
+        },
+        memory,
+        thread,
     )
     .await
 }
@@ -812,29 +838,33 @@ pub(super) async fn execveat<R: Resources, M: UserMemory, T: Thread<R>>(
     thread: &mut T,
 ) -> SyscallOutcome {
     execve_common(
-        args[0] as u32 as i32,
-        args[1],
-        args[2],
-        args[3],
-        args[4] as u32,
-        true,
+        ExecveArgs {
+            dirfd: args[0] as u32 as i32,
+            path_ptr: args[1],
+            argv_ptr: args[2],
+            envp_ptr: args[3],
+            flags: args[4] as u32,
+            is_execveat: true,
+        },
         memory,
         thread,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn execve_common<R: Resources, M: UserMemory, T: Thread<R>>(
-    dirfd: i32,
-    path_ptr: u64,
-    argv_ptr: u64,
-    envp_ptr: u64,
-    flags: u32,
-    is_execveat: bool,
+    args: ExecveArgs,
     memory: &M,
     thread: &mut T,
 ) -> SyscallOutcome {
+    let ExecveArgs {
+        dirfd,
+        path_ptr,
+        argv_ptr,
+        envp_ptr,
+        flags,
+        is_execveat,
+    } = args;
     if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
         return SyscallOutcome::Return(errno(EINVAL));
     }
@@ -929,10 +959,12 @@ pub(super) async fn wait4<R: Resources, M: UserMemory>(
             caller_pid,
             target,
             clone_filter,
-            want_exited,
-            want_stopped,
-            want_continued,
-            false,
+            WaitOptions {
+                exited: want_exited,
+                stopped: want_stopped,
+                continued: want_continued,
+                nowait: false,
+            },
         ) {
             TryWaitResult::Event(event) => {
                 if matches!(event.kind, WaitEventKind::Exited(_)) {
@@ -1055,10 +1087,12 @@ pub(super) async fn waitid<R: Resources, M: UserMemory>(
             caller_pid,
             target,
             clone_filter,
-            want_exited,
-            want_stopped,
-            want_continued,
-            nowait,
+            WaitOptions {
+                exited: want_exited,
+                stopped: want_stopped,
+                continued: want_continued,
+                nowait,
+            },
         ) {
             TryWaitResult::Event(event) => {
                 if !nowait && matches!(event.kind, WaitEventKind::Exited(_)) {

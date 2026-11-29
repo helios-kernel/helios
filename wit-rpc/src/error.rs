@@ -8,10 +8,10 @@ pub type Result<T> = core::result::Result<T, RpcError>;
 #[derive(Debug, Error)]
 pub enum RpcError {
     #[error("wire protocol violation: {0}")]
-    Wire(#[source] WireError),
+    Wire(#[source] Box<WireError>),
 
     #[error("transport failure: {0}")]
-    Transport(#[source] TransportError),
+    Transport(#[source] Box<TransportError>),
 
     #[error("remote rejected invocation: {0}")]
     Rejected(String),
@@ -53,20 +53,20 @@ impl RpcError {
 
 impl From<WireError> for RpcError {
     fn from(error: WireError) -> Self {
-        Self::Wire(error)
+        Self::Wire(Box::new(error))
     }
 }
 
 impl From<TransportError> for RpcError {
     fn from(error: TransportError) -> Self {
         match error {
-            TransportError::Wire(wire) => Self::Wire(wire),
+            TransportError::Wire(wire) => Self::Wire(Box::new(wire)),
             TransportError::Rejected(message) => Self::Rejected(message),
             other => {
                 if let Some(wire) = other.wire_error() {
-                    return Self::Wire(wire.clone());
+                    return Self::Wire(Box::new(wire.clone()));
                 }
-                Self::Transport(other)
+                Self::Transport(Box::new(other))
             }
         }
     }

@@ -1074,24 +1074,14 @@ pub(super) async fn epoll_wait<
     let deadline =
         (timeout >= 0).then(|| io.now_nanos().saturating_add(timeout as u64 * 1_000_000));
     loop {
-        let mut waits = Vec::new();
-        let mut watch_stdin = false;
-        let mut repoll = false;
+        let mut wait_set = poll::WaitSet::default();
         // Snapshot interests and their non-socket readiness synchronously under
         // the descriptor table lock; socket readiness probes are async and run
         // after the spin lock is dropped.
         let snapshot: Vec<_> = {
             let guard = process.shared.descriptors.lock();
             let interests = epoll.interests();
-            poll::arm_epoll_waits::<R, O>(
-                process,
-                &epoll,
-                &guard,
-                io,
-                &mut waits,
-                &mut watch_stdin,
-                &mut repoll,
-            );
+            poll::arm_epoll_waits::<R, O>(process, &epoll, &guard, io, &mut wait_set);
             interests
                 .into_iter()
                 .filter_map(|interest| {
@@ -1169,13 +1159,21 @@ pub(super) async fn epoll_wait<
             }
             return SyscallOutcome::Return(0);
         }
-        let wake_at = match (deadline, repoll) {
+        let wake_at = match (deadline, wait_set.repoll) {
             (Some(end), true) => Some(end.min(now.saturating_add(NETWORK_REPOLL_NANOS))),
             (Some(end), false) => Some(end),
             (None, true) => Some(now.saturating_add(NETWORK_REPOLL_NANOS)),
             (None, false) => None,
         };
-        if poll::wait_once(&process.signals, wake_at, &mut waits, watch_stdin, io).await {
+        if poll::wait_once(
+            &process.signals,
+            wake_at,
+            &mut wait_set.waits,
+            wait_set.watch_stdin,
+            io,
+        )
+        .await
+        {
             // Leave `saved_mask` active (`TIF_RESTORE_SIGMASK`) so signal
             // delivery writes the original mask into `uc_sigmask`.
             return SyscallOutcome::RestartNoHand;

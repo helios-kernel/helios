@@ -92,21 +92,25 @@ where
         &service.inner.engine,
         StoreData::<CpuImpl, Net, StorageImpl, VsockImpl>::new(
             ResourceTable::new(),
-            exec_context.cpu.clone(),
-            exec_context.timer.clone(),
-            exec_context
-                .spawner
-                .instance_spawner(spec.oom_policy.task_funding(), &instance),
-            exec_context.runtime_state.clone(),
-            registry,
-            instance,
-            exec_context.runtime_state.root_namespace().descend(),
-            alloc::vec![String::from(spec.bootfs_path)],
-            Vec::new(),
-            spec.authority,
-            OutputMode::Serial,
-            exec_context.read_serial,
-            exec_context.write_serial,
+            crate::ComponentStoreServices {
+                cpu: exec_context.cpu.clone(),
+                timer: exec_context.timer.clone(),
+                spawner: exec_context
+                    .spawner
+                    .instance_spawner(spec.oom_policy.task_funding(), &instance),
+                runtime_state: exec_context.runtime_state.clone(),
+                instance_registry: registry,
+                filesystem: exec_context.runtime_state.root_namespace().descend(),
+            },
+            crate::ComponentLaunchSpec {
+                instance,
+                arguments: alloc::vec![String::from(spec.bootfs_path)],
+                environment: Vec::new(),
+                process_authority: spec.authority,
+                output_mode: OutputMode::Serial,
+                serial_reader: exec_context.read_serial,
+                serial_writer: exec_context.write_serial,
+            },
         )
         .with_ipc_grants(spec.ipc_grants),
     );

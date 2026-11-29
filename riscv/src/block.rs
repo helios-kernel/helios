@@ -78,15 +78,9 @@ impl fmt::Display for BlockCandidate {
 
 /// Brings up every block device on the PCI and platform buses and hands
 /// them to the kernel, which gives each the role its serial names.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn install<WatchdogImpl, MeasuredBootImpl>(
-    cpu: &RiscvCpu,
+    devices: &mut crate::PlatformDevices<'_, '_>,
     kernel: &helios_kernel::Kernel<RiscvCpu, WatchdogImpl, MeasuredBootImpl>,
-    fdt: &Fdt<'_>,
-    pci: Option<&PciHostController>,
-    pci_virtio: Option<&VirtioFunctions>,
-    arenas: &mut RiscvDmaArenas,
-    confinement: Option<&mut Confinement>,
     debug_state: &RuntimeState,
     root: helios_kernel::RootEntropyHandle,
 ) -> Vec<BlockInterrupt>
@@ -94,7 +88,14 @@ where
     WatchdogImpl: helios_hal::watchdog::Watchdog + Clone,
     MeasuredBootImpl: helios_hal::measured_boot::MeasuredBoot,
 {
-    let discovered = discover_block_devices(cpu, fdt, pci, pci_virtio, arenas, confinement);
+    let discovered = discover_block_devices(
+        devices.cpu,
+        devices.fdt,
+        devices.pci,
+        devices.pci_virtio,
+        devices.arenas,
+        devices.confinement.as_deref_mut(),
+    );
     let devices: Vec<_> = discovered
         .iter()
         .map(|interrupt| interrupt.device.inner.clone())

@@ -608,8 +608,10 @@ Every lane runs on a Linux runner. macOS runners are not used: their queue
 dominates the run and nothing Helios ships targets macOS. Every boot in CI
 names its accelerator explicitly, per §5.
 
-The lint gate is `-D warnings` with no lint allowed workspace-wide; the
-`[workspace.lints]` table exists so each crate can inherit it and is empty.
+The lint gate is `-D warnings` with no lint allowed workspace-wide;
+`[workspace.lints.clippy]` enforces `allow_attributes`,
+`allow_attributes_without_reason`, `undocumented_unsafe_blocks`,
+`multiple_unsafe_ops_per_block` and `missing_safety_doc` across every crate.
 Suppressing a lint needs `#[expect(…, reason = "…")]` on the item, with a
 reason that says why the lint is wrong there. `clippy::manual_async_fn` is
 the gate for §3.2's `async fn` rule.

@@ -14,8 +14,9 @@ use helios_hal::cpu::Cpu;
 use helios_kernel::{BalloonHandle, ExternalInterruptHandler, Kernel};
 use helios_virtio::{DeviceType, VirtioBalloonDevice, VirtioBusTransport};
 
-use crate::iommu::{self, Aarch64DmaArenas, Aarch64VirtioTransport, Confinement};
-use crate::pci::{PciRoot, VirtioFunctions};
+use crate::PlatformDevices;
+use crate::iommu::{self, Aarch64VirtioTransport};
+use crate::pci::VirtioFunctions;
 use crate::platform::PlatformDescription;
 
 pub(crate) type Aarch64VirtioBalloonDevice = VirtioBalloonDevice<Aarch64VirtioTransport>;
@@ -55,33 +56,16 @@ pub(crate) fn has_balloon_device(
         || crate::count_virtio_mmio_devices(platform, DeviceType::MemoryBalloon) != 0
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn install<WatchdogImpl, MeasuredBootImpl>(
-    cpu: &crate::Aarch64Cpu,
+    devices: &mut PlatformDevices<'_>,
     kernel: &Kernel<crate::Aarch64Cpu, WatchdogImpl, MeasuredBootImpl>,
-    platform: &PlatformDescription,
-    pci: Option<&PciRoot>,
-    pci_virtio: Option<&VirtioFunctions>,
-    arenas: &mut Aarch64DmaArenas,
-    confinement: Option<&mut Confinement>,
-    physical_memory_offset: usize,
-    handoff: &crate::LimineBootHandoff,
     generation: helios_kernel::MachineGenerationHandle,
 ) -> Option<BalloonInterrupt>
 where
     WatchdogImpl: helios_hal::watchdog::Watchdog + Clone,
     MeasuredBootImpl: helios_hal::measured_boot::MeasuredBoot,
 {
-    let (device, interrupt, trigger) = discover_balloon_device(
-        cpu,
-        platform,
-        pci,
-        pci_virtio,
-        arenas,
-        confinement,
-        physical_memory_offset,
-        handoff,
-    )?;
+    let (device, interrupt, trigger) = discover_balloon_device(devices)?;
     let device = Arc::new(device);
     let handle = helios_kernel::install_memory_balloon(kernel, device.clone(), generation);
     tracing::info!("virtio balloon online interrupt={interrupt:?}");
@@ -93,17 +77,27 @@ where
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn discover_balloon_device(
-    cpu: &crate::Aarch64Cpu,
-    platform: &PlatformDescription,
-    pci: Option<&PciRoot>,
-    pci_virtio: Option<&VirtioFunctions>,
-    arenas: &mut Aarch64DmaArenas,
-    confinement: Option<&mut Confinement>,
-    physical_memory_offset: usize,
-    handoff: &crate::LimineBootHandoff,
+    devices: &mut PlatformDevices<'_>,
 ) -> Option<(Aarch64VirtioBalloonDevice, IntId, Trigger)> {
+    let PlatformDevices {
+        cpu,
+        platform,
+        pci,
+        pci_virtio,
+        arenas,
+        confinement,
+        physical_memory_offset,
+        handoff,
+    } = devices;
+    let cpu = *cpu;
+    let platform = *platform;
+    let pci = *pci;
+    let pci_virtio = *pci_virtio;
+    let arenas = &mut **arenas;
+    let confinement = confinement.as_deref_mut();
+    let physical_memory_offset = *physical_memory_offset;
+    let handoff = *handoff;
     if let (Some(pci), Some(function)) = (
         pci,
         pci_virtio.and_then(|v| v.first(DeviceType::MemoryBalloon)),

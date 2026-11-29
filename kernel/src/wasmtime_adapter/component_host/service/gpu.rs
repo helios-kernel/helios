@@ -1052,21 +1052,25 @@ pub(crate) mod test_store {
         let instance = registry.register("gpu-store", 0);
         ComponentStoreData::new(
             ResourceTable::new(),
-            cpu,
-            executor.timer(cpu),
-            executor
-                .spawner(cpu)
-                .instance_spawner(TaskFunding::Instance, &instance),
-            runtime_state.clone(),
-            registry,
-            instance,
-            runtime_state.root_namespace().descend(),
-            Vec::new(),
-            Vec::new(),
-            authority,
-            output_mode,
-            read_nothing,
-            crate::DebugSerialWriter::of::<DiscardPort>(),
+            crate::ComponentStoreServices {
+                cpu,
+                timer: executor.timer(cpu),
+                spawner: executor
+                    .spawner(cpu)
+                    .instance_spawner(TaskFunding::Instance, &instance),
+                runtime_state: runtime_state.clone(),
+                instance_registry: registry,
+                filesystem: runtime_state.root_namespace().descend(),
+            },
+            crate::ComponentLaunchSpec {
+                instance,
+                arguments: Vec::new(),
+                environment: Vec::new(),
+                process_authority: authority,
+                output_mode,
+                serial_reader: read_nothing,
+                serial_writer: crate::DebugSerialWriter::of::<DiscardPort>(),
+            },
         )
     }
 }

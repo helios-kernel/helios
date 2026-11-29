@@ -78,7 +78,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for Container {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         ContainerLs.run_async(ctx, input).await
     }
 }
@@ -168,7 +168,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for ContainerCreate {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let pos_image: Option<String> = ctx.call.opt(ctx.engine_state, ctx.stack, 0)?;
         let flag_image: Option<String> = ctx.call.get_flag(ctx.engine_state, ctx.stack, "image")?;
@@ -269,7 +269,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for ContainerLs {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let items = ctx
             .env
@@ -351,7 +351,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for ContainerExec {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let cwd: Option<String> = ctx.call.get_flag(ctx.engine_state, ctx.stack, "cwd")?;
         let env_rec: Option<Record> = ctx.call.get_flag(ctx.engine_state, ctx.stack, "env")?;
@@ -456,7 +456,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for ContainerSpawn {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let cwd: Option<String> = ctx.call.get_flag(ctx.engine_state, ctx.stack, "cwd")?;
         let env_rec: Option<Record> = ctx.call.get_flag(ctx.engine_state, ctx.stack, "env")?;
@@ -554,7 +554,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for ContainerRm {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let handle_val: Value = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
         let handle = extract_container_handle(&handle_val, head)?;
@@ -599,7 +599,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for WithContainer {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let handle_val: Value = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
         let closure: Closure = ctx.call.req(ctx.engine_state, ctx.stack, 1)?;
@@ -638,7 +638,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for WithContainer {
     }
 }
 
-fn extract_container_handle(val: &Value, span: Span) -> Result<String, ShellError> {
+fn extract_container_handle(val: &Value, span: Span) -> Result<String, Box<ShellError>> {
     match val {
         Value::String { val, .. } if !val.is_empty() => Ok(val.clone()),
         Value::Record { val, .. } => val
@@ -651,7 +651,8 @@ fn extract_container_handle(val: &Value, span: Span) -> Result<String, ShellErro
                 )
             })?
             .coerce_str()
-            .map(std::borrow::Cow::into_owned),
+            .map(std::borrow::Cow::into_owned)
+            .map_err(Box::new),
         other => Err(generic_error(
             "invalid container handle",
             format!(
@@ -663,7 +664,7 @@ fn extract_container_handle(val: &Value, span: Span) -> Result<String, ShellErro
     }
 }
 
-fn parse_uid_gid(spec: &str, span: Span) -> Result<(Option<u32>, Option<u32>), ShellError> {
+fn parse_uid_gid(spec: &str, span: Span) -> Result<(Option<u32>, Option<u32>), Box<ShellError>> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
         return Ok((None, None));
@@ -687,7 +688,7 @@ fn parse_uid_gid(spec: &str, span: Span) -> Result<(Option<u32>, Option<u32>), S
     }
 }
 
-fn parse_env_record(rec: Option<Record>) -> Result<BTreeMap<String, String>, ShellError> {
+fn parse_env_record(rec: Option<Record>) -> Result<BTreeMap<String, String>, Box<ShellError>> {
     let mut env = BTreeMap::new();
     if let Some(record) = rec {
         for (k, v) in record {
@@ -701,7 +702,7 @@ fn parse_container_mounts(
     val: &Value,
     shell_cwd: &str,
     span: Span,
-) -> Result<Vec<ContainerMountSpec>, ShellError> {
+) -> Result<Vec<ContainerMountSpec>, Box<ShellError>> {
     match val {
         Value::Nothing { .. } => Ok(Vec::new()),
         Value::String { val, .. } => Ok(vec![parse_mount_spec_str(val, shell_cwd, span)?]),
@@ -742,7 +743,7 @@ fn parse_mount_spec_str(
     raw: &str,
     shell_cwd: &str,
     span: Span,
-) -> Result<ContainerMountSpec, ShellError> {
+) -> Result<ContainerMountSpec, Box<ShellError>> {
     let parts: Vec<&str> = raw.split(':').collect();
     if parts.len() < 2 || parts.len() > 4 || parts[0].is_empty() || parts[1].is_empty() {
         return Err(generic_error(
@@ -767,7 +768,7 @@ fn parse_mount_spec_record(
     rec: &Record,
     shell_cwd: &str,
     span: Span,
-) -> Result<ContainerMountSpec, ShellError> {
+) -> Result<ContainerMountSpec, Box<ShellError>> {
     let source_raw = rec
         .get("source")
         .ok_or_else(|| generic_error("invalid mount record", "missing `source` field", span))?
@@ -794,7 +795,7 @@ fn parse_mount_spec_record(
     })
 }
 
-fn parse_sharing(raw: &str, span: Span) -> Result<ContainerMountSharingSpec, ShellError> {
+fn parse_sharing(raw: &str, span: Span) -> Result<ContainerMountSharingSpec, Box<ShellError>> {
     match raw {
         "shared" => Ok(ContainerMountSharingSpec::Shared),
         "private" => Ok(ContainerMountSharingSpec::Private),

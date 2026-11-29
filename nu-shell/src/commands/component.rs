@@ -65,7 +65,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for Component {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         ComponentLs.run_async(ctx, input).await
     }
 }
@@ -96,7 +96,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for ComponentLs {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let items = ctx
             .env
@@ -138,7 +138,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for ComponentStatus {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let moniker: String = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
         let info = ctx
@@ -180,7 +180,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for ComponentStart {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let moniker: String = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
         let info = ctx
@@ -219,7 +219,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for ComponentStop {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let moniker: String = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
         ctx.env
@@ -257,7 +257,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for ComponentRestart {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let moniker: String = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
         let info = ctx
@@ -332,7 +332,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for ComponentAdd {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let parent_moniker: String = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
         let pos_path: Option<String> = ctx.call.opt(ctx.engine_state, ctx.stack, 1)?;
@@ -437,7 +437,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for ComponentRm {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let moniker: String = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
         ctx.env

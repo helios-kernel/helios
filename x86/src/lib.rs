@@ -558,19 +558,21 @@ fn x86_kernel_main() -> ! {
     let mut hibernate_devices = install_pci_devices(
         &cpu,
         &kernel,
-        &pci,
-        pool,
-        physical_memory_offset,
-        iommu_topology,
-        network_function,
-        host_share_function,
-        entropy_function,
-        balloon_function,
-        vsock_function,
-        display_function,
-        &input_functions,
-        sound_function,
-        &block_functions,
+        PciDeviceBringUp {
+            pci: &pci,
+            pool,
+            physical_memory_offset,
+            iommu_topology,
+            network_function,
+            host_share_function,
+            entropy_function,
+            balloon_function,
+            vsock_function,
+            display_function,
+            input_functions: &input_functions,
+            sound_function,
+            block_functions: &block_functions,
+        },
         &debug_state,
         root_entropy.clone(),
     );
@@ -646,11 +648,8 @@ fn x86_kernel_main() -> ! {
 /// be delivered anywhere. The routes are installed unconditionally so
 /// an interrupt from a device the kernel never claimed fails loudly
 /// instead of being silently acknowledged.
-#[allow(clippy::too_many_arguments)]
-fn install_pci_devices<WatchdogImpl, MeasuredBootImpl>(
-    cpu: &X86Cpu,
-    kernel: &helios_kernel::Kernel<X86Cpu, WatchdogImpl, MeasuredBootImpl>,
-    pci: &pci::PciRoot,
+struct PciDeviceBringUp<'a> {
+    pci: &'a pci::PciRoot,
     pool: &'static helios_kernel::UserMemoryPool,
     physical_memory_offset: usize,
     iommu_topology: Option<iommu::IommuTopology>,
@@ -660,9 +659,15 @@ fn install_pci_devices<WatchdogImpl, MeasuredBootImpl>(
     balloon_function: Option<pci_types::PciAddress>,
     vsock_function: Option<pci_types::PciAddress>,
     display_function: Option<pci_types::PciAddress>,
-    input_functions: &[pci_types::PciAddress],
+    input_functions: &'a [pci_types::PciAddress],
     sound_function: Option<pci_types::PciAddress>,
-    block_functions: &[pci_types::PciAddress],
+    block_functions: &'a [pci_types::PciAddress],
+}
+
+fn install_pci_devices<WatchdogImpl, MeasuredBootImpl>(
+    cpu: &X86Cpu,
+    kernel: &helios_kernel::Kernel<X86Cpu, WatchdogImpl, MeasuredBootImpl>,
+    bring_up: PciDeviceBringUp<'_>,
     debug_state: &debug_state::RuntimeState,
     root_entropy: helios_kernel::RootEntropyHandle,
 ) -> hibernate::X86HibernateDevices
@@ -670,6 +675,21 @@ where
     WatchdogImpl: Watchdog + Clone,
     MeasuredBootImpl: helios_hal::measured_boot::MeasuredBoot,
 {
+    let PciDeviceBringUp {
+        pci,
+        pool,
+        physical_memory_offset,
+        iommu_topology,
+        network_function,
+        host_share_function,
+        entropy_function,
+        balloon_function,
+        vsock_function,
+        display_function,
+        input_functions,
+        sound_function,
+        block_functions,
+    } = bring_up;
     let destination_apic_id = cpu.bootstrap_apic_id();
     let processors = cpu.processor_count();
     let mut routes = exceptions::DeviceInterruptRoutes::new();
@@ -800,11 +820,15 @@ where
         let device = vsock::install(
             cpu,
             kernel,
-            pci,
-            address,
-            dma,
-            exceptions::VSOCK_INTERRUPT_VECTOR,
-            destination_apic_id,
+            net::PciFunction {
+                root: pci,
+                address,
+                dma,
+            },
+            net::MsixDelivery {
+                vector: exceptions::VSOCK_INTERRUPT_VECTOR,
+                destination_apic_id,
+            },
             debug_state,
         );
         hibernate_devices.vsock = Some(device.device().clone());
@@ -824,11 +848,15 @@ where
         let device = gpu::install(
             cpu,
             kernel,
-            pci,
-            address,
-            dma,
-            exceptions::DISPLAY_INTERRUPT_VECTOR,
-            destination_apic_id,
+            net::PciFunction {
+                root: pci,
+                address,
+                dma,
+            },
+            net::MsixDelivery {
+                vector: exceptions::DISPLAY_INTERRUPT_VECTOR,
+                destination_apic_id,
+            },
             debug_state,
         );
         hibernate_devices.display = Some(device.device().clone());
@@ -896,11 +924,15 @@ where
         );
         let device = snd::install(
             kernel,
-            pci,
-            address,
-            dma,
-            exceptions::SOUND_INTERRUPT_VECTOR,
-            destination_apic_id,
+            net::PciFunction {
+                root: pci,
+                address,
+                dma,
+            },
+            net::MsixDelivery {
+                vector: exceptions::SOUND_INTERRUPT_VECTOR,
+                destination_apic_id,
+            },
             debug_state,
         );
         hibernate_devices.sound = Some(device.device().clone());

@@ -31,32 +31,32 @@ fn test_program_store(
     let executor = Executor::new(group, ProgressCounter::new(), ProcessorId::new(0));
     let registry = InstanceRegistry::new();
     let instance = registry.register("path-lookup-test", 0);
-    let store = Preview1ProgramStore::new(
+    let store = Preview1ProgramStore::new(Preview1ProgramStoreInit {
         cpu,
-        executor.timer(cpu),
-        executor
+        timer: executor.timer(cpu),
+        spawner: executor
             .spawner(cpu)
             .instance_spawner(TaskFunding::Instance, &instance),
-        runtime_state.clone(),
-        Arc::new(GuestInterrupts::new(1, cpu.timebase())),
+        runtime_state: runtime_state.clone(),
+        interrupts: Arc::new(GuestInterrupts::new(1, cpu.timebase())),
         instance,
-        None,
-        Vec::new(),
-        Vec::new(),
-        ProcessAuthority::root(),
-        OutputMode::Serial,
-        discard_serial_read,
-        crate::DebugSerialWriter::of::<test_store::DiscardPort>(),
-        None,
-        Some(runtime_state.root_namespace().descend()),
-        DescriptorOrigin::SameProcess(descriptors),
-        WasixSignalState::new(),
-        WasixSignalState::new(),
-        Vec::new(),
-        None,
+        parent_instance_id: None,
+        arguments: Vec::new(),
+        environment: Vec::new(),
+        authority: ProcessAuthority::root(),
+        output_mode: OutputMode::Serial,
+        read_serial: discard_serial_read,
+        write_serial: crate::DebugSerialWriter::of::<test_store::DiscardPort>(),
+        imported_memory: None,
+        filesystem: Some(runtime_state.root_namespace().descend()),
+        descriptors: DescriptorOrigin::SameProcess(descriptors),
+        signal_state: WasixSignalState::new(),
+        thread_signals: WasixSignalState::new(),
+        signal_dispositions: Vec::new(),
+        current_core_module: None,
         wasix_abi,
-        WasixImageThreads::new(),
-    );
+        threads: WasixImageThreads::new(),
+    });
     store.cwd.set(cwd);
     store
 }

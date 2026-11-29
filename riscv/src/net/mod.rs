@@ -164,15 +164,9 @@ pub(crate) struct NetworkInterrupt {
     pub(crate) device: VirtioNetworkDevice,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn install_network_service<WatchdogImpl, MeasuredBootImpl>(
-    cpu: &RiscvCpu,
+    devices: &mut crate::PlatformDevices<'_, '_>,
     kernel: &Kernel<RiscvCpu, WatchdogImpl, MeasuredBootImpl>,
-    fdt: &Fdt<'_>,
-    pci: Option<&PciHostController>,
-    pci_virtio: Option<&VirtioFunctions>,
-    arenas: &mut RiscvDmaArenas,
-    confinement: Option<&mut Confinement>,
     debug_state: &RuntimeState,
 ) -> Option<NetworkInterrupt>
 where
@@ -183,10 +177,16 @@ where
     // drained by the one packet pump its owning hart runs, so a device
     // advertising more pairs than the machine has harts is clamped to
     // what has a pump rather than left to collect frames nobody drains.
-    let pair_budget = helios_virtio::QueuePairBudget::new(cpu.processor_count());
-    let Some((device, line)) =
-        discover_network_device(cpu, fdt, pci, pci_virtio, arenas, confinement, pair_budget)
-    else {
+    let pair_budget = helios_virtio::QueuePairBudget::new(devices.cpu.processor_count());
+    let Some((device, line)) = discover_network_device(
+        devices.cpu,
+        devices.fdt,
+        devices.pci,
+        devices.pci_virtio,
+        devices.arenas,
+        devices.confinement.as_deref_mut(),
+        pair_budget,
+    ) else {
         tracing::warn!("virtio network device was not discovered on the platform bus");
         return None;
     };

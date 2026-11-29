@@ -112,7 +112,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for Oci {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         OciLs.run_async(ctx, input).await
     }
 }
@@ -150,7 +150,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for OciPull {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let arch: Option<String> = ctx.call.get_flag(ctx.engine_state, ctx.stack, "arch")?;
         let reference: String = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
@@ -193,7 +193,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for OciLs {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let images = ctx
             .env
@@ -253,7 +253,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for OciInspect {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let reference: String = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
         let info = ctx
@@ -292,7 +292,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for OciRm {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let reference: String = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
         ctx.env
