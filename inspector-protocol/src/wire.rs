@@ -5,8 +5,32 @@ use futures_io::{AsyncRead, AsyncWrite};
 
 use crate::error::WireError;
 
+/// Non-blocking sink receiving interleaved guest console lines seen between
+/// RPC frames.
+///
+/// Backed by an [`async_channel::Sender`] so the async frame reader hands off
+/// each escaped line with `try_send` and never blocks on `stderr` or another
+/// slow consumer while draining the serial link.
 #[cfg(feature = "host")]
-use std::io::Write as _;
+#[derive(Clone, Debug)]
+pub struct ConsoleLineSink {
+    sender: async_channel::Sender<String>,
+}
+
+#[cfg(feature = "host")]
+impl ConsoleLineSink {
+    /// Wraps an [`async_channel::Sender`] as a non-blocking console sink.
+    pub const fn new(sender: async_channel::Sender<String>) -> Self {
+        Self { sender }
+    }
+
+    /// Hands `line` to the sink without blocking. Lines are dropped if the
+    /// receiver has closed or a bounded channel is full, because stalling the
+    /// frame reader would lose guest serial bytes.
+    pub fn send(&self, line: String) {
+        let _ = self.sender.try_send(line);
+    }
+}
 
 pub const FRAME_MAGIC: [u8; 8] = [0xff, 0x00, b'H', b'R', b'P', b'C', 0xaa, 0x55];
 
@@ -103,27 +127,29 @@ where
     T: AsyncRead + Unpin,
 {
     #[cfg(feature = "host")]
-    let echo = core::sync::atomic::AtomicBool::new(true);
+    let echo = core::sync::atomic::AtomicBool::new(false);
     #[cfg(feature = "host")]
-    return read_frame_with_echo(io, &echo).await;
+    return read_frame_with_echo(io, &echo, None).await;
     #[cfg(not(feature = "host"))]
     read_frame_inner(io).await
 }
 
-/// Reads the next framed RPC message while gating host-side stderr echoing of
-/// interleaved guest serial console lines on `echo_remote_serial`.
+/// Reads the next framed RPC message while gating delivery of interleaved guest
+/// serial console lines to `console_sink` on `echo_remote_serial`.
 ///
-/// Guest panic detection (`GUEST_PANIC_MARKER`) always remains active even
-/// when echoing is muted for an interactive terminal session.
+/// Stray lines are always emitted through `tracing` and checked for guest
+/// panics (`GUEST_PANIC_MARKER`), even when `echo_remote_serial` is muted or
+/// no sink is attached.
 #[cfg(feature = "host")]
 pub async fn read_frame_with_echo<T>(
     io: &mut T,
     echo_remote_serial: &core::sync::atomic::AtomicBool,
+    console_sink: Option<&ConsoleLineSink>,
 ) -> io::Result<Option<Frame>>
 where
     T: AsyncRead + Unpin,
 {
-    if !sync_to_frame(io, echo_remote_serial).await? {
+    if !sync_to_frame(io, echo_remote_serial, console_sink).await? {
         return Ok(None);
     }
 
@@ -171,6 +197,7 @@ where
 async fn sync_to_frame<T>(
     io: &mut T,
     #[cfg(feature = "host")] echo_remote_serial: &core::sync::atomic::AtomicBool,
+    #[cfg(feature = "host")] console_sink: Option<&ConsoleLineSink>,
 ) -> io::Result<bool>
 where
     T: AsyncRead + Unpin,
@@ -189,6 +216,7 @@ where
                     &mut stray,
                     &mut console,
                     echo_remote_serial.load(core::sync::atomic::Ordering::Acquire),
+                    console_sink,
                 )?;
                 return Ok(false);
             }
@@ -198,6 +226,7 @@ where
                     &mut stray,
                     &mut console,
                     echo_remote_serial.load(core::sync::atomic::Ordering::Acquire),
+                    console_sink,
                 )?;
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -216,6 +245,7 @@ where
                     &mut stray,
                     &mut console,
                     echo_remote_serial.load(core::sync::atomic::Ordering::Acquire),
+                    console_sink,
                 )?;
                 return Ok(true);
             }
@@ -230,6 +260,7 @@ where
                     &mut stray,
                     &mut console,
                     echo_remote_serial.load(core::sync::atomic::Ordering::Acquire),
+                    console_sink,
                 )?;
                 if stray.len() > MAX_CONSOLE_LINE_BYTES {
                     return Err(WireError::ConsoleLineTooLong {
@@ -294,16 +325,36 @@ fn printable_console_line(line: &[u8]) -> String {
 }
 
 #[cfg(feature = "host")]
+fn format_stray_bytes(stray: &[u8]) -> String {
+    let mut formatted = String::with_capacity(stray.len());
+    for &byte in stray {
+        match byte {
+            b'\n' => formatted.push_str("\\n"),
+            b'\r' => formatted.push_str("\\r"),
+            b'\t' => formatted.push_str("\\t"),
+            0x20..=0x7e => formatted.push(char::from(byte)),
+            other => {
+                formatted.push_str("\\x");
+                formatted.push(char::from(HEX[(other >> 4) as usize]));
+                formatted.push(char::from(HEX[(other & 0x0f) as usize]));
+            }
+        }
+    }
+    formatted
+}
+
+#[cfg(feature = "host")]
 fn flush_stray_bytes_on_newline(
     stray: &mut Vec<u8>,
     console: &mut GuestConsole,
     echo: bool,
+    console_sink: Option<&ConsoleLineSink>,
 ) -> io::Result<()> {
     if stray
         .last()
         .is_some_and(|byte| matches!(*byte, b'\n' | b'\r'))
     {
-        flush_stray_bytes(stray, console, echo)?;
+        flush_stray_bytes(stray, console, echo, console_sink)?;
     }
     Ok(())
 }
@@ -313,39 +364,21 @@ fn flush_stray_bytes(
     stray: &mut Vec<u8>,
     console: &mut GuestConsole,
     echo: bool,
+    console_sink: Option<&ConsoleLineSink>,
 ) -> io::Result<()> {
     if stray.is_empty() {
         return Ok(());
     }
 
     let report = console.read(&printable_console_line(stray));
-
-    if echo {
-        let mut stderr = std::io::stderr().lock();
-        stderr.write_all(b"helios-inspector: remote serial: ")?;
-        for &byte in stray.iter() {
-            match byte {
-                b'\n' => stderr.write_all(b"\\n")?,
-                b'\r' => stderr.write_all(b"\\r")?,
-                b'\t' => stderr.write_all(b"\\t")?,
-                0x20..=0x7e => stderr.write_all(&[byte])?,
-                other => {
-                    let encoded = [
-                        b'\\',
-                        b'x',
-                        HEX[(other >> 4) as usize],
-                        HEX[(other & 0x0f) as usize],
-                    ];
-                    stderr.write_all(&encoded)?;
-                }
-            }
-        }
-        stderr.write_all(b"\n")?;
-        stderr.flush()?;
+    let formatted = format_stray_bytes(stray);
+    tracing::debug!(line = %formatted, "remote serial");
+    if echo && let Some(sink) = console_sink {
+        sink.send(formatted);
     }
     stray.clear();
 
-    // The line is echoed (when enabled) before it is judged: a panic report
+    // The line is forwarded (when enabled) before it is judged: a panic report
     // is the last thing the guest ever says, and it ends the session either way.
     match report {
         Some(report) => Err(crate::error::TransportError::GuestPanicked { report }.into()),
@@ -867,7 +900,7 @@ unhandled x86 kernel exception after Wasmtime dispatch: fault details / Kernel p
         let mut error = None;
         for line in PANIC_LINES {
             let mut stray = line.to_vec();
-            error = flush_stray_bytes(&mut stray, &mut console, false)
+            error = flush_stray_bytes(&mut stray, &mut console, false, None)
                 .err()
                 .or(error);
         }
@@ -951,8 +984,9 @@ unhandled x86 kernel exception after Wasmtime dispatch: fault details / Kernel p
     fn an_unterminated_console_line_is_refused() {
         let input = vec![b'x'; MAX_CONSOLE_LINE_BYTES + 1];
         let echo = core::sync::atomic::AtomicBool::new(false);
-        let error = futures_lite::future::block_on(sync_to_frame(&mut input.as_slice(), &echo))
-            .expect_err("the line never ends");
+        let error =
+            futures_lite::future::block_on(sync_to_frame(&mut input.as_slice(), &echo, None))
+                .expect_err("the line never ends");
         assert_eq!(
             wire_error(&error),
             &WireError::ConsoleLineTooLong {
@@ -966,8 +1000,9 @@ unhandled x86 kernel exception after Wasmtime dispatch: fault details / Kernel p
         let mut input = vec![b'x'; MAX_CONSOLE_LINE_BYTES - 1];
         input.push(b'\n');
         let echo = core::sync::atomic::AtomicBool::new(false);
-        let found = futures_lite::future::block_on(sync_to_frame(&mut input.as_slice(), &echo))
-            .expect("a line within the bound is console output");
+        let found =
+            futures_lite::future::block_on(sync_to_frame(&mut input.as_slice(), &echo, None))
+                .expect("a line within the bound is console output");
         assert!(!found, "no frame header was present");
     }
 
@@ -975,9 +1010,95 @@ unhandled x86 kernel exception after Wasmtime dispatch: fault details / Kernel p
     fn a_flushed_console_line_leaves_the_session_alone() {
         let mut console = GuestConsole::default();
         let mut stray = b"INFO [helios_kernel] Kernel is ready\n".to_vec();
-        flush_stray_bytes(&mut stray, &mut console, false)
+        flush_stray_bytes(&mut stray, &mut console, false, None)
             .expect("an ordinary line is not a fault");
         assert!(stray.is_empty());
+    }
+
+    #[test]
+    fn stray_bytes_forward_escaped_lines_to_console_sink_when_echo_enabled() {
+        let (tx, rx) = async_channel::unbounded();
+        let sink = ConsoleLineSink::new(tx);
+        let echo = core::sync::atomic::AtomicBool::new(true);
+
+        let expected_frame = Frame::Accept { invocation: 7 };
+        let mut stream = futures_lite::io::Cursor::new(Vec::new());
+        futures_lite::future::block_on(async {
+            let mut input = b"boot\tok\r\n\x1b[1mwarn\xfe\n".to_vec();
+            write_frame(&mut stream, &expected_frame)
+                .await
+                .expect("encode frame");
+            input.extend_from_slice(&stream.into_inner());
+
+            let decoded = read_frame_with_echo(&mut input.as_slice(), &echo, Some(&sink))
+                .await
+                .expect("read frame")
+                .expect("frame present");
+            assert_eq!(decoded, expected_frame);
+        });
+
+        let mut lines = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            lines.push(line);
+        }
+        assert_eq!(lines, vec!["boot\\tok\\r", "\\n", "\\x1b[1mwarn\\xfe\\n"]);
+    }
+
+    #[test]
+    fn stray_bytes_muted_skip_sink_but_still_detect_panic() {
+        let (tx, rx) = async_channel::unbounded();
+        let sink = ConsoleLineSink::new(tx);
+        let echo = core::sync::atomic::AtomicBool::new(false);
+
+        let mut input = Vec::new();
+        for line in PANIC_LINES {
+            input.extend_from_slice(line);
+        }
+
+        let error = futures_lite::future::block_on(read_frame_with_echo(
+            &mut input.as_slice(),
+            &echo,
+            Some(&sink),
+        ))
+        .expect_err("panic line must fail the read even when echo is muted");
+        assert!(rx.try_recv().is_err(), "muted echo must not enqueue lines");
+        let transport = error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<TransportError>())
+            .expect("error carries TransportError");
+        assert!(
+            transport
+                .guest_panic()
+                .is_some_and(|report| report.contains("instance terminated: OutOfMemory")),
+            "panic report preserved: {transport}"
+        );
+    }
+
+    #[test]
+    fn full_console_sink_never_blocks_frame_reader() {
+        let (tx, rx) = async_channel::bounded(1);
+        tx.try_send("already-full".to_owned())
+            .expect("fill bounded sink");
+        let sink = ConsoleLineSink::new(tx);
+        let echo = core::sync::atomic::AtomicBool::new(true);
+
+        let expected_frame = Frame::Accept { invocation: 19 };
+        futures_lite::future::block_on(async {
+            let mut input = b"line one\nline two\n".to_vec();
+            let mut encoded = futures_lite::io::Cursor::new(Vec::new());
+            write_frame(&mut encoded, &expected_frame)
+                .await
+                .expect("encode frame");
+            input.extend_from_slice(&encoded.into_inner());
+
+            let decoded = read_frame_with_echo(&mut input.as_slice(), &echo, Some(&sink))
+                .await
+                .expect("full sink must not stall frame read")
+                .expect("frame present");
+            assert_eq!(decoded, expected_frame);
+        });
+        assert_eq!(rx.try_recv().ok().as_deref(), Some("already-full"));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
