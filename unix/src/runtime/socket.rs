@@ -897,6 +897,11 @@ impl<Net: SocketNetwork> Socket<Net> {
         self.0.nonblocking.store(nonblocking, Ordering::Release);
     }
 
+    /// Reads the latched asynchronous socket error (`SO_ERROR`) without clearing it.
+    pub fn pending_error(&self) -> i32 {
+        self.0.pending_error.load(Ordering::Acquire)
+    }
+
     /// Reads and clears the latched asynchronous socket error (`SO_ERROR`).
     pub fn take_pending_error(&self) -> i32 {
         self.0.pending_error.swap(0, Ordering::AcqRel)

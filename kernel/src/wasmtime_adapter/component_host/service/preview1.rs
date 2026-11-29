@@ -4863,9 +4863,9 @@ where
     p1_record_optional_kernel_profile(caller.data(), "sock_recv_iovs", iovs_started);
     let capacity = layout.byte_len;
     let fdflags = caller.data().descriptors.fdflags(fd)?;
-    enum RecvTarget<Stream> {
+    enum RecvTarget<Net: ComponentHostNetwork, VsockImpl: crate::ComponentVsockService> {
         Pair,
-        Tcp(Stream),
+        Tcp(UnixSocket<Net, VsockImpl>),
     }
     let target = match caller
         .data()
@@ -4873,7 +4873,12 @@ where
         .with(|descriptors| match descriptors.get(fd) {
             Some(Preview1Descriptor::Socket(socket)) if socket.is_pair() => Ok(RecvTarget::Pair),
             Some(Preview1Descriptor::Socket(socket)) => match socket.tcp_state() {
-                Some(UnixTcpSocket::Connected { stream, .. }) => Ok(RecvTarget::Tcp(stream.id())),
+                Some(UnixTcpSocket::Connected { .. } | UnixTcpSocket::Connecting { .. }) => {
+                    Ok(RecvTarget::Tcp(socket.clone()))
+                }
+                Some(UnixTcpSocket::Unconnected { .. }) if socket.pending_error() != 0 => {
+                    Ok(RecvTarget::Tcp(socket.clone()))
+                }
                 _ => Err(p1::errno::INVAL),
             },
             Some(_) => Err(p1::errno::NOTSOCK),
@@ -4882,7 +4887,7 @@ where
         Ok(target) => target,
         Err(errno) => return Ok(errno),
     };
-    let stream = match target {
+    let socket = match target {
         RecvTarget::Pair => {
             let bytes = caller
                 .data_mut()
@@ -4895,7 +4900,7 @@ where
                 .await?;
             return p1_write_received(&memory, &layout.iovs, &bytes, ro_datalen, ro_flags).await;
         }
-        RecvTarget::Tcp(stream) => stream,
+        RecvTarget::Tcp(socket) => socket,
     };
     let status = caller.data().require_tcp_authority();
     if status != p1::errno::SUCCESS {
@@ -4904,11 +4909,11 @@ where
     let Some(service) = caller.data().runtime_state.network_service() else {
         return Ok(p1::errno::NETDOWN);
     };
-    let timeout = if p1_fdflags_nonblocking(fdflags) {
-        0
-    } else {
-        u64::MAX
+    let (stream, options) = match wasix_resolve_connected_tcp(&socket, &service).await {
+        Ok(resolved) => resolved,
+        Err(errno) => return Ok(errno),
     };
+    let timeout = wasix_effective_socket_timeout(options.time(SocketTime::ReceiveTimeout), fdflags);
     // The stack copies straight out of its receive queue into the guest's
     // buffers, on this call's own poll, each page checked present in the
     // step that writes it.
@@ -5034,9 +5039,14 @@ where
         memory.write_u32(so_datalen, written).await?;
         return Ok(p1::errno::SUCCESS);
     }
-    let Some(stream_id) = (match &descriptor {
+    let Some(socket) = (match &descriptor {
         Some(Preview1Descriptor::Socket(socket)) => match socket.tcp_state() {
-            Some(UnixTcpSocket::Connected { stream, .. }) => Some(stream.id()),
+            Some(UnixTcpSocket::Connected { .. } | UnixTcpSocket::Connecting { .. }) => {
+                Some(socket.clone())
+            }
+            Some(UnixTcpSocket::Unconnected { .. }) if socket.pending_error() != 0 => {
+                Some(socket.clone())
+            }
             _ => None,
         },
         _ => None,
@@ -5052,17 +5062,18 @@ where
     let Some(service) = caller.data().runtime_state.network_service() else {
         return Ok(p1::errno::NETDOWN);
     };
-    let fdflags = caller.data().descriptors.fdflags(fd)?;
-    let timeout = if p1_fdflags_nonblocking(fdflags) {
-        0
-    } else {
-        u64::MAX
+    let (stream_id, options) = match wasix_resolve_connected_tcp(&socket, &service).await {
+        Ok(resolved) => resolved,
+        Err(errno) => return Ok(errno),
     };
+    let fdflags = caller.data().descriptors.fdflags(fd)?;
+    let timeout = wasix_effective_socket_timeout(options.time(SocketTime::SendTimeout), fdflags);
     let mut stream = Preview1TcpStream {
         service: &service,
         stream: stream_id,
         timeout,
         fdflags,
+        sent: 0,
     };
     let written = p1_send_gathered(&memory, &mut gather, &mut stream).await?;
     memory.write_u32(so_datalen, written).await?;
@@ -5210,10 +5221,12 @@ impl Preview1ChunkedStream for Preview1SocketpairStream<'_> {
         memory: &Preview1AsyncMemory,
         gather: &mut Preview1Gather,
         len: usize,
-    ) -> Result<Result<(), i32>, GuestAccessError> {
+    ) -> Result<Result<usize, i32>, GuestAccessError> {
         let chunk = gather.next_chunk(memory).await?.unwrap_or_default();
         debug_assert_eq!(chunk.len(), len, "a chunk is as long as the loop asked");
-        Ok(p1_send_to_socketpair(self.writer, chunk, self.fdflags).await)
+        Ok(p1_send_to_socketpair(self.writer, chunk, self.fdflags)
+            .await
+            .map(|()| len))
     }
 }
 
@@ -5224,13 +5237,16 @@ impl Preview1ChunkedStream for Preview1SocketpairStream<'_> {
 /// in the same poll so no page can leave between the check and the copy. If
 /// transmit memory is short right now (so the fill closure did not run and
 /// `gather` was not advanced), the single chunk is staged once so
-/// `tcp_write_all` can wait for transmit space across polls. An empty chunk
-/// sends one empty payload.
+/// `tcp_write_some` can wait for transmit space across polls. Once at least
+/// one byte has been queued, subsequent chunks never block on a full send
+/// queue or short transmit memory so partial progress is always returned to
+/// the caller rather than discarded on timeout or `EAGAIN`.
 pub(super) struct Preview1TcpStream<'a, Net: crate::ComponentNetworkService> {
     pub(super) service: &'a Net,
     pub(super) stream: Net::TcpStream,
     pub(super) timeout: u64,
     pub(super) fdflags: u16,
+    pub(super) sent: usize,
 }
 
 impl<Net: crate::ComponentNetworkService> Preview1ChunkedStream for Preview1TcpStream<'_, Net> {
@@ -5239,10 +5255,11 @@ impl<Net: crate::ComponentNetworkService> Preview1ChunkedStream for Preview1TcpS
         memory: &Preview1AsyncMemory,
         gather: &mut Preview1Gather,
         len: usize,
-    ) -> Result<Result<(), i32>, GuestAccessError> {
+    ) -> Result<Result<usize, i32>, GuestAccessError> {
+        let effective_timeout = if self.sent > 0 { 0 } else { self.timeout };
         let written = if len == 0 {
             self.service
-                .tcp_write_all_bytes(self.stream, Bytes::new(), self.timeout)
+                .tcp_write_some_bytes(self.stream, Bytes::new(), effective_timeout)
                 .await
         } else {
             gather.bring_in(memory, len).await?;
@@ -5252,7 +5269,7 @@ impl<Net: crate::ComponentNetworkService> Preview1ChunkedStream for Preview1TcpS
             {
                 Ok(payload) => {
                     self.service
-                        .tcp_write_all_bytes(self.stream, payload, self.timeout)
+                        .tcp_write_some_bytes(self.stream, payload, effective_timeout)
                         .await
                 }
                 Err(error)
@@ -5262,19 +5279,25 @@ impl<Net: crate::ComponentNetworkService> Preview1ChunkedStream for Preview1TcpS
                             | crate::NetworkErrorDetail::TransmitMemoryExhausted
                     ) =>
                 {
-                    let chunk = gather.next_chunk(memory).await?.unwrap_or_default();
-                    let pieces = self
-                        .service
-                        .tcp_payload_pieces(chunk.len(), |offset, piece| {
-                            piece.copy_from_slice(&chunk[offset..][..piece.len()]);
-                        });
-                    self.service
-                        .tcp_write_all(self.stream, pieces, self.timeout)
-                        .await
+                    if effective_timeout == 0 {
+                        Err(crate::TcpError {
+                            kind: crate::TcpErrorKind::Timeout,
+                            detail: crate::NetworkErrorDetail::TcpWriteTimeout,
+                        })
+                    } else {
+                        let chunk = gather.next_chunk(memory).await?.unwrap_or_default();
+                        let pieces = self.service.tcp_bytes_pieces(Bytes::from(chunk));
+                        self.service
+                            .tcp_write_some(self.stream, pieces, effective_timeout)
+                            .await
+                    }
                 }
                 Err(error) => Err(error),
             }
         };
+        if let Ok(count) = written {
+            self.sent += count;
+        }
         Ok(written.map_err(|error| p1_errno_from_tcp_error_for_fdflags(error, self.fdflags)))
     }
 }
@@ -5744,8 +5767,15 @@ pub(super) fn p1_errno_from_dns_error(error: crate::DnsError) -> i32 {
 }
 
 pub(super) fn p1_errno_from_tcp_error(error: crate::TcpError) -> i32 {
-    if matches!(error.detail, crate::NetworkErrorDetail::AddressNotAvailable) {
-        return p1::errno::ADDRNOTAVAIL;
+    match error.detail {
+        crate::NetworkErrorDetail::AddressNotAvailable => return p1::errno::ADDRNOTAVAIL,
+        crate::NetworkErrorDetail::TcpRemotePortUnreachable
+        | crate::NetworkErrorDetail::TcpClosedDuringConnect => return p1::errno::CONNREFUSED,
+        crate::NetworkErrorDetail::TcpRemoteNetworkUnreachable => return p1::errno::NETUNREACH,
+        crate::NetworkErrorDetail::TcpRemoteHostUnreachable => return p1::errno::HOSTUNREACH,
+        crate::NetworkErrorDetail::TcpRemoteCommunicationProhibited => return p1::errno::ACCES,
+        crate::NetworkErrorDetail::TcpNoLongerWritable => return p1::errno::PIPE,
+        _ => {}
     }
     match error.kind {
         crate::TcpErrorKind::UnresolvedHost => p1::errno::HOSTUNREACH,
@@ -7142,6 +7172,47 @@ mod tests {
         assert_eq!(sent, Err(P1Stop::Errno(p1::errno::AGAIN)));
     }
 
+    /// A sink that accepts only a prefix of a chunk stops the gathered send
+    /// there and reports the exact total accepted so far.
+    #[test]
+    fn a_partial_chunk_send_reports_exact_prefix_and_stops() {
+        struct PartialStream {
+            remaining_budget: usize,
+            accepted: Vec<u8>,
+        }
+        impl Preview1ChunkedStream for PartialStream {
+            async fn send(
+                &mut self,
+                memory: &Preview1AsyncMemory,
+                gather: &mut Preview1Gather,
+                len: usize,
+            ) -> Result<Result<usize, i32>, GuestAccessError> {
+                let mut chunk = vec![0; len];
+                gather.fill(memory, &mut chunk).await?;
+                if self.remaining_budget == 0 {
+                    return Ok(Err(p1::errno::AGAIN));
+                }
+                let take = len.min(self.remaining_budget);
+                self.accepted.extend_from_slice(&chunk[..take]);
+                self.remaining_budget -= take;
+                Ok(Ok(take))
+            }
+        }
+
+        let total = 2 * GUEST_IO_CHUNK_BYTES + 123;
+        let (guest, layout) = one_iovec(total);
+        let memory = async_memory_of(&guest);
+        let budget = GUEST_IO_CHUNK_BYTES + 4097;
+        let mut gather = Preview1Gather::new(&memory, &layout).expect("fits");
+        let mut stream = PartialStream {
+            remaining_budget: budget,
+            accepted: Vec::new(),
+        };
+        let sent = run(p1_send_gathered(&memory, &mut gather, &mut stream));
+        assert_eq!(sent, Ok(budget as u32));
+        assert_eq!(stream.accepted, guest[..budget]);
+    }
+
     /// An empty transfer still reaches the sink once, as an empty write.
     #[test]
     fn an_empty_gathered_write_reaches_the_sink_once() {
@@ -7183,7 +7254,7 @@ mod tests {
             memory: &Preview1AsyncMemory,
             gather: &mut Preview1Gather,
             len: usize,
-        ) -> Result<Result<(), i32>, GuestAccessError> {
+        ) -> Result<Result<usize, i32>, GuestAccessError> {
             let mut chunk = vec![0; len];
             gather.fill(memory, &mut chunk).await?;
             self.chunks.push(chunk);
@@ -7191,7 +7262,7 @@ mod tests {
                 return Ok(Err(p1::errno::AGAIN));
             }
             self.accepts -= 1;
-            Ok(Ok(()))
+            Ok(Ok(len))
         }
     }
 
