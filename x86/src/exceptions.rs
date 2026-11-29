@@ -72,6 +72,14 @@ pub(crate) const TLB_SHOOTDOWN_INTERRUPT_VECTOR: u8 = 0xe2;
 /// when its class is greater than it.
 pub(crate) const WAKE_ONLY_TASK_PRIORITY: u64 = 0xd;
 pub(crate) const APIC_ERROR_INTERRUPT_VECTOR: u8 = 0x23;
+/// Local-APIC spurious-interrupt vector, programmed into `XAPIC_SVR` and
+/// `IA32_X2APIC_SIVR`.
+///
+/// The IDT entry points at `helios_x86_interrupt_spurious`, which executes
+/// `iretq` directly without issuing an EOI (Intel SDM Vol. 3A §10.9). Bits
+/// 3:0 are all set (`0xff`) for compatibility with local APICs that hardwire
+/// the low nibble of SVR to `0xf`. Spurious deliveries bypass TPR (`CR8`).
+pub(crate) const SPURIOUS_INTERRUPT_VECTOR: u8 = 0xff;
 /// Whether the local APIC holds every one of `vectors` pending while
 /// `CR8` is [`WAKE_ONLY_TASK_PRIORITY`]: a vector is delivered only when
 /// its priority class (bits 7:4) is greater than `CR8`.
@@ -88,6 +96,10 @@ const fn held_by_wake_only_mask(vectors: &[u8]) -> bool {
 const _: () = {
     assert!((WAKE_INTERRUPT_VECTOR >> 4) as u64 > WAKE_ONLY_TASK_PRIORITY);
     assert!((TLB_SHOOTDOWN_INTERRUPT_VECTOR >> 4) as u64 > WAKE_ONLY_TASK_PRIORITY);
+    assert!(SPURIOUS_INTERRUPT_VECTOR as u16 >= 0x20);
+    assert!(SPURIOUS_INTERRUPT_VECTOR & 0x0f == 0x0f);
+    assert!(SPURIOUS_INTERRUPT_VECTOR != WAKE_INTERRUPT_VECTOR);
+    assert!(SPURIOUS_INTERRUPT_VECTOR != TLB_SHOOTDOWN_INTERRUPT_VECTOR);
     // Every other external vector the IDT installs below.
     assert!(held_by_wake_only_mask(&[
         TIMER_INTERRUPT_VECTOR,
@@ -232,6 +244,7 @@ unsafe extern "C" {
     fn helios_x86_interrupt_block_3();
     fn helios_x86_interrupt_debug_serial();
     fn helios_x86_interrupt_sci();
+    fn helios_x86_interrupt_spurious();
     fn helios_x86_swap_fault_entry();
     fn helios_x86_swap_fault_resume(frame: *mut ExceptionFrame, xsave_area: *const u8) -> !;
 }
@@ -333,7 +346,7 @@ impl ProcessorIdt {
                 .simd_floating_point
                 .set_handler_addr(handler_address(helios_x86_exception_simd_floating_point));
         }
-        let fixed_interrupts: [(u8, unsafe extern "C" fn()); 12] = [
+        let fixed_interrupts: [(u8, unsafe extern "C" fn()); 13] = [
             (TIMER_INTERRUPT_VECTOR, helios_x86_interrupt_timer),
             (WAKE_INTERRUPT_VECTOR, helios_x86_interrupt_wake),
             (APIC_ERROR_INTERRUPT_VECTOR, helios_x86_interrupt_apic_error),
@@ -352,6 +365,7 @@ impl ProcessorIdt {
                 helios_x86_interrupt_debug_serial,
             ),
             (SCI_INTERRUPT_VECTOR, helios_x86_interrupt_sci),
+            (SPURIOUS_INTERRUPT_VECTOR, helios_x86_interrupt_spurious),
         ];
         let network_queue_stubs: [unsafe extern "C" fn(); MAX_NETWORK_QUEUE_VECTORS] = [
             helios_x86_interrupt_network_queue_0,
