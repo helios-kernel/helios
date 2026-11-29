@@ -140,8 +140,9 @@ impl HostedAddressSpace {
         }
         // A swapped-out page of the range was replaced with the rest, and
         // its swap extent is no longer wanted.
-        self.swap
-            .discard(self, reservations.record_substitute(virt)?);
+        let substituted = reservations.record_substitute(virt)?;
+        debug_assert!(substituted.cow_pages.is_empty());
+        self.swap.discard(self, substituted.swapped);
         Ok(())
     }
 

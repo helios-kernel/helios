@@ -7,6 +7,7 @@ use core::sync::atomic::Ordering;
 use helios_hal::vmm::VirtAddr as UserVirtAddr;
 use helios_kernel::{
     KernelException, KernelExceptionCause, KernelExceptionDispatch, StackFault, UserPageFault,
+    WriteFaultAction,
 };
 use spin::Once;
 use x86_64::VirtAddr;
@@ -18,8 +19,10 @@ use x86_64::structures::idt::InterruptDescriptorTable;
 use x86_64::structures::tss::TaskStateSegment;
 
 use crate::smp;
+use crate::vmm;
 
 const PAGE_FAULT_PRESENT: u64 = 1 << 0;
+const PAGE_FAULT_WRITE: u64 = 1 << 1;
 const PAGE_FAULT_INSTRUCTION_FETCH: u64 = 1 << 4;
 const DOUBLE_FAULT_VECTOR: u64 = 8;
 const PAGE_FAULT_VECTOR: u64 = 14;
@@ -883,17 +886,45 @@ extern "C" fn helios_x86_exception_dispatch(frame: &mut ExceptionFrame) {
             match helios_kernel::classify_user_page_fault(UserVirtAddr::new(faulting_address)) {
                 UserPageFault::Swapped => {
                     // SAFETY: `frame` is the complete exception frame on this
-                    // processor's IST stack, and `enter_swap_fault_trampoline`
+                    // processor's IST stack, and `enter_fault_trampoline`
                     // copies it onto the faulting stack and rewrites it to land
                     // in `helios_x86_swap_fault_entry`.
                     unsafe {
-                        enter_swap_fault_trampoline(frame, faulting_address);
+                        enter_fault_trampoline(
+                            frame,
+                            faulting_address,
+                            helios_x86_swap_fault_trampoline,
+                        );
                     }
                     return;
                 }
                 UserPageFault::Unclaimed(fault) => stack_fault = fault,
             }
         } else {
+            if frame.error_code & PAGE_FAULT_WRITE != 0 {
+                match vmm::classify_write_fault(faulting_address) {
+                    WriteFaultAction::StaleTlb => {
+                        vmm::invalidate_local_page(faulting_address);
+                        return;
+                    }
+                    WriteFaultAction::CopyOnWrite => {
+                        // SAFETY: `frame` is the complete exception frame on
+                        // this processor's IST stack, and `enter_fault_trampoline`
+                        // copies it onto the faulting stack with XSAVE preserved
+                        // and re-enables `IF` before taking the address-space
+                        // lock and issuing a TLB shootdown.
+                        unsafe {
+                            enter_fault_trampoline(
+                                frame,
+                                faulting_address,
+                                helios_x86_cow_fault_trampoline,
+                            );
+                        }
+                        return;
+                    }
+                    WriteFaultAction::Unhandled => {}
+                }
+            }
             stack_fault = helios_kernel::classify_stack_fault(UserVirtAddr::new(faulting_address));
         }
     }
@@ -941,17 +972,21 @@ extern "C" fn helios_x86_exception_dispatch(frame: &mut ExceptionFrame) {
 /// `helios_x86_exception_common`, and `frame.rsp` must point into a live
 /// writable stack with room below it for the red zone, XSAVE area, and copied
 /// frame.
-unsafe fn enter_swap_fault_trampoline(frame: &mut ExceptionFrame, faulting_address: usize) {
+unsafe fn enter_fault_trampoline(
+    frame: &mut ExceptionFrame,
+    faulting_address: usize,
+    trampoline: extern "C" fn(*mut ExceptionFrame, *const u8, usize) -> !,
+) {
     let xsave_size = *XSAVE_AREA_BYTES
         .get()
-        .expect("x86 swap fault taken before XSAVE area size was recorded");
+        .expect("x86 page fault trampoline taken before XSAVE area size was recorded");
     let interrupted_rsp = frame.rsp as usize;
     let xsave_top = interrupted_rsp
         .checked_sub(RED_ZONE_BYTES)
         .and_then(|top| top.checked_sub(xsave_size))
         .unwrap_or_else(|| {
             panic!(
-                "x86 swap fault interrupted stack {interrupted_rsp:#x} has no room for \
+                "x86 page fault interrupted stack {interrupted_rsp:#x} has no room for \
                  {xsave_size}-byte XSAVE area"
             )
         });
@@ -959,7 +994,7 @@ unsafe fn enter_swap_fault_trampoline(frame: &mut ExceptionFrame, faulting_addre
     let landing = xsave_addr
         .checked_sub(core::mem::size_of::<ExceptionFrame>())
         .unwrap_or_else(|| {
-            panic!("x86 swap fault interrupted stack {interrupted_rsp:#x} underflowed frame")
+            panic!("x86 page fault interrupted stack {interrupted_rsp:#x} underflowed frame")
         });
     // SAFETY: `xsave_addr + 512..xsave_addr + 576` is the XSAVE header inside
     // the faulting stack's live space below `interrupted_rsp`, disjoint from
@@ -983,10 +1018,48 @@ unsafe fn enter_swap_fault_trampoline(frame: &mut ExceptionFrame, faulting_addre
     frame.rdi = landing as u64;
     frame.rsi = xsave_addr as u64;
     frame.rdx = faulting_address as u64;
-    frame.rcx = helios_x86_swap_fault_trampoline as *const () as usize as u64;
+    frame.rcx = trampoline as *const () as usize as u64;
     frame.rip = helios_x86_swap_fault_entry as *const () as usize as u64;
     frame.rsp = landing as u64;
     frame.rflags &= !(RFLAGS_INTERRUPT_FLAG | RFLAGS_DIRECTION_FLAG);
+}
+
+/// Resolves a copy-on-write write fault from the faulting context's own stack.
+///
+/// Entered from `helios_x86_swap_fault_entry` after every enabled `XCR0`
+/// extended-state component has been saved to `xsave_area` and the
+/// interrupted context's `IF` has been restored, so taking the address-space
+/// lock and broadcasting a TLB shootdown cannot deadlock against an IPI.
+extern "C" fn helios_x86_cow_fault_trampoline(
+    frame: *mut ExceptionFrame,
+    xsave_area: *const u8,
+    faulting_address: usize,
+) -> ! {
+    match vmm::resolve_cow_fault(faulting_address) {
+        Ok(true) => {
+            // SAFETY: `frame` and `xsave_area` are the saved context and XSAVE
+            // image placed on this stack by `enter_fault_trampoline` and
+            // `helios_x86_swap_fault_entry`.
+            unsafe { helios_x86_swap_fault_resume(frame, xsave_area) }
+        }
+        Ok(false) | Err(_) => {
+            // SAFETY: `frame` is the complete copy `enter_fault_trampoline`
+            // placed on this stack, readable for the lifetime of this trampoline.
+            let saved = unsafe { &*frame };
+            let interrupted = KernelException {
+                cause: KernelExceptionCause::DataFault,
+                instruction_pointer: saved.rip as usize,
+                frame_pointer: saved.rbp as usize,
+                faulting_address: Some(faulting_address),
+            };
+            let _ = helios_kernel::dispatch_native_trap(interrupted);
+            panic!(
+                "unresolvable x86 copy-on-write fault at {faulting_address:#x} \
+                 rip={:#x} that the runtime did not claim either",
+                saved.rip
+            );
+        }
+    }
 }
 
 /// Resolves a swapped-out page from the faulting context's own stack.

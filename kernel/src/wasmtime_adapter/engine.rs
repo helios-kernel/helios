@@ -493,4 +493,122 @@ mod tests {
             engine.get_memory_guard_size()
         );
     }
+
+    #[test]
+    fn custom_vm_memory_image_hooks_create_map_and_release_cow_image() {
+        use alloc::vec::Vec;
+        use helios_hal::pmm::PhysFrame;
+        use helios_hal::vmm::{
+            AddressSpace, AddressSpaceError, CowImageId, PageFlags, Translation, VirtAddr,
+            VirtRange,
+        };
+        use spin::Mutex;
+
+        use crate::wasmtime_adapter::custom_vm::{
+            WasmtimeMemoryImage, memory_image_free_in, memory_image_map_at_in, memory_image_new_in,
+        };
+
+        #[derive(Default)]
+        struct RecordedCowSpace {
+            next_id: Mutex<u64>,
+            created: Mutex<Vec<(CowImageId, Vec<u8>)>>,
+            mapped: Mutex<Vec<(CowImageId, VirtRange, PageFlags)>>,
+            released: Mutex<Vec<CowImageId>>,
+        }
+
+        impl AddressSpace for RecordedCowSpace {
+            fn reserve(&self, _byte_len: usize) -> Result<VirtRange, AddressSpaceError> {
+                Err(AddressSpaceError::OutOfFrames)
+            }
+            fn release(&self, _virt: VirtRange) -> Result<(), AddressSpaceError> {
+                Err(AddressSpaceError::NotReserved)
+            }
+            fn commit(&self, _virt: VirtRange, _flags: PageFlags) -> Result<(), AddressSpaceError> {
+                Err(AddressSpaceError::NotReserved)
+            }
+            fn decommit(&self, _virt: VirtRange) -> Result<(), AddressSpaceError> {
+                Err(AddressSpaceError::NotReserved)
+            }
+            fn protect(
+                &self,
+                _virt: VirtRange,
+                _flags: PageFlags,
+            ) -> Result<(), AddressSpaceError> {
+                Err(AddressSpaceError::NotReserved)
+            }
+            fn translate(&self, _addr: VirtAddr) -> Translation {
+                Translation::Unmapped
+            }
+            fn owned_resident_bytes(&self, _owner: u64) -> u64 {
+                0
+            }
+            fn visit_owned_resident_bytes<Visit>(&self, _visit: Visit)
+            where
+                Visit: FnMut(u64, u64),
+            {
+            }
+            fn create_cow_image(&self, data: &[u8]) -> Result<CowImageId, AddressSpaceError> {
+                if data.is_empty() {
+                    return Err(AddressSpaceError::EmptyRange);
+                }
+                if !data.len().is_multiple_of(PhysFrame::SIZE) {
+                    return Err(AddressSpaceError::Misaligned);
+                }
+                let mut next = self.next_id.lock();
+                *next += 1;
+                let id = CowImageId::new(*next).unwrap();
+                self.created.lock().push((id, data.to_vec()));
+                Ok(id)
+            }
+            fn release_cow_image(&self, image: CowImageId) -> Result<(), AddressSpaceError> {
+                self.released.lock().push(image);
+                Ok(())
+            }
+            fn map_cow_image(
+                &self,
+                virt: VirtRange,
+                image: CowImageId,
+                flags: PageFlags,
+            ) -> Result<(), AddressSpaceError> {
+                self.mapped.lock().push((image, virt, flags));
+                Ok(())
+            }
+        }
+
+        let space = RecordedCowSpace::default();
+        let mut payload = alloc::vec![0u8; 2 * PhysFrame::SIZE];
+        payload[0] = 0xde;
+        payload[PhysFrame::SIZE + 7] = 0xad;
+
+        let mut image_ptr: *mut WasmtimeMemoryImage = core::ptr::null_mut();
+        // SAFETY: `payload` is live for reads of `payload.len()` bytes.
+        let rc =
+            unsafe { memory_image_new_in(&space, payload.as_ptr(), payload.len(), &mut image_ptr) };
+        assert_eq!(rc, 0, "memory_image_new must succeed");
+        assert!(
+            !image_ptr.is_null(),
+            "bare-metal CoW hook must create a real image handle rather than opting out with NULL"
+        );
+        {
+            let created = space.created.lock();
+            assert_eq!(created.len(), 1);
+            assert_eq!(created[0].1, payload);
+        }
+
+        let slot_addr = 0x2000_0000_0000usize as *mut u8;
+        let map_rc = memory_image_map_at_in(&space, image_ptr, slot_addr, payload.len());
+        assert_eq!(map_rc, 0, "memory_image_map_at must succeed");
+        {
+            let mapped = space.mapped.lock();
+            assert_eq!(mapped.len(), 1);
+            assert_eq!(
+                mapped[0].1,
+                VirtRange::new(VirtAddr::new(slot_addr as usize), payload.len())
+            );
+            assert_eq!(mapped[0].2, PageFlags::READ | PageFlags::WRITE);
+        }
+
+        memory_image_free_in(&space, image_ptr);
+        assert_eq!(space.released.lock().len(), 1);
+    }
 }

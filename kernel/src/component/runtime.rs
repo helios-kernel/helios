@@ -943,6 +943,12 @@ where
     requested_exit: Option<u8>,
     /// Number of open debug serial port resources held in `table`.
     serial_ports_held: u32,
+    /// Running linear-memory total attributed to this store's instance across
+    /// all of the store's linear memories, released when the store drops.
+    linear_memory: crate::LinearMemoryCharge,
+    /// Delta admitted by the most recent `ResourceLimiter::memory_growing`
+    /// call, rolled back if the subsequent backing growth fails.
+    pending_memory_growth: Option<u64>,
 }
 
 impl<FileSystem: StoreFilesystem> ComponentExecutionContext<FileSystem> {
@@ -1001,6 +1007,7 @@ where
             instance.id(),
             &output_mode,
         );
+        let linear_memory = instance.charge_linear_memory(0);
         Self {
             table,
             inherited_sockets: crate::InheritedSockets::new(),
@@ -1029,6 +1036,8 @@ where
             input: crate::input::InputOwnership::new(),
             requested_exit: None,
             serial_ports_held: 0,
+            linear_memory,
+            pending_memory_growth: None,
         }
     }
 
@@ -1058,6 +1067,21 @@ where
 
     pub(crate) fn set_default_linux_image(&self, image: Option<FileSystem::DefaultImage>) {
         *self.execution_context.default_linux_image.lock() = image;
+    }
+
+    pub(crate) fn clear_pending_memory_growth(&mut self) {
+        self.pending_memory_growth = None;
+    }
+
+    pub(crate) fn record_admitted_memory_growth(&mut self, delta: u64) {
+        self.linear_memory.add_bytes(delta);
+        self.pending_memory_growth = Some(delta);
+    }
+
+    pub(crate) fn rollback_pending_memory_growth(&mut self) {
+        if let Some(delta) = self.pending_memory_growth.take() {
+            self.linear_memory.sub_bytes(delta);
+        }
     }
 
     pub(crate) fn increment_serial_ports_held(&mut self) {
