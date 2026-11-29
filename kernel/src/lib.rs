@@ -85,7 +85,6 @@ pub use buffer::{
     BYTES_PER_PIXEL, Buffer, BufferError, GuestMemory, MAX_VIEWS, Span, ViewError, ViewGroup,
     ViewId, ViewTable, WASM_PAGE_BYTES,
 };
-pub(crate) use component::ComponentCache;
 pub use component::{
     COMPONENT_ASYNC_STACK_SIZE, CompiledComponent, ComponentExecContext, ComponentExecutor,
     ComponentExitStatus, ComponentFsNodeKind, ComponentFsPathError, ComponentFsResourceError,
@@ -108,6 +107,7 @@ pub use component::{
     resolve_guest_path, retire_queued_handles, store_kernel_heap_bytes, strip_directory_prefix,
     wait_until_runtime_deadline,
 };
+pub(crate) use component::{CacheLookup, ComponentCache};
 pub use device::{
     DEFAULT_DMA_BUDGET_BYTES, DeviceDmaHooks, DeviceGrant, DeviceGrantRegistry,
     DeviceInterruptHooks, DeviceInterruptRoute, DeviceName, DeviceOwnership, DeviceVmHooks,
