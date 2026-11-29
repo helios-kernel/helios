@@ -497,7 +497,7 @@ impl Drop for PhaseClaim<'_> {
 /// A freeze that has set `hold` and has not released it: what a dropped
 /// future or a returned guard releases.
 struct Release<CpuImpl: Cpu + Clone> {
-    group: &'static ExecutorGroup,
+    group: ExecutorGroup,
     cpu: CpuImpl,
     freezer: ProcessorId,
     held: u8,
@@ -511,7 +511,7 @@ struct Release<CpuImpl: Cpu + Clone> {
 
 impl<CpuImpl: Cpu + Clone> Drop for Release<CpuImpl> {
     fn drop(&mut self) {
-        self.group.freeze.release(
+        self.group.freeze().release(
             &self.cpu,
             self.group.online(),
             self.freezer,
@@ -646,19 +646,19 @@ impl Executor {
     /// [`FreezeBarrier::checkpoint`].
     #[inline(always)]
     pub(crate) fn freeze_checkpoint<CpuImpl: Cpu + Clone>(&self, cpu: &CpuImpl) {
-        self.group().freeze.checkpoint(cpu);
+        self.group().freeze().checkpoint(cpu);
     }
 
     /// The boundary a processor reaches once it has joined the online
     /// set; see [`FreezeBarrier::join_checkpoint`].
     pub(crate) fn freeze_join_checkpoint<CpuImpl: Cpu + Clone>(&self, cpu: &CpuImpl) {
-        self.group().freeze.join_checkpoint(cpu);
+        self.group().freeze().join_checkpoint(cpu);
     }
 
     /// Whether a freeze that this processor did not ask for is holding
     /// the machine.
     pub(crate) fn freeze_requested_of_this_processor(&self) -> bool {
-        self.group().freeze.requested_of(self.owner_processor())
+        self.group().freeze().requested_of(self.owner_processor())
     }
 }
 
@@ -667,7 +667,7 @@ impl Executor {
 /// without borrowing the [`Executor`] owned by the run loop.
 #[derive(Clone, Copy)]
 pub(crate) struct FreezeHandle {
-    group: &'static ExecutorGroup,
+    group: ExecutorGroup,
 }
 
 impl FreezeHandle {
@@ -691,7 +691,7 @@ impl FreezeHandle {
 }
 
 async fn freeze_group_inner<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog>(
-    group: &'static ExecutorGroup,
+    group: ExecutorGroup,
     timer: &Timer<CpuImpl>,
     watchdog: WatchdogImpl,
     arrival_deadline: Duration,
@@ -705,7 +705,7 @@ async fn freeze_group_inner<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog>(
     // must stay on that processor's own queue (`spawn_local`), never
     // in a node queue another processor could pop it from.
     let processor_local = PhantomData::<*mut ()>;
-    let barrier = &group.freeze;
+    let barrier = group.freeze();
     let online = group.online();
     let cpu = timer.cpu();
     let freezer = current_processor();

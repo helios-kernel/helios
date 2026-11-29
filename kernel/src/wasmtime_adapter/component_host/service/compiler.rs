@@ -1373,9 +1373,10 @@ mod tests {
                 )
                 .expect("the fixture CPU has an entropy source"),
             ));
+            let group = crate::ExecutorGroup::new(crate::test_support::single_node_pool(1));
             let executor = crate::Executor::new(
+                group,
                 helios_hal::watchdog::ProgressCounter::new(),
-                crate::test_support::single_node_pool(1),
                 helios_hal::cpu::ProcessorId::new(0),
             );
             let registry = crate::InstanceRegistry::new();

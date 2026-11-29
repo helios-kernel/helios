@@ -17,10 +17,11 @@ use helios_hal::numa::SingleNode;
 use helios_hal::serial::ByteSerial;
 use helios_hal::{DeviceInventory, DmaModel, Platform, ProcessorStartupPolicy, ProcessorTopology};
 use helios_kernel::{
-    BootPayload, DebugConsole, DebugSerialAccess, DebugSerialWriter, GUEST_TIME_SLICE, GuestIsa,
-    HostRuntimeState, KillReason, MachineGeneration, NetworkService, NoEntropyDevice,
-    RootComponentError, RuntimeState, UserResidency, install_component_host_program_service,
-    prime_bootstrap_allocator, run_root_component_once, seed_root_entropy, yield_now,
+    BootPayload, DebugConsole, DebugSerialAccess, DebugSerialWriter, ExecutorGroup,
+    GUEST_TIME_SLICE, GuestIsa, HostRuntimeState, KillReason, MachineGeneration, NetworkService,
+    NoEntropyDevice, RootComponentError, RuntimeState, UserResidency,
+    install_component_host_program_service, prime_bootstrap_allocator, run_root_component_once,
+    seed_root_entropy, yield_now,
 };
 use wasm_encoder::{
     Alias, BlockType, CanonicalFunctionSection, CodeSection, Component, ComponentAliasSection,
@@ -202,7 +203,8 @@ fn cpu_bound_guest_is_time_sliced_on_single_processor() {
     machine.register_thread(bootstrap, std::thread::current());
     let cpu = HostedCpu::new(bootstrap, machine.clone());
 
-    prime_bootstrap_allocator(machine.bootstrap_memory_regions(), &SingleNode::new(1));
+    let pool = prime_bootstrap_allocator(machine.bootstrap_memory_regions(), &SingleNode::new(1));
+    let group = ExecutorGroup::new(pool);
     let platform = Platform::new(HostedConsole::new(), cpu.clone())
         .with_topology(
             ProcessorTopology::start_all_secondaries(bootstrap, 1)
@@ -210,7 +212,7 @@ fn cpu_bound_guest_is_time_sliced_on_single_processor() {
         )
         .with_dma_model(DmaModel::Translated)
         .with_devices(DeviceInventory::new());
-    let kernel = helios_kernel::init(platform);
+    let kernel = helios_kernel::init(platform, group);
     cpu.install_timer(kernel.timer());
 
     let guest_isa = GuestIsa::for_build_target(Some(detect_host_native_feature));

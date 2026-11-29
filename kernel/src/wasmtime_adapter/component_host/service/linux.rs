@@ -1738,7 +1738,7 @@ where
         }
         let registry = self.shared.container.proc_registry();
         self.shared.container.sysv_shm().refresh_proc();
-        registry.set_cpu_count(crate::online_processor_count().max(1) as u32);
+        registry.set_cpu_count(self.shared.runtime_state.online_processor_count().max(1) as u32);
         registry.set_uptime_nanos(
             self.shared
                 .runtime_state

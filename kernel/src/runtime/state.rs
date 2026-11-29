@@ -222,6 +222,10 @@ struct RuntimeStateInner<
     inspect: InspectRegistry,
     /// Per-processor sampling windows for `/kernel/processors/{id}/busy-permille`.
     processor_busy_sampler: Mutex<crate::exec::ProcessorBusySampler>,
+    /// This machine's explicit executor group, installed on bootstrap so
+    /// telemetry and `/proc` observe online counts and processor activity
+    /// without a process-wide static.
+    executor_group: Once<crate::ExecutorGroup>,
     /// Live virtual-machine telemetry exposed under `/kernel/hv/*`.
     hv_telemetry: HvTelemetryRegistry,
     /// Weak handles to live Linux containers exposed under `/kernel/containers/*`.
@@ -494,6 +498,7 @@ where
                 processor_busy_sampler: Mutex::new(crate::exec::ProcessorBusySampler::new(
                     processor_count,
                 )),
+                executor_group: Once::new(),
                 hv_telemetry: HvTelemetryRegistry::new(),
                 #[cfg(feature = "linux")]
                 containers: Mutex::new(alloc::vec::Vec::new()),
@@ -1671,11 +1676,28 @@ where
         &self.inner.hv_telemetry
     }
 
+    /// Binds this runtime state to the machine's explicit [`crate::ExecutorGroup`].
+    pub fn install_executor_group(&self, group: crate::ExecutorGroup) {
+        self.inner.executor_group.call_once(|| group);
+    }
+
+    /// How many processors are currently online in this runtime's executor
+    /// group, or zero before an executor group has been installed.
+    pub fn online_processor_count(&self) -> usize {
+        self.inner
+            .executor_group
+            .get()
+            .map_or(0, crate::ExecutorGroup::online_processor_count)
+    }
+
     #[cfg(feature = "linux")]
     pub fn register_container(
         &self,
         container: &alloc::sync::Arc<crate::LinuxContainer<StorageImpl>>,
     ) {
+        container
+            .proc_registry()
+            .set_cpu_count(self.online_processor_count().max(1) as u32);
         let mut list = self.inner.containers.lock();
         list.retain(|weak| weak.strong_count() > 0);
         list.push(alloc::sync::Arc::downgrade(container));
@@ -1722,7 +1744,12 @@ where
         let memory_available_bytes =
             u64::try_from(machine.free_bytes).expect("free machine memory does not fit into u64");
         let processor_busy_permille = if sample_processors {
-            let totals = crate::exec::machine_processor_activity_totals(current_ticks);
+            let totals = self
+                .inner
+                .executor_group
+                .get()
+                .map(|group| group.processor_activity_totals(current_ticks))
+                .unwrap_or_default();
             self.inner.processor_busy_sampler.lock().sample(&totals)
         } else {
             alloc::vec::Vec::new()
@@ -1737,7 +1764,7 @@ where
                 .get()
                 .map_or(0, |generation| generation.current().get()),
             configured_processors: self.inner.processor_count,
-            online_processors: u32::try_from(crate::online_processor_count())
+            online_processors: u32::try_from(self.online_processor_count())
                 .unwrap_or_else(|_| panic!("the online processor count does not fit a u32")),
             processor_busy_permille,
             guest_isa_level: guest_isa.processor().base_name(),

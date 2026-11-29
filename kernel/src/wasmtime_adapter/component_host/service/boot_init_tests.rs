@@ -137,7 +137,8 @@ fn run_root_component_once_returns_error_when_artifact_is_invalid() {
     };
     let bootstrap = ProcessorId::new(0);
     crate::test_processor_identity::set(bootstrap);
-    crate::prime_bootstrap_allocator(core::iter::once(region), &SingleNode::new(1));
+    let pool = crate::prime_bootstrap_allocator(core::iter::once(region), &SingleNode::new(1));
+    let group = crate::ExecutorGroup::new(pool);
 
     let cpu = TestCpu::with_entropy(0x99);
     let platform = Platform::new(NullConsole, cpu)
@@ -147,7 +148,7 @@ fn run_root_component_once_returns_error_when_artifact_is_invalid() {
         )
         .with_dma_model(DmaModel::Translated)
         .with_devices(DeviceInventory::new().with_debug_serial());
-    let kernel = crate::init(platform);
+    let kernel = crate::init(platform, group);
 
     let payload = signed_test_payload("init_component.cwasm", b"not-a-valid-wasm", "/init.wasm");
     let debug_state: crate::HostRuntimeState<TestCpu, TestNetworkService, UnsupportedStorage> =

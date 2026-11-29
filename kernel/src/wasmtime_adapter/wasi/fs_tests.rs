@@ -2413,11 +2413,8 @@ fn memory_host_store_data() -> (
     ))
     .expect("host mount must succeed");
 
-    let executor = Executor::new(
-        ProgressCounter::new(),
-        crate::test_support::single_node_pool(1),
-        ProcessorId::new(0),
-    );
+    let group = crate::ExecutorGroup::new(crate::test_support::single_node_pool(1));
+    let executor = Executor::new(group, ProgressCounter::new(), ProcessorId::new(0));
     let registry = InstanceRegistry::new();
     let instance = registry.register("fs-host-store", 0);
     let store = StoreData::new(

@@ -175,6 +175,7 @@ fn boot() -> HibernateTestMachine {
                         machine.bootstrap_memory_regions(),
                         &SingleNode::new(machine.processor_count()),
                     );
+                    machine.install_executor_group(helios_kernel::ExecutorGroup::new(pool));
                     let entropy =
                         RootEntropy::from_platform(&cpu, None, None, MachineGeneration::new(None))
                             .expect("hosted CPU provides cryptographic entropy");
@@ -215,8 +216,10 @@ fn boot() -> HibernateTestMachine {
                     .with_devices(DeviceInventory::new())
                     .with_boot_memory(boot_memory);
 
-                let kernel: &'static Kernel<HostedCpu> =
-                    Box::leak(Box::new(helios_kernel::init(platform)));
+                let kernel: &'static Kernel<HostedCpu> = Box::leak(Box::new(helios_kernel::init(
+                    platform,
+                    machine.executor_group(),
+                )));
                 cpu.install_timer(kernel.timer());
                 if let Some(info) = pool_and_key {
                     boot_info_tx.send(info).unwrap();

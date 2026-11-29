@@ -6308,11 +6308,8 @@ mod tests {
     impl PhaseFixture {
         fn new() -> Self {
             let cpu = TestCpu::without_entropy();
-            let executor = Executor::new(
-                ProgressCounter::new(),
-                crate::test_support::single_node_pool(1),
-                ProcessorId::new(0),
-            );
+            let group = crate::ExecutorGroup::new(crate::test_support::single_node_pool(1));
+            let executor = Executor::new(group, ProgressCounter::new(), ProcessorId::new(0));
             let instance = crate::InstanceRegistry::new().register("phase", 0);
             let spawner = executor
                 .spawner(cpu)
@@ -6373,7 +6370,6 @@ mod tests {
     /// sleep. Ending a phase must return its heartbeat's block now.
     #[test]
     fn a_phase_that_ends_returns_its_heartbeat_block_to_the_instance_share() {
-        let _serialized = crate::exec::executor_test_guard();
         let fixture = PhaseFixture::new();
 
         for phase in 0..PHASES_PAST_THE_SHARE {
@@ -6390,7 +6386,6 @@ mod tests {
     /// left the block held for the rest of the kernel's life.
     #[test]
     fn a_phase_that_ends_in_an_error_returns_its_heartbeat_block() {
-        let _serialized = crate::exec::executor_test_guard();
         let fixture = PhaseFixture::new();
 
         fn run_condemned_phase(fixture: &PhaseFixture) -> Result<(), &'static str> {

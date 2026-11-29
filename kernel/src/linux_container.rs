@@ -3941,8 +3941,7 @@ impl<S: Storage> LinuxContainer<S> {
         }));
         let ptys = PtyRegistry::new();
         let fifos = FifoRegistry::new();
-        let proc_registry =
-            ProcRegistry::new(uts.clone(), crate::online_processor_count().max(1) as u32);
+        let proc_registry = ProcRegistry::new(uts.clone(), 1);
         attach_default_pseudo_mounts(
             &mut mounts,
             caller_namespace,
@@ -4071,8 +4070,7 @@ impl<S: Storage> LinuxContainer<S> {
         }));
         let ptys = PtyRegistry::new();
         let fifos = FifoRegistry::new();
-        let proc_registry =
-            ProcRegistry::new(uts.clone(), crate::online_processor_count().max(1) as u32);
+        let proc_registry = ProcRegistry::new(uts.clone(), 1);
         attach_default_pseudo_mounts(&mut mounts, namespace, &authority, &ptys, &proc_registry);
         let memfds = MemfdRegistry::new(namespace.table().allocate_device());
         let sysv_shm = SysvShmRegistry::new(proc_registry.clone());
@@ -4175,8 +4173,7 @@ impl<S: Storage> LinuxContainer<S> {
         }));
         let ptys = PtyRegistry::new();
         let fifos = FifoRegistry::new();
-        let proc_registry =
-            ProcRegistry::new(uts.clone(), crate::online_processor_count().max(1) as u32);
+        let proc_registry = ProcRegistry::new(uts.clone(), 1);
         attach_default_pseudo_mounts(&mut mounts, namespace, &authority, &ptys, &proc_registry);
         let memfds = MemfdRegistry::new(namespace.table().allocate_device());
         let sysv_shm = SysvShmRegistry::new(proc_registry.clone());

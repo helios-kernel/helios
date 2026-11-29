@@ -26,7 +26,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use futures_lite::future;
 use helios_hal::cpu::{Cpu, ProcessorId};
 use helios_hal::watchdog::ProgressCounter;
-use helios_kernel::{Executor, Sleep};
+use helios_kernel::{Executor, ExecutorGroup, Sleep};
 
 use crate::config::DEFAULT_HEAP_BYTES;
 use crate::cpu::HostedCpu;
@@ -95,7 +95,7 @@ async fn race_sleep(mut sleep: HandedSleep, cancel: bool, outcome: Arc<Outcome>)
 /// many are still registered on its base.
 fn owner_thread(
     machine: Arc<HostedMachine>,
-    pool: &'static helios_kernel::UserMemoryPool,
+    group: ExecutorGroup,
     both_up: Arc<Barrier>,
     requests: Receiver<usize>,
     hand: Sender<HandedSleep>,
@@ -106,7 +106,7 @@ fn owner_thread(
         .spawn(move || {
             machine.register_thread(OWNER, thread::current());
             let cpu = HostedCpu::new(OWNER, machine.clone());
-            let executor = Executor::new(ProgressCounter::new(), pool, OWNER);
+            let executor = Executor::new(group, ProgressCounter::new(), OWNER);
             let timer = executor.timer(cpu.clone());
             both_up.wait();
 
@@ -146,7 +146,7 @@ fn owner_thread(
 /// and registers nothing on its own base.
 fn spawner_thread(
     machine: Arc<HostedMachine>,
-    pool: &'static helios_kernel::UserMemoryPool,
+    group: ExecutorGroup,
     both_up: Arc<Barrier>,
     request: Sender<usize>,
     handed: Receiver<HandedSleep>,
@@ -157,7 +157,7 @@ fn spawner_thread(
         .spawn(move || {
             machine.register_thread(SPAWNER, thread::current());
             let cpu = HostedCpu::new(SPAWNER, machine.clone());
-            let executor = Executor::new(ProgressCounter::new(), pool, SPAWNER);
+            let executor = Executor::new(group, ProgressCounter::new(), SPAWNER);
             let timer = executor.timer(cpu.clone());
             both_up.wait();
             let spawner = executor.spawner(cpu.clone());
@@ -196,6 +196,7 @@ fn spawner_thread(
 fn sleeps_dropped_on_one_processor_leave_nothing_on_another_processors_timer() {
     let machine = HostedMachine::new(2, OWNER, DEFAULT_HEAP_BYTES);
     let pool = crate::test_pool::single_node_pool(machine.processor_count());
+    let group = ExecutorGroup::new(pool);
     let both_up = Arc::new(Barrier::new(2));
     let outcome = Arc::new(Outcome::default());
     let (request, requests) = unbounded();
@@ -203,7 +204,7 @@ fn sleeps_dropped_on_one_processor_leave_nothing_on_another_processors_timer() {
 
     let owner = owner_thread(
         machine.clone(),
-        pool,
+        group,
         both_up.clone(),
         requests,
         hand,
@@ -211,7 +212,7 @@ fn sleeps_dropped_on_one_processor_leave_nothing_on_another_processors_timer() {
     );
     let spawner = spawner_thread(
         machine.clone(),
-        pool,
+        group,
         both_up,
         request,
         handed,

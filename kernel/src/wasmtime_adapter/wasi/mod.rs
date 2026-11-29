@@ -1940,11 +1940,9 @@ mod tests {
             .expect("the fixture CPU has an entropy source"),
         ));
         runtime_state.install_network_service(fixture.service());
-        let executor = crate::exec::Executor::new(
-            crate::ProgressCounter::new(),
-            crate::test_support::single_node_pool(1),
-            ProcessorId::new(0),
-        );
+        let group = crate::ExecutorGroup::new(crate::test_support::single_node_pool(1));
+        let executor =
+            crate::exec::Executor::new(group, crate::ProgressCounter::new(), ProcessorId::new(0));
         let timer = executor.timer(cpu);
         let registry = crate::InstanceRegistry::new();
         let instance = registry.register("wasi-tcp-listener-test", 0);
@@ -2056,7 +2054,6 @@ mod tests {
         use socket_types::{HostTcpSocket, HostTcpSocketWithStore};
         use wasmtime::component::HasSelf;
 
-        let _guard = crate::exec::executor_test_guard();
         let fixture = crate::network::EstablishedTcpFixture::new();
         let (mut store, executor, timer) = fixture_store_and_executor(&fixture);
         let listen_port = 8080;
@@ -2281,7 +2278,6 @@ mod tests {
             }
         }
 
-        let _guard = crate::exec::executor_test_guard();
         let fixture = crate::network::EstablishedTcpFixture::new();
         let (mut store, executor, timer) = fixture_store_and_executor(&fixture);
         let listen_port = 8081;
@@ -2409,7 +2405,6 @@ mod tests {
         use socket_types::{HostTcpSocket, HostTcpSocketWithStore};
         use wasmtime::component::HasSelf;
 
-        let _guard = crate::exec::executor_test_guard();
         let fixture = crate::network::EstablishedTcpFixture::new();
         let (mut store, executor, timer) = fixture_store_and_executor(&fixture);
         let listen_port = 8082;

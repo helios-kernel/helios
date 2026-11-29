@@ -131,10 +131,11 @@ fn boot() -> TestMachine {
                     // The host machine reports no NUMA description: one
                     // node holds every processor and all of the reserved
                     // heap.
-                    helios_kernel::prime_bootstrap_allocator(
+                    let pool = helios_kernel::prime_bootstrap_allocator(
                         machine.bootstrap_memory_regions(),
                         &SingleNode::new(machine.processor_count()),
                     );
+                    machine.install_executor_group(helios_kernel::ExecutorGroup::new(pool));
                 }
                 let platform = Platform::new(HostedConsole::new(), cpu.clone())
                     .with_topology(
@@ -148,8 +149,10 @@ fn boot() -> TestMachine {
                     .with_devices(DeviceInventory::new());
                 // The loop below never ends, so the kernel is never
                 // dropped and a task may borrow it for good.
-                let kernel: &'static Kernel<HostedCpu> =
-                    Box::leak(Box::new(helios_kernel::init(platform)));
+                let kernel: &'static Kernel<HostedCpu> = Box::leak(Box::new(helios_kernel::init(
+                    platform,
+                    machine.executor_group(),
+                )));
                 cpu.install_timer(kernel.timer());
                 if processor == machine.bootstrap_processor() {
                     for other in (0..machine.processor_count())
@@ -267,10 +270,14 @@ fn a_freeze_polls_no_task_and_fires_no_timer_and_a_thaw_runs_every_queued_task()
             // included.
             for (index, spawner) in spawners.iter().enumerate() {
                 let (queued, queued_ran) = (queued.clone(), queued_ran.clone());
-                spawner.spawn_local_detached(async move {
-                    queued.fetch_add(1, Ordering::SeqCst);
-                    queued_ran.send(index).unwrap();
-                });
+                let target = ProcessorId::new(u16::try_from(index).unwrap());
+                spawner
+                    .try_spawn_on(target, async move {
+                        queued.fetch_add(1, Ordering::SeqCst);
+                        queued_ran.send(index).unwrap();
+                    })
+                    .expect("online processor accepts a pinned task")
+                    .detach();
             }
             // The sleeps are due well inside this window.
             thread::sleep(Duration::from_millis(250));

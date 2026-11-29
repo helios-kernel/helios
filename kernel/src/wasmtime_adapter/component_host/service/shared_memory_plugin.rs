@@ -592,22 +592,19 @@ mod tests {
     #[test]
     fn affinity_plan_filters_offline_and_system_cores_and_falls_back_cleanly() {
         test_processor_identity::set(ProcessorId::new(0));
-        let executor0 = Executor::isolated(
-            ProgressCounter::new(),
-            four_core_pool(),
-            ProcessorId::new(0),
-        );
+        let group = crate::ExecutorGroup::new(four_core_pool());
+        let executor0 = Executor::new(group, ProgressCounter::new(), ProcessorId::new(0));
         let control = executor0
             .spawner(RecordingSmpCpu::new(0, 4))
             .processor_control();
         let online = control.online_set();
         for id in 0..4u16 {
             let processor = ProcessorId::new(id);
-            executor0.group().bring_processor_online(processor);
+            group.bring_processor_online(processor);
         }
         // Take core 2 offline: only online Kernel-role cores remain.
-        let executor2 = executor0.sibling(ProgressCounter::new(), ProcessorId::new(2));
         let cpu2 = RecordingSmpCpu::new(2, 4);
+        let executor2 = Executor::new(group, ProgressCounter::new(), ProcessorId::new(2));
         assert_eq!(executor2.take_offline(&cpu2, ProcessorId::new(0)), Ok(()));
 
         let cpu = RecordingSmpCpu::new(0, 4);
@@ -622,8 +619,8 @@ mod tests {
 
         // Simulate core 3 going offline between capture and thread spawn:
         // spawning for core 3 falls back to the next online core in the plan (0).
-        let executor3 = executor0.sibling(ProgressCounter::new(), ProcessorId::new(3));
         let cpu3 = RecordingSmpCpu::new(3, 4);
+        let executor3 = Executor::new(group, ProgressCounter::new(), ProcessorId::new(3));
         assert_eq!(executor3.take_offline(&cpu3, ProcessorId::new(0)), Ok(()));
         test_processor_identity::set(ProcessorId::new(0));
 

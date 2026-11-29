@@ -170,6 +170,7 @@ pub(crate) struct HostedMachine {
     #[cfg(test)]
     bsp_post_resume_restores: std::sync::atomic::AtomicUsize,
     slots: Box<[ProcessorSlot]>,
+    executor_group: OnceLock<helios_kernel::ExecutorGroup>,
     program_service: OnceLock<HostedProgramService>,
     timer_tx: Sender<TimerCommand>,
 }
@@ -297,6 +298,7 @@ impl HostedMachine {
             #[cfg(test)]
             bsp_post_resume_restores: std::sync::atomic::AtomicUsize::new(0),
             slots: (0..processor_count).map(|_| ProcessorSlot::new()).collect(),
+            executor_group: OnceLock::new(),
             program_service: OnceLock::new(),
             timer_tx,
         });
@@ -310,6 +312,19 @@ impl HostedMachine {
 
     pub(crate) fn bootstrap_processor(&self) -> ProcessorId {
         self.bootstrap_processor
+    }
+
+    pub(crate) fn install_executor_group(&self, group: helios_kernel::ExecutorGroup) {
+        self.executor_group
+            .set(group)
+            .unwrap_or_else(|_| panic!("hosted executor group was installed more than once"));
+    }
+
+    pub(crate) fn executor_group(&self) -> helios_kernel::ExecutorGroup {
+        *self
+            .executor_group
+            .get()
+            .expect("hosted secondary started before bootstrap installed ExecutorGroup")
     }
 
     pub(crate) fn now(&self) -> Instant {
@@ -577,10 +592,11 @@ fn spawn_processor_thread(
             if processor == machine.bootstrap_processor() {
                 // The host machine reports no NUMA description: one node
                 // holds every processor and all of the reserved heap.
-                helios_kernel::prime_bootstrap_allocator(
+                let pool = helios_kernel::prime_bootstrap_allocator(
                     machine.bootstrap_memory_regions(),
                     &SingleNode::new(machine.processor_count()),
                 );
+                machine.install_executor_group(helios_kernel::ExecutorGroup::new(pool));
             }
             let mut devices = DeviceInventory::new().with_debug_serial();
             if config.init_wasi_root().is_some() {
@@ -596,7 +612,7 @@ fn spawn_processor_thread(
                 )
                 .with_dma_model(DmaModel::Translated)
                 .with_devices(devices);
-            let kernel = helios_kernel::init(platform);
+            let kernel = helios_kernel::init(platform, machine.executor_group());
             cpu.install_timer(kernel.timer());
             let debug_state = shared_debug_state(&machine, payload);
             if processor == machine.bootstrap_processor() {

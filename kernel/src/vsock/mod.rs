@@ -932,9 +932,10 @@ mod tests {
         let sent = Arc::new(SpinMutex::new(Vec::new()));
         let device = RecordingVsockDevice::new(sent.clone());
         let cpu = crate::test_support::TestCpu::without_entropy();
-        let executor = crate::Executor::isolated(
+        let group = crate::ExecutorGroup::new(crate::test_support::single_node_pool(1));
+        let executor = crate::Executor::new(
+            group,
             crate::ProgressCounter::new(),
-            crate::test_support::single_node_pool(1),
             helios_hal::cpu::ProcessorId::new(0),
         );
         let timer = executor.timer(cpu);
@@ -990,9 +991,10 @@ mod tests {
         let sent = Arc::new(SpinMutex::new(Vec::new()));
         let device = RecordingVsockDevice::new(sent.clone());
         let cpu = crate::test_support::TestCpu::without_entropy();
-        let executor = crate::Executor::isolated(
+        let group = crate::ExecutorGroup::new(crate::test_support::single_node_pool(1));
+        let executor = crate::Executor::new(
+            group,
             crate::ProgressCounter::new(),
-            crate::test_support::single_node_pool(1),
             helios_hal::cpu::ProcessorId::new(0),
         );
         let timer = executor.timer(cpu);
@@ -1061,9 +1063,10 @@ mod tests {
         // Small payload limit (4 bytes) so a 10-byte write spans multiple chunks.
         let device = RecordingVsockDevice::with_max_payload(4, sent.clone());
         let cpu = crate::test_support::TestCpu::without_entropy();
-        let executor = crate::Executor::isolated(
+        let group = crate::ExecutorGroup::new(crate::test_support::single_node_pool(1));
+        let executor = crate::Executor::new(
+            group,
             crate::ProgressCounter::new(),
-            crate::test_support::single_node_pool(1),
             helios_hal::cpu::ProcessorId::new(0),
         );
         let timer = executor.timer(cpu);
@@ -1168,9 +1171,10 @@ mod tests {
         let sent = Arc::new(SpinMutex::new(Vec::new()));
         let device = RecordingVsockDevice::new(sent);
         let cpu = crate::test_support::TestCpu::without_entropy();
-        let executor = crate::Executor::isolated(
+        let group = crate::ExecutorGroup::new(crate::test_support::single_node_pool(1));
+        let executor = crate::Executor::new(
+            group,
             crate::ProgressCounter::new(),
-            crate::test_support::single_node_pool(1),
             helios_hal::cpu::ProcessorId::new(0),
         );
         let timer = executor.timer(cpu);
