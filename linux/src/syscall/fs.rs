@@ -650,7 +650,10 @@ pub trait Filesystem<R: Resources> {
         async { Err(FsOpError::Fs(FsError::Unsupported)) }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Linux mknodat(dirfd, pathname, mode, dev) with explicit cwd, umask, kind, and credentials"
+    )]
     fn mknod(
         &mut self,
         _base: Option<&R::File>,
@@ -676,7 +679,10 @@ pub trait Filesystem<R: Resources> {
         async { Err(FsOpError::Fs(FsError::Unsupported)) }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Linux renameat2(olddirfd, oldpath, newdirfd, newpath, flags) with explicit cwd and credentials"
+    )]
     fn rename(
         &mut self,
         _old_base: Option<&R::File>,
@@ -690,7 +696,10 @@ pub trait Filesystem<R: Resources> {
         async { Err(FsOpError::Fs(FsError::Unsupported)) }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Linux linkat(olddirfd, oldpath, newdirfd, newpath, flags) with explicit cwd and credentials"
+    )]
     fn link(
         &mut self,
         _old_base: Option<&R::File>,
@@ -715,7 +724,10 @@ pub trait Filesystem<R: Resources> {
         async { Err(FsOpError::Fs(FsError::Unsupported)) }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Linux utimensat(dirfd, pathname, times, flags) with explicit cwd and credentials"
+    )]
     fn set_times_path(
         &mut self,
         _base: Option<&R::File>,
@@ -760,7 +772,10 @@ pub trait Filesystem<R: Resources> {
         async { Err(FsOpError::Fs(FsError::Unsupported)) }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Linux fchownat(dirfd, pathname, owner, group, flags) with explicit cwd and credentials"
+    )]
     fn chown_path(
         &mut self,
         _base: Option<&R::File>,
@@ -804,7 +819,10 @@ pub trait Filesystem<R: Resources> {
         async { Err(FsOpError::Fs(FsError::Unsupported)) }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Linux setxattr/lsetxattr(path, name, value, flags) with explicit cwd, follow, and credentials"
+    )]
     fn set_xattr_path(
         &mut self,
         _cwd: &str,
@@ -2853,17 +2871,26 @@ pub(super) async fn read_file<R: Resources, M: UserMemory, F: Filesystem<R>>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct WriteSpan {
+    pub(super) buf: u64,
+    pub(super) count: u64,
+    pub(super) explicit_offset: Option<i64>,
+    pub(super) extra_rwf: u64,
+}
+
 pub(super) async fn write_file<R: Resources, M: VirtualMemory, F: Filesystem<R>>(
     process: &Process<R>,
     entry: &Entry<R>,
-    buf: u64,
-    count: u64,
-    explicit_offset: Option<i64>,
-    extra_rwf: u64,
+    span: WriteSpan,
     memory: &mut M,
     fs: &mut F,
 ) -> u64 {
+    let WriteSpan {
+        buf,
+        count,
+        explicit_offset,
+        extra_rwf,
+    } = span;
     if entry.fdflags() & FDFLAG_PATH != 0 {
         return errno(EBADF);
     }
@@ -3124,10 +3151,12 @@ pub(super) async fn pwrite64<R: Resources, M: VirtualMemory, O: Stdio + System +
     write_file(
         process,
         &entry,
-        args[1],
-        args[2],
-        Some(args[3] as i64),
-        0,
+        WriteSpan {
+            buf: args[1],
+            count: args[2],
+            explicit_offset: Some(args[3] as i64),
+            extra_rwf: 0,
+        },
         memory,
         fs,
     )
@@ -3401,7 +3430,16 @@ pub(super) async fn writev_common<
         let outcome = if entry_file::<R>(&entry).is_some() {
             SyscallOutcome::Return(
                 write_file(
-                    process, &entry, base, len, cur_off, rwf_flags, memory, output,
+                    process,
+                    &entry,
+                    WriteSpan {
+                        buf: base,
+                        count: len,
+                        explicit_offset: cur_off,
+                        extra_rwf: rwf_flags,
+                    },
+                    memory,
+                    output,
                 )
                 .await,
             )

@@ -43,7 +43,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for Cd {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let target: Option<String> = ctx.call.opt(ctx.engine_state, ctx.stack, 0)?;
         let current = current_cwd_async(ctx.engine_state, ctx.stack, ctx.env).await;
@@ -127,7 +127,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for Ls {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let all = ctx.call.has_flag(ctx.engine_state, ctx.stack, "all")?;
         let long = ctx.call.has_flag(ctx.engine_state, ctx.stack, "long")?;
@@ -256,7 +256,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for Open {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let raw_flag = ctx.call.has_flag(ctx.engine_state, ctx.stack, "raw")?;
         let mut paths: Vec<Spanned<NuGlob>> = ctx.call.rest(ctx.engine_state, ctx.stack, 0)?;
@@ -264,10 +264,10 @@ impl<E: HeliosEnv> AsyncCommand<E> for Open {
         if paths.is_empty() && !ctx.call.has_positional_args(ctx.stack, 0) {
             let val = input.into_value_async(head).await?;
             if val.is_nothing() {
-                return Err(ShellError::MissingParameter {
+                return Err(Box::new(ShellError::MissingParameter {
                     param_name: "files".to_owned(),
                     span: head,
-                });
+                }));
             }
             let span = val.span();
             paths.push(Spanned {
@@ -408,7 +408,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for Save {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let raw_flag = ctx.call.has_flag(ctx.engine_state, ctx.stack, "raw")?;
         let append = ctx.call.has_flag(ctx.engine_state, ctx.stack, "append")?;
@@ -484,14 +484,14 @@ impl<E: HeliosEnv> AsyncCommand<E> for Mkdir {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let dirs: Vec<String> = ctx.call.rest(ctx.engine_state, ctx.stack, 0)?;
         if dirs.is_empty() {
-            return Err(ShellError::MissingParameter {
+            return Err(Box::new(ShellError::MissingParameter {
                 param_name: "rest".to_owned(),
                 span: head,
-            });
+            }));
         }
         let cwd = current_cwd_async(ctx.engine_state, ctx.stack, ctx.env).await;
         for dir in dirs {
@@ -535,7 +535,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for Rm {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let recursive = ctx
             .call
@@ -543,10 +543,10 @@ impl<E: HeliosEnv> AsyncCommand<E> for Rm {
         let force = ctx.call.has_flag(ctx.engine_state, ctx.stack, "force")?;
         let targets: Vec<Spanned<NuGlob>> = ctx.call.rest(ctx.engine_state, ctx.stack, 0)?;
         if targets.is_empty() {
-            return Err(ShellError::MissingParameter {
+            return Err(Box::new(ShellError::MissingParameter {
                 param_name: "rest".to_owned(),
                 span: head,
-            });
+            }));
         }
 
         let cwd = current_cwd_async(ctx.engine_state, ctx.stack, ctx.env).await;
@@ -605,7 +605,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for Cp {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let recursive = ctx
             .call
@@ -651,7 +651,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for Mv {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let force = ctx.call.has_flag(ctx.engine_state, ctx.stack, "force")?;
         let src: String = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
@@ -698,7 +698,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for Touch {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let no_create = ctx
             .call
@@ -760,7 +760,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for Glob {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let pat_raw: String = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
         let depth: Option<i64> = ctx.call.get_flag(ctx.engine_state, ctx.stack, "depth")?;
@@ -864,7 +864,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for Watch {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let path_arg: String = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
         let closure: Closure = ctx.call.req(ctx.engine_state, ctx.stack, 1)?;
@@ -950,7 +950,7 @@ async fn glob_walk<E: HeliosEnv>(
     full_pattern: &str,
     max_depth: Option<usize>,
     span: Span,
-) -> Result<Vec<FileMetadata>, ShellError> {
+) -> Result<Vec<FileMetadata>, Box<ShellError>> {
     let pattern = Pattern::new(full_pattern)
         .map_err(|err| generic_error("invalid glob pattern", err.to_string(), span))?;
 

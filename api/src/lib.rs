@@ -123,7 +123,10 @@ pub fn stream_closed(result: wit_bindgen::rt::async_support::StreamResult) -> bo
 /// exits with failure. Implemented here rather than via `Termination`
 /// because the wasm component entry point reports success as a plain
 /// `Result<(), ()>` to the host.
-#[allow(clippy::result_unit_err)]
+#[expect(
+    clippy::result_unit_err,
+    reason = "wasi:cli/run reports component exit status as Result<(), ()>"
+)]
 pub trait MainOutput {
     fn into_run_result(self) -> core::result::Result<(), ()>;
 }

@@ -363,12 +363,14 @@ async fn render_pipeline_output(
                 write_value_to_stdout(session, &val).await?;
                 Ok(0)
             }
-            Err(ShellError::Exit { code, .. }) => Ok(code),
-            Err(ShellError::NonZeroExitCode { exit_code, .. }) => Ok(exit_code.get()),
-            Err(err) => {
-                stderr.writeln(&format!("nu: {err}")).await?;
-                Ok(1)
-            }
+            Err(err) => match *err {
+                ShellError::Exit { code, .. } => Ok(code),
+                ShellError::NonZeroExitCode { exit_code, .. } => Ok(exit_code.get()),
+                other => {
+                    stderr.writeln(&format!("nu: {other}")).await?;
+                    Ok(1)
+                }
+            },
         },
     }
 }

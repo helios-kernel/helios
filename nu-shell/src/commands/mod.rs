@@ -780,7 +780,7 @@ impl AsyncBuiltin {
         self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         input: AsyncPipelineData,
-    ) -> Pin<Box<dyn Future<Output = Result<AsyncPipelineData, ShellError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<AsyncPipelineData, Box<ShellError>>> + Send + 'a>> {
         match self {
             Self::RunExternal => Box::pin(external::RunExternal.run_async(ctx, input)),
             Self::WithGrants => Box::pin(external::WithGrants.run_async(ctx, input)),
@@ -938,7 +938,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for AsyncDo {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let ignore_errors = ctx
             .call
@@ -1022,7 +1022,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for AsyncEach {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let keep_empty = ctx
             .call
@@ -1034,7 +1034,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for AsyncEach {
         let mut results = Vec::new();
         while let Ok(item) = rx.recv().await {
             if let Value::Error { error, .. } = item {
-                return Err(*error);
+                return Err(error);
             }
             let mut rt = crate::command::EvalRuntime {
                 env: ctx.env,
@@ -1118,7 +1118,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for AsyncParEach {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         use core::future::Future;
         use core::pin::Pin;
         use core::task::Poll;
@@ -1135,7 +1135,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for AsyncParEach {
         let mut items = Vec::new();
         while let Ok(item) = rx.recv().await {
             if let Value::Error { error, .. } = item {
-                return Err(*error);
+                return Err(error);
             }
             items.push(item);
         }
@@ -1160,7 +1160,8 @@ impl<E: HeliosEnv> AsyncCommand<E> for AsyncParEach {
         let total = items.len();
         let mut pending_items = items.into_iter().enumerate();
         let mut results: Vec<Option<Value>> = vec![None; total];
-        type TaskFuture<'b> = Pin<Box<dyn Future<Output = Result<Value, ShellError>> + Send + 'b>>;
+        type TaskFuture<'b> =
+            Pin<Box<dyn Future<Output = Result<Value, Box<ShellError>>> + Send + 'b>>;
         let mut active: Vec<(usize, TaskFuture<'_>)> = Vec::with_capacity(limit.min(total));
 
         let spawn_next = |idx: usize, item: Value| -> (usize, TaskFuture<'_>) {
@@ -1264,7 +1265,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for AsyncWhere {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let closure: Closure = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
 
@@ -1272,7 +1273,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for AsyncWhere {
         let mut kept = Vec::new();
         while let Ok(item) = rx.recv().await {
             if let Value::Error { error, .. } = item {
-                return Err(*error);
+                return Err(error);
             }
             let mut rt = crate::command::EvalRuntime {
                 env: ctx.env,
@@ -1328,7 +1329,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for AsyncWithEnv {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let env_rec: Record = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
         let closure: Closure = ctx.call.req(ctx.engine_state, ctx.stack, 1)?;
 
@@ -1389,7 +1390,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for AsyncComplete {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let (stdout, stderr, exit_code) = match input {
             AsyncPipelineData::ByteStream {
@@ -1502,7 +1503,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for AsyncPrint {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let no_newline = ctx
             .call

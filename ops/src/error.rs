@@ -235,7 +235,7 @@ pub enum TargetError {
     ParseStore {
         path: PathBuf,
         #[source]
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
     },
     #[error("failed to serialize target store: {source}")]
     SerializeStore {
@@ -347,7 +347,7 @@ pub enum AuthError {
     ParseIdentity {
         path: PathBuf,
         #[source]
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
     },
     #[error("failed to serialize identity file: {source}")]
     SerializeIdentity {
@@ -397,7 +397,7 @@ pub enum AccountError {
     ParseAccount {
         path: PathBuf,
         #[source]
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
     },
     #[error("failed to serialize account file: {source}")]
     SerializeAccount {

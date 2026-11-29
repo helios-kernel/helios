@@ -663,7 +663,11 @@ async fn handle_rtnetlink_message<N: SocketNetwork, Net: Network<N>>(
         }
         RTM_GETADDR => {
             let filter_family = payload.first().copied().unwrap_or(AF_UNSPEC as u8);
-            let msg_flags = if is_dump { NLM_F_MULTI } else { 0 };
+            let reply = NlMsgEnvelope {
+                flags: if is_dump { NLM_F_MULTI } else { 0 },
+                seq: hdr.seq,
+                pid: port_id,
+            };
             if filter_family == AF_UNSPEC as u8 || filter_family == AF_INET as u8 {
                 append_ipv4_addr_msg(
                     &mut out,
@@ -674,9 +678,7 @@ async fn handle_rtnetlink_message<N: SocketNetwork, Net: Network<N>>(
                         prefix: 8,
                     },
                     RT_SCOPE_HOST,
-                    msg_flags,
-                    hdr.seq,
-                    port_id,
+                    reply,
                 );
                 if let Ok(addrs) = net.list_ipv4_addresses().await {
                     for addr in addrs {
@@ -686,9 +688,7 @@ async fn handle_rtnetlink_message<N: SocketNetwork, Net: Network<N>>(
                             "eth0",
                             addr,
                             RT_SCOPE_UNIVERSE,
-                            msg_flags,
-                            hdr.seq,
-                            port_id,
+                            reply,
                         );
                     }
                 }
@@ -700,9 +700,7 @@ async fn handle_rtnetlink_message<N: SocketNetwork, Net: Network<N>>(
                     [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
                     128,
                     RT_SCOPE_HOST,
-                    msg_flags,
-                    hdr.seq,
-                    port_id,
+                    reply,
                 );
             }
             if is_dump {
@@ -1013,16 +1011,20 @@ fn append_link_msg(out: &mut Vec<u8>, ifindex: u32, mac: [u8; 6], flags: u16, se
     append_nlmsg(out, RTM_NEWLINK, flags, seq, pid, &body);
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct NlMsgEnvelope {
+    flags: u16,
+    seq: u32,
+    pid: u32,
+}
+
 fn append_ipv4_addr_msg(
     out: &mut Vec<u8>,
     ifindex: u32,
     label: &str,
     addr: Ipv4InterfaceAddress,
     scope: u8,
-    flags: u16,
-    seq: u32,
-    pid: u32,
+    reply: NlMsgEnvelope,
 ) {
     let mut body = Vec::with_capacity(48);
     body.push(AF_INET as u8);
@@ -1040,19 +1042,16 @@ fn append_ipv4_addr_msg(
     label_bytes.extend_from_slice(label.as_bytes());
     label_bytes.push(0);
     append_rta(&mut body, IFA_LABEL, &label_bytes);
-    append_nlmsg(out, RTM_NEWADDR, flags, seq, pid, &body);
+    append_nlmsg(out, RTM_NEWADDR, reply.flags, reply.seq, reply.pid, &body);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn append_ipv6_addr_msg(
     out: &mut Vec<u8>,
     ifindex: u32,
     addr: [u8; 16],
     prefix: u8,
     scope: u8,
-    flags: u16,
-    seq: u32,
-    pid: u32,
+    reply: NlMsgEnvelope,
 ) {
     let mut body = Vec::with_capacity(32);
     body.push(AF_INET6 as u8);
@@ -1061,7 +1060,7 @@ fn append_ipv6_addr_msg(
     body.push(scope);
     body.extend_from_slice(&ifindex.to_ne_bytes());
     append_rta(&mut body, IFA_ADDRESS, &addr);
-    append_nlmsg(out, RTM_NEWADDR, flags, seq, pid, &body);
+    append_nlmsg(out, RTM_NEWADDR, reply.flags, reply.seq, reply.pid, &body);
 }
 
 fn append_ipv4_route_msg(out: &mut Vec<u8>, route: Ipv4RouteEntry, flags: u16, seq: u32, pid: u32) {

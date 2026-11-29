@@ -1,6 +1,5 @@
 #![no_std]
 #![cfg_attr(target_os = "none", feature(alloc_error_handler))]
-#![allow(hidden_glob_reexports)]
 extern crate alloc;
 extern crate self as helios_kernel;
 #[cfg(not(target_os = "none"))]
@@ -90,24 +89,25 @@ pub use component::ComponentFileOutput;
 pub use component::{
     COMPONENT_ASYNC_STACK_SIZE, CompiledComponent, ComponentExecContext, ComponentExecutor,
     ComponentExitStatus, ComponentFsNodeKind, ComponentFsPathError, ComponentFsResourceError,
-    ComponentInputRoute, ComponentOutputMode, ComponentOutputRoute, ComponentOutputSink,
-    ComponentOutputStreamKind, ComponentRawMutex, ComponentRawMutexGuard, ComponentRawRwLock,
-    ComponentRawRwLockReadGuard, ComponentRawRwLockWriteGuard, ComponentResourceTableError,
-    ComponentRunResult, ComponentRuntimeEngine, ComponentRuntimeFactory, ComponentRuntimeState,
-    ComponentSamplingSession, ComponentSerialPort, ComponentSnapshotHold, ComponentStoreData,
-    ComponentTcpBackend, ComponentTcpListener, ComponentTcpStream, ComponentTcpStreamHandle,
-    ComponentUdpBackend, ComponentUdpSocket, ComponentWorld, DefaultLinuxCredentials,
-    DefaultLinuxImage, FIBER_STACK_COMMIT_STEP, FIBER_STACK_ENTRY_RESERVE,
-    FIBER_STACK_HOST_RESERVE, InheritedSocket, InheritedSockets, InstanceKilled, LocalOutputSink,
-    PerProcessorProvider, ProviderAlreadyInstalled, ProviderError, ProviderReceiver,
-    ProviderSender, ProviderSlot, RawMutexGuardResource, RawMutexResource,
-    RawRwLockReadGuardResource, RawRwLockResource, RawRwLockWriteGuardResource,
-    RetiredNetworkHandle, RuntimeSocketRetirement, SerialPortResource, SnapshotRetirementSender,
-    SocketRetirementQueue, SocketRetirementSender, StoreFilesystem, StoreSocketRetirement,
-    TcpStreamResource, UdpSocketResource, directory_prefix, map_resource_table_error, parent_path,
-    path_is_within_directory, provider_channel, resolve_absolute_path, resolve_child_path,
-    resolve_guest_path, retire_queued_handles, retire_queued_handles_with_vsock,
-    store_kernel_heap_bytes, strip_directory_prefix, wait_until_runtime_deadline,
+    ComponentInputRoute, ComponentLaunchSpec, ComponentOutputMode, ComponentOutputRoute,
+    ComponentOutputSink, ComponentOutputStreamKind, ComponentRawMutex, ComponentRawMutexGuard,
+    ComponentRawRwLock, ComponentRawRwLockReadGuard, ComponentRawRwLockWriteGuard,
+    ComponentResourceTableError, ComponentRunResult, ComponentRuntimeEngine,
+    ComponentRuntimeFactory, ComponentRuntimeState, ComponentSamplingSession, ComponentSerialPort,
+    ComponentSnapshotHold, ComponentStoreData, ComponentStoreServices, ComponentTcpBackend,
+    ComponentTcpListener, ComponentTcpStream, ComponentTcpStreamHandle, ComponentUdpBackend,
+    ComponentUdpSocket, ComponentWorld, DefaultLinuxCredentials, DefaultLinuxImage,
+    FIBER_STACK_COMMIT_STEP, FIBER_STACK_ENTRY_RESERVE, FIBER_STACK_HOST_RESERVE, InheritedSocket,
+    InheritedSockets, InstanceKilled, LocalOutputSink, PerProcessorProvider,
+    ProviderAlreadyInstalled, ProviderError, ProviderReceiver, ProviderSender, ProviderSlot,
+    RawMutexGuardResource, RawMutexResource, RawRwLockReadGuardResource, RawRwLockResource,
+    RawRwLockWriteGuardResource, RetiredNetworkHandle, RuntimeSocketRetirement, SerialPortResource,
+    SnapshotRetirementSender, SocketRetirementQueue, SocketRetirementSender, StoreFilesystem,
+    StoreSocketRetirement, TcpStreamResource, UdpSocketResource, directory_prefix,
+    map_resource_table_error, parent_path, path_is_within_directory, provider_channel,
+    resolve_absolute_path, resolve_child_path, resolve_guest_path, retire_queued_handles,
+    retire_queued_handles_with_vsock, store_kernel_heap_bytes, strip_directory_prefix,
+    wait_until_runtime_deadline,
 };
 pub(crate) use component::{CacheLookup, ComponentCache};
 pub use device::{

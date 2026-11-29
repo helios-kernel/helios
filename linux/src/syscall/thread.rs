@@ -14,7 +14,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use super::futex::FUTEX_TID_MASK;
 use super::process::{
     ChildWaitState, ProcessTreeRecord, TryWaitResult, WaitCloneFilter, WaitEvent, WaitEventKind,
-    WaitTarget,
+    WaitOptions, WaitTarget,
 };
 use super::signal::{ProcessSignals, ThreadSignalSlot, WaitOutcome};
 use super::system::Credentials;
@@ -741,17 +741,19 @@ impl PidNamespace {
         self.inner.wait_changed.poll_notified(cx, waiter)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_wait(
         &self,
         parent: NonZeroU32,
         target: WaitTarget,
         clone_filter: WaitCloneFilter,
-        want_exited: bool,
-        want_stopped: bool,
-        want_continued: bool,
-        nowait: bool,
+        options: WaitOptions,
     ) -> TryWaitResult {
+        let WaitOptions {
+            exited: want_exited,
+            stopped: want_stopped,
+            continued: want_continued,
+            nowait,
+        } = options;
         let mut state = self.inner.state.lock();
         let mut matched_any_child = false;
         let mut ready_pid: Option<(u32, WaitEvent)> = None;

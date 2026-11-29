@@ -723,7 +723,7 @@ impl AccountStore {
         let account: OperatorAccount =
             toml::from_str(&content).map_err(|source| AccountError::ParseAccount {
                 path: path.to_path_buf(),
-                source,
+                source: Box::new(source),
             })?;
         validate_username(&account.username)?;
         account.public_key()?;

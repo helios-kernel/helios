@@ -14,8 +14,9 @@ use helios_hal::cpu::Cpu;
 use helios_kernel::ExternalInterruptHandler;
 use helios_virtio::{DeviceType, VirtioBusTransport, VirtioSndDevice};
 
-use crate::iommu::{self, Aarch64DmaArenas, Aarch64VirtioTransport, Confinement};
-use crate::pci::{PciRoot, VirtioFunctions};
+use crate::PlatformDevices;
+use crate::iommu::{self, Aarch64VirtioTransport};
+use crate::pci::VirtioFunctions;
 use crate::platform::PlatformDescription;
 
 pub(crate) type Aarch64VirtioSndDevice = VirtioSndDevice<Aarch64VirtioTransport>;
@@ -55,24 +56,23 @@ pub(crate) fn has_sound_device(
 }
 
 /// Brings the platform's sound device up and hands it to the kernel.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn install<WatchdogImpl, MeasuredBootImpl>(
-    cpu: &crate::Aarch64Cpu,
+    devices: &mut PlatformDevices<'_>,
     kernel: &helios_kernel::Kernel<crate::Aarch64Cpu, WatchdogImpl, MeasuredBootImpl>,
-    platform: &PlatformDescription,
-    pci: Option<&PciRoot>,
-    pci_virtio: Option<&VirtioFunctions>,
-    arenas: &mut Aarch64DmaArenas,
-    confinement: Option<&mut Confinement>,
-    physical_memory_offset: usize,
-    handoff: &crate::LimineBootHandoff,
     debug_state: &crate::debug_state::RuntimeState,
 ) -> Option<SoundInterrupt>
 where
     WatchdogImpl: helios_hal::watchdog::Watchdog + Clone,
     MeasuredBootImpl: helios_hal::measured_boot::MeasuredBoot,
 {
-    let sound = discover_sound_device(
+    let sound = discover_sound_device(devices)?;
+    let service = helios_kernel::install_audio_device(kernel, sound.device.device.clone());
+    debug_state.install_audio_service(service);
+    Some(sound)
+}
+
+fn discover_sound_device(devices: &mut PlatformDevices<'_>) -> Option<SoundInterrupt> {
+    let PlatformDevices {
         cpu,
         platform,
         pci,
@@ -81,23 +81,15 @@ where
         confinement,
         physical_memory_offset,
         handoff,
-    )?;
-    let service = helios_kernel::install_audio_device(kernel, sound.device.device.clone());
-    debug_state.install_audio_service(service);
-    Some(sound)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn discover_sound_device(
-    cpu: &crate::Aarch64Cpu,
-    platform: &PlatformDescription,
-    pci: Option<&PciRoot>,
-    pci_virtio: Option<&VirtioFunctions>,
-    arenas: &mut Aarch64DmaArenas,
-    confinement: Option<&mut Confinement>,
-    physical_memory_offset: usize,
-    handoff: &crate::LimineBootHandoff,
-) -> Option<SoundInterrupt> {
+    } = devices;
+    let cpu = *cpu;
+    let platform = *platform;
+    let pci = *pci;
+    let pci_virtio = *pci_virtio;
+    let arenas = &mut **arenas;
+    let confinement = confinement.as_deref_mut();
+    let physical_memory_offset = *physical_memory_offset;
+    let handoff = *handoff;
     if let (Some(pci), Some(function)) = (pci, pci_virtio.and_then(|v| v.first(DeviceType::Sound)))
     {
         pci.assign_unassigned_memory_bars(function.address);

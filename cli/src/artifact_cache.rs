@@ -152,7 +152,7 @@ pub enum CacheError {
     DecodeToml {
         path: String,
         #[source]
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
     },
     #[error("the manifest {path} declares no `[package]` name")]
     ManifestName { path: String },
@@ -632,7 +632,7 @@ fn read_toml_table(path: &Path) -> Result<toml::Table, CacheError> {
     })?;
     toml::from_str(&text).map_err(|source| CacheError::DecodeToml {
         path: path.display().to_string(),
-        source,
+        source: Box::new(source),
     })
 }
 
@@ -788,7 +788,7 @@ fn relative_path(base: &Path, path: &Path) -> PathBuf {
 pub fn lock_closure_digest(lock: &str, root: &str) -> Result<String, CacheError> {
     let lockfile: Lockfile = toml::from_str(lock).map_err(|source| CacheError::DecodeToml {
         path: "Cargo.lock".to_owned(),
-        source,
+        source: Box::new(source),
     })?;
     let packages = &lockfile.package;
     let mut closure = BTreeSet::new();

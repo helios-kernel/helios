@@ -54,22 +54,23 @@ pub(crate) fn has_balloon_device(fdt: &Fdt<'_>, pci_virtio: Option<&VirtioFuncti
 
 /// Brings up the platform's memory balloon and hands it to the kernel's
 /// balloon tasks.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn install<WatchdogImpl, MeasuredBootImpl>(
-    cpu: &crate::RiscvCpu,
+    devices: &mut crate::PlatformDevices<'_, '_>,
     kernel: &helios_kernel::Kernel<crate::RiscvCpu, WatchdogImpl, MeasuredBootImpl>,
-    fdt: &Fdt<'_>,
-    pci: Option<&PciHostController>,
-    pci_virtio: Option<&VirtioFunctions>,
-    arenas: &mut RiscvDmaArenas,
-    confinement: Option<&mut Confinement>,
     generation: helios_kernel::MachineGenerationHandle,
 ) -> Option<BalloonInterrupt>
 where
     WatchdogImpl: helios_hal::watchdog::Watchdog + Clone,
     MeasuredBootImpl: helios_hal::measured_boot::MeasuredBoot,
 {
-    let (device, line) = discover_balloon_device(cpu, fdt, pci, pci_virtio, arenas, confinement)?;
+    let (device, line) = discover_balloon_device(
+        devices.cpu,
+        devices.fdt,
+        devices.pci,
+        devices.pci_virtio,
+        devices.arenas,
+        devices.confinement.as_deref_mut(),
+    )?;
     let device = Arc::new(device);
     let handle = helios_kernel::install_memory_balloon(kernel, device.clone(), generation);
     tracing::info!("virtio balloon online irq={}", line.number());

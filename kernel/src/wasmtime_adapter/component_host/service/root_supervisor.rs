@@ -3189,19 +3189,23 @@ mod tests {
             .instance_spawner(crate::TaskFunding::Kernel, &root_instance);
         let store_data = StoreData::new(
             wasmtime::component::ResourceTable::new(),
-            cpu,
-            kernel.timer(),
-            root_spawner,
-            state.clone(),
-            state.instance_registry(),
-            root_instance,
-            state.root_namespace().descend(),
-            alloc::vec![String::from("/bin/init")],
-            Vec::new(),
-            root_auth,
-            OutputMode::Serial,
-            |_, _| {},
-            DebugSerialWriter::of::<test_store::DiscardPort>(),
+            crate::ComponentStoreServices {
+                cpu,
+                timer: kernel.timer(),
+                spawner: root_spawner,
+                runtime_state: state.clone(),
+                instance_registry: state.instance_registry(),
+                filesystem: state.root_namespace().descend(),
+            },
+            crate::ComponentLaunchSpec {
+                instance: root_instance,
+                arguments: alloc::vec![String::from("/bin/init")],
+                environment: Vec::new(),
+                process_authority: root_auth,
+                output_mode: OutputMode::Serial,
+                serial_reader: |_, _| {},
+                serial_writer: DebugSerialWriter::of::<test_store::DiscardPort>(),
+            },
         );
         let mut store = Store::new(service.engine().raw(), store_data);
         let subtree_err = block_on(store.run_concurrent(async move |accessor| {
@@ -3443,19 +3447,23 @@ mod tests {
             .instance_spawner(crate::TaskFunding::Kernel, &root_instance);
         let store_data = StoreData::new(
             wasmtime::component::ResourceTable::new(),
-            cpu,
-            kernel.timer(),
-            root_spawner,
-            state.clone(),
-            state.instance_registry(),
-            root_instance,
-            caller_ns,
-            alloc::vec![String::from("/bin/init")],
-            Vec::new(),
-            root_auth,
-            OutputMode::Serial,
-            |_, _| {},
-            DebugSerialWriter::of::<test_store::DiscardPort>(),
+            crate::ComponentStoreServices {
+                cpu,
+                timer: kernel.timer(),
+                spawner: root_spawner,
+                runtime_state: state.clone(),
+                instance_registry: state.instance_registry(),
+                filesystem: caller_ns,
+            },
+            crate::ComponentLaunchSpec {
+                instance: root_instance,
+                arguments: alloc::vec![String::from("/bin/init")],
+                environment: Vec::new(),
+                process_authority: root_auth,
+                output_mode: OutputMode::Serial,
+                serial_reader: |_, _| {},
+                serial_writer: DebugSerialWriter::of::<test_store::DiscardPort>(),
+            },
         );
         let mut store = Store::new(service.engine().raw(), store_data);
 

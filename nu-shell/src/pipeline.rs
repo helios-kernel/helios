@@ -236,7 +236,7 @@ impl AsyncPipelineData {
     }
 
     /// Collect this pipeline data into a materialized [`Value`] asynchronously.
-    pub async fn into_value_async(self, fallback_span: Span) -> Result<Value, ShellError> {
+    pub async fn into_value_async(self, fallback_span: Span) -> Result<Value, Box<ShellError>> {
         match self {
             Self::Empty => Ok(Value::nothing(fallback_span)),
             Self::Value(val, _) => {
@@ -250,7 +250,7 @@ impl AsyncPipelineData {
                 let mut values = Vec::new();
                 while let Ok(item) = stream.recv().await {
                     if let Value::Error { error, .. } = item {
-                        return Err(*error);
+                        return Err(error);
                     }
                     values.push(item);
                 }
@@ -277,12 +277,12 @@ impl AsyncPipelineData {
                 .await?;
                 Ok(bytes_to_value(bytes, stream_type, span))
             }
-            Self::Sync(data) => data.into_value(fallback_span),
+            Self::Sync(data) => data.into_value(fallback_span).map_err(Box::new),
         }
     }
 
     /// Collect bytes from this pipeline data asynchronously (for `save`, redirections, HTTP bodies).
-    pub async fn into_bytes_async(self, fallback_span: Span) -> Result<Vec<u8>, ShellError> {
+    pub async fn into_bytes_async(self, fallback_span: Span) -> Result<Vec<u8>, Box<ShellError>> {
         match self {
             Self::Empty => Ok(Vec::new()),
             Self::Value(val, _) => value_to_bytes(&val, fallback_span),
@@ -309,7 +309,7 @@ impl AsyncPipelineData {
                 let mut out = Vec::new();
                 while let Ok(item) = stream.recv().await {
                     if let Value::Error { error, .. } = item {
-                        return Err(*error);
+                        return Err(error);
                     }
                     let chunk = value_to_bytes(&item, fallback_span)?;
                     out.extend_from_slice(&chunk);
@@ -352,7 +352,7 @@ impl AsyncPipelineData {
     pub async fn into_byte_receiver_async(
         self,
         fallback_span: Span,
-    ) -> Result<Option<AsyncByteReceiver>, ShellError> {
+    ) -> Result<Option<AsyncByteReceiver>, Box<ShellError>> {
         let (rx, _upstream) = self.into_external_stdin_async(fallback_span).await?;
         Ok(rx)
     }
@@ -362,7 +362,7 @@ impl AsyncPipelineData {
     pub async fn into_external_stdin_async(
         self,
         fallback_span: Span,
-    ) -> Result<(Option<AsyncByteReceiver>, Vec<UpstreamExit>), ShellError> {
+    ) -> Result<(Option<AsyncByteReceiver>, Vec<UpstreamExit>), Box<ShellError>> {
         match self {
             Self::Empty => Ok((None, Vec::new())),
             Self::ByteStream {
@@ -410,7 +410,7 @@ impl AsyncPipelineData {
     pub async fn into_sync_pipeline_data(
         self,
         _fallback_span: Span,
-    ) -> Result<PipelineData, ShellError> {
+    ) -> Result<PipelineData, Box<ShellError>> {
         match self {
             Self::Empty => Ok(PipelineData::empty()),
             Self::Value(val, meta) => Ok(PipelineData::value(val, meta)),
@@ -423,7 +423,7 @@ impl AsyncPipelineData {
                 let mut items = Vec::new();
                 while let Ok(item) = stream.recv().await {
                     if let Value::Error { error, .. } = item {
-                        return Err(*error);
+                        return Err(error);
                     }
                     items.push(item);
                 }
@@ -479,7 +479,7 @@ impl AsyncPipelineData {
             Span,
             Option<PipelineMetadata>,
         ),
-        ShellError,
+        Box<ShellError>,
     > {
         match self {
             Self::ListStream {
@@ -557,13 +557,13 @@ impl AsyncPipelineData {
     }
 
     /// Drain this pipeline data, returning any embedded error and last exit code.
-    pub async fn drain_async(self) -> Result<Option<i32>, ShellError> {
+    pub async fn drain_async(self) -> Result<Option<i32>, Box<ShellError>> {
         match self {
             Self::Empty | Self::Value(_, _) => Ok(None),
             Self::ListStream { stream, .. } => {
                 while let Ok(item) = stream.recv().await {
                     if let Value::Error { error, .. } = item {
-                        return Err(*error);
+                        return Err(error);
                     }
                 }
                 Ok(None)
@@ -584,6 +584,9 @@ impl AsyncPipelineData {
     }
 }
 
+type BoxedShellFuture<T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, Box<ShellError>>> + Send>>;
+
 /// Drain stdout and stderr concurrently on a boxed future so recursive `eval_ir_async`
 /// frames do not grow with `zip` state in debug builds.
 fn drain_byte_stream(
@@ -592,13 +595,13 @@ fn drain_byte_stream(
     exit_code: Option<async_channel::Receiver<Result<i32, crate::error::EnvError>>>,
     upstream_exits: Vec<UpstreamExit>,
     span: Span,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<i32>, ShellError>> + Send>> {
+) -> BoxedShellFuture<Option<i32>> {
     Box::pin(async move {
         let drain_out = async {
             while let Ok(chunk) = stream.recv().await {
                 let _ = chunk?;
             }
-            Ok::<(), ShellError>(())
+            Ok::<(), Box<ShellError>>(())
         };
         let drain_err = async {
             if let Some(stderr_rx) = stderr {
@@ -606,7 +609,7 @@ fn drain_byte_stream(
                     let _ = chunk?;
                 }
             }
-            Ok::<(), ShellError>(())
+            Ok::<(), Box<ShellError>>(())
         };
         let (out_res, err_res) = futures_lite::future::zip(drain_out, drain_err).await;
         out_res?;
@@ -648,7 +651,7 @@ fn collect_byte_stream_checked(
     upstream_exits: Vec<UpstreamExit>,
     merge_stderr: bool,
     span: Span,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, ShellError>> + Send>> {
+) -> BoxedShellFuture<Vec<u8>> {
     Box::pin(async move {
         let (bytes, stderr_bytes, status) = collect_byte_stream_with_status(
             stream,
@@ -686,7 +689,7 @@ pub(crate) async fn collect_byte_stream_with_status(
     upstream_exits: Vec<UpstreamExit>,
     merge_stderr: bool,
     span: Span,
-) -> Result<CollectedByteStream, ShellError> {
+) -> Result<CollectedByteStream, Box<ShellError>> {
     let read_out = collect_byte_receiver(stream);
     let read_err = async {
         match stderr {
@@ -727,15 +730,15 @@ pub(crate) async fn collect_byte_stream_with_status(
     Ok((bytes, stderr_bytes, final_status))
 }
 
-/// Build the [`ShellError`] surfaced for a non-zero external command exit.
+/// Build the boxed [`ShellError`] surfaced for a non-zero external command exit.
 pub(crate) fn non_zero_exit_error(
     exit_code: core::num::NonZeroI32,
     stderr_bytes: &[u8],
     span: Span,
-) -> ShellError {
+) -> Box<ShellError> {
     let detail = String::from_utf8_lossy(stderr_bytes).trim().to_owned();
     if detail.is_empty() {
-        ShellError::NonZeroExitCode { exit_code, span }
+        Box::new(ShellError::NonZeroExitCode { exit_code, span })
     } else {
         crate::error::generic_error(
             format!("external command exited with status {}", exit_code.get()),
@@ -746,7 +749,7 @@ pub(crate) fn non_zero_exit_error(
 }
 
 /// Collect all chunks from an [`AsyncByteReceiver`] into a single `Vec<u8>`.
-pub async fn collect_byte_receiver(rx: AsyncByteReceiver) -> Result<Vec<u8>, ShellError> {
+pub async fn collect_byte_receiver(rx: AsyncByteReceiver) -> Result<Vec<u8>, Box<ShellError>> {
     let mut bytes = Vec::new();
     while let Ok(chunk) = rx.recv().await {
         bytes.extend_from_slice(&chunk?);
@@ -767,21 +770,15 @@ pub fn bytes_to_value(bytes: Vec<u8>, stream_type: ByteStreamType, span: Span) -
 }
 
 /// Convert a Nushell [`Value`] to bytes suitable for file writing, redirection, or external stdin.
-pub fn value_to_bytes(val: &Value, span: Span) -> Result<Vec<u8>, ShellError> {
+pub fn value_to_bytes(val: &Value, span: Span) -> Result<Vec<u8>, Box<ShellError>> {
+    let _ = span;
     match val {
         Value::Nothing { .. } => Ok(Vec::new()),
         Value::String { val, .. } => Ok(val.as_bytes().to_vec()),
         Value::Binary { val, .. } => Ok(val.to_vec()),
-        Value::Error { error, .. } => Err(*error.clone()),
+        Value::Error { error, .. } => Err(error.clone()),
         other => Ok(other
             .to_abbreviated_string(&nu_protocol::Config::default())
             .into_bytes()),
     }
-    .map_err(|err| match err {
-        ShellError::Io(_) => err,
-        other => {
-            let _ = span;
-            other
-        }
-    })
 }

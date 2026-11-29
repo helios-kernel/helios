@@ -2419,21 +2419,25 @@ fn memory_host_store_data() -> (
     let instance = registry.register("fs-host-store", 0);
     let store = StoreData::new(
         wasmtime::component::ResourceTable::new(),
-        cpu,
-        executor.timer(cpu),
-        executor
-            .spawner(cpu)
-            .instance_spawner(TaskFunding::Instance, &instance),
-        runtime_state.clone(),
-        registry,
-        instance,
-        runtime_state.root_namespace().descend(),
-        alloc::vec::Vec::new(),
-        alloc::vec::Vec::new(),
-        ProcessAuthority::empty(),
-        crate::component::ComponentOutputMode::Serial,
-        read_nothing,
-        crate::DebugSerialWriter::of::<DiscardPort>(),
+        crate::ComponentStoreServices {
+            cpu,
+            timer: executor.timer(cpu),
+            spawner: executor
+                .spawner(cpu)
+                .instance_spawner(TaskFunding::Instance, &instance),
+            runtime_state: runtime_state.clone(),
+            instance_registry: registry,
+            filesystem: runtime_state.root_namespace().descend(),
+        },
+        crate::ComponentLaunchSpec {
+            instance,
+            arguments: alloc::vec::Vec::new(),
+            environment: alloc::vec::Vec::new(),
+            process_authority: ProcessAuthority::empty(),
+            output_mode: crate::component::ComponentOutputMode::Serial,
+            serial_reader: read_nothing,
+            serial_writer: crate::DebugSerialWriter::of::<DiscardPort>(),
+        },
     );
     (store, host_fs)
 }

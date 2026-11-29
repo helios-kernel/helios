@@ -18,7 +18,7 @@ use crate::pipeline::AsyncPipelineData;
 /// ASCII alphanumeric charset matching Nushell's `random chars`.
 const CHARS_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
-fn fill_random(buf: &mut [u8], span: Span) -> Result<(), ShellError> {
+fn fill_random(buf: &mut [u8], span: Span) -> Result<(), Box<ShellError>> {
     getrandom::fill(buf).map_err(|err| {
         generic_error(
             "CSPRNG failure",
@@ -28,14 +28,14 @@ fn fill_random(buf: &mut [u8], span: Span) -> Result<(), ShellError> {
     })
 }
 
-fn random_u64(span: Span) -> Result<u64, ShellError> {
+fn random_u64(span: Span) -> Result<u64, Box<ShellError>> {
     let mut bytes = [0_u8; 8];
     fill_random(&mut bytes, span)?;
     Ok(u64::from_le_bytes(bytes))
 }
 
 /// Unbiased uniform sampling in `[0, range_len)` via Lemire / rejection sampling.
-fn random_below(range_len: u128, span: Span) -> Result<u128, ShellError> {
+fn random_below(range_len: u128, span: Span) -> Result<u128, Box<ShellError>> {
     if range_len <= 1 {
         return Ok(0);
     }
@@ -51,7 +51,7 @@ fn random_below(range_len: u128, span: Span) -> Result<u128, ShellError> {
 }
 
 /// Uniform `f64` in `[0.0, 1.0)` using 53 random significand bits.
-fn random_unit_f64(span: Span) -> Result<f64, ShellError> {
+fn random_unit_f64(span: Span) -> Result<f64, Box<ShellError>> {
     let bits = random_u64(span)? >> 11;
     // IEEE-754 double has 53 bits of significand precision: 2^-53.
     const SCALE: f64 = 1.0 / ((1_u64 << 53) as f64);
@@ -81,7 +81,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for Random {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let help = "Random subcommands: random int, random float, random bool, random chars, random binary, random uuid";
         Ok(AsyncPipelineData::value(
             Value::string(help, ctx.call.head),
@@ -114,7 +114,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for RandomInt {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let range: Option<Spanned<Range>> = ctx.call.opt(ctx.engine_state, ctx.stack, 0)?;
 
@@ -183,7 +183,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for RandomFloat {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let range: Option<Spanned<Range>> = ctx.call.opt(ctx.engine_state, ctx.stack, 0)?;
 
@@ -252,7 +252,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for RandomBool {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let bias: Option<f64> = ctx.call.get_flag(ctx.engine_state, ctx.stack, "bias")?;
         let prob = bias.unwrap_or(0.5);
@@ -297,7 +297,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for RandomChars {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let length: Option<i64> = ctx.call.get_flag(ctx.engine_state, ctx.stack, "length")?;
         // Nushell default length for `random chars` is 25.
@@ -346,7 +346,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for RandomBinary {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let length: i64 = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
         if length < 0 {
@@ -391,7 +391,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for RandomUuid {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let version: Option<i64> = ctx.call.get_flag(ctx.engine_state, ctx.stack, "version")?;
         let mut raw = [0_u8; 16];

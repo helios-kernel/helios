@@ -13,6 +13,8 @@ edition = "2024"
 undocumented_unsafe_blocks = "warn"
 multiple_unsafe_ops_per_block = "warn"
 missing_safety_doc = "warn"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
 
 [package]
 name = "helios"

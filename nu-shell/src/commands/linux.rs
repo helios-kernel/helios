@@ -83,7 +83,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for Linux {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let info = ctx
             .env
@@ -119,7 +119,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for LinuxImage {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let info = ctx
             .env
@@ -156,7 +156,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for LinuxImageGet {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let info = ctx
             .env
@@ -204,7 +204,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for LinuxImageSet {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let arch: Option<String> = ctx.call.get_flag(ctx.engine_state, ctx.stack, "arch")?;
         let image_ref: String = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
@@ -254,7 +254,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for LinuxImageClear {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let res = ctx
             .env

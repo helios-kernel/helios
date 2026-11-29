@@ -96,30 +96,30 @@ impl SignalHarness {
         .expect("shared memory allocates");
         let threads = WasixImageThreads::new();
         let signal_state = WasixSignalState::new();
-        let store_data = Preview1ProgramStore::new(
-            self.cpu,
-            self.timer.clone(),
-            self.spawner.clone(),
-            self.runtime_state.clone(),
-            self.interrupts.clone(),
-            instance.clone(),
-            None,
-            alloc::vec![String::from("signal-test")],
-            Vec::new(),
+        let store_data = Preview1ProgramStore::new(Preview1ProgramStoreInit {
+            cpu: self.cpu,
+            timer: self.timer.clone(),
+            spawner: self.spawner.clone(),
+            runtime_state: self.runtime_state.clone(),
+            interrupts: self.interrupts.clone(),
+            instance: instance.clone(),
+            parent_instance_id: None,
+            arguments: alloc::vec![String::from("signal-test")],
+            environment: Vec::new(),
             authority,
-            OutputMode::Serial,
-            read_nothing,
-            crate::DebugSerialWriter::of::<test_store::DiscardPort>(),
-            Some(memory.clone()),
-            None,
-            DescriptorOrigin::Fresh,
+            output_mode: OutputMode::Serial,
+            read_serial: read_nothing,
+            write_serial: crate::DebugSerialWriter::of::<test_store::DiscardPort>(),
+            imported_memory: Some(memory.clone()),
+            filesystem: None,
+            descriptors: DescriptorOrigin::Fresh,
             signal_state,
-            threads.main_mailbox(),
-            dispositions,
-            None,
-            true,
+            thread_signals: threads.main_mailbox(),
+            signal_dispositions: dispositions,
+            current_core_module: None,
+            wasix_abi: true,
             threads,
-        );
+        });
         let mut store = wasmtime::Store::new(&self.engine, store_data);
         let registration = configure_preview1_program_store(&mut store);
         (store, registration, memory, instance)

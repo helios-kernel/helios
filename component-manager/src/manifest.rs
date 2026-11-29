@@ -47,7 +47,7 @@ pub enum ManifestError {
     Parse {
         path: String,
         #[source]
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
     },
     #[error("invalid field `{field}` in `{moniker}`: {detail}")]
     InvalidField {
@@ -564,7 +564,7 @@ pub fn load_tree_from_map(
         let raw: RawComponentManifest =
             toml::from_str(&text).map_err(|source| ManifestError::Parse {
                 path: format!("{moniker}/{COMPONENT_MANIFEST_FILE}"),
-                source,
+                source: Box::new(source),
             })?;
         parsed.insert(moniker, raw);
     }
@@ -582,7 +582,7 @@ pub fn load_dynamic_subtree_from_map(
         let raw: RawComponentManifest =
             toml::from_str(&text).map_err(|source| ManifestError::Parse {
                 path: format!("{moniker}/{COMPONENT_MANIFEST_FILE}"),
-                source,
+                source: Box::new(source),
             })?;
         parsed.insert(moniker, raw);
     }
@@ -608,7 +608,7 @@ fn collect_manifests(
     let raw: RawComponentManifest =
         toml::from_str(&text).map_err(|source| ManifestError::Parse {
             path: manifest_path.display().to_string(),
-            source,
+            source: Box::new(source),
         })?;
     out.insert(moniker.to_owned(), raw);
 

@@ -55,27 +55,27 @@ impl<E: HeliosEnv> AsyncCommand<E> for RunExternal {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let explicit_grants_val: Option<Value> =
             ctx.call.get_flag(ctx.engine_state, ctx.stack, "grants")?;
         let rest: Vec<Value> = ctx.call.rest(ctx.engine_state, ctx.stack, 0)?;
 
         let Some((first, tail)) = rest.split_first() else {
-            return Err(ShellError::MissingParameter {
+            return Err(Box::new(ShellError::MissingParameter {
                 param_name: "command".to_owned(),
                 span: head,
-            });
+            }));
         };
 
         let mut args = Vec::new();
         let program = match first {
             Value::List { vals, .. } => {
                 let Some((prog, more)) = vals.split_first() else {
-                    return Err(ShellError::MissingParameter {
+                    return Err(Box::new(ShellError::MissingParameter {
                         param_name: "command".to_owned(),
                         span: head,
-                    });
+                    }));
                 };
                 for item in more {
                     args.push(value_to_arg(item)?);
@@ -205,7 +205,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for WithGrants {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let grants_val: Value = ctx.call.req(ctx.engine_state, ctx.stack, 0)?;
         let closure: Closure = ctx.call.req(ctx.engine_state, ctx.stack, 1)?;
@@ -270,7 +270,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for Which {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let all = ctx.call.has_flag(ctx.engine_state, ctx.stack, "all")?;
         let apps: Vec<String> = ctx.call.rest(ctx.engine_state, ctx.stack, 0)?;
@@ -319,7 +319,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for Which {
 
 /// Parse grant specifications from a string (`"dir:/data:rw"` or `"virtualize"`),
 /// a record (`{kind: "dir", target: "/data", mode: "rw"}`), or a list of those.
-pub(crate) fn parse_grants(val: &Value, span: Span) -> Result<Vec<GrantSpec>, ShellError> {
+pub(crate) fn parse_grants(val: &Value, span: Span) -> Result<Vec<GrantSpec>, Box<ShellError>> {
     match val {
         Value::Nothing { .. } => Ok(Vec::new()),
         Value::String { val, .. } => Ok(vec![parse_grant_str(val)]),
@@ -360,7 +360,7 @@ fn parse_grant_str(raw: &str) -> GrantSpec {
     GrantSpec { kind, target, mode }
 }
 
-fn parse_grant_record(rec: &Record, span: Span) -> Result<GrantSpec, ShellError> {
+fn parse_grant_record(rec: &Record, span: Span) -> Result<GrantSpec, Box<ShellError>> {
     let kind = rec
         .get("kind")
         .ok_or_else(|| generic_error("invalid grant record", "missing `kind` field", span))?
@@ -377,7 +377,7 @@ fn parse_grant_record(rec: &Record, span: Span) -> Result<GrantSpec, ShellError>
     Ok(GrantSpec { kind, target, mode })
 }
 
-fn value_to_arg(val: &Value) -> Result<String, ShellError> {
+fn value_to_arg(val: &Value) -> Result<String, Box<ShellError>> {
     match val {
         Value::String { val, .. } | Value::Glob { val, .. } => Ok(val.clone()),
         Value::Int { val, .. } => Ok(val.to_string()),

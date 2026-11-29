@@ -3691,32 +3691,32 @@ mod tests {
         ));
         fn read_nothing(_: &mut Vec<u8>, _: u32) {}
         let write_serial = crate::DebugSerialWriter::of::<super::test_store::DiscardPort>();
-        let store_data = Preview1ProgramStore::new(
-            clock.clone(),
-            executor.timer(clock.clone()),
-            executor
+        let store_data = Preview1ProgramStore::new(Preview1ProgramStoreInit {
+            cpu: clock.clone(),
+            timer: executor.timer(clock.clone()),
+            spawner: executor
                 .spawner(clock)
                 .instance_spawner(crate::TaskFunding::Instance, &instance),
             runtime_state,
             interrupts,
             instance,
-            None,
-            Vec::new(),
-            Vec::new(),
+            parent_instance_id: None,
+            arguments: Vec::new(),
+            environment: Vec::new(),
             authority,
-            OutputMode::Serial,
-            read_nothing,
+            output_mode: OutputMode::Serial,
+            read_serial: read_nothing,
             write_serial,
-            Some(memory),
-            None,
-            DescriptorOrigin::Fresh,
-            WasixSignalState::new(),
-            WasixSignalState::new(),
-            Vec::new(),
-            None,
-            true,
-            WasixProcessThreads::new(),
-        );
+            imported_memory: Some(memory),
+            filesystem: None,
+            descriptors: DescriptorOrigin::Fresh,
+            signal_state: WasixSignalState::new(),
+            thread_signals: WasixSignalState::new(),
+            signal_dispositions: Vec::new(),
+            current_core_module: None,
+            wasix_abi: true,
+            threads: WasixProcessThreads::new(),
+        });
         wasmtime::Store::new(&engine, store_data)
     }
 

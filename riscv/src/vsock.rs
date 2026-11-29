@@ -52,23 +52,24 @@ pub(crate) fn has_vsock_device(fdt: &Fdt<'_>, pci_virtio: Option<&VirtioFunction
 }
 
 /// Brings up the vsock device and publishes it as the machine's host link.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn install<WatchdogImpl, MeasuredBootImpl>(
+    devices: &mut crate::PlatformDevices<'_, '_>,
     kernel: &helios_kernel::Kernel<crate::RiscvCpu, WatchdogImpl, MeasuredBootImpl>,
-    cpu: &crate::RiscvCpu,
-    fdt: &Fdt<'_>,
-    pci: Option<&PciHostController>,
-    pci_virtio: Option<&VirtioFunctions>,
-    arenas: &mut RiscvDmaArenas,
-    confinement: Option<&mut Confinement>,
     debug_state: &crate::debug_state::RuntimeState,
 ) -> Option<VsockInterrupt>
 where
     WatchdogImpl: helios_hal::watchdog::Watchdog + Clone,
     MeasuredBootImpl: helios_hal::measured_boot::MeasuredBoot,
 {
-    let (device, line) = discover_vsock_device(cpu, fdt, pci, pci_virtio, arenas, confinement)?;
-    let service = helios_kernel::install_vsock_device(kernel, cpu, device.inner.clone());
+    let (device, line) = discover_vsock_device(
+        devices.cpu,
+        devices.fdt,
+        devices.pci,
+        devices.pci_virtio,
+        devices.arenas,
+        devices.confinement.as_deref_mut(),
+    )?;
+    let service = helios_kernel::install_vsock_device(kernel, devices.cpu, device.inner.clone());
     let guest_cid = service.guest_cid();
     debug_state.install_vsock_service(service);
     tracing::info!(guest_cid, irq = line.number(), "virtio vsock online");

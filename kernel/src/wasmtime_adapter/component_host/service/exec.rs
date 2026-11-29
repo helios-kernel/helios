@@ -509,24 +509,26 @@ where
         ProgramExecutable::Component(compiled) => {
             match descriptors.resolve_component_output_mode(output_mode) {
                 Ok(output_mode) => {
+                    let launch = ProgramLaunchCommon {
+                        exec_context,
+                        argv,
+                        env,
+                        authority,
+                        default_linux_image,
+                        filesystem,
+                        signal_state,
+                        spawner,
+                        progress,
+                        launched_instance,
+                        output_mode,
+                    };
                     crate::exec::box_outlined(|| {
                         run_program_component(
-                            exec_context,
-                            argv,
-                            env,
-                            authority,
+                            launch,
                             ipc_grants,
-                            default_linux_image,
                             inherited_sockets,
-                            filesystem,
-                            signal_state,
-                            spawner,
-                            progress,
                             compiled,
                             &engine,
-                            &runtime,
-                            launched_instance,
-                            output_mode,
                             &timeline,
                         )
                     })
@@ -536,28 +538,34 @@ where
             }
         }
         ProgramExecutable::CoreModule(compiled) => {
+            let launch = ProgramLaunchCommon {
+                exec_context,
+                argv,
+                env,
+                authority,
+                default_linux_image,
+                filesystem,
+                signal_state,
+                spawner,
+                progress,
+                launched_instance,
+                output_mode,
+            };
+            let core_runtime = CoreModuleRuntime {
+                compiled,
+                engine: &engine,
+                runtime: &runtime,
+                preview1_core_linker,
+                shared_memory_pool,
+                core_module_instance_pre_cache,
+            };
             crate::exec::box_outlined(|| {
                 run_program_core_module(
-                    exec_context,
-                    argv,
-                    env,
-                    authority,
-                    default_linux_image,
+                    launch,
                     inherited_sockets,
-                    filesystem,
                     descriptors,
-                    signal_state,
                     signal_dispositions,
-                    spawner,
-                    progress,
-                    compiled,
-                    &engine,
-                    &runtime,
-                    preview1_core_linker,
-                    shared_memory_pool,
-                    core_module_instance_pre_cache,
-                    launched_instance,
-                    output_mode,
+                    core_runtime,
                     &timeline,
                 )
             })
@@ -590,46 +598,49 @@ where
             crate::exec::box_outlined(|| {
                 run_linux_process(
                     exec_runtime,
-                    argv,
-                    env,
-                    launch.container,
-                    launch.credentials,
-                    cwd,
-                    inherited_sockets,
-                    descriptors,
-                    signal_state,
-                    spawner,
-                    launched_instance,
-                    output_mode,
-                    executable,
+                    LinuxProcessLaunch {
+                        argv,
+                        env,
+                        container: launch.container,
+                        credentials: launch.credentials,
+                        cwd,
+                        inherited_sockets,
+                        descriptors,
+                        signal_state,
+                        spawner,
+                        launched_instance,
+                        output_mode,
+                        executable,
+                    },
                     &timeline,
                 )
             })
             .await
         }
         ProgramExecutable::ForkedCoreModule { compiled, restore } => {
+            let launch = ProgramLaunchCommon {
+                exec_context,
+                argv,
+                env,
+                authority,
+                default_linux_image,
+                filesystem,
+                signal_state,
+                spawner,
+                progress,
+                launched_instance,
+                output_mode,
+            };
+            let core_runtime = CoreModuleRuntime {
+                compiled,
+                engine: &engine,
+                runtime: &runtime,
+                preview1_core_linker,
+                shared_memory_pool,
+                core_module_instance_pre_cache,
+            };
             crate::exec::box_outlined(|| {
-                run_program_core_module_with_restore(
-                    exec_context,
-                    argv,
-                    env,
-                    authority,
-                    default_linux_image,
-                    filesystem,
-                    signal_state,
-                    spawner,
-                    progress,
-                    compiled,
-                    restore,
-                    &engine,
-                    &runtime,
-                    preview1_core_linker,
-                    shared_memory_pool,
-                    core_module_instance_pre_cache,
-                    launched_instance,
-                    output_mode,
-                    &timeline,
-                )
+                run_program_core_module_with_restore(launch, restore, core_runtime, &timeline)
             })
             .await
         }
@@ -640,33 +651,48 @@ where
     outcome
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn run_program_core_module<CpuImpl, Net, StorageImpl, VsockImpl>(
+struct ProgramLaunchCommon<CpuImpl, Net, StorageImpl, VsockImpl>
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
+{
     exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
     argv: ProgramArgv,
     env: Vec<(String, String)>,
     authority: ProcessAuthority,
     default_linux_image: Option<crate::DefaultLinuxImage<StorageImpl>>,
-    inherited_sockets: crate::InheritedSockets,
     filesystem: Option<Namespace<StorageImpl>>,
-    descriptors: DescriptorOrigin<Net, VsockImpl>,
     signal_state: WasixSignalState,
-    signal_dispositions: Vec<WasixSignalDisposition>,
     spawner: crate::InstanceSpawner<CpuImpl>,
     progress: helios_hal::watchdog::ProgressCounter,
-    compiled: Arc<WasmtimeCompiledCoreModule>,
-    engine: &crate::wasmtime_adapter::WasmtimeEngine,
-    runtime: &crate::wasmtime_adapter::WasmtimeComponentRuntime<CpuImpl>,
-    preview1_core_linker: CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
-    shared_memory_pool: Arc<Mutex<SharedMemoryPool>>,
-    core_module_instance_pre_cache: CoreModuleInstancePreCache<
-        CpuImpl,
-        Net,
-        StorageImpl,
-        VsockImpl,
-    >,
     launched_instance: crate::RegisteredInstance,
     output_mode: OutputMode,
+}
+
+struct CoreModuleRuntime<'a, CpuImpl, Net, StorageImpl, VsockImpl>
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
+{
+    compiled: Arc<WasmtimeCompiledCoreModule>,
+    engine: &'a crate::wasmtime_adapter::WasmtimeEngine,
+    runtime: &'a crate::wasmtime_adapter::WasmtimeComponentRuntime<CpuImpl>,
+    preview1_core_linker: CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
+    shared_memory_pool: Arc<Mutex<SharedMemoryPool>>,
+    core_module_instance_pre_cache:
+        CoreModuleInstancePreCache<CpuImpl, Net, StorageImpl, VsockImpl>,
+}
+
+async fn run_program_core_module<CpuImpl, Net, StorageImpl, VsockImpl>(
+    launch: ProgramLaunchCommon<CpuImpl, Net, StorageImpl, VsockImpl>,
+    inherited_sockets: crate::InheritedSockets,
+    descriptors: DescriptorOrigin<Net, VsockImpl>,
+    signal_dispositions: Vec<WasixSignalDisposition>,
+    core_runtime: CoreModuleRuntime<'_, CpuImpl, Net, StorageImpl, VsockImpl>,
     timeline: &phases::Timeline,
 ) -> Result<ChildExit, ProgramExecError>
 where
@@ -675,6 +701,27 @@ where
     StorageImpl: crate::Storage,
     VsockImpl: crate::ComponentVsockService,
 {
+    let ProgramLaunchCommon {
+        exec_context,
+        argv,
+        env,
+        authority,
+        default_linux_image,
+        filesystem,
+        signal_state,
+        spawner,
+        progress,
+        launched_instance,
+        output_mode,
+    } = launch;
+    let CoreModuleRuntime {
+        compiled,
+        engine,
+        runtime,
+        preview1_core_linker,
+        shared_memory_pool,
+        core_module_instance_pre_cache,
+    } = core_runtime;
     // The name feeds only the named kernel-profile records, which are
     // gated on `profiling_enabled` — the `String` it owns exists only
     // when that diagnostic is on.
@@ -728,28 +775,30 @@ where
         let mut store = wasmtime::Store::new(
             engine.raw(),
             Preview1ProgramStore::<CpuImpl, Net, StorageImpl, VsockImpl>::new(
-                exec_context.cpu,
-                exec_context.timer,
-                spawner.clone(),
-                exec_context.runtime_state,
-                engine.interrupts().clone(),
-                launched_instance,
-                exec_context.parent_instance_id,
-                argv,
-                env,
-                authority,
-                output_mode,
-                exec_context.read_serial,
-                write_serial,
-                imported_memory.clone(),
-                filesystem,
-                descriptors,
-                signal_state,
-                threads.main_mailbox(),
-                signal_dispositions,
-                Some(compiled.clone()),
-                wasix_abi,
-                threads.clone(),
+                Preview1ProgramStoreInit {
+                    cpu: exec_context.cpu,
+                    timer: exec_context.timer,
+                    spawner: spawner.clone(),
+                    runtime_state: exec_context.runtime_state,
+                    interrupts: engine.interrupts().clone(),
+                    instance: launched_instance,
+                    parent_instance_id: exec_context.parent_instance_id,
+                    arguments: argv,
+                    environment: env,
+                    authority,
+                    output_mode,
+                    read_serial: exec_context.read_serial,
+                    write_serial,
+                    imported_memory: imported_memory.clone(),
+                    filesystem,
+                    descriptors,
+                    signal_state,
+                    thread_signals: threads.main_mailbox(),
+                    signal_dispositions,
+                    current_core_module: Some(compiled.clone()),
+                    wasix_abi,
+                    threads: threads.clone(),
+                },
             )
             .with_default_linux_image(default_linux_image)
             .with_inherited_sockets(unix_sockets),
@@ -942,31 +991,10 @@ where
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn run_program_core_module_with_restore<CpuImpl, Net, StorageImpl, VsockImpl>(
-    exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
-    argv: ProgramArgv,
-    env: Vec<(String, String)>,
-    authority: ProcessAuthority,
-    default_linux_image: Option<crate::DefaultLinuxImage<StorageImpl>>,
-    filesystem: Option<Namespace<StorageImpl>>,
-    signal_state: WasixSignalState,
-    spawner: crate::InstanceSpawner<CpuImpl>,
-    progress: helios_hal::watchdog::ProgressCounter,
-    compiled: Arc<WasmtimeCompiledCoreModule>,
+async fn run_program_core_module_with_restore<CpuImpl, Net, StorageImpl, VsockImpl>(
+    launch: ProgramLaunchCommon<CpuImpl, Net, StorageImpl, VsockImpl>,
     restore: Box<CoreModuleRestore<Net, VsockImpl>>,
-    engine: &crate::wasmtime_adapter::WasmtimeEngine,
-    runtime: &crate::wasmtime_adapter::WasmtimeComponentRuntime<CpuImpl>,
-    preview1_core_linker: CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
-    shared_memory_pool: Arc<Mutex<SharedMemoryPool>>,
-    core_module_instance_pre_cache: CoreModuleInstancePreCache<
-        CpuImpl,
-        Net,
-        StorageImpl,
-        VsockImpl,
-    >,
-    launched_instance: crate::RegisteredInstance,
-    output_mode: OutputMode,
+    core_runtime: CoreModuleRuntime<'_, CpuImpl, Net, StorageImpl, VsockImpl>,
     timeline: &phases::Timeline,
 ) -> Result<ChildExit, ProgramExecError>
 where
@@ -975,6 +1003,27 @@ where
     StorageImpl: crate::Storage,
     VsockImpl: crate::ComponentVsockService,
 {
+    let ProgramLaunchCommon {
+        exec_context,
+        argv,
+        env,
+        authority,
+        default_linux_image,
+        filesystem,
+        signal_state,
+        spawner,
+        progress,
+        launched_instance,
+        output_mode,
+    } = launch;
+    let CoreModuleRuntime {
+        compiled,
+        engine,
+        runtime,
+        preview1_core_linker,
+        shared_memory_pool,
+        core_module_instance_pre_cache,
+    } = core_runtime;
     // The name feeds only the named kernel-profile records, which are
     // gated on `profiling_enabled` — the `String` it owns exists only
     // when that diagnostic is on.
@@ -1008,30 +1057,32 @@ where
         let mut store = wasmtime::Store::new(
             engine.raw(),
             Preview1ProgramStore::<CpuImpl, Net, StorageImpl, VsockImpl>::new(
-                exec_context.cpu,
-                exec_context.timer,
-                spawner.clone(),
-                exec_context.runtime_state,
-                engine.interrupts().clone(),
-                launched_instance,
-                exec_context.parent_instance_id,
-                argv,
-                env,
-                authority,
-                output_mode,
-                exec_context.read_serial,
-                write_serial,
-                Some(restore.memory.clone()),
-                filesystem,
-                // The fork child is a new process: it takes the machine's
-                // current limit, not its parent's.
-                DescriptorOrigin::NewProcess(restore.descriptors),
-                signal_state,
-                threads.main_mailbox(),
-                restore.signal_dispositions,
-                Some(compiled.clone()),
-                wasix_abi,
-                threads.clone(),
+                Preview1ProgramStoreInit {
+                    cpu: exec_context.cpu,
+                    timer: exec_context.timer,
+                    spawner: spawner.clone(),
+                    runtime_state: exec_context.runtime_state,
+                    interrupts: engine.interrupts().clone(),
+                    instance: launched_instance,
+                    parent_instance_id: exec_context.parent_instance_id,
+                    arguments: argv,
+                    environment: env,
+                    authority,
+                    output_mode,
+                    read_serial: exec_context.read_serial,
+                    write_serial,
+                    imported_memory: Some(restore.memory.clone()),
+                    filesystem,
+                    // The fork child is a new process: it takes the machine's
+                    // current limit, not its parent's.
+                    descriptors: DescriptorOrigin::NewProcess(restore.descriptors),
+                    signal_state,
+                    thread_signals: threads.main_mailbox(),
+                    signal_dispositions: restore.signal_dispositions,
+                    current_core_module: Some(compiled.clone()),
+                    wasix_abi,
+                    threads: threads.clone(),
+                },
             )
             .with_default_linux_image(default_linux_image),
         );
@@ -1478,24 +1529,12 @@ where
     outcome
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn run_program_component<CpuImpl, Net, StorageImpl, VsockImpl>(
-    exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
-    argv: ProgramArgv,
-    env: Vec<(String, String)>,
-    authority: ProcessAuthority,
+async fn run_program_component<CpuImpl, Net, StorageImpl, VsockImpl>(
+    launch: ProgramLaunchCommon<CpuImpl, Net, StorageImpl, VsockImpl>,
     ipc_grants: crate::IpcEndpointGrants,
-    default_linux_image: Option<crate::DefaultLinuxImage<StorageImpl>>,
     inherited_sockets: crate::InheritedSockets,
-    filesystem: Option<Namespace<StorageImpl>>,
-    signal_state: WasixSignalState,
-    spawner: crate::InstanceSpawner<CpuImpl>,
-    progress: helios_hal::watchdog::ProgressCounter,
     instance_pre: PreparedComponent<CpuImpl, Net, StorageImpl, VsockImpl>,
     engine: &crate::wasmtime_adapter::WasmtimeEngine,
-    _runtime: &crate::wasmtime_adapter::WasmtimeComponentRuntime<CpuImpl>,
-    launched_instance: crate::RegisteredInstance,
-    output_mode: OutputMode,
     timeline: &phases::Timeline,
 ) -> Result<ChildExit, ProgramExecError>
 where
@@ -1505,6 +1544,20 @@ where
     VsockImpl: crate::ComponentVsockService,
 {
     use crate::ComponentExecutor;
+
+    let ProgramLaunchCommon {
+        exec_context,
+        argv,
+        env,
+        authority,
+        default_linux_image,
+        filesystem,
+        signal_state,
+        spawner,
+        progress,
+        launched_instance,
+        output_mode,
+    } = launch;
 
     let instance_id = launched_instance.id();
     signal_state.attach(SignalTarget {
@@ -1534,19 +1587,23 @@ where
         engine,
         StoreData::<CpuImpl, Net, StorageImpl, VsockImpl>::new(
             wasmtime::component::ResourceTable::new(),
-            exec_context.cpu,
-            exec_context.timer,
-            spawner.clone(),
-            exec_context.runtime_state.clone(),
-            exec_context.instance_registry,
-            launched_instance,
-            filesystem,
-            argv,
-            env,
-            authority,
-            output_mode,
-            exec_context.read_serial,
-            exec_context.write_serial,
+            crate::ComponentStoreServices {
+                cpu: exec_context.cpu,
+                timer: exec_context.timer,
+                spawner: spawner.clone(),
+                runtime_state: exec_context.runtime_state.clone(),
+                instance_registry: exec_context.instance_registry,
+                filesystem,
+            },
+            crate::ComponentLaunchSpec {
+                instance: launched_instance,
+                arguments: argv,
+                environment: env,
+                process_authority: authority,
+                output_mode,
+                serial_reader: exec_context.read_serial,
+                serial_writer: exec_context.write_serial,
+            },
         )
         .with_ipc_grants(ipc_grants)
         .with_default_linux_image(default_linux_image)

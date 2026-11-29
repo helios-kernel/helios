@@ -40,7 +40,7 @@ pub enum InputsError {
     ParseManifest {
         path: PathBuf,
         #[source]
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
     },
     #[error("manifest entry {path} is not a plain relative path")]
     BadEntryPath { path: String },
@@ -104,7 +104,7 @@ impl Manifest {
         let manifest: Self =
             toml::from_str(&text).map_err(|source| InputsError::ParseManifest {
                 path: path.to_owned(),
-                source,
+                source: Box::new(source),
             })?;
         manifest.validate()?;
         Ok(manifest)

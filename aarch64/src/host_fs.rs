@@ -10,8 +10,9 @@ use helios_hal::cpu::Cpu;
 use helios_kernel::Virtio9pTransport;
 use helios_virtio::{DeviceType, Virtio9pDevice, VirtioBusTransport};
 
-use crate::iommu::{self, Aarch64DmaArenas, Aarch64VirtioTransport, Confinement};
-use crate::pci::{PciRoot, VirtioFunctions};
+use crate::PlatformDevices;
+use crate::iommu::{self, Aarch64VirtioTransport};
+use crate::pci::VirtioFunctions;
 use crate::platform::PlatformDescription;
 
 pub(crate) type HostFsTransportService = Virtio9pTransport<Aarch64VirtioTransport>;
@@ -27,32 +28,19 @@ pub(crate) struct HostFsInterrupt {
     pub(crate) transport: HostFsTransportService,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn install(
-    cpu: &crate::Aarch64Cpu,
-    platform: &PlatformDescription,
-    pci: Option<&PciRoot>,
-    pci_virtio: Option<&VirtioFunctions>,
-    arenas: &mut Aarch64DmaArenas,
-    confinement: Option<&mut Confinement>,
-    physical_memory_offset: usize,
-    handoff: &crate::LimineBootHandoff,
+    devices: &mut PlatformDevices<'_>,
     debug_state: &crate::debug_state::RuntimeState,
 ) -> Option<HostFsInterrupt> {
-    let Some(probe) = discover_9p_device(
-        cpu,
-        platform,
-        pci,
-        pci_virtio,
-        arenas,
-        confinement,
-        physical_memory_offset,
-        handoff,
-    ) else {
+    let Some(probe) = discover_9p_device(devices) else {
         tracing::warn!("virtio 9p device was not discovered on the platform bus");
         return None;
     };
-    let service = HostFileSystemService::new(probe.transport.clone(), *cpu, debug_state.profiles());
+    let service = HostFileSystemService::new(
+        probe.transport.clone(),
+        *devices.cpu,
+        debug_state.profiles(),
+    );
     debug_state.install_host_fs_service(service);
     tracing::info!(
         "virtio 9p online mount_tag={} interrupt={:?}",
@@ -70,17 +58,25 @@ pub(crate) fn has_9p_device(
         || crate::count_virtio_mmio_devices(platform, DeviceType::_9P) != 0
 }
 
-#[allow(clippy::too_many_arguments)]
-fn discover_9p_device(
-    cpu: &crate::Aarch64Cpu,
-    platform: &PlatformDescription,
-    pci: Option<&PciRoot>,
-    pci_virtio: Option<&VirtioFunctions>,
-    arenas: &mut Aarch64DmaArenas,
-    confinement: Option<&mut Confinement>,
-    physical_memory_offset: usize,
-    handoff: &crate::LimineBootHandoff,
-) -> Option<HostFsInterrupt> {
+fn discover_9p_device(devices: &mut PlatformDevices<'_>) -> Option<HostFsInterrupt> {
+    let PlatformDevices {
+        cpu,
+        platform,
+        pci,
+        pci_virtio,
+        arenas,
+        confinement,
+        physical_memory_offset,
+        handoff,
+    } = devices;
+    let cpu = *cpu;
+    let platform = *platform;
+    let pci = *pci;
+    let pci_virtio = *pci_virtio;
+    let arenas = &mut **arenas;
+    let confinement = confinement.as_deref_mut();
+    let physical_memory_offset = *physical_memory_offset;
+    let handoff = *handoff;
     if let (Some(pci), Some(function)) = (pci, pci_virtio.and_then(|v| v.first(DeviceType::_9P))) {
         pci.assign_unassigned_memory_bars(function.address);
         let dma = iommu::dma_pool(

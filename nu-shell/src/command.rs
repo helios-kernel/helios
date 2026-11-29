@@ -108,7 +108,7 @@ pub trait AsyncCommand<E: HeliosEnv>: Send + Sync {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         input: AsyncPipelineData,
-    ) -> impl Future<Output = Result<AsyncPipelineData, ShellError>> + Send + 'a;
+    ) -> impl Future<Output = Result<AsyncPipelineData, Box<ShellError>>> + Send + 'a;
 }
 
 /// Registration metadata for an environment-provided custom async command.
@@ -251,7 +251,7 @@ impl Command for AsyncCommandDescriptor {
         call: &Call,
         _input: PipelineData,
     ) -> Result<PipelineData, ShellError> {
-        Err(generic_error(
+        Err(*generic_error(
             "async command invoked synchronously",
             format!(
                 "`{}` requires helios-nu's async evaluator (`eval_ir_async`); synchronous invocation is not supported",

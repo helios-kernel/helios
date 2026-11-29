@@ -42,7 +42,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for Sys {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let ((host, cpus), (mem, (net, disks))) = futures_lite::future::zip(
             futures_lite::future::zip(ctx.env.sys_host(), ctx.env.sys_cpu(false)),
@@ -106,7 +106,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for SysCpu {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let long = ctx.call.has_flag(ctx.engine_state, ctx.stack, "long")?;
         let cpus = ctx
@@ -158,7 +158,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for SysMem {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let mem = ctx
             .env
@@ -204,7 +204,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for SysNet {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let net = ctx
             .env
@@ -251,7 +251,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for SysDisks {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let disks = ctx
             .env
@@ -299,7 +299,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for SysHost {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let host = ctx
             .env

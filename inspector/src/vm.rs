@@ -118,7 +118,7 @@ pub(crate) enum VmError {
         runtime_dir: String,
         report: String,
         #[source]
-        source: VmSessionError,
+        source: Box<VmSessionError>,
     },
 }
 
@@ -3051,7 +3051,7 @@ pub(crate) fn run(
     result.map_err(|source| VmError::Session {
         runtime_dir,
         report: report.unwrap_or_default(),
-        source,
+        source: Box::new(source),
     })
 }
 

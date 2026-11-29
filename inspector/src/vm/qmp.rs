@@ -48,7 +48,7 @@ pub(crate) enum QmpError {
         source: std::io::Error,
     },
     #[error("QMP socket opened with {greeting} instead of a greeting")]
-    MissingGreeting { greeting: Value },
+    MissingGreeting { greeting: Box<Value> },
     #[error("failed to encode a QMP command: {source}")]
     Encode {
         #[source]
@@ -63,7 +63,7 @@ pub(crate) enum QmpError {
         source: std::io::Error,
     },
     #[error("QMP command {command} failed: {error}")]
-    Refused { command: String, error: Value },
+    Refused { command: String, error: Box<Value> },
     #[error("failed to read from the QMP socket: {source}")]
     Read {
         #[source]
@@ -85,7 +85,7 @@ pub(crate) enum QmpError {
         source: serde_json::Error,
     },
     #[error("the human monitor answered {command:?} with {value} instead of its text output")]
-    DecodeHumanMonitor { command: String, value: Value },
+    DecodeHumanMonitor { command: String, value: Box<Value> },
 }
 
 /// Why a value the caller wrote is not one QEMU's input layer names.
@@ -290,7 +290,9 @@ impl QmpClient {
         // greeting.
         let greeting = client.read_message(deadline)?;
         if greeting.get("QMP").is_none() {
-            return Err(QmpError::MissingGreeting { greeting });
+            return Err(QmpError::MissingGreeting {
+                greeting: Box::new(greeting),
+            });
         }
         client.execute_until("qmp_capabilities", Value::Null, deadline)?;
         Ok(client)
@@ -359,7 +361,7 @@ impl QmpClient {
             Value::String(output) => Ok(output),
             value => Err(QmpError::DecodeHumanMonitor {
                 command: command.to_owned(),
-                value,
+                value: Box::new(value),
             }),
         }
     }
@@ -408,7 +410,7 @@ impl QmpClient {
             if let Some(error) = message.get("error") {
                 return Err(QmpError::Refused {
                     command: command.to_owned(),
-                    error: error.clone(),
+                    error: Box::new(error.clone()),
                 });
             }
             if let Some(result) = message.get("return") {

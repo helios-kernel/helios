@@ -208,7 +208,6 @@ fn sleep_register_then_drop(bencher: Bencher, count: usize) {
 
 // Keeps the linker from stripping String which the AllocProfiler
 // expects from divan's bench harness on first allocation.
-#[allow(dead_code)]
 fn _force_string_link() -> String {
     String::from("link-anchor")
 }

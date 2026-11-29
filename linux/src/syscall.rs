@@ -2676,7 +2676,19 @@ async fn write<
         Descriptor::<R>::File(_) | Descriptor::<R>::Preopen { .. }
     ) {
         return SyscallOutcome::Return(
-            fs::write_file(process, &entry, args[1], args[2], None, 0, memory, output).await,
+            fs::write_file(
+                process,
+                &entry,
+                fs::WriteSpan {
+                    buf: args[1],
+                    count: args[2],
+                    explicit_offset: None,
+                    extra_rwf: 0,
+                },
+                memory,
+                output,
+            )
+            .await,
         );
     }
     if let Descriptor::<R>::Socket(sock) = &entry.descriptor {

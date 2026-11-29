@@ -29,6 +29,18 @@ pub enum ComponentExitStatus {
     Failed,
 }
 
+/// Per-instance launch parameters shared by component execution and store
+/// construction.
+pub struct ComponentLaunchSpec {
+    pub instance: RegisteredInstance,
+    pub arguments: Vec<alloc::string::String>,
+    pub environment: Vec<(alloc::string::String, alloc::string::String)>,
+    pub process_authority: ProcessAuthority,
+    pub output_mode: ComponentOutputMode,
+    pub serial_reader: crate::SerialReader,
+    pub serial_writer: crate::DebugSerialWriter,
+}
+
 /// Kernel-owned execution context passed to the runtime when launching a
 /// component.  Contains no runtime-specific types.
 pub struct ComponentExecContext<CpuImpl, RuntimeStateImpl, StorageImpl>
@@ -61,22 +73,24 @@ where
     RuntimeStateImpl: ComponentRuntimeState,
     StorageImpl: Storage,
 {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cpu: CpuImpl,
         timer: Timer<CpuImpl>,
         spawner: crate::Spawner<CpuImpl>,
         runtime_state: RuntimeStateImpl,
         instance_registry: InstanceRegistry,
-        instance: RegisteredInstance,
         host_filesystem_state: RuntimeStateImpl,
-        arguments: Vec<alloc::string::String>,
-        environment: Vec<(alloc::string::String, alloc::string::String)>,
-        process_authority: ProcessAuthority,
-        output_mode: ComponentOutputMode,
-        serial_reader: crate::SerialReader,
-        serial_writer: crate::DebugSerialWriter,
+        launch: ComponentLaunchSpec,
     ) -> Self {
+        let ComponentLaunchSpec {
+            instance,
+            arguments,
+            environment,
+            process_authority,
+            output_mode,
+            serial_reader,
+            serial_writer,
+        } = launch;
         Self {
             cpu,
             timer,

@@ -75,7 +75,7 @@ pub enum WorkspaceRootError {
         manifest: PathBuf,
         /// The underlying TOML error.
         #[source]
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
     },
     /// An explicitly named directory is not a Cargo workspace root.
     #[error(
@@ -189,7 +189,7 @@ fn declares_workspace(manifest: &Path) -> Result<bool, WorkspaceRootError> {
         text.parse::<toml::Table>()
             .map_err(|source| WorkspaceRootError::ParseManifest {
                 manifest: manifest.to_path_buf(),
-                source,
+                source: Box::new(source),
             })?;
     Ok(table.contains_key(WORKSPACE_TABLE))
 }

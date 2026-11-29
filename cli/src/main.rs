@@ -240,10 +240,10 @@ pub(crate) enum WasmBuildError {
     ManifestSettings {
         path: String,
         #[source]
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
     },
     #[error(transparent)]
-    VenusInputs(#[from] venus_fetch::VenusFetchError),
+    VenusInputs(#[from] Box<venus_fetch::VenusFetchError>),
     #[error(transparent)]
     WasiSdk(#[from] wasi_sdk::WasiSdkError),
     #[error(transparent)]
@@ -288,7 +288,7 @@ pub(crate) enum WasmBuildError {
     RegisterComposed {
         name: String,
         #[source]
-        source: wac_graph::RegisterPackageError,
+        source: Box<wac_graph::RegisterPackageError>,
     },
     /// `PlugError` carries an `anyhow` source, so the rendered chain is
     /// kept beside the variant.
@@ -302,7 +302,7 @@ pub(crate) enum WasmBuildError {
     EncodeComposition {
         command: String,
         #[source]
-        source: wac_graph::EncodeError,
+        source: Box<wac_graph::EncodeError>,
     },
     #[error("failed to run `rustc {query}`: {source}")]
     SpawnRustc {
@@ -329,7 +329,7 @@ pub(crate) enum WasmBuildError {
     PrebuiltManifest {
         dir: String,
         #[source]
-        source: PrebuiltManifestError,
+        source: Box<PrebuiltManifestError>,
     },
     #[error("prebuilt userspace directory {dir} holds a {found} artifact, expected userspace")]
     PrebuiltWrongKind {
@@ -359,6 +359,12 @@ pub(crate) enum WasmBuildError {
         #[source]
         source: io::Error,
     },
+}
+
+impl From<venus_fetch::VenusFetchError> for WasmBuildError {
+    fn from(error: venus_fetch::VenusFetchError) -> Self {
+        Self::VenusInputs(Box::new(error))
+    }
 }
 
 /// Why the set of boot programs could not be resolved from the
@@ -403,7 +409,7 @@ enum BootProgramError {
     ParseManifest {
         path: String,
         #[source]
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
     },
     #[error("{path} is missing package.name or lib.name")]
     ManifestHasNoName { path: String },
@@ -427,7 +433,7 @@ enum BootArtifactsError {
     ParseManifest {
         path: String,
         #[source]
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
     },
     #[error("boot artifact in {path} has an empty command")]
     EmptyCommand { path: String },
@@ -1253,7 +1259,7 @@ impl WasmSource<'_> {
             let manifest =
                 read_manifest(&dir).map_err(|source| WasmBuildError::PrebuiltManifest {
                     dir: dir.display().to_string(),
-                    source,
+                    source: Box::new(source),
                 })?;
             if manifest.kind != PrebuiltArtifactKind::Userspace {
                 return Err(WasmBuildError::PrebuiltWrongKind {
@@ -2666,7 +2672,7 @@ fn read_external_boot_artifacts(
     let manifest = toml::from_str::<BootArtifactsManifest>(&manifest).map_err(|source| {
         BootArtifactsError::ParseManifest {
             path: path.display().to_string(),
-            source,
+            source: Box::new(source),
         }
     })?;
     for artifact in &manifest.artifact {
@@ -2961,7 +2967,7 @@ fn read_program_manifest(
         .parse::<Value>()
         .map_err(|source| BootProgramError::ParseManifest {
             path: manifest_path.display().to_string(),
-            source,
+            source: Box::new(source),
         })?;
     let artifact_stem = manifest
         .get("lib")
@@ -2987,7 +2993,7 @@ fn read_program_manifest(
         .transpose()
         .map_err(|source| BootProgramError::ParseManifest {
             path: manifest_path.display().to_string(),
-            source,
+            source: Box::new(source),
         })?
         .unwrap_or_default();
     if role.library && !role.plugs.is_empty() {
@@ -3039,7 +3045,7 @@ fn compose(
             .register_package(package)
             .map_err(|source| WasmBuildError::RegisterComposed {
                 name: name.to_owned(),
-                source,
+                source: Box::new(source),
             })
     };
     let socket = register(command, socket)?;
@@ -3061,7 +3067,7 @@ fn compose(
         .encode(wac_graph::EncodeOptions::default())
         .map_err(|source| WasmBuildError::EncodeComposition {
             command: command.to_owned(),
-            source,
+            source: Box::new(source),
         })
 }
 
@@ -3123,7 +3129,7 @@ fn read_wasm_requirements(manifest_path: &Path) -> Result<WasmRequirements, Wasm
     let settings: WasmBuildSettings =
         toml::from_str(&manifest_text).map_err(|source| WasmBuildError::ManifestSettings {
             path: manifest_path.display().to_string(),
-            source,
+            source: Box::new(source),
         })?;
     Ok(settings.package.metadata.helios)
 }

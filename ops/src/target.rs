@@ -267,7 +267,7 @@ impl TargetStore {
             Ok(content) => toml::from_str::<TargetsFile>(&content).map_err(|source| {
                 TargetError::ParseStore {
                     path: path.clone(),
-                    source,
+                    source: Box::new(source),
                 }
             })?,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => TargetsFile::default(),
@@ -761,15 +761,16 @@ impl IdentityProfile {
             }
             return toml::from_str(&content).map_err(|source| AuthError::ParseIdentity {
                 path: direct.to_path_buf(),
-                source,
+                source: Box::new(source),
             });
         }
 
         let path = Self::path_for(name_or_path);
         match fs::read_to_string(&path) {
-            Ok(content) => {
-                toml::from_str(&content).map_err(|source| AuthError::ParseIdentity { path, source })
-            }
+            Ok(content) => toml::from_str(&content).map_err(|source| AuthError::ParseIdentity {
+                path,
+                source: Box::new(source),
+            }),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 if let Ok(account) =
                     crate::account::AccountStore::default_store().load(name_or_path)

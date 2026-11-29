@@ -73,7 +73,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for Vm {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         VmLs.run_async(ctx, input).await
     }
 }
@@ -166,7 +166,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for VmRun {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let oci_ref: Option<String> = ctx.call.get_flag(ctx.engine_state, ctx.stack, "oci")?;
         let kernel_raw: Option<String> =
@@ -286,7 +286,7 @@ impl<E: HeliosEnv> AsyncCommand<E> for VmLs {
         &'a self,
         ctx: &'a mut AsyncCommandContext<'_, E>,
         _input: AsyncPipelineData,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         let head = ctx.call.head;
         let vms = ctx
             .env
@@ -298,7 +298,11 @@ impl<E: HeliosEnv> AsyncCommand<E> for VmLs {
     }
 }
 
-fn parse_vm_shares(val: &Value, cwd: &str, span: Span) -> Result<Vec<VmShareSpec>, ShellError> {
+fn parse_vm_shares(
+    val: &Value,
+    cwd: &str,
+    span: Span,
+) -> Result<Vec<VmShareSpec>, Box<ShellError>> {
     match val {
         Value::Nothing { .. } => Ok(Vec::new()),
         Value::String { val, .. } => Ok(vec![parse_share_str(val, cwd, span)?]),
@@ -333,7 +337,7 @@ fn parse_vm_shares(val: &Value, cwd: &str, span: Span) -> Result<Vec<VmShareSpec
     }
 }
 
-fn parse_share_str(raw: &str, cwd: &str, span: Span) -> Result<VmShareSpec, ShellError> {
+fn parse_share_str(raw: &str, cwd: &str, span: Span) -> Result<VmShareSpec, Box<ShellError>> {
     let parts: Vec<&str> = raw.split(':').collect();
     if parts.len() < 2 || parts.len() > 3 || parts[0].is_empty() || parts[1].is_empty() {
         return Err(generic_error(
@@ -360,7 +364,7 @@ fn parse_share_str(raw: &str, cwd: &str, span: Span) -> Result<VmShareSpec, Shel
     })
 }
 
-fn parse_share_record(rec: &Record, cwd: &str, span: Span) -> Result<VmShareSpec, ShellError> {
+fn parse_share_record(rec: &Record, cwd: &str, span: Span) -> Result<VmShareSpec, Box<ShellError>> {
     let tag = rec
         .get("tag")
         .ok_or_else(|| generic_error("invalid share record", "missing `tag` field", span))?

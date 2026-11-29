@@ -1952,21 +1952,25 @@ mod tests {
         );
         let data = crate::ComponentStoreData::new(
             wasmtime::component::ResourceTable::new(),
-            cpu,
-            timer.clone(),
-            executor
-                .spawner(cpu)
-                .instance_spawner(crate::exec::TaskFunding::Instance, &instance),
-            runtime_state.clone(),
-            registry,
-            instance,
-            runtime_state.root_namespace().descend(),
-            alloc::vec::Vec::new(),
-            alloc::vec::Vec::new(),
-            authority,
-            crate::ComponentOutputMode::Serial,
-            read_nothing_serial,
-            crate::DebugSerialWriter::of::<DiscardDebugPort>(),
+            crate::ComponentStoreServices {
+                cpu,
+                timer: timer.clone(),
+                spawner: executor
+                    .spawner(cpu)
+                    .instance_spawner(crate::exec::TaskFunding::Instance, &instance),
+                runtime_state: runtime_state.clone(),
+                instance_registry: registry,
+                filesystem: runtime_state.root_namespace().descend(),
+            },
+            crate::ComponentLaunchSpec {
+                instance,
+                arguments: alloc::vec::Vec::new(),
+                environment: alloc::vec::Vec::new(),
+                process_authority: authority,
+                output_mode: crate::ComponentOutputMode::Serial,
+                serial_reader: read_nothing_serial,
+                serial_writer: crate::DebugSerialWriter::of::<DiscardDebugPort>(),
+            },
         );
         let engine = async_component_engine();
         (wasmtime::Store::new(&engine, data), executor, timer)

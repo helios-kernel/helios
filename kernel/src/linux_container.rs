@@ -1666,7 +1666,10 @@ impl<S: Storage> ContainerFilesystem<S> {
     }
 
     /// Updates access/modified timestamps at `raw_path` relative to `base_dir`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Linux utimensat container dispatch (base_dir, path, follow, timestamps, creds, now, storage payer)"
+    )]
     pub async fn set_times_at(
         &self,
         base_dir: &str,
@@ -1797,7 +1800,10 @@ impl<S: Storage> ContainerFilesystem<S> {
     }
 
     /// Creates a directory at `raw_path` relative to `base_dir`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Linux mkdirat container dispatch (base_dir, path, mode, umask, creds, now, storage payer)"
+    )]
     pub async fn mkdir_at(
         &self,
         base_dir: &str,
@@ -1846,7 +1852,10 @@ impl<S: Storage> ContainerFilesystem<S> {
     }
 
     /// Creates a regular file, FIFO, socket, or device node (`mknod`/`mknodat`).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Linux mknodat container dispatch (base_dir, path, kind, mode, umask, rdev, creds, now, storage payer)"
+    )]
     pub async fn mknod_at(
         &self,
         base_dir: &str,
@@ -2035,7 +2044,10 @@ impl<S: Storage> ContainerFilesystem<S> {
 
     /// Renames `old_raw` (relative to `old_base`) to `new_raw` (relative to
     /// `new_base`) within the same container mount.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Linux renameat2 container dispatch (old/new base and path, mode, creds, now, storage payer)"
+    )]
     pub async fn rename_at(
         &self,
         old_base: &str,
@@ -2131,7 +2143,10 @@ impl<S: Storage> ContainerFilesystem<S> {
 
     /// Creates a hard link from `old_raw` (or `old_base` when `empty_old`) to
     /// `new_raw` within the same container mount.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Linux linkat container dispatch (old/new base and path, flags, creds, now, storage payer)"
+    )]
     pub async fn link_at(
         &self,
         old_base: &str,
@@ -2239,7 +2254,10 @@ impl<S: Storage> ContainerFilesystem<S> {
     /// Changes permission bits at `raw_path` (`chmod`/`fchmodat`/`fchmodat2`).
     /// An empty `raw_path` operates directly on `base_dir` without directory
     /// search (`AT_EMPTY_PATH` on `AT_FDCWD`).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Linux fchmodat2 container dispatch (base_dir, path, follow, mode, creds, now, storage payer)"
+    )]
     pub async fn chmod_at(
         &self,
         base_dir: &str,
@@ -2304,7 +2322,10 @@ impl<S: Storage> ContainerFilesystem<S> {
     /// Changes owner/group at `raw_path` (`chown`/`lchown`/`fchownat`). An
     /// empty `raw_path` operates directly on `base_dir` without directory
     /// search (`AT_EMPTY_PATH` on `AT_FDCWD`).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Linux fchownat container dispatch (base_dir, path, follow, uid, gid, creds, now, storage payer)"
+    )]
     pub async fn chown_at(
         &self,
         base_dir: &str,
@@ -2425,7 +2446,10 @@ impl<S: Storage> ContainerFilesystem<S> {
     }
 
     /// Sets extended attribute `name` at `raw_path`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the container xattr syscall surface (base_dir, path, follow, name, value, mode, creds, now, storage payer)"
+    )]
     pub async fn set_xattr_at(
         &self,
         base_dir: &str,
@@ -2446,7 +2470,10 @@ impl<S: Storage> ContainerFilesystem<S> {
     }
 
     /// Sets extended attribute `name` on an already-resolved container path.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the container fsetxattr surface (path, name, value, mode, creds, now, storage payer)"
+    )]
     pub async fn set_xattr_resolved(
         &self,
         container_path: &str,
@@ -2462,7 +2489,10 @@ impl<S: Storage> ContainerFilesystem<S> {
             .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared setxattr implementation threading resolved node, name, value, mode, creds, now, and storage payer"
+    )]
     async fn set_xattr_inner(
         &self,
         resolved: &ContainerResolved<'_, S>,

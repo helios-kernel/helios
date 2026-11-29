@@ -7736,26 +7736,36 @@ where
     ))
 }
 
+/// Launch parameters for a Linux process entering [`run_linux_process`].
+pub(super) struct LinuxProcessLaunch<CpuImpl, Net, StorageImpl, VsockImpl>
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
+{
+    pub(super) argv: ProgramArgv,
+    pub(super) env: Vec<(String, String)>,
+    pub(super) container: Arc<crate::LinuxContainer<StorageImpl>>,
+    pub(super) credentials: Option<syscall::Credentials>,
+    pub(super) cwd: Option<String>,
+    pub(super) inherited_sockets: crate::InheritedSockets,
+    pub(super) descriptors: DescriptorOrigin<Net, VsockImpl>,
+    pub(super) signal_state: WasixSignalState,
+    pub(super) spawner: crate::InstanceSpawner<CpuImpl>,
+    pub(super) launched_instance: crate::RegisteredInstance,
+    pub(super) output_mode: OutputMode,
+    pub(super) executable: LinuxExecutable,
+}
+
 /// Runs a Linux process inside `container` to its end: maps `executable`,
 /// builds its initial stack from `argv` and `env`, allocates its container-local
 /// PID (starting at 1), drives `main`, every thread spawned via `clone`/`clone3`,
 /// forked children, and `execve`/`execveat` replacements (Linux ELF or Wasm),
 /// and returns once the process has exited and released its resources.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_linux_process<CpuImpl, Net, StorageImpl, VsockImpl>(
     exec_runtime: LinuxExecRuntime<CpuImpl, Net, StorageImpl, VsockImpl>,
-    argv: ProgramArgv,
-    env: Vec<(String, String)>,
-    container: Arc<crate::LinuxContainer<StorageImpl>>,
-    credentials: Option<syscall::Credentials>,
-    cwd: Option<String>,
-    inherited_sockets: crate::InheritedSockets,
-    descriptors: DescriptorOrigin<Net, VsockImpl>,
-    signal_state: WasixSignalState,
-    spawner: crate::InstanceSpawner<CpuImpl>,
-    launched_instance: crate::RegisteredInstance,
-    output_mode: OutputMode,
-    executable: LinuxExecutable,
+    launch: LinuxProcessLaunch<CpuImpl, Net, StorageImpl, VsockImpl>,
     timeline: &phases::Timeline,
 ) -> Result<ChildExit, ProgramExecError>
 where
@@ -7764,6 +7774,20 @@ where
     StorageImpl: crate::Storage,
     VsockImpl: crate::ComponentVsockService,
 {
+    let LinuxProcessLaunch {
+        argv,
+        env,
+        container,
+        credentials,
+        cwd,
+        inherited_sockets,
+        descriptors,
+        signal_state,
+        spawner,
+        launched_instance,
+        output_mode,
+        executable,
+    } = launch;
     let exec_context = exec_runtime.exec_context.clone();
     let instance_id = launched_instance.id();
     timeline.set_instance(instance_id);

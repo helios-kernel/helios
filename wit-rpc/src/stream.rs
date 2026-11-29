@@ -148,7 +148,7 @@ impl<T: MaybeSend + 'static> StreamWriter<T> {
             Err(err) => {
                 guard.rollback_now().await;
                 Err(match err.wire_error() {
-                    Some(wire) => RpcError::Wire(wire.clone()),
+                    Some(wire) => RpcError::Wire(Box::new(wire.clone())),
                     None => RpcError::StreamClosed,
                 })
             }
@@ -720,7 +720,7 @@ impl<T: MaybeSend + 'static> FutureWriter<T> {
             Err(err) => {
                 guard.rollback_now().await;
                 return Err(match err.wire_error() {
-                    Some(wire) => RpcError::Wire(wire.clone()),
+                    Some(wire) => RpcError::Wire(Box::new(wire.clone())),
                     None => RpcError::Cancelled,
                 });
             }

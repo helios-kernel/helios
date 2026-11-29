@@ -11,13 +11,15 @@ extern crate alloc;
 use core::future::Future;
 
 use arm_gic::{IntId, Trigger};
+use helios_hal::cpu::Cpu;
 use helios_hal::io::IoError;
 use helios_kernel::{ExternalInterruptHandler, HardwareEntropySource, RootEntropyHandle};
 use helios_virtio::{DeviceType, VirtioBusTransport, VirtioRngDevice};
 use triomphe::Arc;
 
-use crate::iommu::{self, Aarch64DmaArenas, Aarch64VirtioTransport, Confinement};
-use crate::pci::{PciRoot, VirtioFunctions};
+use crate::PlatformDevices;
+use crate::iommu::{self, Aarch64VirtioTransport};
+use crate::pci::VirtioFunctions;
 use crate::platform::PlatformDescription;
 
 pub(crate) type Aarch64VirtioRngDevice = VirtioRngDevice<Aarch64VirtioTransport>;
@@ -74,27 +76,8 @@ pub(crate) fn has_entropy_device(
 /// `virtio-iommu-pci` is never touched before it has a domain, and before
 /// `seed_root_entropy` so an ACPI machine without `FEAT_RNG` still seeds its
 /// root DRBG (and MTE/PAC keys) from hardware entropy.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn bring_up(
-    platform: &PlatformDescription,
-    pci: Option<&PciRoot>,
-    pci_virtio: Option<&VirtioFunctions>,
-    arenas: &mut Aarch64DmaArenas,
-    confinement: Option<&mut Confinement>,
-    physical_memory_offset: usize,
-    handoff: &crate::LimineBootHandoff,
-    processors: usize,
-) -> Option<EntropyInterrupt> {
-    let entropy = discover_entropy_device(
-        platform,
-        pci,
-        pci_virtio,
-        arenas,
-        confinement,
-        physical_memory_offset,
-        handoff,
-        processors,
-    );
+pub(crate) fn bring_up(devices: &mut PlatformDevices<'_>) -> Option<EntropyInterrupt> {
+    let entropy = discover_entropy_device(devices);
     if entropy.is_none() {
         tracing::warn!("virtio entropy device was not discovered on the platform bus");
     }
@@ -114,17 +97,25 @@ pub(crate) fn install<WatchdogImpl, MeasuredBootImpl>(
     tracing::info!("virtio entropy online interrupt={:?}", entropy.interrupt);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn discover_entropy_device(
-    platform: &PlatformDescription,
-    pci: Option<&PciRoot>,
-    pci_virtio: Option<&VirtioFunctions>,
-    arenas: &mut Aarch64DmaArenas,
-    confinement: Option<&mut Confinement>,
-    physical_memory_offset: usize,
-    handoff: &crate::LimineBootHandoff,
-    processors: usize,
-) -> Option<EntropyInterrupt> {
+fn discover_entropy_device(devices: &mut PlatformDevices<'_>) -> Option<EntropyInterrupt> {
+    let PlatformDevices {
+        cpu,
+        platform,
+        pci,
+        pci_virtio,
+        arenas,
+        confinement,
+        physical_memory_offset,
+        handoff,
+    } = devices;
+    let platform = *platform;
+    let pci = *pci;
+    let pci_virtio = *pci_virtio;
+    let arenas = &mut **arenas;
+    let confinement = confinement.as_deref_mut();
+    let physical_memory_offset = *physical_memory_offset;
+    let handoff = *handoff;
+    let processors = cpu.processor_count();
     if let (Some(pci), Some(function)) =
         (pci, pci_virtio.and_then(|v| v.first(DeviceType::Entropy)))
     {

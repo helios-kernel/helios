@@ -56,15 +56,15 @@ pub fn eval_block_async<'a, E: HeliosEnv>(
     block: &'a Block,
     input: AsyncPipelineData,
     rt: &'a mut EvalRuntime<'_, E>,
-) -> Pin<Box<dyn Future<Output = Result<AsyncExecutionData, ShellError>> + Send + 'a>> {
+) -> Pin<Box<dyn Future<Output = Result<AsyncExecutionData, Box<ShellError>>> + Send + 'a>> {
     Box::pin(async move {
         let config = stack.config.as_deref().unwrap_or(&engine_state.config);
         let maximum_call_stack_depth = config.recursion_limit.max(0).cast_unsigned();
         if stack.recursion_count > maximum_call_stack_depth {
-            return Err(ShellError::RecursionLimitReached {
+            return Err(Box::new(ShellError::RecursionLimitReached {
                 recursion_limit: maximum_call_stack_depth,
                 span: block.span,
-            });
+            }));
         }
 
         let pushed_scope = if let Some(bindings) = &block.scope_bindings {
@@ -96,7 +96,7 @@ pub fn eval_ir_async<'a, E: HeliosEnv>(
     block_span: Option<Span>,
     input: AsyncPipelineData,
     rt: &'a mut EvalRuntime<'_, E>,
-) -> Pin<Box<dyn Future<Output = Result<AsyncExecutionData, ShellError>> + Send + 'a>> {
+) -> Pin<Box<dyn Future<Output = Result<AsyncExecutionData, Box<ShellError>>> + Send + 'a>> {
     Box::pin(async move {
         stack.ir_scope_regions = ir_block.scope_regions.clone();
         stack.ir_instruction_index = None;
@@ -151,7 +151,7 @@ pub async fn eval_closure_async<E: HeliosEnv>(
     input: AsyncPipelineData,
     rt: &mut EvalRuntime<'_, E>,
     call_span: Span,
-) -> Result<AsyncPipelineData, ShellError> {
+) -> Result<AsyncPipelineData, Box<ShellError>> {
     eval_closure_inner(
         engine_state,
         caller_stack,
@@ -174,7 +174,7 @@ pub async fn eval_closure_redirect_env_async<E: HeliosEnv>(
     input: AsyncPipelineData,
     rt: &mut EvalRuntime<'_, E>,
     call_span: Span,
-) -> Result<AsyncPipelineData, ShellError> {
+) -> Result<AsyncPipelineData, Box<ShellError>> {
     eval_closure_inner(
         engine_state,
         caller_stack,
@@ -195,7 +195,7 @@ async fn eval_closure_inner<E: HeliosEnv>(
     rt: &mut EvalRuntime<'_, E>,
     call_span: Span,
     force_redirect_env: bool,
-) -> Result<AsyncPipelineData, ShellError> {
+) -> Result<AsyncPipelineData, Box<ShellError>> {
     let block = engine_state.get_block(closure.block_id);
     let mut callee_stack = caller_stack
         .captures_to_stack(closure.captures.clone())
@@ -238,6 +238,10 @@ async fn eval_closure_inner<E: HeliosEnv>(
     result
 }
 
+/// Boxed future returning a fallible shell result.
+pub type BoxedShellFuture<'a, T> =
+    Pin<Box<dyn Future<Output = Result<T, Box<ShellError>>> + Send + 'a>>;
+
 /// Invoke a named Nushell declaration (such as `from json` or `to toml`) asynchronously.
 pub fn eval_call_by_name_async<'a, E: HeliosEnv>(
     engine_state: &'a EngineState,
@@ -246,7 +250,7 @@ pub fn eval_call_by_name_async<'a, E: HeliosEnv>(
     head: Span,
     input: AsyncPipelineData,
     rt: &'a mut EvalRuntime<'_, E>,
-) -> Pin<Box<dyn Future<Output = Result<Option<AsyncPipelineData>, ShellError>> + Send + 'a>> {
+) -> BoxedShellFuture<'a, Option<AsyncPipelineData>> {
     Box::pin(async move {
         let Some(decl_id) = engine_state.find_decl(name.as_bytes(), &[]) else {
             return Ok(None);
@@ -313,7 +317,7 @@ async fn eval_ir_block_inner<E: HeliosEnv>(
     block: &Block,
     input: AsyncPipelineData,
     rt: &mut EvalRuntime<'_, E>,
-) -> Result<AsyncExecutionData, ShellError> {
+) -> Result<AsyncExecutionData, Box<ShellError>> {
     let Some(ir_block) = &block.ir_block else {
         let error = if let Some(span) = block.span {
             ShellError::Generic(
@@ -333,7 +337,7 @@ async fn eval_ir_block_inner<E: HeliosEnv>(
                 .with_help("the IrBlock is probably missing due to a compilation error"),
             )
         };
-        return Err(error);
+        return Err(Box::new(error));
     };
 
     eval_ir_async(engine_state, stack, ir_block, block.span, input, rt).await
@@ -411,7 +415,7 @@ impl<'a, E: HeliosEnv> AsyncEvalContext<'a, E> {
         &mut self,
         reg_id: RegId,
         error_span: Span,
-    ) -> Result<AsyncPipelineData, ShellError> {
+    ) -> Result<AsyncPipelineData, Box<ShellError>> {
         match &self.registers[reg_id.get() as usize].body {
             AsyncPipelineData::Empty => Ok(AsyncPipelineData::Empty),
             AsyncPipelineData::Value(val, meta) => {
@@ -421,22 +425,26 @@ impl<'a, E: HeliosEnv> AsyncEvalContext<'a, E> {
             AsyncPipelineData::Sync(PipelineData::Value(val, meta)) => {
                 Ok(AsyncPipelineData::Value(val.clone(), meta.clone()))
             }
-            _ => Err(ShellError::IrEvalError {
+            _ => Err(Box::new(ShellError::IrEvalError {
                 msg: "Must collect to value before using instruction that clones from a register"
                     .into(),
                 span: Some(error_span),
-            }),
+            })),
         }
     }
 
-    fn clone_reg_value(&mut self, reg_id: RegId, fallback_span: Span) -> Result<Value, ShellError> {
+    fn clone_reg_value(
+        &mut self,
+        reg_id: RegId,
+        fallback_span: Span,
+    ) -> Result<Value, Box<ShellError>> {
         match self.clone_reg(reg_id, fallback_span)? {
             AsyncPipelineData::Empty => Ok(Value::nothing(fallback_span)),
             AsyncPipelineData::Value(val, _) => Ok(val),
-            _ => Err(ShellError::IrEvalError {
+            _ => Err(Box::new(ShellError::IrEvalError {
                 msg: "clone_reg returned non-value stream data".into(),
                 span: Some(fallback_span),
-            }),
+            })),
         }
     }
 
@@ -444,16 +452,18 @@ impl<'a, E: HeliosEnv> AsyncEvalContext<'a, E> {
         &mut self,
         reg_id: RegId,
         fallback_span: Span,
-    ) -> Result<Value, ShellError> {
+    ) -> Result<Value, Box<ShellError>> {
         let data = self.take_reg(reg_id);
         let span = data.span().unwrap_or(fallback_span);
         data.body.into_value_async(span).await
     }
 
-    fn get_str(&self, slice: DataSlice, error_span: Span) -> Result<&'a str, ShellError> {
-        std::str::from_utf8(&self.data[slice]).map_err(|_| ShellError::IrEvalError {
-            msg: format!("data slice does not refer to valid UTF-8: {slice:?}"),
-            span: Some(error_span),
+    fn get_str(&self, slice: DataSlice, error_span: Span) -> Result<&'a str, Box<ShellError>> {
+        std::str::from_utf8(&self.data[slice]).map_err(|_| {
+            Box::new(ShellError::IrEvalError {
+                msg: format!("data slice does not refer to valid UTF-8: {slice:?}"),
+                span: Some(error_span),
+            })
         })
     }
 }
@@ -467,7 +477,7 @@ enum Unwind {
 
 enum Unwound {
     Branch(usize),
-    Return(Box<Result<AsyncExecutionData, ShellError>>),
+    Return(Box<Result<AsyncExecutionData, Box<ShellError>>>),
 }
 
 #[derive(Debug)]
@@ -484,7 +494,7 @@ async fn eval_ir_loop<E: HeliosEnv>(
     ctx: &mut AsyncEvalContext<'_, E>,
     ir_block: &IrBlock,
     input: AsyncPipelineData,
-) -> Result<AsyncExecutionData, ShellError> {
+) -> Result<AsyncExecutionData, Box<ShellError>> {
     if !ctx.registers.is_empty() {
         ctx.registers[0] = AsyncExecutionData::from_body(input);
     }
@@ -524,7 +534,7 @@ async fn eval_ir_loop<E: HeliosEnv>(
                             Err(err) => Err(err),
                         }
                     }
-                    Err(err) => Err(err),
+                    Err(err) => Err(Box::new(err)),
                 }
             }
             _ => eval_instruction_async(ctx, instruction, span).await,
@@ -550,12 +560,12 @@ async fn eval_ir_loop<E: HeliosEnv>(
                 match ctx.stack.error_handlers.pop(ctx.error_handler_base) {
                     Some(TryHandler::RunningFinally) => {}
                     handler => {
-                        return Err(ShellError::IrEvalError {
+                        return Err(Box::new(ShellError::IrEvalError {
                             msg: format!(
                                 "end-finally expected a running finally handler, found {handler:?}"
                             ),
                             span: Some(*span),
-                        });
+                        }));
                     }
                 }
                 match ctx.finally_resumes.pop() {
@@ -565,18 +575,24 @@ async fn eval_ir_loop<E: HeliosEnv>(
                     }
                     Some(Some(unwind)) => unwind,
                     None => {
-                        return Err(ShellError::IrEvalError {
+                        return Err(Box::new(ShellError::IrEvalError {
                             msg: "end-finally without a matching begin-finally".into(),
                             span: Some(*span),
-                        });
+                        }));
                     }
                 }
             }
-            Err(err @ (ShellError::Continue { .. } | ShellError::Break { .. })) => {
+            Err(err)
+                if matches!(
+                    err.as_ref(),
+                    ShellError::Continue { .. }
+                        | ShellError::Break { .. }
+                        | ShellError::Exit { abort: true, .. }
+                ) =>
+            {
                 return Err(err);
             }
-            Err(err @ ShellError::Exit { abort: true, .. }) => return Err(err),
-            Err(err) => Unwind::Error(err.into_spanned(*span)),
+            Err(err) => Unwind::Error((*err).into_spanned(*span)),
         };
 
         match Box::pin(unwind_through_handlers_async(
@@ -592,13 +608,13 @@ async fn eval_ir_loop<E: HeliosEnv>(
         }
     }
 
-    Err(ShellError::IrEvalError {
+    Err(Box::new(ShellError::IrEvalError {
         msg: format!(
             "Program counter out of range (pc={pc}, len={len})",
             len = ir_block.instructions.len(),
         ),
         span: *ctx.block_span,
-    })
+    }))
 }
 
 async fn unwind_through_handlers_async<E: HeliosEnv>(
@@ -615,14 +631,14 @@ async fn unwind_through_handlers_async<E: HeliosEnv>(
         let Some(handler) = ctx.stack.error_handlers.pop(ctx.error_handler_base) else {
             return Unwound::Return(Box::new(match unwind {
                 Unwind::Error(err) if need_backtrace => {
-                    Err(ShellError::into_chained(err.item, err.span))
+                    Err(Box::new(ShellError::into_chained(err.item, err.span)))
                 }
-                Unwind::Error(err) => Err(err.item),
+                Unwind::Error(err) => Err(Box::new(err.item)),
                 Unwind::Return(data) => Ok(data),
-                Unwind::Jump { .. } => Err(ShellError::IrEvalError {
+                Unwind::Jump { .. } => Err(Box::new(ShellError::IrEvalError {
                     msg: "unwind-jump ran out of handlers before reaching its target".into(),
                     span: Some(span),
-                }),
+                })),
             }));
         };
 
@@ -646,7 +662,7 @@ async fn unwind_through_handlers_async<E: HeliosEnv>(
                         Ok(body) => {
                             Unwind::Return(AsyncExecutionData::from_body(body).with_early_return())
                         }
-                        Err(err) => Unwind::Error(err.into_spanned(span)),
+                        Err(err) => Unwind::Error((*err).into_spanned(span)),
                     };
                 }
                 let error = match &unwind {
@@ -701,7 +717,7 @@ fn eval_instruction_async<'a, E: HeliosEnv>(
     ctx: &'a mut AsyncEvalContext<'_, E>,
     instruction: &'a Instruction,
     span: &'a Span,
-) -> Pin<Box<dyn Future<Output = Result<InstructionResult, ShellError>> + Send + 'a>> {
+) -> Pin<Box<dyn Future<Output = Result<InstructionResult, Box<ShellError>>> + Send + 'a>> {
     Box::pin(eval_instruction_inner(ctx, instruction, span))
 }
 
@@ -709,16 +725,16 @@ async fn eval_instruction_inner<E: HeliosEnv>(
     ctx: &mut AsyncEvalContext<'_, E>,
     instruction: &Instruction,
     span: &Span,
-) -> Result<InstructionResult, ShellError> {
+) -> Result<InstructionResult, Box<ShellError>> {
     use InstructionResult::{Branch, Continue, EndFinally, Return, ReturnEarly, UnwindJump};
 
     instruction.check_interrupt(ctx.engine_state, span)?;
 
     match instruction {
-        Instruction::Unreachable => Err(ShellError::IrEvalError {
+        Instruction::Unreachable => Err(Box::new(ShellError::IrEvalError {
             msg: "Reached unreachable code".into(),
             span: Some(*span),
-        }),
+        })),
         Instruction::LoadLiteral { dst, lit } => load_literal_async(ctx, *dst, lit, *span).await,
         Instruction::LoadValue { dst, val } => {
             ctx.put_reg(
@@ -765,7 +781,7 @@ async fn eval_instruction_inner<E: HeliosEnv>(
                             span: span_val,
                         };
                         ctx.stack.set_last_error(&err);
-                        return Err(err);
+                        return Err(Box::new(err));
                     }
                     Ok(Continue)
                 }
@@ -794,7 +810,12 @@ async fn eval_instruction_inner<E: HeliosEnv>(
                 let value = ctx
                     .stack
                     .get_var_with_origin(*var_id, *span)
-                    .or_else(|err| ctx.engine_state.get_constant(*var_id).cloned().ok_or(err))?;
+                    .or_else(|err| {
+                        ctx.engine_state
+                            .get_constant(*var_id)
+                            .cloned()
+                            .ok_or_else(|| Box::new(err))
+                    })?;
                 AsyncPipelineData::value(value, None)
             } else {
                 let value = get_var(ctx, *var_id, *span)?;
@@ -828,11 +849,11 @@ async fn eval_instruction_inner<E: HeliosEnv>(
                 );
                 Ok(Continue)
             } else {
-                Err(ShellError::CantFindColumn {
+                Err(Box::new(ShellError::CantFindColumn {
                     col_name: key.into(),
                     span: Some(*span),
                     src_span: *span,
-                })
+                }))
             }
         }
         Instruction::LoadEnvOpt { dst, key } => {
@@ -865,10 +886,10 @@ async fn eval_instruction_inner<E: HeliosEnv>(
                 }
                 Ok(Continue)
             } else {
-                Err(ShellError::AutomaticEnvVarSetManually {
+                Err(Box::new(ShellError::AutomaticEnvVarSetManually {
                     envvar_name: key.into(),
                     span: *span,
-                })
+                }))
             }
         }
         Instruction::PushPositional { src } => {
@@ -954,11 +975,11 @@ async fn eval_instruction_inner<E: HeliosEnv>(
             AsyncPipelineData::ByteStream {
                 is_external: true, ..
             } => Ok(Continue),
-            _ => Err(ShellError::Generic(GenericError::new(
+            _ => Err(Box::new(ShellError::Generic(GenericError::new(
                 "Can't redirect stderr of internal command output",
                 "piping stderr only works on external commands",
                 *span,
-            ))),
+            )))),
         },
         Instruction::OpenFile {
             file_num,
@@ -1044,10 +1065,10 @@ async fn eval_instruction_inner<E: HeliosEnv>(
                 }
                 Ok(Continue)
             } else {
-                Err(ShellError::IrEvalError {
+                Err(Box::new(ShellError::IrEvalError {
                     msg: format!("Tried to close file #{file_num}, but it is not open"),
                     span: Some(*span),
-                })
+                }))
             }
         }
         Instruction::Call { .. } => {
@@ -1112,7 +1133,11 @@ async fn eval_instruction_inner<E: HeliosEnv>(
             let items = match items {
                 Value::List { vals, .. } => vals.into_owned(),
                 Value::Nothing { .. } => Vec::new(),
-                _ => return Err(ShellError::CannotSpreadAsList { span: items_span }),
+                _ => {
+                    return Err(Box::new(ShellError::CannotSpreadAsList {
+                        span: items_span,
+                    }));
+                }
             };
             let mut list = list_value.into_list()?;
             list.extend(items);
@@ -1135,14 +1160,14 @@ async fn eval_instruction_inner<E: HeliosEnv>(
             let key = key.coerce_into_string()?;
             if let Some(old_value) = record.insert(&key, val) {
                 let first_item = ctx.record_item_of_key(*src_dst, &record, &key);
-                return Err(ShellError::ColumnDefinedTwice {
+                return Err(Box::new(ShellError::ColumnDefinedTwice {
                     col_name: key,
                     second_use: *span,
                     first_use: first_item.map_or_else(|| old_value.span(), |item| item.span),
                     help: first_item
                         .filter(|item| item.is_spread)
                         .map(|_| ShellError::RECORD_SPREAD_DUPLICATE_HELP.into()),
-                });
+                }));
             }
             ctx.push_record_item(*src_dst, record.len(), *span, false);
             ctx.put_reg(
@@ -1163,19 +1188,23 @@ async fn eval_instruction_inner<E: HeliosEnv>(
             let items = match items {
                 Value::Record { val, .. } => val.into_owned(),
                 Value::Nothing { .. } => Record::new(),
-                _ => return Err(ShellError::CannotSpreadAsRecord { span: items_span }),
+                _ => {
+                    return Err(Box::new(ShellError::CannotSpreadAsRecord {
+                        span: items_span,
+                    }));
+                }
             };
             for (key, val) in items {
                 if let Some(first_value) = record.insert(&key, val) {
                     let first_use = ctx
                         .record_item_of_key(*src_dst, &record, &key)
                         .map_or_else(|| first_value.span(), |item| item.span);
-                    return Err(ShellError::ColumnDefinedTwice {
+                    return Err(Box::new(ShellError::ColumnDefinedTwice {
                         col_name: key,
                         second_use: *span,
                         first_use,
                         help: Some(ShellError::RECORD_SPREAD_DUPLICATE_HELP.into()),
-                    });
+                    }));
                 }
             }
             ctx.push_record_item(*src_dst, record.len(), *span, true);
@@ -1235,11 +1264,11 @@ async fn eval_instruction_inner<E: HeliosEnv>(
                     );
                     Ok(Continue)
                 }
-                Value::Error { error, .. } => Err(*error),
-                other => Err(ShellError::TypeMismatch {
+                Value::Error { error, .. } => Err(error),
+                other => Err(Box::new(ShellError::TypeMismatch {
                     err_message: "expected cell path".into(),
                     span: other.span(),
-                }),
+                })),
             }
         }
         Instruction::CloneCellPath { dst, src, path } => {
@@ -1258,11 +1287,11 @@ async fn eval_instruction_inner<E: HeliosEnv>(
                     );
                     Ok(Continue)
                 }
-                Value::Error { error, .. } => Err(*error),
-                other => Err(ShellError::TypeMismatch {
+                Value::Error { error, .. } => Err(error),
+                other => Err(Box::new(ShellError::TypeMismatch {
                     err_message: "expected cell path".into(),
                     span: other.span(),
-                }),
+                })),
             }
         }
         Instruction::UpsertCellPath {
@@ -1284,11 +1313,11 @@ async fn eval_instruction_inner<E: HeliosEnv>(
                     );
                     Ok(Continue)
                 }
-                Value::Error { error, .. } => Err(*error),
-                other => Err(ShellError::TypeMismatch {
+                Value::Error { error, .. } => Err(error),
+                other => Err(Box::new(ShellError::TypeMismatch {
                     err_message: "expected cell path".into(),
                     span: other.span(),
-                }),
+                })),
             }
         }
         Instruction::UpdateVarCellPath {
@@ -1318,11 +1347,11 @@ async fn eval_instruction_inner<E: HeliosEnv>(
                         .upsert_var_cell_path(*var_id, &path.members, new_val, *span)?;
                     Ok(Continue)
                 }
-                Value::Error { error, .. } => Err(*error),
-                other => Err(ShellError::TypeMismatch {
+                Value::Error { error, .. } => Err(error),
+                other => Err(Box::new(ShellError::TypeMismatch {
                     err_message: "expected cell path".into(),
                     span: other.span(),
-                }),
+                })),
             }
         }
         Instruction::Jump { index } => Ok(Branch(*index)),
@@ -1330,12 +1359,12 @@ async fn eval_instruction_inner<E: HeliosEnv>(
             let val = ctx.collect_reg(*cond, *span).await?;
             let flag = match val {
                 Value::Bool { val, .. } => val,
-                Value::Error { error, .. } => return Err(*error),
+                Value::Error { error, .. } => return Err(error),
                 other => {
-                    return Err(ShellError::TypeMismatch {
+                    return Err(Box::new(ShellError::TypeMismatch {
                         err_message: "expected bool".into(),
                         span: other.span(),
-                    });
+                    }));
                 }
             };
             if flag {
@@ -1376,7 +1405,7 @@ async fn eval_instruction_inner<E: HeliosEnv>(
             ) {
                 Ok(Continue)
             } else {
-                Err(ShellError::MatchGuardNotBool { span: *span })
+                Err(Box::new(ShellError::MatchGuardNotBool { span: *span }))
             }
         }
         Instruction::Iterate {
@@ -1418,10 +1447,10 @@ async fn eval_instruction_inner<E: HeliosEnv>(
         Instruction::PopErrorHandler => {
             match ctx.stack.error_handlers.pop(ctx.error_handler_base) {
                 Some(TryHandler::Catch(_)) => Ok(Continue),
-                handler => Err(ShellError::IrEvalError {
+                handler => Err(Box::new(ShellError::IrEvalError {
                     msg: format!("pop-error-handler expected a catch handler, found {handler:?}"),
                     span: Some(*span),
-                }),
+                })),
             }
         }
         Instruction::BeginFinally => match ctx.stack.error_handlers.pop(ctx.error_handler_base) {
@@ -1430,10 +1459,10 @@ async fn eval_instruction_inner<E: HeliosEnv>(
                 ctx.finally_resumes.push(None);
                 Ok(Continue)
             }
-            handler => Err(ShellError::IrEvalError {
+            handler => Err(Box::new(ShellError::IrEvalError {
                 msg: format!("begin-finally expected a finally handler, found {handler:?}"),
                 span: Some(*span),
-            }),
+            })),
         },
         Instruction::EndFinally => Ok(EndFinally),
         Instruction::ReturnEarly { src } => Ok(ReturnEarly(*src)),
@@ -1446,7 +1475,7 @@ async fn load_literal_async<E: HeliosEnv>(
     dst: RegId,
     lit: &Literal,
     span: Span,
-) -> Result<InstructionResult, ShellError> {
+) -> Result<InstructionResult, Box<ShellError>> {
     if matches!(lit, Literal::Record { .. }) {
         ctx.record_items[dst.get() as usize].clear();
     }
@@ -1466,7 +1495,7 @@ async fn literal_value_async<E: HeliosEnv>(
     ctx: &mut AsyncEvalContext<'_, E>,
     lit: &Literal,
     span: Span,
-) -> Result<Value, ShellError> {
+) -> Result<Value, Box<ShellError>> {
     Ok(match lit {
         Literal::Bool(b) => Value::bool(*b, span),
         Literal::Int(i) => Value::int(*i, span),
@@ -1482,7 +1511,7 @@ async fn literal_value_async<E: HeliosEnv>(
                 .map(|(var_id, cap_span)| {
                     get_var(ctx, *var_id, *cap_span).map(|val| (*var_id, val))
                 })
-                .collect::<Result<Vec<_>, ShellError>>()?;
+                .collect::<Result<Vec<_>, Box<ShellError>>>()?;
             Value::closure(
                 Closure {
                     block_id: *block_id,
@@ -1547,15 +1576,15 @@ async fn binary_op_async<E: HeliosEnv>(
     op: &Operator,
     rhs: RegId,
     span: Span,
-) -> Result<InstructionResult, ShellError> {
+) -> Result<InstructionResult, Box<ShellError>> {
     let lhs_val = ctx.collect_reg(lhs_dst, span).await?;
     let rhs_val = ctx.collect_reg(rhs, span).await?;
 
     if let Value::Error { error, .. } = lhs_val {
-        return Err(*error);
+        return Err(error);
     }
     if let Value::Error { error, .. } = rhs_val {
-        return Err(*error);
+        return Err(error);
     }
 
     let op_span = span;
@@ -1607,10 +1636,10 @@ async fn binary_op_async<E: HeliosEnv>(
             Bits::ShiftRight => lhs_val.bit_shr(op_span, &rhs_val, span)?,
         },
         Operator::Assignment(_) => {
-            return Err(ShellError::IrEvalError {
+            return Err(Box::new(ShellError::IrEvalError {
                 msg: "can't eval assignment with the `binary-op` instruction".into(),
                 span: Some(span),
-            });
+            }));
         }
     };
 
@@ -1626,7 +1655,7 @@ fn eval_call_async<'a, E: HeliosEnv>(
     decl_id: DeclId,
     head: Span,
     input: AsyncPipelineData,
-) -> Pin<Box<dyn Future<Output = Result<AsyncPipelineData, ShellError>> + Send + 'a>> {
+) -> Pin<Box<dyn Future<Output = Result<AsyncPipelineData, Box<ShellError>>> + Send + 'a>> {
     Box::pin(eval_call_inner(ctx, decl_id, head, input))
 }
 
@@ -1635,7 +1664,7 @@ async fn eval_call_inner<E: HeliosEnv>(
     decl_id: DeclId,
     head: Span,
     input: AsyncPipelineData,
-) -> Result<AsyncPipelineData, ShellError> {
+) -> Result<AsyncPipelineData, Box<ShellError>> {
     let args_base = ctx.args_base;
     let args_len = ctx.stack.arguments.get_len(args_base);
     let stderr_pipe_separate = matches!(
@@ -1685,7 +1714,7 @@ async fn eval_call_inner<E: HeliosEnv>(
 
     let result = match result {
         Err(err) if stderr_pipe_separate => {
-            Ok(AsyncPipelineData::value(Value::error(err, head), None))
+            Ok(AsyncPipelineData::value(Value::error(*err, head), None))
         }
         other => other,
     }?;
@@ -1754,7 +1783,7 @@ async fn apply_file_redirections_async<E: HeliosEnv>(
     err_file_num: Option<u32>,
     err_is_pipe: bool,
     head: Span,
-) -> Result<AsyncPipelineData, ShellError> {
+) -> Result<AsyncPipelineData, Box<ShellError>> {
     // Handle file redirections (`o>`, `o>>`, `e>`, `e>>`, `o+e>`, `o+e>>`) through HeliosEnv.
     match (out_file_num, err_file_num) {
         (Some(out_num), Some(err_num)) if out_num == err_num => {
@@ -1968,7 +1997,7 @@ async fn write_redirect_slot<E: HeliosEnv>(
     file_num: u32,
     bytes: &[u8],
     span: Span,
-) -> Result<(), ShellError> {
+) -> Result<(), Box<ShellError>> {
     let (path, append) = {
         let slot = ctx
             .files
@@ -2002,7 +2031,7 @@ fn eval_call_frame_async<'a, E: HeliosEnv>(
     head: Span,
     (args_base, args_len): (usize, usize),
     input: AsyncPipelineData,
-) -> Pin<Box<dyn Future<Output = Result<AsyncPipelineData, ShellError>> + Send + 'a>> {
+) -> Pin<Box<dyn Future<Output = Result<AsyncPipelineData, Box<ShellError>>> + Send + 'a>> {
     Box::pin(async move {
         let decl = engine_state.get_decl(decl_id);
         if let Some(block_id) = decl.block_id() {
@@ -2109,7 +2138,7 @@ async fn eval_iterate_async<E: HeliosEnv>(
     stream: RegId,
     end_index: usize,
     span: Span,
-) -> Result<InstructionResult, ShellError> {
+) -> Result<InstructionResult, Box<ShellError>> {
     let mut data = ctx.take_reg(stream);
     if let AsyncPipelineData::ListStream {
         stream: rx,
@@ -2119,7 +2148,7 @@ async fn eval_iterate_async<E: HeliosEnv>(
     {
         if let Ok(val) = rx.recv().await {
             if let Value::Error { error, .. } = val {
-                return Err(*error);
+                return Err(error);
             }
             ctx.put_reg(
                 dst,
@@ -2135,7 +2164,7 @@ async fn eval_iterate_async<E: HeliosEnv>(
         let (rx, stream_span, metadata) = data.body.into_list_stream_receiver(span).await?;
         if let Ok(val) = rx.recv().await {
             if let Value::Error { error, .. } = val {
-                return Err(*error);
+                return Err(error);
             }
             ctx.put_reg(
                 dst,
@@ -2160,7 +2189,7 @@ async fn eval_iterate_async<E: HeliosEnv>(
 async fn collect_async(
     pipe: AsyncExecutionData,
     fallback_span: Span,
-) -> Result<AsyncPipelineData, ShellError> {
+) -> Result<AsyncPipelineData, Box<ShellError>> {
     let mut data = pipe.body;
     let span = data.span().unwrap_or(fallback_span);
     let metadata = data.take_metadata().and_then(|m| m.for_collect());
@@ -2192,7 +2221,7 @@ fn eval_redirection<E: HeliosEnv>(
     mode: &RedirectMode,
     span: Span,
     which: RedirectionStream,
-) -> Result<(Option<Redirection>, Option<u32>), ShellError> {
+) -> Result<(Option<Redirection>, Option<u32>), Box<ShellError>> {
     match mode {
         RedirectMode::Pipe => Ok((Some(Redirection::Pipe(OutDest::Pipe)), None)),
         RedirectMode::PipeRaw => Ok((Some(Redirection::Pipe(OutDest::PipeRaw)), None)),
@@ -2208,10 +2237,10 @@ fn eval_redirection<E: HeliosEnv>(
                 .and_then(Option::as_ref)
                 .is_none()
             {
-                return Err(ShellError::IrEvalError {
+                return Err(Box::new(ShellError::IrEvalError {
                     msg: format!("Tried to redirect to file #{file_num}, but it is not open"),
                     span: Some(span),
-                });
+                }));
             }
             Ok((Some(Redirection::Pipe(OutDest::Pipe)), Some(*file_num)))
         }
@@ -2290,7 +2319,7 @@ fn find_named_var_id(
     name: &[u8],
     short: &[u8],
     span: Span,
-) -> Result<VarId, ShellError> {
+) -> Result<VarId, Box<ShellError>> {
     sig.named
         .iter()
         .find(|n| match (n.long_name(), n.short) {
@@ -2298,33 +2327,39 @@ fn find_named_var_id(
             (None, Some(s)) => s.encode_utf8(&mut [0; 4]).as_bytes() == short,
             (None, None) => false,
         })
-        .ok_or_else(|| ShellError::IrEvalError {
-            msg: format!(
-                "block does not have an argument named `{}`",
-                String::from_utf8_lossy(name)
-            ),
-            span: Some(span),
+        .ok_or_else(|| {
+            Box::new(ShellError::IrEvalError {
+                msg: format!(
+                    "block does not have an argument named `{}`",
+                    String::from_utf8_lossy(name)
+                ),
+                span: Some(span),
+            })
         })
         .and_then(|flag| expect_named_var_id(flag, span))
 }
 
-fn expect_named_var_id(arg: &Flag, span: Span) -> Result<VarId, ShellError> {
-    arg.var_id.ok_or_else(|| ShellError::IrEvalError {
-        msg: format!(
-            "block signature is missing var id for named arg `{}`",
-            arg.long
-        ),
-        span: Some(span),
+fn expect_named_var_id(arg: &Flag, span: Span) -> Result<VarId, Box<ShellError>> {
+    arg.var_id.ok_or_else(|| {
+        Box::new(ShellError::IrEvalError {
+            msg: format!(
+                "block signature is missing var id for named arg `{}`",
+                arg.long
+            ),
+            span: Some(span),
+        })
     })
 }
 
-fn expect_positional_var_id(arg: &PositionalArg, span: Span) -> Result<VarId, ShellError> {
-    arg.var_id.ok_or_else(|| ShellError::IrEvalError {
-        msg: format!(
-            "block signature is missing var id for positional arg `{}`",
-            arg.name
-        ),
-        span: Some(span),
+fn expect_positional_var_id(arg: &PositionalArg, span: Span) -> Result<VarId, Box<ShellError>> {
+    arg.var_id.ok_or_else(|| {
+        Box::new(ShellError::IrEvalError {
+            msg: format!(
+                "block signature is missing var id for positional arg `{}`",
+                arg.name
+            ),
+            span: Some(span),
+        })
     })
 }
 
@@ -2333,7 +2368,7 @@ fn normalize_call_arguments(
     stack: &mut Stack,
     args_base: usize,
     args_len: usize,
-) -> Result<usize, ShellError> {
+) -> Result<usize, Box<ShellError>> {
     let raw: Vec<Argument> = stack.arguments.drain_args(args_base, args_len).collect();
     let expanded = normalize_engine_arguments(signature, raw)?;
     let new_len = expanded.len();
@@ -2351,7 +2386,7 @@ fn gather_arguments(
     args_base: usize,
     args_len: usize,
     call_head: Span,
-) -> Result<(), ShellError> {
+) -> Result<(), Box<ShellError>> {
     let mut positional_iter = block
         .signature
         .required_positional
@@ -2403,7 +2438,7 @@ fn gather_arguments(
             } => match vals {
                 Value::List { vals, .. } => {
                     if remaining_required > 0 && !always_spread {
-                        return Err(list_spread_before_required_error(spread_span));
+                        return Err(Box::new(list_spread_before_required_error(spread_span)));
                     }
                     rest.extend(vals);
                     rest_span = Some(rest_span.map_or(spread_span, |s| s.append(spread_span)));
@@ -2411,19 +2446,23 @@ fn gather_arguments(
                 }
                 Value::Nothing { .. } => {
                     if remaining_required > 0 && !always_spread {
-                        return Err(list_spread_before_required_error(spread_span));
+                        return Err(Box::new(list_spread_before_required_error(spread_span)));
                     }
                     rest_span = Some(rest_span.map_or(spread_span, |s| s.append(spread_span)));
                     always_spread = true;
                 }
                 Value::Record { .. } => {
-                    return Err(ShellError::IrEvalError {
+                    return Err(Box::new(ShellError::IrEvalError {
                         msg: "internal error: unexpanded record spread in gather_arguments".into(),
                         span: Some(spread_span),
-                    });
+                    }));
                 }
-                Value::Error { error, .. } => return Err(*error),
-                _ => return Err(ShellError::CannotSpreadAsList { span: vals.span() }),
+                Value::Error { error, .. } => return Err(error),
+                _ => {
+                    return Err(Box::new(ShellError::CannotSpreadAsList {
+                        span: vals.span(),
+                    }));
+                }
             },
             Argument::Flag {
                 data,
@@ -2484,16 +2523,16 @@ fn gather_arguments(
     Ok(())
 }
 
-fn check_type(val: &Value, ty: &Type) -> Result<(), ShellError> {
+fn check_type(val: &Value, ty: &Type) -> Result<(), Box<ShellError>> {
     match val {
-        Value::Error { error, .. } => Err(*error.clone()),
+        Value::Error { error, .. } => Err(error.clone()),
         _ if val.is_assignable_to(ty) => Ok(()),
-        _ => Err(ShellError::CantConvert {
+        _ => Err(Box::new(ShellError::CantConvert {
             to_type: ty.to_string(),
             from_type: val.get_type().to_string(),
             span: val.span(),
             help: None,
-        }),
+        })),
     }
 }
 
@@ -2501,9 +2540,9 @@ fn check_assignment_type(
     val: Value,
     target_ty: &Type,
     assignment_span: Span,
-) -> Result<Value, ShellError> {
+) -> Result<Value, Box<ShellError>> {
     match val {
-        Value::Error { error, .. } => Err(*error),
+        Value::Error { error, .. } => Err(error),
         _ if val.is_assignable_to(target_ty) => Ok(val),
         _ => {
             let expected = target_ty.to_string();
@@ -2516,7 +2555,7 @@ fn check_assignment_type(
                 format!("expected {expected}, got {actual}"),
                 assignment_span,
             );
-            Err(ShellError::LabeledError(err.into()))
+            Err(Box::new(ShellError::LabeledError(err.into())))
         }
     }
 }
@@ -2525,7 +2564,7 @@ fn check_async_input_types(
     input: &AsyncPipelineData,
     signature: &Signature,
     head: Span,
-) -> Result<(), ShellError> {
+) -> Result<(), Box<ShellError>> {
     let io_types = &signature.input_output_types;
     if io_types.is_empty() || io_types.iter().all(|(in_ty, _)| in_ty == &Type::Nothing) {
         return Ok(());
@@ -2534,7 +2573,7 @@ fn check_async_input_types(
     if let AsyncPipelineData::Value(Value::Error { error, .. }, ..)
     | AsyncPipelineData::Sync(PipelineData::Value(Value::Error { error, .. }, ..)) = input
     {
-        return Err(*error.clone());
+        return Err(error.clone());
     }
 
     let input_type = input.get_type();
@@ -2562,16 +2601,18 @@ fn check_async_input_types(
     let input_types: Vec<Type> = io_types.iter().map(|(in_ty, _)| in_ty.clone()).collect();
     let expected_string = combined_type_string(&input_types, "and");
     match (input, expected_string) {
-        (AsyncPipelineData::Empty, _) => Err(ShellError::PipelineEmpty { dst_span: head }),
-        (_, Some(expected_string)) => Err(ShellError::OnlySupportsThisInputType {
+        (AsyncPipelineData::Empty, _) => {
+            Err(Box::new(ShellError::PipelineEmpty { dst_span: head }))
+        }
+        (_, Some(expected_string)) => Err(Box::new(ShellError::OnlySupportsThisInputType {
             exp_input_type: expected_string,
             wrong_type: input.get_type().to_string(),
             dst_span: head,
             src_span: input.span().unwrap_or(head),
-        }),
-        (_, None) => Err(ShellError::NushellFailed {
+        })),
+        (_, None) => Err(Box::new(ShellError::NushellFailed {
             msg: "Command input type strings is empty, despite being non-zero earlier".to_owned(),
-        }),
+        })),
     }
 }
 
@@ -2579,7 +2620,7 @@ fn get_var<E: HeliosEnv>(
     ctx: &mut AsyncEvalContext<'_, E>,
     var_id: VarId,
     span: Span,
-) -> Result<Value, ShellError> {
+) -> Result<Value, Box<ShellError>> {
     match var_id {
         ENV_VARIABLE_ID => {
             let env_vars = ctx.stack.get_env_vars(ctx.engine_state);
@@ -2592,14 +2633,14 @@ fn get_var<E: HeliosEnv>(
         }
         id if id == nu_protocol::LAST_VARIABLE_ID => {
             ctx.stack.defer_last_result_truncation_warning();
-            ctx.stack.get_var(var_id, span)
+            ctx.stack.get_var(var_id, span).map_err(Box::new)
         }
         _ => ctx.stack.get_var(var_id, span).or_else(|err| {
             ctx.engine_state
                 .get_constant(var_id)
                 .cloned()
                 .map(|v| v.with_span(span))
-                .ok_or(err)
+                .ok_or_else(|| Box::new(err))
         }),
     }
 }

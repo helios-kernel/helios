@@ -144,30 +144,30 @@ impl SharedStateFixture {
         .expect("shared memory allocates");
         let threads = WasixProcessThreads::new();
         let signal_state = WasixSignalState::new();
-        let store_data = Preview1ProgramStore::new(
-            self.cpu,
-            self.timer.clone(),
-            self.spawner.clone(),
-            self.runtime_state.clone(),
-            self.interrupts.clone(),
+        let store_data = Preview1ProgramStore::new(Preview1ProgramStoreInit {
+            cpu: self.cpu,
+            timer: self.timer.clone(),
+            spawner: self.spawner.clone(),
+            runtime_state: self.runtime_state.clone(),
+            interrupts: self.interrupts.clone(),
             instance,
-            None,
-            alloc::vec![name.to_owned()],
-            Vec::new(),
+            parent_instance_id: None,
+            arguments: alloc::vec![name.to_owned()],
+            environment: Vec::new(),
             authority,
-            OutputMode::Serial,
-            read_nothing,
-            crate::DebugSerialWriter::of::<test_store::DiscardPort>(),
-            Some(memory.clone()),
+            output_mode: OutputMode::Serial,
+            read_serial: read_nothing,
+            write_serial: crate::DebugSerialWriter::of::<test_store::DiscardPort>(),
+            imported_memory: Some(memory.clone()),
             filesystem,
             descriptors,
             signal_state,
-            threads.main_mailbox(),
-            Vec::new(),
-            None,
-            true,
+            thread_signals: threads.main_mailbox(),
+            signal_dispositions: Vec::new(),
+            current_core_module: None,
+            wasix_abi: true,
             threads,
-        );
+        });
         let store = wasmtime::Store::new(&self.engine, store_data);
         (store, memory)
     }
@@ -346,14 +346,16 @@ fn duplicated_fd1_and_dup_share_open_file_description_and_write_in_order() {
             assert_eq!(
                 wasix_path_open(
                     &mut caller,
-                    Preview1ProgramStore::<TestCpu, TestNetworkService, UnsupportedStorage>::WASIX_AT_FDCWD,
-                    0,
-                    64,
-                    path.len() as u32,
-                    TEST_OFLAG_CREAT | TEST_OFLAG_TRUNC,
-                    rights,
-                    0,
-                    128,
+                    PathOpenArgs {
+                        fd: Preview1ProgramStore::<TestCpu, TestNetworkService, UnsupportedStorage>::WASIX_AT_FDCWD,
+                        dirflags: 0,
+                        path: 64,
+                        path_len: path.len() as u32,
+                        oflags: TEST_OFLAG_CREAT | TEST_OFLAG_TRUNC,
+                        rights,
+                        fdflags: 0,
+                        opened_fd: 128,
+                    },
                 )
                 .await,
                 Ok(p1::errno::SUCCESS)
@@ -534,40 +536,52 @@ fn descriptors_and_cwd_are_shared_across_threads_and_inherited_on_exec() {
             write_guest_bytes(&mem_main, 64, path);
             let rights = P1_RIGHT_FD_READ | P1_RIGHT_FD_WRITE | P1_RIGHT_FD_SEEK | P1_RIGHT_FD_TELL;
             assert_eq!(
-                wasix_path_open(
-                    &mut caller,
-                    Preview1ProgramStore::<TestCpu, TestNetworkService, UnsupportedStorage>::WASIX_AT_FDCWD,
-                    0,
-                    64,
-                    path.len() as u32,
-                    TEST_OFLAG_CREAT | TEST_OFLAG_TRUNC,
-                    rights,
-                    0,
-                    128,
-                )
-                .await,
-                Ok(p1::errno::SUCCESS)
-            );
+                    wasix_path_open(
+                        &mut caller,
+                        PathOpenArgs {
+                            fd: Preview1ProgramStore::<
+                                TestCpu,
+                                TestNetworkService,
+                                UnsupportedStorage,
+                            >::WASIX_AT_FDCWD,
+                            dirflags: 0,
+                            path: 64,
+                            path_len: path.len() as u32,
+                            oflags: TEST_OFLAG_CREAT | TEST_OFLAG_TRUNC,
+                            rights,
+                            fdflags: 0,
+                            opened_fd: 128,
+                        },
+                    )
+                    .await,
+                    Ok(p1::errno::SUCCESS)
+                );
             let shared_fd = read_guest_u32(&mem_main, 128) as i32;
 
             let cloexec_path = b"secret.txt";
             write_guest_bytes(&mem_main, 96, cloexec_path);
             assert_eq!(
-                wasix_path_open2(
-                    &mut caller,
-                    Preview1ProgramStore::<TestCpu, TestNetworkService, UnsupportedStorage>::WASIX_AT_FDCWD,
-                    0,
-                    96,
-                    cloexec_path.len() as u32,
-                    TEST_OFLAG_CREAT | TEST_OFLAG_TRUNC,
-                    rights,
-                    0,
-                    WASIX_FDFLAGSEXT_CLOEXEC,
-                    132,
-                )
-                .await,
-                Ok(p1::errno::SUCCESS)
-            );
+                    wasix_path_open2(
+                        &mut caller,
+                        PathOpenArgs {
+                            fd: Preview1ProgramStore::<
+                                TestCpu,
+                                TestNetworkService,
+                                UnsupportedStorage,
+                            >::WASIX_AT_FDCWD,
+                            dirflags: 0,
+                            path: 96,
+                            path_len: cloexec_path.len() as u32,
+                            oflags: TEST_OFLAG_CREAT | TEST_OFLAG_TRUNC,
+                            rights,
+                            fdflags: 0,
+                            opened_fd: 132,
+                        },
+                        WASIX_FDFLAGSEXT_CLOEXEC,
+                    )
+                    .await,
+                    Ok(p1::errno::SUCCESS)
+                );
             let cloexec_fd = read_guest_u32(&mem_main, 132) as i32;
 
             let payload = b"from-main:";
@@ -612,33 +626,45 @@ fn descriptors_and_cwd_are_shared_across_threads_and_inherited_on_exec() {
                 Ok(p1::errno::SUCCESS)
             );
             let nread = read_guest_u32(&mem_worker, 348) as usize;
-            assert_eq!(read_guest_bytes(&mem_worker, 360, nread), b"from-main:from-worker");
+            assert_eq!(
+                read_guest_bytes(&mem_worker, 360, nread),
+                b"from-main:from-worker"
+            );
 
             // `getcwd` on the worker reflects main's `chdir`.
             write_guest_u32(&mem_worker, 440, 64);
             assert_eq!(wasix_getcwd(&mut caller, 448, 440), p1::errno::SUCCESS);
             let cwd_len = read_guest_u32(&mem_worker, 440) as usize;
-            assert_eq!(read_guest_bytes(&mem_worker, 448, cwd_len), b"/workspace/sub");
+            assert_eq!(
+                read_guest_bytes(&mem_worker, 448, cwd_len),
+                b"/workspace/sub"
+            );
 
             // Relative open on the worker resolves inside `/workspace/sub`.
             let rel = b"in_sub.txt";
             write_guest_bytes(&mem_worker, 520, rel);
             let rights = P1_RIGHT_FD_READ | P1_RIGHT_FD_WRITE;
             assert_eq!(
-                wasix_path_open(
-                    &mut caller,
-                    Preview1ProgramStore::<TestCpu, TestNetworkService, UnsupportedStorage>::WASIX_AT_FDCWD,
-                    0,
-                    520,
-                    rel.len() as u32,
-                    TEST_OFLAG_CREAT | TEST_OFLAG_TRUNC,
-                    rights,
-                    0,
-                    540,
-                )
-                .await,
-                Ok(p1::errno::SUCCESS)
-            );
+                    wasix_path_open(
+                        &mut caller,
+                        PathOpenArgs {
+                            fd: Preview1ProgramStore::<
+                                TestCpu,
+                                TestNetworkService,
+                                UnsupportedStorage,
+                            >::WASIX_AT_FDCWD,
+                            dirflags: 0,
+                            path: 520,
+                            path_len: rel.len() as u32,
+                            oflags: TEST_OFLAG_CREAT | TEST_OFLAG_TRUNC,
+                            rights,
+                            fdflags: 0,
+                            opened_fd: 540,
+                        },
+                    )
+                    .await,
+                    Ok(p1::errno::SUCCESS)
+                );
             let worker_fd = read_guest_u32(&mem_worker, 540) as i32;
 
             // An exec from the worker inherits the process's current descriptor
