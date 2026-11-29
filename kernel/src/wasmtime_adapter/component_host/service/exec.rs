@@ -460,6 +460,22 @@ where
     // run ends — on any exit — but only when the caller marked the
     // handle `for_task`.
     let task_trace = timeline.task_guard(exec_context.cpu.clone());
+    if let Some(reason) = launched_instance.pending_kill() {
+        let outcome = match reason {
+            crate::KillReason::Operator | crate::KillReason::RequesterGone => Ok(ChildExit {
+                instance_id: launched_instance.id(),
+                termination: helios_unix::ChildTermination::Killed,
+                filesystem: None,
+            }),
+            crate::KillReason::OutOfMemory
+            | crate::KillReason::SupervisorRestart
+            | crate::KillReason::StoreFailed => Err(map_program_runtime_error(
+                wasmtime::Error::from(crate::InstanceKilled { reason }),
+            )),
+        };
+        task_trace.finish(&outcome);
+        return outcome;
+    }
     // Box and outline each execution branch so fat LTO neither embeds the
     // branch state machines in `run_program_executable`'s future nor merges
     // their construction temporaries and poll frames onto one stack.
@@ -2359,6 +2375,7 @@ where
         detail: ProgramExecErrorDetail::ChildExitAlreadyConsumed,
     })?;
     store.data_mut().insert_child(pid, child_signal_state, exit);
+    child.detach();
     Ok(pid)
 }
 
