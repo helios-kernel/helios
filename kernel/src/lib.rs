@@ -106,8 +106,8 @@ pub use component::{
     SocketRetirementQueue, SocketRetirementSender, StoreFilesystem, StoreSocketRetirement,
     TcpStreamResource, UdpSocketResource, directory_prefix, map_resource_table_error, parent_path,
     path_is_within_directory, provider_channel, resolve_absolute_path, resolve_child_path,
-    resolve_guest_path, retire_queued_handles, store_kernel_heap_bytes, strip_directory_prefix,
-    wait_until_runtime_deadline,
+    resolve_guest_path, retire_queued_handles, retire_queued_handles_with_vsock,
+    store_kernel_heap_bytes, strip_directory_prefix, wait_until_runtime_deadline,
 };
 pub(crate) use component::{CacheLookup, ComponentCache};
 pub use device::{
@@ -338,7 +338,7 @@ pub use vfs::{
     ProcProcessRecord, ProcRegistry, ProcThreadRecord, PtyRegistry, SharedUts, SysFs,
 };
 pub use vsock::{
-    ComponentHostVsockService, MAX_VSOCK_BACKLOG, MAX_VSOCK_CONNECTIONS, MAX_VSOCK_LISTENERS,
+    ComponentVsockService, MAX_VSOCK_BACKLOG, MAX_VSOCK_CONNECTIONS, MAX_VSOCK_LISTENERS, NoVsock,
     VSOCK_RECEIVE_WINDOW_BYTES, VsockError, VsockListenerId, VsockService, VsockStreamId,
     install_vsock_device,
 };
@@ -1972,10 +1972,11 @@ fn finish_bootstrap<Console, CpuImpl>(
 
 fn wait_for_bootstrap<CpuImpl: Cpu>(cpu: &CpuImpl) {
     loop {
+        let masked = helios_hal::critical_section::LocalInterruptsMasked::new();
         if BOOT_STATE.load(Ordering::Acquire) == BOOT_READY {
             return;
         }
-        cpu.park_current();
+        cpu.park_current(masked);
     }
 }
 

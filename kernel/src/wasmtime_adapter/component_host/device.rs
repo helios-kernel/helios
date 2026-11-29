@@ -52,17 +52,19 @@ use super::{StoreData, caller_memory, view_trap};
 /// `available` lists only the devices it names. An ordinary program
 /// importing it therefore sees the machine as one with no granted
 /// devices, whether or not the machine has any.
-pub(super) fn add_device_to_linker<CpuImpl, Net, StorageImpl>(
-    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl>>,
+pub(super) fn add_device_to_linker<CpuImpl, Net, StorageImpl, VsockImpl>(
+    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> wasmtime::Result<()>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    device_wit::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>(linker, |state| {
-        state
-    })
+    device_wit::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>(
+        linker,
+        |state| state,
+    )
 }
 
 const fn span(at: device_wit::Span) -> Span {
@@ -134,11 +136,13 @@ fn to_wit_region(region: &DeviceRegion) -> device_wit::Region {
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> device_wit::Host for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> device_wit::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn claim(
         &mut self,
@@ -193,11 +197,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> device_wit::HostGrant for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> device_wit::HostGrant
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn name(&mut self, handle: Resource<GrantHandle>) -> wasmtime::Result<String> {
         Ok(self.table.get(&handle)?.device().as_str().to_string())
@@ -265,11 +271,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> device_wit::HostDmaBuffer for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> device_wit::HostDmaBuffer
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn physical_address(&mut self, handle: Resource<DmaBufferHandle>) -> wasmtime::Result<u64> {
         Ok(self.table.get(&handle)?.buffer().device_address)
@@ -285,11 +293,12 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     /// Run `act` against the relay of the device `handle` names.
     fn with_relay<Act>(
@@ -316,33 +325,38 @@ where
 /// relay through it. That is what keeps the lease single-owned and lets
 /// a reclaim end the stream rather than race it — once the lease is
 /// gone the stream reports the device is gone too.
-struct InterruptStreamProducer<T, CpuImpl, Net, StorageImpl>
+struct InterruptStreamProducer<T, CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    getter: fn(&mut T) -> &mut StoreData<CpuImpl, Net, StorageImpl>,
+    getter: fn(&mut T) -> &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
     device: DeviceName,
     waiter: Option<NotifyWaiter>,
 }
 
-impl<T, CpuImpl, Net, StorageImpl> Unpin for InterruptStreamProducer<T, CpuImpl, Net, StorageImpl>
+impl<T, CpuImpl, Net, StorageImpl, VsockImpl> Unpin
+    for InterruptStreamProducer<T, CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
 }
 
-impl<T, CpuImpl, Net, StorageImpl> InterruptStreamProducer<T, CpuImpl, Net, StorageImpl>
+impl<T, CpuImpl, Net, StorageImpl, VsockImpl>
+    InterruptStreamProducer<T, CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     const fn new(
-        getter: fn(&mut T) -> &mut StoreData<CpuImpl, Net, StorageImpl>,
+        getter: fn(&mut T) -> &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
         device: DeviceName,
     ) -> Self {
         Self {
@@ -353,13 +367,14 @@ where
     }
 }
 
-impl<T, CpuImpl, Net, StorageImpl> StreamProducer<T>
-    for InterruptStreamProducer<T, CpuImpl, Net, StorageImpl>
+impl<T, CpuImpl, Net, StorageImpl, VsockImpl> StreamProducer<T>
+    for InterruptStreamProducer<T, CpuImpl, Net, StorageImpl, VsockImpl>
 where
     T: 'static,
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     type Item = device_wit::InterruptEvent;
     type Buffer = Option<Self::Item>;
@@ -403,13 +418,14 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, U> device_wit::HostGrantWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> device_wit::HostGrantWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     U: 'static,
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn interrupts(
         mut accessor: Access<'_, U, Self>,

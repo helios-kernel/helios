@@ -57,15 +57,18 @@ pub(super) struct ProviderStoreSpec<'a> {
     pub(super) ipc_grants: crate::IpcEndpointGrants,
 }
 
+pub(super) type ComponentPluginStore<CpuImpl, Net, StorageImpl, VsockImpl> =
+    wasmtime::Store<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>;
+
 /// Allocates a [`wasmtime::Store`] for a root-supervisor-managed provider with
 /// its bounded [`OomPolicy`], derived [`crate::TaskFunding`], and attenuated
 /// [`ProcessAuthority`].
-pub(super) fn open_provider_store<CpuImpl, Net, StorageImpl>(
-    service: &UserProgramService<CpuImpl, Net, StorageImpl>,
-    exec_context: &ProgramExecContext<CpuImpl, Net, StorageImpl>,
+pub(super) fn open_provider_store<CpuImpl, Net, StorageImpl, VsockImpl>(
+    service: &UserProgramService<CpuImpl, Net, StorageImpl, VsockImpl>,
+    exec_context: &ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
     spec: ProviderStoreSpec<'_>,
 ) -> (
-    wasmtime::Store<StoreData<CpuImpl, Net, StorageImpl>>,
+    ComponentPluginStore<CpuImpl, Net, StorageImpl, VsockImpl>,
     StoreInterrupts<CpuImpl>,
     crate::InstanceId,
 )
@@ -73,6 +76,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let registry = exec_context.runtime_state.instance_registry();
     let instance = spec.registered_instance.unwrap_or_else(|| {
@@ -86,7 +90,7 @@ where
     let instance_id = instance.id();
     let (store, interrupts) = crate::wasmtime_adapter::store_with_state(
         &service.inner.engine,
-        StoreData::<CpuImpl, Net, StorageImpl>::new(
+        StoreData::<CpuImpl, Net, StorageImpl, VsockImpl>::new(
             ResourceTable::new(),
             exec_context.cpu.clone(),
             exec_context.timer.clone(),
@@ -133,13 +137,14 @@ impl Drop for PluginInFlight {
 
 /// Core-local lifecycle step driving whichever per-processor `wasi:http/client`
 /// provider the root supervisor currently has installed.
-pub(super) struct PerProcessorHttpStep<CpuImpl, Net, StorageImpl>
+pub(super) struct PerProcessorHttpStep<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     cpu: CpuImpl,
     spawner: crate::Spawner<CpuImpl>,
     timer: crate::Timer<CpuImpl>,
@@ -147,11 +152,13 @@ where
     supervisor: RefCell<Option<LocalJoinHandle<()>>>,
 }
 
-impl<CpuImpl, Net, StorageImpl> PerProcessorHttpStep<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl>
+    PerProcessorHttpStep<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     /// Starts this processor's lazy HTTP shard listener on boot bring-up.
     ///
@@ -160,7 +167,7 @@ where
     pub(super) fn start<WatchdogImpl, MeasuredBootImpl>(
         cpu: &CpuImpl,
         kernel: &crate::Kernel<CpuImpl, WatchdogImpl, MeasuredBootImpl>,
-        debug_state: &HostRuntimeState<CpuImpl, Net, StorageImpl>,
+        debug_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     ) -> Self
     where
         WatchdogImpl: Watchdog + Clone,
@@ -213,11 +220,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> ProcessorStep for PerProcessorHttpStep<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> ProcessorStep
+    for PerProcessorHttpStep<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn online<KernelCpu, WatchdogImpl, MeasuredBootImpl>(
         &self,
@@ -244,8 +253,8 @@ where
     }
 }
 
-async fn run_http_shard_loop<CpuImpl, Net, StorageImpl>(
-    debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl>,
+async fn run_http_shard_loop<CpuImpl, Net, StorageImpl, VsockImpl>(
+    debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     cpu: CpuImpl,
     spawner: crate::Spawner<CpuImpl>,
     timer: crate::Timer<CpuImpl>,
@@ -255,6 +264,7 @@ async fn run_http_shard_loop<CpuImpl, Net, StorageImpl>(
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let service = debug_state.wait_for_program_service().await;
     let exec_context = ProgramExecContext {
@@ -312,10 +322,10 @@ async fn run_http_shard_loop<CpuImpl, Net, StorageImpl>(
     }
 }
 
-async fn run_http_shard_once<CpuImpl, Net, StorageImpl>(
-    service: &UserProgramService<CpuImpl, Net, StorageImpl>,
-    exec_context: &ProgramExecContext<CpuImpl, Net, StorageImpl>,
-    registration: &HttpProviderRegistration<CpuImpl, Net, StorageImpl>,
+async fn run_http_shard_once<CpuImpl, Net, StorageImpl, VsockImpl>(
+    service: &UserProgramService<CpuImpl, Net, StorageImpl, VsockImpl>,
+    exec_context: &ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
+    registration: &HttpProviderRegistration<CpuImpl, Net, StorageImpl, VsockImpl>,
     processor: ProcessorId,
     first: HttpExchange,
     in_flight: &AllocArc<CachePadded<AtomicUsize>>,
@@ -324,6 +334,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let started_at = exec_context
         .runtime_state
@@ -362,7 +373,7 @@ where
             let dispatch_guest = guest.clone();
             let guard = PluginInFlight::acquire(in_flight);
             accessor.spawn(async move |accessor| {
-                handle_http_exchange::<CpuImpl, Net, StorageImpl>(
+                handle_http_exchange::<CpuImpl, Net, StorageImpl, VsockImpl>(
                     accessor,
                     dispatch_guest,
                     req,
@@ -374,7 +385,7 @@ where
                 let dispatch_guest = guest.clone();
                 let guard = PluginInFlight::acquire(in_flight);
                 accessor.spawn(async move |accessor| {
-                    handle_http_exchange::<CpuImpl, Net, StorageImpl>(
+                    handle_http_exchange::<CpuImpl, Net, StorageImpl, VsockImpl>(
                         accessor,
                         dispatch_guest,
                         req,
@@ -391,8 +402,8 @@ where
 }
 
 /// One `wasi:http/handler.handle` call, start to finish.
-async fn handle_http_exchange<CpuImpl, Net, StorageImpl>(
-    accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl>>,
+async fn handle_http_exchange<CpuImpl, Net, StorageImpl, VsockImpl>(
+    accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
     guest: exports::wasi::http::handler::Guest,
     exchange: HttpExchange,
     _in_flight: PluginInFlight,
@@ -401,6 +412,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let HttpExchange {
         head,

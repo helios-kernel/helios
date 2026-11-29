@@ -9,36 +9,58 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use helios_hal::cpu::{Cpu, Instant, ProcessorId, Timebase, TimerInterrupt};
+use helios_hal::critical_section::LocalInterruptsMasked;
 use helios_hal::numa::{MemoryAffinity, NodeDistance, NodeId, NumaTopology};
 
 use crate::memory::{Locality, NodeRun, UserMemoryPool};
 
 /// The processor-local interrupt mask for the kernel's own unit tests.
 ///
-/// `with_local_interrupts_masked` reaches its implementation by
-/// linkage, so a binary that links this crate has to install one. A
-/// bare-metal backend installs its `InterruptOps`; on the host we track
-/// each test thread's simulated interrupt-enabled flag so tests can
-/// observe nesting and unwind restoration instead of testing a no-op.
+/// `with_local_interrupts_masked` and [`LocalInterruptsMasked`] reach their
+/// implementation by linkage, so a binary that links this crate has to install
+/// one. Tracking the per-thread nesting depth mirrors a real backend's
+/// interrupt flag: `mask` returns `true` on the outermost acquisition and
+/// `restore` checks that guards drop in strict LIFO order, allowing tests to
+/// observe nesting, unwind restoration, and whether interrupts are masked
+/// across the idle re-test and `park_current`.
 struct TestInterruptMask;
 
 std::thread_local! {
-    static TEST_INTERRUPTS_ENABLED: core::cell::Cell<bool> = const { core::cell::Cell::new(true) };
+    static LOCAL_MASK_DEPTH: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
+/// Whether the calling test thread currently holds a [`LocalInterruptsMasked`]
+/// guard.
+pub(crate) fn local_interrupts_masked() -> bool {
+    LOCAL_MASK_DEPTH.with(|depth| depth.get() > 0)
+}
+
+/// Whether interrupts are currently enabled on the calling test thread.
 pub(crate) fn test_interrupts_enabled() -> bool {
-    TEST_INTERRUPTS_ENABLED.get()
+    !local_interrupts_masked()
 }
 
 impl helios_hal::critical_section::LocalInterruptMask for TestInterruptMask {
     fn mask() -> bool {
-        TEST_INTERRUPTS_ENABLED.replace(false)
+        LOCAL_MASK_DEPTH.with(|depth| {
+            let previous = depth.get();
+            depth.set(previous + 1);
+            previous == 0
+        })
     }
 
     unsafe fn restore(was_enabled: bool) {
-        if was_enabled {
-            TEST_INTERRUPTS_ENABLED.set(true);
-        }
+        LOCAL_MASK_DEPTH.with(|depth| {
+            let previous = depth.get();
+            assert!(previous > 0, "test local interrupt mask depth underflowed");
+            let next = previous - 1;
+            depth.set(next);
+            assert_eq!(
+                was_enabled,
+                next == 0,
+                "test local interrupt mask restore token did not match nesting depth"
+            );
+        });
     }
 }
 
@@ -105,7 +127,7 @@ impl Cpu for TestCpu {
         ProcessorId::new(0)
     }
 
-    fn park_current(&self) {}
+    fn park_current(&self, _masked: LocalInterruptsMasked) {}
 
     type WakeOnlyMask = ();
 
@@ -418,7 +440,7 @@ impl Cpu for ManualClockCpu {
         ProcessorId::new(0)
     }
 
-    fn park_current(&self) {}
+    fn park_current(&self, _masked: LocalInterruptsMasked) {}
 
     type WakeOnlyMask = ();
 
@@ -534,8 +556,8 @@ impl Cpu for RecordingSmpCpu {
         ProcessorId::new(0)
     }
 
-    fn park_current(&self) {
-        self.base.park_current();
+    fn park_current(&self, masked: LocalInterruptsMasked) {
+        self.base.park_current(masked);
     }
 
     type WakeOnlyMask = <TestCpu as Cpu>::WakeOnlyMask;

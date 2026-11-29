@@ -227,15 +227,21 @@ pub(in crate::wasmtime_adapter::component_host) fn add_hv_to_linker<
     C: Cpu + Clone,
     N: ComponentHostNetwork,
     S: Storage,
+    V: crate::ComponentVsockService,
 >(
-    linker: &mut Linker<StoreData<C, N, S>>,
+    linker: &mut Linker<StoreData<C, N, S, V>>,
 ) -> wasmtime::Result<()> {
-    wire::add_to_linker::<_, HasSelf<StoreData<C, N, S>>>(linker, |state| state)
+    wire::add_to_linker::<_, HasSelf<StoreData<C, N, S, V>>>(linker, |state| state)
 }
 
-impl<C: Cpu + Clone, N: ComponentHostNetwork, S: Storage> wire::Host for StoreData<C, N, S> {}
+impl<C: Cpu + Clone, N: ComponentHostNetwork, S: Storage, V: crate::ComponentVsockService>
+    wire::Host for StoreData<C, N, S, V>
+{
+}
 
-impl<C: Cpu + Clone, N: ComponentHostNetwork, S: Storage> wire::HostVm for StoreData<C, N, S> {
+impl<C: Cpu + Clone, N: ComponentHostNetwork, S: Storage, V: crate::ComponentVsockService>
+    wire::HostVm for StoreData<C, N, S, V>
+{
     fn create(
         &mut self,
         memory_limit: u64,
@@ -353,8 +359,13 @@ impl<C: Cpu + Clone, N: ComponentHostNetwork, S: Storage> wire::HostVm for Store
     }
 }
 
-impl<C: Cpu + Clone, N: ComponentHostNetwork, S: Storage, U: 'static> wire::HostVmWithStore<U>
-    for HasSelf<StoreData<C, N, S>>
+impl<
+    C: Cpu + Clone,
+    N: ComponentHostNetwork,
+    S: Storage,
+    V: crate::ComponentVsockService,
+    U: 'static,
+> wire::HostVmWithStore<U> for HasSelf<StoreData<C, N, S, V>>
 {
     async fn unmap_memory(
         accessor: &Accessor<U, Self>,
@@ -410,8 +421,8 @@ impl<C: Cpu + Clone, N: ComponentHostNetwork, S: Storage, U: 'static> wire::Host
     }
 }
 
-impl<C: Cpu + Clone, N: ComponentHostNetwork, S: Storage> wire::HostMemoryRegion
-    for StoreData<C, N, S>
+impl<C: Cpu + Clone, N: ComponentHostNetwork, S: Storage, V: crate::ComponentVsockService>
+    wire::HostMemoryRegion for StoreData<C, N, S, V>
 {
     fn publish(
         &mut self,
@@ -473,7 +484,9 @@ impl<C: Cpu + Clone, N: ComponentHostNetwork, S: Storage> wire::HostMemoryRegion
     }
 }
 
-impl<C: Cpu + Clone, N: ComponentHostNetwork, S: Storage> wire::HostVcpu for StoreData<C, N, S> {
+impl<C: Cpu + Clone, N: ComponentHostNetwork, S: Storage, V: crate::ComponentVsockService>
+    wire::HostVcpu for StoreData<C, N, S, V>
+{
     fn reset(
         &mut self,
         handle: Resource<wire::Vcpu>,
@@ -546,8 +559,13 @@ impl<C: Cpu + Clone, N: ComponentHostNetwork, S: Storage> wire::HostVcpu for Sto
         Ok(())
     }
 }
-impl<C: Cpu + Clone, N: ComponentHostNetwork, S: Storage, U: 'static> wire::HostVcpuWithStore<U>
-    for HasSelf<StoreData<C, N, S>>
+impl<
+    C: Cpu + Clone,
+    N: ComponentHostNetwork,
+    S: Storage,
+    V: crate::ComponentVsockService,
+    U: 'static,
+> wire::HostVcpuWithStore<U> for HasSelf<StoreData<C, N, S, V>>
 {
     async fn run(
         accessor: &Accessor<U, Self>,
@@ -568,15 +586,22 @@ impl<C: Cpu + Clone, N: ComponentHostNetwork, S: Storage, U: 'static> wire::Host
         Ok(cpu.run_vcpu().await.map(Into::into).map_err(Into::into))
     }
 }
-impl<C: Cpu + Clone, N: ComponentHostNetwork, S: Storage> wire::HostIoevent for StoreData<C, N, S> {
+impl<C: Cpu + Clone, N: ComponentHostNetwork, S: Storage, V: crate::ComponentVsockService>
+    wire::HostIoevent for StoreData<C, N, S, V>
+{
     fn drop(&mut self, handle: Resource<wire::Ioevent>) -> wasmtime::Result<()> {
         self.table
             .delete(typed::<_, ResourceSlot<IoEvent>>(handle))?;
         Ok(())
     }
 }
-impl<C: Cpu + Clone, N: ComponentHostNetwork, S: Storage, U: 'static> wire::HostIoeventWithStore<U>
-    for HasSelf<StoreData<C, N, S>>
+impl<
+    C: Cpu + Clone,
+    N: ComponentHostNetwork,
+    S: Storage,
+    V: crate::ComponentVsockService,
+    U: 'static,
+> wire::HostIoeventWithStore<U> for HasSelf<StoreData<C, N, S, V>>
 {
     async fn wait(
         accessor: &Accessor<U, Self>,
@@ -651,8 +676,8 @@ mod tests {
             self.inner.bootstrap_processor()
         }
 
-        fn park_current(&self) {
-            self.inner.park_current();
+        fn park_current(&self, masked: helios_hal::critical_section::LocalInterruptsMasked) {
+            self.inner.park_current(masked);
         }
 
         type WakeOnlyMask = ();
