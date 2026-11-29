@@ -2463,7 +2463,9 @@ where
     if let Some(udp) = socket.udp_state() {
         return match udp {
             UnixUdpSocket::Bound {
-                socket, options, ..
+                socket: udp_socket,
+                options,
+                ..
             } => {
                 let Some(service) = caller.data().runtime_state.network_service() else {
                     return Ok(p1::errno::NETDOWN);
@@ -2475,18 +2477,24 @@ where
                     effective_fdflags,
                 );
                 let received = if peek {
-                    service.udp_peek(socket.id(), capacity, timeout).await
+                    service.udp_peek(udp_socket.id(), capacity, timeout).await
                 } else {
-                    service.udp_receive(socket.id(), capacity, timeout).await
+                    service
+                        .udp_receive(udp_socket.id(), capacity, timeout)
+                        .await
                 };
                 let datagram = match received {
                     Ok(Some(datagram)) => datagram,
-                    Ok(None) => return Ok(p1::errno::AGAIN),
+                    Ok(None) => {
+                        socket.note_read_drained();
+                        return Ok(p1::errno::AGAIN);
+                    }
                     Err(error) => {
-                        return Ok(p1_errno_from_udp_error_for_fdflags(
-                            error,
-                            effective_fdflags,
-                        ));
+                        let errno = p1_errno_from_udp_error_for_fdflags(error, effective_fdflags);
+                        if errno == p1::errno::AGAIN {
+                            socket.note_read_drained();
+                        }
+                        return Ok(errno);
                     }
                 };
                 memory
@@ -2556,10 +2564,11 @@ where
         let received = match p1_tcp_received(read)? {
             Ok(received) => received,
             Err(error) => {
-                return Ok(p1_errno_from_tcp_error_for_fdflags(
-                    error,
-                    effective_fdflags,
-                ));
+                let errno = p1_errno_from_tcp_error_for_fdflags(error, effective_fdflags);
+                if errno == p1::errno::AGAIN {
+                    socket.note_read_drained();
+                }
+                return Ok(errno);
             }
         };
         memory.write_u32(ret_size, received).await?;
@@ -5261,11 +5270,14 @@ mod tests {
         fd: i32,
     ) {
         let mut record = [0_u8; WASIX_EPOLL_EVENT_SIZE as usize];
+        let desc = helios_unix::OpenDescription::new();
         wasix_encode_epoll_event(
             &EpollInterest {
                 fd,
+                description: desc.token(),
                 events,
                 one_shot: false,
+                edge_triggered: false,
                 data: EpollUserData {
                     ptr: 0,
                     fd: fd as u32,

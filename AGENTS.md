@@ -12,20 +12,22 @@ the gap in its result and leaves the wording to the orchestrator.
 
 ## 1. The tree and its layering
 
-Dependencies flow one way, from the bottom of this list to the top. A crate
-never depends on anything above it.
+The table orders layers from lowest (`hal/`, row 1) to highest (host tools,
+last row). Normal dependencies flow one way, toward lower layers (earlier
+rows); a crate never has a normal dependency on a higher layer (a later row).
 
 | Layer | Crates | Contents |
 | --- | --- | --- |
-| Hardware contracts | `hal/` | Traits, capability types and value types only. `#![no_std]`. |
-| Device and protocol libraries | `netstack/`, `virtio/`, `i6300esb/`, `tpm/`, `firmware/`, `btrfs/`, `sync/` | `#![no_std]` protocol engines and drivers. `virtio/` builds on `netstack/`; `tpm/` drives a TPM 2.0 over the FIFO and CRB interfaces for measured boot and sealing only; `firmware/` turns the platform description a backend hands it (the device tree's NUMA properties, the ACPI SRAT and SLIT) into `hal/` values; `sync/` holds the async primitives the kernel and the compatibility layers share and depends on none of the others; the other six depend on `hal/`, and none depends on the kernel. |
-| Compatibility layers | `unix/`, `linux/` | `#![no_std]` services the non-Preview-3 ABIs share (`unix/`) and the Linux ABI (`linux/`), each behind a kernel feature that is off by default. Both build on `hal/` and `sync/`; neither depends on the kernel. |
-| Shared ABIs | `compiler-abi/`, `artifact/` | `#![no_std]` wire formats shared by the kernel and host tools: the compiler plugin's request and response headers, `cwasm` target flags, the signature trailer, and the `helios-bootfs` payload image the kernel reads at bring-up. |
+| Hardware contracts | `hal/` | Traits, capability types and value types only. `#![no_std]`. Depends on no workspace crate. |
+| Device and protocol libraries | `netstack/`, `virtio/`, `i6300esb/`, `tpm/`, `acpi/`, `firmware/`, `btrfs/`, `sync/` | `#![no_std]` protocol engines, drivers and shared primitives. `virtio/` builds on `netstack/`; `tpm/` drives a TPM 2.0 over the FIFO and CRB interfaces for measured boot and sealing only; `acpi/` runs AML for platform hardware; `firmware/` turns the platform description a backend hands it (the device tree's NUMA properties, the ACPI SRAT and SLIT) into `hal/` values; `sync/` holds the async primitives the kernel and the compatibility layers share and depends on `hal/` for `LocalInterruptMask`; every crate in this layer depends only on `hal/` (plus `virtio/` on `netstack/`), and none depends on the kernel. |
+| Compatibility layers | `unix/`, `linux/` | `#![no_std]` services the non-Preview-3 ABIs share (`unix/`) and the Linux ABI (`linux/`), each behind a kernel feature that is off by default. Both build on `hal/` and `sync/` (`linux/` also builds on `unix/`); neither depends on the kernel. |
+| Shared ABIs | `compiler-abi/`, `artifact/` | `#![no_std]` wire formats shared by the kernel, user space and host tools: the compiler plugin's request and response headers, `cwasm` target flags, the signature trailer, and the `helios-bootfs` payload image the kernel reads at bring-up. |
 | Kernel | `kernel/` | Every piece of hardware-independent runtime logic: executor, timer, memory and OOM, instance registry, component host, Wasmtime adapter, network service, host-fs client, every WIT service, and, behind the `linux` feature, the native Linux process host. `#![no_std]`, generic over `Cpu`. The user payload is not linked into the kernel: it arrives as a boot module (`docs/boot.md`). |
-| Backends | `aarch64/`, `riscv/`, `x86/`, `x86-vmm/`, `hosted/` | Boot, trap, IRQ, timer, MMIO, UART, virtio transport, SMP wiring and native user execution, and nothing else. `hosted/` runs the same kernel on the host OS under the same restriction. `x86-vmm/` is the x86 user address space over a `Machine` the backend supplies, so the host builds and tests the code the kernel runs. |
+| Backends | `aarch64/`, `riscv/`, `x86/`, `x86-vmm/`, `hosted/` | Boot, trap, IRQ, timer, MMIO, UART, virtio transport, SMP wiring and native user execution, and nothing else. `hosted/` runs the same kernel on the host OS under the same restriction. `x86-vmm/` is the x86 user address space over a `Machine` the backend supplies, so the host builds and tests the code the kernel runs (`x86/` is the only backend that depends on another crate in this layer). |
 | Kernel image | the root crate `helios` (`src/`) | The binary that links whichever backend the target selects, and runs `hosted` on the host. |
-| User space | `api/`, `api-macro/`, `programs/*`, `venus/`, `vmm/`, `oci/`, `component-manager/` | The userland SDK and the wasm programs, kernel plugins included: `init`, `inspector-host`, `inspector-tls`, `inspector-worker`, `http-client`, `date`, `ping`, `perf`, `oob-load`. `compiler-plugin/` is the in-kernel compiler, a kernel plugin built by the host tools. `venus/` is the Venus wire protocol a program's GPU driver links: the hand-written sinks and the encoders generated at build time. `vmm/` is the reusable async micro-VM library (`helios-vmm`) backing `programs/vmm`. `oci/` is the pure user-space OCI Distribution client and image store (`helios-oci`) shared by `api/` and `ops/`. `component-manager/` is the zero-TOML-by-default component topology model, authority validator, and async supervisor (`helios-component-manager`) driving the root `SystemComponent`. |
-| Host tools | `inspector/`, `inspector-protocol/`, `cli/`, `compiler-support/`, `compiler-host/`, `profdata/`, `venus-gen/`, `workspace-root/` | `std` crates that boot, build and observe a guest. `inspector-protocol/` is the WIT RPC and Ed25519/TLS authentication contract between the inspector and the guest `/inspector/*` subtree. `profdata/` is the kernel profile's header check and fetched-profile store, shared by `cli/` and `inspector/`. `workspace-root/` finds the workspace and holds the root key file format those two share. `venus-gen/` generates `venus/`'s encoders from the pinned venus-protocol registry. `compiler-host/` runs the compiler plugin under Wasmtime on Linux, the bench's Linux + Wasmtime column of `aot-curl`. |
+| Shared guest and host contracts | `inspector-protocol/`, `wit-rpc/`, `wit-rpc-macro/`, `compiler-support/`, `tools/wasi-apps/bench-metrics/` | `std` protocol, compilation and benchmark contracts shared by user space and host tools, never depended on by the kernel or any layer beneath it. `inspector-protocol/` is the WIT RPC and Ed25519/TLS authentication contract between the inspector and the guest `/inspector/*` subtree; `wit-rpc/` and `wit-rpc-macro/` implement typed WIT RPC over it; `compiler-support/` holds the Cranelift/Wasmtime compilation driver shared by `compiler-plugin/`, `compiler-host/` and `cli/`; `tools/wasi-apps/bench-metrics/` formats the `bench.<name>=<value>` lines shared by workload programs and benchmark runners. |
+| User space | `api/`, `api-macro/`, `programs/*`, `compiler-plugin/`, `venus/`, `webgpu/`, `vmm/`, `oci/`, `component-manager/`, `nu-shell/` | The userland SDK, user-space libraries and wasm programs, kernel plugins included (`programs/*`, including `programs/compositor/render/`, and `compiler-plugin/`). `venus/` is the Venus wire protocol a program's GPU driver links: the hand-written sinks and the encoders generated at build time. `webgpu/` is the user-space WebGPU runtime over `venus/`. `vmm/` is the reusable async micro-VM library (`helios-vmm`) backing `programs/vmm`. `oci/` is the pure user-space OCI Distribution client and image store (`helios-oci`) shared by `api/`, `programs/nu-shell/` and `ops/`. `component-manager/` is the zero-TOML-by-default component topology model, authority validator, and async supervisor (`helios-component-manager`) driving the root `SystemComponent`. `nu-shell/` is the shared Nushell engine (`helios-nu`) used by `programs/nu-shell/`, `inspector/` and `inspector-shell/`. Neither user space nor host tools depends on the kernel, its backends, or the kernel image. |
+| Host tools | `inspector/`, `inspector-shell/`, `ops/`, `cli/`, `compiler-host/`, `profdata/`, `venus-gen/`, `workspace-root/`, `tools/branch-hints/`, `tools/desktop/check-text/` | `std` crates that boot, build, inspect, transform and verify a guest or its artifacts. `inspector-shell/` and `ops/` back `inspector/`'s REPL and host operations; `profdata/` is the kernel profile's header check and fetched-profile store, shared by `cli/` and `inspector/`; `workspace-root/` finds the workspace and holds the root key file format those two share; `venus-gen/` generates `venus/`'s encoders from the pinned venus-protocol registry; `compiler-host/` runs the compiler plugin under Wasmtime on Linux, the bench's Linux + Wasmtime column of `aot-curl`; `tools/branch-hints/` rewrites wasm branch-hint custom sections from recorded profiles; `tools/desktop/check-text/` verifies rendered desktop text against `programs/compositor/render/`. |
 
 The rules that follow from the table:
 
@@ -546,14 +548,26 @@ just lint
 just test-units
 ```
 
-`just lint` is `tools/fmt.sh --check`, `cargo deny --workspace check bans`
-against `deny.toml`, and `cargo clippy … -D warnings` over the host crates, each
-guest program, and the three bare-metal targets.
-`just test-units` runs the `hal`, `virtio`, `netstack`, `tpm`, `firmware`, `sync`, `unix`, `linux`, `kernel`, `x86-vmm`,
-`inspector-protocol` and `workspace-root` unit tests, every `btrfs` and `hosted` test,
-and the `hal_layering` test (`kernel/tests/`) that enforces §1. The recipe names each integration
-test with `--test <name>`, so a new enforcement test is added to the recipe
-in the same change or it never runs.
+`just lint` is `tools/fmt.sh --check` (every workspace member plus the
+standalone Rust crates `ops-py` and `tools/wasi-apps/*`),
+`cargo deny --workspace check bans` against `deny.toml`, and
+`cargo clippy … -D warnings` over the host crates (including the root `helios`
+binary), each guest program and standalone `tools/wasi-apps/*` crate, and the
+three bare-metal targets (including the root `helios` kernel image).
+`just test-units` runs `test-kernel`, `test-libraries` and `test-host-tools`,
+covering every host-testable workspace crate (all targets, taken from
+`cargo metadata` minus the bare-metal-only backends `helios-aarch64`,
+`helios-riscv` and `helios-x86`), plus the standalone `tools/wasi-apps/*`
+crates with host tests.
+`kernel/tests/hal_layering.rs` enforces §1 and recipe coverage:
+- no wasm/WASI/Wasmtime terms leak into `hal/`, and WASI/WASIX protocol names
+  stay inside `kernel/src/wasmtime_adapter/`;
+- every workspace member from `cargo metadata` is assigned a §1 layer (with no
+  unassigned or stale entries), and every normal workspace dependency obeys the
+  one-way layer direction and intra-layer rules;
+- every workspace member is covered by `Justfile`'s lint and test recipes (or
+  the named bare-metal test exclusion list), so a new crate cannot silently
+  fall out of CI.
 Both recipes run through `cargo nextest run` under `.config/nextest.toml`:
 one process per test, so a test that hangs is killed after its slow-timeout
 and reported by name instead of stalling the lane.

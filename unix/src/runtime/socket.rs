@@ -27,10 +27,12 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use bytes::Bytes;
 use core::convert::Infallible;
-use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use helios_sync::{ByteReader, ByteWriter, RawMutex, TryRead, byte_channel};
 use spin::Mutex;
 use thiserror::Error;
+
+use crate::ReadinessEpoch;
 
 /// What a platform's network gives the socket objects: its endpoint
 /// handles, its address type, the per-socket limits its stack has, and
@@ -490,7 +492,29 @@ struct SharedSocket<Net: SocketNetwork> {
     pending_error: AtomicI32,
     shutdown_read: AtomicBool,
     shutdown_write: AtomicBool,
+    read_edge_epoch: AtomicU64,
+    write_edge_epoch: AtomicU64,
     body: SocketBody<Net>,
+}
+
+impl<Net: SocketNetwork> SharedSocket<Net> {
+    fn new(
+        kind: SocketKind,
+        protocol: Option<TransportProtocol>,
+        body: SocketBody<Net>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            kind,
+            protocol,
+            nonblocking: AtomicBool::new(false),
+            pending_error: AtomicI32::new(0),
+            shutdown_read: AtomicBool::new(false),
+            shutdown_write: AtomicBool::new(false),
+            read_edge_epoch: AtomicU64::new(0),
+            write_edge_epoch: AtomicU64::new(0),
+            body,
+        })
+    }
 }
 
 /// Shared open socket description held in a descriptor entry.
@@ -633,44 +657,32 @@ impl<Net: SocketNetwork> Socket<Net> {
 
     /// Wraps an existing TCP socket state in a shared open description.
     pub fn from_tcp(tcp: TcpSocket<Net>) -> Self {
-        Self(Arc::new(SharedSocket {
-            kind: SocketKind::Stream,
-            protocol: Some(TransportProtocol::Tcp),
-            nonblocking: AtomicBool::new(false),
-            pending_error: AtomicI32::new(0),
-            shutdown_read: AtomicBool::new(false),
-            shutdown_write: AtomicBool::new(false),
-            body: SocketBody::Tcp(Mutex::new(tcp)),
-        }))
+        Self(SharedSocket::new(
+            SocketKind::Stream,
+            Some(TransportProtocol::Tcp),
+            SocketBody::Tcp(Mutex::new(tcp)),
+        ))
     }
 
     /// Wraps an existing UDP socket state in a shared open description.
     pub fn from_udp(udp: UdpSocket<Net>) -> Self {
-        Self(Arc::new(SharedSocket {
-            kind: SocketKind::Datagram,
-            protocol: Some(TransportProtocol::Udp),
-            nonblocking: AtomicBool::new(false),
-            pending_error: AtomicI32::new(0),
-            shutdown_read: AtomicBool::new(false),
-            shutdown_write: AtomicBool::new(false),
-            body: SocketBody::Udp(Mutex::new(udp)),
-        }))
+        Self(SharedSocket::new(
+            SocketKind::Datagram,
+            Some(TransportProtocol::Udp),
+            SocketBody::Udp(Mutex::new(udp)),
+        ))
     }
 
     /// An unbound Unix-domain socket (e.g. `socket(AF_UNIX, SOCK_DGRAM, 0)`,
     /// used by `if_nametoindex` / `SIOCGIF*` ioctls).
     pub fn unix_unbound(kind: SocketKind) -> Self {
-        Self(Arc::new(SharedSocket {
+        Self(SharedSocket::new(
             kind,
-            protocol: None,
-            nonblocking: AtomicBool::new(false),
-            pending_error: AtomicI32::new(0),
-            shutdown_read: AtomicBool::new(false),
-            shutdown_write: AtomicBool::new(false),
-            body: SocketBody::UnixUnbound {
+            None,
+            SocketBody::UnixUnbound {
                 options: Mutex::new(SocketOptions::for_network::<Net>()),
             },
-        }))
+        ))
     }
 
     /// Whether this socket is an unbound `AF_UNIX` socket.
@@ -681,19 +693,15 @@ impl<Net: SocketNetwork> Socket<Net> {
     /// A raw IP control socket (`socket(AF_INET|AF_INET6, SOCK_RAW, proto)`),
     /// used by `udhcpc` and similar tools for `SIOCGIF*` interface queries.
     pub fn raw_ip(family: SocketFamily, protocol: i32) -> Self {
-        Self(Arc::new(SharedSocket {
-            kind: SocketKind::Raw,
-            protocol: None,
-            nonblocking: AtomicBool::new(false),
-            pending_error: AtomicI32::new(0),
-            shutdown_read: AtomicBool::new(false),
-            shutdown_write: AtomicBool::new(false),
-            body: SocketBody::RawIp {
+        Self(SharedSocket::new(
+            SocketKind::Raw,
+            None,
+            SocketBody::RawIp {
                 family,
                 protocol,
                 options: Mutex::new(SocketOptions::for_network::<Net>()),
             },
-        }))
+        ))
     }
 
     /// Raw IP protocol number if this is a `RawIp` socket.
@@ -709,21 +717,17 @@ impl<Net: SocketNetwork> Socket<Net> {
         let (left_writer, right_reader) = byte_channel();
         let (right_writer, left_reader) = byte_channel();
         let end = |reader, writer| {
-            Self(Arc::new(SharedSocket {
+            Self(SharedSocket::new(
                 kind,
-                protocol: None,
-                nonblocking: AtomicBool::new(false),
-                pending_error: AtomicI32::new(0),
-                shutdown_read: AtomicBool::new(false),
-                shutdown_write: AtomicBool::new(false),
-                body: SocketBody::Pair {
+                None,
+                SocketBody::Pair {
                     reader,
                     writer,
                     carry: Mutex::new(Bytes::new()),
                     recv_lock: RawMutex::new(),
                     options: Mutex::new(SocketOptions::for_network::<Net>()),
                 },
-            }))
+            ))
         };
         (
             end(left_reader, left_writer),
@@ -733,39 +737,31 @@ impl<Net: SocketNetwork> Socket<Net> {
 
     /// A netlink socket (`AF_NETLINK`) speaking `protocol` (e.g. `NETLINK_ROUTE`).
     pub fn netlink(kind: SocketKind, protocol: u32) -> Self {
-        Self(Arc::new(SharedSocket {
+        Self(SharedSocket::new(
             kind,
-            protocol: None,
-            nonblocking: AtomicBool::new(false),
-            pending_error: AtomicI32::new(0),
-            shutdown_read: AtomicBool::new(false),
-            shutdown_write: AtomicBool::new(false),
-            body: SocketBody::Netlink(Mutex::new(NetlinkSocket {
+            None,
+            SocketBody::Netlink(Mutex::new(NetlinkSocket {
                 protocol,
                 port_id: 0,
                 groups: 0,
                 rx_queue: VecDeque::new(),
                 options: SocketOptions::for_network::<Net>(),
             })),
-        }))
+        ))
     }
 
     /// A link-layer packet socket (`AF_PACKET`) backed by a host tap handle.
     pub fn packet(kind: SocketKind, handle: Arc<OwnedPacketSocket<Net>>, protocol: u16) -> Self {
-        Self(Arc::new(SharedSocket {
+        Self(SharedSocket::new(
             kind,
-            protocol: None,
-            nonblocking: AtomicBool::new(false),
-            pending_error: AtomicI32::new(0),
-            shutdown_read: AtomicBool::new(false),
-            shutdown_write: AtomicBool::new(false),
-            body: SocketBody::Packet(Mutex::new(PacketSocket {
+            None,
+            SocketBody::Packet(Mutex::new(PacketSocket {
                 handle,
                 protocol,
                 ifindex: 0,
                 options: SocketOptions::for_network::<Net>(),
             })),
-        }))
+        ))
     }
 
     /// An ICMP / ICMPv6 echo socket (`SOCK_DGRAM` ping socket or `SOCK_RAW`).
@@ -776,18 +772,14 @@ impl<Net: SocketNetwork> Socket<Net> {
         handle: Arc<OwnedIcmpSocket<Net>>,
         local_id: u16,
     ) -> Self {
-        Self(Arc::new(SharedSocket {
-            kind: if is_raw {
+        Self(SharedSocket::new(
+            if is_raw {
                 SocketKind::Raw
             } else {
                 SocketKind::Datagram
             },
-            protocol: None,
-            nonblocking: AtomicBool::new(false),
-            pending_error: AtomicI32::new(0),
-            shutdown_read: AtomicBool::new(false),
-            shutdown_write: AtomicBool::new(false),
-            body: SocketBody::Icmp(Mutex::new(IcmpSocket {
+            None,
+            SocketBody::Icmp(Mutex::new(IcmpSocket {
                 family,
                 is_raw,
                 protocol,
@@ -798,7 +790,7 @@ impl<Net: SocketNetwork> Socket<Net> {
                 recv_ttl: false,
                 options: SocketOptions::for_network::<Net>(),
             })),
-        }))
+        ))
     }
 
     /// Whether this socket is an ICMP / ICMPv6 echo socket.
@@ -824,15 +816,11 @@ impl<Net: SocketNetwork> Socket<Net> {
 
     /// Wraps an existing vsock socket state in a shared open description.
     pub fn from_vsock(vsock: VsockSocket<Net>) -> Self {
-        Self(Arc::new(SharedSocket {
-            kind: SocketKind::Stream,
-            protocol: None,
-            nonblocking: AtomicBool::new(false),
-            pending_error: AtomicI32::new(0),
-            shutdown_read: AtomicBool::new(false),
-            shutdown_write: AtomicBool::new(false),
-            body: SocketBody::Vsock(Mutex::new(vsock)),
-        }))
+        Self(SharedSocket::new(
+            SocketKind::Stream,
+            None,
+            SocketBody::Vsock(Mutex::new(vsock)),
+        ))
     }
 
     /// Whether this socket is a vsock stream socket (`AF_VSOCK`).
@@ -922,6 +910,8 @@ impl<Net: SocketNetwork> Socket<Net> {
     /// Latches an asynchronous socket error (`SO_ERROR`) for a later read.
     pub fn set_pending_error(&self, errno: i32) {
         self.0.pending_error.store(errno, Ordering::Release);
+        self.0.read_edge_epoch.fetch_add(1, Ordering::Release);
+        self.0.write_edge_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Whether the receive half has been shut down locally (`SHUT_RD`).
@@ -932,6 +922,7 @@ impl<Net: SocketNetwork> Socket<Net> {
     /// Marks the receive half as locally shut down (`SHUT_RD`).
     pub fn mark_shutdown_read(&self) {
         self.0.shutdown_read.store(true, Ordering::Release);
+        self.0.read_edge_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Whether the send half has been shut down locally (`SHUT_WR`).
@@ -942,6 +933,37 @@ impl<Net: SocketNetwork> Socket<Net> {
     /// Marks the send half as locally shut down (`SHUT_WR`).
     pub fn mark_shutdown_write(&self) {
         self.0.shutdown_write.store(true, Ordering::Release);
+        self.0.write_edge_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    /// Records that a non-blocking receive drained the socket to `EAGAIN`,
+    /// ensuring edge-triggered watchers observe subsequent arrivals even if
+    /// new data lands before the next `epoll_wait`.
+    pub fn note_read_drained(&self) {
+        self.0.read_edge_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    /// Records that a non-blocking send hit `EAGAIN`, ensuring edge-triggered
+    /// watchers observe subsequent writability even if buffer space frees
+    /// before the next `epoll_wait`.
+    pub fn note_write_blocked(&self) {
+        self.0.write_edge_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    /// Monotonic per-direction readiness counters for edge-triggered epoll.
+    pub fn readiness_epoch(&self) -> ReadinessEpoch {
+        let extra_read = self.0.read_edge_epoch.load(Ordering::Acquire);
+        let extra_write = self.0.write_edge_epoch.load(Ordering::Acquire);
+        match &self.0.body {
+            SocketBody::Pair { reader, writer, .. } => ReadinessEpoch {
+                read: reader.read_generation().wrapping_add(extra_read),
+                write: writer.write_generation().wrapping_add(extra_write),
+            },
+            _ => ReadinessEpoch {
+                read: extra_read,
+                write: extra_write,
+            },
+        }
     }
 
     /// The IP address family of this socket, or `None` for non-IP sockets.

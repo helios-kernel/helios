@@ -48,9 +48,11 @@ impl Iterator for ReceivePairOrder {
 pub(super) struct RxBatchDelivery {
     /// Shards that took a frame, signalled once the batch is done.
     pub(super) arrivals: ShardArrivals,
-    /// Frames a shard consumed — delivered or unparseable — which is
-    /// what the poll's receive budget counts.
-    pub(super) delivered: usize,
+    /// Every frame taken off the ring — delivered, refused under
+    /// backpressure, or unparseable — which is what the poll's receive
+    /// budget counts. Refusals stay counted separately in each shard's
+    /// `rx_refused_frames` statistic.
+    pub(super) drained: usize,
     pub(super) delivered_bytes: usize,
     /// Bytes of every frame the device lent, refused ones included:
     /// the ring phase's byte count.
@@ -64,12 +66,22 @@ impl RxBatchDelivery {
     pub(super) fn new() -> Self {
         Self {
             arrivals: ShardArrivals::new(),
-            delivered: 0,
+            drained: 0,
             delivered_bytes: 0,
             lent_bytes: 0,
             dispatch: NetworkPerfSpan::default(),
         }
     }
+}
+
+/// Outcome of one receive sweep across the pairs a poll scope visits.
+struct ReceiveSweep {
+    /// Frames taken off the device across every pair the sweep drained.
+    received: usize,
+    /// Whether any pair in the sweep reported a driver refusal.
+    refused_any: bool,
+    /// First refusal on a pair that concerns this poll's caller, if any.
+    reported_refusal: Option<IoError>,
 }
 
 pub(super) struct TcpListenerState {
@@ -239,7 +251,7 @@ where
                 .start_tcp_connect(local, destination, port, local_port, hop_limit, opened_at)
                 .map_err(TcpConnectStartError::into_tcp_error)?
         };
-        if let Err(error) = self.drive_tcp().await {
+        if let Err(error) = self.drive_tcp_for_stream(stream).await {
             self.tcp_close(stream);
             return Err(error);
         }
@@ -252,7 +264,7 @@ where
 
     /// Drives the stack and polls an in-flight non-blocking TCP connection.
     pub async fn tcp_connect_poll(&self, stream: TcpStreamId) -> Result<TcpConnectPoll, TcpError> {
-        self.drive_tcp().await?;
+        self.drive_tcp_for_stream(stream).await?;
         self.inner
             .state
             .with_handle(stream, |state| match state.poll_tcp_connect(stream) {
@@ -428,7 +440,7 @@ where
         space: DmaSpaceMark,
         deadline_nanos: u64,
     ) -> Result<(), TcpError> {
-        self.drive_tcp().await?;
+        self.drive_tcp_for_stream(stream).await?;
         if let TcpWriteProgress::Closed(error) = self.tcp_send_room(stream)? {
             return Err(error);
         }
@@ -585,7 +597,7 @@ where
     /// receive queue is non-empty (or the peer half-closed) and leaves the
     /// queue intact.
     pub async fn tcp_readiness(&self, stream: TcpStreamId) -> Result<SocketReadiness, TcpError> {
-        self.drive_tcp().await?;
+        self.drive_tcp_for_stream(stream).await?;
         let now = StackInstant::from_nanos(self.now_nanos());
         self.inner.state.with_handle(stream, |state| {
             let socket = state.tcp_socket(stream)?;
@@ -667,8 +679,11 @@ where
         // Completions first, so a ring full of used descriptors frees
         // before the new segment asks it for room — the order the full
         // poll keeps.
+        let scope = NetworkPollScope::Interface {
+            owner_pair: Some(self.pair_of_handle(stream)),
+        };
         let reclaimed = self
-            .reclaim_transmit_completions(budget.tx_completions, NetworkPollScope::Interface)
+            .reclaim_transmit_completions(budget.tx_completions, scope)
             .map_err(|error| TcpError::from_io(error, NetworkErrorDetail::VirtioAdvanceFailed))?;
         let now = StackInstant::from_nanos(self.now_nanos());
         let progress = self.inner.state.with_handle(stream, |state| {
@@ -683,14 +698,15 @@ where
                 });
             Ok(progress)
         })?;
-        let (transmitted, _) = self
-            .submit_network_transmit(NetworkPollSource::Tcp, budget, NetworkPollScope::Interface)
+        let tx = self
+            .submit_network_transmit(NetworkPollSource::Tcp, budget, scope)
             .map_err(|error| TcpError::from_io(error, NetworkErrorDetail::VirtioAdvanceFailed))?;
-        if transmitted != 0 || reclaimed != 0 {
+        if tx.transmitted_frames != 0 || reclaimed != 0 {
             self.inner.poll.complete(NetworkPollProgress {
                 received_frames: 0,
                 reclaimed_tx: reclaimed,
-                transmitted_frames: transmitted,
+                transmitted_frames: tx.transmitted_frames,
+                deferred_tx: tx.deferred,
             });
         }
         Ok(progress)
@@ -733,7 +749,7 @@ where
             if !matches!(self.tcp_send_room(stream)?, TcpWriteProgress::Pending) {
                 return Ok(());
             }
-            self.drive_tcp().await?;
+            self.drive_tcp_for_stream(stream).await?;
             if !matches!(self.tcp_send_room(stream)?, TcpWriteProgress::Pending) {
                 return Ok(());
             }
@@ -823,7 +839,7 @@ where
         self.inner
             .state
             .with_handle(stream, |state| state.shutdown_tcp_send(stream))?;
-        self.drive_tcp().await
+        self.drive_tcp_for_stream(stream).await
     }
 
     /// Retires `stream`, freeing its slab slot and its stack socket.
@@ -995,7 +1011,7 @@ where
             // Sampled before the handshake state is inspected, so a SYN-ACK
             // another processor drains in between resolves the wait.
             let wait = self.shard_wait_for_handle(stream);
-            self.drive_tcp().await?;
+            self.drive_tcp_for_stream(stream).await?;
             let now_nanos = self.now_nanos();
             let now = StackInstant::from_nanos(now_nanos);
             let poll_connect = self.inner.state.with_handle(stream, |state| {
@@ -1157,7 +1173,7 @@ where
             // reclaims the peer's ACKs, and the wait it parks on was
             // sampled before this poll, so a drain that made room here
             // releases the park at once instead of being slept through.
-            self.drive_tcp().await?;
+            self.drive_tcp_for_stream(stream).await?;
             match progress {
                 // `Room` queued bytes, so retry what is left. `Pending`
                 // is a full send queue, which the park below waits out;
@@ -1207,7 +1223,7 @@ where
             let progress = self.inner.state.with_handle(stream, |state| {
                 state.try_write_tcp_bytes(stream, &mut bytes)
             })?;
-            self.drive_tcp().await?;
+            self.drive_tcp_for_stream(stream).await?;
             match progress {
                 TcpWriteProgress::Room(queued) => {
                     written += queued;
@@ -1217,16 +1233,17 @@ where
                     continue;
                 }
                 TcpWriteProgress::Pending => {
-                    // `drive_tcp` above may have consumed a peer ACK that freed
-                    // send-queue room (or a RST that closed the send side); check
-                    // once more before returning or timing out so a zero-timeout
-                    // write sees an already-arrived ACK on its first call.
+                    // `drive_tcp_for_stream` above may have consumed a peer ACK
+                    // that freed send-queue room (or a RST that closed the send
+                    // side); check once more before returning or timing out so a
+                    // zero-timeout write sees an already-arrived ACK on its first
+                    // call.
                     let retry = self.inner.state.with_handle(stream, |state| {
                         state.try_write_tcp_bytes(stream, &mut bytes)
                     })?;
                     match retry {
                         TcpWriteProgress::Room(queued) => {
-                            self.drive_tcp().await?;
+                            self.drive_tcp_for_stream(stream).await?;
                             written += queued;
                             if bytes.is_empty() || nonblocking {
                                 return Ok(written);
@@ -1437,7 +1454,8 @@ where
             return Ok(read);
         }
         let drive_started = self.profile_start();
-        self.drive_tcp_read_network_burst(buffer.capacity()).await?;
+        self.drive_tcp_read_network_burst(stream, buffer.capacity())
+            .await?;
         self.record_network_profile("tcp-read-into-drive-network", drive_started);
         let read =
             self.poll_tcp_read_into_once(stream, buffer, TcpReadPhasePrefix::IntoAfterDrive, peek)?;
@@ -1556,7 +1574,9 @@ where
                         profile_prefix: TcpReadPhasePrefix::Polling,
                     }),
                     true,
-                    NetworkPollScope::Interface,
+                    NetworkPollScope::Interface {
+                        owner_pair: Some(self.pair_of_handle(stream)),
+                    },
                     &self.inner.poll,
                 )
                 .await
@@ -1605,7 +1625,10 @@ where
 
             let drive_started = self.profile_start();
             let outcome = self
-                .poll_network_once(NetworkPollSource::Tcp)
+                .poll_network_once_for_pair(
+                    NetworkPollSource::Tcp,
+                    Some(self.pair_of_handle(stream)),
+                )
                 .await
                 .map_err(|error| {
                     TcpError::from_io(error, NetworkErrorDetail::VirtioAdvanceFailed)
@@ -1675,19 +1698,27 @@ where
             .map_err(|error| TcpError::from_io(error, NetworkErrorDetail::VirtioAdvanceFailed))
     }
 
+    pub(super) async fn drive_tcp_for_stream(&self, stream: TcpStreamId) -> Result<(), TcpError> {
+        self.drive_network_for_pair(NetworkPollSource::Tcp, self.pair_of_handle(stream))
+            .await
+            .map_err(|error| TcpError::from_io(error, NetworkErrorDetail::VirtioAdvanceFailed))
+    }
+
     pub(super) async fn drive_tcp_read_burst(
         &self,
         stream: TcpStreamId,
         max_bytes: usize,
     ) -> Result<TcpReadProgress, TcpError> {
-        self.drive_tcp_read_network_burst(max_bytes).await?;
+        self.drive_tcp_read_network_burst(stream, max_bytes).await?;
         self.poll_tcp_read_once(stream, max_bytes, TcpReadPhasePrefix::AfterDrive)
     }
 
     pub(super) async fn drive_tcp_read_network_burst(
         &self,
+        stream: TcpStreamId,
         max_bytes: usize,
     ) -> Result<(), TcpError> {
+        let owner_pair = self.pair_of_handle(stream);
         let capabilities = self.inner.device.capabilities().events;
         let rounds = if capabilities.polling && max_bytes > self.inner.device.max_frame_len() {
             NETWORK_TCP_READ_BURST_ROUNDS
@@ -1695,21 +1726,30 @@ where
             1
         };
         let outcome = self
-            .poll_network_once(NetworkPollSource::Tcp)
+            .poll_network_once_for_pair(NetworkPollSource::Tcp, Some(owner_pair))
             .await
             .map_err(|error| TcpError::from_io(error, NetworkErrorDetail::VirtioAdvanceFailed))?;
         if rounds > 1 && outcome.0.receive_saturated(outcome.1) {
             let mut deferred_transmit = false;
+            let mut burst_error = None;
             for _ in 1..rounds {
-                let outcome = self
-                    .poll_network_receive_once(NetworkPollSource::Tcp)
+                match self
+                    .poll_network_receive_once_for_pair(NetworkPollSource::Tcp, Some(owner_pair))
                     .await
-                    .map_err(|error| {
-                        TcpError::from_io(error, NetworkErrorDetail::VirtioAdvanceFailed)
-                    })?;
-                deferred_transmit |= outcome.0.received_frames != 0;
-                if !outcome.0.receive_saturated(outcome.1) {
-                    break;
+                {
+                    Ok(outcome) => {
+                        deferred_transmit |= outcome.0.received_frames != 0;
+                        if !outcome.0.receive_saturated(outcome.1) {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        burst_error = Some(TcpError::from_io(
+                            error,
+                            NetworkErrorDetail::VirtioAdvanceFailed,
+                        ));
+                        break;
+                    }
                 }
             }
             if deferred_transmit {
@@ -1718,22 +1758,28 @@ where
                 // Re-entering a full network poll showed up as extra
                 // `tcp-read-drive-network` work in local AArch64/HVF profiles.
                 let budget = self.inner.poll.budget();
-                let (transmitted, _) = self
+                let tx = self
                     .submit_network_transmit(
                         NetworkPollSource::Tcp,
                         budget,
-                        NetworkPollScope::Interface,
+                        NetworkPollScope::Interface {
+                            owner_pair: Some(owner_pair),
+                        },
                     )
                     .map_err(|error| {
                         TcpError::from_io(error, NetworkErrorDetail::VirtioAdvanceFailed)
                     })?;
-                if transmitted != 0 {
+                if tx.transmitted_frames != 0 {
                     self.inner.poll.complete(NetworkPollProgress {
                         received_frames: 0,
                         reclaimed_tx: 0,
-                        transmitted_frames: transmitted,
+                        transmitted_frames: tx.transmitted_frames,
+                        deferred_tx: tx.deferred,
                     });
                 }
+            }
+            if let Some(error) = burst_error {
+                return Err(error);
             }
         }
         Ok(())
@@ -1816,7 +1862,7 @@ where
             RxFrameDispatch::Delivered { shard_idx } => {
                 batch.arrivals.record(shard_idx);
                 self.inner.state.record_received(shard_idx, 1);
-                batch.delivered += 1;
+                batch.drained += 1;
                 batch.delivered_bytes = batch.delivered_bytes.saturating_add(frame_len);
             }
             // The frame is already off the ring and cannot be put back,
@@ -1824,12 +1870,16 @@ where
             // means and what the peer's retransmission is for. The rest
             // of the batch belongs to other shards and is delivered
             // regardless: one saturated flow does not get to drop
-            // another flow's segments, nor an ARP request.
+            // another flow's segments, nor an ARP request. It still
+            // came off the ring and was demuxed, so it consumes the
+            // poll's receive budget while staying counted separately
+            // under `rx_refused_frames`.
             RxFrameDispatch::Backpressured { shard_idx } => {
                 self.inner.state.record_receive_refused(shard_idx, 1);
+                batch.drained += 1;
             }
             RxFrameDispatch::Malformed => {
-                batch.delivered += 1;
+                batch.drained += 1;
                 batch.delivered_bytes = batch.delivered_bytes.saturating_add(frame_len);
             }
         }
@@ -1868,18 +1918,22 @@ where
     /// `limit` bounds the frames the whole sweep hands to `sink`, and
     /// with it how long any one pair is held.
     ///
-    /// A pair that refuses ends the sweep, and the refusal travels back
-    /// beside the count of frames the sweep had already delivered. The
-    /// refusal is counted against the pair that produced it here,
-    /// because this is the last place that knows which pair that was.
+    /// A pair that refuses is counted against itself here — this is the
+    /// last place that knows which pair produced it — and the sweep
+    /// continues across the remaining pairs so a fault on one pair does
+    /// not starve another. Only a refusal on a pair that concerns
+    /// `scope` is carried back to the caller.
     fn receive_frames_immediate(
         &self,
         pairs: impl Iterator<Item = usize>,
         limit: usize,
+        scope: NetworkPollScope,
         mut sink: impl FnMut(&RxFrame),
-    ) -> Option<RxDrain> {
+    ) -> Option<ReceiveSweep> {
         let mut received = 0usize;
         let mut drained_a_pair = false;
+        let mut refused_any = false;
+        let mut reported_refusal = None;
         for pair_idx in pairs {
             if received >= limit {
                 break;
@@ -1895,13 +1949,20 @@ where
             received += drain.received;
             if let Some(refusal) = drain.refusal {
                 self.inner.state.record_receive_device_refusal(pair_idx);
-                return Some(RxDrain::refused(received, refusal));
+                refused_any = true;
+                if scope.reports_refusal_on(pair_idx) && reported_refusal.is_none() {
+                    reported_refusal = Some(refusal);
+                }
             }
         }
         if !drained_a_pair {
             return None;
         }
-        Some(RxDrain::completed(received))
+        Some(ReceiveSweep {
+            received,
+            refused_any,
+            reported_refusal,
+        })
     }
 
     pub(super) async fn poll_network_once_with_tcp_read(
@@ -1942,6 +2003,7 @@ where
 
         let mut received = 0usize;
         let mut received_bytes = 0usize;
+        let mut reported_refusal = None;
         let receive_started = self.profile_start();
         // How many frames one poll may hand the stack is fixed at
         // `Stack` construction, so it is read from the cached
@@ -1993,6 +2055,7 @@ where
             let drain = self.receive_frames_immediate(
                 scope.pairs(local_pair, pair_count),
                 receive_limit,
+                scope,
                 |frame| self.deliver_rx_frame(frame, received_at, &mut batch),
             );
             let ring_finished = self.profile_start();
@@ -2021,10 +2084,10 @@ where
             // else, who is delivering it and wakes the pair's waiters
             // if it lets go with frames left on the ring. The caller
             // parks on the wait it armed before this poll.
-            let Some(RxDrain { refusal, .. }) = drain else {
+            let Some(sweep) = drain else {
                 break;
             };
-            received += batch.delivered;
+            received += batch.drained;
             received_bytes = received_bytes.saturating_add(batch.delivered_bytes);
             // Every shard that took a frame is released here, after the
             // ring and shard locks are gone, so a woken waiter never
@@ -2039,14 +2102,14 @@ where
                 batch.arrivals.len(),
             );
 
-            // The drain that produced this batch was refused. The frames
-            // in front of the refusal have reached their shards and
-            // their receive slots are back with the device, so the error
-            // is what is left to report.
-            if let Some(refusal) = refusal {
-                return Err(refusal);
+            if reported_refusal.is_none() {
+                reported_refusal = sweep.reported_refusal;
             }
-            if received_batch == 0 {
+            // A refused drain still delivered the frames in front of it
+            // and notified their shards; stop draining so this round
+            // still drives TCP timers and transmits egress rather than
+            // returning early or re-draining the faulting ring.
+            if sweep.refused_any || received_batch == 0 {
                 break;
             }
         }
@@ -2072,7 +2135,7 @@ where
                 .unwrap_or_else(|error| tracing::debug!(?error, "failed to drive TCP control"));
         };
         match scope {
-            NetworkPollScope::Interface => self.inner.state.for_each(drive_tcp),
+            NetworkPollScope::Interface { .. } => self.inner.state.for_each(drive_tcp),
             NetworkPollScope::Pair { pair, .. } => {
                 self.inner
                     .state
@@ -2080,7 +2143,9 @@ where
             }
         }
         let tcp_finished = self.profile_start();
-        if let Some(probe) = tcp_read_probe {
+        if reported_refusal.is_none()
+            && let Some(probe) = tcp_read_probe
+        {
             tcp_read_started = self.profile_start();
             tcp_read = Some(self.inner.state.with_handle_receive_drain(
                 probe.stream,
@@ -2105,17 +2170,29 @@ where
             );
         }
 
-        let (transmitted, _) = if submit_transmit {
+        let tx = if submit_transmit {
             self.submit_network_transmit(source, budget, scope)?
         } else {
-            (0, 0)
+            NetworkTransmitOutcome {
+                transmitted_frames: 0,
+                deferred: false,
+            }
         };
         let progress = NetworkPollProgress {
             received_frames: received,
             reclaimed_tx: reclaimed,
-            transmitted_frames: transmitted,
+            transmitted_frames: tx.transmitted_frames,
+            deferred_tx: tx.deferred,
         };
         poll.complete(progress);
+        if let Some(refusal) = reported_refusal {
+            if tx.deferred
+                && let NetworkPollScope::Pair { pair, .. } = scope
+            {
+                self.inner.state.raise_shard_progress(pair);
+            }
+            return Err(refusal);
+        }
         Ok(NetworkPollOutcome {
             progress,
             budget,

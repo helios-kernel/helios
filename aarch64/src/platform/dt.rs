@@ -534,35 +534,46 @@ fn gic(fdt: &Fdt<'_>) -> Result<GicDescription, PlatformError> {
     let node = find_compatible(fdt, GIC_V3).ok_or(PlatformError::DeviceTreeMissing(
         "arm,gic-v3 interrupt controller node",
     ))?;
-    if let Some(regions) = node.property("#redistributor-regions") {
-        let regions =
-            crate::fdt_cells_to_usize(regions.value, "AArch64 GIC #redistributor-regions");
-        if regions != 1 {
-            return Err(PlatformError::DeviceTree(
-                "the GIC declares more than one redistributor region",
-            ));
+    let region_count = match node.property("#redistributor-regions") {
+        Some(regions) => {
+            let count =
+                crate::fdt_cells_to_usize(regions.value, "AArch64 GIC #redistributor-regions");
+            if count == 0 {
+                return Err(PlatformError::DeviceTree(
+                    "the GIC declares zero redistributor regions",
+                ));
+            }
+            count
         }
-    }
+        None => 1,
+    };
     let mut reg = node.raw_reg().ok_or(PlatformError::DeviceTree(
         "the GIC node has no reg property",
     ))?;
     let distributor = reg.next().ok_or(PlatformError::DeviceTree(
         "the GIC node has no distributor reg entry",
     ))?;
-    let redistributor = reg.next().ok_or(PlatformError::DeviceTree(
-        "the GIC node has no redistributor reg entry",
-    ))?;
+    let mut redistributor_regions = Slots::new();
+    for _ in 0..region_count {
+        let redistributor = reg.next().ok_or(PlatformError::DeviceTree(
+            "the GIC node has fewer redistributor reg entries than #redistributor-regions",
+        ))?;
+        redistributor_regions.push(
+            MmioRegion {
+                base: crate::fdt_cells_to_usize(redistributor.address, "AArch64 GICR reg address"),
+                size: crate::fdt_cells_to_usize(redistributor.size, "AArch64 GICR reg size"),
+            },
+            "GIC redistributor discovery ranges",
+        );
+    }
     Ok(GicDescription {
         distributor: MmioRegion {
             base: crate::fdt_cells_to_usize(distributor.address, "AArch64 GICD reg address"),
             size: crate::fdt_cells_to_usize(distributor.size, "AArch64 GICD reg size"),
         },
-        redistributor: MmioRegion {
-            base: crate::fdt_cells_to_usize(redistributor.address, "AArch64 GICR reg address"),
-            size: crate::fdt_cells_to_usize(redistributor.size, "AArch64 GICR reg size"),
-        },
-        // A device tree names the redistributor range but not which
-        // frame in it belongs to which processor; the driver matches
+        redistributor_regions,
+        // A device tree names the redistributor ranges but not which
+        // frame in them belongs to which processor; the driver matches
         // each frame by the affinity it reports for itself.
         redistributors: Slots::new(),
     })

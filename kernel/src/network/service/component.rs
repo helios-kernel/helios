@@ -77,7 +77,7 @@ where
             let mut query_sent = false;
             let step = loop {
                 let wait = self.shard_wait(socket.shard_idx);
-                self.drive_dns().await?;
+                self.drive_dns_for_shard(socket.shard_idx).await?;
                 let now = StackInstant::from_nanos(self.now_nanos());
                 let polled = {
                     let mut shard = self.inner.state.shard_at(socket.shard_idx).lock();
@@ -121,7 +121,7 @@ where
                         detail: NetworkErrorDetail::DnsLookupTimeout,
                     });
                 }
-                self.drive_dns().await?;
+                self.drive_dns_for_shard(socket.shard_idx).await?;
                 self.wait_for_shard_progress(
                     wait,
                     self.retransmit_wait(deadline_nanos, NETWORK_RETRANSMIT_WAIT),
@@ -219,7 +219,7 @@ where
             // the exact case that made `--smp 4` DNS lookups time out
             // while the per-operation wait was a device-event wait.
             let wait = self.shard_wait(socket.shard_idx);
-            self.drive_dns().await?;
+            self.drive_dns_for_shard(socket.shard_idx).await?;
             let now = StackInstant::from_nanos(self.now_nanos());
             let mut shard = self.inner.state.shard_at(socket.shard_idx).lock();
             shard.send_dns_queries(socket, queries, host, &answers, now)?;
@@ -237,7 +237,7 @@ where
                     detail: NetworkErrorDetail::DnsLookupTimeout,
                 });
             }
-            self.drive_dns().await?;
+            self.drive_dns_for_shard(socket.shard_idx).await?;
             // A dropped query is answered by nothing, so the resolver
             // owns its own retransmission and bounds the wait by it.
             self.wait_for_shard_progress(
@@ -440,15 +440,21 @@ where
         // The configuration duty runs the client, which queues the
         // REQUEST that is due, and submitting it puts it on the device.
         self.drive_interface_configuration();
-        if let Err(error) = self.drive_network(NetworkPollSource::Configuration).await {
+        if let Err(error) = self
+            .drive_network_for_pair(NetworkPollSource::Configuration, self.default_pair())
+            .await
+        {
             tracing::warn!(?error, "the lease re-validation could not be sent");
         }
     }
 
-    pub(super) async fn drive_dns(&self) -> Result<(), DnsError> {
-        self.drive_network(NetworkPollSource::Dns)
-            .await
-            .map_err(|error| DnsError::from_io(error, NetworkErrorDetail::VirtioAdvanceFailed))
+    pub(super) async fn drive_dns_for_shard(&self, shard_idx: usize) -> Result<(), DnsError> {
+        self.drive_network_for_pair(
+            NetworkPollSource::Dns,
+            self.inner.pairs.pair_of_shard(shard_idx),
+        )
+        .await
+        .map_err(|error| DnsError::from_io(error, NetworkErrorDetail::VirtioAdvanceFailed))
     }
 
     pub(super) async fn acquire_dhcp_address(&self) -> Result<KernelIpv4Cidr, NetworkControlError> {
@@ -456,7 +462,7 @@ where
             // The lease is negotiated on the default shard, which is
             // where the offer demuxes back to.
             let wait = self.default_shard_wait();
-            self.drive_network(NetworkPollSource::Configuration)
+            self.drive_network_for_pair(NetworkPollSource::Configuration, self.default_pair())
                 .await
                 .map_err(|_| NetworkControlError::BackendFault)?;
             let now = StackInstant::from_nanos(self.now_nanos());
@@ -474,7 +480,7 @@ where
             if let Some(cidr) = next {
                 return Ok(cidr);
             }
-            self.drive_network(NetworkPollSource::Configuration)
+            self.drive_network_for_pair(NetworkPollSource::Configuration, self.default_pair())
                 .await
                 .map_err(|_| NetworkControlError::BackendFault)?;
             // This walk has no caller deadline of its own; a dropped

@@ -1546,6 +1546,9 @@ pub struct HostDirEntry {
     /// not say (`DT_UNKNOWN` with a qid type that decides nothing): the
     /// caller then asks for the entry's attributes.
     pub kind: Option<NodeKind>,
+    /// The entry's inode number on the host (`qid.path` over 9p, `d_ino`
+    /// on the hosted backend).
+    pub inode: u64,
 }
 
 /// How much of one directory the caller of [`HostFileSystem::read_dir`] is
@@ -1733,15 +1736,42 @@ pub enum HostFsError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostFsErrorKind {
-    NoEntry,
+    Access,
+    Already,
+    BadDescriptor,
+    Busy,
+    Deadlock,
+    Quota,
     Exist,
-    NotDirectory,
+    FileTooLarge,
+    IllegalByteSequence,
+    InProgress,
+    Interrupted,
+    Invalid,
     IsDirectory,
-    NotEmpty,
-    ReadOnly,
-    Unsupported,
+    Loop,
+    TooManyLinks,
+    MessageSize,
     NameTooLong,
+    NoDevice,
+    NoEntry,
+    NoLock,
+    OutOfMemory,
     NoSpace,
+    NotDirectory,
+    NotEmpty,
+    NotRecoverable,
+    Unsupported,
+    NoTty,
+    NoSuchDevice,
+    Overflow,
+    NotPermitted,
+    Pipe,
+    ReadOnly,
+    InvalidSeek,
+    TextFileBusy,
+    CrossDevice,
+    Stale,
     Io,
     /// A kind the kernel never opens, with the error that refuses it.
     Refused(FsError),
@@ -1749,16 +1779,58 @@ pub enum HostFsErrorKind {
 
 impl HostFsError {
     pub const fn kind(&self) -> HostFsErrorKind {
+        // 9P2000.L `Rlerror` carries Linux `include/uapi/asm-generic/errno-base.h`
+        // and `include/uapi/asm-generic/errno.h` values.
+        const EPERM: u32 = 1;
+        const ENOENT: u32 = 2;
+        const EINTR: u32 = 4;
+        const EIO: u32 = 5;
+        const ENXIO: u32 = 6;
+        const EBADF: u32 = 9;
+        const ENOMEM: u32 = 12;
+        const EACCES: u32 = 13;
+        const EBUSY: u32 = 16;
+        const EEXIST: u32 = 17;
+        const EXDEV: u32 = 18;
+        const ENODEV: u32 = 19;
+        const ENOTDIR: u32 = 20;
+        const EISDIR: u32 = 21;
+        const EINVAL: u32 = 22;
+        const ENOTTY: u32 = 25;
+        const ETXTBSY: u32 = 26;
+        const EFBIG: u32 = 27;
+        const ENOSPC: u32 = 28;
+        const ESPIPE: u32 = 29;
+        const EROFS: u32 = 30;
+        const EMLINK: u32 = 31;
+        const EPIPE: u32 = 32;
+        const EDEADLK: u32 = 35;
+        const ENAMETOOLONG: u32 = 36;
+        const ENOLCK: u32 = 37;
+        const ENOSYS: u32 = 38;
+        const ENOTEMPTY: u32 = 39;
+        const ELOOP: u32 = 40;
+        const EOVERFLOW: u32 = 75;
+        const EILSEQ: u32 = 84;
+        const EMSGSIZE: u32 = 90;
+        const EOPNOTSUPP: u32 = 95;
+        const EALREADY: u32 = 114;
+        const EINPROGRESS: u32 = 115;
+        const ESTALE: u32 = 116;
+        const EDQUOT: u32 = 122;
+        const ENOTRECOVERABLE: u32 = 131;
+
         match self {
             HostFsError::Transport(IoError::NotFound) => HostFsErrorKind::NoEntry,
             HostFsError::Transport(IoError::AlreadyExists) => HostFsErrorKind::Exist,
             HostFsError::Transport(IoError::NotDirectory) => HostFsErrorKind::NotDirectory,
             HostFsError::Transport(IoError::IsDirectory) => HostFsErrorKind::IsDirectory,
             HostFsError::Transport(IoError::DirectoryNotEmpty) => HostFsErrorKind::NotEmpty,
-            HostFsError::Transport(IoError::PermissionDenied)
-            | HostFsError::Transport(IoError::ReadOnly) => HostFsErrorKind::ReadOnly,
+            HostFsError::Transport(IoError::PermissionDenied) => HostFsErrorKind::NotPermitted,
+            HostFsError::Transport(IoError::ReadOnly) => HostFsErrorKind::ReadOnly,
             HostFsError::Transport(IoError::Unsupported) => HostFsErrorKind::Unsupported,
             HostFsError::NameTooLong { .. } => HostFsErrorKind::NameTooLong,
+            HostFsError::Utf8 => HostFsErrorKind::IllegalByteSequence,
             HostFsError::Refused { refusal, .. } => HostFsErrorKind::Refused(*refusal),
             HostFsError::Transport(IoError::InvalidBufferLength { .. })
             | HostFsError::Transport(IoError::InvalidDeviceConfig(_))
@@ -1767,16 +1839,45 @@ impl HostFsError {
             | HostFsError::Transport(IoError::Replenishing)
             | HostFsError::Transport(IoError::Exhausted)
             | HostFsError::Protocol(_)
-            | HostFsError::Utf8
             | HostFsError::DirectoryTooLarge { .. } => HostFsErrorKind::Io,
-            HostFsError::Server(code) => match code {
-                2 => HostFsErrorKind::NoEntry,
-                17 => HostFsErrorKind::Exist,
-                20 => HostFsErrorKind::NotDirectory,
-                21 => HostFsErrorKind::IsDirectory,
-                39 => HostFsErrorKind::NotEmpty,
-                // `ENOSPC`; a 9p2000.L `Rlerror` carries the host's Linux errno.
-                28 => HostFsErrorKind::NoSpace,
+            HostFsError::Server(code) => match *code {
+                EPERM => HostFsErrorKind::NotPermitted,
+                ENOENT => HostFsErrorKind::NoEntry,
+                EINTR => HostFsErrorKind::Interrupted,
+                EIO => HostFsErrorKind::Io,
+                ENXIO => HostFsErrorKind::NoSuchDevice,
+                EBADF => HostFsErrorKind::BadDescriptor,
+                ENOMEM => HostFsErrorKind::OutOfMemory,
+                EACCES => HostFsErrorKind::Access,
+                EBUSY => HostFsErrorKind::Busy,
+                EEXIST => HostFsErrorKind::Exist,
+                EXDEV => HostFsErrorKind::CrossDevice,
+                ENODEV => HostFsErrorKind::NoDevice,
+                ENOTDIR => HostFsErrorKind::NotDirectory,
+                EISDIR => HostFsErrorKind::IsDirectory,
+                EINVAL => HostFsErrorKind::Invalid,
+                ENOTTY => HostFsErrorKind::NoTty,
+                ETXTBSY => HostFsErrorKind::TextFileBusy,
+                EFBIG => HostFsErrorKind::FileTooLarge,
+                ENOSPC => HostFsErrorKind::NoSpace,
+                ESPIPE => HostFsErrorKind::InvalidSeek,
+                EROFS => HostFsErrorKind::ReadOnly,
+                EMLINK => HostFsErrorKind::TooManyLinks,
+                EPIPE => HostFsErrorKind::Pipe,
+                EDEADLK => HostFsErrorKind::Deadlock,
+                ENAMETOOLONG => HostFsErrorKind::NameTooLong,
+                ENOLCK => HostFsErrorKind::NoLock,
+                ENOSYS | EOPNOTSUPP => HostFsErrorKind::Unsupported,
+                ENOTEMPTY => HostFsErrorKind::NotEmpty,
+                ELOOP => HostFsErrorKind::Loop,
+                EOVERFLOW => HostFsErrorKind::Overflow,
+                EILSEQ => HostFsErrorKind::IllegalByteSequence,
+                EMSGSIZE => HostFsErrorKind::MessageSize,
+                EALREADY => HostFsErrorKind::Already,
+                EINPROGRESS => HostFsErrorKind::InProgress,
+                ESTALE => HostFsErrorKind::Stale,
+                EDQUOT => HostFsErrorKind::Quota,
+                ENOTRECOVERABLE => HostFsErrorKind::NotRecoverable,
                 _ => HostFsErrorKind::Io,
             },
         }
