@@ -74,7 +74,7 @@ use helios_hal::cpu::{
     ResumeHandoffWire, SnapshotPoint, SnapshotUnsupported, Timebase, TimerInterrupt,
     X86_64SnapshotContext, current_processor,
 };
-use helios_hal::critical_section::ProcessorIdentity;
+use helios_hal::critical_section::{LocalInterruptsMasked, ProcessorIdentity};
 use helios_hal::entropy::{EntropyQuality, EntropyUnavailable};
 use helios_hal::memory::MemoryRegion;
 use helios_hal::numa::NumaTopology;
@@ -1423,36 +1423,36 @@ impl Cpu for X86Cpu {
         self.state.bootstrap_processor()
     }
 
-    fn park_current(&self) {
+    fn park_current(&self, masked: LocalInterruptsMasked) {
         // HLT halts the processor until an unmasked interrupt fires.
-        // Masking IRQs around the flag test and the halt is what makes
-        // the pair race-free: the run loop parks after finding its
-        // queue empty, and a wake published in the gap between those
-        // two either lands in `wake_pending`, which the masked test
-        // below observes, or arrives as an interrupt that is already
-        // pending when the halt begins. Without the latch that wake was
-        // acknowledged and discarded, and the processor slept on work
-        // it already had until the next local APIC tick.
+        // The caller masked IRQs before its final ready-work re-test and
+        // hands the guard here: no local interrupt handler (device
+        // completion, timer tick, wake IPI) can run between that re-test
+        // and the halt. Any local or remote interrupt raised after masking
+        // stays pending in the LAPIC IRR, and any remote wake published
+        // through `wake_processor` also sets `wake_pending`.
         //
-        // `sti` has a one-instruction shadow, so `sti; hlt` is atomic:
-        // an IPI arriving between the two cannot be taken before the
-        // halt. The same pairing on AArch64 is `wfi` under a masked
-        // DAIF (`aarch64/src/lib.rs`).
+        // `sti` has a one-instruction shadow, so `sti; hlt` is atomic: an
+        // interrupt already pending or arriving between the two cannot be
+        // taken and forgotten before the halt.
         assert!(
-            x86_64::instructions::interrupts::are_enabled(),
-            "x86 park_current was entered with interrupts masked, where HLT never returns"
+            !x86_64::instructions::interrupts::are_enabled(),
+            "x86 park_current was entered with interrupts unmasked"
         );
-        x86_64::instructions::interrupts::disable();
-        // `cli` is `asm!(..., options(nomem))`, which is not a
-        // synchronisation point, so the flag read must be pinned below
-        // it explicitly. `CriticalSectionState::acquire` fences the same
-        // way after masking, for the same reason.
-        compiler_fence(Ordering::SeqCst);
+        assert!(
+            masked.was_enabled(),
+            "x86 park_current was entered under an outer interrupt mask, where HLT never returns"
+        );
         if smp::current_runtime().take_wake_pending() {
-            x86_64::instructions::interrupts::enable();
+            drop(masked);
             return;
         }
-        // SAFETY: interrupts were disabled above after checking `wake_pending`,
+        // SAFETY: `masked` recorded that interrupts were enabled before the
+        // caller masked them, and `sti; hlt` below restores that enabled state
+        // atomically.
+        let _ = unsafe { masked.into_was_enabled() };
+        compiler_fence(Ordering::SeqCst);
+        // SAFETY: interrupts are currently masked after checking `wake_pending`,
         // and `sti; hlt` atomically enables interrupts and halts until the next
         // unmasked interrupt arrives.
         unsafe {
@@ -1532,9 +1532,9 @@ impl Cpu for X86Cpu {
     }
 
     fn wake_processor(&self, processor: ProcessorId) {
-        // Publish before signalling: `park_current` masks interrupts
-        // around its own test, so a target on its way into HLT either
-        // sees this store or takes the pending IPI.
+        // Publish before signalling: `park_current` runs under masked
+        // interrupts, so a target on its way into HLT either sees this
+        // store or takes the pending IPI.
         if let Some(apic_id) = self.state.publish_wake(processor) {
             smp::send_wake_ipi(apic_id);
         }
