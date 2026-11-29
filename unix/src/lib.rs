@@ -13,3 +13,8 @@ pub use termination::{ChildTermination, SignalTermination};
 mod runtime;
 #[cfg(feature = "runtime")]
 pub use runtime::*;
+
+#[cfg(all(test, feature = "runtime"))]
+helios_hal::critical_section::set_local_interrupt_mask_impl!(
+    helios_hal::critical_section::NoopInterruptMask
+);

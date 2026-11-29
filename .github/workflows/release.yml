@@ -205,11 +205,11 @@ jobs:
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
 
   # The profile the released kernel was built with, shipped beside it
-  # (#226). Every x86-64 release build reads the latest release's
-  # `helios-kernel.profdata`, and the profile is refreshed here, at
-  # release time, by the collection `bench-suite.yml` runs — the same
-  # composite action, so what a release ships and what CI measures cannot
-  # drift.
+  # (#226). `helios-cli profile-fetch` reads the newest default-branch
+  # `helios-kernel-profdata` collection artifact by default and reads a
+  # release's `helios-kernel.profdata` asset only with `--tag`; the release
+  # profile is collected here by the same composite action `bench-suite.yml`
+  # runs, so what a release ships and what CI measures cannot drift.
   #
   # It runs on the bench lane's machine class with KVM and names the
   # accelerator (AGENTS.md §5): the collection boots the lane's workloads,
@@ -284,8 +284,9 @@ jobs:
         run: |
           set -euo pipefail
           # `gh release upload` names an asset after the file it uploads,
-          # so the stable names are made here: `helios-cli profile-fetch`
-          # and every x86-64 release build ask for them by name.
+          # so the stable names are made here: `helios-cli profile-fetch --tag`
+          # asks for `helios-kernel.profdata` by name, and the released kernel
+          # and boot payload keep stable asset names beside it.
           mkdir -p assets
           cp profiles/helios-kernel.profdata assets/helios-kernel.profdata
           # Where the step above put the kernel is the inspector's
