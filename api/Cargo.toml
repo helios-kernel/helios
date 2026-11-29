@@ -2,6 +2,7 @@
 name = "helios-api"
 version = "0.1.0"
 edition.workspace = true
+publish = false
 
 [features]
 default = ["channel", "fs", "http", "inspect", "io", "net", "programs", "serial", "sync", "task", "tracing"]
