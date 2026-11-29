@@ -85,7 +85,6 @@ pub use buffer::{
     BYTES_PER_PIXEL, Buffer, BufferError, GuestMemory, MAX_VIEWS, Span, ViewError, ViewGroup,
     ViewId, ViewTable, WASM_PAGE_BYTES,
 };
-pub(crate) use component::ComponentCache;
 pub use component::{
     COMPONENT_ASYNC_STACK_SIZE, CompiledComponent, ComponentExecContext, ComponentExecutor,
     ComponentExitStatus, ComponentFsNodeKind, ComponentFsPathError, ComponentFsResourceError,
@@ -108,6 +107,7 @@ pub use component::{
     resolve_guest_path, retire_queued_handles, store_kernel_heap_bytes, strip_directory_prefix,
     wait_until_runtime_deadline,
 };
+pub(crate) use component::{CacheLookup, ComponentCache};
 pub use device::{
     DEFAULT_DMA_BUDGET_BYTES, DeviceDmaHooks, DeviceGrant, DeviceGrantRegistry,
     DeviceInterruptHooks, DeviceInterruptRoute, DeviceName, DeviceOwnership, DeviceVmHooks,
@@ -136,11 +136,11 @@ pub use exec::{
     ProgressMark, ProgressSignal, RawMutex, RawMutexLease, RawRwLock, RawRwLockReadLease,
     RawRwLockWriteLease, ReadyLink, RwLock, RwLockReadGuard, RwLockWriteGuard, SequenceSignal,
     SharedTimeline, SignalTimeline, Sleep, Spawner, SubtreeObservation, TaskCapacityError,
-    TaskFunding, Timeline, TimelineError, TimelinePoint, TimelineSource, Timer, TraceEvent,
-    TraceField, TraceFilter, TraceHistory, TraceLevel, TraceLog, TraceValue, UptimeClock, YieldNow,
-    elapsed_millis, matches_perf_metric_filter, matches_profile_filter, matches_trace_filter,
-    monotonic_nanos, online_processor_count, parse_console_text, wait_timelines,
-    wall_clock_offset_nanos, yield_now,
+    TaskFunding, Timeline, TimelineError, TimelinePoint, TimelineSource, Timer, TraceCursorPage,
+    TraceEvent, TraceField, TraceFilter, TraceHistory, TraceLevel, TraceLog, TraceValue,
+    UptimeClock, YieldNow, elapsed_millis, matches_perf_metric_filter, matches_profile_filter,
+    matches_trace_filter, monotonic_nanos, online_processor_count, parse_console_text,
+    wait_timelines, wall_clock_offset_nanos, yield_now,
 };
 pub use gpu::{
     BlobCreate, BlobHold, BlobMapping, CompletionSignal, Gpu3dOwnership, Gpu3dService,

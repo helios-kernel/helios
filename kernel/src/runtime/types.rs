@@ -1466,6 +1466,9 @@ pub struct HostDirEntry {
     /// not say (`DT_UNKNOWN` with a qid type that decides nothing): the
     /// caller then asks for the entry's attributes.
     pub kind: Option<NodeKind>,
+    /// The entry's inode number on the host (`qid.path` over 9p, `d_ino`
+    /// on the hosted backend).
+    pub inode: u64,
 }
 
 /// How much of one directory the caller of [`HostFileSystem::read_dir`] is

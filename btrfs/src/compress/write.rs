@@ -38,7 +38,8 @@ pub trait Encoder: Send {
 }
 
 pub struct Zlib {
-    state: Box<CompressorOxide>,
+    level: u8,
+    state: Option<Box<CompressorOxide>>,
     output: Vec<u8>,
 }
 
@@ -49,26 +50,39 @@ impl Zlib {
 
     /// A zlib encoder at deflate level `level`, 0 to 10, as Linux's
     /// `compress=zlib:<level>` selects.
+    ///
+    /// Allocates `CompressorOxide` lazily on first encode rather than at mount
+    /// time: `Box::<CompressorOxide>::default()` builds its ~36 KiB dictionary
+    /// on the caller's stack before moving it to the heap, which would run
+    /// below a fiber stack's host reserve during a mount hostcall.
+    #[inline(never)]
     pub fn at_level(level: u8) -> Self {
-        let mut state = Box::<CompressorOxide>::default();
-        state.set_format_and_level(DataFormat::Zlib, level);
         Self {
-            state,
+            level,
+            state: None,
             output: Vec::new(),
         }
+    }
+
+    #[inline(never)]
+    fn alloc_state(level: u8) -> Box<CompressorOxide> {
+        let mut state = Box::<CompressorOxide>::default();
+        state.set_format_and_level(DataFormat::Zlib, level);
+        state
     }
 }
 
 impl Encoder for Zlib {
     const ALGORITHM: Compression = Compression::Zlib;
     fn encode(&mut self, input: &[u8], _: usize) -> Result<Option<Encoded<'_>>, EncodeError> {
-        self.state.reset();
+        let level = self.level;
+        let state = self.state.get_or_insert_with(|| Self::alloc_state(level));
+        state.reset();
         self.output.clear();
-        let (status, consumed) =
-            compress_to_output(&mut self.state, input, TDEFLFlush::Finish, |bytes| {
-                self.output.extend_from_slice(bytes);
-                true
-            });
+        let (status, consumed) = compress_to_output(state, input, TDEFLFlush::Finish, |bytes| {
+            self.output.extend_from_slice(bytes);
+            true
+        });
         if status != TDEFLStatus::Done || consumed != input.len() {
             return Err(EncodeError::Zlib {
                 status,
@@ -90,6 +104,7 @@ pub struct Lzo {
 }
 
 impl Lzo {
+    #[inline(never)]
     pub fn new() -> Self {
         Self {
             dictionary: lzokay::compress::Dict::new(),
@@ -144,6 +159,7 @@ pub struct Zstd {
 }
 
 impl Zstd {
+    #[inline(never)]
     pub fn new(level: i32) -> Result<Self, EncodeError> {
         let mut context = CompressContext::new(level).map_err(EncodeError::Zstd)?;
         // Btrfs checksums the complete encoded sectors in its checksum tree.
@@ -152,6 +168,11 @@ impl Zstd {
             context,
             output: Vec::new(),
         })
+    }
+
+    #[inline(never)]
+    pub(crate) fn new_boxed(level: i32) -> Result<Box<Self>, EncodeError> {
+        Ok(Box::new(Self::new(level)?))
     }
 }
 

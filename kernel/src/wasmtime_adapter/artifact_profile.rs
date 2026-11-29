@@ -56,25 +56,32 @@ pub fn classify_raw_wasm(bytes: &[u8]) -> Result<ArtifactProfileReport, Artifact
     let mut core_imports = Vec::new();
     let mut component_imports = Vec::new();
     let mut has_shared_memory = false;
+    let mut depth: usize = 0;
 
     for payload in Parser::new(0).parse_all(bytes) {
         match payload? {
             Payload::Version {
                 encoding: parsed, ..
-            } => {
+            } if depth == 0 => {
                 if encoding.is_none() {
                     encoding = Some(parsed);
                 }
             }
-            Payload::ImportSection(section) => {
+            Payload::ModuleSection { .. } | Payload::ComponentSection { .. } => {
+                depth += 1;
+            }
+            Payload::End(_) => {
+                depth = depth.saturating_sub(1);
+            }
+            Payload::ImportSection(section) if depth == 0 => {
                 collect_core_imports(section, &mut core_imports, &mut has_shared_memory)?;
             }
-            Payload::MemorySection(section) => {
+            Payload::MemorySection(section) if depth == 0 => {
                 for memory in section {
                     has_shared_memory |= memory?.shared;
                 }
             }
-            Payload::ComponentImportSection(section) => {
+            Payload::ComponentImportSection(section) if depth == 0 => {
                 for import in section {
                     component_imports.push(import?.name.name.to_string());
                 }
@@ -254,7 +261,7 @@ mod tests {
 
     use wasm_encoder::{
         Component, ComponentImportSection, ComponentTypeRef, EntityType, ImportSection, MemoryType,
-        Module,
+        Module, ModuleSection, NestedComponentSection,
     };
 
     use super::{
@@ -399,5 +406,86 @@ mod tests {
         let report = classify_raw_wasm(&component.finish()).unwrap();
         assert_eq!(report.kind, ArtifactKind::Component);
         assert_eq!(report.profile, ArtifactProfile::ComponentPreview3);
+    }
+
+    #[test]
+    fn classifies_composed_component_ignoring_nested_internal_imports() {
+        let mut core_imports = ImportSection::new();
+        core_imports.import("internal_env", "helper", EntityType::Function(0));
+        let mut inner_module = Module::new();
+        inner_module.section(&wasm_encoder::TypeSection::new());
+        inner_module.section(&core_imports);
+
+        let mut deep_imports = ComponentImportSection::new();
+        deep_imports.import("my-app:deep/helper@0.1.0", ComponentTypeRef::Instance(0));
+        let mut deep_component = Component::new();
+        deep_component.section(&deep_imports);
+
+        let mut inner_imports = ComponentImportSection::new();
+        inner_imports.import(
+            "my-app:internal/provider@0.1.0",
+            ComponentTypeRef::Instance(0),
+        );
+        let mut inner_component = Component::new();
+        inner_component.section(&inner_imports);
+        inner_component.section(&NestedComponentSection(&deep_component));
+        inner_component.section(&ModuleSection(&inner_module));
+
+        let mut outer_imports_before = ComponentImportSection::new();
+        outer_imports_before.import("wasi:cli/environment@0.3.0", ComponentTypeRef::Instance(0));
+        let mut outer_imports_after = ComponentImportSection::new();
+        outer_imports_after.import(
+            "wasi:clocks/monotonic-clock@0.3.0",
+            ComponentTypeRef::Instance(0),
+        );
+        let mut outer = Component::new();
+        outer.section(&outer_imports_before);
+        outer.section(&NestedComponentSection(&inner_component));
+        outer.section(&outer_imports_after);
+
+        let report = classify_raw_wasm(&outer.finish())
+            .expect("composed component with internal nested imports must classify");
+        assert_eq!(report.kind, ArtifactKind::Component);
+        assert_eq!(report.profile, ArtifactProfile::ComponentPreview3);
+        let import_names: alloc::vec::Vec<&str> = report
+            .imports
+            .iter()
+            .map(|import| import.module.as_str())
+            .collect();
+        assert_eq!(
+            import_names,
+            alloc::vec![
+                "wasi:cli/environment@0.3.0",
+                "wasi:clocks/monotonic-clock@0.3.0",
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_top_level_import_after_nested_component() {
+        let mut inner_imports = ComponentImportSection::new();
+        inner_imports.import(
+            "my-app:internal/provider@0.1.0",
+            ComponentTypeRef::Instance(0),
+        );
+        let mut inner_component = Component::new();
+        inner_component.section(&inner_imports);
+
+        let mut outer_imports = ComponentImportSection::new();
+        outer_imports.import(
+            "my-app:external/unsupported@0.1.0",
+            ComponentTypeRef::Instance(0),
+        );
+        let mut outer = Component::new();
+        outer.section(&NestedComponentSection(&inner_component));
+        outer.section(&outer_imports);
+
+        let error = classify_raw_wasm(&outer.finish())
+            .expect_err("top-level unsupported import after nested component must be rejected");
+        assert!(matches!(
+            error,
+            ArtifactProfileError::UnknownComponentImport { name }
+                if name == "my-app:external/unsupported@0.1.0"
+        ));
     }
 }

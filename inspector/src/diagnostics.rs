@@ -17,7 +17,7 @@ use crate::remote::RemoteError;
 use crate::system::SystemError;
 use crate::vm::{BuildStepError, VmConfigError};
 use crate::workload_bench::WorkloadBenchError;
-use crate::{InspectorError, SessionError};
+use crate::{InspectorError, InterruptError, SessionError};
 
 /// Returns whether ANSI colors should be emitted on stdout.
 #[must_use]
@@ -173,6 +173,27 @@ pub(crate) fn direct_exit_code_u8(err: &InspectorError) -> Option<u8> {
 #[must_use]
 pub(crate) fn direct_exit_code(err: &InspectorError) -> Option<ExitCode> {
     direct_exit_code_u8(err).map(ExitCode::from)
+}
+
+/// Process exit code for a rendered error: returns the POSIX signal exit code
+/// (`130` for `SIGINT`, `143` for `SIGTERM`) when the error chain carries an
+/// interrupted command, and `1` for every other failure.
+#[must_use]
+pub(crate) fn error_exit_code_u8(err: &InspectorError) -> u8 {
+    let mut current: Option<&(dyn Error + 'static)> = Some(err);
+    while let Some(node) = current {
+        if let Some(InterruptError::Interrupted { signal }) = node.downcast_ref::<InterruptError>()
+        {
+            return signal.exit_code();
+        }
+        current = node.source();
+    }
+    1
+}
+
+/// Convenience wrapper converting [`error_exit_code_u8`] into [`ExitCode`].
+pub(crate) fn error_exit_code(err: &InspectorError) -> ExitCode {
+    ExitCode::from(error_exit_code_u8(err))
 }
 
 /// Renders `err` for stderr, auto-detecting color support and `NO_COLOR`.
@@ -531,10 +552,13 @@ mod tests {
 
     use helios_ops::{AccountError, OpsError, TargetError, TransportError};
 
-    use super::{direct_exit_code_u8, format_duration_ms, format_error, format_unix_timestamp};
+    use super::{
+        direct_exit_code_u8, error_exit_code_u8, format_duration_ms, format_error,
+        format_unix_timestamp,
+    };
     use crate::ops_cli::OpsCliError;
     use crate::vm::{VmConfigError, VmError, VmNetworkSetupError};
-    use crate::{InspectorError, SessionError};
+    use crate::{InspectorError, InterruptError, SessionError};
 
     #[test]
     fn account_already_exists_formats_clean_headline_and_replace_hint() {
@@ -645,6 +669,22 @@ mod tests {
 
         let missing = InspectorError::MissingTarget;
         assert_eq!(direct_exit_code_u8(&missing), None);
+        assert_eq!(error_exit_code_u8(&missing), 1);
+
+        let sigint =
+            InspectorError::Session(SessionError::Interrupt(InterruptError::Interrupted {
+                signal: crate::runtime::InterruptSignal::SigInt,
+            }));
+        assert_eq!(direct_exit_code_u8(&sigint), None);
+        assert_eq!(error_exit_code_u8(&sigint), 130);
+        assert!(format_error(&sigint, false).contains("SIGINT"));
+
+        let sigterm =
+            InspectorError::Session(SessionError::Interrupt(InterruptError::Interrupted {
+                signal: crate::runtime::InterruptSignal::SigTerm,
+            }));
+        assert_eq!(error_exit_code_u8(&sigterm), 143);
+        assert!(format_error(&sigterm, false).contains("SIGTERM"));
     }
 
     #[test]

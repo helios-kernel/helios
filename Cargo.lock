@@ -3518,6 +3518,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -3788,6 +3789,8 @@ name = "helios-perf"
 version = "0.1.0"
 dependencies = [
  "helios-api",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -7571,9 +7574,9 @@ dependencies = [
 
 [[package]]
 name = "regalloc2"
-version = "0.15.2"
+version = "0.15.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "757712e8e61590d6d4f5d563483755538b5aa13467837a3b41cd9832509a7f85"
+checksum = "34f923657880712029496c2e68bb40bef163806b2011adde559b28bbcedc82ea"
 dependencies = [
  "allocator-api2 0.2.21",
  "bumpalo",
