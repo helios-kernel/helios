@@ -2,6 +2,7 @@
 name = "helios-aarch64"
 version = "0.1.0"
 edition.workspace = true
+publish = false
 
 [features]
 default = ["hv"]

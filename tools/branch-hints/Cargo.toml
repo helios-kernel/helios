@@ -2,6 +2,7 @@
 name = "helios-branch-hints"
 version = "0.1.0"
 edition.workspace = true
+publish = false
 
 [dependencies]
 clap = { version = "4.5.38", features = ["derive"] }
