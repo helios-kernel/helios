@@ -67,6 +67,18 @@ where
             debug_state: debug_state.clone(),
             pump: RefCell::new(None),
         };
+        if debug_state.orphaned_socket_retirement().claim_reaper() {
+            let debug_state = debug_state.clone();
+            kernel
+                .spawn(async move {
+                    let service = debug_state.wait_for_network_service().await;
+                    debug_state
+                        .orphaned_socket_retirement()
+                        .run_reaper(&service)
+                        .await;
+                })
+                .detach();
+        }
         step.spawn_pump(kernel);
         step
     }

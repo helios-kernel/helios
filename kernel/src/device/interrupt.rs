@@ -24,11 +24,15 @@
 //! # Concurrency contract
 //!
 //! [`InterruptRelay::forward`] runs in interrupt context on whichever
-//! processor the controller picked; it takes no lock and allocates
-//! nothing. [`InterruptRelay::next_event`] is awaited by the owner's
-//! task on whichever processor is running it, and arms its wake-up
-//! before it inspects the queue, so an interrupt taken between the
-//! inspection and the park is not lost.
+//! processor the controller picked; it allocates nothing. Each source's
+//! masked flag and its interrupt-controller write are serialized under a
+//! per-source [`IrqSafeMutex`], which masks local interrupts while held
+//! so `forward` on the same processor can never deadlock and a
+//! concurrent `forward` and `unmask` across processors can never leave
+//! the flag and the controller out of sync. [`InterruptRelay::next_event`]
+//! is awaited by the owner's task on whichever processor is running it,
+//! and arms its wake-up before it inspects the queue, so an interrupt
+//! taken between the inspection and the park is not lost.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Poll};
@@ -38,6 +42,7 @@ use concurrent_queue::ConcurrentQueue;
 
 use super::grant::{GrantError, GrantInterrupt, MAX_GRANT_INTERRUPTS};
 use super::platform::device_interrupt_hooks;
+use crate::memory::IrqSafeMutex;
 use crate::{Notify, NotifyWaiter};
 
 /// One delivery of one of a granted device's interrupts.
@@ -83,7 +88,12 @@ pub struct InterruptRelay {
     /// acknowledges it.
     outstanding: [AtomicBool; MAX_GRANT_INTERRUPTS],
     /// Whether the controller is currently holding the source off.
-    masked: [AtomicBool; MAX_GRANT_INTERRUPTS],
+    ///
+    /// Serialized with the controller's `mask` / `unmask` hook under an
+    /// IRQ-safe lock per source so a concurrent `forward` (in interrupt
+    /// context) and `unmask` (on another processor) cannot leave the
+    /// flag and hardware state out of sync.
+    masked: [IrqSafeMutex<bool>; MAX_GRANT_INTERRUPTS],
     /// Deliveries per source, which is what an event's sequence carries.
     deliveries: [AtomicU64; MAX_GRANT_INTERRUPTS],
     forwarded: AtomicU64,
@@ -105,7 +115,7 @@ impl InterruptRelay {
             pending: ConcurrentQueue::bounded(capacity),
             ready: Notify::new(),
             outstanding: [const { AtomicBool::new(false) }; MAX_GRANT_INTERRUPTS],
-            masked: [const { AtomicBool::new(true) }; MAX_GRANT_INTERRUPTS],
+            masked: [const { IrqSafeMutex::new(true) }; MAX_GRANT_INTERRUPTS],
             deliveries: [const { AtomicU64::new(0) }; MAX_GRANT_INTERRUPTS],
             forwarded: AtomicU64::new(0),
             coalesced: AtomicU64::new(0),
@@ -229,9 +239,12 @@ impl InterruptRelay {
     /// Let the controller deliver `index` again.
     pub fn unmask(&self, index: usize) -> Result<(), GrantError> {
         self.check(index)?;
-        if self.masked[index].swap(false, Ordering::AcqRel) {
-            (device_interrupt_hooks().unmask)(self.sources[index].raw());
-        }
+        self.masked[index].with(|masked| {
+            if *masked {
+                *masked = false;
+                (device_interrupt_hooks().unmask)(self.sources[index].raw());
+            }
+        });
         Ok(())
     }
 
@@ -256,15 +269,18 @@ impl InterruptRelay {
                 .masked
                 .iter()
                 .take(self.sources.len())
-                .filter(|masked| masked.load(Ordering::Relaxed))
+                .filter(|slot| slot.with(|masked| *masked))
                 .count() as u32,
         }
     }
 
     fn mask_index(&self, index: usize) {
-        if !self.masked[index].swap(true, Ordering::AcqRel) {
-            (device_interrupt_hooks().mask)(self.sources[index].raw());
-        }
+        self.masked[index].with(|masked| {
+            if !*masked {
+                *masked = true;
+                (device_interrupt_hooks().mask)(self.sources[index].raw());
+            }
+        });
     }
 
     fn check(&self, index: usize) -> Result<(), GrantError> {
@@ -375,5 +391,72 @@ mod tests {
         assert!(relay.ack(7).is_err());
         assert!(relay.mask(7).is_err());
         assert!(relay.unmask(7).is_err());
+    }
+
+    #[test]
+    fn concurrent_forward_and_unmask_never_diverge_from_controller() {
+        use alloc::sync::Arc;
+        use std::sync::Barrier;
+
+        const SOURCE: u32 = 900;
+        const ITERATIONS: usize = 5_000;
+
+        test_hooks::install();
+        test_hooks::track_controller(SOURCE, true);
+        let relay = Arc::new(InterruptRelay::new(&[GrantInterrupt::new(SOURCE)]));
+        let barrier = Arc::new(Barrier::new(2));
+
+        let irq_relay = Arc::clone(&relay);
+        let irq_barrier = Arc::clone(&barrier);
+        let irq_thread = std::thread::spawn(move || {
+            irq_barrier.wait();
+            for _ in 0..ITERATIONS {
+                assert!(irq_relay.forward(GrantInterrupt::new(SOURCE)));
+                if irq_relay.try_next_event().is_some() {
+                    irq_relay.ack(0).expect("source 0 exists");
+                }
+            }
+        });
+
+        let owner_relay = Arc::clone(&relay);
+        let owner_barrier = Arc::clone(&barrier);
+        let owner_thread = std::thread::spawn(move || {
+            owner_barrier.wait();
+            for _ in 0..ITERATIONS {
+                owner_relay.unmask(0).expect("source 0 exists");
+                if owner_relay.try_next_event().is_some() {
+                    owner_relay.ack(0).expect("source 0 exists");
+                }
+            }
+        });
+
+        irq_thread.join().expect("irq thread should not panic");
+        owner_thread.join().expect("owner thread should not panic");
+
+        let (controller_masked, redundant) = test_hooks::tracked_controller_state();
+        assert_eq!(
+            redundant, 0,
+            "controller mask/unmask transitions must stay strictly serialized"
+        );
+        assert_eq!(
+            relay.stats().masked == 1,
+            controller_masked,
+            "relay mask flag and controller state must match after concurrent forward/unmask"
+        );
+
+        // Verify the source can still be cleanly unmasked and masked afterwards.
+        relay.unmask(0).expect("source 0 exists");
+        let (controller_masked, redundant) = test_hooks::tracked_controller_state();
+        assert!(!controller_masked);
+        assert_eq!(redundant, 0);
+        assert_eq!(relay.stats().masked, 0);
+
+        relay.mask(0).expect("source 0 exists");
+        let (controller_masked, redundant) = test_hooks::tracked_controller_state();
+        assert!(controller_masked);
+        assert_eq!(redundant, 0);
+        assert_eq!(relay.stats().masked, 1);
+
+        test_hooks::clear_tracked_controller();
     }
 }

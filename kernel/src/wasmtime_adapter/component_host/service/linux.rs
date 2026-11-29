@@ -5207,13 +5207,13 @@ use super::parse_shebang;
 fn map_fs_error_to_exec(error: helios_hal::fs::FsError) -> ExecError {
     use helios_hal::fs::FsError;
     match error {
-        FsError::NoEntry => ExecError::NoEntry,
-        FsError::NotPermitted => ExecError::Access,
+        FsError::NoEntry | FsError::Stale => ExecError::NoEntry,
+        FsError::NotPermitted | FsError::Access => ExecError::Access,
         FsError::NotDirectory => ExecError::NotDir,
         FsError::IsDirectory => ExecError::IsDir,
         FsError::Loop => ExecError::Loop,
         FsError::NameTooLong => ExecError::NameTooLong,
-        FsError::NoSpace => ExecError::OutOfMemory,
+        FsError::NoSpace | FsError::OutOfMemory => ExecError::OutOfMemory,
         _ => ExecError::Io,
     }
 }
