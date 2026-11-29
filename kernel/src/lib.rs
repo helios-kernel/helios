@@ -85,7 +85,6 @@ pub use buffer::{
     BYTES_PER_PIXEL, Buffer, BufferError, GuestMemory, MAX_VIEWS, Span, ViewError, ViewGroup,
     ViewId, ViewTable, WASM_PAGE_BYTES,
 };
-pub(crate) use component::ComponentCache;
 #[cfg(feature = "unix")]
 pub use component::ComponentFileOutput;
 pub use component::{
@@ -110,6 +109,7 @@ pub use component::{
     resolve_guest_path, retire_queued_handles, store_kernel_heap_bytes, strip_directory_prefix,
     wait_until_runtime_deadline,
 };
+pub(crate) use component::{CacheLookup, ComponentCache};
 pub use device::{
     DEFAULT_DMA_BUDGET_BYTES, DeviceDmaHooks, DeviceGrant, DeviceGrantRegistry,
     DeviceInterruptHooks, DeviceInterruptRoute, DeviceName, DeviceOwnership, DeviceVmHooks,

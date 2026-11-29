@@ -22,7 +22,7 @@ mod runtime_backend;
 mod turn;
 mod types;
 
-pub(crate) use cache::ComponentCache;
+pub(crate) use cache::{CacheLookup, ComponentCache};
 pub use fs::{
     ComponentFsNodeKind, ComponentFsResourceError, ComponentResourceTableError,
     map_resource_table_error,

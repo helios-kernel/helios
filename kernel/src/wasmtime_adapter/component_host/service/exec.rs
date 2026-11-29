@@ -2594,12 +2594,16 @@ pub(super) fn trusted_bootfs_payload(bytes: &BootfsBytes) -> Bytes {
 }
 
 pub(super) fn trusted_signed_payload(
-    bytes: &Bytes,
+    mut bytes: Bytes,
     signer: &crate::CwasmSigningKey,
 ) -> Result<Bytes, ProgramExecError> {
-    let trusted = cwasm::verify_signed_artifact(UntrustedCwasm::new(bytes), signer)
-        .map_err(map_artifact_trust_error)?;
-    Ok(bytes.slice(..trusted.payload().len()))
+    let payload_len = {
+        let trusted = cwasm::verify_signed_artifact(UntrustedCwasm::new(&bytes), signer)
+            .map_err(map_artifact_trust_error)?;
+        trusted.payload().len()
+    };
+    bytes.truncate(payload_len);
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -2905,5 +2909,49 @@ mod tests {
             held,
             "inheriting checkpoints across fork commits no extra pages"
         );
+    }
+
+    #[test]
+    fn trusted_signed_payload_preserves_uniqueness_for_cache_release() {
+        let signer = crate::signing_key::CwasmSigningKey::from_seed(
+            &helios_hal::measured_boot::SealedSecret::new(
+                [0x5A; helios_hal::measured_boot::SealedSecret::LEN],
+            ),
+        );
+        let raw_payload = b"signed-component-cwasm-payload";
+        let signed_bytes =
+            cwasm::sign_artifact_payload(raw_payload, &signer).expect("sign test cwasm payload");
+
+        let mut cache = ComponentCache::new(1024);
+        let first = trusted_signed_payload(Bytes::from(signed_bytes.clone()), &signer)
+            .expect("first signed payload verifies");
+        assert!(
+            first.is_unique(),
+            "truncating an owned fresh signed buffer must not add a second handle"
+        );
+        assert_eq!(first.as_ref(), raw_payload);
+        let inserted = cache.insert_if_missing(first, Arc::new(1_u32));
+
+        for _ in 0..16 {
+            let fresh = trusted_signed_payload(Bytes::from(signed_bytes.clone()), &signer)
+                .expect("fresh signed payload verifies");
+            assert!(fresh.is_unique());
+            let CacheLookup::Hit(hit) = cache.get_owned(fresh) else {
+                panic!("fresh signed buffer should hit the cached entry");
+            };
+            assert!(Arc::ptr_eq(&inserted, &hit));
+        }
+
+        let shared_outer = Bytes::from(signed_bytes);
+        let shared =
+            trusted_signed_payload(shared_outer.clone(), &signer).expect("shared payload verifies");
+        assert!(
+            !shared.is_unique(),
+            "a signed buffer with an outside owner stays non-unique"
+        );
+        let CacheLookup::Hit(hit) = cache.get_owned(shared) else {
+            panic!("shared signed buffer should hit");
+        };
+        assert!(Arc::ptr_eq(&inserted, &hit));
     }
 }
