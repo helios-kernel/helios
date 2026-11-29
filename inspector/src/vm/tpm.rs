@@ -198,7 +198,7 @@ impl VmTpm {
     }
 
     /// Adds the backend and the front end to QEMU's command line;
-    /// `socket` is the control socket, already in QEMU's option syntax.
+    /// `socket` is the raw control socket path (`QemuOptions` escapes commas).
     pub(crate) fn apply(&self, qemu: &mut Command, socket: &str) {
         let mut chardev = QemuOptions::new("socket");
         chardev.set("id", CHARDEV_ID).set("path", socket);

@@ -637,7 +637,7 @@ benchmark exists to measure.
 An aarch64 number therefore comes from a dedicated Apple Silicon machine
 or a developer's own arm64 box, taken by hand with the same harness
 (`helios-bench run --lane …` against a lane added to `manifest.toml` for
-that machine), never from hosted CI. AGENTS.md §3.5's arm64 baseline is
+that machine), never from hosted CI. AGENTS.md §3.6's arm64 baseline is
 that kind of measurement.
 
 A host that must not compile anything runs `helios-bench run --lane

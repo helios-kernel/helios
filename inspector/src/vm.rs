@@ -294,6 +294,12 @@ pub(crate) enum VmConfigError {
     #[error("aarch64-virt-hvf requires an aarch64 host; pass --accel tcg explicitly for TCG")]
     HvfNeedsAarch64Host,
     #[error(
+        "config file specifies multiple accelerators ({accelerators}); Helios requires a single \
+         accelerator with no fallback chain",
+        accelerators = .accelerators.join(", ")
+    )]
+    MultipleAccelerators { accelerators: Vec<String> },
+    #[error(
         "--guest-ram prealloc populates guest RAM with one thread per host processor, and the \
          host's available parallelism could not be read: {source}"
     )]
@@ -2150,20 +2156,20 @@ pub(crate) struct VmCommand {
     #[arg(long)]
     bios: Option<String>,
 
-    #[arg(long, default_value_t = DEFAULT_BAUD)]
-    baud: u32,
+    #[arg(long)]
+    baud: Option<u32>,
 
     /// QEMU CPU model override.
     #[arg(long)]
     cpu: Option<String>,
 
-    /// QEMU accelerator option. Repeat to pass multiple `-accel` entries.
+    /// QEMU accelerator option.
     ///
     /// Left unset, the profile's native accelerator is required and the
     /// run fails naming the check that refused it; emulation is never a
     /// fallback, so pass `--accel tcg` to ask for it on purpose.
     #[arg(long)]
-    accel: Vec<String>,
+    accel: Option<String>,
 
     /// Host directory exported to the guest over 9p, read-only unless
     /// `--shared-dir-writable` is given.
@@ -2824,7 +2830,7 @@ struct ResolvedVmCommand {
     bios: Option<String>,
     baud: u32,
     cpu: Option<String>,
-    accel: Vec<String>,
+    accel: Option<String>,
     shared_dir: Option<PathBuf>,
     shared_dir_access: HostShareAccess,
     data_disk_bytes: u64,
@@ -3453,7 +3459,7 @@ struct HibernateVmManifest {
     bios: Option<String>,
     baud: u32,
     cpu: Option<String>,
-    accel: Vec<String>,
+    accel: Option<String>,
     shared_dir: Option<PathBuf>,
     shared_dir_access: HostShareAccess,
     data_disk_bytes: u64,
@@ -3714,11 +3720,7 @@ fn resolve(mut command: VmCommand) -> Result<ResolvedVmCommand, VmConfigError> {
         .qemu_bin
         .or(file.qemu_bin)
         .unwrap_or_else(|| PathBuf::from(profile.qemu_bin));
-    let baud = if command.baud != DEFAULT_BAUD {
-        command.baud
-    } else {
-        file.baud.unwrap_or(DEFAULT_BAUD)
-    };
+    let baud = command.baud.or(file.baud).unwrap_or(DEFAULT_BAUD);
     let mut no_build = command.no_build;
     let mut uefi_image = None;
     let explicit_kernel = command.kernel.or(file.kernel);
@@ -3851,16 +3853,11 @@ fn resolve(mut command: VmCommand) -> Result<ResolvedVmCommand, VmConfigError> {
         .bios
         .or(file.bios)
         .or_else(|| profile.default_bios.map(str::to_owned));
-    let mut accel = if file.accel.is_empty() && command.accel.is_empty() {
-        default_accel(profile)?
-    } else {
-        file.accel
-    };
-    accel.extend(command.accel);
+    let accel = resolve_accel(command.accel, file.accel, profile)?;
     let cpu = command
         .cpu
         .or(file.cpu)
-        .or_else(|| default_cpu(profile, &accel).map(str::to_owned));
+        .or_else(|| default_cpu(profile, accel.as_deref()).map(str::to_owned));
     let shared_dir = command.shared_dir.or(file.shared_dir);
     let shared_dir_access = match (command.shared_dir_writable, &shared_dir) {
         (false, _) => HostShareAccess::ReadOnly,
@@ -3941,7 +3938,7 @@ fn resolve(mut command: VmCommand) -> Result<ResolvedVmCommand, VmConfigError> {
             arch: arch_label(arch),
         });
     }
-    let mte = resolve_mte(command.mte.or(file.mte), arch, &accel, &memory)?;
+    let mte = resolve_mte(command.mte.or(file.mte), arch, accel.as_deref(), &memory)?;
     let hostmem = command.renderer_hostmem.or(file.renderer_hostmem);
     let renderer = match (command.renderer.or(file.renderer), hostmem) {
         (Some(kind), hostmem) => Some(VmRendererConfig {
@@ -4053,6 +4050,24 @@ fn resolve(mut command: VmCommand) -> Result<ResolvedVmCommand, VmConfigError> {
     })
 }
 
+/// Resolves the single accelerator a VM boots under.
+///
+/// The command line overrides the config file, and a config file carrying more
+/// than one entry is refused so QEMU is never handed an ordered fallback chain.
+fn resolve_accel(
+    command: Option<String>,
+    file: Vec<String>,
+    profile: &VmProfile,
+) -> Result<Option<String>, VmConfigError> {
+    if file.len() > 1 {
+        return Err(VmConfigError::MultipleAccelerators { accelerators: file });
+    }
+    match command.or_else(|| file.into_iter().next()) {
+        Some(accel) => Ok(Some(accel)),
+        None => Ok(default_accel(profile)?),
+    }
+}
+
 /// The accelerator name of one `-accel` value, which may carry options
 /// after a comma (`tcg,thread=multi`).
 fn accel_name(accel: &str) -> &str {
@@ -4072,7 +4087,7 @@ fn memory_has_hotplug(memory: &str) -> bool {
 
 /// Whether the machine gets allocation-tag storage.
 ///
-/// Unset, it is on for aarch64 when every accelerator is TCG (the only
+/// Unset, it is on for aarch64 when the accelerator is TCG (the only
 /// one QEMU gives tag storage on the hosts this project uses, and not a
 /// session whose `--memory` asks for hotplug, which the storage rules
 /// out) and off otherwise. A stated `on` is refused where QEMU cannot
@@ -4080,7 +4095,7 @@ fn memory_has_hotplug(memory: &str) -> bool {
 fn resolve_mte(
     requested: Option<VmMte>,
     arch: VmArch,
-    accel: &[String],
+    accel: Option<&str>,
     memory: &str,
 ) -> Result<bool, VmConfigError> {
     let aarch64 = arch == VmArch::Aarch64;
@@ -4092,7 +4107,7 @@ fn resolve_mte(
                     arch: arch_label(arch),
                 });
             }
-            if accel.iter().any(|value| accel_name(value) == "hvf") {
+            if accel.map(accel_name) == Some("hvf") {
                 return Err(VmConfigError::MteUnderHvf);
             }
             if memory_has_hotplug(memory) {
@@ -4102,10 +4117,7 @@ fn resolve_mte(
             }
             Ok(true)
         }
-        None => Ok(aarch64
-            && !accel.is_empty()
-            && accel.iter().all(|value| accel_name(value) == "tcg")
-            && !memory_has_hotplug(memory)),
+        None => Ok(aarch64 && accel.map(accel_name) == Some("tcg") && !memory_has_hotplug(memory)),
     }
 }
 
@@ -4184,14 +4196,14 @@ pub(crate) struct NoNativeAccelerator {
 /// native accelerator this host can actually provide, and an error
 /// naming every failed check when it can provide none. Profiles with no
 /// native accelerator keep QEMU's own default.
-fn default_accel(profile: &VmProfile) -> Result<Vec<String>, NoNativeAccelerator> {
+fn default_accel(profile: &VmProfile) -> Result<Option<String>, NoNativeAccelerator> {
     if profile.default_accel.is_empty() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let mut checks = Vec::new();
     for accel in profile.default_accel {
         match probe_accel(profile.arch, accel) {
-            Ok(()) => return Ok(vec![(*accel).to_owned()]),
+            Ok(()) => return Ok(Some((*accel).to_owned())),
             Err(check) => checks.push(check),
         }
     }
@@ -4255,8 +4267,10 @@ fn probe_accel(arch: VmArch, accel: &'static str) -> Result<(), AcceleratorUnava
 
 /// `-cpu host` is only valid under a native accelerator; TCG (or QEMU's
 /// default accelerator) needs the emulated `max` model instead.
-fn default_cpu(profile: &VmProfile, accel: &[String]) -> Option<&'static str> {
-    let native = accel.iter().any(|value| value == "hvf" || value == "kvm");
+fn default_cpu(profile: &VmProfile, accel: Option<&str>) -> Option<&'static str> {
+    let native = accel
+        .map(accel_name)
+        .is_some_and(|name| name == "hvf" || name == "kvm");
     match profile.default_cpu {
         Some("host") if !native => Some("max"),
         other => other,
@@ -4272,7 +4286,7 @@ fn ensure_qemu_command(command: &ResolvedVmCommand) -> Result<(), VmConfigError>
         });
     }
     if command.profile.arch == VmArch::Aarch64
-        && command.accel.iter().any(|accel| accel == "hvf")
+        && command.accel.as_deref().map(accel_name) == Some("hvf")
         && std::env::consts::ARCH != "aarch64"
     {
         return Err(VmConfigError::HvfNeedsAarch64Host);
@@ -4879,7 +4893,7 @@ fn connect_and_run(
                 memory: command.memory.clone(),
                 guest_ram: command.guest_ram,
                 cpu: command.cpu.clone(),
-                accel: command.accel.clone(),
+                accel: command.accel.clone().into_iter().collect(),
                 rpc_transport: command.rpc_transport,
             },
             vcpus,
@@ -7244,7 +7258,7 @@ impl VmRuntime {
         }
         qemu.arg("-machine")
             .arg(machine_options(command).to_string());
-        for accel in &command.accel {
+        if let Some(accel) = &command.accel {
             qemu.arg("-accel").arg(accel);
         }
         qemu.arg("-m").arg(&command.memory);
@@ -7267,12 +7281,15 @@ impl VmRuntime {
                 .clone()
                 .unwrap_or_else(|| runtime_dir.path().join(DEBUG_SERIAL_LOG_NAME));
             prepare_log_path(&log)?;
-            qemu.arg("-chardev").arg(format!(
-                "socket,id={DEBUG_SERIAL_CHARDEV},path={},server=on,wait=on,\
-                 logfile={},logappend=off",
-                qemu_option_value(&socket_path)?,
-                qemu_option_value(&log)?,
-            ));
+            let mut chardev = QemuOptions::new("socket");
+            chardev
+                .set("id", DEBUG_SERIAL_CHARDEV)
+                .set("path", qemu_option_path(&socket_path)?)
+                .set("server", "on")
+                .set("wait", "on")
+                .set("logfile", qemu_option_path(&log)?)
+                .set("logappend", "off");
+            qemu.arg("-chardev").arg(chardev.to_string());
             debug_serial_log = Some(log);
             qemu.arg("-serial")
                 .arg(format!("chardev:{DEBUG_SERIAL_CHARDEV}"));
@@ -7333,7 +7350,7 @@ impl VmRuntime {
             hibernate_disk.as_deref(),
         );
         if let (Some(tpm), Some(swtpm)) = (&command.tpm, &swtpm) {
-            tpm.apply(&mut qemu, &qemu_option_value(swtpm.socket())?);
+            tpm.apply(&mut qemu, qemu_option_path(swtpm.socket())?);
         }
 
         let mut child = qemu.spawn().map_err(|source| VmRuntimeError::SpawnQemu {
@@ -7574,21 +7591,40 @@ fn vnc_socket_path(
 
 /// QEMU's `-vnc` display specification for a unix socket.
 fn vnc_endpoint(socket: &Path) -> String {
-    format!("unix:{}", socket.display())
+    format!(
+        "unix:{}",
+        qemu::escape_option_value(&socket.display().to_string())
+    )
 }
 
 /// The socket path of a QEMU `unix:<path>[,option…]` endpoint, or `None`
 /// for any other form.
 fn unix_socket_of(endpoint: &str) -> Option<PathBuf> {
-    let path = endpoint.strip_prefix("unix:")?;
-    let path = path.split(',').next().unwrap_or(path);
+    let rest = endpoint.strip_prefix("unix:")?;
+    let mut path = String::with_capacity(rest.len());
+    let mut chars = rest.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == ',' {
+            if chars.peek() == Some(&',') {
+                chars.next();
+                path.push(',');
+            } else {
+                break;
+            }
+        } else {
+            path.push(ch);
+        }
+    }
     Some(PathBuf::from(path))
 }
 
 fn unix_endpoint(socket_dir: &Path, name: &str) -> Result<String, SocketPathTooLong> {
     let path = socket_dir.join(name);
     check_socket_path(&path)?;
-    Ok(format!("unix:{},server=on,wait=off", path.display()))
+    Ok(format!(
+        "unix:{},server=on,wait=off",
+        qemu::escape_option_value(&path.display().to_string())
+    ))
 }
 
 impl Drop for VmRuntime {
@@ -7641,18 +7677,13 @@ fn prepare_log_path(log_path: &Path) -> Result<(), VmRuntimeError> {
     Ok(())
 }
 
-/// Renders a path as one QEMU option value.
-///
-/// QEMU splits an option list on commas and reads a doubled comma as a
-/// literal one, so a path that carries a comma has to be doubled or the
-/// rest of it is parsed as another option.
-fn qemu_option_value(path: &Path) -> Result<String, VmRuntimeError> {
-    let text = path
-        .to_str()
+/// Validates that a path is UTF-8 before passing it to [`QemuOptions`], which
+/// handles QEMU's comma escaping.
+fn qemu_option_path(path: &Path) -> Result<&str, VmRuntimeError> {
+    path.to_str()
         .ok_or_else(|| VmRuntimeError::OptionPathNotUtf8 {
             path: path.display().to_string(),
-        })?;
-    Ok(text.replace(',', ",,"))
+        })
 }
 
 /// Puts a host process the VM depends on (QEMU, `swtpm`) where only the
@@ -7842,6 +7873,16 @@ fn rotate_resume_log(path: &Path) -> Result<(), VmRuntimeError> {
     })
 }
 
+fn pflash_drive(path: &Path, readonly: bool) -> QemuOptions {
+    let mut drive = QemuOptions::keyed();
+    drive.set("if", "pflash").set("format", "raw");
+    if readonly {
+        drive.set("readonly", "on");
+    }
+    drive.set("file", path.display());
+    drive
+}
+
 fn configure_firmware(
     qemu: &mut Command,
     command: &ResolvedVmCommand,
@@ -7862,12 +7903,10 @@ fn configure_firmware(
                 source,
             })?;
         }
-        qemu.arg("-drive").arg(format!(
-            "if=pflash,format=raw,readonly=on,file={}",
-            code.display()
-        ));
         qemu.arg("-drive")
-            .arg(format!("if=pflash,format=raw,file={}", vars.display()));
+            .arg(pflash_drive(&code, true).to_string());
+        qemu.arg("-drive")
+            .arg(pflash_drive(&vars, false).to_string());
     }
     Ok(())
 }
@@ -9450,7 +9489,7 @@ mod tests {
             tempfile::tempdir().expect("temporary directory for VM config resolution must exist");
         resolve(VmCommand {
             arch,
-            accel: vec![accel.to_owned()],
+            accel: Some(accel.to_owned()),
             mte,
             memory: memory.map(str::to_owned),
             config: Some(tempdir.path().join("missing-vm.json")),
@@ -9632,7 +9671,7 @@ mod tests {
     fn a_profile_without_a_native_accelerator_resolves_to_nothing() {
         assert_eq!(
             default_accel(&RISCV64_VM_PROFILE).expect("riscv64 names no native accelerator"),
-            Vec::<String>::new()
+            None
         );
     }
 
@@ -10474,11 +10513,11 @@ mod tests {
             numa_distance: None,
             guest_ram: None,
             bios: None,
-            baud: DEFAULT_BAUD,
+            baud: None,
             cpu: None,
             // Every caller states its accelerator; these resolve on any
             // host, so they ask for the emulator on purpose.
-            accel: vec!["tcg".to_owned()],
+            accel: Some("tcg".to_owned()),
             shared_dir: None,
             shared_dir_writable: false,
             data_disk_size: None,
@@ -10561,11 +10600,11 @@ mod tests {
             numa_distance: None,
             guest_ram: None,
             bios: None,
-            baud: DEFAULT_BAUD,
+            baud: None,
             cpu: None,
             // Every caller states its accelerator; these resolve on any
             // host, so they ask for the emulator on purpose.
-            accel: vec!["tcg".to_owned()],
+            accel: Some("tcg".to_owned()),
             shared_dir: None,
             shared_dir_writable: false,
             data_disk_size: None,
@@ -11645,11 +11684,11 @@ mod tests {
             numa_distance: None,
             guest_ram: None,
             bios: None,
-            baud: DEFAULT_BAUD,
+            baud: None,
             cpu: None,
             // Every caller states its accelerator; these resolve on any
             // host, so they ask for the emulator on purpose.
-            accel: vec!["tcg".to_owned()],
+            accel: Some("tcg".to_owned()),
             shared_dir: None,
             shared_dir_writable: false,
             data_disk_size: None,
@@ -11927,9 +11966,8 @@ mod tests {
             cpu: profile.default_cpu.map(str::to_owned),
             accel: profile
                 .default_accel
-                .iter()
-                .map(|value| (*value).to_owned())
-                .collect(),
+                .first()
+                .map(|value| (*value).to_owned()),
             shared_dir: None,
             shared_dir_access: HostShareAccess::ReadOnly,
             data_disk_bytes: DEFAULT_DATA_DISK_BYTES,
@@ -12160,9 +12198,8 @@ mod tests {
             cpu: profile.default_cpu.map(str::to_owned),
             accel: profile
                 .default_accel
-                .iter()
-                .map(|value| (*value).to_owned())
-                .collect(),
+                .first()
+                .map(|value| (*value).to_owned()),
             shared_dir: Some(repo_root().expect("workspace root must resolve")),
             shared_dir_access: HostShareAccess::ReadOnly,
             data_disk_bytes: DEFAULT_DATA_DISK_BYTES,
@@ -12980,5 +13017,203 @@ mod tests {
             None,
             Some(&debug_bin),
         ));
+    }
+
+    #[test]
+    fn accel_overrides_config_file_and_refuses_multiple_accelerators() {
+        use clap::Parser as _;
+
+        #[derive(clap::Parser)]
+        struct VmLine {
+            #[command(flatten)]
+            command: VmCommand,
+        }
+
+        // Repeating `--accel` on the command line is rejected by clap.
+        assert!(
+            VmLine::try_parse_from(["helios", "--accel", "kvm", "--accel", "tcg"]).is_err(),
+            "repeating --accel must be rejected"
+        );
+
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let single_config = tempdir.path().join("single-accel.json");
+        fs::write(&single_config, r#"{ "accel": ["kvm"] }"#).expect("write single-accel config");
+
+        // Command line `--accel tcg` replaces the config file's `["kvm"]` rather than appending.
+        let overridden = resolve(VmCommand {
+            arch: VmArch::X86_64,
+            config: Some(single_config.clone()),
+            accel: Some("tcg".to_owned()),
+            ..minimal_command()
+        })
+        .expect("--accel tcg overrides vm.json");
+        assert_eq!(overridden.accel.as_deref(), Some("tcg"));
+        assert_eq!(overridden.cpu.as_deref(), Some("max"));
+
+        // Omitting `--accel` uses the config file's single accelerator.
+        let from_file = resolve(VmCommand {
+            arch: VmArch::X86_64,
+            config: Some(single_config),
+            accel: None,
+            ..minimal_command()
+        })
+        .expect("single accelerator in vm.json resolves");
+        assert_eq!(from_file.accel.as_deref(), Some("kvm"));
+        assert_eq!(from_file.cpu.as_deref(), Some("host"));
+
+        // A config file with multiple accelerators is refused even when `--accel` is given.
+        let multi_config = tempdir.path().join("multi-accel.json");
+        fs::write(&multi_config, r#"{ "accel": ["kvm", "tcg"] }"#)
+            .expect("write multi-accel config");
+        for cli_accel in [None, Some("tcg".to_owned())] {
+            let error = resolve(VmCommand {
+                arch: VmArch::X86_64,
+                config: Some(multi_config.clone()),
+                accel: cli_accel,
+                ..minimal_command()
+            })
+            .expect_err("multiple accelerators in vm.json must be refused");
+            assert!(
+                matches!(
+                    error,
+                    VmConfigError::MultipleAccelerators { ref accelerators }
+                        if accelerators == &["kvm", "tcg"]
+                ),
+                "unexpected error: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_default_baud_overrides_config_file() {
+        use clap::Parser as _;
+
+        #[derive(clap::Parser)]
+        struct VmLine {
+            #[command(flatten)]
+            command: VmCommand,
+        }
+
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let config = tempdir.path().join("baud.json");
+        fs::write(&config, r#"{ "baud": 9600 }"#).expect("write baud config");
+
+        // Omitting `--baud` takes the config file's baud.
+        let parsed_omitted = VmLine::try_parse_from([
+            "helios",
+            "--no-build",
+            "--accel",
+            "tcg",
+            "--config",
+            config.to_str().expect("utf-8 path"),
+        ])
+        .expect("omitted --baud parses");
+        assert_eq!(parsed_omitted.command.baud, None);
+        let resolved_omitted = resolve(parsed_omitted.command).expect("resolves with file baud");
+        assert_eq!(resolved_omitted.baud, 9600);
+
+        // Passing `--baud 115200` (the default) explicitly wins over the config file's 9600.
+        let parsed_default = VmLine::try_parse_from([
+            "helios",
+            "--no-build",
+            "--accel",
+            "tcg",
+            "--config",
+            config.to_str().expect("utf-8 path"),
+            "--baud",
+            &DEFAULT_BAUD.to_string(),
+        ])
+        .expect("explicit default --baud parses");
+        assert_eq!(parsed_default.command.baud, Some(DEFAULT_BAUD));
+        let resolved_default =
+            resolve(parsed_default.command).expect("resolves with explicit default baud");
+        assert_eq!(resolved_default.baud, DEFAULT_BAUD);
+
+        // Without a config file or `--baud`, resolution falls back to DEFAULT_BAUD.
+        let resolved_fallback = resolve(VmCommand {
+            config: Some(tempdir.path().join("missing.json")),
+            baud: None,
+            ..minimal_command()
+        })
+        .expect("resolves to DEFAULT_BAUD");
+        assert_eq!(resolved_fallback.baud, DEFAULT_BAUD);
+    }
+
+    #[test]
+    fn qemu_options_escape_commas_in_firmware_disk_share_audio_and_endpoint_paths() {
+        let comma_path = Path::new("/tmp/dir,with,commas/image,1.raw");
+
+        assert_eq!(
+            pflash_drive(comma_path, true).to_string(),
+            "if=pflash,format=raw,readonly=on,file=/tmp/dir,,with,,commas/image,,1.raw"
+        );
+        assert_eq!(
+            pflash_drive(comma_path, false).to_string(),
+            "if=pflash,format=raw,file=/tmp/dir,,with,,commas/image,,1.raw"
+        );
+
+        let mut qemu = Command::new("true");
+        configure_boot_disk(
+            &mut qemu,
+            VmBootDiskProfile::VirtioPci,
+            comma_path,
+            VirtioDeviceProfile::default(),
+        );
+        configure_data_disk(
+            &mut qemu,
+            VmDataDiskProfile::VirtioPci,
+            comma_path,
+            VirtioDeviceProfile::default(),
+        );
+        configure_host_share(
+            &mut qemu,
+            VmHostShareProfile::Virtio9pPci,
+            comma_path,
+            HostShareAccess::ReadOnly,
+            VirtioDeviceProfile::default(),
+        );
+        let args: Vec<String> = qemu
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.contains(
+                &"if=none,format=raw,file=/tmp/dir,,with,,commas/image,,1.raw,id=bootdisk"
+                    .to_owned()
+            ),
+            "boot disk drive must escape commas: {args:?}"
+        );
+        assert!(
+            args.contains(
+                &"if=none,format=raw,file=/tmp/dir,,with,,commas/image,,1.raw,id=data".to_owned()
+            ),
+            "data disk drive must escape commas: {args:?}"
+        );
+        assert!(
+            args.contains(
+                &"local,id=hostfs,path=/tmp/dir,,with,,commas/image,,1.raw,security_model=none,multidevs=remap,readonly=on"
+                    .to_owned()
+            ),
+            "9p fsdev must escape commas: {args:?}"
+        );
+
+        let audio = VmAudioDev::Wav {
+            path: comma_path.to_path_buf(),
+        };
+        assert_eq!(
+            audio.options().expect("wav audiodev").to_string(),
+            "wav,path=/tmp/dir,,with,,commas/image,,1.raw,id=snd0"
+        );
+
+        let endpoint = unix_endpoint(Path::new("/tmp/a,b"), "qmp.sock").expect("short path");
+        assert_eq!(endpoint, "unix:/tmp/a,,b/qmp.sock,server=on,wait=off");
+        assert_eq!(
+            unix_socket_of(&endpoint),
+            Some(PathBuf::from("/tmp/a,b/qmp.sock"))
+        );
+        assert_eq!(
+            vnc_endpoint(Path::new("/tmp/a,b/vnc.sock")),
+            "unix:/tmp/a,,b/vnc.sock"
+        );
     }
 }
