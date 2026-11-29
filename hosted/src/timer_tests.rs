@@ -56,7 +56,6 @@ fn a_lone_processor_fires_consecutive_sleeps() {
             helios_kernel::prime_bootstrap_allocator(
                 machine.bootstrap_memory_regions(),
                 &SingleNode::new(1),
-                processor,
             );
             let platform = Platform::new(HostedConsole::new(), cpu.clone())
                 .with_topology(
