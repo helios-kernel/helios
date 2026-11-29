@@ -291,6 +291,12 @@ struct TcpInFlightSegment {
     /// sampler's per-segment state lives.
     sent: SendSnapshot,
     retransmissions: u8,
+    /// How many times the retransmission timer has expired for this
+    /// segment. Drives exponential backoff (RFC 6298 section 5.5); fast
+    /// retransmits, path-MTU resends and post-timeout loss resends leave
+    /// it untouched, while `retransmissions` counts every resend for
+    /// Karn's algorithm and the retransmission limit.
+    timer_expiries: u8,
     sacked: bool,
     /// Counted into the connection's delivered total, by a SACK block
     /// or the cumulative acknowledgement. Never cleared: a SACK the
@@ -317,6 +323,7 @@ impl TcpInFlightSegment {
             sequence_len,
             sent,
             retransmissions: 0,
+            timer_expiries: 0,
             sacked: false,
             delivered: false,
             lost: false,
@@ -911,8 +918,8 @@ impl TcpRetransmissionTimer {
             .clamp(TCP_MIN_RTO_NANOS, TCP_MAX_RTO_NANOS);
     }
 
-    fn backed_off_timeout_nanos(self, retransmissions: u8) -> u64 {
-        let shift = retransmissions.min(6);
+    fn backed_off_timeout_nanos(self, backoffs: u8) -> u64 {
+        let shift = backoffs.min(6);
         self.timeout_nanos().saturating_mul(1u64 << shift)
     }
 }
@@ -2168,8 +2175,9 @@ where
     /// When the retransmission timer expires, if anything is timed.
     ///
     /// Outside recovery the timer runs from the oldest outstanding
-    /// segment's last transmission, backed off by how often it has been
-    /// sent. In fast recovery the first partial ACK restarts it once
+    /// segment's last transmission, backed off by how many times the
+    /// retransmission timer has expired for it (RFC 6298 section 5.5).
+    /// In fast recovery the first partial ACK restarts it once
     /// ([`TcpFastRecoveryTimer`]). After a timeout, segments it declared
     /// lost are not timed: they are known lost and wait only for the
     /// window. The oldest segment the episode has resent, or sent new,
@@ -2178,7 +2186,7 @@ where
         let timed = |segment: &TcpInFlightSegment| {
             segment.sent_at_nanos().saturating_add(
                 self.retransmission_timer
-                    .backed_off_timeout_nanos(segment.retransmissions),
+                    .backed_off_timeout_nanos(segment.timer_expiries),
             )
         };
         let in_flight = self.in_flight.as_ref()?;
@@ -2234,6 +2242,9 @@ where
             return;
         };
         in_flight.retransmissions = in_flight.retransmissions.saturating_add(1);
+        if new_timeout {
+            in_flight.timer_expiries = in_flight.timer_expiries.saturating_add(1);
+        }
         if in_flight.retransmissions > TCP_MAX_RETRANSMISSIONS {
             self.set_state(TcpState::Closed, TcpStateChangeReason::RetransmissionLimit);
             self.bytes_in_flight = 0;
@@ -5046,6 +5057,153 @@ mod tests {
             .pending_retransmission(now)
             .expect("a partial ACK resends the next hole at once");
         assert_eq!(retransmit.header.sequence, hole + mss);
+    }
+
+    #[test]
+    fn fast_retransmit_does_not_back_off_retransmission_timer() {
+        // RFC 6298 section 5.5 backs the timer off only when the
+        // retransmission timer expires. Losing a fast retransmission
+        // must therefore time out one unbacked-off RTO after it was
+        // sent, and only subsequent timer expiries double the timeout.
+        let mut socket = established_window_socket(6, TcpOptions::empty());
+        let sent_at = TCP_INITIAL_RTO_NANOS + 1;
+        let hole = send_flight(&mut socket, 6, sent_at);
+        let rto = socket.retransmission_timer.timeout_nanos();
+
+        let fast_at = sent_at + 3;
+        for duplicate in 1..=3 {
+            let _ = deliver_segment(&mut socket, peer_ack(hole, u16::MAX), sent_at + duplicate);
+        }
+        let fast = socket
+            .pending_retransmission(fast_at)
+            .expect("the third duplicate ACK resends the hole");
+        assert_eq!(fast.header.sequence, hole);
+        socket.mark_retransmission_queued(hole, fast_at);
+
+        let first_timeout = fast_at + rto;
+        assert_eq!(
+            socket.next_deadline_nanos(),
+            Some(first_timeout),
+            "a fast retransmit leaves the backoff at zero"
+        );
+        assert_eq!(socket.pending_retransmission(first_timeout - 1), None);
+        let timed_out = socket
+            .pending_retransmission(first_timeout)
+            .expect("a lost fast retransmission times out after one RTO");
+        assert_eq!(timed_out.header.sequence, hole);
+        socket.mark_retransmission_queued(hole, first_timeout);
+        while let Some(lost) = socket.pending_retransmission(first_timeout) {
+            socket.mark_retransmission_queued(lost.header.sequence, first_timeout);
+        }
+
+        let second_timeout = first_timeout + 2 * rto;
+        assert_eq!(
+            socket.next_deadline_nanos(),
+            Some(second_timeout),
+            "the first timer expiry backs the timeout off once"
+        );
+        assert_eq!(socket.pending_retransmission(second_timeout - 1), None);
+        let second = socket
+            .pending_retransmission(second_timeout)
+            .expect("the backed-off timer expires after two RTOs");
+        assert_eq!(second.header.sequence, hole);
+        socket.mark_retransmission_queued(hole, second_timeout);
+
+        assert_eq!(
+            socket.next_deadline_nanos(),
+            Some(second_timeout + 4 * rto),
+            "the second timer expiry backs the timeout off again"
+        );
+    }
+
+    #[test]
+    fn path_mtu_retransmit_leaves_timer_backoff_unchanged() {
+        let mut socket = established_window_socket(4, TcpOptions::empty());
+        let sent_at = TCP_INITIAL_RTO_NANOS + 1;
+        let first = send_flight(&mut socket, 1, sent_at);
+        let rto = socket.retransmission_timer.timeout_nanos();
+        let small_mtu = TcpPacket::MIN_HEADER_LEN + 512;
+
+        // A PMTU resend before any timeout leaves the backoff at zero.
+        let pmtu_at = sent_at + 10;
+        socket.mark_path_mtu_reduced(first + 64);
+        let resend = socket
+            .pending_retransmission_with_mtu(pmtu_at, small_mtu)
+            .expect("PMTU reduction queues a smaller retransmission");
+        assert_eq!(resend.header.sequence, first);
+        socket.mark_retransmission_queued(first, pmtu_at);
+
+        let first_timeout = pmtu_at + rto;
+        assert_eq!(
+            socket.next_deadline_nanos(),
+            Some(first_timeout),
+            "a PMTU resend does not back off the timer"
+        );
+        // Karn's algorithm still rejects a send-time RTT sample for the
+        // retransmitted segment.
+        assert_eq!(
+            socket.ack_rtt_nanos(first + TCP_RECEIVE_SEGMENT_BYTES as u32, pmtu_at + 50, None),
+            0
+        );
+
+        // After a real timer expiry raises the backoff to 1, another
+        // PMTU resend preserves that backoff instead of doubling it.
+        let timed_out = socket
+            .pending_retransmission_with_mtu(first_timeout, small_mtu)
+            .expect("the unbacked-off timer expires after one RTO");
+        assert_eq!(timed_out.header.sequence, first);
+        socket.mark_retransmission_queued(first, first_timeout);
+        assert_eq!(socket.next_deadline_nanos(), Some(first_timeout + 2 * rto));
+
+        let second_pmtu_at = first_timeout + 5;
+        let smaller_mtu = TcpPacket::MIN_HEADER_LEN + 256;
+        socket.mark_path_mtu_reduced(first + 64);
+        let second_resend = socket
+            .pending_retransmission_with_mtu(second_pmtu_at, smaller_mtu)
+            .expect("a second PMTU reduction queues another resend");
+        assert_eq!(second_resend.header.sequence, first);
+        socket.mark_retransmission_queued(first, second_pmtu_at);
+        assert_eq!(
+            socket.next_deadline_nanos(),
+            Some(second_pmtu_at + 2 * rto),
+            "a PMTU resend leaves an existing backoff where it was"
+        );
+    }
+
+    #[test]
+    fn lost_after_timeout_resend_does_not_back_off_its_own_timer() {
+        let mss = TCP_RECEIVE_SEGMENT_BYTES as u32;
+        let mut socket = established_window_socket(4, TcpOptions::empty());
+        let sent_at = TCP_INITIAL_RTO_NANOS + 1;
+        let first = send_flight(&mut socket, 2, sent_at);
+        let rto = socket.retransmission_timer.timeout_nanos();
+
+        let expiry = sent_at + rto;
+        let timed_out = socket
+            .pending_retransmission(expiry)
+            .expect("the oldest segment times out after one RTO");
+        assert_eq!(timed_out.header.sequence, first);
+        socket.mark_retransmission_queued(first, expiry);
+
+        let second = socket
+            .pending_retransmission(expiry)
+            .expect("the window resends the next lost segment");
+        assert_eq!(second.header.sequence, first + mss);
+        socket.mark_retransmission_queued(second.header.sequence, expiry);
+
+        // While the timed-out first segment is unacknowledged, its
+        // backed-off timer drives the deadline.
+        assert_eq!(socket.next_deadline_nanos(), Some(expiry + 2 * rto));
+
+        // Once the first segment is acknowledged, the second segment
+        // (resent as LostAfterTimeout, never timed out itself) carries
+        // an unbacked-off timer.
+        let _ = deliver_segment(&mut socket, peer_ack(first + mss, u16::MAX), expiry + 10);
+        assert_eq!(
+            socket.next_deadline_nanos(),
+            Some(expiry + rto),
+            "a post-timeout loss resend does not back off its own timer"
+        );
     }
 
     #[test]
