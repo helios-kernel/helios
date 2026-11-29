@@ -4812,7 +4812,17 @@ where
     p1_record_optional_kernel_profile(caller.data(), "sock_recv_tcp_read", service_started);
     let received = match received? {
         Ok(received) => received,
-        Err(error) => return Ok(p1_errno_from_tcp_error_for_fdflags(error, fdflags)),
+        Err(error) => {
+            let errno = p1_errno_from_tcp_error_for_fdflags(error, fdflags);
+            if errno == p1::errno::AGAIN {
+                caller.data().descriptors.with(|descriptors| {
+                    if let Some(Preview1Descriptor::Socket(socket)) = descriptors.get(fd) {
+                        socket.note_read_drained();
+                    }
+                });
+            }
+            return Ok(errno);
+        }
     };
     let write_started = p1_kernel_profile_start(caller.data());
     memory.write_u32(ro_datalen, received).await?;
