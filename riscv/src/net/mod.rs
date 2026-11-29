@@ -336,9 +336,24 @@ impl InterruptDomains {
     /// device wired to it fails at attach rather than never
     /// interrupting.
     pub(crate) fn discover(fdt: &Fdt<'_>, bootstrap_hart: ProcessorId) -> Self {
-        let domains = helios_virtio::plic_descriptions(fdt, bootstrap_hart.id())
+        let bootstrap_physical_hart = crate::hart_id_for_processor(bootstrap_hart);
+        let bootstrap_hart_id = u16::try_from(bootstrap_physical_hart).unwrap_or_else(|_| {
+            panic!(
+                "bootstrap physical hart id {bootstrap_physical_hart:#x} exceeds PLIC hart id range"
+            )
+        });
+        let domains = helios_virtio::plic_descriptions(fdt, bootstrap_hart_id)
             .filter_map(|plic| {
                 let taking = plic.taking?;
+                let taking_processor = crate::processor_for_hart_id(u64::from(taking.hart))
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "PLIC at {:#x} selected physical hart {}, which is not among the \
+                             usable harts",
+                            plic.controller.base(),
+                            taking.hart
+                        )
+                    });
                 let plic_virt = crate::vmm::map_mmio_range(plic.controller.base(), 0x0400_0000);
                 // SAFETY: the device tree names this window as a PLIC's
                 // registers, and `map_mmio_range` maps the 64 MiB PLIC
@@ -347,7 +362,7 @@ impl InterruptDomains {
                 Some(ExternalInterrupts::new(
                     registers,
                     plic.controller,
-                    ProcessorId::new(taking.hart),
+                    taking_processor,
                     PlicContext(taking.context),
                 ))
             })
