@@ -744,6 +744,39 @@ fn a_stale_fence_is_checked_per_ring() {
     });
 }
 
+/// Overlapping submits on one ring admit their fence before waiting for the
+/// reply, so a lower fence submitted while a higher one is still in flight is
+/// refused as stale and never decreases the ring's published timeline.
+#[test]
+fn concurrent_submits_refuse_a_stale_fence_before_the_first_replies() {
+    test_hooks::install();
+    let (shared, control, submit) = channels(true);
+    let device = FakeGpu3d::new();
+    let ownership = opened(&shared);
+
+    with_servers(&device, &shared, &control, &submit, async {
+        let context = request_context(&ownership, CAPSET, 1)
+            .await
+            .expect("the fake engine agrees");
+        let (first, second) = futures::future::join(
+            submit_on(&context, 0, Some(10)),
+            submit_on(&context, 0, Some(5)),
+        )
+        .await;
+        assert_eq!(first, Ok(()));
+        assert_eq!(second, Err(Gpu3dServiceError::StaleFence));
+        assert_eq!(retired(&context, 0), 10);
+        assert!(
+            device.saw(&Call::Submit(context.id(), 0, Some(FenceId::new(10)))),
+            "the higher fence reached the device"
+        );
+        assert!(
+            !device.saw(&Call::Submit(context.id(), 0, Some(FenceId::new(5)))),
+            "the lower fence was refused before reaching the device"
+        );
+    });
+}
+
 #[test]
 fn a_ring_the_context_was_not_created_with_is_a_bad_ring() {
     test_hooks::install();
