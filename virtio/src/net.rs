@@ -737,13 +737,12 @@ impl<T: VirtioTransport> NetQueuePair<T> {
     ///
     /// Called by a receive drain right after it releases the ring. A
     /// drain that was turned away from the held ring parked on this
-    /// pair's channel, and an interrupt that arrived during the hold
-    /// found the ring held and raised nothing, so the completions the
-    /// holder leaves behind have no other announcement: with
-    /// `VIRTIO_RING_F_EVENT_IDX` the device raises no further interrupt
-    /// for entries already past the used event. Only the waiters are
-    /// released; the pair's interrupt count is the device's own and is
-    /// not touched.
+    /// pair's channel, so completions the holder leaves behind (for
+    /// instance when its poll budget ran out, or when the device
+    /// published more entries without a new interrupt under
+    /// `VIRTIO_RING_F_EVENT_IDX`) still wake waiters. Only the waiters
+    /// are released; the pair's interrupt count is the device's own and
+    /// is not touched.
     ///
     /// The ring is examined after the release, not before it, so a
     /// completion the device publishes while the holder is letting go
@@ -760,23 +759,27 @@ impl<T: VirtioTransport> NetQueuePair<T> {
         }
     }
 
-    /// Whether either ring of this pair has a completion nobody has
-    /// taken yet.
+    /// Whether either ring of this pair has — or may have — a
+    /// completion nobody has taken yet.
     ///
-    /// A pair another processor currently holds is reported as idle:
-    /// that processor is draining it and wakes the pair's waiters when
-    /// it lets go with completions left ([`Self::wake_for_rx_backlog`]),
-    /// and an interrupt handler must not wait for a lock in any case.
+    /// An interrupt handler must not spin on a ring lock. When another
+    /// processor holds `rx_state` or `tx_state`, this pair cannot be
+    /// proven idle — a completion may have landed after the holder's
+    /// last empty pop — so lock contention is treated as possibly
+    /// pending. Raising an extra wake costs one empty poll, whereas
+    /// reporting a contended pair as idle can drop the wake for its
+    /// processor.
     fn has_pending_completions(&self) -> bool {
         let receive = self
             .rx_state
             .try_lock()
-            .is_some_and(|state| state.rx_queue.has_pending_used());
-        let transmit = self
-            .tx_state
+            .is_none_or(|state| state.rx_queue.has_pending_used());
+        if receive {
+            return true;
+        }
+        self.tx_state
             .try_lock()
-            .is_some_and(|state| state.tx_queue.has_pending_used());
-        receive || transmit
+            .is_none_or(|state| state.tx_queue.has_pending_used())
     }
 }
 
@@ -1918,11 +1921,12 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
     /// Handles an interrupt that names no queue, which is what every
     /// transport with a single interrupt line delivers.
     ///
-    /// Returns the queue pairs that actually have completions waiting,
-    /// so the backend — which owns the `Cpu` and therefore the IPI —
-    /// can wake exactly those pairs' processors instead of every parked
-    /// one. A pair another processor currently holds is left out: that
-    /// processor is draining it and needs no wake.
+    /// Returns the queue pairs that have — or may have — completions
+    /// waiting, so the backend — which owns the `Cpu` and therefore the
+    /// IPI — can wake those pairs' processors instead of every parked
+    /// one. A pair whose ring lock another processor currently holds is
+    /// included as possibly pending so a completion published during the
+    /// hold never loses its wake.
     pub fn handle_interrupt(&self) -> QueuePairProgress {
         let status = self.transport.ack_interrupt();
         if status.config_change {
@@ -2287,8 +2291,9 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
     /// Releasing the pair with completions still on the ring — the
     /// budget ran out, or the device completed more while `sink` ran —
     /// wakes the pair's waiters, because whoever tried the pair in the
-    /// meantime was turned away and parked, and an interrupt raised
-    /// during the hold found the pair held and woke nobody.
+    /// meantime was turned away and parked, and with
+    /// `VIRTIO_RING_F_EVENT_IDX` the device may not raise another
+    /// interrupt for completions already past the used event.
     ///
     /// One pair per call: the caller owns the sweep across pairs,
     /// because only it knows which pair its processor should look at
@@ -4266,6 +4271,48 @@ mod tests {
             Some(harness.device.interrupts.generation()),
             "the device-wide channel is for events that belong to no pair"
         );
+    }
+
+    /// On the single-interrupt path, a queue pair whose receive or
+    /// transmit lock is held when the interrupt lands cannot be proven
+    /// idle — a completion may have arrived right after the holder's
+    /// last empty pop — so the handler must still record the pair and
+    /// raise its wake rather than dropping it.
+    #[test]
+    fn a_contended_pair_still_gets_its_wake_on_the_single_interrupt_path() {
+        let harness = NetHarness::new(0);
+
+        // Hold `rx_state` to simulate another processor draining the ring.
+        let mark = harness.device.interrupt_mark(0);
+        let rx_guard = harness.device.queue_pairs[0]
+            .rx_state
+            .try_lock()
+            .expect("rx_state should be unlocked");
+        let progress = harness.device.handle_interrupt();
+        drop(rx_guard);
+        assert_eq!(progress.iter().collect::<alloc::vec::Vec<_>>(), [0]);
+        assert_eq!(
+            harness.device.queue_pairs[0].interrupts.generation(),
+            mark.queue + 1,
+            "a contended rx_state must still wake its queue pair"
+        );
+        assert_eq!(harness.device.queue_interrupts(0), 1);
+
+        // Hold `tx_state` to simulate another processor submitting/draining TX.
+        let mark = harness.device.interrupt_mark(0);
+        let tx_guard = harness.device.queue_pairs[0]
+            .tx_state
+            .try_lock()
+            .expect("tx_state should be unlocked");
+        let progress = harness.device.handle_interrupt();
+        drop(tx_guard);
+        assert_eq!(progress.iter().collect::<alloc::vec::Vec<_>>(), [0]);
+        assert_eq!(
+            harness.device.queue_pairs[0].interrupts.generation(),
+            mark.queue + 1,
+            "a contended tx_state must still wake its queue pair"
+        );
+        assert_eq!(harness.device.queue_interrupts(0), 2);
     }
 
     #[test]
