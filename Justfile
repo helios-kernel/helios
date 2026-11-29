@@ -9,11 +9,23 @@ cli := env_var_or_default("HELIOS_CLI_BIN", "cargo run -p helios-cli --quiet --"
 # Default profile directory used by `kernel-prebuild --profile`.
 default_profile := "debug"
 
-# The packages whose unit tests `test-kernel` runs with `--lib`, and the host
-# tools `test-host-tools` tests besides the compiler host; each recipe and its
-# `warm-` twin read the one list.
+# Bare-metal-only backends (`#![no_main]`) whose tests cannot run on the host
+# and whose `critical-section/restore-state-usize` pin conflicts with host
+# crates; they are linted by `clippy-target`.
+bare_metal_packages := "helios-aarch64 helios-riscv helios-x86"
+
+# Guest wasm programs under `programs/` that select mutually exclusive
+# `helios-api` WIT worlds and cannot share a feature-unified cargo invocation.
+# Excluded from `clippy-host`, linted one by one in `clippy-programs`, and
+# tested one by one in `test-libraries`.
+guest_program_packages := "helios-audio-test helios-compositor helios-console-session helios-cpu helios-date helios-display-test helios-gpu-test helios-http-client helios-init helios-input-test helios-inspector-host helios-inspector-tls helios-inspector-worker helios-nu-shell helios-oob-load helios-perf helios-ping helios-pride-flag helios-procbench helios-sched-tasks helios-stack-test helios-surface-test helios-sysctl helios-vmm-program helios-webgpu-provider"
+
+# The packages whose tests `test-kernel` runs (all targets, including
+# integration tests such as `hal_layering`), and the host tools (plus
+# `helios-compiler-plugin`, which shares their Wasmtime/Cranelift closure)
+# `test-host-tools` tests; each recipe and its `warm-` twin read the one list.
 kernel_unit_packages := "-p helios-hal -p helios-virtio -p helios-netstack -p helios-artifact -p helios-kernel"
-host_tool_packages := "-p helios-ops -p helios-inspector-shell -p helios-inspector -p helios-nu -p helios-artifact -p helios-profdata -p helios-cli -p helios-compiler-support -p helios-compiler-host"
+host_tool_packages := "-p helios-ops -p helios-inspector-shell -p helios-inspector -p helios-nu -p helios-artifact -p helios-profdata -p helios-cli -p helios-compiler-support -p helios-compiler-host -p helios-compiler-plugin -p helios-branch-hints"
 
 # The one bare-metal target whose rustflags carry `-Zbranch-protection`, which
 # rustc refuses to mix with a precompiled `core`, `alloc` or
@@ -84,25 +96,18 @@ clippy-host:
     cargo clippy -p helios-sync --all-targets --features runtime -- -D warnings
     cargo clippy -p helios-unix --all-targets --features runtime -- -D warnings
     cargo clippy -p helios-linux --all-targets --features runtime -- -D warnings
+    excludes=()
+    for package in {{ bare_metal_packages }} {{ guest_program_packages }}; do
+        excludes+=(--exclude "${package}")
+    done
     cargo clippy \
         --workspace --all-targets \
         --features helios-webgpu/runtime --features helios-btrfs/write \
-        --exclude helios \
-        --exclude helios-aarch64 --exclude helios-riscv --exclude helios-x86 \
-        --exclude helios-audio-test --exclude helios-compositor --exclude helios-console-session --exclude helios-cpu \
-        --exclude helios-date --exclude helios-display-test \
-        --exclude helios-gpu-test --exclude helios-http-client \
-        --exclude helios-init --exclude helios-input-test \
-        --exclude helios-inspector-host --exclude helios-inspector-tls \
-        --exclude helios-inspector-worker \
-        --exclude helios-nu-shell --exclude helios-oob-load --exclude helios-perf \
-        --exclude helios-ping --exclude helios-pride-flag --exclude helios-procbench \
-        --exclude helios-sched-tasks --exclude helios-stack-test --exclude helios-surface-test \
-        --exclude helios-sysctl --exclude helios-vmm-program --exclude helios-webgpu-provider \
+        "${excludes[@]}" \
         -- -D warnings
     cargo clippy --manifest-path ops-py/Cargo.toml --all-targets --features extension-module -- -D warnings
 
-# Clippy each guest program on its own, denying warnings.
+# Clippy each guest program and standalone `tools/wasi-apps/*` crate, denying warnings.
 clippy-programs:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -113,12 +118,28 @@ clippy-programs:
     # One program per invocation: they select mutually exclusive
     # `helios-api` worlds, and a single invocation covering several of
     # them would unify those features and fail to build.
-    for package in helios-audio-test helios-compositor helios-console-session helios-cpu helios-date helios-display-test helios-gpu-test \
-        helios-http-client \
-        helios-init helios-input-test helios-inspector-host helios-inspector-tls helios-inspector-worker \
-        helios-nu-shell helios-oob-load helios-perf helios-ping helios-pride-flag \
-        helios-procbench helios-sched-tasks helios-stack-test helios-surface-test helios-sysctl helios-vmm-program helios-webgpu-provider; do
+    for package in {{ guest_program_packages }}; do
         cargo clippy -p "${package}" --all-targets -- -D warnings
+    done
+    # Standalone Rust crates under `tools/wasi-apps/` declare their own
+    # `[workspace]` so they are skipped by the workspace clippy run above.
+    # Share a single target directory under `target/` so dependencies compile
+    # once and CI's Rust cache retains them.
+    workspace_manifests="$(cargo metadata --no-deps --format-version 1 | python3 -c '
+    import json, os, sys
+    data = json.load(sys.stdin)
+    root = data["workspace_root"]
+    for package in data["packages"]:
+        print(os.path.relpath(package["manifest_path"], root))
+    ')"
+    for manifest in tools/wasi-apps/*/Cargo.toml; do
+        if grep -Fxq "${manifest}" <<< "${workspace_manifests}"; then
+            continue
+        fi
+        cargo clippy \
+            --manifest-path "${manifest}" \
+            --target-dir "{{ repo_root }}/target/wasi-apps-clippy" \
+            --all-targets -- -D warnings
     done
 
 # Unit and integration tests that need no emulator.
@@ -141,14 +162,14 @@ test-kernel run_ignored="default":
         --no-compiler-plugin
     export HELIOS_KERNEL_ROOT_PUBLIC_KEY="${out_dir}/helios-root-public.key"
     export HELIOS_KERNEL_ROOT_SECRET_KEY="${out_dir}/helios-root-secret.key"
-    cargo nextest run {{ kernel_unit_packages }} --lib --run-ignored "{{ run_ignored }}"
+    cargo nextest run {{ kernel_unit_packages }} --run-ignored "{{ run_ignored }}"
     # The Linux process host is behind a feature the run above leaves off.
     cargo nextest run -p helios-kernel --lib --features linux --run-ignored "{{ run_ignored }}"
-    cargo nextest run -p helios-kernel --test hal_layering
     # The x86 user address space's page-table code (over host memory and real
-    # threads) and the hosted backend (memory-policy density checks, OOM killer,
-    # and `embedded_debugger_is_provisioned` reading the prebuild payload above).
-    HELIOS_BOOTFS="${out_dir}/helios-bootfs" cargo nextest run -p helios-x86-vmm -p helios-hosted
+    # threads), the hosted backend (memory-policy density checks, OOM killer,
+    # and `embedded_debugger_is_provisioned` reading the prebuild payload above),
+    # and the root kernel image package.
+    HELIOS_BOOTFS="${out_dir}/helios-bootfs" cargo nextest run -p helios-x86-vmm -p helios-hosted -p helios
 
 # Compile every test binary `test-kernel` runs and run none of them. The
 # binaries depend on the trusted-root keys and on nothing the prebuild's
@@ -163,10 +184,9 @@ warm-test-kernel:
     {{ cli }} kernel-keys --out-dir "${out_dir}"
     export HELIOS_KERNEL_ROOT_PUBLIC_KEY="${out_dir}/helios-root-public.key"
     export HELIOS_KERNEL_ROOT_SECRET_KEY="${out_dir}/helios-root-secret.key"
-    cargo nextest run --no-run {{ kernel_unit_packages }} --lib
+    cargo nextest run --no-run {{ kernel_unit_packages }}
     cargo nextest run --no-run -p helios-kernel --lib --features linux
-    cargo nextest run --no-run -p helios-kernel --test hal_layering
-    HELIOS_BOOTFS="${out_dir}/helios-bootfs" cargo nextest run --no-run -p helios-x86-vmm -p helios-hosted
+    HELIOS_BOOTFS="${out_dir}/helios-bootfs" cargo nextest run --no-run -p helios-x86-vmm -p helios-hosted -p helios
 
 test-libraries:
     #!/usr/bin/env bash
@@ -179,30 +199,123 @@ test-libraries:
     just acpi-tables-fetch
     cargo nextest run -p helios-sync -p helios-unix -p helios-linux \
         --features helios-sync/runtime,helios-unix/runtime,helios-linux/runtime
-    cargo nextest run -p helios-workspace-root --lib
+    cargo nextest run -p helios-workspace-root
     # Batch the non-guest-world host library crates into one cargo invocation so
     # compilation and linking run in parallel. Btrfs `mkfs.btrfs` tests need
     # btrfs-progs and run in `test-btrfs-mkfs`.
     cargo nextest run \
         -p helios-firmware \
         -p helios-tpm \
-        -p helios-inspector-protocol -p helios-wit-rpc \
+        -p helios-inspector-protocol -p helios-wit-rpc -p helios-wit-rpc-macro \
         -p helios-btrfs \
         -p helios-component-manager \
         -p helios-venus -p helios-venus-gen \
         -p helios-nu \
         -p helios-oci \
         -p helios-acpi \
+        -p helios-compiler-abi \
+        -p helios-bench-metrics \
+        -p i6300esb \
+        -p helios-api-macro \
         --features helios-btrfs/write,helios-venus/driver,helios-wit-rpc/inspector-rpc
-    # Guest programs with host unit tests select mutually exclusive `helios-api`
-    # WIT worlds and cannot share one feature-unified cargo invocation.
+    cargo nextest run -p helios-webgpu --features runtime
+    # Guest programs select mutually exclusive `helios-api` WIT worlds and
+    # cannot share one feature-unified cargo invocation. Run every program in
+    # `guest_program_packages` that defines unit or integration tests (0-test
+    # programs are still compiled with `--all-targets` by `clippy-programs`),
+    # so adding a test to any program runs it automatically without paying
+    # redundant test-binary builds for empty crates.
     cargo nextest run -p helios-api --features hv,oci
     cargo nextest run -p helios-vmm
-    cargo nextest run -p helios-vmm-program
     cargo nextest run -p helios-compositor-render -p helios-desktop-text-check
-    cargo nextest run -p helios-sysctl
-    cargo nextest run -p helios-http-client
     cargo nextest run -p helios-component-manager --features dynamic-components
+    while IFS= read -r package; do
+        cargo nextest run -p "${package}"
+    done < <(cargo metadata --no-deps --format-version 1 | python3 -c '
+    import json, os, re, sys
+    test_attr = re.compile(r"#\s*\[\s*(?:[a-zA-Z0-9_:]+::)?test\b")
+    pkgs = {p["name"]: p for p in json.load(sys.stdin)["packages"]}
+    for name in sys.argv[1:]:
+        p = pkgs[name]
+        has_test = any("test" in t["kind"] for t in p["targets"])
+        if not has_test:
+            src_dir = os.path.join(os.path.dirname(p["manifest_path"]), "src")
+            if os.path.isdir(src_dir):
+                for root, _, files in os.walk(src_dir):
+                    for fname in files:
+                        if fname.endswith(".rs"):
+                            with open(os.path.join(root, fname), encoding="utf-8", errors="ignore") as fh:
+                                if test_attr.search(fh.read()):
+                                    has_test = True
+                                    break
+                    if has_test:
+                        break
+        if has_test:
+            print(name)
+    ' {{ guest_program_packages }})
+    # Catch-all from `cargo metadata`: any newly added workspace crate that is
+    # not in `bare_metal_packages` or already covered by `test-kernel`,
+    # `test-host-tools` or the invocations above still runs all its host test
+    # targets rather than falling out silently.
+    declare -A known=()
+    for package in \
+        {{ bare_metal_packages }} \
+        {{ guest_program_packages }} \
+        helios-hal helios-virtio helios-netstack helios-artifact helios-kernel \
+        helios-x86-vmm helios-hosted helios \
+        helios-ops helios-inspector-shell helios-inspector helios-nu \
+        helios-profdata helios-cli helios-compiler-support helios-compiler-host \
+        helios-compiler-plugin helios-branch-hints \
+        helios-sync helios-unix helios-linux helios-workspace-root \
+        helios-firmware helios-tpm helios-inspector-protocol helios-wit-rpc \
+        helios-wit-rpc-macro helios-btrfs helios-component-manager \
+        helios-venus helios-venus-gen helios-oci helios-acpi \
+        helios-compiler-abi helios-bench-metrics i6300esb helios-api-macro \
+        helios-webgpu helios-api helios-vmm \
+        helios-compositor-render helios-desktop-text-check; do
+        known["${package}"]=1
+    done
+    while IFS= read -r package; do
+        if [[ -z "${known[${package}]:-}" ]]; then
+            cargo nextest run -p "${package}" --no-tests=pass
+        fi
+    done < <(cargo metadata --no-deps --format-version 1 | python3 -c '
+    import json, sys
+    for package in json.load(sys.stdin)["packages"]:
+        print(package["name"])
+    ')
+    # Standalone `tools/wasi-apps/*` crates that define host unit or
+    # integration tests.
+    while IFS= read -r manifest; do
+        cargo nextest run \
+            --manifest-path "${manifest}" \
+            --target-dir "{{ repo_root }}/target/wasi-apps-clippy"
+    done < <(cargo metadata --no-deps --format-version 1 | python3 -c '
+    import glob, json, os, re, sys
+    data = json.load(sys.stdin)
+    root = data["workspace_root"]
+    ws = {os.path.relpath(p["manifest_path"], root) for p in data["packages"]}
+    test_attr = re.compile(r"#\s*\[\s*(?:[a-zA-Z0-9_:]+::)?test\b")
+    for manifest in sorted(glob.glob("tools/wasi-apps/*/Cargo.toml")):
+        if manifest in ws:
+            continue
+        crate_dir = os.path.dirname(manifest)
+        has_test = os.path.isdir(os.path.join(crate_dir, "tests"))
+        if not has_test:
+            src_dir = os.path.join(crate_dir, "src")
+            if os.path.isdir(src_dir):
+                for walk_root, _, files in os.walk(src_dir):
+                    for fname in files:
+                        if fname.endswith(".rs"):
+                            with open(os.path.join(walk_root, fname), encoding="utf-8", errors="ignore") as fh:
+                                if test_attr.search(fh.read()):
+                                    has_test = True
+                                    break
+                    if has_test:
+                        break
+        if has_test:
+            print(manifest)
+    ')
     python3 "{{ repo_root }}/x86/tests/interrupt_state.py"
 
 test-host-tools:
@@ -297,6 +410,8 @@ clippy-target target package:
         --target "{{ target }}" -- -D warnings
     cargo clippy ${build_std} \
         -p "{{ package }}" --target "{{ target }}" -- -D warnings
+    cargo clippy ${build_std} \
+        -p helios --target "{{ target }}" -- -D warnings
     if [[ "{{ package }}" == helios-x86 ]]; then
         cargo clippy -p helios --features linux --target "{{ target }}" -- -D warnings
     fi
@@ -351,6 +466,7 @@ check-host:
     {{ cli }} kernel-keys --out-dir "${out_dir}"
     export HELIOS_KERNEL_ROOT_PUBLIC_KEY="${out_dir}/helios-root-public.key"
     cargo check -p helios-kernel
+    cargo check -p helios
     cargo check -p helios-component-manager
     cargo check -p helios-component-manager --features dynamic-components
     cargo check -p helios-hosted
