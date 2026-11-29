@@ -3706,6 +3706,7 @@ where
     caller
         .data_mut()
         .insert_child(pid, child.signal_state(), exit);
+    child.detach();
     trace.set_instance(child.instance_id);
     trace.record(LaunchPhase::Reply);
     Ok(WasixSpawnResult {

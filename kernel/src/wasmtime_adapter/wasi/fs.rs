@@ -202,23 +202,28 @@ pub(crate) fn descriptor_stat(metadata: &Metadata) -> fs_types::DescriptorStat {
     }
 }
 
-pub(crate) fn metadata_hash_value(
-    identity: ObjectIdentity,
-    upper_entropy: u64,
-) -> fs_types::MetadataHashValue {
-    fs_types::MetadataHashValue {
-        lower: identity.local(),
-        upper: identity.domain().raw() ^ upper_entropy,
-    }
+fn mix_metadata_word(state: u64, value: u64) -> u64 {
+    // SplitMix64 finalizer (Steele, Lea, Flood 2014) so equal timestamps
+    // (`mtime == ctime`) do not cancel out as raw XOR would.
+    let mut mixed = state ^ value;
+    mixed ^= mixed >> 30;
+    mixed = mixed.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    mixed ^= mixed >> 27;
+    mixed = mixed.wrapping_mul(0x94d0_49bb_1331_11eb);
+    mixed ^ (mixed >> 31)
 }
 
-/// A hash that changes when the object's identity, size or modification
-/// time does.
+/// A hash that changes when the object's identity, size, modification time
+/// or status-change time does.
 pub(crate) fn metadata_hash(metadata: &Metadata) -> fs_types::MetadataHashValue {
-    metadata_hash_value(
-        object_identity(metadata),
-        metadata.modified_nanos ^ metadata.size,
-    )
+    let identity = object_identity(metadata);
+    let state = mix_metadata_word(identity.domain().raw(), metadata.size);
+    let state = mix_metadata_word(state, metadata.modified_nanos);
+    let upper = mix_metadata_word(state, metadata.status_nanos);
+    fs_types::MetadataHashValue {
+        lower: identity.local(),
+        upper,
+    }
 }
 
 fn resolve<'a, StorageImpl>(

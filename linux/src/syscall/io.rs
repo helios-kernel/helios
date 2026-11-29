@@ -39,7 +39,6 @@ pub(super) fn descriptor_errno(error: DescriptorTableError) -> u64 {
         DescriptorTableError::BadDescriptor(_) => EBADF,
         DescriptorTableError::TooManyDescriptors { .. } => 24, // EMFILE
         DescriptorTableError::IndexOverflow => 75,             // EOVERFLOW
-        DescriptorTableError::RightsWidening => EPERM,
     })
 }
 fn insert<R: Resources>(table: &mut Descriptors<R>, descriptor: Descriptor<R>, flags: u64) -> u64 {

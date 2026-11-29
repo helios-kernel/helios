@@ -737,7 +737,6 @@ fn descriptor_errno(error: helios_unix::DescriptorTableError) -> i32 {
         helios_unix::DescriptorTableError::BadDescriptor(_) => p1::errno::BADF,
         helios_unix::DescriptorTableError::TooManyDescriptors { .. } => p1::errno::MFILE,
         helios_unix::DescriptorTableError::IndexOverflow => p1::errno::OVERFLOW,
-        helios_unix::DescriptorTableError::RightsWidening => p1::errno::NOTCAPABLE,
     }
 }
 pub(super) type Preview1DescriptorEntry<Net> =
@@ -1841,45 +1840,14 @@ impl<Net: ComponentHostNetwork> Preview1DescriptorTable<Net> {
             .map_or_else(descriptor_errno, |_| p1::errno::SUCCESS)
     }
 
-    pub(super) fn get_owned_entry(
-        &mut self,
-        fd: i32,
-    ) -> Result<(usize, Preview1DescriptorEntry<Net>), i32> {
-        let index = usize::try_from(fd).map_err(|_| p1::errno::BADF)?;
-        let entry = self
-            .slots
-            .entries
-            .get_mut(index)
-            .and_then(Option::take)
-            .ok_or(p1::errno::BADF)?;
-        Ok((index, entry))
-    }
-
-    pub(super) fn close_slot(&mut self, index: usize) {
-        self.slots.entries[index] = None;
-        self.slots.free.release(index);
-    }
-
     pub(super) fn renumber(&mut self, from: i32, to: i32) -> i32 {
-        let Ok(to) = self.target_index(to) else {
-            return p1::errno::BADF;
-        };
-        let Ok((from, mut entry)) = self.get_owned_entry(from) else {
-            return p1::errno::BADF;
-        };
-        entry.close_on_exec = false;
-        if from == to {
-            self.slots.entries[from] = Some(entry);
-            return p1::errno::SUCCESS;
+        match self.slots.renumber(from, to) {
+            Ok(entry) => {
+                entry.close_on_exec = false;
+                p1::errno::SUCCESS
+            }
+            Err(error) => descriptor_errno(error),
         }
-        if self.slots.entries.len() <= to {
-            let previous_len = self.slots.entries.len();
-            self.slots.entries.resize_with(to + 1, || None);
-            self.slots.free.release_range(previous_len..to);
-        }
-        self.close_slot(from);
-        self.slots.entries[to] = Some(entry);
-        p1::errno::SUCCESS
     }
 
     /// POSIX `dup2`: `to` becomes a copy of `from`, which stays open, and
