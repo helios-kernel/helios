@@ -173,6 +173,11 @@ const P9_TWRITE_FIXED_BODY_BYTES: usize = 4 + 8 + 4;
 /// Where a `Twrite`'s payload starts: the header, then `fid[4]
 /// offset[8] count[4]`.
 const P9_TWRITE_HEADER_LEN: usize = P9_HEADER_LEN + P9_TWRITE_FIXED_BODY_BYTES;
+/// Bytes an `Rread` carries before its payload: the 7-byte header and
+/// `count[4]`. This also equals the 11-byte `Rlerror` frame, so a reply
+/// window sized from it always holds a server error even when `count` is
+/// zero.
+const P9_RREAD_HEADER_LEN: usize = P9_HEADER_LEN + 4;
 /// Reply sizes that the protocol fixes independently of the msize.
 /// Every one of them has to leave room for an `Rlerror`, which is
 /// 11 bytes: a reply the buffer cannot hold arrives truncated and is
@@ -411,6 +416,16 @@ impl Session {
     /// Response buffer size for a reply that may fill a whole message.
     fn message_len(self) -> usize {
         usize::try_from(self.msize).expect("a 9p msize fits in usize")
+    }
+
+    /// Response buffer size for a `Tread` asking for at most `max_bytes`
+    /// of payload: the `Rread` header plus the requested bytes, capped at
+    /// the session's msize.
+    fn read_reply_len(self, max_bytes: u32) -> usize {
+        usize::try_from(max_bytes)
+            .ok()
+            .and_then(|count| P9_RREAD_HEADER_LEN.checked_add(count))
+            .map_or(self.message_len(), |len| len.min(self.message_len()))
     }
 
     /// The name bytes one `Twalk` may carry, length prefixes included.
@@ -1686,19 +1701,9 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
         offset: u64,
         max_bytes: u32,
     ) -> Result<Vec<u8>, HostFsError> {
-        let response = self
-            .transact(
-                P9Message::Read,
-                |body| {
-                    push_u32(body, fid);
-                    push_u64(body, offset);
-                    push_u32(body, max_bytes);
-                },
-                session.message_len(),
-            )
-            .await?;
         let mut payload = Vec::new();
-        append_read_payload(&response, &mut payload)?;
+        self.read_chunk_into(session, fid, offset, max_bytes, &mut payload)
+            .await?;
         Ok(payload)
     }
 
@@ -1718,7 +1723,7 @@ impl<Transport: HostFsTransport, CpuImpl: Cpu + Clone> HostFsClient<Transport, C
                     push_u64(body, offset);
                     push_u32(body, max_bytes);
                 },
-                session.message_len(),
+                session.read_reply_len(max_bytes),
             )
             .await?;
         append_read_payload(&response, output)
@@ -3107,11 +3112,9 @@ fn read_p9_timestamp(buf: &[u8], offset: usize) -> Result<u64, HostFsError> {
 }
 
 fn append_read_payload(response: &[u8], output: &mut Vec<u8>) -> Result<usize, HostFsError> {
-    let mut cursor = 7;
-    let count = usize::try_from(read_u32_le(response, cursor)?)
+    let count = usize::try_from(read_u32_le(response, P9_HEADER_LEN)?)
         .map_err(|_| HostFsError::Protocol("read payload count overflowed usize"))?;
-    cursor += 4;
-    output.extend_from_slice(read_slice(response, cursor, count)?);
+    output.extend_from_slice(read_slice(response, P9_RREAD_HEADER_LEN, count)?);
     Ok(count)
 }
 
@@ -3377,6 +3380,12 @@ mod tests {
         /// Fids currently attached on the server.
         attached_fids: Vec<u32>,
         read_counts: Vec<u32>,
+        /// `response_len` offered to the transport for each `Tread`, in
+        /// arrival order.
+        read_response_lens: Vec<usize>,
+        /// `response_len` offered to the transport for each `Treaddir`, in
+        /// arrival order.
+        readdir_response_lens: Vec<usize>,
         clunked: Vec<u32>,
         /// The type of every request, in arrival order.
         types: Vec<u8>,
@@ -3649,6 +3658,16 @@ mod tests {
             response_len: usize,
         ) -> impl Future<Output = BufResult<usize, (Vec<u8>, Vec<u8>)>> + Send + '_ {
             let bytes = &request[..request_len];
+            let ty = bytes[4];
+            if ty == P9_TREAD {
+                self.inner.log.lock().read_response_lens.push(response_len);
+            } else if ty == P9_TREADDIR {
+                self.inner
+                    .log
+                    .lock()
+                    .readdir_response_lens
+                    .push(response_len);
+            }
             let reply = self.answer(bytes);
             let tag = u16::from_le_bytes([bytes[5], bytes[6]]);
             async move {
@@ -5658,5 +5677,157 @@ mod tests {
             assert_eq!(log.clunked.len(), 1, "only /beta's own fid was clunked");
             assert_eq!((log.versions, log.attaches), (2, 2));
         });
+    }
+
+    #[test]
+    fn tread_reply_window_is_sized_to_header_plus_requested_count() {
+        let Fixture {
+            client, transport, ..
+        } = fixture(P9_REQUESTED_MSIZE, FakeFault::default());
+        let chunk = (P9_REQUESTED_MSIZE - P9_MAX_FIXED_HEADER_BYTES) as usize;
+
+        block_on(async {
+            assert_eq!(
+                client
+                    .read_file_range_impl("/alpha", 0, 16)
+                    .await
+                    .expect("16-byte range read")
+                    .len(),
+                16
+            );
+            assert_eq!(
+                client
+                    .read_file_range_impl("/alpha", 0, 4096)
+                    .await
+                    .expect("4 KiB range read")
+                    .len(),
+                4096
+            );
+            assert!(
+                client
+                    .read_file_range_impl("/alpha", 0, 0)
+                    .await
+                    .expect("zero-byte range read")
+                    .is_empty()
+            );
+            assert_eq!(
+                client
+                    .read_file_range_impl("/alpha", 0, u32::MAX)
+                    .await
+                    .expect("unbounded range read")
+                    .len(),
+                FILE_CONTENT_LEN
+            );
+            client
+                .read_dir_impl("/", TEST_DIR_LIMIT)
+                .await
+                .expect("readdir");
+        });
+
+        let log = transport.log();
+        assert_eq!(
+            log.read_response_lens,
+            [
+                P9_RREAD_HEADER_LEN + 16,
+                P9_RREAD_HEADER_LEN + 4096,
+                P9_RREAD_HEADER_LEN,
+                P9_RREAD_HEADER_LEN + chunk,
+            ],
+            "each Tread sizes its reply window to the Rread header plus the requested count"
+        );
+        assert_eq!(
+            log.readdir_response_lens,
+            [P9_REQUESTED_MSIZE as usize],
+            "Treaddir still offers a full msize reply buffer"
+        );
+
+        // Multi-chunk `read_file` sizes both full chunks and the short tail.
+        let granted = 16_384;
+        let Fixture {
+            client, transport, ..
+        } = fixture(granted, FakeFault::default());
+        let small_chunk = (granted - P9_MAX_FIXED_HEADER_BYTES) as usize;
+        let tail = FILE_CONTENT_LEN - 2 * small_chunk;
+        let bytes = block_on(client.read_file_impl("/alpha")).expect("multi-chunk read");
+        assert_eq!(bytes.len(), FILE_CONTENT_LEN);
+        assert_eq!(
+            transport.log().read_response_lens,
+            [
+                P9_RREAD_HEADER_LEN + small_chunk,
+                P9_RREAD_HEADER_LEN + small_chunk,
+                P9_RREAD_HEADER_LEN + tail,
+            ]
+        );
+
+        // `Session::read_reply_len` caps an oversized request at msize.
+        let session = Session {
+            msize: granted,
+            root_fid: 0,
+        };
+        assert_eq!(session.read_reply_len(u32::MAX), granted as usize);
+    }
+
+    #[test]
+    fn zero_byte_tread_reply_window_still_fits_rlerror() {
+        let Fixture {
+            client, transport, ..
+        } = fixture(
+            P9_REQUESTED_MSIZE,
+            FakeFault {
+                fail_type: Some(P9_TREAD),
+                ..FakeFault::default()
+            },
+        );
+
+        let error = block_on(client.read_file_range_impl("/alpha", 0, 0))
+            .expect_err("server error should decode cleanly");
+        assert!(matches!(error, HostFsError::Server(_)), "{error:?}");
+        assert_eq!(transport.log().read_response_lens, [P9_RREAD_HEADER_LEN]);
+    }
+
+    #[test]
+    fn cancelling_a_multi_step_walk_during_a_later_twalk_flushes_and_clunks() {
+        let Fixture {
+            client, transport, ..
+        } = fixture(P9_REQUESTED_MSIZE, FakeFault::default());
+        let deep = (0..20).fold(String::new(), |path, _| path + "/a");
+
+        block_on(async {
+            client.session().await.expect("session opens");
+
+            let (abandoned_fid, second_tag) = {
+                let mut op = pin!(client.stat_path(&deep));
+                // First poll submits the 16-component `Twalk`.
+                assert!(poll_once(op.as_mut()).await.is_none());
+                // Second poll finishes the first `Twalk` and submits the
+                // 4-component continuation `Twalk` on the same fid.
+                assert!(poll_once(op.as_mut()).await.is_none());
+                let log = transport.log();
+                assert_eq!(log.walks, 2);
+                assert_eq!(log.walk_requests[0].2, P9_MAXWELEM);
+                assert_eq!(log.walk_requests[1].2, 4);
+                assert_eq!(log.walk_requests[1].0, log.walk_requests[0].1);
+                assert_eq!(log.walk_requests[1].1, log.walk_requests[0].1);
+                (log.walk_requests[0].1, log.outstanding[0])
+            };
+
+            assert_eq!(client.inner.fids.live_count(), 2);
+            assert_eq!(client.inner.tags.live_count(), 1);
+
+            let types_before = transport.log().types.len();
+            client
+                .stat_path("/beta")
+                .await
+                .expect("next op drains cancelled multi-step walk");
+            let log = transport.log();
+            let after = &log.types[types_before..];
+            assert_eq!(&after[..2], [P9_TFLUSH, P9_TCLUNK]);
+            assert_eq!(log.flushed, [second_tag]);
+            assert!(log.clunked.contains(&abandoned_fid));
+            assert!(log.outstanding.is_empty());
+        });
+
+        assert_eq!(client.inner.fids.live_count(), 1);
+        assert_eq!(client.inner.tags.live_count(), 0);
     }
 }
