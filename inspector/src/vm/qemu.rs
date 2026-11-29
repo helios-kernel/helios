@@ -59,6 +59,23 @@ impl QemuOptions {
     }
 }
 
+/// Escapes a single QEMU option value by doubling every comma.
+///
+/// QEMU splits option lists on `,` and interprets `,,` as a literal `,`.
+pub(crate) fn escape_option_value(value: &str) -> String {
+    value.replace(',', ",,")
+}
+
+fn write_escaped(formatter: &mut fmt::Formatter<'_>, value: &str) -> fmt::Result {
+    for (index, part) in value.split(',').enumerate() {
+        if index > 0 {
+            formatter.write_str(",,")?;
+        }
+        formatter.write_str(part)?;
+    }
+    Ok(())
+}
+
 impl fmt::Display for QemuOptions {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut separator = "";
@@ -67,7 +84,8 @@ impl fmt::Display for QemuOptions {
             separator = ",";
         }
         for (key, value) in &self.entries {
-            write!(formatter, "{separator}{key}={value}")?;
+            write!(formatter, "{separator}{key}=")?;
+            write_escaped(formatter, value)?;
             separator = ",";
         }
         Ok(())
@@ -76,7 +94,7 @@ impl fmt::Display for QemuOptions {
 
 #[cfg(test)]
 mod tests {
-    use super::QemuOptions;
+    use super::{QemuOptions, escape_option_value};
 
     #[test]
     fn renders_the_type_token_alone_without_entries() {
@@ -108,5 +126,24 @@ mod tests {
         assert_eq!(options.to_string(), "virtio-net-pci,netdev=net0,mq=off");
         assert!(options.contains("mq"));
         assert!(!options.contains("vectors"));
+    }
+
+    #[test]
+    fn escapes_commas_in_option_values_without_touching_kind() {
+        let mut drive = QemuOptions::keyed();
+        drive
+            .set("if", "pflash")
+            .set("format", "raw")
+            .set("file", "/tmp/a,b/c,,d.img");
+        assert_eq!(
+            drive.to_string(),
+            "if=pflash,format=raw,file=/tmp/a,,b/c,,,,d.img"
+        );
+
+        let mut machine = QemuOptions::new("virt,gic-version=3,acpi=off");
+        machine.set("mte", "on");
+        assert_eq!(machine.to_string(), "virt,gic-version=3,acpi=off,mte=on");
+
+        assert_eq!(escape_option_value("/tmp/dir,1/sock"), "/tmp/dir,,1/sock");
     }
 }

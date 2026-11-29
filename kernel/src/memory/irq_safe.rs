@@ -4,12 +4,11 @@
 //!
 //! Every allocator in this module is reached from two contexts that
 //! share one processor: an ordinary task, and the interrupt handler
-//! that preempts it. The handler really does allocate. A virtio
-//! interrupt ends in [`crate::Notify::notify_all`], which is
-//! `event_listener::Event::notify`; that call allocates its shared
-//! state the first time it runs, and waking a listener calls
-//! `Waker::wake`, whose `async_task` vtable frees the task when the
-//! wake drops the last reference to a finished one.
+//! that preempts it. The handler really does allocate or free. A virtio
+//! interrupt ends in [`crate::Notify::notify_all`] (or virtio's own
+//! `Notify::notify_all`), and waking a listener calls `Waker::wake`,
+//! whose `async_task` vtable frees the task when the wake drops the
+//! last reference to a finished one.
 //!
 //! A plain spin lock cannot survive that. A task holding the heap lock
 //! on processor N, interrupted on N by a handler that allocates, spins
