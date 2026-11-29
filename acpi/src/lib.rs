@@ -5,6 +5,8 @@
 //! - [`notify`]: collecting the `Notify` operations AML executes.
 //! - [`gpe`]: the FADT's general-purpose event blocks and the `_Exx` /
 //!   `_Lxx` methods that serve them.
+//! - [`power`]: ACPI S5 soft-off (`PM1a/b_CNT_BLK`, `\_S5`) and system reset
+//!   (`RESET_REG` / 8042) parameters decoded from the FADT and AML namespace.
 //! - [`processor`]: processor objects as hotplug targets: which processor
 //!   a `Notify` names (`_MAT`), its release (`_EJ0`) and the status the
 //!   kernel reports back (`_OST`).
@@ -24,6 +26,7 @@ extern crate alloc;
 pub mod gpe;
 pub mod namespace;
 pub mod notify;
+pub mod power;
 pub mod processor;
 
 pub use namespace::{Interpreter, NamespaceError, NoRegionHandler, load_namespace};

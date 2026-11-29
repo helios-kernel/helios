@@ -85,7 +85,6 @@ pub use buffer::{
     BYTES_PER_PIXEL, Buffer, BufferError, GuestMemory, MAX_VIEWS, Span, ViewError, ViewGroup,
     ViewId, ViewTable, WASM_PAGE_BYTES,
 };
-pub(crate) use component::ComponentCache;
 pub use component::{
     COMPONENT_ASYNC_STACK_SIZE, CompiledComponent, ComponentExecContext, ComponentExecutor,
     ComponentExitStatus, ComponentFsNodeKind, ComponentFsPathError, ComponentFsResourceError,
@@ -108,6 +107,7 @@ pub use component::{
     resolve_guest_path, retire_queued_handles, store_kernel_heap_bytes, strip_directory_prefix,
     wait_until_runtime_deadline,
 };
+pub(crate) use component::{CacheLookup, ComponentCache};
 pub use device::{
     DEFAULT_DMA_BUDGET_BYTES, DeviceDmaHooks, DeviceGrant, DeviceGrantRegistry,
     DeviceInterruptHooks, DeviceInterruptRoute, DeviceName, DeviceOwnership, DeviceVmHooks,
@@ -136,11 +136,11 @@ pub use exec::{
     ProgressMark, ProgressSignal, RawMutex, RawMutexLease, RawRwLock, RawRwLockReadLease,
     RawRwLockWriteLease, ReadyLink, RwLock, RwLockReadGuard, RwLockWriteGuard, SequenceSignal,
     SharedTimeline, SignalTimeline, Sleep, Spawner, SubtreeObservation, TaskCapacityError,
-    TaskFunding, Timeline, TimelineError, TimelinePoint, TimelineSource, Timer, TraceEvent,
-    TraceField, TraceFilter, TraceHistory, TraceLevel, TraceLog, TraceValue, UptimeClock, YieldNow,
-    elapsed_millis, matches_perf_metric_filter, matches_profile_filter, matches_trace_filter,
-    monotonic_nanos, online_processor_count, parse_console_text, wait_timelines,
-    wall_clock_offset_nanos, yield_now,
+    TaskFunding, Timeline, TimelineError, TimelinePoint, TimelineSource, Timer, TraceCursorPage,
+    TraceEvent, TraceField, TraceFilter, TraceHistory, TraceLevel, TraceLog, TraceValue,
+    UptimeClock, YieldNow, elapsed_millis, matches_perf_metric_filter, matches_profile_filter,
+    matches_trace_filter, monotonic_nanos, online_processor_count, parse_console_text,
+    wait_timelines, wall_clock_offset_nanos, yield_now,
 };
 pub use gpu::{
     BlobCreate, BlobHold, BlobMapping, CompletionSignal, Gpu3dOwnership, Gpu3dService,
@@ -550,25 +550,66 @@ impl KernelHeapState {
         unsafe { self.allocator.claim(start.as_ptr(), len) }.unwrap_or_else(|| {
             panic!("kernel heap region of {len} bytes is too small to establish allocator metadata")
         });
-        self.regions
-            .try_push((start.as_ptr() as usize, end))
-            .unwrap_or_else(|_| {
-                panic!("kernel heap claimed more than {MAX_KERNEL_HEAP_REGIONS} disjoint regions")
-            });
+        self.record_region(start.as_ptr() as usize, end);
     }
 
-    fn growth_bytes(&self, layout: Layout) -> Option<usize> {
+    /// Coalesces adjacent growth chunks while keeping disjoint regions in
+    /// insertion order so fragmented growth does not waste slots in the
+    /// fixed-capacity snapshot table.
+    fn record_region(&mut self, start: usize, end: usize) {
+        let mut merged_start = start;
+        let mut merged_end = end;
+        let mut target = None;
+        let mut index = 0;
+        while index < self.regions.len() {
+            let (region_start, region_end) = self.regions[index];
+            if region_end == merged_start || merged_end == region_start {
+                merged_start = merged_start.min(region_start);
+                merged_end = merged_end.max(region_end);
+                if target.is_none() {
+                    target = Some(index);
+                    index += 1;
+                } else {
+                    self.regions.remove(index);
+                }
+            } else {
+                index += 1;
+            }
+        }
+        if let Some(slot) = target {
+            self.regions[slot] = (merged_start, merged_end);
+        } else {
+            assert!(
+                !self.regions.is_full(),
+                "kernel heap claimed more than {MAX_KERNEL_HEAP_REGIONS} disjoint regions"
+            );
+            self.regions.push((merged_start, merged_end));
+        }
+    }
+
+    /// Smallest power-of-two buddy block guaranteed to serve `layout` (plus
+    /// initial allocator metadata if the heap has not claimed its first region).
+    fn min_growth_bytes(&self, layout: Layout) -> Option<usize> {
         let metadata = if self.allocator.is_metadata_established() {
             0
         } else {
             talc::min_first_heap_layout::<DefaultBinning>().size()
         };
-        layout
+        let chunk = layout
             .size()
-            .checked_add(layout.align())?
+            .checked_add(size_of::<usize>())?
+            .checked_next_multiple_of(CHUNK_UNIT)?;
+        let align_pad = layout.align().saturating_sub(CHUNK_UNIT);
+        chunk
+            .checked_add(align_pad)?
             .checked_add(CHUNK_UNIT * 2)?
             .checked_add(metadata)?
             .checked_next_power_of_two()
+            .map(|bytes| bytes.max(helios_hal::pmm::PhysFrame::SIZE))
+    }
+
+    fn growth_bytes(&self, layout: Layout) -> Option<usize> {
+        self.min_growth_bytes(layout)
             .map(|bytes| bytes.max(memory::KERNEL_HEAP_GROWTH_CHUNK_BYTES))
     }
 
@@ -637,7 +678,7 @@ impl KernelAllocator {
         });
     }
 
-    /// Returns one allocation to the heap.
+    /// Returns one allocation to the heap and answers the remaining free bytes.
     ///
     /// # Safety
     ///
@@ -649,14 +690,20 @@ impl KernelAllocator {
     /// deallocation; a `realloc`, whose free is the second half of one
     /// operation, records the reallocation here and nothing at its
     /// allocation.
-    unsafe fn free(&self, ptr: *mut u8, layout: Layout, record: impl FnOnce(&mut HeapCounters)) {
+    unsafe fn free(
+        &self,
+        ptr: *mut u8,
+        layout: Layout,
+        record: impl FnOnce(&mut HeapCounters),
+    ) -> usize {
         let ptr = ptr::NonNull::new(ptr).expect("the global allocator was handed a null pointer");
         self.heap.with(|heap| {
             // SAFETY: forwarded from the caller's `free` contract (`ptr` was
             // allocated from this heap under `layout`).
             unsafe { heap.deallocate(ptr, layout) };
             record(&mut heap.counters);
-        });
+            heap.free_bytes()
+        })
     }
 
     /// Records what the boot memory map came to and what the kernel
@@ -705,34 +752,102 @@ impl KernelAllocator {
     ///
     /// Two things ask for memory here, and they are not the same
     /// request. A failed allocation must be retried after a lend or the
-    /// kernel dies, so it is never throttled. Topping the heap back up
-    /// to its reserve is housekeeping, and it backs off when the pool
-    /// has nothing to give: a lend costs a buddy allocation and a
-    /// frame-slab drain, and retrying it on every kernel allocation
-    /// would turn memory pressure into a throughput cliff exactly when
-    /// throughput matters.
-    ///
-    /// Growth is attempted at most once per allocation. A pool that
-    /// cannot serve one chunk cannot serve two, and a null return from
-    /// here reaches `alloc_error_handler`, which panics — a kernel
-    /// out-of-memory is fatal by contract, not something to spin on.
+    /// kernel dies, so it is never throttled and accepts any buddy block
+    /// large enough to satisfy `layout` (preferring
+    /// [`memory::KERNEL_HEAP_GROWTH_CHUNK_BYTES`] when unfragmented).
+    /// Topping the heap back up to its reserve is housekeeping: it asks
+    /// for chunks down to [`memory::USER_POOL_MIN_REGION_BYTES`] while
+    /// the region table has headroom, and backs off when the pool has
+    /// nothing to give.
     fn alloc_growing(&self, layout: Layout, record: impl Fn(&mut HeapCounters) + Copy) -> *mut u8 {
-        let (ptr, free) = self.try_alloc(layout, record);
-        if !ptr.is_null() && free >= self.reserve_bytes() {
-            return ptr;
-        }
-        if !ptr.is_null() && !self.top_up_is_due() {
-            return ptr;
-        }
+        self.alloc_growing_with(layout, record, memory::lend_user_memory_to_kernel_heap_in)
+    }
 
-        let Some(wanted) = self.heap.with(|heap| heap.growth_bytes(layout)) else {
+    fn alloc_growing_with(
+        &self,
+        layout: Layout,
+        record: impl Fn(&mut HeapCounters) + Copy,
+        lend: impl FnMut(usize, usize) -> Option<(usize, usize)>,
+    ) -> *mut u8 {
+        let (ptr, free) = self.try_alloc(layout, record);
+        if !ptr.is_null() {
+            if free < self.reserve_bytes() && self.top_up_is_due() {
+                self.top_up_with(layout, lend);
+            }
             return ptr;
+        }
+        self.grow_for_miss_with(layout, record, lend)
+    }
+
+    /// Grows the heap to satisfy a missed allocation of `layout`, claiming
+    /// the lent block and serving `layout` inside the same heap lock so no
+    /// concurrent processor can steal the new block before this miss retries.
+    fn grow_for_miss_with(
+        &self,
+        layout: Layout,
+        record: impl Fn(&mut HeapCounters) + Copy,
+        mut lend: impl FnMut(usize, usize) -> Option<(usize, usize)>,
+    ) -> *mut u8 {
+        let Some((min_bytes, preferred_bytes)) = self.heap.with(|heap| {
+            let min_bytes = heap.min_growth_bytes(layout)?;
+            let preferred = min_bytes.max(memory::KERNEL_HEAP_GROWTH_CHUNK_BYTES);
+            Some((min_bytes, preferred))
+        }) else {
+            return ptr::null_mut();
         };
-        match memory::lend_user_memory_to_kernel_heap(wanted) {
+
+        match lend(min_bytes, preferred_bytes) {
             Some((start, end)) => {
-                // SAFETY: `lend_user_memory_to_kernel_heap` hands over an
-                // unaliased block from the `'static` user pool for good, so it
-                // outlives the kernel and nothing else owns it.
+                self.top_up_backoff.store(0, Ordering::Relaxed);
+                self.heap.with(|heap| {
+                    // SAFETY: `lend` hands over an unaliased block from the
+                    // `'static` user pool for good, so it outlives the kernel
+                    // and nothing else owns it.
+                    unsafe {
+                        heap.insert(start, end);
+                    }
+                    let allocated = heap.allocate(layout);
+                    if !allocated.is_null() {
+                        record(&mut heap.counters);
+                    }
+                    allocated
+                })
+            }
+            None => {
+                self.top_up_backoff
+                    .store(KERNEL_HEAP_TOP_UP_BACKOFF, Ordering::Relaxed);
+                // Another processor may have lent or freed memory while this
+                // miss was trying to grow.
+                self.try_alloc(layout, record).0
+            }
+        }
+    }
+
+    /// Housekeeping reserve top-up: takes the largest available chunk down
+    /// to [`memory::USER_POOL_MIN_REGION_BYTES`] while the region table has
+    /// headroom, leaving the upper half of [`MAX_KERNEL_HEAP_REGIONS`]
+    /// reserved for actual allocation misses.
+    fn top_up_with(
+        &self,
+        layout: Layout,
+        mut lend: impl FnMut(usize, usize) -> Option<(usize, usize)>,
+    ) {
+        let Some((min_bytes, preferred_bytes)) = self.heap.with(|heap| {
+            if heap.regions.len() >= MAX_KERNEL_HEAP_REGIONS / 2 {
+                return None;
+            }
+            let preferred = heap.growth_bytes(layout)?;
+            let min_bytes = memory::USER_POOL_MIN_REGION_BYTES.min(preferred);
+            Some((min_bytes, preferred))
+        }) else {
+            return;
+        };
+
+        match lend(min_bytes, preferred_bytes) {
+            Some((start, end)) => {
+                // SAFETY: `lend` hands over an unaliased block from the
+                // `'static` user pool for good, so it outlives the kernel and
+                // nothing else owns it.
                 unsafe {
                     self.add_to_heap(start, end);
                 }
@@ -742,12 +857,97 @@ impl KernelAllocator {
                 .top_up_backoff
                 .store(KERNEL_HEAP_TOP_UP_BACKOFF, Ordering::Relaxed),
         }
+    }
 
-        if ptr.is_null() {
-            self.try_alloc(layout, record).0
-        } else {
-            ptr
+    /// In-place shrink/grow reallocation with fallback to allocate + copy +
+    /// free, injected with `lend` so tests can exercise growth without
+    /// mutating the global user pool.
+    ///
+    /// # Safety
+    ///
+    /// Same as [`GlobalAlloc::realloc`].
+    unsafe fn realloc_with(
+        &self,
+        ptr: *mut u8,
+        layout: Layout,
+        new_size: usize,
+        mut lend: impl FnMut(usize, usize) -> Option<(usize, usize)>,
+    ) -> *mut u8 {
+        let old_size = layout.size();
+        if new_size <= old_size {
+            self.heap.with(|heap| {
+                if new_size < old_size {
+                    // SAFETY: forwarded from `GlobalAlloc::realloc`; `ptr` was
+                    // allocated by this heap with `layout`, and
+                    // `0 < new_size < old_size`.
+                    unsafe { heap.allocator.shrink(ptr, layout, new_size) };
+                }
+                heap.counters.record_realloc(old_size, new_size);
+            });
+            return ptr;
         }
+
+        // SAFETY: `GlobalAlloc::realloc` requires `new_size` to be non-zero
+        // and rounded up to `layout.align()` not to exceed `isize::MAX`.
+        let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
+
+        enum GrowAttempt {
+            InPlace { free: usize },
+            Moved { new_ptr: *mut u8 },
+            NeedsGrowth,
+        }
+
+        let attempt = self.heap.with(|heap| {
+            // SAFETY: forwarded from `GlobalAlloc::realloc`; `ptr` was
+            // allocated by this heap with `layout`, and `new_size > old_size`.
+            if unsafe { heap.allocator.try_grow_in_place(ptr, layout, new_size) } {
+                heap.counters.record_realloc(old_size, new_size);
+                return GrowAttempt::InPlace {
+                    free: heap.free_bytes(),
+                };
+            }
+            let new_ptr = heap.allocate(new_layout);
+            if !new_ptr.is_null() {
+                GrowAttempt::Moved { new_ptr }
+            } else {
+                GrowAttempt::NeedsGrowth
+            }
+        });
+
+        let new_ptr = match attempt {
+            GrowAttempt::InPlace { free } => {
+                if free < self.reserve_bytes() && self.top_up_is_due() {
+                    self.top_up_with(new_layout, lend);
+                }
+                return ptr;
+            }
+            GrowAttempt::Moved { new_ptr } => new_ptr,
+            GrowAttempt::NeedsGrowth => {
+                let new_ptr = self.grow_for_miss_with(new_layout, |_| {}, &mut lend);
+                if new_ptr.is_null() {
+                    return ptr::null_mut();
+                }
+                new_ptr
+            }
+        };
+
+        // SAFETY: `ptr` and `new_ptr` are distinct live allocations of at least
+        // `old_size` and `new_size` bytes respectively, and `old_size < new_size`,
+        // so `old_size` bytes are valid to copy without overlap.
+        unsafe {
+            ptr::copy_nonoverlapping(ptr, new_ptr, old_size);
+        }
+        // SAFETY: forwarded from `GlobalAlloc::realloc`; `ptr` was allocated by
+        // this allocator with `layout` and is no longer used after the copy.
+        let free = unsafe {
+            self.free(ptr, layout, |counters| {
+                counters.record_realloc(old_size, new_size);
+            })
+        };
+        if free < self.reserve_bytes() && self.top_up_is_due() {
+            self.top_up_with(new_layout, lend);
+        }
+        new_ptr
     }
 
     /// Whether a reserve top-up should be attempted, counting down the
@@ -809,31 +1009,15 @@ unsafe impl GlobalAlloc for KernelAllocator {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: `GlobalAlloc::realloc` requires `new_size` to be non-zero
-        // and rounded up to `layout.align()` not to exceed `isize::MAX`.
-        let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
-        // A reallocation is one operation: it is charged once, in the
-        // free below, which is the critical section that ends it.
-        let new_ptr = self.alloc_growing(new_layout, |_| {});
-        if new_ptr.is_null() {
-            return ptr::null_mut();
-        }
-
-        let old_size = layout.size();
-        // SAFETY: `ptr` and `new_ptr` are distinct live allocations of at least
-        // `old_size` and `new_size` bytes respectively, so `old_size.min(new_size)`
-        // bytes are valid to copy without overlap.
+        // SAFETY: forwarded from `GlobalAlloc::realloc`.
         unsafe {
-            ptr::copy_nonoverlapping(ptr, new_ptr, old_size.min(new_size));
+            self.realloc_with(
+                ptr,
+                layout,
+                new_size,
+                memory::lend_user_memory_to_kernel_heap_in,
+            )
         }
-        // SAFETY: forwarded from `GlobalAlloc::realloc`; `ptr` was allocated by
-        // this allocator with `layout` and is no longer used after the copy.
-        unsafe {
-            self.free(ptr, layout, |counters| {
-                counters.record_realloc(old_size, new_size);
-            });
-        }
-        new_ptr
     }
 }
 
@@ -2287,6 +2471,248 @@ mod tests {
         assert_eq!(stats.allocation_count, 1);
         assert_eq!(stats.reallocation_count, 1);
         assert_eq!(stats.deallocation_count, 1);
+        assert_eq!(stats.requested_live_bytes, 0);
+    }
+
+    /// A kernel heap miss must succeed whenever the user pool holds any buddy
+    /// block large enough for the allocation, even when the pool is far smaller
+    /// than `KERNEL_HEAP_GROWTH_CHUNK_BYTES` and fragmented down to small
+    /// buddies, and fail only when no buddy can cover the request.
+    #[test]
+    fn kernel_allocator_grows_from_fragmented_pool_without_64_mib_buddy() {
+        let pool_bytes = 4 * 1024 * 1024;
+        let pool_layout =
+            Layout::from_size_align(pool_bytes, pool_bytes).expect("aligned pool layout");
+        // SAFETY: `pool_bytes` is a non-zero power of two; leaked for the test
+        // pool lifetime.
+        let pool_base = unsafe { alloc::alloc::alloc(pool_layout) } as usize;
+        assert_ne!(pool_base, 0);
+        let pool = memory::UserMemoryPool::single_node(1, &[(pool_base, pool_base + pool_bytes)]);
+
+        // Fragment the pool: pin every other 64 KiB block so no buddy >= 128 KiB
+        // remains intact, while ~2 MiB is still free in 64 KiB blocks.
+        let block_layout = Layout::from_size_align(64 * 1024, helios_hal::pmm::PhysFrame::SIZE)
+            .expect("64 KiB layout");
+        let mut all_blocks = Vec::new();
+        while let Ok((ptr, _)) = pool.allocate_uninit_on(ProcessorId::new(0), block_layout) {
+            all_blocks.push(ptr);
+        }
+        let mut pinned = Vec::new();
+        for (idx, ptr) in all_blocks.into_iter().enumerate() {
+            if idx % 2 == 0 {
+                pinned.push(ptr);
+            } else {
+                pool.deallocate_bytes_on(ProcessorId::new(0), ptr, block_layout);
+            }
+        }
+        assert_eq!(
+            pool.lend_chunk(128 * 1024),
+            None,
+            "no intact 128 KiB buddy remains in the fragmented pool"
+        );
+
+        let mut boot = Box::new(AlignedHeap([0; TEST_HEAP_BYTES]));
+        let allocator = KernelAllocator::empty();
+        let boot_start = boot.0.as_mut_ptr() as usize;
+        // SAFETY: `boot` outlives `allocator` and is exclusively owned.
+        unsafe {
+            allocator.add_to_heap(boot_start, boot_start + TEST_HEAP_BYTES);
+        }
+
+        // Request larger than the 16 KiB boot heap: must grow from the
+        // fragmented 64 KiB buddies even though no 64 MiB buddy exists.
+        let request = Layout::from_size_align(32 * 1024, 64).expect("32 KiB layout");
+        let ptr = allocator.alloc_growing_with(
+            request,
+            |counters| counters.record_alloc(request.size()),
+            |min_bytes, preferred_bytes| pool.lend_chunk_in(min_bytes, preferred_bytes),
+        );
+        assert!(
+            !ptr.is_null(),
+            "kernel heap must grow from fragmented 64 KiB buddies"
+        );
+        // SAFETY: `ptr` was allocated with `request` above.
+        unsafe {
+            ptr::write_bytes(ptr, 0x7e, request.size());
+        }
+        // SAFETY: `ptr` was allocated by `allocator` with `request` and is no
+        // longer used after this deallocation.
+        unsafe {
+            GlobalAlloc::dealloc(&allocator, ptr, request);
+        }
+
+        // A request needing a 256 KiB buddy cannot be covered by any 64 KiB
+        // buddy and must fail cleanly with null.
+        let impossible = Layout::from_size_align(200 * 1024, 64).expect("200 KiB layout");
+        let null_ptr = allocator.alloc_growing_with(
+            impossible,
+            |counters| counters.record_alloc(impossible.size()),
+            |min_bytes, preferred_bytes| pool.lend_chunk_in(min_bytes, preferred_bytes),
+        );
+        assert!(null_ptr.is_null());
+
+        for ptr in pinned {
+            pool.deallocate_bytes_on(ProcessorId::new(0), ptr, block_layout);
+        }
+    }
+
+    #[test]
+    fn kernel_heap_coalesces_adjacent_claimed_regions() {
+        let mut backing = Box::new([0_u8; TEST_HEAP_BYTES * 3]);
+        let base = backing.as_mut_ptr() as usize;
+        let allocator = KernelAllocator::empty();
+        // Insert first, third, then middle: all three should coalesce into one.
+        // SAFETY: the first slice is a disjoint part of `backing` and outlives
+        // `allocator`.
+        unsafe {
+            allocator.add_to_heap(base, base + TEST_HEAP_BYTES);
+        }
+        // SAFETY: the third slice is a disjoint part of `backing` and outlives
+        // `allocator`.
+        unsafe {
+            allocator.add_to_heap(base + 2 * TEST_HEAP_BYTES, base + 3 * TEST_HEAP_BYTES);
+        }
+        assert_eq!(allocator.claimed_regions().len(), 2);
+        // SAFETY: the middle slice is a disjoint part of `backing` and outlives
+        // `allocator`.
+        unsafe {
+            allocator.add_to_heap(base + TEST_HEAP_BYTES, base + 2 * TEST_HEAP_BYTES);
+        }
+        assert_eq!(
+            allocator.claimed_regions().as_slice(),
+            &[(base, base + 3 * TEST_HEAP_BYTES)]
+        );
+    }
+
+    #[test]
+    fn kernel_allocator_realloc_shrinks_in_place_even_when_heap_is_full() {
+        let mut heap = Box::new(AlignedHeap([0; TEST_HEAP_BYTES]));
+        let allocator = KernelAllocator::empty();
+        let start = heap.0.as_mut_ptr() as usize;
+        // SAFETY: `heap` outlives `allocator` and is exclusively owned.
+        unsafe {
+            allocator.add_to_heap(start, start + TEST_HEAP_BYTES);
+        }
+
+        // Take almost the entire heap so a copy-based shrink of 6 KiB cannot
+        // allocate a second block.
+        let big = Layout::from_size_align(10 * 1024, 16).expect("10 KiB layout");
+        // SAFETY: `big` has non-zero size.
+        let ptr = unsafe { GlobalAlloc::alloc(&allocator, big) };
+        assert!(!ptr.is_null());
+        // SAFETY: `ptr` is a live 10 KiB allocation.
+        let bytes = unsafe { core::slice::from_raw_parts_mut(ptr, big.size()) };
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        let free_before_shrink = allocator.stats().available_bytes();
+        assert!(
+            free_before_shrink < 6 * 1024,
+            "remaining free space {free_before_shrink} must be smaller than the shrunk size"
+        );
+
+        let shrunk_size = 6 * 1024;
+        // SAFETY: `ptr` was allocated with `big`, and `shrunk_size` is non-zero.
+        let shrunk = unsafe { allocator.realloc_with(ptr, big, shrunk_size, |_, _| None) };
+        assert_eq!(shrunk, ptr, "shrink must happen in place without copying");
+        assert!(
+            allocator.stats().available_bytes() > free_before_shrink,
+            "shrinking in place must return the tail to the heap"
+        );
+        // SAFETY: `shrunk` is a live `shrunk_size`-byte allocation.
+        let slice = unsafe { core::slice::from_raw_parts(shrunk, shrunk_size) };
+        for (i, &byte) in slice.iter().enumerate() {
+            assert_eq!(byte, (i % 251) as u8);
+        }
+        let shrunk_layout = Layout::from_size_align(shrunk_size, 16).expect("shrunk layout");
+        // SAFETY: `shrunk` was reallocated with `shrunk_layout` and the slice
+        // borrow above has ended.
+        unsafe {
+            GlobalAlloc::dealloc(&allocator, shrunk, shrunk_layout);
+        }
+
+        let stats = allocator.stats();
+        assert_eq!(stats.allocation_count, 1);
+        assert_eq!(stats.reallocation_count, 1);
+        assert_eq!(stats.deallocation_count, 1);
+        assert_eq!(stats.requested_live_bytes, 0);
+        assert_eq!(stats.total_reallocation_bytes, shrunk_size as u64);
+    }
+
+    #[test]
+    fn kernel_allocator_realloc_grows_in_place_and_falls_back_when_blocked() {
+        let mut heap = Box::new(AlignedHeap([0; TEST_HEAP_BYTES]));
+        let allocator = KernelAllocator::empty();
+        let start = heap.0.as_mut_ptr() as usize;
+        // SAFETY: `heap` outlives `allocator` and is exclusively owned.
+        unsafe {
+            allocator.add_to_heap(start, start + TEST_HEAP_BYTES);
+        }
+
+        let initial = Layout::from_size_align(128, 16).expect("128 B layout");
+        // SAFETY: `initial` has non-zero size.
+        let ptr = unsafe { GlobalAlloc::alloc(&allocator, initial) };
+        assert!(!ptr.is_null());
+        // SAFETY: `ptr` is a live 128-byte allocation.
+        let bytes = unsafe { core::slice::from_raw_parts_mut(ptr, initial.size()) };
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(3).wrapping_add(1);
+        }
+
+        // Space immediately above `ptr` is free, so growing to 512 bytes
+        // succeeds in place without moving.
+        // SAFETY: `ptr` was allocated with `initial`.
+        let grown_in_place = unsafe { allocator.realloc_with(ptr, initial, 512, |_, _| None) };
+        assert_eq!(
+            grown_in_place, ptr,
+            "grow with free space above must succeed in place"
+        );
+        // SAFETY: first 128 bytes of `grown_in_place` remain initialized.
+        let slice = unsafe { core::slice::from_raw_parts(grown_in_place, initial.size()) };
+        for (i, &byte) in slice.iter().enumerate() {
+            assert_eq!(byte, (i as u8).wrapping_mul(3).wrapping_add(1));
+        }
+        assert_eq!(allocator.stats().requested_live_bytes, 512);
+        assert_eq!(allocator.stats().reallocation_count, 1);
+
+        // Pin an allocation right above `grown_in_place` so a further grow
+        // cannot happen in place and must fall back to allocate + copy + free.
+        let blocker_layout = Layout::from_size_align(64, 16).expect("64 B blocker");
+        // SAFETY: `blocker_layout` has non-zero size.
+        let blocker = unsafe { GlobalAlloc::alloc(&allocator, blocker_layout) };
+        assert!(!blocker.is_null());
+
+        let grown_layout = Layout::from_size_align(512, 16).expect("512 B layout");
+        // SAFETY: `grown_in_place` was reallocated to 512 bytes with align 16.
+        let moved =
+            unsafe { allocator.realloc_with(grown_in_place, grown_layout, 2048, |_, _| None) };
+        assert!(!moved.is_null());
+        assert_ne!(
+            moved, grown_in_place,
+            "blocked grow must relocate to a fresh block"
+        );
+        // SAFETY: first 128 bytes were copied to `moved`.
+        let slice = unsafe { core::slice::from_raw_parts(moved, initial.size()) };
+        for (i, &byte) in slice.iter().enumerate() {
+            assert_eq!(byte, (i as u8).wrapping_mul(3).wrapping_add(1));
+        }
+        // SAFETY: `moved` was reallocated to 2048 bytes with align 16.
+        unsafe {
+            GlobalAlloc::dealloc(
+                &allocator,
+                moved,
+                Layout::from_size_align(2048, 16).expect("2048 B layout"),
+            );
+        }
+        // SAFETY: `blocker` was allocated with `blocker_layout`.
+        unsafe {
+            GlobalAlloc::dealloc(&allocator, blocker, blocker_layout);
+        }
+
+        let stats = allocator.stats();
+        assert_eq!(stats.allocation_count, 2);
+        assert_eq!(stats.reallocation_count, 2);
+        assert_eq!(stats.deallocation_count, 2);
         assert_eq!(stats.requested_live_bytes, 0);
     }
 }

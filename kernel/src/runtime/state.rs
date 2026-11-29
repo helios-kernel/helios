@@ -13,7 +13,7 @@ use crate::{
     HOST_SHARE_GUEST_MOUNT_PATH, HeapStats, HostShare, InstanceId, InstanceRegistry,
     InstructionSampler, MountTable, MountedFs, Namespace, Notify, NotifyWaiter, PerfMetricFilter,
     PerfMetricHistory, PerfMetricSample, PerfSample, ProfileFilter, ProfileScope, ProfileSink,
-    Settings, TraceEvent, TraceFilter, TraceLog,
+    Settings, TraceCursorPage, TraceEvent, TraceFilter, TraceLog,
 };
 use crate::{MachineGeneration, MachineGenerationHandle, RootEntropy, RootEntropyHandle};
 use crate::{MountGrant, MountSharing};
@@ -211,6 +211,8 @@ struct RuntimeStateInner<ProgramService, NetworkService, StorageImpl: Storage> {
     instructions: InstructionSampler,
     /// Component-published lock-free inspect spans (`/instances/<id>/<name>/*`).
     inspect: InspectRegistry,
+    /// Per-processor sampling windows for `/kernel/processors/{id}/busy-permille`.
+    processor_busy_sampler: Mutex<crate::exec::ProcessorBusySampler>,
     /// Live virtual-machine telemetry exposed under `/kernel/hv/*`.
     hv_telemetry: HvTelemetryRegistry,
     /// Weak handles to live Linux containers exposed under `/kernel/containers/*`.
@@ -479,6 +481,9 @@ where
                 ),
                 instructions: InstructionSampler::new(processor_count),
                 inspect: InspectRegistry::new(),
+                processor_busy_sampler: Mutex::new(crate::exec::ProcessorBusySampler::new(
+                    processor_count,
+                )),
                 hv_telemetry: HvTelemetryRegistry::new(),
                 #[cfg(feature = "linux")]
                 containers: Mutex::new(alloc::vec::Vec::new()),
@@ -506,6 +511,18 @@ where
         limit: u32,
     ) -> alloc::vec::Vec<Arc<TraceEvent>> {
         self.inner.tracing.recent(scope, filter, limit)
+    }
+
+    /// Reads at most `limit` matching events after `after`, reporting how many
+    /// ring entries were evicted past the cursor; see [`TraceLog::after`].
+    pub fn events_after(
+        &self,
+        scope: &impl crate::ObservationScope,
+        filter: &TraceFilter,
+        after: Option<u64>,
+        limit: u32,
+    ) -> TraceCursorPage {
+        self.inner.tracing.after(scope, filter, after, limit)
     }
 
     /// The next event after `*cursor` that `scope` admits and `filter`
@@ -1664,6 +1681,25 @@ where
     }
 
     pub fn kernel_telemetry_snapshot(&self, current_ticks: u64) -> KernelTelemetrySnapshot {
+        self.kernel_telemetry_snapshot_scoped(current_ticks, true)
+    }
+
+    pub(crate) fn kernel_telemetry_snapshot_for_prefixes(
+        &self,
+        current_ticks: u64,
+        prefixes: &crate::PrefixSet,
+    ) -> KernelTelemetrySnapshot {
+        self.kernel_telemetry_snapshot_scoped(
+            current_ticks,
+            prefixes.may_match_subtree("/kernel/processors"),
+        )
+    }
+
+    fn kernel_telemetry_snapshot_scoped(
+        &self,
+        current_ticks: u64,
+        sample_processors: bool,
+    ) -> KernelTelemetrySnapshot {
         let uptime = self.ticks_to_nanos(current_ticks.saturating_sub(self.inner.boot_ticks));
         let guest_isa = self.inner.guest_isa;
         let machine = crate::machine_memory();
@@ -1671,6 +1707,12 @@ where
             u64::try_from(machine.usable_bytes).expect("machine memory does not fit into u64");
         let memory_available_bytes =
             u64::try_from(machine.free_bytes).expect("free machine memory does not fit into u64");
+        let processor_busy_permille = if sample_processors {
+            let totals = crate::exec::machine_processor_activity_totals(current_ticks);
+            self.inner.processor_busy_sampler.lock().sample(&totals)
+        } else {
+            alloc::vec::Vec::new()
+        };
         KernelTelemetrySnapshot {
             timestamp: uptime,
             uptime,
@@ -1683,6 +1725,7 @@ where
             configured_processors: self.inner.processor_count,
             online_processors: u32::try_from(crate::online_processor_count())
                 .unwrap_or_else(|_| panic!("the online processor count does not fit a u32")),
+            processor_busy_permille,
             guest_isa_level: guest_isa.processor().base_name(),
             guest_isa_extras: guest_isa.processor().extras().collect(),
             memory_total_bytes,

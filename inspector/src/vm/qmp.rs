@@ -263,6 +263,12 @@ pub(crate) struct BalloonInfo {
 impl QmpClient {
     /// Connects to `socket` and completes the capability handshake.
     pub(crate) fn connect(socket: &Path) -> Result<Self, QmpError> {
+        Self::connect_until(socket, Instant::now() + RESPONSE_TIMEOUT)
+    }
+
+    /// Connects to `socket` and completes the capability handshake before
+    /// `deadline`.
+    pub(crate) fn connect_until(socket: &Path, deadline: Instant) -> Result<Self, QmpError> {
         let stream = UnixStream::connect(socket).map_err(|source| QmpError::Connect {
             socket: socket.display().to_string(),
             source,
@@ -282,12 +288,25 @@ impl QmpClient {
         // The greeting arrives unprompted and has to be consumed before
         // the handshake, or the handshake's own reply is read as the
         // greeting.
-        let greeting = client.read_message(Instant::now() + RESPONSE_TIMEOUT)?;
+        let greeting = client.read_message(deadline)?;
         if greeting.get("QMP").is_none() {
             return Err(QmpError::MissingGreeting { greeting });
         }
-        client.execute("qmp_capabilities", Value::Null)?;
+        client.execute_until("qmp_capabilities", Value::Null, deadline)?;
         Ok(client)
+    }
+
+    /// Connects to `socket` and issues QMP `quit` before `deadline`.
+    ///
+    /// QEMU may close the monitor socket immediately after accepting `quit`,
+    /// so an EOF while awaiting `quit`'s reply is treated as a delivered
+    /// shutdown request.
+    pub(crate) fn quit_until(socket: &Path, deadline: Instant) -> Result<(), QmpError> {
+        let mut client = Self::connect_until(socket, deadline)?;
+        match client.execute_until("quit", Value::Null, deadline) {
+            Ok(_) | Err(QmpError::Closed) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     /// Sets the balloon target: the guest memory size QEMU asks the
@@ -646,5 +665,48 @@ mod tests {
     fn a_size_that_is_not_a_number_is_rejected() {
         parse_size("plenty").expect_err("a bare word is not a size");
         parse_size("1T").expect_err("only K, M and G are QEMU's suffixes");
+    }
+
+    #[test]
+    fn quit_until_handshakes_and_accepts_reply_or_early_close() {
+        use super::QmpClient;
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::time::{Duration, Instant};
+
+        for close_without_reply in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket_path = dir.path().join("qmp.sock");
+            let listener = UnixListener::bind(&socket_path).unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut peer, _) = listener.accept().unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                peer.write_all(b"{\"QMP\":{\"version\":{},\"capabilities\":[]}}\n")
+                    .unwrap();
+                let mut reader = BufReader::new(peer.try_clone().unwrap());
+
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let caps: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(caps["execute"], "qmp_capabilities");
+                let reply = json!({ "return": {}, "id": caps["id"] });
+                serde_json::to_writer(&mut peer, &reply).unwrap();
+                peer.write_all(b"\n").unwrap();
+
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                let quit: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(quit["execute"], "quit");
+                if !close_without_reply {
+                    let reply = json!({ "return": {}, "id": quit["id"] });
+                    serde_json::to_writer(&mut peer, &reply).unwrap();
+                    peer.write_all(b"\n").unwrap();
+                }
+            });
+
+            QmpClient::quit_until(&socket_path, Instant::now() + Duration::from_secs(2))
+                .expect("QMP quit succeeds");
+            server.join().unwrap();
+        }
     }
 }
