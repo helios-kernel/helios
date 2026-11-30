@@ -1,0 +1,1013 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0](https://github.com/helios-kernel/helios/releases/tag/v0.1.0) - 2026-11-30
+
+### Added
+
+- *(compositor)* handle live display mode changes via display.changed()
+- *(inspector)* add remediation hints for bootfs and Limine VM build failures
+- *(inspector)* add colored diagnostics, --replace, and human-friendly CLI output
+- *(ops)* humanize WIT errors and add atomic account --replace
+- *(cli)* add colored error chains and remediation hints
+- *(compositor)* split console-session daemon and add VT1/VT2 biometric login
+- tee component serial output to trace log and wire surface provider IPC
+- add bootloader splash wallpaper and early framebuffer panic console
+- *(auth)* add Touch ID and FIDO2 operator accounts via helios account
+- *(inspector)* add vm --gui mode and x86-64 virtio-vga GOP handoff
+- add boot splash SDF renderer, SGR colours, and scrollback
+- *(inspector)* hibernate a guest and resume it on the next boot
+- *(nu-shell)* add linux image, component, oci, container, storage, and vm commands
+- *(linux)* build and verify full BusyBox 1.36.1 defconfig across x86-64 and aarch64
+- *(ops,ops-py,inspector)* complete component, OCI, container, storage, and VM surfaces
+- *(kernel)* resume from hibernate image at boot
+- *(linux)* implement memfd_create sealing and SysV shared memory
+- *(component-manager)* wire dynamic mount RPC, retire /etc/fstab & /etc/rc.nu, enforce inspector ceilings
+- *(wit-rpc)* support WIT resource handles inside stream<T> and future<T> payloads
+- *(kernel,hal,x86,aarch64)* add hardware page aging and SwapService support for NativeSpace
+- *(kernel)* write hibernate image to disk and power off
+- *(iommu)* wire aarch64 and riscv64 virtio backends to per-device domains
+- *(linux,kernel)* add container /dev, /proc, /sys, PTYs and named FIFOs
+- *(linux,unix,kernel)* implement filesystem, locking, scheduling, accounting, chroot, splice and ICMP syscalls
+- *(kernel)* implement atomic compressed hibernate image, format and authentication
+- *(x86,x86-vmm)* implement x86-64 user-memory swap and XSAVE fault trampoline
+- *(inspector)* privilege-separated inspector-host, empty-authority inspector-tls, and per-session inspector-worker
+- *(component-manager,cli)* directory-tree manifests, static codegen, lazy activation, and three-part packaging
+- *(oci,api,ops)* add user-space OCI image store and ergonomic Linux/VM SDKs
+- *(linux)* support file-backed mmap and dynamic ELF loading
+- *(api,vmm)* add typed hv module, helios-vmm library, ioevent fast path, and virtio-fs
+- *(ops-py)* add async PyO3 Python SDK and helios python REPL
+- *(ci,cli,inspector)* add 3-tier prebuilt CI artifacts and reuse ([#1218](https://github.com/helios-kernel/helios/pull/1218))
+- *(iommu)* dynamically map per-device DMA arenas and foreign buffers on x86
+- *(inspector)* rename CLI to helios, add async helios-ops SDK and reedline Nushell REPL
+- *(nu-shell)* add guest /bin/nu component and migrate init, compositor, and smoke scripts
+- *(aarch64)* enable Branch Target Identification (BTI) for kernel and wasm code
+- *(aarch64)* enable FEAT_MTE2 synchronous memory tagging with per-processor self-check
+- *(kernel)* tag lazily committed fiber stacks through AllocationTags
+- *(wit,kernel,inspector)* [**breaking**] expose instance storage-bytes
+- *(kernel)* back MemoryFs files with PagedBytes and fs.memory-storage
+- *(kernel)* add lock-free helios:system/inspect and retire stats.wit
+- *(hal,kernel)* [**breaking**] name the storage payer on filesystem mutations
+- *(kernel)* add a sparse byte store over user-pool frames
+- *(kernel)* charge memory a store holds to its instance
+- *(hal,kernel)* [**breaking**] tell a full filesystem and an exhausted pool from an I/O error
+- *(kernel)* add scoped capabilities, machine identity, duplex IPC, and RAII diagnostic holds
+- *(nu-shell,api)* add async helios-nu evaluator and re-export zenwave
+- *(wit-rpc)* add async WIT-RPC codegen, multi-path mux, and resource tables
+- *(linux)* run gVisor syscall suite in private-btrfs containers and close #1084
+- *(linux)* wire execve MAY_EXEC, set-id, file caps, AT_SECURE and PR_SET_NO_NEW_PRIVS
+- *(linux)* add static busybox ip/udhcpc + WASIX port list smoke
+- *(linux)* enforce Unix permissions, ACLs, xattrs and mknod on private mounts
+- *(linux)* complete sendfile, container /etc files, loopback, and curl smoke
+- *(linux)* implement fork, vfork, execve, wait and copy-on-write address spaces
+- *(linux)* implement rtnetlink, interface ioctls, and AF_PACKET sockets
+- *(linux)* implement file, path, readiness, tty and file-backed mmap syscalls
+- *(gpu)* expose typed async-first kernel GPU subsystem ([#1076](https://github.com/helios-kernel/helios/pull/1076))
+- *(linux)* implement signal handling, delivery, fault signals, and interval timers
+- *(linux)* implement socket syscalls and container name resolution
+- *(btrfs,kernel,hal,api)* add grant-bounded btrfs management over Helios WIT
+- *(btrfs)* support unlinked-but-open files and O_TMPFILE via orphan items
+- *(http-client,cli)* enable HTTP/3 over QUIC and WASI BoringSSL builds
+- *(btrfs)* implement fallocate preallocate, punch hole and zero range
+- *(linux)* run native Linux processes in authority-bounded containers
+- *(http-client)* enable HTTP/2 via zenwave native-http2
+- *(net)* add RFC 9460 HTTPS DNS record resolution
+- *(btrfs)* replay a pending Linux log tree before a writable mount ([#1124](https://github.com/helios-kernel/helios/pull/1124))
+- *(linux)* commit native anonymous pages on first touch
+- *(linux)* clone threads and futexes on SMP
+- *(api)* implement http_kit_io::Datagram on HeliosNet
+- *(kernel)* add per-processor sharded providers and WASI 0.3 plugin lifecycle
+- *(kernel)* add core-pinned task spawning and 1:1 affinity for shared-memory plugins
+- *(programs)* report child exits, signals, traps and kills through one record
+- *(fs)* keep Unix metadata in storage and let the mount decide what it means
+- *(unix)* socket objects over a network boundary
+- *(inspector)* take a kernel image from the artifact cache instead of linking it
+- *(cli)* cache linked kernel images and take the root key from HELIOS_ROOT_SECRET_KEY
+- *(btrfs)* store every xattr namespace and POSIX ACLs as Linux's btrfs does
+- *(linux)* build, run and gate gVisor's syscall suite
+- *(inspector)* run Linux suite cases one process each under a bound
+- *(btrfs)* set, list and remove user.* extended attributes
+- *(linux)* map, protect and load writable executable memory as Linux does
+- *(native)* grant writable and executable user pages, and let EL0 maintain its caches
+- *(btrfs)* change an inode's mode, owner and group
+- *(kernel)* serve Linux system calls from the kernel's clocks, entropy and memory
+- *(linux)* decode and serve the clock, entropy, identity, limit and priority calls
+- *(fs)* rename with RENAME_NOREPLACE and RENAME_EXCHANGE
+- *(linux)* brk, munmap, mprotect, mremap and madvise on native address spaces
+- *(native)* unmap, protect, discard and remap pages with a slice-counted shootdown
+- *(kernel)* Linux process host behind the linux feature
+- *(linux)* decode the x86-64 and aarch64 ABIs over shared descriptors
+- *(aarch64)* EL0 native execution
+- *(x86)* implement native execution on the hal contract
+- *(kernel)* shared native address space over an ordered page index
+- *(hal)* native user execution contract
+- *(venus)* translate external memory handle types to what the renderer exports
+- *(kernel)* compress btrfs writes with a compress= mount policy
+- *(btrfs)* remove unused block groups
+- *(btrfs)* allocate chunks when a block-group type runs short
+- *(webgpu)* run wgpu-core on a device timeline the exports queue to
+- share UNIX compatibility services and add Linux epoll
+- *(webgpu)* plug the provider into programs and draw a pride flag
+
+### Fixed
+
+- *(ci)* shard test-programs into two parallel CI lanes
+- *(ci)* split test-programs out of test-libraries-user
+- *(ci)* fetch venus-protocol in test-libraries-user and split host-tools inspector lane
+- *(ci)* deduplicate Cargo registry/bin caches and split cold test lanes
+- *(bench)* prune per-boot VM images from runtime_dir after guest exit
+- *(ci)* shard lint-programs across two lanes so cold builds finish within 15m
+- *(ci)* align clippy-programs and clippy-wasi-apps coverage in hal_layering
+- *(ci)* deduplicate Cargo git cache across lanes and split lint-wasi-apps
+- *(bench)* collect paired kernel profiles on one host and guard against CPU mismatch
+- *(kernel)* drive component phase heartbeats inline without global queue churn
+- *(x86)* skip TLB shootdown IPIs to parked idle processors
+- *(lint)* enforce #[expect] with reasons and drop stale large-error-threshold
+- *(kernel)* drop obsolete processor argument from hibernate test bootstrap call
+- *(kernel)* update LiveFrameTestCpu::park_current signature for LocalInterruptsMasked
+- *(programs)* initialize teardown field in resident-bytes test child
+- *(backends)* unify shared mmap/device/net adapters, stop x86 tick watchdog pet, preempt hosted guests, and drop dead riscv compute-task code
+- *(executor)* remove global executor static, enforce local-spawn ownership, wake parked CPUs, and sample watchdog
+- *(hibernate)* keep BSP capture frame live across snapshot encoding
+- *(netstack)* age PMTU reductions, re-segment oversized records, and use RFC 6298 RTO
+- *(host-fs,wasi)* invalidate renamed subtrees and fold ctime into metadata hash
+- *(wasix)* preserve progress on non-blocking TCP connect and send
+- *(virtio-gpu)* preserve cursor resource id and hotspot on MOVE_CURSOR
+- *(virtio)* move variable-sized GPU tables off inline VirtioGpuDevice
+- *(tools)* grant machine:control and print load output in cpu-lifecycle guest.nu
+- *(ci)* set Limine environment variables at smoke-aarch64 job level
+- *(wasi)* cancel pending accepts and retire post-teardown sockets
+- *(backends)* seed processor identity before bootstrap allocation
+- *(host-fs)* size 9p Tread reply window to requested count
+- *(network)* serialize control-plane sync and track per-socket multicast
+- *(netstack)* implement RFC 6675 SACK multi-hole loss recovery
+- *(kernel)* enforce pmm unsafe contract, split preemption slot cache lines, fix tests, drop dead tables
+- *(virtio)* align rings, transports and interrupt paths with spec
+- *(wasmtime)* fix memory.grow refusal, multi-memory accounting, and bare-metal CoW images
+- *(wasix)* bind file-backed stdio for components and validate before spawn
+- *(kernel)* mask local interrupts across idle re-test and park
+- *(ci)* enforce §1 layering and full crate lint/test coverage
+- *(network)* reclaim cancelled connect and DNS sockets and pace DNS retries
+- *(netstack)* guard index removal, handle TIME-WAIT FIN and SYN-RECEIVED payload
+- *(network)* handle refused receives, RX backpressure budget, and deferred egress
+- *(wasix)* bind epoll interests to open descriptions and implement EPOLLET
+- *(memory)* lock-free reported marks, fragmented heap growth, and in-place realloc
+- *(backends)* validate ACPI AML tables, keep all GICR ranges, fix I-cache stride and RISC-V hart mapping
+- *(x86-vmm)* leave a swap leaf alone when protecting a range
+- *(programs)* enforce child handle stdin, drop, and read cancellation contracts
+- *(kernel)* measure per-processor busy-permille in executor
+- *(tools)* fail fast on host-tool errors, invalid inputs, and trace drops
+- *(inspector)* guard QEMU lifecycle, shut down cleanly, and stop orphans on macOS
+- *(wasi)* report real entry inodes in fd_readdir
+- *(backends)* wire aarch64 PSCI reset and fail-fast shutdown/reboot
+- *(host-fs)* retire cancelled 9p fids and tags until flushed and clunked
+- *(wasi-sockets)* enforce TCP socket state machine on p3 bind and connect
+- *(vsock)* reclaim listener backlogs, guard cancelled writes, remove dyn erasure, and slice-copy reads
+- *(console-session)* run canonical line discipline for interactive shell input
+- *(netstack)* enforce 40-byte TCP option cap and coalesce SACK blocks
+- *(x86)* fix APIC programming, cache-pad shootdown state, and bound shootdowns
+- *(virtio-net)* enforce receive frame limit uniformly and count unnegotiated length errors
+- *(tools)* route protocol stray lines off stderr, serialize perf JSON with serde, and fix doc citations
+- *(kernel)* preserve 9p host-fs and WASI filesystem/network error codes
+- *(inspector)* fix vm option overrides, QEMU comma escaping, tap preflight, and net plans
+- *(kernel)* stop double-pinning exec'd components and ignore nested component imports
+- *(display)* sample topology change generation before reading scanouts
+- *(riscv)* use acquire/release atomics for all page-table entries
+- *(virtio-snd)* wake completions on event ack, keep draining after decode faults, and reject short info replies
+- *(sync)* replace event-listener/async-lock with per-object intrusive wait queues
+- *(kernel,btrfs)* keep program launch and mount hostcalls within fiber stack reserve
+- *(kernel)* drop log queue overflow cleanly and preserve UTF-8 in strip_ansi
+- *(netstack)* back off TCP RTO only on timer expiry
+- *(kernel)* pass program path as argv[0] in root-supervisor spawn
+- *(btrfs)* negotiate FUSE_HANDLE_KILLPRIV_V2 and enforce Linux S_ISGID/capability stripping in fuse-btrfs
+- *(ci)* configure release-plz and mark workspace crates unpublishable
+- *(bench)* scope runtime directory per round and repeat pass
+- *(bench)* evaluate matched_metrics over warm iterations only
+- *(kernel)* inherit WASIX stack checkpoints across proc_fork
+- *(stack-test)* keep recursive frames off the wasm shadow stack
+- *(inspector)* atomically stage and rename VT2 console-auth replies
+- *(hibernate)* isolate snapshot encoding allocations into excluded scratch arena
+- *(kernel,inspector)* fix VT2 console login serial IRQ race and inspect swap check
+- *(hibernate)* do not snapshot unmapped ACPI reclaimable HHDM ranges
+- *(ops-py)* handle OpsError::Account in Python error mapping
+- *(ci)* pass --shell /bin/dash in dash-only iommu and wall-clock smoke boots
+- *(x86)* propagate DeviceInventory to secondary processors
+- *(kernel)* share one component engine and size pooled tables for nu
+- *(x86,kernel)* satisfy clippy on x86 native tables and non-linux kernel tests
+- *(linux,kernel,unix)* fix POSIX/procfs/FIFO/signal ABI gaps uncovered by BusyBox defconfig
+- *(ops-py)* buffer early incoming subpath close frames in mock guest
+- *(ops)* attach empty interactive child stdin lazily to avoid spawn deadlock
+- *(inspector)* omit SetWallClock from default operator and container grants
+- *(cli,nu-shell)* expand dir dep-info inputs and remove single-element loop
+- *(oci)* never delete winner layer dir on concurrent rename collision
+- *(linux,kernel)* split syscall dispatch and box cold exec futures to prevent debug stack overflow
+- *(inspector)* set empty romfile on virtio-net-pci
+- *(ci,ops-py)* build and test ops-py extension via uv sync in host-tools lane
+- *(kernel)* update UserProgramServiceInner test initializer under linux feature
+- *(linux,kernel,aarch64)* add page-shared MAP_SHARED, enforce VM_MAYEXEC, and sync AArch64 icache
+- *(kernel)* enforce strict canonical decimal parsing in /proc pid and fd paths
+- *(kernel)* fix provider supervision SMP ordering, authority propagation, and IPC/inspect bounds
+- *(ops,inspector,ci)* stream spawn stdio, reuse container, harden auth, and wire ops-py gates
+- *(kernel)* register waker on tracing stream subscription
+- *(inspector,wit-rpc)* retain TlsIo ciphertext, fix borrow guard race, and harden /inspector privilege boundaries
+- *(oci)* use valid 20-byte VFS_CAP_REVISION_2 xattr in tests and tolerate host LSM EINVAL
+- *(component-manager,init,cli)* enforce runner ceilings, dynamic bounds, and IPC/socket lifecycle
+- *(oci)* harden layer unpacking, decompression bounds, symlink confinement, and staging
+- *(vmm,api)* fix writable virtio-fs shares, FUSE inode lifecycle, and virtio rings
+- *(cli,inspector)* stage inspector client key into image artifacts and fail fast when missing
+- *(inspector)* address #1190 review defects (subtree scoping, cancel-safe supervisor loop, bootfs key precedence, ops-py wit-rpc tests, TLS teardown)
+- *(wit-rpc)* implement child_instance_id on MockProgramsServer
+- *(http-client)* use Body::empty for closed empty request streams
+- *(component-manager,init)* address audit findings for providers, escalation id, rc.nu order, dynamic unmount, and lazy-socket loop
+- *(inspector,ops-py)* populate SpawnRequest.cwd across host callers
+- *(api)* drive HeliosExecutor::spawn_local without spawning from Waker
+- *(oci,api)* preserve btrfs receive_subvolume on NotSubvolume, harden symlink confinement, handle OCI JSON nulls
+- resolve remaining bare-metal and guest-program unsafe clippy findings
+- *(vmm)* address virtio-blk RO features, FUSE bounds/confinement, and pluggable net/vsock backends
+- update netstack test call sites and simplify x86 iommu type
+- *(nu-shell)* box async eval dispatch boundaries to prevent debug stack overflow
+- *(network,linux)* return Pending from tcp_connect_start and poll_connecting in shutdown
+- *(nu-shell,inspector,ops-py)* align merged PR #1226 and #1211 APIs
+- *(cli)* initialize remaining ProgramRole fields in wasm-build tests
+- *(network)* defer peer RST during non-blocking tcp_connect_start to poll
+- *(ci)* download prebuilt-wasm via REST API inside the wait loop
+- *(kernel)* keep paged FrameReservation and FrameShortage re-exports after merge
+- *(linux)* use winning socket handle when concurrent UDP lazy binds race
+- *(nu-shell)* include error details, box byte-stream futures, and surface external failures
+- *(debugger,nu-shell)* propagate WRITE on touch, show error details, and surface external command errors
+- *(x86)* size virtio-vsock DMA arena with LARGE_DMA_CHUNK_BYTES for 512 KiB slot pools
+- *(kernel)* drop needless closure borrow in compiler.rs
+- *(kernel)* use compiler context registry and map_aot_fs_error after #553 merge
+- *(inspector-shell)* drop EventStream during eval so reedline cursor queries do not race
+- *(hv,kernel)* gate helios:hv VM creation with MachineAuthorityRights::VIRTUALIZE
+- *(inspector)* mute remote serial stderr echo during interactive REPL and TUI
+- *(x86)* clone SharedDmaArena handles in block and input init
+- *(inspector)* pipe child stdio through spinner on TTYs
+- *(kernel)* update RandomBytesLimitSetting path in wasi unit test
+- *(kernel)* rename component-handle limit setting to process.max-component-handles
+- *(aarch64)* clear SPSR_EL1.BTYPE when redirecting ELR on exception return
+- *(kernel)* move random-bytes limit setting into kernel entropy module
+- *(ops,inspector)* enforce monotonic attenuation, fail-fast TLS/grants, and live stats TUI
+- *(ci)* declare shell: bash for wasm-build step in container jobs
+- *(nu-shell)* narrow default child grants by monotonic tier on kernel refusal
+- *(x86)* follow PCI bridges and confine every virtio function under virtio-iommu
+- *(virtio)* own all request DMA buffers and foreign mappings across gpu, snd, and balloon
+- *(aarch64)* clear PSTATE.TCO on trap hand-over, MTE enable, and CPU resume
+- *(nu-shell)* enforce pipe redirection, grant attenuation, and kernel inspect paths
+- *(kernel)* quiesce or quarantine granted device DMA buffers on lease reclaim
+- *(aarch64)* use comma-separated -Zbranch-protection=bti,pac-ret
+- *(kernel)* drop fiber-stack fault commits and per-processor frame reserve
+- *(kernel)* use the shared test user pool in Preview1ProgramStore::user_pool under cfg(test)
+- *(inspect)* pin published spans in ViewTable and require +atomics for writer
+- *(kernel)* checkpoints, process snapshots and fork stacks live in charged user pages
+- *(kernel)* gate vsock on machine control, tokenize snapshot holds across VM restore, and close IPC readers on drop
+- *(kernel)* bound component resource tables and buffered exec output
+- *(audio)* keep period pages and in-flight writes alive across release and refused negotiation
+- *(nu-shell,curl)* resolve review findings on redirections, scopes, save, do --env, and TLS smoke
+- *(kernel)* wait unconditionally for boot init before system component startup
+- *(wit-rpc)* harden oneshot futures, lock-free stream handoff, and resource drop ordering
+- *(kernel)* bound compiler input by setting and stream signed AOT output
+- *(kernel)* launch the payload's init component at boot
+- *(tpm)* extend PCR 9 across every active bank
+- *(kernel)* commit a fiber's host reserve from the guest's stack-limit check
+- *(kernel)* bound wasi:random byte-list length by a machine setting
+- *(kernel)* drop compiler artifact self-verification in one call
+- *(linux)* share pipe chown helper in fchownat(AT_EMPTY_PATH) and update linux-suite doc
+- *(exec)* recheck timeline completion after last producer drops
+- *(deps)* update wit-bindgen fork to 0.63.0 for WASIp3 TLS task state
+- *(linux)* honor POLLRDHUP in poll/ppoll and drop two flaky gVisor cases
+- *(linux)* translate -Wp,-MD to -MD -MF for zig 0.13 in build-busybox.sh
+- *(linux)* use host cc and isolated zig local cache in build-busybox.sh
+- *(linux)* wire SO_PROTOCOL and ENOTCONN/EOPNOTSUPP for UnixUnbound and RawIp
+- *(linux)* set HELIOS_PROCESS_ID when running check-dash.sh on Linux
+- *(linux)* default setpgid pgid before checking negative pgid
+- *(linux)* test undefined xattr flag bit for EINVAL in permissions fixture
+- *(linux)* return EPERM for mknodat(S_IFDIR) per Linux may_mknod
+- *(linux)* match Linux 6.14 execveat flags and setpgid negative pid errno
+- *(vfs)* outline btrfs writer apply sub-futures to prevent stack overflow
+- *(linux)* drop --enable-static in build-dash.sh so zig cc keeps -no-pie
+- *(linux)* address review findings on private mount permissions
+- *(linux)* harden sendfile locking, socket writev chunking, and synthetic /etc open
+- *(linux)* skip CoW MAP_SHARED flushes, unshare CLONE_SIGHAND on exec, normalize wasm de_thread, and reject .. in /dev/null fallback
+- *(linux)* address review findings for packet readiness, truncation, timeouts, and fail-fast mutations
+- *(linux)* use opened-and-closed fd in pselect6 EBADF test and order stdin-quiet first
+- *(cli)* allow hyphen values in kernel-image-key --field
+- *(cli)* accept hyphenated cargo flags in kernel-image cache --field ([#1023](https://github.com/helios-kernel/helios/pull/1023))
+- *(linux)* seed x86 MXCSR/Ring-3 #BP and place AArch64 sigreturn above stack guard
+- *(linux)* address review findings on mremap, MAP_SHARED sync, readlinkat and TCSETSF
+- *(btrfs)* harden send hardlinks/clone alignment, scrub commit, and receive cleanup
+- *(bench)* implement new ComponentNetworkService methods for BenchNetworkService
+- *(linux)* reject partial x86 XSAVE headers and validate setitimer old_value before mutating
+- *(linux)* address socket review findings (MSG_TRUNC, partial TCP writes, timeouts, sendfile, hosts)
+- *(cli)* read the linked kernel binary's own dep-info file
+- *(btrfs)* retain looked-up FUSE directories until forget
+- *(cli)* find the dep-info of a kernel build wherever cargo writes it
+- *(btrfs)* avoid double-counting backed delalloc bytes in nbytes
+- *(btrfs)* report allocatable data space in Usage and expunge generic/250,252
+- *(linux)* bind ephemeral container root to its preopen source
+- *(dns)* enforce combined hop budget, AliasMode SvcParams, and ServiceMode TargetName
+- *(wasmtime)* pin fork with upstream host-stream dropped-state fix
+- *(fstests)* factor PendingHandle struct for clippy::type_complexity
+- *(btrfs)* preserve opendir bound on initial fuse-btrfs readdir
+- *(fstests)* attach writer handles to cached inodes on ro->rw upgrade
+- *(fstests)* box Writer inside fuse-btrfs Storage enum
+- *(btrfs)* bound open directory streams at initial DIR_INDEX
+- *(fstests)* support in-place remount on active fuse-btrfs mounts
+- *(btrfs)* preserve FUSE export handles across cache drops and remounts
+- *(btrfs)* bound csum items to MAX_CSUM_ITEMS and re-reserve data after metadata flush
+- *(fstests)* pass %c to systemd-coredump and raise default RLIMIT_CORE
+- *(vfs)* drop resolved mount guard before unmounting in container view test
+- *(native)* commit data page in isolation probe for PAN and SMAP
+- *(api)* map WASI filesystem error codes to io::ErrorKind
+- *(wasix)* share process descriptors, cwd, children, and thread InstancePre
+- *(linux)* return EOPNOTSUPP for clock_nanosleep(CLOCK_THREAD_CPUTIME_ID)
+- *(linux)* match Linux v6.12 sched_getaffinity, get_robust_list, and FUTEX_REQUEUE semantics
+- *(wasix)* preempt handlers on fatal signals, wake proc_join on caught signals, and complete post-return unwinds
+- *(wasix)* honor signal dispositions, handlers, signal 0, and asyncify stops
+- *(linux)* merge dev (ChildTermination, ComponentInputRoute, Wasmtime 52) and use io::read_resource
+- *(wasix)* share socket description, options, and pair carry across duplicates
+- *(wasix)* join any completed child, report signals and traps, and fault on unreadable exec env
+- *(fs)* align metadata tests, MemoryFs xattrs and fuse-btrfs mount options
+- *(btrfs)* enforce Linux inline extent limits and max_inline option ([#1107](https://github.com/helios-kernel/helios/pull/1107))
+- *(fstests)* unmount the FUSE adapter only once its daemon let go
+- *(btrfs)* inherit S_ISGID on creation and resolve getxattr namespaces
+- *(wasix)* inherit parent stdin across fork, spawn, and exec
+- *(wasix)* unwrap MemoryType::shared Result in test after dev merge
+- *(btrfs)* enable test-support for btrfs-test package
+- *(btrfs)* pass Owner into fuse-btrfs create_entry
+- *(wasix)* honour socket bind addresses, bind privilege exemption, accept flags, and receive flags
+- *(preview1)* truncate trailing dirent headers and report stdio filestat
+- *(wasix)* apply close_on_exec filtering after proc_spawn2 fd_ops
+- *(wasix)* inherit close-on-exec-filtered descriptors in proc_spawn2 with no actions
+- *(wasi)* validate open-at flags, honor symlink-follow, and resolve WASIX dirfd
+- *(unix)* serialise OpenFile offset operations across async I/O
+- *(wasi-apps)* bind hostcall-loop to wasi:clocks/monotonic-clock@0.3.0
+- *(http-client)* use rustls-pure without ring for wasm32-wasip3
+- *(wasi)* derive preview3 and http linked interface lists from linker tables
+- *(kernel)* broadcast provider queue readiness and room
+- *(unix)* release specific futex waiters instead of banking permits
+- *(sync)* wake every reader parked on a byte channel
+- *(x86)* check the bootstrap processor's isolation once the logger can report it
+- *(cli)* resolve a git dependency in the lockfile closure by its source without the commit
+- *(kernel)* never take an unsigned Wasmtime artifact for a Linux program
+- *(aarch64)* enable PAN, mark user tables PXN, and require CSV3 for native execution
+- *(x86)* enable SMEP and SMAP, and require RDCL_NO for native execution
+- *(hal, kernel)* name the missing protection when native execution is refused
+- *(lint)* clippy the webgpu programs one at a time like every other program
+- *(inspector)* read screendump frames over VNC
+- *(inspector)* let a QEMU that is dumping core finish before shutdown
+- *(kernel)* give wasi sockets a single owner; refuse a concurrent p3 connect and a bind racing an implicit bind
+- *(btrfs)* gate the extent query's imports and expect squota to be unsupported
+- *(venus)* export guest allocations only as dma-bufs
+- *(aarch64)* end a native slice on a lower-EL FIQ or SError
+- *(unix)* share one open file description across duplicated descriptors
+- *(hosted)* classify host-share stat kinds through FileTypeExt
+- *(fs)* report device, FIFO and socket nodes and never open them
+- *(btrfs)* refuse a writable mount of an image with a quota tree
+- *(kernel)* keep the btrfs link test inside the VFS layer
+- *(kernel)* report a short btrfs write and no-space as the guest sees them
+- *(kernel)* read a guest span from the memory of the call that passed it
+- *(btrfs)* carry committed allocation state across transactions
+- *(webgpu)* report why request-adapter found no adapter
+- *(webgpu)* open the Vulkan instance on the first request-adapter
+- *(kernel)* admit components composed from others in the table pool
+- *(btrfs)* mount fuse-btrfs as plain fuse for fstests
+- *(ci)* install xfslibs-dev for the fstests build
+- *(init)* grant /etc/rc the link rights it holds over the tree
+- *(ci)* drop the modules-extra package the runner kernel lacks
+- observe pipe closure before the final queue read
+- *(tests)* keep Linux console readiness timeout in init
+- *(btrfs)* drop free-space records of removed block groups
+
+### Other
+
+- Merge remote-tracking branch 'origin/main' into fix/906-spawn-wait-heartbeat-and-pgo-gate
+- Merge remote-tracking branch 'origin/main' into fix/929-x86-lazy-idle-tlb-shootdown
+- *(virtio,network)* suppress queue-pair interrupts while active and drain readers ahead of the pump
+- *(kernel)* unify executor profiling hot loop and inline readiness checks
+- Merge remote-tracking branch 'origin/main' into fix/899-tcp-latency-bimodal
+- *(agents)* update Wasmtime section for git dependency
+- *(wasmtime)* switch wasmtime crates from sibling path to git dependency
+- *(agents)* document workspace clippy lint enforcement
+- Merge remote-tracking branch 'origin/main' into fix/617-executor-group-local-wake-watchdog
+- Merge remote-tracking branch 'origin/main' into fix/675-backends-dedup-timer-duties
+- Merge remote-tracking branch 'origin/main' into fix/617-executor-group-local-wake-watchdog
+- Merge remote-tracking branch 'origin/main' into fix/624-wasmtime-memory-growth-and-cow
+- update prime_bootstrap_allocator call in preemption test
+- Merge remote-tracking branch 'origin/main' into fix/624-wasmtime-memory-growth-and-cow
+- Merge remote-tracking branch 'origin/main' into fix/646-wasix-nonblocking-tcp-connect-send
+- Fix vsock tests after merging ExecutorGroup changes with #1350
+- Merge remote-tracking branch 'origin/main' into fix/617-executor-group-local-wake-watchdog
+- Merge remote-tracking branch 'origin/main' into fix/675-backends-dedup-timer-duties
+- Merge remote-tracking branch 'origin/main' into fix/661-vsock-backlog-cancel-and-copy
+- Merge remote-tracking branch 'origin/main' into fix/675-backends-dedup-timer-duties
+- Merge remote-tracking branch 'origin/main' into fix/617-executor-group-local-wake-watchdog
+- Merge remote-tracking branch 'origin/main' into fix/624-wasmtime-memory-growth-and-cow
+- Merge remote-tracking branch 'origin/main' into fix/661-vsock-backlog-cancel-and-copy
+- Merge remote-tracking branch 'origin/main' into fix/616-idle-local-wake-and-riscv-wfi
+- Merge remote-tracking branch 'origin/main' into fix/617-executor-group-local-wake-watchdog
+- Merge remote-tracking branch 'origin/main' into fix/646-wasix-nonblocking-tcp-connect-send
+- Merge remote-tracking branch 'origin/main' into fix/908-wasix-component-file-stdio
+- Merge remote-tracking branch 'origin/main' into fix/765-seed-processor-identity-before-heap
+- Merge remote-tracking branch 'origin/main' into fix/656-netstack-pmtu-and-rto
+- Merge remote-tracking branch 'origin/main' into fix/642-program-child-handles
+- Merge remote-tracking branch 'origin/main' into fix/634-hostfs-metadata-dir-rename-links
+- Merge remote-tracking branch 'origin/main' into fix/646-wasix-nonblocking-tcp-connect-send
+- Merge remote-tracking branch 'origin/main' into fix/661-vsock-backlog-cancel-and-copy
+- Merge remote-tracking branch 'origin/main' into fix/616-idle-local-wake-and-riscv-wfi
+- Merge remote-tracking branch 'origin/main' into fix/765-seed-processor-identity-before-heap
+- Merge remote-tracking branch 'origin/main' into fix/652-network-control-plane-and-multicast
+- Merge remote-tracking branch 'origin/main' into fix/618-kernel-safety-padding-tests-tables
+- Merge remote-tracking branch 'origin/main' into fix/908-wasix-component-file-stdio
+- Merge remote-tracking branch 'origin/main' into fix/616-idle-local-wake-and-riscv-wfi
+- Merge remote-tracking branch 'origin/main' into fix/661-vsock-backlog-cancel-and-copy
+- Merge remote-tracking branch 'origin/main' into fix/624-wasmtime-memory-growth-and-cow
+- Merge remote-tracking branch 'origin/main' into fix/649-network-cancel-leaks-and-dns-retry
+- Merge remote-tracking branch 'origin/main' into fix/642-program-child-handles
+- Merge remote-tracking branch 'origin/main' into fix/656-netstack-pmtu-and-rto
+- Merge remote-tracking branch 'origin/main' into fix/617-executor-group-local-wake-watchdog
+- Merge remote-tracking branch 'origin/main' into fix/646-wasix-nonblocking-tcp-connect-send
+- Merge remote-tracking branch 'origin/main' into fix/634-hostfs-metadata-dir-rename-links
+- Merge remote-tracking branch 'origin/main' into fix/1096-nightly-ci-failures
+- Merge remote-tracking branch 'origin/main' into fix/675-backends-dedup-timer-duties
+- Merge remote-tracking branch 'origin/main' into fix/1096-hibernate-capture-live-frame
+- Merge remote-tracking branch 'origin/main' into fix/366-virtio-gpu-move-cursor-resource
+- Merge remote-tracking branch 'origin/main' into fix/765-seed-processor-identity-before-heap
+- Merge remote-tracking branch 'origin/main' into fix/616-idle-local-wake-and-riscv-wfi
+- Merge remote-tracking branch 'origin/main' into fix/618-kernel-safety-padding-tests-tables
+- Merge remote-tracking branch 'origin/main' into fix/908-wasix-component-file-stdio
+- Merge remote-tracking branch 'origin/main' into fix/652-network-control-plane-and-multicast
+- Merge remote-tracking branch 'origin/main' into fix/1096-nightly-ci-failures
+- Merge remote-tracking branch 'origin/main' into fix/630-wasi-sockets-listener-lifetime
+- Merge remote-tracking branch 'origin/main' into fix/637-hostfs-maxwelem-read-sizing
+- Merge remote-tracking branch 'origin/main' into fix/895-netstack-sack-multi-hole-recovery
+- Merge remote-tracking branch 'origin/main' into fix/662-virtio-ring-transport-interrupt
+- Merge remote-tracking branch 'origin/main' into fix/649-network-cancel-leaks-and-dns-retry
+- Merge remote-tracking branch 'origin/main' into fix/642-program-child-handles
+- Merge remote-tracking branch 'origin/main' into fix/686-ci-coverage-and-layering
+- Merge remote-tracking branch 'origin/main' into fix/672-backends-shutdown-and-reboot
+- Merge remote-tracking branch 'origin/main' into fix/633-wasi-hostfs-error-codes
+- Merge remote-tracking branch 'origin/main' into fix/620-memory-pool-marks-and-heap
+- Merge remote-tracking branch 'origin/main' into fix/617-executor-group-local-wake-watchdog
+- Merge remote-tracking branch 'origin/main' into fix/645-wasix-epoll-close-and-et
+- Merge remote-tracking branch 'origin/main' into fix/655-netstack-index-timewait-synrecv
+- Merge remote-tracking branch 'origin/main' into fix/651-network-pump-rx-backpressure-egress
+- Merge remote-tracking branch 'origin/main' into fix/676-backends-firmware-hart-icache
+- Merge remote-tracking branch 'origin/main' into fix/593-swapped-page-committed
+- Merge remote-tracking branch 'origin/main' into fix/644-wasi-fd-readdir-inode
+- Merge remote-tracking branch 'origin/main' into fix/826-swap-cycle-child-resident
+- Merge remote-tracking branch 'origin/main' into fix/680-host-tools-fail-fast
+- Merge remote-tracking branch 'origin/main' into fix/642-program-child-handles
+- Merge remote-tracking branch 'origin/main' into fix/677-inspector-qemu-lifecycle
+- Merge remote-tracking branch 'origin/main' into fix/626-stats-processor-busy
+- Merge remote-tracking branch 'origin/main' into fix/616-idle-local-wake-and-riscv-wfi
+- Merge remote-tracking branch 'origin/main' into fix/698-virtio-net-rx-frame-limit
+- Merge remote-tracking branch 'origin/main' into fix/908-wasix-component-file-stdio
+- Merge remote-tracking branch 'origin/main' into fix/672-backends-shutdown-and-reboot
+- Merge remote-tracking branch 'origin/main' into fix/1278-riscv-fiber-stack-watermark
+- Merge remote-tracking branch 'origin/main' into fix/686-ci-coverage-and-layering
+- Merge remote-tracking branch 'origin/main' into fix/908-wasix-component-file-stdio
+- Merge remote-tracking branch 'origin/main' into fix/616-idle-local-wake-and-riscv-wfi
+- Merge remote-tracking branch 'origin/main' into fix/628-exec-component-cache-and-imports
+- Merge remote-tracking branch 'origin/main' into fix/908-wasix-component-file-stdio
+- Merge remote-tracking branch 'origin/main' into fix/636-hostfs-cancel-fid-tag
+- Merge remote-tracking branch 'origin/main' into fix/633-wasi-hostfs-error-codes
+- Merge remote-tracking branch 'origin/main' into fix/638-wasi-p3-tcp-state-machine
+- Merge remote-tracking branch 'origin/main' into chore/sync-wasmtime-main-52
+- Merge remote-tracking branch 'origin/main' into fix/661-vsock-backlog-cancel-and-copy
+- Merge remote-tracking branch 'origin/main' into fix/633-wasi-hostfs-error-codes
+- Merge remote-tracking branch 'origin/main' into fix/365-console-session-backspace-echo
+- Merge remote-tracking branch 'origin/main' into fix/593-swapped-page-committed
+- Merge remote-tracking branch 'origin/main' into fix/661-vsock-backlog-cancel-and-copy
+- Merge remote-tracking branch 'origin/main' into fix/658-netstack-tcp-sack-options
+- Merge remote-tracking branch 'origin/main' into fix/826-swap-cycle-child-resident
+- Merge remote-tracking branch 'origin/main' into fix/681-host-tools-tracing-json-docs
+- Merge remote-tracking branch 'origin/main' into fix/669-x86-apic-and-tlb-shootdown
+- Merge remote-tracking branch 'origin/main' into fix/698-virtio-net-rx-frame-limit
+- Merge remote-tracking branch 'origin/main' into fix/679-inspector-vm-options-and-net
+- Merge remote-tracking branch 'origin/main' into fix/665-display-scanout-and-topology
+- Merge remote-tracking branch 'origin/main' into fix/612-sync-notify
+- Merge remote-tracking branch 'origin/main' into fix/667-virtio-snd-events-and-replies
+- Merge remote-tracking branch 'origin/main' into fix/628-exec-component-cache-and-imports
+- *(kernel)* format root_supervisor merge resolution
+- Merge remote-tracking branch 'origin/main' into fix/1278-riscv-fiber-stack-watermark
+- Merge remote-tracking branch 'origin/main' into chore/sync-wasmtime-main-52
+- Merge remote-tracking branch 'origin/main' into fix/596-riscv-atomic-ptes
+- Merge remote-tracking branch 'origin/main' into fix/614-console-log-and-ansi
+- Merge remote-tracking branch 'origin/main' into fix/931-netstack-fast-retransmit-rto
+- Merge remote-tracking branch 'origin/main' into fix/1291-root-supervisor-argv0
+- Merge remote-tracking branch 'origin/main' into fix/1160-fuse-btrfs-killpriv-v2
+- *(wasmtime)* sync fork onto upstream main b738a89287
+- Merge remote-tracking branch 'origin/main' into fix/684-release-plz-publish-config
+- Merge remote-tracking branch 'origin/main' into fix/903-bench-round-pcap-dir
+- Merge remote-tracking branch 'origin/main' into feat/1292-riscv-uefi-limine-tpm
+- intersect ambient preview1/WASIX path_open rights with base descriptor
+- pass exec.program as argv0 for RunnerSpec::Exec components
+- select /bin/dash in riscv64 fs-smoke and pass --shell /bin/dash in tls-smoke
+- check debug-serial.log for riscv64 virtio-iommu boot lines
+- cli, ci: pass --shell /bin/dash in riscv64 IOMMU smoke and skip SIMD-only workspace programs on riscv64
+- install qemu-system-riscv on ubuntu-26.04 in smoke-riscv64
+- run smoke-riscv64 via UEFI + Limine measured boot
+- Merge remote-tracking branch 'origin/main' into feat/compositor-display-resize-1323
+- boot via UEFI and Limine measured boot for TPM 2.0 sealing
+- bake TPM2-enabled RISC-V EDK2 firmware into CI image
+- skip rebuilding helios-inspector when vm runs from that binary
+- Merge remote-tracking branch 'origin/main' into fix/macos-keychain-signing-1319
+- gate ERR_SEC_ITEM_NOT_FOUND to macOS
+- ops, inspector: persist macOS Touch ID Keychain access across signed builds
+- *(hibernate)* switch snapshot compression to zero-alloc lz4_flex and drop scratch allocator
+- Merge remote-tracking branch 'origin/main' into feat/578-inspector-hibernate-resume
+- *(hosted)* size hibernate test heap for scratch arena reservation
+- Merge remote-tracking branch 'origin/main' into feat/578-inspector-hibernate-resume
+- Merge remote-tracking branch 'origin/main' into feat/inspector-human-friendly-cli-1310
+- Merge remote-tracking branch 'origin/main' into feat/ops-human-errors-replace-1308
+- Merge remote-tracking branch 'origin/main' into feat/578-inspector-hibernate-resume
+- Merge remote-tracking branch 'origin/feat/surface-ipc-tracelog-1296' into feat/compositor-console-login-1299
+- Merge remote-tracking branch 'origin/main' into feat/boot-splash-1295
+- relocate immutable kernel and payload pages across UEFI boots
+- Merge remote-tracking branch 'origin/main' into feat/vm-gui-virtio-vga-1298
+- use writable root and python3 urandom in hibernate smoke steps
+- Merge remote-tracking branch 'origin/main' into feat/1261-busybox-defconfig
+- Merge remote-tracking branch 'origin/main' into feat/577-hibernate-resume-boot
+- run native-swap fixture in Linux smoke jobs
+- Merge remote-tracking branch 'origin/main' into feat/1261-busybox-defconfig
+- Merge remote-tracking branch 'origin/main' into feat/1259-native-space-swap
+- Merge remote-tracking branch 'origin/main' into feat/1259-native-space-swap
+- Merge remote-tracking branch 'origin/main' into feat/1261-busybox-defconfig
+- Merge remote-tracking branch 'origin/main' into feat/1259-native-space-swap
+- linux, kernel: wire async NativeSpace swap fault-in across syscalls, fork, and Stop::Fault
+- Merge remote-tracking branch 'origin/main' into feat/577-hibernate-resume-boot
+- Merge remote-tracking branch 'origin/main' into feat/1255-dynamic-rpc-retire-fstab
+- Merge remote-tracking branch 'origin/main' into feat/1255-dynamic-rpc-retire-fstab
+- Merge remote-tracking branch 'origin/main' into feat/1258-memfd-sysv-shm
+- Merge remote-tracking branch 'origin/feat/1258-memfd-sysv-shm' into feat/1259-native-space-swap
+- Merge remote-tracking branch 'origin/main' into feat/1258-memfd-sysv-shm
+- Merge remote-tracking branch 'origin/main' into feat/1255-dynamic-rpc-retire-fstab
+- Merge remote-tracking branch 'origin/main' into fix/oci-concurrent-layer-commit
+- Merge remote-tracking branch 'origin/main' into feat/1216-aarch64-riscv-iommu
+- Merge remote-tracking branch 'origin/main' into feat/1255-dynamic-rpc-retire-fstab
+- Merge remote-tracking branch 'origin/main' into fix/1248-linux-shared-mmap
+- Merge remote-tracking branch 'origin/main' into fix/1248-linux-shared-mmap
+- Merge remote-tracking branch 'origin/main' into feat/1256-wit-rpc-stream-resources
+- Merge remote-tracking branch 'origin/main' into feat/1216-aarch64-riscv-iommu
+- pass --shell /bin/dash to smoke-x86-64 swap-cycle step
+- Merge remote-tracking branch 'origin/main' into feat/590-x86-swap
+- Merge remote-tracking branch 'origin/main' into feat/1257-container-pseudo-fs
+- Merge remote-tracking branch 'origin/main' into feat/590-x86-swap
+- Merge remote-tracking branch 'origin/main' into feat/1257-container-pseudo-fs
+- Merge remote-tracking branch 'origin/main' into fix/1252-ops-spawn-container-ci
+- Merge remote-tracking branch 'origin/fix/1248-linux-shared-mmap' into feat/1259-native-space-swap
+- Merge remote-tracking branch 'origin/feat/1257-container-pseudo-fs' into feat/1259-native-space-swap
+- Merge remote-tracking branch 'origin/feat/590-x86-swap' into feat/1259-native-space-swap
+- Merge remote-tracking branch 'origin/fix/1248-linux-shared-mmap' into feat/1258-memfd-sysv-shm
+- Merge remote-tracking branch 'origin/main' into feat/1257-container-pseudo-fs
+- Merge remote-tracking branch 'origin/main' into feat/576-hibernate-write-poweroff
+- *(kernel)* format lib.rs re-exports after merge
+- Merge remote-tracking branch 'origin/main' into fix/1252-ops-spawn-container-ci
+- Merge remote-tracking branch 'origin/main' into feat/590-x86-swap
+- raise wasm-release timeout for cold release builds
+- Merge remote-tracking branch 'origin/main' into feat/1257-container-pseudo-fs
+- Merge remote-tracking branch 'origin/main' into fix/1252-ops-spawn-container-ci
+- Merge remote-tracking branch 'origin/main' into fix/1249-kernel-provider-authority
+- Merge remote-tracking branch 'origin/main' into fix/1248-linux-shared-mmap
+- Merge remote-tracking branch 'origin/main' into feat/1216-aarch64-riscv-iommu
+- Merge remote-tracking branch 'origin/main' into fix/1252-ops-spawn-container-ci
+- Merge remote-tracking branch 'origin/main' into fix/1249-kernel-provider-authority
+- *(agents)* update helios-inspector CLI invocations to helios
+- Merge remote-tracking branch 'origin/main' into feat/1260-busybox-syscalls
+- Merge remote-tracking branch 'origin/main' into fix/583-tracing-stream-waker
+- Merge remote-tracking branch 'origin/main' into fix/583-tracing-stream-waker
+- Merge remote-tracking branch 'origin/main' into feat/575-hibernate-image
+- *(x86)* update extended_state doc comment for swap-fault XSAVE trampoline
+- Merge remote-tracking branch 'origin/main' into fix/1250-inspector-tls-wit-rpc
+- Merge remote-tracking branch 'origin/main' into fix/1251-component-manager-ceilings
+- Merge remote-tracking branch 'origin/main' into fix/1250-inspector-tls-wit-rpc
+- Merge remote-tracking branch 'origin/main' into fix/1246-oci-unpack-bounds
+- Merge remote-tracking branch 'origin/main' into feat/1190-privilege-separated-inspector
+- *(agents)* replace debugger with /inspector/* subtree in layer table
+- Merge remote-tracking branch 'origin/main' into feat/1078-unsafe-safety-lints
+- Merge remote-tracking branch 'origin/main' into feat/1078-unsafe-safety-lints
+- Merge remote-tracking branch 'origin/main' into fix/1240-curl-http-throughput
+- *(agents)* list component-manager/ in the user-space layer table
+- Merge remote-tracking branch 'origin/main' into feat/1078-unsafe-safety-lints
+- Merge remote-tracking branch 'origin/main' into feat/1205-root-supervisor-bindings
+- fail fast on unsupported provider grants and align comments
+- expose root-supervisor bindings and retire hardcoded plugin supervisors
+- defer profdata repository constant update until #1240
+- Merge branch 'main' of https://github.com/helios-kernel/helios into chore/migrate-to-helios-kernel
+- Merge remote-tracking branch 'origin/main' into feat/1199-oci-store-linux-vm-sdks
+- Merge remote-tracking branch 'origin/main' into feat/1078-unsafe-safety-lints
+- pin helios-ci image tag published under helios-kernel
+- *(agents)* list oci/ in the user-space layer table
+- update repository and GHCR references to helios-kernel ([#1236](https://github.com/helios-kernel/helios/pull/1236))
+- Merge remote-tracking branch 'origin/main' into feat/1078-unsafe-safety-lints
+- Merge remote-tracking branch 'origin/main' into feat/1197-vfs-overlay-programs
+- Merge remote-tracking branch 'origin/main' into feat/1078-unsafe-safety-lints
+- Merge remote-tracking branch 'origin/main' into feat/1197-vfs-overlay-programs
+- *(inspector)* skip rebuilding helios-inspector when HELIOS_INSPECTOR_BIN is set
+- replace lint allows with expect reasons and remove dead bindings
+- kernel, vfs: add user-memory overlay roots, default image, socket handoff, cwd, and child signals
+- Merge remote-tracking branch 'origin/main' into ci/cache-to-ghcr-artifacts
+- *(setup-zig)* pull via GHCR and Zig community mirrors
+- document remaining virtio, kernel, and arch unsafe blocks for #1078
+- grant kernel-profile caller jobs actions read and packages write
+- move prebuilts and incremental payloads out of Actions Cache
+- Merge remote-tracking branch 'origin/main' into feat/1196-linux-mmap-dynamic-elf
+- Merge remote-tracking branch 'origin/main' into feat/1078-unsafe-safety-lints
+- Merge remote-tracking branch 'origin/main' into feat/1196-linux-mmap-dynamic-elf
+- Merge remote-tracking branch 'origin/main' into feat/1078-unsafe-safety-lints
+- Merge remote-tracking branch 'origin/main' into feat/372-dma-windows
+- *(kernel)* pack BlockPages Source into a tagged pointer
+- Merge remote-tracking branch 'origin/main' into feat/1198-api-hv-vmm-virtiofs
+- *(agents)* list vmm/ in the user-space layer table
+- format netstack after main merge
+- document remaining non-overlapping unsafe blocks for #1078
+- Merge remote-tracking branch 'origin/main' into feat/1078-unsafe-safety-lints
+- invoke helios binary in virtio-iommu smoke step
+- Merge remote-tracking branch 'origin/main' into feat/372-dma-windows
+- Merge remote-tracking branch 'origin/main' into feat/1078-unsafe-safety-lints
+- Merge remote-tracking branch 'origin/main' into fix/708-807-resource-table-exec-limits
+- Merge remote-tracking branch 'origin/main' into feat/372-dma-windows
+- Merge remote-tracking branch 'origin/main' into fix/708-807-resource-table-exec-limits
+- stage QEMU v10.2.1 prebuilt EDK2 firmware on ubuntu-26.04-arm
+- Merge remote-tracking branch 'origin/main' into perf/ci-under-15m
+- let water-rs/stow@main manage its own Actions Cache tiers
+- switch aarch64 QEMU jobs to ubuntu-26.04-arm and isolate guest-world nextest batches
+- Merge remote-tracking branch 'origin/main' into feat/372-dma-windows
+- fix container path and pipefail grep in linux-syscalls-image
+- Merge remote-tracking branch 'origin/main' into feat/1191-helios-cli-ops-repl
+- pin Wasmtime fork to helios/security-52 (b3d6003675)
+- Merge remote-tracking branch 'origin/main' into perf/ci-under-15m
+- use stow named release profile and ~/.stow cache for helios-cli
+- Merge remote-tracking branch 'origin/main' into fix/708-807-resource-table-exec-limits
+- keep review CI under 15 minutes without dropping coverage
+- Merge remote-tracking branch 'origin/main' into feat/370-aarch64-bti
+- Merge remote-tracking branch 'origin/main' into feat/1078-unsafe-safety-lints
+- Merge remote-tracking branch 'origin/main' into fix/tcp-nonblock-connect-einprogress
+- Merge remote-tracking branch 'origin/main' into feat/1191-helios-cli-ops-repl
+- Merge remote-tracking branch 'origin/main' into feat/1192-nu-shell-zenwave
+- Merge remote-tracking branch 'origin/main' into feat/370-aarch64-bti
+- Merge feat/1191-ops-py (82a16218) into feat/1191-helios-cli-ops-repl
+- Merge feat/1192-nu-shell-zenwave (ec49db22) into feat/1191-helios-cli-ops-repl
+- audit newly merged inspect unsafe blocks and fix span_len OOB read
+- Merge remote-tracking branch 'origin/main' into feat/1078-unsafe-safety-lints
+- Merge remote-tracking branch 'origin/main' into feat/372-dma-windows
+- Merge remote-tracking branch 'origin/main' into fix/708-807-resource-table-exec-limits
+- Merge remote-tracking branch 'origin/main' into fix/ci-btrfs-fuzz-toolchain
+- Merge remote-tracking branch 'origin/main' into feat/1192-nu-shell-zenwave
+- *(bench)* format test_ci_schedule.py with ruff
+- Merge remote-tracking branch 'origin/main' into feat/1189-kernel-inspect
+- *(inspect)* expect 3 PagedBytes frames (2 data + 1 radix node) for 5000-byte overlay file
+- Merge remote-tracking branch 'origin/main' into feat/1078-unsafe-safety-lints
+- Merge remote-tracking branch 'origin/main' into fix/ci-btrfs-fuzz-toolchain
+- Merge origin/feat/1189-kernel-inspect (da3ff5db) into feat/1192-nu-shell-zenwave
+- Merge remote-tracking branch 'origin/main' into feat/372-dma-windows
+- Merge remote-tracking branch 'origin/main' into fix/708-807-resource-table-exec-limits
+- audit remaining non-overlapping backend and kernel unsafe blocks
+- Merge remote-tracking branch 'origin/main' into feat/1189-kernel-inspect
+- Merge remote-tracking branch 'origin/main' into feat/1078-unsafe-safety-lints
+- install pinned Rust toolchain before test-btrfs-fuzz
+- Merge commit '60e5a528' into feat/1189-kernel-inspect
+- Merge remote-tracking branch 'origin/main' into feat/372-dma-windows
+- Merge remote-tracking branch 'origin/main' into feat/1187-kernel-authority-ipc
+- Merge remote-tracking branch 'origin/main' into fix/708-807-resource-table-exec-limits
+- Merge remote-tracking branch 'origin/main' into feat/370-aarch64-bti
+- *(lint)* enable workspace unsafe clippy lints and audit non-overlapping crates
+- Merge remote-tracking branch 'origin/main' into feat/1187-kernel-authority-ipc
+- Merge remote-tracking branch 'origin/main' into feat/371-memory-tagging
+- Merge remote-tracking branch 'origin/main' into feat/371-memory-tagging
+- Merge commit 'd185b591' into feat/1189-kernel-inspect
+- Merge remote-tracking branch 'origin/main' into fix/538-drop-frame-reserve
+- Merge remote-tracking branch 'origin/main' into fix/532-user-memory-state-main
+- Merge remote-tracking branch 'origin/main' into feat/1187-kernel-authority-ipc
+- Merge remote-tracking branch 'origin/main' into feat/1218-prebuilt-ci-artifacts
+- Merge remote-tracking branch 'origin/main' into feat/1187-kernel-authority-ipc
+- Merge remote-tracking branch 'origin/main' into fix/532-user-memory-state-main
+- Merge remote-tracking branch 'origin/main' into feat/1218-prebuilt-ci-artifacts
+- Merge remote-tracking branch 'origin/main' into fix/linux-udp-lazy-bind-race
+- Merge remote-tracking branch 'origin/main' into feat/1187-kernel-authority-ipc
+- Merge remote-tracking branch 'origin/main' into feat/1187-kernel-authority-ipc
+- Merge remote-tracking branch 'origin/main' into chore/ci-opt-cli-wasm-subset
+- Merge remote-tracking branch 'origin/main' into fix/532-user-memory-state-main
+- Merge remote-tracking branch 'origin/main' into fix/1195-hv-virtualize-cap
+- Merge remote-tracking branch 'origin/main' into chore/ci-opt-cli-wasm-subset
+- *(smoke-aarch64)* match updated CFI boot log line with bti=true
+- Merge remote-tracking branch 'origin/main' into fix/532-user-memory-state-main
+- Merge remote-tracking branch 'origin/main' into chore/ci-opt-cli-wasm-subset
+- Merge remote-tracking branch 'origin/main' into fix/inspector-spinner-stdio
+- Merge remote-tracking branch 'origin/main' into chore/ci-opt-cli-wasm-subset
+- Merge remote-tracking branch 'origin/main' into fix/inspector-spinner-stdio
+- reuse debug guest wasm programs for linux-syscalls
+- Merge remote-tracking branch 'origin/main' into fix/553-compiler-limits-streaming
+- Merge remote-tracking branch 'origin/main' into feat/1187-kernel-authority-ipc
+- Merge remote-tracking branch 'origin/main' into fix/828-random-bytes-limit
+- unify debug helios-cli by arch, stage wasi-artifacts once, and subset guest wasm builds
+- Merge remote-tracking branch 'origin/main' into fix/792-tpm-multi-bank-extend
+- Merge remote-tracking branch 'origin/main' into feat/372-dma-windows
+- Merge commit '79f7bb57' into feat/1191-helios-cli-ops-repl
+- Merge remote-tracking branch 'origin/main' into fix/847-window-limited-deadline
+- Merge remote-tracking branch 'origin/main' into feat/371-memory-tagging
+- Merge remote-tracking branch 'origin/main' into fix/541-drop-self-verify
+- Merge branch 'feat/1187-kernel-authority-ipc' into feat/1189-kernel-inspect
+- Merge remote-tracking branch 'origin/main' into feat/1187-kernel-authority-ipc
+- Merge branch 'feat/1189-kernel-inspect' into feat/1192-nu-shell-zenwave
+- Merge branch 'feat/1187-kernel-authority-ipc' into feat/1189-kernel-inspect
+- Merge remote-tracking branch 'origin/main' into fix/666-audio-period-lifetime
+- Merge remote-tracking branch 'origin/main' into fix/532-user-memory-state-main
+- Merge remote-tracking branch 'origin/main' into feat/371-memory-tagging
+- Merge remote-tracking branch 'origin/main' into feat/1187-kernel-authority-ipc
+- Merge remote-tracking branch 'origin/main' into fix/535-host-reserve-52
+- Merge remote-tracking branch 'origin/main' into feat/371-memory-tagging
+- *(kernel)* satisfy clippy lints in MemoryFs and WASI open_at
+- Merge remote-tracking branch 'origin/main' into fix/532-user-memory-state-main
+- Merge remote-tracking branch 'origin/main' into fix/553-compiler-limits-streaming
+- Merge remote-tracking branch 'origin/main' into fix/828-random-bytes-limit
+- Merge remote-tracking branch 'origin/main' into fix/619-fiber-stack-fault-frames
+- Merge remote-tracking branch 'origin/main' into feat/770-machine-settings
+- keep the logo under docs/ so it claims no CI surface
+- *(wit-rpc)* add Endpoint associated type to MockProgramsServer
+- add the project logo
+- Merge remote-tracking branch 'origin/main' into feat/770-machine-settings
+- Merge remote-tracking branch 'origin/main' into fix/619-fiber-stack-fault-frames
+- Merge remote-tracking branch 'origin/main' into feat/1187-kernel-authority-ipc
+- Merge remote-tracking branch 'origin/main' into feat/770-machine-settings
+- Merge remote-tracking branch 'origin/main' into perf/1065-wasm-cache-root-manifest
+- *(cli)* hash only relevant root manifest sections in wasm cache keys
+- Merge remote-tracking branch 'origin/main' into feat/1188-async-wit-rpc
+- Merge remote-tracking branch 'origin/main' into feat/770-machine-settings
+- *(wasmtime)* pin the fork with the stack-reserve callback and the large-frame check
+- Merge remote-tracking branch 'origin/main' into fix/535-host-reserve-52
+- Merge remote-tracking branch 'origin/main' into feat/770-machine-settings
+- Merge remote-tracking branch 'origin/main' into fix/619-fiber-stack-fault-frames
+- *(hosted)* adapt fiber_stack_tests to UserMemoryPool::new and 3-arg arena
+- Merge remote-tracking branch 'origin/main' into fix/640-stream-consumer-chunks
+- Merge remote-tracking branch 'origin/main' into fix/640-stream-consumer-chunks
+- Merge remote-tracking branch 'origin/main' into fix/847-window-limited-deadline
+- Merge remote-tracking branch 'origin/main' into fix/847-window-limited-deadline
+- *(kernel)* adapt window-limited deadline test to TCP write API
+- Merge remote-tracking branch 'origin/main' into feat/371-memory-tagging
+- Merge remote-tracking branch 'origin/main' into feat/371-memory-tagging
+- *(hosted)* count timers fired inside executor service points
+- Merge remote-tracking branch 'origin/main' into feat/770-machine-settings
+- Merge remote-tracking branch 'origin/main' into feat/770-machine-settings
+- Merge remote-tracking branch 'origin/main' into fix/619-fiber-stack-fault-frames
+- Merge remote-tracking branch 'origin/main' into fix/619-fiber-stack-fault-frames
+- Merge remote-tracking branch 'origin/main' into fix/705-intrusive-sleeps
+- *(hosted)* pass the per-node memory pool to cross-processor timer executors
+- Merge remote-tracking branch 'origin/main' into fix/705-intrusive-sleeps
+- Merge remote-tracking branch 'origin/main' into fix/831-resolver-port-uniform
+- Merge remote-tracking branch 'origin/main' into fix/831-resolver-port-uniform
+- Merge remote-tracking branch 'origin/main' into fix/831-resolver-port-uniform
+- Merge remote-tracking branch 'origin/main' into fix/705-intrusive-sleeps
+- Merge remote-tracking branch 'origin/main' into fix/705-intrusive-sleeps
+- Merge remote-tracking branch 'origin/main' into fix/704-service-interval
+- Merge remote-tracking branch 'origin/main' into fix/704-service-interval
+- Merge remote-tracking branch 'origin/main' into fix/726-keyed-socket-index
+- Merge remote-tracking branch 'origin/main' into fix/847-window-limited-deadline
+- Merge remote-tracking branch 'origin/main' into feat/1084-private-mount-gvisor-closure
+- checkout sibling wasmtime for release-plz jobs
+- switch repository workflows and docs to single main branch
+- Merge pull request #1162 from lexoliu/feat/1076-gpu-subsystem
+- Merge pull request #1180 from lexoliu/feat/1064-gvisor-passing-baseline
+- Merge remote-tracking branch 'origin/dev' into feat/1064-gvisor-passing-baseline
+- Merge pull request #1177 from lexoliu/feat/1031-busybox-netconfig-smoke
+- Merge remote-tracking branch 'origin/dev' into feat/1076-gpu-subsystem
+- Merge pull request #1182 from lexoliu/ci/1065-helios-cli-artifact-job
+- Merge remote-tracking branch 'origin/dev' into feat/1064-gvisor-passing-baseline
+- Merge pull request #1181 from lexoliu/ci/1065-require-workflow-dispatch-lane
+- build helios-cli once into a GitHub Artifact and download in consumers
+- Merge pull request #1178 from lexoliu/ci/1065-use-ghcr-ci-image
+- require check_lane on ci.yml workflow_dispatch
+- *(linux-syscalls)* shard listed runs across 8 x86_64 and 16 aarch64 jobs
+- Merge remote-tracking branch 'origin/dev' into feat/1076-gpu-subsystem
+- update GHCR CI image tag and use container env paths
+- *(linux)* commit initial gVisor syscall passing baselines
+- Merge pull request #1179 from lexoliu/ci/1065-add-gh-to-ci-image
+- Merge pull request #1176 from lexoliu/feat/1084-execve-setid-file-caps
+- add acl and gh CLI to GHCR CI image
+- run non-KVM PR CI jobs in prebuilt GHCR CI image
+- check mkfs.erofs via command -v in CI image
+- Merge pull request #1174 from lexoliu/ci/1065-ghcr-ci-image
+- Merge pull request #1169 from lexoliu/feat/1034-linux-fork-execve-wait-cow
+- add GHCR CI base image with preinstalled apt deps and tools
+- cache helios-cli across runs by input hash
+- Merge remote-tracking branch 'origin/dev' into feat/1034-linux-fork-execve-wait-cow
+- Merge remote-tracking branch 'origin/dev' into feat/1034-linux-fork-execve-wait-cow
+- Merge remote-tracking branch 'origin/dev' into feat/1084-linux-private-mount-permissions
+- Merge pull request #1172 from lexoliu/ci/1064-gvisor-full-sharding
+- *(linux)* scale linux-syscalls-full sharding and timeout
+- Merge remote-tracking branch 'origin/dev' into feat/1034-linux-fork-execve-wait-cow
+- Merge origin/dev into feat/1028-linux-files-readiness-tty
+- Merge remote-tracking branch 'origin/dev' into feat/1034-linux-fork-execve-wait-cow
+- Merge pull request #1166 from lexoliu/fix/1033-signal-smoke-regressions
+- Merge remote-tracking branch 'origin/dev' into feat/1034-linux-fork-execve-wait-cow
+- Merge pull request #1168 from lexoliu/feat/1031-linux-rtnetlink-ioctls-packet
+- *(kernel)* remove wasi/wasix names from network::service::packet test
+- Merge origin/dev into feat/1028-linux-files-readiness-tty
+- Merge remote-tracking branch 'origin/dev' into feat/1034-linux-fork-execve-wait-cow
+- *(linux)* expand process CoW, signal inheritance, vfork-wasix, and shebang fixtures
+- Merge remote-tracking branch 'origin/dev' into fix/1033-signal-smoke-regressions
+- Merge pull request #1161 from lexoliu/feat/1030-linux-sockets-dns
+- Merge pull request #1163 from lexoliu/feat/1043-btrfs-management-wit
+- Merge remote-tracking branch 'origin/dev' into feat/1076-gpu-subsystem
+- Merge pull request #1159 from lexoliu/ci/1023-root-key-image-cache
+- Merge origin/dev into feat/1028-linux-files-readiness-tty
+- Merge remote-tracking branch 'origin/dev' into feat/1030-linux-sockets-dns
+- drop unused libudev-dev in wasm jobs and use opt-level 1 for debug wasm
+- Merge pull request #1164 from lexoliu/feat/1033-linux-signals-timers
+- reuse check-host rust-cache in wasm jobs and avoid helios-cli overwrite races
+- Merge remote-tracking branch 'origin/dev' into feat/1043-btrfs-management-wit
+- raise wasm-programs job timeout to 25 minutes for cold-cache builds
+- Merge remote-tracking branch 'origin/dev' into feat/1043-btrfs-management-wit
+- give cold-cache test-kernel runs room to finish and save rust-cache
+- Merge remote-tracking branch 'origin/dev' into feat/1042-btrfs-fallocate
+- *(btrfs)* track unbacked delalloc pages incrementally in O(1)
+- Merge remote-tracking branch 'origin/dev' into ci/1023-root-key-image-cache
+- *(btrfs)* drop redundant struct pattern in quota test
+- Merge remote-tracking branch 'origin/dev' into feat/1038-btrfs-orphan-items
+- Merge remote-tracking branch 'origin/dev' into feat/1043-btrfs-management-wit
+- Merge pull request #1156 from lexoliu/feat/1120-http-client-http3
+- update AGENTS.md §3.3 for HTTP/2 and HTTP/3 in http-client
+- Merge remote-tracking branch 'origin/dev' into feat/1042-btrfs-fallocate
+- Merge pull request #1154 from lexoliu/feat/1087-linux-containers
+- Merge remote-tracking branch 'origin/dev' into feat/1087-linux-containers
+- Merge pull request #1151 from lexoliu/feat/1119-dns-https-rr
+- Merge remote-tracking branch 'origin/dev' into feat/1119-dns-https-rr
+- Merge pull request #1153 from lexoliu/feat/1150-http-client-http2
+- Merge pull request #1149 from lexoliu/fix/1148-wasmtime-stream-dropped
+- Merge remote-tracking branch 'origin/dev' into fix/1148-wasmtime-stream-dropped
+- Merge remote-tracking branch 'origin/dev' into fix/1128-fuse-remount
+- Merge remote-tracking branch 'origin/dev' into fix/1128-fuse-remount
+- *(btrfs)* merge origin/dev into perf/1052-delayed-allocation
+- *(btrfs)* merge origin/dev into perf/1052-delayed-allocation
+- Merge remote-tracking branch 'origin/dev' into fix/1127-fuse-export-handles
+- Merge remote-tracking branch 'origin/dev' into fix/1128-fuse-remount
+- Merge pull request #1147 from lexoliu/fix/1126-readdir-upper-index
+- *(btrfs)* merge origin/dev into perf/1052-delayed-allocation
+- Merge pull request #1144 from lexoliu/fix/1129-fstests-coredump
+- Merge origin/dev into fix/1126-readdir-upper-index
+- Merge remote-tracking branch 'origin/dev' into fix/1128-fuse-remount
+- Merge remote-tracking branch 'origin/dev' into fix/1127-fuse-export-handles
+- Merge remote-tracking branch 'origin/dev' into fix/1129-fstests-coredump
+- Merge remote-tracking branch 'origin/dev' into fix/1127-fuse-export-handles
+- Merge remote-tracking branch 'origin/dev' into fix/1037-mount-decides-metadata
+- Merge origin/dev into fix/1126-readdir-upper-index
+- Merge remote-tracking branch 'origin/dev' into fix/1128-fuse-remount
+- *(btrfs)* merge origin/dev into perf/1052-delayed-allocation
+- Merge remote-tracking branch 'origin/dev' into fix/1037-mount-decides-metadata
+- Merge pull request #1083 from lexoliu/feat/1041-user-xattrs
+- Merge remote-tracking branch 'origin/dev' into fix/1037-mount-decides-metadata
+- *(btrfs)* merge dev into perf/1052-delayed-allocation
+- Merge remote-tracking branch 'origin/dev' into feat/1061-native-first-touch-commit
+- fetch venus protocol inputs in clippy-programs
+- split lint-programs into its own check lane
+- Merge pull request #1135 from lexoliu/feat/1032-linux-clone-futex
+- *(cli)* resolve active feature closure for wasm cache and parallelize debug codegen
+- Merge origin/dev (c6c55b60) and adopt Signal::raw() in Linux service
+- Merge remote-tracking branch 'origin/dev' into fix/643-wasix-signal-dispositions
+- Merge remote-tracking branch 'origin/dev' into feat/1032-linux-clone-futex
+- Merge remote-tracking branch 'origin/dev' into fix/1037-mount-decides-metadata
+- *(btrfs)* expunge generic/633 and generic/697 from fstests
+- *(btrfs)* merge dev into perf/1052-delayed-allocation
+- *(btrfs)* merge dev into perf/1052-delayed-allocation
+- Merge remote-tracking branch 'origin/dev' into fix/648-proc-join-any-child-and-exec-env
+- *(btrfs)* merge origin/dev into feat/1041-user-xattrs
+- Merge remote-tracking branch 'origin/dev' into fix/1037-mount-decides-metadata
+- Merge remote-tracking branch 'origin/dev' into fix/1037-mount-decides-metadata
+- avoid throttled EC2/Azure apt mirrors and skip redundant lint-fmt setup
+- Merge pull request #1089 from lexoliu/fix/1085-fuseblk-remount
+- Merge pull request #1125 from lexoliu/chore/1123-zenwave-main
+- *(btrfs)* form extents at writeback through delayed allocation
+- *(fstests)* expunge remaining FSTYP=fuse and O_EXCL harness cases
+- Merge pull request #1100 from lexoliu/fix/1044-open-file-offset-lock
+- Merge remote-tracking branch 'origin/dev' into chore/1123-zenwave-main
+- Merge pull request #1113 from lexoliu/feat/1099-wasmtime-sync
+- *(fstests)* build fuse-btrfs in release mode for test-btrfs-fstests
+- *(http-client)* switch zenwave dependency to main
+- Merge pull request #1122 from lexoliu/feat/1118-http-kit-datagram
+- *(wasmtime)* merge dev and adapt child_exit_tests to 52.0.0-dev
+- Merge pull request #1121 from lexoliu/fix/909-inherited-stdin-stream
+- *(wasmtime)* merge dev and adapt sharded plugins to 52.0.0-dev
+- Merge pull request #1116 from lexoliu/feat/1047-structured-child-exit
+- Merge remote-tracking branch 'origin/dev' into fix/1037-mount-decides-metadata
+- *(http-client)* reuse persistent per-shard NativeBackend connection pool
+- Merge pull request #1112 from lexoliu/feat/1109-plugin-core-affinity
+- *(compiler-support)* run large br_table execution check on linux aarch64 too
+- Merge remote-tracking branch 'origin/dev' into feat/1099-wasmtime-sync
+- *(wasmtime)* sync fork onto upstream 52.0.0-dev ([#1099](https://github.com/helios-kernel/helios/pull/1099))
+- Merge remote-tracking branch 'origin/dev' into feat/1017-wasip3
+- drop unrelated btrfs/Cargo.toml edit
+- Merge pull request #1105 from lexoliu/fix/647-wasix-socket-flags-and-bind
+- migrate Preview2 fs tests to P3
+- Merge remote-tracking branch 'origin/dev' into feat/1041-user-xattrs
+- Merge pull request #1104 from lexoliu/fix/910-proc-spawn2-inherit-descriptors
+- Merge pull request #1103 from lexoliu/fix/632-open-at-and-path-lookup
+- Merge pull request #1098 from lexoliu/test/595-concurrent-table-commit
+- note http-client plugin runs TLS in user memory
+- *(wasmtime)* pin helios/realloc-task-context for wasm32-wasip3 realloc hooks
+- *(agents)* add x86-vmm to the backend layer and test-units
+- Merge pull request #1095 from lexoliu/feat/1029-shared-socket-object
+- Merge pull request #1094 from lexoliu/fix/613-wake-kinds
+- WASIX and Linux descriptors hold the shared unix socket
+- *(x86-vmm)* commit adjacent pages under one missing table from two threads
+- *(x86)* run the user address space over a Machine in helios-x86-vmm
+- Merge remote-tracking branch 'origin/dev' into feat/1046-kernel-user-isolation
+- *(kernel)* [**breaking**] remove the WASI Preview 2 linkage
+- build component programs and wasi tools for wasm32-wasip3
+- Merge pull request #1079 from lexoliu/feat/1064-gvisor-syscall-suite
+- Merge pull request #1093 from lexoliu/fix/1092-cwasm-not-linux
+- Merge remote-tracking branch 'origin/dev' into feat/1064-gvisor-syscall-suite
+- sign boot payloads with the CI root key and keep kernel images in the artifact cache
+- Merge remote-tracking branch 'origin/dev' into feat/1046-kernel-user-isolation
+- Merge pull request #1063 from lexoliu/feat/1035-linux-system-calls
+- Merge remote-tracking branch 'origin/dev' into feat/1017-wasip3
+- Merge remote-tracking branch 'origin/dev' into feat/1064-gvisor-syscall-suite
+- Merge pull request #969 from lexoliu/feat/507-webgpu
+- *(kernel)* format the merged Linux host imports
+- Merge remote-tracking branch 'origin/dev' into feat/1035-linux-system-calls
+- Merge remote-tracking branch 'origin/dev' into feat/507-webgpu
+- Merge pull request #1068 from lexoliu/feat/1026-native-memory-calls
+- keep each pin's gVisor suite build as an image in the container registry
+- Merge pull request #1082 from lexoliu/docs/agents-target-environment
+- Merge remote-tracking branch 'origin/dev' into feat/1041-user-xattrs
+- Merge pull request #1073 from lexoliu/perf/1065-pr-ci-budget
+- *(agents)* the target environment design decisions assume
+- *(contract)* keep kernel-mode unsafe below hal or a safe API
+- Merge remote-tracking branch 'origin/dev' into perf/1065-pr-ci-budget
+- Merge remote-tracking branch 'origin/dev' into feat/1026-native-memory-calls
+- Merge remote-tracking branch 'origin/dev' into feat/1064-gvisor-syscall-suite
+- gVisor syscall suite lanes
+- Merge remote-tracking branch 'origin/dev' into perf/1050-deferred-commit
+- *(ci)* payload tests wait for the guest wasm in a step, and test-libraries reads btrfs_src
+- Merge remote-tracking branch 'origin/dev' into feat/1026-native-memory-calls
+- Merge pull request #1071 from lexoliu/test/1049-killed-guest-smoke
+- Merge remote-tracking branch 'origin/dev' into perf/1050-deferred-commit
+- Merge pull request #1066 from lexoliu/feat/1040-mode-owner
+- Merge remote-tracking branch 'origin/dev' into perf/1065-pr-ci-budget
+- build the guest wasm with a cached helios-cli, compile lane tests beside it, and select lanes by what they read
+- *(cli)* key a guest wasm by the lockfile entries it resolves through, and hash the path packages outside the workspace
+- *(linux)* leave the auxiliary clock numbers out of the unknown clocks
+- Merge remote-tracking branch 'origin/dev' into feat/1035-linux-system-calls
+- Merge remote-tracking branch 'origin/dev' into test/1049-killed-guest-smoke
+- *(agents)* private and shared mounts for Linux containers
+- *(btrfs)* visible at once, durable at commit
+- *(agents)* filesystem rights come from the mount, and Unix metadata applies inside a container
+- Merge pull request #1069 from lexoliu/docs/agents-linux-subsystem-2
+- Merge pull request #1062 from lexoliu/feat/1039-rename-flags
+- *(agents)* the Linux subsystem as an optional feature, with containers bounding Linux processes
+- *(btrfs)* drop the nonzero rdev check mkfs --rootdir cannot meet
+- run the memory fixture in both smoke lanes' Linux step
+- Merge remote-tracking branch 'origin/dev' into feat/1026-native-memory-calls
+- *(linux)* execute and rewrite code in writable executable memory
+- *(agents)* the compatibility layers, one kernel API for every ABI, and the native Linux security rules
+- *(smoke)* give the crash smoke's bootfs the init.txt init reads
+- run the Venus lane on Ubuntu 26.04 for a Mesa that maps imported dma-bufs
+- run the system-information fixtures in both smoke lanes' Linux step
+- Merge remote-tracking branch 'origin/dev' into feat/1035-linux-system-calls
+- *(linux)* musl fixtures for the system-information calls
+- Merge pull request #1057 from lexoliu/ci/1025-linux-smoke
+- match the core QEMU leaves under its faulting thread's name
+- *(smoke)* run the btrfs crash step before the filesystem smoke
+- *(linux)* musl memory-map fixture checked against Linux's results
+- print the host kernel log when the Venus lane's pride-flag step fails
+- *(smoke)* kill the guest during a btrfs write burst and check what it left
+- run the aarch64 Linux step before the filesystem step, with the Limine paths
+- print a backtrace when QEMU crashes in the Venus lane's pride-flag step
+- *(deps)* take zrip from crates.io instead of the fork
+- open /dev/udmabuf in the Venus lane so lavapipe exports scanout blobs as dma-bufs
+- run static Linux programs through dash on x86-64 and aarch64
+- Merge pull request #1056 from lexoliu/fix/639-wasi-single-owner-sockets
+- Merge remote-tracking branch 'origin/dev' into feat/1025-native-host
+- *(kernel)* one virtio-9p transport for every backend, a test-only unsupported host share, and poll_oneoff tests through the wait loop's pass
+- Merge remote-tracking branch 'origin/dev' into feat/1025-native-host
+- Merge remote-tracking branch 'origin/dev' into feat/513-btrfs-write
+- *(linux)* fixtures for both architectures
+- Merge remote-tracking branch 'origin/dev' into feat/513-btrfs-write
+- launch Linux programs through the host instead of a boot-time fixture runner
+- Merge pull request #1051 from lexoliu/fix/1037-node-kinds
+- *(kernel)* prove btrfs compression from the extent items
+- take wit-bindgen from a fork whose resource guard admits atomics
+- Merge remote-tracking branch 'origin/dev' into feat/507-webgpu
+- *(fs-smoke)* drop the directory fsync the preview1 adapter refuses
+- Merge remote-tracking branch 'origin/dev' into feat/507-webgpu
+- Merge remote-tracking branch 'origin/dev' into perf/1022-wasm-build-parallel
+- *(cli)* build guest wasm concurrently and cache wasm and cwasm by content
+- Merge remote-tracking branch 'origin/dev' into ci/helios-cli-prebuilt
+- run HELIOS_CLI_BIN from the recipes when it is set
+- build helios-cli once per run and reuse the binary
+- *(btrfs)* run upstream fstests against the writer through FUSE
+- *(btrfs)* link a file created in a created directory
+- Merge remote-tracking branch 'origin/dev' into refactor/1015-unix
+- let a dispatch name the lanes it runs
+- draw the pride flag on the Venus lane and upload its capture
+- Merge pull request #1008 from lexoliu/feat/992-linux-vmm
+- *(agents)* make WASI 0.3 the kernel's first-class ABI
+- Merge pull request #1004 from lexoliu/feat/1001-linux-libc
+- *(btrfs)* name the offending range in a free-space range defect
+- *(btrfs)* commit a write over a mkfs.btrfs image
