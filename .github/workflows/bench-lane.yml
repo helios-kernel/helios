@@ -111,7 +111,6 @@ jobs:
           # A scheduled run measures `main`; a dispatch measures its `ref`
           # input, or the ref it was dispatched on.
           ref: ${{ inputs.ref || (github.event_name == 'schedule' && 'main') || github.ref }}
-      - uses: ./helios/.github/actions/checkout-wasmtime
       # The boot payload the guest below boots is signed with CI's key
       # (#1023); the release key is never used here.
       - uses: ./helios/.github/actions/ci-root-key

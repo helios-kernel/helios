@@ -64,7 +64,6 @@ def options(tmp_path) -> RunOptions:
             sha="a" * 40,
             worktree=tmp_path / "worktree",
             wasmtime=BASELINE_FORK,
-            fork_root="",
         ),
     )
 

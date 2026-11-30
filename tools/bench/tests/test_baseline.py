@@ -71,19 +71,14 @@ CANDIDATE_FORK = "3f143bacbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
 
 def pin_wasmtime(root: Path, revision: str) -> None:
-    """Writes the pin the way `.github/actions/checkout-wasmtime` states it."""
-    action = root / baseline.WASMTIME_ACTION
-    action.parent.mkdir(parents=True, exist_ok=True)
-    action.write_text(
-        "name: Checkout the pinned Wasmtime tree\n"
-        "runs:\n"
-        "  using: composite\n"
-        "  steps:\n"
-        "    - uses: actions/checkout@v4\n"
-        "      with:\n"
-        "        repository: lexoliu/wasmtime\n"
-        f"        ref: {revision}\n"
-        "        path: wasmtime\n"
+    """Writes the Wasmtime git lock entry the way `Cargo.lock` records it."""
+    lockfile = root / baseline.CARGO_LOCK
+    lockfile.write_text(
+        "version = 4\n\n"
+        "[[package]]\n"
+        'name = "wasmtime"\n'
+        'version = "52.0.0-dev"\n'
+        f'source = "git+https://github.com/helios-kernel/wasmtime?branch=helios%2Fsync-main-52-2026-11#{revision}"\n'
     )
 
 
@@ -106,46 +101,24 @@ def repository_with_two_commits(root: Path, candidate_fork: str = BASE_FORK) -> 
     return base, git("rev-parse", "HEAD", cwd=root)
 
 
-def fork_checkout(path: Path, revision: str) -> None:
-    """A stand-in fork checkout whose HEAD is `revision`'s commit object:
-    a repository with one commit, which the test then names by its sha."""
-    (path / "crates" / "wasmtime").mkdir(parents=True)
-    git("init", "-q", str(path), cwd=path.parent)
-    git("config", "user.email", "bench@helios.test", cwd=path)
-    git("config", "user.name", "bench", cwd=path)
-    git("config", "commit.gpgsign", "false", cwd=path)
-    (path / "crates" / "wasmtime" / "lib.rs").write_text(f"// {revision}\n")
-    git("add", "-A", cwd=path)
-    git("commit", "-q", "-m", revision, cwd=path)
-
-
 def test_the_baseline_checkout_is_the_candidates_sibling(tmp_path, monkeypatch):
-    """The kernel depends on `../wasmtime/crates/wasmtime` by path, and
-    cargo hashes a path dependency outside the workspace by its absolute
-    path (#359). A baseline that reached the vendored checkout through a
-    link under `target/` compiled every Wasmtime crate under another crate
-    hash and matched none of the profile's symbols; laid out beside the
-    candidate, its `../wasmtime` is the candidate's, absolute path and
-    all."""
+    """The baseline worktree sits beside the candidate and needs no sibling
+    `../wasmtime` checkout: Cargo resolves each commit's Wasmtime git
+    dependency directly from its own `Cargo.lock`."""
     repo = tmp_path / "helios"
     base, _candidate = repository_with_two_commits(repo)
     monkeypatch.setattr(baseline, "REPO_ROOT", repo)
     monkeypatch.setattr(baseline, "WORKTREES", repo / "target" / "perf-baselines" / "worktrees")
-    (tmp_path / "wasmtime" / "crates" / "wasmtime").mkdir(parents=True)
     (repo / baseline.ARTIFACTS).mkdir()
     (repo / baseline.ARTIFACTS / "python3-root").mkdir()
 
     resolved = baseline.resolve(base)
-    assert resolved.fork_root == ""
     checkout = baseline.prepare(resolved)
 
     assert checkout == resolved.worktree
     assert checkout.parent == repo.parent
     assert checkout.name == f"helios-baseline-{base[:12]}"
-    # Lexically the same directory, not merely the same after resolving
-    # links: the old layout's linked sibling also resolved to it.
-    assert checkout.parent / "wasmtime" == repo.parent / "wasmtime"
-    assert not checkout.is_symlink() and not (checkout.parent / "wasmtime").is_symlink()
+    assert not checkout.is_symlink()
     assert not any(part.is_symlink() for part in [checkout, *checkout.parents])
     assert git("rev-parse", "HEAD", cwd=checkout) == base
     assert (checkout / "target").is_symlink()
@@ -153,67 +126,20 @@ def test_the_baseline_checkout_is_the_candidates_sibling(tmp_path, monkeypatch):
     assert (checkout / baseline.ARTIFACTS / "python3-root").is_symlink()
 
 
-def test_a_missing_wasmtime_sibling_stops_the_run_before_the_worktree(tmp_path, monkeypatch):
-    repo = tmp_path / "helios"
-    base, _candidate = repository_with_two_commits(repo)
-    monkeypatch.setattr(baseline, "REPO_ROOT", repo)
-    monkeypatch.setattr(baseline, "WORKTREES", repo / "target" / "perf-baselines" / "worktrees")
-
-    resolved = baseline.resolve(base)
-    try:
-        baseline.prepare(resolved)
-    except SystemExit as refused:
-        assert str(tmp_path / "wasmtime") in str(refused)
-    else:
-        raise AssertionError("a baseline without the vendored checkout beside it is not built")
-    assert not resolved.worktree.exists()
-
-
-def test_a_baseline_pinning_another_fork_builds_against_its_own(tmp_path, monkeypatch):
-    """Run 38968194856 built the baseline of a pin bump against the
-    candidate's fork and the kernel did not link (#486). A baseline whose
-    commit pins another revision is laid out beside that revision, in
-    `wasmtime-fork-<revision12>/`, at the absolute path its profile
-    collection used (#359) — never beside the candidate's."""
+def test_a_baseline_pinning_another_fork_resolves_its_own_lock_entry(tmp_path, monkeypatch):
+    """A baseline commit whose `Cargo.lock` locks another Wasmtime revision
+    records that revision without requiring a sibling `../wasmtime` tree."""
     repo = tmp_path / "helios"
     base, _candidate = repository_with_two_commits(repo, candidate_fork=CANDIDATE_FORK)
     monkeypatch.setattr(baseline, "REPO_ROOT", repo)
     monkeypatch.setattr(baseline, "WORKTREES", repo / "target" / "perf-baselines" / "worktrees")
-    (tmp_path / "wasmtime" / "crates" / "wasmtime").mkdir(parents=True)
     (repo / baseline.ARTIFACTS).mkdir()
 
     resolved = baseline.resolve(base)
 
-    assert resolved.wasmtime == baseline.WasmtimePin(repository="lexoliu/wasmtime", revision=BASE_FORK)
-    assert resolved.fork_root == f"wasmtime-fork-{BASE_FORK[:12]}"
-    fork = tmp_path / resolved.fork_root / "wasmtime"
-    assert resolved.wasmtime_checkout == fork
-    assert resolved.worktree == tmp_path / resolved.fork_root / f"helios-baseline-{base[:12]}"
-
-    # Not checked out yet: the refusal names the fork, the revision and where.
-    with pytest.raises(SystemExit, match=BASE_FORK) as refused:
-        baseline.prepare(resolved)
-    assert str(fork) in str(refused.value) and "lexoliu/wasmtime" in str(refused.value)
-    assert not resolved.worktree.exists()
-
-    # Checked out at some other commit: refused, never built against.
-    fork.parent.mkdir()
-    fork_checkout(fork, BASE_FORK)
-    head = git("rev-parse", "HEAD", cwd=fork)
-    with pytest.raises(SystemExit, match=head):
-        baseline.prepare(resolved)
-
-    # At the pinned commit: the baseline checkout's `../wasmtime` is it.
-    pinned = baseline.Baseline(
-        ref="main",
-        sha=base,
-        worktree=resolved.worktree,
-        wasmtime=baseline.WasmtimePin(repository="lexoliu/wasmtime", revision=head),
-        fork_root=resolved.fork_root,
-    )
-    checkout = baseline.prepare(pinned)
-    assert checkout.parent / "wasmtime" == fork
-    assert not any(part.is_symlink() for part in [checkout, *checkout.parents])
+    assert resolved.wasmtime == baseline.WasmtimePin(repository="helios-kernel/wasmtime", revision=BASE_FORK)
+    assert resolved.worktree == tmp_path / f"helios-baseline-{base[:12]}"
+    checkout = baseline.prepare(resolved)
     assert git("rev-parse", "HEAD", cwd=checkout) == base
 
 
@@ -224,9 +150,6 @@ def test_the_fork_a_commit_pins_is_read_from_that_commit(tmp_path, monkeypatch):
 
     assert baseline.pinned_wasmtime(base).revision == BASE_FORK
     assert baseline.pinned_wasmtime(candidate).revision == CANDIDATE_FORK
-    # The candidate's own pin lays out beside it; another pin gets its root.
-    assert baseline.fork_root(baseline.pinned_wasmtime(candidate)) == ""
-    assert baseline.fork_root(baseline.pinned_wasmtime(base)) == f"wasmtime-fork-{BASE_FORK[:12]}"
 
 
 def test_a_cached_build_directory_is_reused_by_a_fresh_checkout(tmp_path, monkeypatch):

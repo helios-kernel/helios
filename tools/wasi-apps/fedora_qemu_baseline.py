@@ -54,7 +54,7 @@ HOST_ARCHES = {
     "x86_64": "x86_64",
 }
 # Wasmtime release used for the Wasmtime-on-Linux floor. It tracks the
-# release line of the `../wasmtime` checkout in docs/wasmtime.md so the floor
+# release line of the Wasmtime fork in docs/wasmtime.md so the floor
 # and Helios execute comparable compiler and runtime code, and it is the same
 # pin for every guest architecture.
 WASMTIME_LINUX_VERSION = "48.0.0"

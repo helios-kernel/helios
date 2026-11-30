@@ -38,8 +38,8 @@ the report and the report is marked non-publishable.
 
 The Linux guest is a Fedora Cloud Base image pinned by SHA256 in
 `tools/wasi-apps/fedora_qemu_baseline.py`; the Wasmtime release it runs is
-pinned there too and must match the vendored tree in
-`.github/actions/checkout-wasmtime/action.yml` (the report records both).
+pinned there too and must match the fork revision locked in `Cargo.lock`
+(the report records both).
 Helios cannot load the Linux `cwasm` and Linux cannot load the Helios
 one: Cranelift emits for `aarch64-unknown-none` on one side and
 `aarch64-unknown-linux` on the other, so "same AOT artifact" means the
@@ -750,30 +750,15 @@ base with `main`, the commit the branch is a change to. The suite checks
 that commit out as a git worktree, `<candidate dir>-baseline-<sha12>`,
 and times its guest against the candidate's.
 
-Each image builds against the Wasmtime fork its own commit pins in
-`.github/actions/checkout-wasmtime/action.yml`: a pairing across a pin
-bump compares the old fork with the new one, and a baseline built
-against the candidate's fork either hides what the bump changed or does
-not link (run 38968194856, #486). Where the fork lives is constrained by
-the kernel profile: the kernel reaches it through the
-`../wasmtime/crates/wasmtime` path dependency, and cargo hashes a path
-dependency outside the workspace by its absolute path, into the crate
-hash of every crate that depends on it. A baseline that reached its
-fork through a link of its own compiled every crate under another hash,
-so the kernel profile matched none of its symbols and the pair timed a
-profile-guided candidate against an unprofiled baseline (#359). So a
-baseline that pins the candidate's revision is the candidate's sibling
-and shares its `../wasmtime`; one that pins another revision is laid
-out in `wasmtime-fork-<revision12>/` beside the candidate, its checkout
-beside that revision's `wasmtime/`, which the workflow checks out and
-the suite refuses to build without. `helios-bench baseline-fork --sha`
-prints that layout, and `kernel-profile.yml` collects the baseline's
-profiles under the same `root`, so build and profile name one fork
-path. The report names each column's fork: `wasmtime_revision` and
-`baseline_wasmtime_revision` under `pins`. The baseline's warm
-build directory is `target/perf-baselines/worktrees/<sha>/target` under
-the candidate's `target/`, where the runner cache restores it; the
-checkout reaches it through its `target/` link.
+Each image builds against the Wasmtime fork revision its own commit locks in
+`Cargo.lock`: a pairing across a pin bump compares the old fork with the new
+one directly, because Cargo fetches and hashes each git revision independently
+without a sibling `../wasmtime` checkout. The report names each column's fork:
+`wasmtime_revision` and `baseline_wasmtime_revision` under `pins`. The
+baseline's warm build directory is
+`target/perf-baselines/worktrees/<sha>/target` under the candidate's `target/`,
+where the runner cache restores it; the checkout reaches it through its
+`target/` link.
 
 The second image is built the way a release build of the lane is, which
 on x86-64 reads the fetched kernel profile (`docs/pgo.md`) — or, in a

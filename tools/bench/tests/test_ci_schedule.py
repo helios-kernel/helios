@@ -283,7 +283,6 @@ def test_ci_gate_rejects_failed_or_cancelled_dependencies(ci_jobs, result):
         "tools/bench/README.md",
         "programs/gpu-test/README.md",
         "kernel/src/profiling/README.md",
-        ".github/actions/checkout-wasmtime/README.md",
     ],
 )
 def test_prose_selects_no_build_lanes(ci_jobs, tmp_path, path):
