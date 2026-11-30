@@ -41,7 +41,7 @@ pub use executor::{
 pub(crate) use executor::{ProcessorBusySampler, TaskHome, task_arena_bytes};
 pub(crate) use freeze::FreezeHandle;
 pub use freeze::{FreezeError, FrozenMachine};
-pub use idle::IdleOutcome;
+pub use idle::{IdleOutcome, IdlePoller, NoIdlePoller};
 pub use in_flight::InFlight;
 pub(crate) use lifecycle::ProcessorStep;
 pub use lifecycle::{

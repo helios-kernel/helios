@@ -199,3 +199,53 @@ pub enum IdleOutcome {
         parked_ticks: u64,
     },
 }
+
+/// Hardware completion hook driven by [`Executor::park_until_work_with_poller`](crate::exec::Executor::park_until_work_with_poller).
+///
+/// Lets a processor poll its own local device completions while running or
+/// spinning in [`IdleState::Polling`] with device interrupts suppressed,
+/// then re-arm interrupts and re-test under
+/// [`LocalInterruptsMasked`](helios_hal::critical_section::LocalInterruptsMasked)
+/// right before halting in `park_current`.
+///
+/// # Concurrency contract
+///
+/// Every method runs only on the owning processor:
+/// - `poll` runs with local interrupts enabled; it must not block.
+/// - `prepare_park` runs under `LocalInterruptsMasked` right before
+///   `park_current`; it must not spin on locks or allocate, and returns
+///   `true` if parking must be aborted (completion observed or lock
+///   contended).
+/// - `leave_park` runs immediately after `park_current` returns with
+///   interrupts unmasked again.
+pub trait IdlePoller {
+    /// Polls local device completions during `IdleState::Polling`, raising
+    /// any waiter without taking an interrupt. Returns `true` if work was
+    /// observed and the idle loop should return immediately.
+    fn poll(&self) -> bool;
+
+    /// Re-enables local device interrupts under `LocalInterruptsMasked`,
+    /// fences, and re-tests for pending completions before `park_current`.
+    /// Returns `true` to abort the halt.
+    fn prepare_park(&self) -> bool;
+
+    /// Suppresses local device interrupts after waking from `park_current`
+    /// for the upcoming active and idle-polling phase.
+    fn leave_park(&self);
+}
+
+/// An [`IdlePoller`] that watches no device.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoIdlePoller;
+
+impl IdlePoller for NoIdlePoller {
+    fn poll(&self) -> bool {
+        false
+    }
+
+    fn prepare_park(&self) -> bool {
+        false
+    }
+
+    fn leave_park(&self) {}
+}

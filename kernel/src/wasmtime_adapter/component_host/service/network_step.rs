@@ -28,10 +28,70 @@ use helios_hal::cpu::{Cpu, ProcessorId, current_processor};
 use helios_hal::measured_boot::MeasuredBoot;
 use helios_hal::watchdog::Watchdog;
 
-use crate::exec::{LocalJoinHandle, OfflineRefusal, ProcessorStep};
+use crate::exec::{IdlePoller, LocalJoinHandle, OfflineRefusal, ProcessorStep};
 use crate::{ComponentHostNetwork, Kernel};
 
 use super::HostRuntimeState;
+
+/// Per-processor [`IdlePoller`] that polls this processor's local network
+/// queue pair while running or idle-polling (with virtio-net interrupts
+/// suppressed) and re-arms interrupts under `LocalInterruptsMasked` right
+/// before halting.
+pub(super) struct NetworkIdlePoller<CpuImpl, Net, StorageImpl, VsockImpl>
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
+{
+    debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
+    processor: ProcessorId,
+}
+
+impl<CpuImpl, Net, StorageImpl, VsockImpl> NetworkIdlePoller<CpuImpl, Net, StorageImpl, VsockImpl>
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
+{
+    pub(super) fn new(
+        debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
+        processor: ProcessorId,
+    ) -> Self {
+        Self {
+            debug_state,
+            processor,
+        }
+    }
+}
+
+impl<CpuImpl, Net, StorageImpl, VsockImpl> IdlePoller
+    for NetworkIdlePoller<CpuImpl, Net, StorageImpl, VsockImpl>
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
+{
+    fn poll(&self) -> bool {
+        self.debug_state
+            .network_service_ref()
+            .is_some_and(|service| service.poll_local_queue_pair(self.processor))
+    }
+
+    fn prepare_park(&self) -> bool {
+        self.debug_state
+            .network_service_ref()
+            .is_some_and(|service| service.prepare_park_queue_pair(self.processor))
+    }
+
+    fn leave_park(&self) {
+        if let Some(service) = self.debug_state.network_service_ref() {
+            service.leave_park_queue_pair(self.processor);
+        }
+    }
+}
 
 /// This processor's packet pump and the hand-off of its queue pair.
 pub(super) struct NetworkStep<CpuImpl, Net, StorageImpl, VsockImpl>

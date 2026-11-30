@@ -35,19 +35,19 @@ use helios_hal::cpu::{Cpu, HardwarePerfCounterDelta, HardwarePerfCounters, curre
 use helios_hal::dma::DmaSpaceMark;
 use helios_hal::io::IoError;
 use helios_netstack::{
-    DEFAULT_HOP_LIMIT, DHCP_CLIENT_PORT, DHCP_SERVER_PORT, DNS_MAX_CNAME_CHAIN, DNS_PORT,
-    DestinationPortHashes, DhcpAction, DhcpClient, DhcpDestination, DhcpDnsServers, DhcpLease,
-    DhcpPacket, DhcpTransmit, DnsHttpsOutcome, DnsQuery, DnsQuestionWriter, DnsRecordType,
-    DnsResponse, DnsWireName, EthernetFrame, EthernetProtocol, FlowTuple, IcmpEchoKey,
-    IcmpEchoReply, Icmpv4Packet, Icmpv6Packet, InterfaceEventMark, IpAddress, IpCidr, IpProtocol,
-    Ipv4Address, Ipv4Cidr, Ipv4MulticastMembership, Ipv4Packet, Ipv6Address, Ipv6AddressEntry,
-    Ipv6Packet, MAX_IPV4_MULTICAST_MEMBERSHIPS, MAX_OUTBOUND_FRAMES, NeighborCache, NeighborEntry,
-    NetworkInterface as NetworkDevice, OutboundBatchStatus, Route, RouteTable, RxChecksumOffload,
-    RxFrame, SegmentationOffload, Stack, StackConfig, StackError, StackEvent, StackInstant,
-    StackSecret, TcpCloseKind, TcpConnectState, TcpConnectTerminalError, TcpEndpoint,
-    TcpListenBacklog, TcpPacket, TcpReadIntoState, TcpReadState, TcpReceiveDiagnostics,
-    TcpSendState, TcpStackCounters, UdpEgress, UdpEndpoint, UdpPacket, UdpPayload,
-    UdpSocketBinding, UdpSocketError, flow_hash, next_transaction_id,
+    ArpOperation, ArpPacket, DEFAULT_HOP_LIMIT, DHCP_CLIENT_PORT, DHCP_SERVER_PORT,
+    DNS_MAX_CNAME_CHAIN, DNS_PORT, DestinationPortHashes, DhcpAction, DhcpClient, DhcpDestination,
+    DhcpDnsServers, DhcpLease, DhcpPacket, DhcpTransmit, DnsHttpsOutcome, DnsQuery,
+    DnsQuestionWriter, DnsRecordType, DnsResponse, DnsWireName, EthernetFrame, EthernetProtocol,
+    FlowTuple, IcmpEchoKey, IcmpEchoReply, Icmpv4Packet, Icmpv6Packet, InterfaceEventMark,
+    IpAddress, IpCidr, IpProtocol, Ipv4Address, Ipv4Cidr, Ipv4MulticastMembership, Ipv4Packet,
+    Ipv6Address, Ipv6AddressEntry, Ipv6Packet, MAX_IPV4_MULTICAST_MEMBERSHIPS, MAX_OUTBOUND_FRAMES,
+    NeighborCache, NeighborEntry, NetworkInterface as NetworkDevice, OutboundBatchStatus, Route,
+    RouteTable, RxChecksumOffload, RxFrame, SegmentationOffload, Stack, StackConfig, StackError,
+    StackEvent, StackInstant, StackSecret, TcpCloseKind, TcpConnectState, TcpConnectTerminalError,
+    TcpEndpoint, TcpListenBacklog, TcpPacket, TcpReadIntoState, TcpReadState,
+    TcpReceiveDiagnostics, TcpSendState, TcpStackCounters, UdpEgress, UdpEndpoint, UdpPacket,
+    UdpPayload, UdpSocketBinding, UdpSocketError, flow_hash, next_transaction_id,
 };
 use spin::{Mutex as SpinMutex, RwLock as SpinRwLock};
 
@@ -74,8 +74,8 @@ const EPHEMERAL_PORT_END: u16 = 65_535;
 /// also where unqualified control-plane operations run, so a route the
 /// ARP reply taught and the query that reads it meet on one shard.
 ///
-/// A Neighbor Advertisement is received here too, and is then also
-/// offered to every other shard as the answer to a resolution that
+/// A Neighbor Advertisement or an ARP reply is received here too, and
+/// is then also offered to every other shard as the answer to a resolution that
 /// shard is pending (`RxFrameOwner::ResolutionAnswer`).
 const DEFAULT_SHARD_IDX: usize = 0;
 
@@ -1842,16 +1842,40 @@ where
     /// link and configuration events arrive on no pair, and nobody else
     /// may act on them.
     fn pump_shard_wait(&self, pair: usize, interface_wide: bool) -> NetworkWait {
-        let mut wait = self.network_wait(pair, self.inner.state.shard_wait(pair));
+        let mut device = self.inner.device.background_event_mark(pair);
         if !interface_wide {
-            wait.device.device = None;
+            device.device = None;
         }
-        wait
+        NetworkWait {
+            shard: self.inner.state.shard_wait(pair),
+            queue_idx: pair,
+            device,
+            role: NetworkWaitRole::Pump,
+        }
     }
 
     /// Samples the wait for the shard that owns `handle`.
     fn shard_wait_for_handle<H: Into<ShardHandle>>(&self, handle: H) -> NetworkWait {
         self.shard_wait(self.inner.state.shard_idx_for_handle(handle))
+    }
+
+    /// Samples the wait for a TCP reader on `handle`, claiming direct
+    /// reader-before-pump drain priority when the caller is running on the
+    /// processor that drains `handle`'s queue pair.
+    fn direct_reader_wait_for_handle<H: Into<ShardHandle>>(&self, handle: H) -> NetworkWait {
+        let idx = self.inner.state.shard_idx_for_handle(handle);
+        let queue_idx = self.inner.pairs.pair_of_shard(idx);
+        let role = if self.inner.pairs.drained_by(current_processor()) == Some(queue_idx) {
+            NetworkWaitRole::DirectReader
+        } else {
+            NetworkWaitRole::Operation
+        };
+        NetworkWait {
+            shard: self.inner.state.shard_wait(idx),
+            queue_idx,
+            device: self.inner.device.event_mark(queue_idx),
+            role,
+        }
     }
 
     /// Samples the wait for the shard that unqualified operations run
@@ -1873,6 +1897,7 @@ where
             shard,
             queue_idx,
             device: self.inner.device.event_mark(queue_idx),
+            role: NetworkWaitRole::Operation,
         }
     }
 
@@ -1936,10 +1961,43 @@ where
         // completion on another pair is not progress this operation can
         // use, and on a device with per-queue interrupts that pair's
         // message is already delivered to this processor.
-        let event = self
-            .inner
-            .device
-            .wait_for_event_since(wait.queue_idx, wait.device);
+        match wait.role {
+            NetworkWaitRole::Operation => {
+                let event = self
+                    .inner
+                    .device
+                    .wait_for_event_since(wait.queue_idx, wait.device);
+                self.race_arrival_event_timer(arrival, event, duration)
+                    .await;
+            }
+            NetworkWaitRole::DirectReader => {
+                let event = self
+                    .inner
+                    .device
+                    .wait_for_direct_event_since(wait.queue_idx, wait.device);
+                self.race_arrival_event_timer(arrival, event, duration)
+                    .await;
+            }
+            NetworkWaitRole::Pump => {
+                let event = self
+                    .inner
+                    .device
+                    .wait_for_background_event_since(wait.queue_idx, wait.device);
+                self.race_arrival_event_timer(arrival, event, duration)
+                    .await;
+            }
+        }
+    }
+
+    async fn race_arrival_event_timer<ArrivalFut, EventFut>(
+        &self,
+        mut arrival: core::pin::Pin<&mut ArrivalFut>,
+        event: EventFut,
+        duration: Duration,
+    ) where
+        ArrivalFut: core::future::Future<Output = ()>,
+        EventFut: core::future::Future<Output = ()>,
+    {
         let mut event = core::pin::pin!(event);
         if core::future::poll_fn(|cx| {
             Poll::Ready(arrival.as_mut().poll(cx).is_ready() || event.as_mut().poll(cx).is_ready())
@@ -6207,7 +6265,24 @@ mod tests {
     /// by the dispatch itself, and its waiters are signalled.
     #[test]
     fn a_neighbor_advertisement_answers_the_shard_that_asked_without_a_synchronization() {
-        let family = ResolutionFamily::Ipv6;
+        a_resolution_reply_answers_the_shard_that_asked_without_a_synchronization(
+            ResolutionFamily::Ipv6,
+        );
+    }
+
+    /// Issue #899: an ARP reply is answered the same way, so a connect
+    /// on a shard other than the default one does not wait for the
+    /// control plane's next synchronization.
+    #[test]
+    fn an_arp_reply_answers_the_shard_that_asked_without_a_synchronization() {
+        a_resolution_reply_answers_the_shard_that_asked_without_a_synchronization(
+            ResolutionFamily::Ipv4,
+        );
+    }
+
+    fn a_resolution_reply_answers_the_shard_that_asked_without_a_synchronization(
+        family: ResolutionFamily,
+    ) {
         let fixture = ConnectOnSecondShard::open(family);
         let service = &fixture.service;
         block_on(service.poll_network_once(NetworkPollSource::Tcp))
@@ -6276,7 +6351,36 @@ mod tests {
     /// plane (RFC 4861 section 7.2.5).
     #[test]
     fn an_unasked_neighbor_advertisement_creates_no_entry_on_any_shard() {
-        let family = ResolutionFamily::Ipv6;
+        an_unasked_resolution_reply_creates_no_entry_on_any_shard(ResolutionFamily::Ipv6);
+    }
+
+    /// An ARP reply nobody asked for is not learned through the answer
+    /// path, on any shard but the one that received it.
+    #[test]
+    fn an_unasked_arp_reply_is_not_offered_to_another_shard() {
+        let family = ResolutionFamily::Ipv4;
+        let device = RecordingNetworkInterface::accepting_transmissions(2);
+        let service = test_network_service_smp(2, device.clone());
+        let state = &service.inner.state;
+        for idx in 0..2 {
+            family.configure(&mut state.shard_at(idx).lock());
+        }
+
+        device.deliver_on(0, &family.resolution_reply());
+        poll_pair_without_synchronizing(&service, 0);
+
+        assert!(
+            state
+                .shard_at(1)
+                .lock()
+                .stack
+                .neighbors()
+                .all(|entry| entry.ip != family.peer()),
+            "shard 1 took an address nobody asked for"
+        );
+    }
+
+    fn an_unasked_resolution_reply_creates_no_entry_on_any_shard(family: ResolutionFamily) {
         let device = RecordingNetworkInterface::accepting_transmissions(2);
         let service = test_network_service_smp(2, device.clone());
         let state = &service.inner.state;
@@ -6457,13 +6561,17 @@ mod tests {
         }
     }
 
-    /// A Neighbor Advertisement answers whichever shard asked, so it
-    /// belongs to every shard; a Neighbor Solicitation and ARP, which
-    /// only the default shard's control plane answers, stay with it.
+    /// A Neighbor Advertisement and an ARP reply answer whichever shard
+    /// asked, so they belong to every shard; a Neighbor Solicitation and
+    /// an ARP request, which only the default shard's control plane
+    /// answers, stay with it.
     #[test]
     fn a_neighbor_advertisement_is_an_answer_for_every_shard() {
         let advertisement = ResolutionFamily::Ipv6.resolution_reply();
-        let arp = ResolutionFamily::Ipv4.resolution_reply();
+        let arp_reply = ResolutionFamily::Ipv4.resolution_reply();
+        let (arp_request, arp_request_len) =
+            arp_request_frame(ResolutionFamily::PEER_V4, ResolutionFamily::LOCAL_V4);
+        let arp_request = &arp_request[..arp_request_len];
         let mut solicitation = [0; ETHERNET_FRAME_BYTES];
         let mut offset = EthernetFrame::encode_header(
             &mut solicitation,
@@ -6506,10 +6614,17 @@ mod tests {
                 super::DEFAULT_SHARD_IDX,
                 "a solicitation is the default shard's to answer"
             );
+            assert!(
+                matches!(
+                    super::rx_frame_owner(&unhashed(&arp_reply), shard_count),
+                    super::RxFrameOwner::ResolutionAnswer
+                ),
+                "an ARP reply answers a resolution on any of {shard_count} shards"
+            );
             assert_eq!(
-                owning_shard(&unhashed(&arp), shard_count),
+                owning_shard(&unhashed(arp_request), shard_count),
                 super::DEFAULT_SHARD_IDX,
-                "ARP is the default shard's"
+                "an ARP request is the default shard's"
             );
         }
     }
@@ -7060,6 +7175,62 @@ mod tests {
             ports, expected,
             "the new connection takes the first port after the held run"
         );
+    }
+
+    /// Issue #899: a connection belongs to the processor its caller
+    /// names, not to whichever processor polls the connect task, so a
+    /// connect handed to the global queue still opens on its owner's
+    /// shard.
+    #[test]
+    fn a_connect_opens_on_the_shard_of_the_processor_that_requested_it() {
+        for requested in 0..2u16 {
+            let device = RecordingNetworkInterface::accepting_transmissions(2);
+            let service = test_network_service_smp(2, device);
+            let state = &service.inner.state;
+            for idx in 0..2 {
+                let mut shard = state.shard_at(idx).lock();
+                shard
+                    .stack
+                    .add_ipv6_address(Ipv6Cidr::new(connect_local(), 64))
+                    .expect("test address should be accepted");
+                shard.stack.learn_neighbor(NeighborEntry {
+                    ip: IpAddress::Ipv6(connect_remote()),
+                    mac: PEER_MAC,
+                    state: NeighborState::Reachable,
+                    updated_at: StackInstant::from_nanos(0),
+                });
+            }
+
+            // The task that runs the connect is polled by processor 0,
+            // wherever the caller asked for it to belong.
+            crate::test_processor_identity::set(helios_hal::cpu::ProcessorId::new(0));
+            let mut connect = core::pin::pin!(service.tcp_connect_address(
+                crate::NetworkIpAddress::Ipv6(connect_remote()),
+                CONNECT_REMOTE_PORT,
+                0,
+                helios_netstack::DEFAULT_HOP_LIMIT,
+                helios_hal::cpu::ProcessorId::new(requested),
+                u64::MAX,
+            ));
+            assert!(
+                block_on(poll_once(connect.as_mut())).is_none(),
+                "no peer answers, so the handshake is still open"
+            );
+
+            for idx in 0..2 {
+                let has_connection = state
+                    .shard_at(idx)
+                    .lock()
+                    .stack
+                    .next_tcp_deadline()
+                    .is_some();
+                assert_eq!(
+                    has_connection,
+                    idx == usize::from(requested),
+                    "a connect requested for processor {requested} opened on shard {idx}"
+                );
+            }
+        }
     }
 
     /// A connect that does not name its port keeps succeeding as
@@ -9505,6 +9676,7 @@ mod tests {
                     listener.local_port,
                     0,
                     64,
+                    helios_hal::cpu::current_processor(),
                     SECOND,
                 ));
                 poll_ready(fut, &mut cx).expect("loopback tcp connect must succeed without DHCP")
@@ -9748,8 +9920,14 @@ mod tests {
         // 1. Mid-flight cancellation at wait_for_tcp_progress releases both the
         //    stream table slot and the stack socket immediately.
         {
-            let mut connect =
-                core::pin::pin!(service.tcp_connect_address(peer_addr, 80, 49_500, 64, 5 * SECOND));
+            let mut connect = core::pin::pin!(service.tcp_connect_address(
+                peer_addr,
+                80,
+                49_500,
+                64,
+                helios_hal::cpu::current_processor(),
+                5 * SECOND,
+            ));
             assert!(
                 connect.as_mut().poll(&mut cx).is_pending(),
                 "connect without SYN-ACK must park"
@@ -9776,9 +9954,14 @@ mod tests {
         // 2. The same local port is immediately usable again, and an early
         //    drive_tcp() error also retires the stream and stack socket.
         device.refuse_on(0, helios_hal::io::IoError::DeviceFault);
-        let Err(error) =
-            block_on(service.tcp_connect_address(peer_addr, 80, 49_500, 64, 5 * SECOND))
-        else {
+        let Err(error) = block_on(service.tcp_connect_address(
+            peer_addr,
+            80,
+            49_500,
+            64,
+            helios_hal::cpu::current_processor(),
+            5 * SECOND,
+        )) else {
             panic!("refused receive drain must fail drive_tcp");
         };
         assert_eq!(error.detail, crate::NetworkErrorDetail::VirtioAdvanceFailed);
@@ -10046,5 +10229,99 @@ mod tests {
                 "HTTPS query should retransmit once the interval elapses"
             );
         }
+    }
+
+    /// Issue #899 (item 3): a reader parked on a connection whose queue pair
+    /// is drained by its own processor takes foreground drain priority and
+    /// wakes ahead of the background packet pump; a reader running on another
+    /// processor does not suppress the pair's pump.
+    #[test]
+    fn a_direct_reader_on_its_own_processor_wakes_before_the_background_pump() {
+        let device = RecordingNetworkInterface::new(2);
+        let service = test_network_service_smp(2, device.clone());
+        let stream = super::ShardHandle::new(1, 0);
+
+        // 1. Reader on processor 1 (the processor that drains pair 1).
+        crate::test_processor_identity::set(helios_hal::cpu::ProcessorId::new(1));
+        service.inner.timer.bring_base_online();
+        let pump_wait = service.pump_shard_wait(1, false);
+        let reader_wait = service.direct_reader_wait_for_handle(stream);
+        assert_eq!(reader_wait.role, super::NetworkWaitRole::DirectReader);
+
+        let mut pump = core::pin::pin!(
+            service.wait_for_shard_progress(pump_wait, core::time::Duration::from_secs(3600))
+        );
+        {
+            let mut reader = core::pin::pin!(
+                service.wait_for_shard_progress(reader_wait, core::time::Duration::from_secs(3600))
+            );
+            assert!(block_on(poll_once(pump.as_mut())).is_none());
+            assert!(block_on(poll_once(reader.as_mut())).is_none());
+
+            device.complete_on(1);
+            assert!(
+                block_on(poll_once(reader.as_mut())).is_some(),
+                "local reader must wake on pair 1's completion"
+            );
+            assert!(
+                block_on(poll_once(pump.as_mut())).is_none(),
+                "background pump must stay asleep while the local reader drains pair 1"
+            );
+        }
+
+        // 2. Once the direct reader has left, the pump wakes normally.
+        device.complete_on(1);
+        assert!(
+            block_on(poll_once(pump.as_mut())).is_some(),
+            "pump must wake when no direct reader is parked"
+        );
+
+        // 3. Reader on processor 0 (foreign to pair 1) does not suppress pair 1's pump.
+        crate::test_processor_identity::set(helios_hal::cpu::ProcessorId::new(0));
+        let pump_wait = service.pump_shard_wait(1, false);
+        let reader_wait = service.direct_reader_wait_for_handle(stream);
+        assert_eq!(reader_wait.role, super::NetworkWaitRole::Operation);
+
+        let mut pump = core::pin::pin!(
+            service.wait_for_shard_progress(pump_wait, core::time::Duration::from_secs(3600))
+        );
+        let mut reader = core::pin::pin!(
+            service.wait_for_shard_progress(reader_wait, core::time::Duration::from_secs(3600))
+        );
+        assert!(block_on(poll_once(pump.as_mut())).is_none());
+        assert!(block_on(poll_once(reader.as_mut())).is_none());
+
+        device.complete_on(1);
+        assert!(block_on(poll_once(reader.as_mut())).is_some());
+        assert!(
+            block_on(poll_once(pump.as_mut())).is_some(),
+            "a foreign-processor reader must not suppress the pair's background pump"
+        );
+    }
+
+    /// Issue #899 (item 2 + hotplug): departing processors re-enable device
+    /// interrupts on any queue pair they hand off or stop so no pair stays
+    /// suppressed with no processor polling it.
+    #[test]
+    fn hand_off_pair_re_enables_interrupts_on_moved_and_stopped_pairs() {
+        // Case 1: Adopted departure (3 CPUs, 2 pairs; CPU 1 hands pair 1 to idle CPU 2).
+        let adopted_dev = RecordingNetworkInterface::new(2);
+        let adopted_svc = test_network_service_smp(3, adopted_dev.clone());
+        let online3 = crate::exec::OnlineSet::new(3);
+        for id in 0..3 {
+            online3.insert(helios_hal::cpu::ProcessorId::new(id));
+        }
+        adopted_svc.hand_off_pair(helios_hal::cpu::ProcessorId::new(1), &online3);
+        assert_eq!(adopted_dev.enabled_interrupt_pairs(), [1]);
+
+        // Case 2: Shrunk departure (2 CPUs, 2 pairs; CPU 1 departs and pair 1 stops).
+        let shrunk_dev = RecordingNetworkInterface::new(2);
+        let shrunk_svc = test_network_service_smp(2, shrunk_dev.clone());
+        let online2 = crate::exec::OnlineSet::new(2);
+        for id in 0..2 {
+            online2.insert(helios_hal::cpu::ProcessorId::new(id));
+        }
+        shrunk_svc.hand_off_pair(helios_hal::cpu::ProcessorId::new(1), &online2);
+        assert_eq!(shrunk_dev.enabled_interrupt_pairs(), [1]);
     }
 }

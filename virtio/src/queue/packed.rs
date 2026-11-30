@@ -61,6 +61,10 @@ pub(super) struct PackedRing<T: VirtioTransport> {
     next_used: u16,
     used_wrap: bool,
     free_slots: u16,
+    /// When set, completions consumed from the ring do not republish the
+    /// driver event suppression structure (NAPI-style suppression while the
+    /// owning processor is running or idle-polling).
+    interrupts_suppressed: bool,
 }
 
 impl<T: VirtioTransport> RingOps<T> for PackedRing<T> {
@@ -95,6 +99,7 @@ impl<T: VirtioTransport> RingOps<T> for PackedRing<T> {
             next_used: 0,
             used_wrap: true,
             free_slots: size,
+            interrupts_suppressed: false,
         };
         ring.publish_used_event();
         ring.program(transport, index);
@@ -206,6 +211,25 @@ impl<T: VirtioTransport> RingOps<T> for PackedRing<T> {
         is_used(self.read_descriptor_flags(self.next_used), self.used_wrap)
     }
 
+    fn suppress_interrupts(&mut self) {
+        self.interrupts_suppressed = true;
+        self.write_driver_event(0, EVENT_FLAG_DISABLE);
+    }
+
+    fn enable_interrupts_and_check_used(&mut self) -> bool {
+        self.interrupts_suppressed = false;
+        self.publish_used_event();
+        // Store-load barrier: the device must observe the re-enabled
+        // driver event suppression state before the driver re-tests the
+        // ring and parks.
+        fence(Ordering::SeqCst);
+        self.has_pending_used()
+    }
+
+    fn interrupts_suppressed(&self) -> bool {
+        self.interrupts_suppressed
+    }
+
     fn pop_used(&mut self) -> Result<Option<(u16, u32)>, VirtqueueError> {
         if self.core.features.in_order() {
             self.pop_used_in_order()
@@ -270,6 +294,7 @@ impl<T: VirtioTransport> RingOps<T> for PackedRing<T> {
         self.next_used = 0;
         self.used_wrap = true;
         self.free_slots = self.core.size;
+        self.interrupts_suppressed = false;
         self.core.clear();
         self.publish_used_event();
         self.program(transport, index);
@@ -356,7 +381,7 @@ impl<T: VirtioTransport> PackedRing<T> {
         self.next_used = position;
         self.used_wrap = wrap;
         self.core.ids.release(id);
-        if self.core.features.event_idx() {
+        if self.core.features.event_idx() && !self.interrupts_suppressed {
             self.publish_used_event();
             // Store-load barrier: the device must see how far the driver
             // has consumed before the driver decides the ring is empty
@@ -376,11 +401,17 @@ impl<T: VirtioTransport> PackedRing<T> {
         } else {
             (0, EVENT_FLAG_ENABLE)
         };
+        self.write_driver_event(off_wrap, flags);
+    }
+
+    fn write_driver_event(&self, off_wrap: u16, flags: u16) {
         let base = self.driver_event.as_ptr().cast::<u16>();
         // SAFETY: `driver_event` is a resident 4-byte, 4-byte-aligned
         // DMA buffer owned by `self`, so offset 0 is a valid, aligned
         // `u16` field written only by the driver.
         unsafe { base.write_volatile(off_wrap) };
+        // Ensure `off_wrap` is visible before `flags` selects `EVENT_FLAG_DESC`.
+        fence(Ordering::Release);
         // SAFETY: `driver_event` holds two `u16` fields (4 bytes), so
         // `base.add(1)` stays within the allocation.
         let flags_ptr = unsafe { base.add(1) };
