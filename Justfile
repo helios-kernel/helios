@@ -58,6 +58,7 @@ lint:
     just deny-check
     just clippy-host
     just clippy-programs
+    just clippy-wasi-apps
     just clippy-target aarch64-unknown-none helios-aarch64
     just clippy-target riscv64gc-unknown-none-elf helios-riscv
     just clippy-target x86_64-unknown-none helios-x86
@@ -107,7 +108,7 @@ clippy-host:
         -- -D warnings
     cargo clippy --manifest-path ops-py/Cargo.toml --all-targets --features extension-module -- -D warnings
 
-# Clippy each guest program and standalone `tools/wasi-apps/*` crate, denying warnings.
+# Clippy the workspace guest programs one by one, denying warnings.
 clippy-programs:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -121,6 +122,25 @@ clippy-programs:
     for package in {{ guest_program_packages }}; do
         cargo clippy -p "${package}" --all-targets -- -D warnings
     done
+
+# Clippy one contiguous shard (`1..=total`) of `guest_program_packages` so CI
+# stays within its 15-minute job cap even on a cold cache.
+clippy-programs-shard shard total:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ cli }} venus-protocol-fetch
+    read -ra packages <<< "{{ guest_program_packages }}"
+    count="${#packages[@]}"
+    start=$(( ({{ shard }} - 1) * count / {{ total }} ))
+    end=$(( {{ shard }} * count / {{ total }} ))
+    for ((i = start; i < end; i++)); do
+        cargo clippy -p "${packages[i]}" --all-targets -- -D warnings
+    done
+
+# Clippy the standalone `tools/wasi-apps/*` crates, denying warnings.
+clippy-wasi-apps:
+    #!/usr/bin/env bash
+    set -euo pipefail
     # Standalone Rust crates under `tools/wasi-apps/` declare their own
     # `[workspace]` so they are skipped by the workspace clippy run above.
     # Share a single target directory under `target/` so dependencies compile

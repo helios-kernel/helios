@@ -644,6 +644,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -661,6 +662,14 @@ jobs:
           rustup default "$pinned"
           rustup toolchain list --quiet | grep -vxF "$pinned" | xargs -r -n1 rustup toolchain uninstall
           rustup toolchain list
+      - name: Restore shared Cargo git cache
+        id: cargo-git-cache
+        if: matrix.rust-cache
+        uses: ./helios/.github/actions/artifact-restore
+        with:
+          name: helios-cargo-git-${{ hashFiles('helios/Cargo.lock') }}
+          path: /usr/local/cargo/git
+          branch: ${{ github.event.repository.default_branch }}
       - uses: Swatinem/rust-cache@v2
         if: matrix.rust-cache
         with:
@@ -670,6 +679,9 @@ jobs:
       - name: ${{ matrix.name }}
         working-directory: helios
         run: ${{ matrix.command }}
+      - name: Strip shared Cargo git dir before per-lane rust-cache save
+        if: matrix.rust-cache && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: rm -rf /usr/local/cargo/git
 
   checks:
     name: ${{ matrix.name }}
@@ -718,6 +730,14 @@ jobs:
           rustup default "$pinned"
           rustup toolchain list --quiet | grep -vxF "$pinned" | xargs -r -n1 rustup toolchain uninstall
           rustup toolchain list
+      - name: Restore shared Cargo git cache
+        id: cargo-git-cache
+        if: matrix.rust-cache
+        uses: ./helios/.github/actions/artifact-restore
+        with:
+          name: helios-cargo-git-${{ hashFiles('helios/Cargo.lock') }}
+          path: /usr/local/cargo/git
+          branch: ${{ github.event.repository.default_branch }}
       - uses: Swatinem/rust-cache@v2
         if: matrix.rust-cache
         with:
@@ -747,6 +767,16 @@ jobs:
         env:
           HELIOS_PREBUILT_WASM: ${{ matrix.guest-wasm != '' && format('{0}/helios/target/wasm-programs', github.workspace) || '' }}
         run: ${{ matrix.command }}
+      - name: Save shared Cargo git cache
+        if: matrix.rust-cache && matrix.name == 'check-host' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-git-cache.outputs.hit != 'true'
+        uses: ./helios/.github/actions/artifact-save
+        with:
+          name: helios-cargo-git-${{ hashFiles('helios/Cargo.lock') }}
+          path: /usr/local/cargo/git
+          retention-days: 14
+      - name: Strip shared Cargo git dir before per-lane rust-cache save
+        if: matrix.rust-cache && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: rm -rf /usr/local/cargo/git
 
   # The lanes that read the guest wasm start beside `wasm-debug` after
   # `build-helios-cli-x64`: their setup and test compilation need no guest
@@ -4444,6 +4474,13 @@ jobs:
           rustup default "$pinned"
           (rustup toolchain list --quiet | grep -vxF "$pinned" || true) | xargs -r -n1 rustup toolchain uninstall
           rustup toolchain list
+      - name: Restore shared Cargo git cache
+        id: cargo-git-cache
+        uses: ./helios/.github/actions/artifact-restore
+        with:
+          name: helios-cargo-git-${{ hashFiles('helios/Cargo.lock') }}
+          path: /usr/local/cargo/git
+          branch: ${{ github.event.repository.default_branch }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: helios
@@ -4626,6 +4663,9 @@ jobs:
           name: helios-cwasm-cache-linux-syscalls-${{ runner.os }}-${{ runner.arch }}
           path: ${{ env.HELIOS_ARTIFACT_CACHE }}
           retention-days: 14
+      - name: Strip shared Cargo git dir before per-lane rust-cache save
+        if: github.ref == 'refs/heads/main'
+        run: rm -rf /usr/local/cargo/git
 
   linux-syscalls-image-aarch64:
     name: linux-syscalls-image (${{ matrix.vm_arch }})
