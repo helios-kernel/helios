@@ -4133,6 +4133,7 @@ name = "helios-x86-vmm"
 version = "0.1.0"
 dependencies = [
  "critical-section",
+ "crossbeam-utils",
  "helios-hal",
  "helios-kernel",
  "spin 0.9.9",

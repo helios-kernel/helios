@@ -45,7 +45,7 @@ use exec::*;
 mod component_plugin;
 use component_plugin::*;
 mod network_step;
-use network_step::NetworkStep;
+use network_step::{NetworkIdlePoller, NetworkStep};
 mod root_supervisor;
 pub use root_supervisor::ProviderHandle;
 use root_supervisor::{
@@ -1415,26 +1415,33 @@ where
     let has_debug_serial = kernel.devices().has_debug_serial;
     let stack = system_component_profile_stack(component_name);
     let namespace = debug_state.root_namespace().clone();
-    let result = kernel.run_local_future(ProfiledSystemComponentFuture::new(
-        run_root_component(
-            init,
-            super::SystemComponentHost {
-                cpu: cpu.clone(),
-                timer: kernel.timer(),
-                spawner: kernel.spawner(),
-                debug_state: debug_state.clone(),
-                read_serial,
-                write_serial,
-            },
-            has_debug_serial,
+    let poller = NetworkIdlePoller::new(debug_state.clone(), helios_hal::cpu::current_processor());
+    let result = kernel.run_local_future_with_poller(
+        ProfiledSystemComponentFuture::new(
+            run_root_component(
+                init,
+                super::SystemComponentHost {
+                    cpu: cpu.clone(),
+                    timer: kernel.timer(),
+                    spawner: kernel.spawner(),
+                    debug_state: debug_state.clone(),
+                    read_serial,
+                    write_serial,
+                },
+                has_debug_serial,
+            ),
+            cpu,
+            debug_state,
+            stack,
         ),
-        cpu,
-        debug_state,
-        stack,
-    ));
+        &poller,
+    );
     // As Linux syncs and unmounts before it powers off: what the writable
     // mounts hold reaches their devices before the machine goes down.
-    kernel.run_local_future(async move { namespace.sync_writable_mounts().await });
+    kernel.run_local_future_with_poller(
+        async move { namespace.sync_writable_mounts().await },
+        &poller,
+    );
     result
 }
 
@@ -1581,7 +1588,8 @@ where
     let network = NetworkStep::start(&kernel, &debug_state);
     let http_client = PerProcessorHttpStep::start(&cpu, &kernel, &debug_state);
     let steps = (network, http_client);
-    kernel.run_with_steps(&steps)
+    let poller = NetworkIdlePoller::new(debug_state, helios_hal::cpu::current_processor());
+    kernel.run_with_steps_and_poller(&steps, &poller)
 }
 
 pub fn run_component_host_processor_forever<
@@ -1708,8 +1716,10 @@ where
     MeasuredBootImpl: MeasuredBoot,
     Steps: crate::exec::ProcessorStep,
 {
-    let processor = helios_hal::cpu::current_processor().id();
+    let processor_id = helios_hal::cpu::current_processor();
+    let processor = processor_id.id();
     let stack = kernel_processor_profile_stack(processor);
+    let poller = NetworkIdlePoller::new(debug_state.clone(), processor_id);
     loop {
         // Keep one call site to `run_until_stalled_with_steps` and outline the
         // profiling hooks as cold so PGO never splits or diverges inlining of
@@ -1729,7 +1739,7 @@ where
             continue;
         }
 
-        let outcome = kernel.park_until_work();
+        let outcome = kernel.park_until_work_with_poller(&poller);
         if debug_state.profiling_enabled() {
             record_executor_idle_metrics(&debug_state, outcome);
         }

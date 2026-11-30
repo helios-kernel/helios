@@ -5,6 +5,7 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+crossbeam-utils.workspace = true
 helios-hal.workspace = true
 # The backend that links this crate selects the kernel's runtime feature.
 helios-kernel.workspace = true

@@ -13,7 +13,6 @@ use core::ops::Range;
 use core::ptr::NonNull;
 use core::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, compiler_fence,
-    fence,
 };
 use crossbeam_utils::CachePadded;
 use helios_acpi::power::{AcpiResetError, AcpiS5Error, AcpiS5Shutdown};
@@ -25,6 +24,7 @@ use helios_kernel::{
     InstructionSampler, LocalMemory, PerProcessor, SampleCapture, Timer, UserMemoryPool,
     WasmtimeTlsSlots,
 };
+use helios_x86_vmm::shootdown::{ShootdownHardware, TlbShootdownCoordinator, processor_bit};
 use pci_types::ConfigRegionAccess;
 use spin::Once;
 use x86::apic::x2apic::X2APIC;
@@ -90,187 +90,95 @@ const APIC_BASE_X2APIC_ENABLE: u64 = 1 << 10;
 const APIC_BASE_ENABLE: u64 = 1 << 11;
 /// Local-APIC SVR bit 8: APIC software enable (Intel SDM Vol. 3A §10.9).
 const APIC_SVR_ENABLE: u32 = 1 << 8;
-/// Maximum number of 4 KiB pages invalidated per TLB-shootdown IPI.
-///
-/// Each target runs per-page `INVLPG` with interrupts masked inside the IPI
-/// handler; chunking large ranges bounds the masked window on every remote
-/// processor and lets other interrupts and broadcasts interleave between
-/// chunks while keeping frames unfreed until the last chunk is acknowledged.
-/// Matches `AGE_BATCH_PAGES` and the other backends' 128-page batch.
-const TLB_SHOOTDOWN_CHUNK_PAGES: usize = 128;
-const TLB_SHOOTDOWN_CHUNK_BYTES: usize = TLB_SHOOTDOWN_CHUNK_PAGES * PAGE_BYTES;
 const PAGE_BYTES: usize = 4096;
 
-/// Published range and seqlock counter for the one in-flight TLB-shootdown
-/// chunk.
-///
-/// Written only by the holder of [`TlbShootdown::broadcast_lock`]; read-only
-/// to every target processor inside the shootdown IPI handler. `sequence` is
-/// even when `(start, byte_len)` are stable and odd while the broadcaster is
-/// updating them, so even a stale pending IRR delivery that fires on a newly
-/// joined processor can never observe a torn `(start, byte_len)` pair.
-struct ShootdownRequest {
-    sequence: AtomicU64,
-    start: AtomicUsize,
-    byte_len: AtomicUsize,
+/// Hardware adapter binding [`TlbShootdownCoordinator`] to x86-64 `INVLPG`,
+/// `CR3` reload, `RFLAGS.IF`, and local-APIC IPI delivery.
+struct X86ShootdownHardware<'a> {
+    apic_ids: &'a [u32],
+}
+
+impl ShootdownHardware for X86ShootdownHardware<'_> {
+    fn current_processor(&self) -> ProcessorId {
+        current_processor()
+    }
+
+    fn interrupts_enabled(&self) -> bool {
+        x86_64::instructions::interrupts::are_enabled()
+    }
+
+    fn flush_all_local(&self) {
+        tlb::flush_all();
+    }
+
+    fn flush_range_local(&self, start: usize, byte_len: usize) {
+        flush_tlb_range_local(start, byte_len);
+    }
+
+    fn send_shootdown_ipi(&self, targets: usize, online_others: usize) {
+        send_tlb_shootdown_ipi(targets, online_others, self.apic_ids);
+    }
 }
 
 /// Platform-owned TLB-shootdown coordination state, owned by
 /// [`X86PlatformState`] and reached through each processor's
 /// [`ProcessorRuntime`].
 ///
-/// # Participation and ordering
-///
-/// `online_mask` is the set of processors a broadcast waits on: a processor
-/// joins it in [`join_shootdown_targets`], immediately before it enables
-/// interrupts, and never earlier. A member that cannot take the shootdown IPI
-/// would hold every broadcaster until it could, and a broadcaster it was
-/// itself waiting on would never get there. Before it joins, a processor may
-/// broadcast — its boot-time page-fault probe does, with interrupts still
-/// masked — because nobody waits on it; once it has joined it broadcasts with
-/// interrupts enabled only, and [`TlbShootdown::broadcast`] asserts that.
-///
-/// One chunk broadcast is in flight at a time: `broadcast_lock` is held from
-/// publication until every target in `online_mask` has acknowledged that
-/// chunk's sequence number. A processor spinning on `broadcast_lock` has
-/// interrupts enabled, so it keeps answering the holder's broadcast while it
-/// waits. Large ranges go out in [`TLB_SHOOTDOWN_CHUNK_PAGES`]-page chunks,
-/// releasing `broadcast_lock` between chunks so other broadcasts and
-/// interrupts interleave.
-///
-/// # Cache-line separation
-///
-/// - `online_mask`: written by processors joining, leaving, or rejoining the
-///   shootdown set; read on every broadcast fast path.
-/// - `broadcast_lock`: written by any processor acquiring or releasing the
-///   in-flight broadcast slot.
-/// - `request`: written only by the broadcaster holding `broadcast_lock`;
-///   read-only to every receiver inside the IPI handler.
-/// - `acks`: one cache-padded generation slot per possible processor, written
-///   only by that processor's shootdown IPI handler and read by the
-///   broadcaster, so receivers never contend with `request` or with each other.
+/// Wraps [`TlbShootdownCoordinator`] (see `helios_x86_vmm::shootdown` for the
+/// Dekker active-mask/generation concurrency contract and proofs) together
+/// with the immutable MADT logical-id -> local-APIC-id table used to send
+/// targeted unicast shootdown IPIs without waking parked idle processors.
 pub(crate) struct TlbShootdown {
-    online_mask: CachePadded<AtomicUsize>,
-    broadcast_lock: CachePadded<spin::Mutex<()>>,
-    request: CachePadded<ShootdownRequest>,
-    acks: Box<[CachePadded<AtomicU64>]>,
+    coordinator: TlbShootdownCoordinator,
+    apic_ids: Box<[u32]>,
 }
 
 impl TlbShootdown {
-    fn new(processor_count: usize) -> Self {
-        let acks = (0..processor_count)
-            .map(|_| CachePadded::new(AtomicU64::new(0)))
-            .collect();
+    fn new(apic_ids: Box<[u32]>) -> Self {
+        let coordinator = TlbShootdownCoordinator::new(apic_ids.len());
         Self {
-            online_mask: CachePadded::new(AtomicUsize::new(0)),
-            broadcast_lock: CachePadded::new(spin::Mutex::new(())),
-            request: CachePadded::new(ShootdownRequest {
-                sequence: AtomicU64::new(0),
-                start: AtomicUsize::new(0),
-                byte_len: AtomicUsize::new(0),
-            }),
-            acks,
+            coordinator,
+            apic_ids,
+        }
+    }
+
+    fn hardware(&self) -> X86ShootdownHardware<'_> {
+        X86ShootdownHardware {
+            apic_ids: &self.apic_ids,
         }
     }
 
     fn online_mask(&self) -> usize {
-        self.online_mask.load(Ordering::Acquire)
+        self.coordinator.online_mask()
     }
 
     fn join(&self, processor: ProcessorId) {
-        let bit = processor_bit(usize::from(processor.id()));
-        self.online_mask.fetch_or(bit, Ordering::AcqRel);
+        self.coordinator.join(&self.hardware(), processor);
     }
 
     fn leave(&self, processor: ProcessorId) {
-        let bit = processor_bit(usize::from(processor.id()));
-        let _broadcast = self.broadcast_lock.lock();
-        self.online_mask.fetch_and(!bit, Ordering::AcqRel);
+        self.coordinator.leave(processor);
     }
 
     fn rejoin(&self, processor: ProcessorId) {
-        let bit = processor_bit(usize::from(processor.id()));
-        let _broadcast = self.broadcast_lock.lock();
-        tlb::flush_all();
-        self.online_mask.fetch_or(bit, Ordering::AcqRel);
+        self.coordinator.rejoin(&self.hardware(), processor);
+    }
+
+    fn enter_idle(&self) {
+        self.coordinator.enter_idle(&self.hardware());
+    }
+
+    fn exit_idle(&self) {
+        self.coordinator.exit_idle(&self.hardware());
     }
 
     fn broadcast(&self, start: usize, byte_len: usize) {
-        if byte_len == 0 {
-            return;
-        }
-        let current = usize::from(current_processor().id());
-        let current_bit = processor_bit(current);
-        if self.online_mask.load(Ordering::Acquire) & !current_bit == 0 {
-            return;
-        }
-        assert!(
-            self.online_mask.load(Ordering::Acquire) & current_bit == 0
-                || x86_64::instructions::interrupts::are_enabled(),
-            "x86 TLB shootdown broadcast by processor {current} with interrupts masked while \
-             it is itself a shootdown target: it could not acknowledge another processor's \
-             broadcast, and the two would wait on each other"
-        );
-
-        let mut offset = 0;
-        while offset < byte_len {
-            let chunk_len = (byte_len - offset).min(TLB_SHOOTDOWN_CHUNK_BYTES);
-            self.broadcast_chunk(current_bit, start + offset, chunk_len);
-            offset += chunk_len;
-        }
-    }
-
-    fn broadcast_chunk(&self, current_bit: usize, start: usize, byte_len: usize) {
-        let _broadcast = self.broadcast_lock.lock();
-        let targets = self.online_mask.load(Ordering::Acquire) & !current_bit;
-        if targets == 0 {
-            return;
-        }
-        let seq = self.request.sequence.load(Ordering::Relaxed);
-        let writing = seq
-            .checked_add(1)
-            .expect("x86 TLB shootdown sequence overflow");
-        let published = writing
-            .checked_add(1)
-            .expect("x86 TLB shootdown sequence overflow");
-        // Mark the request in-flight (odd sequence) while updating `start` and
-        // `byte_len`, then publish with the next even sequence number.
-        self.request.sequence.store(writing, Ordering::Release);
-        fence(Ordering::Release);
-        self.request.start.store(start, Ordering::Relaxed);
-        self.request.byte_len.store(byte_len, Ordering::Relaxed);
-        self.request.sequence.store(published, Ordering::Release);
-        send_tlb_shootdown_ipi_all_excluding_self();
-        let mut remaining = targets;
-        while remaining != 0 {
-            let target = remaining.trailing_zeros() as usize;
-            remaining &= remaining - 1;
-            while self.acks[target].load(Ordering::Acquire) < published {
-                core::hint::spin_loop();
-            }
-        }
+        self.coordinator
+            .broadcast(&self.hardware(), start, byte_len);
     }
 
     fn handle_interrupt(&self) {
-        let (published, start, byte_len) = loop {
-            let seq1 = self.request.sequence.load(Ordering::Acquire);
-            if seq1 & 1 != 0 {
-                core::hint::spin_loop();
-                continue;
-            }
-            let start = self.request.start.load(Ordering::Relaxed);
-            let byte_len = self.request.byte_len.load(Ordering::Relaxed);
-            fence(Ordering::Acquire);
-            let seq2 = self.request.sequence.load(Ordering::Relaxed);
-            if seq1 == seq2 {
-                break (seq1, start, byte_len);
-            }
-        };
-        let index = usize::from(current_processor().id());
-        if published != 0 && self.acks[index].load(Ordering::Relaxed) < published {
-            flush_tlb_range_local(start, byte_len);
-            self.acks[index].store(published, Ordering::Release);
-        }
+        self.coordinator.handle_interrupt(&self.hardware());
         local_apic_eoi();
     }
 }
@@ -736,7 +644,8 @@ pub(crate) fn build_boot_context(
         None
     };
     publish_anchor_identities(&processors);
-    let tlb_shootdown = TlbShootdown::new(processors.len());
+    let apic_ids: Box<[u32]> = possible.iter().map(|processor| processor.apic_id).collect();
+    let tlb_shootdown = TlbShootdown::new(apic_ids);
     let executor_group = helios_kernel::ExecutorGroup::new(pool);
     debug_state.install_executor_group(executor_group);
     let platform = Arc::new(X86PlatformState {
@@ -834,6 +743,21 @@ pub(crate) fn activate_runtime(runtime: &ProcessorRuntime) {
 /// unflushed.
 pub(crate) fn join_shootdown_targets() {
     current_runtime().tlb_shootdown().join(current_processor());
+}
+
+/// Marks the calling processor as parked idle so subsequent TLB shootdowns
+/// skip sending it IPIs. Must be called with local interrupts masked, right
+/// before `sti; hlt; cli`.
+pub(crate) fn enter_idle_tlb() {
+    current_runtime().tlb_shootdown().enter_idle();
+}
+
+/// Marks the calling processor as active again after waking from halt and
+/// flushes its local TLB if any shootdown generation advanced while it was
+/// parked. Must be called with local interrupts masked, right after `cli` and
+/// before re-enabling interrupts.
+pub(crate) fn exit_idle_tlb() {
+    current_runtime().tlb_shootdown().exit_idle();
 }
 
 // Stopping and restarting a processor.
@@ -1890,6 +1814,60 @@ unsafe fn send_x2apic_ipi(icr: x86::apic::Icr) {
     }
 }
 
+enum IpiDestination {
+    Processor(u32),
+    AllExcludingSelf,
+}
+
+fn send_fixed_ipi(vector: u8, destination: IpiDestination) {
+    use x86::apic::{
+        ApicId, DeliveryMode, DeliveryStatus, DestinationMode, DestinationShorthand, Icr, Level,
+        TriggerMode,
+    };
+    let runtime = current_runtime();
+    let (target_apic_id, shorthand) = match destination {
+        IpiDestination::Processor(apic_id) => (apic_id, DestinationShorthand::NoShorthand),
+        IpiDestination::AllExcludingSelf => (0, DestinationShorthand::AllExcludingSelf),
+    };
+    match runtime.apic_mode() {
+        LocalApicMode::X2Apic => {
+            let icr = Icr::for_x2apic(
+                vector,
+                ApicId::X2Apic(target_apic_id),
+                shorthand,
+                DeliveryMode::Fixed,
+                DestinationMode::Physical,
+                DeliveryStatus::Idle,
+                Level::Assert,
+                TriggerMode::Edge,
+            );
+            // SAFETY: local APIC is attached in x2APIC mode and `icr` carries a
+            // valid fixed interrupt vector and destination.
+            unsafe { send_x2apic_ipi(icr) };
+        }
+        LocalApicMode::XApic { mmio_base, .. } => {
+            let xapic_id = match destination {
+                IpiDestination::Processor(apic_id) => LocalApicMode::xapic_target(apic_id),
+                IpiDestination::AllExcludingSelf => 0,
+            };
+            let icr = Icr::for_xapic(
+                vector,
+                ApicId::XApic(xapic_id),
+                shorthand,
+                DeliveryMode::Fixed,
+                DestinationMode::Physical,
+                DeliveryStatus::Idle,
+                Level::Assert,
+                TriggerMode::Edge,
+            );
+            // SAFETY: local APIC is attached in xAPIC mode at the cached
+            // uncacheable `mmio_base`, and `icr` carries a valid fixed vector
+            // and destination.
+            unsafe { send_xapic_ipi(mmio_base as *mut u32, &icr) };
+        }
+    }
+}
+
 /// Send a wake IPI to the processor with the given local-APIC id.
 ///
 /// The receiver runs the wake interrupt handler (`local_apic_eoi`-only)
@@ -1898,99 +1876,34 @@ unsafe fn send_x2apic_ipi(icr: x86::apic::Icr) {
 /// APIC mode (X2APIC / XAPIC) and constructs the corresponding ICR
 /// internally.
 pub(crate) fn send_wake_ipi(target_apic_id: u32) {
-    use x86::apic::{
-        ApicId, DeliveryMode, DeliveryStatus, DestinationMode, DestinationShorthand, Icr, Level,
-        TriggerMode,
-    };
     let runtime = current_runtime();
     debug_assert!(
         runtime.local_apic_attached.load(Ordering::Acquire),
         "x86 wake IPI sent before this processor attached its local APIC"
     );
-    match runtime.apic_mode() {
-        LocalApicMode::X2Apic => {
-            let icr = Icr::for_x2apic(
-                crate::exceptions::WAKE_INTERRUPT_VECTOR,
-                ApicId::X2Apic(target_apic_id),
-                DestinationShorthand::NoShorthand,
-                DeliveryMode::Fixed,
-                DestinationMode::Physical,
-                DeliveryStatus::Idle,
-                Level::Assert,
-                TriggerMode::Edge,
-            );
-            // SAFETY: local APIC is attached in x2APIC mode and `icr` targets
-            // `target_apic_id` with `WAKE_INTERRUPT_VECTOR`.
-            unsafe { send_x2apic_ipi(icr) };
-        }
-        LocalApicMode::XApic { mmio_base, .. } => {
-            let icr = Icr::for_xapic(
-                crate::exceptions::WAKE_INTERRUPT_VECTOR,
-                ApicId::XApic(LocalApicMode::xapic_target(target_apic_id)),
-                DestinationShorthand::NoShorthand,
-                DeliveryMode::Fixed,
-                DestinationMode::Physical,
-                DeliveryStatus::Idle,
-                Level::Assert,
-                TriggerMode::Edge,
-            );
-            // SAFETY: local APIC is attached in xAPIC mode at the cached
-            // uncacheable `mmio_base`, and `icr` targets `target_apic_id` with
-            // `WAKE_INTERRUPT_VECTOR`.
-            unsafe { send_xapic_ipi(mmio_base as *mut u32, &icr) };
-        }
-    }
-}
-
-fn send_tlb_shootdown_ipi_all_excluding_self() {
-    use x86::apic::{
-        ApicId, DeliveryMode, DeliveryStatus, DestinationMode, DestinationShorthand, Icr, Level,
-        TriggerMode,
-    };
-    let runtime = current_runtime();
-    match runtime.apic_mode() {
-        LocalApicMode::X2Apic => {
-            let icr = Icr::for_x2apic(
-                crate::exceptions::TLB_SHOOTDOWN_INTERRUPT_VECTOR,
-                ApicId::X2Apic(0),
-                DestinationShorthand::AllExcludingSelf,
-                DeliveryMode::Fixed,
-                DestinationMode::Physical,
-                DeliveryStatus::Idle,
-                Level::Assert,
-                TriggerMode::Edge,
-            );
-            // SAFETY: local APIC is attached in x2APIC mode and `icr` broadcasts
-            // `TLB_SHOOTDOWN_INTERRUPT_VECTOR` to all other processors.
-            unsafe { send_x2apic_ipi(icr) };
-        }
-        LocalApicMode::XApic { mmio_base, .. } => {
-            let icr = Icr::for_xapic(
-                crate::exceptions::TLB_SHOOTDOWN_INTERRUPT_VECTOR,
-                ApicId::XApic(0),
-                DestinationShorthand::AllExcludingSelf,
-                DeliveryMode::Fixed,
-                DestinationMode::Physical,
-                DeliveryStatus::Idle,
-                Level::Assert,
-                TriggerMode::Edge,
-            );
-            // SAFETY: local APIC is attached in xAPIC mode at the cached
-            // uncacheable `mmio_base`, and `icr` broadcasts
-            // `TLB_SHOOTDOWN_INTERRUPT_VECTOR` to all other processors.
-            unsafe { send_xapic_ipi(mmio_base as *mut u32, &icr) };
-        }
-    }
-}
-
-fn processor_bit(processor: usize) -> usize {
-    assert!(
-        processor < usize::BITS as usize,
-        "x86 TLB shootdown supports at most {} online processors; got processor {}",
-        usize::BITS,
-        processor
+    send_fixed_ipi(
+        crate::exceptions::WAKE_INTERRUPT_VECTOR,
+        IpiDestination::Processor(target_apic_id),
     );
-    1usize << processor
+}
+
+fn send_tlb_shootdown_ipi(targets: usize, online_others: usize, apic_ids: &[u32]) {
+    if targets == online_others && targets.count_ones() > 1 {
+        send_fixed_ipi(
+            crate::exceptions::TLB_SHOOTDOWN_INTERRUPT_VECTOR,
+            IpiDestination::AllExcludingSelf,
+        );
+        return;
+    }
+    let mut remaining = targets;
+    while remaining != 0 {
+        let target = remaining.trailing_zeros() as usize;
+        remaining &= remaining - 1;
+        send_fixed_ipi(
+            crate::exceptions::TLB_SHOOTDOWN_INTERRUPT_VECTOR,
+            IpiDestination::Processor(apic_ids[target]),
+        );
+    }
 }
 
 fn enable_local_scheduler_timer(vector: u8) {

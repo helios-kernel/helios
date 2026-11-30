@@ -26,6 +26,7 @@ use super::{
 const DESC_FLAG_NEXT: u16 = 1;
 const DESC_FLAG_WRITE: u16 = 2;
 const DESC_FLAG_INDIRECT: u16 = 4;
+const AVAIL_FLAG_NO_INTERRUPT: u16 = 1;
 const USED_FLAG_NO_NOTIFY: u16 = 1;
 
 #[repr(C)]
@@ -54,6 +55,10 @@ pub(super) struct SplitRing<T: VirtioTransport> {
     /// it doubles as the value published in the available index.
     avail_idx: u16,
     last_used_idx: u16,
+    /// When set, completions consumed from the used ring do not
+    /// republish `used_event` (NAPI-style suppression while the owning
+    /// processor is running or idle-polling).
+    interrupts_suppressed: bool,
 }
 
 impl<T: VirtioTransport> RingOps<T> for SplitRing<T> {
@@ -87,6 +92,7 @@ impl<T: VirtioTransport> RingOps<T> for SplitRing<T> {
             desc_shadow: alloc::vec![Descriptor::default(); usize::from(size)].into_boxed_slice(),
             avail_idx: 0,
             last_used_idx: 0,
+            interrupts_suppressed: false,
         };
         ring.program(transport, index);
         Ok(ring)
@@ -126,6 +132,36 @@ impl<T: VirtioTransport> RingOps<T> for SplitRing<T> {
 
     fn has_pending_used(&self) -> bool {
         self.read_used_idx() != self.last_used_idx
+    }
+
+    fn suppress_interrupts(&mut self) {
+        self.interrupts_suppressed = true;
+        if self.core.features.event_idx() {
+            // Place `used_event` behind `last_used_idx` so the next used
+            // completion does not satisfy `need_event(used_event, new, old)`.
+            self.write_used_event(self.last_used_idx.wrapping_sub(1));
+        } else {
+            self.write_avail_flags(AVAIL_FLAG_NO_INTERRUPT);
+        }
+    }
+
+    fn enable_interrupts_and_check_used(&mut self) -> bool {
+        self.interrupts_suppressed = false;
+        if self.core.features.event_idx() {
+            self.write_used_event(self.last_used_idx);
+        } else {
+            self.write_avail_flags(0);
+        }
+        // Store-load barrier (virtio 1.2 §2.7.7.2 / Linux
+        // `virtqueue_enable_cb_prepare` + `virtqueue_poll`): the updated
+        // suppression state must reach the device before the driver
+        // re-tests `used.idx` and parks.
+        fence(Ordering::SeqCst);
+        self.has_pending_used()
+    }
+
+    fn interrupts_suppressed(&self) -> bool {
+        self.interrupts_suppressed
     }
 
     fn pop_used(&mut self) -> Result<Option<(u16, u32)>, VirtqueueError> {
@@ -183,6 +219,7 @@ impl<T: VirtioTransport> RingOps<T> for SplitRing<T> {
         self.desc_shadow.fill(Descriptor::default());
         self.avail_idx = 0;
         self.last_used_idx = 0;
+        self.interrupts_suppressed = false;
         self.core.clear();
         self.program(transport, index);
     }
@@ -319,7 +356,7 @@ impl<T: VirtioTransport> SplitRing<T> {
     /// chain this driver submitted and the shadow table is its own.
     fn finish_completion(&mut self, head: u16) {
         self.last_used_idx = self.last_used_idx.wrapping_add(1);
-        if self.core.features.event_idx() {
+        if self.core.features.event_idx() && !self.interrupts_suppressed {
             self.write_used_event(self.last_used_idx);
             // Store-load barrier (Linux's virtqueue_enable_cb_prepare +
             // virtqueue_poll): used_event must reach the device before
@@ -365,6 +402,14 @@ impl<T: VirtioTransport> SplitRing<T> {
         // SAFETY: `dst` is valid, 2-byte-aligned, and driver-owned
         // until `avail_idx` is published.
         unsafe { dst.write_volatile(head) };
+    }
+
+    fn write_avail_flags(&self, flags: u16) {
+        let base = self.driver_area.as_ptr().cast::<u16>();
+        // SAFETY: `driver_area` is at least `4 + size * 2 + 2` bytes,
+        // so `u16` offset 0 (`avail.flags`) is valid, 2-byte-aligned,
+        // and written only by the driver.
+        unsafe { base.write_volatile(flags) };
     }
 
     fn write_avail_idx(&self, index: u16) {
@@ -487,6 +532,14 @@ impl<T: VirtioTransport> SplitRing<T> {
         // SAFETY: `ptr` points to a valid, 16-byte-aligned
         // `Descriptor` inside `id`'s resident indirect table.
         unsafe { ptr.read_volatile() }
+    }
+
+    /// The available flags the device can currently see.
+    pub(super) fn published_avail_flags(&self) -> u16 {
+        let base = self.driver_area.as_ptr().cast::<u16>();
+        // SAFETY: `driver_area` holds at least `4 + size * 2 + 2`
+        // bytes, so `u16` offset 0 (`avail.flags`) is valid and aligned.
+        unsafe { base.read_volatile() }
     }
 
     /// The available index the device can currently see.

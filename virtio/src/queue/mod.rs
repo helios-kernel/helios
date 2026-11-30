@@ -568,6 +568,19 @@ trait RingOps<T: VirtioTransport>: Sized {
     /// holds only briefly, without draining anything.
     fn has_pending_used(&self) -> bool;
 
+    /// Suppresses device completion interrupts while the owning processor
+    /// is actively running or idle-polling, and stops republishing
+    /// `used_event` on every popped completion.
+    fn suppress_interrupts(&mut self);
+
+    /// Re-enables device completion interrupts, issues a full store-load
+    /// fence, and reports whether a completion is already pending in the
+    /// used ring.
+    fn enable_interrupts_and_check_used(&mut self) -> bool;
+
+    /// Whether completion interrupts are currently suppressed on this ring.
+    fn interrupts_suppressed(&self) -> bool;
+
     fn should_notify(&self) -> bool;
 
     /// The VIRTIO_F_NOTIFICATION_DATA payload for the current ring
@@ -623,6 +636,27 @@ impl<T: VirtioTransport> Ring<T> {
         match self {
             Self::Split(ring) => ring.has_pending_used(),
             Self::Packed(ring) => ring.has_pending_used(),
+        }
+    }
+
+    fn suppress_interrupts(&mut self) {
+        match self {
+            Self::Split(ring) => ring.suppress_interrupts(),
+            Self::Packed(ring) => ring.suppress_interrupts(),
+        }
+    }
+
+    fn enable_interrupts_and_check_used(&mut self) -> bool {
+        match self {
+            Self::Split(ring) => ring.enable_interrupts_and_check_used(),
+            Self::Packed(ring) => ring.enable_interrupts_and_check_used(),
+        }
+    }
+
+    fn interrupts_suppressed(&self) -> bool {
+        match self {
+            Self::Split(ring) => ring.interrupts_suppressed(),
+            Self::Packed(ring) => ring.interrupts_suppressed(),
         }
     }
 
@@ -1025,6 +1059,24 @@ impl<T: VirtioTransport> VirtQueue<T> {
     /// without draining a ring that belongs to another CPU.
     pub fn has_pending_used(&self) -> bool {
         self.ring.has_pending_used()
+    }
+
+    /// Suppresses device completion interrupts while the owning processor
+    /// is running or idle-polling, so completions consumed via `pop_used`
+    /// do not republish `used_event` on every frame.
+    pub fn suppress_interrupts(&mut self) {
+        self.ring.suppress_interrupts();
+    }
+
+    /// Re-enables device completion interrupts, issues a `SeqCst` fence,
+    /// and re-tests whether a completion is already pending in the ring.
+    pub fn enable_interrupts_and_check_used(&mut self) -> bool {
+        self.ring.enable_interrupts_and_check_used()
+    }
+
+    /// Whether completion interrupts are currently suppressed on this queue.
+    pub fn interrupts_suppressed(&self) -> bool {
+        self.ring.interrupts_suppressed()
     }
 
     /// Reaps the next completed chain.

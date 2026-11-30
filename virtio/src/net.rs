@@ -22,7 +22,6 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use async_lock::Mutex as AsyncMutex;
 use bytes::Bytes;
 use core::alloc::Layout;
 use core::cell::UnsafeCell;
@@ -30,7 +29,7 @@ use core::future::Future;
 use core::mem::size_of;
 use core::num::NonZeroU16;
 use core::ops::Range;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use crossbeam_utils::CachePadded;
 
 use helios_hal::cpu::ProcessorId;
@@ -735,13 +734,38 @@ struct NetTxState<T: VirtioTransport> {
     /// whose chain is still in flight, so one slot per descriptor is
     /// the whole bookkeeping.
     tx_payloads: Box<[Option<Bytes>]>,
+    /// Set when a transmit batch stopped because the ring ran out of free
+    /// descriptors, and cleared once completions are reclaimed. Tells the
+    /// idle-poll path whether reclaiming TX completions must also wake a
+    /// waiter parked on the pair's event channel.
+    ring_full: bool,
 }
 
 impl<T: VirtioTransport> NetQueuePair<T> {
-    /// Counts one interrupt for this pair and releases its waiters.
+    /// Releases waiters for a completion on this queue pair.
+    ///
+    /// Foreground operations always observe the wake; the background
+    /// packet pump is woken only when no direct foreground waiter is
+    /// currently parked on this pair, so a reader parked on its own
+    /// processor's pair drains the ring first without the pump running an
+    /// extra round ahead of it.
+    fn notify_waiters(&self) {
+        self.interrupts.notify_all();
+        if self.direct_waiters.load(Ordering::SeqCst) == 0 {
+            self.background_interrupts.notify_all();
+        }
+    }
+
+    /// Counts one hardware interrupt for this pair and releases its waiters.
     fn raise_interrupt(&self) {
         self.interrupt_count.fetch_add(1, Ordering::Relaxed);
-        self.interrupts.notify_all();
+        self.notify_waiters();
+    }
+
+    /// Releases this pair's waiters after a polled ring check observed a
+    /// completion without taking a hardware interrupt.
+    fn notify_polled_completion(&self) {
+        self.notify_waiters();
     }
 
     /// Wakes this pair's waiters when its receive ring still holds
@@ -767,7 +791,7 @@ impl<T: VirtioTransport> NetQueuePair<T> {
             .try_lock()
             .is_some_and(|state| state.rx_queue.has_pending_used());
         if backlog {
-            self.interrupts.notify_all();
+            self.notify_waiters();
         }
     }
 
@@ -823,14 +847,21 @@ struct NetQueuePair<T: VirtioTransport> {
     /// Received frames dropped on this queue pair because they exceeded
     /// `max_receive_frame_len` without violating a device-promised limit.
     rx_length_errors: AtomicU64,
-    /// Progress on this pair alone.
+    /// Progress on this pair alone for foreground operations.
     ///
     /// A per-CPU queue layout wants a per-queue wake: a waiter whose
     /// socket lives on shard 3 has nothing to learn from pair 0's
     /// completion, and waking it costs the same as waking the task that
     /// did make progress.
     interrupts: Notify,
-    rx_state: AsyncMutex<NetRxState<T>>,
+    /// Progress on this pair for its background packet pump, signalled
+    /// whenever a completion arrives with no direct foreground waiter
+    /// currently parked on this pair.
+    background_interrupts: Notify,
+    /// Number of direct foreground waiters currently parked on this pair
+    /// that will drain the ring ahead of the background packet pump.
+    direct_waiters: AtomicUsize,
+    rx_state: SpinMutex<NetRxState<T>>,
     rx_returned: Arc<RxReturnedSlots>,
     rx_slots: Box<[Arc<RxRingSlot<T>>]>,
     /// Present only when a frame can span more than one receive slot.
@@ -843,10 +874,36 @@ struct NetQueuePair<T: VirtioTransport> {
 // `rx_slots`, and `rx_reassembly` share only `Send + Sync` buffers under
 // ring-ownership discipline.
 unsafe impl<T: VirtioTransport> Send for NetQueuePair<T> {}
-// SAFETY: as above; every mutable field is guarded by `AsyncMutex` or
-// `SpinMutex`, or uses atomics (`interrupt_count`, `interrupt_owner`,
-// `rx_pool_stalls`, `rx_length_errors`) and `Notify`.
+// SAFETY: as above; every mutable field is guarded by `SpinMutex`, or
+// uses atomics (`interrupt_count`, `interrupt_owner`, `rx_pool_stalls`,
+// `rx_length_errors`, `direct_waiters`) and `Notify`.
 unsafe impl<T: VirtioTransport> Sync for NetQueuePair<T> {}
+
+/// RAII registration for a direct foreground waiter parked on a queue pair.
+///
+/// If the waiter is dropped before the device event resolves (timeout,
+/// cancellation, or wake from another branch) and it was the last direct
+/// waiter on the pair while completions are pending, it wakes the pair's
+/// background channel so nothing sits undrained on the ring.
+struct DirectWaiterGuard<'a, T: VirtioTransport> {
+    pair: &'a NetQueuePair<T>,
+    resolved: bool,
+}
+
+impl<T: VirtioTransport> DirectWaiterGuard<'_, T> {
+    fn mark_resolved(&mut self) {
+        self.resolved = true;
+    }
+}
+
+impl<T: VirtioTransport> Drop for DirectWaiterGuard<'_, T> {
+    fn drop(&mut self) {
+        let previous = self.pair.direct_waiters.fetch_sub(1, Ordering::SeqCst);
+        if previous == 1 && !self.resolved && self.pair.has_pending_completions() {
+            self.pair.background_interrupts.notify_all();
+        }
+    }
+}
 
 struct DescriptorBitSet {
     words: [usize; DESCRIPTOR_BITSET_WORDS],
@@ -1436,7 +1493,9 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
                 rx_pool_stalls: AtomicU64::new(0),
                 rx_length_errors: AtomicU64::new(0),
                 interrupts: Notify::new(),
-                rx_state: AsyncMutex::new(NetRxState {
+                background_interrupts: Notify::new(),
+                direct_waiters: AtomicUsize::new(0),
+                rx_state: SpinMutex::new(NetRxState {
                     rx_queue,
                     rx_in_device,
                     rx_slot_for_token,
@@ -1452,6 +1511,7 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
                     tx_buffer_len,
                     tx_in_flight,
                     tx_payloads,
+                    ring_full: false,
                 }),
             }));
         }
@@ -2780,6 +2840,7 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
             tx_buffer_len,
             tx_in_flight,
             tx_payloads,
+            ring_full,
         } = &mut *state;
         let mut submitted = 0usize;
         // Placing a frame can fail after earlier frames of the batch are
@@ -2806,6 +2867,7 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
                 // chain cost a single ring slot instead of two.
                 let buffers = if payload.is_some() { 2 } else { 1 };
                 if !tx_queue.has_room_for(buffers) {
+                    *ring_full = true;
                     break;
                 }
                 let token = tx_queue.next_free_descriptor();
@@ -2931,6 +2993,231 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
         }
     }
 
+    /// Samples the event counters a queue pair's background packet pump
+    /// races against: the pair's background channel and the device-wide
+    /// channel.
+    pub fn background_interrupt_mark(&self, pair_idx: usize) -> InterfaceEventMark {
+        let pair_idx = self.normalize_pair_idx(pair_idx);
+        InterfaceEventMark {
+            queue: self.queue_pairs[pair_idx]
+                .background_interrupts
+                .generation(),
+            device: Some(self.interrupts.generation()),
+        }
+    }
+
+    /// Waits for progress on one queue pair's background channel past
+    /// `mark`, and while `mark.device` is armed also on the device-wide
+    /// channel.
+    ///
+    /// Background waiters are woken only when no direct foreground waiter
+    /// is parked on this pair, so a parked reader on the pair's own
+    /// processor drains the ring ahead of the background packet pump.
+    pub fn wait_for_background_interrupt_since(
+        &self,
+        pair_idx: usize,
+        mark: InterfaceEventMark,
+    ) -> impl Future<Output = ()> + Send + '_ {
+        let pair_idx = self.normalize_pair_idx(pair_idx);
+        let pair = self.queue_pairs[pair_idx]
+            .background_interrupts
+            .notified_since(mark.queue);
+        let device = mark.device.map(|mark| self.interrupts.notified_since(mark));
+        async move {
+            let mut pair = core::pin::pin!(pair);
+            let mut device = core::pin::pin!(device);
+            core::future::poll_fn(|cx| {
+                use core::task::Poll;
+                if pair.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(());
+                }
+                if let Some(device) = device.as_mut().as_pin_mut()
+                    && device.poll(cx).is_ready()
+                {
+                    return Poll::Ready(());
+                }
+                Poll::Pending
+            })
+            .await;
+        }
+    }
+
+    /// Waits for progress on one queue pair as a direct foreground drainer
+    /// (suppressing the pair's background channel while parked).
+    ///
+    /// Registers on `direct_waiters` immediately, before returning the
+    /// future, and unregisters on drop; if the last direct waiter is
+    /// dropped before the device event resolves while completions remain
+    /// pending, the background channel is woken so nothing is stranded.
+    pub fn wait_for_direct_interrupt_since(
+        &self,
+        pair_idx: usize,
+        mark: InterfaceEventMark,
+    ) -> impl Future<Output = ()> + Send + '_ {
+        let pair_idx = self.normalize_pair_idx(pair_idx);
+        let pair_ref = &self.queue_pairs[pair_idx];
+        pair_ref.direct_waiters.fetch_add(1, Ordering::SeqCst);
+        let guard = DirectWaiterGuard {
+            pair: pair_ref,
+            resolved: false,
+        };
+        let pair = pair_ref.interrupts.notified_since(mark.queue);
+        let device = mark.device.map(|mark| self.interrupts.notified_since(mark));
+        async move {
+            let mut guard = guard;
+            let mut pair = core::pin::pin!(pair);
+            let mut device = core::pin::pin!(device);
+            core::future::poll_fn(|cx| {
+                use core::task::Poll;
+                if pair.as_mut().poll(cx).is_ready() {
+                    guard.mark_resolved();
+                    return Poll::Ready(());
+                }
+                if let Some(device) = device.as_mut().as_pin_mut()
+                    && device.poll(cx).is_ready()
+                {
+                    guard.mark_resolved();
+                    return Poll::Ready(());
+                }
+                Poll::Pending
+            })
+            .await;
+            drop(guard);
+        }
+    }
+
+    /// Wakes `pair_idx`'s background channel if no direct foreground waiter
+    /// is parked and either ring still has pending completions.
+    ///
+    /// Called when a direct waiter that took foreground priority exits
+    /// without draining the ring (for example because data was already
+    /// queued in its shard or because its future was cancelled).
+    pub fn wake_background_if_pending(&self, pair_idx: usize) {
+        let pair_idx = self.normalize_pair_idx(pair_idx);
+        let pair = &self.queue_pairs[pair_idx];
+        if pair.direct_waiters.load(Ordering::SeqCst) == 0 && pair.has_pending_completions() {
+            pair.background_interrupts.notify_all();
+        }
+    }
+
+    /// Polls `pair_idx`'s rings while its owning processor is idle-polling,
+    /// keeping interrupts suppressed and raising the pair's event directly
+    /// without taking an interrupt.
+    ///
+    /// Returns `true` if a waiter was woken and the idle-poll loop should
+    /// return to running tasks immediately. Non-full TX completions are
+    /// reclaimed in place so they release DMA buffers (which wakes any
+    /// space waiter on its own) without spuriously waking a parked reader.
+    pub fn poll_pair_completions(&self, pair_idx: usize) -> bool {
+        let pair_idx = self.normalize_pair_idx(pair_idx);
+        let pair = &self.queue_pairs[pair_idx];
+        if let Some(mut rx) = pair.rx_state.try_lock() {
+            if !rx.rx_queue.interrupts_suppressed() {
+                rx.rx_queue.suppress_interrupts();
+            }
+            if rx.rx_queue.has_pending_used() {
+                drop(rx);
+                pair.notify_polled_completion();
+                return true;
+            }
+        }
+        if let Some(mut tx) = pair.tx_state.try_lock() {
+            if !tx.tx_queue.interrupts_suppressed() {
+                tx.tx_queue.suppress_interrupts();
+            }
+            if tx.tx_queue.has_pending_used() {
+                let was_full = tx.ring_full;
+                let reclaimed = Self::drain_tx_completions(&mut tx, usize::from(NET_QUEUE_SIZE));
+                drop(tx);
+                if reclaimed.is_err() || (reclaimed.unwrap_or(0) != 0 && was_full) {
+                    pair.notify_polled_completion();
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Re-enables device interrupts on `pair_idx` under
+    /// `LocalInterruptsMasked` right before its owning processor halts,
+    /// fences, and re-tests both rings' used indices.
+    ///
+    /// Returns `true` if the processor must abort halting (either because a
+    /// completion arrived across the transition — in which case waiters are
+    /// notified and interrupts are re-suppressed — or because another
+    /// processor currently holds a ring lock so the ring cannot be proven
+    /// empty). Returns `false` only when both rings have interrupts armed
+    /// and no pending completion was missed.
+    pub fn prepare_pair_park(&self, pair_idx: usize) -> bool {
+        let pair_idx = self.normalize_pair_idx(pair_idx);
+        let pair = &self.queue_pairs[pair_idx];
+        let Some(mut rx) = pair.rx_state.try_lock() else {
+            return true;
+        };
+        if rx.rx_queue.enable_interrupts_and_check_used() {
+            rx.rx_queue.suppress_interrupts();
+            drop(rx);
+            pair.notify_polled_completion();
+            return true;
+        }
+        drop(rx);
+
+        let Some(mut tx) = pair.tx_state.try_lock() else {
+            if let Some(mut rx) = pair.rx_state.try_lock() {
+                rx.rx_queue.suppress_interrupts();
+            }
+            return true;
+        };
+        if tx.tx_queue.enable_interrupts_and_check_used() {
+            tx.tx_queue.suppress_interrupts();
+            drop(tx);
+            if let Some(mut rx) = pair.rx_state.try_lock() {
+                rx.rx_queue.suppress_interrupts();
+            }
+            pair.notify_polled_completion();
+            return true;
+        }
+        false
+    }
+
+    /// Suppresses device completion interrupts on `pair_idx` as its owning
+    /// processor leaves a halt and re-enters active / idle-polling
+    /// execution.
+    pub fn suppress_pair_interrupts(&self, pair_idx: usize) {
+        let pair_idx = self.normalize_pair_idx(pair_idx);
+        let pair = &self.queue_pairs[pair_idx];
+        if let Some(mut rx) = pair.rx_state.try_lock() {
+            rx.rx_queue.suppress_interrupts();
+        }
+        if let Some(mut tx) = pair.tx_state.try_lock() {
+            tx.tx_queue.suppress_interrupts();
+        }
+    }
+
+    /// Re-enables device completion interrupts on `pair_idx` and wakes
+    /// waiters if any completion arrived while interrupts were suppressed.
+    ///
+    /// Called during processor offline hand-off so a pair moved to another
+    /// processor or stopped from being live never stays suppressed with no
+    /// processor polling it.
+    pub fn enable_pair_interrupts(&self, pair_idx: usize) {
+        let pair_idx = self.normalize_pair_idx(pair_idx);
+        let pair = &self.queue_pairs[pair_idx];
+        let rx_pending = pair
+            .rx_state
+            .lock()
+            .rx_queue
+            .enable_interrupts_and_check_used();
+        let tx_pending = pair
+            .tx_state
+            .lock()
+            .tx_queue
+            .enable_interrupts_and_check_used();
+        if rx_pending || tx_pending {
+            pair.notify_polled_completion();
+        }
+    }
+
     fn drain_returned_rx_buffers(
         &self,
         pair_idx: usize,
@@ -3025,6 +3312,9 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
             // scatter payload it pointed at is free to go.
             state.tx_payloads[token_index] = None;
             completed += 1;
+        }
+        if completed != 0 {
+            state.ring_full = false;
         }
         Ok(completed)
     }
@@ -5785,5 +6075,179 @@ mod tests {
     fn more_live_pairs_than_were_brought_up_is_a_caller_bug() {
         let device = steered_device();
         let _ = device.program_active_pairs(3, &mut || false);
+    }
+
+    #[test]
+    fn napi_poll_and_prepare_park_suppress_and_rearm_pair_interrupts() {
+        let harness = NetHarness::new(VirtioFeatures::RING_EVENT_IDX.bits());
+        let device = &harness.device;
+
+        device.suppress_pair_interrupts(0);
+        assert!(
+            device.queue_pairs[0]
+                .rx_state
+                .lock()
+                .rx_queue
+                .interrupts_suppressed()
+        );
+        assert!(
+            device.queue_pairs[0]
+                .tx_state
+                .lock()
+                .tx_queue
+                .interrupts_suppressed()
+        );
+
+        // Polling an empty pair keeps interrupts suppressed and does not wake.
+        assert!(!device.poll_pair_completions(0));
+        assert_eq!(device.queue_interrupts(0), 0);
+
+        // Completing an RX frame is observed by `poll_pair_completions`
+        // without taking a hardware interrupt, and wakes foreground waiters.
+        let mark = device.interrupt_mark(0);
+        harness.complete_chain(0, RxDeviceHeader::default(), &[&[0xaa; 64]]);
+        assert!(device.poll_pair_completions(0));
+        assert_eq!(
+            device.queue_interrupts(0),
+            0,
+            "polled completion must not count as a hardware interrupt"
+        );
+        let mut fg = core::pin::pin!(device.wait_for_interrupt_since(0, mark));
+        let waker = core::task::Waker::noop();
+        let mut cx = core::task::Context::from_waker(waker);
+        assert!(fg.as_mut().poll(&mut cx).is_ready());
+
+        // Drain the frame, then prepare_pair_park must re-enable interrupts
+        // and return false (safe to halt).
+        let drained = harness.receive().expect("RX drain should succeed");
+        assert!(drained.is_some());
+        assert!(!device.prepare_pair_park(0));
+        assert!(
+            !device.queue_pairs[0]
+                .rx_state
+                .lock()
+                .rx_queue
+                .interrupts_suppressed()
+        );
+        assert!(
+            !device.queue_pairs[0]
+                .tx_state
+                .lock()
+                .tx_queue
+                .interrupts_suppressed()
+        );
+
+        // If a completion lands while suppressed, prepare_pair_park must
+        // abort parking (return true), keep interrupts suppressed, and wake.
+        device.suppress_pair_interrupts(0);
+        let mark = device.interrupt_mark(0);
+        harness.complete_chain(1, RxDeviceHeader::default(), &[&[0xbb; 64]]);
+        assert!(device.prepare_pair_park(0));
+        assert!(
+            device.queue_pairs[0]
+                .rx_state
+                .lock()
+                .rx_queue
+                .interrupts_suppressed()
+        );
+        let mut fg2 = core::pin::pin!(device.wait_for_interrupt_since(0, mark));
+        assert!(fg2.as_mut().poll(&mut cx).is_ready());
+
+        // Hotplug hand-off (`enable_pair_interrupts`) re-enables interrupts
+        // unconditionally and wakes waiters when a completion is pending.
+        let bg_mark = device.background_interrupt_mark(0);
+        device.enable_pair_interrupts(0);
+        assert!(
+            !device.queue_pairs[0]
+                .rx_state
+                .lock()
+                .rx_queue
+                .interrupts_suppressed()
+        );
+        let mut bg = core::pin::pin!(device.wait_for_background_interrupt_since(0, bg_mark));
+        assert!(bg.as_mut().poll(&mut cx).is_ready());
+    }
+
+    #[test]
+    fn direct_waiter_wakes_ahead_of_background_waiter_and_hands_off_on_cancel() {
+        let harness = NetHarness::new(VirtioFeatures::RING_EVENT_IDX.bits());
+        let device = &harness.device;
+        let waker = core::task::Waker::noop();
+        let mut cx = core::task::Context::from_waker(waker);
+
+        let fg_mark = device.interrupt_mark(0);
+        let bg_mark = device.background_interrupt_mark(0);
+        {
+            let mut bg = core::pin::pin!(device.wait_for_background_interrupt_since(0, bg_mark));
+            let mut direct = core::pin::pin!(device.wait_for_direct_interrupt_since(0, fg_mark));
+            assert!(bg.as_mut().poll(&mut cx).is_pending());
+            assert!(direct.as_mut().poll(&mut cx).is_pending());
+
+            // A completion while a direct waiter is parked wakes only the
+            // direct waiter, leaving the background waiter asleep.
+            assert_eq!(
+                device.queue_pairs[0]
+                    .direct_waiters
+                    .load(super::Ordering::SeqCst),
+                1,
+                "direct waiter must be registered while parked"
+            );
+            device.handle_interrupt_on(0);
+            assert_eq!(
+                device.queue_pairs[0].background_interrupts.generation(),
+                bg_mark.queue,
+                "background generation must not advance while direct waiter is parked"
+            );
+            assert_eq!(
+                device.interrupts.generation(),
+                bg_mark.device.expect("device mark"),
+                "device-wide generation must not advance on handle_interrupt_on"
+            );
+            assert!(
+                direct.as_mut().poll(&mut cx).is_ready(),
+                "direct waiter must wake on the pair's completion"
+            );
+            assert_eq!(
+                device.queue_pairs[0].background_interrupts.generation(),
+                bg_mark.queue,
+                "resolving direct waiter must not advance background generation"
+            );
+            assert!(
+                bg.as_mut().poll(&mut cx).is_pending(),
+                "background waiter must stay asleep while a direct waiter claimed the completion"
+            );
+        }
+
+        // Once no direct waiter is parked, a completion wakes the background
+        // waiter normally.
+        let bg_mark2 = device.background_interrupt_mark(0);
+        let mut bg2 = core::pin::pin!(device.wait_for_background_interrupt_since(0, bg_mark2));
+        assert!(bg2.as_mut().poll(&mut cx).is_pending());
+        device.handle_interrupt_on(0);
+        assert!(bg2.as_mut().poll(&mut cx).is_ready());
+
+        // Cancellation handoff: if a direct waiter is dropped before
+        // resolving while a completion is pending on the ring, the
+        // background waiter is woken immediately so nothing stalls.
+        let fg_mark3 = device.interrupt_mark(0);
+        let bg_mark3 = device.background_interrupt_mark(0);
+        let mut bg3 = core::pin::pin!(device.wait_for_background_interrupt_since(0, bg_mark3));
+        assert!(bg3.as_mut().poll(&mut cx).is_pending());
+        {
+            let mut cancelled =
+                core::pin::pin!(device.wait_for_direct_interrupt_since(0, fg_mark3));
+            assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+            harness.complete_chain(0, RxDeviceHeader::default(), &[&[0xcc; 64]]);
+            assert!(device.poll_pair_completions(0));
+            assert!(
+                bg3.as_mut().poll(&mut cx).is_pending(),
+                "background stays asleep while direct waiter is still live"
+            );
+            // Drop `cancelled` without polling it to Ready.
+        }
+        assert!(
+            bg3.as_mut().poll(&mut cx).is_ready(),
+            "dropping an unresolved direct waiter with pending completions must wake background"
+        );
     }
 }

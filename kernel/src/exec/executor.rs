@@ -22,7 +22,8 @@ use triomphe::Arc as NoWeakArc;
 
 use crate::exec::freeze::FreezeBarrier;
 use crate::exec::idle::{
-    IDLE_POLL_GROW_START, IDLE_POLL_MAX, IdleOutcome, IdleState, ProcessorIdle,
+    IDLE_POLL_GROW_START, IDLE_POLL_MAX, IdleOutcome, IdlePoller, IdleState, NoIdlePoller,
+    ProcessorIdle,
 };
 use crate::exec::lifecycle::{OnlineSet, ProcessorControl, ProcessorLifecycles};
 use crate::exec::ready::{
@@ -1507,6 +1508,26 @@ impl Executor {
         timer: &Timer<CpuImpl>,
         root_ready: impl Fn() -> bool,
     ) -> IdleOutcome {
+        self.park_until_work_with_poller(timer, root_ready, &NoIdlePoller)
+    }
+
+    /// [`Self::park_until_work`] with a local hardware completion poller
+    /// (`poller`).
+    ///
+    /// While spinning in [`IdleState::Polling`], `poller.poll()` checks the
+    /// owning processor's local device rings with interrupts suppressed and
+    /// raises any waiter directly. Leaving the poll window, under
+    /// [`LocalInterruptsMasked`], `poller.prepare_park()` re-enables device
+    /// interrupts, fences, and re-tests before `park_current` so no
+    /// completion is missed across the poll-to-halt transition. After
+    /// `park_current` returns, `poller.leave_park()` re-suppresses device
+    /// interrupts for the active phase.
+    pub fn park_until_work_with_poller<CpuImpl: Cpu + Clone, Poller: IdlePoller>(
+        &self,
+        timer: &Timer<CpuImpl>,
+        root_ready: impl Fn() -> bool,
+        poller: &Poller,
+    ) -> IdleOutcome {
         assert_eq!(
             current_processor(),
             self.owner_processor,
@@ -1523,7 +1544,8 @@ impl Executor {
         if limit != 0 {
             loop {
                 let now = cpu.now();
-                if self.has_ready_work()
+                if poller.poll()
+                    || self.has_ready_work()
                     || root_ready()
                     || timer.is_due(now)
                     || self.freeze_requested_of_this_processor()
@@ -1539,15 +1561,22 @@ impl Executor {
                 }
                 core::hint::spin_loop();
             }
+        } else if poller.poll() {
+            let now = cpu.now();
+            idle.store(IdleState::Running);
+            idle_guard.finish(now.ticks());
+            return IdleOutcome::Polled {
+                polled_ticks: now.ticks() - started.ticks(),
+            };
         }
         // Mask local interrupts before incrementing `parked_count`, publishing
-        // `Parked`, running the final re-test, arming the timer deadline, and
-        // handing the guard to `park_current`. No local interrupt handler can
-        // run in that window; any interrupt raised after the mask stays pending
-        // in the interrupt controller and ends the halt, and any remote publish
-        // after the re-test sees `parked_count > 0` and claims `Parked ->
-        // Waking` to send a wake IPI under the `SeqCst` handshake in `idle`'s
-        // module doc.
+        // `Parked`, running the final re-test, re-arming local device
+        // interrupts, arming the timer deadline, and handing the guard to
+        // `park_current`. No local interrupt handler can run in that window;
+        // any interrupt raised after the mask stays pending in the interrupt
+        // controller and ends the halt, and any remote publish after the
+        // re-test sees `parked_count > 0` and claims `Parked -> Waking` to
+        // send a wake IPI under the `SeqCst` handshake in `idle`'s module doc.
         let masked = LocalInterruptsMasked::new();
         let park_guard = self.group.enter_park(self.owner_processor);
         let now = cpu.now();
@@ -1555,6 +1584,7 @@ impl Executor {
             || root_ready()
             || timer.is_due(now)
             || self.freeze_requested_of_this_processor()
+            || poller.prepare_park()
         {
             drop(park_guard);
             drop(masked);
@@ -1572,6 +1602,7 @@ impl Executor {
         cpu.park_current(masked);
         drop(park_guard);
         let woke_at = cpu.now();
+        poller.leave_park();
         idle_guard.finish(woke_at.ticks());
         let parked_ticks = woke_at.ticks() - parked_at.ticks();
         idle.adapt_poll_limit(
@@ -4778,5 +4809,87 @@ mod tests {
         assert_eq!(extra.len(), 2);
         assert!(extra.contains(&ProcessorId::new(1)));
         assert!(extra.contains(&ProcessorId::new(2)));
+    }
+
+    #[test]
+    fn park_until_work_with_poller_wakes_in_poll_and_rearms_under_irq_mask_before_park() {
+        struct RecordingPoller {
+            poll_ready: AtomicBool,
+            prepare_abort: AtomicBool,
+            poll_calls: AtomicUsize,
+            prepare_saw_masked: AtomicBool,
+            prepare_calls: AtomicUsize,
+            leave_saw_unmasked: AtomicBool,
+            leave_calls: AtomicUsize,
+        }
+
+        impl crate::IdlePoller for RecordingPoller {
+            fn poll(&self) -> bool {
+                self.poll_calls.fetch_add(1, Ordering::Relaxed);
+                self.poll_ready.load(Ordering::Relaxed)
+            }
+
+            fn prepare_park(&self) -> bool {
+                self.prepare_calls.fetch_add(1, Ordering::Relaxed);
+                self.prepare_saw_masked.store(
+                    crate::test_support::local_interrupts_masked(),
+                    Ordering::Relaxed,
+                );
+                self.prepare_abort.load(Ordering::Relaxed)
+            }
+
+            fn leave_park(&self) {
+                self.leave_calls.fetch_add(1, Ordering::Relaxed);
+                self.leave_saw_unmasked.store(
+                    !crate::test_support::local_interrupts_masked(),
+                    Ordering::Relaxed,
+                );
+            }
+        }
+
+        let executor = executor_on(single_node_pool(1), ProcessorId::new(0));
+        let cpu = SteppingClockCpu::new(1_000);
+        let timer = executor.timer(cpu.clone());
+        let max = cpu.timebase().duration_to_ticks(IDLE_POLL_MAX);
+        cpu.set_park_advance(max / 20);
+
+        let poller = RecordingPoller {
+            poll_ready: AtomicBool::new(false),
+            prepare_abort: AtomicBool::new(false),
+            poll_calls: AtomicUsize::new(0),
+            prepare_saw_masked: AtomicBool::new(false),
+            prepare_calls: AtomicUsize::new(0),
+            leave_saw_unmasked: AtomicBool::new(false),
+            leave_calls: AtomicUsize::new(0),
+        };
+
+        // 1. Clean park: prepare_park runs under LocalInterruptsMasked,
+        //    park_current runs, and leave_park runs after unmasking.
+        let outcome = executor.park_until_work_with_poller(&timer, || false, &poller);
+        assert!(matches!(outcome, IdleOutcome::Parked { .. }));
+        assert_eq!(poller.prepare_calls.load(Ordering::Relaxed), 1);
+        assert!(poller.prepare_saw_masked.load(Ordering::Relaxed));
+        assert_eq!(poller.leave_calls.load(Ordering::Relaxed), 1);
+        assert!(poller.leave_saw_unmasked.load(Ordering::Relaxed));
+
+        // 2. Poll window is now active; poll() returning true wakes without
+        //    calling prepare_park or park_current.
+        cpu.forbid_park();
+        poller.poll_ready.store(true, Ordering::Relaxed);
+        let outcome = executor.park_until_work_with_poller(&timer, || false, &poller);
+        assert!(matches!(outcome, IdleOutcome::Polled { .. }));
+        assert_eq!(poller.prepare_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(poller.leave_calls.load(Ordering::Relaxed), 1);
+
+        // 3. If poll() stays false until the window expires, prepare_park()
+        //    returning true under LocalInterruptsMasked aborts park_current.
+        poller.poll_ready.store(false, Ordering::Relaxed);
+        poller.prepare_abort.store(true, Ordering::Relaxed);
+        let outcome = executor.park_until_work_with_poller(&timer, || false, &poller);
+        assert!(matches!(outcome, IdleOutcome::Polled { .. }));
+        assert_eq!(poller.prepare_calls.load(Ordering::Relaxed), 2);
+        assert!(poller.prepare_saw_masked.load(Ordering::Relaxed));
+        assert_eq!(poller.leave_calls.load(Ordering::Relaxed), 1);
+        assert!(!crate::test_support::local_interrupts_masked());
     }
 }

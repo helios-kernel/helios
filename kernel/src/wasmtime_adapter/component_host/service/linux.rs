@@ -4372,6 +4372,7 @@ where
                 remote.port,
                 local_port,
                 hop_limit,
+                helios_hal::cpu::current_processor(),
                 timeout_nanos,
             )
             .await

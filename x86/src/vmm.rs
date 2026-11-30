@@ -6,8 +6,9 @@
 //! reaches physical memory through Limine's higher-half direct map
 //! (HHDM), takes table frames from the kernel heap and user frames from
 //! the user-memory pool, and invalidates translations with `INVLPG` and
-//! the dedicated local-APIC shootdown IPI, which waits for every online
-//! processor to acknowledge before old frames return to the pool. It also
+//! the dedicated local-APIC shootdown IPI, which waits for every active
+//! online processor to acknowledge (while parked idle processors flush
+//! lazily on wake) before old frames return to the pool. It also
 //! installs the one address space the image has and the runtime hooks
 //! that reach it.
 

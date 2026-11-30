@@ -1248,3 +1248,129 @@ fn a_queue_the_device_now_offers_shallower_is_refused() {
         "nothing was programmed at a size the ring does not have"
     );
 }
+
+#[test]
+fn split_suppress_interrupts_skips_used_event_until_rearmed_with_event_idx() {
+    let transport = transport();
+    let mut queue = VirtQueue::new(
+        &transport,
+        0,
+        8,
+        1,
+        features(VirtioFeatures::RING_EVENT_IDX),
+    )
+    .expect("queue should initialize");
+
+    queue.suppress_interrupts();
+    assert!(queue.interrupts_suppressed());
+    assert_eq!(
+        split(&queue).published_used_event(),
+        u16::MAX,
+        "suppressing places used_event behind last_used_idx (0 - 1)"
+    );
+
+    let first = [1_u8; 8];
+    let second = [2_u8; 8];
+    let t0 = queue
+        .submit(&transport, &[&first], &mut [])
+        .expect("first submission should succeed");
+    let t1 = queue
+        .submit(&transport, &[&second], &mut [])
+        .expect("second submission should succeed");
+
+    split(&queue).device_complete(t0, 0);
+    assert_eq!(queue.pop_used().expect("ring intact"), Some(t0));
+    assert_eq!(
+        split(&queue).published_used_event(),
+        u16::MAX,
+        "popping while suppressed must not republish used_event"
+    );
+
+    // Re-arming when no completion is pending publishes last_used_idx (1)
+    // and returns false.
+    assert!(!queue.enable_interrupts_and_check_used());
+    assert!(!queue.interrupts_suppressed());
+    assert_eq!(split(&queue).published_used_event(), 1);
+
+    // Suppress again, complete t1, then re-arm: enable_interrupts_and_check_used
+    // must observe the pending completion and return true.
+    queue.suppress_interrupts();
+    split(&queue).device_complete(t1, 0);
+    assert!(
+        queue.enable_interrupts_and_check_used(),
+        "a completion that arrived before re-arming must be detected"
+    );
+    assert_eq!(split(&queue).published_used_event(), 1);
+    assert_eq!(queue.pop_used().expect("ring intact"), Some(t1));
+    assert_eq!(split(&queue).published_used_event(), 2);
+}
+
+#[test]
+fn split_suppress_interrupts_toggles_avail_flags_without_event_idx() {
+    let transport = transport();
+    let mut queue = VirtQueue::new(&transport, 0, 8, 1, features(VirtioFeatures::empty()))
+        .expect("queue should initialize");
+
+    assert_eq!(split(&queue).published_avail_flags(), 0);
+    queue.suppress_interrupts();
+    assert_eq!(
+        split(&queue).published_avail_flags(),
+        1,
+        "VRING_AVAIL_F_NO_INTERRUPT must be set when EVENT_IDX is not negotiated"
+    );
+    assert!(!queue.enable_interrupts_and_check_used());
+    assert_eq!(split(&queue).published_avail_flags(), 0);
+}
+
+#[test]
+fn packed_suppress_interrupts_disables_and_rearms_driver_event() {
+    let transport = transport();
+    let mut queue = VirtQueue::new(
+        &transport,
+        0,
+        8,
+        1,
+        features(VirtioFeatures::RING_PACKED | VirtioFeatures::RING_EVENT_IDX),
+    )
+    .expect("packed queue should initialize");
+
+    queue.suppress_interrupts();
+    assert!(queue.interrupts_suppressed());
+    assert_eq!(
+        packed(&queue).driver_event().1,
+        1,
+        "EVENT_FLAG_DISABLE must be written on packed suppression"
+    );
+
+    let first = [1_u8; 8];
+    let second = [2_u8; 8];
+    let (pos0, wrap0) = packed(&queue).avail_position();
+    let t0 = queue
+        .submit(&transport, &[&first], &mut [])
+        .expect("first packed submission should succeed");
+    let (pos1, wrap1) = packed(&queue).avail_position();
+    let t1 = queue
+        .submit(&transport, &[&second], &mut [])
+        .expect("second packed submission should succeed");
+
+    packed(&queue).device_complete(pos0, wrap0, t0, 0);
+    assert_eq!(queue.pop_used().expect("ring intact"), Some(t0));
+    assert_eq!(
+        packed(&queue).driver_event().1,
+        1,
+        "popping while suppressed must keep packed interrupts disabled"
+    );
+
+    assert!(!queue.enable_interrupts_and_check_used());
+    assert!(!queue.interrupts_suppressed());
+    assert_eq!(
+        packed(&queue).driver_event(),
+        (1 | (1 << 15), 2),
+        "re-arming packed ring with EVENT_IDX must restore EVENT_FLAG_DESC at next_used"
+    );
+
+    queue.suppress_interrupts();
+    packed(&queue).device_complete(pos1, wrap1, t1, 0);
+    assert!(queue.enable_interrupts_and_check_used());
+    assert_eq!(queue.pop_used().expect("ring intact"), Some(t1));
+}

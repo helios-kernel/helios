@@ -772,6 +772,10 @@ where
             Departure::Idle => return,
             Departure::Adopted { pair, by } => {
                 self.inner.device.steer_queue_pair(pair, by);
+                // Re-enable interrupts on the moved pair after steering so
+                // completions never stall while `departing` stops polling
+                // and `by` picks up ownership.
+                self.inner.device.enable_interrupts_on(pair);
                 pairs.publish_owner(pair, by);
                 pairs.publish_drain(by, Some(pair));
             }
@@ -780,12 +784,16 @@ where
                 self.set_live_pairs(active);
                 if let Some(by) = by {
                     self.inner.device.steer_queue_pair(pair, by);
+                    self.inner.device.enable_interrupts_on(pair);
                     pairs.publish_owner(pair, by);
                     pairs.publish_drain(by, Some(pair));
                 }
                 let stopped = active;
                 let fold_owner = pairs.owner(pairs.layout().pair_of_shard(stopped));
                 self.inner.device.steer_queue_pair(stopped, fold_owner);
+                // Nobody idle-polls a stopped pair anymore, so any late
+                // completion on it must arrive by interrupt on `fold_owner`.
+                self.inner.device.enable_interrupts_on(stopped);
                 pairs.publish_owner(stopped, fold_owner);
             }
         }
@@ -863,6 +871,27 @@ where
 
     fn take_up_queue_pair(&self, arriving: helios_hal::cpu::ProcessorId) {
         self.take_up_pair(arriving);
+    }
+
+    fn poll_local_queue_pair(&self, processor: helios_hal::cpu::ProcessorId) -> bool {
+        let Some(pair) = self.inner.pairs.drained_by(processor) else {
+            return false;
+        };
+        self.inner.device.poll_completions_on(pair)
+    }
+
+    fn prepare_park_queue_pair(&self, processor: helios_hal::cpu::ProcessorId) -> bool {
+        let Some(pair) = self.inner.pairs.drained_by(processor) else {
+            return false;
+        };
+        self.inner.device.prepare_park_on(pair)
+    }
+
+    fn leave_park_queue_pair(&self, processor: helios_hal::cpu::ProcessorId) {
+        let Some(pair) = self.inner.pairs.drained_by(processor) else {
+            return;
+        };
+        self.inner.device.leave_park_on(pair);
     }
 }
 

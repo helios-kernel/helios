@@ -9,6 +9,7 @@ use core::ptr;
 use crate::InstanceId;
 use crate::memory::{GuestResidency, SwapFaultError};
 use bytes::Bytes;
+use helios_hal::cpu::ProcessorId;
 use helios_hal::fs::{FsError, NodeKind, WritePosition, WriteProgress};
 use helios_hal::io::IoError;
 use helios_hal::pmm::PhysFrame;
@@ -935,6 +936,27 @@ pub trait NetworkPacketPump {
     /// Gives `arriving` a pair when the device has one that is not
     /// live, after `arriving` restarted or refused to go offline.
     fn take_up_queue_pair(&self, arriving: helios_hal::cpu::ProcessorId);
+
+    /// Polls the queue pair `processor` owns while `processor` is
+    /// idle-polling, waking its waiters without an interrupt.
+    fn poll_local_queue_pair(&self, processor: helios_hal::cpu::ProcessorId) -> bool {
+        let _ = processor;
+        false
+    }
+
+    /// Re-enables interrupts on `processor`'s queue pair under
+    /// `LocalInterruptsMasked` right before halting, fences, and re-tests
+    /// for pending completions. Returns `true` to abort halting.
+    fn prepare_park_queue_pair(&self, processor: helios_hal::cpu::ProcessorId) -> bool {
+        let _ = processor;
+        false
+    }
+
+    /// Suppresses interrupts on `processor`'s queue pair after leaving a
+    /// halt for the upcoming active and idle-polling phase.
+    fn leave_park_queue_pair(&self, processor: helios_hal::cpu::ProcessorId) {
+        let _ = processor;
+    }
 }
 
 /// A network handle's stable numeric name.
@@ -1067,12 +1089,19 @@ pub trait ComponentNetworkService: Clone + Send + Sync + 'static {
     /// The hop limit is applied before the SYN leaves the stack, so a guest
     /// that sets it on an unconnected socket sees it on every packet of the
     /// connection rather than from the first data segment onwards.
+    ///
+    /// `processor` is the processor the connection belongs to: the one
+    /// its owner runs on, read by the caller before it hands the connect
+    /// to a task that may be polled anywhere. The connection is opened
+    /// on that processor's shard, so its segments are received where its
+    /// reader runs.
     fn tcp_connect_address(
         &self,
         remote_address: NetworkIpAddress,
         port: u16,
         local_port: u16,
         hop_limit: u8,
+        processor: ProcessorId,
         timeout_nanos: u64,
     ) -> impl Future<Output = Result<Self::TcpStream, TcpError>> + Send + '_;
 

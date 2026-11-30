@@ -305,6 +305,7 @@ pub(super) struct P3Connect {
     family: WasiTcpSocketFamily,
     local_port: u16,
     hop_limit: u8,
+    processor: helios_hal::cpu::ProcessorId,
 }
 
 impl P3Connect {
@@ -324,6 +325,7 @@ impl P3Connect {
             family,
             local_port,
             hop_limit,
+            processor,
         } = self;
         let outcome = match service
             .tcp_connect_address(
@@ -331,6 +333,7 @@ impl P3Connect {
                 remote_address.port,
                 local_port,
                 hop_limit,
+                processor,
                 u64::MAX,
             )
             .await
@@ -1149,6 +1152,7 @@ impl TcpSocket {
             family: self.family,
             local_port: self.local_address.map_or(0, |address| address.port),
             hop_limit: self.hop_limit,
+            processor: helios_hal::cpu::current_processor(),
         })
     }
 

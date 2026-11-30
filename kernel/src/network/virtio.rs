@@ -226,6 +226,47 @@ impl<T: VirtioTransport, S: QueuePairSteering> NetworkDevice for VirtioNetworkAd
         self.inner.wait_for_interrupt_since(queue_idx, mark)
     }
 
+    fn background_event_mark(&self, queue_idx: usize) -> InterfaceEventMark {
+        self.inner.background_interrupt_mark(queue_idx)
+    }
+
+    fn wait_for_background_event_since(
+        &self,
+        queue_idx: usize,
+        mark: InterfaceEventMark,
+    ) -> impl Future<Output = ()> + Send + '_ {
+        self.inner
+            .wait_for_background_interrupt_since(queue_idx, mark)
+    }
+
+    fn wait_for_direct_event_since(
+        &self,
+        queue_idx: usize,
+        mark: InterfaceEventMark,
+    ) -> impl Future<Output = ()> + Send + '_ {
+        self.inner.wait_for_direct_interrupt_since(queue_idx, mark)
+    }
+
+    fn wake_background_if_pending(&self, queue_idx: usize) {
+        self.inner.wake_background_if_pending(queue_idx);
+    }
+
+    fn poll_completions_on(&self, queue_idx: usize) -> bool {
+        self.inner.poll_pair_completions(queue_idx)
+    }
+
+    fn prepare_park_on(&self, queue_idx: usize) -> bool {
+        self.inner.prepare_pair_park(queue_idx)
+    }
+
+    fn leave_park_on(&self, queue_idx: usize) {
+        self.inner.suppress_pair_interrupts(queue_idx);
+    }
+
+    fn enable_interrupts_on(&self, queue_idx: usize) {
+        self.inner.enable_pair_interrupts(queue_idx);
+    }
+
     fn queue_interrupts(&self, queue_idx: usize) -> u64 {
         self.inner.queue_interrupts(queue_idx)
     }
