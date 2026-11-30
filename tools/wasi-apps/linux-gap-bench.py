@@ -1377,6 +1377,25 @@ def build_helios(
         ) from error
 
 
+RUNTIME_DIR_IMAGE_SUFFIXES = (".img", ".fd", ".qcow2", ".iso")
+
+
+def prune_runtime_dir_images(runtime_dir: Path) -> None:
+    """Drop per-boot VM disk and firmware images once the guest has exited.
+
+    `workload-bench.sh` passes `--keep-runtime-dir` so bring-up logs and
+    packet captures survive on disk for CI upload (`bench-runtime/**/*.log`
+    and `bench-runtime/**/*.pcap`). Leaving `kernel.uefi.img` and `data.img`
+    behind across 160+ boots in a paired suite (and its noise retry) fills a
+    CI runner's disk before the retry finishes.
+    """
+    if not runtime_dir.is_dir():
+        return
+    for entry in runtime_dir.iterdir():
+        if entry.is_file() and entry.suffix in RUNTIME_DIR_IMAGE_SUFFIXES:
+            entry.unlink(missing_ok=True)
+
+
 def run_helios_once(
     image: HeliosImage,
     manifest: Path,
@@ -1441,6 +1460,7 @@ def run_helios_once(
         # between them stays like with like (#475); `run_helios` has
         # already refused an image whose own tooling cannot sample.
         env["HELIOS_WORKLOAD_BENCH_INSTRUCTION_PROFILE_OUTPUT"] = str(profile)
+    boot_runtime_dir: Path | None = None
     runtime_dir = env.get("HELIOS_WORKLOAD_BENCH_RUNTIME_DIR")
     if runtime_dir:
         # One runtime directory per boot. `workload-bench.sh` already puts
@@ -1453,6 +1473,7 @@ def run_helios_once(
         if profile_for is not None:
             base = base / PROFILE_BOOT_DIR
         env["HELIOS_WORKLOAD_BENCH_RUNTIME_DIR"] = str(base)
+        boot_runtime_dir = base / log.name.removesuffix(".jsonl")
     if classes:
         env["HELIOS_WORKLOAD_BENCH_CLASSES"] = ",".join(classes)
     if names:
@@ -1474,13 +1495,17 @@ def run_helios_once(
     env.pop("HELIOS_WORKLOAD_BENCH_BUILD_ONLY", None)
     env.update(harness_environment(image, paired))
     stderr_lines: list[str] | None = [] if sampling else None
-    run_isolated(
-        [str(workload_bench_script())],
-        env=env,
-        timeout_seconds=timeout_seconds,
-        cwd=repo_root(),
-        stderr_lines=stderr_lines,
-    )
+    try:
+        run_isolated(
+            [str(workload_bench_script())],
+            env=env,
+            timeout_seconds=timeout_seconds,
+            cwd=repo_root(),
+            stderr_lines=stderr_lines,
+        )
+    finally:
+        if boot_runtime_dir is not None:
+            prune_runtime_dir_images(boot_runtime_dir)
     if stderr_lines is None:
         return None
     return sampled_boot(image, profile, stderr_lines)

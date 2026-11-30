@@ -131,6 +131,14 @@ if [[ -n "${HELIOS_WORKLOAD_BENCH_RUNTIME_DIR:-}" ]]; then
     runtime_dir="${HELIOS_WORKLOAD_BENCH_RUNTIME_DIR}/$(basename "${log%.jsonl}")"
     mkdir -p "${runtime_dir}"
     command+=(--runtime-dir "${runtime_dir}" --keep-runtime-dir)
+    # Keep bring-up logs and packet captures for CI upload while dropping
+    # per-boot disk and firmware images (`kernel.uefi.img`, `data.img`,
+    # `edk2-*-vars.fd`) once the guest exits so multi-boot suites do not
+    # exhaust the runner's disk.
+    prune_runtime_dir_images() {
+        rm -f "${runtime_dir}"/*.img "${runtime_dir}"/*.fd "${runtime_dir}"/*.qcow2 "${runtime_dir}"/*.iso
+    }
+    trap prune_runtime_dir_images EXIT
     # A network workload that fails leaves an exit status and nothing
     # about the wire. The capture sits between the virtio-net device and
     # the host backend, so it records what the guest driver actually

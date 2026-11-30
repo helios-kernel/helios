@@ -41,6 +41,9 @@ pcap = Path(argv[argv.index("--net-pcap") + 1])
 marker = os.environ["HELIOS_TEST_BOOT_MARKER"]
 runtime_dir.mkdir(parents=True, exist_ok=True)
 (runtime_dir / "debug-serial.log").write_text(f"serial:{marker}\\n", encoding="utf-8")
+(runtime_dir / "kernel.uefi.img").write_bytes(b"uefi-image")
+(runtime_dir / "data.img").write_bytes(b"scratch-disk")
+(runtime_dir / "edk2-x86_64-vars.fd").write_bytes(b"firmware-vars")
 pcap.write_text(f"pcap:{marker}\\n", encoding="utf-8")
 print(json.dumps({"type": "run", "schema_version": 1}))
 print(
@@ -273,3 +276,24 @@ def test_paired_images_keep_separate_pcaps_without_doubled_unit_dir(tmp_path: Pa
         encoding="utf-8"
     ) == "pcap:helios-baseline\n"
     assert not (runtime / "helios" / "helios-tcp-throughput" / "helios-tcp-throughput").exists()
+    for name in ("helios", "helios-baseline"):
+        boot_dir = runtime / name / "helios-tcp-throughput"
+        assert (boot_dir / "debug-serial.log").exists()
+        assert (boot_dir / "net.pcap").exists()
+        assert not (boot_dir / "kernel.uefi.img").exists()
+        assert not (boot_dir / "data.img").exists()
+        assert not (boot_dir / "edk2-x86_64-vars.fd").exists()
+
+
+def test_prune_runtime_dir_images_removes_images_and_preserves_logs(tmp_path: Path) -> None:
+    driver = gap_bench()
+    boot_dir = tmp_path / "helios-cpython-startup"
+    boot_dir.mkdir()
+    for keep in ("debug-serial.log", "qemu.log", "net.pcap"):
+        (boot_dir / keep).write_text("keep", encoding="utf-8")
+    for drop in ("kernel.uefi.img", "data.img", "hibernate.img", "edk2-x86_64-vars.fd", "disk.qcow2"):
+        (boot_dir / drop).write_bytes(b"drop")
+
+    driver.prune_runtime_dir_images(boot_dir)
+
+    assert sorted(p.name for p in boot_dir.iterdir()) == ["debug-serial.log", "net.pcap", "qemu.log"]
