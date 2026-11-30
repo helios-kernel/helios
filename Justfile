@@ -213,6 +213,7 @@ warm-test-kernel:
 test-libraries:
     just test-libraries-core
     just test-libraries-user
+    just test-programs
 
 test-libraries-core:
     #!/usr/bin/env bash
@@ -261,30 +262,6 @@ test-libraries-user:
     cargo nextest run -p helios-vmm
     cargo nextest run -p helios-compositor-render -p helios-desktop-text-check
     cargo nextest run -p helios-component-manager --features dynamic-components
-    while IFS= read -r package; do
-        cargo nextest run -p "${package}"
-    done < <(cargo metadata --no-deps --format-version 1 | python3 -c '
-    import json, os, re, sys
-    test_attr = re.compile(r"#\s*\[\s*(?:[a-zA-Z0-9_:]+::)?test\b")
-    pkgs = {p["name"]: p for p in json.load(sys.stdin)["packages"]}
-    for name in sys.argv[1:]:
-        p = pkgs[name]
-        has_test = any("test" in t["kind"] for t in p["targets"])
-        if not has_test:
-            src_dir = os.path.join(os.path.dirname(p["manifest_path"]), "src")
-            if os.path.isdir(src_dir):
-                for root, _, files in os.walk(src_dir):
-                    for fname in files:
-                        if fname.endswith(".rs"):
-                            with open(os.path.join(root, fname), encoding="utf-8", errors="ignore") as fh:
-                                if test_attr.search(fh.read()):
-                                    has_test = True
-                                    break
-                    if has_test:
-                        break
-        if has_test:
-            print(name)
-    ' {{ guest_program_packages }})
     # Catch-all from `cargo metadata`: any newly added workspace crate that is
     # not in `bare_metal_packages` or already covered by `test-kernel`,
     # `test-host-tools` or the invocations above still runs all its host test
@@ -316,6 +293,35 @@ test-libraries-user:
     for package in json.load(sys.stdin)["packages"]:
         print(package["name"])
     ')
+
+test-programs:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ cli }} venus-protocol-fetch
+    while IFS= read -r package; do
+        cargo nextest run -p "${package}"
+    done < <(cargo metadata --no-deps --format-version 1 | python3 -c '
+    import json, os, re, sys
+    test_attr = re.compile(r"#\s*\[\s*(?:[a-zA-Z0-9_:]+::)?test\b")
+    pkgs = {p["name"]: p for p in json.load(sys.stdin)["packages"]}
+    for name in sys.argv[1:]:
+        p = pkgs[name]
+        has_test = any("test" in t["kind"] for t in p["targets"])
+        if not has_test:
+            src_dir = os.path.join(os.path.dirname(p["manifest_path"]), "src")
+            if os.path.isdir(src_dir):
+                for root, _, files in os.walk(src_dir):
+                    for fname in files:
+                        if fname.endswith(".rs"):
+                            with open(os.path.join(root, fname), encoding="utf-8", errors="ignore") as fh:
+                                if test_attr.search(fh.read()):
+                                    has_test = True
+                                    break
+                    if has_test:
+                        break
+        if has_test:
+            print(name)
+    ' {{ guest_program_packages }})
     # Standalone `tools/wasi-apps/*` crates that define host unit or
     # integration tests.
     while IFS= read -r manifest; do

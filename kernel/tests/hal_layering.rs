@@ -457,6 +457,7 @@ fn every_workspace_package_is_covered_by_justfile_recipes() {
     let test_libraries_body = extract_just_recipe(&justfile, "test-libraries");
     let test_libraries_core_body = extract_just_recipe(&justfile, "test-libraries-core");
     let test_libraries_user_body = extract_just_recipe(&justfile, "test-libraries-user");
+    let test_programs_body = extract_just_recipe(&justfile, "test-programs");
     let test_host_tools_body = extract_just_recipe(&justfile, "test-host-tools");
     let test_host_tools_inspector_body =
         extract_just_recipe(&justfile, "test-host-tools-inspector");
@@ -465,8 +466,9 @@ fn every_workspace_package_is_covered_by_justfile_recipes() {
     let host_tool_compiler_raw = parse_just_var(&justfile, "host_tool_compiler_packages");
     assert!(
         test_libraries_body.contains("just test-libraries-core")
-            && test_libraries_body.contains("just test-libraries-user"),
-        "`test-libraries` must invoke both `test-libraries-core` and `test-libraries-user`"
+            && test_libraries_body.contains("just test-libraries-user")
+            && test_libraries_body.contains("just test-programs"),
+        "`test-libraries` must invoke `test-libraries-core`, `test-libraries-user`, and `test-programs`"
     );
     assert!(
         test_host_tools_body.contains("just test-host-tools-inspector")
@@ -505,8 +507,8 @@ fn every_workspace_package_is_covered_by_justfile_recipes() {
         &test_host_tools_compiler_body,
         &vars,
     ));
-    if test_libraries_user_body.contains("{{ guest_program_packages }}")
-        && test_libraries_user_body.contains("cargo nextest run -p \"${package}\"")
+    if test_programs_body.contains("{{ guest_program_packages }}")
+        && test_programs_body.contains("cargo nextest run -p \"${package}\"")
     {
         tested_packages.extend(guest_programs.iter().cloned());
     }

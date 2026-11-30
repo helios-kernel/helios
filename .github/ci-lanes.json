@@ -159,6 +159,12 @@
     "rust-cache": true,
     "surfaces": ["x86", "unix", "btrfs_src", "venus", "host_tools", "programs"]
   },
+  "test-programs": {
+    "command": "just test-programs",
+    "helios-cli": ["x64"],
+    "rust-cache": true,
+    "surfaces": ["x86", "unix", "btrfs_src", "venus", "host_tools", "programs"]
+  },
   "test-host-tools": {
     "guest-wasm": "debug",
     "guest-programs": ["compiler-plugin"],
