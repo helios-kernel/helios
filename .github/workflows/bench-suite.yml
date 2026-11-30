@@ -274,38 +274,122 @@ jobs:
         run: tools/bench/native/build.sh x86_64
 
   # A paired run holds each column to a profile collected from the commit
-  # the column carries. Before #384 a paired run skipped profile
-  # collection and both columns read the newest default-branch profile:
-  # the baseline was still described by it while the candidate paid for
-  # every function the profile no longer covered — the week's pairs
-  # reported the candidate at 3,377–4,251 uncovered functions beside the
-  # baseline's 501 — so the gate compared a matched baseline against a
-  # half-matched candidate and no verdict could separate the change's
-  # effect from the stale profile's. One matrix entry per column, each
-  # collection checked out at the ref it profiles so it runs that ref's
-  # own tooling, each artifact named for its column. A plain `release`
-  # control has no profile to collect, and the non-paired events keep
-  # `profile-generate`'s one collection below. A profiled baseline is
-  # collected twice, independently, so the suite can build it twice
-  # (#479); the entries run side by side, each on its own runner, so the
-  # third adds a runner and no wall time.
+  # the column carries (#384), and collects every column in one job on one
+  # runner (#906). Collecting columns across separate shared runners puts
+  # `baseline` and `baseline-rebuild` on one CPU model and `candidate` on
+  # another, collapsing `|baseline - rebuild|` while leaving `candidate`
+  # with cross-host PGO drift. Running all columns on one host guarantees
+  # one CPU model across `candidate`, `baseline`, and `baseline-rebuild`,
+  # and lets `baseline-rebuild` reuse `baseline`'s instrumented kernel
+  # build for its second independent KVM collection (#479).
   profile-columns:
-    name: profile-columns-${{ matrix.column }}
+    name: profile-columns
     needs: tooling
     if: needs.tooling.outputs.per_column_profiles == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
     permissions:
       contents: read
       actions: read
       packages: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.tooling.outputs.profile_columns) }}
-    uses: ./.github/workflows/kernel-profile.yml
-    with:
-      ref: ${{ matrix.ref }}
-      artifact: ${{ matrix.artifact }}
-      root: ${{ matrix.root }}
+    env:
+      BENCH_LANE: x86-64-kvm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: helios
+          fetch-depth: 0
+      - uses: ./helios/.github/actions/checkout-wasmtime
+      - name: Check out the baseline's Wasmtime fork
+        if: needs.tooling.outputs.baseline_fork_root != ''
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ needs.tooling.outputs.baseline_wasmtime_repository }}
+          ref: ${{ needs.tooling.outputs.baseline_wasmtime_revision }}
+          path: ${{ needs.tooling.outputs.baseline_fork_root }}/wasmtime
+      - uses: ./helios/.github/actions/bench-host
+        with:
+          network-tools: "true"
+          bench-tooling: "true"
+      - uses: ./helios/.github/actions/helios-cli
+        with:
+          profile: release
+          root: helios
+      - name: Collect the candidate column's kernel profile
+        uses: ./helios/.github/actions/collect-kernel-profile
+        with:
+          checkout-path: helios
+          tooling-path: helios
+          diagnostics-name: kernel-profile-diagnostics-helios-kernel-profdata-candidate
+          lane: ${{ env.BENCH_LANE }}
+          limine-dir: ${{ github.workspace }}/limine
+          output: ${{ github.workspace }}/profiles/candidate/helios-kernel.profdata
+      - name: Upload the candidate column's kernel profile
+        uses: actions/upload-artifact@v4
+        with:
+          name: helios-kernel-profdata-candidate
+          path: profiles/candidate/helios-kernel.profdata*
+          if-no-files-found: error
+          retention-days: 90
+      - name: Prepare the baseline checkout
+        id: baseline-checkout
+        if: needs.tooling.outputs.baseline_profile == 'true'
+        env:
+          BASELINE_SHA: ${{ needs.tooling.outputs.baseline_sha }}
+          BASELINE_FORK_ROOT: ${{ needs.tooling.outputs.baseline_fork_root }}
+        run: |
+          if [ -n "$BASELINE_FORK_ROOT" ]; then
+            path="${BASELINE_FORK_ROOT}/helios-baseline-${BASELINE_SHA:0:12}"
+          else
+            path="helios-baseline-${BASELINE_SHA:0:12}"
+          fi
+          git -C helios worktree add --detach "$GITHUB_WORKSPACE/$path" "$BASELINE_SHA"
+          uv run --project helios/tools/bench python -c \
+            'import sys; from pathlib import Path; from helios_bench.baseline import link_missing; link_missing(Path(sys.argv[1]), Path(sys.argv[2]))' \
+            "$GITHUB_WORKSPACE/helios/artifacts" "$GITHUB_WORKSPACE/$path/artifacts"
+          printf 'path=%s\n' "$path" >> "$GITHUB_OUTPUT"
+      - name: Build the baseline column's helios-cli
+        if: needs.tooling.outputs.baseline_profile == 'true'
+        uses: ./helios/.github/actions/helios-cli
+        with:
+          profile: release
+          root: ${{ steps.baseline-checkout.outputs.path }}
+      - name: Collect the baseline column's kernel profile
+        if: needs.tooling.outputs.baseline_profile == 'true'
+        uses: ./helios/.github/actions/collect-kernel-profile
+        with:
+          checkout-path: ${{ steps.baseline-checkout.outputs.path }}
+          tooling-path: helios
+          diagnostics-name: kernel-profile-diagnostics-helios-kernel-profdata-baseline
+          lane: ${{ env.BENCH_LANE }}
+          limine-dir: ${{ github.workspace }}/limine
+          output: ${{ github.workspace }}/profiles/baseline/helios-kernel.profdata
+      - name: Upload the baseline column's kernel profile
+        if: needs.tooling.outputs.baseline_profile == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: helios-kernel-profdata-baseline
+          path: profiles/baseline/helios-kernel.profdata*
+          if-no-files-found: error
+          retention-days: 90
+      - name: Collect the baseline rebuild's kernel profile
+        if: needs.tooling.outputs.baseline_profile == 'true'
+        uses: ./helios/.github/actions/collect-kernel-profile
+        with:
+          checkout-path: ${{ steps.baseline-checkout.outputs.path }}
+          tooling-path: helios
+          diagnostics-name: kernel-profile-diagnostics-helios-kernel-profdata-baseline-rebuild
+          lane: ${{ env.BENCH_LANE }}
+          limine-dir: ${{ github.workspace }}/limine
+          output: ${{ github.workspace }}/profiles/baseline-rebuild/helios-kernel.profdata
+      - name: Upload the baseline rebuild's kernel profile
+        if: needs.tooling.outputs.baseline_profile == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: helios-kernel-profdata-baseline-rebuild
+          path: profiles/baseline-rebuild/helios-kernel.profdata*
+          if-no-files-found: error
+          retention-days: 90
 
   suite:
     name: suite-${{ matrix.lane }}

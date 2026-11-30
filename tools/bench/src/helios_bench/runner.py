@@ -42,6 +42,7 @@ from helios_bench.manifest import (
     vendored_wasmtime_pin,
     wasmtime_linux_release,
 )
+from helios_bench.profile import read_profile_cpu
 from helios_bench.report import (
     HELIOS_SIDES,
     Control,
@@ -1728,6 +1729,13 @@ def run_suite(options: RunOptions, manifest: Manifest, dry_run: bool = False) ->
             baseline_kernel_pgo_uncovered=(baseline_uncovered[0] if baseline_uncovered is not None else None),
             baseline_kernel_pgo_functions=(baseline_uncovered[1] if baseline_uncovered is not None else None),
             baseline_rebuild_kernel_profile=profiles.baseline_rebuild,
+            kernel_profile_cpu=read_profile_cpu(options.profile_use),
+            baseline_kernel_profile_cpu=(
+                read_profile_cpu(options.baseline_profile_use)
+                if paired and not options.plain_baseline
+                else None
+            ),
+            baseline_rebuild_kernel_profile_cpu=read_profile_cpu(options.baseline_rebuild_profile_use),
             baseline_rebuild_kernel_pgo_uncovered=(
                 rebuild_uncovered[0] if rebuild_uncovered is not None else None
             ),
