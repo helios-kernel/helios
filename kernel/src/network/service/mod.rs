@@ -45,10 +45,9 @@ use helios_netstack::{
     NeighborCache, NeighborEntry, NetworkInterface as NetworkDevice, OutboundBatchStatus, Route,
     RouteTable, RxChecksumOffload, RxFrame, SegmentationOffload, Stack, StackConfig, StackError,
     StackEvent, StackInstant, StackSecret, TcpCloseKind, TcpConnectState, TcpConnectTerminalError,
-    TcpEndpoint,
-    TcpListenBacklog, TcpPacket, TcpReadIntoState, TcpReadState, TcpReceiveDiagnostics,
-    TcpSendState, TcpStackCounters, UdpEgress, UdpEndpoint, UdpPacket, UdpPayload,
-    UdpSocketBinding, UdpSocketError, flow_hash, next_transaction_id,
+    TcpEndpoint, TcpListenBacklog, TcpPacket, TcpReadIntoState, TcpReadState,
+    TcpReceiveDiagnostics, TcpSendState, TcpStackCounters, UdpEgress, UdpEndpoint, UdpPacket,
+    UdpPayload, UdpSocketBinding, UdpSocketError, flow_hash, next_transaction_id,
 };
 use spin::{Mutex as SpinMutex, RwLock as SpinRwLock};
 
@@ -1843,16 +1842,40 @@ where
     /// link and configuration events arrive on no pair, and nobody else
     /// may act on them.
     fn pump_shard_wait(&self, pair: usize, interface_wide: bool) -> NetworkWait {
-        let mut wait = self.network_wait(pair, self.inner.state.shard_wait(pair));
+        let mut device = self.inner.device.background_event_mark(pair);
         if !interface_wide {
-            wait.device.device = None;
+            device.device = None;
         }
-        wait
+        NetworkWait {
+            shard: self.inner.state.shard_wait(pair),
+            queue_idx: pair,
+            device,
+            role: NetworkWaitRole::Pump,
+        }
     }
 
     /// Samples the wait for the shard that owns `handle`.
     fn shard_wait_for_handle<H: Into<ShardHandle>>(&self, handle: H) -> NetworkWait {
         self.shard_wait(self.inner.state.shard_idx_for_handle(handle))
+    }
+
+    /// Samples the wait for a TCP reader on `handle`, claiming direct
+    /// reader-before-pump drain priority when the caller is running on the
+    /// processor that drains `handle`'s queue pair.
+    fn direct_reader_wait_for_handle<H: Into<ShardHandle>>(&self, handle: H) -> NetworkWait {
+        let idx = self.inner.state.shard_idx_for_handle(handle);
+        let queue_idx = self.inner.pairs.pair_of_shard(idx);
+        let role = if self.inner.pairs.drained_by(current_processor()) == Some(queue_idx) {
+            NetworkWaitRole::DirectReader
+        } else {
+            NetworkWaitRole::Operation
+        };
+        NetworkWait {
+            shard: self.inner.state.shard_wait(idx),
+            queue_idx,
+            device: self.inner.device.event_mark(queue_idx),
+            role,
+        }
     }
 
     /// Samples the wait for the shard that unqualified operations run
@@ -1874,6 +1897,7 @@ where
             shard,
             queue_idx,
             device: self.inner.device.event_mark(queue_idx),
+            role: NetworkWaitRole::Operation,
         }
     }
 
@@ -1937,10 +1961,43 @@ where
         // completion on another pair is not progress this operation can
         // use, and on a device with per-queue interrupts that pair's
         // message is already delivered to this processor.
-        let event = self
-            .inner
-            .device
-            .wait_for_event_since(wait.queue_idx, wait.device);
+        match wait.role {
+            NetworkWaitRole::Operation => {
+                let event = self
+                    .inner
+                    .device
+                    .wait_for_event_since(wait.queue_idx, wait.device);
+                self.race_arrival_event_timer(arrival, event, duration)
+                    .await;
+            }
+            NetworkWaitRole::DirectReader => {
+                let event = self
+                    .inner
+                    .device
+                    .wait_for_direct_event_since(wait.queue_idx, wait.device);
+                self.race_arrival_event_timer(arrival, event, duration)
+                    .await;
+            }
+            NetworkWaitRole::Pump => {
+                let event = self
+                    .inner
+                    .device
+                    .wait_for_background_event_since(wait.queue_idx, wait.device);
+                self.race_arrival_event_timer(arrival, event, duration)
+                    .await;
+            }
+        }
+    }
+
+    async fn race_arrival_event_timer<ArrivalFut, EventFut>(
+        &self,
+        mut arrival: core::pin::Pin<&mut ArrivalFut>,
+        event: EventFut,
+        duration: Duration,
+    ) where
+        ArrivalFut: core::future::Future<Output = ()>,
+        EventFut: core::future::Future<Output = ()>,
+    {
         let mut event = core::pin::pin!(event);
         if core::future::poll_fn(|cx| {
             Poll::Ready(arrival.as_mut().poll(cx).is_ready() || event.as_mut().poll(cx).is_ready())
@@ -10172,5 +10229,99 @@ mod tests {
                 "HTTPS query should retransmit once the interval elapses"
             );
         }
+    }
+
+    /// Issue #899 (item 3): a reader parked on a connection whose queue pair
+    /// is drained by its own processor takes foreground drain priority and
+    /// wakes ahead of the background packet pump; a reader running on another
+    /// processor does not suppress the pair's pump.
+    #[test]
+    fn a_direct_reader_on_its_own_processor_wakes_before_the_background_pump() {
+        let device = RecordingNetworkInterface::new(2);
+        let service = test_network_service_smp(2, device.clone());
+        let stream = super::ShardHandle::new(1, 0);
+
+        // 1. Reader on processor 1 (the processor that drains pair 1).
+        crate::test_processor_identity::set(helios_hal::cpu::ProcessorId::new(1));
+        service.inner.timer.bring_base_online();
+        let pump_wait = service.pump_shard_wait(1, false);
+        let reader_wait = service.direct_reader_wait_for_handle(stream);
+        assert_eq!(reader_wait.role, super::NetworkWaitRole::DirectReader);
+
+        let mut pump = core::pin::pin!(
+            service.wait_for_shard_progress(pump_wait, core::time::Duration::from_secs(3600))
+        );
+        {
+            let mut reader = core::pin::pin!(
+                service.wait_for_shard_progress(reader_wait, core::time::Duration::from_secs(3600))
+            );
+            assert!(block_on(poll_once(pump.as_mut())).is_none());
+            assert!(block_on(poll_once(reader.as_mut())).is_none());
+
+            device.complete_on(1);
+            assert!(
+                block_on(poll_once(reader.as_mut())).is_some(),
+                "local reader must wake on pair 1's completion"
+            );
+            assert!(
+                block_on(poll_once(pump.as_mut())).is_none(),
+                "background pump must stay asleep while the local reader drains pair 1"
+            );
+        }
+
+        // 2. Once the direct reader has left, the pump wakes normally.
+        device.complete_on(1);
+        assert!(
+            block_on(poll_once(pump.as_mut())).is_some(),
+            "pump must wake when no direct reader is parked"
+        );
+
+        // 3. Reader on processor 0 (foreign to pair 1) does not suppress pair 1's pump.
+        crate::test_processor_identity::set(helios_hal::cpu::ProcessorId::new(0));
+        let pump_wait = service.pump_shard_wait(1, false);
+        let reader_wait = service.direct_reader_wait_for_handle(stream);
+        assert_eq!(reader_wait.role, super::NetworkWaitRole::Operation);
+
+        let mut pump = core::pin::pin!(
+            service.wait_for_shard_progress(pump_wait, core::time::Duration::from_secs(3600))
+        );
+        let mut reader = core::pin::pin!(
+            service.wait_for_shard_progress(reader_wait, core::time::Duration::from_secs(3600))
+        );
+        assert!(block_on(poll_once(pump.as_mut())).is_none());
+        assert!(block_on(poll_once(reader.as_mut())).is_none());
+
+        device.complete_on(1);
+        assert!(block_on(poll_once(reader.as_mut())).is_some());
+        assert!(
+            block_on(poll_once(pump.as_mut())).is_some(),
+            "a foreign-processor reader must not suppress the pair's background pump"
+        );
+    }
+
+    /// Issue #899 (item 2 + hotplug): departing processors re-enable device
+    /// interrupts on any queue pair they hand off or stop so no pair stays
+    /// suppressed with no processor polling it.
+    #[test]
+    fn hand_off_pair_re_enables_interrupts_on_moved_and_stopped_pairs() {
+        // Case 1: Adopted departure (3 CPUs, 2 pairs; CPU 1 hands pair 1 to idle CPU 2).
+        let adopted_dev = RecordingNetworkInterface::new(2);
+        let adopted_svc = test_network_service_smp(3, adopted_dev.clone());
+        let online3 = crate::exec::OnlineSet::new(3);
+        for id in 0..3 {
+            online3.insert(helios_hal::cpu::ProcessorId::new(id));
+        }
+        adopted_svc.hand_off_pair(helios_hal::cpu::ProcessorId::new(1), &online3);
+        assert_eq!(adopted_dev.enabled_interrupt_pairs(), [1]);
+
+        // Case 2: Shrunk departure (2 CPUs, 2 pairs; CPU 1 departs and pair 1 stops).
+        let shrunk_dev = RecordingNetworkInterface::new(2);
+        let shrunk_svc = test_network_service_smp(2, shrunk_dev.clone());
+        let online2 = crate::exec::OnlineSet::new(2);
+        for id in 0..2 {
+            online2.insert(helios_hal::cpu::ProcessorId::new(id));
+        }
+        shrunk_svc.hand_off_pair(helios_hal::cpu::ProcessorId::new(1), &online2);
+        assert_eq!(shrunk_dev.enabled_interrupt_pairs(), [1]);
     }
 }

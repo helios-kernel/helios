@@ -53,6 +53,42 @@ where
     }
 }
 
+/// Hands any remaining completions on `queue_idx` back to the background
+/// packet pump if a direct reader that claimed foreground priority exits
+/// its read loop (or is dropped) without draining the ring.
+struct DirectReaderDrainGuard<'a, DeviceImpl: NetworkDevice> {
+    device: &'a DeviceImpl,
+    queue_idx: usize,
+    armed: bool,
+}
+
+impl<'a, DeviceImpl: NetworkDevice> DirectReaderDrainGuard<'a, DeviceImpl> {
+    const fn new(device: &'a DeviceImpl) -> Self {
+        Self {
+            device,
+            queue_idx: 0,
+            armed: false,
+        }
+    }
+
+    fn arm(&mut self, queue_idx: usize) {
+        self.queue_idx = queue_idx;
+        self.armed = true;
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl<DeviceImpl: NetworkDevice> Drop for DirectReaderDrainGuard<'_, DeviceImpl> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.device.wake_background_if_pending(self.queue_idx);
+        }
+    }
+}
+
 /// The receive queue pairs a poll visits, in the order it visits them:
 /// the pair belonging to the polling processor first, then every other
 /// pair once, wrapping.
@@ -1352,8 +1388,9 @@ where
     ) -> Result<Option<Bytes>, TcpError> {
         let deadline_nanos = self.now_nanos().saturating_add(timeout_nanos);
         let max_bytes = max_bytes as usize;
+        let mut drain_guard = DirectReaderDrainGuard::new(&self.inner.device);
         loop {
-            let wait = self.shard_wait_for_handle(stream);
+            let wait = self.direct_reader_wait_for_handle(stream);
             match self.poll_tcp_read_once(stream, max_bytes, TcpReadPhasePrefix::Initial)? {
                 TcpReadProgress::Data(bytes) => return Ok(Some(bytes)),
                 TcpReadProgress::Eof => return Ok(None),
@@ -1362,6 +1399,7 @@ where
 
             let drive_started = self.profile_start();
             let read = self.drive_tcp_read_burst(stream, max_bytes).await?;
+            drain_guard.disarm();
             self.record_network_profile("tcp-read-drive-network", drive_started);
             match read {
                 TcpReadProgress::Data(bytes) => return Ok(Some(bytes)),
@@ -1382,6 +1420,9 @@ where
                     kind: TcpErrorKind::Timeout,
                     detail: NetworkErrorDetail::TcpReadTimeout,
                 });
+            }
+            if wait.role == NetworkWaitRole::DirectReader {
+                drain_guard.arm(wait.queue_idx);
             }
             let wait_started = self.profile_start();
             self.wait_for_tcp_progress(wait, deadline_nanos).await;
@@ -1405,10 +1446,11 @@ where
         peek: bool,
     ) -> Result<TcpReadInto, TcpError> {
         let deadline_nanos = self.now_nanos().saturating_add(timeout_nanos);
+        let mut drain_guard = DirectReaderDrainGuard::new(&self.inner.device);
         loop {
-            let wait = self.shard_wait_for_handle(stream);
+            let wait = self.direct_reader_wait_for_handle(stream);
             match self
-                .poll_tcp_read_into_round(stream, buffer, deadline_nanos, peek)
+                .poll_tcp_read_into_round(stream, buffer, deadline_nanos, peek, &mut drain_guard)
                 .await?
             {
                 TcpReadIntoProgress::Data(bytes) => {
@@ -1432,6 +1474,9 @@ where
                     kind: TcpErrorKind::Timeout,
                     detail: NetworkErrorDetail::TcpReadTimeout,
                 });
+            }
+            if wait.role == NetworkWaitRole::DirectReader {
+                drain_guard.arm(wait.queue_idx);
             }
             let wait_started = self.profile_start();
             self.wait_for_tcp_progress(wait, deadline_nanos).await;
@@ -1508,6 +1553,7 @@ where
         buffer: &mut RegisteredTcpReadBuffer<'_>,
         deadline_nanos: u64,
         peek: bool,
+        drain_guard: &mut DirectReaderDrainGuard<'_, DeviceImpl>,
     ) -> Result<TcpReadIntoProgress, TcpError> {
         let read =
             self.poll_tcp_read_into_once(stream, buffer, TcpReadPhasePrefix::IntoInitial, peek)?;
@@ -1517,6 +1563,7 @@ where
         let drive_started = self.profile_start();
         self.drive_tcp_read_network_burst(stream, buffer.capacity())
             .await?;
+        drain_guard.disarm();
         self.record_network_profile("tcp-read-into-drive-network", drive_started);
         let read =
             self.poll_tcp_read_into_once(stream, buffer, TcpReadPhasePrefix::IntoAfterDrive, peek)?;

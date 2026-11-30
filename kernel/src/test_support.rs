@@ -817,8 +817,12 @@ enum PendingReceive {
 }
 
 struct RecordingInterfaceState {
-    /// Events each queue pair has reported.
+    /// Events each queue pair has reported on its foreground channel.
     queues: alloc::vec::Vec<AtomicU64>,
+    /// Events each queue pair has reported on its background (pump) channel.
+    background_queues: alloc::vec::Vec<AtomicU64>,
+    /// Number of direct foreground waiters currently parked on each pair.
+    direct_waiters: alloc::vec::Vec<AtomicUsize>,
     /// What each queue pair is holding for the next drain, in arrival
     /// order. A test that wants to prove the kernel takes a frame off
     /// the device has to put one there first.
@@ -838,6 +842,11 @@ struct RecordingInterfaceState {
     /// interrupt reaches the pair's listeners and nobody else's, the
     /// way the real driver's does.
     queue_signals: alloc::vec::Vec<crate::ProgressSignal>,
+    /// Wakes the pair's background packet pump when no direct reader is
+    /// parked on the pair.
+    background_signals: alloc::vec::Vec<crate::ProgressSignal>,
+    /// Pairs on which `enable_interrupts_on` was called, in order.
+    enabled_interrupts: spin::Mutex<alloc::vec::Vec<usize>>,
     /// Events reported on the interface-wide channel: the ones that
     /// belong to no queue pair. A pair's own completions stay on the
     /// pair's counter — every pair has a packet pump parked on it, so
@@ -896,6 +905,8 @@ impl RecordingNetworkInterface {
         Self {
             inner: Arc::new(RecordingInterfaceState {
                 queues: (0..queue_pairs).map(|_| AtomicU64::new(0)).collect(),
+                background_queues: (0..queue_pairs).map(|_| AtomicU64::new(0)).collect(),
+                direct_waiters: (0..queue_pairs).map(|_| AtomicUsize::new(0)).collect(),
                 pending: (0..queue_pairs)
                     .map(|_| spin::Mutex::new(alloc::collections::VecDeque::new()))
                     .collect(),
@@ -905,6 +916,10 @@ impl RecordingNetworkInterface {
                 queue_signals: (0..queue_pairs)
                     .map(|_| crate::ProgressSignal::new())
                     .collect(),
+                background_signals: (0..queue_pairs)
+                    .map(|_| crate::ProgressSignal::new())
+                    .collect(),
+                enabled_interrupts: spin::Mutex::new(alloc::vec::Vec::new()),
                 device: AtomicU64::new(0),
                 device_signal: crate::ProgressSignal::new(),
                 accept_transmissions,
@@ -1082,8 +1097,18 @@ impl RecordingNetworkInterface {
     /// parked on another pair learns of the frame from the pump that
     /// drains it, through that shard's arrival signal.
     pub(crate) fn complete_on(&self, queue_idx: usize) {
-        self.inner.queues[queue_idx].fetch_add(1, Ordering::AcqRel);
-        self.inner.queue_signals[queue_idx].signal();
+        let pair = self.inner.pair(queue_idx);
+        self.inner.queues[pair].fetch_add(1, Ordering::SeqCst);
+        self.inner.queue_signals[pair].signal();
+        if self.inner.direct_waiters[pair].load(Ordering::SeqCst) == 0 {
+            self.inner.background_queues[pair].fetch_add(1, Ordering::SeqCst);
+            self.inner.background_signals[pair].signal();
+        }
+    }
+
+    /// Pairs on which `enable_interrupts_on` was called, in order.
+    pub(crate) fn enabled_interrupt_pairs(&self) -> alloc::vec::Vec<usize> {
+        self.inner.enabled_interrupts.lock().clone()
     }
 
     /// Raises an event that belongs to no queue pair — a link or
@@ -1106,8 +1131,37 @@ impl RecordingInterfaceState {
 
     fn mark(&self, queue_idx: usize) -> helios_netstack::InterfaceEventMark {
         helios_netstack::InterfaceEventMark {
-            queue: self.queues[self.pair(queue_idx)].load(Ordering::Acquire),
-            device: Some(self.device.load(Ordering::Acquire)),
+            queue: self.queues[self.pair(queue_idx)].load(Ordering::SeqCst),
+            device: Some(self.device.load(Ordering::SeqCst)),
+        }
+    }
+
+    fn background_mark(&self, queue_idx: usize) -> helios_netstack::InterfaceEventMark {
+        helios_netstack::InterfaceEventMark {
+            queue: self.background_queues[self.pair(queue_idx)].load(Ordering::SeqCst),
+            device: Some(self.device.load(Ordering::SeqCst)),
+        }
+    }
+}
+
+struct RecordingDirectGuard<'a> {
+    state: &'a RecordingInterfaceState,
+    pair: usize,
+    resolved: bool,
+}
+
+impl RecordingDirectGuard<'_> {
+    fn mark_resolved(&mut self) {
+        self.resolved = true;
+    }
+}
+
+impl Drop for RecordingDirectGuard<'_> {
+    fn drop(&mut self) {
+        let prev = self.state.direct_waiters[self.pair].fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 && !self.resolved && !self.state.pending[self.pair].lock().is_empty() {
+            self.state.background_queues[self.pair].fetch_add(1, Ordering::SeqCst);
+            self.state.background_signals[self.pair].signal();
         }
     }
 }
@@ -1312,6 +1366,108 @@ impl helios_netstack::NetworkInterface for RecordingNetworkInterface {
             })
             .await;
         }
+    }
+
+    fn background_event_mark(&self, queue_idx: usize) -> helios_netstack::InterfaceEventMark {
+        self.inner.background_mark(queue_idx)
+    }
+
+    fn wait_for_background_event_since(
+        &self,
+        queue_idx: usize,
+        mark: helios_netstack::InterfaceEventMark,
+    ) -> impl core::future::Future<Output = ()> + Send + '_ {
+        let pair_idx = self.inner.pair(queue_idx);
+        let queue = self.inner.background_signals[pair_idx].mark();
+        let device_changed = mark.device.map(|_| {
+            let sampled = self.inner.device_signal.mark();
+            self.inner.device_signal.changed(sampled)
+        });
+        async move {
+            let queue_changed = self.inner.background_signals[pair_idx].changed(queue);
+            let mut queue_changed = core::pin::pin!(queue_changed);
+            let mut device_changed = core::pin::pin!(device_changed);
+            core::future::poll_fn(|cx| {
+                let current = self.inner.background_mark(queue_idx);
+                if current.queue != mark.queue
+                    || (mark.device.is_some() && current.device != mark.device)
+                {
+                    return core::task::Poll::Ready(());
+                }
+                if core::future::Future::poll(queue_changed.as_mut(), cx).is_ready() {
+                    return core::task::Poll::Ready(());
+                }
+                if let Some(device_changed) = device_changed.as_mut().as_pin_mut()
+                    && core::future::Future::poll(device_changed, cx).is_ready()
+                {
+                    return core::task::Poll::Ready(());
+                }
+                core::task::Poll::Pending
+            })
+            .await;
+        }
+    }
+
+    fn wait_for_direct_event_since(
+        &self,
+        queue_idx: usize,
+        mark: helios_netstack::InterfaceEventMark,
+    ) -> impl core::future::Future<Output = ()> + Send + '_ {
+        let pair_idx = self.inner.pair(queue_idx);
+        self.inner.direct_waiters[pair_idx].fetch_add(1, Ordering::SeqCst);
+        let guard = RecordingDirectGuard {
+            state: &self.inner,
+            pair: pair_idx,
+            resolved: false,
+        };
+        let queue = self.inner.queue_signals[pair_idx].mark();
+        let device_changed = mark.device.map(|_| {
+            let sampled = self.inner.device_signal.mark();
+            self.inner.device_signal.changed(sampled)
+        });
+        async move {
+            let mut guard = guard;
+            let queue_changed = self.inner.queue_signals[pair_idx].changed(queue);
+            let mut queue_changed = core::pin::pin!(queue_changed);
+            let mut device_changed = core::pin::pin!(device_changed);
+            core::future::poll_fn(|cx| {
+                let current = self.inner.mark(queue_idx);
+                if current.queue != mark.queue
+                    || (mark.device.is_some() && current.device != mark.device)
+                {
+                    guard.mark_resolved();
+                    return core::task::Poll::Ready(());
+                }
+                if core::future::Future::poll(queue_changed.as_mut(), cx).is_ready() {
+                    guard.mark_resolved();
+                    return core::task::Poll::Ready(());
+                }
+                if let Some(device_changed) = device_changed.as_mut().as_pin_mut()
+                    && core::future::Future::poll(device_changed, cx).is_ready()
+                {
+                    guard.mark_resolved();
+                    return core::task::Poll::Ready(());
+                }
+                core::task::Poll::Pending
+            })
+            .await;
+            drop(guard);
+        }
+    }
+
+    fn wake_background_if_pending(&self, queue_idx: usize) {
+        let pair = self.inner.pair(queue_idx);
+        if self.inner.direct_waiters[pair].load(Ordering::SeqCst) == 0
+            && !self.inner.pending[pair].lock().is_empty()
+        {
+            self.inner.background_queues[pair].fetch_add(1, Ordering::SeqCst);
+            self.inner.background_signals[pair].signal();
+        }
+    }
+
+    fn enable_interrupts_on(&self, queue_idx: usize) {
+        let pair = self.inner.pair(queue_idx);
+        self.inner.enabled_interrupts.lock().push(pair);
     }
 }
 

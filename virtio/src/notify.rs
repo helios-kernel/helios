@@ -48,7 +48,7 @@ impl Notify {
     /// the same guarantee [`Self::notified`] gives — the counter was
     /// read before the caller tested its own state.
     pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
+        self.generation.load(Ordering::SeqCst)
     }
 
     /// Waits for the device's next notification.
@@ -76,7 +76,7 @@ impl Notify {
 
     /// Wakes every task waiting on this notification.
     pub fn notify_all(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.generation.fetch_add(1, Ordering::SeqCst);
         self.event.notify(usize::MAX);
     }
 }
@@ -92,7 +92,7 @@ impl Future for Notified<'_> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         loop {
-            if self.notify.generation.load(Ordering::Acquire) != self.observed {
+            if self.notify.generation.load(Ordering::SeqCst) != self.observed {
                 self.listener = None;
                 return Poll::Ready(());
             }

@@ -936,6 +936,27 @@ pub trait NetworkPacketPump {
     /// Gives `arriving` a pair when the device has one that is not
     /// live, after `arriving` restarted or refused to go offline.
     fn take_up_queue_pair(&self, arriving: helios_hal::cpu::ProcessorId);
+
+    /// Polls the queue pair `processor` owns while `processor` is
+    /// idle-polling, waking its waiters without an interrupt.
+    fn poll_local_queue_pair(&self, processor: helios_hal::cpu::ProcessorId) -> bool {
+        let _ = processor;
+        false
+    }
+
+    /// Re-enables interrupts on `processor`'s queue pair under
+    /// `LocalInterruptsMasked` right before halting, fences, and re-tests
+    /// for pending completions. Returns `true` to abort halting.
+    fn prepare_park_queue_pair(&self, processor: helios_hal::cpu::ProcessorId) -> bool {
+        let _ = processor;
+        false
+    }
+
+    /// Suppresses interrupts on `processor`'s queue pair after leaving a
+    /// halt for the upcoming active and idle-polling phase.
+    fn leave_park_queue_pair(&self, processor: helios_hal::cpu::ProcessorId) {
+        let _ = processor;
+    }
 }
 
 /// A network handle's stable numeric name.

@@ -800,6 +800,70 @@ pub trait NetworkInterface: Clone + Send + Sync + 'static {
         mark: InterfaceEventMark,
     ) -> impl Future<Output = ()> + Send + '_;
 
+    /// Samples this interface's background event counters for one queue
+    /// pair (used by a queue pair's background packet pump).
+    fn background_event_mark(&self, queue_idx: usize) -> InterfaceEventMark {
+        self.event_mark(queue_idx)
+    }
+
+    /// Waits until the interface reports a background event past `mark` on
+    /// `queue_idx` (or, while `mark.device` is armed, on the interface as a
+    /// whole). Background waiters are skipped while a direct foreground
+    /// waiter is parked on the same queue pair.
+    fn wait_for_background_event_since(
+        &self,
+        queue_idx: usize,
+        mark: InterfaceEventMark,
+    ) -> impl Future<Output = ()> + Send + '_ {
+        self.wait_for_event_since(queue_idx, mark)
+    }
+
+    /// Waits for an event on `queue_idx` as a direct foreground drainer,
+    /// taking drain priority ahead of the queue pair's background waiter.
+    fn wait_for_direct_event_since(
+        &self,
+        queue_idx: usize,
+        mark: InterfaceEventMark,
+    ) -> impl Future<Output = ()> + Send + '_ {
+        self.wait_for_event_since(queue_idx, mark)
+    }
+
+    /// Wakes `queue_idx`'s background waiter if no direct foreground waiter
+    /// is parked and completions remain pending on the pair.
+    fn wake_background_if_pending(&self, queue_idx: usize) {
+        let _ = queue_idx;
+    }
+
+    /// Polls `queue_idx` for pending completions while its owning processor
+    /// is idle-polling, keeping interrupts suppressed and raising the pair's
+    /// event directly without taking an interrupt. Returns `true` if a
+    /// waiter was woken.
+    fn poll_completions_on(&self, queue_idx: usize) -> bool {
+        let _ = queue_idx;
+        false
+    }
+
+    /// Re-enables interrupts on `queue_idx` under `LocalInterruptsMasked`
+    /// right before its owning processor halts, fences, and re-tests for
+    /// pending completions. Returns `true` if parking must be aborted.
+    fn prepare_park_on(&self, queue_idx: usize) -> bool {
+        let _ = queue_idx;
+        false
+    }
+
+    /// Suppresses interrupts on `queue_idx` after its owning processor
+    /// leaves a halt and resumes active / idle-polling execution.
+    fn leave_park_on(&self, queue_idx: usize) {
+        let _ = queue_idx;
+    }
+
+    /// Re-enables interrupts on `queue_idx` unconditionally and wakes
+    /// waiters if any completion arrived while suppressed (used on
+    /// processor offline hand-off).
+    fn enable_interrupts_on(&self, queue_idx: usize) {
+        let _ = queue_idx;
+    }
+
     /// Interrupts this queue pair's own message has raised since boot.
     ///
     /// The distribution across pairs is what says whether steering is

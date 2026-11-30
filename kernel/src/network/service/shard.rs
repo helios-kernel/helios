@@ -551,6 +551,21 @@ pub(super) struct ShardWait {
 /// So the two marks are taken together, in the one call that also
 /// decides which shard and which queue pair the operation belongs to,
 /// and [`NetworkService::wait_for_shard_progress`] takes nothing else.
+/// Which device event channel a [`NetworkWait`] parks on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NetworkWaitRole {
+    /// Ordinary foreground operation (connect, write, UDP, DNS, or a read
+    /// running on a different processor than the pair's owner).
+    Operation,
+    /// A TCP reader parked on the queue pair its own processor drains:
+    /// wakes ahead of the background packet pump so the reader drains the
+    /// ring directly before the pump runs an extra round.
+    DirectReader,
+    /// A queue pair's background packet pump: wakes only when no direct
+    /// reader is parked on the same pair (or on an interface-wide event).
+    Pump,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct NetworkWait {
     pub(super) shard: ShardWait,
@@ -559,6 +574,7 @@ pub(super) struct NetworkWait {
     /// two would otherwise park on a pair whose mark it never sampled.
     pub(super) queue_idx: usize,
     pub(super) device: InterfaceEventMark,
+    pub(super) role: NetworkWaitRole,
 }
 
 /// Which arrival signal an operation parks on.

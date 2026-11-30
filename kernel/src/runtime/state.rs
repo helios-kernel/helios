@@ -1009,6 +1009,13 @@ where
         self.inner.network_service.get().cloned()
     }
 
+    /// Borrows the installed network service without cloning its `Arc`,
+    /// for tight idle-polling loops that check local device completions on
+    /// every spin iteration.
+    pub fn network_service_ref(&self) -> Option<&NetworkService> {
+        self.inner.network_service.get()
+    }
+
     pub fn orphaned_socket_retirement(&self) -> crate::RuntimeSocketRetirement {
         self.inner.orphaned_sockets.clone()
     }

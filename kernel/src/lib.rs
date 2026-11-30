@@ -128,21 +128,21 @@ pub use exec::{
     CompactionBudget, CompactionPolicy, CompactionReport, CompactionTarget, Compactor,
     DEFAULT_PERF_METRIC_CAPACITY, DEFAULT_PROFILE_STACK_CAPACITY, DEFAULT_TRACE_HISTORY_CAPACITY,
     Executor, ExecutorGroup, ExecutorRunStats, FoldedProfileSample, FreezeError, FrozenMachine,
-    GUEST_TIME_SLICE, IdleOutcome, InstanceSpawner, JoinHandle, KernelClock, LocalJoinHandle,
-    MAX_FILTER_PREFIX_BYTES, MAX_FILTER_PREFIXES, MachineObservation, Mutex, MutexGuard,
-    NoObservation, Notified, Notify, NotifyWaiter, ObservationScope, OfflineError, OfflineRefusal,
-    OnlineError, OnlineSet, OwnInstance, OwnedRawMutexLease, OwnedRawRwLockReadLease,
-    OwnedRawRwLockWriteLease, PerfMetricFilter, PerfMetricHistory, PerfMetricSample, PerfSample,
-    PinnedSpawnError, PinnedTasks, PrefixSet, PrefixSetError, PressureLevel, ProcessorControl,
-    ProcessorLifecycle, ProfileFilter, ProfileHistory, ProfileScope, ProfileSink, ProgressChanged,
-    ProgressMark, ProgressSignal, RawMutex, RawMutexLease, RawRwLock, RawRwLockReadLease,
-    RawRwLockWriteLease, ReadyLink, RwLock, RwLockReadGuard, RwLockWriteGuard, SequenceSignal,
-    SharedTimeline, SignalTimeline, Sleep, Spawner, SubtreeObservation, TaskCapacityError,
-    TaskFunding, Timeline, TimelineError, TimelinePoint, TimelineSource, Timer, TraceCursorPage,
-    TraceEvent, TraceField, TraceFilter, TraceHistory, TraceLevel, TraceLog, TraceValue,
-    UptimeClock, YieldNow, elapsed_millis, matches_perf_metric_filter, matches_profile_filter,
-    matches_trace_filter, monotonic_nanos, parse_console_text, wait_timelines,
-    wall_clock_offset_nanos, yield_now,
+    GUEST_TIME_SLICE, IdleOutcome, IdlePoller, InstanceSpawner, JoinHandle, KernelClock,
+    LocalJoinHandle, MAX_FILTER_PREFIX_BYTES, MAX_FILTER_PREFIXES, MachineObservation, Mutex,
+    MutexGuard, NoIdlePoller, NoObservation, Notified, Notify, NotifyWaiter, ObservationScope,
+    OfflineError, OfflineRefusal, OnlineError, OnlineSet, OwnInstance, OwnedRawMutexLease,
+    OwnedRawRwLockReadLease, OwnedRawRwLockWriteLease, PerfMetricFilter, PerfMetricHistory,
+    PerfMetricSample, PerfSample, PinnedSpawnError, PinnedTasks, PrefixSet, PrefixSetError,
+    PressureLevel, ProcessorControl, ProcessorLifecycle, ProfileFilter, ProfileHistory,
+    ProfileScope, ProfileSink, ProgressChanged, ProgressMark, ProgressSignal, RawMutex,
+    RawMutexLease, RawRwLock, RawRwLockReadLease, RawRwLockWriteLease, ReadyLink, RwLock,
+    RwLockReadGuard, RwLockWriteGuard, SequenceSignal, SharedTimeline, SignalTimeline, Sleep,
+    Spawner, SubtreeObservation, TaskCapacityError, TaskFunding, Timeline, TimelineError,
+    TimelinePoint, TimelineSource, Timer, TraceCursorPage, TraceEvent, TraceField, TraceFilter,
+    TraceHistory, TraceLevel, TraceLog, TraceValue, UptimeClock, YieldNow, elapsed_millis,
+    matches_perf_metric_filter, matches_profile_filter, matches_trace_filter, monotonic_nanos,
+    parse_console_text, wait_timelines, wall_clock_offset_nanos, yield_now,
 };
 pub use gpu::{
     BlobCreate, BlobHold, BlobMapping, CompletionSignal, Gpu3dOwnership, Gpu3dService,
@@ -1438,7 +1438,13 @@ impl<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog + Clone, MeasuredBootImpl: Mea
     /// first. The outcome says whether the wake arrived during the
     /// poll or after the park, for the host-side profile.
     pub fn park_until_work(&self) -> IdleOutcome {
-        self.executor.park_until_work(&self.timer, || false)
+        self.park_until_work_with_poller(&NoIdlePoller)
+    }
+
+    /// [`Self::park_until_work`] with a local device completion poller.
+    pub fn park_until_work_with_poller<Poller: IdlePoller>(&self, poller: &Poller) -> IdleOutcome {
+        self.executor
+            .park_until_work_with_poller(&self.timer, || false, poller)
     }
 
     pub fn run(&self) -> ! {
@@ -1448,9 +1454,18 @@ impl<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog + Clone, MeasuredBootImpl: Mea
     /// [`Self::run`] for a run loop whose layer owns per-processor state
     /// of its own, as [`Self::run_until_stalled_with_steps`] describes.
     pub(crate) fn run_with_steps<Steps: exec::ProcessorStep>(&self, steps: &Steps) -> ! {
+        self.run_with_steps_and_poller(steps, &NoIdlePoller)
+    }
+
+    /// [`Self::run_with_steps`] with a local device completion poller.
+    pub(crate) fn run_with_steps_and_poller<Steps: exec::ProcessorStep, Poller: IdlePoller>(
+        &self,
+        steps: &Steps,
+        poller: &Poller,
+    ) -> ! {
         loop {
             if self.run_until_stalled_with_steps(steps).progress_count() == 0 {
-                self.park_until_work();
+                self.park_until_work_with_poller(poller);
             }
         }
     }
@@ -1459,6 +1474,20 @@ impl<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog + Clone, MeasuredBootImpl: Mea
     where
         Fut: Future + 'static,
         Fut::Output: 'static,
+    {
+        self.run_local_future_with_poller(future, &NoIdlePoller)
+    }
+
+    /// [`Self::run_local_future`] with a local device completion poller.
+    pub fn run_local_future_with_poller<Fut, Poller>(
+        &self,
+        future: Fut,
+        poller: &Poller,
+    ) -> Fut::Output
+    where
+        Fut: Future + 'static,
+        Fut::Output: 'static,
+        Poller: IdlePoller,
     {
         let parker = Arc::new(LocalFutureParker::new(self.cpu.clone()));
         let waker = Waker::from(parker.clone());
@@ -1480,8 +1509,11 @@ impl<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog + Clone, MeasuredBootImpl: Mea
                         // processor that halts without publishing
                         // `Parked` is one whose cross-processor wakes
                         // arrive on the next scheduler tick.
-                        self.executor
-                            .park_until_work(&self.timer, || parker.is_notified());
+                        self.executor.park_until_work_with_poller(
+                            &self.timer,
+                            || parker.is_notified(),
+                            poller,
+                        );
                     }
                 }
             }
