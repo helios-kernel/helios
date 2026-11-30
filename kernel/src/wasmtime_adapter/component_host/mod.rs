@@ -175,6 +175,57 @@ where
     write_serial: crate::DebugSerialWriter,
     phase: ComponentPhase,
     sleep: Option<crate::Sleep<CpuImpl>>,
+    registered_waker: Option<core::task::Waker>,
+}
+
+impl<CpuImpl, Fut> ComponentPhaseHeartbeat<'_, CpuImpl, Fut>
+where
+    CpuImpl: Cpu + Clone,
+    Fut: Future,
+{
+    #[cold]
+    #[inline(never)]
+    fn poll_heartbeat_slow(self: Pin<&mut Self>, cx: &mut Context<'_>) {
+        // SAFETY: `sleep` is structurally pinned with `Self`; updates use `Pin::set`.
+        let this = unsafe { self.get_unchecked_mut() };
+        // SAFETY: `this.sleep` is structurally pinned with `Self`.
+        let mut sleep = unsafe { Pin::new_unchecked(&mut this.sleep) };
+        let interval = Duration::from_nanos(COMPONENT_PHASE_HEARTBEAT_INTERVAL_NANOS);
+        loop {
+            if sleep.as_ref().as_pin_ref().is_none() {
+                sleep.set(Some(this.timer.sleep_for(interval)));
+            }
+            let current = sleep
+                .as_mut()
+                .as_pin_mut()
+                .expect("heartbeat sleep was just armed");
+            match current.poll(cx) {
+                Poll::Pending => {
+                    if !this
+                        .registered_waker
+                        .as_ref()
+                        .is_some_and(|waker| waker.will_wake(cx.waker()))
+                    {
+                        this.registered_waker = Some(cx.waker().clone());
+                    }
+                    return;
+                }
+                Poll::Ready(()) => {
+                    let now = monotonic_nanos(this.cpu);
+                    this.progress.record_progress();
+                    if cfg!(debug_assertions) {
+                        let elapsed_ms = elapsed_millis(this.phase.started_at, now);
+                        this.write_serial.emit_fmt(format_args!(
+                            "\n[KDBG {}-progress elapsed_ms={elapsed_ms}]\n",
+                            this.phase.name
+                        ));
+                    }
+                    sleep.set(None);
+                    this.registered_waker = None;
+                }
+            }
+        }
+    }
 }
 
 impl<CpuImpl, Fut> Future for ComponentPhaseHeartbeat<'_, CpuImpl, Fut>
@@ -192,41 +243,28 @@ where
         let this = unsafe { self.get_unchecked_mut() };
         // SAFETY: `this.future` is structurally pinned with `Self` and never moved out.
         let future = unsafe { Pin::new_unchecked(&mut this.future) };
-        // SAFETY: `this.sleep` is structurally pinned with `Self`; updates use `Pin::set`.
-        let mut sleep = unsafe { Pin::new_unchecked(&mut this.sleep) };
-        let cpu = this.cpu;
-        let timer = this.timer;
-        let progress = this.progress;
-        let write_serial = this.write_serial;
-        let phase = &this.phase;
         if let Poll::Ready(output) = future.poll(cx) {
             return Poll::Ready(output);
         }
-        let interval = Duration::from_nanos(COMPONENT_PHASE_HEARTBEAT_INTERVAL_NANOS);
-        loop {
-            if sleep.as_ref().as_pin_ref().is_none() {
-                sleep.set(Some(timer.sleep_for(interval)));
-            }
-            let current = sleep
-                .as_mut()
-                .as_pin_mut()
-                .expect("heartbeat sleep was just armed");
-            match current.poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(()) => {
-                    let now = monotonic_nanos(cpu);
-                    progress.record_progress();
-                    if cfg!(debug_assertions) {
-                        let elapsed_ms = elapsed_millis(phase.started_at, now);
-                        write_serial.emit_fmt(format_args!(
-                            "\n[KDBG {}-progress elapsed_ms={elapsed_ms}]\n",
-                            phase.name
-                        ));
-                    }
-                    sleep.set(None);
-                }
-            }
+        // Fast path: once the heartbeat sleep is armed and registered with this
+        // task's waker, stay off the clock and `AtomicWaker` until the timer
+        // wheel actually fires the sleep (every 5 s) or the future migrates to
+        // a different task waker. Re-polling `Sleep` on every cooperative yield
+        // adds a clock read plus `AtomicWaker` RMWs to tight yield loops like
+        // `sched-tasks`.
+        // SAFETY: `this.sleep` is structurally pinned with `Self` and only read here.
+        if let Some(current) = unsafe { Pin::new_unchecked(&this.sleep) }.as_pin_ref()
+            && !current.is_fired()
+            && this
+                .registered_waker
+                .as_ref()
+                .is_some_and(|waker| waker.will_wake(cx.waker()))
+        {
+            return Poll::Pending;
         }
+        // SAFETY: `this` was projected from `Pin<&mut Self>` and never moved.
+        unsafe { Pin::new_unchecked(this) }.poll_heartbeat_slow(cx);
+        Poll::Pending
     }
 }
 
@@ -250,6 +288,7 @@ where
         write_serial,
         phase,
         sleep: None,
+        registered_waker: None,
     }
 }
 
@@ -6537,6 +6576,73 @@ mod tests {
         assert_eq!(stats.global_runnable_count(), 0);
         assert_eq!(timer.registered_sleeps(), 0);
         assert_eq!(futures_lite::future::block_on(handle), 42);
+    }
+
+    /// Tight cooperative yield loops stay on the heartbeat's fast path without
+    /// re-arming sleeps, and migrating the future to a different waker still
+    /// wakes the new waker when the heartbeat interval elapses.
+    #[test]
+    fn heartbeat_fast_path_handles_tight_yields_and_waker_migration() {
+        use alloc::task::Wake;
+        use core::pin::pin;
+        use core::sync::atomic::AtomicUsize;
+        use core::task::{Context, Waker};
+
+        struct CountingWake(AtomicUsize);
+        impl Wake for CountingWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let cpu = ManualClockCpu::new();
+        let group = crate::ExecutorGroup::new(crate::test_support::single_node_pool(1));
+        let executor = Executor::new(group, ProgressCounter::new(), ProcessorId::new(0));
+        let timer = executor.timer(cpu.clone());
+        let progress = ProgressCounter::new();
+
+        {
+            let mut hb = pin!(with_component_phase_heartbeat(
+                core::future::pending::<()>(),
+                &cpu,
+                &timer,
+                &progress,
+                CAPTURE_SERIAL,
+                ComponentPhase {
+                    name: "test:yield-fast-path",
+                    started_at: 0,
+                },
+            ));
+
+            let wake_a = Arc::new(CountingWake(AtomicUsize::new(0)));
+            let waker_a = Waker::from(wake_a.clone());
+            let mut cx_a = Context::from_waker(&waker_a);
+            for _ in 0..1000 {
+                assert_eq!(hb.as_mut().poll(&mut cx_a), Poll::Pending);
+            }
+            assert_eq!(timer.registered_sleeps(), 1);
+            assert_eq!(progress.snapshot(), 0);
+
+            // Switching to a second waker must re-register the timer sleep with `wake_b`.
+            let wake_b = Arc::new(CountingWake(AtomicUsize::new(0)));
+            let waker_b = Waker::from(wake_b.clone());
+            let mut cx_b = Context::from_waker(&waker_b);
+            assert_eq!(hb.as_mut().poll(&mut cx_b), Poll::Pending);
+            assert_eq!(timer.registered_sleeps(), 1);
+
+            cpu.advance(COMPONENT_PHASE_HEARTBEAT_INTERVAL_NANOS);
+            let _ = timer.fire_expired();
+            assert_eq!(wake_a.0.load(Ordering::Acquire), 0);
+            assert_eq!(wake_b.0.load(Ordering::Acquire), 1);
+
+            assert_eq!(hb.as_mut().poll(&mut cx_b), Poll::Pending);
+            assert_eq!(progress.snapshot(), 1);
+            assert_eq!(timer.registered_sleeps(), 1);
+        }
+        assert_eq!(timer.registered_sleeps(), 0);
     }
 
     #[test]
