@@ -160,7 +160,7 @@ use alloc::boxed::Box;
 use core::future::poll_fn;
 use core::marker::PhantomData;
 use core::pin::pin;
-use core::sync::atomic::{AtomicU8, AtomicU16, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
 use core::task::Poll;
 use core::time::Duration;
 
@@ -241,6 +241,10 @@ struct Control {
     phase: AtomicU8,
     hold: AtomicU8,
     freezer: AtomicU16,
+    /// Set by the freezer during phase 2 of a hibernate freeze, instructing
+    /// already-parked secondaries to transition into [`Cpu::stop_current`] so
+    /// their architectural state is saved and hardware cores stop cleanly.
+    stop_secondaries: AtomicBool,
 }
 
 impl FreezeBarrier {
@@ -250,6 +254,7 @@ impl FreezeBarrier {
                 phase: AtomicU8::new(Phase::Running as u8),
                 hold: AtomicU8::new(0),
                 freezer: AtomicU16::new(0),
+                stop_secondaries: AtomicBool::new(false),
             }),
             arrivals: (0..processors)
                 .map(|_| CachePadded::new(AtomicU8::new(NOT_ARRIVED)))
@@ -302,7 +307,7 @@ impl FreezeBarrier {
             return;
         }
         // From the arrival to the end of the freeze no handler runs here.
-        let _masked = LocalInterruptsMasked::new();
+        let mut masked = Some(LocalInterruptsMasked::new());
         let arrival = &self.arrivals[usize::from(processor.id())];
         loop {
             let freezer = ProcessorId::new(self.control.freezer.load(Ordering::Relaxed));
@@ -310,6 +315,27 @@ impl FreezeBarrier {
             self.arrived.notify_all();
             cpu.wake_processor(freezer);
             cpu.park_wake_only(hold, held);
+            if self.control.stop_secondaries.load(Ordering::Acquire) {
+                let stop_held = hold.load(Ordering::Acquire);
+                if stop_held & HELD != 0 {
+                    // Narrow to wake/shootdown-only BEFORE lifting the local
+                    // interrupt flag so no device or timer interrupt can fire
+                    // in the gap while x86's `stop_current` still sees `IF=1`
+                    // to leave the shootdown set safely.
+                    let wake_mask = cpu.mask_to_wake_only();
+                    drop(masked.take());
+                    arrival.store(stop_held, Ordering::Release);
+                    cpu.stop_current();
+                    arrival.store(NOT_ARRIVED, Ordering::Release);
+                    drop(wake_mask);
+                    held = hold.load(Ordering::Acquire);
+                    if held & HELD == 0 {
+                        return;
+                    }
+                    masked = Some(LocalInterruptsMasked::new());
+                    continue;
+                }
+            }
             arrival.store(NOT_ARRIVED, Ordering::Release);
             held = hold.load(Ordering::Acquire);
             if held & HELD == 0 {
@@ -385,6 +411,22 @@ impl FreezeBarrier {
         }
     }
 
+    /// Restarts every online secondary that transitioned into
+    /// [`Cpu::stop_current`] during a hibernate freeze.
+    fn restart_secondaries<CpuImpl: Cpu>(
+        &self,
+        cpu: &CpuImpl,
+        online: &OnlineSet,
+        freezer: ProcessorId,
+    ) {
+        for index in 0..self.arrivals.len() {
+            let processor = processor_at(index);
+            if processor != freezer && online.contains(processor) {
+                cpu.restart_processor(processor);
+            }
+        }
+    }
+
     /// Releases the secondaries, in the order of the module
     /// documentation, and returns once every one has left its park.
     fn release<CpuImpl: Cpu>(
@@ -393,22 +435,31 @@ impl FreezeBarrier {
         online: &OnlineSet,
         freezer: ProcessorId,
         held: u8,
+        stopped_secondaries: bool,
     ) {
         self.control
             .phase
             .store(Phase::Thawing as u8, Ordering::Release);
+        self.control
+            .stop_secondaries
+            .store(false, Ordering::Release);
         self.control.hold.store(held & !HELD, Ordering::Release);
-        // Every parked processor is online: it joined the set before it
-        // could reach a boundary, and none leaves it while the freezer
+        // Every parked or stopped processor is online: it joined the set before
+        // it could reach a boundary, and none leaves it while the freezer
         // holds the transition lock.
-        self.wake_secondaries(cpu, online, freezer);
+        if stopped_secondaries {
+            self.restart_secondaries(cpu, online, freezer);
+        } else {
+            self.wake_secondaries(cpu, online, freezer);
+        }
         for (index, arrival) in self.arrivals.iter().enumerate() {
             if index == usize::from(freezer.id()) {
                 continue;
             }
-            // A secondary that parked is a few instructions from leaving
-            // once `hold` changes; one that never arrived is not waited
-            // for, and finds `hold` released when it does.
+            // A secondary that parked or stopped is a few instructions from
+            // leaving once `hold` changes or `restart_processor` returns it;
+            // one that never arrived is not waited for, and finds `hold`
+            // released when it does.
             while arrival.load(Ordering::Acquire) == held {
                 core::hint::spin_loop();
             }
@@ -446,10 +497,11 @@ impl Drop for PhaseClaim<'_> {
 /// A freeze that has set `hold` and has not released it: what a dropped
 /// future or a returned guard releases.
 struct Release<CpuImpl: Cpu + Clone> {
-    group: &'static ExecutorGroup,
+    group: ExecutorGroup,
     cpu: CpuImpl,
     freezer: ProcessorId,
     held: u8,
+    stopped_secondaries: bool,
     /// The lifecycle's transition lock, held from before `hold` is set
     /// until the release has finished: no processor joins or leaves the
     /// online set by an offline or online while the barrier counts it.
@@ -459,9 +511,13 @@ struct Release<CpuImpl: Cpu + Clone> {
 
 impl<CpuImpl: Cpu + Clone> Drop for Release<CpuImpl> {
     fn drop(&mut self) {
-        self.group
-            .freeze
-            .release(&self.cpu, self.group.online(), self.freezer, self.held);
+        self.group.freeze().release(
+            &self.cpu,
+            self.group.online(),
+            self.freezer,
+            self.held,
+            self.stopped_secondaries,
+        );
     }
 }
 
@@ -539,115 +595,227 @@ impl Executor {
         arrival_deadline: Duration,
         interrupt_guests: impl FnOnce(),
     ) -> Result<FrozenMachine<CpuImpl, WatchdogImpl>, FreezeError> {
-        // Held for the whole future, and moved into the answer at its
-        // end, so that the future is `!Send` (a value that nothing uses
-        // later is not kept across an await, and would not count): the
-        // freezer is the processor that polls this first, and its task
-        // must stay on that processor's own queue (`spawn_local`), never
-        // in the global queue another processor could pop it from.
-        let processor_local = PhantomData::<*mut ()>;
-        let group = self.group();
-        let barrier = &group.freeze;
-        let online = group.online();
-        let cpu = timer.cpu();
-        let freezer = current_processor();
+        self.freeze_inner(timer, watchdog, arrival_deadline, interrupt_guests, false)
+            .await
+    }
 
-        barrier
-            .control
-            .phase
-            .compare_exchange(
-                Phase::Running as u8,
-                Phase::Freezing as u8,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .map_err(|_| FreezeError::AlreadyFreezing)?;
-        // An offline or online in flight finishes before the barrier
-        // counts anything, and none starts until the thaw is done.
-        let claim = PhaseClaim {
-            phase: &barrier.control.phase,
-        };
-        let transition = group.lifecycle().lock_transitions().await;
-        claim.hand_to_release();
-        let generation = ((barrier.control.hold.load(Ordering::Relaxed) >> 1) + 1) % GENERATIONS;
-        let held = (generation << 1) | HELD;
-        barrier
-            .control
-            .freezer
-            .store(freezer.id(), Ordering::Relaxed);
-        // `SeqCst`, before any read of the online set: the freezer's half
-        // of the join handshake (`FreezeBarrier::join_checkpoint`).
-        barrier.control.hold.store(held, Ordering::SeqCst);
-        // From here a drop, whether of the guard or of this future,
-        // releases the machine.
-        let release = Release {
-            group,
-            cpu: cpu.clone(),
-            freezer,
-            held,
-            _transition: transition,
-        };
+    pub(crate) fn freeze_handle(&self) -> FreezeHandle {
+        FreezeHandle {
+            group: self.group(),
+        }
+    }
 
-        interrupt_guests();
-        barrier.wake_secondaries(cpu, online, freezer);
+    /// Freezes every online processor at a scheduler boundary and then transitions
+    /// every online secondary into [`Cpu::stop_current`], waiting until each
+    /// secondary has saved its architectural state and stopped in hardware.
+    ///
+    /// Dropping or thawing the returned [`FrozenMachine`] restarts every stopped
+    /// secondary via [`Cpu::restart_processor`] and waits until all of them have
+    /// resumed and rejoined the scheduler.
+    pub async fn freeze_for_hibernate<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog>(
+        &self,
+        timer: &Timer<CpuImpl>,
+        watchdog: WatchdogImpl,
+        arrival_deadline: Duration,
+        interrupt_guests: impl FnOnce(),
+    ) -> Result<FrozenMachine<CpuImpl, WatchdogImpl>, FreezeError> {
+        self.freeze_inner(timer, watchdog, arrival_deadline, interrupt_guests, true)
+            .await
+    }
 
-        let deadline = cpu
-            .now()
-            .saturating_add(cpu.timebase().duration_to_ticks(arrival_deadline));
-        let mut expiry = pin!(timer.sleep_until(deadline));
-        let mut arrival = barrier.arrived.waiter();
-        let arrived = poll_fn(|context| {
-            loop {
-                let Some(missing) = barrier.first_missing(online, freezer, held) else {
-                    return Poll::Ready(Ok(()));
-                };
-                if expiry.as_mut().poll(context).is_ready() {
-                    return Poll::Ready(Err(FreezeError::ProcessorDidNotArrive {
-                        processor: missing,
-                    }));
-                }
-                // The waiter is armed before `first_missing` reads, and
-                // re-armed each time it completes.
-                match barrier.arrived.poll_notified(context, &mut arrival) {
-                    Poll::Ready(()) => {}
-                    Poll::Pending => return Poll::Pending,
-                }
-            }
-        })
-        .await;
-        arrived?;
-
-        // No await from here: this processor polls nothing else until the
-        // guard is dropped.
-        let mask = cpu.mask_to_wake_only();
-        barrier
-            .control
-            .phase
-            .store(Phase::Frozen as u8, Ordering::Release);
-        Ok(FrozenMachine {
-            _release: release,
-            _mask: mask,
-            _processor_local: processor_local,
+    async fn freeze_inner<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog>(
+        &self,
+        timer: &Timer<CpuImpl>,
+        watchdog: WatchdogImpl,
+        arrival_deadline: Duration,
+        interrupt_guests: impl FnOnce(),
+        stop_secondaries: bool,
+    ) -> Result<FrozenMachine<CpuImpl, WatchdogImpl>, FreezeError> {
+        freeze_group_inner(
+            self.group(),
+            timer,
             watchdog,
-        })
+            arrival_deadline,
+            interrupt_guests,
+            stop_secondaries,
+        )
+        .await
     }
 
     /// A scheduler boundary of this processor's run loop; see
     /// [`FreezeBarrier::checkpoint`].
     #[inline(always)]
     pub(crate) fn freeze_checkpoint<CpuImpl: Cpu + Clone>(&self, cpu: &CpuImpl) {
-        self.group().freeze.checkpoint(cpu);
+        self.group().freeze().checkpoint(cpu);
     }
 
     /// The boundary a processor reaches once it has joined the online
     /// set; see [`FreezeBarrier::join_checkpoint`].
     pub(crate) fn freeze_join_checkpoint<CpuImpl: Cpu + Clone>(&self, cpu: &CpuImpl) {
-        self.group().freeze.join_checkpoint(cpu);
+        self.group().freeze().join_checkpoint(cpu);
     }
 
     /// Whether a freeze that this processor did not ask for is holding
     /// the machine.
     pub(crate) fn freeze_requested_of_this_processor(&self) -> bool {
-        self.group().freeze.requested_of(self.owner_processor())
+        self.group().freeze().requested_of(self.owner_processor())
     }
+}
+
+/// Copyable handle to an [`ExecutorGroup`]'s freeze barrier, allowing a
+/// BSP-pinned task spawned with `spawn_local_detached` to freeze the machine
+/// without borrowing the [`Executor`] owned by the run loop.
+#[derive(Clone, Copy)]
+pub(crate) struct FreezeHandle {
+    group: ExecutorGroup,
+}
+
+impl FreezeHandle {
+    pub(crate) async fn freeze_for_hibernate<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog>(
+        &self,
+        timer: &Timer<CpuImpl>,
+        watchdog: WatchdogImpl,
+        arrival_deadline: Duration,
+        interrupt_guests: impl FnOnce(),
+    ) -> Result<FrozenMachine<CpuImpl, WatchdogImpl>, FreezeError> {
+        freeze_group_inner(
+            self.group,
+            timer,
+            watchdog,
+            arrival_deadline,
+            interrupt_guests,
+            true,
+        )
+        .await
+    }
+}
+
+async fn freeze_group_inner<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog>(
+    group: ExecutorGroup,
+    timer: &Timer<CpuImpl>,
+    watchdog: WatchdogImpl,
+    arrival_deadline: Duration,
+    interrupt_guests: impl FnOnce(),
+    stop_secondaries: bool,
+) -> Result<FrozenMachine<CpuImpl, WatchdogImpl>, FreezeError> {
+    // Held for the whole future, and moved into the answer at its
+    // end, so that the future is `!Send` (a value that nothing uses
+    // later is not kept across an await, and would not count): the
+    // freezer is the processor that polls this first, and its task
+    // must stay on that processor's own queue (`spawn_local`), never
+    // in a node queue another processor could pop it from.
+    let processor_local = PhantomData::<*mut ()>;
+    let barrier = group.freeze();
+    let online = group.online();
+    let cpu = timer.cpu();
+    let freezer = current_processor();
+
+    barrier
+        .control
+        .phase
+        .compare_exchange(
+            Phase::Running as u8,
+            Phase::Freezing as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .map_err(|_| FreezeError::AlreadyFreezing)?;
+    // An offline or online in flight finishes before the barrier
+    // counts anything, and none starts until the thaw is done.
+    let claim = PhaseClaim {
+        phase: &barrier.control.phase,
+    };
+    let transition = group.lifecycle().lock_transitions().await;
+    claim.hand_to_release();
+    let generation = ((barrier.control.hold.load(Ordering::Relaxed) >> 1) + 1) % GENERATIONS;
+    let held = (generation << 1) | HELD;
+    barrier
+        .control
+        .stop_secondaries
+        .store(false, Ordering::Relaxed);
+    barrier
+        .control
+        .freezer
+        .store(freezer.id(), Ordering::Relaxed);
+    // `SeqCst`, before any read of the online set: the freezer's half
+    // of the join handshake (`FreezeBarrier::join_checkpoint`).
+    barrier.control.hold.store(held, Ordering::SeqCst);
+    // From here a drop, whether of the guard or of this future,
+    // releases the machine.
+    let mut release = Release {
+        group,
+        cpu: cpu.clone(),
+        freezer,
+        held,
+        stopped_secondaries: false,
+        _transition: transition,
+    };
+
+    interrupt_guests();
+    barrier.wake_secondaries(cpu, online, freezer);
+
+    let deadline = cpu
+        .now()
+        .saturating_add(cpu.timebase().duration_to_ticks(arrival_deadline));
+    let mut expiry = pin!(timer.sleep_until(deadline));
+    let mut arrival = barrier.arrived.waiter();
+    let arrived = poll_fn(|context| {
+        loop {
+            let Some(missing) = barrier.first_missing(online, freezer, held) else {
+                return Poll::Ready(Ok(()));
+            };
+            if expiry.as_mut().poll(context).is_ready() {
+                return Poll::Ready(Err(FreezeError::ProcessorDidNotArrive {
+                    processor: missing,
+                }));
+            }
+            // The waiter is armed before `first_missing` reads, and
+            // re-armed each time it completes.
+            match barrier.arrived.poll_notified(context, &mut arrival) {
+                Poll::Ready(()) => {}
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    })
+    .await;
+    arrived?;
+
+    // No await from here: this processor polls nothing else until the
+    // guard is dropped.
+    let mask = cpu.mask_to_wake_only();
+    if stop_secondaries && online.count() > 1 {
+        // Phase 2: every online secondary is already parked at a scheduler
+        // boundary. Advance `hold` with `stop_secondaries = true` so each
+        // secondary saves its architectural state and enters `stop_current`.
+        let stop_gen = ((held >> 1) + 1) % GENERATIONS;
+        let stop_held = (stop_gen << 1) | HELD;
+        barrier
+            .control
+            .stop_secondaries
+            .store(true, Ordering::Release);
+        barrier.control.hold.store(stop_held, Ordering::SeqCst);
+        release.held = stop_held;
+        release.stopped_secondaries = true;
+        barrier.wake_secondaries(cpu, online, freezer);
+        for index in 0..barrier.arrivals.len() {
+            let processor = processor_at(index);
+            if processor == freezer || !online.contains(processor) {
+                continue;
+            }
+            while barrier.arrivals[index].load(Ordering::Acquire) != stop_held {
+                core::hint::spin_loop();
+            }
+            cpu.wait_processor_stopped(processor);
+        }
+    }
+    barrier
+        .control
+        .phase
+        .store(Phase::Frozen as u8, Ordering::Release);
+    Ok(FrozenMachine {
+        _release: release,
+        _mask: mask,
+        _processor_local: processor_local,
+        watchdog,
+    })
 }

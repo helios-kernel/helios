@@ -1,3 +1,6 @@
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::{
     ComponentNetworkService, RawMutexGuardResource, RawMutexResource, RawRwLockReadGuardResource,
     RawRwLockResource, RawRwLockWriteGuardResource, SerialPortResource, TcpStreamResource,
@@ -5,7 +8,62 @@ use crate::{
 };
 
 pub struct ComponentSerialPort {
+    pub can_read: bool,
+    pub can_write: bool,
     pub _resource: SerialPortResource,
+}
+
+/// Active instruction-sampling lease held in a component's resource table.
+/// Dropping the handle (by guest drop or store teardown) stops sampling.
+pub struct ComponentSamplingSession(pub crate::SamplingSession);
+
+/// Active snapshot-hold lease held in a component's resource table.
+///
+/// Explicit guest drop calls [`Self::release_now`] and releases the runtime
+/// state's hold immediately; an unclosed handle dropped during store teardown
+/// marks [`crate::SnapshotRetirementSender`], which [`crate::StoreSocketRetirement`]
+/// drains right after the resource table drops.
+pub struct ComponentSnapshotHold {
+    token: u64,
+    has_generation_id: bool,
+    retirement: crate::SnapshotRetirementSender,
+    released: bool,
+}
+
+impl ComponentSnapshotHold {
+    pub fn new(
+        token: u64,
+        has_generation_id: bool,
+        retirement: crate::SnapshotRetirementSender,
+    ) -> Self {
+        Self {
+            token,
+            has_generation_id,
+            retirement,
+            released: false,
+        }
+    }
+
+    pub const fn has_generation_id(&self) -> bool {
+        self.has_generation_id
+    }
+
+    pub fn release_now(&mut self) -> Option<u64> {
+        if self.released {
+            return None;
+        }
+        self.released = true;
+        Some(self.token)
+    }
+}
+
+impl Drop for ComponentSnapshotHold {
+    fn drop(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.retirement.mark_released(self.token);
+        }
+    }
 }
 
 pub struct ComponentTcpStream<Backend> {
@@ -153,6 +211,365 @@ pub struct ComponentRawRwLockReadGuard {
 
 pub struct ComponentRawRwLockWriteGuard {
     pub _resource: RawRwLockWriteGuardResource,
+}
+
+/// Concrete TCP listener resource for `helios:system/net.tcp-listener`.
+///
+/// Non-generic so `bindgen!` maps `helios:system/net.tcp-listener` directly to
+/// it across both component worlds; retires the underlying listener handle via
+/// [`crate::SocketRetirementSender`] on drop unless disarmed for hand-off.
+pub struct ComponentTcpListener {
+    raw: Option<u64>,
+    local_address: crate::NetworkIpAddress,
+    local_port: u16,
+    hop_limit: u8,
+    retire: crate::SocketRetirementSender,
+}
+
+impl ComponentTcpListener {
+    pub fn new(
+        raw: u64,
+        local_address: crate::NetworkIpAddress,
+        local_port: u16,
+        hop_limit: u8,
+        retire: crate::SocketRetirementSender,
+    ) -> Self {
+        Self {
+            raw: Some(raw),
+            local_address,
+            local_port,
+            hop_limit,
+            retire,
+        }
+    }
+
+    pub const fn raw(&self) -> Option<u64> {
+        self.raw
+    }
+
+    pub const fn local_address(&self) -> crate::NetworkIpAddress {
+        self.local_address
+    }
+
+    pub const fn local_port(&self) -> u16 {
+        self.local_port
+    }
+
+    pub const fn hop_limit(&self) -> u8 {
+        self.hop_limit
+    }
+
+    pub fn retirement(&self) -> crate::SocketRetirementSender {
+        self.retire.clone()
+    }
+
+    /// Disarms retirement and moves the underlying raw listener handle out.
+    pub fn take_raw(&mut self) -> Option<u64> {
+        self.raw.take()
+    }
+
+    /// Retires the listener immediately if still open.
+    pub fn close(&mut self) {
+        if let Some(raw) = self.raw.take() {
+            self.retire
+                .push(crate::RetiredNetworkHandle::TcpListener(raw));
+        }
+    }
+}
+
+impl Drop for ComponentTcpListener {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Concrete TCP stream resource for `helios:system/net.tcp-stream`.
+///
+/// Non-generic so `bindgen!` maps `helios:system/net.tcp-stream` directly to
+/// it across component worlds; retires the underlying stream handle via
+/// [`crate::SocketRetirementSender`] on drop unless disarmed for hand-off.
+pub struct ComponentTcpStreamHandle {
+    raw: Option<u64>,
+    retire: crate::SocketRetirementSender,
+}
+
+impl ComponentTcpStreamHandle {
+    pub fn new(raw: u64, retire: crate::SocketRetirementSender) -> Self {
+        Self {
+            raw: Some(raw),
+            retire,
+        }
+    }
+
+    pub const fn raw(&self) -> Option<u64> {
+        self.raw
+    }
+
+    pub fn retirement(&self) -> crate::SocketRetirementSender {
+        self.retire.clone()
+    }
+
+    /// Disarms retirement and moves the underlying raw stream handle out.
+    pub fn take_raw(&mut self) -> Option<u64> {
+        self.raw.take()
+    }
+
+    /// Retires the stream immediately if still open.
+    pub fn close(&mut self) {
+        if let Some(raw) = self.raw.take() {
+            self.retire
+                .push(crate::RetiredNetworkHandle::TcpStream(raw));
+        }
+    }
+}
+
+impl Drop for ComponentTcpStreamHandle {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Pre-bound socket or connected stream transferred to a spawned child at launch.
+///
+/// Retires the handle on drop if unclaimed or if the launch fails before the
+/// child adopts ownership.
+pub enum InheritedSocket {
+    Tcp {
+        raw: Option<u64>,
+        local_address: crate::NetworkIpAddress,
+        local_port: u16,
+        hop_limit: u8,
+        retire: crate::SocketRetirementSender,
+    },
+    Vsock {
+        listener: Option<crate::VsockListenerId>,
+        retire: crate::SocketRetirementSender,
+    },
+    TcpStream {
+        raw: Option<u64>,
+        retire: crate::SocketRetirementSender,
+    },
+    VsockStream {
+        stream: Option<crate::VsockStreamId>,
+        retire: crate::SocketRetirementSender,
+    },
+    Serial {
+        port: Option<ComponentSerialPort>,
+    },
+}
+
+impl InheritedSocket {
+    pub fn from_tcp_listener(listener: &mut ComponentTcpListener) -> Option<Self> {
+        let raw = listener.take_raw()?;
+        Some(Self::Tcp {
+            raw: Some(raw),
+            local_address: listener.local_address(),
+            local_port: listener.local_port(),
+            hop_limit: listener.hop_limit(),
+            retire: listener.retirement(),
+        })
+    }
+
+    pub fn from_vsock_listener(
+        listener: crate::VsockListenerId,
+        retire: crate::SocketRetirementSender,
+    ) -> Self {
+        Self::Vsock {
+            listener: Some(listener),
+            retire,
+        }
+    }
+
+    pub fn from_tcp_stream(stream: &mut ComponentTcpStreamHandle) -> Option<Self> {
+        let raw = stream.take_raw()?;
+        Some(Self::TcpStream {
+            raw: Some(raw),
+            retire: stream.retirement(),
+        })
+    }
+
+    pub fn from_vsock_stream(
+        stream: crate::VsockStreamId,
+        retire: crate::SocketRetirementSender,
+    ) -> Self {
+        Self::VsockStream {
+            stream: Some(stream),
+            retire,
+        }
+    }
+
+    pub fn from_serial_port(port: ComponentSerialPort) -> Self {
+        Self::Serial { port: Some(port) }
+    }
+
+    pub fn rebind_retirement(&mut self, new_retire: crate::SocketRetirementSender) {
+        match self {
+            Self::Tcp { retire, .. }
+            | Self::TcpStream { retire, .. }
+            | Self::Vsock { retire, .. }
+            | Self::VsockStream { retire, .. } => {
+                *retire = new_retire;
+            }
+            Self::Serial { .. } => {}
+        }
+    }
+
+    pub fn take_tcp(&mut self) -> Option<(u64, crate::NetworkIpAddress, u16, u8)> {
+        match self {
+            Self::Tcp {
+                raw,
+                local_address,
+                local_port,
+                hop_limit,
+                ..
+            } => raw
+                .take()
+                .map(|id| (id, *local_address, *local_port, *hop_limit)),
+            Self::Vsock { .. }
+            | Self::TcpStream { .. }
+            | Self::VsockStream { .. }
+            | Self::Serial { .. } => None,
+        }
+    }
+
+    pub fn take_vsock(&mut self) -> Option<crate::VsockListenerId> {
+        match self {
+            Self::Vsock { listener, .. } => listener.take(),
+            Self::Tcp { .. }
+            | Self::TcpStream { .. }
+            | Self::VsockStream { .. }
+            | Self::Serial { .. } => None,
+        }
+    }
+
+    pub fn take_tcp_stream(&mut self) -> Option<u64> {
+        match self {
+            Self::TcpStream { raw, .. } => raw.take(),
+            Self::Tcp { .. }
+            | Self::Vsock { .. }
+            | Self::VsockStream { .. }
+            | Self::Serial { .. } => None,
+        }
+    }
+
+    pub fn take_vsock_stream(&mut self) -> Option<crate::VsockStreamId> {
+        match self {
+            Self::VsockStream { stream, .. } => stream.take(),
+            Self::Tcp { .. }
+            | Self::Vsock { .. }
+            | Self::TcpStream { .. }
+            | Self::Serial { .. } => None,
+        }
+    }
+
+    pub fn take_serial(&mut self) -> Option<ComponentSerialPort> {
+        match self {
+            Self::Serial { port } => port.take(),
+            Self::Tcp { .. }
+            | Self::Vsock { .. }
+            | Self::TcpStream { .. }
+            | Self::VsockStream { .. } => None,
+        }
+    }
+}
+
+impl Drop for InheritedSocket {
+    fn drop(&mut self) {
+        match self {
+            Self::Tcp { raw, retire, .. } => {
+                if let Some(id) = raw.take() {
+                    retire.push(crate::RetiredNetworkHandle::TcpListener(id));
+                }
+            }
+            Self::Vsock { listener, retire } => {
+                if let Some(id) = listener.take() {
+                    retire.push(crate::RetiredNetworkHandle::VsockListener(id));
+                }
+            }
+            Self::TcpStream { raw, retire } => {
+                if let Some(id) = raw.take() {
+                    retire.push(crate::RetiredNetworkHandle::TcpStream(id));
+                }
+            }
+            Self::VsockStream { stream, retire } => {
+                if let Some(id) = stream.take() {
+                    retire.push(crate::RetiredNetworkHandle::VsockStream(id));
+                }
+            }
+            Self::Serial { port } => {
+                let _ = port.take();
+            }
+        }
+    }
+}
+
+/// Ordered list of pre-bound listening sockets handed to a newly spawned child.
+///
+/// Claimed at most once (installed at `fd = 3+` for POSIX-descriptor processes,
+/// or returned to component guests via `take-inherited-sockets`).
+#[derive(Default)]
+pub struct InheritedSockets {
+    entries: spin::Mutex<Vec<InheritedSocket>>,
+}
+
+impl InheritedSockets {
+    pub const fn new() -> Self {
+        Self {
+            entries: spin::Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn from_vec(sockets: Vec<InheritedSocket>) -> Self {
+        Self {
+            entries: spin::Mutex::new(sockets),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.lock().is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.lock().len()
+    }
+
+    pub fn rebind_retirement(&self, retire: crate::SocketRetirementSender) {
+        for socket in self.entries.lock().iter_mut() {
+            socket.rebind_retirement(retire.clone());
+        }
+    }
+
+    pub fn take_all(&self) -> Vec<InheritedSocket> {
+        core::mem::take(&mut *self.entries.lock())
+    }
+}
+
+/// Default Linux credentials carried by an instance's [`DefaultLinuxImage`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DefaultLinuxCredentials {
+    pub uid: u32,
+    pub gid: u32,
+    pub supplementary_groups: Vec<u32>,
+}
+
+/// Per-instance pinned read-only Linux root image inherited across child
+/// `spawn` and `exec` launches.
+pub struct DefaultLinuxImage<S: crate::Storage> {
+    pub root_path: String,
+    pub lower: crate::HeldPath<S>,
+    pub env: Vec<(String, String)>,
+    pub credentials: Option<DefaultLinuxCredentials>,
+}
+
+impl<S: crate::Storage> Clone for DefaultLinuxImage<S> {
+    fn clone(&self) -> Self {
+        Self {
+            root_path: self.root_path.clone(),
+            lower: self.lower.clone(),
+            env: self.env.clone(),
+            credentials: self.credentials.clone(),
+        }
+    }
 }
 
 #[cfg(all(test, feature = "wasmtime-runtime"))]

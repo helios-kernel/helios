@@ -253,6 +253,11 @@ class RunOptions:
     # count: each round times both sides once, and consecutive rounds swap
     # which goes first. None takes the lane's setting.
     rounds: int | None = None
+    # Subdirectory under `HELIOS_WORKLOAD_BENCH_RUNTIME_DIR` this options
+    # instance writes into, relative to the run's root: `.` for the top-level
+    # pass, `retry/` for a noise retry so its boots (and its own retake and
+    # reconfirm passes) never share a runtime directory with the first pass.
+    runtime_subdir: Path = Path()
 
     def __post_init__(self) -> None:
         if self.rounds is not None:
@@ -448,6 +453,21 @@ def driver_arguments(options: RunOptions, iterations: int, workloads: list[dict]
     return arguments
 
 
+def runtime_dir_for(options: RunOptions, out_root: Path) -> Path | None:
+    """The runtime directory one Helios invocation writes its per-boot
+    artifacts under, or None when the caller asked for none.
+
+    Mirrors ``out_root`` under the run's root (`round-1/`, `round-2/`,
+    `retake/`, `reconfirm/`, `retry/`), so a second round or a repeat pass
+    never overwrites an earlier boot's `net.pcap`, QEMU log, or raw
+    debug-serial capture (#903).
+    """
+    raw = os.environ.get("HELIOS_WORKLOAD_BENCH_RUNTIME_DIR")
+    if not raw:
+        return None
+    return Path(raw) / options.runtime_subdir / out_root.relative_to(options.out_dir)
+
+
 def helios_command(
     options: RunOptions,
     common: list[str],
@@ -456,6 +476,8 @@ def helios_command(
     unit_order: dict[str, UnitOrder],
     profile_boot: bool,
     helios_pass: bool = False,
+    *,
+    build_images: bool,
 ) -> PlannedCommand:
     """The driver invocation that times the Helios image, and the baseline
     images beside it when the run is paired, under ``out_root``.
@@ -473,6 +495,9 @@ def helios_command(
         "HELIOS_WORKLOAD_BENCH_NET_BACKEND": lane.net_backend,
         "HELIOS_WORKLOAD_BENCH_RPC_TRANSPORT": lane.rpc_transport,
     }
+    runtime_dir = runtime_dir_for(options, out_root)
+    if runtime_dir is not None:
+        env["HELIOS_WORKLOAD_BENCH_RUNTIME_DIR"] = str(runtime_dir)
     if options.network.ifname:
         env["HELIOS_WORKLOAD_BENCH_NET_IFNAME"] = options.network.ifname
     if options.network.bridge:
@@ -488,9 +513,9 @@ def helios_command(
             "--helios-accel",
             lane.accelerator,
             "--skip-linux",
-            # The driver's boots never build; this is also the build it
-            # does before them, which a prebuilt run has no host for.
-            *(["--helios-skip-build"] if options.prebuilt else []),
+            # Only the first pass builds. Repeat measurements keep the
+            # same artifacts, including each column's profile and tooling.
+            *([] if build_images else ["--helios-skip-build"]),
             *([] if profile_boot else ["--helios-no-profile-boot"]),
             "--helios-timeout-seconds",
             str(options.helios_timeout_seconds),
@@ -608,6 +633,7 @@ def plan(options: RunOptions, manifest: Manifest, workloads: list[dict]) -> list
                         # The untimed profile boot is the first pass's artifact.
                         options.profile_boot and number == 1,
                         helios_pass=True,
+                        build_images=number == 1 and not options.prebuilt,
                     ),
                     side="helios",
                     round=number,
@@ -761,7 +787,7 @@ def wasm_artifact_digests(workloads: list[dict]) -> dict[str, str]:
 
     with BOOT_ARTIFACTS.open("rb") as handle:
         boot = tomllib.load(handle)
-    needed = {"dash", "debugger"}
+    needed = {"dash", "inspector-host", "inspector-tls", "inspector-worker"}
     for workload in workloads:
         needed.update(workload.get("boot_programs", []))
     for artifact in boot["artifact"]:
@@ -790,10 +816,8 @@ def inspector_for(workspace_root: Path) -> Path:
     inspector and no other — it is the pin a run sets for the candidate.
     """
     if workspace_root.resolve() == REPO_ROOT.resolve():
-        return Path(
-            os.environ.get("HELIOS_INSPECTOR_BIN", workspace_root / "target" / "release" / "helios-inspector")
-        )
-    return workspace_root / "target" / "release" / "helios-inspector"
+        return Path(os.environ.get("HELIOS_INSPECTOR_BIN", workspace_root / "target" / "release" / "helios"))
+    return workspace_root / "target" / "release" / "helios"
 
 
 def kernel_path(workspace_root: Path, lane: Lane, profile_use: Path | None) -> Path:
@@ -860,6 +884,17 @@ def missing_prebuilt_files(options: RunOptions, workloads: list[dict]) -> list[s
     """
     lane = options.lane
     missing = []
+    manifest = load_workloads()
+    inputs = list(workloads)
+    control = manifest["control_workload"]
+    if not any(workload["name"] == control for workload in inputs):
+        inputs.extend(select_workloads(manifest, [control]))
+    for source in sorted(
+        {artifact["wasm"] for artifact in gap_bench().artifact_provenance(manifest, inputs)}
+    ):
+        path = REPO_ROOT / source
+        if not path.is_file():
+            missing.append(f"{path} (workload or control wasm input)")
     if Side.HELIOS in options.sides:
         inspector = inspector_for(REPO_ROOT)
         cli = helios_cli_for_repo()
@@ -880,14 +915,14 @@ def missing_prebuilt_files(options: RunOptions, workloads: list[dict]) -> list[s
                 "the kernel image and helios-bootfs paths (they are asked of the inspector, which is missing)"
             )
     if options.sides & LINUX_SIDES:
-        for name in native_counterparts(options, workloads):
+        for name in native_counterparts(options, inputs):
             path = NATIVE_ARTIFACTS / lane.guest_arch / name
             if not path.is_file():
                 missing.append(f"{path} (native counterpart)")
         runner = workload_runner()
         hosts_plugin = any(
             runner.uses_placeholder(workload, side.value, runner.COMPILER_PLUGIN_PLACEHOLDER)
-            for workload in workloads
+            for workload in inputs
             if workload["name"] not in options.skip_linux_workloads
             for side in options.sides & LINUX_SIDES
         )
@@ -1271,6 +1306,7 @@ def retake_plan(
         f"measure {', '.join(names)} again on every Helios image: {reason}",
         unit_order,
         profile_boot=False,
+        build_images=False,
     )
 
 
@@ -1490,6 +1526,7 @@ def retry(
         options,
         out_dir=options.out_dir / RETRY_OUT,
         sides=options.sides & HELIOS_SIDES,
+        runtime_subdir=options.runtime_subdir / RETRY_OUT,
     )
     orders = boot_orders(retry_options, workloads)
     execute(
@@ -1501,6 +1538,7 @@ def retry(
             f"the first pass's noise floor crossed the {result.floor_bound:.3f} bound",
             orders,
             profile_boot=False,
+            build_images=False,
         )
     )
     second_sides = read_sides(retry_options, thresholds)

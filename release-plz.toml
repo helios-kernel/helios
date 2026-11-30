@@ -1,0 +1,18 @@
+[workspace]
+# No crate in this workspace publishes to crates.io: internal workspace
+# dependencies are path-only and the kernel builds against the sibling
+# Wasmtime checkout. Release only the root `helios` kernel image package via
+# git tags and GitHub Releases; opt individual library crates in here once
+# they carry versioned dependencies and crates.io metadata.
+publish = false
+release = false
+semver_check = false
+git_only = true
+
+[[package]]
+name = "helios"
+release = true
+git_tag_enable = true
+git_tag_name = "v{{ version }}"
+git_release_enable = true
+changelog_update = true

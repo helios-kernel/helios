@@ -20,8 +20,9 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use helios_hal::cpu::{Cpu, ProcessorId};
+use helios_hal::numa::SingleNode;
 use helios_hal::{DeviceInventory, DmaModel, Platform, ProcessorStartupPolicy, ProcessorTopology};
-use helios_kernel::{FreezeError, Kernel, Spawner, yield_now};
+use helios_kernel::{FreezeError, Kernel, ProcessorLifecycle, Spawner, yield_now};
 
 use crate::config::DEFAULT_HEAP_BYTES;
 use crate::console::HostedConsole;
@@ -126,24 +127,32 @@ fn boot() -> TestMachine {
                 thread::park();
 
                 let cpu = HostedCpu::new(processor, machine.clone());
-                let platform = Platform::new(
-                    HostedConsole::new(),
-                    machine.bootstrap_memory_regions(processor),
-                    cpu.clone(),
-                )
-                .with_topology(
-                    ProcessorTopology::start_all_secondaries(
-                        machine.bootstrap_processor(),
-                        machine.processor_count(),
+                if processor == machine.bootstrap_processor() {
+                    // The host machine reports no NUMA description: one
+                    // node holds every processor and all of the reserved
+                    // heap.
+                    let pool = helios_kernel::prime_bootstrap_allocator(
+                        machine.bootstrap_memory_regions(),
+                        &SingleNode::new(machine.processor_count()),
+                    );
+                    machine.install_executor_group(helios_kernel::ExecutorGroup::new(pool));
+                }
+                let platform = Platform::new(HostedConsole::new(), cpu.clone())
+                    .with_topology(
+                        ProcessorTopology::start_all_secondaries(
+                            machine.bootstrap_processor(),
+                            machine.processor_count(),
+                        )
+                        .with_startup_policy(ProcessorStartupPolicy::BootstrapOnly),
                     )
-                    .with_startup_policy(ProcessorStartupPolicy::BootstrapOnly),
-                )
-                .with_dma_model(DmaModel::Translated)
-                .with_devices(DeviceInventory::new());
+                    .with_dma_model(DmaModel::Translated)
+                    .with_devices(DeviceInventory::new());
                 // The loop below never ends, so the kernel is never
                 // dropped and a task may borrow it for good.
-                let kernel: &'static Kernel<HostedCpu> =
-                    Box::leak(Box::new(helios_kernel::init(platform)));
+                let kernel: &'static Kernel<HostedCpu> = Box::leak(Box::new(helios_kernel::init(
+                    platform,
+                    machine.executor_group(),
+                )));
                 cpu.install_timer(kernel.timer());
                 if processor == machine.bootstrap_processor() {
                     for other in (0..machine.processor_count())
@@ -261,10 +270,14 @@ fn a_freeze_polls_no_task_and_fires_no_timer_and_a_thaw_runs_every_queued_task()
             // included.
             for (index, spawner) in spawners.iter().enumerate() {
                 let (queued, queued_ran) = (queued.clone(), queued_ran.clone());
-                spawner.spawn_local_detached(async move {
-                    queued.fetch_add(1, Ordering::SeqCst);
-                    queued_ran.send(index).unwrap();
-                });
+                let target = ProcessorId::new(u16::try_from(index).unwrap());
+                spawner
+                    .try_spawn_on(target, async move {
+                        queued.fetch_add(1, Ordering::SeqCst);
+                        queued_ran.send(index).unwrap();
+                    })
+                    .expect("online processor accepts a pinned task")
+                    .detach();
             }
             // The sleeps are due well inside this window.
             thread::sleep(Duration::from_millis(250));

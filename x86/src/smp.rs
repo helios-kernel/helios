@@ -12,25 +12,31 @@ use core::arch::global_asm;
 use core::ops::Range;
 use core::ptr::NonNull;
 use core::sync::atomic::{
-    AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering, compiler_fence,
+    AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, compiler_fence,
+    fence,
 };
+use crossbeam_utils::CachePadded;
+use helios_acpi::power::{AcpiResetError, AcpiS5Error, AcpiS5Shutdown};
 use helios_artifact::ProbeAnswers;
+use helios_hal::DeviceInventory;
 use helios_hal::cpu::{GUEST_STACK_LIMIT_OFFSET, ProcessorId, Timebase};
 use helios_hal::critical_section::ProcessorIdentity;
-use helios_hal::watchdog::Watchdog;
-use helios_kernel::{InstructionSampler, SampleCapture, Timer, WasmtimeTlsSlots};
+use helios_kernel::{
+    InstructionSampler, LocalMemory, PerProcessor, SampleCapture, Timer, UserMemoryPool,
+    WasmtimeTlsSlots,
+};
 use pci_types::ConfigRegionAccess;
 use spin::Once;
 use x86::apic::x2apic::X2APIC;
 use x86::apic::xapic::{
-    XAPIC, XAPIC_ESR, XAPIC_LVT_ERROR, XAPIC_LVT_TIMER, XAPIC_SVR, XAPIC_TIMER_CURRENT_COUNT,
-    XAPIC_TIMER_DIV_CONF, XAPIC_TIMER_INIT_COUNT,
+    XAPIC_EOI, XAPIC_ESR, XAPIC_ICR0, XAPIC_ICR1, XAPIC_LVT_ERROR, XAPIC_LVT_TIMER, XAPIC_SVR,
+    XAPIC_TIMER_CURRENT_COUNT, XAPIC_TIMER_DIV_CONF, XAPIC_TIMER_INIT_COUNT,
 };
 use x86::apic::{ApicControl, ApicId};
 use x86::msr::{
-    IA32_APIC_BASE, IA32_FS_BASE, IA32_X2APIC_CUR_COUNT, IA32_X2APIC_DIV_CONF, IA32_X2APIC_ESR,
-    IA32_X2APIC_ICR, IA32_X2APIC_INIT_COUNT, IA32_X2APIC_LVT_ERROR, IA32_X2APIC_LVT_TIMER, rdmsr,
-    wrmsr,
+    IA32_APIC_BASE, IA32_FS_BASE, IA32_X2APIC_CUR_COUNT, IA32_X2APIC_DIV_CONF, IA32_X2APIC_EOI,
+    IA32_X2APIC_ESR, IA32_X2APIC_ICR, IA32_X2APIC_INIT_COUNT, IA32_X2APIC_LVT_ERROR,
+    IA32_X2APIC_LVT_LINT0, IA32_X2APIC_LVT_TIMER, IA32_X2APIC_SIVR, rdmsr, wrmsr,
 };
 use x86_64::PhysAddr;
 use x86_64::VirtAddr;
@@ -50,6 +56,8 @@ use crate::exceptions::{
 use crate::extended_state::Xcr0;
 use crate::hotplug::SciEvents;
 use crate::ioapic::IoApics;
+use crate::isolation::UserIsolation;
+use crate::mtrr::Mtrrs;
 use crate::pci::LegacyPciConfigAccess;
 use crate::read_tsc;
 use crate::watchdog::X86Watchdog;
@@ -67,7 +75,7 @@ const APIC_TIMER_CALIBRATION_MICROS: u64 = 10_000;
 /// workload's time between functions, and raising it would also raise the
 /// guest preemption rate and change how often guests yield. Sampling
 /// therefore shortens the period by this factor and runs the scheduler's
-/// work — watchdog, guest preemption, kernel timer — on every tenth
+/// work — guest preemption, kernel timer — on every tenth
 /// interrupt only, so a profiled run keeps the scheduling an unprofiled
 /// one has and is sampled at 1 kHz per processor.
 const SAMPLES_PER_SCHEDULER_TICK: u32 = 10;
@@ -76,54 +84,209 @@ const APIC_TIMER_MASKED: u64 = 1 << 16;
 const APIC_TIMER_PERIODIC: u64 = 1 << 17;
 const APIC_TIMER_MODE_MASK: u64 = 0b11 << 17;
 const APIC_TIMER_VECTOR_MASK: u64 = 0xff;
+/// `IA32_APIC_BASE` bit 10: enable x2APIC mode (Intel SDM Vol. 3A §10.12.5.1).
+const APIC_BASE_X2APIC_ENABLE: u64 = 1 << 10;
+/// `IA32_APIC_BASE` bit 11: APIC global enable (Intel SDM Vol. 3A §10.4.4).
+const APIC_BASE_ENABLE: u64 = 1 << 11;
+/// Local-APIC SVR bit 8: APIC software enable (Intel SDM Vol. 3A §10.9).
+const APIC_SVR_ENABLE: u32 = 1 << 8;
+/// Maximum number of 4 KiB pages invalidated per TLB-shootdown IPI.
+///
+/// Each target runs per-page `INVLPG` with interrupts masked inside the IPI
+/// handler; chunking large ranges bounds the masked window on every remote
+/// processor and lets other interrupts and broadcasts interleave between
+/// chunks while keeping frames unfreed until the last chunk is acknowledged.
+/// Matches `AGE_BATCH_PAGES` and the other backends' 128-page batch.
+const TLB_SHOOTDOWN_CHUNK_PAGES: usize = 128;
+const TLB_SHOOTDOWN_CHUNK_BYTES: usize = TLB_SHOOTDOWN_CHUNK_PAGES * PAGE_BYTES;
 const PAGE_BYTES: usize = 4096;
 
-// TLB shootdown, and who takes part in it.
-//
-// `ONLINE_PROCESSOR_MASK` is the set of processors a broadcast waits on:
-// a processor joins it in `join_shootdown_targets`, immediately before it
-// enables interrupts, and never earlier. A member that cannot take the
-// shootdown IPI would hold every broadcaster until it could, and a
-// broadcaster it was itself waiting on would never get there. Before it
-// joins, a processor may broadcast — its boot-time page-fault probe does,
-// with interrupts still masked — because nobody waits on it; once it has
-// joined it broadcasts with interrupts enabled only, and
-// `shootdown_tlb_range` asserts exactly that, so a broadcast from fault
-// context or from under a lock that masks interrupts fails at once with
-// the processor named instead of wedging the machine.
-//
-// One broadcast is in flight at a time: `TLB_SHOOTDOWN_LOCK` is held from
-// the moment the range is published until the last target has
-// acknowledged it, so a receiver always reads the range of the broadcast
-// whose IPI woke it, and an acknowledgement always counts toward the
-// broadcast it answers. Without the lock two concurrent broadcasters
-// overwrote each other's range and reset each other's acknowledgement
-// mask: some receivers flushed the wrong range, and a broadcaster whose
-// own bit the other had erased spun forever if it could not take the IPI
-// that would have restored it (#332). A processor spinning on the lock has
-// interrupts enabled, by the assertion above, so it keeps answering the
-// holder's broadcast while it waits.
-static ONLINE_PROCESSOR_MASK: AtomicUsize = AtomicUsize::new(0);
-static TLB_SHOOTDOWN_LOCK: spin::Mutex<()> = spin::Mutex::new(());
-static TLB_SHOOTDOWN_START: AtomicUsize = AtomicUsize::new(0);
-static TLB_SHOOTDOWN_LEN: AtomicUsize = AtomicUsize::new(0);
-static TLB_SHOOTDOWN_ACK_MASK: AtomicUsize = AtomicUsize::new(0);
+/// Published range and seqlock counter for the one in-flight TLB-shootdown
+/// chunk.
+///
+/// Written only by the holder of [`TlbShootdown::broadcast_lock`]; read-only
+/// to every target processor inside the shootdown IPI handler. `sequence` is
+/// even when `(start, byte_len)` are stable and odd while the broadcaster is
+/// updating them, so even a stale pending IRR delivery that fires on a newly
+/// joined processor can never observe a torn `(start, byte_len)` pair.
+struct ShootdownRequest {
+    sequence: AtomicU64,
+    start: AtomicUsize,
+    byte_len: AtomicUsize,
+}
 
-/// The logical id the bootstrap anchor carries, so that a processor asking
-/// which one it is before its runtime exists is told so by name instead of
-/// being answered with processor zero.
-const BOOTSTRAP_ANCHOR_LOGICAL_ID: u16 = u16::MAX;
+/// Platform-owned TLB-shootdown coordination state, owned by
+/// [`X86PlatformState`] and reached through each processor's
+/// [`ProcessorRuntime`].
+///
+/// # Participation and ordering
+///
+/// `online_mask` is the set of processors a broadcast waits on: a processor
+/// joins it in [`join_shootdown_targets`], immediately before it enables
+/// interrupts, and never earlier. A member that cannot take the shootdown IPI
+/// would hold every broadcaster until it could, and a broadcaster it was
+/// itself waiting on would never get there. Before it joins, a processor may
+/// broadcast — its boot-time page-fault probe does, with interrupts still
+/// masked — because nobody waits on it; once it has joined it broadcasts with
+/// interrupts enabled only, and [`TlbShootdown::broadcast`] asserts that.
+///
+/// One chunk broadcast is in flight at a time: `broadcast_lock` is held from
+/// publication until every target in `online_mask` has acknowledged that
+/// chunk's sequence number. A processor spinning on `broadcast_lock` has
+/// interrupts enabled, so it keeps answering the holder's broadcast while it
+/// waits. Large ranges go out in [`TLB_SHOOTDOWN_CHUNK_PAGES`]-page chunks,
+/// releasing `broadcast_lock` between chunks so other broadcasts and
+/// interrupts interleave.
+///
+/// # Cache-line separation
+///
+/// - `online_mask`: written by processors joining, leaving, or rejoining the
+///   shootdown set; read on every broadcast fast path.
+/// - `broadcast_lock`: written by any processor acquiring or releasing the
+///   in-flight broadcast slot.
+/// - `request`: written only by the broadcaster holding `broadcast_lock`;
+///   read-only to every receiver inside the IPI handler.
+/// - `acks`: one cache-padded generation slot per possible processor, written
+///   only by that processor's shootdown IPI handler and read by the
+///   broadcaster, so receivers never contend with `request` or with each other.
+pub(crate) struct TlbShootdown {
+    online_mask: CachePadded<AtomicUsize>,
+    broadcast_lock: CachePadded<spin::Mutex<()>>,
+    request: CachePadded<ShootdownRequest>,
+    acks: Box<[CachePadded<AtomicU64>]>,
+}
+
+impl TlbShootdown {
+    fn new(processor_count: usize) -> Self {
+        let acks = (0..processor_count)
+            .map(|_| CachePadded::new(AtomicU64::new(0)))
+            .collect();
+        Self {
+            online_mask: CachePadded::new(AtomicUsize::new(0)),
+            broadcast_lock: CachePadded::new(spin::Mutex::new(())),
+            request: CachePadded::new(ShootdownRequest {
+                sequence: AtomicU64::new(0),
+                start: AtomicUsize::new(0),
+                byte_len: AtomicUsize::new(0),
+            }),
+            acks,
+        }
+    }
+
+    fn online_mask(&self) -> usize {
+        self.online_mask.load(Ordering::Acquire)
+    }
+
+    fn join(&self, processor: ProcessorId) {
+        let bit = processor_bit(usize::from(processor.id()));
+        self.online_mask.fetch_or(bit, Ordering::AcqRel);
+    }
+
+    fn leave(&self, processor: ProcessorId) {
+        let bit = processor_bit(usize::from(processor.id()));
+        let _broadcast = self.broadcast_lock.lock();
+        self.online_mask.fetch_and(!bit, Ordering::AcqRel);
+    }
+
+    fn rejoin(&self, processor: ProcessorId) {
+        let bit = processor_bit(usize::from(processor.id()));
+        let _broadcast = self.broadcast_lock.lock();
+        tlb::flush_all();
+        self.online_mask.fetch_or(bit, Ordering::AcqRel);
+    }
+
+    fn broadcast(&self, start: usize, byte_len: usize) {
+        if byte_len == 0 {
+            return;
+        }
+        let current = usize::from(current_processor().id());
+        let current_bit = processor_bit(current);
+        if self.online_mask.load(Ordering::Acquire) & !current_bit == 0 {
+            return;
+        }
+        assert!(
+            self.online_mask.load(Ordering::Acquire) & current_bit == 0
+                || x86_64::instructions::interrupts::are_enabled(),
+            "x86 TLB shootdown broadcast by processor {current} with interrupts masked while \
+             it is itself a shootdown target: it could not acknowledge another processor's \
+             broadcast, and the two would wait on each other"
+        );
+
+        let mut offset = 0;
+        while offset < byte_len {
+            let chunk_len = (byte_len - offset).min(TLB_SHOOTDOWN_CHUNK_BYTES);
+            self.broadcast_chunk(current_bit, start + offset, chunk_len);
+            offset += chunk_len;
+        }
+    }
+
+    fn broadcast_chunk(&self, current_bit: usize, start: usize, byte_len: usize) {
+        let _broadcast = self.broadcast_lock.lock();
+        let targets = self.online_mask.load(Ordering::Acquire) & !current_bit;
+        if targets == 0 {
+            return;
+        }
+        let seq = self.request.sequence.load(Ordering::Relaxed);
+        let writing = seq
+            .checked_add(1)
+            .expect("x86 TLB shootdown sequence overflow");
+        let published = writing
+            .checked_add(1)
+            .expect("x86 TLB shootdown sequence overflow");
+        // Mark the request in-flight (odd sequence) while updating `start` and
+        // `byte_len`, then publish with the next even sequence number.
+        self.request.sequence.store(writing, Ordering::Release);
+        fence(Ordering::Release);
+        self.request.start.store(start, Ordering::Relaxed);
+        self.request.byte_len.store(byte_len, Ordering::Relaxed);
+        self.request.sequence.store(published, Ordering::Release);
+        send_tlb_shootdown_ipi_all_excluding_self();
+        let mut remaining = targets;
+        while remaining != 0 {
+            let target = remaining.trailing_zeros() as usize;
+            remaining &= remaining - 1;
+            while self.acks[target].load(Ordering::Acquire) < published {
+                core::hint::spin_loop();
+            }
+        }
+    }
+
+    fn handle_interrupt(&self) {
+        let (published, start, byte_len) = loop {
+            let seq1 = self.request.sequence.load(Ordering::Acquire);
+            if seq1 & 1 != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let start = self.request.start.load(Ordering::Relaxed);
+            let byte_len = self.request.byte_len.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            let seq2 = self.request.sequence.load(Ordering::Relaxed);
+            if seq1 == seq2 {
+                break (seq1, start, byte_len);
+            }
+        };
+        let index = usize::from(current_processor().id());
+        if published != 0 && self.acks[index].load(Ordering::Relaxed) < published {
+            flush_tlb_range_local(start, byte_len);
+            self.acks[index].store(published, Ordering::Release);
+        }
+        local_apic_eoi();
+    }
+}
 
 /// The anchor the bootstrap processor runs on between its first Rust
 /// instruction and [`activate_runtime`].
 ///
-/// The bootstrap processor is singular, so one static anchor can never be
-/// mistaken for a second processor's; every application processor has a real
-/// runtime before it is started, and the wakeup trampoline installs that
-/// runtime's address in `IA32_FS_BASE` before the first compiler-generated
-/// instruction runs on it. This word exists before the allocator that would
-/// otherwise own it, which is the whole of why it is a `static`.
-static BOOTSTRAP_ANCHOR: ProcessorAnchor = ProcessorAnchor::new(BOOTSTRAP_ANCHOR_LOGICAL_ID);
+/// The bootstrap processor is singular and is always logical processor 0, so
+/// one static anchor can answer both `fs:0` (its bootstrapping critical-section
+/// identity) and `fs:8` (logical id `0`) before the heap and ACPI tables exist;
+/// every application processor has a real runtime before it is started, and
+/// the wakeup trampoline installs that runtime's address in `IA32_FS_BASE`
+/// before the first compiler-generated instruction runs on it. This word
+/// exists before the allocator that would otherwise own it, which is the whole
+/// of why it is a `static`.
+static BOOTSTRAP_ANCHOR: ProcessorAnchor = ProcessorAnchor::new(0);
 
 /// The words the executing processor answers `fs`-relative loads with.
 ///
@@ -153,8 +316,7 @@ pub(crate) struct ProcessorAnchor {
     /// or a tagged local-APIC id while it is still bootstrapping. Never zero
     /// once the anchor is reachable through `IA32_FS_BASE`.
     identity: AtomicUsize,
-    /// Offset 8: the logical processor index, or
-    /// [`BOOTSTRAP_ANCHOR_LOGICAL_ID`] on the bootstrap anchor.
+    /// Offset 8: the logical processor index (`0` on [`BOOTSTRAP_ANCHOR`]).
     logical_id: u16,
     _reserved: [u16; 3],
     /// Offset 16: the stack limit of the guest running on this processor,
@@ -185,13 +347,23 @@ const _: () = assert!(
     core::mem::offset_of!(ProcessorAnchor, guest_stack_limit) == GUEST_STACK_LIMIT_OFFSET as usize,
     "compiled guest code would compare its stack pointer against the wrong word"
 );
+const _: () = assert!(
+    core::mem::offset_of!(ProcessorRuntime, wake_pending)
+        / core::mem::align_of::<CachePadded<AtomicBool>>()
+        != core::mem::offset_of!(ProcessorRuntime, started)
+            / core::mem::align_of::<CachePadded<AtomicBool>>(),
+    "wake_pending must not share a cache-padded block with owner-only fields"
+);
 
 #[repr(C)]
 pub(crate) struct ProcessorRuntime {
     anchor: ProcessorAnchor,
-    physical_memory_offset: usize,
+    pub(crate) physical_memory_offset: usize,
     tsc_hz: u64,
     apic_mode: LocalApicMode,
+    /// Platform-owned TLB-shootdown coordination state, published once in
+    /// [`build_boot_context`] before any processor activates its runtime.
+    tlb_shootdown: Once<&'static TlbShootdown>,
     pub(crate) wasmtime_tls: WasmtimeTlsSlots,
     pub(crate) exception_idt: ProcessorIdt,
     /// The GDT and TSS this processor loads beside its IDT, and the
@@ -210,7 +382,11 @@ pub(crate) struct ProcessorRuntime {
     /// to map at `probe_fault`, as its direct-map address; zero when
     /// none is staged. Written by this processor only.
     pub(crate) probe_frame: AtomicUsize,
-    watchdog: X86Watchdog,
+    /// The record of this processor's boot-time check that ring 0 can
+    /// neither fetch from nor access a user page
+    /// (`native::verify_user_isolation`).
+    #[cfg(feature = "native-users")]
+    pub(crate) isolation_probe: crate::native::IsolationProbe,
     timer: Once<Timer<crate::X86Cpu>>,
     program_service: Once<debug_state::ProgramService>,
     device_interrupts: Once<&'static DeviceInterruptRoutes>,
@@ -236,22 +412,27 @@ pub(crate) struct ProcessorRuntime {
     /// ends an interrupt. Written by this processor only.
     local_apic_attached: AtomicBool,
     started: AtomicBool,
+    /// Where this processor is in a stop and restart: [`STOP_RUNNING`],
+    /// [`STOP_STOPPED`] or [`STOP_RESTARTING`]; see [`stop_current_processor`]
+    /// for the handshake and which side writes each transition. Padded onto
+    /// its own cache line because both the owning processor and a restarter
+    /// write it.
+    stop_state: CachePadded<AtomicU8>,
+    /// The stack pointer `helios_x86_stop_current` saved the callee-saved
+    /// context at. Written by this processor before it publishes
+    /// [`STOP_STOPPED`], read by the restarter after it observes that.
+    saved_stack: AtomicUsize,
     /// Set by [`X86PlatformState::publish_wake`] on the *target*
     /// processor before the wake IPI goes out, and cleared by
     /// `park_current` under masked interrupts. It closes the window
     /// between the run loop finding its queue empty and the `hlt` that
     /// parks: a wake published in that window is observed instead of
-    /// slept through. AArch64 carries the same latch for the same
-    /// reason (`aarch64/src/lib.rs`).
-    wake_pending: AtomicBool,
-    /// Where this processor is in a stop and restart: [`STOP_RUNNING`],
-    /// [`STOP_STOPPED`] or [`STOP_RESTARTING`]; see [`stop_current_processor`]
-    /// for the handshake and which side writes each transition.
-    stop_state: AtomicU8,
-    /// The stack pointer `helios_x86_stop_current` saved the callee-saved
-    /// context at. Written by this processor before it publishes
-    /// [`STOP_STOPPED`], read by the restarter after it observes that.
-    saved_stack: AtomicUsize,
+    /// slept through. AArch64 and RISC-V carry the same latch for the same
+    /// reason (`aarch64/src/lib.rs`, `riscv/src/lib.rs`).
+    ///
+    /// Padded onto its own cache line so remote processors writing it never
+    /// false-share with the owner-only fields above.
+    wake_pending: CachePadded<AtomicBool>,
 }
 
 impl ProcessorAnchor {
@@ -270,6 +451,13 @@ impl ProcessorAnchor {
 impl ProcessorRuntime {
     pub(crate) fn logical_id(&self) -> u16 {
         self.anchor.logical_id
+    }
+
+    pub(crate) fn tlb_shootdown(&self) -> &'static TlbShootdown {
+        self.tlb_shootdown
+            .get()
+            .copied()
+            .expect("x86 TLB shootdown state was read before build_boot_context published it")
     }
 
     /// Takes the pending wake, if there is one.
@@ -311,22 +499,58 @@ pub(crate) struct BootContext {
     /// The bootstrap processor's answer to every ISA level feature, taken
     /// after it programmed XCR0. Immutable; each secondary compares its own.
     isa_answers: ProbeAnswers,
+    /// The bootstrap processor's MTRRs, read once from what firmware
+    /// programmed; every processor the kernel starts loads them.
+    mtrrs: Mtrrs,
+}
+
+/// Reset action prepared on the bootstrap processor from the ACPI FADT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum X86ResetAction {
+    /// FADT `RESET_REG` in System I/O space (ACPI 6.5 §4.8.3.6).
+    SystemIo { port: u16, value: u8 },
+    /// FADT `RESET_REG` in System Memory space, mapped into HHDM at boot.
+    SystemMemory { virtual_address: usize, value: u8 },
+    /// Legacy 8042 keyboard-controller CPU reset pulse (`0x64` <- `0xfe`).
+    KeyboardController8042,
 }
 
 pub(crate) struct X86PlatformState {
-    tsc_base: u64,
+    /// The bootstrap processor's kernel isolation, which every other
+    /// processor matches (`isolation`). Immutable.
+    user_isolation: UserIsolation,
+    /// TSC reading anchored at boot (or re-anchored at hibernate resume).
+    tsc_base: AtomicU64,
+    /// Monotonic tick offset added to `read_tsc().saturating_sub(tsc_base)` so
+    /// [`Cpu::now`] continues strictly forward across hibernate/resume.
+    timebase_offset: AtomicU64,
     timebase: Timebase,
     physical_memory_offset: usize,
     debug_state: debug_state::RuntimeState,
     watchdog: X86Watchdog,
     io_apics: IoApics,
-    processors: Box<[ProcessorSlot]>,
+    /// Platform-owned TLB-shootdown coordination state, shared by every
+    /// processor through [`ProcessorRuntime::tlb_shootdown`].
+    tlb_shootdown: TlbShootdown,
+    /// One slot per possible processor, present or not, in memory of the
+    /// processor's node. Index: logical processor id.
+    processors: PerProcessor<ProcessorSlot>,
     wakeup_page: Option<WakeupPage>,
     boot_context: AtomicPtr<BootContext>,
     /// Serialises use of the one wakeup page: a start or restart patches
     /// it, sends INIT/SIPI and holds this until the target has read the
     /// patched words, so two launches never overwrite each other's.
     wakeup_lock: spin::Mutex<()>,
+    /// ACPI S5 soft-off discovery outcome from the bootstrap processor.
+    acpi_s5: Once<Result<AcpiS5Shutdown, AcpiS5Error>>,
+    /// ACPI/legacy reset discovery outcome from the bootstrap processor.
+    acpi_reset: Once<Result<X86ResetAction, AcpiResetError>>,
+    /// Platform device inventory discovered on the bootstrap processor before
+    /// any secondary processor starts.
+    devices: Once<DeviceInventory>,
+    /// Shared executor group built once on the bootstrap processor and passed
+    /// explicitly to every processor's kernel initialization.
+    executor_group: helios_kernel::ExecutorGroup,
 }
 
 struct ProcessorSlot {
@@ -404,101 +628,82 @@ pub(crate) fn possible_processors(
 
 pub(crate) fn build_boot_context(
     rsdp_address: usize,
-    physical_memory_offset: usize,
+    handler: PhysicalOffsetAcpiHandler,
     wakeup_page: Option<Range<usize>>,
-    tsc_base: u64,
-    timebase: Timebase,
     debug_state: debug_state::RuntimeState,
     xcr0: Xcr0,
+    user_isolation: UserIsolation,
+    pool: &'static UserMemoryPool,
 ) -> &'static BootContext {
-    let tsc_hz = timebase.frequency();
-    let handler = PhysicalOffsetAcpiHandler {
-        physical_memory_offset,
-        tsc_base,
-        timebase,
-    };
+    let tsc_hz = handler.timebase.frequency();
+    // SAFETY: `rsdp_address` is the RSDP physical address from Limine, and
+    // `from_rsdp` validates its signature and checksum before reading tables
+    // through `PhysicalOffsetAcpiHandler`.
     let tables = unsafe { AcpiTables::from_rsdp(handler.clone(), rsdp_address) }
         .unwrap_or_else(|error| panic!("failed to parse ACPI tables: {error:?}"));
-    let watchdog = crate::watchdog::discover(&tables, physical_memory_offset);
-    // Probed before the MADT is consumed: the I/O APIC's destination
-    // encoding depends on which local-APIC mode the machine runs.
-    let apic_mode = LocalApicMode::probe();
-    let io_apics = crate::ioapic::discover(&tables, physical_memory_offset, apic_mode);
+    let watchdog = crate::watchdog::discover(&tables, handler.physical_memory_offset);
+    let apic_mode = LocalApicMode::probe(handler.physical_memory_offset);
+    let io_apics = crate::ioapic::discover(&tables, handler.physical_memory_offset);
     let madt = tables
         .find_table::<Madt>()
         .unwrap_or_else(|| panic!("ACPI tables did not expose an MADT"));
-    let possible_count = possible_processors(madt.get()).count();
-    let mut possible = possible_processors(madt.get());
+    // The same possible set, in the same order, the kernel was primed with
+    // (`MadtProcessors`), so a logical id names the same processor in
+    // every per-processor and per-node structure.
+    let possible: alloc::vec::Vec<PossibleProcessor> = possible_processors(madt.get()).collect();
     let boot_processor = possible
-        .next()
+        .first()
         .unwrap_or_else(|| panic!("MADT did not list any possible processors"));
     assert!(
         boot_processor.present,
         "MADT lists the bootstrap processor apic_id={} as not enabled",
         boot_processor.apic_id
     );
-
-    let mut processors = alloc::vec::Vec::with_capacity(possible_count);
-    processors.push(ProcessorSlot {
-        apic_id: boot_processor.apic_id,
-        present_at_boot: true,
-        runtime: ProcessorRuntime {
-            anchor: ProcessorAnchor::new(0),
-            physical_memory_offset,
-            tsc_hz,
-            apic_mode,
-            wasmtime_tls: WasmtimeTlsSlots::new(),
-            exception_idt: ProcessorIdt::new(),
-            segments: ProcessorSegments::new(
-                exception_stack(),
-                exception_stack(),
-                exception_stack(),
-            ),
-            interrupt_in_progress: AtomicBool::new(false),
-            probe_fault: AtomicUsize::new(0),
-            probe_frame: AtomicUsize::new(0),
-            watchdog: watchdog.clone(),
-            timer: Once::new(),
-            program_service: Once::new(),
-            device_interrupts: Once::new(),
-            sci_events: Once::new(),
-            local_timer_ready: AtomicBool::new(false),
-            instruction_sampler: debug_state.instruction_sampler(),
-            scheduler_tick_count: AtomicU32::new(0),
-            timer_sampling: AtomicBool::new(false),
-            samples_since_scheduler_tick: AtomicU32::new(0),
-            local_apic_attached: AtomicBool::new(false),
-            started: AtomicBool::new(false),
-            wake_pending: AtomicBool::new(false),
-            stop_state: AtomicU8::new(STOP_RUNNING),
-            saved_stack: AtomicUsize::new(0),
-        },
-        stack_top: 0,
-    });
-    // A possible processor that is not present still gets its slot,
-    // stack and runtime, so that bringing it online later is the start
-    // path a never-run processor takes; boot only skips starting it.
-    for (index, processor) in possible.enumerate() {
-        let stack = allocate_aligned_zeroed(KERNEL_STACK_BYTES, 16);
-        processors.push(ProcessorSlot {
-            apic_id: processor.apic_id,
-            present_at_boot: processor.present,
+    assert_eq!(
+        pool.locality().processor_count(),
+        possible.len(),
+        "the kernel was primed for {} processors and the MADT names {} possible",
+        pool.locality().processor_count(),
+        possible.len()
+    );
+    // Each processor's slot, its exception stacks and, for a secondary,
+    // its kernel stack are carved from the memory of the node the
+    // processor is on. A possible processor that is not present still
+    // gets its slot, stacks and runtime on the node the SRAT gives it, so
+    // that bringing it online later is the start path a never-run
+    // processor takes; boot only skips starting it. Processor 0 is the
+    // bootstrap processor, which keeps the stack the bootloader gave it.
+    let processors = PerProcessor::new(pool, |processor, local| {
+        let index = usize::from(processor.id());
+        let possible_processor = possible
+            .get(index)
+            .unwrap_or_else(|| panic!("the MADT names no possible processor {index}"));
+        let stack_top = if index == 0 {
+            0
+        } else {
+            carve_aligned_zeroed(local, KERNEL_STACK_BYTES, 16) + KERNEL_STACK_BYTES
+        };
+        ProcessorSlot {
+            apic_id: possible_processor.apic_id,
+            present_at_boot: possible_processor.present,
             runtime: ProcessorRuntime {
-                anchor: ProcessorAnchor::new((index + 1) as u16),
-                physical_memory_offset,
+                anchor: ProcessorAnchor::new(processor.id()),
+                physical_memory_offset: handler.physical_memory_offset,
                 tsc_hz,
                 apic_mode,
+                tlb_shootdown: Once::new(),
                 wasmtime_tls: WasmtimeTlsSlots::new(),
                 exception_idt: ProcessorIdt::new(),
                 segments: ProcessorSegments::new(
-                    exception_stack(),
-                    exception_stack(),
-                    exception_stack(),
+                    exception_stack(local),
+                    exception_stack(local),
+                    exception_stack(local),
                 ),
                 interrupt_in_progress: AtomicBool::new(false),
                 probe_fault: AtomicUsize::new(0),
                 probe_frame: AtomicUsize::new(0),
-                watchdog: watchdog.clone(),
+                #[cfg(feature = "native-users")]
+                isolation_probe: crate::native::IsolationProbe::new(),
                 timer: Once::new(),
                 program_service: Once::new(),
                 device_interrupts: Once::new(),
@@ -510,13 +715,13 @@ pub(crate) fn build_boot_context(
                 samples_since_scheduler_tick: AtomicU32::new(0),
                 local_apic_attached: AtomicBool::new(false),
                 started: AtomicBool::new(false),
-                wake_pending: AtomicBool::new(false),
-                stop_state: AtomicU8::new(STOP_RUNNING),
+                stop_state: CachePadded::new(AtomicU8::new(STOP_RUNNING)),
                 saved_stack: AtomicUsize::new(0),
+                wake_pending: CachePadded::new(AtomicBool::new(false)),
             },
-            stack_top: stack + KERNEL_STACK_BYTES,
-        });
-    }
+            stack_top,
+        }
+    });
     let wakeup_page = if processors.len() > 1 {
         let wakeup_page =
             wakeup_page.unwrap_or_else(|| panic!("x86 SMP startup requires a wakeup page"));
@@ -524,34 +729,48 @@ pub(crate) fn build_boot_context(
             physical_start: wakeup_page.start,
             virtual_start: wakeup_page
                 .start
-                .checked_add(physical_memory_offset)
+                .checked_add(handler.physical_memory_offset)
                 .unwrap_or_else(|| panic!("x86 wakeup page virtual address overflow")),
         })
     } else {
         None
     };
-    let mut processors = processors.into_boxed_slice();
-    publish_anchor_identities(&mut processors);
+    publish_anchor_identities(&processors);
+    let tlb_shootdown = TlbShootdown::new(processors.len());
+    let executor_group = helios_kernel::ExecutorGroup::new(pool);
+    debug_state.install_executor_group(executor_group);
     let platform = Arc::new(X86PlatformState {
-        tsc_base,
-        timebase,
-        physical_memory_offset,
+        user_isolation,
+        tsc_base: AtomicU64::new(handler.tsc_base),
+        timebase_offset: AtomicU64::new(0),
+        timebase: handler.timebase,
+        physical_memory_offset: handler.physical_memory_offset,
         debug_state,
         watchdog,
         io_apics,
+        tlb_shootdown,
         processors,
         wakeup_page,
         boot_context: AtomicPtr::new(core::ptr::null_mut()),
         wakeup_lock: spin::Mutex::new(()),
+        acpi_s5: Once::new(),
+        acpi_reset: Once::new(),
+        devices: Once::new(),
+        executor_group,
     });
     if let Some(wakeup_page) = platform.wakeup_page.as_ref() {
         prepare_wakeup_page(&platform, wakeup_page);
     }
-    let context = Box::leak(Box::new(BootContext {
+    let context: &'static BootContext = Box::leak(Box::new(BootContext {
         platform,
         xcr0,
         isa_answers: crate::probe_isa_answers(),
+        mtrrs: Mtrrs::capture(),
     }));
+    let shootdown = &context.platform.tlb_shootdown;
+    for (_, slot) in context.platform.processors.iter() {
+        slot.runtime.tlb_shootdown.call_once(|| shootdown);
+    }
     context
         .platform
         .boot_context
@@ -564,12 +783,17 @@ pub(crate) fn build_boot_context(
 ///
 /// The identity has to be the runtime's final address — it is what
 /// [`current_runtime`] dereferences and what the critical section uses as its
-/// owner key — and a runtime that is still inside the `Vec` is one
-/// `into_boxed_slice` away from moving.
-fn publish_anchor_identities(processors: &mut [ProcessorSlot]) {
-    for slot in processors {
+/// owner key — and a runtime that is still being built is one move away from
+/// going elsewhere. A [`PerProcessor`] block never moves once it exists, but
+/// it is only shared once built, so the identity is stored through the
+/// anchor's atomic; no other processor is running yet to read it.
+fn publish_anchor_identities(processors: &PerProcessor<ProcessorSlot>) {
+    for (_, slot) in processors.iter() {
         let address = core::ptr::from_ref(&slot.runtime) as usize;
-        *slot.runtime.anchor.identity.get_mut() = address;
+        slot.runtime
+            .anchor
+            .identity
+            .store(address, Ordering::Relaxed);
     }
 }
 
@@ -585,12 +809,16 @@ pub(crate) fn install_bootstrap_anchor() {
     BOOTSTRAP_ANCHOR
         .identity
         .store(identity.raw(), Ordering::Relaxed);
+    // SAFETY: `BOOTSTRAP_ANCHOR` is a `'static` `ProcessorAnchor` and
+    // `IA32_FS_BASE` is architectural on x86-64.
     unsafe {
         wrmsr(IA32_FS_BASE, core::ptr::from_ref(&BOOTSTRAP_ANCHOR) as u64);
     }
 }
 
 pub(crate) fn activate_runtime(runtime: &ProcessorRuntime) {
+    // SAFETY: `runtime` points to this processor's `'static` `ProcessorSlot`
+    // anchor (`anchor` at offset 0), and `IA32_FS_BASE` is architectural.
     unsafe {
         wrmsr(IA32_FS_BASE, runtime as *const _ as u64);
     }
@@ -600,13 +828,12 @@ pub(crate) fn activate_runtime(runtime: &ProcessorRuntime) {
 /// Adds the calling processor to the set every TLB shootdown waits on.
 ///
 /// Called immediately before the processor enables interrupts, once it
-/// can take the shootdown IPI, and never earlier; the contract is on the
-/// statics above. A processor has touched no user page it did not unmap
+/// can take the shootdown IPI, and never earlier; the contract is on
+/// [`TlbShootdown`]. A processor has touched no user page it did not unmap
 /// itself before this point, so joining late leaves no translation
 /// unflushed.
 pub(crate) fn join_shootdown_targets() {
-    let bit = processor_bit(usize::from(current_processor().id()));
-    ONLINE_PROCESSOR_MASK.fetch_or(bit, Ordering::AcqRel);
+    current_runtime().tlb_shootdown().join(current_processor());
 }
 
 // Stopping and restarting a processor.
@@ -620,7 +847,7 @@ pub(crate) fn join_shootdown_targets() {
 //
 // `stop_current_processor` runs on the departing processor with the
 // kernel's teardown done. It masks the local APIC timer, leaves the
-// shootdown target set under `TLB_SHOOTDOWN_LOCK` (with interrupts still
+// shootdown target set under `TlbShootdown::broadcast_lock` (with interrupts still
 // enabled, so a broadcast that already counts it as a target is
 // acknowledged while the lock is awaited), masks interrupts, pushes the
 // callee-saved registers, records the stack pointer in `saved_stack`, and
@@ -694,7 +921,7 @@ pub(crate) fn stop_current_processor() {
     // this same processor, on this same stack, which nothing else touches
     // while the processor is stopped.
     unsafe {
-        helios_x86_stop_current(runtime.saved_stack.as_ptr(), &runtime.stop_state);
+        helios_x86_stop_current(runtime.saved_stack.as_ptr(), &*runtime.stop_state);
     }
     x86_64::instructions::interrupts::enable();
 }
@@ -724,13 +951,26 @@ pub(crate) extern "C" fn resume_current_rust(
     boot: *const BootContext,
     runtime: *const ProcessorRuntime,
 ) -> ! {
+    // SAFETY: the wakeup trampoline passes the leaked `'static` `BootContext`
+    // pointer patched into the wakeup page.
     let boot = unsafe { &*boot };
+    // SAFETY: the wakeup trampoline passes this processor's `'static`
+    // `ProcessorRuntime` pointer patched into the wakeup page.
     let runtime = unsafe { &*runtime };
+    assert_eq!(
+        current_processor(),
+        ProcessorId::new(runtime.logical_id()),
+        "x86 restarted processor entered Rust without its processor identity seeded"
+    );
     crate::extended_state::enable_on_secondary_processor(boot.xcr0());
+    boot.user_isolation().enable_on_secondary_processor();
     // INIT keeps the page-attribute table, but a vCPU firmware ejected
     // and added again starts from RESET, whose table maps no type
     // write-combined; this is the table a first start programs.
     crate::memory_type::program_page_attribute_table();
+    // The same holds for the MTRRs: RESET clears them, INIT keeps them,
+    // and loading them again is idempotent.
+    boot.mtrrs().apply();
     // The same holds for what it offers: a re-added vCPU is a new one,
     // and guest code compiled for the bootstrap processor's level runs
     // on it.
@@ -766,9 +1006,7 @@ pub(crate) extern "C" fn resume_current_rust(
 /// caller's interrupts are enabled; once it is held, no broadcast is in
 /// flight and none that starts later targets this processor.
 fn leave_shootdown_targets() {
-    let bit = processor_bit(usize::from(current_processor().id()));
-    let _broadcast = TLB_SHOOTDOWN_LOCK.lock();
-    ONLINE_PROCESSOR_MASK.fetch_and(!bit, Ordering::AcqRel);
+    current_runtime().tlb_shootdown().leave(current_processor());
 }
 
 /// Joins the shootdown set again after a stop, with a full local TLB
@@ -778,10 +1016,9 @@ fn leave_shootdown_targets() {
 /// The processor is not a target while it takes the lock with interrupts
 /// masked, so it cannot hold up a broadcaster.
 fn rejoin_shootdown_targets() {
-    let bit = processor_bit(usize::from(current_processor().id()));
-    let _broadcast = TLB_SHOOTDOWN_LOCK.lock();
-    tlb::flush_all();
-    ONLINE_PROCESSOR_MASK.fetch_or(bit, Ordering::AcqRel);
+    current_runtime()
+        .tlb_shootdown()
+        .rejoin(current_processor());
 }
 
 /// The identity word at `fs:0`.
@@ -796,6 +1033,9 @@ fn rejoin_shootdown_targets() {
 #[inline(always)]
 fn anchor_identity_word() -> usize {
     let word: usize;
+    // SAFETY: `IA32_FS_BASE` points to this processor's `ProcessorAnchor`
+    // (`BOOTSTRAP_ANCHOR` or its slot's `ProcessorRuntime`) before any Rust
+    // instruction calls this, and `ANCHOR_IDENTITY_OFFSET` is verified above.
     unsafe {
         core::arch::asm!(
             "mov {word}, fs:[{offset}]",
@@ -812,6 +1052,8 @@ fn anchor_identity_word() -> usize {
 #[inline(always)]
 fn anchor_logical_id() -> u16 {
     let logical_id: u16;
+    // SAFETY: `IA32_FS_BASE` points to this processor's `ProcessorAnchor`, and
+    // `ANCHOR_LOGICAL_ID_OFFSET` is verified by a compile-time `offset_of!`.
     unsafe {
         core::arch::asm!(
             "mov {logical_id:x}, fs:[{offset}]",
@@ -827,6 +1069,9 @@ pub(crate) fn current_runtime() -> &'static ProcessorRuntime {
     let runtime = current_identity()
         .runtime_address()
         .unwrap_or_else(|| panic!("x86 processor runtime was not installed before use"));
+    // SAFETY: `ProcessorIdentity::runtime_address` is populated by
+    // `publish_anchor_identities` from `&slot.runtime` inside the leaked
+    // `'static` `BootContext`.
     unsafe { &*(runtime.get() as *const ProcessorRuntime) }
 }
 
@@ -840,12 +1085,7 @@ pub(crate) fn current_guest_stack_limit() -> &'static AtomicUsize {
 }
 
 pub(crate) fn current_processor() -> ProcessorId {
-    let logical_id = anchor_logical_id();
-    assert!(
-        logical_id != BOOTSTRAP_ANCHOR_LOGICAL_ID,
-        "x86 processor runtime was not installed before its logical id was asked for"
-    );
-    ProcessorId::new(logical_id)
+    ProcessorId::new(anchor_logical_id())
 }
 
 /// The identity this processor answers critical-section acquires with.
@@ -952,12 +1192,15 @@ impl ProcessorRuntime {
     fn set_timer_count(&self, count: u32) {
         assert!(count != 0, "x86 local APIC timer period would be zero");
         match self.apic_mode {
-            LocalApicMode::X2Apic => unsafe {
-                wrmsr(IA32_X2APIC_INIT_COUNT, u64::from(count));
-            },
-            LocalApicMode::XApic { physical_base } => {
-                let apic_region = xapic_mmio_region(physical_base, self.physical_memory_offset);
-                write_xapic_register(apic_region, XAPIC_TIMER_INIT_COUNT, count);
+            LocalApicMode::X2Apic => {
+                // SAFETY: `apic_mode` is x2APIC and the local APIC is attached,
+                // so `IA32_X2APIC_INIT_COUNT` is valid on this processor.
+                unsafe {
+                    wrmsr(IA32_X2APIC_INIT_COUNT, u64::from(count));
+                }
+            }
+            LocalApicMode::XApic { mmio_base, .. } => {
+                write_xapic_register(mmio_base as *mut u32, XAPIC_TIMER_INIT_COUNT, count);
             }
         }
     }
@@ -967,19 +1210,26 @@ impl ProcessorRuntime {
     /// [`enable_local_scheduler_timer`] re-arms without calibrating again.
     fn mask_local_timer(&self) {
         match self.apic_mode {
-            LocalApicMode::X2Apic => unsafe {
-                wrmsr(
-                    IA32_X2APIC_LVT_TIMER,
-                    rdmsr(IA32_X2APIC_LVT_TIMER) | APIC_TIMER_MASKED,
-                );
-                wrmsr(IA32_X2APIC_INIT_COUNT, 0);
-            },
-            LocalApicMode::XApic { physical_base } => {
-                let apic_region = xapic_mmio_region(physical_base, self.physical_memory_offset);
-                let lvt = u64::from(read_xapic_register(apic_region, XAPIC_LVT_TIMER))
-                    | APIC_TIMER_MASKED;
-                write_xapic_register(apic_region, XAPIC_LVT_TIMER, lvt as u32);
-                write_xapic_register(apic_region, XAPIC_TIMER_INIT_COUNT, 0);
+            LocalApicMode::X2Apic => {
+                // SAFETY: `apic_mode` is x2APIC, so `IA32_X2APIC_LVT_TIMER` is
+                // readable on this processor.
+                let lvt = unsafe { rdmsr(IA32_X2APIC_LVT_TIMER) };
+                // SAFETY: masks the local x2APIC timer interrupt on this
+                // processor.
+                unsafe {
+                    wrmsr(IA32_X2APIC_LVT_TIMER, lvt | APIC_TIMER_MASKED);
+                }
+                // SAFETY: stops the x2APIC timer countdown on this processor.
+                unsafe {
+                    wrmsr(IA32_X2APIC_INIT_COUNT, 0);
+                }
+            }
+            LocalApicMode::XApic { mmio_base, .. } => {
+                let apic_base = mmio_base as *mut u32;
+                let lvt =
+                    u64::from(read_xapic_register(apic_base, XAPIC_LVT_TIMER)) | APIC_TIMER_MASKED;
+                write_xapic_register(apic_base, XAPIC_LVT_TIMER, lvt as u32);
+                write_xapic_register(apic_base, XAPIC_TIMER_INIT_COUNT, 0);
             }
         }
     }
@@ -1018,21 +1268,11 @@ impl ProcessorRuntime {
             return;
         }
         match self.apic_mode {
-            LocalApicMode::X2Apic => {
-                let mut apic = X2APIC::new();
-                apic.attach();
-                unsafe {
-                    wrmsr(IA32_X2APIC_ESR, 0);
-                    wrmsr(
-                        IA32_X2APIC_LVT_ERROR,
-                        u64::from(crate::exceptions::APIC_ERROR_INTERRUPT_VECTOR),
-                    );
-                }
-            }
-            LocalApicMode::XApic { physical_base } => {
-                let apic_region = xapic_mmio_region(physical_base, self.physical_memory_offset);
-                attach_xapic(apic_region);
-            }
+            LocalApicMode::X2Apic => attach_x2apic(),
+            LocalApicMode::XApic {
+                physical_base,
+                mmio_base,
+            } => attach_xapic(mmio_base as *mut u32, physical_base),
         }
     }
 }
@@ -1054,14 +1294,48 @@ impl BootContext {
         self.isa_answers
     }
 
+    /// The bootstrap processor's kernel isolation; see
+    /// [`UserIsolation::enable_on_secondary_processor`].
+    pub(crate) fn user_isolation(&self) -> UserIsolation {
+        self.platform.user_isolation
+    }
+
+    /// The bootstrap processor's MTRRs; see [`Mtrrs::apply`].
+    pub(crate) fn mtrrs(&self) -> &Mtrrs {
+        &self.mtrrs
+    }
+
     pub(crate) fn bootstrap_runtime(&self) -> &ProcessorRuntime {
-        &self.platform.processors[0].runtime
+        &self
+            .platform
+            .processors
+            .get(self.platform.bootstrap_processor())
+            .runtime
     }
 }
 
 impl X86PlatformState {
     pub(crate) fn tsc_base(&self) -> u64 {
-        self.tsc_base
+        self.tsc_base.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn timebase_offset(&self) -> u64 {
+        self.timebase_offset.load(Ordering::Acquire)
+    }
+
+    /// Re-anchors the TSC origin and advances the monotonic tick offset on
+    /// resume so [`Cpu::now`] continues strictly above `floor_ticks` without
+    /// stalling when the new boot's TSC starts below the pre-hibernate base.
+    pub(crate) fn continue_timebase(&self, raw_tsc: u64, floor_ticks: u64) {
+        self.tsc_base.store(raw_tsc, Ordering::Relaxed);
+        self.timebase_offset
+            .store(floor_ticks.saturating_add(1), Ordering::Release);
+    }
+
+    /// The kernel isolation every processor of the machine runs with.
+    #[cfg(feature = "native-users")]
+    pub(crate) fn user_isolation(&self) -> UserIsolation {
+        self.user_isolation
     }
 
     pub(crate) fn timebase(&self) -> Timebase {
@@ -1072,8 +1346,39 @@ impl X86PlatformState {
         self.debug_state.clone()
     }
 
+    pub(crate) fn install_acpi_s5(&self, s5: Result<AcpiS5Shutdown, AcpiS5Error>) {
+        self.acpi_s5.call_once(|| s5);
+    }
+
+    pub(crate) fn acpi_s5(&self) -> Option<&Result<AcpiS5Shutdown, AcpiS5Error>> {
+        self.acpi_s5.get()
+    }
+
+    pub(crate) fn install_acpi_reset(&self, reset: Result<X86ResetAction, AcpiResetError>) {
+        self.acpi_reset.call_once(|| reset);
+    }
+
+    pub(crate) fn acpi_reset(&self) -> Option<&Result<X86ResetAction, AcpiResetError>> {
+        self.acpi_reset.get()
+    }
+
+    pub(crate) fn install_devices(&self, devices: DeviceInventory) {
+        self.devices.call_once(|| devices);
+    }
+
+    pub(crate) fn devices(&self) -> DeviceInventory {
+        *self
+            .devices
+            .get()
+            .expect("x86 secondary started before bootstrap installed DeviceInventory")
+    }
+
     pub(crate) fn watchdog(&self) -> X86Watchdog {
         self.watchdog.clone()
+    }
+
+    pub(crate) fn executor_group(&self) -> helios_kernel::ExecutorGroup {
+        self.executor_group
     }
 
     /// The size of the possible set: every slot built, present or not.
@@ -1107,7 +1412,7 @@ impl X86PlatformState {
     /// before it ran its first instruction; the interrupt path only
     /// loads a pointer, taking no lock and no allocation.
     pub(crate) fn install_device_interrupts(&self, routes: DeviceInterruptRoutes) {
-        let secondaries_online = ONLINE_PROCESSOR_MASK.load(Ordering::Acquire)
+        let secondaries_online = self.tlb_shootdown.online_mask()
             & !processor_bit(usize::from(self.bootstrap_processor().id()));
         assert!(
             secondaries_online == 0,
@@ -1115,7 +1420,7 @@ impl X86PlatformState {
              processor is online; online mask {secondaries_online:#b}"
         );
         let routes: &'static DeviceInterruptRoutes = Box::leak(Box::new(routes));
-        for slot in self.processors.iter() {
+        for (_, slot) in self.processors.iter() {
             assert!(
                 slot.runtime.device_interrupts.get().is_none(),
                 "x86 device interrupt routes were installed more than once"
@@ -1147,12 +1452,8 @@ impl X86PlatformState {
     pub(crate) fn processor_with_apic_id(&self, apic_id: u32) -> Option<ProcessorId> {
         self.processors
             .iter()
-            .position(|slot| slot.apic_id == apic_id)
-            .map(|index| {
-                ProcessorId::new(u16::try_from(index).unwrap_or_else(|_| {
-                    panic!("x86 processor slot {index} does not fit a processor identifier")
-                }))
-            })
+            .find(|(_, slot)| slot.apic_id == apic_id)
+            .map(|(processor, _)| processor)
     }
 
     /// Whether `processor` executes nothing: it never started, or it has
@@ -1162,6 +1463,39 @@ impl X86PlatformState {
         let runtime = &self.processor_slot(processor).runtime;
         !runtime.started.load(Ordering::Acquire)
             || runtime.stop_state.load(Ordering::Acquire) == STOP_STOPPED
+    }
+
+    /// The higher-half direct-map offset established by the bootloader.
+    pub(crate) fn physical_memory_offset(&self) -> usize {
+        self.processor_slot(self.bootstrap_processor())
+            .runtime
+            .physical_memory_offset
+    }
+
+    /// Restores bootstrap-processor architectural state that does not survive
+    /// power-off and the restore trampoline transition: XCR0, SMEP/SMAP, PAT,
+    /// MTRRs, local APIC, GDT/TSS/IDT, and COM1 I/O APIC redirection.
+    ///
+    /// Leaves `CR8` raised to [`crate::exceptions::WAKE_ONLY_TASK_PRIORITY`]
+    /// and re-enables `IF` so `FrozenMachine`'s wake-only interrupt mask holds
+    /// until thaw.
+    pub(crate) fn restore_bsp_post_resume_state(&self) {
+        // SAFETY: `boot_context_ptr` points to the immutable leaked `'static`
+        // `BootContext` created at boot.
+        let boot = unsafe { &*(self.boot_context_ptr() as *const BootContext) };
+        crate::extended_state::enable_on_secondary_processor(boot.xcr0());
+        boot.user_isolation().enable_on_secondary_processor();
+        crate::memory_type::program_page_attribute_table();
+        boot.mtrrs().apply();
+        let runtime = current_runtime();
+        runtime.reset_local_apic_state();
+        runtime.attach_local_apic();
+        crate::exceptions::install_for_current_processor();
+        self.io_apics().program_redirection(
+            crate::ioapic::COM1,
+            crate::exceptions::DEBUG_SERIAL_INTERRUPT_VECTOR,
+            self.processor_slot(self.bootstrap_processor()).apic_id,
+        );
     }
 
     /// How long a processor the kernel has published as stopping may take
@@ -1179,9 +1513,7 @@ impl X86PlatformState {
     /// logical id. Used by the wake / TLB-shootdown IPI dispatch path
     /// to address a remote core through the local APIC ICR.
     pub(crate) fn apic_id_of(&self, processor: ProcessorId) -> Option<u32> {
-        self.processors
-            .get(processor.id() as usize)
-            .map(|slot| slot.apic_id)
+        self.processors.try_get(processor).map(|slot| slot.apic_id)
     }
 
     /// Publishes a wake for `processor` and answers with the local-APIC
@@ -1192,7 +1524,7 @@ impl X86PlatformState {
     /// test there, or takes an interrupt that is already pending when
     /// its halt begins; either way the wake is not lost.
     pub(crate) fn publish_wake(&self, processor: ProcessorId) -> Option<u32> {
-        let slot = self.processors.get(processor.id() as usize)?;
+        let slot = self.processors.try_get(processor)?;
         slot.runtime.wake_pending.store(true, Ordering::Release);
         Some(slot.apic_id)
     }
@@ -1299,21 +1631,22 @@ impl X86PlatformState {
             entry,
         );
 
-        unsafe {
+        // SAFETY: `wakeup_lock` serializes access to the identity-mapped wakeup
+        // page, and `slot.apic_id` names a valid secondary APIC ID.
+        let wake_result = unsafe {
             wake_application_processor(
                 slot.apic_id,
                 wakeup_page.physical_start,
-                self.physical_memory_offset,
                 self.timebase.frequency(),
             )
-            .unwrap_or_else(|message| {
-                panic!(
-                    "failed to wake x86 processor {} apic_id={}: {message}",
-                    processor.id(),
-                    slot.apic_id
-                )
-            });
-        }
+        };
+        wake_result.unwrap_or_else(|message| {
+            panic!(
+                "failed to wake x86 processor {} apic_id={}: {message}",
+                processor.id(),
+                slot.apic_id
+            )
+        });
 
         let deadline = read_tsc()
             .checked_add(self.timebase.frequency() / 2)
@@ -1330,7 +1663,7 @@ impl X86PlatformState {
 
     fn processor_slot(&self, processor: ProcessorId) -> &ProcessorSlot {
         self.processors
-            .get(processor.id() as usize)
+            .try_get(processor)
             .unwrap_or_else(|| panic!("x86 processor {} is out of range", processor.id()))
     }
 
@@ -1355,25 +1688,41 @@ impl X86PlatformState {
 /// ICR write is the one that does anything.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LocalApicMode {
-    XApic { physical_base: usize },
+    /// xAPIC MMIO mode. `mmio_base` is mapped uncacheable once on the
+    /// bootstrap processor before any secondary runs, so every later EOI, IPI,
+    /// and timer update is a volatile register access with no page walk or
+    /// `INVLPG`.
+    XApic {
+        physical_base: usize,
+        mmio_base: usize,
+    },
     X2Apic,
 }
 
 impl LocalApicMode {
-    /// Probes the mode of the local APIC this processor runs on. The
-    /// mode is a property of the machine, so the bootstrap processor
-    /// probes it once and every runtime carries the answer.
-    fn probe() -> Self {
+    /// Probes the mode of the local APIC this processor runs on, and in xAPIC
+    /// mode maps the 4 KiB uncacheable register window once. The mode is a
+    /// property of the machine, so the bootstrap processor probes it once and
+    /// every runtime carries the answer.
+    fn probe(physical_memory_offset: usize) -> Self {
         let cpuid = __cpuid(1);
         if cpuid.ecx & (1 << 21) != 0 {
             return Self::X2Apic;
         }
-        let base = unsafe { rdmsr(x86::msr::IA32_APIC_BASE) };
-        if base & (1 << 10) != 0 {
+        // SAFETY: `IA32_APIC_BASE` is architectural on x86-64 CPUs with a
+        // local APIC.
+        let base = unsafe { rdmsr(IA32_APIC_BASE) };
+        if base & APIC_BASE_X2APIC_ENABLE != 0 {
             return Self::X2Apic;
         }
+        let physical_base = (base as usize) & 0xffff_f000;
+        // The local APIC page is MMIO, not RAM: it is absent from the boot
+        // memory map, so the HHDM does not cover it until mapped uncacheable
+        // once here on the bootstrap processor.
+        let mmio_base = map_mmio_window(physical_memory_offset, physical_base, WAKEUP_PAGE_BYTES);
         Self::XApic {
-            physical_base: (base as usize) & 0xffff_f000,
+            physical_base,
+            mmio_base,
         }
     }
 
@@ -1407,7 +1756,6 @@ pub(crate) fn handle_local_timer_interrupt(interrupted: usize) {
         local_apic_eoi();
         return;
     }
-    runtime.watchdog.pet();
     // Every processor's tick ends the slice of every guest on the machine
     // that has run one, so the slice does not need its own interrupt.
     if let Some(service) = runtime.program_service.get() {
@@ -1462,34 +1810,7 @@ pub(crate) fn handle_wake_interrupt() {
 }
 
 pub(crate) fn shootdown_tlb_range(start: usize, byte_len: usize) {
-    if byte_len == 0 {
-        return;
-    }
-    let current = usize::from(current_processor().id());
-    let current_bit = processor_bit(current);
-    if ONLINE_PROCESSOR_MASK.load(Ordering::Acquire) & !current_bit == 0 {
-        return;
-    }
-    assert!(
-        ONLINE_PROCESSOR_MASK.load(Ordering::Acquire) & current_bit == 0
-            || x86_64::instructions::interrupts::are_enabled(),
-        "x86 TLB shootdown broadcast by processor {current} with interrupts masked while \
-         it is itself a shootdown target: it could not acknowledge another processor's \
-         broadcast, and the two would wait on each other"
-    );
-
-    let _broadcast = TLB_SHOOTDOWN_LOCK.lock();
-    let targets = ONLINE_PROCESSOR_MASK.load(Ordering::Acquire) & !current_bit;
-    if targets == 0 {
-        return;
-    }
-    TLB_SHOOTDOWN_START.store(start, Ordering::Release);
-    TLB_SHOOTDOWN_LEN.store(byte_len, Ordering::Release);
-    TLB_SHOOTDOWN_ACK_MASK.store(0, Ordering::Release);
-    send_tlb_shootdown_ipi_all_excluding_self();
-    while TLB_SHOOTDOWN_ACK_MASK.load(Ordering::Acquire) & targets != targets {
-        core::hint::spin_loop();
-    }
+    current_runtime().tlb_shootdown().broadcast(start, byte_len);
 }
 
 /// Invalidates `byte_len` bytes from `start` on this processor, one
@@ -1511,12 +1832,33 @@ pub(crate) fn flush_tlb_range_local(start: usize, byte_len: usize) {
 }
 
 pub(crate) fn handle_tlb_shootdown_interrupt() {
-    let start = TLB_SHOOTDOWN_START.load(Ordering::Acquire);
-    let byte_len = TLB_SHOOTDOWN_LEN.load(Ordering::Acquire);
-    flush_tlb_range_local(start, byte_len);
-    let bit = processor_bit(usize::from(current_processor().id()));
-    TLB_SHOOTDOWN_ACK_MASK.fetch_or(bit, Ordering::AcqRel);
-    local_apic_eoi();
+    current_runtime().tlb_shootdown().handle_interrupt();
+}
+
+/// Sends `icr` through the mapped xAPIC ICR registers (`XAPIC_ICR1`
+/// followed by `XAPIC_ICR0`, which triggers delivery) and waits for the
+/// delivery-status bit to clear (Intel SDM Vol. 3A §10.6.1).
+///
+/// Uses volatile register writes through the cached MMIO pointer (never
+/// forming `&'static mut [u32]` across processors) and skips polling
+/// `XAPIC_ESR`, because APIC errors arrive through the LVT error interrupt.
+///
+/// # Safety
+///
+/// The calling processor must be running in xAPIC mode with its local APIC
+/// enabled, `apic_base` must point to the mapped 4 KiB uncacheable xAPIC
+/// page, and `icr` must specify a valid interrupt vector and destination.
+unsafe fn send_xapic_ipi(apic_base: *mut u32, icr: &x86::apic::Icr) {
+    const ICR_DELIVERY_PENDING: u32 = 1 << 12;
+    while read_xapic_register(apic_base, XAPIC_ICR0) & ICR_DELIVERY_PENDING != 0 {
+        core::hint::spin_loop();
+    }
+    compiler_fence(Ordering::SeqCst);
+    write_xapic_register(apic_base, XAPIC_ICR1, icr.upper());
+    write_xapic_register(apic_base, XAPIC_ICR0, icr.lower());
+    while read_xapic_register(apic_base, XAPIC_ICR0) & ICR_DELIVERY_PENDING != 0 {
+        core::hint::spin_loop();
+    }
 }
 
 /// Sends `icr` through the x2APIC ICR, which is the whole of an x2APIC
@@ -1530,10 +1872,20 @@ pub(crate) fn handle_tlb_shootdown_interrupt() {
 /// A WRMSR to an x2APIC register is not serializing, so the fence makes
 /// the stores the receiver reads (the shootdown range, a woken task)
 /// visible before the interrupt is sent.
+/// # Safety
+///
+/// The calling processor must be running in x2APIC mode with its local APIC
+/// enabled, and `icr` must specify a valid interrupt vector and destination.
 unsafe fn send_x2apic_ipi(icr: x86::apic::Icr) {
     let value = (u64::from(icr.upper()) << 32) | u64::from(icr.lower());
+    // SAFETY: `mfence; lfence` orders prior shared-memory writes before the
+    // non-serializing x2APIC ICR `wrmsr` below.
     unsafe {
         core::arch::asm!("mfence", "lfence", options(nostack, preserves_flags));
+    }
+    // SAFETY: caller guarantees x2APIC is enabled and `icr` carries a valid
+    // vector and destination.
+    unsafe {
         wrmsr(IA32_X2APIC_ICR, value);
     }
 }
@@ -1547,8 +1899,8 @@ unsafe fn send_x2apic_ipi(icr: x86::apic::Icr) {
 /// internally.
 pub(crate) fn send_wake_ipi(target_apic_id: u32) {
     use x86::apic::{
-        ApicControl, ApicId, DeliveryMode, DeliveryStatus, DestinationMode, DestinationShorthand,
-        Icr, Level, TriggerMode,
+        ApicId, DeliveryMode, DeliveryStatus, DestinationMode, DestinationShorthand, Icr, Level,
+        TriggerMode,
     };
     let runtime = current_runtime();
     debug_assert!(
@@ -1567,11 +1919,11 @@ pub(crate) fn send_wake_ipi(target_apic_id: u32) {
                 Level::Assert,
                 TriggerMode::Edge,
             );
+            // SAFETY: local APIC is attached in x2APIC mode and `icr` targets
+            // `target_apic_id` with `WAKE_INTERRUPT_VECTOR`.
             unsafe { send_x2apic_ipi(icr) };
         }
-        LocalApicMode::XApic { physical_base } => {
-            let apic_region = xapic_mmio_region(physical_base, runtime.physical_memory_offset);
-            let mut apic = XAPIC::new(apic_region);
+        LocalApicMode::XApic { mmio_base, .. } => {
             let icr = Icr::for_xapic(
                 crate::exceptions::WAKE_INTERRUPT_VECTOR,
                 ApicId::XApic(LocalApicMode::xapic_target(target_apic_id)),
@@ -1582,15 +1934,18 @@ pub(crate) fn send_wake_ipi(target_apic_id: u32) {
                 Level::Assert,
                 TriggerMode::Edge,
             );
-            unsafe { apic.send_ipi(icr) };
+            // SAFETY: local APIC is attached in xAPIC mode at the cached
+            // uncacheable `mmio_base`, and `icr` targets `target_apic_id` with
+            // `WAKE_INTERRUPT_VECTOR`.
+            unsafe { send_xapic_ipi(mmio_base as *mut u32, &icr) };
         }
     }
 }
 
 fn send_tlb_shootdown_ipi_all_excluding_self() {
     use x86::apic::{
-        ApicControl, ApicId, DeliveryMode, DeliveryStatus, DestinationMode, DestinationShorthand,
-        Icr, Level, TriggerMode,
+        ApicId, DeliveryMode, DeliveryStatus, DestinationMode, DestinationShorthand, Icr, Level,
+        TriggerMode,
     };
     let runtime = current_runtime();
     match runtime.apic_mode() {
@@ -1605,11 +1960,11 @@ fn send_tlb_shootdown_ipi_all_excluding_self() {
                 Level::Assert,
                 TriggerMode::Edge,
             );
+            // SAFETY: local APIC is attached in x2APIC mode and `icr` broadcasts
+            // `TLB_SHOOTDOWN_INTERRUPT_VECTOR` to all other processors.
             unsafe { send_x2apic_ipi(icr) };
         }
-        LocalApicMode::XApic { physical_base } => {
-            let apic_region = xapic_mmio_region(physical_base, runtime.physical_memory_offset);
-            let mut apic = XAPIC::new(apic_region);
+        LocalApicMode::XApic { mmio_base, .. } => {
             let icr = Icr::for_xapic(
                 crate::exceptions::TLB_SHOOTDOWN_INTERRUPT_VECTOR,
                 ApicId::XApic(0),
@@ -1620,7 +1975,10 @@ fn send_tlb_shootdown_ipi_all_excluding_self() {
                 Level::Assert,
                 TriggerMode::Edge,
             );
-            unsafe { apic.send_ipi(icr) };
+            // SAFETY: local APIC is attached in xAPIC mode at the cached
+            // uncacheable `mmio_base`, and `icr` broadcasts
+            // `TLB_SHOOTDOWN_INTERRUPT_VECTOR` to all other processors.
+            unsafe { send_xapic_ipi(mmio_base as *mut u32, &icr) };
         }
     }
 }
@@ -1644,6 +2002,8 @@ fn enable_local_scheduler_timer(vector: u8) {
     match runtime.apic_mode() {
         LocalApicMode::X2Apic => {
             let initial_count = if calibrated != 0 {
+                // SAFETY: x2APIC is attached above; `IA32_X2APIC_DIV_CONF` sets
+                // the timer divide configuration on this processor.
                 unsafe {
                     wrmsr(IA32_X2APIC_DIV_CONF, u64::from(APIC_TIMER_DIVIDE_BY_ONE));
                 }
@@ -1656,63 +2016,140 @@ fn enable_local_scheduler_timer(vector: u8) {
                 .store(initial_count, Ordering::Relaxed);
             program_x2apic_periodic_timer(vector, initial_count);
         }
-        LocalApicMode::XApic { physical_base } => {
-            let apic_region = xapic_mmio_region(physical_base, runtime.physical_memory_offset);
+        LocalApicMode::XApic { mmio_base, .. } => {
+            let apic_base = mmio_base as *mut u32;
             let initial_count = if calibrated != 0 {
-                write_xapic_register(apic_region, XAPIC_TIMER_DIV_CONF, APIC_TIMER_DIVIDE_BY_ONE);
+                write_xapic_register(apic_base, XAPIC_TIMER_DIV_CONF, APIC_TIMER_DIVIDE_BY_ONE);
                 calibrated
             } else {
-                calibrate_xapic_timer(apic_region, runtime.platform_tsc_hz())
+                calibrate_xapic_timer(apic_base, runtime.platform_tsc_hz())
             };
             runtime
                 .scheduler_tick_count
                 .store(initial_count, Ordering::Relaxed);
-            program_xapic_periodic_timer(apic_region, vector, initial_count);
+            program_xapic_periodic_timer(apic_base, vector, initial_count);
         }
     }
 }
 
-fn attach_xapic(apic_region: &[u32]) {
+fn attach_x2apic() {
+    // SAFETY: `IA32_APIC_BASE` is architectural on x86-64 CPUs with a local
+    // APIC.
+    let mut base = unsafe { rdmsr(IA32_APIC_BASE) };
+    // Intel SDM Vol. 3A §10.12.5.1 forbids transitioning directly from
+    // disabled (EN=0, EXTD=0) to x2APIC (EN=1, EXTD=1); enable xAPIC first
+    // if global enable is clear.
+    if base & APIC_BASE_ENABLE == 0 {
+        base |= APIC_BASE_ENABLE;
+        // SAFETY: sets bit 11 (APIC global enable) before enabling x2APIC.
+        unsafe {
+            wrmsr(IA32_APIC_BASE, base);
+        }
+    }
+    if base & APIC_BASE_X2APIC_ENABLE == 0 {
+        base |= APIC_BASE_X2APIC_ENABLE;
+        // SAFETY: `LocalApicMode::probe` confirmed x2APIC support and xAPIC is
+        // globally enabled above.
+        unsafe {
+            wrmsr(IA32_APIC_BASE, base);
+        }
+    }
+    // SAFETY: x2APIC is enabled above; sets software enable and the dedicated
+    // spurious-interrupt vector (`0xff`, whose IDT stub returns without EOI).
     unsafe {
-        let mut base = rdmsr(IA32_APIC_BASE);
-        base |= 1 << 11;
+        wrmsr(
+            IA32_X2APIC_SIVR,
+            u64::from(APIC_SVR_ENABLE | u32::from(crate::exceptions::SPURIOUS_INTERRUPT_VECTOR)),
+        );
+    }
+    // Mask LINT0 (masked, level-triggered, ExtINT) as `X2APIC::attach` did.
+    const LINT0_MASKED_EXTINT: u64 = (1 << 16) | (1 << 15) | (0b111 << 8) | 0x20;
+    // SAFETY: x2APIC is enabled above; masks LINT0 on this processor.
+    unsafe {
+        wrmsr(IA32_X2APIC_LVT_LINT0, LINT0_MASKED_EXTINT);
+    }
+    // SAFETY: x2APIC is enabled above; writing 0 to `IA32_X2APIC_ESR` clears
+    // pending APIC error bits on this processor.
+    unsafe {
+        wrmsr(IA32_X2APIC_ESR, 0);
+    }
+    // SAFETY: x2APIC is enabled above; programs the LVT error vector to
+    // `APIC_ERROR_INTERRUPT_VECTOR`.
+    unsafe {
+        wrmsr(
+            IA32_X2APIC_LVT_ERROR,
+            u64::from(crate::exceptions::APIC_ERROR_INTERRUPT_VECTOR),
+        );
+    }
+}
+
+fn attach_xapic(apic_base: *mut u32, expected_physical_base: usize) {
+    // SAFETY: `IA32_APIC_BASE` is architectural on x86-64 CPUs with a local
+    // APIC.
+    let mut base = unsafe { rdmsr(IA32_APIC_BASE) };
+    let actual_physical_base = (base as usize) & 0xffff_f000;
+    assert_eq!(
+        actual_physical_base, expected_physical_base,
+        "x86 processor xAPIC physical base {actual_physical_base:#x} differs from mapped base \
+         {expected_physical_base:#x}"
+    );
+    base |= APIC_BASE_ENABLE;
+    // SAFETY: sets bit 11 (APIC global enable) in `IA32_APIC_BASE`, preserving
+    // the remaining fields.
+    unsafe {
         wrmsr(IA32_APIC_BASE, base);
     }
-    write_xapic_register(apic_region, XAPIC_SVR, (1 << 8) | 15);
-    write_xapic_register(apic_region, XAPIC_ESR, 0);
     write_xapic_register(
-        apic_region,
+        apic_base,
+        XAPIC_SVR,
+        APIC_SVR_ENABLE | u32::from(crate::exceptions::SPURIOUS_INTERRUPT_VECTOR),
+    );
+    write_xapic_register(apic_base, XAPIC_ESR, 0);
+    write_xapic_register(
+        apic_base,
         XAPIC_LVT_ERROR,
         u32::from(crate::exceptions::APIC_ERROR_INTERRUPT_VECTOR),
     );
 }
 
 fn calibrate_x2apic_timer(tsc_hz: u64) -> u32 {
+    // SAFETY: x2APIC is attached; sets timer divide configuration to 1.
     unsafe {
         wrmsr(IA32_X2APIC_DIV_CONF, u64::from(APIC_TIMER_DIVIDE_BY_ONE));
+    }
+    // SAFETY: masks the x2APIC LVT timer entry during calibration.
+    unsafe {
         wrmsr(
             IA32_X2APIC_LVT_TIMER,
             APIC_TIMER_MASKED | u64::from(crate::exceptions::TIMER_INTERRUPT_VECTOR),
         );
-        wrmsr(IA32_X2APIC_INIT_COUNT, u64::from(u32::MAX));
-        stall_microseconds(tsc_hz, APIC_TIMER_CALIBRATION_MICROS);
-        let current = rdmsr(IA32_X2APIC_CUR_COUNT) as u32;
-        wrmsr(IA32_X2APIC_INIT_COUNT, 0);
-        timer_elapsed_count(current)
     }
+    // SAFETY: starts the x2APIC timer countdown from `u32::MAX`.
+    unsafe {
+        wrmsr(IA32_X2APIC_INIT_COUNT, u64::from(u32::MAX));
+    }
+    stall_microseconds(tsc_hz, APIC_TIMER_CALIBRATION_MICROS);
+    // SAFETY: reads the remaining x2APIC timer count after the stall.
+    let current = unsafe { rdmsr(IA32_X2APIC_CUR_COUNT) } as u32;
+    // SAFETY: stops the calibration countdown by writing 0 to
+    // `IA32_X2APIC_INIT_COUNT`.
+    unsafe {
+        wrmsr(IA32_X2APIC_INIT_COUNT, 0);
+    }
+    timer_elapsed_count(current)
 }
 
-fn calibrate_xapic_timer(apic_region: &[u32], tsc_hz: u64) -> u32 {
-    write_xapic_register(apic_region, XAPIC_TIMER_DIV_CONF, APIC_TIMER_DIVIDE_BY_ONE);
+fn calibrate_xapic_timer(apic_base: *mut u32, tsc_hz: u64) -> u32 {
+    write_xapic_register(apic_base, XAPIC_TIMER_DIV_CONF, APIC_TIMER_DIVIDE_BY_ONE);
     write_xapic_register(
-        apic_region,
+        apic_base,
         XAPIC_LVT_TIMER,
         (APIC_TIMER_MASKED | u64::from(crate::exceptions::TIMER_INTERRUPT_VECTOR)) as u32,
     );
-    write_xapic_register(apic_region, XAPIC_TIMER_INIT_COUNT, u32::MAX);
+    write_xapic_register(apic_base, XAPIC_TIMER_INIT_COUNT, u32::MAX);
     stall_microseconds(tsc_hz, APIC_TIMER_CALIBRATION_MICROS);
-    let current = read_xapic_register(apic_region, XAPIC_TIMER_CURRENT_COUNT);
-    write_xapic_register(apic_region, XAPIC_TIMER_INIT_COUNT, 0);
+    let current = read_xapic_register(apic_base, XAPIC_TIMER_CURRENT_COUNT);
+    write_xapic_register(apic_base, XAPIC_TIMER_INIT_COUNT, 0);
     timer_elapsed_count(current)
 }
 
@@ -1726,23 +2163,29 @@ fn timer_elapsed_count(current: u32) -> u32 {
 }
 
 fn program_x2apic_periodic_timer(vector: u8, initial_count: u32) {
+    // SAFETY: x2APIC is attached; reads `IA32_X2APIC_LVT_TIMER` on this
+    // processor.
+    let existing = unsafe { rdmsr(IA32_X2APIC_LVT_TIMER) };
+    let lvt = (existing & !(APIC_TIMER_VECTOR_MASK | APIC_TIMER_MASKED | APIC_TIMER_MODE_MASK))
+        | u64::from(vector)
+        | APIC_TIMER_PERIODIC;
+    // SAFETY: arms periodic delivery on `vector` for this processor's x2APIC.
     unsafe {
-        let lvt = (rdmsr(IA32_X2APIC_LVT_TIMER)
-            & !(APIC_TIMER_VECTOR_MASK | APIC_TIMER_MASKED | APIC_TIMER_MODE_MASK))
-            | u64::from(vector)
-            | APIC_TIMER_PERIODIC;
         wrmsr(IA32_X2APIC_LVT_TIMER, lvt);
+    }
+    // SAFETY: sets the periodic countdown to `initial_count`.
+    unsafe {
         wrmsr(IA32_X2APIC_INIT_COUNT, u64::from(initial_count));
     }
 }
 
-fn program_xapic_periodic_timer(apic_region: &[u32], vector: u8, initial_count: u32) {
-    let lvt = (u64::from(read_xapic_register(apic_region, XAPIC_LVT_TIMER))
+fn program_xapic_periodic_timer(apic_base: *mut u32, vector: u8, initial_count: u32) {
+    let lvt = (u64::from(read_xapic_register(apic_base, XAPIC_LVT_TIMER))
         & !(APIC_TIMER_VECTOR_MASK | APIC_TIMER_MASKED | APIC_TIMER_MODE_MASK))
         | u64::from(vector)
         | APIC_TIMER_PERIODIC;
-    write_xapic_register(apic_region, XAPIC_LVT_TIMER, lvt as u32);
-    write_xapic_register(apic_region, XAPIC_TIMER_INIT_COUNT, initial_count);
+    write_xapic_register(apic_base, XAPIC_LVT_TIMER, lvt as u32);
+    write_xapic_register(apic_base, XAPIC_TIMER_INIT_COUNT, initial_count);
 }
 
 bitflags::bitflags! {
@@ -1764,14 +2207,19 @@ bitflags::bitflags! {
 pub(crate) fn handle_apic_error_interrupt() -> ! {
     let runtime = current_runtime();
     let esr = match runtime.apic_mode() {
-        LocalApicMode::X2Apic => unsafe {
-            wrmsr(IA32_X2APIC_ESR, 0);
-            rdmsr(IA32_X2APIC_ESR) as u32
-        },
-        LocalApicMode::XApic { physical_base } => {
-            let apic_region = xapic_mmio_region(physical_base, runtime.physical_memory_offset);
-            write_xapic_register(apic_region, XAPIC_ESR, 0);
-            read_xapic_register(apic_region, XAPIC_ESR)
+        LocalApicMode::X2Apic => {
+            // SAFETY: x2APIC is attached; writing 0 to `IA32_X2APIC_ESR`
+            // latches pending errors before reading.
+            unsafe {
+                wrmsr(IA32_X2APIC_ESR, 0);
+            }
+            // SAFETY: reads the latched `IA32_X2APIC_ESR` on this processor.
+            unsafe { rdmsr(IA32_X2APIC_ESR) as u32 }
+        }
+        LocalApicMode::XApic { mmio_base, .. } => {
+            let apic_base = mmio_base as *mut u32;
+            write_xapic_register(apic_base, XAPIC_ESR, 0);
+            read_xapic_register(apic_base, XAPIC_ESR)
         }
     };
     let id = current_processor().id();
@@ -1781,15 +2229,31 @@ pub(crate) fn handle_apic_error_interrupt() -> ! {
     );
 }
 
-fn read_xapic_register(apic_region: &[u32], offset: u32) -> u32 {
+fn read_xapic_register(apic_base: *mut u32, offset: u32) -> u32 {
+    assert!(
+        offset.is_multiple_of(4) && (offset as usize) < WAKEUP_PAGE_BYTES,
+        "xAPIC register offset {offset:#x} out of range or unaligned"
+    );
     let index = (offset / 4) as usize;
-    unsafe { core::ptr::read_volatile(&apic_region[index]) }
+    // SAFETY: `apic_base` points to a mapped 4 KiB uncacheable xAPIC page and
+    // `index < WAKEUP_PAGE_BYTES / 4`.
+    let slot = unsafe { apic_base.add(index) };
+    // SAFETY: `slot` is 4-byte aligned and points to a mapped xAPIC register.
+    unsafe { core::ptr::read_volatile(slot) }
 }
 
-fn write_xapic_register(apic_region: &[u32], offset: u32, value: u32) {
+fn write_xapic_register(apic_base: *mut u32, offset: u32, value: u32) {
+    assert!(
+        offset.is_multiple_of(4) && (offset as usize) < WAKEUP_PAGE_BYTES,
+        "xAPIC register offset {offset:#x} out of range or unaligned"
+    );
     let index = (offset / 4) as usize;
+    // SAFETY: `apic_base` points to a mapped 4 KiB uncacheable xAPIC page and
+    // `index < WAKEUP_PAGE_BYTES / 4`.
+    let slot = unsafe { apic_base.add(index) };
+    // SAFETY: `slot` is 4-byte aligned and points to a mapped xAPIC register.
     unsafe {
-        core::ptr::write_volatile(apic_region.as_ptr().add(index) as *mut u32, value);
+        core::ptr::write_volatile(slot, value);
     }
 }
 
@@ -1797,21 +2261,29 @@ fn local_apic_eoi() {
     let runtime = current_runtime();
     match runtime.apic_mode() {
         LocalApicMode::X2Apic => {
-            let mut apic = X2APIC::new();
-            apic.eoi();
+            // SAFETY: `apic_mode` is x2APIC and the local APIC is attached;
+            // writing 0 to `IA32_X2APIC_EOI` ends the in-service interrupt.
+            unsafe {
+                wrmsr(IA32_X2APIC_EOI, 0);
+            }
         }
-        LocalApicMode::XApic { physical_base } => {
-            let apic_region = xapic_mmio_region(physical_base, runtime.physical_memory_offset);
-            let mut apic = XAPIC::new(apic_region);
-            apic.eoi();
+        LocalApicMode::XApic { mmio_base, .. } => {
+            write_xapic_register(mmio_base as *mut u32, XAPIC_EOI, 0);
         }
     }
 }
 
+/// Sends INIT/SIPI startup IPIs to the processor identified by `apic_id` to
+/// begin executing at `wakeup_page_physical`.
+///
+/// # Safety
+///
+/// `wakeup_page_physical` must be 4 KiB aligned, below 1 MiB, identity-mapped,
+/// and populated with the secondary wakeup image; callers must hold
+/// `wakeup_lock` so concurrent startups do not race on the wakeup page.
 unsafe fn wake_application_processor(
     apic_id: u32,
     wakeup_page_physical: usize,
-    physical_memory_offset: usize,
     tsc_hz: u64,
 ) -> Result<(), &'static str> {
     assert_eq!(
@@ -1833,15 +2305,92 @@ unsafe fn wake_application_processor(
             let mut apic = X2APIC::new();
             send_startup_ipis(&mut apic, ApicId::X2Apic(apic_id), startup_vector, tsc_hz);
         }
-        LocalApicMode::XApic { physical_base } => {
-            let apic_region = xapic_mmio_region(physical_base, physical_memory_offset);
-            let mut apic = XAPIC::new(apic_region);
+        LocalApicMode::XApic { mmio_base, .. } => {
             let apic_id = u8::try_from(apic_id).map_err(|_| "xAPIC target id exceeded 8 bits")?;
-            send_startup_ipis(&mut apic, ApicId::XApic(apic_id), startup_vector, tsc_hz);
+            // SAFETY: local APIC is attached in xAPIC mode at the cached
+            // uncacheable `mmio_base`, `apic_id` names the target AP, and
+            // `startup_vector` selects the identity-mapped wakeup page.
+            unsafe {
+                send_xapic_startup_ipis(mmio_base as *mut u32, apic_id, startup_vector, tsc_hz);
+            }
         }
     }
 
     Ok(())
+}
+
+/// Sends INIT, INIT-deassert, and two STARTUP IPIs in xAPIC mode through the
+/// cached MMIO window per the Intel MP startup protocol.
+///
+/// # Safety
+///
+/// The calling processor's local APIC must be attached in xAPIC mode at
+/// `apic_base`, `apic_id` must name a valid target processor, and
+/// `startup_vector` must point to the identity-mapped 4 KiB wakeup page.
+unsafe fn send_xapic_startup_ipis(
+    apic_base: *mut u32,
+    apic_id: u8,
+    startup_vector: u8,
+    tsc_hz: u64,
+) {
+    use x86::apic::{
+        DeliveryMode, DeliveryStatus, DestinationMode, DestinationShorthand, Icr, Level,
+        TriggerMode,
+    };
+    let init = Icr::for_xapic(
+        0,
+        ApicId::XApic(apic_id),
+        DestinationShorthand::NoShorthand,
+        DeliveryMode::Init,
+        DestinationMode::Physical,
+        DeliveryStatus::Idle,
+        Level::Assert,
+        TriggerMode::Level,
+    );
+    // SAFETY: caller guarantees local APIC is attached at `apic_base` and
+    // `apic_id` is a valid target processor.
+    unsafe {
+        send_xapic_ipi(apic_base, &init);
+    }
+    stall_microseconds(tsc_hz, AP_STARTUP_INIT_ASSERT_MICROS);
+
+    let init_deassert = Icr::for_xapic(
+        0,
+        ApicId::XApic(0),
+        DestinationShorthand::AllIncludingSelf,
+        DeliveryMode::Init,
+        DestinationMode::Physical,
+        DeliveryStatus::Idle,
+        Level::Deassert,
+        TriggerMode::Level,
+    );
+    // SAFETY: caller guarantees local APIC is attached at `apic_base`.
+    unsafe {
+        send_xapic_ipi(apic_base, &init_deassert);
+    }
+    stall_microseconds(tsc_hz, AP_STARTUP_INTER_IPI_MICROS);
+
+    let startup = Icr::for_xapic(
+        startup_vector,
+        ApicId::XApic(apic_id),
+        DestinationShorthand::NoShorthand,
+        DeliveryMode::StartUp,
+        DestinationMode::Physical,
+        DeliveryStatus::Idle,
+        Level::Assert,
+        TriggerMode::Edge,
+    );
+    // SAFETY: caller guarantees local APIC is attached and `startup_vector`
+    // points to the identity-mapped 4 KiB wakeup page.
+    unsafe {
+        send_xapic_ipi(apic_base, &startup);
+    }
+    stall_microseconds(tsc_hz, AP_STARTUP_INTER_IPI_MICROS);
+    // SAFETY: second SIPI per Intel MP startup protocol to the same wakeup
+    // page.
+    unsafe {
+        send_xapic_ipi(apic_base, &startup);
+    }
 }
 
 fn send_startup_ipis(
@@ -1850,18 +2399,24 @@ fn send_startup_ipis(
     startup_vector: u8,
     tsc_hz: u64,
 ) {
+    // SAFETY: local APIC is attached and `apic_id` is a valid target processor.
     unsafe {
         apic.ipi_init(apic_id);
     }
     stall_microseconds(tsc_hz, AP_STARTUP_INIT_ASSERT_MICROS);
+    // SAFETY: local APIC is attached; deasserts the INIT IPI sent above.
     unsafe {
         apic.ipi_init_deassert();
     }
     stall_microseconds(tsc_hz, AP_STARTUP_INTER_IPI_MICROS);
+    // SAFETY: local APIC is attached and `startup_vector` points to the
+    // identity-mapped 4 KiB wakeup page.
     unsafe {
         apic.ipi_startup(apic_id, startup_vector);
     }
     stall_microseconds(tsc_hz, AP_STARTUP_INTER_IPI_MICROS);
+    // SAFETY: second SIPI per Intel MP startup protocol to the same wakeup
+    // page.
     unsafe {
         apic.ipi_startup(apic_id, startup_vector);
     }
@@ -1873,13 +2428,6 @@ fn stall_microseconds(tsc_hz: u64, microseconds: u64) {
     while read_tsc() < deadline {
         core::hint::spin_loop();
     }
-}
-
-fn xapic_mmio_region(physical_base: usize, physical_memory_offset: usize) -> &'static mut [u32] {
-    // The local APIC page is MMIO, not RAM: it is absent from the boot
-    // memory map, so the HHDM does not cover it until it is mapped here.
-    let virtual_base = map_mmio_window(physical_memory_offset, physical_base, WAKEUP_PAGE_BYTES);
-    unsafe { core::slice::from_raw_parts_mut(virtual_base as *mut u32, WAKEUP_PAGE_BYTES / 4) }
 }
 
 impl PhysicalOffsetAcpiHandler {
@@ -1915,58 +2463,80 @@ impl Handler for PhysicalOffsetAcpiHandler {
     unsafe fn unmap_physical_region<T>(&self, _region: RawPhysicalMapping<T>) {}
 
     fn read_u8(&self, address: usize) -> u8 {
+        // SAFETY: requires `address` to be a valid mapped `u8` location for
+        // this ACPI `Handler::read_u8` access.
         unsafe { (address as *const u8).read_volatile() }
     }
 
     fn read_u16(&self, address: usize) -> u16 {
+        // SAFETY: requires `address` to be a valid aligned, mapped `u16`
+        // location for this ACPI `Handler::read_u16` access.
         unsafe { (address as *const u16).read_volatile() }
     }
 
     fn read_u32(&self, address: usize) -> u32 {
+        // SAFETY: requires `address` to be a valid aligned, mapped `u32`
+        // location for this ACPI `Handler::read_u32` access.
         unsafe { (address as *const u32).read_volatile() }
     }
 
     fn read_u64(&self, address: usize) -> u64 {
+        // SAFETY: requires `address` to be a valid aligned, mapped `u64`
+        // location for this ACPI `Handler::read_u64` access.
         unsafe { (address as *const u64).read_volatile() }
     }
 
     fn write_u8(&self, address: usize, value: u8) {
+        // SAFETY: requires `address` to be a valid writable, mapped `u8`
+        // location for this ACPI `Handler::write_u8` access.
         unsafe { (address as *mut u8).write_volatile(value) }
     }
 
     fn write_u16(&self, address: usize, value: u16) {
+        // SAFETY: requires `address` to be a valid aligned, writable, mapped
+        // `u16` location for this ACPI `Handler::write_u16` access.
         unsafe { (address as *mut u16).write_volatile(value) }
     }
 
     fn write_u32(&self, address: usize, value: u32) {
+        // SAFETY: requires `address` to be a valid aligned, writable, mapped
+        // `u32` location for this ACPI `Handler::write_u32` access.
         unsafe { (address as *mut u32).write_volatile(value) }
     }
 
     fn write_u64(&self, address: usize, value: u64) {
+        // SAFETY: requires `address` to be a valid aligned, writable, mapped
+        // `u64` location for this ACPI `Handler::write_u64` access.
         unsafe { (address as *mut u64).write_volatile(value) }
     }
 
     fn read_io_u8(&self, port: u16) -> u8 {
+        // SAFETY: ACPI AML `SystemIO` read at ring 0 on the requested `port`.
         unsafe { x86_64::instructions::port::PortReadOnly::<u8>::new(port).read() }
     }
 
     fn read_io_u16(&self, port: u16) -> u16 {
+        // SAFETY: ACPI AML `SystemIO` read at ring 0 on the requested `port`.
         unsafe { x86_64::instructions::port::PortReadOnly::<u16>::new(port).read() }
     }
 
     fn read_io_u32(&self, port: u16) -> u32 {
+        // SAFETY: ACPI AML `SystemIO` read at ring 0 on the requested `port`.
         unsafe { x86_64::instructions::port::PortReadOnly::<u32>::new(port).read() }
     }
 
     fn write_io_u8(&self, port: u16, value: u8) {
+        // SAFETY: ACPI AML `SystemIO` write at ring 0 on the requested `port`.
         unsafe { x86_64::instructions::port::PortWriteOnly::<u8>::new(port).write(value) }
     }
 
     fn write_io_u16(&self, port: u16, value: u16) {
+        // SAFETY: ACPI AML `SystemIO` write at ring 0 on the requested `port`.
         unsafe { x86_64::instructions::port::PortWriteOnly::<u16>::new(port).write(value) }
     }
 
     fn write_io_u32(&self, port: u16, value: u32) {
+        // SAFETY: ACPI AML `SystemIO` write at ring 0 on the requested `port`.
         unsafe { x86_64::instructions::port::PortWriteOnly::<u32>::new(port).write(value) }
     }
 
@@ -1979,6 +2549,8 @@ impl Handler for PhysicalOffsetAcpiHandler {
     }
 
     fn read_pci_u32(&self, address: PciAddress, offset: u16) -> u32 {
+        // SAFETY: legacy PCI config space read at `address` + `offset`,
+        // masked against invalid accesses by `LegacyPciConfigAccess`.
         unsafe { LegacyPciConfigAccess::new().read(address, offset) }
     }
 
@@ -1991,6 +2563,8 @@ impl Handler for PhysicalOffsetAcpiHandler {
     }
 
     fn write_pci_u32(&self, address: PciAddress, offset: u16, value: u32) {
+        // SAFETY: legacy PCI config space write at `address` + `offset`,
+        // serialized by `LegacyPciConfigAccess`.
         unsafe { LegacyPciConfigAccess::new().write(address, offset, value) }
     }
 
@@ -2049,8 +2623,14 @@ fn prepare_wakeup_page(platform: &X86PlatformState, wakeup_page: &WakeupPage) {
         "x86 wakeup image exceeded one page: {} bytes",
         bytes.len()
     );
+    // SAFETY: `wakeup_page.virtual_start` points to the exclusively owned 4 KiB
+    // wakeup page mapped in the direct map before any AP starts.
     unsafe {
         core::ptr::write_bytes(wakeup_page.virtual_start as *mut u8, 0, WAKEUP_PAGE_BYTES);
+    }
+    // SAFETY: `bytes.len() <= WAKEUP_PAGE_BYTES` is asserted above, and the
+    // wakeup image in `.text`/`.rodata` does not overlap `wakeup_page`.
+    unsafe {
         core::ptr::copy_nonoverlapping(
             bytes.as_ptr(),
             wakeup_page.virtual_start as *mut u8,
@@ -2090,6 +2670,8 @@ fn write_u64_patch(image_start: usize, offset: usize, value: u64) {
     let address = image_start
         .checked_add(offset)
         .unwrap_or_else(|| panic!("x86 wakeup image patch overflow at offset {offset:#x}"));
+    // SAFETY: `offset` is an 8-byte aligned patch slot within the 4 KiB wakeup
+    // page, and the caller holds `wakeup_lock` while no AP is executing it.
     unsafe {
         (address as *mut u64).write_volatile(value);
     }
@@ -2105,6 +2687,8 @@ fn identity_map_wakeup_page(physical_memory_offset: usize, wakeup_physical: usiz
         .unwrap_or_else(|error| panic!("invalid x86 wakeup page address: {error:?}"));
     let frame = PhysFrame::<Size4KiB>::from_start_address(PhysAddr::new(wakeup_physical as u64))
         .unwrap_or_else(|error| panic!("invalid x86 wakeup frame address: {error:?}"));
+    // SAFETY: called on the BSP during bring-up before any AP starts, with
+    // `physical_memory_offset` covering the active page tables.
     let mut mapper = unsafe { current_mapper(physical_memory_offset) };
     if mapper.translate_page(page).is_ok() {
         return;
@@ -2112,17 +2696,19 @@ fn identity_map_wakeup_page(physical_memory_offset: usize, wakeup_physical: usiz
     let mut frame_allocator = DirectMappedFrameAllocator {
         physical_memory_offset,
     };
-    unsafe {
-        mapper
-            .map_to(
-                page,
-                frame,
-                PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
-                &mut frame_allocator,
-            )
-            .unwrap_or_else(|error| panic!("failed to identity-map x86 wakeup page: {error:?}"))
-            .flush();
-    }
+    // SAFETY: `page` is verified unmapped above, `frame` is the reserved
+    // wakeup page, and `frame_allocator` returns zeroed direct-mapped frames.
+    let flush = unsafe {
+        mapper.map_to(
+            page,
+            frame,
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
+            &mut frame_allocator,
+        )
+    };
+    flush
+        .unwrap_or_else(|error| panic!("failed to identity-map x86 wakeup page: {error:?}"))
+        .flush();
 }
 
 pub(crate) fn map_mmio_window(
@@ -2144,6 +2730,8 @@ pub(crate) fn map_mmio_window(
     let mut frame_allocator = DirectMappedFrameAllocator {
         physical_memory_offset,
     };
+    // SAFETY: `physical_memory_offset` is the active HHDM offset covering the
+    // current `CR3` page-table hierarchy.
     let mut mapper = unsafe { current_mapper(physical_memory_offset) };
 
     for virtual_address in (map_start..map_start + map_bytes).step_by(PAGE_BYTES) {
@@ -2167,20 +2755,22 @@ pub(crate) fn map_mmio_window(
         let frame =
             PhysFrame::<Size4KiB>::from_start_address(PhysAddr::new(physical_address as u64))
                 .unwrap_or_else(|error| panic!("invalid x86 MMIO physical frame: {error:?}"));
-        unsafe {
-            mapper
-                .map_to(
-                    page,
-                    frame,
-                    PageTableFlags::PRESENT
-                        | PageTableFlags::WRITABLE
-                        | PageTableFlags::NO_CACHE
-                        | PageTableFlags::WRITE_THROUGH,
-                    &mut frame_allocator,
-                )
-                .unwrap_or_else(|error| panic!("failed to map x86 MMIO page: {error:?}"))
-                .flush();
-        }
+        // SAFETY: `page` is unmapped in the HHDM, `frame` is the corresponding
+        // physical MMIO frame, and `frame_allocator` returns zeroed tables.
+        let flush = unsafe {
+            mapper.map_to(
+                page,
+                frame,
+                PageTableFlags::PRESENT
+                    | PageTableFlags::WRITABLE
+                    | PageTableFlags::NO_CACHE
+                    | PageTableFlags::WRITE_THROUGH,
+                &mut frame_allocator,
+            )
+        };
+        flush
+            .unwrap_or_else(|error| panic!("failed to map x86 MMIO page: {error:?}"))
+            .flush();
     }
 
     virtual_start
@@ -2199,6 +2789,8 @@ pub(crate) fn ensure_hhdm_range_mapped(
             .unwrap_or_else(|| panic!("x86 HHDM mapping size overflow")),
         PAGE_BYTES,
     );
+    // SAFETY: `physical_memory_offset` is the active HHDM offset covering the
+    // current `CR3` page-table hierarchy.
     let mut mapper = unsafe { current_mapper(physical_memory_offset) };
     let mut frame_allocator = DirectMappedFrameAllocator {
         physical_memory_offset,
@@ -2218,17 +2810,19 @@ pub(crate) fn ensure_hhdm_range_mapped(
         let frame =
             PhysFrame::<Size4KiB>::from_start_address(PhysAddr::new(physical_address as u64))
                 .unwrap_or_else(|error| panic!("invalid x86 HHDM physical frame: {error:?}"));
-        unsafe {
-            mapper
-                .map_to(
-                    page,
-                    frame,
-                    PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
-                    &mut frame_allocator,
-                )
-                .unwrap_or_else(|error| panic!("failed to map x86 HHDM page: {error:?}"))
-                .flush();
-        }
+        // SAFETY: `page` is unmapped in the HHDM, `frame` is its physical
+        // backing frame, and `frame_allocator` returns zeroed tables.
+        let flush = unsafe {
+            mapper.map_to(
+                page,
+                frame,
+                PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
+                &mut frame_allocator,
+            )
+        };
+        flush
+            .unwrap_or_else(|error| panic!("failed to map x86 HHDM page: {error:?}"))
+            .flush();
     }
 }
 
@@ -2268,6 +2862,8 @@ fn current_level_4_table(physical_memory_offset: usize) -> &'static mut PageTabl
         .as_u64()
         .checked_add(physical_memory_offset as u64)
         .unwrap_or_else(|| panic!("x86 level-4 page table virtual address overflow"));
+    // SAFETY: `Cr3::read()` yields the active 4 KiB-aligned PML4 frame mapped
+    // through `physical_memory_offset`.
     unsafe { &mut *(virtual_address as *mut PageTable) }
 }
 
@@ -2286,6 +2882,8 @@ fn next_table_mut<'a>(
         .as_u64()
         .checked_add(physical_memory_offset as u64)
         .unwrap_or_else(|| panic!("{context} virtual address overflow"));
+    // SAFETY: `entry` is present and not a huge page, so `entry.addr()` is a
+    // 4 KiB-aligned child page-table frame mapped through the HHDM.
     unsafe { &mut *(virtual_address as *mut PageTable) }
 }
 
@@ -2373,6 +2971,8 @@ fn allocate_page_table(
         .as_u64()
         .checked_add(physical_memory_offset as u64)
         .unwrap_or_else(|| panic!("x86 page-table frame virtual address overflow"));
+    // SAFETY: `frame` is a freshly allocated, exclusive 4 KiB frame mapped at
+    // `virtual_address` via `physical_memory_offset`.
     let table = unsafe { &mut *(virtual_address as *mut PageTable) };
     table.zero();
     (frame, table)
@@ -2395,6 +2995,13 @@ fn parent_table_flags(flags: PageTableFlags) -> PageTableFlags {
     parent
 }
 
+/// Returns an `OffsetPageTable` over the active `CR3` level-4 page table.
+///
+/// # Safety
+///
+/// `physical_memory_offset` must be the valid HHDM offset covering the active
+/// page-table hierarchy, and the caller must ensure exclusive mutable access to
+/// the active page tables for the lifetime of the returned mapper.
 pub(crate) unsafe fn current_mapper(physical_memory_offset: usize) -> OffsetPageTable<'static> {
     let (level_4, _) = Cr3::read();
     let virtual_address = level_4
@@ -2402,7 +3009,11 @@ pub(crate) unsafe fn current_mapper(physical_memory_offset: usize) -> OffsetPage
         .as_u64()
         .checked_add(physical_memory_offset as u64)
         .unwrap_or_else(|| panic!("x86 level-4 page table virtual address overflow"));
+    // SAFETY: caller guarantees `physical_memory_offset` maps the active PML4
+    // frame and no concurrent mutable access aliases it.
     let table = unsafe { &mut *(virtual_address as *mut PageTable) };
+    // SAFETY: `table` is the active level-4 page table and
+    // `physical_memory_offset` maps all physical page-table frames.
     unsafe { OffsetPageTable::new(table, VirtAddr::new(physical_memory_offset as u64)) }
 }
 
@@ -2410,10 +3021,13 @@ pub(crate) struct DirectMappedFrameAllocator {
     pub(crate) physical_memory_offset: usize,
 }
 
+// SAFETY: each allocation returns a fresh, 4 KiB-aligned zeroed frame from the
+// kernel heap inside the direct physical map, never allocated twice.
 unsafe impl FrameAllocator<Size4KiB> for DirectMappedFrameAllocator {
     fn allocate_frame(&mut self) -> Option<PhysFrame<Size4KiB>> {
         let layout = Layout::from_size_align(Size4KiB::SIZE as usize, Size4KiB::SIZE as usize)
             .unwrap_or_else(|_| panic!("failed to build x86 page-table frame layout"));
+        // SAFETY: `layout` has non-zero size 4096 and power-of-two alignment 4096.
         let pointer = unsafe { alloc_zeroed(layout) };
         let pointer = NonNull::new(pointer)
             .unwrap_or_else(|| panic!("failed to allocate x86 page-table frame"));
@@ -2434,55 +3048,65 @@ unsafe impl FrameAllocator<Size4KiB> for DirectMappedFrameAllocator {
 }
 
 /// One exception or interrupt stack for one processor, as the byte
-/// range the TSS names the top of.
-fn exception_stack() -> Range<usize> {
-    let base = allocate_aligned_zeroed(EXCEPTION_STACK_BYTES, 16);
+/// range the TSS names the top of, in the memory of the node `local`
+/// is on.
+fn exception_stack(local: &LocalMemory<'_, UserMemoryPool>) -> Range<usize> {
+    let base = carve_aligned_zeroed(local, EXCEPTION_STACK_BYTES, 16);
     base..base + EXCEPTION_STACK_BYTES
 }
 
-fn allocate_aligned_zeroed(size: usize, align: usize) -> usize {
+/// `size` zeroed bytes aligned to `align`, carved from the node `local`
+/// is on, as an address. They are never returned.
+fn carve_aligned_zeroed(
+    local: &LocalMemory<'_, UserMemoryPool>,
+    size: usize,
+    align: usize,
+) -> usize {
     let layout = Layout::from_size_align(size, align).unwrap_or_else(|_| {
         panic!("failed to build aligned allocation layout size={size} align={align}")
     });
-    let pointer = unsafe { alloc_zeroed(layout) };
-    NonNull::new(pointer)
-        .unwrap_or_else(|| panic!("aligned allocation of {size} bytes failed"))
-        .as_ptr() as usize
+    local.carve_zeroed(layout).as_ptr() as usize
 }
 
 use helios_hal::{align_down, align_up};
 
 fn wakeup_image() -> &'static [u8] {
-    unsafe {
-        let start = &helios_x86_secondary_wakeup_start as *const u8 as usize;
-        let end = &helios_x86_secondary_wakeup_end as *const u8 as usize;
-        core::slice::from_raw_parts(start as *const u8, end - start)
-    }
+    let start = &raw const helios_x86_secondary_wakeup_start as usize;
+    let end = &raw const helios_x86_secondary_wakeup_end as usize;
+    // SAFETY: `start..end` spans the immutable secondary wakeup image emitted
+    // by `global_asm!` into the kernel image.
+    unsafe { core::slice::from_raw_parts(start as *const u8, end - start) }
 }
 
 fn wakeup_cr3_offset() -> usize {
-    unsafe { wakeup_symbol_offset(&helios_x86_secondary_wakeup_cr3) }
+    let symbol = &raw const helios_x86_secondary_wakeup_cr3;
+    wakeup_symbol_offset(symbol)
 }
 
 fn wakeup_stack_top_offset() -> usize {
-    unsafe { wakeup_symbol_offset(&helios_x86_secondary_wakeup_stack_top) }
+    let symbol = &raw const helios_x86_secondary_wakeup_stack_top;
+    wakeup_symbol_offset(symbol)
 }
 
 fn wakeup_context_offset() -> usize {
-    unsafe { wakeup_symbol_offset(&helios_x86_secondary_wakeup_context) }
+    let symbol = &raw const helios_x86_secondary_wakeup_context;
+    wakeup_symbol_offset(symbol)
 }
 
 fn wakeup_runtime_offset() -> usize {
-    unsafe { wakeup_symbol_offset(&helios_x86_secondary_wakeup_runtime) }
+    let symbol = &raw const helios_x86_secondary_wakeup_runtime;
+    wakeup_symbol_offset(symbol)
 }
 
 fn wakeup_entry_offset() -> usize {
-    unsafe { wakeup_symbol_offset(&helios_x86_secondary_wakeup_entry) }
+    let symbol = &raw const helios_x86_secondary_wakeup_entry;
+    wakeup_symbol_offset(symbol)
 }
 
-unsafe fn wakeup_symbol_offset(symbol: &'static u8) -> usize {
-    (symbol as *const u8 as usize)
-        .checked_sub(unsafe { &helios_x86_secondary_wakeup_start as *const u8 as usize })
+fn wakeup_symbol_offset(symbol: *const u8) -> usize {
+    let start = &raw const helios_x86_secondary_wakeup_start as usize;
+    (symbol as usize)
+        .checked_sub(start)
         .unwrap_or_else(|| panic!("x86 wakeup symbol precedes image start"))
 }
 

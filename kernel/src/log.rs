@@ -17,8 +17,9 @@ extern crate alloc;
 use alloc::string::String;
 use core::cell::UnsafeCell;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
+use arrayvec::ArrayString;
 use concurrent_queue::{ConcurrentQueue, PopError, PushError};
 use nu_ansi_term::{Color, Style};
 use objectpool::{Pool, ReusableObject};
@@ -29,6 +30,9 @@ const LOG_BUFFER_INITIAL_CAPACITY: usize = 256;
 const LOG_BUFFER_RETAINED_CAPACITY: usize = 4096;
 const LOG_BUFFER_POOL_SLOTS: usize = 64;
 const LOG_QUEUE_CAPACITY: usize = LOG_BUFFER_POOL_SLOTS * 4;
+/// Stack buffer capacity for the drop-report notice emitted by the flusher.
+/// The formatted notice is at most ~175 bytes even with `u64::MAX` counts.
+const DROP_NOTICE_CAPACITY: usize = 256;
 
 pub struct KernelConsoleSubscriber<Console> {
     // The `flushing` flag serializes all writes into this single console value,
@@ -38,6 +42,10 @@ pub struct KernelConsoleSubscriber<Console> {
     buffers: Pool<String>,
     flushing: AtomicBool,
     next_span_id: AtomicU64,
+    /// Cumulative number of tracing events dropped because `queue` was full.
+    dropped_total: AtomicU64,
+    /// Value of `dropped_total` last reported to `console` by the active flusher.
+    dropped_reported: AtomicU64,
 }
 
 /// A kernel diagnostic target the console filter holds off until a
@@ -114,15 +122,20 @@ pub(crate) fn set_gated_target(name: &str, enabled: bool) -> Result<(), UnknownD
 }
 
 impl<Console: Write + Send + 'static> Subscriber for KernelConsoleSubscriber<Console> {
-    /// `enabled` is constant-true for `INFO` and stronger, so those
-    /// callsites answer `always()` and pay nothing per event. `DEBUG`
-    /// and `TRACE` sites exist only for gated diagnostic targets:
-    /// while every gate is shut they answer `never()` — one
-    /// callsite-local atomic per event, the pre-gate off-cost — and
-    /// while any gate is open they answer `sometimes()` and re-ask
-    /// [`enabled`](Self::enabled) per event. `set_gated_target`
-    /// rebuilds the interest cache on each flip so the answers move.
+    /// `helios_kernel::audit` is non-suppressible at every level and
+    /// always answers `always()`. `enabled` is also constant-true for
+    /// `INFO` and stronger, so those callsites answer `always()` and pay
+    /// nothing per event. `DEBUG` and `TRACE` sites on other targets
+    /// exist only for gated diagnostic targets: while every gate is shut
+    /// they answer `never()` — one callsite-local atomic per event, the
+    /// pre-gate off-cost — and while any gate is open they answer
+    /// `sometimes()` and re-ask [`enabled`](Self::enabled) per event.
+    /// `set_gated_target` rebuilds the interest cache on each flip so
+    /// the answers move.
     fn register_callsite(&self, metadata: &'static tracing::Metadata<'static>) -> Interest {
+        if metadata.target() == crate::audit::TARGET {
+            return Interest::always();
+        }
         match *metadata.level() {
             tracing::Level::ERROR | tracing::Level::WARN | tracing::Level::INFO => {
                 Interest::always()
@@ -133,6 +146,9 @@ impl<Console: Write + Send + 'static> Subscriber for KernelConsoleSubscriber<Con
     }
 
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        if metadata.target() == crate::audit::TARGET {
+            return true;
+        }
         match *metadata.level() {
             tracing::Level::ERROR | tracing::Level::WARN | tracing::Level::INFO => true,
             _ => gated_target_enabled(metadata.target()),
@@ -150,11 +166,16 @@ impl<Console: Write + Send + 'static> Subscriber for KernelConsoleSubscriber<Con
     fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
 
     fn event(&self, event: &tracing::Event<'_>) {
+        if self.queue.is_full() {
+            self.record_dropped();
+            return;
+        }
         let line = format_event(event, &self.buffers);
         match self.queue.push(line) {
             Ok(()) => self.try_flush(),
-            Err(PushError::Full(_)) => {
-                panic!("kernel log queue capacity {LOG_QUEUE_CAPACITY} exhausted")
+            Err(PushError::Full(line)) => {
+                drop(line);
+                self.record_dropped();
             }
             Err(PushError::Closed(_)) => panic!("log queue was closed unexpectedly"),
         }
@@ -178,15 +199,36 @@ impl<Console> KernelConsoleSubscriber<Console> {
             buffers: Pool::bounded(LOG_BUFFER_POOL_SLOTS, new_log_buffer, reset_log_buffer),
             flushing: AtomicBool::new(false),
             next_span_id: AtomicU64::new(1),
+            dropped_total: AtomicU64::new(0),
+            dropped_reported: AtomicU64::new(0),
         }
+    }
+
+    /// Cumulative number of tracing events dropped because the bounded log
+    /// queue was full.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn dropped_count(&self) -> u64 {
+        self.dropped_total.load(Ordering::Acquire)
     }
 }
 
 impl<Console: Write> KernelConsoleSubscriber<Console> {
+    fn record_dropped(&self) {
+        self.dropped_total.fetch_add(1, Ordering::SeqCst);
+        self.try_flush();
+    }
+
+    fn has_pending_work(&self) -> bool {
+        !self.queue.is_empty()
+            || self.dropped_total.load(Ordering::Acquire)
+                != self.dropped_reported.load(Ordering::Acquire)
+    }
+
     fn try_flush(&self) {
         if self
             .flushing
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
             return;
@@ -194,15 +236,19 @@ impl<Console: Write> KernelConsoleSubscriber<Console> {
 
         loop {
             self.flush_queue();
-            self.flushing.store(false, Ordering::Release);
+            self.flushing.store(false, Ordering::SeqCst);
+            // Keep the pending-work loads after the release of `flushing` on
+            // weakly ordered architectures so neither queued records nor drop
+            // increments can be stranded.
+            fence(Ordering::SeqCst);
 
-            if self.queue.is_empty() {
+            if !self.has_pending_work() {
                 return;
             }
 
             if self
                 .flushing
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                 .is_err()
             {
                 return;
@@ -214,13 +260,23 @@ impl<Console: Write> KernelConsoleSubscriber<Console> {
         // SAFETY: `try_flush` guarantees exactly one active flusher at a time.
         let console = unsafe { &mut *self.console.get() };
 
-        loop {
+        // Drain at most one queue-worth of records before emitting any pending
+        // drop summary so sustained overload still surfaces drops live.
+        for _ in 0..LOG_QUEUE_CAPACITY {
             match self.queue.pop() {
                 Ok(line) => {
                     let _ = console.write_str(&line);
                 }
-                Err(PopError::Empty | PopError::Closed) => return,
+                Err(PopError::Empty | PopError::Closed) => break,
             }
+        }
+
+        let total = self.dropped_total.load(Ordering::Acquire);
+        let reported = self.dropped_reported.load(Ordering::Relaxed);
+        let dropped = total.saturating_sub(reported);
+        if dropped != 0 {
+            self.dropped_reported.store(total, Ordering::Release);
+            write_dropped_notice(console, dropped, total);
         }
     }
 }
@@ -279,6 +335,17 @@ fn format_event(event: &tracing::Event<'_>, buffers: &Pool<String>) -> ReusableO
     line
 }
 
+fn write_dropped_notice(console: &mut impl Write, dropped: u64, total_dropped: u64) {
+    let (style, level) = level_style(&tracing::Level::WARN);
+    let mut line = ArrayString::<DROP_NOTICE_CAPACITY>::new();
+    let _ = writeln!(
+        line,
+        "{} [helios_kernel::log] kernel log queue full; dropped records dropped={dropped} total_dropped={total_dropped} capacity={LOG_QUEUE_CAPACITY}",
+        style.paint(level),
+    );
+    let _ = console.write_str(&line);
+}
+
 fn new_log_buffer() -> String {
     String::with_capacity(LOG_BUFFER_INITIAL_CAPACITY)
 }
@@ -305,7 +372,14 @@ fn is_message_field(field: &tracing::field::Field) -> bool {
     field.name().contains("message")
 }
 
+// SAFETY: `console` is only accessed through `&mut *self.console.get()` by the
+// single winner of `flushing`, and `queue`, `buffers`, `flushing`,
+// `next_span_id`, `dropped_total`, and `dropped_reported` are thread-safe when
+// `Console: Send`.
 unsafe impl<Console: Send> Send for KernelConsoleSubscriber<Console> {}
+// SAFETY: `try_flush` serializes all access to `self.console` using `flushing`
+// with `SeqCst` ordering, so `Console` is never accessed concurrently and only
+// requires `Console: Send`; the remaining fields are `Sync`.
 unsafe impl<Console: Send> Sync for KernelConsoleSubscriber<Console> {}
 
 #[cfg(test)]
@@ -360,5 +434,218 @@ mod tests {
         });
 
         assert!(set_gated_target("helios_kernel::exec::nope", true).is_err());
+    }
+
+    #[test]
+    fn audit_target_is_non_suppressible_and_cannot_be_gated_off() {
+        use alloc::sync::Arc;
+        use core::fmt;
+        use spin::Mutex;
+
+        #[derive(Clone, Default)]
+        struct SharedBuffer(Arc<Mutex<String>>);
+
+        impl fmt::Write for SharedBuffer {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                self.0.lock().push_str(s);
+                Ok(())
+            }
+        }
+
+        assert!(
+            set_gated_target(crate::audit::TARGET, false).is_err(),
+            "the audit target must never be registered in the suppressible gate list"
+        );
+
+        let sink = SharedBuffer::default();
+        let logger = KernelConsoleSubscriber::new(sink.clone());
+
+        tracing::subscriber::with_default(logger, || {
+            assert!(tracing::enabled!(
+                target: crate::audit::TARGET,
+                tracing::Level::INFO
+            ));
+            assert!(tracing::enabled!(
+                target: crate::audit::TARGET,
+                tracing::Level::DEBUG
+            ));
+            assert!(tracing::enabled!(
+                target: crate::audit::TARGET,
+                tracing::Level::TRACE
+            ));
+
+            crate::audit::privileged_spawn(
+                Some(crate::InstanceId::from_raw(1)),
+                crate::InstanceId::from_raw(2),
+                "/bin/worker",
+                1,
+            );
+            crate::audit::instance_kill(
+                Some(crate::InstanceId::from_raw(1)),
+                crate::InstanceId::from_raw(2),
+                crate::KillReason::Operator,
+                crate::KillOutcome::Requested,
+            );
+            crate::audit::processor_transition(crate::InstanceId::from_raw(1), 3, "offline", true);
+            crate::audit::diagnostic_gate_change(
+                crate::InstanceId::from_raw(1),
+                "tracing",
+                "helios_kernel::exec::phases",
+                true,
+            );
+            tracing::trace!(target: crate::audit::TARGET, probe = 1_u64, "audit trace probe");
+        });
+
+        let captured = sink.0.lock();
+        assert!(captured.contains("[helios_kernel::audit]"));
+        assert!(captured.contains("action=spawn"));
+        assert!(captured.contains("action=kill"));
+        assert!(captured.contains("action=processor"));
+        assert!(captured.contains("action=diagnostic-gate"));
+        assert!(captured.contains("audit trace probe"));
+    }
+
+    #[test]
+    fn full_log_queue_drops_overflow_without_panicking_and_reports_counts() {
+        extern crate std;
+
+        use alloc::format;
+        use alloc::sync::Arc;
+        use core::fmt;
+        use std::sync::{Condvar, Mutex};
+        use std::thread;
+
+        #[derive(Default)]
+        struct GateState {
+            arm_pause: bool,
+            paused: bool,
+            resume: bool,
+        }
+
+        struct FlusherGate {
+            state: Mutex<GateState>,
+            cvar: Condvar,
+        }
+
+        impl FlusherGate {
+            fn new() -> Self {
+                Self {
+                    state: Mutex::new(GateState::default()),
+                    cvar: Condvar::new(),
+                }
+            }
+
+            fn arm(&self) {
+                let mut state = self.state.lock().unwrap();
+                state.arm_pause = true;
+                state.paused = false;
+                state.resume = false;
+            }
+
+            fn maybe_pause_flusher(&self) {
+                let mut state = self.state.lock().unwrap();
+                if !state.arm_pause {
+                    return;
+                }
+                state.arm_pause = false;
+                state.paused = true;
+                self.cvar.notify_all();
+                while !state.resume {
+                    state = self.cvar.wait(state).unwrap();
+                }
+            }
+
+            fn wait_until_flusher_paused(&self) {
+                let mut state = self.state.lock().unwrap();
+                while !state.paused {
+                    state = self.cvar.wait(state).unwrap();
+                }
+            }
+
+            fn release_flusher(&self) {
+                let mut state = self.state.lock().unwrap();
+                state.resume = true;
+                self.cvar.notify_all();
+            }
+        }
+
+        struct GatedConsole {
+            captured: Arc<Mutex<String>>,
+            gate: Arc<FlusherGate>,
+        }
+
+        impl fmt::Write for GatedConsole {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                self.captured.lock().unwrap().push_str(s);
+                self.gate.maybe_pause_flusher();
+                Ok(())
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(String::new()));
+        let gate = Arc::new(FlusherGate::new());
+        let subscriber = Arc::new(KernelConsoleSubscriber::new(GatedConsole {
+            captured: captured.clone(),
+            gate: gate.clone(),
+        }));
+        let dispatch = tracing::Dispatch::new(subscriber.clone());
+
+        let run_overflow_burst = |trigger: &'static str, overflow: usize| {
+            gate.arm();
+            let producer_dispatch = dispatch.clone();
+            let producer_gate = gate.clone();
+            let producer = thread::spawn(move || {
+                producer_gate.wait_until_flusher_paused();
+                tracing::dispatcher::with_default(&producer_dispatch, || {
+                    for index in 0..LOG_QUEUE_CAPACITY + overflow {
+                        tracing::info!(burst_index = index, "queued burst record");
+                    }
+                });
+                producer_gate.release_flusher();
+            });
+
+            tracing::dispatcher::with_default(&dispatch, || {
+                tracing::info!("{trigger}");
+            });
+            producer.join().expect("overflow producer must not panic");
+        };
+
+        // Hold the active flusher in `write_str` while another thread fills
+        // the queue and overflows by 7 records.
+        run_overflow_burst("trigger-1", 7);
+        assert_eq!(subscriber.dropped_count(), 7);
+
+        // A second overflow burst advances the cumulative total while
+        // reporting only the newly dropped delta.
+        run_overflow_burst("trigger-2", 3);
+        assert_eq!(subscriber.dropped_count(), 10);
+
+        // Subsequent normal logging flushes cleanly with no extra drop notice.
+        tracing::dispatcher::with_default(&dispatch, || {
+            tracing::info!("after-burst");
+        });
+
+        let output = captured.lock().unwrap();
+        assert!(output.contains("trigger-1"));
+        assert!(output.contains("trigger-2"));
+        assert!(output.contains(&format!("burst_index={}", LOG_QUEUE_CAPACITY - 1)));
+        assert!(
+            !output.contains(&format!("burst_index={LOG_QUEUE_CAPACITY} ")),
+            "records past queue capacity should be dropped rather than queued"
+        );
+        assert!(output.contains(&format!(
+            "dropped=7 total_dropped=7 capacity={LOG_QUEUE_CAPACITY}"
+        )));
+        assert!(output.contains(&format!(
+            "dropped=3 total_dropped=10 capacity={LOG_QUEUE_CAPACITY}"
+        )));
+        assert!(output.contains("after-burst"));
+        assert_eq!(
+            output
+                .matches("kernel log queue full; dropped records")
+                .count(),
+            2,
+            "drop notice should be emitted once per overflow burst and not repeated on later logs"
+        );
     }
 }

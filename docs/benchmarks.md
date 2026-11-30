@@ -56,7 +56,7 @@ reason under the table the cell is missing from.
 
 | Class | Workload | Helios | Linux + Wasmtime | Native Linux |
 | --- | --- | --- | --- | --- |
-| startup | `instance-startup-{1,100,500}` | `procbench startup N hello hold` through `helios:system/programs`; time to first stdout byte per instance, memory per instance as the drop in `helios:system/stats` available memory while all are alive | `procbench` spawning `wasmtime run --allow-precompiled hello.cwasm hold` | `procbench` spawning the C `hello`; RSS from `/proc` |
+| startup | `instance-startup-{1,100,500}` | `procbench startup N hello hold` through `helios:system/programs`; time to first stdout byte per instance, memory per instance as the drop in `helios:system/inspect` (`/kernel/memory/available-bytes`) while all are alive | `procbench` spawning `wasmtime run --allow-precompiled hello.cwasm hold` | `procbench` spawning the C `hello`; RSS from `/proc` |
 | startup | `spawn-wait` | 200 sequential spawn+wait | same, Wasmtime child | same, native child |
 | startup | `process-startup` | 20 × `dash -c true` | 20 × `wasmtime run hello.cwasm` | same |
 | hostcall | `hostcall-loop` | 2 000 000 × `wasi:clocks/monotonic-clock.now` | same wasm | 2 000 000 × `clock_gettime(CLOCK_MONOTONIC)` |
@@ -258,7 +258,7 @@ Per cell (workload × side), `iterations` executions (11 by default):
     from both images: a missing, failed or variance-rejected cell blocks
     as incomplete paired evidence, rather than disappearing from the
     acceptance decision. Comparable rows remain in the report.
-  - **Cross-run**, against the newest `dev` report of the same lane:
+  - **Cross-run**, against the newest `main` report of the same lane:
     another job, another runner. This half blocks only when both reports
     are publishable *and* their run records name the same host CPU;
     otherwise it comments the table and enforces nothing.
@@ -331,16 +331,16 @@ either on `vm` (before the session action runs) or on `tracing`
 (before the stream starts):
 
 ```bash
-helios-inspector vm --arch x86-64 --release --accel kvm \
+helios vm --arch x86-64 --release --accel kvm \
     --boot-program dash --boot-program debugger --boot-program python3 \
     --no-compiler-plugin \
     --enable-target helios_kernel::exec::phases \
-    shell -c 'python3 -c "print(1)"; python3 -c "print(2)"'
+    shell --shell /bin/dash -c 'python3 -c "print(1)"; python3 -c "print(2)"'
 ```
 
 The lines land on the debug serial line, so `<runtime>/debug-serial.log`
 (docs/debug-serial.md) holds them — it carries console escape bytes, so
-grep it with `-a`. The same target streamed live is `helios-inspector
+grep it with `-a`. The same target streamed live is `helios
 tracing --enable-target helios_kernel::exec::phases --min-level debug
 --target-prefix helios_kernel::exec::phases`.
 
@@ -413,7 +413,7 @@ interrupt only, so the guest's yield cadence matches an unprofiled run,
 but the extra interrupts (and, under KVM, the extra timer exits) on every
 processor cost time the medians would carry, as does the kernel task that
 drains the samples every 20 ms. Sampling therefore has its own control
-(`helios:system/profiling.set-instruction-sampling`), separate from the
+(`helios:system/profiling.start-instruction-sampling`), separate from the
 scoped profiler, which only the profile boot enables. The inspector starts it only when
 `--instruction-profile-output` is given, for the duration of the workload,
 and stops it before reading the samples. `linux-gap-bench.py` passes the
@@ -443,9 +443,9 @@ that a ratio against the unsampled Linux columns is not evidence. The
 gate keeps its verdicts only between columns sampled alike. The paired
 table says both columns carried the sampler and at what period, and
 keeps its verdicts; a report whose two columns disagree is refused. The
-cross-run table compares against a `dev` report that was not sampled, so
+cross-run table compares against a `main` report that was not sampled, so
 a sampled candidate's cross-run comparison is refused, and so is an
-unsampled candidate's against a sampled `dev` report: the refusal names
+unsampled candidate's against a sampled `main` report: the refusal names
 both sides' sampling and neither blocks nor passes, while the paired
 table stands. A sampled run with no paired table has nothing the gate
 can compare and fails naming why.
@@ -637,15 +637,16 @@ benchmark exists to measure.
 An aarch64 number therefore comes from a dedicated Apple Silicon machine
 or a developer's own arm64 box, taken by hand with the same harness
 (`helios-bench run --lane …` against a lane added to `manifest.toml` for
-that machine), never from hosted CI. AGENTS.md §3.5's arm64 baseline is
+that machine), never from hosted CI. AGENTS.md §3.6's arm64 baseline is
 that kind of measurement.
 
 A host that must not compile anything runs `helios-bench run --lane
-aarch64-hvf --prebuilt`. The kernel image and `helios-bootfs` come from CI's
-`helios-guest-aarch64` artifact, unpacked so they land at
-`target/aarch64-unknown-none/kernel-release/helios` and
+aarch64-hvf --prebuilt`. The kernel image, `helios-bootfs` and
+`compiler_plugin.wasm` come from CI's `helios-image-aarch64-release` artifact
+(fetched with `helios-cli artifact-fetch --kind image --arch aarch64 --profile release`),
+placed at `target/aarch64-unknown-none/kernel-release/helios-kernel` and
 `target/kernel-prebuild/aarch64-unknown-none/kernel-release/helios-bootfs`;
-`target/release/helios-inspector`, `target/release/helios-cli` and
+`target/release/helios`, `target/release/helios-cli` and
 `artifacts/bench-native/aarch64/` are copied from the machine that built
 them. The run then builds nothing, and lists every file it reads that is
 missing before it boots a guest. It cannot be paired with a baseline, whose
@@ -719,7 +720,7 @@ Until that machine exists, the lane runs on its hosted stand-in in
 says so, and nothing blocks. The stand-in has the lane's accelerator and
 its network backend; what it cannot promise is an idle machine or a fixed
 governor. The repository variable `HELIOS_BENCH_DEDICATED=true` turns on
-the dedicated-runner runs for pushes to `dev`; tags always use the
+the dedicated-runner runs for pushes to `main`; tags always use the
 dedicated label.
 
 Every difference between the host a run is taken on and the lane it
@@ -745,7 +746,7 @@ uv run helios-bench run --lane x86-64-kvm --out-dir … --baseline-ref
 ```
 
 Given a ref, `--baseline-ref` resolves it; given none, it means the merge
-base with `dev`, the commit the branch is a change to. The suite checks
+base with `main`, the commit the branch is a change to. The suite checks
 that commit out as a git worktree, `<candidate dir>-baseline-<sha12>`,
 and times its guest against the candidate's.
 
@@ -815,7 +816,7 @@ boot.
 
 Two checkouts that turn out to be one build are refused before the first
 boot: the suite asks the inspector for each image's guest artifact
-(`helios-inspector vm --arch … kernel-path`, so the mapping from
+(`helios vm --arch … kernel-path`, so the mapping from
 architecture and profile to Cargo target and artifact name has one
 definition), digests both, and fails the run when they match. There is
 nothing for a comparison between one build and itself to say.
@@ -873,9 +874,9 @@ monitor socket with both guest images already built. The inspector puts
 own under `$XDG_RUNTIME_DIR` and links it as `<runtime>/sockets`; see
 `docs/debug-serial.md`.
 
-`bench-suite.yml` runs a pull request in paired mode against the `dev`
+`bench-suite.yml` runs a pull request in paired mode against the `main`
 commit it is merged against (the first parent of the merge commit the
-run checks out, not the event's `base.sha`, which is the tip `dev` had
+run checks out, not the event's `base.sha`, which is the tip `main` had
 when the pull request was opened), and `workflow_dispatch` takes a
 `baseline_ref` input. An advisory dispatch with an explicit baseline is
 revision acceptance: it runs only `helios` and `helios_baseline`, with

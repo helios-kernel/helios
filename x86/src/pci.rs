@@ -7,12 +7,16 @@
 //! space is only needed by the watchdog, which keeps its own ECAM
 //! accessor.
 
+use alloc::vec::Vec;
 use core::ptr::NonNull;
 
 use helios_hal::io::{IoError, IoResult};
 use helios_virtio::{DeviceType, PciMmioMapper};
 use pci_types::capability::PciCapability;
-use pci_types::{Bar, CommandRegister, ConfigRegionAccess, EndpointHeader, PciAddress, PciHeader};
+use pci_types::{
+    Bar, CommandRegister, ConfigRegionAccess, EndpointHeader, PciAddress, PciHeader,
+    PciPciBridgeHeader,
+};
 use x86_64::instructions::port::{PortReadOnly, PortWriteOnly};
 
 const PCI_CONFIG_ADDRESS_PORT: u16 = 0x0cf8;
@@ -63,30 +67,44 @@ impl LegacyPciConfigAccess {
     pub(crate) fn read_u8(&self, address: PciAddress, offset: u16) -> u8 {
         let aligned_offset = offset & !0b11;
         let shift = ((offset & 0b11) * 8) as u32;
-        ((unsafe { self.read(address, aligned_offset) } >> shift) & 0xff) as u8
+        // SAFETY: `aligned_offset` is 4-byte aligned and `LegacyPciConfigAccess::read`
+        // validates segment 0 and the 256-byte legacy configuration space bounds.
+        let word = unsafe { self.read(address, aligned_offset) };
+        ((word >> shift) & 0xff) as u8
     }
 
     pub(crate) fn read_u16(&self, address: PciAddress, offset: u16) -> u16 {
         let aligned_offset = offset & !0b11;
         let shift = ((offset & 0b10) * 8) as u32;
-        ((unsafe { self.read(address, aligned_offset) } >> shift) & 0xffff) as u16
+        // SAFETY: `aligned_offset` is 4-byte aligned and `LegacyPciConfigAccess::read`
+        // validates segment 0 and the 256-byte legacy configuration space bounds.
+        let word = unsafe { self.read(address, aligned_offset) };
+        ((word >> shift) & 0xffff) as u16
     }
 
     pub(crate) fn write_u8(&self, address: PciAddress, offset: u16, value: u8) {
         let aligned_offset = offset & !0b11;
         let shift = ((offset & 0b11) * 8) as u32;
+        // SAFETY: `aligned_offset` is 4-byte aligned and `LegacyPciConfigAccess::read`
+        // validates segment 0 and the 256-byte legacy configuration space bounds.
         let mut data = unsafe { self.read(address, aligned_offset) };
         data &= !(0xff_u32 << shift);
         data |= u32::from(value) << shift;
+        // SAFETY: `aligned_offset` is 4-byte aligned, within the 256-byte legacy
+        // configuration space, and read-modify-writes only the target byte.
         unsafe { self.write(address, aligned_offset, data) };
     }
 
     pub(crate) fn write_u16(&self, address: PciAddress, offset: u16, value: u16) {
         let aligned_offset = offset & !0b11;
         let shift = ((offset & 0b10) * 8) as u32;
+        // SAFETY: `aligned_offset` is 4-byte aligned and `LegacyPciConfigAccess::read`
+        // validates segment 0 and the 256-byte legacy configuration space bounds.
         let mut data = unsafe { self.read(address, aligned_offset) };
         data &= !(0xffff_u32 << shift);
         data |= u32::from(value) << shift;
+        // SAFETY: `aligned_offset` is 4-byte aligned, within the 256-byte legacy
+        // configuration space, and read-modify-writes only the target 16-bit word.
         unsafe { self.write(address, aligned_offset, data) };
     }
 
@@ -115,18 +133,35 @@ impl LegacyPciConfigAccess {
 
 impl ConfigRegionAccess for LegacyPciConfigAccess {
     unsafe fn read(&self, address: PciAddress, offset: u16) -> u32 {
-        critical_section::with(|_| unsafe {
-            PortWriteOnly::<u32>::new(PCI_CONFIG_ADDRESS_PORT)
-                .write(Self::config_address(address, offset));
-            PortReadOnly::<u32>::new(PCI_CONFIG_DATA_PORT).read()
+        let config_address = Self::config_address(address, offset);
+        critical_section::with(|_| {
+            // SAFETY: `0x0cf8` is the standard x86 PCI configuration address port,
+            // and `critical_section::with` serializes the address/data port pair
+            // across processors and interrupts.
+            unsafe {
+                PortWriteOnly::<u32>::new(PCI_CONFIG_ADDRESS_PORT).write(config_address);
+            }
+            // SAFETY: `0x0cfc` is the standard x86 PCI configuration data port,
+            // latched by the preceding address write in this critical section.
+            unsafe { PortReadOnly::<u32>::new(PCI_CONFIG_DATA_PORT).read() }
         })
     }
 
     unsafe fn write(&self, address: PciAddress, offset: u16, value: u32) {
-        critical_section::with(|_| unsafe {
-            PortWriteOnly::<u32>::new(PCI_CONFIG_ADDRESS_PORT)
-                .write(Self::config_address(address, offset));
-            PortWriteOnly::<u32>::new(PCI_CONFIG_DATA_PORT).write(value);
+        let config_address = Self::config_address(address, offset);
+        critical_section::with(|_| {
+            // SAFETY: `0x0cf8` is the standard x86 PCI configuration address port,
+            // and `critical_section::with` serializes the address/data port pair
+            // across processors and interrupts.
+            unsafe {
+                PortWriteOnly::<u32>::new(PCI_CONFIG_ADDRESS_PORT).write(config_address);
+            }
+            // SAFETY: `0x0cfc` is the standard x86 PCI configuration data port,
+            // latched by the preceding address write in this critical section,
+            // and the caller guarantees this configuration register write is valid.
+            unsafe {
+                PortWriteOnly::<u32>::new(PCI_CONFIG_DATA_PORT).write(value);
+            }
         });
     }
 }
@@ -151,71 +186,95 @@ impl PciRoot {
         self.access
     }
 
-    /// Every function present in segment 0.
+    /// Every function present in segment 0, discovered by walking root bus 0
+    /// and following PCI-to-PCI bridges.
     ///
-    /// Buses are walked exhaustively rather than followed through
-    /// bridge secondary-bus registers: with a single configuration
-    /// segment the bus number alone addresses a function, and the walk
-    /// then covers devices behind bridges without the kernel having to
-    /// re-derive the firmware's bridge numbering.
-    fn functions(&self) -> impl Iterator<Item = PciAddress> + '_ {
-        (0..=u8::MAX).flat_map(move |bus| {
-            (0..PCI_MAX_DEVICES).flat_map(move |device| {
-                (0..PCI_MAX_FUNCTIONS).filter_map(move |function| {
+    /// A slot is probed at function 0 alone unless that function is
+    /// there and sets the multi-function bit of its header type: the PCI
+    /// Local Bus Specification requires every device to implement
+    /// function 0 and to set that bit when it implements any other, so
+    /// an empty slot costs one configuration read instead of eight.
+    /// Following bridges visits only populated buses rather than all 256,
+    /// avoiding tens of thousands of hypervisor port-I/O exits at boot.
+    fn walk_functions(&self) -> Vec<PciAddress> {
+        let mut visited = [0_u64; 4];
+        let mut pending = Vec::new();
+        let mark_bus = |bus: u8, visited: &mut [u64; 4], pending: &mut Vec<u8>| {
+            let word = &mut visited[usize::from(bus / 64)];
+            let bit = 1_u64 << (bus % 64);
+            if *word & bit == 0 {
+                *word |= bit;
+                pending.push(bus);
+            }
+        };
+
+        // Always scan bus 0; if the host bridge at 00:00.0 is multi-function,
+        // each present function represents an additional root bus.
+        mark_bus(0, &mut visited, &mut pending);
+        let root_host = PciHeader::new(PciAddress::new(0, 0, 0, 0));
+        if root_host.id(self.access).0 != PCI_INVALID_VENDOR_ID
+            && root_host.has_multiple_functions(self.access)
+        {
+            for function in 1..PCI_MAX_FUNCTIONS {
+                let candidate = PciAddress::new(0, 0, 0, function);
+                if PciHeader::new(candidate).id(self.access).0 != PCI_INVALID_VENDOR_ID {
+                    mark_bus(function, &mut visited, &mut pending);
+                }
+            }
+        }
+
+        let mut found = Vec::new();
+        let mut cursor = 0;
+        while cursor < pending.len() {
+            let bus = pending[cursor];
+            cursor += 1;
+            for device in 0..PCI_MAX_DEVICES {
+                let first = PciAddress::new(0, bus, device, 0);
+                let header = PciHeader::new(first);
+                let (vendor_id, _) = header.id(self.access);
+                if vendor_id == PCI_INVALID_VENDOR_ID {
+                    continue;
+                }
+                let function_count = if header.has_multiple_functions(self.access) {
+                    PCI_MAX_FUNCTIONS
+                } else {
+                    1
+                };
+                for function in 0..function_count {
                     let address = PciAddress::new(0, bus, device, function);
                     let header = PciHeader::new(address);
-                    let (vendor_id, _) = header.id(self.access);
-                    if vendor_id == PCI_INVALID_VENDOR_ID {
-                        return None;
+                    if function != 0 && header.id(self.access).0 == PCI_INVALID_VENDOR_ID {
+                        continue;
                     }
-                    if function != 0
-                        && !PciHeader::new(PciAddress::new(0, bus, device, 0))
-                            .has_multiple_functions(self.access)
-                    {
-                        return None;
+                    found.push(address);
+                    if let Some(bridge) = PciPciBridgeHeader::from_header(header, self.access) {
+                        let secondary = bridge.secondary_bus_number(self.access);
+                        mark_bus(secondary, &mut visited, &mut pending);
                     }
-                    Some(address)
-                })
-            })
-        })
+                }
+            }
+        }
+        found
     }
 
-    /// Locates the first modern virtio function of the requested type.
-    pub(crate) fn find_virtio_function(&self, device_type: DeviceType) -> Option<PciAddress> {
-        self.find_virtio_functions(device_type).next()
-    }
-
-    /// Every modern virtio function of the requested type, in bus order.
+    /// Every virtio function in segment 0, found by one walk of the bus.
     ///
-    /// Device classes the platform exposes more than once — block
-    /// devices, where the boot image and the kernel's own disk sit on
-    /// the same bus — are brought up from this rather than from the
-    /// first match.
-    pub(crate) fn find_virtio_functions(
-        &self,
-        device_type: DeviceType,
-    ) -> impl Iterator<Item = PciAddress> + '_ {
-        self.functions().filter(move |address| {
-            if helios_virtio::virtio_pci_device_type(&self.access, *address) != Some(device_type) {
-                return false;
-            }
-            // MSI-X is the only interrupt path this backend programs:
-            // every driver it installs is bound to a message, and there
-            // is no INTx fallback to fall back to. A function without
-            // one is a function the kernel cannot drive, which is the
-            // same situation as the device not being there — and the
-            // callers all handle that. Panicking the machine over an
-            // optional device would not.
-            if self.msix_table_size(*address).is_none() {
-                tracing::warn!(
-                    function = %address,
-                    ?device_type,
-                    "ignoring a virtio function that exposes no MSI-X capability"
-                );
-                return false;
-            }
-            true
-        })
+    /// Each device class is looked up in what this returns rather than by
+    /// a walk of its own, so boot pays for the bus once however many
+    /// classes the backend drives.
+    pub(crate) fn virtio_functions(&self) -> VirtioFunctions {
+        let functions = self
+            .walk_functions()
+            .into_iter()
+            .filter_map(|address| {
+                helios_virtio::virtio_pci_device_type(&self.access, address)
+                    .map(|device_type| (address, device_type))
+            })
+            .collect();
+        VirtioFunctions {
+            root: *self,
+            functions,
+        }
     }
 
     /// Points one MSI-X table entry of `address` at `vector` on the
@@ -383,6 +442,22 @@ impl MsixTable {
         self.write_entry(entry, message);
     }
 
+    /// Writes one 32-bit MSI-X table register inside a validated entry.
+    ///
+    /// # Safety
+    ///
+    /// `entry` must point to the start of a mapped 16-byte MSI-X table entry,
+    /// `byte_offset` must be a 4-byte aligned register offset within that
+    /// entry, and the caller must serialize writes to that entry.
+    unsafe fn write_entry_dword(entry: *mut u32, byte_offset: usize, value: u32) {
+        // SAFETY: the caller guarantees `byte_offset` stays within the mapped
+        // 16-byte MSI-X table entry pointed to by `entry`.
+        let register = unsafe { entry.byte_add(byte_offset) };
+        // SAFETY: `register` is a 4-byte aligned, mapped MMIO register inside
+        // the MSI-X table entry, serialized by the caller.
+        unsafe { register.write_volatile(value) };
+    }
+
     fn write_entry(self, index: u16, message: MsixMessage) {
         assert!(
             index < self.entries,
@@ -398,23 +473,95 @@ impl MsixTable {
         };
         let message_address =
             MSI_ADDRESS_BASE | (u64::from(message.destination_apic_id) << MSI_DESTINATION_SHIFT);
-        // SAFETY: each offset is an aligned dword register of this
-        // entry, inside the mapped window.
+        // SAFETY: `MSIX_ENTRY_VECTOR_CONTROL` is an aligned dword register in
+        // `entry`, inside the mapped MSI-X table.
         unsafe {
-            entry
-                .byte_add(MSIX_ENTRY_VECTOR_CONTROL)
-                .write_volatile(MSIX_VECTOR_CONTROL_MASKED);
-            entry
-                .byte_add(MSIX_ENTRY_ADDRESS_LOW)
-                .write_volatile(message_address as u32);
-            entry
-                .byte_add(MSIX_ENTRY_ADDRESS_HIGH)
-                .write_volatile((message_address >> 32) as u32);
-            entry
-                .byte_add(MSIX_ENTRY_DATA)
-                .write_volatile(u32::from(message.vector));
-            entry.byte_add(MSIX_ENTRY_VECTOR_CONTROL).write_volatile(0);
+            Self::write_entry_dword(entry, MSIX_ENTRY_VECTOR_CONTROL, MSIX_VECTOR_CONTROL_MASKED);
         }
+        // SAFETY: `MSIX_ENTRY_ADDRESS_LOW` is an aligned dword register in
+        // `entry`, inside the mapped MSI-X table.
+        unsafe {
+            Self::write_entry_dword(entry, MSIX_ENTRY_ADDRESS_LOW, message_address as u32);
+        }
+        // SAFETY: `MSIX_ENTRY_ADDRESS_HIGH` is an aligned dword register in
+        // `entry`, inside the mapped MSI-X table.
+        unsafe {
+            Self::write_entry_dword(
+                entry,
+                MSIX_ENTRY_ADDRESS_HIGH,
+                (message_address >> 32) as u32,
+            );
+        }
+        // SAFETY: `MSIX_ENTRY_DATA` is an aligned dword register in `entry`,
+        // inside the mapped MSI-X table.
+        unsafe {
+            Self::write_entry_dword(entry, MSIX_ENTRY_DATA, u32::from(message.vector));
+        }
+        // SAFETY: `MSIX_ENTRY_VECTOR_CONTROL` is an aligned dword register in
+        // `entry`, inside the mapped MSI-X table; unmasking last commits the entry.
+        unsafe {
+            Self::write_entry_dword(entry, MSIX_ENTRY_VECTOR_CONTROL, 0);
+        }
+    }
+}
+
+/// The virtio functions of segment 0 and the device class each carries,
+/// in bus order, as one walk of the bus found them.
+pub(crate) struct VirtioFunctions {
+    root: PciRoot,
+    functions: Vec<(PciAddress, DeviceType)>,
+}
+
+impl VirtioFunctions {
+    /// Locates the first modern virtio function of the requested type that
+    /// exposes an MSI-X capability.
+    pub(crate) fn find_virtio_function(&self, device_type: DeviceType) -> Option<PciAddress> {
+        self.find_virtio_functions(device_type).next()
+    }
+
+    /// Locates the first modern virtio function of the requested type,
+    /// regardless of whether it exposes an MSI-X capability.
+    ///
+    /// Used by drivers that poll ISR status instead of binding MSI-X
+    /// (`virtio-balloon-pci`).
+    pub(crate) fn find_virtio_function_any(&self, device_type: DeviceType) -> Option<PciAddress> {
+        self.functions.iter().find_map(|(address, function_type)| {
+            (*function_type == device_type).then_some(*address)
+        })
+    }
+
+    /// Every modern virtio function of the requested type, in bus order.
+    ///
+    /// Device classes the platform exposes more than once — block
+    /// devices, where the boot image and the kernel's own disk sit on
+    /// the same bus — are brought up from this rather than from the
+    /// first match.
+    pub(crate) fn find_virtio_functions(
+        &self,
+        device_type: DeviceType,
+    ) -> impl Iterator<Item = PciAddress> + '_ {
+        self.functions
+            .iter()
+            .filter(move |(_, function_type)| *function_type == device_type)
+            .map(|(address, _)| *address)
+            .filter(move |address| {
+                // MSI-X is the only interrupt path this backend programs:
+                // every driver it installs is bound to a message, and there
+                // is no INTx fallback to fall back to. A function without
+                // one is a function the kernel cannot drive, which is the
+                // same situation as the device not being there — and the
+                // callers all handle that. Panicking the machine over an
+                // optional device would not.
+                if self.root.msix_table_size(*address).is_none() {
+                    tracing::warn!(
+                        function = %address,
+                        ?device_type,
+                        "ignoring a virtio function that exposes no MSI-X capability"
+                    );
+                    return false;
+                }
+                true
+            })
     }
 }
 

@@ -1,8 +1,9 @@
 //! What one device instance is, as the kernel hands it away.
 
 use arrayvec::{ArrayString, ArrayVec};
-use helios_hal::device::{DeviceRegion, DmaCapability, IommuDomain};
+use helios_hal::device::{DeviceRegion, DeviceRegionAttributes, DmaCapability, IommuDomain};
 use helios_hal::interrupt::InterruptSource;
+use helios_hal::iommu::{DmaTranslation, PhysicalRange};
 use thiserror::Error;
 
 /// Regions one grant carries.
@@ -183,6 +184,38 @@ impl DeviceGrant {
         }
     }
 
+    /// Build a direct-DMA register-window grant for a firmware-described
+    /// platform device: full-width direct DMA with [`DEFAULT_DMA_BUDGET_BYTES`],
+    /// one [`DeviceRegionAttributes::REGISTERS`] window, and one interrupt.
+    ///
+    /// A firmware node that declares no `dma-ranges` masters the machine's
+    /// physical address space directly, and a bare `reg` describes a register
+    /// file rather than a prefetchable aperture.
+    pub fn direct_mmio(
+        name: &str,
+        physical: PhysicalRange,
+        interrupt: GrantInterrupt,
+        coherent: bool,
+    ) -> Result<Self, GrantError> {
+        let name = DeviceName::new(name)?;
+        Self::new(
+            name,
+            DmaBudget {
+                capability: DmaCapability {
+                    address_bits: u64::BITS,
+                    coherent,
+                    translation: DmaTranslation::direct(),
+                },
+                byte_budget: DEFAULT_DMA_BUDGET_BYTES,
+            },
+        )
+        .with_region(DeviceRegion {
+            physical,
+            attributes: DeviceRegionAttributes::REGISTERS,
+        })?
+        .with_interrupt(interrupt)
+    }
+
     /// Add one of the device's physical ranges.
     ///
     /// A region that does not start and end on a frame boundary is
@@ -320,5 +353,23 @@ mod tests {
             grant.with_interrupt(GrantInterrupt::new(99)).map(|_| ()),
             Err(GrantError::TooManyInterrupts)
         );
+    }
+
+    #[test]
+    fn direct_mmio_builds_a_register_window_grant() {
+        let range = PhysicalRange::new(0x0900_0000, 0x1000);
+        let grant = DeviceGrant::direct_mmio("uart@9000000", range, GrantInterrupt::new(33), true)
+            .expect("frame-aligned firmware device builds a grant");
+
+        assert_eq!(grant.name().as_str(), "uart@9000000");
+        assert_eq!(grant.dma().byte_budget, super::DEFAULT_DMA_BUDGET_BYTES);
+        assert_eq!(grant.dma().capability.address_bits, u64::BITS);
+        assert!(grant.dma().capability.coherent);
+        assert_eq!(grant.dma().capability.translation, DmaTranslation::direct());
+        assert_eq!(
+            grant.regions(),
+            &[DeviceRegion::new(range, DeviceRegionAttributes::REGISTERS)]
+        );
+        assert_eq!(grant.interrupts(), &[GrantInterrupt::new(33)]);
     }
 }

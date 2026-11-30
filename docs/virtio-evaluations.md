@@ -35,9 +35,9 @@ Accelerators available on this host, from `-accel help`:
 | `qemu-system-x86_64` | `tcg` |
 
 There is no HVF for x86 guests on Apple Silicon, so anything that is
-x86-only in QEMU is also TCG-only here. §3.5 names arm64+HVF as the
-canonical performance surface precisely because it is the only
-hardware-accelerated one.
+x86-only in QEMU is also TCG-only here. `AGENTS.md` §3.6 names x86-64 under
+KVM as the canonical performance surface and arm64+HVF as an optional second
+look; on this host, arm64+HVF is the only hardware-accelerated target.
 
 The gating in the QEMU source (tag `v10.2.0`, `hw/virtio/Kconfig`)
 explains the table:
@@ -213,7 +213,7 @@ not the pass that dominates.
 - Splitting the memory story across a device that exists on two of the
   three targets, and on neither of them under the accelerator the
   performance baseline uses, means the hot-plug path would be exercised
-  only under TCG or not at all — a §3.4 SMP-correctness liability on a
+  only under TCG or not at all — a §3.5 SMP-correctness liability on a
   subsystem (the frame allocator) where every other processor's TLB is
   involved.
 - Unplug is a use-after-free hazard by construction: the
@@ -231,7 +231,7 @@ not the pass that dominates.
 user-memory pool grows a region-removal contract, so `UNPLUG` can be
 answered rather than stubbed, and (b) a Linux QEMU host is part of the
 check matrix, so the driver can be exercised at all. Neither holds today,
-and a plug-only driver is the "degraded variant" §3.6 forbids.
+and a plug-only driver is the "degraded variant" §3.1 forbids.
 
 **virtio-pmem DAX for the cwasm cache: reject because** the device is
 x86-only in QEMU (`hw/i386/Kconfig` is the sole
@@ -241,7 +241,7 @@ a zero-copy mapping removes one copy from a path whose cost is dominated
 by a full-payload cryptographic read. It would also require shared-memory
 region support in both transports and a device-memory mapping contract in
 `hal/` that does not exist yet, for a benefit that cannot be measured on
-the canonical arm64+HVF surface.
+this host's arm64+HVF surface.
 
 ## 2. virtio-fs with a DAX window (#18)
 
@@ -409,7 +409,7 @@ a `SetWallClockCap` — WASIX `clock_time_set`
 or the preview1 shim
 (`kernel/src/wasmtime_adapter/component_host/service/preview1.rs:141-145`).
 
-So `wasi:clocks/wall-clock` (`kernel/src/wasmtime_adapter/wasi/preview2.rs:1143-1155`)
+So `wasi:clocks/system-clock` (`kernel/src/wasmtime_adapter/wasi/host_env.rs:75-84`)
 reports uptime-since-boot as if it were the Unix epoch until something
 inside the guest corrects it. Nothing in the boot path seeds it: the
 inspector passes no epoch to the guest, and none of the three machine

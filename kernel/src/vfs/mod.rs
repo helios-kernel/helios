@@ -36,21 +36,61 @@
 
 extern crate alloc;
 
+mod btrfs;
+mod btrfs_management;
+#[cfg(feature = "linux")]
+mod dev;
 mod erofs;
+#[cfg(feature = "linux")]
+mod fifo;
 mod host;
 mod memory;
+mod node;
+#[cfg(feature = "linux")]
+mod proc;
 mod request;
 mod root;
 mod storage;
+#[cfg(feature = "linux")]
+mod sys;
+mod unix;
 
-pub use erofs::{DiskImage, ErofsError, ErofsFs, ReaderError};
-pub use host::{HostShare, HostShareWrite};
-pub use memory::{MemoryFs, MemoryWrite};
-pub use request::{
-    AttachedStorage, MountRequestError, MountSource, request_mount, request_unmount,
+use btrfs::WritableMount;
+pub use btrfs::{
+    BtrfsFs, BtrfsMountError, BtrfsOpenHandle, BtrfsService, BtrfsWriteOptions, CommitPolicy,
 };
-pub use root::{RootFs, RootWrite};
-pub use storage::{NoDisks, Storage, UnsupportedStorage};
+pub use btrfs_management::{BtrfsManagementError, BtrfsVolumeRequest};
+#[cfg(feature = "linux")]
+pub use dev::{DevFs, PtyRegistry};
+pub use erofs::{DiskImage, ErofsError, ErofsFs, ReaderError};
+#[cfg(feature = "linux")]
+pub use fifo::{FifoKey, FifoRegistry};
+#[cfg(test)]
+pub(crate) use host::fs_error_from_host;
+pub use host::{HostShare, HostShareWrite};
+pub(crate) use memory::default_memory_storage_pool;
+pub use memory::{
+    MemoryFs, MemoryStorageBudget, MemoryStorageSetting, MemoryUnixMetadata, MemoryWrite,
+    XattrSetMode,
+};
+pub use node::{FsDescriptor, FsDescriptorFlags};
+#[cfg(feature = "linux")]
+pub use proc::{
+    ContainerNetSnapshot, NetIfSnapshot, NetRouteSnapshot, ProcCaller, ProcFdEntry, ProcFs,
+    ProcLimitEntry, ProcMapEntry, ProcMountEntry, ProcProcessRecord, ProcRegistry,
+    ProcThreadRecord, SharedUts,
+};
+pub use request::{
+    AttachedStorage, MountRequest, MountRequestError, MountSource, request_mount, request_unmount,
+};
+pub use root::{OverlayLower, RootFs, RootWrite};
+pub use storage::{NoDisks, Storage};
+#[cfg(feature = "linux")]
+pub use sys::SysFs;
+pub use unix::{
+    MountFlags, MountGrant, MountSharing, SharedOwner, UnixAttributes, UnixFsError,
+    UnixNodeMetadata,
+};
 
 use alloc::borrow::{Cow, ToOwned};
 use alloc::boxed::Box;
@@ -68,8 +108,9 @@ use bytes::{Bytes, BytesMut};
 use crossbeam_utils::CachePadded;
 use helios_hal::cpu::current_processor;
 use helios_hal::fs::{
-    DeviceId, DirCookie, DirEntry, FileSystem, FileSystemRights, FsError, FsPath, FsResult,
-    Metadata, NodeKind, OpenFlags, PreparedWrite, WritePosition, WriteProgress,
+    DeviceId, DirCookie, DirEntry, DirStream, FileSystem, FileSystemRights, FilledWrite, FsError,
+    FsPath, FsResult, Metadata, NodeKind, OpenFlags, Opened, OwnedFsPath, PreparedWrite,
+    RenameMode, WritePosition, WriteProgress,
 };
 use thiserror::Error;
 use triomphe::Arc;
@@ -92,17 +133,117 @@ pub const BOOT_DEVICE: DeviceId = DeviceId::new(AuthorityDomain::GUEST_BOOTFS.ra
 /// root filesystems may.
 pub const ROOT_LAYER_DEVICE: DeviceId = DeviceId::new(AuthorityDomain::GUEST_ROOT_LAYER.raw());
 
+/// What a namespace's root grants: the boot image under the tree's own
+/// writable layer, seen by every program of the tree, so shared.
+pub const ROOT_GRANT: MountGrant = MountGrant {
+    rights: FileSystemRights::READ.union(FileSystemRights::WRITE),
+    sharing: MountSharing::Shared,
+};
+
 /// The deepest chain of symbolic links one resolution follows.
 pub const MAX_SYMLINK_DEPTH: usize = 16;
+
+/// Delegates the handle-addressed [`FileSystem`] methods to the path-addressed
+/// methods for filesystems whose [`FileSystem::OpenHandle`] is [`OwnedFsPath`].
+macro_rules! delegate_path_handles {
+    () => {
+        type OpenHandle = helios_hal::fs::OwnedFsPath;
+
+        async fn stat_handle(
+            &self,
+            handle: &Self::OpenHandle,
+        ) -> helios_hal::fs::FsResult<helios_hal::fs::Metadata> {
+            self.stat(handle.as_path()).await
+        }
+
+        async fn read_handle_at(
+            &self,
+            handle: &Self::OpenHandle,
+            offset: u64,
+            max_bytes: usize,
+        ) -> helios_hal::fs::FsResult<bytes::Bytes> {
+            self.read_at(handle.as_path(), offset, max_bytes).await
+        }
+
+        async fn prepare_write_handle(
+            &self,
+            handle: &Self::OpenHandle,
+            position: helios_hal::fs::WritePosition,
+            len: usize,
+            now: u64,
+            payer: &Self::Payer,
+        ) -> helios_hal::fs::FsResult<Self::Write> {
+            self.prepare_write(handle.as_path(), position, len, now, payer)
+                .await
+        }
+
+        async fn set_size_handle(
+            &self,
+            handle: &Self::OpenHandle,
+            size: u64,
+            now: u64,
+            payer: &Self::Payer,
+        ) -> helios_hal::fs::FsResult<()> {
+            self.set_size(handle.as_path(), size, now, payer).await
+        }
+
+        async fn set_times_handle(
+            &self,
+            handle: &Self::OpenHandle,
+            access_nanos: Option<u64>,
+            modified_nanos: Option<u64>,
+            now: u64,
+            payer: &Self::Payer,
+        ) -> helios_hal::fs::FsResult<()> {
+            self.set_times(handle.as_path(), access_nanos, modified_nanos, now, payer)
+                .await
+        }
+
+        async fn open_dir_handle(
+            &self,
+            handle: &Self::OpenHandle,
+        ) -> helios_hal::fs::FsResult<Self::Dir> {
+            self.open_dir(handle.as_path()).await
+        }
+
+        async fn link_handle(
+            &self,
+            handle: &Self::OpenHandle,
+            link: helios_hal::fs::FsPath<'_>,
+            now: u64,
+            payer: &Self::Payer,
+        ) -> helios_hal::fs::FsResult<()> {
+            self.link(handle.as_path(), link, now, payer).await
+        }
+
+        async fn sync_handle(&self, handle: &Self::OpenHandle) -> helios_hal::fs::FsResult<()> {
+            self.sync(handle.as_path()).await
+        }
+
+        async fn sync_data_handle(
+            &self,
+            handle: &Self::OpenHandle,
+        ) -> helios_hal::fs::FsResult<()> {
+            self.sync_data(handle.as_path()).await
+        }
+    };
+}
+pub(crate) use delegate_path_handles;
 
 /// Defines [`MountedFs`] over the closed set of filesystem kinds, with a
 /// [`FileSystem`] implementation that forwards each operation to the kind
 /// it holds. Adding a kind is one line here.
 macro_rules! mount_kinds {
-    ($($(#[$doc:meta])* $kind:ident($fs:ty)),+ $(,)?) => {
+    ($($(#[$doc:meta])* $kind:ident($fs:ty => $open:ty)),+ $(,)?) => {
         /// A mounted filesystem of one of the kinds the kernel builds.
         pub enum MountedFs<S: Storage> {
             $($(#[$doc])* $kind($fs),)+
+        }
+
+        /// An open handle returned by whichever kind a [`MountedFs`] holds.
+        #[derive(Clone)]
+        pub enum MountedOpenHandle {
+            $($kind($open),)+
         }
 
         // Written out rather than derived: a derive would also demand
@@ -115,14 +256,53 @@ macro_rules! mount_kinds {
         }
 
         impl<S: Storage> FileSystem for MountedFs<S> {
-            type Write<'a> = MountedWrite<'a, S>;
+            type Payer = crate::StoragePayer;
+            type OpenHandle = MountedOpenHandle;
+            type Write = MountedWrite<S>;
+            type Dir = MountedDir<S>;
 
             async fn stat(&self, path: FsPath<'_>) -> FsResult<Metadata> {
                 match self { $(Self::$kind(fs) => fs.stat(path).await,)+ }
             }
 
-            async fn open(&self, path: FsPath<'_>, flags: OpenFlags, now: u64) -> FsResult<Metadata> {
-                match self { $(Self::$kind(fs) => fs.open(path, flags, now).await,)+ }
+            async fn stat_handle(&self, handle: &MountedOpenHandle) -> FsResult<Metadata> {
+                match (self, handle) {
+                    $((Self::$kind(fs), MountedOpenHandle::$kind(handle)) => fs.stat_handle(handle).await,)+
+                    _ => Err(FsError::CrossDevice),
+                }
+            }
+
+            async fn open(
+                &self,
+                path: FsPath<'_>,
+                flags: OpenFlags,
+                now: u64,
+                payer: &crate::StoragePayer,
+            ) -> FsResult<Opened<MountedOpenHandle>> {
+                match self {
+                    $(Self::$kind(fs) => fs.open(path, flags, now, payer).await.map(|opened| Opened {
+                        metadata: opened.metadata,
+                        handle: MountedOpenHandle::$kind(opened.handle),
+                    }),)+
+                }
+            }
+
+            async fn open_tmpfile(
+                &self,
+                directory: FsPath<'_>,
+                exclusive: bool,
+                now: u64,
+                payer: &crate::StoragePayer,
+            ) -> FsResult<Opened<MountedOpenHandle>> {
+                match self {
+                    $(Self::$kind(fs) => fs
+                        .open_tmpfile(directory, exclusive, now, payer)
+                        .await
+                        .map(|opened| Opened {
+                            metadata: opened.metadata,
+                            handle: MountedOpenHandle::$kind(opened.handle),
+                        }),)+
+                }
             }
 
             async fn read_at(
@@ -134,22 +314,76 @@ macro_rules! mount_kinds {
                 match self { $(Self::$kind(fs) => fs.read_at(path, offset, max_bytes).await,)+ }
             }
 
+            async fn read_handle_at(
+                &self,
+                handle: &MountedOpenHandle,
+                offset: u64,
+                max_bytes: usize,
+            ) -> FsResult<Bytes> {
+                match (self, handle) {
+                    $((Self::$kind(fs), MountedOpenHandle::$kind(handle)) => {
+                        fs.read_handle_at(handle, offset, max_bytes).await
+                    })+
+                    _ => Err(FsError::CrossDevice),
+                }
+            }
+
             async fn prepare_write<'a>(
                 &'a self,
                 path: FsPath<'a>,
                 position: WritePosition,
                 len: usize,
                 now: u64,
-            ) -> FsResult<MountedWrite<'a, S>> {
+                payer: &'a crate::StoragePayer,
+            ) -> FsResult<MountedWrite<S>> {
                 match self {
                     $(Self::$kind(fs) => {
-                        fs.prepare_write(path, position, len, now).await.map(MountedWrite::$kind)
+                        fs.prepare_write(path, position, len, now, payer).await.map(MountedWrite::$kind)
                     })+
                 }
             }
 
-            async fn set_size(&self, path: FsPath<'_>, size: u64, now: u64) -> FsResult<()> {
-                match self { $(Self::$kind(fs) => fs.set_size(path, size, now).await,)+ }
+            async fn prepare_write_handle<'a>(
+                &'a self,
+                handle: &'a MountedOpenHandle,
+                position: WritePosition,
+                len: usize,
+                now: u64,
+                payer: &'a crate::StoragePayer,
+            ) -> FsResult<MountedWrite<S>> {
+                match (self, handle) {
+                    $((Self::$kind(fs), MountedOpenHandle::$kind(handle)) => {
+                        fs.prepare_write_handle(handle, position, len, now, payer)
+                            .await
+                            .map(MountedWrite::$kind)
+                    })+
+                    _ => Err(FsError::CrossDevice),
+                }
+            }
+
+            async fn set_size(
+                &self,
+                path: FsPath<'_>,
+                size: u64,
+                now: u64,
+                payer: &crate::StoragePayer,
+            ) -> FsResult<()> {
+                match self { $(Self::$kind(fs) => fs.set_size(path, size, now, payer).await,)+ }
+            }
+
+            async fn set_size_handle(
+                &self,
+                handle: &MountedOpenHandle,
+                size: u64,
+                now: u64,
+                payer: &crate::StoragePayer,
+            ) -> FsResult<()> {
+                match (self, handle) {
+                    $((Self::$kind(fs), MountedOpenHandle::$kind(handle)) => {
+                        fs.set_size_handle(handle, size, now, payer).await
+                    })+
+                    _ => Err(FsError::CrossDevice),
+                }
             }
 
             async fn set_times(
@@ -158,50 +392,117 @@ macro_rules! mount_kinds {
                 access_nanos: Option<u64>,
                 modified_nanos: Option<u64>,
                 now: u64,
+                payer: &crate::StoragePayer,
             ) -> FsResult<()> {
                 match self {
                     $(Self::$kind(fs) => {
-                        fs.set_times(path, access_nanos, modified_nanos, now).await
+                        fs.set_times(path, access_nanos, modified_nanos, now, payer).await
                     })+
                 }
             }
 
-            async fn read_dir(
+            async fn set_times_handle(
+                &self,
+                handle: &MountedOpenHandle,
+                access_nanos: Option<u64>,
+                modified_nanos: Option<u64>,
+                now: u64,
+                payer: &crate::StoragePayer,
+            ) -> FsResult<()> {
+                match (self, handle) {
+                    $((Self::$kind(fs), MountedOpenHandle::$kind(handle)) => {
+                        fs.set_times_handle(handle, access_nanos, modified_nanos, now, payer).await
+                    })+
+                    _ => Err(FsError::CrossDevice),
+                }
+            }
+
+            async fn open_dir(&self, path: FsPath<'_>) -> FsResult<MountedDir<S>> {
+                match self {
+                    $(Self::$kind(fs) => fs.open_dir(path).await.map(MountedDir::$kind),)+
+                }
+            }
+
+            async fn open_dir_handle(&self, handle: &MountedOpenHandle) -> FsResult<MountedDir<S>> {
+                match (self, handle) {
+                    $((Self::$kind(fs), MountedOpenHandle::$kind(handle)) => {
+                        fs.open_dir_handle(handle).await.map(MountedDir::$kind)
+                    })+
+                    _ => Err(FsError::CrossDevice),
+                }
+            }
+
+            async fn create_directory(
                 &self,
                 path: FsPath<'_>,
-                cookie: DirCookie,
-                max_entries: usize,
-            ) -> FsResult<Vec<DirEntry>> {
-                match self { $(Self::$kind(fs) => fs.read_dir(path, cookie, max_entries).await,)+ }
+                now: u64,
+                payer: &crate::StoragePayer,
+            ) -> FsResult<()> {
+                match self { $(Self::$kind(fs) => fs.create_directory(path, now, payer).await,)+ }
             }
 
-            async fn create_directory(&self, path: FsPath<'_>, now: u64) -> FsResult<()> {
-                match self { $(Self::$kind(fs) => fs.create_directory(path, now).await,)+ }
+            async fn remove_directory(
+                &self,
+                path: FsPath<'_>,
+                now: u64,
+                payer: &crate::StoragePayer,
+            ) -> FsResult<()> {
+                match self { $(Self::$kind(fs) => fs.remove_directory(path, now, payer).await,)+ }
             }
 
-            async fn remove_directory(&self, path: FsPath<'_>) -> FsResult<()> {
-                match self { $(Self::$kind(fs) => fs.remove_directory(path).await,)+ }
-            }
-
-            async fn unlink(&self, path: FsPath<'_>) -> FsResult<()> {
-                match self { $(Self::$kind(fs) => fs.unlink(path).await,)+ }
+            async fn unlink(
+                &self,
+                path: FsPath<'_>,
+                now: u64,
+                payer: &crate::StoragePayer,
+            ) -> FsResult<()> {
+                match self { $(Self::$kind(fs) => fs.unlink(path, now, payer).await,)+ }
             }
 
             async fn rename(
                 &self,
                 source: FsPath<'_>,
                 destination: FsPath<'_>,
+                mode: RenameMode,
                 now: u64,
+                payer: &crate::StoragePayer,
             ) -> FsResult<()> {
-                match self { $(Self::$kind(fs) => fs.rename(source, destination, now).await,)+ }
+                match self { $(Self::$kind(fs) => fs.rename(source, destination, mode, now, payer).await,)+ }
             }
 
-            async fn link(&self, existing: FsPath<'_>, link: FsPath<'_>, now: u64) -> FsResult<()> {
-                match self { $(Self::$kind(fs) => fs.link(existing, link, now).await,)+ }
+            async fn link(
+                &self,
+                existing: FsPath<'_>,
+                link: FsPath<'_>,
+                now: u64,
+                payer: &crate::StoragePayer,
+            ) -> FsResult<()> {
+                match self { $(Self::$kind(fs) => fs.link(existing, link, now, payer).await,)+ }
             }
 
-            async fn symlink(&self, target: &str, link: FsPath<'_>, now: u64) -> FsResult<()> {
-                match self { $(Self::$kind(fs) => fs.symlink(target, link, now).await,)+ }
+            async fn link_handle(
+                &self,
+                handle: &MountedOpenHandle,
+                link: FsPath<'_>,
+                now: u64,
+                payer: &crate::StoragePayer,
+            ) -> FsResult<()> {
+                match (self, handle) {
+                    $((Self::$kind(fs), MountedOpenHandle::$kind(handle)) => {
+                        fs.link_handle(handle, link, now, payer).await
+                    })+
+                    _ => Err(FsError::CrossDevice),
+                }
+            }
+
+            async fn symlink(
+                &self,
+                target: &str,
+                link: FsPath<'_>,
+                now: u64,
+                payer: &crate::StoragePayer,
+            ) -> FsResult<()> {
+                match self { $(Self::$kind(fs) => fs.symlink(target, link, now, payer).await,)+ }
             }
 
             async fn read_link(&self, path: FsPath<'_>) -> FsResult<String> {
@@ -212,38 +513,80 @@ macro_rules! mount_kinds {
                 match self { $(Self::$kind(fs) => fs.sync(path).await,)+ }
             }
 
+            async fn sync_handle(&self, handle: &MountedOpenHandle) -> FsResult<()> {
+                match (self, handle) {
+                    $((Self::$kind(fs), MountedOpenHandle::$kind(handle)) => {
+                        fs.sync_handle(handle).await
+                    })+
+                    _ => Err(FsError::CrossDevice),
+                }
+            }
+
             async fn sync_data(&self, path: FsPath<'_>) -> FsResult<()> {
                 match self { $(Self::$kind(fs) => fs.sync_data(path).await,)+ }
+            }
+
+            async fn sync_data_handle(&self, handle: &MountedOpenHandle) -> FsResult<()> {
+                match (self, handle) {
+                    $((Self::$kind(fs), MountedOpenHandle::$kind(handle)) => {
+                        fs.sync_data_handle(handle).await
+                    })+
+                    _ => Err(FsError::CrossDevice),
+                }
             }
         }
 
         /// A write staged by whichever kind a [`MountedFs`] holds.
-        pub enum MountedWrite<'a, S: Storage> {
-            $($kind(<$fs as FileSystem>::Write<'a>),)+
+        pub enum MountedWrite<S: Storage> {
+            $($kind(<$fs as FileSystem>::Write),)+
         }
 
-        impl<'a, S: Storage> PreparedWrite for MountedWrite<'a, S> {
+        /// A directory stream opened by whichever kind a [`MountedFs`] holds.
+        pub enum MountedDir<S: Storage> {
+            $($kind(<$fs as FileSystem>::Dir),)+
+        }
+
+        impl<S: Storage> DirStream for MountedDir<S> {
+            async fn read(&self, cookie: DirCookie, max_entries: usize) -> FsResult<Vec<DirEntry>> {
+                match self { $(Self::$kind(dir) => dir.read(cookie, max_entries).await,)+ }
+            }
+
+            async fn rewind(&mut self) -> FsResult<()> {
+                match self { $(Self::$kind(dir) => dir.rewind().await,)+ }
+            }
+        }
+
+        impl<S: Storage> PreparedWrite for MountedWrite<S> {
+            type Filled = MountedFilledWrite<S>;
+
             fn staged_len(&self) -> usize {
                 match self { $(Self::$kind(write) => write.staged_len(),)+ }
             }
 
-            #[expect(
-                unreachable_code,
-                reason = "the boot image refuses every write, so its staged write is `Infallible` and its arm is never reached"
-            )]
-            fn submit<F>(
-                self,
-                fill: F,
-            ) -> impl Future<Output = FsResult<WriteProgress<Self>>> + Send
+            #[expect(unreachable_code, reason = "read-only filesystems cannot stage writes")]
+            fn fill<F>(self, fill: F) -> Self::Filled
             where
                 F: FnMut(usize, &mut [u8]),
             {
-                // Each kind runs `fill` in this call, so the dispatch must
-                // too: the arms' futures are carried in one enum rather
-                // than awaited in an async body that would hold `fill`.
+                match self {
+                    $(Self::$kind(write) => MountedFilledWrite::$kind(write.fill(fill)),)+
+                }
+            }
+        }
+
+        /// A filled round of the mounted filesystem, with no source borrow.
+        pub enum MountedFilledWrite<S: Storage> {
+            $($kind(<<$fs as FileSystem>::Write as PreparedWrite>::Filled),)+
+        }
+
+        impl<S: Storage> FilledWrite for MountedFilledWrite<S> {
+            type Next = MountedWrite<S>;
+
+            #[expect(unreachable_code, reason = "read-only filesystems cannot stage writes")]
+            fn submit(self) -> impl Future<Output = FsResult<WriteProgress<Self::Next>>> + Send {
                 match self {
                     $(Self::$kind(write) => MountedSubmit::$kind {
-                        future: write.submit(fill),
+                        future: write.submit(),
                         marker: PhantomData,
                     },)+
                 }
@@ -260,12 +603,12 @@ macro_rules! mount_kinds {
             }
         }
 
-        impl<'a, S: Storage, $($kind),+> Future
-            for MountedSubmit<MountedWrite<'a, S>, $($kind),+>
+        impl<S: Storage, $($kind),+> Future
+            for MountedSubmit<MountedWrite<S>, $($kind),+>
         where
-            $($kind: Future<Output = FsResult<WriteProgress<<$fs as FileSystem>::Write<'a>>>>,)+
+            $($kind: Future<Output = FsResult<WriteProgress<<$fs as FileSystem>::Write>>>,)+
         {
-            type Output = FsResult<WriteProgress<MountedWrite<'a, S>>>;
+            type Output = FsResult<WriteProgress<MountedWrite<S>>>;
 
             #[expect(
                 unreachable_code,
@@ -291,33 +634,1001 @@ macro_rules! mount_kinds {
 
 /// Writes `data` at `position` through [`helios_hal::fs::write_with`],
 /// and resolves with the offset it landed at: the filesystem tests'
-/// write.
+/// write. It asserts that every byte landed.
 #[cfg(test)]
-pub(crate) async fn write_bytes<F: FileSystem>(
+pub(crate) async fn write_bytes<F: FileSystem<Payer = crate::StoragePayer>>(
     fs: &F,
     path: FsPath<'_>,
     position: WritePosition,
     data: &[u8],
     now: u64,
 ) -> FsResult<u64> {
-    helios_hal::fs::write_with(fs, path, position, data.len(), now, |at, destination| {
-        destination.copy_from_slice(&data[at..at + destination.len()]);
-    })
-    .await
+    let payer = crate::StoragePayer::for_test();
+    let landed = helios_hal::fs::write_with(
+        fs,
+        path,
+        position,
+        data.len(),
+        now,
+        &payer,
+        |at, destination| {
+            destination.copy_from_slice(&data[at..at + destination.len()]);
+        },
+    )
+    .await?;
+    assert_eq!(landed.len, data.len(), "the write landed in full");
+    Ok(landed.offset)
 }
 
-mount_kinds! {
-    /// A namespace's root: its own tree over the boot image. Only the
-    /// table's root is of this kind; [`MountTable::mount`] refuses it.
+/// Non-recursive lower filesystem backing an [`OverlayFs`].
+///
+/// Covers every mountable filesystem kind except [`MountedFs::Overlay`] so
+/// async futures over `OverlayFs<S>` resolve statically with zero `dyn`
+/// dispatch and zero recursive future types.
+enum LowerFs<S: Storage> {
     Root(RootFs),
-    /// The boot image on its own, read-only.
     Boot(BootFs),
-    /// A tree in kernel memory, shared by every namespace that sees it.
     Memory(MemoryFs),
-    /// The host share over 9p.
     Host(HostShare<S::HostShare>),
-    /// An EROFS image on a mount-source disk, read-only.
     Erofs(ErofsFs<S::Disk>),
+    Btrfs(BtrfsFs<S::Disk>),
+}
+
+impl<S: Storage> Clone for LowerFs<S> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Root(fs) => Self::Root(fs.clone()),
+            Self::Boot(fs) => Self::Boot(fs.clone()),
+            Self::Memory(fs) => Self::Memory(fs.clone()),
+            Self::Host(fs) => Self::Host(fs.clone()),
+            Self::Erofs(fs) => Self::Erofs(fs.clone()),
+            Self::Btrfs(fs) => Self::Btrfs(fs.clone()),
+        }
+    }
+}
+
+/// Lock-free pinned read-only lower directory backing an ephemeral container
+/// [`OverlayFs`].
+///
+/// Retains the backing mount's [`MountHold`] so the lower filesystem cannot be
+/// unmounted while any overlay references it, while taking no exclusive
+/// private claim so arbitrarily many containers may share the same lower tree
+/// concurrently with zero disk writes on creation or teardown.
+pub struct PinnedLower<S: Storage> {
+    fs: LowerFs<S>,
+    prefix: OwnedFsPath,
+    /// Held for its drop effect: keeps the backing lower mount busy against unmount.
+    hold: Option<MountHold>,
+}
+
+impl<S: Storage> Clone for PinnedLower<S> {
+    fn clone(&self) -> Self {
+        Self {
+            fs: self.fs.clone(),
+            prefix: self.prefix.clone(),
+            hold: self.hold.clone(),
+        }
+    }
+}
+
+impl<S: Storage> PinnedLower<S> {
+    /// Pins `held` as the read-only lower directory of an [`OverlayFs`].
+    pub fn from_held(held: HeldPath<S>) -> FsResult<Self> {
+        let resolved = held.resolved();
+        let fs = match resolved.fs() {
+            MountedFs::Root(fs) => LowerFs::Root(fs.clone()),
+            MountedFs::Boot(fs) => LowerFs::Boot(fs.clone()),
+            MountedFs::Memory(fs) => LowerFs::Memory(fs.clone()),
+            MountedFs::Host(fs) => LowerFs::Host(fs.clone()),
+            MountedFs::Erofs(fs) => LowerFs::Erofs(fs.clone()),
+            MountedFs::Btrfs(fs) => LowerFs::Btrfs(fs.clone()),
+            MountedFs::Overlay(_) => return Err(FsError::Unsupported),
+            #[cfg(feature = "linux")]
+            MountedFs::Dev(_) | MountedFs::Proc(_) | MountedFs::Sys(_) => {
+                return Err(FsError::Unsupported);
+            }
+        };
+        Ok(Self {
+            fs,
+            prefix: OwnedFsPath::from(resolved.path()),
+            hold: resolved.hold(),
+        })
+    }
+
+    fn resolve_inner(&self, path: FsPath<'_>) -> FsResult<OwnedFsPath> {
+        if path.is_root() {
+            return Ok(self.prefix.clone());
+        }
+        let joined = join_fs_path(self.prefix.as_path(), path.as_str());
+        let fs_path = FsPath::new(&joined).ok_or(FsError::Invalid)?;
+        Ok(OwnedFsPath::from(fs_path))
+    }
+}
+
+impl<S: Storage> OverlayLower for PinnedLower<S> {
+    async fn lower_stat<'a>(&'a self, path: FsPath<'a>) -> FsResult<Metadata> {
+        let inner = self.resolve_inner(path)?;
+        alloc::boxed::Box::pin(async move {
+            let p = inner.as_path();
+            match &self.fs {
+                LowerFs::Root(fs) => fs.stat(p).await,
+                LowerFs::Boot(fs) => fs.stat(p).await,
+                LowerFs::Memory(fs) => fs.stat(p).await,
+                LowerFs::Host(fs) => fs.stat(p).await,
+                LowerFs::Erofs(fs) => fs.stat(p).await,
+                LowerFs::Btrfs(fs) => fs.stat(p).await,
+            }
+        })
+        .await
+    }
+
+    async fn lower_open<'a>(
+        &'a self,
+        path: FsPath<'a>,
+        flags: OpenFlags,
+        now: u64,
+        payer: &'a crate::StoragePayer,
+    ) -> FsResult<Opened<OwnedFsPath>> {
+        let inner = self.resolve_inner(path)?;
+        let handle = OwnedFsPath::from(path);
+        // Pinned lower layers are strictly read-only: strip create/exclusive/
+        // truncate flags so opening a lower entry can never mutate or truncate
+        // the underlying mount.
+        let read_only = flags & OpenFlags::DIRECTORY;
+        alloc::boxed::Box::pin(async move {
+            let p = inner.as_path();
+            let metadata = match &self.fs {
+                LowerFs::Root(fs) => fs.open(p, read_only, now, payer).await?.metadata,
+                LowerFs::Boot(fs) => fs.open(p, read_only, now, payer).await?.metadata,
+                LowerFs::Memory(fs) => fs.open(p, read_only, now, payer).await?.metadata,
+                LowerFs::Host(fs) => fs.open(p, read_only, now, payer).await?.metadata,
+                LowerFs::Erofs(fs) => fs.open(p, read_only, now, payer).await?.metadata,
+                LowerFs::Btrfs(fs) => fs.open(p, read_only, now, payer).await?.metadata,
+            };
+            Ok(Opened { metadata, handle })
+        })
+        .await
+    }
+
+    async fn lower_read_at<'a>(
+        &'a self,
+        path: FsPath<'a>,
+        offset: u64,
+        max_bytes: usize,
+    ) -> FsResult<Bytes> {
+        let inner = self.resolve_inner(path)?;
+        alloc::boxed::Box::pin(async move {
+            let p = inner.as_path();
+            match &self.fs {
+                LowerFs::Root(fs) => fs.read_at(p, offset, max_bytes).await,
+                LowerFs::Boot(fs) => fs.read_at(p, offset, max_bytes).await,
+                LowerFs::Memory(fs) => fs.read_at(p, offset, max_bytes).await,
+                LowerFs::Host(fs) => fs.read_at(p, offset, max_bytes).await,
+                LowerFs::Erofs(fs) => fs.read_at(p, offset, max_bytes).await,
+                LowerFs::Btrfs(fs) => fs.read_at(p, offset, max_bytes).await,
+            }
+        })
+        .await
+    }
+
+    async fn lower_read_link<'a>(&'a self, path: FsPath<'a>) -> FsResult<String> {
+        let inner = self.resolve_inner(path)?;
+        alloc::boxed::Box::pin(async move {
+            let p = inner.as_path();
+            match &self.fs {
+                LowerFs::Root(fs) => fs.read_link(p).await,
+                LowerFs::Boot(fs) => fs.read_link(p).await,
+                LowerFs::Memory(fs) => fs.read_link(p).await,
+                LowerFs::Host(fs) => fs.read_link(p).await,
+                LowerFs::Erofs(fs) => fs.read_link(p).await,
+                LowerFs::Btrfs(fs) => fs.read_link(p).await,
+            }
+        })
+        .await
+    }
+
+    async fn lower_read_dir_batch<'a>(
+        &'a self,
+        path: FsPath<'a>,
+        cookie: DirCookie,
+        max_entries: usize,
+    ) -> FsResult<Vec<DirEntry>> {
+        let inner = self.resolve_inner(path)?;
+        alloc::boxed::Box::pin(async move {
+            let p = inner.as_path();
+            match &self.fs {
+                LowerFs::Root(fs) => fs.open_dir(p).await?.read(cookie, max_entries).await,
+                LowerFs::Boot(fs) => fs.open_dir(p).await?.read(cookie, max_entries).await,
+                LowerFs::Memory(fs) => fs.open_dir(p).await?.read(cookie, max_entries).await,
+                LowerFs::Host(fs) => fs.open_dir(p).await?.read(cookie, max_entries).await,
+                LowerFs::Erofs(fs) => fs.open_dir(p).await?.read(cookie, max_entries).await,
+                LowerFs::Btrfs(fs) => fs.open_dir(p).await?.read(cookie, max_entries).await,
+            }
+        })
+        .await
+    }
+
+    async fn lower_read_whole<'a>(&'a self, path: FsPath<'a>) -> FsResult<FileContents> {
+        let inner = self.resolve_inner(path)?;
+        alloc::boxed::Box::pin(async move {
+            let p = inner.as_path();
+            match &self.fs {
+                LowerFs::Root(fs) => fs.read_whole(p).await,
+                LowerFs::Boot(fs) => fs.file_contents(p).map(FileContents::Boot),
+                LowerFs::Memory(fs) => read_all(fs, p).await.map(FileContents::Written),
+                LowerFs::Host(fs) => read_all(fs, p).await.map(FileContents::Written),
+                LowerFs::Erofs(fs) => read_all(fs, p).await.map(FileContents::Written),
+                LowerFs::Btrfs(fs) => read_all(fs, p).await.map(FileContents::Written),
+            }
+        })
+        .await
+    }
+
+    fn lower_boot_file_contents(&self, path: FsPath<'_>) -> Option<BootfsBytes> {
+        let inner = self.resolve_inner(path).ok()?;
+        match &self.fs {
+            LowerFs::Boot(fs) => fs.file_contents(inner.as_path()).ok(),
+            _ => None,
+        }
+    }
+
+    async fn lower_unix_node_metadata<'a>(
+        &'a self,
+        path: FsPath<'a>,
+    ) -> Result<UnixNodeMetadata, UnixFsError> {
+        let inner = self.resolve_inner(path)?;
+        alloc::boxed::Box::pin(async move {
+            let p = inner.as_path();
+            match &self.fs {
+                LowerFs::Btrfs(fs) => fs.unix_metadata(p).await,
+                LowerFs::Memory(fs) => fs.unix_node_metadata(p),
+                LowerFs::Root(fs) => fs.unix_node_metadata(p).await,
+                LowerFs::Erofs(fs) => {
+                    let md = fs.stat(p).await?;
+                    let attributes = fs.unix_attributes(p).await?;
+                    Ok(UnixNodeMetadata {
+                        kind: md.kind,
+                        attributes,
+                        rdev: 0,
+                    })
+                }
+                LowerFs::Host(fs) => {
+                    let md = fs.stat(p).await?;
+                    let attributes = fs.unix_attributes(p).await?;
+                    Ok(UnixNodeMetadata {
+                        kind: md.kind,
+                        attributes,
+                        rdev: 0,
+                    })
+                }
+                LowerFs::Boot(fs) => {
+                    let md = fs.stat(p).await?;
+                    Ok(UnixNodeMetadata {
+                        kind: md.kind,
+                        attributes: root::BOOT_UNIX.inherited(md.kind),
+                        rdev: 0,
+                    })
+                }
+            }
+        })
+        .await
+    }
+
+    async fn lower_xattr<'a>(
+        &'a self,
+        path: FsPath<'a>,
+        name: &'a str,
+    ) -> Result<Option<Bytes>, UnixFsError> {
+        let inner = self.resolve_inner(path)?;
+        alloc::boxed::Box::pin(async move {
+            let p = inner.as_path();
+            match &self.fs {
+                LowerFs::Btrfs(fs) => fs.xattr(p, name).await,
+                LowerFs::Memory(fs) => Ok(fs.xattr(p, name)?),
+                LowerFs::Root(fs) => fs.xattr(p, name).await,
+                LowerFs::Boot(_) | LowerFs::Host(_) | LowerFs::Erofs(_) => {
+                    Err(FsError::Unsupported.into())
+                }
+            }
+        })
+        .await
+    }
+
+    async fn lower_list_xattrs<'a>(&'a self, path: FsPath<'a>) -> Result<Vec<String>, UnixFsError> {
+        let inner = self.resolve_inner(path)?;
+        alloc::boxed::Box::pin(async move {
+            let p = inner.as_path();
+            match &self.fs {
+                LowerFs::Btrfs(fs) => fs.list_xattrs(p).await,
+                LowerFs::Memory(fs) => Ok(fs.list_xattrs(p)?),
+                LowerFs::Root(fs) => fs.list_xattrs(p).await,
+                LowerFs::Boot(_) | LowerFs::Host(_) | LowerFs::Erofs(_) => {
+                    Err(FsError::Unsupported.into())
+                }
+            }
+        })
+        .await
+    }
+
+    async fn lower_sync<'a>(&'a self, path: FsPath<'a>) -> FsResult<()> {
+        // Pinned lower layers are read-only; syncing them is a no-op once the
+        // path resolves within the pinned subtree.
+        let _ = self.resolve_inner(path)?;
+        Ok(())
+    }
+
+    async fn lower_sync_data<'a>(&'a self, path: FsPath<'a>) -> FsResult<()> {
+        let _ = self.resolve_inner(path)?;
+        Ok(())
+    }
+}
+
+/// An ephemeral container overlay: a private `UserMemoryPool`-backed
+/// [`MemoryFs`] upper tree over a lock-free pinned read-only lower directory
+/// ([`PinnedLower`]).
+pub type OverlayFs<S> = RootFs<PinnedLower<S>>;
+
+macro_rules! define_mounted_fs {
+    ($($extra:tt)*) => {
+        mount_kinds! {
+            /// A namespace's root: its own tree over the boot image. Only the
+            /// table's root is of this kind; [`MountTable::mount`] refuses it.
+            Root(RootFs => OwnedFsPath),
+            /// An ephemeral container root overlay over a pinned read-only lower tree.
+            /// Lives exclusively inside a container's mount table; [`MountTable::mount`] refuses it.
+            Overlay(OverlayFs<S> => OwnedFsPath),
+            /// The boot image on its own, read-only.
+            Boot(BootFs => OwnedFsPath),
+            /// A tree in kernel memory, shared by every namespace that sees it.
+            Memory(MemoryFs => OwnedFsPath),
+            /// The host share over 9p.
+            Host(HostShare<S::HostShare> => OwnedFsPath),
+            /// An EROFS image on a mount-source disk, read-only.
+            Erofs(ErofsFs<S::Disk> => OwnedFsPath),
+            /// A btrfs image on a mount-source disk.
+            Btrfs(BtrfsFs<S::Disk> => BtrfsOpenHandle),
+            $($extra)*
+        }
+    };
+}
+
+#[cfg(not(feature = "linux"))]
+define_mounted_fs! {}
+
+#[cfg(feature = "linux")]
+define_mounted_fs! {
+    /// A container-private `/dev` pseudo-filesystem (`devtmpfs` + `/dev/pts`).
+    Dev(DevFs => OwnedFsPath),
+    /// A container-isolated `/proc` pseudo-filesystem (`procfs`).
+    Proc(ProcFs => OwnedFsPath),
+    /// A container-isolated `/sys` pseudo-filesystem (`sysfs`).
+    Sys(SysFs => OwnedFsPath),
+}
+
+impl<S: Storage> MountedFs<S> {
+    /// Short name identifying the backing filesystem kind for inspection.
+    pub const fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Root(_) => "root",
+            Self::Overlay(_) => "overlay",
+            Self::Boot(_) => "boot",
+            Self::Memory(_) => "memory",
+            Self::Host(_) => "host",
+            Self::Erofs(_) => "erofs",
+            Self::Btrfs(_) => "btrfs",
+            #[cfg(feature = "linux")]
+            Self::Dev(_) => "devtmpfs",
+            #[cfg(feature = "linux")]
+            Self::Proc(_) => "proc",
+            #[cfg(feature = "linux")]
+            Self::Sys(_) => "sysfs",
+        }
+    }
+
+    /// Number of 4 KiB pages currently occupied in an in-memory overlay upper
+    /// layer or memory filesystem; zero for read-only or disk/host mounts.
+    pub fn overlay_pages(&self) -> u64 {
+        match self {
+            Self::Root(fs) => fs.upper().telemetry().overlay_pages,
+            Self::Overlay(fs) => fs.upper().telemetry().overlay_pages,
+            Self::Memory(fs) => fs.telemetry().overlay_pages,
+            Self::Boot(_) | Self::Host(_) | Self::Erofs(_) | Self::Btrfs(_) => 0,
+            #[cfg(feature = "linux")]
+            Self::Dev(_) | Self::Proc(_) | Self::Sys(_) => 0,
+        }
+    }
+
+    pub async fn unix_metadata(&self, path: FsPath<'_>) -> Result<UnixNodeMetadata, UnixFsError> {
+        match self {
+            Self::Btrfs(fs) => fs.unix_metadata(path).await,
+            Self::Memory(fs) => fs.unix_node_metadata(path),
+            Self::Root(fs) => fs.unix_node_metadata(path).await,
+            Self::Overlay(fs) => alloc::boxed::Box::pin(fs.unix_node_metadata(path)).await,
+            Self::Erofs(fs) => {
+                let md = fs.stat(path).await?;
+                let attributes = fs.unix_attributes(path).await?;
+                Ok(UnixNodeMetadata {
+                    kind: md.kind,
+                    attributes,
+                    rdev: 0,
+                })
+            }
+            Self::Boot(fs) => {
+                let md = fs.stat(path).await?;
+                Ok(UnixNodeMetadata {
+                    kind: md.kind,
+                    attributes: UnixAttributes {
+                        permissions: if md.kind == NodeKind::Directory {
+                            0o755
+                        } else {
+                            0o644
+                        },
+                        uid: 0,
+                        gid: 0,
+                    },
+                    rdev: 0,
+                })
+            }
+            Self::Host(fs) => {
+                let md = fs.stat(path).await?;
+                Ok(UnixNodeMetadata {
+                    kind: md.kind,
+                    attributes: UnixAttributes {
+                        permissions: if md.kind == NodeKind::Directory {
+                            0o755
+                        } else {
+                            0o644
+                        },
+                        uid: 0,
+                        gid: 0,
+                    },
+                    rdev: 0,
+                })
+            }
+            #[cfg(feature = "linux")]
+            Self::Dev(fs) => fs.unix_node_metadata(path),
+            #[cfg(feature = "linux")]
+            Self::Proc(fs) => fs.unix_node_metadata(path, None),
+            #[cfg(feature = "linux")]
+            Self::Sys(fs) => fs.unix_node_metadata(path),
+        }
+    }
+
+    pub async fn unix_metadata_handle(
+        &self,
+        handle: &MountedOpenHandle,
+    ) -> Result<UnixNodeMetadata, UnixFsError> {
+        match (self, handle) {
+            (Self::Btrfs(fs), MountedOpenHandle::Btrfs(h)) => fs.unix_metadata_handle(h).await,
+            (Self::Memory(fs), MountedOpenHandle::Memory(p)) => fs.unix_node_metadata(p.as_path()),
+            (Self::Root(fs), MountedOpenHandle::Root(p)) => {
+                fs.unix_node_metadata(p.as_path()).await
+            }
+            (Self::Overlay(fs), MountedOpenHandle::Overlay(p)) => {
+                alloc::boxed::Box::pin(fs.unix_node_metadata(p.as_path())).await
+            }
+            (Self::Boot(fs), MountedOpenHandle::Boot(p)) => {
+                let md = fs.stat(p.as_path()).await?;
+                Ok(UnixNodeMetadata {
+                    kind: md.kind,
+                    attributes: UnixAttributes {
+                        permissions: if md.kind == NodeKind::Directory {
+                            0o755
+                        } else {
+                            0o644
+                        },
+                        uid: 0,
+                        gid: 0,
+                    },
+                    rdev: 0,
+                })
+            }
+            (Self::Host(fs), MountedOpenHandle::Host(p)) => {
+                let md = fs.stat(p.as_path()).await?;
+                Ok(UnixNodeMetadata {
+                    kind: md.kind,
+                    attributes: UnixAttributes {
+                        permissions: if md.kind == NodeKind::Directory {
+                            0o755
+                        } else {
+                            0o644
+                        },
+                        uid: 0,
+                        gid: 0,
+                    },
+                    rdev: 0,
+                })
+            }
+            (Self::Erofs(fs), MountedOpenHandle::Erofs(p)) => {
+                let md = fs.stat(p.as_path()).await?;
+                let attributes = fs.unix_attributes(p.as_path()).await?;
+                Ok(UnixNodeMetadata {
+                    kind: md.kind,
+                    attributes,
+                    rdev: 0,
+                })
+            }
+            #[cfg(feature = "linux")]
+            (Self::Dev(fs), MountedOpenHandle::Dev(p)) => fs.unix_node_metadata(p.as_path()),
+            #[cfg(feature = "linux")]
+            (Self::Proc(fs), MountedOpenHandle::Proc(p)) => {
+                fs.unix_node_metadata(p.as_path(), None)
+            }
+            #[cfg(feature = "linux")]
+            (Self::Sys(fs), MountedOpenHandle::Sys(p)) => fs.unix_node_metadata(p.as_path()),
+            _ => Err(FsError::CrossDevice.into()),
+        }
+    }
+
+    pub async fn open_unix(
+        &self,
+        path: FsPath<'_>,
+        flags: OpenFlags,
+        attributes: helios_btrfs::write::Attributes,
+        now: u64,
+        payer: &crate::StoragePayer,
+    ) -> Result<Opened<MountedOpenHandle>, UnixFsError> {
+        match self {
+            Self::Btrfs(fs) => fs
+                .open_unix(path, flags, attributes, now)
+                .await
+                .map(|o| Opened {
+                    metadata: o.metadata,
+                    handle: MountedOpenHandle::Btrfs(o.handle),
+                }),
+            Self::Memory(fs) => fs
+                .open_unix(path, flags, attributes, now, payer)
+                .map(|o| Opened {
+                    metadata: o.metadata,
+                    handle: MountedOpenHandle::Memory(o.handle),
+                }),
+            Self::Root(fs) => fs
+                .open_unix(path, flags, attributes, now, payer)
+                .await
+                .map(|o| Opened {
+                    metadata: o.metadata,
+                    handle: MountedOpenHandle::Root(o.handle),
+                }),
+            Self::Overlay(fs) => {
+                alloc::boxed::Box::pin(fs.open_unix(path, flags, attributes, now, payer))
+                    .await
+                    .map(|o| Opened {
+                        metadata: o.metadata,
+                        handle: MountedOpenHandle::Overlay(o.handle),
+                    })
+            }
+            Self::Boot(fs) => fs
+                .open(path, flags, now, payer)
+                .await
+                .map(|o| Opened {
+                    metadata: o.metadata,
+                    handle: MountedOpenHandle::Boot(o.handle),
+                })
+                .map_err(UnixFsError::Fs),
+            Self::Host(fs) => fs
+                .open(path, flags, now, payer)
+                .await
+                .map(|o| Opened {
+                    metadata: o.metadata,
+                    handle: MountedOpenHandle::Host(o.handle),
+                })
+                .map_err(UnixFsError::Fs),
+            Self::Erofs(fs) => fs
+                .open(path, flags, now, payer)
+                .await
+                .map(|o| Opened {
+                    metadata: o.metadata,
+                    handle: MountedOpenHandle::Erofs(o.handle),
+                })
+                .map_err(UnixFsError::Fs),
+            #[cfg(feature = "linux")]
+            Self::Dev(fs) => fs
+                .open(path, flags, now, payer)
+                .await
+                .map(|o| Opened {
+                    metadata: o.metadata,
+                    handle: MountedOpenHandle::Dev(o.handle),
+                })
+                .map_err(UnixFsError::Fs),
+            #[cfg(feature = "linux")]
+            Self::Proc(fs) => fs
+                .open(path, flags, now, payer)
+                .await
+                .map(|o| Opened {
+                    metadata: o.metadata,
+                    handle: MountedOpenHandle::Proc(o.handle),
+                })
+                .map_err(UnixFsError::Fs),
+            #[cfg(feature = "linux")]
+            Self::Sys(fs) => fs
+                .open(path, flags, now, payer)
+                .await
+                .map(|o| Opened {
+                    metadata: o.metadata,
+                    handle: MountedOpenHandle::Sys(o.handle),
+                })
+                .map_err(UnixFsError::Fs),
+        }
+    }
+
+    pub async fn create_directory_unix(
+        &self,
+        path: FsPath<'_>,
+        attributes: helios_btrfs::write::Attributes,
+        now: u64,
+        payer: &crate::StoragePayer,
+    ) -> Result<(), UnixFsError> {
+        match self {
+            Self::Btrfs(fs) => fs.create_directory_unix(path, attributes, now).await,
+            Self::Memory(fs) => fs.create_directory_unix(path, attributes, now),
+            Self::Root(fs) => fs.create_directory_unix(path, attributes, now).await,
+            Self::Overlay(fs) => {
+                alloc::boxed::Box::pin(fs.create_directory_unix(path, attributes, now)).await
+            }
+            Self::Boot(fs) => fs
+                .create_directory(path, now, payer)
+                .await
+                .map_err(UnixFsError::Fs),
+            Self::Host(fs) => fs
+                .create_directory(path, now, payer)
+                .await
+                .map_err(UnixFsError::Fs),
+            Self::Erofs(fs) => fs
+                .create_directory(path, now, payer)
+                .await
+                .map_err(UnixFsError::Fs),
+            #[cfg(feature = "linux")]
+            Self::Dev(_) | Self::Proc(_) | Self::Sys(_) => Err(FsError::ReadOnly.into()),
+        }
+    }
+
+    pub async fn symlink_unix(
+        &self,
+        target: &str,
+        path: FsPath<'_>,
+        attributes: helios_btrfs::write::Attributes,
+        now: u64,
+        payer: &crate::StoragePayer,
+    ) -> Result<(), UnixFsError> {
+        match self {
+            Self::Btrfs(fs) => fs.symlink_unix(target, path, attributes, now).await,
+            Self::Memory(fs) => fs.symlink_unix(target, path, attributes, now),
+            Self::Root(fs) => fs.symlink_unix(target, path, attributes, now).await,
+            Self::Overlay(fs) => {
+                alloc::boxed::Box::pin(fs.symlink_unix(target, path, attributes, now)).await
+            }
+            Self::Boot(fs) => fs
+                .symlink(target, path, now, payer)
+                .await
+                .map_err(UnixFsError::Fs),
+            Self::Host(fs) => fs
+                .symlink(target, path, now, payer)
+                .await
+                .map_err(UnixFsError::Fs),
+            Self::Erofs(fs) => fs
+                .symlink(target, path, now, payer)
+                .await
+                .map_err(UnixFsError::Fs),
+            #[cfg(feature = "linux")]
+            Self::Dev(_) | Self::Proc(_) | Self::Sys(_) => Err(FsError::ReadOnly.into()),
+        }
+    }
+
+    pub async fn create_special(
+        &self,
+        path: FsPath<'_>,
+        special: helios_btrfs::write::Special,
+        attributes: helios_btrfs::write::Attributes,
+        now: u64,
+    ) -> Result<(), UnixFsError> {
+        match self {
+            Self::Btrfs(fs) => fs.create_special(path, special, attributes, now).await,
+            Self::Memory(fs) => fs.create_special_unix(path, special, attributes, now),
+            Self::Root(fs) => fs.create_special_unix(path, special, attributes, now).await,
+            Self::Overlay(fs) => {
+                alloc::boxed::Box::pin(fs.create_special_unix(path, special, attributes, now)).await
+            }
+            Self::Boot(_) | Self::Erofs(_) => Err(FsError::ReadOnly.into()),
+            #[cfg(feature = "linux")]
+            Self::Dev(_) | Self::Proc(_) | Self::Sys(_) => Err(FsError::ReadOnly.into()),
+            Self::Host(_) => Err(FsError::Unsupported.into()),
+        }
+    }
+
+    pub async fn set_permissions(
+        &self,
+        path: FsPath<'_>,
+        permissions: u32,
+        now: u64,
+        payer: &crate::StoragePayer,
+    ) -> Result<(), UnixFsError> {
+        match self {
+            Self::Btrfs(fs) => fs.set_permissions(path, permissions, now).await,
+            Self::Memory(fs) => Ok(fs.set_permissions(path, permissions, now)?),
+            Self::Root(fs) => fs.set_permissions(path, permissions, now, payer).await,
+            Self::Overlay(fs) => {
+                alloc::boxed::Box::pin(fs.set_permissions(path, permissions, now, payer)).await
+            }
+            #[cfg(feature = "linux")]
+            Self::Dev(fs) => fs.set_permissions(path, permissions),
+            Self::Boot(_) | Self::Erofs(_) => Err(FsError::ReadOnly.into()),
+            #[cfg(feature = "linux")]
+            Self::Proc(_) | Self::Sys(_) => Err(FsError::ReadOnly.into()),
+            Self::Host(_) => Err(FsError::Unsupported.into()),
+        }
+    }
+
+    pub async fn set_permissions_handle(
+        &self,
+        handle: &MountedOpenHandle,
+        permissions: u32,
+        now: u64,
+        payer: &crate::StoragePayer,
+    ) -> Result<(), UnixFsError> {
+        match (self, handle) {
+            (Self::Btrfs(fs), MountedOpenHandle::Btrfs(h)) => {
+                fs.set_permissions_handle(h, permissions, now).await
+            }
+            (Self::Memory(fs), MountedOpenHandle::Memory(p)) => {
+                Ok(fs.set_permissions(p.as_path(), permissions, now)?)
+            }
+            (Self::Root(fs), MountedOpenHandle::Root(p)) => {
+                fs.set_permissions(p.as_path(), permissions, now, payer)
+                    .await
+            }
+            (Self::Overlay(fs), MountedOpenHandle::Overlay(p)) => {
+                alloc::boxed::Box::pin(fs.set_permissions(p.as_path(), permissions, now, payer))
+                    .await
+            }
+            #[cfg(feature = "linux")]
+            (Self::Dev(fs), MountedOpenHandle::Dev(p)) => {
+                fs.set_permissions(p.as_path(), permissions)
+            }
+            (Self::Boot(_), MountedOpenHandle::Boot(_))
+            | (Self::Erofs(_), MountedOpenHandle::Erofs(_)) => Err(FsError::ReadOnly.into()),
+            #[cfg(feature = "linux")]
+            (Self::Proc(_), MountedOpenHandle::Proc(_))
+            | (Self::Sys(_), MountedOpenHandle::Sys(_)) => Err(FsError::ReadOnly.into()),
+            (Self::Host(_), MountedOpenHandle::Host(_)) => Err(FsError::Unsupported.into()),
+            _ => Err(FsError::CrossDevice.into()),
+        }
+    }
+
+    pub async fn set_owner(
+        &self,
+        path: FsPath<'_>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        now: u64,
+        payer: &crate::StoragePayer,
+    ) -> Result<(), UnixFsError> {
+        match self {
+            Self::Btrfs(fs) => fs.set_owner(path, uid, gid, now).await,
+            Self::Memory(fs) => Ok(fs.set_owner(path, uid, gid, now)?),
+            Self::Root(fs) => fs.set_owner(path, uid, gid, now, payer).await,
+            Self::Overlay(fs) => {
+                alloc::boxed::Box::pin(fs.set_owner(path, uid, gid, now, payer)).await
+            }
+            #[cfg(feature = "linux")]
+            Self::Dev(fs) => fs.set_owner(path, uid, gid),
+            Self::Boot(_) | Self::Erofs(_) => Err(FsError::ReadOnly.into()),
+            #[cfg(feature = "linux")]
+            Self::Proc(_) | Self::Sys(_) => Err(FsError::ReadOnly.into()),
+            Self::Host(_) => Err(FsError::Unsupported.into()),
+        }
+    }
+
+    pub async fn set_owner_handle(
+        &self,
+        handle: &MountedOpenHandle,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        now: u64,
+        payer: &crate::StoragePayer,
+    ) -> Result<(), UnixFsError> {
+        match (self, handle) {
+            (Self::Btrfs(fs), MountedOpenHandle::Btrfs(h)) => {
+                fs.set_owner_handle(h, uid, gid, now).await
+            }
+            (Self::Memory(fs), MountedOpenHandle::Memory(p)) => {
+                Ok(fs.set_owner(p.as_path(), uid, gid, now)?)
+            }
+            (Self::Root(fs), MountedOpenHandle::Root(p)) => {
+                fs.set_owner(p.as_path(), uid, gid, now, payer).await
+            }
+            (Self::Overlay(fs), MountedOpenHandle::Overlay(p)) => {
+                alloc::boxed::Box::pin(fs.set_owner(p.as_path(), uid, gid, now, payer)).await
+            }
+            #[cfg(feature = "linux")]
+            (Self::Dev(fs), MountedOpenHandle::Dev(p)) => fs.set_owner(p.as_path(), uid, gid),
+            (Self::Boot(_), MountedOpenHandle::Boot(_))
+            | (Self::Erofs(_), MountedOpenHandle::Erofs(_)) => Err(FsError::ReadOnly.into()),
+            #[cfg(feature = "linux")]
+            (Self::Proc(_), MountedOpenHandle::Proc(_))
+            | (Self::Sys(_), MountedOpenHandle::Sys(_)) => Err(FsError::ReadOnly.into()),
+            (Self::Host(_), MountedOpenHandle::Host(_)) => Err(FsError::Unsupported.into()),
+            _ => Err(FsError::CrossDevice.into()),
+        }
+    }
+
+    pub async fn xattr(&self, path: FsPath<'_>, name: &str) -> Result<Option<Bytes>, UnixFsError> {
+        match self {
+            Self::Btrfs(fs) => fs.xattr(path, name).await,
+            Self::Memory(fs) => Ok(fs.xattr(path, name)?),
+            Self::Root(fs) => fs.xattr(path, name).await,
+            Self::Overlay(fs) => alloc::boxed::Box::pin(fs.xattr(path, name)).await,
+            Self::Boot(_) | Self::Host(_) | Self::Erofs(_) => Err(FsError::Unsupported.into()),
+            #[cfg(feature = "linux")]
+            Self::Dev(_) | Self::Proc(_) | Self::Sys(_) => Err(FsError::Unsupported.into()),
+        }
+    }
+
+    pub async fn xattr_handle(
+        &self,
+        handle: &MountedOpenHandle,
+        name: &str,
+    ) -> Result<Option<Bytes>, UnixFsError> {
+        match (self, handle) {
+            (Self::Btrfs(fs), MountedOpenHandle::Btrfs(h)) => fs.xattr_handle(h, name).await,
+            (Self::Memory(fs), MountedOpenHandle::Memory(p)) => Ok(fs.xattr(p.as_path(), name)?),
+            (Self::Root(fs), MountedOpenHandle::Root(p)) => fs.xattr(p.as_path(), name).await,
+            (Self::Overlay(fs), MountedOpenHandle::Overlay(p)) => {
+                alloc::boxed::Box::pin(fs.xattr(p.as_path(), name)).await
+            }
+            (Self::Boot(_), MountedOpenHandle::Boot(_))
+            | (Self::Host(_), MountedOpenHandle::Host(_))
+            | (Self::Erofs(_), MountedOpenHandle::Erofs(_)) => Err(FsError::Unsupported.into()),
+            #[cfg(feature = "linux")]
+            (Self::Dev(_), MountedOpenHandle::Dev(_))
+            | (Self::Proc(_), MountedOpenHandle::Proc(_))
+            | (Self::Sys(_), MountedOpenHandle::Sys(_)) => Err(FsError::Unsupported.into()),
+            _ => Err(FsError::CrossDevice.into()),
+        }
+    }
+
+    pub async fn list_xattrs(&self, path: FsPath<'_>) -> Result<Vec<String>, UnixFsError> {
+        match self {
+            Self::Btrfs(fs) => fs.list_xattrs(path).await,
+            Self::Memory(fs) => Ok(fs.list_xattrs(path)?),
+            Self::Root(fs) => fs.list_xattrs(path).await,
+            Self::Overlay(fs) => alloc::boxed::Box::pin(fs.list_xattrs(path)).await,
+            Self::Boot(_) | Self::Host(_) | Self::Erofs(_) => Err(FsError::Unsupported.into()),
+            #[cfg(feature = "linux")]
+            Self::Dev(_) | Self::Proc(_) | Self::Sys(_) => Err(FsError::Unsupported.into()),
+        }
+    }
+
+    pub async fn list_xattrs_handle(
+        &self,
+        handle: &MountedOpenHandle,
+    ) -> Result<Vec<String>, UnixFsError> {
+        match (self, handle) {
+            (Self::Btrfs(fs), MountedOpenHandle::Btrfs(h)) => fs.list_xattrs_handle(h).await,
+            (Self::Memory(fs), MountedOpenHandle::Memory(p)) => Ok(fs.list_xattrs(p.as_path())?),
+            (Self::Root(fs), MountedOpenHandle::Root(p)) => fs.list_xattrs(p.as_path()).await,
+            (Self::Overlay(fs), MountedOpenHandle::Overlay(p)) => {
+                alloc::boxed::Box::pin(fs.list_xattrs(p.as_path())).await
+            }
+            (Self::Boot(_), MountedOpenHandle::Boot(_))
+            | (Self::Host(_), MountedOpenHandle::Host(_))
+            | (Self::Erofs(_), MountedOpenHandle::Erofs(_)) => Err(FsError::Unsupported.into()),
+            #[cfg(feature = "linux")]
+            (Self::Dev(_), MountedOpenHandle::Dev(_))
+            | (Self::Proc(_), MountedOpenHandle::Proc(_))
+            | (Self::Sys(_), MountedOpenHandle::Sys(_)) => Err(FsError::Unsupported.into()),
+            _ => Err(FsError::CrossDevice.into()),
+        }
+    }
+
+    pub async fn set_xattr(
+        &self,
+        path: FsPath<'_>,
+        name: &str,
+        value: Bytes,
+        mode: XattrSetMode,
+        now: u64,
+        payer: &crate::StoragePayer,
+    ) -> Result<(), UnixFsError> {
+        match self {
+            Self::Btrfs(fs) => fs.set_xattr(path, name, value, mode, now).await,
+            Self::Memory(fs) => fs.set_xattr_unix(path, name, value, mode, now),
+            Self::Root(fs) => fs.set_xattr(path, name, value, mode, now, payer).await,
+            Self::Overlay(fs) => {
+                alloc::boxed::Box::pin(fs.set_xattr(path, name, value, mode, now, payer)).await
+            }
+            Self::Boot(_) | Self::Erofs(_) => Err(FsError::ReadOnly.into()),
+            #[cfg(feature = "linux")]
+            Self::Dev(_) | Self::Proc(_) | Self::Sys(_) => Err(FsError::ReadOnly.into()),
+            Self::Host(_) => Err(FsError::Unsupported.into()),
+        }
+    }
+
+    pub async fn set_xattr_handle(
+        &self,
+        handle: &MountedOpenHandle,
+        name: &str,
+        value: Bytes,
+        mode: XattrSetMode,
+        now: u64,
+        payer: &crate::StoragePayer,
+    ) -> Result<(), UnixFsError> {
+        match (self, handle) {
+            (Self::Btrfs(fs), MountedOpenHandle::Btrfs(h)) => {
+                fs.set_xattr_handle(h, name, value, mode, now).await
+            }
+            (Self::Memory(fs), MountedOpenHandle::Memory(p)) => {
+                fs.set_xattr_unix(p.as_path(), name, value, mode, now)
+            }
+            (Self::Root(fs), MountedOpenHandle::Root(p)) => {
+                fs.set_xattr(p.as_path(), name, value, mode, now, payer)
+                    .await
+            }
+            (Self::Overlay(fs), MountedOpenHandle::Overlay(p)) => {
+                alloc::boxed::Box::pin(fs.set_xattr(p.as_path(), name, value, mode, now, payer))
+                    .await
+            }
+            (Self::Boot(_), MountedOpenHandle::Boot(_))
+            | (Self::Erofs(_), MountedOpenHandle::Erofs(_)) => Err(FsError::ReadOnly.into()),
+            #[cfg(feature = "linux")]
+            (Self::Dev(_), MountedOpenHandle::Dev(_))
+            | (Self::Proc(_), MountedOpenHandle::Proc(_))
+            | (Self::Sys(_), MountedOpenHandle::Sys(_)) => Err(FsError::ReadOnly.into()),
+            (Self::Host(_), MountedOpenHandle::Host(_)) => Err(FsError::Unsupported.into()),
+            _ => Err(FsError::CrossDevice.into()),
+        }
+    }
+
+    pub async fn remove_xattr(
+        &self,
+        path: FsPath<'_>,
+        name: &str,
+        now: u64,
+        payer: &crate::StoragePayer,
+    ) -> Result<(), UnixFsError> {
+        match self {
+            Self::Btrfs(fs) => fs.remove_xattr(path, name, now).await,
+            Self::Memory(fs) => fs.remove_xattr_unix(path, name, now),
+            Self::Root(fs) => fs.remove_xattr(path, name, now, payer).await,
+            Self::Overlay(fs) => {
+                alloc::boxed::Box::pin(fs.remove_xattr(path, name, now, payer)).await
+            }
+            Self::Boot(_) | Self::Erofs(_) => Err(FsError::ReadOnly.into()),
+            #[cfg(feature = "linux")]
+            Self::Dev(_) | Self::Proc(_) | Self::Sys(_) => Err(FsError::ReadOnly.into()),
+            Self::Host(_) => Err(FsError::Unsupported.into()),
+        }
+    }
+
+    pub async fn remove_xattr_handle(
+        &self,
+        handle: &MountedOpenHandle,
+        name: &str,
+        now: u64,
+        payer: &crate::StoragePayer,
+    ) -> Result<(), UnixFsError> {
+        match (self, handle) {
+            (Self::Btrfs(fs), MountedOpenHandle::Btrfs(h)) => {
+                fs.remove_xattr_handle(h, name, now).await
+            }
+            (Self::Memory(fs), MountedOpenHandle::Memory(p)) => {
+                fs.remove_xattr_unix(p.as_path(), name, now)
+            }
+            (Self::Root(fs), MountedOpenHandle::Root(p)) => {
+                fs.remove_xattr(p.as_path(), name, now, payer).await
+            }
+            (Self::Overlay(fs), MountedOpenHandle::Overlay(p)) => {
+                alloc::boxed::Box::pin(fs.remove_xattr(p.as_path(), name, now, payer)).await
+            }
+            (Self::Boot(_), MountedOpenHandle::Boot(_))
+            | (Self::Erofs(_), MountedOpenHandle::Erofs(_)) => Err(FsError::ReadOnly.into()),
+            #[cfg(feature = "linux")]
+            (Self::Dev(_), MountedOpenHandle::Dev(_))
+            | (Self::Proc(_), MountedOpenHandle::Proc(_))
+            | (Self::Sys(_), MountedOpenHandle::Sys(_)) => Err(FsError::ReadOnly.into()),
+            (Self::Host(_), MountedOpenHandle::Host(_)) => Err(FsError::Unsupported.into()),
+            _ => Err(FsError::CrossDevice.into()),
+        }
+    }
 }
 
 /// Why a mount or unmount was refused.
@@ -343,13 +1654,60 @@ const SLOT_EMPTY: u8 = 0;
 const SLOT_LIVE: u8 = 1;
 const SLOT_RETIRING: u8 = 2;
 
+/// Shared lock slot tracking the single container holding a
+/// [`MountSharing::Private`] mount: `Some((container_id, claim_count))`.
+type PrivateMountOwner = Arc<spin::Mutex<Option<(u64, usize)>>>;
+
 struct Mount<S: Storage> {
     point: String,
-    rights: FileSystemRights,
+    grant: MountGrant,
     fs: MountedFs<S>,
     /// The table's own share of the mount's hold; any other share is a
     /// descriptor or stream that keeps the mount from being unmounted.
     hold: MountHold,
+    /// Exclusive container owner for [`MountSharing::Private`] mounts:
+    /// `Some((container_id, claim_count))` while claimed by one container.
+    /// `None` for [`MountSharing::Shared`] mounts.
+    private_owner: Option<PrivateMountOwner>,
+}
+
+/// Why claiming a [`MountSharing::Private`] mount for a container failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum PrivateMountClaimError {
+    #[error("mount is shared and cannot be claimed exclusively as private")]
+    NotPrivate,
+    #[error("private mount is already claimed by another container")]
+    AlreadyClaimed,
+}
+
+/// Exclusive ownership claim a container holds on a [`MountSharing::Private`]
+/// mount. Released automatically when the container drops.
+pub struct PrivateMountClaim {
+    owner_slot: PrivateMountOwner,
+    owner: u64,
+}
+
+impl core::fmt::Debug for PrivateMountClaim {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("PrivateMountClaim")
+            .field("owner", &self.owner)
+            .finish()
+    }
+}
+
+impl Drop for PrivateMountClaim {
+    fn drop(&mut self) {
+        let mut slot = self.owner_slot.lock();
+        if let Some((owner, count)) = slot.as_mut()
+            && *owner == self.owner
+        {
+            *count -= 1;
+            if *count == 0 {
+                *slot = None;
+            }
+        }
+    }
 }
 
 /// What an open descriptor or file stream keeps of the mount it resolved
@@ -549,15 +1907,39 @@ impl<S: Storage> Drop for Retiring<'_, S> {
     }
 }
 
+/// Cloneable allocator of kernel-unique [`DeviceId`] values, shared by the
+/// mount table and any mounted volume that creates subvolumes at runtime.
+#[derive(Clone)]
+pub struct DeviceIdAllocator(Arc<AtomicU64>);
+
+impl DeviceIdAllocator {
+    /// Creates an allocator starting at `first`.
+    pub fn starting_at(first: u64) -> Self {
+        Self(Arc::new(AtomicU64::new(first)))
+    }
+
+    /// Allocates the next distinct [`DeviceId`].
+    pub fn allocate(&self) -> DeviceId {
+        DeviceId::new(self.0.fetch_add(1, AtomicOrdering::Relaxed))
+    }
+}
+
 /// What every mount table of one kernel shares: the boot image under each
 /// namespace's root, and the device numbers mounted trees are given, which
 /// must stay distinct however many tables there are.
 struct Machine {
     boot: BootFs,
-    next_device: AtomicU64,
+    next_device: DeviceIdAllocator,
     /// Processors that may resolve a path: one pin block each, in every
     /// table.
     processors: usize,
+    /// Machine-wide user-pool byte budget shared by every [`MemoryFs`] on
+    /// this machine (including every namespace's root overlay layer).
+    memory_storage: MemoryStorageBudget,
+    /// Every writable btrfs mount whose service has not ended, in whichever
+    /// tree it was made: what the machine commits before it powers off.
+    /// Held only to add, prune and copy the list, never across an await.
+    writable: spin::Mutex<Vec<WritableMount>>,
 }
 
 struct TableInner<S: Storage> {
@@ -683,13 +2065,27 @@ fn valid_point(point: &str) -> bool {
 
 impl<S: Storage> MountTable<S> {
     /// A kernel's first table: `boot` under each namespace's own layer,
-    /// with nothing mounted, for a machine of `processors` processors.
-    pub fn new(boot: BootFs, processors: usize) -> Self {
+    /// with nothing mounted, for a machine of `processors` processors and
+    /// in-memory filesystem budget `memory_storage`.
+    pub fn with_storage(
+        boot: BootFs,
+        processors: usize,
+        memory_storage: MemoryStorageBudget,
+    ) -> Self {
         Self::on(Arc::new(Machine {
             boot,
-            next_device: AtomicU64::new(AuthorityDomain::FIRST_MOUNTED.raw()),
+            next_device: DeviceIdAllocator::starting_at(AuthorityDomain::FIRST_MOUNTED.raw()),
             processors,
+            memory_storage,
+            writable: spin::Mutex::new(Vec::new()),
         }))
+    }
+
+    /// A kernel's first table for unit tests that do not construct a full
+    /// runtime state, backed by the test memory-storage budget.
+    #[cfg(test)]
+    pub fn new(boot: BootFs, processors: usize) -> Self {
+        Self::with_storage(boot, processors, MemoryStorageBudget::for_test())
     }
 
     fn on(machine: Arc<Machine>) -> Self {
@@ -715,18 +2111,25 @@ impl<S: Storage> MountTable<S> {
         &self.inner.machine.boot
     }
 
+    /// The machine-wide budget shared by every [`MemoryFs`] on this kernel.
+    pub fn memory_storage(&self) -> MemoryStorageBudget {
+        self.inner.machine.memory_storage.clone()
+    }
+
     /// A device id no other filesystem on this kernel has, for a tree the
     /// table is about to mount.
     pub fn allocate_device(&self) -> DeviceId {
-        DeviceId::new(
-            self.inner
-                .machine
-                .next_device
-                .fetch_add(1, AtomicOrdering::Relaxed),
-        )
+        self.inner.machine.next_device.allocate()
     }
 
-    /// Mounts `fs` at `point`.
+    /// A cloneable handle to this machine's device id allocator, for
+    /// filesystems that create new subvolumes after mount.
+    pub fn device_allocator(&self) -> DeviceIdAllocator {
+        self.inner.machine.next_device.clone()
+    }
+
+    /// Mounts `fs` at `point`, granting what `grant` says for as long as
+    /// the mount exists.
     ///
     /// Checks only the table: the namespace that asks checks the point
     /// against the filesystem beneath it first (see [`Namespace::mount`]).
@@ -734,12 +2137,12 @@ impl<S: Storage> MountTable<S> {
         &self,
         point: &str,
         fs: MountedFs<S>,
-        rights: FileSystemRights,
+        grant: MountGrant,
     ) -> Result<(), MountError> {
         if !valid_point(point) {
             return Err(MountError::InvalidPoint(point.to_owned()));
         }
-        if matches!(fs, MountedFs::Root(_)) {
+        if matches!(fs, MountedFs::Root(_) | MountedFs::Overlay(_)) {
             return Err(MountError::RootKind);
         }
         let _writer = self.inner.writer.lock();
@@ -761,14 +2164,23 @@ impl<S: Storage> MountTable<S> {
             }
         }
         let slot = empty.ok_or(MountError::TableFull)?;
+        if let MountedFs::Btrfs(btrfs) = &fs
+            && let Some(writable) = btrfs.writable()
+        {
+            let mut mounts = self.inner.machine.writable.lock();
+            mounts.retain(|mount| !mount.has_ended());
+            mounts.push(writable);
+        }
         // SAFETY: the slot is empty and the writer lock is held: no
         // resolution reads an empty slot's mount and no writer races.
         unsafe {
             *slot.mount.get() = Some(Mount {
                 point: point.to_owned(),
-                rights,
+                grant,
                 fs,
                 hold: MountHold::new(),
+                private_owner: (grant.sharing == MountSharing::Private)
+                    .then(|| Arc::new(spin::Mutex::new(None))),
             });
         }
         slot.point_len.store(point.len(), AtomicOrdering::Relaxed);
@@ -826,7 +2238,11 @@ impl<S: Storage> MountTable<S> {
         if retiring.held() {
             return Err(busy());
         }
-        drop(retiring.retire());
+        // As Linux's unmount, the call returns once what the filesystem
+        // held is on its device.
+        if let Some(mount) = retiring.retire() {
+            mount.fs.unmount().await;
+        }
         Ok(())
     }
 
@@ -866,27 +2282,50 @@ impl<S: Storage> MountTable<S> {
 /// polls) keeps a [`HeldPath`] instead.
 pub struct Resolved<'a, S: Storage> {
     fs: &'a MountedFs<S>,
-    rights: FileSystemRights,
+    grant: MountGrant,
     absolute: Cow<'a, str>,
     /// Length of the mount point in `absolute`; `0` for the root mount.
     point_len: usize,
     /// The mount's hold; `None` for the namespace's root, which is never
     /// unmounted.
     hold: Option<&'a MountHold>,
+    /// Open filesystem handle when this resolution came from an open descriptor
+    /// or stream, allowing I/O on unlinked or unnamed files.
+    open: Option<&'a MountedOpenHandle>,
+    /// Exclusive container owner slot for [`MountSharing::Private`] mounts.
+    private_owner: Option<&'a PrivateMountOwner>,
     /// The pin on the mount's slot; `None` for the root, and for a view
     /// of a [`HeldPath`], which owns what it uses.
     _pin: Option<SlotPin<'a>>,
 }
 
 impl<'a, S: Storage> Resolved<'a, S> {
+    /// Attaches an open handle to this resolution so operations dispatch
+    /// through the handle rather than re-resolving the path.
+    pub fn with_open(mut self, open: Option<&'a MountedOpenHandle>) -> Self {
+        self.open = open;
+        self
+    }
+
+    /// The attached open handle, when this resolution serves an open
+    /// descriptor or stream.
+    pub fn open(&self) -> Option<&'a MountedOpenHandle> {
+        self.open
+    }
     /// The filesystem, for reading.
     pub fn fs(&self) -> &'a MountedFs<S> {
         self.fs
     }
 
+    /// What the mount this resolved through grants: its rights, and
+    /// whether it is private or shared.
+    pub fn grant(&self) -> MountGrant {
+        self.grant
+    }
+
     /// The filesystem, for changing: refused when the mount is read-only.
     pub fn writable(&self) -> FsResult<&'a MountedFs<S>> {
-        if self.rights.contains(FileSystemRights::WRITE) {
+        if self.grant.rights.contains(FileSystemRights::WRITE) {
             Ok(self.fs)
         } else {
             Err(FsError::ReadOnly)
@@ -927,6 +2366,33 @@ impl<'a, S: Storage> Resolved<'a, S> {
         self.hold.cloned()
     }
 
+    /// Claims exclusive ownership of a [`MountSharing::Private`] mount for the
+    /// container identified by `owner`.
+    pub fn claim_private(&self, owner: u64) -> Result<PrivateMountClaim, PrivateMountClaimError> {
+        if self.grant.sharing != MountSharing::Private {
+            return Err(PrivateMountClaimError::NotPrivate);
+        }
+        let Some(owner_slot) = self.private_owner else {
+            return Err(PrivateMountClaimError::NotPrivate);
+        };
+        let mut slot = owner_slot.lock();
+        match slot.as_mut() {
+            None => {
+                *slot = Some((owner, 1));
+            }
+            Some((existing, count)) if *existing == owner => {
+                *count += 1;
+            }
+            Some(_) => {
+                return Err(PrivateMountClaimError::AlreadyClaimed);
+            }
+        }
+        Ok(PrivateMountClaim {
+            owner_slot: owner_slot.clone(),
+            owner,
+        })
+    }
+
     /// Whether the path names the root of its mount.
     pub fn is_mount_root(&self) -> bool {
         self.path().is_root()
@@ -936,26 +2402,27 @@ impl<'a, S: Storage> Resolved<'a, S> {
     /// using the file after the caller's borrow ends. It holds the mount
     /// ([`MountHold`]) rather than pinning its slot.
     pub fn held(&self) -> HeldPath<S> {
+        self.held_open(self.open.cloned())
+    }
+
+    /// An owned copy of this resolution retaining `open` across polls so a
+    /// stream keeps an unlinked or unnamed file alive until it finishes.
+    pub fn held_open(&self, open: Option<MountedOpenHandle>) -> HeldPath<S> {
         HeldPath(Arc::new(HeldInner {
             fs: self.fs.clone(),
-            rights: self.rights,
+            grant: self.grant,
             absolute: String::from(&*self.absolute),
             point_len: self.point_len,
             hold: self.hold(),
+            open,
+            private_owner: self.private_owner.cloned(),
         }))
     }
 
     /// The whole of the regular file at this path, with the provenance of
     /// the layer that produced the bytes.
     pub async fn read_whole(&self) -> FsResult<FileContents> {
-        let path = self.path();
-        match self.fs {
-            MountedFs::Root(root) => root.read_whole(path).await,
-            MountedFs::Boot(boot) => boot.file_contents(path).map(FileContents::Boot),
-            MountedFs::Memory(fs) => read_all(fs, path).await.map(FileContents::Written),
-            MountedFs::Host(fs) => read_all(fs, path).await.map(FileContents::Written),
-            MountedFs::Erofs(fs) => read_all(fs, path).await.map(FileContents::Written),
-        }
+        self.fs.read_whole(self.path()).await
     }
 }
 
@@ -966,10 +2433,12 @@ pub struct HeldPath<S: Storage>(Arc<HeldInner<S>>);
 
 struct HeldInner<S: Storage> {
     fs: MountedFs<S>,
-    rights: FileSystemRights,
+    grant: MountGrant,
     absolute: String,
     point_len: usize,
     hold: Option<MountHold>,
+    open: Option<MountedOpenHandle>,
+    private_owner: Option<PrivateMountOwner>,
 }
 
 impl<S: Storage> Clone for HeldPath<S> {
@@ -979,15 +2448,61 @@ impl<S: Storage> Clone for HeldPath<S> {
 }
 
 impl<S: Storage> HeldPath<S> {
+    /// Wraps a standalone container [`OverlayFs`] mounted at `"/"`.
+    ///
+    /// The overlay's [`PinnedLower`] already holds the backing lower mount
+    /// against unmount.
+    pub fn from_overlay(overlay: OverlayFs<S>, grant: MountGrant) -> Self {
+        Self::standalone(MountedFs::Overlay(overlay), grant)
+    }
+
+    /// Wraps a standalone container [`MemoryFs`] (e.g., `/dev/shm`) mounted at
+    /// its own root `"/"`.
+    pub fn from_memory(memory: MemoryFs, grant: MountGrant) -> Self {
+        Self::standalone(MountedFs::Memory(memory), grant)
+    }
+
+    /// Wraps a standalone container [`DevFs`] mounted at its own root `"/"`.
+    #[cfg(feature = "linux")]
+    pub fn from_dev(dev: DevFs, grant: MountGrant) -> Self {
+        Self::standalone(MountedFs::Dev(dev), grant)
+    }
+
+    /// Wraps a standalone container [`ProcFs`] mounted at its own root `"/"`.
+    #[cfg(feature = "linux")]
+    pub fn from_proc(proc: ProcFs, grant: MountGrant) -> Self {
+        Self::standalone(MountedFs::Proc(proc), grant)
+    }
+
+    /// Wraps a standalone container [`SysFs`] mounted at its own root `"/"`.
+    #[cfg(feature = "linux")]
+    pub fn from_sys(sys: SysFs, grant: MountGrant) -> Self {
+        Self::standalone(MountedFs::Sys(sys), grant)
+    }
+
+    fn standalone(fs: MountedFs<S>, grant: MountGrant) -> Self {
+        Self(Arc::new(HeldInner {
+            fs,
+            grant,
+            absolute: String::from("/"),
+            point_len: 0,
+            hold: None,
+            open: None,
+            private_owner: None,
+        }))
+    }
+
     /// The resolution this keeps, to operate through.
     pub fn resolved(&self) -> Resolved<'_, S> {
         let held = &*self.0;
         Resolved {
             fs: &held.fs,
-            rights: held.rights,
+            grant: held.grant,
             absolute: Cow::Borrowed(&held.absolute),
             point_len: held.point_len,
             hold: held.hold.as_ref(),
+            open: held.open.as_ref(),
+            private_owner: held.private_owner.as_ref(),
             _pin: None,
         }
     }
@@ -1012,21 +2527,20 @@ pub enum FileContents {
 /// The whole of the regular file at `path` on `fs`.
 pub(crate) async fn read_all<F: FileSystem>(fs: &F, path: FsPath<'_>) -> FsResult<Bytes> {
     let metadata = fs.stat(path).await?;
-    match metadata.kind {
-        NodeKind::File => {}
-        NodeKind::Directory => return Err(FsError::IsDirectory),
-        NodeKind::Symlink => return Err(FsError::Invalid),
-    }
+    metadata.kind.require_regular()?;
     let size = usize::try_from(metadata.size).map_err(|_| FsError::Overflow)?;
+    if size == 0 {
+        return Ok(Bytes::new());
+    }
     let first = fs.read_at(path, 0, size).await?;
-    if first.len() == size {
+    if first.len() >= size {
         return Ok(first);
     }
     // A filesystem may answer in pieces (9p bounds one read by its
     // message size): gather the rest.
     let mut gathered = BytesMut::with_capacity(size);
     gathered.extend_from_slice(&first);
-    loop {
+    while gathered.len() < size {
         let chunk = fs
             .read_at(path, gathered.len() as u64, size - gathered.len())
             .await?;
@@ -1083,14 +2597,119 @@ impl<S: Storage> Clone for Namespace<S> {
     }
 }
 
+impl<S: Storage> MountedFs<S> {
+    /// The whole of the regular file at `path`, with the provenance of the
+    /// layer that produced the bytes.
+    pub async fn read_whole(&self, path: FsPath<'_>) -> FsResult<FileContents> {
+        match self {
+            Self::Root(root) => root.read_whole(path).await,
+            Self::Overlay(overlay) => overlay.read_whole(path).await,
+            Self::Boot(boot) => boot.file_contents(path).map(FileContents::Boot),
+            Self::Memory(fs) => read_all(fs, path).await.map(FileContents::Written),
+            Self::Host(fs) => read_all(fs, path).await.map(FileContents::Written),
+            Self::Erofs(fs) => read_all(fs, path).await.map(FileContents::Written),
+            Self::Btrfs(fs) => read_all(fs, path).await.map(FileContents::Written),
+            #[cfg(feature = "linux")]
+            Self::Dev(fs) => read_all(fs, path).await.map(FileContents::Written),
+            #[cfg(feature = "linux")]
+            Self::Proc(fs) => read_all(fs, path).await.map(FileContents::Written),
+            #[cfg(feature = "linux")]
+            Self::Sys(fs) => read_all(fs, path).await.map(FileContents::Written),
+        }
+    }
+
+    /// The stored Unix attributes for `path` on every filesystem that records
+    /// them (`MemoryFs`, `RootFs`, `OverlayFs`, `HostShare`, `ErofsFs`, `BtrfsFs`), or
+    /// default boot-image attributes for `BootFs` which stores no Unix
+    /// ownership or mode bits.
+    pub async fn unix_attributes(&self, path: FsPath<'_>) -> FsResult<UnixAttributes> {
+        match self {
+            Self::Memory(fs) => Ok(fs.unix_metadata(path)?.attributes),
+            Self::Root(root) => root.unix_attributes(path).await,
+            Self::Overlay(overlay) => overlay.unix_attributes(path).await,
+            Self::Host(share) => share.unix_attributes(path).await,
+            Self::Erofs(fs) => fs.unix_attributes(path).await,
+            Self::Btrfs(fs) => fs.unix_attributes(path).await,
+            Self::Boot(_) => {
+                let meta = self.stat(path).await?;
+                Ok(root::BOOT_UNIX.inherited(meta.kind))
+            }
+            #[cfg(feature = "linux")]
+            Self::Dev(fs) => Ok(fs
+                .unix_node_metadata(path)
+                .map_err(|_| FsError::NoEntry)?
+                .attributes),
+            #[cfg(feature = "linux")]
+            Self::Proc(fs) => Ok(fs
+                .unix_node_metadata(path, None)
+                .map_err(|_| FsError::NoEntry)?
+                .attributes),
+            #[cfg(feature = "linux")]
+            Self::Sys(fs) => Ok(fs
+                .unix_node_metadata(path)
+                .map_err(|_| FsError::NoEntry)?
+                .attributes),
+        }
+    }
+
+    /// Updates Unix permission bits on filesystems that store them in memory
+    /// (`MemoryFs` and `RootFs`/`OverlayFs`'s writable upper layer). No-op on backends
+    /// whose host or on-disk metadata sets creation permissions itself.
+    pub fn apply_created_permissions(&self, path: FsPath<'_>, permissions: u32, now: u64) {
+        let mode = permissions & 0o7777;
+        match self {
+            Self::Memory(fs) => {
+                let _ = fs.set_permissions(path, mode, now);
+            }
+            Self::Root(root) => {
+                let _ = root.upper().set_permissions(path, mode, now);
+            }
+            Self::Overlay(overlay) => {
+                let _ = overlay.upper().set_permissions(path, mode, now);
+            }
+            Self::Boot(_) | Self::Host(_) | Self::Erofs(_) | Self::Btrfs(_) => {}
+            #[cfg(feature = "linux")]
+            Self::Dev(_) | Self::Proc(_) | Self::Sys(_) => {}
+        }
+    }
+
+    /// Ends the filesystem as it leaves the mount table: a writable btrfs
+    /// mount commits and lets its device go first.
+    async fn unmount(&self) {
+        if let Self::Btrfs(btrfs) = self {
+            btrfs.unmount().await;
+        }
+    }
+}
+
 impl<S: Storage> Namespace<S> {
+    /// Makes every writable btrfs mount on the machine durable, in every
+    /// tree and including those still ending after an unmount: what the
+    /// kernel does before it powers off, as Linux syncs and unmounts.
+    pub async fn sync_writable_mounts(&self) {
+        let mounts: Vec<WritableMount> = {
+            let mut mounts = self.own.inner.machine.writable.lock();
+            mounts.retain(|mount| !mount.has_ended());
+            mounts.clone()
+        };
+        // Each mount commits through its own service and device; at most a
+        // table's worth of them wait at once.
+        futures::StreamExt::for_each_concurrent(
+            futures::stream::iter(&mounts),
+            MAX_MOUNTS,
+            WritableMount::settle,
+        )
+        .await;
+    }
+
     /// The root namespace, over `table`: the kernel's own tree, with a
     /// fresh root layer and no ancestors.
     pub fn new(table: MountTable<S>) -> Self {
+        let storage = table.memory_storage();
         Self::over(
             table,
             Arc::new(Vec::new()),
-            MemoryFs::new(ROOT_LAYER_DEVICE),
+            MemoryFs::with_budget(ROOT_LAYER_DEVICE, storage),
         )
     }
 
@@ -1110,10 +2729,11 @@ impl<S: Storage> Namespace<S> {
         let inherited = core::iter::once(self.own.clone())
             .chain(self.inherited.iter().cloned())
             .collect();
+        let storage = self.own.memory_storage();
         Self::over(
             self.own.descendant(),
             Arc::new(inherited),
-            MemoryFs::new(ROOT_LAYER_DEVICE),
+            MemoryFs::with_budget(ROOT_LAYER_DEVICE, storage),
         )
     }
 
@@ -1176,18 +2796,22 @@ impl<S: Storage> Namespace<S> {
                 pin,
             }) => Resolved {
                 fs: &mount.fs,
-                rights: mount.rights,
+                grant: mount.grant,
                 absolute,
                 point_len,
                 hold: Some(&mount.hold),
+                open: None,
+                private_owner: mount.private_owner.as_ref(),
                 _pin: Some(pin),
             },
             None => Resolved {
                 fs: &self.root,
-                rights: FileSystemRights::READ | FileSystemRights::WRITE,
+                grant: ROOT_GRANT,
                 absolute,
                 point_len: 0,
                 hold: None,
+                open: None,
+                private_owner: None,
                 _pin: None,
             },
         };
@@ -1241,16 +2865,34 @@ impl<S: Storage> Namespace<S> {
     /// Every entry of the directory at `absolute`, with the mount points
     /// directly inside it, which the filesystem beneath may not have.
     pub async fn list(&self, absolute: &str) -> FsResult<Vec<DirEntry>> {
+        self.list_dir(absolute, None).await
+    }
+
+    /// Every entry of an open directory handle resolved at `absolute`.
+    pub async fn list_open(
+        &self,
+        absolute: &str,
+        open: &MountedOpenHandle,
+    ) -> FsResult<Vec<DirEntry>> {
+        self.list_dir(absolute, Some(open)).await
+    }
+
+    async fn list_dir(
+        &self,
+        absolute: &str,
+        open: Option<&MountedOpenHandle>,
+    ) -> FsResult<Vec<DirEntry>> {
         /// Entries one listing request asks for.
         const BATCH: usize = 256;
         let resolved = self.resolve(absolute)?;
+        let dir = match open {
+            Some(handle) => resolved.fs().open_dir_handle(handle).await?,
+            None => resolved.fs().open_dir(resolved.path()).await?,
+        };
         let mut entries: Vec<DirEntry> = Vec::new();
         let mut cookie = DirCookie::START;
         loop {
-            let batch = resolved
-                .fs()
-                .read_dir(resolved.path(), cookie, BATCH)
-                .await?;
+            let batch = dir.read(cookie, BATCH).await?;
             let complete = batch.len() < BATCH;
             if let Some(last) = batch.last() {
                 cookie = last.next;
@@ -1264,11 +2906,29 @@ impl<S: Storage> Namespace<S> {
             .tables()
             .flat_map(|table| table.points_inside(absolute))
         {
-            if !entries.iter().any(|entry| entry.name == name) {
+            let mut child = String::with_capacity(absolute.len() + 1 + name.len());
+            if absolute != "/" {
+                child.push_str(absolute);
+            }
+            child.push('/');
+            child.push_str(&name);
+            let mount_inode = match self.resolve(&child) {
+                Ok(mounted) => mounted
+                    .fs()
+                    .stat(mounted.path())
+                    .await
+                    .map_or(0, |meta| meta.id.inode),
+                Err(_) => 0,
+            };
+            if let Some(existing) = entries.iter_mut().find(|entry| entry.name == name) {
+                if mount_inode != 0 {
+                    existing.inode = mount_inode;
+                }
+            } else {
                 entries.push(DirEntry {
                     name,
                     kind: NodeKind::Directory,
-                    inode: 0,
+                    inode: mount_inode,
                     next: DirCookie::START,
                 });
             }
@@ -1284,18 +2944,33 @@ impl<S: Storage> Namespace<S> {
     /// Removes the empty directory `absolute`. A mount point, or a
     /// directory with a mount point below it, is in use:
     /// [`FsError::Busy`].
-    pub async fn remove_directory(&self, absolute: &str) -> FsResult<()> {
+    pub async fn remove_directory(
+        &self,
+        absolute: &str,
+        now: u64,
+        payer: &crate::StoragePayer,
+    ) -> FsResult<()> {
         let resolved = self.resolve(absolute)?;
         if resolved.is_mount_root() || self.holds_mounts(absolute) {
             return Err(FsError::Busy);
         }
-        resolved.writable()?.remove_directory(resolved.path()).await
+        resolved
+            .writable()?
+            .remove_directory(resolved.path(), now, payer)
+            .await
     }
 
     /// Renames within one mount; across two, [`FsError::CrossDevice`]. A
     /// directory with a mount point below it stays where it is:
-    /// [`FsError::Busy`].
-    pub async fn rename(&self, source: &str, destination: &str, now: u64) -> FsResult<()> {
+    /// [`FsError::Busy`]. `mode` is as [`FileSystem::rename`] takes it.
+    pub async fn rename(
+        &self,
+        source: &str,
+        destination: &str,
+        mode: RenameMode,
+        now: u64,
+        payer: &crate::StoragePayer,
+    ) -> FsResult<()> {
         if self.holds_mounts(source) {
             return Err(FsError::Busy);
         }
@@ -1309,12 +2984,18 @@ impl<S: Storage> Namespace<S> {
         }
         source
             .writable()?
-            .rename(source.path(), destination.path(), now)
+            .rename(source.path(), destination.path(), mode, now, payer)
             .await
     }
 
     /// Links within one mount; across two, [`FsError::CrossDevice`].
-    pub async fn link(&self, existing: &str, link: &str, now: u64) -> FsResult<()> {
+    pub async fn link(
+        &self,
+        existing: &str,
+        link: &str,
+        now: u64,
+        payer: &crate::StoragePayer,
+    ) -> FsResult<()> {
         let existing = self.resolve(existing)?;
         let link = self.resolve(link)?;
         if !existing.same_mount(&link) {
@@ -1325,7 +3006,49 @@ impl<S: Storage> Namespace<S> {
         }
         existing
             .writable()?
-            .link(existing.path(), link.path(), now)
+            .link(existing.path(), link.path(), now, payer)
+            .await
+    }
+
+    /// Creates and opens an unnamed temporary file (`O_TMPFILE`) in the mount
+    /// containing `directory`.
+    pub async fn open_tmpfile(
+        &self,
+        directory: &str,
+        exclusive: bool,
+        now: u64,
+        payer: &crate::StoragePayer,
+    ) -> FsResult<(Opened<MountedOpenHandle>, Option<MountHold>)> {
+        let resolved = self.resolve(directory)?;
+        let opened = resolved
+            .writable()?
+            .open_tmpfile(resolved.path(), exclusive, now, payer)
+            .await?;
+        Ok((opened, resolved.hold()))
+    }
+
+    /// Gives an open handle (`O_TMPFILE` or open file) the name `link` on the
+    /// same mount as `source_mount_path`; across two mounts,
+    /// [`FsError::CrossDevice`].
+    pub async fn link_open(
+        &self,
+        source_mount_path: &str,
+        handle: &MountedOpenHandle,
+        link: &str,
+        now: u64,
+        payer: &crate::StoragePayer,
+    ) -> FsResult<()> {
+        let source = self.resolve(source_mount_path)?;
+        let link = self.resolve(link)?;
+        if !source.same_mount(&link) {
+            return Err(FsError::CrossDevice);
+        }
+        if link.is_mount_root() {
+            return Err(FsError::NotPermitted);
+        }
+        source
+            .writable()?
+            .link_handle(handle, link.path(), now, payer)
             .await
     }
 
@@ -1336,7 +3059,7 @@ impl<S: Storage> Namespace<S> {
         &self,
         cap: &MountCap,
         fs: MountedFs<S>,
-        rights: FileSystemRights,
+        grant: MountGrant,
     ) -> Result<(), MountError> {
         let point = cap.point();
         if !valid_point(point) {
@@ -1349,14 +3072,13 @@ impl<S: Storage> Namespace<S> {
         let parent = crate::parent_path(point);
         // The cap is the authority over where a mount goes, so the parent's
         // links are followed anywhere in the namespace.
-        match self
+        let parent_kind = self
             .stat(parent, Follow::Within("/"))
             .await
             .map_err(refuse)?
-            .kind
-        {
-            NodeKind::Directory => {}
-            NodeKind::File | NodeKind::Symlink => return Err(refuse(FsError::NotDirectory)),
+            .kind;
+        if parent_kind != NodeKind::Directory {
+            return Err(refuse(FsError::NotDirectory));
         }
         match self.stat(point, Follow::No).await {
             Ok(metadata) if metadata.kind != NodeKind::Directory => {
@@ -1365,7 +3087,7 @@ impl<S: Storage> Namespace<S> {
             Ok(_) | Err(FsError::NoEntry) => {}
             Err(error) => return Err(refuse(error)),
         }
-        self.own.mount(point, fs, rights)
+        self.own.mount(point, fs, grant)
     }
 
     /// Unmounts the filesystem this tree mounted at the point `cap` names,

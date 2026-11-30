@@ -1,14 +1,16 @@
 extern crate alloc;
 
-use alloc::borrow::ToOwned;
+use alloc::borrow::{Cow, ToOwned};
 use alloc::collections::{BinaryHeap, VecDeque};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use core::cmp::Reverse;
+use core::fmt;
 use core::hash::BuildHasher;
 use core::sync::atomic::{AtomicBool, Ordering};
+use core::task::{Context, Poll};
 
 use arrayvec::{ArrayString, ArrayVec};
 use hashbrown::{DefaultHashBuilder, HashTable};
@@ -16,7 +18,9 @@ use helios_hal::cpu::HardwarePerfCounterDelta;
 use spin::Mutex;
 use triomphe::Arc;
 
-use crate::{InstanceId, ObserveMachineCap};
+use super::{Notify, NotifyWaiter};
+use crate::memory::IrqSafeMutex;
+use crate::{InstanceId, InstanceRegistry};
 
 pub const DEFAULT_TRACE_HISTORY_CAPACITY: usize = 512;
 pub const DEFAULT_PROFILE_STACK_CAPACITY: usize = 1024;
@@ -109,6 +113,11 @@ impl PrefixSet {
         self.0.len()
     }
 
+    /// Iterates over the configured prefixes.
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|prefix| prefix.as_str())
+    }
+
     /// Whether `name` starts with one of the prefixes, or the set is
     /// empty and so restricts nothing.
     pub fn admits(&self, name: &str) -> bool {
@@ -117,6 +126,18 @@ impl PrefixSet {
                 .0
                 .iter()
                 .any(|prefix| name.starts_with(prefix.as_str()))
+    }
+
+    /// Whether any path starting with `subtree` could match this prefix set.
+    ///
+    /// Used to prune whole kernel subtrees and component publications before
+    /// copying data out of subsystems that no prefix in the query can select.
+    pub fn may_match_subtree(&self, subtree: &str) -> bool {
+        self.0.is_empty()
+            || self.0.iter().any(|prefix| {
+                let p = prefix.as_str();
+                p.starts_with(subtree) || subtree.starts_with(p)
+            })
     }
 }
 
@@ -135,6 +156,15 @@ pub struct TraceEvent {
     pub level: TraceLevel,
     pub target: String,
     pub fields: Vec<TraceField>,
+}
+
+/// One cursor-addressed page read from a [`TraceLog`].
+#[derive(Clone, Debug)]
+pub struct TraceCursorPage {
+    pub events: Vec<Arc<TraceEvent>>,
+    pub next_cursor: u64,
+    pub dropped: u64,
+    pub has_more: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -160,69 +190,6 @@ pub enum TraceLevel {
     Info,
     Debug,
     Trace,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StatsSample {
-    pub timestamp: u64,
-    pub uptime: u64,
-    /// Wall time in nanoseconds since the Unix epoch, as the real-time
-    /// clock the kernel read at boot places it. Zero on a machine that
-    /// carried no such clock, where wall time is uptime.
-    pub wall_clock: u64,
-    pub configured_processors: u32,
-    pub online_processors: u32,
-    /// The ISA level guest code is compiled for, without the extras its
-    /// name appends (`x86-64-v4` for `x86-64-v4+vbmi+bitalg`).
-    pub guest_isa_level: &'static str,
-    /// The features guest code uses beyond `guest_isa_level`.
-    pub guest_isa_extras: Vec<&'static str>,
-    /// The block device the kernel owns, absent on a machine that gave
-    /// it none.
-    pub block: Option<crate::BlockStats>,
-    /// The platform's I/O translation unit, absent on a machine whose
-    /// devices are not confined by one.
-    pub iommu: Option<crate::IommuStats>,
-    /// The memory balloon the host resizes this guest through, absent on
-    /// a machine that gave the kernel none.
-    pub balloon: Option<crate::memory::BalloonStats>,
-    /// What the kernel has swapped out and what bringing it back costs,
-    /// absent on a machine that runs without swap.
-    pub swap: Option<crate::memory::SwapStats>,
-    /// How the host share's 9p caches have served the kernel, absent on
-    /// a machine with no host share behind a 9p session.
-    pub host_share: Option<crate::HostFsCacheStats>,
-    /// How the interface's work is spread across processors, absent on a
-    /// machine that gave the kernel no network device.
-    pub network: Option<crate::NetworkStats>,
-    /// The hardware the kernel does not drive itself and has offered to
-    /// user-mode drivers. Empty on a machine that described none.
-    pub devices: Vec<crate::GrantedDeviceSnapshot>,
-    /// The input devices the kernel owns and drains. Empty on a machine
-    /// that gave it none.
-    pub inputs: Vec<crate::InputDeviceSnapshot>,
-    /// The playback streams the kernel owns and pumps. Empty on a
-    /// machine that gave it no sound device.
-    pub audio: Vec<crate::AudioStreamSnapshot>,
-}
-
-impl StatsSample {
-    /// Drop the device, input and audio entries `authority` could not
-    /// claim.
-    ///
-    /// A claim an instance may not make is answered as if the hardware
-    /// were absent, so the inventory it can read has to agree: a listed
-    /// device would answer the existence question the claim hides.
-    pub(crate) fn restrict_to(&mut self, authority: &crate::ProcessAuthority) {
-        let granted = authority.granted_devices();
-        self.devices.retain(|device| granted.contains(&device.name));
-        if authority.derive_input_claim_cap().is_err() {
-            self.inputs.clear();
-        }
-        if authority.derive_audio_claim_cap().is_err() {
-            self.audio.clear();
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -323,16 +290,65 @@ pub trait ObservationScope {
     fn admits(&self, origin: Option<InstanceId>) -> bool;
 }
 
-/// Holding the right to observe the machine admits every record, the
-/// kernel's own included.
-impl ObservationScope for ObserveMachineCap {
+/// Admits no record at all, for a caller that holds no read capability
+/// over the requested history.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NoObservation;
+
+impl ObservationScope for NoObservation {
+    fn admits(&self, _origin: Option<InstanceId>) -> bool {
+        false
+    }
+}
+
+/// Admits every record on the machine, kernel-origin records included.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MachineObservation;
+
+impl ObservationScope for MachineObservation {
     fn admits(&self, _origin: Option<InstanceId>) -> bool {
         true
     }
 }
 
-/// What a reader without the machine-wide right sees: the records its own
-/// instance wrote, and never the kernel's or another instance's.
+/// Admits records attributed to `root` or any descendant in `root`'s
+/// subtree (resolved through [`InstanceRegistry`]'s live and retired
+/// immutable ancestor chains), excluding kernel-origin (`None`) records.
+#[derive(Clone)]
+pub struct SubtreeObservation {
+    root: InstanceId,
+    registry: InstanceRegistry,
+}
+
+impl core::fmt::Debug for SubtreeObservation {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SubtreeObservation")
+            .field("root", &self.root)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SubtreeObservation {
+    pub const fn new(root: InstanceId, registry: InstanceRegistry) -> Self {
+        Self { root, registry }
+    }
+
+    pub const fn root(&self) -> InstanceId {
+        self.root
+    }
+}
+
+impl ObservationScope for SubtreeObservation {
+    fn admits(&self, origin: Option<InstanceId>) -> bool {
+        let Some(origin) = origin else {
+            return false;
+        };
+        origin == self.root || self.registry.is_in_subtree(self.root, origin)
+    }
+}
+
+/// What a reader with `Own` scope sees: the records its own instance
+/// wrote, and never the kernel's or another instance's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OwnInstance(InstanceId);
 
@@ -374,52 +390,85 @@ pub struct TraceHistory {
     events: VecDeque<(u64, Arc<TraceEvent>)>,
 }
 
+/// The outcome of scanning up to `TRACE_STREAM_POLL_BATCHES` batches past a
+/// stream cursor.
+enum NextAfterScan {
+    Found(Arc<TraceEvent>),
+    /// All events currently retained past the cursor were examined without a match.
+    Exhausted,
+    /// The per-poll batch budget was reached while further retained events may
+    /// remain past the cursor.
+    MorePending,
+}
+
 /// The kernel's recent trace events and how they are read.
 ///
-/// Concurrency contract: any processor records and any processor reads.
-/// Every operation takes the one history lock for a bounded, allocation-free
-/// copy and does everything else outside it.
+/// Concurrency contract: any processor records (including from interrupt
+/// context) and any processor reads.
+/// Every operation takes the one [`IrqSafeMutex`] history lock for a bounded,
+/// allocation-free copy and does everything else outside it.
 /// - Recording builds each event's [`Arc`] before locking, so the lock
-///   covers one `push_back`, and an evicted event is moved out under the
-///   lock and dropped after it, so no allocation or free happens under the
-///   lock.
+///   covers one `push_back`, an evicted event is moved out under the
+///   lock and dropped after it, and parked stream readers are woken after the
+///   lock is released via [`Notify::notify_all`] (lock-free, allocation-free,
+///   IRQ-safe).
 /// - [`Self::recent`] reserves its snapshot before locking, clones at most
 ///   the history's capacity of pointers under the lock, and filters,
 ///   limits and lowers after it.
-/// - [`Self::next_after`] keeps no buffer: each lock hold copies at most
-///   [`TRACE_STREAM_BATCH`] pointers after the caller's cursor into a stack
-///   array, and the filter runs after the lock is released, in at most
-///   `TRACE_STREAM_POLL_BATCHES` holds.
+/// - [`Self::next_after`] and [`Self::poll_next_after`] keep no buffer: each
+///   lock hold copies at most [`TRACE_STREAM_BATCH`] pointers after the
+///   caller's cursor into a stack array, and the filter runs after the lock is
+///   released, in at most `TRACE_STREAM_POLL_BATCHES` holds.
+/// - Stream readers arm a [`NotifyWaiter`] via [`Self::waiter`] before testing
+///   the history in [`Self::poll_next_after`], so an event recorded between a
+///   scan and parking cannot lose its wake.
 ///
 /// Nothing a reader does under the lock can re-enter it: the filter runs
 /// on pointers the reader already owns.
-#[derive(Debug)]
 pub struct TraceLog {
     /// The history's capacity, kept outside the lock so a reader can size
     /// its snapshot before taking it.
     capacity: usize,
-    history: Mutex<TraceHistory>,
+    history: IrqSafeMutex<TraceHistory>,
+    /// Broadcast signal fired whenever one or more events are appended to
+    /// `history`, waking every parked tracing stream reader.
+    recorded: Notify,
+}
+
+impl fmt::Debug for TraceLog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TraceLog")
+            .field("capacity", &self.capacity)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TraceLog {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity,
-            history: Mutex::new(TraceHistory::new(capacity)),
+            history: IrqSafeMutex::new(TraceHistory::new(capacity)),
+            recorded: Notify::new(),
         }
     }
 
     /// Records every non-empty line of `text` as one event stamped
     /// `timestamp` and attributed to `origin` (`None` for the kernel's own
-    /// console), each pushed as it is parsed.
+    /// console), each pushed as it is parsed, then wakes parked stream
+    /// readers.
     pub fn record_console_text(&self, timestamp: u64, origin: Option<InstanceId>, text: &str) {
+        let mut recorded = false;
         parse_console_text(timestamp, origin, text, |event| {
             let event = Arc::new(event);
-            let evicted = self.history.lock().push(event);
+            let evicted = self.history.with(|history| history.push(event));
+            recorded = true;
             // The oldest event's last reference may free it; that happens
             // here, with the lock released.
             drop(evicted);
         });
+        if recorded {
+            self.recorded.notify_all();
+        }
     }
 
     /// The newest `limit` events `scope` admits and `filter` matches,
@@ -431,13 +480,88 @@ impl TraceLog {
         limit: u32,
     ) -> Vec<Arc<TraceEvent>> {
         let mut events = Vec::with_capacity(self.capacity);
-        self.history.lock().copy_into(&mut events);
+        self.history.with(|history| history.copy_into(&mut events));
         events.retain(|event| scope.admits(event.origin) && matches_trace_filter(event, filter));
         let keep = limit as usize;
         if events.len() > keep {
             events.drain(..events.len() - keep);
         }
         events
+    }
+
+    /// Reads at most `limit` matching events after `after`, oldest first.
+    ///
+    /// When `after` is `None`, returns no events and reports the ring's
+    /// current tail sequence number in `next_cursor` with `dropped == 0`.
+    /// When `after` is `Some(cursor)`, reserves its snapshot before locking,
+    /// copies at most `capacity` pointers strictly past `cursor` under the
+    /// lock, and filters outside it; any entries strictly past `cursor` that
+    /// were already evicted from the ring are counted in `dropped`.
+    pub fn after(
+        &self,
+        scope: &impl ObservationScope,
+        filter: &TraceFilter,
+        after: Option<u64>,
+        limit: u32,
+    ) -> TraceCursorPage {
+        let Some(cursor) = after else {
+            let tail = self.history.with(|history| history.latest_seq());
+            return TraceCursorPage {
+                events: Vec::new(),
+                next_cursor: tail,
+                dropped: 0,
+                has_more: false,
+            };
+        };
+        let mut snapshot = Vec::with_capacity(self.capacity);
+        let (dropped, last_seq) = self
+            .history
+            .with(|history| history.copy_after_snapshot(cursor, &mut snapshot));
+        let mut next_cursor = cursor.saturating_add(dropped);
+        let keep = limit as usize;
+        let mut events = Vec::new();
+        if keep > 0 {
+            for (seq, event) in snapshot {
+                next_cursor = seq;
+                if scope.admits(event.origin) && matches_trace_filter(&event, filter) {
+                    events.push(event);
+                    if events.len() == keep {
+                        break;
+                    }
+                }
+            }
+        }
+        let has_more = next_cursor < last_seq;
+        TraceCursorPage {
+            events,
+            next_cursor,
+            dropped,
+            has_more,
+        }
+    }
+
+    fn scan_next_after(
+        &self,
+        scope: &impl ObservationScope,
+        cursor: &mut u64,
+        filter: &TraceFilter,
+    ) -> NextAfterScan {
+        for _ in 0..TRACE_STREAM_POLL_BATCHES {
+            let mut batch = ArrayVec::<(u64, Arc<TraceEvent>), TRACE_STREAM_BATCH>::new();
+            self.history
+                .with(|history| history.copy_after_into(*cursor, &mut batch));
+            let exhausted = batch.len() < TRACE_STREAM_BATCH;
+            for (seq, event) in batch {
+                *cursor = seq;
+                if scope.admits(event.origin) && matches_trace_filter(&event, filter) {
+                    return NextAfterScan::Found(event);
+                }
+            }
+            if exhausted {
+                return NextAfterScan::Exhausted;
+            }
+        }
+        NextAfterScan::MorePending
     }
 
     /// The first event after `*cursor` that `scope` admits and `filter`
@@ -451,21 +575,50 @@ impl TraceLog {
         cursor: &mut u64,
         filter: &TraceFilter,
     ) -> Option<Arc<TraceEvent>> {
-        for _ in 0..TRACE_STREAM_POLL_BATCHES {
-            let mut batch = ArrayVec::<(u64, Arc<TraceEvent>), TRACE_STREAM_BATCH>::new();
-            self.history.lock().copy_after_into(*cursor, &mut batch);
-            let exhausted = batch.len() < TRACE_STREAM_BATCH;
-            for (seq, event) in batch {
-                *cursor = seq;
-                if scope.admits(event.origin) && matches_trace_filter(&event, filter) {
-                    return Some(event);
+        match self.scan_next_after(scope, cursor, filter) {
+            NextAfterScan::Found(event) => Some(event),
+            NextAfterScan::Exhausted | NextAfterScan::MorePending => None,
+        }
+    }
+
+    /// Arms a reusable wait for newly recorded trace events.
+    pub fn waiter(&self) -> NotifyWaiter {
+        self.recorded.waiter()
+    }
+
+    /// Polls for the first event after `*cursor` that `scope` admits and
+    /// `filter` matches, advancing `*cursor` as [`Self::next_after`] does.
+    ///
+    /// `waiter` must have been created by [`Self::waiter`] before the stream
+    /// started scanning so that an event recorded between a scan and parking
+    /// moves the broadcast generation past the waiter's mark and immediately
+    /// triggers a re-scan rather than losing its wake.
+    pub fn poll_next_after(
+        &self,
+        cx: &mut Context<'_>,
+        waiter: &mut NotifyWaiter,
+        scope: &impl ObservationScope,
+        cursor: &mut u64,
+        filter: &TraceFilter,
+    ) -> Poll<Arc<TraceEvent>> {
+        loop {
+            match self.scan_next_after(scope, cursor, filter) {
+                NextAfterScan::Found(event) => return Poll::Ready(event),
+                NextAfterScan::MorePending => {
+                    // The per-poll batch budget ran out before reaching the
+                    // tail of the history; yield to the executor while staying
+                    // runnable so scanning continues on the next turn.
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
                 }
+                NextAfterScan::Exhausted => {}
             }
-            if exhausted {
-                return None;
+
+            match self.recorded.poll_notified(cx, waiter) {
+                Poll::Ready(()) => continue,
+                Poll::Pending => return Poll::Pending,
             }
         }
-        None
     }
 }
 
@@ -937,6 +1090,12 @@ impl TraceHistory {
         evicted
     }
 
+    /// The latest sequence number recorded into this history, or `0` when
+    /// no event has ever been pushed.
+    pub fn latest_seq(&self) -> u64 {
+        self.next_seq.saturating_sub(1)
+    }
+
     /// Appends a pointer to every held event to `out`, oldest first.
     /// `out` must have room for them, so nothing allocates.
     pub fn copy_into(&self, out: &mut Vec<Arc<TraceEvent>>) {
@@ -945,6 +1104,40 @@ impl TraceHistory {
             "the snapshot was not reserved before the lock"
         );
         out.extend(self.events.iter().map(|(_, event)| event.clone()));
+    }
+
+    /// Appends every retained `(seq, event)` strictly after `cursor` to `out`,
+    /// oldest first. `out` must have room for the history's capacity so
+    /// nothing allocates under the lock.
+    ///
+    /// Returns `(dropped, last_seq)` where `dropped` is the exact count of
+    /// entries strictly after `cursor` evicted before this read and `last_seq`
+    /// is [`Self::latest_seq`].
+    pub fn copy_after_snapshot(
+        &self,
+        cursor: u64,
+        out: &mut Vec<(u64, Arc<TraceEvent>)>,
+    ) -> (u64, u64) {
+        debug_assert!(
+            out.capacity() - out.len() >= self.events.len(),
+            "the snapshot was not reserved before the lock"
+        );
+        let last_seq = self.latest_seq();
+        let Some(&(first_seq, _)) = self.events.front() else {
+            return (0, last_seq);
+        };
+        let expected_next = cursor.saturating_add(1);
+        let dropped = first_seq.saturating_sub(expected_next);
+        let start = expected_next.saturating_sub(first_seq);
+        let start = usize::try_from(start).unwrap_or(usize::MAX);
+        if start < self.events.len() {
+            out.extend(
+                self.events
+                    .range(start..)
+                    .map(|(seq, event)| (*seq, event.clone())),
+            );
+        }
+        (dropped, last_seq)
     }
 
     /// Appends the events after sequence number `cursor`, oldest first, to
@@ -1425,37 +1618,102 @@ fn level_priority(level: TraceLevel) -> u8 {
     }
 }
 
-fn strip_ansi(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut output = String::with_capacity(text.len());
-    let mut index = 0;
+fn strip_ansi(text: &str) -> Cow<'_, str> {
+    let Some(first_esc) = text.find('\x1b') else {
+        return Cow::Borrowed(text);
+    };
 
-    while index < bytes.len() {
-        if bytes[index] == 0x1b {
-            index += 1;
-            if index < bytes.len() && bytes[index] == b'[' {
-                index += 1;
-                while index < bytes.len() {
-                    let byte = bytes[index];
-                    index += 1;
-                    if byte.is_ascii_alphabetic() {
+    let mut output = String::with_capacity(text.len());
+    output.push_str(&text[..first_esc]);
+    let mut rest = &text[first_esc..];
+
+    while let Some(esc_pos) = rest.find('\x1b') {
+        output.push_str(&rest[..esc_pos]);
+        // Advance past ESC (`0x1b`, a single UTF-8 byte).
+        rest = &rest[esc_pos + 1..];
+
+        let Some(next) = rest.chars().next() else {
+            // Trailing bare ESC at the end of the input.
+            break;
+        };
+
+        match next {
+            // CSI: `ESC [` followed by parameter/intermediate bytes (`0x20..=0x3F`)
+            // and terminated by a final byte (`0x40..=0x7E`, ECMA-48 §5.4).
+            '[' => {
+                rest = &rest[1..];
+                let mut end = 0;
+                for (offset, ch) in rest.char_indices() {
+                    match ch {
+                        ' '..='?' => end = offset + ch.len_utf8(),
+                        '@'..='~' => {
+                            end = offset + ch.len_utf8();
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                rest = &rest[end..];
+            }
+            // OSC: `ESC ]` terminated by BEL (`0x07`) or ST (`ESC \`).
+            ']' => {
+                rest = &rest[1..];
+                let mut end = rest.len();
+                for (offset, ch) in rest.char_indices() {
+                    if ch == '\x07' {
+                        end = offset + 1;
+                        break;
+                    }
+                    if ch == '\n' {
+                        end = offset;
+                        break;
+                    }
+                    if ch == '\x1b' {
+                        if rest[offset + 1..].starts_with('\\') {
+                            end = offset + 2;
+                        } else {
+                            // Unterminated OSC followed by another escape sequence:
+                            // leave the new ESC for the next outer iteration.
+                            end = offset;
+                        }
                         break;
                     }
                 }
-                continue;
+                rest = &rest[end..];
             }
+            // Two-byte escape sequence (`ESC` + final byte `0x30..=0x7E`, ECMA-48 §5.3.2).
+            '0'..='~' => {
+                rest = &rest[1..];
+            }
+            // nF escape sequence: intermediate bytes (`0x20..=0x2F`) followed
+            // by a final byte (`0x30..=0x7E`, ECMA-48 §5.3.2).
+            ' '..='/' => {
+                let mut end = 0;
+                for (offset, ch) in rest.char_indices() {
+                    match ch {
+                        ' '..='/' => end = offset + ch.len_utf8(),
+                        '0'..='~' => {
+                            end = offset + ch.len_utf8();
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                rest = &rest[end..];
+            }
+            // Bare ESC before a control or non-ASCII character: drop the ESC
+            // and keep the following character intact.
+            _ => {}
         }
-
-        output.push(bytes[index] as char);
-        index += 1;
     }
 
-    output
+    output.push_str(rest);
+    Cow::Owned(output)
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::borrow::ToOwned;
+    use alloc::borrow::{Cow, ToOwned};
     use alloc::string::{String, ToString};
     use alloc::vec;
     use alloc::vec::Vec;
@@ -1465,7 +1723,7 @@ mod tests {
         OwnInstance, PerfMetricFilter, PerfMetricHistory, PerfMetricSample, PerfSample, PrefixSet,
         PrefixSetError, ProfileFilter, ProfileHistory, ProfileScope, ProfileSink,
         ProfileStackParts, TRACE_STREAM_BATCH, TraceEvent, TraceField, TraceFilter, TraceLevel,
-        TraceLog, TraceValue, matches_trace_filter, parse_console_text,
+        TraceLog, TraceValue, matches_trace_filter, parse_console_text, strip_ansi,
     };
     use crate::InstanceId;
     use crate::test_support::test_observe_machine_cap as machine;
@@ -1548,9 +1806,9 @@ mod tests {
         let log = TraceLog::new(capacity);
         for number in 0..count {
             let target = if number % 2 == 0 { "even" } else { "odd" };
-            let mut history = log.history.lock();
-            let evicted = history.push(Arc::new(event(target, &number.to_string())));
-            drop(history);
+            let evicted = log
+                .history
+                .with(|history| history.push(Arc::new(event(target, &number.to_string()))));
             drop(evicted);
         }
         log
@@ -1659,13 +1917,14 @@ mod tests {
     #[test]
     fn push_hands_back_the_evicted_event() {
         let log = TraceLog::new(2);
-        let mut history = log.history.lock();
-        assert!(history.push(Arc::new(event("t", "a"))).is_none());
-        assert!(history.push(Arc::new(event("t", "b"))).is_none());
-        let evicted = history
-            .push(Arc::new(event("t", "c")))
-            .expect("a full history gives up its oldest event");
-        assert_eq!(message(&evicted), "a");
+        log.history.with(|history| {
+            assert!(history.push(Arc::new(event("t", "a"))).is_none());
+            assert!(history.push(Arc::new(event("t", "b"))).is_none());
+            let evicted = history
+                .push(Arc::new(event("t", "c")))
+                .expect("a full history gives up its oldest event");
+            assert_eq!(message(&evicted), "a");
+        });
     }
 
     /// Drains a log through the stream poll, returning the messages in
@@ -1717,8 +1976,7 @@ mod tests {
             let target = if number % 100 == 99 { "keep" } else { "skip" };
             let evicted = log
                 .history
-                .lock()
-                .push(Arc::new(event(target, &number.to_string())));
+                .with(|history| history.push(Arc::new(event(target, &number.to_string()))));
             drop(evicted);
         }
         let mut cursor = 0;
@@ -2599,5 +2857,287 @@ mod tests {
         assert!(set.admits("kernel;executor"));
         assert!(set.admits("user;dash"));
         assert!(!set.admits("other;dash"));
+    }
+
+    fn counting_waker() -> (
+        core::task::Waker,
+        alloc::sync::Arc<core::sync::atomic::AtomicUsize>,
+    ) {
+        use alloc::sync::Arc as StdArc;
+        use alloc::task::Wake;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use core::task::Waker;
+
+        struct CountingWake(StdArc<AtomicUsize>);
+
+        impl Wake for CountingWake {
+            fn wake(self: StdArc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn wake_by_ref(self: &StdArc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let wakes = StdArc::new(AtomicUsize::new(0));
+        let waker = Waker::from(StdArc::new(CountingWake(StdArc::clone(&wakes))));
+        (waker, wakes)
+    }
+
+    #[test]
+    fn poll_next_after_parks_and_wakes_registered_waker_when_matching_event_arrives() {
+        use core::sync::atomic::Ordering;
+        use core::task::{Context, Poll};
+
+        let log = TraceLog::new(16);
+        log.record_console_text(1, None, "INFO [alpha] first\n");
+
+        let filter = only("alpha");
+        let mut cursor = 0;
+        let mut waiter = log.waiter();
+        let (waker, wakes) = counting_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // Drain the initial event.
+        match log.poll_next_after(&mut cx, &mut waiter, &machine(), &mut cursor, &filter) {
+            Poll::Ready(ev) => {
+                assert_eq!(ev.target, "alpha");
+                assert_eq!(message(&ev), "first");
+            }
+            Poll::Pending => panic!("initial event must be ready immediately"),
+        }
+
+        // Next poll has no further events and must park without self-waking.
+        assert!(
+            log.poll_next_after(&mut cx, &mut waiter, &machine(), &mut cursor, &filter)
+                .is_pending()
+        );
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+        // A non-matching event wakes the stream, which advances its cursor and
+        // re-registers its waker cleanly before parking again.
+        log.record_console_text(2, None, "INFO [beta] ignored\n");
+        assert!(
+            wakes.load(Ordering::SeqCst) >= 1,
+            "recording an event must wake parked waiters"
+        );
+        assert!(
+            log.poll_next_after(&mut cx, &mut waiter, &machine(), &mut cursor, &filter)
+                .is_pending()
+        );
+        assert_eq!(cursor, 2);
+
+        let wakes_before = wakes.load(Ordering::SeqCst);
+
+        // A matching event recorded while parked must fire the registered waker
+        // and be delivered on the very next poll.
+        log.record_console_text(3, None, "INFO [alpha] second\n");
+        assert!(
+            wakes.load(Ordering::SeqCst) > wakes_before,
+            "recording a matching event must fire the registered waker"
+        );
+
+        match log.poll_next_after(&mut cx, &mut waiter, &machine(), &mut cursor, &filter) {
+            Poll::Ready(ev) => {
+                assert_eq!(ev.target, "alpha");
+                assert_eq!(message(&ev), "second");
+                assert_eq!(cursor, 3);
+            }
+            Poll::Pending => panic!("matching event must be delivered after wake"),
+        }
+    }
+
+    #[test]
+    fn poll_next_after_keeps_task_runnable_when_batch_budget_is_exhausted() {
+        use core::sync::atomic::Ordering;
+        use core::task::{Context, Poll};
+
+        let skipped = TRACE_STREAM_BATCH * super::TRACE_STREAM_POLL_BATCHES;
+        let log = TraceLog::new(skipped + 4);
+        for idx in 0..skipped {
+            let evicted = log
+                .history
+                .with(|history| history.push(Arc::new(event("skip", &idx.to_string()))));
+            drop(evicted);
+        }
+        log.record_console_text(99, None, "INFO [keep] past-budget\n");
+
+        let filter = only("keep");
+        let mut cursor = 0;
+        let mut waiter = log.waiter();
+        let (waker, wakes) = counting_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // First poll hits the batch budget and yields with a self-wake so the
+        // executor continues scanning rather than parking forever.
+        assert!(
+            log.poll_next_after(&mut cx, &mut waiter, &machine(), &mut cursor, &filter)
+                .is_pending()
+        );
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            1,
+            "exhausting the per-poll batch budget must wake the waker to continue scanning"
+        );
+
+        match log.poll_next_after(&mut cx, &mut waiter, &machine(), &mut cursor, &filter) {
+            Poll::Ready(ev) => {
+                assert_eq!(ev.target, "keep");
+                assert_eq!(message(&ev), "past-budget");
+            }
+            Poll::Pending => panic!("event past the first batch budget must be delivered next"),
+        }
+    }
+
+    #[test]
+    fn strip_ansi_preserves_ascii_and_strips_csi_and_osc_sequences() {
+        let plain = "INFO [helios_kernel] plain ascii line";
+        let stripped = strip_ansi(plain);
+        assert!(matches!(stripped, Cow::Borrowed(_)));
+        assert_eq!(stripped, plain);
+
+        assert_eq!(
+            strip_ansi("\x1b[1;32mINFO \x1b[0m [helios_kernel] \x1b[38;5;196mred\x1b[0m\x1b[?25h"),
+            "INFO  [helios_kernel] red"
+        );
+        assert_eq!(
+            strip_ansi(
+                "before\x1b]0;window title\x07middle\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\after"
+            ),
+            "beforemiddlelinkafter"
+        );
+    }
+
+    #[test]
+    fn strip_ansi_handles_trailing_esc_and_truncated_sequences_without_panicking() {
+        assert_eq!(strip_ansi("\x1b"), "");
+        assert_eq!(strip_ansi("trailing esc\x1b"), "trailing esc");
+        assert_eq!(strip_ansi("truncated csi\x1b["), "truncated csi");
+        assert_eq!(strip_ansi("truncated csi\x1b[31"), "truncated csi");
+        assert_eq!(strip_ansi("truncated csi\x1b[38;5;"), "truncated csi");
+        assert_eq!(strip_ansi("line1\x1b[31\nline2"), "line1\nline2");
+        assert_eq!(strip_ansi("prefix\x1b[31\x1b[0msuffix"), "prefixsuffix");
+        assert_eq!(strip_ansi("truncated osc\x1b]"), "truncated osc");
+        assert_eq!(strip_ansi("truncated osc\x1b]0;title"), "truncated osc");
+        assert_eq!(strip_ansi("truncated osc\x1b]0;title\x1b"), "truncated osc");
+        assert_eq!(strip_ansi("line1\x1b]0;cut\nline2"), "line1\nline2");
+        assert_eq!(strip_ansi("prefix\x1b]0;cut\x1b[32mok\x1b[0m"), "prefixok");
+    }
+
+    #[test]
+    fn strip_ansi_and_trace_log_preserve_cjk_utf8_with_escapes_and_trailing_esc() {
+        // Cover Chinese, Japanese, and Korean UTF-8 text alongside CSI/OSC
+        // escape sequences, truncated CSI before UTF-8, and a trailing ESC.
+        let raw = "\x1b[1;32mINFO \x1b[0m [helios_kernel] 中文路径/测试 \x1b[33m日本語メッセージ\x1b[0m \x1b]0;제목\x07한국어 로그\x1b[31中文\x1b";
+        let expected_message = "中文路径/测试 日本語メッセージ 한국어 로그中文";
+        assert_eq!(
+            strip_ansi(raw),
+            alloc::format!("INFO  [helios_kernel] {expected_message}")
+        );
+
+        let log = TraceLog::new(8);
+        log.record_console_text(123, None, raw);
+        let events = log.recent(&machine(), &everything(), 8);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].level, TraceLevel::Info);
+        assert_eq!(events[0].target, "helios_kernel");
+        assert_eq!(message(&events[0]), expected_message);
+    }
+
+    #[test]
+    fn after_anchors_pages_cleanly_and_reports_exact_evictions() {
+        let log = TraceLog::new(4);
+        // Empty ring anchors at 0.
+        let empty = log.after(&machine(), &everything(), None, 4);
+        assert!(empty.events.is_empty());
+        assert_eq!(empty.next_cursor, 0);
+        assert_eq!(empty.dropped, 0);
+        assert!(!empty.has_more);
+
+        // Push 2 boot events, then anchor at tail (seq 2).
+        log.record_console_text(1, None, "INFO [boot] b1\nINFO [boot] b2\n");
+        let anchor = log.after(&machine(), &everything(), None, 4);
+        assert!(anchor.events.is_empty());
+        assert_eq!(anchor.next_cursor, 2);
+        assert_eq!(anchor.dropped, 0);
+        assert!(!anchor.has_more);
+
+        // Push 3 command events (seq 3, 4, 5). Ring capacity 4 retains 2..=5, so
+        // everything after cursor 2 is still present (0 dropped). Drain in pages of 2.
+        log.record_console_text(2, None, "INFO [cmd] c1\nINFO [cmd] c2\nINFO [cmd] c3\n");
+        let page1 = log.after(&machine(), &everything(), Some(anchor.next_cursor), 2);
+        assert_eq!(messages(&page1.events), ["c1", "c2"]);
+        assert_eq!(page1.next_cursor, 4);
+        assert_eq!(page1.dropped, 0);
+        assert!(page1.has_more);
+
+        let page2 = log.after(&machine(), &everything(), Some(page1.next_cursor), 2);
+        assert_eq!(messages(&page2.events), ["c3"]);
+        assert_eq!(page2.next_cursor, 5);
+        assert_eq!(page2.dropped, 0);
+        assert!(!page2.has_more);
+
+        // Push 7 more events (seq 6..=12). Ring capacity 4 now holds 9..=12;
+        // entries 6, 7, 8 (3 events) were evicted past cursor 5.
+        log.record_console_text(
+            3,
+            None,
+            "INFO [cmd] c4\nINFO [cmd] c5\nINFO [cmd] c6\nINFO [cmd] c7\nINFO [cmd] c8\nINFO [cmd] c9\nINFO [cmd] c10\n",
+        );
+        let page3 = log.after(&machine(), &everything(), Some(page2.next_cursor), 2);
+        assert_eq!(messages(&page3.events), ["c7", "c8"]);
+        assert_eq!(page3.next_cursor, 10);
+        assert_eq!(page3.dropped, 3);
+        assert!(page3.has_more);
+
+        // Subsequent page does not double-count the already-reported eviction gap.
+        let page4 = log.after(&machine(), &everything(), Some(page3.next_cursor), 2);
+        assert_eq!(messages(&page4.events), ["c9", "c10"]);
+        assert_eq!(page4.next_cursor, 12);
+        assert_eq!(page4.dropped, 0);
+        assert!(!page4.has_more);
+    }
+
+    #[test]
+    fn after_distinguishes_filtered_events_from_evictions_and_handles_zero_limit() {
+        let log = TraceLog::new(4);
+        let anchor = log.after(&machine(), &only("keep"), None, 4);
+        assert_eq!(anchor.next_cursor, 0);
+
+        // Record 4 events (no eviction): 3 filtered out, 1 matching.
+        log.record_console_text(
+            1,
+            None,
+            "INFO [skip] s1\nINFO [skip] s2\nINFO [keep] k1\nINFO [skip] s3\n",
+        );
+        let page = log.after(&machine(), &only("keep"), Some(anchor.next_cursor), 4);
+        assert_eq!(messages(&page.events), ["k1"]);
+        assert_eq!(page.dropped, 0);
+        assert_eq!(page.next_cursor, 4);
+        assert!(!page.has_more);
+
+        // Evict 2 entries past cursor 4 (push 6 non-matching events: seq 5..=10,
+        // ring holds 7..=10, so 5 and 6 were evicted).
+        log.record_console_text(
+            2,
+            None,
+            "INFO [skip] s4\nINFO [skip] s5\nINFO [skip] s6\nINFO [skip] s7\nINFO [skip] s8\nINFO [skip] s9\n",
+        );
+        // Zero-limit probe still reports dropped=2 and advances past evicted entries
+        // without skipping retained entries 7..=10.
+        let probe = log.after(&machine(), &only("keep"), Some(page.next_cursor), 0);
+        assert!(probe.events.is_empty());
+        assert_eq!(probe.dropped, 2);
+        assert_eq!(probe.next_cursor, 6);
+        assert!(probe.has_more);
+
+        // Scanning retained entries 7..=10 finds no matches, reports 0 new drops,
+        // and reaches tail seq 10.
+        let tail = log.after(&machine(), &only("keep"), Some(probe.next_cursor), 4);
+        assert!(tail.events.is_empty());
+        assert_eq!(tail.dropped, 0);
+        assert_eq!(tail.next_cursor, 10);
+        assert!(!tail.has_more);
     }
 }

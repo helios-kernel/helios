@@ -93,10 +93,11 @@ pub fn install_generation_reactions<
     ProgramService,
     NetworkService,
     StorageImpl,
+    VsockImpl,
     Rtc,
 >(
     kernel: &Kernel<CpuImpl, WatchdogImpl, MeasuredBootImpl>,
-    runtime_state: RuntimeState<ProgramService, NetworkService, StorageImpl>,
+    runtime_state: RuntimeState<ProgramService, NetworkService, StorageImpl, VsockImpl>,
     rtc: Option<Rtc>,
 ) where
     CpuImpl: Cpu + Clone + Send + Sync + 'static,
@@ -105,6 +106,7 @@ pub fn install_generation_reactions<
     ProgramService: Clone + 'static,
     NetworkService: ComponentNetworkService,
     StorageImpl: crate::Storage,
+    VsockImpl: Clone + 'static,
     Rtc: RealTimeClock + 'static,
 {
     let generation = runtime_state.machine_generation_handle();
@@ -119,26 +121,35 @@ pub fn install_generation_reactions<
 }
 
 /// The production steps, over the runtime state the backend built.
-struct MachineSteps<CpuImpl, ProgramService, NetworkService, StorageImpl: crate::Storage, Rtc> {
+struct MachineSteps<
+    CpuImpl,
+    ProgramService,
+    NetworkService,
+    StorageImpl: crate::Storage,
+    VsockImpl,
+    Rtc,
+> {
     cpu: CpuImpl,
-    runtime_state: RuntimeState<ProgramService, NetworkService, StorageImpl>,
+    runtime_state: RuntimeState<ProgramService, NetworkService, StorageImpl, VsockImpl>,
     rtc: Option<Rtc>,
 }
 
-impl<CpuImpl, ProgramService, NetworkService, StorageImpl, Rtc> ReactionSteps
-    for MachineSteps<CpuImpl, ProgramService, NetworkService, StorageImpl, Rtc>
+impl<CpuImpl, ProgramService, NetworkService, StorageImpl, VsockImpl, Rtc> ReactionSteps
+    for MachineSteps<CpuImpl, ProgramService, NetworkService, StorageImpl, VsockImpl, Rtc>
 where
     CpuImpl: Cpu,
     ProgramService: Clone,
     NetworkService: ComponentNetworkService,
     StorageImpl: crate::Storage,
+    VsockImpl: Clone,
     Rtc: RealTimeClock,
 {
     async fn reread_wall_clock(&mut self) {
         let Some(rtc) = &self.rtc else {
             return;
         };
-        let wall = RuntimeState::<ProgramService, NetworkService, StorageImpl>::read_rtc(rtc);
+        let wall =
+            RuntimeState::<ProgramService, NetworkService, StorageImpl, VsockImpl>::read_rtc(rtc);
         self.runtime_state
             .reseed_wall_clock(self.cpu.now().ticks(), wall);
         tracing::info!(
@@ -153,6 +164,7 @@ where
             host_fs.after_machine_restore(restore).await;
             tracing::info!(?restore, "machine restored: host share reset");
         }
+        self.runtime_state.clear_snapshot_hold_on_restore();
     }
 
     async fn revalidate_lease(&mut self) {

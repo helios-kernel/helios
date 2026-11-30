@@ -17,9 +17,12 @@ use std::time::Duration;
 
 use futures_lite::future;
 use helios_hal::cpu::{Cpu, ProcessorId, current_processor};
-use helios_hal::memory::MemoryRegion;
+use helios_hal::numa::SingleNode;
 use helios_hal::{DeviceInventory, DmaModel, Platform, ProcessorStartupPolicy, ProcessorTopology};
-use helios_kernel::{Notify, OfflineError, OfflineRefusal, PinnedTasks, Sleep, Timer};
+use helios_kernel::{
+    Notify, OfflineError, OfflineRefusal, OnlineError, PinnedTasks, ProcessorLifecycle, Sleep,
+    Timer,
+};
 
 use crate::config::DEFAULT_HEAP_BYTES;
 use crate::console::HostedConsole;
@@ -32,23 +35,30 @@ const SECONDARY: ProcessorId = ProcessorId::new(1);
 /// How long any one step of the test may take before it is a hang.
 const STEP_DEADLINE: Duration = Duration::from_secs(10);
 
+/// `processor`'s platform on a machine of `processors`. On the bootstrap
+/// processor it first primes the allocator, as every backend does before
+/// `init`: the host machine reports no NUMA description, so one node holds
+/// every processor and all of the reserved heap.
 fn platform(
     machine: &Arc<HostedMachine>,
     processor: ProcessorId,
     processors: usize,
-) -> Platform<HostedConsole, HostedCpu, core::iter::Once<MemoryRegion>> {
+) -> Platform<HostedConsole, HostedCpu> {
     let cpu = HostedCpu::new(processor, machine.clone());
-    Platform::new(
-        HostedConsole::new(),
-        machine.bootstrap_memory_regions(processor),
-        cpu,
-    )
-    .with_topology(
-        ProcessorTopology::start_all_secondaries(BOOTSTRAP, processors)
-            .with_startup_policy(ProcessorStartupPolicy::BootstrapOnly),
-    )
-    .with_dma_model(DmaModel::Translated)
-    .with_devices(DeviceInventory::new())
+    if processor == BOOTSTRAP {
+        let pool = helios_kernel::prime_bootstrap_allocator(
+            machine.bootstrap_memory_regions(),
+            &SingleNode::new(processors),
+        );
+        machine.install_executor_group(helios_kernel::ExecutorGroup::new(pool));
+    }
+    Platform::new(HostedConsole::new(), cpu)
+        .with_topology(
+            ProcessorTopology::start_all_secondaries(BOOTSTRAP, processors)
+                .with_startup_policy(ProcessorStartupPolicy::BootstrapOnly),
+        )
+        .with_dma_model(DmaModel::Translated)
+        .with_devices(DeviceInventory::new())
 }
 
 /// Waits, a millisecond at a time, until `condition` holds; panics
@@ -70,7 +80,7 @@ fn a_secondary_goes_offline_hands_its_timers_and_work_over_and_comes_back() {
     machine.register_thread(BOOTSTRAP, thread::current());
 
     let (registered_tx, registered_rx) = mpsc::channel();
-    let (sleep_tx, sleep_rx) = mpsc::channel::<Sleep<HostedCpu>>();
+    let (sleep_tx, sleep_rx) = mpsc::channel::<Pin<Box<Sleep<HostedCpu>>>>();
     let release = Arc::new(Notify::new());
     {
         let machine = machine.clone();
@@ -85,15 +95,17 @@ fn a_secondary_goes_offline_hands_its_timers_and_work_over_and_comes_back() {
                 while !machine.is_started(SECONDARY) {
                     thread::park();
                 }
-                let kernel = helios_kernel::init(platform(&machine, SECONDARY, 2));
+                let kernel =
+                    helios_kernel::init(platform(&machine, SECONDARY, 2), machine.executor_group());
                 HostedCpu::new(SECONDARY, machine.clone()).install_timer(kernel.timer());
 
                 // A sleep first polled here is registered on this
                 // processor's timer base; it is due long after the
-                // processor has gone offline.
-                let mut sleep = kernel.timer().sleep_for(Duration::from_millis(300));
+                // processor has gone offline. Boxed, because a polled
+                // sleep is linked where it lies and cannot move.
+                let mut sleep = Box::pin(kernel.timer().sleep_for(Duration::from_millis(300)));
                 let mut context = Context::from_waker(Waker::noop());
-                assert!(Pin::new(&mut sleep).poll(&mut context).is_pending());
+                assert!(sleep.as_mut().poll(&mut context).is_pending());
                 sleep_tx
                     .send(sleep)
                     .expect("the test thread takes the sleep");
@@ -108,11 +120,13 @@ fn a_secondary_goes_offline_hands_its_timers_and_work_over_and_comes_back() {
         .recv()
         .expect("the secondary registers its thread");
 
-    let kernel = helios_kernel::init(platform(&machine, BOOTSTRAP, 2));
+    let platform = platform(&machine, BOOTSTRAP, 2);
+    let kernel = helios_kernel::init(platform, machine.executor_group());
     let cpu = HostedCpu::new(BOOTSTRAP, machine.clone());
     cpu.install_timer(kernel.timer());
     cpu.start_processor(SECONDARY);
     let control = kernel.processor_control();
+    let executor_group = kernel.executor_group();
     let timer = kernel.timer();
     let spawner = kernel.spawner();
 
@@ -169,7 +183,21 @@ fn a_secondary_goes_offline_hands_its_timers_and_work_over_and_comes_back() {
         }
         assert!(!control.online_set().contains(SECONDARY));
         assert_eq!(control.online_set().count(), 1);
-        assert_eq!(helios_kernel::online_processor_count(), 1);
+        assert_eq!(executor_group.online_processor_count(), 1);
+        // The sets as `helios:system/processors` reads them: the
+        // possible set is unchanged, and only the secondary left.
+        assert_eq!(control.possible_processors(), 2);
+        assert_eq!(control.bootstrap_processor(), BOOTSTRAP);
+        assert!(control.is_online(BOOTSTRAP));
+        assert!(!control.is_online(SECONDARY));
+        // A second offline of a processor already offline is the
+        // lifecycle's typed answer, not a hang or a panic.
+        assert_eq!(
+            control.offline(SECONDARY).await,
+            Err(OfflineError::NotOnline {
+                processor: SECONDARY
+            })
+        );
 
         // Global work spawned while it is away runs on the processor
         // that is left.
@@ -202,6 +230,13 @@ fn a_secondary_goes_offline_hands_its_timers_and_work_over_and_comes_back() {
             .expect("the secondary comes back");
         assert!(control.online_set().contains(SECONDARY));
         assert_eq!(control.online_set().count(), 2);
+        assert!(control.is_online(SECONDARY));
+        assert_eq!(
+            control.online(SECONDARY).await,
+            Err(OnlineError::NotOffline {
+                processor: SECONDARY
+            })
+        );
         let mut ran_on_secondary = false;
         for _ in 0..10_000 {
             let ran_on = spawner
@@ -237,7 +272,8 @@ fn a_lone_processor_fires_consecutive_sleeps() {
             .name("helios-timer-p0".to_owned())
             .spawn(move || {
                 machine.register_thread(BOOTSTRAP, thread::current());
-                let kernel = helios_kernel::init(platform(&machine, BOOTSTRAP, 1));
+                let platform = platform(&machine, BOOTSTRAP, 1);
+                let kernel = helios_kernel::init(platform, machine.executor_group());
                 HostedCpu::new(BOOTSTRAP, machine.clone()).install_timer(kernel.timer());
                 let timer = kernel.timer();
                 kernel.run_local_future(async move {

@@ -46,17 +46,24 @@ use super::super::StoreData;
 /// instance. `available` and `claim` check the instance's input device
 /// class, and an instance without it is told what a machine with no
 /// input device tells every program: no devices, and `unavailable`.
-pub(in crate::wasmtime_adapter::component_host) fn add_input_to_linker<CpuImpl, Net, StorageImpl>(
-    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl>>,
+pub(in crate::wasmtime_adapter::component_host) fn add_input_to_linker<
+    CpuImpl,
+    Net,
+    StorageImpl,
+    VsockImpl,
+>(
+    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> wasmtime::Result<()>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    input_wit::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>(linker, |state| {
-        state
-    })
+    input_wit::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>(
+        linker,
+        |state| state,
+    )
 }
 
 /// A program's hold on one input device, as its store records it.
@@ -132,11 +139,12 @@ const fn to_wit_abs_axis(axis: &AbsAxis) -> input_wit::AbsAxis {
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     /// The indicator queue of one held device, checked against the
     /// generation the handle names.
@@ -149,11 +157,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> input_wit::Host for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> input_wit::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn available(&mut self) -> wasmtime::Result<Vec<input_wit::Capabilities>> {
         // Without the input class the list is the one a machine with no
@@ -200,11 +210,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> input_wit::HostDevice for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> input_wit::HostDevice
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn capabilities(
         &mut self,
@@ -273,13 +285,14 @@ impl<T: 'static> StreamProducer<T> for InputEventStreamProducer {
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, U> input_wit::HostDeviceWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> input_wit::HostDeviceWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     U: 'static,
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn events(
         mut accessor: Access<'_, U, Self>,

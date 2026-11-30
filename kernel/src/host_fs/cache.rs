@@ -454,6 +454,87 @@ impl HostFsCache {
         }
         orphaned
     }
+
+    /// Drops everything the cache knows about `path`, every cached
+    /// descendant below it, and its parent directory.
+    ///
+    /// Renaming a directory moves every path below it at once: leaving a
+    /// descendant's attributes, listing or parked read fid behind would
+    /// keep serving the old path — and a parked fid follows the moved
+    /// object on the server. Invalidating the destination subtree drops
+    /// any negative entries cached below it before the rename arrived.
+    #[must_use]
+    pub(super) fn invalidate_subtree(&self, path: &str) -> ArrayVec<u32, READ_FID_POOL_ENTRIES> {
+        let Some(key) = cache_key(path) else {
+            return self.clear();
+        };
+        let parent = parent_key(key.as_ref());
+        let mut dropped = 0_usize;
+        {
+            let mut attributes = self.attributes.lock();
+            let matching: Vec<String> = attributes
+                .iter()
+                .filter(|&(entry_key, _)| is_in_subtree(entry_key, key.as_ref()))
+                .map(|(entry_key, _)| entry_key.clone())
+                .collect();
+            for entry_key in matching {
+                if attributes.pop(&entry_key).is_some() {
+                    dropped += 1;
+                }
+            }
+            if let Some(parent) = parent
+                && attributes.pop(parent).is_some()
+            {
+                dropped += 1;
+            }
+        }
+        {
+            let mut directories = self.directories.lock();
+            let matching: Vec<String> = directories
+                .listings
+                .iter()
+                .filter(|&(entry_key, _)| is_in_subtree(entry_key, key.as_ref()))
+                .map(|(entry_key, _)| entry_key.clone())
+                .collect();
+            for entry_key in matching {
+                if directories.remove(&entry_key) {
+                    dropped += 1;
+                }
+            }
+            if let Some(parent) = parent
+                && directories.remove(parent)
+            {
+                dropped += 1;
+            }
+        }
+        let mut parked = ArrayVec::new();
+        {
+            let mut read_fids = self.read_fids.lock();
+            let matching: Vec<String> = read_fids
+                .iter()
+                .filter(|&(entry_key, _)| is_in_subtree(entry_key, key.as_ref()))
+                .map(|(entry_key, _)| entry_key.clone())
+                .collect();
+            for entry_key in matching {
+                if let Some(entry) = read_fids.pop(&entry_key) {
+                    parked.push(entry.fid);
+                    dropped += 1;
+                }
+            }
+            if let Some(parent) = parent {
+                let parent_fid = read_fids.pop(parent);
+                debug_assert!(
+                    parent_fid.is_none(),
+                    "a directory is never parked in the read-fid pool"
+                );
+            }
+        }
+        Counters::add(
+            &self.counters.invalidations,
+            u64::try_from(dropped).expect("a cache entry count fits in u64"),
+        );
+        parked
+    }
 }
 
 impl DirectoryTable {
@@ -480,9 +561,12 @@ impl DirectoryTable {
         evicted
     }
 
-    fn remove(&mut self, key: &str) {
+    fn remove(&mut self, key: &str) -> bool {
         if let Some(entry) = self.listings.pop(key) {
             self.forget(entry.entries.len());
+            true
+        } else {
+            false
         }
     }
 
@@ -552,6 +636,21 @@ fn parent_key(key: &str) -> Option<&str> {
     Some(if parent.is_empty() { "/" } else { parent })
 }
 
+/// Whether normalised `key` names `prefix` itself or a descendant below it.
+fn is_in_subtree(key: &str, prefix: &str) -> bool {
+    debug_assert!(
+        key.starts_with('/') && prefix.starts_with('/'),
+        "subtree matching operates on normalised cache keys"
+    );
+    if prefix == "/" {
+        return true;
+    }
+    key == prefix
+        || key
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 impl HostFsCacheStats {
     /// Total lookups the caches answered without a round trip.
     pub fn hits(&self) -> u64 {
@@ -594,6 +693,9 @@ mod tests {
             qid_path: 1,
             qid_type: 0,
             mode: 0o100_644,
+            uid: 1000,
+            gid: 1000,
+            rdev: 0,
             size,
             link_count: 1,
             access_nanos: 0,
@@ -640,7 +742,8 @@ mod tests {
             "/",
             &[HostDirEntry {
                 name: "greeting.txt".to_string(),
-                is_directory: false,
+                kind: Some(helios_hal::fs::NodeKind::File),
+                inode: 1,
             }],
             0,
         );
@@ -688,7 +791,8 @@ mod tests {
             "/alpha",
             &[HostDirEntry {
                 name: "beta".to_string(),
-                is_directory: false,
+                kind: Some(helios_hal::fs::NodeKind::File),
+                inode: 2,
             }],
             0,
         );
@@ -710,7 +814,8 @@ mod tests {
             "/alpha",
             &[HostDirEntry {
                 name: "beta".to_string(),
-                is_directory: false,
+                kind: Some(helios_hal::fs::NodeKind::File),
+                inode: 2,
             }],
             0,
         );
@@ -788,7 +893,8 @@ mod tests {
         let listing: Vec<HostDirEntry> = (0..DIRECTORY_CACHE_ENTRY_BUDGET)
             .map(|index| HostDirEntry {
                 name: index.to_string(),
-                is_directory: false,
+                kind: Some(helios_hal::fs::NodeKind::File),
+                inode: index as u64 + 1,
             })
             .collect();
 
@@ -800,5 +906,110 @@ mod tests {
             "the budget cannot hold two full listings, so the older one goes"
         );
         assert!(cache.directory("/second", 1).is_some());
+    }
+
+    #[test]
+    fn invalidate_subtree_drops_descendants_parent_and_parked_fids_without_touching_siblings() {
+        let cache = HostFsCache::new(test_profile_sink());
+        let entry = |name: &str, kind| HostDirEntry {
+            name: name.to_string(),
+            kind: Some(kind),
+            inode: 1,
+        };
+        cache.insert_attributes("/", &metadata(0), 0);
+        cache.insert_attributes("/dir", &metadata(0), 0);
+        cache.insert_attributes("/dir/sub", &metadata(0), 0);
+        cache.insert_attributes("/dir/sub/file", &metadata(12), 0);
+        cache.insert_missing("/dir/absent", 0);
+        cache.insert_attributes("/dir2", &metadata(0), 0);
+        cache.insert_attributes("/dir2/file", &metadata(34), 0);
+        cache.insert_attributes("/other", &metadata(56), 0);
+
+        cache.insert_directory(
+            "/",
+            &[
+                entry("dir", helios_hal::fs::NodeKind::Directory),
+                entry("dir2", helios_hal::fs::NodeKind::Directory),
+            ],
+            0,
+        );
+        cache.insert_directory(
+            "/dir",
+            &[entry("sub", helios_hal::fs::NodeKind::Directory)],
+            0,
+        );
+        cache.insert_directory(
+            "/dir/sub",
+            &[entry("file", helios_hal::fs::NodeKind::File)],
+            0,
+        );
+        cache.insert_directory("/dir2", &[entry("file", helios_hal::fs::NodeKind::File)], 0);
+
+        assert!(cache.park_read_fid("/dir/sub/file", 10, 0).is_none());
+        assert!(cache.park_read_fid("/dir/other", 11, 0).is_none());
+        assert!(cache.park_read_fid("/dir2/file", 12, 0).is_none());
+
+        let mut evicted: Vec<u32> = cache.invalidate_subtree("dir").into_iter().collect();
+        evicted.sort_unstable();
+        assert_eq!(evicted, alloc::vec![10, 11]);
+
+        for dropped in ["/", "/dir", "/dir/sub", "/dir/sub/file", "/dir/absent"] {
+            assert!(
+                matches!(cache.attributes(dropped, 1), CachedAttributes::Unknown),
+                "{dropped} attributes must be invalidated"
+            );
+        }
+        for dropped_dir in ["/", "/dir", "/dir/sub"] {
+            assert!(
+                cache.directory(dropped_dir, 1).is_none(),
+                "{dropped_dir} listing must be invalidated"
+            );
+        }
+        assert!(matches!(
+            cache.take_read_fid("/dir/sub/file", 1),
+            PooledReadFid::Absent
+        ));
+        assert!(matches!(
+            cache.take_read_fid("/dir/other", 1),
+            PooledReadFid::Absent
+        ));
+
+        // Sibling prefixes sharing the same characters (`/dir2`) survive intact.
+        assert!(matches!(
+            cache.attributes("/dir2", 1),
+            CachedAttributes::Present(_)
+        ));
+        assert!(matches!(
+            cache.attributes("/dir2/file", 1),
+            CachedAttributes::Present(found) if found.size == 34
+        ));
+        assert!(matches!(
+            cache.attributes("/other", 1),
+            CachedAttributes::Present(found) if found.size == 56
+        ));
+        assert_eq!(
+            cache.directory("/dir2", 1).map(|entries| entries.len()),
+            Some(1)
+        );
+        assert!(matches!(
+            cache.take_read_fid("/dir2/file", 1),
+            PooledReadFid::Reusable(12)
+        ));
+    }
+
+    #[test]
+    fn invalidate_subtree_on_unresolved_path_clears_all_tables() {
+        let cache = HostFsCache::new(test_profile_sink());
+        cache.insert_attributes("/alpha/file", &metadata(7), 0);
+        cache.insert_directory("/alpha", &[], 0);
+        assert!(cache.park_read_fid("/alpha/file", 5, 0).is_none());
+
+        let evicted = cache.invalidate_subtree("/alpha/../beta");
+        assert_eq!(evicted.as_slice(), &[5]);
+        assert!(matches!(
+            cache.attributes("/alpha/file", 1),
+            CachedAttributes::Unknown
+        ));
+        assert!(cache.directory("/alpha", 1).is_none());
     }
 }

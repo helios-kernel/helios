@@ -13,11 +13,12 @@ use helios_hal::cpu::Cpu;
 /// component.
 #[derive(Clone, Copy, Debug)]
 pub enum ComponentWorld {
-    /// The system (debugger) world — includes programs, net, stats, tracing,
-    /// profiling, instances, serial, sync.
-    System,
-    /// The launched-program world — includes programs, net, stats, tracing,
-    /// profiling, serial, sync, but not instances.
+    /// The single root supervisor world — includes every program interface
+    /// plus the exclusive, non-delegable `helios:system/root-supervisor`
+    /// interface.
+    RootSupervisor,
+    /// The ordinary launched-program world — never binds
+    /// `helios:system/root-supervisor`.
     Program,
 }
 
@@ -26,6 +27,18 @@ pub enum ComponentWorld {
 pub enum ComponentExitStatus {
     Ok,
     Failed,
+}
+
+/// Per-instance launch parameters shared by component execution and store
+/// construction.
+pub struct ComponentLaunchSpec {
+    pub instance: RegisteredInstance,
+    pub arguments: Vec<alloc::string::String>,
+    pub environment: Vec<(alloc::string::String, alloc::string::String)>,
+    pub process_authority: ProcessAuthority,
+    pub output_mode: ComponentOutputMode,
+    pub serial_reader: crate::SerialReader,
+    pub serial_writer: crate::DebugSerialWriter,
 }
 
 /// Kernel-owned execution context passed to the runtime when launching a
@@ -42,11 +55,11 @@ where
     pub runtime_state: RuntimeStateImpl,
     pub instance_registry: InstanceRegistry,
     pub instance: RegisteredInstance,
-    pub has_debug_port: bool,
     pub host_filesystem_state: RuntimeStateImpl,
     pub arguments: Vec<alloc::string::String>,
     pub environment: Vec<(alloc::string::String, alloc::string::String)>,
     pub process_authority: ProcessAuthority,
+    pub ipc_grants: crate::IpcEndpointGrants,
     pub output_mode: ComponentOutputMode,
     pub serial_reader: crate::SerialReader,
     pub serial_writer: crate::DebugSerialWriter,
@@ -60,23 +73,24 @@ where
     RuntimeStateImpl: ComponentRuntimeState,
     StorageImpl: Storage,
 {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cpu: CpuImpl,
         timer: Timer<CpuImpl>,
         spawner: crate::Spawner<CpuImpl>,
         runtime_state: RuntimeStateImpl,
         instance_registry: InstanceRegistry,
-        instance: RegisteredInstance,
-        has_debug_port: bool,
         host_filesystem_state: RuntimeStateImpl,
-        arguments: Vec<alloc::string::String>,
-        environment: Vec<(alloc::string::String, alloc::string::String)>,
-        process_authority: ProcessAuthority,
-        output_mode: ComponentOutputMode,
-        serial_reader: crate::SerialReader,
-        serial_writer: crate::DebugSerialWriter,
+        launch: ComponentLaunchSpec,
     ) -> Self {
+        let ComponentLaunchSpec {
+            instance,
+            arguments,
+            environment,
+            process_authority,
+            output_mode,
+            serial_reader,
+            serial_writer,
+        } = launch;
         Self {
             cpu,
             timer,
@@ -84,28 +98,30 @@ where
             runtime_state,
             instance_registry,
             instance,
-            has_debug_port,
             host_filesystem_state,
             arguments,
             environment,
             process_authority,
+            ipc_grants: crate::IpcEndpointGrants::new(),
             output_mode,
             serial_reader,
             serial_writer,
             _host_fs: core::marker::PhantomData,
         }
     }
+
+    pub fn with_ipc_grants(mut self, ipc_grants: crate::IpcEndpointGrants) -> Self {
+        self.ipc_grants = ipc_grants;
+        self
+    }
 }
 
 /// An opaque compiled component artifact.
 pub trait CompiledComponent: Send + Sync + 'static {}
 
-/// A runtime engine that compiles component bytes into reusable artifacts.
+/// A runtime engine that owns compiled component artifacts.
 pub trait ComponentRuntimeEngine: Clone + Send + Sync + 'static {
     type Compiled: CompiledComponent;
-    type Error: core::fmt::Display + Send + 'static;
-
-    fn compile(&self, bytes: &[u8]) -> Result<Self::Compiled, Self::Error>;
 }
 
 /// Result of running a component to completion.

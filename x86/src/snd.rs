@@ -15,9 +15,10 @@ use helios_virtio::{DeviceType, VirtioPciTransport, VirtioSndDevice};
 use pci_types::PciAddress;
 
 use crate::iommu::X86DmaPool;
-use crate::pci::PciRoot;
+use crate::net::{MsixDelivery, PciFunction};
+use crate::pci::VirtioFunctions;
 
-type X86VirtioSndDevice = VirtioSndDevice<VirtioPciTransport<X86DmaPool>>;
+pub(crate) type X86VirtioSndDevice = VirtioSndDevice<VirtioPciTransport<X86DmaPool>>;
 
 /// The interrupt route's view of the machine's sound device.
 ///
@@ -29,6 +30,12 @@ pub(crate) struct VirtioSoundDevice {
     device: Arc<X86VirtioSndDevice>,
 }
 
+impl VirtioSoundDevice {
+    pub(crate) fn device(&self) -> &Arc<X86VirtioSndDevice> {
+        &self.device
+    }
+}
+
 impl ExternalInterruptHandler for VirtioSoundDevice {
     fn handle_interrupt(&self) {
         self.device.handle_interrupt();
@@ -36,26 +43,30 @@ impl ExternalInterruptHandler for VirtioSoundDevice {
 }
 
 /// The PCI function that carries the platform's sound device.
-pub(crate) fn discover(pci: &PciRoot) -> Option<PciAddress> {
-    pci.find_virtio_function(DeviceType::Sound)
+pub(crate) fn discover(virtio: &VirtioFunctions) -> Option<PciAddress> {
+    virtio.find_virtio_function(DeviceType::Sound)
 }
 
-/// Brings up the virtio-snd function at `address` and hands it to the
-/// kernel.
-#[allow(clippy::too_many_arguments)]
+/// Brings up the virtio-snd function and hands it to the kernel.
 pub(crate) fn install<WatchdogImpl, MeasuredBootImpl>(
     kernel: &helios_kernel::Kernel<crate::X86Cpu, WatchdogImpl, MeasuredBootImpl>,
-    pci: &PciRoot,
-    address: PciAddress,
-    dma: X86DmaPool,
-    vector: u8,
-    destination_apic_id: u32,
+    function: PciFunction<'_>,
+    delivery: MsixDelivery,
     debug_state: &crate::debug_state::RuntimeState,
 ) -> VirtioSoundDevice
 where
     WatchdogImpl: helios_hal::watchdog::Watchdog + Clone,
     MeasuredBootImpl: helios_hal::measured_boot::MeasuredBoot,
 {
+    let PciFunction {
+        root: pci,
+        address,
+        dma,
+    } = function;
+    let MsixDelivery {
+        vector,
+        destination_apic_id,
+    } = delivery;
     let msix_vector = pci.bind_msix_vector(address, vector, destination_apic_id);
     let device = helios_virtio::snd_from_pci(&pci.access(), address, pci, dma, Some(msix_vector))
         .unwrap_or_else(|error| {

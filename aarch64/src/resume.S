@@ -7,6 +7,7 @@
 // touches only that context until the MMU is on. The offsets are pinned
 // by assertions in `lifecycle.rs`.
 .section .text.cpu_resume, "ax"
+.arch armv8.5-a+memtag
 .global __helios_aarch64_cpu_resume
 .type __helios_aarch64_cpu_resume, %function
 __helios_aarch64_cpu_resume:
@@ -15,10 +16,26 @@ __helios_aarch64_cpu_resume:
     lsr x1, x1, #2
     cmp x1, #2
     b.ne 2f
+    ldr x1, [x0, #304]
+    cmp x1, #8
+    b.ne 1f
+    // Restore VHE before using the EL1 accessors that alias host EL2
+    // registers. The saved translation regime must stay at its owner EL.
+    ldr x1, [x0, #312]
+    msr hcr_el2, x1
+    isb
+    b 2f
+1:
     // Entered at EL2: configure it to run EL1 as AArch64 with the
     // generic timer, FP/SIMD and the identification registers visible,
-    // then drop to EL1 at the next instruction.
+    // then drop to EL1 at the next instruction. When memory tagging is
+    // active, also set HCR_EL2.ATA (bit 56) so EL1 tag accesses do not
+    // trap to EL2.
     mov x1, #(1 << 31)
+    ldr x2, [x0, #336]
+    cbz x2, 3f
+    orr x1, x1, #(1 << 56)
+3:
     msr hcr_el2, x1
     mrs x1, cnthctl_el2
     orr x1, x1, #3
@@ -41,6 +58,22 @@ __helios_aarch64_cpu_resume:
     isb
     eret
 2:
+    // CPU_OFF loses the signing key. Existing stack frames retain signed
+    // return addresses, so restore the same key before enabling SCTLR.EnIA.
+    ldr x1, [x0, #320]
+    msr apiakeylo_el1, x1
+    ldr x1, [x0, #328]
+    msr apiakeyhi_el1, x1
+    // Restore MTE tag-generation registers before enabling SCTLR.TCF and SCTLR.ATA.
+    ldr x1, [x0, #336]
+    cbz x1, 4f
+    ldr x1, [x0, #344]
+    msr gcr_el1, x1
+    ldr x1, [x0, #352]
+    msr rgsr_el1, x1
+    msr tco, #0
+4:
+    isb
     msr spsel, #1
     // Install the translation regime. TTBR0 is the context's identity
     // map of this very code, so the instruction after the SCTLR write
@@ -77,6 +110,9 @@ __helios_aarch64_cpu_resume_end:
 .global __helios_aarch64_cpu_resume_virtual
 .type __helios_aarch64_cpu_resume_virtual, %function
 __helios_aarch64_cpu_resume_virtual:
+    // Reached via `br x3` from `__helios_aarch64_cpu_resume` after enabling
+    // the MMU on guarded kernel text.
+    hint #38
     ldr x1, [x0, #176]
     ldr x2, [x0, #184]
     msr ttbr0_el1, x2

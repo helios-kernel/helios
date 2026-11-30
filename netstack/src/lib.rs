@@ -5,13 +5,18 @@ extern crate alloc;
 mod address;
 mod checksum;
 mod congestion;
+mod delivery_rate;
 mod dhcp;
 mod dns;
 mod hash;
 mod icmp_rate;
+mod index;
 mod isn;
 mod ndp;
 mod packet;
+#[cfg(test)]
+mod path_sim;
+mod secret;
 mod stack;
 mod tcp;
 mod types;
@@ -19,6 +24,7 @@ mod types;
 use core::future::Future;
 
 use bytes::Bytes;
+use helios_hal::dma::DmaSpaceMark;
 use helios_hal::io::IoResult;
 use thiserror::Error;
 
@@ -31,8 +37,8 @@ pub use checksum::{
     tcpv4_checksum, tcpv6_checksum, udp_checksum, udp_checksum_valid, udp_pseudo_header_checksum,
 };
 pub use congestion::{
-    AckSample, BbrV3, CongestionControl, CongestionEvent, CongestionWindow, Cubic, NewReno,
-    PacingRate, RecoveryAction,
+    AckSample, BbrV3, CongestionControl, CongestionEvent, CongestionWindow, Cubic, LostPacket,
+    NewReno, PacingRate, PacketSent, RateSample, RecoveryAction, RecoveryTrigger, SendSnapshot,
 };
 pub use dhcp::{
     DHCP_CLIENT_PORT, DHCP_SERVER_PORT, DhcpAction, DhcpClient, DhcpClientMessage, DhcpDestination,
@@ -40,14 +46,15 @@ pub use dhcp::{
     DhcpServerMessage, DhcpState, DhcpTransmit, MAX_DHCP_DNS_SERVERS, next_transaction_id,
 };
 pub use dns::{
-    DNS_MAX_ADDRESS_RECORDS, DNS_MAX_CNAME_CHAIN, DNS_PORT, DnsMessage, DnsQuery,
-    DnsQuestionWriter, DnsRecordType, DnsResponse,
+    DNS_MAX_ADDRESS_RECORDS, DNS_MAX_ALPN_IDS, DNS_MAX_CNAME_CHAIN, DNS_PORT, DnsHttpsOutcome,
+    DnsHttpsRecord, DnsMessage, DnsQuery, DnsQuestionWriter, DnsRcode, DnsRecordType, DnsResponse,
+    DnsWireName, HTTPS_DEFAULT_PORT,
 };
 pub use hash::{
-    FlowHash, FlowTuple, RSS_INDIRECTION_ENTRIES, RSS_KEY_BYTES, STANDARD_RSS_KEY, flow_hash,
-    rss_indirection_entry, toeplitz,
+    DestinationPortHashes, FlowHash, FlowTuple, RSS_INDIRECTION_ENTRIES, RSS_KEY_BYTES,
+    STANDARD_RSS_KEY, flow_hash, rss_indirection_entry, toeplitz,
 };
-pub use isn::{IsnSecret, initial_sequence_number};
+pub use isn::initial_sequence_number;
 pub use ndp::{
     AdvertisedAddress, Ipv6DnsServers, Ipv6RouterConfiguration, MAX_ADVERTISED_PREFIXES,
     MAX_IPV6_DNS_SERVERS, MAX_ROUTER_SOLICITATIONS, NeighborDiscovery, OnLinkPrefix,
@@ -61,6 +68,7 @@ pub use packet::{
     NdpRecursiveDnsServers, TcpFlags, TcpHeader, TcpHeaderOptions, TcpOptions, TcpPacket,
     TcpSackBlock, TcpSackBlocks, TcpTimestampOption, TransportChecksum, TransportPorts, UdpPacket,
 };
+pub use secret::StackSecret;
 pub use stack::{
     DEFAULT_TCP_LISTEN_BACKLOG, DhcpLease, DnsQueryId, IcmpEchoKey, IcmpEchoReply,
     Ipv4MulticastMembership, MAX_ICMP_ECHO_EXCHANGES, MAX_IPV4_MULTICAST_MEMBERSHIPS,
@@ -598,6 +606,46 @@ pub struct InterfaceEventMark {
 
 /// Multi-core aware network interface contract used by packet stacks.
 pub trait NetworkInterface: Clone + Send + Sync + 'static {
+    /// A buffer the interface transmits from in place.
+    ///
+    /// [`NetworkInterface::try_transmit_scatter_immediate_on`] reads a
+    /// frame's scatter payload where it is, so the payload has to be
+    /// memory the device can reach. The caller allocates it through
+    /// [`NetworkInterface::transmit_payload`], fills the copy it was
+    /// going to make anyway, and freezes it with `Bytes::from_owner`.
+    type TxPayload: AsMut<[u8]> + AsRef<[u8]> + Send + Sync + 'static;
+
+    /// Allocates a zeroed transmit payload buffer of `bytes` bytes the
+    /// device can reach.
+    ///
+    /// [`helios_hal::io::IoError::Replenishing`] says the interface's
+    /// transmit memory has none free now and more is on its way;
+    /// [`helios_hal::io::IoError::Exhausted`] says it cannot grow, which a
+    /// write reports as back-pressure rather than as a failure. Both are
+    /// waited out the same way: call
+    /// [`NetworkInterface::want_transmit_space`], ask again, and only if
+    /// that is refused too park on
+    /// [`NetworkInterface::transmit_space_changed`]. The protocol and the
+    /// contexts that raise the signal are those of
+    /// [`helios_hal::dma::DmaMemory::want_space`].
+    fn transmit_payload(&self, bytes: usize) -> IoResult<Self::TxPayload>;
+
+    /// The interface's [`helios_hal::dma::DmaMemory::want_space`] for its
+    /// transmit memory.
+    fn want_transmit_space(&self) -> DmaSpaceMark;
+
+    /// The interface's [`helios_hal::dma::DmaMemory::space_mark`] for its
+    /// transmit memory.
+    fn transmit_space_mark(&self) -> DmaSpaceMark;
+
+    /// The interface's [`helios_hal::dma::DmaMemory::space_changed`] for
+    /// its transmit memory.
+    fn transmit_space_changed(&self, mark: DmaSpaceMark) -> impl Future<Output = ()> + Send + '_;
+
+    /// The interface's [`helios_hal::dma::DmaMemory::short_of_space`] for
+    /// its transmit memory.
+    fn transmit_short_of_space(&self) -> bool;
+
     /// Returns the hardware MAC address programmed for this interface.
     fn mac_address(&self) -> EthernetAddress;
 
@@ -778,6 +826,15 @@ pub trait NetworkInterface: Clone + Send + Sync + 'static {
     /// assemble chained frames until delivered frames are released.
     /// Zero for an interface that has no reassembly pool.
     fn rx_pool_free(&self, queue_idx: usize) -> u32 {
+        let _ = queue_idx;
+        0
+    }
+
+    /// Received frames dropped on this queue pair because they exceeded
+    /// the driver's receive frame limit without violating a limit the
+    /// device promised. Zero for an interface that does not track
+    /// per-queue receive length errors.
+    fn rx_length_errors(&self, queue_idx: usize) -> u64 {
         let _ = queue_idx;
         0
     }

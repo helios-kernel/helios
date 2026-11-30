@@ -107,14 +107,13 @@ async fn run() -> Result<()> {
         return upload(&stream, args.expected_bytes).await;
     }
     let mut total = 0u64;
-    while let Some(chunk) =
-        stream
-            .read(DEFAULT_READ_CHUNK_BYTES)
-            .await
-            .map_err(|source| TcpThroughputError::TcpRead {
-                bytes_read: total,
-                source,
-            })?
+    while let Some(chunk) = stream
+        .read(DEFAULT_READ_CHUNK_BYTES)
+        .await
+        .map_err(|source| TcpThroughputError::TcpRead {
+            bytes_read: total,
+            source,
+        })?
     {
         let chunk_len = u64::try_from(chunk.len()).map_err(TcpThroughputError::ChunkLength)?;
         total = total

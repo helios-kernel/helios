@@ -2,6 +2,7 @@
 name = "helios-compositor-render"
 version = "0.1.0"
 edition.workspace = true
+publish = false
 
 [dependencies]
 helios-api = { path = "../../../api", default-features = false, features = [
@@ -13,6 +14,9 @@ noto-sans-mono-bitmap = { version = "0.3.2", default-features = false, features 
     "size_16",
     "unicode-basic-latin",
 ] }
+postcard = { version = "1.1.3", default-features = false, features = ["alloc"] }
+serde = { version = "1.0.228", default-features = false, features = ["derive", "alloc"] }
+thiserror = { version = "2.0.21", default-features = false }
 
 [lints]
 workspace = true

@@ -48,7 +48,7 @@
 //!
 //! Every entry point takes `&self` and may be called from any processor.
 //! Control commands and transmits go through the shared
-//! `submit_chain`/`await_completion` pair on their own queues, so a
+//! `submit_control`/`await_completion` pair on their own queues, so a
 //! queue lock is held only long enough to publish a chain and never
 //! across an await: several commands and several periods are in flight
 //! at once and completions are routed back by descriptor identifier.
@@ -75,16 +75,21 @@ use helios_hal::audio::{
     StreamDirection, StreamId, StreamInfo, StreamList, XferStatus,
 };
 use helios_hal::io::{IoError, IoResult};
+use helios_hal::iommu::DmaAccess;
 
 use spin::Mutex as SpinMutex;
 
+use crate::bus::DeviceBus;
 use crate::features::{NegotiatedFeatures, RING_FEATURES, negotiate, renegotiate};
 use crate::inflight::{
-    InFlight, await_completion, drain_to_idle, reinitialize_requests, submit_chain,
+    InFlight, await_completion, drain_to_idle, reinitialize_requests, submit_control, submit_lent,
 };
-use crate::journal::Journal;
+use crate::journal::{Journal, allocate_dma_buffer};
 use crate::notify::Notify;
-use crate::queue::{VirtQueue, negotiated_queue_size};
+use crate::queue::{
+    ControlSlots, Part, SlotPool, TransportBuffer, VirtQueue, control_slots, exchange_blocking,
+    negotiated_queue_size,
+};
 use crate::resume::{
     DeviceReset, Lost, PolledError, QuiesceError, ReinitError, conclude, driver_ok, polled_command,
 };
@@ -182,6 +187,22 @@ const XFER_STATUS_BYTES: usize = 8;
 /// The largest reply either query in this driver asks for.
 const MAX_JACK_INFO_REPLY: usize = HEADER_BYTES + MAX_JACKS * JACK_INFO_BYTES;
 const MAX_CHMAP_INFO_REPLY: usize = HEADER_BYTES + MAX_CHANNEL_MAPS * CHMAP_INFO_BYTES;
+const MAX_PCM_INFO_REPLY: usize = HEADER_BYTES + MAX_STREAMS * PCM_INFO_BYTES;
+
+/// The largest control request: `PCM_SET_PARAMS`, which every other
+/// request is shorter than. A control slot's request area holds it.
+const CONTROL_REQUEST_BYTES: usize = SET_PARAMS_BYTES;
+/// The largest control reply, which a control slot's response area holds.
+const CONTROL_RESPONSE_BYTES: usize = {
+    let mut largest = MAX_PCM_INFO_REPLY;
+    if MAX_JACK_INFO_REPLY > largest {
+        largest = MAX_JACK_INFO_REPLY;
+    }
+    if MAX_CHMAP_INFO_REPLY > largest {
+        largest = MAX_CHMAP_INFO_REPLY;
+    }
+    largest
+};
 
 /// `VIRTIO_SND_D_OUTPUT` and `VIRTIO_SND_D_INPUT`.
 const D_OUTPUT: u8 = 0;
@@ -331,10 +352,11 @@ enum ChangeKind {
 /// reposted before the lock is released.
 struct EventRing<T: VirtioTransport> {
     queue: VirtQueue<T>,
-    /// One `EVENT_BYTES` slot per descriptor, in one allocation: the
-    /// pool is fixed at bring-up and every slot has the same size, so
-    /// there is nothing for a per-slot allocation to express.
-    slots: Box<[u8]>,
+    /// One `EVENT_BYTES` slot per descriptor, in one device-reachable
+    /// allocation: the pool is fixed at bring-up and every slot has the
+    /// same size, so there is nothing for a per-slot allocation to
+    /// express.
+    slots: SlotPool<TransportBuffer<T>>,
     /// Which slot each outstanding descriptor identifier carries.
     slot_for_token: Box<[u16]>,
 }
@@ -343,8 +365,14 @@ pub struct VirtioSndDevice<T: VirtioTransport> {
     transport: T,
     control: AsyncMutex<VirtQueue<T>>,
     control_inflight: InFlight<{ CONTROL_QUEUE_SIZE as usize }>,
+    /// Control requests and their replies, one slot per descriptor.
+    control_slots: ControlSlots<TransportBuffer<T>>,
     tx: AsyncMutex<VirtQueue<T>>,
-    tx_inflight: InFlight<{ TX_QUEUE_SIZE as usize }>,
+    tx_inflight: InFlight<{ TX_QUEUE_SIZE as usize }, Option<TransportBuffer<T>>>,
+    /// The transfer header and the status the device answers with, one
+    /// slot per descriptor. The period is copied into a DMA buffer owned by
+    /// the in-flight entry until completion.
+    tx_slots: ControlSlots<TransportBuffer<T>>,
     /// Programmed so the device sees four queues, and never posted: this
     /// driver plays and does not record.
     rx: AsyncMutex<VirtQueue<T>>,
@@ -367,7 +395,7 @@ pub struct VirtioSndDevice<T: VirtioTransport> {
     records: SpinMutex<[StreamRecord; MAX_STREAMS]>,
     /// The stream commands submitted and not yet collected, whose
     /// acknowledgement updates `records`.
-    commands: Journal<StreamChange, { CONTROL_QUEUE_SIZE as usize }>,
+    commands: Journal<StreamChange, T, { CONTROL_QUEUE_SIZE as usize }>,
     /// Set once a restore command timed out and the device is lost.
     lost: Lost,
     /// How many of each kind of item the device presented at bring-up,
@@ -401,8 +429,14 @@ impl<T: VirtioTransport> VirtioSndDevice<T> {
     pub fn new(transport: T) -> IoResult<Self> {
         let (mut device, counts) = Self::program(transport)?;
         let transport = &device.transport;
-        device.topology =
-            read_topology(transport, device.control.get_mut(), counts).map_err(topology_fault)?;
+        device.topology = read_topology(
+            transport,
+            device.control.get_mut(),
+            &device.control_inflight,
+            &device.control_slots,
+            counts,
+        )
+        .map_err(topology_fault)?;
         device.check_playable()?;
         Ok(device)
     }
@@ -477,10 +511,18 @@ impl<T: VirtioTransport> VirtioSndDevice<T> {
             ));
         }
 
-        let mut slots = vec![0_u8; usize::from(event_size) * EVENT_BYTES].into_boxed_slice();
+        let control_table = control_slots(
+            &transport,
+            &control,
+            CONTROL_REQUEST_BYTES,
+            CONTROL_RESPONSE_BYTES,
+        )?;
+        let tx_table = control_slots(&transport, &tx, XFER_HEADER_BYTES, XFER_STATUS_BYTES)?;
+
+        let mut slots = SlotPool::new(transport.bus().dma(), usize::from(event_size), EVENT_BYTES)?;
         let mut slot_for_token = vec![0_u16; usize::from(event_size)].into_boxed_slice();
         for index in 0..usize::from(event_size) {
-            let slot = &mut slots[index * EVENT_BYTES..(index + 1) * EVENT_BYTES];
+            let slot = slots.slot_mut(index);
             let token = event_queue.submit_output_deferred(&transport, slot)?;
             slot_for_token[usize::from(token)] =
                 u16::try_from(index).map_err(|_| IoError::DeviceFault)?;
@@ -499,8 +541,10 @@ impl<T: VirtioTransport> VirtioSndDevice<T> {
             transport,
             control: AsyncMutex::new(control),
             control_inflight: InFlight::new(),
+            control_slots: control_table,
             tx: AsyncMutex::new(tx),
             tx_inflight: InFlight::new(),
+            tx_slots: tx_table,
             rx: AsyncMutex::new(rx),
             events: AsyncMutex::new(EventRing {
                 queue: event_queue,
@@ -562,27 +606,46 @@ impl<T: VirtioTransport> VirtioSndDevice<T> {
         self.event_arrivals.notify_all();
     }
 
-    /// Runs one control command and checks the status it answers with.
-    async fn control_command(&self, request: &[u8], response: &mut [u8]) -> AudioResult<u32> {
+    /// Runs one control command, checks the status it answers with, and
+    /// ensures the device wrote every byte the caller asked for.
+    async fn control_command(
+        &self,
+        reply_name: &'static str,
+        request: &[u8],
+        response: &mut [u8],
+    ) -> AudioResult<usize> {
         let written = {
-            let token = submit_chain(
+            let ticket = submit_control(
                 &self.control_inflight,
                 &self.control,
                 &self.transport,
-                &[request],
-                &mut [&mut *response],
+                &self.control_slots,
+                &[Part::Request(request), Part::Response(response.len())],
             )
             .await?;
-            await_completion(&self.control_inflight, &self.control, token, || {
-                self.completions.notified()
-            })
-            .await?
+            let reply =
+                await_completion(&self.control, ticket, || self.completions.notified()).await?;
+            let written = usize::try_from(reply.written()).map_err(|_| IoError::DeviceFault)?;
+            let copied = written.min(response.len());
+            response[..copied].copy_from_slice(&reply.response()[..copied]);
+            written
         };
-        if (written as usize) < HEADER_BYTES {
-            return Err(IoError::DeviceFault.into());
+        if written < HEADER_BYTES {
+            return Err(AudioError::ShortReply {
+                reply: reply_name,
+                expected: response.len(),
+                actual: written,
+            });
         }
-        check_status(status_of(response)?)?;
-        Ok(written)
+        check_status(status_of(&response[..HEADER_BYTES])?)?;
+        if written < response.len() {
+            return Err(AudioError::ShortReply {
+                reply: reply_name,
+                expected: response.len(),
+                actual: written,
+            });
+        }
+        Ok(written.min(response.len()))
     }
 
     /// Runs one command whose whole body is a PCM header.
@@ -609,28 +672,30 @@ impl<T: VirtioTransport> VirtioSndDevice<T> {
     /// change once the device has answered it, however that answer
     /// reaches this task. See [`crate::journal`].
     async fn acknowledged(&self, request: &[u8], change: StreamChange) -> AudioResult<()> {
-        let sent = self
+        let (sent, ticket, displaced) = self
             .commands
             .send(
                 &self.control_inflight,
                 &self.control,
                 &self.transport,
+                &self.control_slots,
                 &[request],
                 HEADER_BYTES,
                 change,
             )
             .await?;
-        let written = await_completion(&self.control_inflight, &self.control, sent.token(), || {
-            self.completions.notified()
-        })
-        .await;
-        if written.is_ok() {
-            sent.settle(Self::accepted, |change| self.apply(*change));
-        }
+        // The cancelled command this one's identifier belonged to was
+        // answered by the device: its change is the record's to take.
+        displaced.settle(Self::accepted, |change| self.apply(*change));
+        // A command whose queue faulted stays filed: the device may still
+        // write its answer buffer (see `crate::journal`).
+        let reply = await_completion(&self.control, ticket, || self.completions.notified()).await?;
+        sent.settle(Self::accepted, |change| self.apply(*change));
         self.commands.forget(&sent);
-        if (written? as usize) < HEADER_BYTES {
+        if (reply.written() as usize) < HEADER_BYTES {
             return Err(IoError::DeviceFault.into());
         }
+        drop(reply);
         check_status(status_of(&sent.response())?)
     }
 
@@ -832,15 +897,7 @@ impl<T: VirtioTransport> VirtioSndDevice<T> {
             } = &mut *events;
             queue.reinitialize_discarding(&self.transport)?;
             queue
-                .restock(
-                    &self.transport,
-                    slots
-                        .as_chunks_mut::<EVENT_BYTES>()
-                        .0
-                        .iter_mut()
-                        .map(|slot| slot.as_mut_slice()),
-                    slot_for_token,
-                )
+                .restock(&self.transport, slots.slots_mut(), slot_for_token)
                 .map_err(|error| ReinitError::Restore {
                     device,
                     what: "the event buffers",
@@ -963,9 +1020,7 @@ impl<T: VirtioTransport> VirtioSndDevice<T> {
                 .get(usize::from(token))
                 .ok_or(IoError::DeviceFault)?,
         );
-        let slot = slots
-            .get_mut(index * EVENT_BYTES..(index + 1) * EVENT_BYTES)
-            .ok_or(IoError::DeviceFault)?;
+        let slot = slots.slot_mut(index);
         // The slot goes back to the device whatever the event turns out
         // to be: a fault that also leaked a buffer would shrink the ring
         // on top of dropping the report.
@@ -990,17 +1045,31 @@ impl<T: VirtioTransport> PlaybackDevice for VirtioSndDevice<T> {
     }
 
     async fn jacks(&self) -> AudioResult<JackList> {
-        let request = encode_query_info(R_JACK_INFO, self.topology.jacks.len(), JACK_INFO_BYTES);
+        let count = self.topology.jacks.len();
+        if count == 0 {
+            return Ok(JackList::new());
+        }
+        let expected = HEADER_BYTES + count * JACK_INFO_BYTES;
+        let request = encode_query_info(R_JACK_INFO, count, JACK_INFO_BYTES);
         let mut response = [0_u8; MAX_JACK_INFO_REPLY];
-        self.control_command(&request, &mut response).await?;
-        decode_jacks(&response, self.topology.jacks.len())
+        let written = self
+            .control_command("JACK_INFO", &request, &mut response[..expected])
+            .await?;
+        decode_jacks(&response[..written], count)
     }
 
     async fn channel_maps(&self) -> AudioResult<ChannelMapList> {
-        let request = encode_query_info(R_CHMAP_INFO, self.topology.chmaps.len(), CHMAP_INFO_BYTES);
+        let count = self.topology.chmaps.len();
+        if count == 0 {
+            return Ok(ChannelMapList::new());
+        }
+        let expected = HEADER_BYTES + count * CHMAP_INFO_BYTES;
+        let request = encode_query_info(R_CHMAP_INFO, count, CHMAP_INFO_BYTES);
         let mut response = [0_u8; MAX_CHMAP_INFO_REPLY];
-        self.control_command(&request, &mut response).await?;
-        decode_channel_maps(&response, self.topology.chmaps.len())
+        let written = self
+            .control_command("CHMAP_INFO", &request, &mut response[..expected])
+            .await?;
+        decode_channel_maps(&response[..written], count)
     }
 
     async fn set_params(&self, stream: StreamId, params: PcmParams) -> AudioResult<()> {
@@ -1063,19 +1132,38 @@ impl<T: VirtioTransport> PlaybackDevice for VirtioSndDevice<T> {
 
         let header: [u8; XFER_HEADER_BYTES] = stream.index().to_le_bytes();
         let mut status = [0_u8; XFER_STATUS_BYTES];
+        let mut dma_period = allocate_dma_buffer(
+            self.transport.bus().dma(),
+            period.len(),
+            DmaAccess::READ,
+            false,
+        )
+        .await?;
+        dma_period.as_mut()[..period.len()].copy_from_slice(period);
         let written = {
-            let token = submit_chain(
+            // The header and the status live in the period's control slot;
+            // the period payload lives in `dma_period`, parked in
+            // `tx_inflight` until the device returns the chain.
+            let ticket = submit_lent(
                 &self.tx_inflight,
                 &self.tx,
                 &self.transport,
-                &[&header, period],
-                &mut [&mut status],
+                &self.tx_slots,
+                &[
+                    Part::Request(&header),
+                    Part::LentRead {
+                        buffer: 0,
+                        range: 0..period.len(),
+                    },
+                    Part::Response(XFER_STATUS_BYTES),
+                ],
+                Some(dma_period),
             )
-            .await?;
-            await_completion(&self.tx_inflight, &self.tx, token, || {
-                self.completions.notified()
-            })
-            .await?
+            .await
+            .map_err(|error| error.into_error())?;
+            let reply = await_completion(&self.tx, ticket, || self.completions.notified()).await?;
+            status.copy_from_slice(reply.response());
+            reply.written()
         };
         if (written as usize) < XFER_STATUS_BYTES {
             // The device returned the chain without saying what it did
@@ -1114,7 +1202,17 @@ impl<T: VirtioTransport> PlaybackDevice for VirtioSndDevice<T> {
                 // asked, so it can raise its line before the platform has
                 // routed that line anywhere, and the reader's first park
                 // is what clears the raise nobody could deliver.
-                self.transport.ack_interrupt();
+                //
+                // Acknowledging reads and clears every cause across all
+                // queues on the device, so a used-buffer or configuration
+                // cause raised for a control command or transmit period
+                // may have been withdrawn here before `handle_interrupt`
+                // runs. Wake completion waiters whenever any cause was
+                // pending so none of them parks on a cause this reader
+                // cleared.
+                if self.transport.ack_interrupt().is_pending() {
+                    self.completions.notify_all();
+                }
                 // The device may have published between the drain above
                 // and that acknowledgement, in which case the line it
                 // raised has just been cleared and the ring holds an
@@ -1220,6 +1318,8 @@ fn topology_fault(error: AudioError) -> IoError {
 fn read_topology<T: VirtioTransport>(
     transport: &T,
     control: &mut VirtQueue<T>,
+    inflight: &InFlight<{ CONTROL_QUEUE_SIZE as usize }>,
+    slots: &ControlSlots<TransportBuffer<T>>,
     counts: ItemCounts,
 ) -> AudioResult<SoundTopology> {
     let ItemCounts {
@@ -1227,9 +1327,19 @@ fn read_topology<T: VirtioTransport>(
         jacks,
         chmaps,
     } = counts;
-    let reply = query_blocking(
-        transport,
-        control,
+    let mut ask = |reply: &'static str, request: &[u8], response_bytes: usize| {
+        query_blocking(
+            transport,
+            control,
+            inflight,
+            slots,
+            reply,
+            request,
+            response_bytes,
+        )
+    };
+    let reply = ask(
+        "PCM_INFO",
         &encode_query_info(R_PCM_INFO, streams, PCM_INFO_BYTES),
         HEADER_BYTES + streams * PCM_INFO_BYTES,
     )?;
@@ -1238,9 +1348,8 @@ fn read_topology<T: VirtioTransport>(
     let jacks = if jacks == 0 {
         JackList::new()
     } else {
-        let reply = query_blocking(
-            transport,
-            control,
+        let reply = ask(
+            "JACK_INFO",
             &encode_query_info(R_JACK_INFO, jacks, JACK_INFO_BYTES),
             HEADER_BYTES + jacks * JACK_INFO_BYTES,
         )?;
@@ -1250,9 +1359,8 @@ fn read_topology<T: VirtioTransport>(
     let chmaps = if chmaps == 0 {
         ChannelMapList::new()
     } else {
-        let reply = query_blocking(
-            transport,
-            control,
+        let reply = ask(
+            "CHMAP_INFO",
             &encode_query_info(R_CHMAP_INFO, chmaps, CHMAP_INFO_BYTES),
             HEADER_BYTES + chmaps * CHMAP_INFO_BYTES,
         )?;
@@ -1269,32 +1377,46 @@ fn read_topology<T: VirtioTransport>(
 /// One control round trip on the bring-up path, polled rather than
 /// awaited.
 ///
-/// Both buffers are kernel-heap allocations rather than locals, and that
-/// is not a style choice: this runs on the boot stack, which the
-/// platform maps outside the window the device's DMA pool translates, so
-/// a device handed a stack address reads and writes memory that is not
-/// this buffer and answers with a completion whose reply never arrives.
-/// Every later command builds its buffers inside a task future, which
-/// lives in the kernel's task arena and translates correctly.
+/// The request and the reply travel in the control slot of the chain's
+/// head descriptor, the memory the device owns, and the reply is copied
+/// out of it into `response`. Nothing the device reads or writes is on
+/// the boot stack, which the platform maps outside what the device's DMA
+/// pool translates.
 fn query_blocking<T: VirtioTransport>(
     transport: &T,
     queue: &mut VirtQueue<T>,
+    inflight: &InFlight<{ CONTROL_QUEUE_SIZE as usize }>,
+    slots: &ControlSlots<TransportBuffer<T>>,
+    reply_name: &'static str,
     request: &[u8],
     response_bytes: usize,
 ) -> AudioResult<Vec<u8>> {
-    let request = request.to_vec();
     let mut response = vec![0_u8; response_bytes];
-    let token = queue.submit(
+    let written = exchange_blocking(
+        inflight,
+        queue,
         transport,
-        &[request.as_slice()],
-        &mut [response.as_mut_slice()],
+        slots,
+        &[Part::Request(request), Part::Response(response_bytes)],
+        &mut response,
     )?;
-    queue.notify(transport);
-    let written = queue.reap_blocking(transport, token)?;
-    if (written as usize) < HEADER_BYTES {
-        return Err(IoError::DeviceFault.into());
+    let written = usize::try_from(written).map_err(|_| IoError::DeviceFault)?;
+    if written < HEADER_BYTES {
+        return Err(AudioError::ShortReply {
+            reply: reply_name,
+            expected: response_bytes,
+            actual: written,
+        });
     }
-    check_status(status_of(&response)?)?;
+    check_status(status_of(&response[..HEADER_BYTES])?)?;
+    if written < response_bytes {
+        return Err(AudioError::ShortReply {
+            reply: reply_name,
+            expected: response_bytes,
+            actual: written,
+        });
+    }
+    response.truncate(written.min(response_bytes));
     Ok(response)
 }
 
@@ -1406,8 +1528,11 @@ fn decode_event(slot: &[u8], used_len: u32) -> AudioResult<AudioEvent> {
     // one means the ring and the device disagree about the buffer, and
     // guessing which half is real would report something that never
     // happened.
-    if usize::try_from(used_len).map_err(|_| IoError::DeviceFault)? != EVENT_BYTES {
-        return Err(IoError::DeviceFault.into());
+    if usize::try_from(used_len).ok() != Some(EVENT_BYTES) {
+        return Err(AudioError::MalformedEvent {
+            expected: EVENT_BYTES,
+            actual: used_len,
+        });
     }
     let code = word_at(slot, 0)?;
     let data = word_at(slot, 4)?;
@@ -1420,8 +1545,21 @@ fn decode_event(slot: &[u8], used_len: u32) -> AudioResult<AudioEvent> {
     }
 }
 
+/// Ensures an information reply covers its header plus every expected item.
+fn check_reply_len(reply: &'static str, response: &[u8], expected: usize) -> AudioResult<()> {
+    if response.len() < expected {
+        return Err(AudioError::ShortReply {
+            reply,
+            expected,
+            actual: response.len(),
+        });
+    }
+    Ok(())
+}
+
 /// Decodes the `struct virtio_snd_pcm_info` array of a `PCM_INFO` reply.
 fn decode_streams(response: &[u8], count: usize) -> AudioResult<StreamList> {
+    check_reply_len("PCM_INFO", response, HEADER_BYTES + count * PCM_INFO_BYTES)?;
     let mut streams = StreamList::new();
     for index in 0..count {
         let entry = item(response, index, PCM_INFO_BYTES)?;
@@ -1441,6 +1579,11 @@ fn decode_streams(response: &[u8], count: usize) -> AudioResult<StreamList> {
 /// Decodes the `struct virtio_snd_jack_info` array of a `JACK_INFO`
 /// reply.
 fn decode_jacks(response: &[u8], count: usize) -> AudioResult<JackList> {
+    check_reply_len(
+        "JACK_INFO",
+        response,
+        HEADER_BYTES + count * JACK_INFO_BYTES,
+    )?;
     let mut jacks = JackList::new();
     for index in 0..count {
         let entry = item(response, index, JACK_INFO_BYTES)?;
@@ -1459,6 +1602,11 @@ fn decode_jacks(response: &[u8], count: usize) -> AudioResult<JackList> {
 /// Decodes the `struct virtio_snd_chmap_info` array of a `CHMAP_INFO`
 /// reply.
 fn decode_channel_maps(response: &[u8], count: usize) -> AudioResult<ChannelMapList> {
+    check_reply_len(
+        "CHMAP_INFO",
+        response,
+        HEADER_BYTES + count * CHMAP_INFO_BYTES,
+    )?;
     let mut maps = ChannelMapList::new();
     for index in 0..count {
         let entry = item(response, index, CHMAP_INFO_BYTES)?;

@@ -102,12 +102,14 @@ fn parse_args() -> Result<Args, TcpLatencyError> {
 
 fn main() -> Result<(), TcpLatencyError> {
     let args = parse_args()?;
-    let mut stream = TcpStream::connect(args.address).map_err(|source| TcpLatencyError::Connect {
-        address: args.address,
-        source,
-    })?;
+    let mut stream =
+        TcpStream::connect(args.address).map_err(|source| TcpLatencyError::Connect {
+            address: args.address,
+            source,
+        })?;
 
-    let mut samples = LatencySamples::with_capacity(usize::try_from(args.rounds).expect("rounds fit usize"));
+    let mut samples =
+        LatencySamples::with_capacity(usize::try_from(args.rounds).expect("rounds fit usize"));
     let mut message = [0u8; MESSAGE_BYTES];
     let mut reply = [0u8; MESSAGE_BYTES];
     for round in 0..args.rounds {

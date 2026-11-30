@@ -3,9 +3,11 @@
 
 use super::packed::PackedRing;
 use super::split::SplitRing;
-use super::{Ring, VirtQueue};
+use super::{ChainEntry, MAX_CHAIN_BUFFERS, Ring, VirtQueue, VirtqueueError, build_chain};
+use helios_hal::dma::DmaBuffer;
+
 use crate::features::NegotiatedFeatures;
-use crate::testing::{FakeTransport, FakeTransportConfig};
+use crate::testing::{FakeTransport, FakeTransportConfig, WindowDmaPool};
 use crate::transport::VirtioFeatures;
 use helios_hal::io::IoError;
 
@@ -350,8 +352,14 @@ fn split_in_order_batch_completion_expands_to_every_chain() {
         .submit(&transport, &[&buffer], &mut [])
         .expect("third submission should succeed");
 
-    // The device reports all three with the single used entry the
-    // feature allows, naming the last chain of the batch.
+    // Poison the skipped ring slots (`1` and `2`, including `used_idx - 1`)
+    // before completing the batch: per virtio 1.2 §2.7.9 the device writes
+    // only at its current `used.idx` (`0`) and leaves skipped slots untouched.
+    split(&queue).device_poison_used_slot(1, 0xdead, 0xbeef);
+    split(&queue).device_poison_used_slot(2, 0xcafe, 0xbabe);
+
+    // The device reports all three with the single used entry at `used.idx`
+    // naming the last chain of the batch.
     split(&queue).device_complete_batch(third, 8, 3);
 
     assert_eq!(
@@ -369,6 +377,41 @@ fn split_in_order_batch_completion_expands_to_every_chain() {
         Ok(Some((third, 8))),
         "the entry the device wrote carries the real length"
     );
+    assert_eq!(queue.pop_used(), Ok(None));
+    assert_eq!(queue.available_descriptors(), 8);
+}
+
+#[test]
+fn split_in_order_back_to_back_batches_decode_from_each_batch_start() {
+    let transport = transport();
+    let mut queue = VirtQueue::new(&transport, 0, 8, 1, features(VirtioFeatures::IN_ORDER))
+        .expect("queue should initialize");
+
+    let mut out1 = [0_u8; 16];
+    let mut out2 = [0_u8; 32];
+    let mut out3 = [0_u8; 48];
+    let mut out4 = [0_u8; 64];
+    let mut out5 = [0_u8; 80];
+    let id0 = queue.submit(&transport, &[], &mut [&mut out1]).unwrap();
+    let id1 = queue.submit(&transport, &[], &mut [&mut out2]).unwrap();
+    let id2 = queue.submit(&transport, &[], &mut [&mut out3]).unwrap();
+    let id3 = queue.submit(&transport, &[], &mut [&mut out4]).unwrap();
+    let id4 = queue.submit(&transport, &[], &mut [&mut out5]).unwrap();
+
+    // Poison skipped slots of both batches before the device publishes them.
+    split(&queue).device_poison_used_slot(1, 0xbad1, 1);
+    split(&queue).device_poison_used_slot(2, 0xbad2, 2);
+    split(&queue).device_poison_used_slot(4, 0xbad4, 4);
+
+    // Device publishes two consecutive batches before the driver drains either.
+    split(&queue).device_complete_batch(id2, 11, 3);
+    split(&queue).device_complete_batch(id4, 22, 2);
+
+    assert_eq!(queue.pop_used_with_len(), Ok(Some((id0, 16))));
+    assert_eq!(queue.pop_used_with_len(), Ok(Some((id1, 32))));
+    assert_eq!(queue.pop_used_with_len(), Ok(Some((id2, 11))));
+    assert_eq!(queue.pop_used_with_len(), Ok(Some((id3, 64))));
+    assert_eq!(queue.pop_used_with_len(), Ok(Some((id4, 22))));
     assert_eq!(queue.pop_used(), Ok(None));
     assert_eq!(queue.available_descriptors(), 8);
 }
@@ -568,6 +611,103 @@ fn packed_in_order_batch_completion_expands_to_every_chain() {
     assert_eq!(queue.pop_used_with_len(), Ok(Some((third, 8))));
     assert_eq!(queue.pop_used(), Ok(None));
     assert_eq!(queue.available_descriptors(), 8);
+}
+
+#[test]
+fn packed_used_descriptor_reads_flags_then_fences_then_reads_id_and_len() {
+    use core::cell::RefCell;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Step {
+        Flags,
+        Acquire,
+        IdLen,
+    }
+
+    // Used descriptor (AVAIL == USED == used_wrap): flags -> acquire -> id/len.
+    let steps = RefCell::new(alloc::vec::Vec::new());
+    let result = super::packed::read_used_entry(
+        || {
+            steps.borrow_mut().push(Step::Flags);
+            PACKED_F_AVAIL | PACKED_F_USED
+        },
+        || steps.borrow_mut().push(Step::Acquire),
+        || {
+            steps.borrow_mut().push(Step::IdLen);
+            (7, 512)
+        },
+        true,
+    );
+    assert_eq!(result, Some((7, 512)));
+    assert_eq!(*steps.borrow(), [Step::Flags, Step::Acquire, Step::IdLen]);
+
+    // Available (not yet used) descriptor: only flags are read.
+    let steps = RefCell::new(alloc::vec::Vec::new());
+    let result = super::packed::read_used_entry(
+        || {
+            steps.borrow_mut().push(Step::Flags);
+            PACKED_F_AVAIL
+        },
+        || steps.borrow_mut().push(Step::Acquire),
+        || {
+            steps.borrow_mut().push(Step::IdLen);
+            (7, 512)
+        },
+        true,
+    );
+    assert_eq!(result, None);
+    assert_eq!(*steps.borrow(), [Step::Flags]);
+}
+
+#[test]
+fn packed_concurrent_publish_observes_post_barrier_id_and_len() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let transport = transport();
+    let mut queue = VirtQueue::new(&transport, 0, 8, 1, features(VirtioFeatures::RING_PACKED))
+        .expect("queue should initialize");
+
+    // Verify repeatedly across ring wrap-arounds that a concurrent device
+    // updating `id` and `len` before releasing `flags` is never observed
+    // with pre-publish values.
+    const ROUNDS: usize = 200;
+    let mut buffer = [0_u8; 64];
+    for round in 0..ROUNDS {
+        let id = queue
+            .submit(&transport, &[], &mut [&mut buffer])
+            .expect("submission should succeed");
+        let position = (round % 8) as u16;
+        let wrap = (round / 8) % 2 == 0;
+        let expected_len = (round as u32 % 64) + 1;
+        let ring_ptr = packed(&queue) as *const super::packed::PackedRing<FakeTransport> as usize;
+        let started = Arc::new(AtomicBool::new(false));
+        let started_dev = Arc::clone(&started);
+
+        let handle = std::thread::spawn(move || {
+            // SAFETY: the main thread joins this handle before mutating or
+            // dropping `queue`, and only the device-side descriptor slot at
+            // `position` is written while the driver polls `flags`.
+            let ring = unsafe { &*(ring_ptr as *const super::packed::PackedRing<FakeTransport>) };
+            started_dev.store(true, Ordering::Release);
+            ring.device_complete(position, wrap, id, expected_len);
+        });
+
+        while !started.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        let completion = loop {
+            if let Some(entry) = queue
+                .pop_used_with_len()
+                .expect("valid completion must not fault")
+            {
+                break entry;
+            }
+            core::hint::spin_loop();
+        };
+        handle.join().expect("device thread should not panic");
+        assert_eq!(completion, (id, expected_len));
+    }
 }
 
 #[test]
@@ -900,6 +1040,71 @@ fn a_reset_lets_a_faulted_queue_run_again() {
         .expect("the queue works after a reset");
     split(&queue).device_complete(token, 8);
     assert_eq!(queue.pop_used_with_len(), Ok(Some((token, 8))));
+}
+
+/// A transport whose pool translates a 64 KiB window and is followed by
+/// a page of real memory the device cannot reach.
+fn windowed_transport() -> (WindowDmaPool, FakeTransport<WindowDmaPool>) {
+    let pool = WindowDmaPool::with_unmapped_tail(16 * 4096, 4096);
+    let transport = FakeTransport::with_dma(FakeTransportConfig::default(), pool.clone());
+    (pool, transport)
+}
+
+fn empty_chain() -> [ChainEntry; MAX_CHAIN_BUFFERS] {
+    [ChainEntry {
+        addr: 0,
+        len: 0,
+        writable: false,
+    }; MAX_CHAIN_BUFFERS]
+}
+
+#[test]
+fn a_buffer_running_past_the_window_is_refused_with_its_address() {
+    let (pool, transport) = windowed_transport();
+    let mut queue = VirtQueue::new(&transport, 0, 8, 2, features(VirtioFeatures::empty()))
+        .expect("queue should initialize");
+    // Starts inside the window, so a first-byte translation accepts it.
+    let straddling = pool.straddling_the_window_end(16, 16);
+    let refused = VirtqueueError::Unreachable {
+        address: straddling.as_ptr() as usize,
+        bytes: 32,
+    };
+
+    let mut chain = empty_chain();
+    assert_eq!(
+        build_chain(&transport, &[straddling], &mut [], &mut chain),
+        Err(refused)
+    );
+
+    let in_flight = queue.available_descriptors();
+    assert_eq!(
+        queue.submit(&transport, &[straddling], &mut []),
+        Err(IoError::DeviceFault)
+    );
+    assert_eq!(queue.available_descriptors(), in_flight);
+}
+
+#[test]
+fn a_buffer_wholly_inside_the_window_translates_as_before() {
+    let (pool, transport) = windowed_transport();
+    let mut queue = VirtQueue::new(&transport, 0, 8, 2, features(VirtioFeatures::empty()))
+        .expect("queue should initialize");
+    let page = pool.pages(1);
+    // SAFETY: `pool.pages(1)` allocates one 4096-byte initialized
+    // DMA page that stays alive for the rest of the test.
+    let bytes = unsafe { core::slice::from_raw_parts(page.as_ptr(), 4096) };
+
+    let mut chain = empty_chain();
+    let used = build_chain(&transport, &[bytes], &mut [], &mut chain)
+        .expect("a page inside the window translates");
+    assert_eq!(used, 1);
+    assert_eq!(chain[0].addr, page.device_address().get());
+    assert_eq!(chain[0].len, 4096);
+    assert!(!chain[0].writable);
+
+    queue
+        .submit(&transport, &[bytes], &mut [])
+        .expect("the same page can be submitted");
 }
 
 #[test]

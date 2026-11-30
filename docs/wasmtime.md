@@ -5,13 +5,176 @@ at `../wasmtime/crates/wasmtime`.
 
 ## Required revision
 
-The local checkout must be at (branch `helios/next-solver-bindgen`):
+The local checkout must be at (branch `helios/sync-main-52-2026-11`):
 
 ```text
-18b428e6becfb6138b877a3fe70afb08bf5724ba
+effe8f3fdd127abaceb968941c188cf8ecf23770
 ```
 
-That revision is `helios/stack-limit-percpu` at
+`helios/sync-main-52-2026-11` replays the 43 surviving Helios fork commits from
+`helios/security-52` (`b3d6003675b47b86a089dc7e741a3a25cd8e2061`) onto upstream
+`bytecodealliance/wasmtime` `main` at `b738a89287bb78e51c06ac9624014bbda3c1429f`
+(Wasmtime 52.0.0-dev, #1334), dropping the cherry-picked `56131f786d` that
+landed upstream in bytecodealliance/wasmtime#15350 (`6f943d5b0a`).
+
+`helios/security-52` (`b3d6003675b47b86a089dc7e741a3a25cd8e2061`) is `helios/bti-52` at
+`0980d541fce78a40acd2178602c9a8ca5b67620b` plus two additive commits for guest
+preemption safety and component resource-table accounting (#720, #708):
+
+- Bulk-memory libcalls re-derive linear memory base pointers after resuming
+  from stack-limit interruption so a preempted copy/fill cannot write through
+  a stale base (#720).
+- `ResourceTableLimiter` exposes per-entry host memory accounting on component
+  resource tables so Helios can charge table entries against an instance's
+  user-memory budget (#708).
+
+`helios/bti-52` (`0980d541fce78a40acd2178602c9a8ca5b67620b`) is
+`helios/stack-reserve-52` at
+`e3e02d3d7aaaf3317d6211ae61a942983fea8aa2` plus three additive commits for
+AArch64 Branch Target Identification and suspended-fiber return-address
+signing (#370):
+
+- `wasmtime_fiber_switch` on AArch64 begins with a `bti c` (`hint #34`)
+  landing pad so the final `blr x22` from a finished fiber lands legally on
+  guarded pages.
+- `wasmtime`'s `fiber-return-address-signing` feature
+  (`wasmtime-fiber/return-address-signing`) signs a suspended AArch64 fiber's
+  return address with key A and the stack pointer as modifier (`paciasp`/`autiasp`),
+  and signs the initial fiber frame's `lr` to match.
+- `tests/disas/aarch64-bti.wat` pins Cranelift's AArch64 BTI landing pads on
+  function entries, indirect tail calls through `x16`, `br_table` targets,
+  and exception handler blocks under `use_bti`.
+
+`helios/stack-reserve-52` (`e3e02d3d7aaaf3317d6211ae61a942983fea8aa2`) is
+`helios/sync-main-52` at
+`56131f786d90a136fec6e80e143de18e5b38e8de` plus six additive commits, which
+let an embedder that commits fiber stacks lazily commit the stack host code
+needs before anything touches it (#535):
+
+- A store keeps a reserve limit beside its real stack limit and publishes
+  the higher of the two, so the resumable check compiled code already makes
+  fails at a stack pointer between them. `Store::stack_reserve_callback`
+  installs the embedder's answer: called with the stack pointer, it commits
+  what host code needs below it and returns the new limit. It runs from
+  `stack_limit_interrupt` before the interrupt callback, and at a wasm entry
+  whose stack pointer is already below the limit. The limit is kept per
+  fiber. An error from the callback ends the call.
+- Cranelift functions can declare `resumable_stack_limit`: a prologue check
+  for a frame above a threshold that calls a `preserve_all` function with
+  `vmctx` and the frame's lowest address instead of trapping, after the
+  frame record is set up and before a byte of the frame is touched. x86-64,
+  AArch64 and RISC-V 64 emit it; s390x and Pulley refuse a function that
+  declares it.
+- `Config::stack_limit_large_frame(Some(threshold))` sets that check on
+  every compiled function, reading the limit from the place
+  `stack_limit_location` names. It is a tunable compared exactly when a
+  module is loaded. `Engine::new` refuses it without stack-limit
+  interruption, under Winch, and with a collector other than the null one.
+
+Helios needs it because wasm descends a lazily committed fiber stack
+without faulting, and a host call from the bottom, or a frame larger than
+what is committed past the limit, then ran on stack nothing had committed.
+The kernel's callback is `install_stack_reserve` in
+`kernel/src/wasmtime_adapter/store.rs`, and the threshold is
+`helios_artifact::CWASM_STACK_LIMIT_LARGE_FRAME`, set by the kernel engine
+and by every producer of a cwasm.
+
+`56131f786d90a136fec6e80e143de18e5b38e8de` cherry-picks upstream
+`bytecodealliance/wasmtime#15350` (`6f943d5b0a`, "deliver `dropped` events as
+appropriate for host-written streams") onto
+`83843e3ad9613bf4d9f5a860ef8bb5aa5d9a9de5`, moving `dropped: bool` into
+`ProducerState<P, B>` inside `LockedState` so host-produced streams do not lose
+their dropped state across buffered reads (#1148).
+
+`helios/sync-main-52` replays the 32 surviving Helios fork commits from
+`helios/caller-memory` (`5048e15b9626f0382e9a5df653668a0d44b017ed`) onto
+upstream `bytecodealliance/wasmtime` `main` at
+`591684039699641a3ec725fbc86fc8c9f7681211` (Wasmtime 52.0.0-dev, #1099, which
+already includes bytecodealliance/wasmtime#13949 / `fb8c7616d6` from
+`helios/realloc-task-context`), dropping patches and hunks superseded upstream
+(`a34ece0e5a` via #14524, `18b428e6be` via #14193, and the `custom/vm.rs`
+`decommit_pages` and `decommit_queue.rs` `std::io` hunks via #14774 and #14874).
+
+Commit `83843e3ad9` tells a host function the linear memory of the call it is serving:
+
+- `Access::caller_memory()` returns the memory named by the `canon lower`
+  options the guest called through: the calling subcomponent's own memory.
+  It is `None` when those options name no memory or a shared one, and for an
+  `Access` that serves no guest call (`Access::new`, a spawned task).
+- The answer belongs to the call. The runtime captures the calling instance
+  and its options index when the host call is entered, on the array, register
+  and async-lowered paths alike, and carries them in that call's `Access`, or
+  in the `Accessor` its host future owns. A concurrent host that suspends
+  answers with its own call's memory after any number of other calls ran.
+- `LinkerInstance::func_wrap_access` is `func_wrap` with the store handed over
+  as an `Access`; `bindgen!` registers synchronous `store` imports through it.
+  `func_wrap_concurrent_immediate` hands its closure an `Access` as well, and
+  `Access` gains `data()` beside `data_mut()`.
+- Each component instance records the `Memory` handle of every core memory
+  its canonical options extract, as instantiation extracts it, so the lookup
+  is an index; `get_default_memory` reads the same record.
+
+Helios needs it because every span a guest passes to `gpu`, `surface`,
+`display` or `device` names "this instance's linear memory", and a component
+composed from several subcomponents has several. `get_default_memory`
+returns `None` for those, so the kernel's one recorded memory per store
+refused every span the WebGPU provider's Venus driver sent from inside
+`pride-flag` (`bad-span`). The kernel now resolves each span against the
+calling call's memory and keeps no memory in its store data.
+
+The revision it replaces is `helios/register-component-hosts` at
+`e06abcd4ca43e6af7b30d577f53c2e6848c9ac5e`, which combines the register trampoline implementation with
+`helios/borrowed-sync-wit-inputs` at `6e4440eff80a35670c7622d4be28d422ab624461`.
+Typed synchronous scalar and resource-handle imports select precompiled native
+register trampolines; other imports retain the array ABI. Canonical validation,
+resource scopes, call hooks and traps remain in the existing runtime helpers.
+
+Borrowed-input preparation extends to synchronous WIT functions
+implemented by asynchronous Rust hosts. `func_wrap_async_prepare` and bindgen's
+`borrowed | async` option complete input validation and request construction
+before the host future starts, retaining only the owned request across suspension.
+
+`helios/borrowed-host-inputs` at
+`578de3c7598ded3a324f08cab7fb2d64e7e9401b` adds scoped guest-memory borrowing to
+`helios/data-host-task-fast-path` at
+`685697120ea7dcf237fb5b7ef6b08fc4456c6fab`. `func_wrap_data_memory` separates
+mutable host data from a read-only memory view that cannot reenter guest code.
+The `borrowed` bindgen import option uses validated cursors for string and
+byte-list inputs, including aggregates. Async WIT imports prepare an owned
+request synchronously before starting their host future; guest references cannot
+cross that boundary. UTF-16 decoding, resource scopes, traps and owned results
+retain their canonical ABI behavior.
+
+`helios/data-host-task-fast-path` adds data-only synchronous host registration to
+`helios/immediate-wit-imports` at
+`dd02866a754619ca217201a91a32d2a1f0bdb08b`. `func_wrap_data` exposes only
+store data to the callback, preventing same-store guest reentry. Synchronous
+lowering skips the HostTask lifecycle when parameter and result types do not
+access resource/task state and the result does not require guest realloc.
+Generated synchronous imports without Store access use this registration;
+resource-bearing, reallocating, Store-taking and async calls retain their
+existing lifecycle.
+
+`helios/immediate-wit-imports` adds immediate host implementations of async WIT imports to
+`helios/guest-memory-residency` at
+`d10291f68ec29a00ec0261fb72d42069be198770`. The
+`func_wrap_concurrent_immediate` registration and bindgen's `immediate` import
+flag retain async WIT typing and canonical lowering while returning directly,
+without a host future allocation. Resource scopes and reentry checks use the
+existing completed-result path.
+
+`helios/guest-memory-residency` is `helios/next-solver-bindgen` at
+`18b428e6becfb6138b877a3fe70afb08bf5724ba` plus one additive commit (#537):
+a store may register a `GuestMemoryResidency`
+(`Store::set_guest_memory_residency`), which the component event loop asks,
+in the poll that copies, whether the guest bytes a `stream` or `future`
+transfer is about to touch are present; an absent page makes the copy wait
+for the embedder's fault-in and check again. A host consumer whose payload
+holds strings or lists is polled on a worker fiber when a hook is
+registered, because the bytes its lift follows cannot be named in advance.
+A store with no hook pays one branch per copy.
+
+`helios/next-solver-bindgen` is `helios/stack-limit-percpu` at
 `1ed7678a8ee4f57cbe4a4e89ade7f7fda6092055` plus upstream
 bytecodealliance/wasmtime#14193 (30dddb655), which spells out the type
 arguments of `with_getter` and `Access::new` in the code `bindgen!`
@@ -213,7 +376,7 @@ modules (`wasmtime::Instance::get_memory`) and not for components. The
 accessor returns `None` when the component instantiated no memory or more
 than one.
 
-CI checks out the same commit from `lexoliu/wasmtime` at depth one; the pin
+CI checks out the same commit from `helios-kernel/wasmtime` at depth one; the pin
 lives in one place, `.github/actions/checkout-wasmtime/action.yml`, and every
 workflow that needs the workspace to resolve uses that action. Update the pin
 there and the revision here in the same change.
@@ -221,51 +384,57 @@ there and the revision here in the same change.
 This revision is based on upstream Wasmtime commit:
 
 ```text
-2fb59986ce75a005e0d12fd4637f2e772bb659fd
+b738a89287bb78e51c06ac9624014bbda3c1429f
 ```
 
-It corresponds to Wasmtime 48.0.0-dev and requires Rust 1.95 or newer. Helios
+It corresponds to Wasmtime 52.0.0-dev and requires Rust 1.95 or newer. Helios
 pins `nightly-2026-11-03` in `rust-toolchain.toml` for Rust 1.101 and installs all
 host, bare-metal, and WASI targets used by the workspace.
 
 ## Patch series
 
-The local `helios-upstream-series-ready` branch is organized as a stacked,
-independently reviewable series. Each `pr-ready/*` branch points at the tip intended
-for that upstream pull request:
+The local `helios/sync-main-52-2026-11` branch carries the remaining Helios fork commits
+on top of upstream `main`:
 
-1. `pr-ready/no-std-threads` — host-provided synchronization primitives and no-std
+1. `no-std-threads` — host-provided synchronization primitives and no-std
    WebAssembly threads support.
-2. `pr-ready/no-std-pooling` — no-std pooling allocator, including deterministic
+2. `no-std-pooling` — no-std pooling allocator, including deterministic
    single-shard selection where host thread-local storage is unavailable.
-3. `pr-ready/generic-fiber-pool` — bounded reuse of generic async fiber stacks.
-4. `pr-ready/custom-vm-accessible-reset` — reset only the accessible prefix of
+3. `generic-fiber-pool` — bounded reuse of generic async fiber stacks.
+4. `custom-vm-accessible-reset` — reset only the accessible prefix of
    custom-VM linear memories.
-5. `pr-ready/global-pass-timing` — aggregate Cranelift pass timings published by
+5. `global-pass-timing` — aggregate Cranelift pass timings published by
    parallel compiler workers.
-6. `pr-ready/riscv64-simd-fail-fast` — reject SIMD and relaxed-SIMD during
-   configuration validation when a riscv64 target does not enable the V
-   extension.
-7. `pr-ready/riscv64-inline-copy` — scalarize fixed-size inline copies when an ISA
-   lacks native 128-bit SIMD. This fixes GC `array.copy` compilation on
-   riscv64 without the V extension and includes a target-specific disassembly
-   regression test.
 
-The final commit on `helios-upstream-series-ready` remains a Helios integration
-patch: it separates Component Model Async ABI compilation
-from Wasmtime's async runtime/fiber support so the compiler plugin can produce
-compatible artifacts while the no-std kernel only loads and runs precompiled
-code. It should remain in the fork unless upstream agrees on that feature
-boundary.
+It also retains the Helios integration patch that separates Component Model
+Async ABI compilation from Wasmtime's async runtime/fiber support so the
+compiler plugin can produce compatible artifacts while the no-std kernel only
+loads and runs precompiled code. It should remain in the fork unless upstream
+agrees on that feature boundary.
 
-Two former fork patches were removed because upstream already provides their
-functionality:
+Former fork patches and hunks were removed because upstream already provides
+their functionality:
 
 - Cranelift pass timing already computes `now.duration_since(start)` correctly.
 - Component async TLS already uses slot 1 of the custom-platform
   `wasmtime_tls_get`/`wasmtime_tls_set` ABI. Helios implements both Wasmtime TLS
   slots through `WasmtimeTlsSlots`; the removed standalone component-TLS symbols
   must not be reintroduced.
+- Inline copy scalarization without native 128-bit SIMD (`a34ece0e5a`,
+  `pr-ready/riscv64-inline-copy`) landed upstream in
+  bytecodealliance/wasmtime#14524 (`fc03998641`).
+- Configuration validation rejecting SIMD and relaxed-SIMD on riscv64 without
+  the V extension (`pr-ready/riscv64-simd-fail-fast`) landed upstream in
+  bytecodealliance/wasmtime#14897 (`d706822a76`).
+- Explicit type arguments on `with_getter` and `Access::new` for the
+  next-generation trait solver (`18b428e6be`, `helios/next-solver-bindgen`)
+  landed upstream in bytecodealliance/wasmtime#14193 (`30dddb6556`).
+- Custom-VM `decommit_pages` and `no_std` `decommit_queue` cleanup from the
+  no-std pooling series landed upstream in bytecodealliance/wasmtime#14774
+  (`db82603b51`) and bytecodealliance/wasmtime#14874 (`c16fd4dee9`).
+- Host-written stream `dropped` event delivery (`56131f786d`, cherry-picked for
+  #1148) is now part of upstream `main` in bytecodealliance/wasmtime#15350
+  (`6f943d5b0a`).
 
 Do not submit replacement patches for those upstream implementations.
 
@@ -281,11 +450,16 @@ vendored revision moves, rather than pointing bindgen at the sibling tree.
 
 ## Cranelift x86 vector-state properties
 
-The x86 backend preserves no vector state beyond FXSAVE at interrupts and the
-`preserve_all` trampoline's 128-bit xmm0-xmm15 save at stack-limit checks
-(`x86/src/extended_state.rs`). That is sound only while the fork's x64
+The x86 backend preserves legacy x87/SSE via `FXSAVE64`/`FXRSTOR64` at
+ordinary interrupts and exceptions and 128-bit `xmm0`–`xmm15` at
+stack-limit checks (`x86/src/extended_state.rs`). A page fault on a
+swapped-out page interrupts guest code at an arbitrary instruction and
+suspends the fiber, so its trampoline saves every enabled `XCR0`
+component with `XSAVE64` before entering Rust and restores it with
+`XRSTOR64` before `iretq`. Keeping `FXSAVE64` on ordinary interrupts and
+stack-limit checks is sound only while the fork's x64
 Cranelift backend keeps three properties, which hold at
-`1ed7678a8ee4f57cbe4a4e89ade7f7fda6092055` and which every move of the fork
+`effe8f3fdd127abaceb968941c188cf8ecf23770` and which every move of the fork
 must keep:
 
 - **A, 128-bit only.** Every EVEX instruction in the assembler is declared
@@ -350,8 +524,11 @@ Sv48 rather than falling back to a profile the compiled code does not match.
 
 Swap (#25) rides on the same reservations but needs a second piece from each
 backend: a not-present page-table encoding that carries a swap token, installed
-as a `SwapVmHooks` table. Only aarch64 has that today; riscv64 and x86_64 call
-`disable_swap(SwapDisabled::NoSwapHooks)` until they do.
+as a `SwapVmHooks` table. Both `aarch64` and `x86_64` install swap hooks and
+back swap on the `helios-data` scratch disk (`x86_64` uses an L1TF-safe
+inverted-PFN encoding with hardware `ACCESSED` ageing and an `XSAVE64`/`XRSTOR64`
+fault trampoline); `riscv64` still calls `disable_swap(SwapDisabled::NoSwapHooks)`
+until it gains its own encoding.
 
 ## Fiber stacks
 
@@ -360,10 +537,17 @@ the `StackCreator` installed by `kernel/src/wasmtime_adapter/fiber_stack.rs`.
 A stack is one slot of the arena in `kernel/src/memory/fiber_stack.rs`:
 `[guard][stack]` inside one reservation of
 `total_stacks × (64 KiB + COMPONENT_ASYNC_STACK_SIZE)` of user address space,
-with only the top page committed when the stack is created and every page
-below it committed by the page-fault handler that touches it.
-`async_stack_keep_resident` is not set, because the generic pool retains no
-stack between instances and there is nothing to keep resident.
+with its top entry window (`FIBER_STACK_ENTRY_RESERVE`) committed when the
+stack is created, through the user pool's fallible path (a typed out-of-memory
+when the pool is exhausted). Every page below that window is committed ahead
+of the guest by the runtime's stack-reserve callback
+(`commit_fiber_stack_reserve`), which keeps `FIBER_STACK_HOST_RESERVE` bytes
+committed below every checked guest stack pointer (stepping by
+`FIBER_STACK_COMMIT_STEP` and returning a typed out-of-memory error after
+notifying the OOM killer when the pool is exhausted). A fault on an
+uncommitted fiber-stack page fails fast as a kernel defect; `async_stack_keep_resident`
+is not set, because the generic pool retains no stack between instances and
+there is nothing to keep resident.
 
 ## Runtime-performance context
 
@@ -378,4 +562,4 @@ to 46 ms by avoiding a full static-reservation page-table scan on Store drop.
 
 After changing the required revision, run the full check matrix from the
 repository root and recapture the canonical release AOT baseline described in
-`CLAUDE.md` §3.5.
+`AGENTS.md` §3.6.

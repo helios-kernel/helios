@@ -4,12 +4,11 @@
 //!
 //! Every allocator in this module is reached from two contexts that
 //! share one processor: an ordinary task, and the interrupt handler
-//! that preempts it. The handler really does allocate. A virtio
-//! interrupt ends in [`crate::Notify::notify_all`], which is
-//! `event_listener::Event::notify`; that call allocates its shared
-//! state the first time it runs, and waking a listener calls
-//! `Waker::wake`, whose `async_task` vtable frees the task when the
-//! wake drops the last reference to a finished one.
+//! that preempts it. The handler really does allocate or free. A virtio
+//! interrupt ends in [`crate::Notify::notify_all`] (or virtio's own
+//! `Notify::notify_all`), and waking a listener calls `Waker::wake`,
+//! whose `async_task` vtable frees the task when the wake drops the
+//! last reference to a finished one.
 //!
 //! A plain spin lock cannot survive that. A task holding the heap lock
 //! on processor N, interrupted on N by a handler that allocates, spins
@@ -86,70 +85,104 @@ impl<T> IrqSafeMutex<T> {
     pub(crate) fn with<R>(&self, act: impl FnOnce(&mut T) -> R) -> R {
         with_local_interrupts_masked(|| act(&mut self.value.lock()))
     }
-
-    /// Runs `act` when the lock is free, and answers `None` when it is
-    /// not, without ever spinning.
-    ///
-    /// This is the form a page-fault handler is allowed to use. A fault
-    /// arrives inside whatever the interrupted code was doing, and that
-    /// code may be holding this very lock on this very processor;
-    /// [`Self::with`] would then spin on a word only the interrupted
-    /// context can clear. Answering `None` lets the handler fall back on
-    /// state it owns alone instead of deadlocking against itself.
-    ///
-    /// The mask goes outside the attempt for the same reason it does in
-    /// [`Self::with`]: an interrupt that arrives between taking the lock
-    /// and running `act` would find the lock held.
-    pub(crate) fn try_with<R>(&self, act: impl FnOnce(&mut T) -> R) -> Option<R> {
-        with_local_interrupts_masked(|| self.value.try_lock().map(|mut value| act(&mut value)))
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
     use super::IrqSafeMutex;
+    use crate::test_support::test_interrupts_enabled;
     use helios_hal::critical_section::with_local_interrupts_masked;
 
     /// Nesting the mask is correct without a depth counter, and the
     /// guarded value stays reachable throughout.
     ///
-    /// On a real backend the inner `mask` finds interrupts already
-    /// disabled, answers `false`, and its restore leaves them that way,
-    /// so only the outermost restore re-enables them. A hosted target
-    /// has no interrupts, so what this test can observe is only that
-    /// nested regions run and return their values; the ordering of the
-    /// hardware flag is not visible here and is the backend's
-    /// `InterruptOps` to get right.
+    /// The inner `mask` finds interrupts already disabled, answers `false`,
+    /// and its restore leaves them masked until the outermost restore
+    /// re-enables them.
     #[test]
     fn a_masked_region_nests_and_returns() {
         let lock = IrqSafeMutex::new(1usize);
+        assert!(
+            test_interrupts_enabled(),
+            "interrupts start enabled on the test processor"
+        );
 
         let total = with_local_interrupts_masked(|| {
+            assert!(!test_interrupts_enabled());
             let outer = lock.with(|value| {
+                assert!(!test_interrupts_enabled());
                 *value += 1;
                 *value
             });
-            let inner = with_local_interrupts_masked(|| lock.with(|value| *value * 10));
+            assert!(
+                !test_interrupts_enabled(),
+                "inner lock release must not unmask an enclosing masked region"
+            );
+            let inner = with_local_interrupts_masked(|| {
+                assert!(!test_interrupts_enabled());
+                lock.with(|value| *value * 10)
+            });
+            assert!(
+                !test_interrupts_enabled(),
+                "nested masked region exit must leave the outer mask active"
+            );
             outer + inner
         });
 
+        assert!(
+            test_interrupts_enabled(),
+            "outermost masked region exit must re-enable interrupts"
+        );
         assert_eq!(total, 2 + 20);
-        lock.with(|value| assert_eq!(*value, 2));
+        lock.with(|value| {
+            assert!(!test_interrupts_enabled());
+            assert_eq!(*value, 2);
+        });
+        assert!(test_interrupts_enabled());
     }
 
-    /// The mask is released even when the guarded region unwinds, so a
-    /// failing host test cannot leave the processor masked for every
-    /// test that runs after it.
+    /// Both the interrupt mask and the spin lock are released when the
+    /// guarded region unwinds, so a failing test cannot leave the
+    /// processor masked or deadlock the lock.
     #[test]
     fn a_panicking_region_still_restores_the_mask() {
         let lock = IrqSafeMutex::new(0usize);
-        let outcome = std::panic::catch_unwind(|| {
-            with_local_interrupts_masked(|| panic!("the guarded region failed"));
-        });
+        assert!(
+            test_interrupts_enabled(),
+            "interrupts start enabled on the test processor"
+        );
+        let masked_while_locked = AtomicBool::new(false);
+        let lock_held_inside = AtomicBool::new(false);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lock.with(|value| {
+                masked_while_locked.store(!test_interrupts_enabled(), Ordering::Relaxed);
+                lock_held_inside.store(lock.value.is_locked(), Ordering::Relaxed);
+                *value = 1;
+                panic!("the guarded region failed");
+            });
+        }));
         assert!(outcome.is_err());
+        assert!(
+            masked_while_locked.load(Ordering::Relaxed),
+            "interrupts must be masked while IrqSafeMutex::with runs"
+        );
+        assert!(
+            lock_held_inside.load(Ordering::Relaxed),
+            "the spin lock must be held while IrqSafeMutex::with runs"
+        );
+        assert!(
+            test_interrupts_enabled(),
+            "unwinding out of IrqSafeMutex::with must restore the interrupt mask"
+        );
+        assert!(
+            lock.value.try_lock().is_some(),
+            "unwinding out of IrqSafeMutex::with must release the spin lock"
+        );
 
-        // The mask was restored, so the lock is still usable.
         lock.with(|value| *value += 1);
-        lock.with(|value| assert_eq!(*value, 1));
+        lock.with(|value| assert_eq!(*value, 2));
+        assert!(test_interrupts_enabled());
     }
 }

@@ -33,14 +33,26 @@ pub(crate) enum VsockUnsupported {
         "vsock needs an AF_VSOCK host socket, which only Linux provides; \
          run this session with --rpc-transport serial"
     )]
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    #[cfg_attr(
+        all(target_os = "linux", not(test)),
+        expect(
+            dead_code,
+            reason = "only constructed on non-Linux hosts where AF_VSOCK is absent"
+        )
+    )]
     HostOperatingSystem,
     #[error(
         "vsock needs {VHOST_VSOCK_DEVICE_NAME}, which this host does not expose; \
          load the vhost_vsock kernel module (modprobe vhost_vsock) or run this \
          session with --rpc-transport serial"
     )]
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(
+        all(not(target_os = "linux"), not(test)),
+        expect(
+            dead_code,
+            reason = "only constructed on Linux hosts probing /dev/vhost-vsock"
+        )
+    )]
     VhostDeviceMissing,
     #[error(
         "vsock needs {VHOST_VSOCK_DEVICE_NAME} to be readable and writable by this \
@@ -48,7 +60,13 @@ pub(crate) enum VsockUnsupported {
          so put this account in the kvm group or relax the node's mode, or run this \
          session with --rpc-transport serial"
     )]
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(
+        all(not(target_os = "linux"), not(test)),
+        expect(
+            dead_code,
+            reason = "only constructed on Linux hosts probing /dev/vhost-vsock"
+        )
+    )]
     VhostDeviceUnusable(#[source] std::io::Error),
 }
 
@@ -224,14 +242,15 @@ impl AsyncVsockStream {
     }
 }
 
+// SAFETY: `AsyncVsockStream`'s `Read` and `Write` implementations only
+// forward to `self.stream` and never move out or drop the underlying socket.
 #[cfg(target_os = "linux")]
 unsafe impl async_io::IoSafe for AsyncVsockStream {}
 
 #[cfg(target_os = "linux")]
 impl std::os::fd::AsFd for AsyncVsockStream {
     fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
-        use std::os::fd::AsRawFd as _;
-        unsafe { std::os::fd::BorrowedFd::borrow_raw(self.stream.as_raw_fd()) }
+        self.stream.as_fd()
     }
 }
 

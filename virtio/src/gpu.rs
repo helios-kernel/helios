@@ -35,8 +35,9 @@
 //! # Concurrency contract
 //!
 //! Every entry point takes `&self` and may be called from any processor.
-//! Control commands go through the shared `submit_chain` /
-//! `await_completion` pair, so the control queue lock is held only long
+//! Control commands go through the shared `submit_control` /
+//! `await_completion` pair, with their bytes in per-descriptor control
+//! slots, so the control queue lock is held only long
 //! enough to publish a chain and is never held across an await: several
 //! tasks have commands in flight at once and completions are routed back
 //! by descriptor identifier. The cursor queue works the same way on its
@@ -56,22 +57,27 @@ use async_lock::Mutex as AsyncMutex;
 use spin::Mutex;
 
 use helios_hal::display::{
-    BlobId, BlobScanout, CursorImage, DisplayError, DisplayMode, DisplayResult, FramebufferId,
-    MAX_BACKING_RANGES, MAX_SCANOUTS, PixelFormat, Point, Rect, ScanoutId, ScanoutInfo,
-    ScanoutList,
+    BlobId, BlobScanout, CursorImage, DisplayChangeMark, DisplayError, DisplayMode, DisplayResult,
+    FramebufferId, MAX_BACKING_RANGES, MAX_SCANOUTS, PixelFormat, Point, Rect, ScanoutId,
+    ScanoutInfo, ScanoutList,
 };
 use helios_hal::io::{IoError, IoResult};
-use helios_hal::iommu::PhysicalRange;
+use helios_hal::iommu::{DmaAccess, PhysicalRange};
 use helios_hal::pmm::PhysFrameRange;
 
-use crate::bus::{DeviceBus, DmaAddressing, DmaPool};
+use helios_hal::dma::{DmaForeignMapping, DmaMemory};
+
+use crate::bus::DeviceBus;
 use crate::features::{NegotiatedFeatures, RING_FEATURES, negotiate_with, renegotiate};
 use crate::inflight::{
-    InFlight, await_completion, drain_to_idle, reinitialize_requests, submit_chain_with_payload,
+    InFlight, await_completion, drain_to_idle, reinitialize_requests, submit_lent,
 };
-use crate::journal::Journal;
+use crate::journal::{Journal, allocate_dma_buffer};
 use crate::notify::Notify;
-use crate::queue::{VirtQueue, negotiated_queue_size};
+use crate::queue::{
+    ControlSlots, Lend, MAX_CHAIN_BUFFERS, Part, TransportBuffer, TransportForeignMapping,
+    VirtQueue, control_slots, exchange_blocking, negotiated_queue_size,
+};
 use crate::resume::{
     DeviceReset, Lost, PolledError, QuiesceError, ReinitError, conclude, driver_ok, polled_command,
 };
@@ -94,6 +100,15 @@ const CURSOR_QUEUE_SIZE: u16 = 16;
 /// A control chain is the request, the memory-entry table that only
 /// `RESOURCE_ATTACH_BACKING` carries, and the writable response.
 const CONTROL_CHAIN_LIMIT: u16 = 3;
+
+/// The largest control request a slot holds: a command header followed by
+/// the memory-entry table of a full backing, which `RESOURCE_CREATE_BLOB`
+/// carries with the longer command of the two that take one.
+const CONTROL_REQUEST_BYTES: usize =
+    render::CREATE_BLOB_BYTES + MAX_BACKING_RANGES * MEM_ENTRY_BYTES;
+/// The largest control response a slot holds: the EDID block, which is
+/// longer than every other reply.
+const CONTROL_RESPONSE_BYTES: usize = EDID_RESPONSE_BYTES;
 /// A cursor command is a single readable buffer: the device answers by
 /// returning the descriptor, not by writing a reply.
 const CURSOR_CHAIN_LIMIT: u16 = 1;
@@ -213,6 +228,40 @@ struct FramebufferRecord {
     format: PixelFormat,
 }
 
+/// One frame buffer entry with its active foreign DMA mappings kept alive
+/// until the device has released the resource.
+struct FramebufferEntry<T: VirtioTransport> {
+    record: FramebufferRecord,
+    _backing: Box<[TransportForeignMapping<T>]>,
+}
+
+/// Buffers or foreign mappings lent to the control queue until the device
+/// completes the chain.
+pub(super) enum GpuLent<T: VirtioTransport> {
+    None,
+    Buffer(TransportBuffer<T>),
+    Foreign(TransportForeignMapping<T>),
+}
+
+#[expect(
+    clippy::derivable_impls,
+    reason = "derive(Default) would require T: Default on the transport parameter"
+)]
+impl<T: VirtioTransport> Default for GpuLent<T> {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+impl<T: VirtioTransport> Lend for GpuLent<T> {
+    fn lent(&mut self, index: usize) -> Option<&mut [u8]> {
+        match (index, self) {
+            (0, Self::Buffer(buffer)) => Some(buffer.as_mut()),
+            _ => None,
+        }
+    }
+}
+
 /// One resource as it has to be created again on a device that lost it.
 #[derive(Clone, Debug)]
 struct ResourceRestore {
@@ -220,7 +269,7 @@ struct ResourceRestore {
     mode: DisplayMode,
     format: PixelFormat,
     /// The `virtio_gpu_mem_entry` table the backing was attached with.
-    entries: MemEntryTable,
+    entries: Box<[u8]>,
     /// Whether the attach has been sent: a creation that was between
     /// its two commands when the machine froze is restored as far as it
     /// had got, and its own next command finishes it.
@@ -242,6 +291,22 @@ struct CursorPlacement {
     hotspot: Point,
 }
 
+/// One command heading for the cursor queue, encoded under the queue lock at
+/// submission time so `MOVE_CURSOR` observes the active cursor image in ring
+/// order.
+#[derive(Clone, Copy)]
+enum CursorCommand {
+    Update {
+        scanout: ScanoutId,
+        position: Point,
+        image: Option<CursorImage>,
+    },
+    Move {
+        scanout: ScanoutId,
+        position: Point,
+    },
+}
+
 /// What the device has acknowledged holding, which a device that lost
 /// its state has to be asked for again.
 ///
@@ -254,7 +319,7 @@ struct CursorPlacement {
 /// frozen.
 #[derive(Clone, Debug)]
 struct Restorable {
-    resources: ArrayVec<ResourceRestore, MAX_FRAMEBUFFERS>,
+    resources: Vec<ResourceRestore>,
     scanouts: [Option<ScanoutAssignment>; MAX_SCANOUTS],
     cursors: [Option<CursorPlacement>; MAX_SCANOUTS],
 }
@@ -262,7 +327,7 @@ struct Restorable {
 impl Restorable {
     const fn new() -> Self {
         Self {
-            resources: ArrayVec::new_const(),
+            resources: Vec::new(),
             scanouts: [None; MAX_SCANOUTS],
             cursors: [None; MAX_SCANOUTS],
         }
@@ -416,9 +481,13 @@ impl RequestSubject {
 pub struct VirtioGpuDevice<T: VirtioTransport> {
     transport: T,
     control: AsyncMutex<VirtQueue<T>>,
-    control_inflight: InFlight<{ CONTROL_QUEUE_SIZE as usize }>,
+    control_inflight: InFlight<{ CONTROL_QUEUE_SIZE as usize }, GpuLent<T>>,
+    /// Every control command and its response, one slot per descriptor.
+    control_slots: ControlSlots<TransportBuffer<T>>,
     cursor: AsyncMutex<VirtQueue<T>>,
     cursor_inflight: InFlight<{ CURSOR_QUEUE_SIZE as usize }>,
+    /// Every cursor command, one slot per descriptor.
+    cursor_slots: ControlSlots<TransportBuffer<T>>,
     /// Raised by every device interrupt: a completion may be waiting on
     /// either queue.
     completions: Notify,
@@ -426,7 +495,7 @@ pub struct VirtioGpuDevice<T: VirtioTransport> {
     display_events: Notify,
     /// Frame buffers this device holds, and the geometry each was
     /// created with.
-    framebuffers: Mutex<ArrayVec<FramebufferRecord, MAX_FRAMEBUFFERS>>,
+    framebuffers: Mutex<Vec<FramebufferEntry<T>>>,
     /// Next resource id to hand out. Resource ids are the driver's to
     /// choose and `0` is reserved, so the counter starts at one and
     /// never reuses: a stale id then names nothing rather than naming
@@ -443,7 +512,7 @@ pub struct VirtioGpuDevice<T: VirtioTransport> {
     contexts: Mutex<render::ContextRecords>,
     /// The blob resources this device holds, and where in the aperture
     /// each mapped one sits.
-    blobs: Mutex<render::BlobRecords>,
+    blobs: Mutex<render::BlobEntries<T>>,
     /// Raised whenever a fence retires on any context. A broadcast,
     /// because every reader of a timeline is owed the same event; each
     /// re-reads the timeline it is following for itself.
@@ -463,11 +532,19 @@ pub struct VirtioGpuDevice<T: VirtioTransport> {
     /// told again. A spin lock held for a copy or one update, never
     /// across a call into a queue.
     restorable: Mutex<Restorable>,
+    /// The cursor image last submitted to the cursor queue for each scanout.
+    ///
+    /// Read and updated under the `cursor` queue lock at submission time via
+    /// [`Journal::send_on_ring`], so `MOVE_CURSOR` carries the exact
+    /// `resource_id` and `hotspot` the device will observe in ring order even
+    /// while an `UPDATE_CURSOR` is still in flight or racing concurrently.
+    /// Resynchronised from `restorable` when a reset device is restored.
+    cursor_active: Mutex<[Option<CursorImage>; MAX_SCANOUTS]>,
     /// Control commands submitted and not yet collected, whose
     /// acknowledgement updates `restorable`.
-    commands: Journal<GpuChange, { CONTROL_QUEUE_SIZE as usize }>,
+    commands: Journal<GpuChange, T, { CONTROL_QUEUE_SIZE as usize }>,
     /// The same for the cursor queue.
-    cursor_commands: Journal<GpuChange, { CURSOR_QUEUE_SIZE as usize }>,
+    cursor_commands: Journal<GpuChange, T, { CURSOR_QUEUE_SIZE as usize }>,
     /// Set once a restore command timed out and the device is lost.
     lost: Lost,
 }
@@ -481,16 +558,6 @@ impl<T: VirtioTransport> VirtioGpuDevice<T> {
     pub fn new(transport: T) -> IoResult<Self> {
         if transport.device_type() != DeviceType::Gpu {
             return Err(IoError::Unsupported);
-        }
-        // A frame buffer's pages belong to the caller and are published
-        // to the device exactly as they are. Behind a translation unit
-        // they would have to be mapped into this device's domain first,
-        // and nothing here owns that domain, so the first scanout would
-        // fetch from an address the unit refuses.
-        if transport.bus().dma().addressing() != DmaAddressing::Physical {
-            return Err(IoError::InvalidDeviceConfig(
-                "virtio-gpu behind a translation unit has no domain for its caller-owned frame buffers",
-            ));
         }
 
         let features = negotiate_with(&transport, |offered| {
@@ -514,6 +581,13 @@ impl<T: VirtioTransport> VirtioGpuDevice<T> {
             CURSOR_CHAIN_LIMIT,
             features,
         )?;
+        let control_table = control_slots(
+            &transport,
+            &control,
+            CONTROL_REQUEST_BYTES,
+            CONTROL_RESPONSE_BYTES,
+        )?;
+        let cursor_table = control_slots(&transport, &cursor, UPDATE_CURSOR_BYTES, 0)?;
 
         let scanout_count = transport.read_config_u32(CONFIG_NUM_SCANOUTS);
         if scanout_count == 0 || scanout_count as usize > MAX_SCANOUTS {
@@ -555,23 +629,26 @@ impl<T: VirtioTransport> VirtioGpuDevice<T> {
             transport,
             control: AsyncMutex::new(control),
             control_inflight: InFlight::new(),
+            control_slots: control_table,
             cursor: AsyncMutex::new(cursor),
             cursor_inflight: InFlight::new(),
+            cursor_slots: cursor_table,
             completions: Notify::new(),
             display_events: Notify::new(),
-            framebuffers: Mutex::new(ArrayVec::new()),
+            framebuffers: Mutex::new(Vec::new()),
             next_resource: AtomicU32::new(1),
             scanout_count,
             capset_count,
             features,
             next_context: AtomicU32::new(1),
-            contexts: Mutex::new(ArrayVec::new()),
-            blobs: Mutex::new(ArrayVec::new()),
+            contexts: Mutex::new(Vec::new()),
+            blobs: Mutex::new(Vec::new()),
             fences_signalled: Notify::new(),
             host_visible,
             blob_alignment,
             aperture_align,
             restorable: Mutex::new(Restorable::new()),
+            cursor_active: Mutex::new([None; MAX_SCANOUTS]),
             commands: Journal::new(),
             cursor_commands: Journal::new(),
             lost: Lost::new(),
@@ -661,40 +738,67 @@ impl<T: VirtioTransport> VirtioGpuDevice<T> {
     /// only long enough to publish the chain and is never held across
     /// an await, so several commands are in flight at once and
     /// completions are routed back by descriptor identifier.
+    ///
+    /// `request` is copied into the command's control slot, and the
+    /// device's response header is copied back out into `response`.
+    /// `payload` is a run of memory this driver holds no pointer to,
+    /// carried between the request and the response: the one command that
+    /// has such a body is `SUBMIT_3D`, whose command buffer is the
+    /// guest's own pinned pages, which the device reads where the guest
+    /// wrote them. `tail` is caller memory the device writes after the
+    /// response, which is where a capability set lands.
     pub(crate) async fn control_exchange(
         &self,
-        inputs: &[&[u8]],
-        outputs: &mut [&mut [u8]],
+        request: &[&[u8]],
+        response: &mut [u8],
+        tail: &mut [&mut [u8]],
     ) -> IoResult<u32> {
-        self.control_exchange_with_payload(inputs, None, outputs)
-            .await
-    }
-
-    /// [`Self::control_exchange`], with a run of memory this driver
-    /// holds no pointer to carried between the request and the reply.
-    ///
-    /// The one command that has such a body is `SUBMIT_3D`, whose
-    /// command buffer is the guest's own pinned pages: the device reads
-    /// them where the guest wrote them.
-    pub(crate) async fn control_exchange_with_payload(
-        &self,
-        inputs: &[&[u8]],
-        payload: Option<PhysicalRange>,
-        outputs: &mut [&mut [u8]],
-    ) -> IoResult<u32> {
-        let token = submit_chain_with_payload(
+        let tail_bytes: usize = tail.iter().map(|slice| slice.len()).sum();
+        let lent = if tail_bytes == 0 {
+            GpuLent::None
+        } else {
+            let buffer = allocate_dma_buffer(
+                self.transport.bus().dma(),
+                tail_bytes,
+                DmaAccess::WRITE,
+                false,
+            )
+            .await?;
+            GpuLent::Buffer(buffer)
+        };
+        let mut parts: ArrayVec<Part<'_>, MAX_CHAIN_BUFFERS> = ArrayVec::new();
+        for bytes in request {
+            parts.push(Part::Request(bytes));
+        }
+        parts.push(Part::Response(response.len()));
+        if tail_bytes != 0 {
+            parts.push(Part::LentWrite {
+                buffer: 0,
+                range: 0..tail_bytes,
+            });
+        }
+        let ticket = submit_lent(
             &self.control_inflight,
             &self.control,
             &self.transport,
-            inputs,
-            payload,
-            outputs,
+            &self.control_slots,
+            &parts,
+            lent,
         )
-        .await?;
-        await_completion(&self.control_inflight, &self.control, token, || {
-            self.completions.notified()
-        })
         .await
+        .map_err(|error| error.into_error())?;
+        let reply = await_completion(&self.control, ticket, || self.completions.notified()).await?;
+        response.copy_from_slice(reply.response());
+        let written = reply.written();
+        if let GpuLent::Buffer(buffer) = reply.into_lent() {
+            let mut offset = 0;
+            for slice in tail.iter_mut() {
+                let end = offset + slice.len();
+                slice.copy_from_slice(&buffer.as_ref()[offset..end]);
+                offset = end;
+            }
+        }
+        Ok(written)
     }
 
     /// Runs one 2D control command and checks the response header.
@@ -712,7 +816,7 @@ impl<T: VirtioTransport> VirtioGpuDevice<T> {
         } else {
             &all_inputs[..]
         };
-        let written = self.control_exchange(inputs, &mut [&mut *response]).await?;
+        let written = self.control_exchange(inputs, response, &mut []).await?;
         if (written as usize) < CTRL_HEADER_BYTES {
             return Err(IoError::DeviceFault.into());
         }
@@ -728,60 +832,104 @@ impl<T: VirtioTransport> VirtioGpuDevice<T> {
     /// The completion is also what records `change`: a cursor command
     /// carries no refusal, so the device took it when it returned the
     /// descriptor, and whoever reaps that completion applies the change.
-    async fn cursor_command(&self, request: &[u8], change: GpuChange) -> DisplayResult<()> {
-        let sent = self
+    /// The command travels in its control slot and has no answer buffer,
+    /// so a record whose queue faulted is forgotten like any other.
+    async fn cursor_command(&self, command: CursorCommand, change: GpuChange) -> DisplayResult<()> {
+        let (sent, ticket, displaced) = self
             .cursor_commands
-            .send(
+            .send_on_ring(
                 &self.cursor_inflight,
                 &self.cursor,
                 &self.transport,
-                &[request],
-                0,
+                &self.cursor_slots,
+                || match command {
+                    CursorCommand::Update {
+                        scanout,
+                        position,
+                        image: Some(image),
+                    } => encode_update_cursor(
+                        CMD_UPDATE_CURSOR,
+                        scanout,
+                        position,
+                        image.framebuffer.raw(),
+                        image.hotspot,
+                    ),
+                    CursorCommand::Update {
+                        scanout,
+                        position,
+                        image: None,
+                    } => encode_update_cursor(
+                        CMD_UPDATE_CURSOR,
+                        scanout,
+                        position,
+                        RESOURCE_NONE,
+                        Point::new(0, 0),
+                    ),
+                    CursorCommand::Move { scanout, position } => {
+                        let (resource, hotspot) = self
+                            .cursor_active
+                            .lock()
+                            .get(scanout.index() as usize)
+                            .copied()
+                            .flatten()
+                            .map_or((RESOURCE_NONE, Point::new(0, 0)), |image| {
+                                (image.framebuffer.raw(), image.hotspot)
+                            });
+                        encode_update_cursor(CMD_MOVE_CURSOR, scanout, position, resource, hotspot)
+                    }
+                },
+                || {
+                    if let CursorCommand::Update { scanout, image, .. } = command
+                        && let Some(slot) =
+                            self.cursor_active.lock().get_mut(scanout.index() as usize)
+                    {
+                        *slot = image;
+                    }
+                },
                 change,
             )
             .await?;
-        let completed = await_completion(&self.cursor_inflight, &self.cursor, sent.token(), || {
-            self.completions.notified()
-        })
-        .await;
+        // The cancelled cursor command this one's identifier belonged to
+        // was consumed by the device, which is all a cursor command's
+        // acknowledgement is.
+        displaced.settle(|_| true, |change| self.restorable.lock().apply(change));
+        let completed =
+            await_completion(&self.cursor, ticket, || self.completions.notified()).await;
         if completed.is_ok() {
             sent.settle(|_| true, |change| self.restorable.lock().apply(change));
         }
         self.cursor_commands.forget(&sent);
-        completed?;
+        let _reply = completed?;
         Ok(())
     }
 
     /// One control round trip on the bring-up path, polled rather than
     /// awaited. See [`VirtioGpuDevice::read_topology`].
     ///
-    /// Both buffers are kernel-heap allocations rather than locals, and
-    /// that is not a style choice: this runs on the boot stack, which
-    /// the platform maps outside the window the device's DMA pool
-    /// translates, so a device handed a stack address reads and writes
-    /// memory that is not this buffer and answers with a completion
-    /// whose reply never arrives. Every later command builds its buffers
-    /// inside a task future, which lives in the kernel's task arena and
-    /// translates correctly.
+    /// The command and its reply travel in the control slot of the
+    /// chain's head descriptor, memory the device owns, and the reply is
+    /// copied out of it. Nothing the device reads or writes is on the
+    /// boot stack, which the platform maps outside what the device's DMA
+    /// pool translates.
     fn blocking_command(
         &self,
         request: &[u8],
         response_bytes: usize,
         expected: u32,
     ) -> DisplayResult<Vec<u8>> {
-        let request = request.to_vec();
         let mut response = vec![0_u8; response_bytes];
         let mut queue = self
             .control
             .try_lock()
             .expect("virtio-gpu bring-up runs alone on the bootstrap processor");
-        let token = queue.submit(
+        let written = exchange_blocking(
+            &self.control_inflight,
+            &mut queue,
             &self.transport,
-            &[request.as_slice()],
-            &mut [response.as_mut_slice()],
+            &self.control_slots,
+            &[Part::Request(request), Part::Response(response_bytes)],
+            &mut response,
         )?;
-        queue.notify(&self.transport);
-        let written = queue.reap_blocking(&self.transport, token)?;
         drop(queue);
         if (written as usize) < CTRL_HEADER_BYTES {
             return Err(IoError::DeviceFault.into());
@@ -829,30 +977,34 @@ impl<T: VirtioTransport> VirtioGpuDevice<T> {
         } else {
             &all_inputs[..]
         };
-        let sent = self
+        let (sent, ticket, displaced) = self
             .commands
             .send(
                 &self.control_inflight,
                 &self.control,
                 &self.transport,
+                &self.control_slots,
                 inputs,
                 CTRL_HEADER_BYTES,
                 change,
             )
             .await?;
-        let written = await_completion(&self.control_inflight, &self.control, sent.token(), || {
-            self.completions.notified()
-        })
-        .await;
-        if written.is_ok() {
-            sent.settle(Self::accepted, |change| {
-                self.restorable.lock().apply(change)
-            });
-        }
+        // The cancelled command this one's identifier belonged to was
+        // answered by the device: its change is the record's to take.
+        displaced.settle(Self::accepted, |change| {
+            self.restorable.lock().apply(change)
+        });
+        // A command whose queue faulted stays filed: the device may still
+        // write its answer buffer (see `crate::journal`).
+        let reply = await_completion(&self.control, ticket, || self.completions.notified()).await?;
+        sent.settle(Self::accepted, |change| {
+            self.restorable.lock().apply(change)
+        });
         self.commands.forget(&sent);
-        if (written? as usize) < CTRL_HEADER_BYTES {
+        if (reply.written() as usize) < CTRL_HEADER_BYTES {
             return Err(IoError::DeviceFault.into());
         }
+        drop(reply);
         check_response(&sent.response(), RESP_OK_NODATA, subject)
     }
 
@@ -1005,6 +1157,15 @@ impl<T: VirtioTransport> VirtioGpuDevice<T> {
             polled_command(&self.transport, &self.cursor, &request, 0, &mut expired)
                 .map_err(|error| Self::restore_failure("a cursor", error))?;
         }
+        {
+            let mut active = self.cursor_active.lock();
+            for (slot, placement) in active.iter_mut().zip(restorable.cursors.iter()) {
+                *slot = placement.map(|placement| CursorImage {
+                    framebuffer: placement.framebuffer,
+                    hotspot: placement.hotspot,
+                });
+            }
+        }
         Ok(DeviceReset { device })
     }
 
@@ -1059,8 +1220,8 @@ impl<T: VirtioTransport> VirtioGpuDevice<T> {
         self.framebuffers
             .lock()
             .iter()
-            .find(|record| record.id == framebuffer)
-            .copied()
+            .find(|entry| entry.record.id == framebuffer)
+            .map(|entry| entry.record)
             .ok_or(DisplayError::UnknownFramebuffer(framebuffer))
     }
 
@@ -1157,10 +1318,13 @@ impl<T: VirtioTransport> helios_hal::display::DisplayDevice for VirtioGpuDevice<
         if frame_bytes == 0 || backing_bytes < frame_bytes {
             return Err(DisplayError::InvalidParameter);
         }
-        let entries = encode_mem_entries(backing).map_err(|error| match error {
-            MemEntryError::Empty => DisplayError::InvalidParameter,
-            MemEntryError::Unrepresentable => DisplayError::Transport(IoError::DeviceFault),
-        })?;
+        let (entries, backing_mappings) =
+            encode_mem_entries(self.transport.bus().dma(), backing, DmaAccess::READ).map_err(
+                |error| match error {
+                    MemEntryError::Empty => DisplayError::InvalidParameter,
+                    MemEntryError::Unrepresentable => DisplayError::Transport(IoError::DeviceFault),
+                },
+            )?;
 
         let id = FramebufferId::new(self.next_resource.fetch_add(1, Ordering::Relaxed));
         // The record is claimed before the device is told, so a second
@@ -1168,12 +1332,17 @@ impl<T: VirtioTransport> helios_hal::display::DisplayDevice for VirtioGpuDevice<
         // leave a resource the device holds and this table does not.
         {
             let mut framebuffers = self.framebuffers.lock();
-            if framebuffers.is_full() {
+            if framebuffers.len() >= MAX_FRAMEBUFFERS {
+                drop(framebuffers);
+                drop(backing_mappings);
                 return Err(DisplayError::TooManyFramebuffers {
                     limit: MAX_FRAMEBUFFERS,
                 });
             }
-            framebuffers.push(FramebufferRecord { id, mode, format });
+            framebuffers.push(FramebufferEntry {
+                record: FramebufferRecord { id, mode, format },
+                _backing: backing_mappings,
+            });
         }
         // The restore record takes the resource when the device
         // acknowledges the create, and marks it backed when it
@@ -1189,7 +1358,7 @@ impl<T: VirtioTransport> helios_hal::display::DisplayDevice for VirtioGpuDevice<
                     id,
                     mode,
                     format,
-                    entries: entries.clone(),
+                    entries: entries.as_slice().into(),
                     backed: false,
                 })),
                 RequestSubject::framebuffer(id),
@@ -1209,7 +1378,14 @@ impl<T: VirtioTransport> helios_hal::display::DisplayDevice for VirtioGpuDevice<
             Err(error) => Err(error),
         };
         if let Err(error) = attached {
-            self.framebuffers.lock().retain(|record| record.id != id);
+            let removed = {
+                let mut framebuffers = self.framebuffers.lock();
+                framebuffers
+                    .iter()
+                    .position(|held| held.record.id == id)
+                    .map(|index| framebuffers.swap_remove(index))
+            };
+            drop(removed);
             // The caller never learns this resource's id, so the device
             // is not asked to replay it.
             self.restorable
@@ -1229,7 +1405,14 @@ impl<T: VirtioTransport> helios_hal::display::DisplayDevice for VirtioGpuDevice<
         // no longer references. A frame buffer that is still shown is
         // refused rather than left to whatever the device does, and the
         // caller blanks the scanout or hides the cursor first.
-        if self.restorable.lock().is_shown(framebuffer) {
+        let shown_restorable = self.restorable.lock().is_shown(framebuffer);
+        let shown_active = self
+            .cursor_active
+            .lock()
+            .iter()
+            .flatten()
+            .any(|image| image.framebuffer == framebuffer);
+        if shown_restorable || shown_active {
             return Err(DisplayError::InvalidParameter);
         }
         // The record drops the backing when the device acknowledges the
@@ -1253,10 +1436,16 @@ impl<T: VirtioTransport> helios_hal::display::DisplayDevice for VirtioGpuDevice<
         )
         .await?;
         // Only once the device has let the resource go: until then the
-        // caller's pages are still on loan to it.
-        self.framebuffers
-            .lock()
-            .retain(|held| held.id != framebuffer);
+        // caller's pages are still on loan to it. Drop outside the lock
+        // so unmapping foreign IOMMU entries never runs under the spin mutex.
+        let removed = {
+            let mut framebuffers = self.framebuffers.lock();
+            framebuffers
+                .iter()
+                .position(|held| held.record.id == framebuffer)
+                .map(|index| framebuffers.swap_remove(index))
+        };
+        drop(removed);
         Ok(())
     }
 
@@ -1351,15 +1540,15 @@ impl<T: VirtioTransport> helios_hal::display::DisplayDevice for VirtioGpuDevice<
         // never flushed, because nothing scans it out.
         self.transfer_to_host(record, Rect::of(CursorImage::MODE))
             .await?;
-        let request = encode_update_cursor(
-            CMD_UPDATE_CURSOR,
-            scanout,
-            position,
-            record.id.raw(),
-            image.hotspot,
-        );
         self.cursor_command(
-            &request,
+            CursorCommand::Update {
+                scanout,
+                position,
+                image: Some(CursorImage {
+                    framebuffer: record.id,
+                    hotspot: image.hotspot,
+                }),
+            },
             GpuChange::Cursor(
                 scanout,
                 Some(CursorPlacement {
@@ -1373,31 +1562,41 @@ impl<T: VirtioTransport> helios_hal::display::DisplayDevice for VirtioGpuDevice<
     }
 
     async fn hide_cursor(&self, scanout: ScanoutId) -> DisplayResult<()> {
-        let request = encode_update_cursor(
-            CMD_UPDATE_CURSOR,
-            scanout,
-            Point::new(0, 0),
-            RESOURCE_NONE,
-            Point::new(0, 0),
-        );
-        self.cursor_command(&request, GpuChange::Cursor(scanout, None))
-            .await
+        self.cursor_command(
+            CursorCommand::Update {
+                scanout,
+                position: Point::new(0, 0),
+                image: None,
+            },
+            GpuChange::Cursor(scanout, None),
+        )
+        .await
     }
 
     async fn move_cursor(&self, scanout: ScanoutId, position: Point) -> DisplayResult<()> {
-        let request = encode_update_cursor(
-            CMD_MOVE_CURSOR,
-            scanout,
-            position,
-            RESOURCE_NONE,
-            Point::new(0, 0),
-        );
-        self.cursor_command(&request, GpuChange::CursorMoved(scanout, position))
-            .await
+        // QEMU's `update_cursor()` (`hw/display/virtio-gpu.c`) handles both
+        // `VIRTIO_GPU_CMD_UPDATE_CURSOR` and `VIRTIO_GPU_CMD_MOVE_CURSOR` by
+        // calling `qemu_console_set_mouse(s->con, cursor->pos.x, cursor->pos.y,
+        // cursor->resource_id)`, using `resource_id != 0` as the display
+        // frontend's cursor visibility flag. Passing `RESOURCE_NONE` on a move
+        // therefore hides the pointer immediately in cocoa, GTK and SDL.
+        // Linux's `virtio_gpu_cursor_plane_update()`
+        // (`drivers/gpu/drm/virtio/virtgpu_plane.c`) retains `resource_id`,
+        // `hot_x` and `hot_y` when issuing `CMD_MOVE_CURSOR`; preserve the
+        // scanout's active cursor image here for the same reason.
+        self.cursor_command(
+            CursorCommand::Move { scanout, position },
+            GpuChange::CursorMoved(scanout, position),
+        )
+        .await
     }
 
-    async fn display_changed(&self) {
-        self.display_events.notified().await;
+    fn display_change_mark(&self) -> DisplayChangeMark {
+        DisplayChangeMark::new(self.display_events.generation())
+    }
+
+    async fn display_changed(&self, mark: DisplayChangeMark) {
+        self.display_events.notified_since(mark.get()).await;
     }
 }
 
@@ -1546,37 +1745,49 @@ pub(crate) enum MemEntryError {
     Unrepresentable,
 }
 
+/// Encoded `virtio_gpu_mem_entry` bytes paired with the foreign DMA mappings
+/// backing them.
+pub(crate) type EncodedMemEntries<M> = (MemEntryTable, Box<[M]>);
+
 /// The `struct virtio_gpu_mem_entry` table that follows an attach or
 /// blob-creation request.
 ///
 /// The caller has already refused a backing store of more than
 /// [`MAX_BACKING_RANGES`] ranges, which is what makes the table a value
 /// rather than an allocation.
-pub(crate) fn encode_mem_entries(
+pub(crate) fn encode_mem_entries<P: DmaMemory>(
+    dma: &P,
     backing: &[PhysFrameRange],
-) -> Result<MemEntryTable, MemEntryError> {
+    access: DmaAccess,
+) -> Result<EncodedMemEntries<P::ForeignMapping>, MemEntryError> {
     assert!(
         backing.len() <= MAX_BACKING_RANGES,
         "a backing store of {} ranges reached the encoder past the {MAX_BACKING_RANGES}-range check",
         backing.len()
     );
     let mut table = MemEntryTable::new();
+    let mut mappings = Vec::with_capacity(backing.len());
     for range in backing {
         if range.is_empty() {
             return Err(MemEntryError::Empty);
         }
-        let address =
+        let physical =
             u64::try_from(range.start.phys_addr()).map_err(|_| MemEntryError::Unrepresentable)?;
         let length =
             u32::try_from(range.byte_size()).map_err(|_| MemEntryError::Unrepresentable)?;
+        let mapping = dma
+            .map_foreign(PhysicalRange::new(physical, u64::from(length)), access)
+            .map_err(|_| MemEntryError::Unrepresentable)?;
+        let address = mapping.device_address().get();
         let mut entry = [0_u8; MEM_ENTRY_BYTES];
         entry[0..8].copy_from_slice(&address.to_le_bytes());
         entry[8..12].copy_from_slice(&length.to_le_bytes());
         table
             .try_extend_from_slice(&entry)
             .expect("the range count is bounded by MAX_BACKING_RANGES");
+        mappings.push(mapping);
     }
-    Ok(table)
+    Ok((table, mappings.into_boxed_slice()))
 }
 
 fn encode_set_scanout(

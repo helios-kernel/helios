@@ -4,6 +4,7 @@ use super::*;
 pub(super) struct UdpSocketState {
     pub(super) stack_socket: helios_netstack::UdpSocketId,
     pub(super) binding: UdpSocketBinding,
+    pub(super) bound_local_address: Option<IpAddress>,
 }
 
 impl<CpuImpl, DeviceImpl> NetworkService<CpuImpl, DeviceImpl>
@@ -11,8 +12,12 @@ where
     CpuImpl: Cpu + Clone,
     DeviceImpl: NetworkDevice,
 {
-    pub async fn udp_bind(&self, local_port: u16) -> Result<UdpBinding<UdpSocketId>, UdpError> {
-        self.execute_udp_bind(local_port).await
+    pub async fn udp_bind(
+        &self,
+        local_address: NetworkIpAddress,
+        local_port: u16,
+    ) -> Result<UdpBinding<UdpSocketId>, UdpError> {
+        self.execute_udp_bind(local_address, local_port).await
     }
 
     pub fn udp_connect(
@@ -65,7 +70,17 @@ where
         max_bytes: u32,
         timeout_nanos: u64,
     ) -> Result<Option<UdpDatagram>, UdpError> {
-        self.execute_udp_receive(socket, max_bytes, timeout_nanos)
+        self.execute_udp_receive(socket, max_bytes, timeout_nanos, false)
+            .await
+    }
+
+    pub async fn udp_peek(
+        &self,
+        socket: UdpSocketId,
+        max_bytes: u32,
+        timeout_nanos: u64,
+    ) -> Result<Option<UdpDatagram>, UdpError> {
+        self.execute_udp_receive(socket, max_bytes, timeout_nanos, true)
             .await
     }
 
@@ -110,22 +125,26 @@ where
 
     pub async fn udp_join_multicast_v4(
         &self,
+        socket: UdpSocketId,
         group: KernelIpv4Address,
         interface: KernelIpv4Address,
     ) -> Result<(), UdpError> {
-        self.execute_udp_join_multicast_v4(group, interface).await
+        self.execute_udp_join_multicast_v4(socket, group, interface)
+            .await
     }
 
     pub async fn udp_leave_multicast_v4(
         &self,
+        socket: UdpSocketId,
         group: KernelIpv4Address,
         interface: KernelIpv4Address,
     ) -> Result<(), UdpError> {
-        self.execute_udp_leave_multicast_v4(group, interface).await
+        self.execute_udp_leave_multicast_v4(socket, group, interface)
+            .await
     }
 
-    /// Retires `socket`, freeing its slab slot and its replica on
-    /// every shard.
+    /// Retires `socket`, freeing its slab slot, its replica on every
+    /// shard, and any IPv4 multicast memberships it owned.
     ///
     /// Synchronous on purpose, exactly as `tcp_close` is: retirement is
     /// a shard-lock update with nothing to await, and the owner that
@@ -142,25 +161,40 @@ where
     /// have nothing to publish (#231).
     pub fn udp_close(&self, socket: UdpSocketId) {
         let slot = ReplicaHandle::from(socket).slot();
+        let mut multicast_changed = false;
         self.inner
             .state
             .for_each_replica("udp close", |state| {
                 state.remove_udp_replica(slot);
+                if state.shard_idx == DEFAULT_SHARD_IDX {
+                    multicast_changed = self.inner.control.release_socket_multicast_v4(slot);
+                }
                 Ok::<(), core::convert::Infallible>(())
             })
             .unwrap_or_else(|infallible| match infallible {});
+        if multicast_changed {
+            self.synchronize_control_plane();
+        }
         self.inner.state.udp_slots.release(slot);
     }
 
     pub(super) async fn execute_udp_bind(
         &self,
+        local_address: NetworkIpAddress,
         local_port: u16,
     ) -> Result<UdpBinding<UdpSocketId>, UdpError> {
-        // A wildcard-bound datagram socket cannot belong to one shard:
-        // it accepts datagrams from arbitrary peers, and each of those
-        // flows hashes wherever it hashes. The socket is therefore
-        // installed on every shard in one slab slot the whole set
-        // agrees on, each with its own receive queue.
+        if !local_address.is_unspecified() && !self.owns_ip_address(local_address) {
+            return Err(UdpError {
+                kind: UdpErrorKind::Unavailable,
+                detail: NetworkErrorDetail::AddressNotAvailable,
+            });
+        }
+        self.synchronize_control_plane();
+        // A datagram socket cannot belong to one shard: even when bound to
+        // a local IP, peers arrive from arbitrary sources and each flow
+        // hashes wherever it hashes. The socket is therefore installed on
+        // every shard in one slab slot the whole set agrees on, each with
+        // its own receive queue.
         let slot = self.inner.state.udp_slots.allocate().ok_or(UdpError {
             kind: UdpErrorKind::Unavailable,
             detail: NetworkErrorDetail::UdpPortInUse,
@@ -186,7 +220,7 @@ where
         };
         let install = self.inner.state.install_replica(
             slot,
-            |shard, slot| shard.install_udp_bind(slot, local_port),
+            |shard, slot| shard.install_udp_bind(slot, local_address, local_port),
             NetworkShard::remove_udp_replica,
         );
         if let Err(error) = install {
@@ -286,7 +320,9 @@ where
         bytes: &[u8],
         deadline_nanos: u64,
     ) -> Result<u64, UdpError> {
-        self.wait_for_ipv4_udp(deadline_nanos).await?;
+        if !destination.is_loopback() {
+            self.wait_for_ipv4_udp(deadline_nanos).await?;
+        }
         self.execute_udp_send_ip(socket, IpAddress::Ipv4(destination), port, bytes)
             .await
     }
@@ -303,18 +339,20 @@ where
         // Every replica carries the same binding, so the frame this
         // produces is identical whichever one sends it; the caller's own
         // shard is the one that costs no cross-processor traffic.
-        let written = self
-            .inner
-            .state
-            .shard_at(self.receiving_shard_idx())
-            .lock()
-            .try_send_udp(socket, destination, port, bytes, now)?;
+        let shard_idx = self.receiving_shard_idx();
+        let written = self.inner.state.shard_at(shard_idx).lock().try_send_udp(
+            socket,
+            destination,
+            port,
+            bytes,
+            now,
+        )?;
         // Queuing the datagram puts it in the shard's outbound queue and
         // raises no signal, so the sender publishes it to the device on
         // its own task rather than leaving it for the packet pump, whose
         // idle park would hold it for a second (#181, the UDP twin of
         // #158's TCP write).
-        self.drive_udp().await?;
+        self.drive_udp_for_shard(shard_idx).await?;
         Ok(u64::try_from(written).unwrap_or_else(|_| panic!("udp write length exceeds u64")))
     }
 
@@ -323,6 +361,7 @@ where
         socket: UdpSocketId,
         max_bytes: u32,
         timeout_nanos: u64,
+        peek: bool,
     ) -> Result<Option<UdpDatagram>, UdpError> {
         let deadline_nanos = self.now_nanos().saturating_add(timeout_nanos);
         loop {
@@ -335,7 +374,7 @@ where
             let start = self.receiving_shard_idx();
             self.drive_udp().await?;
             let received = self.inner.state.find_in_replicas(start, |state| {
-                state.poll_udp_receive(socket, max_bytes as usize)
+                state.poll_udp_datagram(socket, max_bytes as usize, peek)
             })?;
             match received {
                 Some(datagram) => return Ok(Some(datagram)),
@@ -355,22 +394,44 @@ where
 
     pub(super) async fn execute_udp_join_multicast_v4(
         &self,
+        socket: UdpSocketId,
         group: KernelIpv4Address,
         interface: KernelIpv4Address,
     ) -> Result<(), UdpError> {
-        self.inner
-            .state
-            .with_mut(|state| state.join_multicast_v4(group, interface))
+        let slot = ReplicaHandle::from(socket).slot();
+        let changed = self.inner.state.with(|state| {
+            let _ = state.udp_socket(socket)?;
+            self.inner.control.join_multicast_v4(
+                slot,
+                map_kernel_ipv4_address(group),
+                map_kernel_ipv4_address(interface),
+            )
+        })?;
+        if changed {
+            self.synchronize_control_plane();
+        }
+        Ok(())
     }
 
     pub(super) async fn execute_udp_leave_multicast_v4(
         &self,
+        socket: UdpSocketId,
         group: KernelIpv4Address,
         interface: KernelIpv4Address,
     ) -> Result<(), UdpError> {
-        self.inner
-            .state
-            .with_mut(|state| state.leave_multicast_v4(group, interface))
+        let slot = ReplicaHandle::from(socket).slot();
+        let changed = self.inner.state.with(|state| {
+            let _ = state.udp_socket(socket)?;
+            self.inner.control.leave_multicast_v4(
+                slot,
+                map_kernel_ipv4_address(group),
+                map_kernel_ipv4_address(interface),
+            )
+        })?;
+        if changed {
+            self.synchronize_control_plane();
+        }
+        Ok(())
     }
 
     pub(super) async fn wait_for_ipv4_udp(&self, deadline_nanos: u64) -> Result<(), UdpError> {
@@ -416,6 +477,15 @@ where
             .await
             .map_err(|error| UdpError::from_io(error, NetworkErrorDetail::VirtioAdvanceFailed))
     }
+
+    pub(super) async fn drive_udp_for_shard(&self, shard_idx: usize) -> Result<(), UdpError> {
+        self.drive_network_for_pair(
+            NetworkPollSource::Udp,
+            self.inner.pairs.pair_of_shard(shard_idx),
+        )
+        .await
+        .map_err(|error| UdpError::from_io(error, NetworkErrorDetail::VirtioAdvanceFailed))
+    }
 }
 
 impl NetworkShard {
@@ -428,9 +498,10 @@ impl NetworkShard {
     pub(super) fn install_udp_bind(
         &mut self,
         slot: usize,
+        local_address: NetworkIpAddress,
         local_port: u16,
     ) -> Result<(), UdpError> {
-        let binding = UdpSocketBinding::wildcard(local_port);
+        let binding = udp_socket_binding(local_address, local_port);
         if !self.stack.udp_binding_free(binding) {
             return Err(UdpError {
                 kind: UdpErrorKind::Unavailable,
@@ -443,6 +514,7 @@ impl NetworkShard {
             UdpSocketState {
                 stack_socket,
                 binding,
+                bound_local_address: binding.local_address,
             },
         );
         Ok(())
@@ -456,9 +528,27 @@ impl NetworkShard {
     ) -> Result<(), UdpError> {
         let slot = ReplicaHandle::from(socket).slot();
         let state = *self.udp_socket(socket)?;
-        let local = self
-            .udp_local_endpoint(state.binding.local_port, destination)
-            .map_err(map_udp_connect_error)?;
+        let local = match state.bound_local_address {
+            Some(local_address) => {
+                if !matches!(
+                    (local_address, destination),
+                    (IpAddress::Ipv4(_), IpAddress::Ipv4(_))
+                        | (IpAddress::Ipv6(_), IpAddress::Ipv6(_))
+                ) {
+                    return Err(UdpError {
+                        kind: UdpErrorKind::Unsupported,
+                        detail: NetworkErrorDetail::UnsupportedAddressFamily,
+                    });
+                }
+                UdpEndpoint {
+                    address: local_address,
+                    port: state.binding.local_port,
+                }
+            }
+            None => self
+                .udp_local_endpoint(state.binding.local_port, destination)
+                .map_err(map_udp_connect_error)?,
+        };
         let remote = UdpEndpoint {
             address: destination,
             port,
@@ -498,7 +588,11 @@ impl NetworkShard {
                 detail: NetworkErrorDetail::UdpDisconnectFailed,
             });
         }
-        let binding = UdpSocketBinding::wildcard(state.binding.local_port);
+        let binding = UdpSocketBinding {
+            local_address: state.bound_local_address,
+            local_port: state.binding.local_port,
+            remote: None,
+        };
         self.stack
             .rebind_udp(state.stack_socket, binding)
             .map_err(map_udp_disconnect_error)?;
@@ -544,10 +638,20 @@ impl NetworkShard {
             })
     }
 
+    #[cfg(test)]
     pub(super) fn poll_udp_receive(
         &mut self,
         socket: UdpSocketId,
         max_bytes: usize,
+    ) -> Result<Option<UdpDatagram>, UdpError> {
+        self.poll_udp_datagram(socket, max_bytes, false)
+    }
+
+    pub(super) fn poll_udp_datagram(
+        &mut self,
+        socket: UdpSocketId,
+        max_bytes: usize,
+        peek: bool,
     ) -> Result<Option<UdpDatagram>, UdpError> {
         let stack_socket = self.udp_socket(socket)?.stack_socket;
         if let Some(error) = self
@@ -560,6 +664,23 @@ impl NetworkShard {
         {
             return Err(map_udp_socket_error(error));
         }
+        if peek {
+            let Some(datagram) = self.stack.peek_udp(stack_socket).map_err(|_| UdpError {
+                kind: UdpErrorKind::Unavailable,
+                detail: NetworkErrorDetail::UdpReceiveFailed,
+            })?
+            else {
+                return Ok(None);
+            };
+            let slice = datagram.bytes.as_slice();
+            let original_len = slice.len();
+            return Ok(Some(UdpDatagram {
+                address: map_ip_address(datagram.source),
+                port: datagram.source_port,
+                bytes: Bytes::copy_from_slice(&slice[..original_len.min(max_bytes)]),
+                original_len,
+            }));
+        }
         let Some(datagram) = self.stack.take_udp(stack_socket).map_err(|_| UdpError {
             kind: UdpErrorKind::Unavailable,
             detail: NetworkErrorDetail::UdpReceiveFailed,
@@ -567,10 +688,12 @@ impl NetworkShard {
         else {
             return Ok(None);
         };
+        let original_len = datagram.bytes.len();
         Ok(Some(UdpDatagram {
             address: map_ip_address(datagram.source),
             port: datagram.source_port,
             bytes: limit_udp_datagram_bytes(datagram.bytes, max_bytes),
+            original_len,
         }))
     }
 
@@ -613,33 +736,32 @@ impl NetworkShard {
     ///
     /// The same trade as the TCP form: ownership follows the hash
     /// whatever port is chosen, and aiming at this shard is what keeps
-    /// a socket opened on this processor being received on it.
+    /// a socket opened on this processor being received on it. The
+    /// first free port among this shard's own `candidates` is taken,
+    /// uniform over them when all are free; with none free, the first
+    /// free port that hashes elsewhere, which still works because the
+    /// caller opens the socket on the shard the flow hashes to.
+    ///
+    /// `candidates` classify this shard's window
+    /// ([`NetworkShardSet::classify_ephemeral_window`]) outside the
+    /// lock; only the free check runs under this shard's lock, which
+    /// the caller holds. The caller opens the socket afterwards, on
+    /// the flow's owning shard and under that shard's lock, so the bind
+    /// has never been part of this step and the classification's
+    /// placement changes nothing about it.
     pub(super) fn allocate_udp_local_port_for(
-        &mut self,
-        remote: IpAddress,
-        remote_port: u16,
-        shard_count: usize,
+        &self,
+        candidates: &EphemeralCandidates,
     ) -> Result<u16, UdpError> {
-        let local = self
-            .udp_local_endpoint(0, remote)
-            .map_err(map_udp_connect_error)?
-            .address;
-        let mut fallback = None;
-        for candidate in self.ephemeral_walk() {
-            if !self.is_udp_local_port_free(candidate) {
-                continue;
-            }
-            if shard_idx_for_flow(local, candidate, remote, remote_port, shard_count)
-                == self.shard_idx
-            {
-                return Ok(candidate);
-            }
-            fallback.get_or_insert(candidate);
-        }
-        fallback.ok_or(UdpError {
-            kind: UdpErrorKind::Unavailable,
-            detail: NetworkErrorDetail::UdpNoEphemeralPorts,
-        })
+        candidates
+            .own_ports()
+            .map(|candidate| candidate.port)
+            .chain(candidates.foreign_ports().map(|candidate| candidate.port))
+            .find(|port| self.is_udp_local_port_free(*port))
+            .ok_or(UdpError {
+                kind: UdpErrorKind::Unavailable,
+                detail: NetworkErrorDetail::UdpNoEphemeralPorts,
+            })
     }
 
     pub(super) fn allocate_udp_local_port(&mut self) -> Result<u16, UdpError> {
@@ -690,55 +812,19 @@ impl NetworkShard {
             port: local_port,
         })
     }
-
-    pub(super) fn join_multicast_v4(
-        &mut self,
-        group: KernelIpv4Address,
-        interface: KernelIpv4Address,
-    ) -> Result<(), UdpError> {
-        let group = map_kernel_ipv4_address(group);
-        let interface = self.require_multicast_interface(interface)?;
-        self.stack
-            .join_ipv4_multicast(group, interface)
-            .map_err(multicast_join_error)
-    }
-
-    pub(super) fn leave_multicast_v4(
-        &mut self,
-        group: KernelIpv4Address,
-        interface: KernelIpv4Address,
-    ) -> Result<(), UdpError> {
-        let group = map_kernel_ipv4_address(group);
-        let interface = self.require_multicast_interface(interface)?;
-        self.stack
-            .leave_ipv4_multicast(group, interface)
-            .map_err(multicast_leave_error)
-    }
-
-    pub(super) fn require_multicast_interface(
-        &self,
-        interface: KernelIpv4Address,
-    ) -> Result<Ipv4Address, UdpError> {
-        let Some(cidr) = self.stack.primary_ipv4_address() else {
-            return Err(UdpError {
-                kind: UdpErrorKind::Unavailable,
-                detail: NetworkErrorDetail::UdpMulticastInterfaceUnavailable,
-            });
-        };
-        if interface.octets() == [0, 0, 0, 0] {
-            return Ok(cidr.address());
-        }
-        let interface = map_kernel_ipv4_address(interface);
-        if cidr.address() != interface {
-            return Err(UdpError {
-                kind: UdpErrorKind::Unavailable,
-                detail: NetworkErrorDetail::UdpMulticastInterfaceUnavailable,
-            });
-        }
-        Ok(interface)
-    }
 }
 
 pub(super) fn limit_udp_datagram_bytes(bytes: UdpPayload, max_bytes: usize) -> Bytes {
     bytes.into_limited_bytes(max_bytes)
+}
+
+fn udp_socket_binding(local_address: NetworkIpAddress, local_port: u16) -> UdpSocketBinding {
+    if local_address.is_unspecified() {
+        UdpSocketBinding::wildcard(local_port)
+    } else {
+        UdpSocketBinding::exact(UdpEndpoint {
+            address: map_network_ip_address(local_address),
+            port: local_port,
+        })
+    }
 }

@@ -1,21 +1,75 @@
 use super::*;
 use crate::wasmtime_adapter::preemption::kill_or_yield;
-use crate::{RawMutex, RawMutexLease};
 use helios_compiler_abi::{CompilerStatus, OutputKind, UnknownDiscriminant};
+use helios_hal::fs::{FilledWrite, PreparedWrite, WritePosition, WriteProgress};
 
-/// Cached state of the compiler kernel plugin. Building it costs one
-/// `Module::deserialize` + one `SharedMemory::new(8192 pages)` + one
-/// `Linker::instantiate_pre`; the result is reused across compile
-/// calls. Per-call work is reduced to a fresh `wasmtime::Store`,
-/// `instance_pre.instantiate`, then `initialize` / `alloc` / `compile`.
-pub(super) struct CompilerPluginRuntime<CpuImpl, Net, StorageImpl>
+/// Rejects raw wasm input larger than `limit` (`compiler.max-input-bytes`).
+pub(super) fn check_compiler_input_limit(bytes: u64, limit: u64) -> Result<(), ProgramExecError> {
+    if bytes > limit {
+        return Err(ProgramExecError {
+            kind: ProgramExecErrorKind::InvalidBinary,
+            detail: ProgramExecErrorDetail::CompilerInputTooLarge { bytes, limit },
+        });
+    }
+    Ok(())
+}
+
+/// Converts a host length to the signed 32-bit size the compiler plugin's
+/// `alloc`/`free` exports take, failing fast instead of truncating.
+pub(super) fn compiler_abi_i32(len: usize) -> Result<i32, ProgramExecError> {
+    i32::try_from(len).map_err(|_| ProgramExecError {
+        kind: ProgramExecErrorKind::InvalidBinary,
+        detail: ProgramExecErrorDetail::CompilerAbiLengthOverflow,
+    })
+}
+
+/// Converts a host length to the unsigned 32-bit field in
+/// [`CompilerRequestHeader`], failing fast instead of truncating.
+pub(super) fn compiler_abi_u32(len: usize) -> Result<u32, ProgramExecError> {
+    u32::try_from(len).map_err(|_| ProgramExecError {
+        kind: ProgramExecErrorKind::InvalidBinary,
+        detail: ProgramExecErrorDetail::CompilerAbiLengthOverflow,
+    })
+}
+
+/// Destination for a signed AOT artifact streamed directly from plugin memory.
+pub(crate) struct AotDestination<StorageImpl: crate::Storage> {
+    pub(crate) namespace: crate::Namespace<StorageImpl>,
+    pub(crate) absolute: String,
+    pub(crate) now: u64,
+    pub(crate) payer: crate::StoragePayer,
+    pub(crate) requester: crate::InstanceId,
+}
+
+/// Where the compiled output of one compile session lands.
+pub(super) enum CompileOutputSink<StorageImpl: crate::Storage> {
+    /// Return the raw Wasmtime payload to the caller (`exec`/`spawn` of raw wasm).
+    ReturnPayload,
+    /// Sign the payload directly in plugin memory and stream `[payload || trailer]`
+    /// straight to `destination` without a whole-artifact kernel-heap copy.
+    WriteSignedFile(AotDestination<StorageImpl>),
+}
+
+/// What one compile call produced according to its [`CompileOutputSink`].
+pub(super) enum CompileOutput {
+    Payload(Vec<u8>),
+    WrittenBytes(usize),
+}
+
+/// Cached runtime of the compiler kernel plugin (`SharedMemory` + `InstancePre`
+/// + main-thread TLS block).
+pub(super) struct CompilerPluginRuntime<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    pub(super) instance_pre: Arc<InstancePre<CompilerCoreStore<CpuImpl, Net, StorageImpl>>>,
-    pub(super) shared: Arc<CompilerCoreShared<CompilerCoreStore<CpuImpl, Net, StorageImpl>>>,
+    pub(super) generation: u64,
+    pub(super) instance_pre:
+        Arc<InstancePre<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>>,
+    pub(super) shared:
+        Arc<SharedMemoryCoreShared<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     /// The linker-reserved main-thread TLS block, initialised once by the
     /// instance that wins the memory-init flag; every per-compile instance
     /// adopts it because later instances skip that init and see `__tls_base == 0`.
@@ -23,47 +77,6 @@ where
     /// Names the plugin's code to the instruction sampler while the
     /// plugin is resident.
     pub(super) _code: crate::wasmtime_adapter::code_map::CodeRegistration,
-}
-
-/// The one compile the plugin runs at a time.
-///
-/// The cached `SharedMemory` is the plugin's only scratch surface, so a
-/// second compile racing the first would corrupt its request and response
-/// buffers. The slot is an async mutex rather than a hand-built `Notify`
-/// permit queue: `RawMutex` parks a waiter, arms its wait before it tests
-/// the lock, wakes exactly one waiter when a lease drops, and is FIFO, which
-/// is the whole of what a slot needs. A waiter costs nothing while parked.
-///
-/// The lease is held across every await of the compile on purpose. It is the
-/// slot itself, the permission to use the plugin's memory, and guards no
-/// data, so §4's "release the guard before an `.await`" (which keeps a data
-/// lock from pinning other tasks across a suspension) does not describe it.
-///
-/// Concurrency contract: any processor may wait for the slot and any
-/// processor may drop the lease (the lease is `Send`); both are lock-free
-/// apart from the mutex's own state. Interrupt handlers never touch it.
-pub(super) struct CompilerCompileSlot {
-    lock: RawMutex,
-}
-
-/// Ownership of the compile slot; releasing it wakes one waiting compile.
-pub(super) struct CompilerCompileLease<'a> {
-    _lease: RawMutexLease<'a>,
-}
-
-impl CompilerCompileSlot {
-    pub(super) fn new() -> Self {
-        Self {
-            lock: RawMutex::new(),
-        }
-    }
-
-    /// Parks until the slot is free, then takes it.
-    pub(super) async fn acquire(&self) -> CompilerCompileLease<'_> {
-        CompilerCompileLease {
-            _lease: self.lock.lock().await,
-        }
-    }
 }
 
 /// The compiler plugin's exports one call uses.
@@ -75,15 +88,16 @@ pub(super) struct CompilerExports {
 }
 
 /// The bytes the plugin counts as owned across the interface right now.
-pub(super) async fn compiler_outstanding_bytes<CpuImpl, Net, StorageImpl>(
+pub(super) async fn compiler_outstanding_bytes<CpuImpl, Net, StorageImpl, VsockImpl>(
     drive: &CompilerStoreDrive<CpuImpl>,
-    store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+    store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     outstanding: &wasmtime::TypedFunc<(), i32>,
 ) -> Result<u32, ProgramExecError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     drive
         .call(store, outstanding, ())
@@ -127,25 +141,26 @@ pub(super) fn ensure_compiler_buffers_returned(
 /// of the interface produced the error, never by a flag, and the nesting
 /// (rather than a wrapper enum) keeps the error within the size budget of a
 /// program `Err`.
-pub(super) type CompilerCallOutcome = Result<Result<Vec<u8>, ProgramExecError>, ProgramExecError>;
+pub(super) type CompilerCallOutcome =
+    Result<Result<CompileOutput, ProgramExecError>, ProgramExecError>;
 
 /// What one compile asks of the plugin: the module, the ISA the artifact
-/// is for, and how hard to optimise it.
-#[derive(Clone, Copy)]
-pub(super) struct CompileRequest<'a> {
-    pub(super) wasm: &'a Bytes,
+/// is for, how hard to optimise it, and where its output lands.
+pub(super) struct CompileRequest<StorageImpl: crate::Storage> {
+    pub(super) wasm: Bytes,
     pub(super) guest_isa: GuestIsa,
     pub(super) hint: AotCompileHint,
     /// Whether the plugin reports its pass timings.
     pub(super) profile: bool,
+    pub(super) sink: CompileOutputSink<StorageImpl>,
 }
 
 /// A buffer in the plugin's memory, with the layout it was allocated with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PluginBuffer {
     ptr: u32,
-    len: usize,
-    align: usize,
+    len: i32,
+    align: i32,
 }
 
 /// The plugin allocations of one compile call: the four request buffers the
@@ -171,10 +186,10 @@ impl CompilerAllocations {
 
     /// Allocates a request buffer through the plugin and records it. A
     /// zero-length buffer is pointer 0 and is not allocated.
-    pub(super) async fn alloc<CpuImpl, Net, StorageImpl>(
+    pub(super) async fn alloc<CpuImpl, Net, StorageImpl, VsockImpl>(
         &mut self,
         drive: &CompilerStoreDrive<CpuImpl>,
-        store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+        store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
         alloc: &wasmtime::TypedFunc<(i32, i32), i32>,
         len: usize,
         align: usize,
@@ -183,43 +198,57 @@ impl CompilerAllocations {
         CpuImpl: Cpu + Clone,
         Net: ComponentHostNetwork,
         StorageImpl: crate::Storage,
+        VsockImpl: crate::ComponentVsockService,
     {
         if len == 0 {
             return Ok(0);
         }
-        let ptr = compiler_alloc(drive, store, alloc, len, align).await?;
-        self.buffers.push(PluginBuffer { ptr, len, align });
+        let abi_len = compiler_abi_i32(len)?;
+        let abi_align = compiler_abi_i32(align)?;
+        let ptr = compiler_alloc(drive, store, alloc, abi_len, abi_align).await?;
+        self.buffers.push(PluginBuffer {
+            ptr,
+            len: abi_len,
+            align: abi_align,
+        });
         Ok(ptr)
     }
 
     /// Takes ownership of a buffer the plugin handed over in its response. A
     /// zero-length buffer is pointer 0 and was never allocated.
-    pub(super) fn adopt(&mut self, ptr: u32, len: usize, align: usize) {
+    pub(super) fn adopt(
+        &mut self,
+        ptr: u32,
+        len: usize,
+        align: usize,
+    ) -> Result<(), ProgramExecError> {
         if len == 0 {
-            return;
+            return Ok(());
         }
-        self.buffers.push(PluginBuffer { ptr, len, align });
+        self.buffers.push(PluginBuffer {
+            ptr,
+            len: compiler_abi_i32(len)?,
+            align: compiler_abi_i32(align)?,
+        });
+        Ok(())
     }
 
     /// Returns every recorded buffer to the plugin.
-    pub(super) async fn release<CpuImpl, Net, StorageImpl>(
+    pub(super) async fn release<CpuImpl, Net, StorageImpl, VsockImpl>(
         self,
         drive: &CompilerStoreDrive<CpuImpl>,
-        store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+        store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
         free: &wasmtime::TypedFunc<(i32, i32, i32), ()>,
     ) -> Result<(), ProgramExecError>
     where
         CpuImpl: Cpu + Clone,
         Net: ComponentHostNetwork,
         StorageImpl: crate::Storage,
+        VsockImpl: crate::ComponentVsockService,
     {
         for buffer in self.buffers {
             drive
-                .call(
-                    store,
-                    free,
-                    (buffer.ptr as i32, buffer.len as i32, buffer.align as i32),
-                )
+                .call(store, free, (buffer.ptr as i32, buffer.len, buffer.align))
                 .await
                 .map_err(map_program_runtime_error)?;
         }
@@ -231,33 +260,39 @@ impl CompilerAllocations {
 /// compile's instance and the plugin runtime's shared state. A worker store
 /// is built from a clone of its parent's context.
 #[derive(Clone)]
-pub(super) struct CompilerCompileContext<CpuImpl, Net, StorageImpl>
+pub(super) struct CompilerCompileContext<CpuImpl, Net, StorageImpl, VsockImpl = crate::NoVsock>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     pub(super) cpu: CpuImpl,
     pub(super) spawner: crate::Spawner<CpuImpl>,
-    pub(super) runtime_state: HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    pub(super) runtime_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     pub(super) instance: crate::RegisteredInstance,
     /// The registry `instance` lives in, which a condemnation goes through.
     pub(super) registry: crate::InstanceRegistry,
-    pub(super) shared: Arc<CompilerCoreShared<CompilerCoreStore<CpuImpl, Net, StorageImpl>>>,
+    pub(super) shared:
+        Arc<SharedMemoryCoreShared<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>>,
+    /// Core-affinity plan for every thread of this compile session.
+    pub(super) affinity_plan: CoreAffinityPlan,
     pub(super) write_serial: crate::DebugSerialWriter,
     pub(super) _marker: core::marker::PhantomData<fn() -> StorageImpl>,
 }
 
-impl<CpuImpl, Net, StorageImpl> CompilerCompileContext<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl>
+    CompilerCompileContext<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     /// Condemns the compile's instance for `reason` and interrupts every
     /// store of it.
     fn condemn(&self, reason: crate::KillReason) -> crate::KillOutcome {
-        condemn_compile(
+        condemn_session(
             &self.registry,
             &self.shared.interrupts,
             self.instance.id(),
@@ -314,7 +349,7 @@ where
 /// returned a response, because the plugin's memory is in an unknown state.
 pub(super) fn first_trap_wins<T>(
     result: Result<T, ProgramExecError>,
-    reports: &mut [CompilerThreadReport],
+    reports: &mut [SharedMemoryThreadReport],
 ) -> Result<T, ProgramExecError> {
     match reports.iter_mut().find_map(|report| report.trap.take()) {
         Some(trap) => Err(trap),
@@ -330,13 +365,14 @@ pub(super) fn first_trap_wins<T>(
 /// plugin's memory belongs to the cached runtime, not to the compile's
 /// instance or to the requester, and the kernel reads it without a
 /// pre-fault, so it is never the swap policy's to evict.
-pub(super) struct CompilerCoreStore<CpuImpl, Net, StorageImpl>
+pub(super) struct CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl = crate::NoVsock>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    pub(super) context: CompilerCompileContext<CpuImpl, Net, StorageImpl>,
+    pub(super) context: CompilerCompileContext<CpuImpl, Net, StorageImpl, VsockImpl>,
     pub(super) preview1_descriptors: CompilerPreview1Descriptors,
     activity: crate::InstanceActivity,
 }
@@ -377,39 +413,18 @@ impl CompilerPreview1Descriptors {
     }
 }
 
-pub(super) struct CompilerCoreShared<T> {
-    pub(super) memory: SharedMemory,
-    pub(super) entropy: Mutex<crate::EntropyPool>,
-    pub(super) instance_pre: spin::Once<Arc<InstancePre<T>>>,
-    pub(super) next_thread_id: AtomicI32,
-    pub(super) thread_tasks: Mutex<Vec<crate::JoinHandle<CompilerThreadReport>>>,
-    /// The interrupt routes of the engine every compiler store runs on,
-    /// so a kill reaches each of them, the threads' included.
-    pub(super) interrupts: Arc<crate::wasmtime_adapter::preemption::GuestInterrupts>,
-}
-
-pub(super) struct CompilerThreadReport {
-    /// The error this worker's store trapped with, when that trap is the one
-    /// that condemned the compile. See
-    /// [`CompilerCompileContext::condemn_for_store_end`].
-    pub(super) trap: Option<ProgramExecError>,
-    pub(super) thread_id: i32,
-    pub(super) processor: u16,
-    pub(super) spawned_ns: u64,
-    pub(super) started_ns: u64,
-    pub(super) instantiated_ns: u64,
-    pub(super) finished_ns: u64,
-}
-
-impl<CpuImpl, Net, StorageImpl> CompilerCoreStore<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     /// A store of `context`'s compile, with its own accounting over the
     /// compile's instance.
-    pub(super) fn new(context: CompilerCompileContext<CpuImpl, Net, StorageImpl>) -> Self {
+    pub(super) fn new(
+        context: CompilerCompileContext<CpuImpl, Net, StorageImpl, VsockImpl>,
+    ) -> Self {
         let activity = crate::InstanceActivity::without_memory_owner(
             context.instance.clone(),
             crate::store_kernel_heap_bytes(size_of::<Self>()),
@@ -428,10 +443,13 @@ where
     /// The handle the code driving this store accounts its processor
     /// turns through. Taken before the store is borrowed for the call;
     /// see [`crate::component::GuestTurns::drive`].
-    fn guest_turns(
+    pub(super) fn guest_turns(
         &self,
-    ) -> crate::component::GuestTurns<CpuImpl, HostRuntimeState<CpuImpl, Net, StorageImpl>, ()>
-    {
+    ) -> crate::component::GuestTurns<
+        CpuImpl,
+        HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
+        (),
+    > {
         crate::component::GuestTurns::new(
             self.activity.turns(),
             self.context.cpu.clone(),
@@ -468,14 +486,15 @@ pub(super) fn define_compiler_shared_memory<T>(
     define_imported_shared_memory(linker, store, module, memory)
 }
 
-pub(super) fn add_compiler_core_imports<CpuImpl, Net, StorageImpl>(
-    linker: &mut CoreLinker<CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn add_compiler_core_imports<CpuImpl, Net, StorageImpl, VsockImpl>(
+    linker: &mut CoreLinker<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     memory: SharedMemory,
 ) -> Result<(), ProgramExecError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     add_wasi_p1_imports(linker)?;
     add_wasi_thread_spawn(linker)?;
@@ -483,22 +502,12 @@ where
     Ok(())
 }
 
-pub(super) fn compiler_plugin_worker_threads<CpuImpl: Cpu>(cpu: &CpuImpl) -> u32 {
-    let kernel_processors = super::component_host_kernel_processor_count(
-        cpu.processor_count(),
-        cpu.bootstrap_processor(),
-    );
-    let worker_count = kernel_processors.max(1);
-    u32::try_from(worker_count)
-        .unwrap_or_else(|_| panic!("compiler plugin processor count exceeds u32"))
-}
-
 pub(super) fn compiler_rayon_env_len(thread_count: u32) -> u32 {
     RAYON_NUM_THREADS_ENV.len() as u32 + decimal_len(thread_count) + 1
 }
 
-pub(super) fn compiler_environ_get<CpuImpl, Net, StorageImpl>(
-    caller: Caller<'_, CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn compiler_environ_get<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: Caller<'_, CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     environ: u32,
     buf: u32,
 ) -> i32
@@ -506,8 +515,9 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    let thread_count = compiler_plugin_worker_threads(&caller.data().context.cpu);
+    let thread_count = caller.data().context.shared.worker_threads();
     let memory = caller.data().memory();
     let environ = GuestAddress::wasm32(environ);
     let pointer_status = write_u32(memory, environ, buf);
@@ -576,15 +586,16 @@ pub(super) struct CompilerStoreDrive<CpuImpl: Cpu> {
 
 impl<CpuImpl: Cpu + Clone> CompilerStoreDrive<CpuImpl> {
     /// Calls `func` on `store` under the drive.
-    pub(super) async fn call<Net, StorageImpl, Params, Results>(
+    pub(super) async fn call<Net, StorageImpl, VsockImpl, Params, Results>(
         &self,
-        store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+        store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
         func: &wasmtime::TypedFunc<Params, Results>,
         params: Params,
     ) -> wasmtime::Result<Results>
     where
         Net: ComponentHostNetwork,
         StorageImpl: crate::Storage,
+        VsockImpl: crate::ComponentVsockService,
         Params: wasmtime::WasmParams + Sync,
         Results: wasmtime::WasmResults + Sync,
     {
@@ -595,14 +606,15 @@ impl<CpuImpl: Cpu + Clone> CompilerStoreDrive<CpuImpl> {
     }
 
     /// Instantiates `instance_pre` on `store` under the drive.
-    pub(super) async fn instantiate<Net, StorageImpl>(
+    pub(super) async fn instantiate<Net, StorageImpl, VsockImpl>(
         &self,
-        store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
-        instance_pre: &InstancePre<CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+        store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
+        instance_pre: &InstancePre<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     ) -> wasmtime::Result<wasmtime::Instance>
     where
         Net: ComponentHostNetwork,
         StorageImpl: crate::Storage,
+        VsockImpl: crate::ComponentVsockService,
     {
         let turns = store.data().guest_turns();
         self.interrupts
@@ -613,15 +625,20 @@ impl<CpuImpl: Cpu + Clone> CompilerStoreDrive<CpuImpl> {
 
 /// Installs the compiler store's interrupt callback and registers the
 /// store for kills, for as long as the returned drive lives.
-pub(super) fn configure_compiler_core_store<CpuImpl, Net, StorageImpl>(
-    store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn configure_compiler_core_store<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> CompilerStoreDrive<CpuImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     store.interrupt_callback(|caller| caller.data().on_interrupt());
+    // The compiler's store has no OOM-kill route: a stack reserve the
+    // pool cannot back ends the compile with its typed out-of-memory
+    // failure, and the plugin's owner discards or restarts it.
+    crate::wasmtime_adapter::store::install_stack_reserve(store, |_, _| {});
     let interrupts = store.data().context.shared.interrupts.clone();
     let instance = store.data().context.instance.id();
     CompilerStoreDrive {
@@ -629,14 +646,15 @@ where
     }
 }
 
-pub(super) fn compiler_tls_base<CpuImpl, Net, StorageImpl>(
-    store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn compiler_tls_base<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     instance: &wasmtime::Instance,
 ) -> Result<u32, ProgramExecError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let global = instance
         .get_global(&mut *store, "__tls_base")
@@ -656,8 +674,8 @@ where
     }
 }
 
-pub(super) fn set_compiler_tls_base<CpuImpl, Net, StorageImpl>(
-    store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn set_compiler_tls_base<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     instance: &wasmtime::Instance,
     tls_base: u32,
 ) -> Result<(), ProgramExecError>
@@ -665,6 +683,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let global = instance
         .get_global(&mut *store, "__tls_base")
@@ -677,20 +696,21 @@ where
         .map_err(map_program_runtime_error)
 }
 
-pub(super) async fn compiler_alloc<CpuImpl, Net, StorageImpl>(
+pub(super) async fn compiler_alloc<CpuImpl, Net, StorageImpl, VsockImpl>(
     drive: &CompilerStoreDrive<CpuImpl>,
-    store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+    store: &mut wasmtime::Store<CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     alloc: &wasmtime::TypedFunc<(i32, i32), i32>,
-    len: usize,
-    align: usize,
+    len: i32,
+    align: i32,
 ) -> Result<u32, ProgramExecError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let ptr = drive
-        .call(store, alloc, (len as i32, align as i32))
+        .call(store, alloc, (len, align))
         .await
         .map_err(map_program_runtime_error)?;
     if ptr == 0 {
@@ -707,22 +727,6 @@ where
         });
     }
     Ok(ptr as u32)
-}
-
-/// Reads the response header the plugin returned. The header is all `u32`
-/// fields, so every byte pattern in plugin memory decodes to a header; what
-/// its enumerated fields mean is checked by [`decode_compiler_response`].
-pub(super) fn read_compiler_response(
-    memory: &SharedMemory,
-    ptr: GuestAddress,
-) -> Result<CompilerResponseHeader, ProgramExecError> {
-    let bytes = read_shared_memory(memory, ptr, CompilerResponseHeader::SIZE as u32)?;
-    let bytes: &[u8; CompilerResponseHeader::SIZE] =
-        bytes.as_slice().try_into().map_err(|_| ProgramExecError {
-            kind: ProgramExecErrorKind::Internal,
-            detail: ProgramExecErrorDetail::InternalInvariant,
-        })?;
-    Ok(CompilerResponseHeader::from_bytes(bytes))
 }
 
 /// The typed error for a wire value the plugin sent that names no variant.
@@ -754,20 +758,233 @@ pub(super) fn decode_compiler_response(
 /// the caller. The response buffers are adopted into `allocations` as soon as
 /// the header's layout is known to be this ABI's, before anything else can
 /// fail, so a rejected or malformed response is freed too.
-pub(super) fn accept_compiler_response<CpuImpl, Net, StorageImpl>(
-    store: &CompilerCoreStore<CpuImpl, Net, StorageImpl>,
-    allocations: &mut CompilerAllocations,
-    response_ptr: u32,
+///
+/// The plugin's memory is read during the store's turns
+/// ([`in_guest_turn`]): `compile` has returned, so the instance is off every
+/// processor between them. The header is all `u32` fields, so every byte
+/// pattern in plugin memory decodes to a header; what its enumerated fields
+/// mean is checked by [`decode_compiler_response`].
+/// Copies the region `[offset .. offset + dst.len()]` of the logical
+/// `[payload || trailer]` stream into `dst`, where `payload_chunk` covers
+/// `[payload_start .. payload_start + payload_chunk.len()]` of `payload`.
+pub(super) fn copy_payload_and_trailer(
+    offset: usize,
+    dst: &mut [u8],
+    payload_start: usize,
+    payload_chunk: &[u8],
+    payload_len: usize,
+    trailer: &[u8],
+) {
+    let payload_part = payload_len.saturating_sub(offset).min(dst.len());
+    if payload_part > 0 {
+        let rel = offset - payload_start;
+        dst[..payload_part].copy_from_slice(&payload_chunk[rel..rel + payload_part]);
+    }
+    if payload_part < dst.len() {
+        let trailer_start = (offset + payload_part) - payload_len;
+        let trailer_len = dst.len() - payload_part;
+        dst[payload_part..].copy_from_slice(&trailer[trailer_start..trailer_start + trailer_len]);
+    }
+}
+
+/// Maps a WASI filesystem error while streaming an AOT artifact to a
+/// [`ProgramExecError`].
+pub(in crate::wasmtime_adapter::component_host) fn map_aot_fs_error(
+    error: fs_types::ErrorCode,
+) -> ProgramExecError {
+    tracing::error!(
+        ?error,
+        "filesystem operation failed during AOT output write"
+    );
+    let kind = match error {
+        fs_types::ErrorCode::NoEntry
+        | fs_types::ErrorCode::NotDirectory
+        | fs_types::ErrorCode::BadDescriptor
+        | fs_types::ErrorCode::ReadOnly
+        | fs_types::ErrorCode::NotPermitted
+        | fs_types::ErrorCode::Exist
+        | fs_types::ErrorCode::IsDirectory
+        | fs_types::ErrorCode::IllegalByteSequence
+        | fs_types::ErrorCode::Invalid
+        | fs_types::ErrorCode::Overflow => ProgramExecErrorKind::InvalidPath,
+        fs_types::ErrorCode::InsufficientMemory => ProgramExecErrorKind::OutOfMemory,
+        _ => ProgramExecErrorKind::Internal,
+    };
+    ProgramExecError {
+        kind,
+        detail: ProgramExecErrorDetail::FilesystemOperationFailed,
+    }
+}
+
+/// A byte range inside the compiler plugin's linear memory.
+#[derive(Clone, Copy)]
+struct PluginSlice {
+    ptr: u32,
+    len: usize,
+}
+
+/// Signs the compiled artifact directly inside plugin linear memory and
+/// streams `[payload || trailer]` straight into `destination` via
+/// [`PreparedWrite`], avoiding any whole-artifact copy on the kernel heap.
+async fn write_signed_artifact_from_plugin_memory<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>,
+    memory: &Preview1AsyncMemory,
+    precompiled: PluginSlice,
+    destination: AotDestination<StorageImpl>,
+    signing_key: &crate::CwasmSigningKey,
     profile: bool,
     phases: &mut CompilerPhaseTimestamps,
-) -> Result<Vec<u8>, ProgramExecError>
+) -> Result<usize, ProgramExecError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    let memory = store.memory();
-    let header = read_compiler_response(memory, GuestAddress::wasm32(response_ptr))?;
+    let precompiled_ptr = precompiled.ptr;
+    let precompiled_len = precompiled.len;
+    let trailer = in_guest_turn(
+        store.guest_turns(),
+        memory.read(
+            GuestAddress::wasm32(precompiled_ptr),
+            precompiled_len,
+            |payload| cwasm::sign_artifact_trailer(payload, signing_key),
+        ),
+    )
+    .await?
+    .map_err(map_artifact_trust_error)?;
+    phases.signed_ns = if profile {
+        monotonic_nanos(&store.context.cpu)
+    } else {
+        0
+    };
+    let total_len = precompiled_len
+        .checked_add(trailer.len())
+        .ok_or(ProgramExecError {
+            kind: ProgramExecErrorKind::InvalidBinary,
+            detail: ProgramExecErrorDetail::CompilerAbiLengthOverflow,
+        })?;
+    let write_started_ns = if profile {
+        monotonic_nanos(&store.context.cpu)
+    } else {
+        0
+    };
+    let map_write_error = |error: fs_types::ErrorCode| {
+        if matches!(error, fs_types::ErrorCode::InsufficientMemory) {
+            crate::wasmtime_adapter::store::request_oom_kill(
+                &store.context.runtime_state,
+                &store.context.registry,
+                &store.context.cpu,
+                destination.requester,
+                crate::MemoryPool::User,
+                total_len.max(helios_hal::pmm::PhysFrame::SIZE),
+            );
+        }
+        map_aot_fs_error(error)
+    };
+    let resolved = crate::wasmtime_adapter::wasi::open_program_file_for_write(
+        &destination.namespace,
+        &destination.absolute,
+        destination.now,
+        &destination.payer,
+    )
+    .await
+    .map_err(map_write_error)?;
+    let mut next = crate::wasmtime_adapter::wasi::prepare_resolved_write(
+        &resolved,
+        WritePosition::At(0),
+        total_len,
+        destination.now,
+        &destination.payer,
+    )
+    .await
+    .map_err(map_write_error)?;
+    let mut written = 0usize;
+    loop {
+        let round_len = next.staged_len();
+        let payload_start = written.min(precompiled_len);
+        let payload_end = (written + round_len).min(precompiled_len);
+        let payload_len = payload_end - payload_start;
+        let filled = if payload_len > 0 {
+            let mut next_slot = Some(next);
+            in_guest_turn(
+                store.guest_turns(),
+                memory.read(
+                    GuestAddress::wasm32(precompiled_ptr).offset(payload_start as u64),
+                    payload_len,
+                    |payload_chunk| {
+                        next_slot
+                            .take()
+                            .expect("prepared write round filled once")
+                            .fill(|offset, dst| {
+                                copy_payload_and_trailer(
+                                    offset,
+                                    dst,
+                                    payload_start,
+                                    payload_chunk,
+                                    precompiled_len,
+                                    &trailer,
+                                );
+                            })
+                    },
+                ),
+            )
+            .await?
+        } else {
+            next.fill(|offset, dst| {
+                let start = offset - precompiled_len;
+                dst.copy_from_slice(&trailer[start..start + dst.len()]);
+            })
+        };
+        match filled
+            .submit()
+            .await
+            .map_err(|error| map_write_error(crate::wasmtime_adapter::wasi::fs_error_code(error)))?
+        {
+            WriteProgress::Done(landed) => {
+                if landed.len != total_len {
+                    return Err(map_aot_fs_error(fs_types::ErrorCode::InsufficientSpace));
+                }
+                break;
+            }
+            WriteProgress::More(more) => {
+                written += round_len;
+                next = more;
+            }
+        }
+    }
+    if profile {
+        store.context.write_serial.emit_fmt(format_args!(
+            "aot-write us={} bytes={}\n",
+            monotonic_nanos(&store.context.cpu).saturating_sub(write_started_ns) / 1_000,
+            total_len,
+        ));
+    }
+    Ok(total_len)
+}
+
+pub(super) async fn accept_compiler_response<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>,
+    allocations: &mut CompilerAllocations,
+    response_ptr: u32,
+    profile: bool,
+    sink: CompileOutputSink<StorageImpl>,
+    signing_key: &crate::CwasmSigningKey,
+    phases: &mut CompilerPhaseTimestamps,
+) -> Result<CompileOutput, ProgramExecError>
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
+{
+    let memory = Preview1AsyncMemory::of_shared(store.memory());
+    let header = in_guest_turn(
+        store.guest_turns(),
+        memory.read_array::<{ CompilerResponseHeader::SIZE }>(GuestAddress::wasm32(response_ptr)),
+    )
+    .await?;
+    let header = CompilerResponseHeader::from_bytes(&header);
     if header.abi_version != HELIOS_COMPILER_ABI_VERSION {
         return Err(ProgramExecError {
             kind: ProgramExecErrorKind::InvalidBinary,
@@ -778,15 +995,18 @@ where
         response_ptr,
         CompilerResponseHeader::SIZE,
         CompilerResponseHeader::ALIGN,
-    );
-    allocations.adopt(header.diagnostic_ptr, header.diagnostic_len as usize, 1);
-    allocations.adopt(header.precompiled_ptr, header.precompiled_len as usize, 1);
-    let (status, _output_kind) = decode_compiler_response(&header)?;
-    let diagnostic = read_shared_memory(
-        memory,
-        GuestAddress::wasm32(header.diagnostic_ptr),
-        header.diagnostic_len,
     )?;
+    allocations.adopt(header.diagnostic_ptr, header.diagnostic_len as usize, 1)?;
+    allocations.adopt(header.precompiled_ptr, header.precompiled_len as usize, 1)?;
+    let (status, _output_kind) = decode_compiler_response(&header)?;
+    let diagnostic = in_guest_turn(
+        store.guest_turns(),
+        memory.read_bytes(
+            GuestAddress::wasm32(header.diagnostic_ptr),
+            header.diagnostic_len as usize,
+        ),
+    )
+    .await?;
     if status != CompilerStatus::Ok {
         if !diagnostic.is_empty() {
             tracing::error!(
@@ -807,11 +1027,35 @@ where
     } else {
         0
     };
-    let output = read_shared_memory(
-        memory,
-        GuestAddress::wasm32(header.precompiled_ptr),
-        header.precompiled_len,
-    )?;
+    let output = match sink {
+        CompileOutputSink::ReturnPayload => {
+            let payload = in_guest_turn(
+                store.guest_turns(),
+                memory.read_bytes(
+                    GuestAddress::wasm32(header.precompiled_ptr),
+                    header.precompiled_len as usize,
+                ),
+            )
+            .await?;
+            CompileOutput::Payload(payload)
+        }
+        CompileOutputSink::WriteSignedFile(destination) => {
+            let bytes = write_signed_artifact_from_plugin_memory(
+                store,
+                &memory,
+                PluginSlice {
+                    ptr: header.precompiled_ptr,
+                    len: header.precompiled_len as usize,
+                },
+                destination,
+                signing_key,
+                profile,
+                phases,
+            )
+            .await?;
+            CompileOutput::WrittenBytes(bytes)
+        }
+    };
     phases.response_done_ns = if profile {
         monotonic_nanos(&store.context.cpu)
     } else {
@@ -820,8 +1064,8 @@ where
     Ok(output)
 }
 
-pub(super) fn compiler_fd_fdstat_get<CpuImpl, Net, StorageImpl>(
-    caller: Caller<'_, CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn compiler_fd_fdstat_get<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: Caller<'_, CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     stat: u32,
 ) -> i32
@@ -829,6 +1073,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let descriptor = match fd {
         1 if caller.data().preview1_descriptors.stdout_open => Preview1Descriptor::<Net>::Stdout,
@@ -840,8 +1085,8 @@ where
         .map_or(p1::errno::FAULT, |_| p1::errno::SUCCESS)
 }
 
-pub(super) fn fd_write<CpuImpl, Net, StorageImpl>(
-    caller: Caller<'_, CompilerCoreStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn fd_write<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: Caller<'_, CompilerCoreStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     iovs: u32,
     iovs_len: u32,
@@ -851,6 +1096,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if !caller.data().preview1_descriptors.can_write(fd) {
         return p1::errno::BADF;
@@ -975,8 +1221,8 @@ mod tests {
     #[test]
     fn a_zero_length_response_buffer_is_not_adopted() {
         let mut allocations = CompilerAllocations::new();
-        allocations.adopt(0, 0, 1);
-        allocations.adopt(64, 10, 1);
+        allocations.adopt(0, 0, 1).unwrap();
+        allocations.adopt(64, 10, 1).unwrap();
         assert_eq!(
             allocations.buffers.as_slice(),
             &[PluginBuffer {
@@ -987,12 +1233,73 @@ mod tests {
         );
     }
 
+    #[test]
+    fn compiler_abi_lengths_reject_overflow_without_truncating() {
+        assert_eq!(compiler_abi_i32(i32::MAX as usize), Ok(i32::MAX));
+        assert_eq!(
+            compiler_abi_i32(i32::MAX as usize + 1),
+            Err(ProgramExecError {
+                kind: ProgramExecErrorKind::InvalidBinary,
+                detail: ProgramExecErrorDetail::CompilerAbiLengthOverflow,
+            })
+        );
+        assert_eq!(
+            compiler_abi_u32(u32::MAX as usize + 1),
+            Err(ProgramExecError {
+                kind: ProgramExecErrorKind::InvalidBinary,
+                detail: ProgramExecErrorDetail::CompilerAbiLengthOverflow,
+            })
+        );
+        assert_eq!(
+            check_compiler_input_limit(1025, 1024),
+            Err(ProgramExecError {
+                kind: ProgramExecErrorKind::InvalidBinary,
+                detail: ProgramExecErrorDetail::CompilerInputTooLarge {
+                    bytes: 1025,
+                    limit: 1024,
+                },
+            })
+        );
+        assert_eq!(check_compiler_input_limit(1024, 1024), Ok(()));
+    }
+
+    #[test]
+    fn copy_payload_and_trailer_streams_across_arbitrary_round_boundaries() {
+        let payload: Vec<u8> = (0..137u8).collect();
+        let trailer: Vec<u8> = (200..243u8).collect();
+        let total = payload.len() + trailer.len();
+        let mut expected = payload.clone();
+        expected.extend_from_slice(&trailer);
+
+        // Test multiple chunk sizes including ones that straddle the payload/trailer seam.
+        for chunk_size in [1usize, 7, 16, 64, 137, 200] {
+            let mut out = vec![0u8; total];
+            let mut written = 0;
+            while written < total {
+                let round_len = chunk_size.min(total - written);
+                let payload_start = written.min(payload.len());
+                let payload_end = (written + round_len).min(payload.len());
+                let payload_chunk = &payload[payload_start..payload_end];
+                copy_payload_and_trailer(
+                    written,
+                    &mut out[written..written + round_len],
+                    payload_start,
+                    payload_chunk,
+                    payload.len(),
+                    &trailer,
+                );
+                written += round_len;
+            }
+            assert_eq!(out, expected, "chunk_size={chunk_size}");
+        }
+    }
+
     /// A compile that arrives while another holds the slot parks, and the
     /// release wakes exactly one waiter, the first, without either being
     /// polled in between.
     #[test]
     fn a_waiting_compile_is_woken_by_the_release() {
-        let slot = CompilerCompileSlot::new();
+        let slot = SharedMemorySessionSlot::new();
         let first = block_on(slot.acquire());
 
         let second_wakes = SharedArc::new(WakeCount::default());
@@ -1018,7 +1325,7 @@ mod tests {
     type FixtureStore = CompilerCoreStore<
         crate::test_support::TestCpu,
         crate::test_support::TestNetworkService,
-        crate::UnsupportedStorage,
+        crate::test_support::UnsupportedStorage,
     >;
 
     /// A compile's context on the fixtures a kernel unit test carries, the
@@ -1031,7 +1338,7 @@ mod tests {
         context: CompilerCompileContext<
             crate::test_support::TestCpu,
             crate::test_support::TestNetworkService,
-            crate::UnsupportedStorage,
+            crate::test_support::UnsupportedStorage,
         >,
     }
 
@@ -1049,7 +1356,7 @@ mod tests {
             let runtime_state: HostRuntimeState<
                 TestCpu,
                 crate::test_support::TestNetworkService,
-                crate::UnsupportedStorage,
+                crate::test_support::UnsupportedStorage,
             > = crate::RuntimeState::new(
                 cpu.timebase(),
                 1,
@@ -1066,23 +1373,25 @@ mod tests {
                 )
                 .expect("the fixture CPU has an entropy source"),
             ));
+            let group = crate::ExecutorGroup::new(crate::test_support::single_node_pool(1));
             let executor = crate::Executor::new(
+                group,
                 helios_hal::watchdog::ProgressCounter::new(),
-                1,
                 helios_hal::cpu::ProcessorId::new(0),
             );
             let registry = crate::InstanceRegistry::new();
             let instance = registry.register("compiler-plugin", 0);
-            let memory = SharedMemory::new(&engine, wasmtime::MemoryType::shared(1, 1))
-                .expect("the engine enables shared memories");
-            let shared = Arc::new(CompilerCoreShared {
+            let memory = SharedMemory::new(
+                &engine,
+                wasmtime::MemoryType::shared(1, 1).expect("1..=1 is a valid shared memory type"),
+            )
+            .expect("the engine enables shared memories");
+            let shared = Arc::new(SharedMemoryCoreShared::new(
                 memory,
-                entropy: Mutex::new(crate::EntropyPool::derive(runtime_state.root_entropy(), 0)),
-                instance_pre: spin::Once::new(),
-                next_thread_id: AtomicI32::new(0),
-                thread_tasks: Mutex::new(Vec::new()),
-                interrupts: interrupts.clone(),
-            });
+                crate::EntropyPool::derive(runtime_state.root_entropy(), 0),
+                interrupts.clone(),
+                1,
+            ));
             let context = CompilerCompileContext {
                 cpu,
                 spawner: executor.spawner(cpu),
@@ -1090,6 +1399,7 @@ mod tests {
                 instance: instance.clone(),
                 registry: registry.clone(),
                 shared,
+                affinity_plan: CoreAffinityPlan::single(helios_hal::cpu::ProcessorId::new(0)),
                 write_serial: crate::DebugSerialWriter::of::<DiscardPort>(),
                 _marker: core::marker::PhantomData,
             };
@@ -1169,9 +1479,12 @@ mod tests {
         ] {
             let fixture = CompileFixture::new();
             let (store, _drive) = fixture.open_store();
-            fixture
-                .registry
-                .request_kill(fixture.instance.id(), reason, 0);
+            fixture.registry.request_kill(
+                fixture.instance.id(),
+                reason,
+                0,
+                &crate::UserResidency::default(),
+            );
             let Err(error) = store.data().on_interrupt() else {
                 panic!("a condemned instance's guest traps at its next check");
             };
@@ -1223,9 +1536,12 @@ mod tests {
         assert!(!dropped.load(Ordering::SeqCst));
 
         assert_eq!(
-            fixture
-                .registry
-                .request_kill(fixture.instance.id(), crate::KillReason::Operator, 0),
+            fixture.registry.request_kill(
+                fixture.instance.id(),
+                crate::KillReason::Operator,
+                0,
+                &crate::UserResidency::default()
+            ),
             crate::KillOutcome::Requested
         );
         assert_eq!(wakes.count(), 1, "the condemnation wakes the parked turn");
@@ -1270,8 +1586,8 @@ mod tests {
         .expect("the parked wait is a () -> () function")
     }
 
-    fn report(trap: Option<ProgramExecError>) -> CompilerThreadReport {
-        CompilerThreadReport {
+    fn report(trap: Option<ProgramExecError>) -> SharedMemoryThreadReport {
+        SharedMemoryThreadReport {
             trap,
             thread_id: 1,
             processor: 0,
@@ -1416,9 +1732,12 @@ mod tests {
         let mut cx = Context::from_waker(Waker::noop());
         let mut call = pin!(drive.call(&mut worker, &wait, ()));
         assert!(call.as_mut().poll(&mut cx).is_pending());
-        fixture
-            .registry
-            .request_kill(fixture.instance.id(), crate::KillReason::Operator, 0);
+        fixture.registry.request_kill(
+            fixture.instance.id(),
+            crate::KillReason::Operator,
+            0,
+            &crate::UserResidency::default(),
+        );
         let Poll::Ready(Err(error)) = call.as_mut().poll(&mut cx) else {
             panic!("the kill ends the parked worker");
         };
