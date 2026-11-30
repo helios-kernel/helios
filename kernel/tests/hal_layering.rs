@@ -458,16 +458,21 @@ fn every_workspace_package_is_covered_by_justfile_recipes() {
     let test_libraries_core_body = extract_just_recipe(&justfile, "test-libraries-core");
     let test_libraries_user_body = extract_just_recipe(&justfile, "test-libraries-user");
     let test_host_tools_body = extract_just_recipe(&justfile, "test-host-tools");
-    let test_host_tools_rust_body = extract_just_recipe(&justfile, "test-host-tools-rust");
+    let test_host_tools_inspector_body =
+        extract_just_recipe(&justfile, "test-host-tools-inspector");
+    let test_host_tools_compiler_body = extract_just_recipe(&justfile, "test-host-tools-compiler");
+    let host_tool_inspector_raw = parse_just_var(&justfile, "host_tool_inspector_packages");
+    let host_tool_compiler_raw = parse_just_var(&justfile, "host_tool_compiler_packages");
     assert!(
         test_libraries_body.contains("just test-libraries-core")
             && test_libraries_body.contains("just test-libraries-user"),
         "`test-libraries` must invoke both `test-libraries-core` and `test-libraries-user`"
     );
     assert!(
-        test_host_tools_body.contains("just test-host-tools-rust")
+        test_host_tools_body.contains("just test-host-tools-inspector")
+            && test_host_tools_body.contains("just test-host-tools-compiler")
             && test_host_tools_body.contains("just test-ops-py"),
-        "`test-host-tools` must invoke both `test-host-tools-rust` and `test-ops-py`"
+        "`test-host-tools` must invoke `test-host-tools-inspector`, `test-host-tools-compiler`, and `test-ops-py`"
     );
 
     assert!(
@@ -478,13 +483,28 @@ fn every_workspace_package_is_covered_by_justfile_recipes() {
     let vars = BTreeMap::from([
         ("kernel_unit_packages", kernel_unit_raw.as_str()),
         ("host_tool_packages", host_tool_raw.as_str()),
+        (
+            "host_tool_inspector_packages",
+            host_tool_inspector_raw.as_str(),
+        ),
+        (
+            "host_tool_compiler_packages",
+            host_tool_compiler_raw.as_str(),
+        ),
     ]);
 
     let mut tested_packages = BTreeSet::new();
     tested_packages.extend(extract_nextest_packages(&test_kernel_body, &vars));
     tested_packages.extend(extract_nextest_packages(&test_libraries_core_body, &vars));
     tested_packages.extend(extract_nextest_packages(&test_libraries_user_body, &vars));
-    tested_packages.extend(extract_nextest_packages(&test_host_tools_rust_body, &vars));
+    tested_packages.extend(extract_nextest_packages(
+        &test_host_tools_inspector_body,
+        &vars,
+    ));
+    tested_packages.extend(extract_nextest_packages(
+        &test_host_tools_compiler_body,
+        &vars,
+    ));
     if test_libraries_user_body.contains("{{ guest_program_packages }}")
         && test_libraries_user_body.contains("cargo nextest run -p \"${package}\"")
     {

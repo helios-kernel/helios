@@ -155,15 +155,21 @@
   },
   "test-libraries-user": {
     "command": "just test-libraries-user",
+    "helios-cli": ["x64"],
     "rust-cache": true,
     "surfaces": ["x86", "unix", "btrfs_src", "venus", "host_tools", "programs"]
   },
   "test-host-tools": {
     "guest-wasm": "debug",
     "guest-programs": ["compiler-plugin"],
-    "command": "just test-host-tools-rust",
-    "warm": "just warm-test-host-tools-rust",
+    "command": "just test-host-tools-compiler",
+    "warm": "just warm-test-host-tools-compiler",
     "helios-cli": ["x64"],
+    "rust-cache": true,
+    "surfaces": ["host_tools", "programs"]
+  },
+  "test-host-tools-inspector": {
+    "command": "just test-host-tools-inspector",
     "rust-cache": true,
     "surfaces": ["host_tools", "programs"]
   },
