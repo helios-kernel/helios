@@ -154,26 +154,12 @@ def test_profile_columns_resolve_the_pairing_ref_to_its_commit(
     repo, base, head = history
     columns = next(step for step in jobs["tooling"]["steps"] if step.get("id") == "columns")
     output = tmp_path / "outputs"
-    # `helios-bench baseline-fork` reads the pin from the baseline commit
-    # (tests/test_baseline.py); here it answers for a baseline pinning
-    # another fork than the candidate's, and records what it was asked.
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    asked = tmp_path / "asked"
-    fork = {
-        "root": "wasmtime-fork-2fb47b20aaaa",
-        "repository": "lexoliu/wasmtime",
-        "revision": "2fb47b20" + "a" * 32,
-    }
-    (bin_dir / "uv").write_text(f"#!/bin/sh\necho \"$*\" >> {asked}\necho '{json.dumps(fork)}'\n")
-    (bin_dir / "uv").chmod(0o755)
     subprocess.run(
         ["bash", "-eu", "-c", columns["run"]],
         check=True,
         cwd=repo,
         env=os.environ
         | {
-            "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "CANDIDATE_SHA": head,
             "PAIRING_REF": base[:8] if pairing_ref == "short" else pairing_ref,
             "BASELINE_PROFILE": baseline_profile,
@@ -181,20 +167,9 @@ def test_profile_columns_resolve_the_pairing_ref_to_its_commit(
         },
     )
     outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
-    expected = [
-        {"column": "candidate", "ref": head, "artifact": "helios-kernel-profdata-candidate", "root": ""}
-    ]
+    expected = [{"column": "candidate", "ref": head, "artifact": "helios-kernel-profdata-candidate"}]
     if baseline_profile == "true":
-        # #486: each baseline collection is laid out beside the fork its
-        # commit pins, at the root the suite builds it in.
-        expected.append(
-            {
-                "column": "baseline",
-                "ref": base,
-                "artifact": "helios-kernel-profdata-baseline",
-                "root": fork["root"],
-            }
-        )
+        expected.append({"column": "baseline", "ref": base, "artifact": "helios-kernel-profdata-baseline"})
         # #479: the same commit collected a second time, independently,
         # for the baseline's rebuild.
         expected.append(
@@ -202,30 +177,12 @@ def test_profile_columns_resolve_the_pairing_ref_to_its_commit(
                 "column": "baseline-rebuild",
                 "ref": base,
                 "artifact": "helios-kernel-profdata-baseline-rebuild",
-                "root": fork["root"],
             }
         )
     assert json.loads(outputs["profile_columns"]) == expected
     # #773: the suite job pairs against this output, the same commit the
     # collections were given.
     assert outputs["baseline_sha"] == (base if pairing_ref else "")
-    if pairing_ref:
-        assert asked.read_text().split() == [
-            "run",
-            "--project",
-            "tools/bench",
-            "--quiet",
-            "helios-bench",
-            "baseline-fork",
-            "--sha",
-            base,
-        ]
-        assert outputs["baseline_fork_root"] == fork["root"]
-        assert outputs["baseline_wasmtime_repository"] == fork["repository"]
-        assert outputs["baseline_wasmtime_revision"] == fork["revision"]
-    else:
-        assert not asked.exists()
-        assert outputs["baseline_fork_root"] == ""
 
 
 def test_dispatch_can_pair_a_merge_against_its_first_parent(jobs, history, tmp_path: Path):
@@ -261,10 +218,6 @@ def test_dispatch_can_pair_a_merge_against_its_first_parent(jobs, history, tmp_p
     )
     mode = dict(line.split("=", 1) for line in mode_output.read_text().splitlines())
 
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    (bin_dir / "uv").write_text('#!/bin/sh\necho \'{"root": "", "repository": "", "revision": ""}\'\n')
-    (bin_dir / "uv").chmod(0o755)
     columns_output = tmp_path / "columns"
     subprocess.run(
         ["bash", "-eu", "-c", steps["columns"]["run"]],
@@ -272,7 +225,6 @@ def test_dispatch_can_pair_a_merge_against_its_first_parent(jobs, history, tmp_p
         cwd=repo,
         env=os.environ
         | {
-            "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "CANDIDATE_SHA": merge,
             "PAIRING_REF": mode["pairing_ref"],
             "BASELINE_PROFILE": mode["baseline_profile"],
@@ -732,48 +684,28 @@ def test_every_vsock_boot_is_preceded_by_the_device_provisioning():
     assert all('--lane "${{ inputs.lane }}"' in run for run in boots)
 
 
-def test_the_baseline_builds_against_the_fork_its_commit_pins(jobs):
-    """#486: the suite checks the baseline commit's own fork out where
-    tools/bench lays the baseline checkout out, and only when it is not
-    the candidate's; `kernel-profile.yml` collects each column under the
-    root it is handed, so the profile and the build see one fork path."""
+def test_kernel_profile_and_suite_need_no_sibling_wasmtime_checkout(jobs):
+    """Wasmtime is resolved through Cargo's git dependency in `Cargo.lock`,
+    so neither `bench-suite.yml` nor `kernel-profile.yml` checks out a
+    sibling `../wasmtime` tree."""
     outputs = jobs["tooling"]["outputs"]
     for name in ("baseline_fork_root", "baseline_wasmtime_repository", "baseline_wasmtime_revision"):
-        assert outputs[name] == f"${{{{ steps.columns.outputs.{name} }}}}"
-    steps = jobs["suite"]["steps"]
-    names = [step.get("name") or step.get("uses") for step in steps]
-    fork = steps[names.index("Check out the baseline's Wasmtime fork")]
-    assert names.index("./helios/.github/actions/checkout-wasmtime") < names.index(
-        "Check out the baseline's Wasmtime fork"
-    )
-    assert fork["if"] == "needs.tooling.outputs.baseline_fork_root != ''"
-    assert fork["with"] == {
-        "repository": "${{ needs.tooling.outputs.baseline_wasmtime_repository }}",
-        "ref": "${{ needs.tooling.outputs.baseline_wasmtime_revision }}",
-        "path": "${{ needs.tooling.outputs.baseline_fork_root }}/wasmtime",
-    }
+        assert name not in outputs
+    for job in jobs.values():
+        for step in job.get("steps", []):
+            assert step.get("uses") != "./helios/.github/actions/checkout-wasmtime"
+            assert step.get("name") != "Check out the baseline's Wasmtime fork"
     profile = yaml.load(
         (REPO_ROOT / ".github/workflows/kernel-profile.yml").read_text(), Loader=yaml.BaseLoader
     )
-    assert "root" in profile["on"]["workflow_call"]["inputs"]
+    assert "root" not in profile["on"]["workflow_call"]["inputs"]
     job = profile["jobs"]["kernel-profile"]
-    assert (
-        job["env"]["CHECKOUT_PATH"] == "${{ inputs.root && format('{0}/helios', inputs.root) || 'helios' }}"
-    )
-    assert (
-        job["env"]["WASMTIME_PATH"]
-        == "${{ inputs.root && format('{0}/wasmtime', inputs.root) || 'wasmtime' }}"
-    )
+    assert "WASMTIME_PATH" not in job.get("env", {})
     by_uses = {step.get("uses"): step for step in job["steps"]}
-    assert by_uses["./helios/.github/actions/checkout-wasmtime"]["with"]["path"] == "${{ env.WASMTIME_PATH }}"
-    assert (
-        by_uses["./helios/.github/actions/bench-host"]["with"]["checkout-path"] == "${{ env.CHECKOUT_PATH }}"
-    )
-    assert (
-        by_uses["./profile-tooling/.github/actions/collect-kernel-profile"]["with"]["checkout-path"]
-        == "${{ env.CHECKOUT_PATH }}"
-    )
+    assert "./helios/.github/actions/checkout-wasmtime" not in by_uses
+    assert by_uses["./helios/.github/actions/bench-host"]["with"]["checkout-path"] == "helios"
     collect = by_uses["./profile-tooling/.github/actions/collect-kernel-profile"]["with"]
+    assert collect["checkout-path"] == "helios"
     assert collect["tooling-path"] == "profile-tooling"
     tooling = next(
         step for step in job["steps"] if step.get("name") == "Check out the shared collection tools"
@@ -883,7 +815,7 @@ def test_release_classify_distinguishes_regular_merges_from_release_prs(
     assert jobs["kernel-release-tag"]["needs"] == "release"
     for job_name, command in (("release", "release"), ("release-pr", "release-pr")):
         steps = jobs[job_name]["steps"]
-        assert any(step.get("uses") == "./helios/.github/actions/checkout-wasmtime" for step in steps)
+        assert all(step.get("uses") != "./helios/.github/actions/checkout-wasmtime" for step in steps)
         plz = next(step for step in steps if step.get("uses") == "release-plz/action@v0.5")
         assert plz["with"]["command"] == command
         assert plz["with"]["config"] == "helios/release-plz.toml"

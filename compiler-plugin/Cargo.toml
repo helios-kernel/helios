@@ -8,7 +8,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-cranelift-codegen = { path = "../../wasmtime/cranelift/codegen", features = ["host-arch", "timing"] }
+cranelift-codegen = { workspace = true, features = ["host-arch", "std", "timing"] }
 helios-artifact.workspace = true
 helios-compiler-abi.workspace = true
 helios-compiler-support.workspace = true

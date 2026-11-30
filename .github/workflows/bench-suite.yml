@@ -133,12 +133,6 @@ jobs:
       # the profile collections and the suite job read the same one
       # (#773). Empty when the run pairs nothing.
       baseline_sha: ${{ steps.columns.outputs.baseline_sha }}
-      # The Wasmtime fork the paired baseline commit pins, and the
-      # directory beside the candidate its checkout is laid out in: empty
-      # when it pins the candidate's own fork (#486).
-      baseline_fork_root: ${{ steps.columns.outputs.baseline_fork_root }}
-      baseline_wasmtime_repository: ${{ steps.columns.outputs.baseline_wasmtime_repository }}
-      baseline_wasmtime_revision: ${{ steps.columns.outputs.baseline_wasmtime_revision }}
       # The suite's matrix, from tools/bench/manifest.toml: the lanes have
       # one definition.
       matrix: ${{ steps.lanes.outputs.matrix }}
@@ -182,12 +176,9 @@ jobs:
           echo "pairing_ref=$pairing_ref" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
-          # Beside the Wasmtime fork, which helios-compiler-host builds
-          # against through the workspace's `../wasmtime` path.
           path: helios
           # The matrix below resolves the pairing ref against history.
           fetch-depth: 0
-      - uses: ./helios/.github/actions/checkout-wasmtime
       - uses: astral-sh/setup-uv@v6
       # The collections' matrix, with every ref resolved to its commit:
       # `actions/checkout` reads a `ref` that is not forty hex digits as
@@ -197,14 +188,8 @@ jobs:
       # independent collection of the same commit (`baseline-rebuild`):
       # the suite builds the baseline once more against it, and how far
       # the two builds of one commit time apart is the build drift the
-      # gate holds every row to (#479).
-      # Each column builds against the Wasmtime fork its own commit pins
-      # (#486), and the kernel profile names Wasmtime's crates by the
-      # fork's absolute path (#359): a baseline pinning another fork than
-      # the candidate's is laid out in a directory of its own, and its
-      # collections get the same `root` so they compile against the fork
-      # at the path the suite will build it from. `helios-bench
-      # baseline-fork` reads the pin from the baseline commit.
+      # gate holds every row to (#479). Each commit resolves its own
+      # Wasmtime fork revision from its own `Cargo.lock` git dependency.
       - id: columns
         working-directory: helios
         env:
@@ -213,33 +198,21 @@ jobs:
           BASELINE_PROFILE: ${{ steps.mode.outputs.baseline_profile }}
         run: |
           candidate="$(jq -c -n --arg ref "$CANDIDATE_SHA" \
-            '{column: "candidate", ref: $ref, artifact: "helios-kernel-profdata-candidate", root: ""}')"
+            '{column: "candidate", ref: $ref, artifact: "helios-kernel-profdata-candidate"}')"
           sha=""
-          root=""
-          repository=""
-          revision=""
           if [ -n "$PAIRING_REF" ]; then
             if [ "$PAIRING_REF" = merge-base ]; then
               sha="$(git merge-base HEAD origin/main)"
             else
               sha="$(git rev-parse --verify "$PAIRING_REF^{commit}")"
             fi
-            fork="$(uv run --project tools/bench --quiet helios-bench baseline-fork --sha "$sha")"
-            root="$(printf '%s' "$fork" | jq -r .root)"
-            repository="$(printf '%s' "$fork" | jq -r .repository)"
-            revision="$(printf '%s' "$fork" | jq -r .revision)"
           fi
-          {
-            echo "baseline_sha=$sha"
-            echo "baseline_fork_root=$root"
-            echo "baseline_wasmtime_repository=$repository"
-            echo "baseline_wasmtime_revision=$revision"
-          } >> "$GITHUB_OUTPUT"
+          echo "baseline_sha=$sha" >> "$GITHUB_OUTPUT"
           if [ "$BASELINE_PROFILE" = true ]; then
-            baseline="$(jq -c -n --arg ref "$sha" --arg root "$root" \
-              '{column: "baseline", ref: $ref, artifact: "helios-kernel-profdata-baseline", root: $root}')"
-            rebuild="$(jq -c -n --arg ref "$sha" --arg root "$root" \
-              '{column: "baseline-rebuild", ref: $ref, artifact: "helios-kernel-profdata-baseline-rebuild", root: $root}')"
+            baseline="$(jq -c -n --arg ref "$sha" \
+              '{column: "baseline", ref: $ref, artifact: "helios-kernel-profdata-baseline"}')"
+            rebuild="$(jq -c -n --arg ref "$sha" \
+              '{column: "baseline-rebuild", ref: $ref, artifact: "helios-kernel-profdata-baseline-rebuild"}')"
             columns="$(jq -c -n --argjson candidate "$candidate" --argjson baseline "$baseline" \
               --argjson rebuild "$rebuild" '[$candidate, $baseline, $rebuild]')"
           else
@@ -299,14 +272,6 @@ jobs:
         with:
           path: helios
           fetch-depth: 0
-      - uses: ./helios/.github/actions/checkout-wasmtime
-      - name: Check out the baseline's Wasmtime fork
-        if: needs.tooling.outputs.baseline_fork_root != ''
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ needs.tooling.outputs.baseline_wasmtime_repository }}
-          ref: ${{ needs.tooling.outputs.baseline_wasmtime_revision }}
-          path: ${{ needs.tooling.outputs.baseline_fork_root }}/wasmtime
       - uses: ./helios/.github/actions/bench-host
         with:
           network-tools: "true"
@@ -336,13 +301,8 @@ jobs:
         if: needs.tooling.outputs.baseline_profile == 'true'
         env:
           BASELINE_SHA: ${{ needs.tooling.outputs.baseline_sha }}
-          BASELINE_FORK_ROOT: ${{ needs.tooling.outputs.baseline_fork_root }}
         run: |
-          if [ -n "$BASELINE_FORK_ROOT" ]; then
-            path="${BASELINE_FORK_ROOT}/helios-baseline-${BASELINE_SHA:0:12}"
-          else
-            path="helios-baseline-${BASELINE_SHA:0:12}"
-          fi
+          path="helios-baseline-${BASELINE_SHA:0:12}"
           git -C helios worktree add --detach "$GITHUB_WORKSPACE/$path" "$BASELINE_SHA"
           uv run --project helios/tools/bench python -c \
             'import sys; from pathlib import Path; from helios_bench.baseline import link_missing; link_missing(Path(sys.argv[1]), Path(sys.argv[2]))' \
@@ -446,22 +406,11 @@ jobs:
           # request is merged against, so the checkout has to carry history
           # rather than the single commit a default checkout fetches.
           fetch-depth: 0
-      - uses: ./helios/.github/actions/checkout-wasmtime
       # The candidate's boot payload is signed with CI's key (#1023); the
       # baseline's own checkout predates it and signs with a key of its own.
       - uses: ./helios/.github/actions/ci-root-key
         with:
           key: ${{ secrets.HELIOS_CI_ROOT_KEY }}
-      # The fork the baseline commit pins, when it is not the candidate's:
-      # its checkout is laid out beside it, at the path its profile was
-      # collected against (#486, tools/bench/src/helios_bench/baseline.py).
-      - name: Check out the baseline's Wasmtime fork
-        if: needs.tooling.outputs.baseline_fork_root != ''
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ needs.tooling.outputs.baseline_wasmtime_repository }}
-          ref: ${{ needs.tooling.outputs.baseline_wasmtime_revision }}
-          path: ${{ needs.tooling.outputs.baseline_fork_root }}/wasmtime
       - id: bench-host
         uses: ./helios/.github/actions/bench-host
         with:
@@ -724,7 +673,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: helios
-      - uses: ./helios/.github/actions/checkout-wasmtime
       - uses: ./helios/.github/actions/ci-root-key
         with:
           key: ${{ secrets.HELIOS_CI_ROOT_KEY }}

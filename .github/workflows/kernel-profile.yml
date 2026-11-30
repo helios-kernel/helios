@@ -20,16 +20,6 @@ on:
         description: Name the merged profile is uploaded under
         type: string
         default: helios-kernel-profdata
-      root:
-        description: >-
-          Directory, relative to the workspace, the collection lays the
-          Helios checkout and the Wasmtime fork its ref pins out in, side
-          by side; empty means the workspace itself. The profile names
-          Wasmtime's crates by the fork's absolute path (#359), so a
-          paired baseline pinning another fork than its candidate's is
-          collected in the directory the suite builds it in (#486).
-        type: string
-        default: ""
 
 jobs:
   kernel-profile:
@@ -48,11 +38,6 @@ jobs:
       # The lane whose workloads and machine the profile describes: the
       # one benchmark lane of AGENTS.md §3.6.
       BENCH_LANE: x86-64-kvm
-      # Where the build runs: `helios/` and `wasmtime/` in the workspace,
-      # or side by side under `root`. The actions are always read from
-      # `helios/`, because a job's `uses:` cannot be an expression.
-      CHECKOUT_PATH: ${{ inputs.root && format('{0}/helios', inputs.root) || 'helios' }}
-      WASMTIME_PATH: ${{ inputs.root && format('{0}/wasmtime', inputs.root) || 'wasmtime' }}
     steps:
       - name: Check out the shared collection tools
         uses: actions/checkout@v4
@@ -63,15 +48,9 @@ jobs:
         with:
           path: helios
           ref: ${{ inputs.ref || github.sha }}
-      - name: Lay the checkout out under the column's root
-        if: inputs.root != ''
-        run: git -C helios worktree add --detach "$GITHUB_WORKSPACE/$CHECKOUT_PATH" HEAD
-      - uses: ./helios/.github/actions/checkout-wasmtime
-        with:
-          path: ${{ env.WASMTIME_PATH }}
       - uses: ./helios/.github/actions/bench-host
         with:
-          checkout-path: ${{ env.CHECKOUT_PATH }}
+          checkout-path: helios
           network-tools: "true"
           bench-tooling: "true"
       # Read from the shared tools, since the profiled checkout may predate
@@ -79,10 +58,10 @@ jobs:
       - uses: ./profile-tooling/.github/actions/helios-cli
         with:
           profile: release
-          root: ${{ env.CHECKOUT_PATH }}
+          root: helios
       - uses: ./profile-tooling/.github/actions/collect-kernel-profile
         with:
-          checkout-path: ${{ env.CHECKOUT_PATH }}
+          checkout-path: helios
           tooling-path: profile-tooling
           diagnostics-name: ${{ format('kernel-profile-diagnostics-{0}', inputs.artifact || 'helios-kernel-profdata') }}
           lane: ${{ env.BENCH_LANE }}

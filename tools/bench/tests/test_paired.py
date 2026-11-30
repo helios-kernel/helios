@@ -509,7 +509,6 @@ def test_the_driver_parses_the_baseline_flags_the_plan_emits(tmp_path, reuse) ->
             sha="a" * 40,
             worktree=tmp_path / "worktree",
             wasmtime=BASELINE_FORK,
-            fork_root="",
         ),
         network=NetworkOptions(reuse_host_listeners=reuse),
     )
@@ -1227,9 +1226,7 @@ def test_a_paired_baseline_can_carry_its_own_profile(tmp_path) -> None:
         out_dir=tmp_path / "out",
         advisory=True,
         sides=frozenset({Side.HELIOS, Side.HELIOS_BASELINE, Side.HELIOS_BASELINE_REBUILD}),
-        baseline=Baseline(
-            ref="dev", sha="b" * 40, worktree=tmp_path / "worktree", wasmtime=BASELINE_FORK, fork_root=""
-        ),
+        baseline=Baseline(ref="dev", sha="b" * 40, worktree=tmp_path / "worktree", wasmtime=BASELINE_FORK),
         baseline_profile_use=profile,
         baseline_rebuild_profile_use=rebuild,
     )
@@ -1270,9 +1267,7 @@ def test_a_per_run_baseline_profile_needs_its_rebuild(tmp_path) -> None:
         "out_dir": tmp_path / "out",
         "advisory": True,
         "sides": frozenset({Side.HELIOS, Side.HELIOS_BASELINE, Side.HELIOS_BASELINE_REBUILD}),
-        "baseline": Baseline(
-            ref="dev", sha="b" * 40, worktree=tmp_path / "worktree", wasmtime=BASELINE_FORK, fork_root=""
-        ),
+        "baseline": Baseline(ref="dev", sha="b" * 40, worktree=tmp_path / "worktree", wasmtime=BASELINE_FORK),
     }
     with pytest.raises(SystemExit, match="--baseline-rebuild-profile-use"):
         RunOptions(**common, baseline_profile_use=profile)
@@ -1309,7 +1304,7 @@ def test_the_plain_control_reads_no_profile(tmp_path) -> None:
             advisory=True,
             sides=frozenset({Side.HELIOS, Side.HELIOS_BASELINE}),
             baseline=Baseline(
-                ref="dev", sha="b" * 40, worktree=tmp_path / "worktree", wasmtime=BASELINE_FORK, fork_root=""
+                ref="dev", sha="b" * 40, worktree=tmp_path / "worktree", wasmtime=BASELINE_FORK
             ),
             baseline_profile_use=profile,
             plain_baseline=True,
@@ -1341,9 +1336,7 @@ def test_a_per_column_baseline_profile_names_itself(tmp_path, monkeypatch) -> No
         out_dir=tmp_path / "out",
         advisory=True,
         sides=frozenset({Side.HELIOS, Side.HELIOS_BASELINE, Side.HELIOS_BASELINE_REBUILD}),
-        baseline=Baseline(
-            ref="dev", sha="b" * 40, worktree=tmp_path / "worktree", wasmtime=BASELINE_FORK, fork_root=""
-        ),
+        baseline=Baseline(ref="dev", sha="b" * 40, worktree=tmp_path / "worktree", wasmtime=BASELINE_FORK),
         profile_use=tmp_path / "pgo-candidate" / "helios-kernel.profdata",
         baseline_profile_use=profile,
         baseline_rebuild_profile_use=rebuild,
@@ -1581,7 +1574,6 @@ def test_the_sampling_record_reaches_the_run_record(tmp_path, monkeypatch) -> No
             sha="a" * 40,
             worktree=tmp_path / "worktree",
             wasmtime=BASELINE_FORK,
-            fork_root="",
         ),
     )
     monkeypatch.setenv("HELIOS_BENCH_INSTRUCTION_PROFILE", "1")

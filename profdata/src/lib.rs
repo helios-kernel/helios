@@ -59,8 +59,8 @@ pub const FETCH_COMMAND: &str = "helios-cli profile-fetch";
 /// The repository whose collections and releases carry the kernel
 /// profile.
 ///
-/// This is where Helios publishes, the way `checkout-wasmtime` pins where
-/// the vendored Wasmtime comes from. `helios-cli profile-fetch --repo`
+/// This is where Helios publishes, the way `Cargo.toml` names the
+/// Wasmtime fork repository. `helios-cli profile-fetch --repo`
 /// overrides it for a fork.
 pub const RELEASE_REPOSITORY: &str = "lexoliu/helios";
 

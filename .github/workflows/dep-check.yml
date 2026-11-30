@@ -16,11 +16,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: helios
-      # The workspace resolves `../wasmtime` at manifest time, so the
-      # pinned tree must sit next to the checkout exactly as in CI.
-      - uses: ./helios/.github/actions/checkout-wasmtime
-      # `cargo outdated` copies the manifests into a temporary directory
-      # before resolving, which severs the `../wasmtime` path dependency.
       # `cargo upgrade --dry-run` resolves the real workspace in place and
       # prints the upgrade table on stdout only when something is upgradable.
       - uses: taiki-e/install-action@v2
