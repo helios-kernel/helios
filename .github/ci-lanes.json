@@ -57,8 +57,22 @@
       "programs"
     ]
   },
-  "lint-programs": {
-    "command": "just clippy-programs",
+  "lint-programs-1": {
+    "command": "just clippy-programs-shard 1 2",
+    "helios-cli": ["x64"],
+    "rust-cache": true,
+    "surfaces": [
+      "kernel",
+      "unix",
+      "btrfs_src",
+      "venus",
+      "hosted",
+      "host_tools",
+      "programs"
+    ]
+  },
+  "lint-programs-2": {
+    "command": "just clippy-programs-shard 2 2",
     "helios-cli": ["x64"],
     "rust-cache": true,
     "surfaces": [

@@ -123,6 +123,20 @@ clippy-programs:
         cargo clippy -p "${package}" --all-targets -- -D warnings
     done
 
+# Clippy one contiguous shard (`1..=total`) of `guest_program_packages` so CI
+# stays within its 15-minute job cap even on a cold cache.
+clippy-programs-shard shard total:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ cli }} venus-protocol-fetch
+    read -ra packages <<< "{{ guest_program_packages }}"
+    count="${#packages[@]}"
+    start=$(( ({{ shard }} - 1) * count / {{ total }} ))
+    end=$(( {{ shard }} * count / {{ total }} ))
+    for ((i = start; i < end; i++)); do
+        cargo clippy -p "${packages[i]}" --all-targets -- -D warnings
+    done
+
 # Clippy the standalone `tools/wasi-apps/*` crates, denying warnings.
 clippy-wasi-apps:
     #!/usr/bin/env bash
