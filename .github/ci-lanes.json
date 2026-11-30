@@ -58,8 +58,21 @@
     ]
   },
   "lint-programs": {
-    "command": "just clippy-programs",
+    "command": "just clippy-guest-programs",
     "helios-cli": ["x64"],
+    "rust-cache": true,
+    "surfaces": [
+      "kernel",
+      "unix",
+      "btrfs_src",
+      "venus",
+      "hosted",
+      "host_tools",
+      "programs"
+    ]
+  },
+  "lint-wasi-apps": {
+    "command": "just clippy-wasi-apps",
     "rust-cache": true,
     "surfaces": [
       "kernel",

@@ -108,7 +108,10 @@ clippy-host:
     cargo clippy --manifest-path ops-py/Cargo.toml --all-targets --features extension-module -- -D warnings
 
 # Clippy each guest program and standalone `tools/wasi-apps/*` crate, denying warnings.
-clippy-programs:
+clippy-programs: clippy-guest-programs clippy-wasi-apps
+
+# Clippy the workspace guest programs one by one, denying warnings.
+clippy-guest-programs:
     #!/usr/bin/env bash
     set -euo pipefail
     # `helios-venus` generates its protocol module from the pinned
@@ -121,6 +124,11 @@ clippy-programs:
     for package in {{ guest_program_packages }}; do
         cargo clippy -p "${package}" --all-targets -- -D warnings
     done
+
+# Clippy the standalone `tools/wasi-apps/*` crates, denying warnings.
+clippy-wasi-apps:
+    #!/usr/bin/env bash
+    set -euo pipefail
     # Standalone Rust crates under `tools/wasi-apps/` declare their own
     # `[workspace]` so they are skipped by the workspace clippy run above.
     # Share a single target directory under `target/` so dependencies compile
