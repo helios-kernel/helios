@@ -950,7 +950,6 @@ where
             &interrupts,
             start,
             CoreModuleImageRun {
-                spawner: &spawner,
                 progress: &progress,
                 cpu: &run_cpu,
                 timer: &run_timer,
@@ -1190,7 +1189,6 @@ where
             &interrupts,
             start,
             CoreModuleImageRun {
-                spawner: &spawner,
                 progress: &progress,
                 cpu: &run_cpu,
                 timer: &run_timer,
@@ -1260,7 +1258,6 @@ where
     StorageImpl: crate::Storage,
     VsockImpl: crate::ComponentVsockService,
 {
-    spawner: &'a crate::InstanceSpawner<CpuImpl>,
     progress: &'a helios_hal::watchdog::ProgressCounter,
     cpu: &'a CpuImpl,
     timer: &'a crate::Timer<CpuImpl>,
@@ -1290,8 +1287,28 @@ where
     StorageImpl: crate::Storage,
     VsockImpl: crate::ComponentVsockService,
 {
-    let run_heartbeat = super::spawn_component_phase_heartbeat(
-        run.spawner,
+    super::emit_program_stage_marker(run.write_serial, "program:run-core-begin");
+    let run_phase_started = run.cpu.now().ticks();
+    run.timeline.record(run.cpu, LaunchPhase::GuestBegin);
+    let result = super::with_component_phase_heartbeat(
+        async {
+            loop {
+                let turns = store.data().guest_turns();
+                let result = interrupts
+                    .drive(turns.drive(start.call_async(&mut *store, ())))
+                    .await;
+                if result.is_err() {
+                    store.data_mut().asyncify.phase = WasixAsyncifyPhase::Idle;
+                    break Ok(result);
+                }
+                match finish_wasix_guest_call(store, interrupts).await {
+                    Ok(AsyncifyOutcome::Rewinding) => continue,
+                    Ok(AsyncifyOutcome::Idle) => break Ok(Ok(())),
+                    Err(AsyncifyError::GuestStop(error)) => break Ok(Err(error)),
+                    Err(AsyncifyError::Exec(error)) => break Err(error),
+                }
+            }
+        },
         run.cpu,
         run.timer,
         run.progress,
@@ -1301,26 +1318,7 @@ where
             started_at: run.started_at,
         },
     )
-    .map_err(map_task_capacity_error)?;
-    super::emit_program_stage_marker(run.write_serial, "program:run-core-begin");
-    let run_phase_started = run.cpu.now().ticks();
-    run.timeline.record(run.cpu, LaunchPhase::GuestBegin);
-    let result = loop {
-        let turns = store.data().guest_turns();
-        let result = interrupts
-            .drive(turns.drive(start.call_async(&mut *store, ())))
-            .await;
-        if result.is_err() {
-            store.data_mut().asyncify.phase = WasixAsyncifyPhase::Idle;
-            break result;
-        }
-        match finish_wasix_guest_call(store, interrupts).await {
-            Ok(AsyncifyOutcome::Rewinding) => continue,
-            Ok(AsyncifyOutcome::Idle) => break Ok(()),
-            Err(AsyncifyError::GuestStop(error)) => break Err(error),
-            Err(AsyncifyError::Exec(error)) => return Err(error),
-        }
-    };
+    .await?;
     run.timeline.record(run.cpu, LaunchPhase::GuestEnd);
     record_named_program_kernel_profile(
         run.runtime_state,
@@ -1330,7 +1328,6 @@ where
         run_phase_started,
     );
     record_program_kernel_profile(run.runtime_state, run.cpu, run.run_phase, run_phase_started);
-    drop(run_heartbeat);
     super::emit_program_stage_marker(run.write_serial, "program:run-core-end");
 
     let completion_profile = start_program_kernel_profile(run.runtime_state, run.cpu);
@@ -1694,8 +1691,11 @@ where
     super::emit_program_stage_marker(exec_context.write_serial, "program:instantiate-ok");
     timeline.record(&run_cpu, LaunchPhase::Start);
 
-    let run_heartbeat = super::spawn_component_phase_heartbeat(
-        &spawner,
+    super::emit_program_stage_marker(exec_context.write_serial, "program:run-begin");
+    let run_phase_started = profile_cpu.now().ticks();
+    timeline.record(&run_cpu, LaunchPhase::GuestBegin);
+    let result = super::with_component_phase_heartbeat(
+        executor.run(),
         &run_cpu,
         &run_timer,
         &progress,
@@ -1705,11 +1705,7 @@ where
             started_at: run_started_at,
         },
     )
-    .map_err(map_task_capacity_error)?;
-    super::emit_program_stage_marker(exec_context.write_serial, "program:run-begin");
-    let run_phase_started = profile_cpu.now().ticks();
-    timeline.record(&run_cpu, LaunchPhase::GuestBegin);
-    let result = executor.run().await;
+    .await;
     timeline.record(&run_cpu, LaunchPhase::GuestEnd);
     record_program_kernel_profile(
         &profile_runtime_state,
@@ -1717,7 +1713,6 @@ where
         "run-component",
         run_phase_started,
     );
-    drop(run_heartbeat);
     let termination = match result {
         Ok(result) => helios_unix::ChildTermination::Exited(result.exit_code),
         Err(error) => preview1_process_end(error, None)?,
@@ -2700,22 +2695,6 @@ fn instantiate_termination(error: &wasmtime::Error) -> Option<helios_unix::Child
         return Some(helios_unix::ChildTermination::Trapped);
     }
     None
-}
-
-/// A task the executor refused to place for this instance.
-///
-/// The instance asked for more executor capacity than the machine has
-/// left for user-mode work; it takes the failure, the kernel does not.
-pub(super) fn map_task_capacity_error(error: crate::TaskCapacityError) -> ProgramExecError {
-    tracing::warn!(
-        target: "helios_kernel::program",
-        %error,
-        "refused an instance task: the executor's instance share is full"
-    );
-    ProgramExecError {
-        kind: ProgramExecErrorKind::OutOfMemory,
-        detail: ProgramExecErrorDetail::ExecutorTaskCapacityExhausted,
-    }
 }
 
 pub(super) fn map_program_runtime_error(error: wasmtime::Error) -> ProgramExecError {
