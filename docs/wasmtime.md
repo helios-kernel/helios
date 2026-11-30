@@ -1,14 +1,28 @@
 # Wasmtime Dependency
 
-Helios uses the sibling Wasmtime checkout through the workspace path dependency
-at `../wasmtime/crates/wasmtime`.
+Helios depends on its Wasmtime fork (`https://github.com/helios-kernel/wasmtime`)
+through workspace git dependencies in the root `Cargo.toml` (`wasmtime`,
+`cranelift-codegen`, and `cranelift-reader`), pinned by branch. No sibling
+checkout is required to build Helios.
 
 ## Required revision
 
-The local checkout must be at (branch `helios/sync-main-52-2026-11`):
+The workspace tracks branch `helios/sync-main-52-2026-11`, and `Cargo.lock`
+locks the exact commit:
 
 ```text
 effe8f3fdd127abaceb968941c188cf8ecf23770
+```
+
+For local fork development against a sibling checkout, add a temporary patch in
+an untracked `.cargo/config.toml` (or `--config` flag) rather than editing
+`Cargo.toml`:
+
+```toml
+[patch."https://github.com/helios-kernel/wasmtime"]
+wasmtime = { path = "../wasmtime/crates/wasmtime" }
+cranelift-codegen = { path = "../wasmtime/cranelift/codegen" }
+cranelift-reader = { path = "../wasmtime/cranelift/reader" }
 ```
 
 `helios/sync-main-52-2026-11` replays the 43 surviving Helios fork commits from
@@ -376,10 +390,10 @@ modules (`wasmtime::Instance::get_memory`) and not for components. The
 accessor returns `None` when the component instantiated no memory or more
 than one.
 
-CI checks out the same commit from `helios-kernel/wasmtime` at depth one; the pin
-lives in one place, `.github/actions/checkout-wasmtime/action.yml`, and every
-workflow that needs the workspace to resolve uses that action. Update the pin
-there and the revision here in the same change.
+The branch lives in the root `Cargo.toml` under `[workspace.dependencies]` and
+the exact commit is locked in `Cargo.lock`, so local builds and every CI
+workflow resolve the same revision automatically. Update `Cargo.toml` (when
+switching branches), `Cargo.lock`, and the revision here in the same change.
 
 This revision is based on upstream Wasmtime commit:
 

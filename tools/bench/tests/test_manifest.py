@@ -32,8 +32,8 @@ def test_pins_come_from_their_single_sources() -> None:
     revision = pin.revision
     assert pin.repository == "helios-kernel/wasmtime"
     assert len(revision) == 40
-    action = (REPO_ROOT / ".github/actions/checkout-wasmtime/action.yml").read_text(encoding="utf-8")
-    assert revision in action
+    lockfile = (REPO_ROOT / "Cargo.lock").read_text(encoding="utf-8")
+    assert revision in lockfile
     url, digest = fedora_image("aarch64")
     assert url.endswith(".qcow2") and len(digest) == 64
     assert wasmtime_linux_release("x86_64").startswith("wasmtime-v")

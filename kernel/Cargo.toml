@@ -133,10 +133,10 @@ harness = false
 askama = "0.15.6"
 
 [target.'cfg(target_os = "none")'.dependencies]
-wasmtime = { path = "../../wasmtime/crates/wasmtime", optional = true, default-features = false, features = ["component-model", "component-model-async", "custom-native-signals", "custom-sync-primitives", "gc-null", "runtime", "threads"] }
+wasmtime = { workspace = true, optional = true, features = ["component-model", "component-model-async", "custom-native-signals", "custom-sync-primitives", "gc-null", "runtime", "threads"] }
 
 [target.'cfg(not(target_os = "none"))'.dependencies]
-wasmtime = { path = "../../wasmtime/crates/wasmtime", optional = true, default-features = false, features = ["component-model", "component-model-async", "gc-null", "pooling-allocator", "runtime", "std", "threads"] }
+wasmtime = { workspace = true, optional = true, features = ["component-model", "component-model-async", "gc-null", "pooling-allocator", "runtime", "std", "threads"] }
 
 [lints]
 workspace = true
