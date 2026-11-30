@@ -449,11 +449,26 @@ fn every_workspace_package_is_covered_by_justfile_recipes() {
     );
 
     // 3. Test coverage: every workspace crate is either exercised by a
-    //    `cargo nextest run` invocation in `test-kernel`, `test-libraries`, or
-    //    `test-host-tools`, or explicitly listed in `bare_metal_packages`.
+    //    `cargo nextest run` invocation in `test-kernel`, `test-libraries`
+    //    (`test-libraries-core` + `test-libraries-user`), or `test-host-tools`
+    //    (`test-host-tools-rust` + `test-ops-py`), or explicitly listed in
+    //    `bare_metal_packages`.
     let test_kernel_body = extract_just_recipe(&justfile, "test-kernel");
     let test_libraries_body = extract_just_recipe(&justfile, "test-libraries");
+    let test_libraries_core_body = extract_just_recipe(&justfile, "test-libraries-core");
+    let test_libraries_user_body = extract_just_recipe(&justfile, "test-libraries-user");
     let test_host_tools_body = extract_just_recipe(&justfile, "test-host-tools");
+    let test_host_tools_rust_body = extract_just_recipe(&justfile, "test-host-tools-rust");
+    assert!(
+        test_libraries_body.contains("just test-libraries-core")
+            && test_libraries_body.contains("just test-libraries-user"),
+        "`test-libraries` must invoke both `test-libraries-core` and `test-libraries-user`"
+    );
+    assert!(
+        test_host_tools_body.contains("just test-host-tools-rust")
+            && test_host_tools_body.contains("just test-ops-py"),
+        "`test-host-tools` must invoke both `test-host-tools-rust` and `test-ops-py`"
+    );
 
     assert!(
         !test_kernel_body.contains("{{ kernel_unit_packages }} --lib"),
@@ -467,10 +482,11 @@ fn every_workspace_package_is_covered_by_justfile_recipes() {
 
     let mut tested_packages = BTreeSet::new();
     tested_packages.extend(extract_nextest_packages(&test_kernel_body, &vars));
-    tested_packages.extend(extract_nextest_packages(&test_libraries_body, &vars));
-    tested_packages.extend(extract_nextest_packages(&test_host_tools_body, &vars));
-    if test_libraries_body.contains("{{ guest_program_packages }}")
-        && test_libraries_body.contains("cargo nextest run -p \"${package}\"")
+    tested_packages.extend(extract_nextest_packages(&test_libraries_core_body, &vars));
+    tested_packages.extend(extract_nextest_packages(&test_libraries_user_body, &vars));
+    tested_packages.extend(extract_nextest_packages(&test_host_tools_rust_body, &vars));
+    if test_libraries_user_body.contains("{{ guest_program_packages }}")
+        && test_libraries_user_body.contains("cargo nextest run -p \"${package}\"")
     {
         tested_packages.extend(guest_programs.iter().cloned());
     }

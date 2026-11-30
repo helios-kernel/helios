@@ -209,6 +209,10 @@ warm-test-kernel:
     HELIOS_BOOTFS="${out_dir}/helios-bootfs" cargo nextest run --no-run -p helios-x86-vmm -p helios-hosted -p helios
 
 test-libraries:
+    just test-libraries-core
+    just test-libraries-user
+
+test-libraries-core:
     #!/usr/bin/env bash
     set -euo pipefail
     # The Venus protocol is generated from pinned venus-protocol inputs that
@@ -238,6 +242,11 @@ test-libraries:
         -p i6300esb \
         -p helios-api-macro \
         --features helios-btrfs/write,helios-venus/driver,helios-wit-rpc/inspector-rpc
+    python3 "{{ repo_root }}/x86/tests/interrupt_state.py"
+
+test-libraries-user:
+    #!/usr/bin/env bash
+    set -euo pipefail
     cargo nextest run -p helios-webgpu --features runtime
     # Guest programs select mutually exclusive `helios-api` WIT worlds and
     # cannot share one feature-unified cargo invocation. Run every program in
@@ -336,9 +345,12 @@ test-libraries:
         if has_test:
             print(manifest)
     ')
-    python3 "{{ repo_root }}/x86/tests/interrupt_state.py"
 
 test-host-tools:
+    just test-host-tools-rust
+    just test-ops-py
+
+test-host-tools-rust:
     #!/usr/bin/env bash
     set -euo pipefail
     if [[ -n "${HELIOS_PREBUILT_WASM:-}" ]]; then
@@ -361,15 +373,20 @@ test-host-tools:
         exit 1
     fi
     HELIOS_COMPILER_PLUGIN_WASM="$plugin" cargo nextest run {{ host_tool_packages }}
+
+test-ops-py:
     uv sync --locked --directory "{{ repo_root }}/ops-py" --extra dev
     uv run --directory "{{ repo_root }}/ops-py" --extra dev --no-sync ruff check
     uv run --directory "{{ repo_root }}/ops-py" --extra dev --no-sync pytest
 
-# Compile every test binary `test-host-tools` runs and run none of them; CI
+# Compile every test binary `test-host-tools-rust` runs and run none of them; CI
 # runs it while the compiler plugin is still building, which only the
 # compiler-host test reads, when it runs.
-warm-test-host-tools:
+warm-test-host-tools-rust:
     cargo nextest run --no-run {{ host_tool_packages }}
+
+warm-test-host-tools:
+    just warm-test-host-tools-rust
     uv sync --locked --directory "{{ repo_root }}/ops-py" --extra dev
 
 # Mount the images `mkfs.btrfs --rootdir` builds, one per checksum type and

@@ -148,17 +148,27 @@
     ]
   },
   "test-libraries": {
-    "command": "just test-libraries && just test-btrfs-mkfs",
+    "command": "just test-libraries-core && just test-btrfs-mkfs",
     "helios-cli": ["x64"],
+    "rust-cache": true,
+    "surfaces": ["x86", "unix", "btrfs_src", "venus", "host_tools", "programs"]
+  },
+  "test-libraries-user": {
+    "command": "just test-libraries-user",
     "rust-cache": true,
     "surfaces": ["x86", "unix", "btrfs_src", "venus", "host_tools", "programs"]
   },
   "test-host-tools": {
     "guest-wasm": "debug",
     "guest-programs": ["compiler-plugin"],
-    "command": "just test-host-tools",
-    "warm": "just warm-test-host-tools",
+    "command": "just test-host-tools-rust",
+    "warm": "just warm-test-host-tools-rust",
     "helios-cli": ["x64"],
+    "rust-cache": true,
+    "surfaces": ["host_tools", "programs"]
+  },
+  "test-ops-py": {
+    "command": "just test-ops-py",
     "rust-cache": true,
     "surfaces": ["host_tools", "programs"]
   },
