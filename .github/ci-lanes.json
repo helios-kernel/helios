@@ -159,8 +159,14 @@
     "rust-cache": true,
     "surfaces": ["x86", "unix", "btrfs_src", "venus", "host_tools", "programs"]
   },
-  "test-programs": {
-    "command": "just test-programs",
+  "test-programs-1": {
+    "command": "just test-programs-shard 1 2",
+    "helios-cli": ["x64"],
+    "rust-cache": true,
+    "surfaces": ["x86", "unix", "btrfs_src", "venus", "host_tools", "programs"]
+  },
+  "test-programs-2": {
+    "command": "just test-programs-shard 2 2",
     "helios-cli": ["x64"],
     "rust-cache": true,
     "surfaces": ["x86", "unix", "btrfs_src", "venus", "host_tools", "programs"]

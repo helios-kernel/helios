@@ -355,6 +355,71 @@ test-programs:
             print(manifest)
     ')
 
+test-programs-shard shard total:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ cli }} venus-protocol-fetch
+    idx=0
+    while IFS= read -r package; do
+        if (( idx % {{ total }} == {{ shard }} - 1 )); then
+            cargo nextest run -p "${package}"
+        fi
+        idx=$((idx + 1))
+    done < <(cargo metadata --no-deps --format-version 1 | python3 -c '
+    import json, os, re, sys
+    test_attr = re.compile(r"#\s*\[\s*(?:[a-zA-Z0-9_:]+::)?test\b")
+    pkgs = {p["name"]: p for p in json.load(sys.stdin)["packages"]}
+    for name in sys.argv[1:]:
+        p = pkgs[name]
+        has_test = any("test" in t["kind"] for t in p["targets"])
+        if not has_test:
+            src_dir = os.path.join(os.path.dirname(p["manifest_path"]), "src")
+            if os.path.isdir(src_dir):
+                for root, _, files in os.walk(src_dir):
+                    for fname in files:
+                        if fname.endswith(".rs"):
+                            with open(os.path.join(root, fname), encoding="utf-8", errors="ignore") as fh:
+                                if test_attr.search(fh.read()):
+                                    has_test = True
+                                    break
+                    if has_test:
+                        break
+        if has_test:
+            print(name)
+    ' {{ guest_program_packages }})
+    if (( {{ shard }} == 1 )); then
+        while IFS= read -r manifest; do
+            cargo nextest run \
+                --manifest-path "${manifest}" \
+                --target-dir "{{ repo_root }}/target/wasi-apps-clippy"
+        done < <(cargo metadata --no-deps --format-version 1 | python3 -c '
+    import glob, json, os, re, sys
+    data = json.load(sys.stdin)
+    root = data["workspace_root"]
+    ws = {os.path.relpath(p["manifest_path"], root) for p in data["packages"]}
+    test_attr = re.compile(r"#\s*\[\s*(?:[a-zA-Z0-9_:]+::)?test\b")
+    for manifest in sorted(glob.glob("tools/wasi-apps/*/Cargo.toml")):
+        if manifest in ws:
+            continue
+        crate_dir = os.path.dirname(manifest)
+        has_test = os.path.isdir(os.path.join(crate_dir, "tests"))
+        if not has_test:
+            src_dir = os.path.join(crate_dir, "src")
+            if os.path.isdir(src_dir):
+                for walk_root, _, files in os.walk(src_dir):
+                    for fname in files:
+                        if fname.endswith(".rs"):
+                            with open(os.path.join(walk_root, fname), encoding="utf-8", errors="ignore") as fh:
+                                if test_attr.search(fh.read()):
+                                    has_test = True
+                                    break
+                    if has_test:
+                        break
+        if has_test:
+            print(manifest)
+    ')
+    fi
+
 test-host-tools:
     just test-host-tools-inspector
     just test-host-tools-compiler
