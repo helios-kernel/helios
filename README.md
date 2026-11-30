@@ -95,10 +95,10 @@ just check-target x86_64-unknown-none helios-x86
 just check-all
 ```
 
-Helios currently pins a local Wasmtime checkout through a `path = "../wasmtime/..."`
-workspace dependency so the kernel can track Component Model / WASI 0.3 changes
-ahead of crates.io releases. Clone Wasmtime next to this repository before
-building.
+Helios depends on the `helios-kernel/wasmtime` fork through Cargo git
+dependencies in the root `Cargo.toml` (branch `helios/sync-main-52-2026-11`,
+exact commit locked in `Cargo.lock`), so no sibling checkout is required to
+build. See `docs/wasmtime.md` for local fork development with `[patch]`.
 
 `helios-cli` is part of the build pipeline. `kernel-prebuild` AOT-compiles the
 bootfs-managed kernel plugins and other boot artifacts and writes them as a

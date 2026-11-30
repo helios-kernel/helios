@@ -22,7 +22,7 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 # `component-model-async` is the runtime half of the `concurrency_support`
 # the plugin's codegen configuration turns on: without it a store on that
 # engine cannot be created.
-wasmtime = { path = "../../wasmtime/crates/wasmtime", default-features = false, features = ["component-model-async", "cranelift", "parallel-compilation", "runtime", "std", "threads"] }
+wasmtime = { workspace = true, features = ["component-model-async", "cranelift", "parallel-compilation", "runtime", "std", "threads"] }
 
 [dev-dependencies]
 tempfile.workspace = true
