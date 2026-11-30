@@ -3,12 +3,11 @@
 # outside the workspace (`ops-py` and `tools/wasi-apps/*`).
 #
 # Deliberately not `cargo fmt --all`: cargo-fmt's `--all` also formats
-# every local path-based dependency, which reaches into the vendored
-# `../wasmtime` checkout. That tree tracks upstream and is not ours to
-# reformat, so the workspace package list is taken from
-# `cargo metadata --no-deps` instead. Extra arguments are passed through to
-# `cargo fmt`, so `tools/fmt.sh --check` is the gate and `tools/fmt.sh` is the
-# fixer.
+# any local path-based dependency (for instance a `[patch]` Wasmtime
+# checkout). External trees are not ours to reformat, so the workspace
+# package list is taken from `cargo metadata --no-deps` instead. Extra
+# arguments are passed through to `cargo fmt`, so `tools/fmt.sh --check`
+# is the gate and `tools/fmt.sh` is the fixer.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."

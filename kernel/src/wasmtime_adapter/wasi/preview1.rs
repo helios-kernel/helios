@@ -196,8 +196,7 @@ mod tests {
 
     use super::{PREVIEW1_FUNCTIONS, Preview1Authority, authority_for};
 
-    const PREVIEW1_WITX: &str =
-        include_str!("../../../../../wasmtime/crates/wasi/witx/p1/wasi_snapshot_preview1.witx");
+    const PREVIEW1_WITX: &str = include_str!("wasi_snapshot_preview1.witx");
 
     #[test]
     fn preview1_manifest_matches_witx_exports() {

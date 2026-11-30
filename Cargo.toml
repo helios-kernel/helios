@@ -84,6 +84,11 @@ crossbeam-utils = { version = "0.8.23", default-features = false }
 tracing = { version = "0.1.44",  default-features = false }
 wit-bindgen = { version = "0.63.0", default-features = false }
 zenwave = { git = "https://github.com/zen-rs/zenwave", branch = "main", default-features = false }
+# Helios's Wasmtime fork (docs/wasmtime.md). Pinned by branch here; Cargo.lock
+# records the exact commit.
+wasmtime = { git = "https://github.com/helios-kernel/wasmtime", branch = "helios/sync-main-52-2026-11", default-features = false }
+cranelift-codegen = { git = "https://github.com/helios-kernel/wasmtime", branch = "helios/sync-main-52-2026-11", default-features = false }
+cranelift-reader = { git = "https://github.com/helios-kernel/wasmtime", branch = "helios/sync-main-52-2026-11", default-features = false }
 tempfile = "3.27.0"
 
 
@@ -101,7 +106,7 @@ helios-x86.workspace = true
 
 [dev-dependencies]
 helios-inspector-protocol.workspace = true
-wasmtime = { path = "../wasmtime/crates/wasmtime", default-features = false, features = ["component-model", "cranelift", "gc-null", "runtime", "std"] }
+wasmtime = { workspace = true, features = ["component-model", "cranelift", "gc-null", "runtime", "std"] }
 
 [profile.dev]
 panic = "abort"

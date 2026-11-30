@@ -14,7 +14,7 @@ wasm-encoder = { version = "0.263.0", default-features = false, features = ["was
 wasmparser = { version = "0.263.0", default-features = false, features = ["features", "simd", "std", "validate"] }
 
 [dev-dependencies]
-wasmtime = { path = "../../../wasmtime/crates/wasmtime", default-features = false, features = ["cranelift", "runtime", "std"] }
+wasmtime = { workspace = true, features = ["cranelift", "runtime", "std"] }
 wat = { version = "1.263.0", default-features = false }
 
 [lints]

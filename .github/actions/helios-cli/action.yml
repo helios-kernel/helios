@@ -66,7 +66,6 @@ runs:
                 Cargo.lock \
                 rust-toolchain.toml \
                 .cargo/config.toml \
-                docs/wasmtime.md \
                 | LC_ALL=C sort -z \
                 | xargs -0 "${hash_cmd[@]}"
             )
