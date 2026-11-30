@@ -58,6 +58,7 @@ lint:
     just deny-check
     just clippy-host
     just clippy-programs
+    just clippy-wasi-apps
     just clippy-target aarch64-unknown-none helios-aarch64
     just clippy-target riscv64gc-unknown-none-elf helios-riscv
     just clippy-target x86_64-unknown-none helios-x86
@@ -107,11 +108,8 @@ clippy-host:
         -- -D warnings
     cargo clippy --manifest-path ops-py/Cargo.toml --all-targets --features extension-module -- -D warnings
 
-# Clippy each guest program and standalone `tools/wasi-apps/*` crate, denying warnings.
-clippy-programs: clippy-guest-programs clippy-wasi-apps
-
 # Clippy the workspace guest programs one by one, denying warnings.
-clippy-guest-programs:
+clippy-programs:
     #!/usr/bin/env bash
     set -euo pipefail
     # `helios-venus` generates its protocol module from the pinned

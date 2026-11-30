@@ -486,14 +486,21 @@ fn every_workspace_package_is_covered_by_justfile_recipes() {
     );
 
     // 4. Standalone `tools/wasi-apps/*` crates must stay wired into both
-    //    `tools/fmt.sh` and `Justfile`'s `clippy-programs`.
+    //    `tools/fmt.sh` and `Justfile`'s `clippy-wasi-apps` (invoked by `lint`).
+    let clippy_wasi_apps_body = extract_just_recipe(&justfile, "clippy-wasi-apps");
     assert!(
         fmt_script.contains("tools/wasi-apps/*/Cargo.toml"),
         "tools/fmt.sh must format standalone `tools/wasi-apps/*` crates"
     );
     assert!(
-        clippy_programs_body.contains("tools/wasi-apps/*/Cargo.toml"),
-        "`clippy-programs` must lint standalone `tools/wasi-apps/*` crates"
+        clippy_wasi_apps_body.contains("tools/wasi-apps/*/Cargo.toml"),
+        "`clippy-wasi-apps` must lint standalone `tools/wasi-apps/*` crates"
+    );
+    assert!(
+        lint_body
+            .lines()
+            .any(|line| line.trim() == "just clippy-wasi-apps"),
+        "`lint` must invoke `just clippy-wasi-apps`"
     );
 }
 
