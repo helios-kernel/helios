@@ -8,8 +8,38 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from helios_bench.manifest import Lane
+from helios_bench.manifest import Lane, host_cpu_model
 from helios_bench.wasi_apps import gap_bench, workload_runner
+
+#: Suffix appended to a merged `.profdata` file to record the host that
+#: collected it (`helios-kernel.profdata.meta.json`, #906).
+PROFILE_META_SUFFIX = ".meta.json"
+
+
+def profile_metadata_path(profile: Path) -> Path:
+    """The metadata sidecar recorded beside a merged `.profdata` file."""
+    return profile.with_name(f"{profile.name}{PROFILE_META_SUFFIX}")
+
+
+def write_profile_metadata(profile: Path, cpu: str | None = None) -> Path:
+    """Record the collecting host's CPU model beside `profile`."""
+    meta = profile_metadata_path(profile)
+    meta.parent.mkdir(parents=True, exist_ok=True)
+    record = {"cpu": host_cpu_model() if cpu is None else cpu}
+    meta.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    return meta
+
+
+def read_profile_cpu(profile: Path | None) -> str | None:
+    """The CPU model recorded beside `profile`, or None when absent."""
+    if profile is None:
+        return None
+    meta = profile_metadata_path(profile)
+    if not meta.is_file():
+        return None
+    record = json.loads(meta.read_text(encoding="utf-8"))
+    cpu = record.get("cpu")
+    return cpu if isinstance(cpu, str) and cpu else None
 
 
 def validate_workloads(log: Path, workloads: list[dict]) -> None:

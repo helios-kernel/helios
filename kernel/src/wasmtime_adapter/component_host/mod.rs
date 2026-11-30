@@ -136,74 +136,160 @@ pub type OutputMode = ComponentOutputMode;
 pub type OutputRoute = ComponentOutputRoute;
 pub type OutputStreamKind = ComponentOutputStreamKind;
 
-/// A long-running bring-up phase the heartbeat reports on.
+/// A long-running bring-up or execution phase the heartbeat reports on.
 ///
 /// The name and its start are one description of the same phase, so
-/// they travel together. When the phase ends is not part of the
-/// description: that is the guard's job, see [`ComponentPhaseHeartbeat`].
+/// they travel together. When the phase ends is tied to the lifetime of
+/// [`ComponentPhaseHeartbeat`], which drives the phase future inline.
 pub(super) struct ComponentPhase {
     pub(super) name: &'static str,
     pub(super) started_at: u64,
 }
 
-/// Owns the heartbeat task for exactly as long as its phase lasts.
+/// Drives a phase future while emitting a periodic heartbeat whenever
+/// the phase runs past [`COMPONENT_PHASE_HEARTBEAT_INTERVAL_NANOS`].
 ///
-/// The heartbeat is instance-funded, so it holds a block of the
-/// executor's per-processor instance share (#101) while it runs.
-/// Dropping this guard cancels the task, and cancelling drops the
-/// future, which returns that block. The release is therefore tied to
-/// a value going out of scope — it happens on every way a phase can
-/// end, including an early `?`, an instance condemned mid-run, and a
-/// run future dropped on its fiber.
-///
-/// The shape this replaces was a detached task polling an
-/// `Arc<AtomicBool>` that the run path had to remember to set after
-/// its own sleep interval had elapsed. It returned the block one
-/// heartbeat interval late on the paths that did set the flag and
-/// never on the paths that returned before reaching it, so a burst of
-/// short-lived instances left the instance share full of heartbeats
-/// for instances that were already gone (#132).
-#[must_use = "the phase heartbeat runs until its guard is dropped"]
-pub(super) struct ComponentPhaseHeartbeat {
-    _task: crate::JoinHandle<()>,
-}
-
-fn spawn_component_phase_heartbeat<CpuImpl>(
-    spawner: &crate::InstanceSpawner<CpuImpl>,
-    cpu: &CpuImpl,
-    timer: &crate::Timer<CpuImpl>,
-    progress: &helios_hal::watchdog::ProgressCounter,
-    write_serial: crate::DebugSerialWriter,
-    phase: ComponentPhase,
-) -> Result<ComponentPhaseHeartbeat, crate::TaskCapacityError>
+/// The heartbeat runs inline in the caller's future rather than as a
+/// spawned task:
+/// - a short-lived phase that finishes on its first poll never touches
+///   the timer wheel;
+/// - no task-arena block is allocated, so a burst of short-lived
+///   instances cannot contend on or exhaust the instance share (#132);
+/// - nothing is pushed onto the global ready queue, so launching a
+///   local program does not wake idle processors or drive cross-CPU
+///   idle polling (#906);
+/// - dropping this future on any exit path — completion, early `?`, a
+///   condemned instance, or a dropped fiber — drops its intrusive
+///   [`crate::Sleep`] in place and unlinks it from the timer wheel
+///   immediately.
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+pub(super) struct ComponentPhaseHeartbeat<'a, CpuImpl, Fut>
 where
     CpuImpl: Cpu + Clone,
+    Fut: Future,
 {
-    let ComponentPhase {
-        name: phase,
-        started_at,
-    } = phase;
-    let task = spawner.try_spawn({
-        let cpu = cpu.clone();
-        let timer = timer.clone();
-        let progress = progress.clone();
-        async move {
-            let interval = Duration::from_nanos(COMPONENT_PHASE_HEARTBEAT_INTERVAL_NANOS);
-            loop {
-                timer.sleep_for(interval).await;
+    future: Fut,
+    cpu: &'a CpuImpl,
+    timer: &'a crate::Timer<CpuImpl>,
+    progress: &'a helios_hal::watchdog::ProgressCounter,
+    write_serial: crate::DebugSerialWriter,
+    phase: ComponentPhase,
+    sleep: Option<crate::Sleep<CpuImpl>>,
+    registered_waker: Option<core::task::Waker>,
+}
 
-                let now = monotonic_nanos(&cpu);
-                progress.record_progress();
-                if cfg!(debug_assertions) {
-                    let elapsed_ms = elapsed_millis(started_at, now);
-                    write_serial.emit_fmt(format_args!(
-                        "\n[KDBG {phase}-progress elapsed_ms={elapsed_ms}]\n"
-                    ));
+impl<CpuImpl, Fut> ComponentPhaseHeartbeat<'_, CpuImpl, Fut>
+where
+    CpuImpl: Cpu + Clone,
+    Fut: Future,
+{
+    #[cold]
+    #[inline(never)]
+    fn poll_heartbeat_slow(self: Pin<&mut Self>, cx: &mut Context<'_>) {
+        // SAFETY: `sleep` is structurally pinned with `Self`; updates use `Pin::set`.
+        let this = unsafe { self.get_unchecked_mut() };
+        // SAFETY: `this.sleep` is structurally pinned with `Self`.
+        let mut sleep = unsafe { Pin::new_unchecked(&mut this.sleep) };
+        let interval = Duration::from_nanos(COMPONENT_PHASE_HEARTBEAT_INTERVAL_NANOS);
+        loop {
+            if sleep.as_ref().as_pin_ref().is_none() {
+                sleep.set(Some(this.timer.sleep_for(interval)));
+            }
+            let current = sleep
+                .as_mut()
+                .as_pin_mut()
+                .expect("heartbeat sleep was just armed");
+            match current.poll(cx) {
+                Poll::Pending => {
+                    if !this
+                        .registered_waker
+                        .as_ref()
+                        .is_some_and(|waker| waker.will_wake(cx.waker()))
+                    {
+                        this.registered_waker = Some(cx.waker().clone());
+                    }
+                    return;
+                }
+                Poll::Ready(()) => {
+                    let now = monotonic_nanos(this.cpu);
+                    this.progress.record_progress();
+                    if cfg!(debug_assertions) {
+                        let elapsed_ms = elapsed_millis(this.phase.started_at, now);
+                        this.write_serial.emit_fmt(format_args!(
+                            "\n[KDBG {}-progress elapsed_ms={elapsed_ms}]\n",
+                            this.phase.name
+                        ));
+                    }
+                    sleep.set(None);
+                    this.registered_waker = None;
                 }
             }
         }
-    })?;
-    Ok(ComponentPhaseHeartbeat { _task: task })
+    }
+}
+
+impl<CpuImpl, Fut> Future for ComponentPhaseHeartbeat<'_, CpuImpl, Fut>
+where
+    CpuImpl: Cpu + Clone,
+    Fut: Future,
+{
+    type Output = Fut::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: `future` and `sleep` are structurally pinned with `Self`;
+        // neither is moved out once `Self` is pinned, and `sleep` is only
+        // replaced through `Pin::set` (which drops any prior `Sleep` in
+        // place before writing the next).
+        let this = unsafe { self.get_unchecked_mut() };
+        // SAFETY: `this.future` is structurally pinned with `Self` and never moved out.
+        let future = unsafe { Pin::new_unchecked(&mut this.future) };
+        if let Poll::Ready(output) = future.poll(cx) {
+            return Poll::Ready(output);
+        }
+        // Fast path: once the heartbeat sleep is armed and registered with this
+        // task's waker, stay off the clock and `AtomicWaker` until the timer
+        // wheel actually fires the sleep (every 5 s) or the future migrates to
+        // a different task waker. Re-polling `Sleep` on every cooperative yield
+        // adds a clock read plus `AtomicWaker` RMWs to tight yield loops like
+        // `sched-tasks`.
+        // SAFETY: `this.sleep` is structurally pinned with `Self` and only read here.
+        if let Some(current) = unsafe { Pin::new_unchecked(&this.sleep) }.as_pin_ref()
+            && !current.is_fired()
+            && this
+                .registered_waker
+                .as_ref()
+                .is_some_and(|waker| waker.will_wake(cx.waker()))
+        {
+            return Poll::Pending;
+        }
+        // SAFETY: `this` was projected from `Pin<&mut Self>` and never moved.
+        unsafe { Pin::new_unchecked(this) }.poll_heartbeat_slow(cx);
+        Poll::Pending
+    }
+}
+
+pub(super) fn with_component_phase_heartbeat<'a, CpuImpl, Fut>(
+    future: Fut,
+    cpu: &'a CpuImpl,
+    timer: &'a crate::Timer<CpuImpl>,
+    progress: &'a helios_hal::watchdog::ProgressCounter,
+    write_serial: crate::DebugSerialWriter,
+    phase: ComponentPhase,
+) -> ComponentPhaseHeartbeat<'a, CpuImpl, Fut>
+where
+    CpuImpl: Cpu + Clone,
+    Fut: Future,
+{
+    ComponentPhaseHeartbeat {
+        future,
+        cpu,
+        timer,
+        progress,
+        write_serial,
+        phase,
+        sleep: None,
+        registered_waker: None,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3864,10 +3950,7 @@ where
 
     let instantiate_cpu = cpu.clone();
     let instantiate_timer = timer.clone();
-    // The root supervisor is kernel infrastructure, so its tasks are funded
-    // from the arena's kernel reserve: user-mode load fills the instance
-    // share and stops there.
-    let instantiate_spawner = spawner.instance_spawner(crate::TaskFunding::Kernel, &instance);
+    let instantiate_progress = spawner.progress_counter();
 
     let authority = service::root_supervisor_authority(&debug_state);
     let context = ComponentExecContext::new(
@@ -3890,21 +3973,19 @@ where
 
     let executor = runtime.instantiate(engine, &compiled, ComponentWorld::RootSupervisor, context);
     let instantiate_started_at = monotonic_nanos(&instantiate_cpu);
-    let instantiate_heartbeat = spawn_component_phase_heartbeat(
-        &instantiate_spawner,
+    let executor = with_component_phase_heartbeat(
+        executor,
         &instantiate_cpu,
         &instantiate_timer,
-        &instantiate_spawner.progress_counter(),
+        &instantiate_progress,
         write_serial,
         ComponentPhase {
             name: "instantiate",
             started_at: instantiate_started_at,
         },
     )
-    .map_err(RootComponentError::TaskCapacity)?;
-    let executor = executor.await;
-    drop(instantiate_heartbeat);
-    let executor = executor.map_err(RootComponentError::InstantiateComponent)?;
+    .await
+    .map_err(RootComponentError::InstantiateComponent)?;
     write_serial.emit_stage_marker("instantiate:ok");
 
     tracing::info!(
@@ -6233,27 +6314,29 @@ pub enum RootComponentError {
     RunComponent(wasmtime::Error),
     #[error("root supervisor component returned a non-zero result")]
     GuestFailed,
-    #[error("the executor has no task capacity left for the root supervisor component: {0}")]
-    TaskCapacity(crate::TaskCapacityError),
 }
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
+    use alloc::sync::Arc;
+    use core::future::poll_fn;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::task::Poll;
+
     use helios_hal::cpu::ProcessorId;
     use helios_hal::watchdog::ProgressCounter;
+    use spin::Mutex;
 
-    use super::{ComponentPhase, ComponentPhaseHeartbeat, spawn_component_phase_heartbeat};
-    use crate::test_support::TestCpu;
-    use crate::{Executor, InstanceSpawner, TaskCapacityError, TaskFunding, Timer};
+    use super::{
+        COMPONENT_PHASE_HEARTBEAT_INTERVAL_NANOS, ComponentPhase, with_component_phase_heartbeat,
+    };
+    use crate::test_support::{ManualClockCpu, TestCpu};
+    use crate::{Executor, InstanceSpawner, TaskFunding, Timer};
 
     /// One block per 64-byte granule is the most blocks an instance
     /// share can ever hold, so a run this long outlives the share
-    /// whatever size class the heartbeat future lands in. The share is
-    /// the arena's floor here — a host test installs no boot memory
-    /// plan, so every arena is `TASK_ARENA_MIN_BYTES`, of which the
-    /// share is all but the kernel reserve. Nothing in the loop tells a
-    /// heartbeat its phase is over; the only thing that ends one is its
-    /// guard going out of scope.
+    /// whatever size class a spawned task would land in.
     const PHASES_PAST_THE_SHARE: usize = crate::TASK_ARENA_MIN_BYTES / 64 + 1;
 
     /// An exec whose program image the user pool could not hold is a
@@ -6266,26 +6349,30 @@ mod tests {
         assert_eq!(memory.kind, crate::ProgramExecErrorKind::OutOfMemory);
     }
 
-    /// The heartbeat only writes in debug builds, and where it writes is
-    /// not what these tests are about, so the port it reaches drops
-    /// every byte.
-    struct DiscardPort;
+    /// Captures debug-serial heartbeat lines so tests can verify the
+    /// emitted progress markers when a phase outlasts one interval.
+    struct CapturePort;
 
-    impl helios_hal::serial::ByteSerial for DiscardPort {
+    static CAPTURE_CONSOLE: crate::DebugConsole = crate::DebugConsole::new();
+    static CAPTURE_BUFFER: Mutex<String> = Mutex::new(String::new());
+
+    impl helios_hal::serial::ByteSerial for CapturePort {
         fn try_read_byte(&self) -> Option<u8> {
             None
         }
 
-        fn write_bytes(&self, _bytes: &[u8]) {}
+        fn write_bytes(&self, bytes: &[u8]) {
+            if let Ok(text) = core::str::from_utf8(bytes) {
+                CAPTURE_BUFFER.lock().push_str(text);
+            }
+        }
 
         fn enable_receive_interrupt(&self) {}
 
         fn disable_receive_interrupt(&self) {}
     }
 
-    static DISCARD_CONSOLE: crate::DebugConsole = crate::DebugConsole::new();
-
-    impl crate::DebugSerialAccess for DiscardPort {
+    impl crate::DebugSerialAccess for CapturePort {
         type Port = Self;
 
         fn port() -> Self {
@@ -6293,11 +6380,11 @@ mod tests {
         }
 
         fn console() -> &'static crate::DebugConsole {
-            &DISCARD_CONSOLE
+            &CAPTURE_CONSOLE
         }
     }
 
-    const DISCARD_SERIAL: crate::DebugSerialWriter = crate::DebugSerialWriter::of::<DiscardPort>();
+    const CAPTURE_SERIAL: crate::DebugSerialWriter = crate::DebugSerialWriter::of::<CapturePort>();
 
     struct PhaseFixture {
         executor: Executor,
@@ -6326,85 +6413,236 @@ mod tests {
             }
         }
 
-        fn start_phase(&self) -> Result<ComponentPhaseHeartbeat, TaskCapacityError> {
-            spawn_component_phase_heartbeat(
-                &self.spawner,
-                &self.cpu,
-                &self.timer,
-                &self.progress,
-                DISCARD_SERIAL,
-                ComponentPhase {
-                    name: "test:phase",
-                    started_at: 0,
-                },
-            )
-        }
-
-        /// Runs the executor until it stalls. The fixture's clock never
-        /// advances, so a heartbeat polled here parks on its sleep
-        /// exactly as it does while a real instance runs, and a
-        /// heartbeat whose guard has been dropped is cancelled here —
-        /// which is where its arena block goes back.
-        fn drain(&self) {
-            self.executor.run_until_stalled_with_stats(&self.timer);
-        }
-
-        /// One phase, started and ended, with its heartbeat parked on
-        /// its sleep in between — the shape every instance's run phase
-        /// has. The cancelled heartbeat's sleep leaves its timer's
-        /// wheel as it is dropped, so nothing is left for a fire to
-        /// clear.
-        fn run_phase(&self) -> Result<(), TaskCapacityError> {
-            let heartbeat = self.start_phase()?;
-            self.drain();
-            drop(heartbeat);
-            self.drain();
-            assert_eq!(self.timer.registered_sleeps(), 0);
-            Ok(())
+        fn drain(&self) -> crate::ExecutorRunStats {
+            self.executor.run_until_stalled_with_stats(&self.timer)
         }
     }
 
-    /// Issue #132: after two workloads had spawned instances, every
-    /// later spawn on that processor was refused because the arena
-    /// still held a task per instance that had already exited. Those
-    /// tasks were phase heartbeats: detached, instance-funded, and
-    /// ended only by an `AtomicBool` they re-read after a five-second
-    /// sleep. Ending a phase must return its heartbeat's block now.
+    /// Issue #132 and #906: running many short-lived phases inline with
+    /// `with_component_phase_heartbeat` allocates no heartbeat task block,
+    /// leaves no timer sleeps behind, and pushes zero tasks onto the
+    /// global ready queue.
     #[test]
-    fn a_phase_that_ends_returns_its_heartbeat_block_to_the_instance_share() {
+    fn short_lived_phases_neither_exhaust_the_share_nor_push_to_the_global_queue() {
         let fixture = PhaseFixture::new();
 
         for phase in 0..PHASES_PAST_THE_SHARE {
-            fixture
-                .run_phase()
+            let cpu = fixture.cpu;
+            let timer = fixture.timer.clone();
+            let progress = fixture.progress.clone();
+            let handle = fixture
+                .spawner
+                .try_spawn_local(async move {
+                    with_component_phase_heartbeat(
+                        async { Ok::<usize, &'static str>(phase) },
+                        &cpu,
+                        &timer,
+                        &progress,
+                        CAPTURE_SERIAL,
+                        ComponentPhase {
+                            name: "test:short",
+                            started_at: 0,
+                        },
+                    )
+                    .await
+                })
                 .unwrap_or_else(|error| panic!("phase {phase} was refused: {error}"));
+            let stats = fixture.drain();
+            assert_eq!(stats.global_runnable_count(), 0);
+            assert_eq!(fixture.timer.registered_sleeps(), 0);
+            drop(handle);
         }
     }
 
-    /// The exit a condemned instance takes: the run returns an error
-    /// and nothing on the way out signals the heartbeat. The guard is
-    /// the signal, so the share comes back on this path too — the path
-    /// the old `run_done.store(true)` was skipped on entirely, which
-    /// left the block held for the rest of the kernel's life.
+    /// Dropping a suspended phase future (early `?`, condemned instance,
+    /// or cancelled task) unlinks its intrusive heartbeat sleep
+    /// immediately and leaves zero global queue pushes behind.
     #[test]
-    fn a_phase_that_ends_in_an_error_returns_its_heartbeat_block() {
+    fn dropping_a_suspended_phase_unlinks_its_heartbeat_sleep_without_global_churn() {
         let fixture = PhaseFixture::new();
 
-        fn run_condemned_phase(fixture: &PhaseFixture) -> Result<(), &'static str> {
-            let _heartbeat = fixture.start_phase().map_err(|_| "refused")?;
-            fixture.drain();
-            Err("instance condemned mid-run")
-        }
-
         for phase in 0..PHASES_PAST_THE_SHARE {
-            assert_eq!(
-                run_condemned_phase(&fixture),
-                Err("instance condemned mid-run"),
-                "phase {phase} did not reach its error exit",
-            );
-            fixture.drain();
+            let cpu = fixture.cpu;
+            let timer = fixture.timer.clone();
+            let progress = fixture.progress.clone();
+            let handle = fixture
+                .spawner
+                .try_spawn_local(async move {
+                    with_component_phase_heartbeat(
+                        core::future::pending::<()>(),
+                        &cpu,
+                        &timer,
+                        &progress,
+                        CAPTURE_SERIAL,
+                        ComponentPhase {
+                            name: "test:suspended",
+                            started_at: 0,
+                        },
+                    )
+                    .await
+                })
+                .unwrap_or_else(|error| panic!("phase {phase} was refused: {error}"));
+            let stats = fixture.drain();
+            assert_eq!(stats.global_runnable_count(), 0);
+            assert_eq!(fixture.timer.registered_sleeps(), 1);
+            drop(handle);
+            let cancel_stats = fixture.drain();
+            assert_eq!(cancel_stats.global_runnable_count(), 0);
             assert_eq!(fixture.timer.registered_sleeps(), 0);
         }
+    }
+
+    /// A phase that runs past `COMPONENT_PHASE_HEARTBEAT_INTERVAL_NANOS`
+    /// records watchdog progress and emits its debug progress marker on
+    /// every interval while staying strictly local (zero global queue
+    /// pushes).
+    #[test]
+    fn long_running_phase_emits_periodic_heartbeat_without_global_queue_pushes() {
+        CAPTURE_BUFFER.lock().clear();
+
+        let cpu = ManualClockCpu::new();
+        let group = crate::ExecutorGroup::new(crate::test_support::single_node_pool(1));
+        let executor = Executor::new(group, ProgressCounter::new(), ProcessorId::new(0));
+        let instance = crate::InstanceRegistry::new().register("long-phase", 0);
+        let spawner = executor
+            .spawner(cpu.clone())
+            .instance_spawner(TaskFunding::Instance, &instance);
+        let timer = executor.timer(cpu.clone());
+        let progress = ProgressCounter::new();
+        let finished = Arc::new(AtomicBool::new(false));
+
+        let task_cpu = cpu.clone();
+        let task_timer = timer.clone();
+        let task_progress = progress.clone();
+        let task_finished = finished.clone();
+        let handle = spawner
+            .try_spawn_local(async move {
+                let wait_until_done = poll_fn(|_| {
+                    if task_finished.load(Ordering::Acquire) {
+                        Poll::Ready(42_u32)
+                    } else {
+                        Poll::Pending
+                    }
+                });
+                with_component_phase_heartbeat(
+                    wait_until_done,
+                    &task_cpu,
+                    &task_timer,
+                    &task_progress,
+                    CAPTURE_SERIAL,
+                    ComponentPhase {
+                        name: "test:long",
+                        started_at: 0,
+                    },
+                )
+                .await
+            })
+            .expect("spawn local phase task");
+
+        let stats = executor.run_until_stalled_with_stats(&timer);
+        assert_eq!(stats.global_runnable_count(), 0);
+        assert_eq!(timer.registered_sleeps(), 1);
+        assert_eq!(progress.snapshot(), 0);
+
+        cpu.advance(COMPONENT_PHASE_HEARTBEAT_INTERVAL_NANOS);
+        let stats = executor.run_until_stalled_with_stats(&timer);
+        assert_eq!(stats.global_runnable_count(), 0);
+        assert_eq!(progress.snapshot(), 1);
+        assert_eq!(timer.registered_sleeps(), 1);
+        if cfg!(debug_assertions) {
+            let captured = CAPTURE_BUFFER.lock().clone();
+            assert!(
+                captured.contains("[KDBG test:long-progress elapsed_ms=5000]"),
+                "expected 5000 ms heartbeat marker, got: {captured:?}"
+            );
+        }
+
+        cpu.advance(COMPONENT_PHASE_HEARTBEAT_INTERVAL_NANOS);
+        let stats = executor.run_until_stalled_with_stats(&timer);
+        assert_eq!(stats.global_runnable_count(), 0);
+        assert_eq!(progress.snapshot(), 2);
+        assert_eq!(timer.registered_sleeps(), 1);
+        if cfg!(debug_assertions) {
+            let captured = CAPTURE_BUFFER.lock().clone();
+            assert!(
+                captured.contains("[KDBG test:long-progress elapsed_ms=10000]"),
+                "expected 10000 ms heartbeat marker, got: {captured:?}"
+            );
+        }
+
+        finished.store(true, Ordering::Release);
+        cpu.advance(COMPONENT_PHASE_HEARTBEAT_INTERVAL_NANOS);
+        let stats = executor.run_until_stalled_with_stats(&timer);
+        assert_eq!(stats.global_runnable_count(), 0);
+        assert_eq!(timer.registered_sleeps(), 0);
+        assert_eq!(futures_lite::future::block_on(handle), 42);
+    }
+
+    /// Tight cooperative yield loops stay on the heartbeat's fast path without
+    /// re-arming sleeps, and migrating the future to a different waker still
+    /// wakes the new waker when the heartbeat interval elapses.
+    #[test]
+    fn heartbeat_fast_path_handles_tight_yields_and_waker_migration() {
+        use alloc::task::Wake;
+        use core::pin::pin;
+        use core::sync::atomic::AtomicUsize;
+        use core::task::{Context, Waker};
+
+        struct CountingWake(AtomicUsize);
+        impl Wake for CountingWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let cpu = ManualClockCpu::new();
+        let group = crate::ExecutorGroup::new(crate::test_support::single_node_pool(1));
+        let executor = Executor::new(group, ProgressCounter::new(), ProcessorId::new(0));
+        let timer = executor.timer(cpu.clone());
+        let progress = ProgressCounter::new();
+
+        {
+            let mut hb = pin!(with_component_phase_heartbeat(
+                core::future::pending::<()>(),
+                &cpu,
+                &timer,
+                &progress,
+                CAPTURE_SERIAL,
+                ComponentPhase {
+                    name: "test:yield-fast-path",
+                    started_at: 0,
+                },
+            ));
+
+            let wake_a = Arc::new(CountingWake(AtomicUsize::new(0)));
+            let waker_a = Waker::from(wake_a.clone());
+            let mut cx_a = Context::from_waker(&waker_a);
+            for _ in 0..1000 {
+                assert_eq!(hb.as_mut().poll(&mut cx_a), Poll::Pending);
+            }
+            assert_eq!(timer.registered_sleeps(), 1);
+            assert_eq!(progress.snapshot(), 0);
+
+            // Switching to a second waker must re-register the timer sleep with `wake_b`.
+            let wake_b = Arc::new(CountingWake(AtomicUsize::new(0)));
+            let waker_b = Waker::from(wake_b.clone());
+            let mut cx_b = Context::from_waker(&waker_b);
+            assert_eq!(hb.as_mut().poll(&mut cx_b), Poll::Pending);
+            assert_eq!(timer.registered_sleeps(), 1);
+
+            cpu.advance(COMPONENT_PHASE_HEARTBEAT_INTERVAL_NANOS);
+            let _ = timer.fire_expired();
+            assert_eq!(wake_a.0.load(Ordering::Acquire), 0);
+            assert_eq!(wake_b.0.load(Ordering::Acquire), 1);
+
+            assert_eq!(hb.as_mut().poll(&mut cx_b), Poll::Pending);
+            assert_eq!(progress.snapshot(), 1);
+            assert_eq!(timer.registered_sleeps(), 1);
+        }
+        assert_eq!(timer.registered_sleeps(), 0);
     }
 
     #[test]

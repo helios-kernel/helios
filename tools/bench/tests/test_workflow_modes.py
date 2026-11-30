@@ -395,8 +395,9 @@ def test_profile_jobs_follow_the_mode_output(jobs):
     assert jobs["tooling"]["outputs"]["baseline_profile"] == "${{ steps.mode.outputs.baseline_profile }}"
     assert jobs["suite"]["env"]["BENCH_PAIRED_ACCEPTANCE"] == "${{ needs.tooling.outputs.paired_acceptance }}"
     assert jobs["suite"]["env"]["BENCH_BASELINE_PROFILE"] == "${{ needs.tooling.outputs.baseline_profile }}"
-    # One collection per column of a paired run (#384), each checked out
-    # at the ref the column carries.
+    # All columns of a paired run collect their kernel profiles in ONE job on
+    # ONE host (#906) so heterogeneous shared runners cannot put `baseline`
+    # and `baseline-rebuild` on one CPU model and `candidate` on another.
     profile_columns = jobs["profile-columns"]
     assert profile_columns["needs"] == "tooling"
     assert profile_columns["if"] == "needs.tooling.outputs.per_column_profiles == 'true'"
@@ -407,14 +408,37 @@ def test_profile_jobs_follow_the_mode_output(jobs):
         jobs["suite"]["env"]["BENCH_PER_COLUMN_PROFILES"]
         == "${{ needs.tooling.outputs.per_column_profiles }}"
     )
-    assert profile_columns["uses"] == "./.github/workflows/kernel-profile.yml"
-    assert profile_columns["strategy"]["matrix"]["include"] == (
-        "${{ fromJSON(needs.tooling.outputs.profile_columns) }}"
+    assert "strategy" not in profile_columns
+    assert "uses" not in profile_columns
+    assert profile_columns["runs-on"] == "ubuntu-24.04"
+    profile_steps = {step.get("name"): step for step in profile_columns["steps"] if step.get("name")}
+    assert (
+        profile_steps["Collect the candidate column's kernel profile"]["uses"]
+        == "./helios/.github/actions/collect-kernel-profile"
     )
-    assert profile_columns["with"] == {
-        "ref": "${{ matrix.ref }}",
-        "artifact": "${{ matrix.artifact }}",
-    }
+    assert (
+        profile_steps["Upload the candidate column's kernel profile"]["with"]["name"]
+        == "helios-kernel-profdata-candidate"
+    )
+    assert (
+        profile_steps["Upload the candidate column's kernel profile"]["with"]["path"]
+        == "profiles/candidate/helios-kernel.profdata*"
+    )
+    for step_name, artifact_name, path in (
+        (
+            "Upload the baseline column's kernel profile",
+            "helios-kernel-profdata-baseline",
+            "profiles/baseline/helios-kernel.profdata*",
+        ),
+        (
+            "Upload the baseline rebuild's kernel profile",
+            "helios-kernel-profdata-baseline-rebuild",
+            "profiles/baseline-rebuild/helios-kernel.profdata*",
+        ),
+    ):
+        assert profile_steps[step_name]["if"] == "needs.tooling.outputs.baseline_profile == 'true'"
+        assert profile_steps[step_name]["with"]["name"] == artifact_name
+        assert profile_steps[step_name]["with"]["path"] == path
     # A non-paired run is not held to a skipped collection job; a paired
     # one fails here rather than comparing a column on a stale profile.
     assert jobs["suite"]["needs"] == ["tooling", "profile-columns"]

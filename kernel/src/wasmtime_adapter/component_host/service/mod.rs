@@ -1721,18 +1721,19 @@ where
     let stack = kernel_processor_profile_stack(processor);
     let poller = NetworkIdlePoller::new(debug_state.clone(), processor_id);
     loop {
-        let progress = if debug_state.profiling_enabled() {
-            let started = cpu.now().ticks();
-            let counters = cpu.hardware_perf_counters();
-            let stats = kernel.run_until_stalled_with_steps(steps);
-            let progress = stats.progress_count();
-            if progress != 0 {
-                record_executor_metrics(&cpu, &debug_state, &stack, started, counters, stats);
-            }
-            progress
-        } else {
-            kernel.run_until_stalled_with_steps(steps).progress_count()
-        };
+        // Keep one call site to `run_until_stalled_with_steps` and outline the
+        // profiling hooks as cold so PGO never splits or diverges inlining of
+        // the hot dispatch/park loop between profiler-off and profiler-on runs.
+        let profile_start = debug_state
+            .profiling_enabled()
+            .then(|| begin_executor_profile(&cpu));
+        let stats = kernel.run_until_stalled_with_steps(steps);
+        let progress = stats.progress_count();
+        if let Some((started, counters)) = profile_start
+            && progress != 0
+        {
+            record_executor_metrics(&cpu, &debug_state, &stack, started, counters, stats);
+        }
 
         if progress != 0 {
             continue;
@@ -1745,6 +1746,16 @@ where
     }
 }
 
+#[cold]
+#[inline(never)]
+fn begin_executor_profile<CpuImpl: Cpu>(
+    cpu: &CpuImpl,
+) -> (u64, helios_hal::cpu::HardwarePerfCounters) {
+    (cpu.now().ticks(), cpu.hardware_perf_counters())
+}
+
+#[cold]
+#[inline(never)]
 fn record_executor_metrics<CpuImpl, Net, StorageImpl, VsockImpl>(
     cpu: &CpuImpl,
     debug_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
@@ -1805,6 +1816,8 @@ fn record_executor_metrics<CpuImpl, Net, StorageImpl, VsockImpl>(
 /// `kernel;executor;idle-poll`, the parked span under
 /// `kernel;executor;idle-parked`, and a hit/miss event so a profile
 /// can weigh IPI-and-halt-exit wakes against polled ones.
+#[cold]
+#[inline(never)]
 fn record_executor_idle_metrics<CpuImpl, Net, StorageImpl, VsockImpl>(
     debug_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     outcome: crate::IdleOutcome,

@@ -1621,6 +1621,7 @@ impl Executor {
     /// or the processor has been asked to go offline. `SeqCst`: the
     /// parker half of the handshake in `idle`'s module docs, and of the
     /// lifecycle request's.
+    #[inline]
     fn has_ready_work(&self) -> bool {
         self.group
             .queues(self.owner_processor)
@@ -2228,6 +2229,7 @@ impl ExecutorGroup {
 
     /// Whether any node's queue has work waiting. `SeqCst`, for the idle
     /// handshake and the offline handoff.
+    #[inline]
     fn any_node_ready(&self) -> bool {
         self.inner
             .nodes

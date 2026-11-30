@@ -14,7 +14,7 @@ from helios_bench.baseline import resolve as resolve_baseline
 from helios_bench.gate import gate_report
 from helios_bench.manifest import host_deviations, load_manifest
 from helios_bench.plots import plot_report
-from helios_bench.profile import collect_workloads
+from helios_bench.profile import collect_workloads, write_profile_metadata
 from helios_bench.render import (
     marked_section,
     render_docs_results,
@@ -124,6 +124,11 @@ def command_collect_profile(args: argparse.Namespace) -> int:
         args.net_queues,
         args.timeout_seconds,
     )
+    return 0
+
+
+def command_profile_meta(args: argparse.Namespace) -> int:
+    print(write_profile_metadata(args.output.resolve()))
     return 0
 
 
@@ -391,6 +396,13 @@ def build_parser() -> argparse.ArgumentParser:
     lanes.add_argument("--select", default="all", help="a lane name, or all")
     lanes.add_argument("--format", choices=["names", "github-matrix"], default="names")
     lanes.set_defaults(func=command_lanes)
+
+    profile_meta = subcommands.add_parser(
+        "profile-meta",
+        help="record the collecting host CPU model beside a merged .profdata file",
+    )
+    profile_meta.add_argument("--output", type=Path, required=True)
+    profile_meta.set_defaults(func=command_profile_meta)
 
     host_check = subcommands.add_parser("host-check", help="list how this host deviates from a lane")
     host_check.add_argument("--lane", required=True)

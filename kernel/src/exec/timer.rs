@@ -767,6 +767,17 @@ impl<CpuImpl: Cpu + Clone> Timer<CpuImpl> {
 }
 
 impl<CpuImpl: Cpu + Clone> Sleep<CpuImpl> {
+    /// Whether the timer wheel has already fired or completed this sleep.
+    ///
+    /// A single `Acquire` byte load with no clock read or waker registration,
+    /// allowing hot poll wrappers (such as inline phase heartbeats) to skip
+    /// re-polling an already-armed sleep until the timer wheel actually fires
+    /// it.
+    #[inline]
+    pub(crate) fn is_fired(&self) -> bool {
+        self.node.state().is_complete()
+    }
+
     /// Links this sleep's node into the executing processor's wheel and
     /// lowers that base's published deadline if this sleep is the
     /// earliest.

@@ -72,6 +72,6 @@ jobs:
           # Dispatch and schedule runs leave `inputs.artifact` empty; they
           # publish the fetched profile under its stable name.
           name: ${{ inputs.artifact || 'helios-kernel-profdata' }}
-          path: profiles/helios-kernel.profdata
+          path: profiles/helios-kernel.profdata*
           if-no-files-found: error
           retention-days: 90

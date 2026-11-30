@@ -331,6 +331,27 @@ class RunInfo(BaseModel):
             "None when the run built no rebuild column"
         ),
     )
+    kernel_profile_cpu: str | None = Field(
+        default=None,
+        description=(
+            "the host CPU model that collected the `helios` column's kernel profile, when "
+            "recorded beside the `.profdata` (#906)"
+        ),
+    )
+    baseline_kernel_profile_cpu: str | None = Field(
+        default=None,
+        description=(
+            "the host CPU model that collected the `helios_baseline` column's kernel profile, "
+            "when recorded beside the `.profdata` (#906)"
+        ),
+    )
+    baseline_rebuild_kernel_profile_cpu: str | None = Field(
+        default=None,
+        description=(
+            "the host CPU model that collected the `helios_baseline_rebuild` column's kernel "
+            "profile, when recorded beside the `.profdata` (#906)"
+        ),
+    )
     baseline_rebuild_kernel_pgo_uncovered: int | None = Field(
         default=None,
         description="the uncovered count for the baseline rebuild image, when the run built one",

@@ -7,7 +7,13 @@ import pytest
 
 from helios_bench import REPO_ROOT
 from helios_bench.manifest import load_manifest
-from helios_bench.profile import collect_workloads, validate_workloads
+from helios_bench.profile import (
+    collect_workloads,
+    profile_metadata_path,
+    read_profile_cpu,
+    validate_workloads,
+    write_profile_metadata,
+)
 from helios_bench.wasi_apps import gap_bench
 from helios_bench.workloads import load_workloads
 
@@ -67,3 +73,14 @@ def test_profile_rejects_missing_network_summary(tmp_path):
     )
     with pytest.raises(SystemExit, match="tcp-throughput"):
         validate_workloads(log, [{"name": "hostcall-loop"}, {"name": "tcp-throughput"}])
+
+
+def test_profile_metadata_roundtrip_and_missing_sidecar(tmp_path):
+    profile = tmp_path / "helios-kernel.profdata"
+    assert read_profile_cpu(None) is None
+    assert read_profile_cpu(profile) is None
+
+    meta = write_profile_metadata(profile, cpu="AMD EPYC 7763 64-Core Processor")
+    assert meta == profile_metadata_path(profile)
+    assert meta.name == "helios-kernel.profdata.meta.json"
+    assert read_profile_cpu(profile) == "AMD EPYC 7763 64-Core Processor"
