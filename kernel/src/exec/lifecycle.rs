@@ -309,6 +309,7 @@ impl ProcessorLifecycles {
     /// Whether `processor` has been asked to go offline. `SeqCst`: the
     /// parker half of the request handshake, read after the processor
     /// has published `Parked`.
+    #[inline]
     pub(crate) fn departure_requested(&self, processor: ProcessorId) -> bool {
         self.cell(processor).state() == LifecycleState::Departing
     }
