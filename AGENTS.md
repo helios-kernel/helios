@@ -53,11 +53,12 @@ The rules that follow from the table:
 
 ### Wasmtime
 
-The kernel builds against the sibling checkout at `../wasmtime/crates/wasmtime`
-through a workspace path dependency. That checkout is a vendored fork, not a
-transient experiment: `docs/wasmtime.md` records the branch and the revision
-it must be at, and CI checks out the same snapshot. Moving the dependency
-means updating `docs/wasmtime.md` and passing every check in §7 against the
+The workspace depends on `helios-kernel/wasmtime` through git dependencies in
+root `Cargo.toml` (pinned by branch; the exact commit is locked in
+`Cargo.lock`). That fork is a vendored dependency, not a transient experiment:
+`docs/wasmtime.md` records the branch and commit series the fork carries. Moving
+the dependency means updating `Cargo.toml` (when the branch changes),
+`Cargo.lock`, and `docs/wasmtime.md`, and passing every check in §7 against the
 new revision in the same change. Changing the fork itself is a maintainer
 decision, taken before the change is written. A task that finds the fork
 missing a primitive it needs (an accessor on a `wasmtime` type, a runtime
