@@ -449,11 +449,33 @@ fn every_workspace_package_is_covered_by_justfile_recipes() {
     );
 
     // 3. Test coverage: every workspace crate is either exercised by a
-    //    `cargo nextest run` invocation in `test-kernel`, `test-libraries`, or
-    //    `test-host-tools`, or explicitly listed in `bare_metal_packages`.
+    //    `cargo nextest run` invocation in `test-kernel`, `test-libraries`
+    //    (`test-libraries-core` + `test-libraries-user`), or `test-host-tools`
+    //    (`test-host-tools-rust` + `test-ops-py`), or explicitly listed in
+    //    `bare_metal_packages`.
     let test_kernel_body = extract_just_recipe(&justfile, "test-kernel");
     let test_libraries_body = extract_just_recipe(&justfile, "test-libraries");
+    let test_libraries_core_body = extract_just_recipe(&justfile, "test-libraries-core");
+    let test_libraries_user_body = extract_just_recipe(&justfile, "test-libraries-user");
+    let test_programs_body = extract_just_recipe(&justfile, "test-programs");
     let test_host_tools_body = extract_just_recipe(&justfile, "test-host-tools");
+    let test_host_tools_inspector_body =
+        extract_just_recipe(&justfile, "test-host-tools-inspector");
+    let test_host_tools_compiler_body = extract_just_recipe(&justfile, "test-host-tools-compiler");
+    let host_tool_inspector_raw = parse_just_var(&justfile, "host_tool_inspector_packages");
+    let host_tool_compiler_raw = parse_just_var(&justfile, "host_tool_compiler_packages");
+    assert!(
+        test_libraries_body.contains("just test-libraries-core")
+            && test_libraries_body.contains("just test-libraries-user")
+            && test_libraries_body.contains("just test-programs"),
+        "`test-libraries` must invoke `test-libraries-core`, `test-libraries-user`, and `test-programs`"
+    );
+    assert!(
+        test_host_tools_body.contains("just test-host-tools-inspector")
+            && test_host_tools_body.contains("just test-host-tools-compiler")
+            && test_host_tools_body.contains("just test-ops-py"),
+        "`test-host-tools` must invoke `test-host-tools-inspector`, `test-host-tools-compiler`, and `test-ops-py`"
+    );
 
     assert!(
         !test_kernel_body.contains("{{ kernel_unit_packages }} --lib"),
@@ -463,14 +485,30 @@ fn every_workspace_package_is_covered_by_justfile_recipes() {
     let vars = BTreeMap::from([
         ("kernel_unit_packages", kernel_unit_raw.as_str()),
         ("host_tool_packages", host_tool_raw.as_str()),
+        (
+            "host_tool_inspector_packages",
+            host_tool_inspector_raw.as_str(),
+        ),
+        (
+            "host_tool_compiler_packages",
+            host_tool_compiler_raw.as_str(),
+        ),
     ]);
 
     let mut tested_packages = BTreeSet::new();
     tested_packages.extend(extract_nextest_packages(&test_kernel_body, &vars));
-    tested_packages.extend(extract_nextest_packages(&test_libraries_body, &vars));
-    tested_packages.extend(extract_nextest_packages(&test_host_tools_body, &vars));
-    if test_libraries_body.contains("{{ guest_program_packages }}")
-        && test_libraries_body.contains("cargo nextest run -p \"${package}\"")
+    tested_packages.extend(extract_nextest_packages(&test_libraries_core_body, &vars));
+    tested_packages.extend(extract_nextest_packages(&test_libraries_user_body, &vars));
+    tested_packages.extend(extract_nextest_packages(
+        &test_host_tools_inspector_body,
+        &vars,
+    ));
+    tested_packages.extend(extract_nextest_packages(
+        &test_host_tools_compiler_body,
+        &vars,
+    ));
+    if test_programs_body.contains("{{ guest_program_packages }}")
+        && test_programs_body.contains("cargo nextest run -p \"${package}\"")
     {
         tested_packages.extend(guest_programs.iter().cloned());
     }

@@ -25,6 +25,8 @@ guest_program_packages := "helios-audio-test helios-compositor helios-console-se
 # `helios-compiler-plugin`, which shares their Wasmtime/Cranelift closure)
 # `test-host-tools` tests; each recipe and its `warm-` twin read the one list.
 kernel_unit_packages := "-p helios-hal -p helios-virtio -p helios-netstack -p helios-artifact -p helios-kernel"
+host_tool_inspector_packages := "-p helios-ops -p helios-inspector-shell -p helios-inspector -p helios-nu"
+host_tool_compiler_packages := "-p helios-artifact -p helios-profdata -p helios-cli -p helios-compiler-support -p helios-compiler-host -p helios-compiler-plugin -p helios-branch-hints"
 host_tool_packages := "-p helios-ops -p helios-inspector-shell -p helios-inspector -p helios-nu -p helios-artifact -p helios-profdata -p helios-cli -p helios-compiler-support -p helios-compiler-host -p helios-compiler-plugin -p helios-branch-hints"
 
 # The one bare-metal target whose rustflags carry `-Zbranch-protection`, which
@@ -209,6 +211,11 @@ warm-test-kernel:
     HELIOS_BOOTFS="${out_dir}/helios-bootfs" cargo nextest run --no-run -p helios-x86-vmm -p helios-hosted -p helios
 
 test-libraries:
+    just test-libraries-core
+    just test-libraries-user
+    just test-programs
+
+test-libraries-core:
     #!/usr/bin/env bash
     set -euo pipefail
     # The Venus protocol is generated from pinned venus-protocol inputs that
@@ -238,6 +245,12 @@ test-libraries:
         -p i6300esb \
         -p helios-api-macro \
         --features helios-btrfs/write,helios-venus/driver,helios-wit-rpc/inspector-rpc
+    python3 "{{ repo_root }}/x86/tests/interrupt_state.py"
+
+test-libraries-user:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ cli }} venus-protocol-fetch
     cargo nextest run -p helios-webgpu --features runtime
     # Guest programs select mutually exclusive `helios-api` WIT worlds and
     # cannot share one feature-unified cargo invocation. Run every program in
@@ -249,30 +262,6 @@ test-libraries:
     cargo nextest run -p helios-vmm
     cargo nextest run -p helios-compositor-render -p helios-desktop-text-check
     cargo nextest run -p helios-component-manager --features dynamic-components
-    while IFS= read -r package; do
-        cargo nextest run -p "${package}"
-    done < <(cargo metadata --no-deps --format-version 1 | python3 -c '
-    import json, os, re, sys
-    test_attr = re.compile(r"#\s*\[\s*(?:[a-zA-Z0-9_:]+::)?test\b")
-    pkgs = {p["name"]: p for p in json.load(sys.stdin)["packages"]}
-    for name in sys.argv[1:]:
-        p = pkgs[name]
-        has_test = any("test" in t["kind"] for t in p["targets"])
-        if not has_test:
-            src_dir = os.path.join(os.path.dirname(p["manifest_path"]), "src")
-            if os.path.isdir(src_dir):
-                for root, _, files in os.walk(src_dir):
-                    for fname in files:
-                        if fname.endswith(".rs"):
-                            with open(os.path.join(root, fname), encoding="utf-8", errors="ignore") as fh:
-                                if test_attr.search(fh.read()):
-                                    has_test = True
-                                    break
-                    if has_test:
-                        break
-        if has_test:
-            print(name)
-    ' {{ guest_program_packages }})
     # Catch-all from `cargo metadata`: any newly added workspace crate that is
     # not in `bare_metal_packages` or already covered by `test-kernel`,
     # `test-host-tools` or the invocations above still runs all its host test
@@ -304,6 +293,35 @@ test-libraries:
     for package in json.load(sys.stdin)["packages"]:
         print(package["name"])
     ')
+
+test-programs:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ cli }} venus-protocol-fetch
+    while IFS= read -r package; do
+        cargo nextest run -p "${package}"
+    done < <(cargo metadata --no-deps --format-version 1 | python3 -c '
+    import json, os, re, sys
+    test_attr = re.compile(r"#\s*\[\s*(?:[a-zA-Z0-9_:]+::)?test\b")
+    pkgs = {p["name"]: p for p in json.load(sys.stdin)["packages"]}
+    for name in sys.argv[1:]:
+        p = pkgs[name]
+        has_test = any("test" in t["kind"] for t in p["targets"])
+        if not has_test:
+            src_dir = os.path.join(os.path.dirname(p["manifest_path"]), "src")
+            if os.path.isdir(src_dir):
+                for root, _, files in os.walk(src_dir):
+                    for fname in files:
+                        if fname.endswith(".rs"):
+                            with open(os.path.join(root, fname), encoding="utf-8", errors="ignore") as fh:
+                                if test_attr.search(fh.read()):
+                                    has_test = True
+                                    break
+                    if has_test:
+                        break
+        if has_test:
+            print(name)
+    ' {{ guest_program_packages }})
     # Standalone `tools/wasi-apps/*` crates that define host unit or
     # integration tests.
     while IFS= read -r manifest; do
@@ -336,9 +354,81 @@ test-libraries:
         if has_test:
             print(manifest)
     ')
-    python3 "{{ repo_root }}/x86/tests/interrupt_state.py"
+
+test-programs-shard shard total:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ cli }} venus-protocol-fetch
+    idx=0
+    while IFS= read -r package; do
+        if (( idx % {{ total }} == {{ shard }} - 1 )); then
+            cargo nextest run -p "${package}"
+        fi
+        idx=$((idx + 1))
+    done < <(cargo metadata --no-deps --format-version 1 | python3 -c '
+    import json, os, re, sys
+    test_attr = re.compile(r"#\s*\[\s*(?:[a-zA-Z0-9_:]+::)?test\b")
+    pkgs = {p["name"]: p for p in json.load(sys.stdin)["packages"]}
+    for name in sys.argv[1:]:
+        p = pkgs[name]
+        has_test = any("test" in t["kind"] for t in p["targets"])
+        if not has_test:
+            src_dir = os.path.join(os.path.dirname(p["manifest_path"]), "src")
+            if os.path.isdir(src_dir):
+                for root, _, files in os.walk(src_dir):
+                    for fname in files:
+                        if fname.endswith(".rs"):
+                            with open(os.path.join(root, fname), encoding="utf-8", errors="ignore") as fh:
+                                if test_attr.search(fh.read()):
+                                    has_test = True
+                                    break
+                    if has_test:
+                        break
+        if has_test:
+            print(name)
+    ' {{ guest_program_packages }})
+    if (( {{ shard }} == 1 )); then
+        while IFS= read -r manifest; do
+            cargo nextest run \
+                --manifest-path "${manifest}" \
+                --target-dir "{{ repo_root }}/target/wasi-apps-clippy"
+        done < <(cargo metadata --no-deps --format-version 1 | python3 -c '
+    import glob, json, os, re, sys
+    data = json.load(sys.stdin)
+    root = data["workspace_root"]
+    ws = {os.path.relpath(p["manifest_path"], root) for p in data["packages"]}
+    test_attr = re.compile(r"#\s*\[\s*(?:[a-zA-Z0-9_:]+::)?test\b")
+    for manifest in sorted(glob.glob("tools/wasi-apps/*/Cargo.toml")):
+        if manifest in ws:
+            continue
+        crate_dir = os.path.dirname(manifest)
+        has_test = os.path.isdir(os.path.join(crate_dir, "tests"))
+        if not has_test:
+            src_dir = os.path.join(crate_dir, "src")
+            if os.path.isdir(src_dir):
+                for walk_root, _, files in os.walk(src_dir):
+                    for fname in files:
+                        if fname.endswith(".rs"):
+                            with open(os.path.join(walk_root, fname), encoding="utf-8", errors="ignore") as fh:
+                                if test_attr.search(fh.read()):
+                                    has_test = True
+                                    break
+                    if has_test:
+                        break
+        if has_test:
+            print(manifest)
+    ')
+    fi
 
 test-host-tools:
+    just test-host-tools-inspector
+    just test-host-tools-compiler
+    just test-ops-py
+
+test-host-tools-inspector:
+    cargo nextest run {{ host_tool_inspector_packages }}
+
+test-host-tools-compiler:
     #!/usr/bin/env bash
     set -euo pipefail
     if [[ -n "${HELIOS_PREBUILT_WASM:-}" ]]; then
@@ -360,16 +450,22 @@ test-host-tools:
         echo "compiler plugin wasm is missing: $plugin" >&2
         exit 1
     fi
-    HELIOS_COMPILER_PLUGIN_WASM="$plugin" cargo nextest run {{ host_tool_packages }}
+    HELIOS_COMPILER_PLUGIN_WASM="$plugin" cargo nextest run {{ host_tool_compiler_packages }}
+
+test-ops-py:
     uv sync --locked --directory "{{ repo_root }}/ops-py" --extra dev
     uv run --directory "{{ repo_root }}/ops-py" --extra dev --no-sync ruff check
     uv run --directory "{{ repo_root }}/ops-py" --extra dev --no-sync pytest
 
-# Compile every test binary `test-host-tools` runs and run none of them; CI
-# runs it while the compiler plugin is still building, which only the
+# Compile every test binary `test-host-tools-compiler` runs and run none of
+# them; CI runs it while the compiler plugin is still building, which only the
 # compiler-host test reads, when it runs.
+warm-test-host-tools-compiler:
+    cargo nextest run --no-run {{ host_tool_compiler_packages }}
+
 warm-test-host-tools:
-    cargo nextest run --no-run {{ host_tool_packages }}
+    cargo nextest run --no-run {{ host_tool_inspector_packages }}
+    just warm-test-host-tools-compiler
     uv sync --locked --directory "{{ repo_root }}/ops-py" --extra dev
 
 # Mount the images `mkfs.btrfs --rootdir` builds, one per checksum type and

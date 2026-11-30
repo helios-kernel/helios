@@ -670,18 +670,27 @@ jobs:
           name: helios-cargo-git-${{ hashFiles('helios/Cargo.lock') }}
           path: /usr/local/cargo/git
           branch: ${{ github.event.repository.default_branch }}
+      - name: Restore shared Cargo registry cache
+        id: cargo-registry-cache
+        if: matrix.rust-cache
+        uses: ./helios/.github/actions/artifact-restore
+        with:
+          name: helios-cargo-registry-${{ hashFiles('helios/Cargo.lock') }}
+          path: /usr/local/cargo/registry
+          branch: ${{ github.event.repository.default_branch }}
       - uses: Swatinem/rust-cache@v2
         if: matrix.rust-cache
         with:
           workspaces: helios
           key: ${{ matrix.name }}
+          cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: ${{ matrix.name }}
         working-directory: helios
         run: ${{ matrix.command }}
-      - name: Strip shared Cargo git dir before per-lane rust-cache save
+      - name: Strip shared Cargo dirs before per-lane rust-cache save
         if: matrix.rust-cache && github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: rm -rf /usr/local/cargo/git
+        run: rm -rf /usr/local/cargo/git /usr/local/cargo/registry
 
   checks:
     name: ${{ matrix.name }}
@@ -738,11 +747,20 @@ jobs:
           name: helios-cargo-git-${{ hashFiles('helios/Cargo.lock') }}
           path: /usr/local/cargo/git
           branch: ${{ github.event.repository.default_branch }}
+      - name: Restore shared Cargo registry cache
+        id: cargo-registry-cache
+        if: matrix.rust-cache
+        uses: ./helios/.github/actions/artifact-restore
+        with:
+          name: helios-cargo-registry-${{ hashFiles('helios/Cargo.lock') }}
+          path: /usr/local/cargo/registry
+          branch: ${{ github.event.repository.default_branch }}
       - uses: Swatinem/rust-cache@v2
         if: matrix.rust-cache
         with:
           workspaces: helios
           key: ${{ matrix.name }}
+          cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       # Download the prebuilt `helios-cli` artifact directly without compiling.
       - uses: ./helios/.github/actions/helios-cli
@@ -774,9 +792,16 @@ jobs:
           name: helios-cargo-git-${{ hashFiles('helios/Cargo.lock') }}
           path: /usr/local/cargo/git
           retention-days: 14
-      - name: Strip shared Cargo git dir before per-lane rust-cache save
+      - name: Save shared Cargo registry cache
+        if: matrix.rust-cache && matrix.name == 'check-host' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-registry-cache.outputs.hit != 'true'
+        uses: ./helios/.github/actions/artifact-save
+        with:
+          name: helios-cargo-registry-${{ hashFiles('helios/Cargo.lock') }}
+          path: /usr/local/cargo/registry
+          retention-days: 14
+      - name: Strip shared Cargo dirs before per-lane rust-cache save
         if: matrix.rust-cache && github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: rm -rf /usr/local/cargo/git
+        run: rm -rf /usr/local/cargo/git /usr/local/cargo/registry
 
   # The lanes that read the guest wasm start beside `wasm-debug` after
   # `build-helios-cli-x64`: their setup and test compilation need no guest
@@ -4481,10 +4506,18 @@ jobs:
           name: helios-cargo-git-${{ hashFiles('helios/Cargo.lock') }}
           path: /usr/local/cargo/git
           branch: ${{ github.event.repository.default_branch }}
+      - name: Restore shared Cargo registry cache
+        id: cargo-registry-cache
+        uses: ./helios/.github/actions/artifact-restore
+        with:
+          name: helios-cargo-registry-${{ hashFiles('helios/Cargo.lock') }}
+          path: /usr/local/cargo/registry
+          branch: ${{ github.event.repository.default_branch }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: helios
           key: linux-syscalls-image-${{ matrix.vm_arch }}
+          cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Compute helios-inspector input hash
         id: inspector-meta
@@ -4663,9 +4696,9 @@ jobs:
           name: helios-cwasm-cache-linux-syscalls-${{ runner.os }}-${{ runner.arch }}
           path: ${{ env.HELIOS_ARTIFACT_CACHE }}
           retention-days: 14
-      - name: Strip shared Cargo git dir before per-lane rust-cache save
+      - name: Strip shared Cargo dirs before per-lane rust-cache save
         if: github.ref == 'refs/heads/main'
-        run: rm -rf /usr/local/cargo/git
+        run: rm -rf /usr/local/cargo/git /usr/local/cargo/registry
 
   linux-syscalls-image-aarch64:
     name: linux-syscalls-image (${{ matrix.vm_arch }})
