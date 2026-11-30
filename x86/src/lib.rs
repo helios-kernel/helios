@@ -1470,6 +1470,13 @@ impl Cpu for X86Cpu {
         // stays pending in the LAPIC IRR, and any remote wake published
         // through `wake_processor` also sets `wake_pending`.
         //
+        // While halted, this processor leaves the active TLB-shootdown set
+        // (`smp::enter_idle_tlb`) so broadcasters skip sending it IPIs. On
+        // wake, `cli` immediately re-masks interrupts and
+        // `smp::exit_idle_tlb` rejoins the active set and flushes the local
+        // TLB if any shootdown generation advanced during the halt, before
+        // `drop(masked)` re-enables interrupts.
+        //
         // `sti` has a one-instruction shadow, so `sti; hlt` is atomic: an
         // interrupt already pending or arriving between the two cannot be
         // taken and forgotten before the halt.
@@ -1485,17 +1492,19 @@ impl Cpu for X86Cpu {
             drop(masked);
             return;
         }
-        // SAFETY: `masked` recorded that interrupts were enabled before the
-        // caller masked them, and `sti; hlt` below restores that enabled state
-        // atomically.
-        let _ = unsafe { masked.into_was_enabled() };
+        smp::enter_idle_tlb();
         compiler_fence(Ordering::SeqCst);
-        // SAFETY: interrupts are currently masked after checking `wake_pending`,
-        // and `sti; hlt` atomically enables interrupts and halts until the next
-        // unmasked interrupt arrives.
+        // SAFETY: interrupts are currently masked after checking `wake_pending`
+        // and leaving the active TLB set; `sti; hlt` atomically enables
+        // interrupts and halts until the next unmasked interrupt arrives, and
+        // `cli` restores the masked state `masked` owns before `exit_idle_tlb`
+        // runs and `drop(masked)` re-enables interrupts.
         unsafe {
-            core::arch::asm!("sti; hlt", options(nomem, nostack));
+            core::arch::asm!("sti; hlt; cli", options(nostack));
         }
+        compiler_fence(Ordering::SeqCst);
+        smp::exit_idle_tlb();
+        drop(masked);
     }
 
     type WakeOnlyMask = X86WakeOnlyMask;
@@ -1525,20 +1534,27 @@ impl Cpu for X86Cpu {
              was in place"
         );
         let mask = self.mask_to_wake_only();
-        while word.load(Ordering::Acquire) == held {
-            // `sti; hlt` is atomic: a wake IPI already pending, or one
-            // that arrives during the halt, completes it, and the
-            // handler runs in the instruction shadow before `cli`.
-            // Nothing else can be taken, because the register above
-            // withholds it. The word was tested with interrupts masked,
-            // so a store made after the test raises a wake that this
-            // halt completes on.
-            //
-            // SAFETY: interrupts were masked on entry and are masked
-            // again before the next test.
-            unsafe {
-                core::arch::asm!("sti; hlt; cli", options(nomem, nostack));
+        if word.load(Ordering::Acquire) == held {
+            smp::enter_idle_tlb();
+            while word.load(Ordering::Acquire) == held {
+                // `sti; hlt` is atomic: a wake IPI already pending, or one
+                // that arrives during the halt, completes it, and the
+                // handler runs in the instruction shadow before `cli`.
+                // Nothing else can be taken, because the register above
+                // withholds it. The word was tested with interrupts masked,
+                // so a store made after the test raises a wake that this
+                // halt completes on. Any in-flight TLB shootdown IPI sent
+                // before `enter_idle_tlb` became visible is still admitted by
+                // `mask` and acknowledged cleanly.
+                compiler_fence(Ordering::SeqCst);
+                // SAFETY: interrupts were masked on entry and are masked
+                // again before the next test.
+                unsafe {
+                    core::arch::asm!("sti; hlt; cli", options(nostack));
+                }
+                compiler_fence(Ordering::SeqCst);
             }
+            smp::exit_idle_tlb();
         }
         drop(mask);
         // The wake the loop took, or one that raced it, leaves its latch
