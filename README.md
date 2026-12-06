@@ -187,3 +187,17 @@ and trusted by the kernel to emit signed `cwasm` artifacts for raw wasm inputs.
 Helios is an experimental personal project. Interfaces, worlds, and the
 Wasmtime pin are expected to move frequently. There is no stability promise
 on any public surface at this point.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in the work by you, as defined in the Apache-2.0
+license, shall be dual licensed as above, without any additional terms or
+conditions.
