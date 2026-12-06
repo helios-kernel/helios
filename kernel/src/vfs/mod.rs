@@ -232,15 +232,10 @@ pub(crate) use delegate_path_handles;
 
 // Keep device I/O state out of the mounted operation's future. Otherwise even a
 // bootfs open reserves the largest disk tree walk at each level of the WASI
-// hostcall. Construct the selected future out of line so its temporaries
-// do not occupy the caller's stack in unoptimized builds either.
-fn pin_mount_io<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
-    Box::pin(make())
-}
-
+// hostcall. Construct and poll the selected device operation out of line.
 macro_rules! mount_future {
     ($op:expr, io) => {
-        pin_mount_io(|| $op)
+        crate::exec::box_outlined(|| $op)
     };
     ($op:expr) => {
         $op

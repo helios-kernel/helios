@@ -973,18 +973,23 @@ where
         Ok(source) => source,
         Err(error) => return Ok(Err(error)),
     };
-    let launch = ProgramLaunch::new(
-        ProgramArgv::launched(path, args),
-        env,
-        child_authority,
-        Some(caller_filesystem.descend()),
-    )
-    .with_launched_instance(child_instance)
-    .with_oom_policy(requested_policy)
-    .with_ipc_grants(ipc_grants)
-    .with_default_linux_image(caller_default_linux_image)
-    .with_inherited_sockets(inherited_sockets)
-    .with_cwd(cwd);
+    // The launch owns the child's inline grants. Assemble it in one place:
+    // a by-value builder chain gives each step another launch-sized stack
+    // temporary when the debug kernel polls this hostcall on the guest fiber.
+    let launch = ProgramLaunch {
+        launched_instance: Some(child_instance),
+        oom_policy: requested_policy,
+        ipc_grants,
+        default_linux_image: caller_default_linux_image,
+        inherited_sockets,
+        cwd,
+        ..ProgramLaunch::new(
+            ProgramArgv::launched(path, args),
+            env,
+            child_authority,
+            Some(caller_filesystem.descend()),
+        )
+    };
     Ok(Ok(PreparedManagedSpawn {
         service,
         compile_authority,
