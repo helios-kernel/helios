@@ -1058,20 +1058,35 @@ where
                 Ok(prepared) => prepared,
                 Err(error) => return Ok(Err(error)),
             };
-        let handle = match crate::exec::box_outlined(|| {
-            prepared.service.install_surface_provider(
-                prepared.context,
-                prepared.name,
-                prepared.path,
-                prepared.authority,
-                prepared.oom_policy,
-                prepared.provider_instance,
-                prepared.ipc_grants,
-                prepared.precompiled,
-            )
-        })
-        .await
-        {
+        // Wasmtime first polls this import on the supervisor's fiber. Build
+        // the compositor's store on the executor stack instead. Joining the
+        // task keeps cancellation and installation errors with the caller.
+        let spawner = prepared.context.spawner();
+        let install = spawner.try_spawn_on(
+            helios_hal::cpu::current_processor(),
+            crate::exec::box_outlined(|| async move {
+                prepared
+                    .service
+                    .install_surface_provider(
+                        prepared.context,
+                        prepared.name,
+                        prepared.path,
+                        prepared.authority,
+                        prepared.oom_policy,
+                        prepared.provider_instance,
+                        prepared.ipc_grants,
+                        prepared.precompiled,
+                    )
+                    .await
+            }),
+        );
+        let Ok(install) = install else {
+            return Ok(Err(supervisor_error(
+                rs_wit::SupervisorErrorKind::Unavailable,
+                "compositor installation processor is offline",
+            )));
+        };
+        let handle = match install.await {
             Ok(handle) => handle,
             Err(error) => return Ok(Err(error)),
         };
