@@ -853,7 +853,7 @@ fn linux_reads_back_the_authority_helios_sets() {
             0,
         ));
         let chown = tx.lookup(&root, b"chown-me").await.unwrap().unwrap();
-        tx.set_owner(&chown, Some(1000), Some(1000), when)
+        tx.set_owner(&chown, Some(1000), Some(1000), |_| false, when)
             .await
             .unwrap();
         expected.push(("chown-me".to_owned(), 0o100_755, 1000, 1000, 0));

@@ -981,7 +981,13 @@ impl<S: BlockSink, B> State<S, B> {
         let owner_changed = uid.is_some() || gid.is_some();
         if owner_changed {
             transaction
-                .set_owner(&file, uid, gid, now)
+                .set_owner(
+                    &file,
+                    uid,
+                    gid,
+                    |group| caller.in_group_or_capable(group),
+                    now,
+                )
                 .await
                 .map_err(|error| write_errno(&error))?;
         }

@@ -1522,14 +1522,16 @@ fn chown_removes_the_capability_linux_wrote() {
         for (path, (uid, gid)) in FILES.iter().zip(owners) {
             let file = lookup(&tx, &path[1..]).await;
             assert_eq!(value(&tx, &file, b"security.capability").await, CAPABILITY);
-            tx.set_owner(&file, uid, gid, when(1)).await.unwrap();
+            tx.set_owner(&file, uid, gid, |_| false, when(1))
+                .await
+                .unwrap();
             assert!(matches!(
                 tx.xattr(&file, b"security.capability", &mut []).await,
                 Err(WriteError::XattrMissing { .. })
             ));
         }
         let directory = lookup(&tx, &DIRECTORY[1..]).await;
-        tx.set_owner(&directory, Some(1000), Some(1000), when(1))
+        tx.set_owner(&directory, Some(1000), Some(1000), |_| false, when(1))
             .await
             .unwrap();
         assert_eq!(
