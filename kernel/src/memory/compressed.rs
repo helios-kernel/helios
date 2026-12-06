@@ -391,8 +391,7 @@ impl CompressedPage {
                 panic!("a page the pool compressed does not decompress: {error:?}")
             });
         assert_eq!(
-            decoded,
-            COMPRESSED_PAGE_BYTES,
+            decoded, COMPRESSED_PAGE_BYTES,
             "a compressed page decompressed to the wrong length"
         );
         row.counters.loads.fetch_add(1, Ordering::Relaxed);
