@@ -480,7 +480,7 @@ struct Authority {
 /// A Linux image carries a setuid file, a character device node, a file
 /// capability (`security.capability`), a POSIX access ACL
 /// (`system.posix_acl_access`), a `trusted.*` attribute and a `security.*`
-/// label (lexoliu/helios#1037). Mounted writable, the writer keeps all of
+/// label (helios-kernel/helios#1037). Mounted writable, the writer keeps all of
 /// them intact through unrelated writes, `btrfs check` is clean, and Linux
 /// reads them back identically.
 #[test]
@@ -790,7 +790,7 @@ fn check_sparse_image(shared: &Mutex<SparseImage>) -> tempfile::NamedTempFile {
     scratch
 }
 
-/// Helios sets and removes the Unix authority Linux stores (lexoliu/helios#1037):
+/// Helios sets and removes the Unix authority Linux stores (helios-kernel/helios#1037):
 /// set-id and sticky bits by chmod and at creation, device nodes, FIFOs and
 /// sockets by mknod, and the set-id bits a chown drops. `btrfs check` is
 /// clean, and Linux's btrfs mounts the image and reads back what Helios
