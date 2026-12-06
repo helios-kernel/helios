@@ -3164,8 +3164,8 @@ dependencies = [
  "tracing-log",
  "tracing-subscriber",
  "zerocopy 0.8.57",
- "zrip-core",
- "zrip-decode",
+ "zrip-core 0.11.1",
+ "zrip-decode 0.8.13",
  "zrip-encode",
 ]
 
@@ -3650,7 +3650,9 @@ dependencies = [
  "wasmparser 0.263.0",
  "wasmtime",
  "zeroize",
- "zrip",
+ "zrip-core 0.11.1",
+ "zrip-decode 0.8.25",
+ "zrip-encode",
 ]
 
 [[package]]
@@ -3747,8 +3749,8 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "zenwave",
- "zrip-core",
- "zrip-decode",
+ "zrip-core 0.11.1",
+ "zrip-decode 0.8.13",
  "zrip-encode",
 ]
 
@@ -11036,21 +11038,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "zrip"
-version = "0.8.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "415dbf772f67454d879e807d0b60a6eee55df91dd8ba66132317e764aa03569e"
-dependencies = [
- "zrip-core",
- "zrip-decode",
- "zrip-encode",
-]
-
-[[package]]
 name = "zrip-core"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "80f6de2d9ed313cfb14a113e6da994e6ddd7891c3c6af2eed5ccb887e40178ec"
+
+[[package]]
+name = "zrip-core"
+version = "0.14.7"
+source = "git+https://github.com/lexoliu/zrip?branch=feat%2Fbounded-decode-workspace#11db50f4f9900ea5ed5a4b30c9982ab0c7aa13e9"
 
 [[package]]
 name = "zrip-decode"
@@ -11058,7 +11054,15 @@ version = "0.8.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94ebe0e933f1ae28cd83f7ba83bcff5060663928fcfa9aeb13562bcb8bfb8ff7"
 dependencies = [
- "zrip-core",
+ "zrip-core 0.11.1",
+]
+
+[[package]]
+name = "zrip-decode"
+version = "0.8.25"
+source = "git+https://github.com/lexoliu/zrip?branch=feat%2Fbounded-decode-workspace#11db50f4f9900ea5ed5a4b30c9982ab0c7aa13e9"
+dependencies = [
+ "zrip-core 0.14.7",
 ]
 
 [[package]]
@@ -11067,7 +11071,7 @@ version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cdff0f7a354653eb02a84564a373db124c14e73c86ebba8ad601290a17d25f23"
 dependencies = [
- "zrip-core",
+ "zrip-core 0.11.1",
 ]
 
 [[package]]
