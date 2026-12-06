@@ -95,7 +95,7 @@ frame-alloc = { version = "=0.1.0", default-features = false, features = ["stats
 # with `alloc` disabled so hibernate snapshot encoding and decoding cannot
 # allocate on the heap.
 lz4_flex = { git = "https://github.com/Dreamacro/lz4_flex", branch = "feat/block-compress-prefix", default-features = false, features = ["checked-decode", "safe-decode", "safe-encode"] }
-zrip = { version = "0.8.17", default-features = false, features = ["alloc"] }
+zrip = { git = "https://github.com/lexoliu/zrip", branch = "feat/bounded-decode-workspace", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 # The compression test reads each extent's stored kind and algorithm.

@@ -20,9 +20,10 @@
 //!   take no lock shared with another processor. Both reuse the executing
 //!   processor's workspace: an encoder built the first time that
 //!   processor compresses, and rebuilt only when the level changes, and a
-//!   decoder built the first time it decompresses. The workspace sits
-//!   behind a spin lock that only tasks on that processor take; nothing
-//!   an interrupt handler runs reaches it.
+//!   decoder whose entire workspace is reserved when the pool is built.
+//!   Decoding writes directly to the caller's page without allocating.
+//!   The workspace sits behind a spin lock that only tasks on that
+//!   processor take; nothing an interrupt handler runs reaches it.
 //! - **Accounting is lock-free.** Storing a page reserves its bytes
 //!   against the limit with one compare-and-swap loop on the pool's
 //!   stored-bytes word; dropping a page gives them back with one
@@ -141,11 +142,19 @@ struct Settings {
 }
 
 /// One processor's zstd state.
-#[derive(Default)]
 struct Workspace {
     /// The encoder and the level it was built for.
     encoder: Option<(i32, CompressContext)>,
-    decoder: Option<DecompressContext>,
+    decoder: DecompressContext,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Self {
+            encoder: None,
+            decoder: DecompressContext::with_block_capacity(COMPRESSED_PAGE_BYTES),
+        }
+    }
 }
 
 impl Workspace {
@@ -369,17 +378,15 @@ impl CompressedPage {
         let mut workspace = row.workspace.lock();
         let decoded = workspace
             .decoder
-            .get_or_insert_with(DecompressContext::new)
-            .decompress_with_limit(&self.bytes, COMPRESSED_PAGE_BYTES)
+            .decompress_to_slice(&self.bytes, page)
             .unwrap_or_else(|error| {
                 panic!("a page the pool compressed does not decompress: {error:?}")
             });
         assert_eq!(
-            decoded.len(),
+            decoded,
             COMPRESSED_PAGE_BYTES,
             "a compressed page decompressed to the wrong length"
         );
-        page.copy_from_slice(&decoded);
         row.counters.loads.fetch_add(1, Ordering::Relaxed);
     }
 }
