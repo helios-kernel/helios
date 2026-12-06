@@ -7456,7 +7456,7 @@ async fn exercise_mode_and_owner(mut verify: impl FnMut(&std::path::Path)) {
         let sgid = read(format!("/sgid-{name}")).await;
         assert_eq!((sgid.permissions, sgid.uid, sgid.gid), (0o755, 0, 2002));
         let lock = read(format!("/lock-{name}")).await;
-        assert_eq!((lock.permissions, lock.uid, lock.gid), (0o644, 7, 8));
+        assert_eq!((lock.permissions, lock.uid, lock.gid), (0o2644, 9, 10));
         let dir = read(format!("/dir-{name}")).await;
         assert_eq!((dir.permissions, dir.uid, dir.gid), (0o3770, 5, 6));
         let file = read(format!("/{name}")).await;
