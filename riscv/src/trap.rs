@@ -34,8 +34,7 @@ global_asm!(
 /// Bytes `trap.S` reserves for one [`TrapFrame`].
 const TRAP_FRAME_BYTES: usize = 0x220;
 /// What the entry carves per trap: the frame plus the `sscratch` slot
-/// above it, kept outside [`TrapFrame`] so a whole-frame replacement
-/// cannot touch it.
+/// above it, rounded to 16-byte stack alignment.
 const TRAP_REGION_BYTES: usize = TRAP_FRAME_BYTES + 16;
 /// One hart's trap stack. Every trap on the hart, nested ones included,
 /// builds its region here; the runtime's trap handler and a panic's
@@ -90,10 +89,6 @@ pub struct GeneralRegs {
 /// that clobbers them. `fcsr` travels with them so a handler that raises
 /// an exception flag or changes the rounding mode cannot leak it into the
 /// interrupted computation.
-///
-/// The scheduler copies this whole frame in and out of
-/// [`ComputeTaskContext`](crate::ComputeTaskContext), so the floating-point
-/// registers are per-task state as well as per-trap state.
 ///
 /// Layout is pinned by `trap.S`; the assertions below keep the two from
 /// drifting apart.
@@ -180,9 +175,7 @@ pub(crate) unsafe fn enter_swap_fault_trampoline(
 ) {
     let landing = (frame.general.sp - size_of::<TrapFrame>()) & !15;
     // SAFETY: the caller's contract. The write lands on the faulting
-    // fiber's own stack below its `sp`; a fault on it is a demand commit of
-    // that stack, which a nested trap, its frame built on the trap stack,
-    // resolves and returns from.
+    // fiber's own precommitted stack below its `sp`.
     unsafe {
         (landing as *mut TrapFrame).write(*frame);
     }
@@ -213,11 +206,11 @@ extern "C" fn swap_fault_trampoline(
     faulting_address: usize,
     fetch: bool,
 ) -> ! {
-    // SAFETY: the frame is intact; only its saved registers are read. The
-    // trampoline runs with the interrupt mask the faulting context had
-    // (`SPIE` was left alone), so what the runtime's unwind lands in runs
-    // on that context's terms without a mask to restore.
-    let (sepc, frame_pointer) = unsafe { ((*frame).sepc, (*frame).general.s0) };
+    // SAFETY: `frame` points to the valid `TrapFrame` copy written by
+    // `enter_swap_fault_trampoline` on the current stack; reading `sepc`.
+    let sepc = unsafe { (*frame).sepc };
+    // SAFETY: as above; reading the saved frame pointer `s0`.
+    let frame_pointer = unsafe { (*frame).general.s0 };
     helios_kernel::run_swap_fault_trampoline(
         helios_hal::vmm::VirtAddr::new(faulting_address),
         KernelException {
@@ -258,6 +251,8 @@ pub(crate) fn allocate_trap_stack() -> Range<usize> {
 /// hart and nothing else may ever write `sscratch`; the entry and exit
 /// own that register from this point.
 pub(crate) unsafe fn seed_trap_stack(stack: &Range<usize>) {
+    // SAFETY: caller guarantees `stack` is this hart's trap stack and
+    // nothing else writes `sscratch` after this point.
     unsafe {
         asm!("csrw sscratch, {top}", top = in(reg) stack.end, options(nomem, nostack));
     }
@@ -288,16 +283,16 @@ pub(crate) fn assert_frame_on_trap_stack(frame: &TrapFrame, stack: &Range<usize>
 /// for a nested frame, whose exit leaves the hart inside the outer
 /// handler.
 fn trap_stack_top_for(frame: &TrapFrame) -> usize {
-    // SAFETY: the entry carves `TRAP_REGION_BYTES` per trap and writes
-    // the slot at `TRAP_FRAME_BYTES` above the frame; `frame` is one the
-    // entry built, which is what every caller holds.
-    unsafe {
-        core::ptr::from_ref(frame)
-            .cast::<u8>()
-            .add(TRAP_FRAME_BYTES)
-            .cast::<usize>()
-            .read()
-    }
+    // Compute the address via exposed integer provenance rather than
+    // `ptr::add` on `&TrapFrame`, since the `sscratch` slot sits immediately
+    // above `TrapFrame` inside the `TRAP_REGION_BYTES` allocation carved by
+    // `trap.S` on the hart's trap stack.
+    let slot = (core::ptr::from_ref(frame) as usize + TRAP_FRAME_BYTES) as *const usize;
+    // SAFETY: `trap.S` carved `TRAP_REGION_BYTES` (`TRAP_FRAME_BYTES + 16`)
+    // on this hart's trap stack (whose provenance was exposed in
+    // `allocate_trap_stack`) and initialized the 8-byte-aligned `sscratch`
+    // slot at `frame + TRAP_FRAME_BYTES`.
+    unsafe { slot.read() }
 }
 
 /// Whether `frame` is the outermost the trap entry built: the interrupted
@@ -391,12 +386,16 @@ pub(crate) fn hand_over_trap(record: TrapHandOver, frame: &TrapFrame) -> HandOve
     let slot = runtime.hand_over_stack.end - core::mem::size_of::<TrapHandOver>();
     // SAFETY: the hand-over stack belongs to this hart and nothing runs on
     // it: the refusals above rule out a trap taken from a hand-over in
-    // progress, and none is suspended. The switch is entered from the
-    // dispatcher of an outermost frame, so `sscratch` is zero and `SIE`
-    // clear, with the slot the record was just written to and the top
-    // this frame's exit would have handed back.
+    // progress, and none is suspended. `slot` is 16-byte aligned within
+    // `runtime.hand_over_stack`.
     unsafe {
         (slot as *mut TrapHandOver).write(record);
+    }
+    // SAFETY: the switch is entered from the dispatcher of an outermost
+    // frame, so `sscratch` is zero and `SIE` clear, with `record` written
+    // at `slot` and `trap_stack_top` the top this frame's exit would have
+    // handed back.
+    unsafe {
         __helios_riscv_trap_hand_over(
             slot,
             trap_stack_top,
@@ -565,6 +564,8 @@ impl HandOverProbe {
 /// `sp` and `fp` must belong to a live frame that `pc` expects to resume
 /// into with no other register restored.
 unsafe fn resume_as_the_runtime_does(pc: usize, sp: usize, fp: usize) -> ! {
+    // SAFETY: caller guarantees `sp` and `fp` belong to a live frame that
+    // `pc` expects to resume into with no other registers restored.
     unsafe {
         asm!(
             "mv sp, a2",
@@ -684,8 +685,9 @@ pub(crate) fn verify_trap_hand_over() {
 /// The caller must not point `stvec` anywhere else afterwards: the entry
 /// and [`TrapFrame`] are one contract.
 pub(crate) unsafe fn install_trap_vector() {
-    // Direct mode is bit 0 of `stvec` clear, which the entry's four-byte
-    // alignment guarantees.
+    // SAFETY: `__helios_riscv_trap_entry` is four-byte aligned (so bit 0 of
+    // `stvec` is clear for direct mode), and the caller guarantees `stvec`
+    // stays pointed here for the trap entry / `TrapFrame` contract.
     unsafe {
         asm!(
             "csrw stvec, {vector}",

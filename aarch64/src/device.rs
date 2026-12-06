@@ -24,18 +24,18 @@
 use alloc::vec::Vec;
 
 use arm_gic::IntId;
-use helios_hal::device::{DeviceRegion, DeviceRegionAttributes, DmaCapability, DmaPlacement};
-use helios_hal::iommu::{DmaTranslation, PhysicalRange};
+use helios_hal::iommu::PhysicalRange;
 use helios_hal::pmm::PhysFrame;
-use helios_hal::vmm::{AddressSpace, AddressSpaceError, PageFlags, VirtAddr, VirtRange};
+use helios_hal::vmm::VirtAddr;
 use helios_kernel::{
-    DEFAULT_DMA_BUDGET_BYTES, DeviceGrant, DeviceGrantRegistry, DeviceInterruptHooks,
-    DeviceInterruptRoute, DeviceName, DeviceVmHooks, DmaBudget, GrantError, GrantInterrupt,
+    DeviceDmaHooks, DeviceGrant, DeviceGrantRegistry, DeviceInterruptHooks, DeviceInterruptRoute,
+    DeviceVmHooks, DmaBuffer, GrantInterrupt,
 };
 use spin::Once;
 
 use crate::gic::Gic;
 use crate::platform::PlatformDescription;
+use crate::vmm::Aarch64UserAddressSpace;
 
 /// The controller the masking hooks drive.
 ///
@@ -52,54 +52,12 @@ fn controller() -> &'static Gic {
         .expect("a granted device's interrupt was masked before the controller was published")
 }
 
-fn allocate_run(bytes: usize, placement: DmaPlacement) -> Result<PhysicalRange, AddressSpaceError> {
-    crate::vmm::user_address_space().allocate_run(bytes, placement)
-}
-
-fn free_run(run: PhysicalRange, align: u64) -> Result<(), AddressSpaceError> {
-    crate::vmm::user_address_space().free_run(run, align)
-}
-
-fn substitute_memory(
-    virt: VirtRange,
-    physical: PhysicalRange,
-    flags: PageFlags,
-) -> Result<(), AddressSpaceError> {
-    crate::vmm::user_address_space().substitute_memory(virt, physical, flags)
-}
-
-fn substitute_device(virt: VirtRange, region: DeviceRegion) -> Result<(), AddressSpaceError> {
-    crate::vmm::user_address_space().substitute_device(virt, region)
-}
-
-fn restore(virt: VirtRange) -> Result<(), AddressSpaceError> {
-    crate::vmm::user_address_space().restore(virt)
-}
-
-fn withdraw(virt: VirtRange) -> Result<(), AddressSpaceError> {
-    crate::vmm::user_address_space().withdraw(virt)
-}
-
-/// This backend maps at 4 KiB, the architecture's smallest granule and
-/// the one the kernel's page tables are built with.
-fn mapping_granule() -> u64 {
-    PhysFrame::SIZE as u64
-}
-
 fn kernel_alias(frame: PhysFrame) -> VirtAddr {
     crate::vmm::user_address_space().kernel_alias(frame)
 }
 
-static VM_HOOKS: DeviceVmHooks = DeviceVmHooks {
-    allocate_run,
-    free_run,
-    substitute_memory,
-    substitute_device,
-    restore,
-    withdraw,
-    mapping_granule,
-    kernel_alias,
-};
+static VM_HOOKS: DeviceVmHooks =
+    DeviceVmHooks::for_address_space::<Aarch64UserAddressSpace>(kernel_alias);
 
 fn mask(source: u32) {
     controller().set_device_interrupt_enabled(IntId::spi(source), false);
@@ -109,7 +67,18 @@ fn unmask(source: u32) {
     controller().set_device_interrupt_enabled(IntId::spi(source), true);
 }
 
+/// Device-tree MMIO grants on AArch64 currently sit outside an IOMMU
+/// and carry no generic bus-master disable bit the kernel can toggle
+/// without device-specific registers, so reclaimed DMA buffers stay
+/// quarantined until a replacement driver resets the hardware.
+fn quiesce_dma(_grant: &DeviceGrant, _buffers: &[DmaBuffer]) -> bool {
+    false
+}
+
 static INTERRUPT_HOOKS: DeviceInterruptHooks = DeviceInterruptHooks { mask, unmask };
+static DMA_HOOKS: DeviceDmaHooks = DeviceDmaHooks {
+    quiesce: quiesce_dma,
+};
 
 /// Install the backend's half of the device path.
 ///
@@ -120,6 +89,7 @@ pub(crate) fn install_hooks(gic: &'static Gic) {
     CONTROLLER.call_once(|| gic);
     helios_kernel::install_device_vm_hooks(&VM_HOOKS);
     helios_kernel::install_device_interrupt_hooks(&INTERRUPT_HOOKS);
+    helios_kernel::install_device_dma_hooks(&DMA_HOOKS);
 }
 
 /// Publish a grant for every device the firmware described and no
@@ -136,7 +106,12 @@ pub(crate) fn publish_grants(
 ) -> Vec<(IntId, DeviceInterruptRoute)> {
     let mut grants = Vec::new();
     for device in platform.grantable.iter() {
-        match build_grant(&device) {
+        match DeviceGrant::direct_mmio(
+            device.name,
+            PhysicalRange::new(device.region.base as u64, device.region.size as u64),
+            GrantInterrupt::new(device.interrupt.number),
+            device.coherent,
+        ) {
             Ok(grant) => grants.push(grant),
             // A device this backend cannot express as a grant is
             // reported and skipped. The machine still boots and the log
@@ -175,37 +150,4 @@ pub(crate) fn publish_grants(
         ));
     }
     routes
-}
-
-/// Turn one described device into a grant.
-fn build_grant(device: &crate::platform::GrantableDevice) -> Result<DeviceGrant, GrantError> {
-    let name = DeviceName::new(device.name)?;
-    let grant = DeviceGrant::new(
-        name,
-        DmaBudget {
-            capability: DmaCapability {
-                // A device-tree node that declares no `dma-ranges` is
-                // saying the device masters the processor's own
-                // physical address space, which on this architecture is
-                // as far as the address lines reach.
-                address_bits: u64::BITS,
-                coherent: device.coherent,
-                translation: DmaTranslation::direct(),
-            },
-            byte_budget: DEFAULT_DMA_BUDGET_BYTES,
-        },
-    )
-    .with_region(DeviceRegion {
-        physical: PhysicalRange {
-            start: device.region.base as u64,
-            bytes: device.region.size as u64,
-        },
-        // Every window a device-tree `reg` names is a register file
-        // until something says otherwise. A prefetchable aperture is
-        // described by a bus binding rather than by a bare `reg`, and
-        // this walk does not decode one.
-        attributes: DeviceRegionAttributes::REGISTERS,
-    })?
-    .with_interrupt(GrantInterrupt::new(device.interrupt.number))?;
-    Ok(grant)
 }

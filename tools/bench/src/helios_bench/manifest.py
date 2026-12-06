@@ -10,18 +10,18 @@ import subprocess
 import tomllib
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 
-import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from helios_bench import REPO_ROOT, TOOLS_BENCH_ROOT, WASI_APPS_ROOT
 from helios_bench.wasi_apps import fedora_baseline
 
 MANIFEST_PATH = TOOLS_BENCH_ROOT / "manifest.toml"
 WORKLOADS_PATH = WASI_APPS_ROOT / "workloads.json"
-# Where a commit pins its Wasmtime fork, relative to the checkout.
-WASMTIME_ACTION = Path(".github") / "actions" / "checkout-wasmtime" / "action.yml"
-WASMTIME_ACTION_PATH = REPO_ROOT / WASMTIME_ACTION
+# Where a commit locks its Wasmtime git dependency, relative to the checkout.
+CARGO_LOCK = Path("Cargo.lock")
+CARGO_LOCK_PATH = REPO_ROOT / CARGO_LOCK
 MANIFEST_SCHEMA_VERSION = 1
 
 
@@ -46,6 +46,27 @@ def validate_rounds(rounds: int) -> int:
             "rounds, at least 2, so each side goes first as often as it goes second"
         )
     return rounds
+
+
+def validate_guest_memory(lane: Lane) -> Lane:
+    """The two guests of a lane get one memory size, unless the lane says why not (#491).
+
+    A guest with more memory than the other is a different machine, so a
+    lane whose fields differ without a stated reason is refused, and so is
+    a reason left behind on a lane whose fields agree.
+    """
+    if lane.memory != lane.linux_vm_memory and lane.memory_differs_because is None:
+        raise ValueError(
+            f"lane {lane.name!r} gives the Helios guest memory = {lane.memory!r} and the Linux "
+            f"guest linux_vm_memory = {lane.linux_vm_memory!r}: the two columns compare alike "
+            "only on equal guests, so set them equal or state memory_differs_because"
+        )
+    if lane.memory == lane.linux_vm_memory and lane.memory_differs_because is not None:
+        raise ValueError(
+            f"lane {lane.name!r} states memory_differs_because, and memory and linux_vm_memory "
+            f"are both {lane.memory!r}"
+        )
+    return lane
 
 
 class SidedFact(BaseModel):
@@ -83,8 +104,16 @@ class Lane(BaseModel):
     qemu_version: str
     boot_timeout_seconds: int = Field(ge=1)
     vcpus: int = Field(ge=1)
+    # The worker count the kernel's compiler plugin runs with on this lane's
+    # guest, which the Linux + Wasmtime column of `aot-curl` is given.
+    compiler_workers: int = Field(ge=1)
     memory: str
     linux_vm_memory: str
+    # Why the lane gives its two guests different memory sizes. The two
+    # columns compare alike only on equal guests, so a lane that sets
+    # `memory` and `linux_vm_memory` apart says why, and one that keeps
+    # them equal has nothing to say (#491).
+    memory_differs_because: str | None = None
     net_backend: str
     net_host: str
     devices: list[str]
@@ -101,6 +130,10 @@ class Lane(BaseModel):
     @classmethod
     def rounds_are_even(cls, rounds: int | None) -> int | None:
         return None if rounds is None else validate_rounds(rounds)
+
+    @model_validator(mode="after")
+    def guests_have_equal_memory(self) -> Lane:
+        return validate_guest_memory(self)
 
     @property
     def qemu_binary(self) -> str:
@@ -142,6 +175,7 @@ class Lane(BaseModel):
             # fits in the suite and not in the collection profiles
             # nothing.
             "memory": self.memory,
+            "vcpus": str(self.vcpus),
         }
 
 
@@ -177,21 +211,29 @@ class WasmtimePin(BaseModel, frozen=True):
     revision: str
 
 
-def wasmtime_pin(action_text: str, source: str) -> WasmtimePin:
-    """The pin `.github/actions/checkout-wasmtime/action.yml` states.
+def wasmtime_pin(lock_text: str, source: str) -> WasmtimePin:
+    """The Wasmtime git dependency `Cargo.lock` locks.
 
     `source` names where the text came from, for the refusal.
     """
-    action = yaml.safe_load(action_text)
-    for step in action["runs"]["steps"]:
-        with_ = step.get("with", {})
-        if with_.get("repository", "").endswith("/wasmtime") and "ref" in with_:
-            return WasmtimePin(repository=str(with_["repository"]), revision=str(with_["ref"]))
-    raise SystemExit(f"{source}: no checkout step pins a wasmtime ref")
+    lock = tomllib.loads(lock_text)
+    for package in lock.get("package", []):
+        if package.get("name") != "wasmtime":
+            continue
+        pkg_source = package.get("source")
+        if not isinstance(pkg_source, str) or not pkg_source.startswith("git+"):
+            continue
+        parsed = urlparse(pkg_source.removeprefix("git+"))
+        revision = parsed.fragment
+        repository = parsed.path.strip("/").removesuffix(".git")
+        if not repository or not re.fullmatch(r"[0-9a-f]{40}", revision):
+            raise SystemExit(f"{source}: malformed wasmtime git source {pkg_source!r}")
+        return WasmtimePin(repository=repository, revision=revision)
+    raise SystemExit(f"{source}: no wasmtime git package locked")
 
 
-def vendored_wasmtime_pin(path: Path = WASMTIME_ACTION_PATH) -> WasmtimePin:
-    """The Wasmtime tree this checkout builds against, from its one pin."""
+def vendored_wasmtime_pin(path: Path = CARGO_LOCK_PATH) -> WasmtimePin:
+    """The Wasmtime fork revision this checkout builds against, from `Cargo.lock`."""
     return wasmtime_pin(path.read_text(encoding="utf-8"), str(path))
 
 

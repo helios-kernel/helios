@@ -17,120 +17,46 @@ extern crate alloc;
 use alloc::sync::Arc;
 use core::time::Duration;
 
-use acpi::sdt::SdtHeader;
+use helios_firmware::{VIOT_SIGNATURE, VirtioIommuTopology, parse_viot};
 use helios_hal::cpu::{Cpu, Timebase};
-use helios_hal::iommu::{DmaTranslation, EndpointId, PhysicalRange};
-use helios_kernel::{IommuDomains, IommuReport, MAX_IOMMU_ENDPOINTS, Timer};
+use helios_hal::iommu::PhysicalRange;
+use helios_kernel::{
+    DeviceChunkDomain, DirectChunkDomain, DmaArenas, Elastic, IommuChunkDomain, IommuDomains,
+    IommuReport, MAX_IOMMU_ENDPOINTS, SharedDmaArena, Timer, UserPoolChunks,
+};
 use helios_virtio::{
-    DeviceType, MAX_RESERVED_REGIONS, OffsetDmaPool, PlatformDmaPool, ReservedRegion,
-    VirtioIommuDevice, VirtioPciTransport,
+    DeviceType, MAX_RESERVED_REGIONS, OffsetDmaPool, ReservedRegion, VirtioIommuDevice,
+    VirtioPciTransport,
 };
 use pci_types::PciAddress;
 
 use crate::pci::PciRoot;
 
+/// Per-device chunk domain backing every virtio-PCI driver on x86.
+pub(crate) type X86DmaDomain = DeviceChunkDomain<Arc<X86VirtioIommuDevice>>;
+
 /// The DMA pool every virtio-PCI driver on this backend publishes
 /// addresses from.
 ///
-/// It is the same type whether or not the platform confines its devices:
-/// what changes is the translation inside it, which is the platform's
-/// own answer to "what address does a device have to issue for this
-/// page".
-pub(crate) type X86DmaPool = PlatformDmaPool<OffsetDmaPool>;
+/// Every device owns its own [`DmaArena`] whose chunks are lent from the
+/// user memory pool and dynamically mapped into that device's IOMMU
+/// domain (or translated directly when no translation unit is present).
+pub(crate) type X86DmaPool = SharedDmaArena<UserPoolChunks, X86DmaDomain, Elastic>;
 
-/// The `VIOT` signature, which the vendored `acpi` crate has no
-/// constant for and cannot be handed one: its `Signature` type has no
-/// public constructor, so the table is found by walking the headers.
-const VIOT_SIGNATURE: &str = "VIOT";
+/// Registry of all x86 elastic DMA arenas driven by the background
+/// maintenance task.
+pub(crate) type X86DmaArenas = DmaArenas<UserPoolChunks, X86DmaDomain>;
 
-/// `struct acpi_table_viot` after the common SDT header.
-const VIOT_NODE_COUNT: usize = 0x00;
-const VIOT_NODE_OFFSET: usize = 0x02;
+/// Chunk size (2 MiB) for high-throughput or large-slab devices (network,
+/// block, host-fs, GPU).
+pub(crate) const LARGE_DMA_CHUNK_BYTES: usize = 2 << 20;
 
-/// Node types (VIOT specification §3).
-const NODE_PCI_RANGE: u8 = 1;
-const NODE_VIRTIO_IOMMU_PCI: u8 = 3;
+/// Chunk size (256 KiB = 64 pages, one bitmap word) for control and
+/// low-bandwidth devices (entropy, balloon, vsock, input, sound).
+pub(crate) const SMALL_DMA_CHUNK_BYTES: usize = 256 << 10;
 
-/// `struct acpi_viot_header` field offsets, from the start of a node.
-const NODE_TYPE: usize = 0x00;
-const NODE_LENGTH: usize = 0x02;
-
-/// `struct acpi_viot_pci_range` field offsets.
-const PCI_RANGE_ENDPOINT_START: usize = 0x04;
-const PCI_RANGE_SEGMENT_START: usize = 0x08;
-const PCI_RANGE_SEGMENT_END: usize = 0x0a;
-const PCI_RANGE_BDF_START: usize = 0x0c;
-const PCI_RANGE_BDF_END: usize = 0x0e;
-const PCI_RANGE_OUTPUT_NODE: usize = 0x10;
-const PCI_RANGE_BYTES: usize = 24;
-
-/// `struct acpi_viot_virtio_iommu_pci` field offsets.
-const VIRTIO_IOMMU_SEGMENT: usize = 0x04;
-const VIRTIO_IOMMU_BDF: usize = 0x06;
-const VIRTIO_IOMMU_BYTES: usize = 16;
-
-/// PCI range nodes one VIOT may declare. q35 describes its whole bus
-/// with one; four leaves room for a machine that splits it.
-const MAX_PCI_RANGES: usize = 4;
-
-/// The translation unit as VIOT describes it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct IommuTopology {
-    /// The PCI function the virtio-iommu itself sits on.
-    unit: PciAddress,
-    ranges: [Option<PciRange>; MAX_PCI_RANGES],
-}
-
-/// One span of PCI functions and the endpoint identities they are known
-/// by.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PciRange {
-    endpoint_start: u32,
-    segment_start: u16,
-    segment_end: u16,
-    bdf_start: u16,
-    bdf_end: u16,
-}
-
-impl PciRange {
-    fn endpoint_of(&self, address: PciAddress) -> Option<EndpointId> {
-        let segment = address.segment();
-        let bdf = bus_device_function(address);
-        if segment < self.segment_start
-            || segment > self.segment_end
-            || bdf < self.bdf_start
-            || bdf > self.bdf_end
-        {
-            return None;
-        }
-        Some(EndpointId::new(
-            self.endpoint_start + u32::from(bdf - self.bdf_start),
-        ))
-    }
-}
-
-impl IommuTopology {
-    /// The PCI function the virtio-iommu itself sits on.
-    pub(crate) fn unit(&self) -> PciAddress {
-        self.unit
-    }
-
-    /// The endpoint identity the unit knows `address` by, or `None` when
-    /// the topology puts that function outside its reach.
-    ///
-    /// The unit's own function is deliberately excluded: a translation
-    /// unit publishes its request and event rings at physical addresses
-    /// and must never be attached to one of its own domains.
-    pub(crate) fn endpoint_of(&self, address: PciAddress) -> Option<EndpointId> {
-        if address == self.unit {
-            return None;
-        }
-        self.ranges
-            .iter()
-            .flatten()
-            .find_map(|range| range.endpoint_of(address))
-    }
-}
+/// The translation unit as ACPI VIOT describes it.
+pub(crate) type IommuTopology = VirtioIommuTopology;
 
 /// The unit the platform exposes, once it has been brought up.
 pub(crate) type X86VirtioIommuDevice = VirtioIommuDevice<VirtioPciTransport<OffsetDmaPool>>;
@@ -174,6 +100,9 @@ pub(crate) fn discover(
         tsc_base: 0,
         timebase: Timebase::new(1),
     };
+    // SAFETY: `rsdp_address` comes from the bootloader's Limine handoff and
+    // `handler` translates ACPI physical addresses through the bootloader's
+    // direct physical map.
     let tables = unsafe { acpi::AcpiTables::from_rsdp(handler, rsdp_address) }
         .unwrap_or_else(|error| panic!("failed to parse ACPI tables for the VIOT: {error:?}"));
     let (physical_address, header) = tables
@@ -191,7 +120,7 @@ pub(crate) fn discover(
     // firmware published, and the whole table sits inside the direct
     // physical map the bootloader established.
     let table = unsafe { core::slice::from_raw_parts(virtual_address as *const u8, length) };
-    Some(parse_viot(table))
+    Some(parse_viot(table).unwrap_or_else(|error| panic!("ACPI VIOT table is invalid: {error}")))
 }
 
 /// Brings the unit at `address` up.
@@ -227,23 +156,33 @@ pub(crate) fn install(
     Arc::new(device)
 }
 
-/// The devices one translation unit confines, and what each of them
-/// reaches.
+type X86IommuDomain = IommuChunkDomain<Arc<X86VirtioIommuDevice>>;
+type ConfinedEntry = (PciAddress, Option<X86IommuDomain>);
+
+/// The devices one translation unit confines, and each device's dynamic
+/// IOMMU chunk domain.
 pub(crate) struct Confinement {
     device: Arc<X86VirtioIommuDevice>,
     report: Arc<IommuReport>,
-    entries: [Option<(PciAddress, DmaTranslation)>; MAX_IOMMU_ENDPOINTS],
+    entries: [Option<ConfinedEntry>; MAX_IOMMU_ENDPOINTS],
 }
 
 impl Confinement {
-    /// The translation the driver of `address` publishes its addresses
-    /// through.
-    pub(crate) fn translation_of(&self, address: PciAddress) -> DmaTranslation {
+    /// Takes ownership of the dynamic IOMMU domain built for `address`.
+    pub(crate) fn take_domain(
+        &mut self,
+        address: PciAddress,
+    ) -> IommuChunkDomain<Arc<X86VirtioIommuDevice>> {
         self.entries
-            .iter()
+            .iter_mut()
             .flatten()
-            .find_map(|(confined, translation)| (*confined == address).then_some(*translation))
-            .unwrap_or_else(|| panic!("PCI function {address} was never given an IOMMU domain"))
+            .find_map(|(confined, domain)| (*confined == address).then(|| domain.take()))
+            .flatten()
+            .unwrap_or_else(|| {
+                panic!(
+                    "PCI function {address} was never given an IOMMU domain or was claimed twice"
+                )
+            })
     }
 
     /// The unit itself, for the task that collects its fault reports.
@@ -258,17 +197,15 @@ impl Confinement {
 }
 
 /// Brings the platform's translation unit up and gives every function in
-/// `functions` a domain of its own.
+/// `functions` a private domain of its own.
 ///
-/// `dma_memory` is the physical memory the kernel allocates its DMA
-/// buffers from; nothing outside it, and nothing outside the doorbells
-/// the unit and the platform name, is reachable by any confined device
-/// afterwards.
+/// Only the unit's and platform's interrupt doorbells are mapped here;
+/// each device's [`DmaArena`] maps its own chunks and foreign ranges on
+/// demand and unmaps them when retired or dropped.
 pub(crate) fn confine_devices(
     pci: &PciRoot,
     topology: IommuTopology,
     physical_memory_offset: usize,
-    dma_memory: &[PhysicalRange],
     functions: &[PciAddress],
 ) -> Confinement {
     let device = install(pci, topology.unit(), physical_memory_offset);
@@ -306,40 +243,49 @@ pub(crate) fn confine_devices(
         }
     }
 
-    let mut domains = IommuDomains::new(device.clone(), dma_memory, &doorbells[..doorbell_count])
-        .unwrap_or_else(|error| panic!("the IOMMU domain layout is not buildable: {error}"));
+    let mut domains = IommuDomains::new(
+        device.clone(),
+        &doorbells[..doorbell_count],
+        physical_memory_offset,
+        device.global_bypass(),
+    )
+    .unwrap_or_else(|error| panic!("the IOMMU domain layout is not buildable: {error}"));
     let mut entries = [const { None }; MAX_IOMMU_ENDPOINTS];
     for (slot, address) in functions.iter().enumerate() {
         let endpoint = topology
             .endpoint_of(*address)
             .unwrap_or_else(|| panic!("PCI function {address} left the VIOT topology"));
-        let translation = domains
+        let domain = domains
             .confine(endpoint)
             .unwrap_or_else(|error| panic!("failed to confine {address}: {error}"));
-        entries[slot] = Some((*address, translation));
+        entries[slot] = Some((*address, Some(domain)));
     }
 
     Confinement {
-        report: domains.report(device.global_bypass()),
+        report: domains.report(),
         device,
         entries,
     }
 }
 
-/// The pool a virtio-PCI driver publishes addresses from.
+/// Builds and registers a per-device DMA arena for `address`.
 ///
-/// With no translation unit the addresses are physical, which is what
-/// every machine without one requires.
+/// With a translation unit the arena maps only its own chunks and foreign
+/// ranges into that device's IOMMU domain; without one it translates
+/// direct-map addresses to physical addresses.
 pub(crate) fn dma_pool(
-    confinement: Option<&Confinement>,
+    arenas: &mut X86DmaArenas,
+    confinement: Option<&mut Confinement>,
     address: PciAddress,
     physical_memory_offset: usize,
+    chunk_bytes: usize,
+    processors: usize,
 ) -> X86DmaPool {
-    let translation = match confinement {
-        Some(confinement) => confinement.translation_of(address),
-        None => DmaTranslation::direct(),
+    let domain = match confinement {
+        Some(confinement) => DeviceChunkDomain::Confined(confinement.take_domain(address)),
+        None => DeviceChunkDomain::Direct(DirectChunkDomain::new(physical_memory_offset)),
     };
-    PlatformDmaPool::new(OffsetDmaPool::new(physical_memory_offset), translation)
+    SharedDmaArena::new(arenas.arena(domain, chunk_bytes, processors))
 }
 
 /// The local-APIC message window every MSI-X capable function writes to.
@@ -348,113 +294,3 @@ pub(crate) fn dma_pool(
 /// the interrupt controller, so every domain maps it at its own physical
 /// address.
 pub(crate) const MSI_DOORBELL: PhysicalRange = PhysicalRange::new(0xfee0_0000, 0x10_0000);
-
-fn bus_device_function(address: PciAddress) -> u16 {
-    (u16::from(address.bus()) << 8)
-        | (u16::from(address.device()) << 3)
-        | u16::from(address.function())
-}
-
-fn parse_viot(table: &[u8]) -> IommuTopology {
-    let header_bytes = core::mem::size_of::<SdtHeader>();
-    let body = &table[header_bytes..];
-    let node_count = usize::from(read_u16(body, VIOT_NODE_COUNT));
-    let node_offset = usize::from(read_u16(body, VIOT_NODE_OFFSET));
-    assert!(
-        node_offset >= header_bytes,
-        "ACPI VIOT node array starts inside the table header"
-    );
-
-    let mut unit = None;
-    let mut ranges = [const { None }; MAX_PCI_RANGES];
-    let mut found_ranges = 0;
-    let mut offset = node_offset;
-    for _ in 0..node_count {
-        assert!(
-            offset + NODE_LENGTH + 2 <= table.len(),
-            "ACPI VIOT node at {offset:#x} runs past the table"
-        );
-        let node_type = table[offset + NODE_TYPE];
-        let length = usize::from(read_u16(table, offset + NODE_LENGTH));
-        assert!(
-            length != 0 && offset + length <= table.len(),
-            "ACPI VIOT node at {offset:#x} declares an unusable length {length}"
-        );
-        let node = &table[offset..offset + length];
-        match node_type {
-            NODE_VIRTIO_IOMMU_PCI => {
-                assert!(
-                    length >= VIRTIO_IOMMU_BYTES,
-                    "ACPI VIOT virtio-pci node is shorter than the layout"
-                );
-                let segment = read_u16(node, VIRTIO_IOMMU_SEGMENT);
-                let bdf = read_u16(node, VIRTIO_IOMMU_BDF);
-                assert!(
-                    unit.replace(pci_address(segment, bdf)).is_none(),
-                    "ACPI VIOT declares more than one virtio-iommu"
-                );
-            }
-            NODE_PCI_RANGE => {
-                assert!(
-                    length >= PCI_RANGE_BYTES,
-                    "ACPI VIOT PCI range node is shorter than the layout"
-                );
-                assert!(
-                    found_ranges < MAX_PCI_RANGES,
-                    "ACPI VIOT declares more than {MAX_PCI_RANGES} PCI ranges"
-                );
-                // The output node is the offset of the unit node this
-                // range translates through. helios drives one unit, so a
-                // range pointing anywhere else is a topology it cannot
-                // honour.
-                let output_node = usize::from(read_u16(node, PCI_RANGE_OUTPUT_NODE));
-                assert!(
-                    output_node >= node_offset && output_node < table.len(),
-                    "ACPI VIOT PCI range points at node offset {output_node:#x}, which is not a node"
-                );
-                assert_eq!(
-                    table[output_node + NODE_TYPE],
-                    NODE_VIRTIO_IOMMU_PCI,
-                    "ACPI VIOT PCI range translates through a unit helios does not drive"
-                );
-                ranges[found_ranges] = Some(PciRange {
-                    endpoint_start: read_u32(node, PCI_RANGE_ENDPOINT_START),
-                    segment_start: read_u16(node, PCI_RANGE_SEGMENT_START),
-                    segment_end: read_u16(node, PCI_RANGE_SEGMENT_END),
-                    bdf_start: read_u16(node, PCI_RANGE_BDF_START),
-                    bdf_end: read_u16(node, PCI_RANGE_BDF_END),
-                });
-                found_ranges += 1;
-            }
-            _ => {}
-        }
-        offset += length;
-    }
-
-    IommuTopology {
-        unit: unit.unwrap_or_else(|| panic!("ACPI VIOT declares no virtio-iommu unit")),
-        ranges,
-    }
-}
-
-fn pci_address(segment: u16, bdf: u16) -> PciAddress {
-    PciAddress::new(
-        segment,
-        (bdf >> 8) as u8,
-        ((bdf >> 3) & 0x1f) as u8,
-        (bdf & 0x7) as u8,
-    )
-}
-
-fn read_u16(bytes: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
-}
-
-fn read_u32(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-    ])
-}

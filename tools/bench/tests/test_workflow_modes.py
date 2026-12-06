@@ -62,12 +62,12 @@ CANDIDATE_SHA = "0123456789abcdef0123456789abcdef01234567"
         ("workflow_dispatch", "false", "", "profile-use", "", "false", "false", "false", "false", "false"),
         # The TCP probe pairs for diagnosis and reads the fetched profile.
         ("workflow_dispatch", "true", "baseline", "profile-use", "", "true", "true", "true", "false", "true"),
-        # A labelled pull request is paired against the commit it is
-        # merged against and collects a profile for each column (#384);
-        # an unlabelled one runs nothing.
-        ("pull_request", "", "", "", "true", "", "true", "false", "true", "true"),
+        # Pull requests run tooling only, regardless of their labels.
+        ("pull_request", "", "", "", "true", "", "true", "false", "false", "false"),
         ("pull_request", "", "", "", "false", "", "true", "false", "false", "false"),
         ("push", "", "", "", "", "", "false", "false", "false", "false"),
+        ("schedule", "true", "", "", "", "", "true", "false", "false", "false"),
+        ("schedule", "false", "", "", "", "", "false", "false", "false", "false"),
     ],
 )
 def test_workflow_mode(
@@ -106,9 +106,8 @@ def test_workflow_mode(
     assert outputs["paired_acceptance"] == paired
     assert outputs["per_column_profiles"] == per_column
     assert outputs["baseline_profile"] == baseline_profile
-    # The ref the suite pairs against: the dispatch's, or the first
-    # parent of a labelled pull request's merge commit (#384, #773).
-    assert outputs["pairing_ref"] == (f"{CANDIDATE_SHA}^1" if pr_bench == "true" else baseline)
+    # Pairing uses the dispatch's explicit ref.
+    assert outputs["pairing_ref"] == baseline
 
 
 def git(repo: Path, *arguments: str) -> str:
@@ -119,18 +118,18 @@ def git(repo: Path, *arguments: str) -> str:
 
 @pytest.fixture
 def history(tmp_path: Path) -> tuple[Path, str, str]:
-    """A repository with a `dev` the candidate branched from: the merge
+    """A repository with a `main` the candidate branched from: the merge
     base and its short SHA are what the columns step has to resolve."""
     repo = tmp_path / "repo"
     repo.mkdir()
-    git(repo, "init", "-q", "-b", "dev")
+    git(repo, "init", "-q", "-b", "main")
     git(repo, "config", "user.email", "bench@helios.test")
     git(repo, "config", "user.name", "bench")
     (repo / "a").write_text("base\n")
     git(repo, "add", "a")
     git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
     base = git(repo, "rev-parse", "HEAD")
-    git(repo, "update-ref", "refs/remotes/origin/dev", base)
+    git(repo, "update-ref", "refs/remotes/origin/main", base)
     git(repo, "checkout", "-q", "-b", "topic")
     (repo / "a").write_text("topic\n")
     git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-am", "topic")
@@ -155,26 +154,12 @@ def test_profile_columns_resolve_the_pairing_ref_to_its_commit(
     repo, base, head = history
     columns = next(step for step in jobs["tooling"]["steps"] if step.get("id") == "columns")
     output = tmp_path / "outputs"
-    # `helios-bench baseline-fork` reads the pin from the baseline commit
-    # (tests/test_baseline.py); here it answers for a baseline pinning
-    # another fork than the candidate's, and records what it was asked.
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    asked = tmp_path / "asked"
-    fork = {
-        "root": "wasmtime-fork-2fb47b20aaaa",
-        "repository": "lexoliu/wasmtime",
-        "revision": "2fb47b20" + "a" * 32,
-    }
-    (bin_dir / "uv").write_text(f"#!/bin/sh\necho \"$*\" >> {asked}\necho '{json.dumps(fork)}'\n")
-    (bin_dir / "uv").chmod(0o755)
     subprocess.run(
         ["bash", "-eu", "-c", columns["run"]],
         check=True,
         cwd=repo,
         env=os.environ
         | {
-            "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "CANDIDATE_SHA": head,
             "PAIRING_REF": base[:8] if pairing_ref == "short" else pairing_ref,
             "BASELINE_PROFILE": baseline_profile,
@@ -182,20 +167,9 @@ def test_profile_columns_resolve_the_pairing_ref_to_its_commit(
         },
     )
     outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
-    expected = [
-        {"column": "candidate", "ref": head, "artifact": "helios-kernel-profdata-candidate", "root": ""}
-    ]
+    expected = [{"column": "candidate", "ref": head, "artifact": "helios-kernel-profdata-candidate"}]
     if baseline_profile == "true":
-        # #486: each baseline collection is laid out beside the fork its
-        # commit pins, at the root the suite builds it in.
-        expected.append(
-            {
-                "column": "baseline",
-                "ref": base,
-                "artifact": "helios-kernel-profdata-baseline",
-                "root": fork["root"],
-            }
-        )
+        expected.append({"column": "baseline", "ref": base, "artifact": "helios-kernel-profdata-baseline"})
         # #479: the same commit collected a second time, independently,
         # for the baseline's rebuild.
         expected.append(
@@ -203,45 +177,27 @@ def test_profile_columns_resolve_the_pairing_ref_to_its_commit(
                 "column": "baseline-rebuild",
                 "ref": base,
                 "artifact": "helios-kernel-profdata-baseline-rebuild",
-                "root": fork["root"],
             }
         )
     assert json.loads(outputs["profile_columns"]) == expected
     # #773: the suite job pairs against this output, the same commit the
     # collections were given.
     assert outputs["baseline_sha"] == (base if pairing_ref else "")
-    if pairing_ref:
-        assert asked.read_text().split() == [
-            "run",
-            "--project",
-            "tools/bench",
-            "--quiet",
-            "helios-bench",
-            "baseline-fork",
-            "--sha",
-            base,
-        ]
-        assert outputs["baseline_fork_root"] == fork["root"]
-        assert outputs["baseline_wasmtime_repository"] == fork["repository"]
-        assert outputs["baseline_wasmtime_revision"] == fork["revision"]
-    else:
-        assert not asked.exists()
-        assert outputs["baseline_fork_root"] == ""
 
 
-def test_a_pull_request_pairs_against_the_commit_it_is_merged_against(jobs, history, tmp_path: Path):
+def test_dispatch_can_pair_a_merge_against_its_first_parent(jobs, history, tmp_path: Path):
     """#773: run 43091069072 timed a pull request's merge commit against
-    the tip `dev` had when the pull request was opened, 21 merges behind
+    the tip `main` had when the pull request was opened, 21 merges behind
     the one it was built on. The baseline is the merge commit's first
     parent — neither that stale tip nor the merge base — and the suite
     job reads the commit the collections were given."""
     repo, base, head = history
-    git(repo, "checkout", "-q", "dev")
-    (repo / "b").write_text("dev moved\n")
+    git(repo, "checkout", "-q", "main")
+    (repo / "b").write_text("main moved\n")
     git(repo, "add", "b")
-    git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "dev moved")
+    git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "main moved")
     merged_against = git(repo, "rev-parse", "HEAD")
-    git(repo, "update-ref", "refs/remotes/origin/dev", merged_against)
+    git(repo, "update-ref", "refs/remotes/origin/main", merged_against)
     git(repo, "-c", "commit.gpgsign=false", "merge", "-q", "--no-ff", "-m", "merge", head)
     merge = git(repo, "rev-parse", "HEAD")
 
@@ -252,22 +208,16 @@ def test_a_pull_request_pairs_against_the_commit_it_is_merged_against(jobs, hist
         check=True,
         env=os.environ
         | {
-            "EVENT_NAME": "pull_request",
-            "REQUESTED_ADVISORY": "",
-            "BASELINE_REF": "",
+            "EVENT_NAME": "workflow_dispatch",
+            "REQUESTED_ADVISORY": "true",
+            "BASELINE_REF": f"{merge}^1",
             "BASELINE_KERNEL_BUILD": "",
             "TCP_PROBE": "",
-            "PR_BENCH": "true",
-            "PR_MERGE_SHA": merge,
             "GITHUB_OUTPUT": str(mode_output),
         },
     )
     mode = dict(line.split("=", 1) for line in mode_output.read_text().splitlines())
 
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    (bin_dir / "uv").write_text('#!/bin/sh\necho \'{"root": "", "repository": "", "revision": ""}\'\n')
-    (bin_dir / "uv").chmod(0o755)
     columns_output = tmp_path / "columns"
     subprocess.run(
         ["bash", "-eu", "-c", steps["columns"]["run"]],
@@ -275,7 +225,6 @@ def test_a_pull_request_pairs_against_the_commit_it_is_merged_against(jobs, hist
         cwd=repo,
         env=os.environ
         | {
-            "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "CANDIDATE_SHA": merge,
             "PAIRING_REF": mode["pairing_ref"],
             "BASELINE_PROFILE": mode["baseline_profile"],
@@ -423,7 +372,7 @@ def test_tap_setup_matches_the_probe_queue_mode(jobs, probe, queues):
     )
     assert setup["env"]["TCP_PROBE"] == "${{ inputs.tcp_probe }}"
     script = setup["run"].replace('"$(nproc)"', '"8"')
-    script = script.replace("./target/release/helios-inspector", 'printf "%s\\n"')
+    script = script.replace("./target/release/helios", 'printf "%s\\n"')
     result = subprocess.run(
         ["bash", "-eu", "-c", script],
         check=True,
@@ -446,8 +395,9 @@ def test_profile_jobs_follow_the_mode_output(jobs):
     assert jobs["tooling"]["outputs"]["baseline_profile"] == "${{ steps.mode.outputs.baseline_profile }}"
     assert jobs["suite"]["env"]["BENCH_PAIRED_ACCEPTANCE"] == "${{ needs.tooling.outputs.paired_acceptance }}"
     assert jobs["suite"]["env"]["BENCH_BASELINE_PROFILE"] == "${{ needs.tooling.outputs.baseline_profile }}"
-    # One collection per column of a paired run (#384), each checked out
-    # at the ref the column carries.
+    # All columns of a paired run collect their kernel profiles in ONE job on
+    # ONE host (#906) so heterogeneous shared runners cannot put `baseline`
+    # and `baseline-rebuild` on one CPU model and `candidate` on another.
     profile_columns = jobs["profile-columns"]
     assert profile_columns["needs"] == "tooling"
     assert profile_columns["if"] == "needs.tooling.outputs.per_column_profiles == 'true'"
@@ -458,15 +408,37 @@ def test_profile_jobs_follow_the_mode_output(jobs):
         jobs["suite"]["env"]["BENCH_PER_COLUMN_PROFILES"]
         == "${{ needs.tooling.outputs.per_column_profiles }}"
     )
-    assert profile_columns["uses"] == "./.github/workflows/kernel-profile.yml"
-    assert profile_columns["strategy"]["matrix"]["include"] == (
-        "${{ fromJSON(needs.tooling.outputs.profile_columns) }}"
+    assert "strategy" not in profile_columns
+    assert "uses" not in profile_columns
+    assert profile_columns["runs-on"] == "ubuntu-24.04"
+    profile_steps = {step.get("name"): step for step in profile_columns["steps"] if step.get("name")}
+    assert (
+        profile_steps["Collect the candidate column's kernel profile"]["uses"]
+        == "./helios/.github/actions/collect-kernel-profile"
     )
-    assert profile_columns["with"] == {
-        "ref": "${{ matrix.ref }}",
-        "artifact": "${{ matrix.artifact }}",
-        "root": "${{ matrix.root }}",
-    }
+    assert (
+        profile_steps["Upload the candidate column's kernel profile"]["with"]["name"]
+        == "helios-kernel-profdata-candidate"
+    )
+    assert (
+        profile_steps["Upload the candidate column's kernel profile"]["with"]["path"]
+        == "profiles/candidate/helios-kernel.profdata*"
+    )
+    for step_name, artifact_name, path in (
+        (
+            "Upload the baseline column's kernel profile",
+            "helios-kernel-profdata-baseline",
+            "profiles/baseline/helios-kernel.profdata*",
+        ),
+        (
+            "Upload the baseline rebuild's kernel profile",
+            "helios-kernel-profdata-baseline-rebuild",
+            "profiles/baseline-rebuild/helios-kernel.profdata*",
+        ),
+    ):
+        assert profile_steps[step_name]["if"] == "needs.tooling.outputs.baseline_profile == 'true'"
+        assert profile_steps[step_name]["with"]["name"] == artifact_name
+        assert profile_steps[step_name]["with"]["path"] == path
     # A non-paired run is not held to a skipped collection job; a paired
     # one fails here rather than comparing a column on a stale profile.
     assert jobs["suite"]["needs"] == ["tooling", "profile-columns"]
@@ -527,7 +499,11 @@ def test_kernel_profile_collects_the_ref_it_is_asked_for():
     group = workflow["jobs"]["kernel-profile"]["concurrency"]["group"]
     assert "inputs.artifact" in group
     steps = workflow["jobs"]["kernel-profile"]["steps"]
-    checkout = next(step for step in steps if step.get("uses") == "actions/checkout@v4")
+    checkout = next(
+        step
+        for step in steps
+        if step.get("uses") == "actions/checkout@v4" and step["with"]["path"] == "helios"
+    )
     assert checkout["with"]["ref"] == "${{ inputs.ref || github.sha }}"
     upload = next(step for step in steps if step.get("uses") == "actions/upload-artifact@v4")
     assert "inputs.artifact" in upload["with"]["name"]
@@ -559,9 +535,9 @@ def test_benchmark_diagnostics_keep_symbols_but_not_kernels_or_keys(filename, jo
     )
     assert upload["if"] == condition
     paths = upload["with"]["path"].splitlines()
-    candidate = Path("helios/target/x86_64-unknown-none/kernel-release/helios")
+    candidate = Path("helios/target/x86_64-unknown-none/kernel-release/helios-kernel")
     baseline = Path(
-        "helios/target/perf-baselines/worktrees/baseline/target/x86_64-unknown-none/kernel-release/helios"
+        "helios/target/perf-baselines/worktrees/baseline/target/x86_64-unknown-none/kernel-release/helios-kernel"
     )
     kernels = [candidate, baseline] if job == "suite" else [candidate]
     snapshots = set()
@@ -703,49 +679,165 @@ def test_every_vsock_boot_is_preceded_by_the_device_provisioning():
         (REPO_ROOT / ".github/actions/collect-kernel-profile/action.yml").read_text(),
         Loader=yaml.BaseLoader,
     )
-    boots = [step["run"] for step in collect["runs"]["steps"] if "workload-bench" in step.get("run", "")]
+    boots = [step["run"] for step in collect["runs"]["steps"] if "collect-profile" in step.get("run", "")]
     assert boots
-    assert all('--rpc-transport "${{ steps.lane.outputs.rpc-transport }}"' in run for run in boots)
+    assert all('--lane "${{ inputs.lane }}"' in run for run in boots)
 
 
-def test_the_baseline_builds_against_the_fork_its_commit_pins(jobs):
-    """#486: the suite checks the baseline commit's own fork out where
-    tools/bench lays the baseline checkout out, and only when it is not
-    the candidate's; `kernel-profile.yml` collects each column under the
-    root it is handed, so the profile and the build see one fork path."""
+def test_kernel_profile_and_suite_need_no_sibling_wasmtime_checkout(jobs):
+    """Wasmtime is resolved through Cargo's git dependency in `Cargo.lock`,
+    so neither `bench-suite.yml` nor `kernel-profile.yml` checks out a
+    sibling `../wasmtime` tree."""
     outputs = jobs["tooling"]["outputs"]
     for name in ("baseline_fork_root", "baseline_wasmtime_repository", "baseline_wasmtime_revision"):
-        assert outputs[name] == f"${{{{ steps.columns.outputs.{name} }}}}"
-    steps = jobs["suite"]["steps"]
-    names = [step.get("name") or step.get("uses") for step in steps]
-    fork = steps[names.index("Check out the baseline's Wasmtime fork")]
-    assert names.index("./helios/.github/actions/checkout-wasmtime") < names.index(
-        "Check out the baseline's Wasmtime fork"
-    )
-    assert fork["if"] == "needs.tooling.outputs.baseline_fork_root != ''"
-    assert fork["with"] == {
-        "repository": "${{ needs.tooling.outputs.baseline_wasmtime_repository }}",
-        "ref": "${{ needs.tooling.outputs.baseline_wasmtime_revision }}",
-        "path": "${{ needs.tooling.outputs.baseline_fork_root }}/wasmtime",
-    }
+        assert name not in outputs
+    for job in jobs.values():
+        for step in job.get("steps", []):
+            assert step.get("uses") != "./helios/.github/actions/checkout-wasmtime"
+            assert step.get("name") != "Check out the baseline's Wasmtime fork"
     profile = yaml.load(
         (REPO_ROOT / ".github/workflows/kernel-profile.yml").read_text(), Loader=yaml.BaseLoader
     )
-    assert "root" in profile["on"]["workflow_call"]["inputs"]
+    assert "root" not in profile["on"]["workflow_call"]["inputs"]
     job = profile["jobs"]["kernel-profile"]
-    assert (
-        job["env"]["CHECKOUT_PATH"] == "${{ inputs.root && format('{0}/helios', inputs.root) || 'helios' }}"
-    )
-    assert (
-        job["env"]["WASMTIME_PATH"]
-        == "${{ inputs.root && format('{0}/wasmtime', inputs.root) || 'wasmtime' }}"
-    )
+    assert "WASMTIME_PATH" not in job.get("env", {})
     by_uses = {step.get("uses"): step for step in job["steps"]}
-    assert by_uses["./helios/.github/actions/checkout-wasmtime"]["with"]["path"] == "${{ env.WASMTIME_PATH }}"
-    assert (
-        by_uses["./helios/.github/actions/bench-host"]["with"]["checkout-path"] == "${{ env.CHECKOUT_PATH }}"
+    assert "./helios/.github/actions/checkout-wasmtime" not in by_uses
+    assert by_uses["./helios/.github/actions/bench-host"]["with"]["checkout-path"] == "helios"
+    collect = by_uses["./profile-tooling/.github/actions/collect-kernel-profile"]["with"]
+    assert collect["checkout-path"] == "helios"
+    assert collect["tooling-path"] == "profile-tooling"
+    tooling = next(
+        step for step in job["steps"] if step.get("name") == "Check out the shared collection tools"
     )
-    assert (
-        by_uses["./helios/.github/actions/collect-kernel-profile"]["with"]["checkout-path"]
-        == "${{ env.CHECKOUT_PATH }}"
+    assert tooling["with"]["ref"] == "${{ github.sha }}"
+
+
+def evaluate(expression: str, event_name: str, action: str = "", labels=(), label: str = "") -> bool:
+    """Evaluate the boolean subset of GitHub's expression language the
+    workflows' conditions use: `==`, `!=`, `!`, `&&`, `||`, parentheses,
+    string literals, `github.event_name`, `github.event.action`,
+    `github.event.label.name` and `contains(...labels.*.name, '<name>')`."""
+    python = expression.strip().removeprefix("${{").removesuffix("}}")
+    python = re.sub(
+        r"contains\(github\.event\.pull_request\.labels\.\*\.name,\s*('[^']*')\)", r"(\1 in labels)", python
     )
+    python = python.replace("&&", " and ").replace("||", " or ")
+    python = re.sub(r"!(?!=)", " not ", python)
+    python = python.replace("github.event.label.name", "label")
+    python = python.replace("github.event.action", "action").replace("github.event_name", "event_name")
+    scope = {"event_name": event_name, "action": action, "labels": list(labels), "label": label}
+    return eval(python, {"__builtins__": {}}, scope)  # noqa: S307 - the expression is the repository's own
+
+
+PULL_REQUEST_ACTIONS = ["opened", "synchronize", "reopened", "ready_for_review"]
+
+
+@pytest.mark.parametrize(
+    ("event_name", "action", "cancels"),
+    [
+        # Only a new head cancels the run that is measuring or building it.
+        ("pull_request", "synchronize", True),
+        ("pull_request", "opened", False),
+        ("pull_request", "reopened", False),
+        ("pull_request", "labeled", False),
+        ("pull_request", "ready_for_review", False),
+        # The suite's push and dispatch supersede their predecessors; the
+        # CI workflow's `main` push runs to completion.
+        ("push", "", None),
+        ("workflow_dispatch", "", None),
+    ],
+)
+def test_only_a_new_head_cancels_a_run(workflow, event_name, action, cancels):
+    """The expressions are evaluated by `evaluate`, a translation of the
+    boolean subset they use, not by GitHub."""
+    ci = yaml.load((REPO_ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)
+    suite = workflow["concurrency"]["cancel-in-progress"]
+    ci_cancel = ci["concurrency"]["cancel-in-progress"]
+    if cancels is None:
+        assert evaluate(suite, event_name, action) is True
+        assert evaluate(ci_cancel, event_name, action) is False
+    else:
+        assert evaluate(suite, event_name, action) is cancels
+        assert evaluate(ci_cancel, event_name, action) is cancels
+
+
+def test_pull_requests_only_trigger_tooling(workflow, jobs):
+    assert workflow["on"]["pull_request"]["types"] == PULL_REQUEST_ACTIONS
+    assert "if" not in jobs["changes"]
+    assert "pull_request" not in jobs["suite"]["if"]
+    assert "pull_request" not in jobs["profile-generate"]["if"]
+    assert "schedule" in jobs["suite"]["if"]
+    assert "schedule" in jobs["profile-generate"]["if"]
+
+
+def test_release_signs_the_boot_payload_with_the_secret_key_and_removes_it_last():
+    workflow = yaml.load((REPO_ROOT / ".github/workflows/release.yml").read_text(), Loader=yaml.BaseLoader)
+    steps = workflow["jobs"]["kernel-profile"]["steps"]
+    names = [step.get("name") for step in steps]
+    install = names.index("Install the release signing key")
+    build = names.index("Build the released kernel against the profile")
+    attach = names.index("Attach the profile, the profile-guided kernel and its boot payload to the release")
+    remove = names.index("Remove the release signing key")
+    assert install < build < attach < remove == len(steps) - 1
+    assert steps[remove]["if"] == "always()"
+    # The secret reaches only the step that decodes it, and the key lands
+    # outside the checkout.
+    assert steps[install]["env"]["HELIOS_BOOTFS_ROOT_KEY"] == "${{ secrets.HELIOS_BOOTFS_ROOT_KEY }}"
+    assert sum("secrets.HELIOS_BOOTFS_ROOT_KEY" in str(step) for step in steps) == 1
+    assert 'key="${RUNNER_TEMP}/' in steps[install]["run"]
+    assert "install -m 600" in steps[install]["run"]
+    assert '--root-secret-key "${HELIOS_ROOT_KEY_FILE}"' in steps[build]["run"]
+    upload = steps[attach]["run"]
+    assert "bootfs-path" in upload
+    assert "assets/helios-bootfs-x86-64 \\" in upload
+
+
+@pytest.mark.parametrize(
+    ("pulls_json", "expected"),
+    [
+        ("[]", "false"),
+        ('[{"merged_at": "2026-11-22T00:00:00Z", "head": {"ref": "feat/something"}}]', "false"),
+        ('[{"merged_at": null, "head": {"ref": "release-plz-2026-11-22T00-00-00Z"}}]', "false"),
+        (
+            '[{"merged_at": "2026-11-22T00:00:00Z", "head": {"ref": "release-plz-2026-11-22T00-00-00Z"}}]',
+            "true",
+        ),
+    ],
+)
+def test_release_classify_distinguishes_regular_merges_from_release_prs(
+    tmp_path: Path, pulls_json: str, expected: str
+):
+    workflow = yaml.load((REPO_ROOT / ".github/workflows/release.yml").read_text(), Loader=yaml.BaseLoader)
+    jobs = workflow["jobs"]
+    assert jobs["release"]["if"] == "needs.classify.outputs.is_release_pr == 'true'"
+    assert jobs["release-pr"]["if"] == "needs.classify.outputs.is_release_pr == 'false'"
+    assert jobs["kernel-release-tag"]["needs"] == "release"
+    for job_name, command in (("release", "release"), ("release-pr", "release-pr")):
+        steps = jobs[job_name]["steps"]
+        assert all(step.get("uses") != "./helios/.github/actions/checkout-wasmtime" for step in steps)
+        plz = next(step for step in steps if step.get("uses") == "release-plz/action@v0.5")
+        assert plz["with"]["command"] == command
+        assert plz["with"]["config"] == "helios/release-plz.toml"
+        assert plz["with"]["manifest_path"] == "helios/Cargo.toml"
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "gh").write_text(f"#!/bin/sh\nprintf '%s\\n' '{pulls_json}'\n")
+    (bin_dir / "gh").chmod(0o755)
+    output = tmp_path / "outputs"
+    script = jobs["classify"]["steps"][0]["run"]
+    subprocess.run(
+        ["bash", "-eu", "-c", script],
+        check=True,
+        env=os.environ
+        | {
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "GITHUB_REPOSITORY": "lexoliu/helios",
+            "HEAD_SHA": "a" * 40,
+            "GITHUB_OUTPUT": str(output),
+        },
+    )
+    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert outputs["head_sha"] == "a" * 40
+    assert outputs["is_release_pr"] == expected

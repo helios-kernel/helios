@@ -44,11 +44,6 @@ use crate::{
 
 /// `SPSR_EL1.M[3:0]`, the mode the exception was taken from.
 const SPSR_MODE_MASK: u64 = 0xf;
-/// EL1 on `SP_EL1`: kernel code on its own stack, the only mode a trap
-/// the runtime can claim is taken from.
-const SPSR_MODE_EL1H: u64 = 0b0101;
-/// EL1 on `SP_EL0`: an exception or IRQ handler on the exception stack.
-const SPSR_MODE_EL1T: u64 = 0b0100;
 /// Bytes of one A64 instruction, which is what a resolved `brk` steps
 /// past.
 const A64_INSTRUCTION_BYTES: u64 = 4;
@@ -113,6 +108,9 @@ global_asm!(
 pub(crate) struct TrapHandOver {
     exception: KernelException,
     esr: usize,
+    /// `FAR_EL1` as the processor wrote it, logical tag included. The
+    /// exception's `faulting_address` is its canonical form; this raw value
+    /// is what the fatal report prints.
     far: usize,
     stack_fault: StackFault,
     /// Where the entry built the frame, and the `SP_EL1` it recorded.
@@ -166,7 +164,10 @@ impl fmt::Display for HandOverRefusal {
             }
             Self::InsideHandOver => f.write_str("it interrupted a trap hand-over in progress"),
             Self::UnexpectedMode(mode) => {
-                write!(f, "it was taken from SPSR_EL1.M {mode:#06b}, not EL1h")
+                write!(
+                    f,
+                    "it was taken from SPSR.M {mode:#06b}, not the host exception level"
+                )
             }
         }
     }
@@ -180,9 +181,10 @@ pub(crate) fn hand_over_trap(record: TrapHandOver, spsr: u64) -> HandOverRefusal
     let Some(runtime) = installed_processor_runtime() else {
         return HandOverRefusal::NoProcessorRuntime;
     };
+    let host_level = crate::current_exception_level();
     match spsr & SPSR_MODE_MASK {
-        SPSR_MODE_EL1H => {}
-        SPSR_MODE_EL1T => return HandOverRefusal::InsideExceptionHandler,
+        mode if mode == host_level | 1 => {}
+        mode if mode == host_level => return HandOverRefusal::InsideExceptionHandler,
         mode => return HandOverRefusal::UnexpectedMode(mode),
     }
     let hand_over_stack = runtime.hand_over_stack.range();
@@ -192,25 +194,29 @@ pub(crate) fn hand_over_trap(record: TrapHandOver, spsr: u64) -> HandOverRefusal
     // `TrapHandOver` is 16-byte aligned, so its size is a multiple of 16
     // and the slot below the 16-byte aligned top keeps SP aligned.
     let slot = hand_over_stack.end - core::mem::size_of::<TrapHandOver>();
+    let slot_ptr = slot as *mut TrapHandOver;
     // SAFETY: the hand-over stack belongs to this processor and nothing
     // runs on it: the refusals above rule out an exception taken from a
-    // hand-over in progress, and none is suspended. The switch is entered
-    // from this handler, on `SP_EL0` with IRQs masked, with the slot the
-    // record was just written to and this processor's exception stack.
-    unsafe {
-        (slot as *mut TrapHandOver).write(record);
-        __helios_aarch64_trap_hand_over(
-            slot,
-            runtime.exception_stack.range().end,
-            usize::from(spsr & SPSR_IRQ_MASK == 0),
-        )
-    }
+    // hand-over in progress, and none is suspended, so `slot_ptr` is
+    // aligned, writable, and unaliased.
+    unsafe { slot_ptr.write(record) };
+    let exception_stack_top = runtime.exception_stack.range().end;
+    let unmask_irq = usize::from(spsr & SPSR_IRQ_MASK == 0);
+    // SAFETY: the switch is entered from the synchronous handler on
+    // `SP_EL0` with IRQs masked, with `slot` holding the `TrapHandOver`
+    // just written at the top of this processor's hand-over stack and
+    // `exception_stack_top` pointing to this processor's exception stack.
+    unsafe { __helios_aarch64_trap_hand_over(slot, exception_stack_top, unmask_irq) }
 }
 
 /// The hand-over's Rust half, on the hand-over stack in the state the
 /// synchronous epilogue would have restored.
 #[unsafe(no_mangle)]
 extern "C" fn aarch64_trap_hand_over_main(record: usize) -> ! {
+    // Exception entry set `PSTATE.TCO = 1` on `FEAT_MTE2` cores, and this
+    // path leaves exception context without `eret`; restore tag checking
+    // before entering the continuation or the runtime trap handler.
+    crate::tagging::clear_tag_check_override();
     // SAFETY: `hand_over_trap` wrote a `TrapHandOver` at this address,
     // above this frame, and nothing else writes the hand-over stack.
     let record = unsafe { (record as *const TrapHandOver).read() };
@@ -301,16 +307,13 @@ impl HandOverProbe {
             .store(record.interrupted_sp, Ordering::Relaxed);
         self.hand_over_sp
             .store(current_stack_pointer(), Ordering::Relaxed);
+        let resume_pc = self.resume_pc.load(Ordering::Relaxed);
+        let resume_sp = self.resume_sp.load(Ordering::Relaxed);
+        let resume_fp = self.resume_fp.load(Ordering::Relaxed);
         // SAFETY: the probe recorded a landing in its own routine, with the
         // SP and FP of that routine's frame, which is live: the routine is
         // waiting on the `brk` this claims.
-        unsafe {
-            resume_as_the_runtime_does(
-                self.resume_pc.load(Ordering::Relaxed),
-                self.resume_sp.load(Ordering::Relaxed),
-                self.resume_fp.load(Ordering::Relaxed),
-            )
-        }
+        unsafe { resume_as_the_runtime_does(resume_pc, resume_sp, resume_fp) }
     }
 
     /// Records the frame of the interrupt the probe is waiting for.
@@ -350,6 +353,8 @@ impl HandOverProbe {
 /// `sp` and `fp` must belong to a live frame that `pc` expects to resume
 /// into with no other register restored.
 unsafe fn resume_as_the_runtime_does(pc: usize, sp: usize, fp: usize) -> ! {
+    // SAFETY: caller guarantees `sp` and `fp` belong to a live frame
+    // that `pc` expects to resume into with zeroed `x0`/`x1` payloads.
     unsafe {
         asm!(
             "mov sp, x2",

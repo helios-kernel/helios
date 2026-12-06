@@ -6,8 +6,8 @@ plugin. This page records what was checked, on which toolchain, and where
 each path stands. Path (a) is implemented and is described below as it
 works today; path (b) is not, and its blocker is filed as an issue.
 
-Toolchain examined: `rustc 1.98.0-nightly (3daae5e42 2026-06-14)`,
-LLVM 22.1.6 (`rust-toolchain.toml`), vendored Wasmtime
+Toolchain examined: `rustc 1.101.0-nightly (1c3a65069 2026-11-02)`,
+LLVM 23.1.5 (`rust-toolchain.toml`), vendored Wasmtime
 `lexoliu/wasmtime@b83d18c8558b6d32fb0c0727d1c6a32639842c49`.
 
 ## (a) Profile-guided optimisation of the bare-metal kernel
@@ -55,7 +55,7 @@ workload that ran nothing.
 
 ```bash
 just build-instrumented x86-64      # aarch64, riscv64, x86-64
-helios-inspector vm --arch x86-64 --profile-generate --accel kvm shell
+helios vm --arch x86-64 --profile-generate --accel kvm shell
 ```
 
 `just build-instrumented` is the inspector's own `vm --profile-generate
@@ -112,23 +112,22 @@ them.
 The format is pinned to the toolchain, not guessed at. Every object
 rustc instruments carries `__llvm_profile_raw_version`, the version word
 LLVM's own runtime would have written; the writer refuses to produce a
-byte unless it equals the version it implements — 10, with the
-IR-instrumentation variant bit, on the pinned nightly's LLVM 22.1.6.
+byte unless it equals the version it implements — 11, with the
+IR-instrumentation variant bit, on the pinned nightly's LLVM 23.1.5.
 A toolchain bump that changes the raw format therefore fails loudly at
 the export instead of writing a file `llvm-profdata` misreads.
 
 #### Keeping the sections
 
-`aarch64/profile-generate.ld` and `riscv/profile-generate.x` place
+`aarch64/profile-generate.ld` and `riscv/profile-generate.ld` place
 `__llvm_prf_data`, `__llvm_prf_names`, `__llvm_prf_vnds`,
 `__llvm_prf_bits` and `__llvm_prf_cnts` with `KEEP` and define a
 `__start_`/`__stop_` pair for each. Both targets bring their own linker
-script, so the sections have to be placed: on riscv64 an orphan would
-land outside `__sdata .. __edata`, the window `_start` copies from the
-image, and the per-function records — which carry link-time relative
-pointers, not zeroes — would never reach RAM. The fragments are added
-with an extra `-T` by the instrumented build alone, so a plain image is
-byte-for-byte what the base script produces.
+script naming explicit `PT_LOAD` segments, so the sections have to be
+placed into `:data` rather than left as orphans outside the segment the
+loader zero-fills. The fragments are added with an extra `-T` by the
+instrumented build alone, so a plain image is byte-for-byte what the base
+script produces.
 
 `x86_64-unknown-none` has no fragment and needs none: it links with
 LLD's own layout, which places the sections as ordinary orphans, keeps
@@ -151,11 +150,11 @@ On the host:
 
 ```bash
 # collect and stop
-helios-inspector vm --arch x86-64 --profile-generate --accel kvm \
+helios vm --arch x86-64 --profile-generate --accel kvm \
     profile target/pgo/boot.profraw
 
 # collect after a workload
-helios-inspector vm --arch x86-64 --profile-generate --accel kvm \
+helios vm --arch x86-64 --profile-generate --accel kvm \
     aot-bench artifacts/wasi-tools/curl.wasm --iterations 2 \
     --llvm-raw-profile-output target/pgo/aot-bench.profraw
 ```
@@ -175,7 +174,7 @@ the instrumented x86-64 kernel, runs the compiler workload and the
 suite's non-network classes on it under KVM and merges every `.profraw`
 into one `helios-kernel.profdata`; the job uploads that as the
 `helios-kernel-profdata` artifact, which is the profile every x86-64
-release build spends (#226). It runs on every push to `dev` that touches
+release build spends (#226). It runs on every push to `main` that touches
 what the image is built from — the kernel crates and the layers below
 them, the backend, the root crate, the guest programs, the workload
 manifest and the WASI apps, the collection sequence, the Wasmtime pin
@@ -235,7 +234,7 @@ would cost every lane and every developer loop.
 
 ```bash
 just kernel-pgo-use x86-64 target/pgo/helios-kernel.profdata
-helios-inspector vm --arch x86-64 \
+helios vm --arch x86-64 \
     --profile-use target/pgo/helios-kernel.profdata --accel kvm shell
 ```
 
@@ -262,14 +261,14 @@ job's step log truncated itself and hid everything after the builds
 inheriting it: the `no profile data available for function` lines are
 counted per crate and written, verbatim, to
 `<kernel>.pgo-uncovered.txt` beside the image the build produced (so
-`target/x86_64-unknown-none/profile-use/helios.pgo-uncovered.txt` for
+`target/x86_64-unknown-none/profile-use/helios-kernel.pgo-uncovered.txt` for
 the fetched-profile build, and the same name in the keyed directory of
 a named one, per the table below). Everything else — `Compiling`,
 `Finished`, other warnings, errors — reaches the log unchanged, and the
 build ends with one line naming what it redirected:
 
 ```text
-pgo uncovered functions: 18055 of 18648 (96.8%) in 18 crates (helios_x86 11800, wasmtime 3100, …); full list: /path/to/helios.pgo-uncovered.txt
+pgo uncovered functions: 18055 of 18648 (96.8%) in 18 crates (helios_x86 11800, wasmtime 3100, …); full list: /path/to/helios-kernel.pgo-uncovered.txt
 ```
 
 Both figures are read off the kernel image just built — rustc prints no
@@ -357,9 +356,9 @@ answer three questions:
   step was skipped, and is refused naming that step rather than "not an
   indexed profile";
 - an indexed profile whose version is not the one this toolchain writes
-  is refused naming both versions. On the pinned nightly that is 13
-  (`IndexedInstrProf::ProfVersion::CurrentVersion`, LLVM 22.1.6), the
-  index-side counterpart of the raw version 10 the guest writer emits;
+  is refused naming both versions. On the pinned nightly that is 14
+  (`IndexedInstrProf::ProfVersion::CurrentVersion`, LLVM 23.1.5), the
+  index-side counterpart of the raw version 11 the guest writer emits;
 - a profile without the IR-instrumentation variant bit did not come from
   `-C profile-generate` and is refused as such.
 
@@ -412,8 +411,8 @@ That pairing is what "refresh at release time" has to be measured
 against. Both columns are `profile-use` builds of one commit and what
 varies between them is the profile: the release's counts against the
 counts this run collected. The candidate boots
-`target/pgo-kernels/<digest>/x86_64-unknown-none/profile-use/helios` and
-the baseline `target/x86_64-unknown-none/profile-use/helios`, per the
+`target/pgo-kernels/<digest>/x86_64-unknown-none/profile-use/helios-kernel` and
+the baseline `target/x86_64-unknown-none/profile-use/helios-kernel`, per the
 table above; before they had two directories the job built both into the
 second one and the identical-images guard refused the run (#327). A
 candidate that does not beat the baseline says the release's profile
@@ -473,7 +472,7 @@ is the answer the job exists to produce.
 
 What profile-guided optimisation is worth on the kernel that ships is a
 different question, and it has a control: the same commit built without
-any profile. `helios-inspector vm --release --without-kernel-profile`
+any profile. `helios vm --release --without-kernel-profile`
 builds it, on the one target whose release builds otherwise read the
 fetched profile, and puts it in the `kernel-release` directory where
 every other target's release kernel lands; asking for it elsewhere is refused,
@@ -507,7 +506,7 @@ a release ships would not be the kernel `suite-pgo` measured.
 
 The refresh cadence is the push collection above, not the release: a
 profile goes stale in its counts long before it goes stale in its
-hashes, and silently, so `kernel-profile.yml` collects on every `dev`
+hashes, and silently, so `kernel-profile.yml` collects on every `main`
 merge that moves the kernel and runs monthly regardless. A release
 attaches the profile its own kernel was built with so that the released
 image can be reproduced, and a release build between releases reads the
@@ -527,8 +526,9 @@ measure, and the kernel a release ships are one build.
 ```bash
 helios-cli profile-fetch                 # the newest collection on the default branch
 helios-cli profile-fetch --branch perf/x  # the newest collection on a branch
+helios-cli profile-fetch --run 34424416974     # the artifact one run uploaded
 helios-cli profile-fetch --tag helios-v0.1.0   # the asset a release carries
-helios-inspector vm --arch x86-64 --release --accel kvm shell
+helios vm --arch x86-64 --release --accel kvm shell
 ```
 
 The fetch is the one entry point that puts a profile in the store.
@@ -656,7 +656,7 @@ Three decisions the rewrite makes, and why:
 `!helios-branch-profile-1` and `!helios-branch-profile-end` markers so the
 surrounding console traffic is not mistaken for counts and a guest that
 died mid-dump is rejected rather than half-read. That channel already
-exists: `helios-inspector vm … shell -c` runs a command in the guest and
+exists: `helios vm … shell -c` runs a command in the guest and
 brings its output back. The LLVM raw-profile export of (a) was the
 alternative and does not fit: it carries the *kernel's*
 `-C profile-generate` counters out of a kernel built for it, and has no way

@@ -1,59 +1,276 @@
 {
   "check-host": {
     "command": "just check-host",
+    "helios-cli": ["x64"],
     "rust-cache": true,
-    "surfaces": ["hosted", "host_tools", "programs"]
-  },
-  "check-aarch64": {
-    "command": "just check-target aarch64-unknown-none helios-aarch64",
-    "surfaces": ["aarch64"]
-  },
-  "check-riscv": {
-    "command": "just check-target riscv64gc-unknown-none-elf helios-riscv",
-    "surfaces": ["riscv"]
-  },
-  "check-x86": {
-    "command": "just check-target x86_64-unknown-none helios-x86",
-    "surfaces": ["x86"]
+    "surfaces": [
+      "kernel",
+      "unix",
+      "btrfs_src",
+      "hosted",
+      "host_tools",
+      "programs"
+    ]
   },
   "test-embedded-debugger": {
+    "guest-wasm": "debug",
+    "guest-programs": ["init", "inspector-host", "inspector-tls", "inspector-worker"],
     "command": "just test-embedded-debugger",
+    "warm": "just warm-test-embedded-debugger",
+    "helios-cli": ["x64"],
     "rust-cache": true,
-    "surfaces": ["hosted", "host_tools", "programs"]
+    "surfaces": [
+      "kernel",
+      "unix",
+      "btrfs_src",
+      "hosted",
+      "host_tools",
+      "programs"
+    ]
   },
   "lint-fmt": {
     "command": "just fmt-check && just deny-check",
-    "surfaces": ["aarch64", "riscv", "x86", "hosted", "host_tools", "programs"]
+    "surfaces": [
+      "aarch64",
+      "riscv",
+      "x86",
+      "kernel",
+      "unix",
+      "btrfs_src",
+      "venus",
+      "hosted",
+      "host_tools",
+      "programs"
+    ]
   },
   "lint-host": {
-    "command": "just clippy-host && just clippy-programs",
+    "command": "just clippy-host",
+    "helios-cli": ["x64"],
     "rust-cache": true,
-    "surfaces": ["hosted", "host_tools", "programs"]
+    "surfaces": [
+      "kernel",
+      "unix",
+      "btrfs_src",
+      "venus",
+      "hosted",
+      "host_tools",
+      "programs"
+    ]
+  },
+  "lint-programs-1": {
+    "command": "just clippy-programs-shard 1 2",
+    "helios-cli": ["x64"],
+    "rust-cache": true,
+    "surfaces": [
+      "kernel",
+      "unix",
+      "btrfs_src",
+      "venus",
+      "hosted",
+      "host_tools",
+      "programs"
+    ]
+  },
+  "lint-programs-2": {
+    "command": "just clippy-programs-shard 2 2",
+    "helios-cli": ["x64"],
+    "rust-cache": true,
+    "surfaces": [
+      "kernel",
+      "unix",
+      "btrfs_src",
+      "venus",
+      "hosted",
+      "host_tools",
+      "programs"
+    ]
+  },
+  "lint-wasi-apps": {
+    "command": "just clippy-wasi-apps",
+    "rust-cache": true,
+    "surfaces": [
+      "kernel",
+      "unix",
+      "btrfs_src",
+      "venus",
+      "hosted",
+      "host_tools",
+      "programs"
+    ]
   },
   "lint-aarch64": {
+    "rust-cache": true,
     "command": "just clippy-target aarch64-unknown-none helios-aarch64",
-    "surfaces": ["aarch64"]
+    "helios-cli": ["x64"],
+    "surfaces": [
+      "aarch64",
+      "kernel",
+      "unix",
+      "btrfs_src"
+    ]
   },
   "lint-riscv": {
+    "rust-cache": true,
     "command": "just clippy-target riscv64gc-unknown-none-elf helios-riscv",
-    "surfaces": ["riscv"]
+    "helios-cli": ["x64"],
+    "surfaces": [
+      "riscv",
+      "kernel",
+      "unix",
+      "btrfs_src"
+    ]
   },
   "lint-x86": {
-    "command": "just clippy-target x86_64-unknown-none helios-x86",
-    "surfaces": ["x86"]
-  },
-  "test-units": {
-    "command": "just test-units",
     "rust-cache": true,
-    "surfaces": ["x86", "hosted", "host_tools", "programs"]
+    "command": "just clippy-target x86_64-unknown-none helios-x86",
+    "helios-cli": ["x64"],
+    "surfaces": [
+      "x86",
+      "kernel",
+      "unix",
+      "btrfs_src"
+    ]
+  },
+  "test-kernel": {
+    "guest-wasm": "debug",
+    "guest-programs": ["init", "inspector-host", "inspector-tls", "inspector-worker"],
+    "command": "just test-kernel all",
+    "warm": "just warm-test-kernel",
+    "helios-cli": ["x64"],
+    "rust-cache": true,
+    "surfaces": [
+      "kernel",
+      "unix",
+      "btrfs_src",
+      "hosted",
+      "host_tools",
+      "programs"
+    ]
+  },
+  "test-libraries": {
+    "command": "just test-libraries-core && just test-btrfs-mkfs",
+    "helios-cli": ["x64"],
+    "rust-cache": true,
+    "surfaces": ["x86", "unix", "btrfs_src", "venus", "host_tools", "programs"]
+  },
+  "test-libraries-user": {
+    "command": "just test-libraries-user",
+    "helios-cli": ["x64"],
+    "rust-cache": true,
+    "surfaces": ["x86", "unix", "btrfs_src", "venus", "host_tools", "programs"]
+  },
+  "test-programs-1": {
+    "command": "just test-programs-shard 1 2",
+    "helios-cli": ["x64"],
+    "rust-cache": true,
+    "surfaces": ["x86", "unix", "btrfs_src", "venus", "host_tools", "programs"]
+  },
+  "test-programs-2": {
+    "command": "just test-programs-shard 2 2",
+    "helios-cli": ["x64"],
+    "rust-cache": true,
+    "surfaces": ["x86", "unix", "btrfs_src", "venus", "host_tools", "programs"]
+  },
+  "test-host-tools": {
+    "guest-wasm": "debug",
+    "guest-programs": ["compiler-plugin"],
+    "command": "just test-host-tools-compiler",
+    "warm": "just warm-test-host-tools-compiler",
+    "helios-cli": ["x64"],
+    "rust-cache": true,
+    "surfaces": ["host_tools", "programs"]
+  },
+  "test-host-tools-inspector": {
+    "command": "just test-host-tools-inspector",
+    "rust-cache": true,
+    "surfaces": ["host_tools", "programs"]
+  },
+  "test-ops-py": {
+    "command": "just test-ops-py",
+    "rust-cache": true,
+    "surfaces": ["host_tools", "programs"]
   },
   "smoke-riscv64": {
-    "surfaces": ["riscv", "host_tools", "programs"]
+    "heavy": true,
+    "surfaces": ["riscv", "kernel", "unix", "btrfs_src", "host_tools", "programs"],
+    "helios-cli": ["x64"],
+    "guest-wasm": "release",
+    "guest-programs": "all",
+    "wasi-artifacts": true
   },
   "smoke-aarch64": {
-    "surfaces": ["aarch64", "host_tools", "programs"]
+    "heavy": true,
+    "surfaces": ["aarch64", "kernel", "unix", "btrfs_src", "host_tools", "programs"],
+    "helios-cli": ["arm64"],
+    "guest-wasm": "release",
+    "guest-programs": "all",
+    "wasi-artifacts": true
+  },
+  "smoke-aarch64-cfi": {
+    "heavy": true,
+    "surfaces": ["aarch64", "kernel", "unix", "btrfs_src", "host_tools", "programs"],
+    "guest-wasm": "debug",
+    "guest-programs": ["init", "inspector-host", "inspector-tls", "inspector-worker"]
   },
   "smoke-x86-64": {
-    "surfaces": ["x86", "host_tools", "programs"]
+    "heavy": true,
+    "surfaces": ["x86", "kernel", "unix", "btrfs_src", "host_tools", "programs"],
+    "helios-cli": ["x64"],
+    "guest-wasm": "release",
+    "guest-programs": "all",
+    "wasi-artifacts": true
+  },
+  "smoke-x86-64-cpu-lifecycle": {
+    "heavy": true,
+    "surfaces": ["x86", "kernel", "unix", "btrfs_src", "host_tools", "programs"],
+    "helios-cli": ["x64"],
+    "guest-wasm": "release",
+    "guest-programs": ["init", "compiler-plugin", "inspector-host", "inspector-tls", "inspector-worker", "cpu", "http-client", "nu"],
+    "wasi-artifacts": true
+  },
+  "smoke-x86-64-venus": {
+    "heavy": true,
+    "surfaces": ["gpu"],
+    "exclusive": true,
+    "helios-cli": ["x64"],
+    "guest-wasm": "debug",
+    "guest-programs": ["init", "inspector-host", "inspector-tls", "inspector-worker", "gpu-test", "compositor", "pride-flag", "nu"],
+    "wasi-artifacts": true
+  },
+  "test-btrfs-upstream": {
+    "surfaces": [
+      "btrfs",
+      "pin"
+    ],
+    "exclusive": true
+  },
+  "test-btrfs-fstests": {
+    "heavy": true,
+    "surfaces": [
+      "btrfs"
+    ],
+    "exclusive": true
+  },
+  "linux-syscalls": {
+    "surfaces": ["linux_abi"],
+    "exclusive": true,
+    "helios-cli": ["x64", "arm64"],
+    "guest-wasm": "debug",
+    "guest-programs": ["init", "inspector-host", "inspector-tls", "inspector-worker"]
+  },
+  "linux-syscalls-full": {
+    "heavy": true,
+    "surfaces": ["linux_abi"],
+    "exclusive": true,
+    "helios-cli": ["x64", "arm64"],
+    "guest-wasm": "debug",
+    "guest-programs": ["init", "inspector-host", "inspector-tls", "inspector-worker"]
+  },
+  "test-btrfs-fuzz": {
+    "surfaces": [
+      "btrfs",
+      "pin"
+    ],
+    "exclusive": true
   }
 }

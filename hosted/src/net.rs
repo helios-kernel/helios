@@ -21,8 +21,9 @@
 
 use core::future::Future;
 
+use helios_hal::dma::DmaSpaceMark;
 use helios_hal::io::IoError;
-use helios_kernel::{InterfaceEventMark, NetworkDevice, PacketBuffer, RxFrame};
+use helios_kernel::{InterfaceEventMark, NetworkDevice, RxDrain, RxFrame};
 
 /// The hosted machine's network interface, of which there is none.
 #[derive(Clone)]
@@ -33,6 +34,31 @@ pub(crate) enum HostedNetworkDevice {}
     reason = "every body here is unreachable because the interface is uninhabited, which is the whole point of the type: the compiler proves the hosted machine never reaches a network device method rather than a runtime check doing it"
 )]
 impl NetworkDevice for HostedNetworkDevice {
+    /// No value of the device exists, so no payload is ever asked of it.
+    type TxPayload = Vec<u8>;
+
+    fn transmit_payload(&self, bytes: usize) -> Result<Self::TxPayload, IoError> {
+        let _ = bytes;
+        match *self {}
+    }
+
+    fn want_transmit_space(&self) -> DmaSpaceMark {
+        match *self {}
+    }
+
+    fn transmit_space_mark(&self) -> DmaSpaceMark {
+        match *self {}
+    }
+
+    fn transmit_space_changed(&self, mark: DmaSpaceMark) -> impl Future<Output = ()> + Send + '_ {
+        let _ = mark;
+        core::future::ready(match *self {})
+    }
+
+    fn transmit_short_of_space(&self) -> bool {
+        match *self {}
+    }
+
     fn mac_address(&self) -> [u8; 6] {
         match *self {}
     }
@@ -41,24 +67,27 @@ impl NetworkDevice for HostedNetworkDevice {
         match *self {}
     }
 
-    fn try_receive<'a>(
-        &'a self,
-        buffer: &'a mut PacketBuffer,
-    ) -> impl Future<Output = Result<bool, IoError>> + Send + 'a {
-        let _ = buffer;
-        core::future::ready(match *self {})
+    fn set_active_queue_pairs(&self, pairs: usize) -> helios_hal::io::IoResult<()> {
+        let _ = pairs;
+        match *self {}
     }
 
-    fn try_receive_frame(&self) -> impl Future<Output = Result<Option<RxFrame>, IoError>> + Send {
-        core::future::ready(match *self {})
+    fn steer_queue_pair(&self, pair: usize, processor: helios_hal::cpu::ProcessorId) {
+        let _ = (pair, processor);
+        match *self {}
     }
 
-    fn repost_rx_frame<'a>(
-        &'a self,
-        frame: RxFrame,
-    ) -> impl Future<Output = Result<(), IoError>> + Send + 'a {
-        let _ = frame;
-        core::future::ready(match *self {})
+    fn try_receive_frames_immediate_on<Sink>(
+        &self,
+        queue_idx: usize,
+        budget: usize,
+        sink: Sink,
+    ) -> Option<RxDrain>
+    where
+        Sink: FnMut(&RxFrame),
+    {
+        let _ = (queue_idx, budget, sink);
+        match *self {}
     }
 
     fn event_mark(&self, queue_idx: usize) -> InterfaceEventMark {

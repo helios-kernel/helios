@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/logo.svg" alt="Helios" width="160"></p>
+
 # Helios
 
 An experimental Rust kernel that runs user programs as WebAssembly components.
@@ -62,9 +64,11 @@ hardware support lives in thin adaptation crates.
 | `api/` | Async userland SDK for programs built as wasm components |
 | `api-macro/` | `#[helios_api::main]` proc macro |
 | `programs/init/` | Embedded init component |
-| `programs/debugger/` | Debugger component that exports `helios:system/*` back over RPC |
+| `programs/inspector-host/` | Privilege-separated inspector control plane (Ed25519 + `postcard` auth, `MachineIdentity` signing, worker spawning) |
+| `programs/inspector-tls/` | Zero-authority pure-Rust TLS 1.3 terminator (`ProcessAuthority::empty()`) |
+| `programs/inspector-worker/` | Per-session attenuated `helios-wit-rpc` bridge executing under kernel `ProcessAuthority` |
 | `inspector/` | Host-side CLI (`shell`, `stats`, `tracing`, `repl`, `vm`) |
-| `inspector-protocol/` | Shared RPC types between inspector and guest debugger |
+| `inspector-protocol/` | Shared authentication, TLS 1.3, and wire-framing primitives for inspector sessions |
 | `virtio/` | virtio device type definitions shared across backends |
 | `wit/` | Helios WIT worlds and WASI dependency snapshots |
 
@@ -91,10 +95,10 @@ just check-target x86_64-unknown-none helios-x86
 just check-all
 ```
 
-Helios currently pins a local Wasmtime checkout through a `path = "../wasmtime/..."`
-workspace dependency so the kernel can track Component Model / WASI 0.3 changes
-ahead of crates.io releases. Clone Wasmtime next to this repository before
-building.
+Helios depends on the `helios-kernel/wasmtime` fork through Cargo git
+dependencies in the root `Cargo.toml` (branch `helios/sync-main-52-2026-11`,
+exact commit locked in `Cargo.lock`), so no sibling checkout is required to
+build. See `docs/wasmtime.md` for local fork development with `[patch]`.
 
 `helios-cli` is part of the build pipeline. `kernel-prebuild` AOT-compiles the
 bootfs-managed kernel plugins and other boot artifacts and writes them as a
@@ -183,3 +187,17 @@ and trusted by the kernel to emit signed `cwasm` artifacts for raw wasm inputs.
 Helios is an experimental personal project. Interfaces, worlds, and the
 Wasmtime pin are expected to move frequently. There is no stability promise
 on any public surface at this point.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in the work by you, as defined in the Apache-2.0
+license, shall be dual licensed as above, without any additional terms or
+conditions.

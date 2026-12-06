@@ -14,8 +14,11 @@ impl SharedMemorySpec {
             .expect("shared-memory byte size overflow")
     }
 
-    pub(super) fn memory_type(self) -> MemoryType {
-        MemoryType::shared(self.initial_pages, self.maximum_pages)
+    pub(super) fn memory_type(self) -> Result<MemoryType, ProgramExecError> {
+        MemoryType::shared(self.initial_pages, self.maximum_pages).map_err(|_| ProgramExecError {
+            kind: ProgramExecErrorKind::InvalidBinary,
+            detail: ProgramExecErrorDetail::ImportedSharedMemoryContractInvalid,
+        })
     }
 }
 
@@ -60,8 +63,9 @@ impl SharedMemoryPool {
             return Ok(memory);
         }
 
+        let memory_type = spec.memory_type()?;
         loop {
-            match SharedMemory::new(engine, spec.memory_type()) {
+            match SharedMemory::new(engine, memory_type.clone()) {
                 Ok(memory) => return Ok(memory),
                 Err(error) => {
                     if !self.evict_one() {
@@ -216,12 +220,12 @@ pub(super) async fn scrub_shared_memory(memory: &SharedMemory) {
         let chunk = SCRUB_CHUNK_BYTES.min(len - offset);
         // Re-derive the pointer each chunk: holding a raw pointer across
         // the yield would make the scrub future non-Send.
-        let base = memory.data().as_ptr().cast::<u8>() as *mut u8;
+        let dst = core::cell::UnsafeCell::raw_get(memory.data()[offset..offset + chunk].as_ptr());
         // SAFETY: the previous Store/Instance holders have been dropped
         // and the memory is owned by the scrub task until it re-enters
         // the pool, so no guest can observe the partial zeroing.
         unsafe {
-            core::ptr::write_bytes(base.add(offset), 0, chunk);
+            core::ptr::write_bytes(dst, 0, chunk);
         }
         offset += chunk;
         if offset < len {
@@ -277,7 +281,7 @@ pub(super) fn imported_shared_memory(
     let Some(spec) = imported_shared_memory_spec(module, maximum_pages_budget)? else {
         return Ok(None);
     };
-    SharedMemory::new(engine, spec.memory_type())
+    SharedMemory::new(engine, spec.memory_type()?)
         .map(Some)
         .map_err(map_program_runtime_error)
 }
@@ -352,9 +356,14 @@ pub(super) fn fill_random(
     ptr: GuestAddress,
     len: u32,
 ) -> i32 {
-    let mut bytes = alloc::vec![0_u8; len as usize];
-    entropy.lock().fill_secure(root, &mut bytes);
-    write_shared_memory(memory, ptr, &bytes).map_or(p1::errno::FAULT, |_| p1::errno::SUCCESS)
+    let data = memory.data();
+    let view = Preview1Memory {
+        base: data.as_ptr().cast::<u8>() as usize,
+        len: data.len(),
+    };
+    p1_fill_random(view, ptr, len, |chunk| {
+        entropy.lock().fill_secure(root, chunk);
+    })
 }
 
 pub(super) fn try_read_u32(
@@ -403,11 +412,12 @@ pub(super) fn read_shared_memory(
         });
     }
     let mut bytes = Vec::with_capacity(len);
-    unsafe {
-        bytes.extend_from_slice(core::slice::from_raw_parts(
-            data.as_ptr().cast::<u8>().add(start),
-            len,
-        ));
+    for slot in &data[start..end] {
+        // SAFETY: `slot` is a live `UnsafeCell<u8>` in `memory.data()` and
+        // `AtomicU8` has identical size and alignment to `u8`, avoiding data
+        // races if another wasm thread concurrently accesses shared memory.
+        let atomic = unsafe { core::sync::atomic::AtomicU8::from_ptr(slot.get()) };
+        bytes.push(atomic.load(core::sync::atomic::Ordering::Relaxed));
     }
     Ok(bytes)
 }
@@ -436,12 +446,12 @@ pub(super) fn write_shared_memory(
             detail: ProgramExecErrorDetail::GuestMemoryAccessOutOfBounds,
         });
     }
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            bytes.as_ptr(),
-            data.as_ptr().cast::<u8>().add(start).cast_mut(),
-            bytes.len(),
-        );
+    for (slot, &byte) in data[start..end].iter().zip(bytes) {
+        // SAFETY: `slot` is a live `UnsafeCell<u8>` in `memory.data()` and
+        // `AtomicU8` has identical size and alignment to `u8`, avoiding data
+        // races if another wasm thread concurrently accesses shared memory.
+        let atomic = unsafe { core::sync::atomic::AtomicU8::from_ptr(slot.get()) };
+        atomic.store(byte, core::sync::atomic::Ordering::Relaxed);
     }
     Ok(())
 }

@@ -285,63 +285,61 @@ where
         *slot = Some((source, route));
     }
 
-    /// Dispatches a claimed source to its handler. Returns false when no
-    /// route matches so the backend can fail fast with controller
+    /// Dispatches a claimed source to every matching handler. Returns false
+    /// when no route matches so the backend can fail fast with controller
     /// context in the message.
+    ///
+    /// PCI INTx lines are level-triggered and shared across multiple
+    /// functions, so every handler bound to `source` must be given a turn
+    /// to inspect and clear its interrupt status register rather than
+    /// stopping at the first match.
     #[must_use]
     pub fn route(&self, source: Source) -> bool {
-        if self.network.iter().any(|slot| dispatch(slot, source)) {
-            return true;
+        let mut handled = false;
+        for slot in &self.network {
+            handled |= dispatch(slot, source);
         }
-        if dispatch(&self.host_fs, source)
-            || dispatch(&self.entropy, source)
-            || dispatch(&self.balloon, source)
-            || dispatch(&self.vsock, source)
-            || dispatch(&self.display, source)
-            || dispatch(&self.debug_serial, source)
-        {
-            return true;
+        handled |= dispatch(&self.host_fs, source);
+        handled |= dispatch(&self.entropy, source);
+        handled |= dispatch(&self.balloon, source);
+        handled |= dispatch(&self.vsock, source);
+        handled |= dispatch(&self.display, source);
+        handled |= dispatch(&self.debug_serial, source);
+        for slot in &self.input {
+            handled |= dispatch(slot, source);
         }
-        if self.input.iter().any(|slot| dispatch(slot, source)) {
-            return true;
+        handled |= dispatch(&self.sound, source);
+        for slot in &self.block {
+            handled |= dispatch(slot, source);
         }
-        if dispatch(&self.sound, source) {
-            return true;
+        for slot in &self.device {
+            handled |= dispatch(slot, source);
         }
-        if self.block.iter().any(|slot| dispatch(slot, source)) {
-            return true;
-        }
-        self.device.iter().any(|slot| dispatch(slot, source))
+        handled
     }
 }
 
 /// Pulls the owner of every queue that made progress out of its idle
 /// park, skipping the processor already running the handler.
 ///
-/// A device queue is drained by the processor whose shard owns it, so
-/// its completions are only useful to that processor. A transport with
-/// one interrupt line delivers them somewhere else, and this is the
+/// A device queue is drained by the processor its pair is steered to,
+/// so its completions are only useful to that processor. A transport
+/// with one interrupt line delivers them somewhere else, and this is the
 /// hand-off; a transport with per-queue vectors delivers them to the
-/// right processor already and never calls this.
+/// right processor already and never calls this. `owners` names the
+/// processor of each queue that made progress, as the driver records it
+/// (`VirtioNetDevice::queue_pair_owner`): the network service steers a
+/// pair away from a processor before that processor leaves the online
+/// set, so every owner named is online.
 ///
 /// # SMP contract
 ///
 /// Called from interrupt context on any processor. It takes no locks
 /// and allocates nothing; `Cpu::wake_processor` is the only thing it
 /// does, once per queue, and never for the processor it runs on.
-pub fn wake_queue_owners<CpuImpl: Cpu>(cpu: &CpuImpl, queues: impl Iterator<Item = usize>) {
+pub fn wake_queue_owners<CpuImpl: Cpu>(cpu: &CpuImpl, owners: impl Iterator<Item = ProcessorId>) {
     let current = current_processor();
-    let processors = cpu.processor_count();
-    for queue in queues {
-        // A queue beyond the processor count belongs to no shard: the
-        // service sizes its shard set to the processors it has.
-        if queue >= processors {
-            continue;
-        }
-        let owner = ProcessorId::new(
-            u16::try_from(queue)
-                .unwrap_or_else(|_| panic!("queue {queue} exceeds the processor id range")),
-        );
+    for owner in owners {
         if owner != current {
             cpu.wake_processor(owner);
         }
@@ -409,25 +407,13 @@ mod tests {
     fn only_foreign_queue_owners_are_woken() {
         let cpu = RecordingSmpCpu::new(1, 4);
 
-        super::wake_queue_owners(&cpu, [0usize, 1, 3].into_iter());
+        super::wake_queue_owners(&cpu, [0u16, 1, 3].map(ProcessorId::new).into_iter());
 
         assert_eq!(
             cpu.woken(),
             alloc::vec![ProcessorId::new(0), ProcessorId::new(3)],
             "queue 1 belongs to this processor and costs no IPI"
         );
-    }
-
-    /// A device may expose more queues than the machine has processors;
-    /// the shard set is sized to the processors, so a queue past that
-    /// belongs to nobody.
-    #[test]
-    fn a_queue_without_a_processor_is_not_woken() {
-        let cpu = RecordingSmpCpu::new(0, 2);
-
-        super::wake_queue_owners(&cpu, [1usize, 2, 7].into_iter());
-
-        assert_eq!(cpu.woken(), alloc::vec![ProcessorId::new(1)]);
     }
 
     #[test]
@@ -437,5 +423,57 @@ mod tests {
         super::wake_queue_owners(&cpu, core::iter::empty());
 
         assert!(cpu.woken().is_empty());
+    }
+
+    /// PCI INTx lines are shared across multiple functions on one IRQ
+    /// source; routing that source must invoke every handler bound to it
+    /// rather than stopping at the first match.
+    #[test]
+    fn shared_source_dispatches_every_matching_handler() {
+        use core::convert::Infallible;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::{ExternalInterruptHandler, ExternalInterruptRoutes};
+
+        struct CountingHandler(&'static AtomicUsize);
+
+        impl ExternalInterruptHandler for CountingHandler {
+            fn handle_interrupt(&self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        static NET_HITS: AtomicUsize = AtomicUsize::new(0);
+        static HOST_FS_HITS: AtomicUsize = AtomicUsize::new(0);
+        static BLOCK_A_HITS: AtomicUsize = AtomicUsize::new(0);
+        static BLOCK_B_HITS: AtomicUsize = AtomicUsize::new(0);
+        static OTHER_HITS: AtomicUsize = AtomicUsize::new(0);
+
+        let mut routes: ExternalInterruptRoutes<
+            u32,
+            CountingHandler,
+            CountingHandler,
+            CountingHandler,
+            Infallible,
+            Infallible,
+            Infallible,
+            Infallible,
+            Infallible,
+            CountingHandler,
+            Infallible,
+        > = ExternalInterruptRoutes::new();
+        routes.add_network(35, CountingHandler(&NET_HITS));
+        routes.set_host_fs(35, CountingHandler(&HOST_FS_HITS));
+        routes.set_entropy(36, CountingHandler(&OTHER_HITS));
+        routes.add_block(35, CountingHandler(&BLOCK_A_HITS));
+        routes.add_block(35, CountingHandler(&BLOCK_B_HITS));
+
+        assert!(routes.route(35));
+        assert!(!routes.route(99));
+        assert_eq!(NET_HITS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOST_FS_HITS.load(Ordering::Relaxed), 1);
+        assert_eq!(BLOCK_A_HITS.load(Ordering::Relaxed), 1);
+        assert_eq!(BLOCK_B_HITS.load(Ordering::Relaxed), 1);
+        assert_eq!(OTHER_HITS.load(Ordering::Relaxed), 0);
     }
 }

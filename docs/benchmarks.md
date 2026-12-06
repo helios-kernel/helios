@@ -38,8 +38,8 @@ the report and the report is marked non-publishable.
 
 The Linux guest is a Fedora Cloud Base image pinned by SHA256 in
 `tools/wasi-apps/fedora_qemu_baseline.py`; the Wasmtime release it runs is
-pinned there too and must match the vendored tree in
-`.github/actions/checkout-wasmtime/action.yml` (the report records both).
+pinned there too and must match the fork revision locked in `Cargo.lock`
+(the report records both).
 Helios cannot load the Linux `cwasm` and Linux cannot load the Helios
 one: Cranelift emits for `aarch64-unknown-none` on one side and
 `aarch64-unknown-linux` on the other, so "same AOT artifact" means the
@@ -56,7 +56,7 @@ reason under the table the cell is missing from.
 
 | Class | Workload | Helios | Linux + Wasmtime | Native Linux |
 | --- | --- | --- | --- | --- |
-| startup | `instance-startup-{1,100,500}` | `procbench startup N hello hold` through `helios:system/programs`; time to first stdout byte per instance, memory per instance as the drop in `helios:system/stats` available memory while all are alive | `procbench` spawning `wasmtime run --allow-precompiled hello.cwasm hold` | `procbench` spawning the C `hello`; RSS from `/proc` |
+| startup | `instance-startup-{1,100,500}` | `procbench startup N hello hold` through `helios:system/programs`; time to first stdout byte per instance, memory per instance as the drop in `helios:system/inspect` (`/kernel/memory/available-bytes`) while all are alive | `procbench` spawning `wasmtime run --allow-precompiled hello.cwasm hold` | `procbench` spawning the C `hello`; RSS from `/proc` |
 | startup | `spawn-wait` | 200 sequential spawn+wait | same, Wasmtime child | same, native child |
 | startup | `process-startup` | 20 × `dash -c true` | 20 × `wasmtime run hello.cwasm` | same |
 | hostcall | `hostcall-loop` | 2 000 000 × `wasi:clocks/monotonic-clock.now` | same wasm | 2 000 000 × `clock_gettime(CLOCK_MONOTONIC)` |
@@ -70,7 +70,7 @@ reason under the table the cell is missing from.
 | fs | `fs-smallfiles`, `fs-readstream` | coreutils on the embedded filesystem root | `coreutils-wasi.wasm` under `wasmtime run --dir` | ext4 in the guest |
 | compute | `quickjs-loop`, `cpython-json`, `cpython-regex`, `wasm-simd-lanes` | interpreter or SIMD loops | same wasm | native QuickJS/CPython/NEON-or-SSE probe |
 | compute | `cpython-startup`, `cpython-import-json` | the CPython row decomposed — interpreter start-up alone, then start-up plus `import json` over the host share | same wasm | native CPython |
-| compute | `aot-curl` | compiler plugin AOT of `curl.wasm` | `wasmtime compile` of the same input | uncompared (`wasmtime compile` is the native equivalent of the in-guest step) |
+| compute | `aot-curl` | compiler plugin AOT of `curl.wasm` for the kernel target, performance hint, the kernel's worker count | the same compiler plugin under Wasmtime on Linux (`helios-compiler-host`), the same input, target, ISA level (the one the Helios guest reports), hint and worker count | `wasmtime compile` of the same input (a reference, uncompared) |
 
 `headline: true` marks the rows the README table and the regression gate
 carry. Every compared row is a parity check, not a claim: Helios running
@@ -258,7 +258,7 @@ Per cell (workload × side), `iterations` executions (11 by default):
     from both images: a missing, failed or variance-rejected cell blocks
     as incomplete paired evidence, rather than disappearing from the
     acceptance decision. Comparable rows remain in the report.
-  - **Cross-run**, against the newest `dev` report of the same lane:
+  - **Cross-run**, against the newest `main` report of the same lane:
     another job, another runner. This half blocks only when both reports
     are publishable *and* their run records name the same host CPU;
     otherwise it comments the table and enforces nothing.
@@ -280,7 +280,7 @@ nanoseconds from `rpc-arrival`:
 | --- | --- |
 | `rpc_arrival_ns` | the launch call entered the kernel; always `0`, the epoch |
 | `source_read_ns` | the program's bytes are read out of their source (`source_bytes` carries the size) |
-| `trust_ns` | artifact trust established — the bootfs trailer parse, the signature check for a signed artifact, or — on a raw-wasm source — the whole in-kernel compile+sign between `load_begin` and here |
+| `trust_ns` | artifact trust established — the bootfs artifact hand-off, the signature check for a signed artifact, or — on a raw-wasm source — the whole in-kernel compile+sign between `load_begin` and here |
 | `cache_lookup_ns` | the deserialize cache answered (`cache_hit` carries its answer) |
 | `deserialize_ns` | the `cwasm` payload deserialized; present only on a cache miss |
 | `instantiate_pre_ns` | the `InstancePre` cache answered or `instantiate_pre` built (`instantiate_pre_hit`) |
@@ -331,16 +331,16 @@ either on `vm` (before the session action runs) or on `tracing`
 (before the stream starts):
 
 ```bash
-helios-inspector vm --arch x86-64 --release --accel kvm \
+helios vm --arch x86-64 --release --accel kvm \
     --boot-program dash --boot-program debugger --boot-program python3 \
     --no-compiler-plugin \
     --enable-target helios_kernel::exec::phases \
-    shell -c 'python3 -c "print(1)"; python3 -c "print(2)"'
+    shell --shell /bin/dash -c 'python3 -c "print(1)"; python3 -c "print(2)"'
 ```
 
 The lines land on the debug serial line, so `<runtime>/debug-serial.log`
 (docs/debug-serial.md) holds them — it carries console escape bytes, so
-grep it with `-a`. The same target streamed live is `helios-inspector
+grep it with `-a`. The same target streamed live is `helios
 tracing --enable-target helios_kernel::exec::phases --min-level debug
 --target-prefix helios_kernel::exec::phases`.
 
@@ -413,7 +413,7 @@ interrupt only, so the guest's yield cadence matches an unprofiled run,
 but the extra interrupts (and, under KVM, the extra timer exits) on every
 processor cost time the medians would carry, as does the kernel task that
 drains the samples every 20 ms. Sampling therefore has its own control
-(`helios:system/profiling.set-instruction-sampling`), separate from the
+(`helios:system/profiling.start-instruction-sampling`), separate from the
 scoped profiler, which only the profile boot enables. The inspector starts it only when
 `--instruction-profile-output` is given, for the duration of the workload,
 and stops it before reading the samples. `linux-gap-bench.py` passes the
@@ -443,9 +443,9 @@ that a ratio against the unsampled Linux columns is not evidence. The
 gate keeps its verdicts only between columns sampled alike. The paired
 table says both columns carried the sampler and at what period, and
 keeps its verdicts; a report whose two columns disagree is refused. The
-cross-run table compares against a `dev` report that was not sampled, so
+cross-run table compares against a `main` report that was not sampled, so
 a sampled candidate's cross-run comparison is refused, and so is an
-unsampled candidate's against a sampled `dev` report: the refusal names
+unsampled candidate's against a sampled `main` report: the refusal names
 both sides' sampling and neither blocks nor passes, while the paired
 table stands. A sampled run with no paired table has nothing the gate
 can compare and fails naming why.
@@ -637,15 +637,16 @@ benchmark exists to measure.
 An aarch64 number therefore comes from a dedicated Apple Silicon machine
 or a developer's own arm64 box, taken by hand with the same harness
 (`helios-bench run --lane …` against a lane added to `manifest.toml` for
-that machine), never from hosted CI. AGENTS.md §3.5's arm64 baseline is
+that machine), never from hosted CI. AGENTS.md §3.6's arm64 baseline is
 that kind of measurement.
 
 A host that must not compile anything runs `helios-bench run --lane
-aarch64-hvf --prebuilt`. The kernel image and `helios-bootfs` come from CI's
-`helios-guest-aarch64` artifact, unpacked so they land at
-`target/aarch64-unknown-none/kernel-release/helios` and
+aarch64-hvf --prebuilt`. The kernel image, `helios-bootfs` and
+`compiler_plugin.wasm` come from CI's `helios-image-aarch64-release` artifact
+(fetched with `helios-cli artifact-fetch --kind image --arch aarch64 --profile release`),
+placed at `target/aarch64-unknown-none/kernel-release/helios-kernel` and
 `target/kernel-prebuild/aarch64-unknown-none/kernel-release/helios-bootfs`;
-`target/release/helios-inspector`, `target/release/helios-cli` and
+`target/release/helios`, `target/release/helios-cli` and
 `artifacts/bench-native/aarch64/` are copied from the machine that built
 them. The run then builds nothing, and lists every file it reads that is
 missing before it boots a guest. It cannot be paired with a baseline, whose
@@ -666,6 +667,36 @@ elapsed before the lane moved (#413: `instance-startup-1` measured
 `/dev/vhost-vsock` is not usable as a deviation, the run record's `vm`
 provenance and the report's pins name the transport, and a lane on a
 host with no vhost-vsock (macOS) says `serial` and is read as such.
+
+On a `serial` lane that reading would put the serial line inside every
+Helios launch and nothing like it inside the Linux column, which is
+timed in its guest around the process. So there a launch is compared on
+the kernel's own clock: the `exec` reply carries `launch-nanos`, from
+the launch call's arrival in the kernel to its result being in hand, the
+inspector records it as `launch_elapsed_ms`, and the report compares
+that. `helios_bench.sources.compared_clock` is the one place a row's
+clock is chosen: a Linux row is `guest-process`, a Helios launch is
+`kernel-launch` on a `serial` lane and `host-round-trip` on a `vsock`
+one, and a Helios workload that launches no program (`aot-curl`) keeps
+the host clock on either. Every iteration in `report.json` names its
+`clock` and keeps `host_elapsed_ms` beside the compared value, and the
+tables say under each class which clock its rows were read from.
+
+### Both guests' RAM is backed the same way
+
+The Fedora guest's RAM is a preallocated `memory-backend-ram`
+(`guest_ram_backend` in `fedora_qemu_baseline.py`). A guest whose RAM
+QEMU maps lazily pays a host page fault on the first touch of every
+page, so a comparison boots Helios with `--guest-ram prealloc` as well
+(`HELIOS_WORKLOAD_BENCH_GUEST_RAM`, set by the runner). The inspector's
+run record states the backing it booted with, the pins print both
+guests', and a report from an inspector that predates the option is
+refused instead of read as if the backings matched.
+
+A lane gives its two guests one memory size. `manifest.toml` refuses a
+lane whose `memory` and `linux_vm_memory` differ unless it states
+`memory_differs_because`, and refuses the reason on a lane whose sizes
+agree, so the reason lives beside the two fields it explains.
 
 ## Dedicated runners
 
@@ -689,7 +720,7 @@ Until that machine exists, the lane runs on its hosted stand-in in
 says so, and nothing blocks. The stand-in has the lane's accelerator and
 its network backend; what it cannot promise is an idle machine or a fixed
 governor. The repository variable `HELIOS_BENCH_DEDICATED=true` turns on
-the dedicated-runner runs for pushes to `dev`; tags always use the
+the dedicated-runner runs for pushes to `main`; tags always use the
 dedicated label.
 
 Every difference between the host a run is taken on and the lane it
@@ -715,34 +746,19 @@ uv run helios-bench run --lane x86-64-kvm --out-dir … --baseline-ref
 ```
 
 Given a ref, `--baseline-ref` resolves it; given none, it means the merge
-base with `dev`, the commit the branch is a change to. The suite checks
+base with `main`, the commit the branch is a change to. The suite checks
 that commit out as a git worktree, `<candidate dir>-baseline-<sha12>`,
 and times its guest against the candidate's.
 
-Each image builds against the Wasmtime fork its own commit pins in
-`.github/actions/checkout-wasmtime/action.yml`: a pairing across a pin
-bump compares the old fork with the new one, and a baseline built
-against the candidate's fork either hides what the bump changed or does
-not link (run 38968194856, #486). Where the fork lives is constrained by
-the kernel profile: the kernel reaches it through the
-`../wasmtime/crates/wasmtime` path dependency, and cargo hashes a path
-dependency outside the workspace by its absolute path, into the crate
-hash of every crate that depends on it. A baseline that reached its
-fork through a link of its own compiled every crate under another hash,
-so the kernel profile matched none of its symbols and the pair timed a
-profile-guided candidate against an unprofiled baseline (#359). So a
-baseline that pins the candidate's revision is the candidate's sibling
-and shares its `../wasmtime`; one that pins another revision is laid
-out in `wasmtime-fork-<revision12>/` beside the candidate, its checkout
-beside that revision's `wasmtime/`, which the workflow checks out and
-the suite refuses to build without. `helios-bench baseline-fork --sha`
-prints that layout, and `kernel-profile.yml` collects the baseline's
-profiles under the same `root`, so build and profile name one fork
-path. The report names each column's fork: `wasmtime_revision` and
-`baseline_wasmtime_revision` under `pins`. The baseline's warm
-build directory is `target/perf-baselines/worktrees/<sha>/target` under
-the candidate's `target/`, where the runner cache restores it; the
-checkout reaches it through its `target/` link.
+Each image builds against the Wasmtime fork revision its own commit locks in
+`Cargo.lock`: a pairing across a pin bump compares the old fork with the new
+one directly, because Cargo fetches and hashes each git revision independently
+without a sibling `../wasmtime` checkout. The report names each column's fork:
+`wasmtime_revision` and `baseline_wasmtime_revision` under `pins`. The
+baseline's warm build directory is
+`target/perf-baselines/worktrees/<sha>/target` under the candidate's `target/`,
+where the runner cache restores it; the checkout reaches it through its
+`target/` link.
 
 The second image is built the way a release build of the lane is, which
 on x86-64 reads the fetched kernel profile (`docs/pgo.md`) — or, in a
@@ -785,7 +801,7 @@ boot.
 
 Two checkouts that turn out to be one build are refused before the first
 boot: the suite asks the inspector for each image's guest artifact
-(`helios-inspector vm --arch … kernel-path`, so the mapping from
+(`helios vm --arch … kernel-path`, so the mapping from
 architecture and profile to Cargo target and artifact name has one
 definition), digests both, and fails the run when they match. There is
 nothing for a comparison between one build and itself to say.
@@ -843,9 +859,9 @@ monitor socket with both guest images already built. The inspector puts
 own under `$XDG_RUNTIME_DIR` and links it as `<runtime>/sockets`; see
 `docs/debug-serial.md`.
 
-`bench-suite.yml` runs a pull request in paired mode against the `dev`
+`bench-suite.yml` runs a pull request in paired mode against the `main`
 commit it is merged against (the first parent of the merge commit the
-run checks out, not the event's `base.sha`, which is the tip `dev` had
+run checks out, not the event's `base.sha`, which is the tip `main` had
 when the pull request was opened), and `workflow_dispatch` takes a
 `baseline_ref` input. An advisory dispatch with an explicit baseline is
 revision acceptance: it runs only `helios` and `helios_baseline`, with

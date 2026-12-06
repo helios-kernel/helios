@@ -465,6 +465,10 @@ impl TcpFlags {
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
+
+    pub const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -488,6 +492,24 @@ pub struct TcpQuotedPacket {
 
 impl<'a> TcpPacket<'a> {
     pub const MIN_HEADER_LEN: usize = 20;
+    /// RFC 9293 §3.1: the 4-bit Data Offset field holds at most 15 32-bit
+    /// words (60 bytes), bounding the TCP options area to 40 bytes.
+    pub const MAX_HEADER_LEN: usize = 60;
+    const MAX_DATA_OFFSET_WORDS: u8 = (Self::MAX_HEADER_LEN / 4) as u8;
+
+    const fn data_offset_words(header_len: usize) -> Option<u8> {
+        if header_len < Self::MIN_HEADER_LEN
+            || header_len > Self::MAX_HEADER_LEN
+            || !header_len.is_multiple_of(4)
+        {
+            return None;
+        }
+        let words = header_len / 4;
+        if words > Self::MAX_DATA_OFFSET_WORDS as usize {
+            return None;
+        }
+        Some(words as u8)
+    }
 
     pub fn parse(bytes: &'a [u8]) -> Option<Self> {
         if bytes.len() < Self::MIN_HEADER_LEN {
@@ -555,9 +577,9 @@ impl<'a> TcpPacket<'a> {
         options: TcpHeaderOptions,
         payload_len: usize,
     ) -> Option<usize> {
-        let options_len = options.encoded_len();
+        let options_len = options.encoded_len()?;
         let header_len = Self::MIN_HEADER_LEN.checked_add(options_len)?;
-        let data_offset_words = u8::try_from(header_len / 4).ok()?;
+        let data_offset_words = Self::data_offset_words(header_len)?;
         if output.len() < header_len {
             return None;
         }
@@ -585,9 +607,9 @@ impl<'a> TcpPacket<'a> {
         payload: &[u8],
         checksum: TransportChecksum,
     ) -> Option<usize> {
-        let options_len = options.encoded_len();
+        let options_len = options.encoded_len()?;
         let header_len = Self::MIN_HEADER_LEN.checked_add(options_len)?;
-        let data_offset_words = u8::try_from(header_len / 4).ok()?;
+        let data_offset_words = Self::data_offset_words(header_len)?;
         let len = header_len.checked_add(payload.len())?;
         if output.len() < len {
             return None;
@@ -734,7 +756,7 @@ impl<'a> TcpOptions<'a> {
                             options.sack_permitted = true;
                         }
                         5 if data.len().is_multiple_of(8) => {
-                            for block in data.chunks_exact(8) {
+                            for block in data.as_chunks::<8>().0 {
                                 options
                                     .sack_blocks
                                     .push(TcpSackBlock {
@@ -794,6 +816,9 @@ pub struct TcpHeaderOptions {
 }
 
 impl TcpHeaderOptions {
+    /// Maximum encoded TCP options size permitted by RFC 9293 §3.1 (40 bytes).
+    pub const MAX_ENCODED_LEN: usize = TcpPacket::MAX_HEADER_LEN - TcpPacket::MIN_HEADER_LEN;
+
     pub const fn empty() -> Self {
         Self {
             maximum_segment_size: None,
@@ -839,7 +864,7 @@ impl TcpHeaderOptions {
         self.timestamp
     }
 
-    pub fn encoded_len(self) -> usize {
+    const fn non_sack_unpadded_len(self) -> usize {
         let maximum_segment_size_len = match self.maximum_segment_size {
             Some(_) => 4,
             None => 0,
@@ -849,26 +874,43 @@ impl TcpHeaderOptions {
             None => 0,
         };
         let sack_permitted_len = if self.sack_permitted { 2 } else { 0 };
+        let timestamp_len = match self.timestamp {
+            Some(_) => 10,
+            None => 0,
+        };
+        maximum_segment_size_len + window_scale_len + sack_permitted_len + timestamp_len
+    }
+
+    /// Maximum number of SACK blocks that fit in [`Self::MAX_ENCODED_LEN`]
+    /// alongside all non-SACK options already set on `self`.
+    pub const fn max_sack_blocks(self) -> usize {
+        let remaining = Self::MAX_ENCODED_LEN.saturating_sub(self.non_sack_unpadded_len());
+        let fits = match remaining.checked_sub(2) {
+            Some(payload) => payload / 8,
+            None => 0,
+        };
+        if fits < MAX_TCP_SACK_BLOCKS {
+            fits
+        } else {
+            MAX_TCP_SACK_BLOCKS
+        }
+    }
+
+    pub const fn encoded_len(self) -> Option<usize> {
         let sack_blocks_len = if self.sack_blocks.is_empty() {
             0
         } else {
             2 + self.sack_blocks.len() * 8
         };
-        let timestamp_len = match self.timestamp {
-            Some(_) => 10,
-            None => 0,
-        };
-        align_tcp_options_len(
-            maximum_segment_size_len
-                + window_scale_len
-                + sack_permitted_len
-                + sack_blocks_len
-                + timestamp_len,
-        )
+        let len = align_tcp_options_len(self.non_sack_unpadded_len() + sack_blocks_len);
+        if len > Self::MAX_ENCODED_LEN {
+            return None;
+        }
+        Some(len)
     }
 
     fn encode(self, output: &mut [u8]) -> Option<()> {
-        if output.len() != self.encoded_len() {
+        if Some(output.len()) != self.encoded_len() {
             return None;
         }
         output.fill(0);
@@ -1034,9 +1076,45 @@ impl<'a> Icmpv4Packet<'a> {
         }
     }
 
+    /// The echo request an ICMP error quotes. RFC 792 guarantees the
+    /// quote only the original datagram's first 8 payload octets, which
+    /// are the whole echo header, so the payload may be cut short and
+    /// the checksum cannot be checked.
+    pub fn parse_quoted_echo_request(bytes: &'a [u8]) -> Option<Icmpv4Echo<'a>> {
+        if bytes.len() < Self::HEADER_LEN || bytes[..2] != [8, 0] {
+            return None;
+        }
+        Some(Icmpv4Echo {
+            identifier: read_u16(bytes, 4)?,
+            sequence: read_u16(bytes, 6)?,
+            payload: &bytes[Self::HEADER_LEN..],
+        })
+    }
+
     /// Encodes an Echo Request (RFC 792) carrying `payload`.
     pub fn encode_echo_request(
         output: &mut [u8],
+        identifier: u16,
+        sequence: u16,
+        payload: &[u8],
+    ) -> Option<usize> {
+        Self::encode_echo(output, 8, identifier, sequence, payload)
+    }
+
+    /// Encodes the Echo Reply (RFC 792) that answers a request with the
+    /// same `identifier`, `sequence` and `payload`.
+    pub fn encode_echo_reply(
+        output: &mut [u8],
+        identifier: u16,
+        sequence: u16,
+        payload: &[u8],
+    ) -> Option<usize> {
+        Self::encode_echo(output, 0, identifier, sequence, payload)
+    }
+
+    fn encode_echo(
+        output: &mut [u8],
+        kind: u8,
         identifier: u16,
         sequence: u16,
         payload: &[u8],
@@ -1046,7 +1124,7 @@ impl<'a> Icmpv4Packet<'a> {
             return None;
         }
         output[..len].fill(0);
-        output[0] = 8;
+        output[0] = kind;
         write_u16(output, 4, identifier)?;
         write_u16(output, 6, sequence)?;
         output[Self::HEADER_LEN..len].copy_from_slice(payload);
@@ -1173,8 +1251,10 @@ pub struct NdpRecursiveDnsServers<'a> {
 impl<'a> NdpRecursiveDnsServers<'a> {
     pub fn addresses(self) -> impl Iterator<Item = Ipv6Address> + 'a {
         self.addresses
-            .chunks_exact(16)
-            .map(|chunk| Ipv6Address::new(chunk.try_into().expect("16-byte chunk")))
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .map(|&chunk| Ipv6Address::new(chunk))
     }
 }
 
@@ -1195,6 +1275,26 @@ impl<'a> NdpOptions<'a> {
 
     pub fn iter(self) -> NdpOptionIter<'a> {
         NdpOptionIter { bytes: self.bytes }
+    }
+
+    /// Whether the list is cut into whole options: every option has a
+    /// nonzero length that fits the bytes that remain, and nothing is
+    /// left over. RFC 4861 section 7.1 has a message with an option of
+    /// length zero discarded; the iterator stops at one, so this is
+    /// what tells a malformed list from a short one.
+    pub fn is_well_formed(self) -> bool {
+        let mut rest = self.bytes;
+        while !rest.is_empty() {
+            let Some(&units) = rest.get(1) else {
+                return false;
+            };
+            let len = usize::from(units) * 8;
+            if len == 0 || len > rest.len() {
+                return false;
+            }
+            rest = &rest[len..];
+        }
+        true
     }
 
     /// First Source Link-Layer Address option, if any.
@@ -1414,9 +1514,64 @@ impl<'a> Icmpv6Packet<'a> {
         Some(len)
     }
 
+    /// The echo request an ICMPv6 error quotes. The quote may be cut
+    /// short anywhere past the echo header (RFC 4443 section 2.4 (c)),
+    /// so the checksum cannot be checked.
+    pub fn parse_quoted_echo_request(bytes: &'a [u8]) -> Option<Icmpv6Echo<'a>> {
+        if bytes.len() < Self::ECHO_HEADER_LEN || bytes[..2] != [128, 0] {
+            return None;
+        }
+        Some(Icmpv6Echo {
+            identifier: read_u16(bytes, 4)?,
+            sequence: read_u16(bytes, 6)?,
+            payload: &bytes[Self::ECHO_HEADER_LEN..],
+        })
+    }
+
     /// Encodes an Echo Request (RFC 4443 §4.1) carrying `payload`.
     pub fn encode_echo_request(
         output: &mut [u8],
+        source: Ipv6Address,
+        destination: Ipv6Address,
+        identifier: u16,
+        sequence: u16,
+        payload: &[u8],
+    ) -> Option<usize> {
+        Self::encode_echo(
+            output,
+            128,
+            source,
+            destination,
+            identifier,
+            sequence,
+            payload,
+        )
+    }
+
+    /// Encodes the Echo Reply (RFC 4443 section 4.2) that answers a
+    /// request with the same `identifier`, `sequence` and `payload`.
+    pub fn encode_echo_reply(
+        output: &mut [u8],
+        source: Ipv6Address,
+        destination: Ipv6Address,
+        identifier: u16,
+        sequence: u16,
+        payload: &[u8],
+    ) -> Option<usize> {
+        Self::encode_echo(
+            output,
+            129,
+            source,
+            destination,
+            identifier,
+            sequence,
+            payload,
+        )
+    }
+
+    fn encode_echo(
+        output: &mut [u8],
+        kind: u8,
         source: Ipv6Address,
         destination: Ipv6Address,
         identifier: u16,
@@ -1428,7 +1583,7 @@ impl<'a> Icmpv6Packet<'a> {
             return None;
         }
         output[..len].fill(0);
-        output[0] = 128;
+        output[0] = kind;
         write_u16(output, 4, identifier)?;
         write_u16(output, 6, sequence)?;
         output[Self::ECHO_HEADER_LEN..len].copy_from_slice(payload);
@@ -1555,6 +1710,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ndp_options_are_well_formed_only_when_every_option_has_a_length_and_fits() {
+        let link_layer = [1u8, 1, 2, 0, 0, 0, 0, 1];
+        assert!(NdpOptions::new(&[]).is_well_formed());
+        assert!(NdpOptions::new(&link_layer).is_well_formed());
+        let mut two = [0u8; 16];
+        two[..8].copy_from_slice(&link_layer);
+        two[8..].copy_from_slice(&link_layer);
+        assert!(NdpOptions::new(&two).is_well_formed());
+        assert!(!NdpOptions::new(&[1, 0, 0, 0, 0, 0, 0, 0]).is_well_formed());
+        assert!(!NdpOptions::new(&[1, 2, 0, 0, 0, 0, 0, 0]).is_well_formed());
+        assert!(!NdpOptions::new(&[1]).is_well_formed());
+        let mut trailing = [0u8; 16];
+        trailing[..8].copy_from_slice(&link_layer);
+        trailing[8] = 1;
+        assert!(!NdpOptions::new(&trailing[..9]).is_well_formed());
+        // A good option followed by one of length zero.
+        trailing[9] = 0;
+        assert!(!NdpOptions::new(&trailing).is_well_formed());
+    }
+
+    #[test]
     fn tcp_options_parse_mss_sack_window_scale_and_timestamp() {
         let raw = [
             2, 4, 0x05, 0xb4, 4, 2, 3, 3, 7, 1, 8, 10, 0, 0, 0, 9, 0, 0, 0, 3, 0, 0, 0, 0,
@@ -1660,6 +1836,172 @@ mod tests {
         let packet = TcpPacket::parse(&bytes[..len]).expect("encoded SACK should parse");
 
         assert_eq!(packet.options.sack_blocks().as_slice(), blocks.as_slice());
+    }
+
+    #[test]
+    fn tcp_options_enforce_40_byte_limit_and_refuse_data_offset_overflow() {
+        let source = IpAddress::Ipv4(Ipv4Address::new([192, 0, 2, 1]));
+        let destination = IpAddress::Ipv4(Ipv4Address::new([192, 0, 2, 2]));
+        let header = TcpHeader {
+            source_port: 49152,
+            destination_port: 80,
+            sequence: 7,
+            acknowledgement: 101,
+            flags: TcpFlags::ACK,
+            window_size: u16::MAX,
+        };
+        let timestamp = TcpTimestampOption {
+            value: 42,
+            echo_reply: 17,
+        };
+        let block_list = [
+            TcpSackBlock {
+                left_edge: 200,
+                right_edge: 300,
+            },
+            TcpSackBlock {
+                left_edge: 400,
+                right_edge: 500,
+            },
+            TcpSackBlock {
+                left_edge: 600,
+                right_edge: 700,
+            },
+            TcpSackBlock {
+                left_edge: 800,
+                right_edge: 900,
+            },
+        ];
+
+        let mut three_blocks = TcpSackBlocks::empty();
+        for &block in &block_list[..3] {
+            three_blocks.push(block).expect("three blocks fit");
+        }
+        let mut four_blocks = three_blocks;
+        four_blocks.push(block_list[3]).expect("four blocks fit");
+
+        // Four SACK blocks without timestamps: 34 -> 36 option bytes (56-byte header, data_offset 14).
+        let four_without_ts = TcpHeaderOptions::empty().with_sack_blocks(four_blocks);
+        assert_eq!(TcpHeaderOptions::empty().max_sack_blocks(), 4);
+        assert_eq!(four_without_ts.encoded_len(), Some(36));
+        let mut bytes = [0u8; 96];
+        let len = TcpPacket::encode_with_options(
+            &mut bytes,
+            source,
+            destination,
+            header,
+            four_without_ts,
+            &[],
+            TransportChecksum::Software,
+        )
+        .expect("four SACK blocks without timestamps must fit in 60-byte header");
+        assert_eq!(len, 56);
+        assert_eq!(bytes[12] >> 4, 14);
+        let parsed = TcpPacket::parse(&bytes[..len]).expect("four-block ACK should parse");
+        assert_eq!(
+            parsed.options.sack_blocks().as_slice(),
+            four_blocks.as_slice()
+        );
+        assert_eq!(parsed.options.timestamp(), None);
+
+        // Three SACK blocks with timestamps: 10 + 26 = 36 option bytes (56-byte header, data_offset 14).
+        let ts_base = TcpHeaderOptions::empty().with_timestamp(timestamp);
+        assert_eq!(ts_base.max_sack_blocks(), 3);
+        let three_with_ts = ts_base.with_sack_blocks(three_blocks);
+        assert_eq!(three_with_ts.encoded_len(), Some(36));
+        let len = TcpPacket::encode_with_options(
+            &mut bytes,
+            source,
+            destination,
+            header,
+            three_with_ts,
+            &[],
+            TransportChecksum::Software,
+        )
+        .expect("three SACK blocks with timestamp must fit in 60-byte header");
+        assert_eq!(len, 56);
+        assert_eq!(bytes[12] >> 4, 14);
+        let parsed = TcpPacket::parse(&bytes[..len]).expect("three-block TS ACK should parse");
+        assert_eq!(
+            parsed.options.sack_blocks().as_slice(),
+            three_blocks.as_slice()
+        );
+        assert_eq!(parsed.options.timestamp(), Some(timestamp));
+
+        // Four SACK blocks with timestamps: 10 + 34 = 44 option bytes (> 40, would wrap 16 << 4 to 0).
+        let four_with_ts = ts_base.with_sack_blocks(four_blocks);
+        assert_eq!(four_with_ts.encoded_len(), None);
+        assert_eq!(
+            TcpPacket::encode_with_options(
+                &mut bytes,
+                source,
+                destination,
+                header,
+                four_with_ts,
+                &[],
+                TransportChecksum::Software,
+            ),
+            None
+        );
+        assert_eq!(
+            TcpPacket::encode_headers_scatter(
+                &mut bytes,
+                source,
+                destination,
+                header,
+                four_with_ts,
+                0,
+            ),
+            None
+        );
+
+        // Exact 40-byte options / 60-byte header boundary (data_offset 15) succeeds;
+        // exceeding 40 bytes by one more SACK block is refused.
+        let mut two_blocks = TcpSackBlocks::empty();
+        for &block in &block_list[..2] {
+            two_blocks.push(block).expect("two blocks fit");
+        }
+        let syn_like_base = TcpHeaderOptions::empty()
+            .with_maximum_segment_size(1460)
+            .with_window_scale(4)
+            .with_sack_permitted()
+            .with_timestamp(timestamp);
+        assert_eq!(syn_like_base.max_sack_blocks(), 2);
+        let max_valid = syn_like_base.with_sack_blocks(two_blocks);
+        assert_eq!(max_valid.encoded_len(), Some(40));
+        let len = TcpPacket::encode_with_options(
+            &mut bytes,
+            source,
+            destination,
+            header,
+            max_valid,
+            &[],
+            TransportChecksum::Software,
+        )
+        .expect("exact 60-byte TCP header must encode");
+        assert_eq!(len, TcpPacket::MAX_HEADER_LEN);
+        assert_eq!(bytes[12] >> 4, 15);
+        let parsed = TcpPacket::parse(&bytes[..len]).expect("60-byte TCP header should parse");
+        assert_eq!(
+            parsed.options.sack_blocks().as_slice(),
+            two_blocks.as_slice()
+        );
+        assert_eq!(
+            syn_like_base.with_sack_blocks(three_blocks).encoded_len(),
+            None
+        );
+        assert_eq!(
+            TcpPacket::encode_with_options(
+                &mut bytes,
+                source,
+                destination,
+                header,
+                syn_like_base.with_sack_blocks(three_blocks),
+                &[],
+                TransportChecksum::Software,
+            ),
+            None
+        );
     }
 
     #[test]

@@ -23,14 +23,20 @@ use pci_types::PciAddress;
 use crate::X86Cpu;
 use crate::exceptions::BLOCK_INTERRUPT_VECTORS;
 use crate::iommu::X86DmaPool;
-use crate::pci::PciRoot;
+use crate::pci::{PciRoot, VirtioFunctions};
 
-type X86VirtioBlockDevice =
+pub(crate) type X86VirtioBlockDevice =
     VirtioBlockResource<VirtioPciTransport<X86DmaPool>, X86Cpu, helios_kernel::BlockPages>;
 
 #[derive(Clone)]
 pub(crate) struct VirtioBlockDevice {
     device: X86VirtioBlockDevice,
+}
+
+impl VirtioBlockDevice {
+    pub(crate) fn device(&self) -> &X86VirtioBlockDevice {
+        &self.device
+    }
 }
 
 /// One block function the bootstrap processor brought up, together with
@@ -48,15 +54,15 @@ impl ExternalInterruptHandler for VirtioBlockDevice {
 
 /// Every PCI function that carries a block device, up to the block
 /// interrupt vectors this backend has; the rest are refused by name.
-pub(crate) fn discover(pci: &PciRoot) -> Vec<PciAddress> {
-    helios_kernel::admit_block_devices(pci.find_virtio_functions(DeviceType::Block).collect())
+pub(crate) fn discover(virtio: &VirtioFunctions) -> Vec<PciAddress> {
+    helios_kernel::admit_block_devices(virtio.find_virtio_functions(DeviceType::Block).collect())
 }
 
 /// Brings up every block function and hands them to the kernel, which
 /// gives each the role its serial names.
-pub(crate) fn install<WatchdogImpl>(
+pub(crate) fn install<WatchdogImpl, MeasuredBootImpl>(
     cpu: &X86Cpu,
-    kernel: &helios_kernel::Kernel<X86Cpu, WatchdogImpl>,
+    kernel: &helios_kernel::Kernel<X86Cpu, WatchdogImpl, MeasuredBootImpl>,
     pci: &PciRoot,
     functions: &[(PciAddress, X86DmaPool)],
     destination_apic_id: u32,
@@ -65,6 +71,7 @@ pub(crate) fn install<WatchdogImpl>(
 ) -> Vec<BlockInterrupt>
 where
     WatchdogImpl: helios_hal::watchdog::Watchdog + Clone,
+    MeasuredBootImpl: helios_hal::measured_boot::MeasuredBoot,
 {
     let discovered: Vec<BlockInterrupt> = functions
         .iter()
@@ -75,7 +82,7 @@ where
                 &pci.access(),
                 *address,
                 pci,
-                *dma,
+                dma.clone(),
                 Some(msix_vector),
                 cpu.clone(),
                 BlockDeviceRights::READ | BlockDeviceRights::WRITE,
@@ -93,21 +100,43 @@ where
         })
         .collect();
 
-    let devices = discovered
+    let devices: Vec<_> = discovered
         .iter()
         .map(|interrupt| interrupt.device.device.clone())
         .collect();
     let state = debug_state.clone();
-    // Swap is not wired on this backend (see the caller), so the scratch
-    // disk is proved and counted but nothing writes to it yet. Nothing
-    // mounts a disk yet either, so the mount sources' cache is held by
-    // its reclaim task alone.
+    let spawner = kernel.spawner();
+    let timer = kernel.timer();
+    let native_spaces = kernel.native_spaces();
+    let swap_cpu = cpu.clone();
+    if !devices.is_empty() {
+        debug_state.begin_block_discovery();
+    }
     helios_kernel::install_block_devices(
         kernel,
         root,
         devices,
-        move |service, _scratch, _mount_sources| {
+        move |service, scratch, mount_sources, hibernate| {
             state.install_block_service(service);
+            if let Some(cache) = mount_sources {
+                state.install_mount_sources(cache);
+            }
+            if let Some(hibernate) = hibernate {
+                state.install_hibernate_disk(hibernate);
+            }
+            state.finish_block_discovery();
+            if let Some(swap) = helios_kernel::install_scratch_swap(
+                state.instance_registry(),
+                native_spaces,
+                scratch,
+                spawner,
+                timer,
+                swap_cpu,
+                "virtio-blk",
+                helios_virtio::VirtioBlockSwapBackend::new,
+            ) {
+                state.install_swap(swap);
+            }
         },
     );
     discovered

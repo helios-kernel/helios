@@ -31,17 +31,29 @@
 //! wakes [`VirtioBalloonDevice::config_changed`] waiters.
 
 use core::future::Future;
+use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use arrayvec::ArrayVec;
 use async_lock::Mutex;
 use helios_hal::balloon::{MemoryBalloon, MemoryStat, MemoryStatTag};
 use helios_hal::io::{IoError, IoResult};
 
-use crate::bus::{DeviceBus, DmaPool};
-use crate::features::{NegotiatedFeatures, RING_FEATURES, negotiate_with};
-use crate::inflight::{InFlight, await_completion, submit_chain};
+use helios_hal::dma::{DmaForeignMapping, DmaMemory};
+use helios_hal::iommu::{DmaAccess, PhysicalRange};
+
+use crate::bus::DeviceBus;
+use crate::features::{NegotiatedFeatures, RING_FEATURES, negotiate_with, renegotiate};
+use crate::inflight::{
+    InFlight, await_completion, drain_to_idle, reinitialize_posted, reinitialize_requests,
+    submit_lent,
+};
 use crate::notify::Notify;
-use crate::queue::{MAX_CHAIN_BUFFERS, VirtQueue};
+use crate::queue::{
+    ControlSlots, Lend, MAX_CHAIN_BUFFERS, Part, TransportBuffer, TransportForeignMapping,
+    VirtQueue, control_slots,
+};
+use crate::resume::{DeviceReset, QuiesceError, ReinitError, conclude, driver_ok};
 use crate::transport::{DeviceStatus, DeviceType, VirtioTransport};
 
 /// Page size the balloon protocol counts in (virtio 1.2 §5.5.6). It is
@@ -97,10 +109,12 @@ const QUEUE_SIZE: u16 = 16;
 
 /// Page-frame numbers one inflate or deflate request carries.
 ///
-/// The array is built on the caller's stack for the duration of the
-/// request, so it is bounded rather than sized after the range the
-/// caller passed.
+/// The list is staged in the request's control slot, which is sized for
+/// exactly this many, so it is bounded rather than sized after the range
+/// the caller passed.
 const PFNS_PER_REQUEST: usize = 256;
+/// A page-frame number on the wire: a little-endian 32-bit word.
+const PFN_BYTES: usize = size_of::<u32>();
 
 /// Statistics entries one stats reply carries.
 const STATS_PER_REPLY: usize = 8;
@@ -130,53 +144,114 @@ const fn stat_tag(tag: MemoryStatTag) -> u16 {
 /// waiting on. A device-wide notification would let the task parked on
 /// one queue consume the wake-up belonging to another, whose completion
 /// would then sit in the used ring with nobody left to reap it.
+/// Active foreign DMA mappings parked for a free-page report or hint
+/// batch until the device returns the chain.
+struct BalloonLent<T: VirtioTransport>(ArrayVec<TransportForeignMapping<T>, MAX_CHAIN_BUFFERS>);
+
+impl<T: VirtioTransport> Default for BalloonLent<T> {
+    fn default() -> Self {
+        Self(ArrayVec::new())
+    }
+}
+
+impl<T: VirtioTransport> Lend for BalloonLent<T> {
+    fn lent(&mut self, _index: usize) -> Option<&mut [u8]> {
+        None
+    }
+}
+
 struct BalloonQueue<T: VirtioTransport> {
     queue: Mutex<VirtQueue<T>>,
-    inflight: InFlight<{ QUEUE_SIZE as usize }>,
+    inflight: InFlight<{ QUEUE_SIZE as usize }, BalloonLent<T>>,
+    /// The page-frame lists, command identifiers and statistics the
+    /// device reads, one slot per descriptor.
+    slots: ControlSlots<TransportBuffer<T>>,
     interrupts: Notify,
 }
 
 impl<T: VirtioTransport> BalloonQueue<T> {
+    /// A queue whose requests carry up to `request_bytes` of driver-built
+    /// bytes. Free-page ranges are the guest's own memory, named in place
+    /// and not counted in it.
     fn new(
         transport: &T,
         index: u16,
         chain_limit: u16,
+        request_bytes: usize,
         features: NegotiatedFeatures,
     ) -> IoResult<Self> {
         let size = transport.queue_max_size(index).min(QUEUE_SIZE);
         if size == 0 || !size.is_power_of_two() {
             return Err(IoError::Unsupported);
         }
+        let queue = VirtQueue::new(transport, index, size, chain_limit, features)?;
+        let slots = control_slots(transport, &queue, request_bytes, 0)?;
         Ok(Self {
-            queue: Mutex::new(VirtQueue::new(
-                transport,
-                index,
-                size,
-                chain_limit,
-                features,
-            )?),
+            queue: Mutex::new(queue),
             inflight: InFlight::new(),
+            slots,
             interrupts: Notify::new(),
         })
     }
 
     /// Places one chain and waits for the device to finish it.
+    ///
+    /// `inputs` are copied into the request's control slot. `outputs` are
+    /// the caller's own memory.
     async fn request(
         &self,
         transport: &T,
         inputs: &[&[u8]],
         outputs: &mut [&mut [u8]],
     ) -> IoResult<u32> {
-        let token = submit_chain(&self.inflight, &self.queue, transport, inputs, outputs).await?;
-        await_completion(&self.inflight, &self.queue, token, || {
-            self.interrupts.notified()
-        })
+        let dma = transport.bus().dma();
+        let mut parts: ArrayVec<Part<'_>, MAX_CHAIN_BUFFERS> = ArrayVec::new();
+        let mut mappings: ArrayVec<TransportForeignMapping<T>, MAX_CHAIN_BUFFERS> = ArrayVec::new();
+        for bytes in inputs {
+            parts.push(Part::Request(bytes));
+        }
+        for bytes in outputs.iter_mut() {
+            let physical = dma.physical_address(bytes)?;
+            let mapping = dma.map_foreign(
+                PhysicalRange::new(physical, bytes.len() as u64),
+                DmaAccess::READ | DmaAccess::WRITE,
+            )?;
+            let address = mapping.device_address();
+            mappings
+                .try_push(mapping)
+                .map_err(|_| IoError::OutOfBounds)?;
+            parts.push(Part::DeviceWrite {
+                address,
+                len: bytes.len(),
+            });
+        }
+        let ticket = submit_lent(
+            &self.inflight,
+            &self.queue,
+            transport,
+            &self.slots,
+            &parts,
+            BalloonLent(mappings),
+        )
         .await
+        .map_err(|error| error.into_error())?;
+        let reply = await_completion(&self.queue, ticket, || self.interrupts.notified()).await?;
+        Ok(reply.written())
     }
 
     /// Wakes whoever is waiting on this queue.
     fn wake(&self) {
         self.interrupts.notify_all();
+    }
+
+    /// Waits for every request the device owns on this queue.
+    fn quiesce(
+        &self,
+        transport: &T,
+        index: u16,
+        expired: &mut impl FnMut() -> bool,
+    ) -> Result<(), QuiesceError> {
+        drain_to_idle(&self.inflight, &self.queue, transport, index, expired)
     }
 
     fn shutdown(&mut self, transport: &T) {
@@ -186,12 +261,15 @@ impl<T: VirtioTransport> BalloonQueue<T> {
 
 /// A virtio memory-balloon device.
 pub struct VirtioBalloonDevice<T: VirtioTransport> {
-    transport: T,
+    pub(crate) transport: T,
     inflate: BalloonQueue<T>,
     deflate: BalloonQueue<T>,
     stats: Option<BalloonQueue<T>>,
     free_page: Option<BalloonQueue<T>>,
     reporting: Option<BalloonQueue<T>>,
+    /// Where the optional queues sit, which the offered features fixed at
+    /// bring-up and a re-initialisation re-checks.
+    layout: QueueLayout,
     /// Wakes tasks parked on a configuration change.
     config_changes: Notify,
     features: NegotiatedFeatures,
@@ -215,19 +293,45 @@ impl<T: VirtioTransport> VirtioBalloonDevice<T> {
         })?;
         let layout = QueueLayout::from_offered(offered);
 
-        let inflate = BalloonQueue::new(&transport, INFLATE_QUEUE_INDEX, 1, features)?;
-        let deflate = BalloonQueue::new(&transport, DEFLATE_QUEUE_INDEX, 1, features)?;
+        let inflate = BalloonQueue::new(
+            &transport,
+            INFLATE_QUEUE_INDEX,
+            1,
+            PFNS_PER_REQUEST * PFN_BYTES,
+            features,
+        )?;
+        let deflate = BalloonQueue::new(
+            &transport,
+            DEFLATE_QUEUE_INDEX,
+            1,
+            PFNS_PER_REQUEST * PFN_BYTES,
+            features,
+        )?;
         let stats = layout
             .stats
-            .map(|index| BalloonQueue::new(&transport, index, 1, features))
+            .map(|index| {
+                BalloonQueue::new(&transport, index, 1, STATS_PER_REPLY * STAT_BYTES, features)
+            })
             .transpose()?;
+        // A command identifier, or a run of free memory the driver does
+        // not own the bytes of.
         let free_page = layout
             .free_page
-            .map(|index| BalloonQueue::new(&transport, index, MAX_CHAIN_BUFFERS as u16, features))
+            .map(|index| {
+                BalloonQueue::new(
+                    &transport,
+                    index,
+                    MAX_CHAIN_BUFFERS as u16,
+                    size_of::<u32>(),
+                    features,
+                )
+            })
             .transpose()?;
         let reporting = layout
             .reporting
-            .map(|index| BalloonQueue::new(&transport, index, MAX_CHAIN_BUFFERS as u16, features))
+            .map(|index| {
+                BalloonQueue::new(&transport, index, MAX_CHAIN_BUFFERS as u16, 0, features)
+            })
             .transpose()?;
 
         transport.set_status(
@@ -244,6 +348,7 @@ impl<T: VirtioTransport> VirtioBalloonDevice<T> {
             stats,
             free_page,
             reporting,
+            layout,
             config_changes: Notify::new(),
             features,
             actual_pages: AtomicU32::new(0),
@@ -317,6 +422,81 @@ impl<T: VirtioTransport> VirtioBalloonDevice<T> {
                 self.reporting.as_ref(),
             ])
             .flatten()
+    }
+
+    /// Waits for every request the device owns to complete, so the device
+    /// may be reset. See [`crate::resume`] for the contract; `expired`
+    /// says when the caller's deadline has passed.
+    ///
+    /// The inflate, deflate, free-page and reporting queues carry
+    /// requests the device answers as it reads them. The statistics queue
+    /// is not waited on: its buffer is posted for the device to use when
+    /// it next wants statistics, which may be never.
+    pub fn quiesce(&self, mut expired: impl FnMut() -> bool) -> Result<(), QuiesceError> {
+        self.inflate
+            .quiesce(&self.transport, INFLATE_QUEUE_INDEX, &mut expired)?;
+        self.deflate
+            .quiesce(&self.transport, DEFLATE_QUEUE_INDEX, &mut expired)?;
+        if let (Some(queue), Some(index)) = (&self.free_page, self.layout.free_page) {
+            queue.quiesce(&self.transport, index, &mut expired)?;
+        }
+        if let (Some(queue), Some(index)) = (&self.reporting, self.layout.reporting) {
+            queue.quiesce(&self.transport, index, &mut expired)?;
+        }
+        Ok(())
+    }
+
+    /// Brings a reset device back with the features it had, after
+    /// [`Self::quiesce`].
+    ///
+    /// A reset balloon holds nothing: whatever the host had reclaimed was
+    /// given back or lost with it, so `actual` is reported as zero. The
+    /// returned [`DeviceReset`] tells the balloon's owner that the frames
+    /// it had inflated are no longer held by the host and that the target
+    /// is to be read again; the runs it handed over are its own records,
+    /// not the driver's. A waiting statistics request is released empty
+    /// so its task posts a fresh buffer.
+    pub fn reinitialize(&self) -> Result<DeviceReset, ReinitError> {
+        conclude(&self.transport, self.restore(), |resumed| {
+            self.inflate.inflight.resume(resumed);
+            self.deflate.inflight.resume(resumed);
+            if let Some(queue) = &self.free_page {
+                queue.inflight.resume(resumed);
+            }
+            if let Some(queue) = &self.reporting {
+                queue.inflight.resume(resumed);
+            }
+            if let Some(queue) = &self.stats {
+                queue.inflight.resume(resumed);
+            }
+        })
+    }
+
+    fn restore(&self) -> Result<DeviceReset, ReinitError> {
+        let device = DeviceType::MemoryBalloon;
+        renegotiate(&self.transport, self.features)?;
+        // The queue indices follow what the device offers, and the
+        // driver's rings were built for one layout.
+        if QueueLayout::from_offered(self.transport.device_features()) != self.layout {
+            return Err(ReinitError::DeviceChanged {
+                device,
+                what: "queue layout",
+            });
+        }
+        reinitialize_requests(&self.inflate.queue, &self.transport, INFLATE_QUEUE_INDEX)?;
+        reinitialize_requests(&self.deflate.queue, &self.transport, DEFLATE_QUEUE_INDEX)?;
+        if let (Some(queue), Some(index)) = (&self.free_page, self.layout.free_page) {
+            reinitialize_requests(&queue.queue, &self.transport, index)?;
+        }
+        if let (Some(queue), Some(index)) = (&self.reporting, self.layout.reporting) {
+            reinitialize_requests(&queue.queue, &self.transport, index)?;
+        }
+        if let (Some(queue), Some(index)) = (&self.stats, self.layout.stats) {
+            reinitialize_posted(&queue.inflight, &queue.queue, &self.transport, index)?;
+        }
+        driver_ok(&self.transport);
+        self.set_actual(0);
+        Ok(DeviceReset { device })
     }
 
     /// Waits for the device to change its configuration space.
@@ -449,7 +629,12 @@ impl<T: VirtioTransport> VirtioBalloonDevice<T> {
             return Err(IoError::OutOfBounds);
         }
         let mut encoded = [0_u8; STATS_PER_REPLY * STAT_BYTES];
-        for (entry, stat) in encoded.chunks_exact_mut(STAT_BYTES).zip(stats) {
+        for (entry, stat) in encoded
+            .as_chunks_mut::<STAT_BYTES>()
+            .0
+            .iter_mut()
+            .zip(stats)
+        {
             entry[..2].copy_from_slice(&stat_tag(stat.tag).to_le_bytes());
             entry[2..].copy_from_slice(&stat.value.to_le_bytes());
         }
@@ -476,7 +661,9 @@ impl<T: VirtioTransport> VirtioBalloonDevice<T> {
                 return Err(IoError::OutOfBounds);
             }
             for page in range.chunks(BALLOON_PAGE_SIZE) {
-                let address = dma.dma_addr(page.as_ptr())?;
+                // Balloon inflate/deflate payloads always carry guest physical
+                // page frame numbers, never IOMMU IOVAs (virtio 1.2 §5.5.6).
+                let address = dma.physical_address(page)?;
                 if !address.is_multiple_of(BALLOON_PAGE_SIZE as u64) {
                     return Err(IoError::OutOfBounds);
                 }
@@ -635,7 +822,10 @@ mod tests {
         CONFIG_NUM_PAGES, F_DEFLATE_ON_OOM, F_FREE_PAGE_HINT, F_MUST_TELL_HOST, F_PAGE_REPORTING,
         F_STATS_VQ, FREE_PAGE_CMD_ID_STOP, QueueLayout, VirtioBalloonDevice,
     };
-    use crate::bus::DmaBuffer;
+    use helios_hal::dma::DmaBuffer;
+
+    use crate::features::RenegotiateError;
+    use crate::resume::{DeviceReset, QuiesceError, ReinitError};
     use crate::testing::{FakeTransport, FakeTransportConfig, WindowDmaBuffer, WindowDmaPool};
     use crate::transport::{DeviceType, VirtioFeatures, VirtioTransport};
     use alloc::vec::Vec;
@@ -699,7 +889,7 @@ mod tests {
 
         /// The address the device sees for the first page.
         fn device_base(&self) -> u64 {
-            self.0.phys_addr()
+            self.0.device_address().get()
         }
     }
 
@@ -825,15 +1015,12 @@ mod tests {
         let mut inflate = pin!(device.inflate(&mut ranges));
         assert!(block_on(poll_once(inflate.as_mut())).is_none());
 
-        let chain = device
-            .inflate
-            .queue
-            .try_lock()
-            .expect("the driver parked without the queue lock")
-            .device_request(0);
+        let chain = device.inflate.slots.request_bytes(0, 3 * 4);
         let pfns: Vec<u32> = chain
-            .chunks_exact(4)
-            .map(|word| u32::from_le_bytes(word.try_into().expect("four bytes")))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&word| u32::from_le_bytes(word))
             .collect();
         assert_eq!(
             pfns,
@@ -851,6 +1038,41 @@ mod tests {
     /// Giving frames back is a different queue from handing them over,
     /// and a driver that confused the two would tell the host to reclaim
     /// memory the guest had just taken back.
+    /// The page-frame numbers live in the request's own slot, so a caller
+    /// that drops its inflate and reuses its ranges cannot change what
+    /// the device reads.
+    #[test]
+    fn a_dropped_inflate_keeps_its_page_frame_numbers_in_the_slot() {
+        let dma = arena();
+        let device = device_with(ALL_BALLOON_FEATURES, dma.clone());
+        let mut pages = Pages::new(&dma, 1);
+        let base = pages.device_base();
+        {
+            let mut ranges = [pages.range(1)];
+            let mut inflate = pin!(device.inflate(&mut ranges));
+            assert!(block_on(poll_once(inflate.as_mut())).is_none());
+        }
+        assert!(
+            !device.inflate.inflight.is_idle(0),
+            "the chain is still with the device, so its slot stays held"
+        );
+        assert_eq!(
+            device.inflate.slots.request_bytes(0, 4),
+            ((base >> 12) as u32).to_le_bytes()
+        );
+
+        // A second request takes another slot while the first is held.
+        let mut ranges = [pages.range(1)];
+        let mut second = pin!(device.inflate(&mut ranges));
+        assert!(block_on(poll_once(second.as_mut())).is_none());
+        assert!(!device.inflate.inflight.is_idle(1));
+
+        // The device finishing the dropped chain releases its identifier.
+        complete(&device, 0, 0);
+        assert!(block_on(poll_once(second.as_mut())).is_none());
+        assert!(device.inflate.inflight.is_idle(0));
+    }
+
     #[test]
     fn deflate_posts_on_the_deflate_queue() {
         let dma = arena();
@@ -879,12 +1101,7 @@ mod tests {
             idle_inflate,
             "the inflate queue must not carry a deflate request"
         );
-        let request = device
-            .deflate
-            .queue
-            .try_lock()
-            .expect("the driver parked without the queue lock")
-            .device_request(0);
+        let request = device.deflate.slots.request_bytes(0, 4);
         assert_eq!(request, ((base >> 12) as u32).to_le_bytes());
 
         complete(&device, 1, 0);
@@ -958,14 +1175,7 @@ mod tests {
         let mut begin = pin!(device.begin_free_page_hint(7));
         let token = next_token(free_page);
         assert!(block_on(poll_once(begin.as_mut())).is_none());
-        assert_eq!(
-            free_page
-                .queue
-                .try_lock()
-                .expect("idle queue")
-                .device_request(token),
-            7_u32.to_le_bytes()
-        );
+        assert_eq!(free_page.slots.request_bytes(token, 4), 7_u32.to_le_bytes());
         complete(&device, 3, token);
         assert_eq!(block_on(poll_once(begin.as_mut())), Some(Ok(())));
 
@@ -989,11 +1199,7 @@ mod tests {
         let token = next_token(free_page);
         assert!(block_on(poll_once(end.as_mut())).is_none());
         assert_eq!(
-            free_page
-                .queue
-                .try_lock()
-                .expect("idle queue")
-                .device_request(token),
+            free_page.slots.request_bytes(token, 4),
             FREE_PAGE_CMD_ID_STOP.to_le_bytes()
         );
         complete(&device, 3, token);
@@ -1036,11 +1242,8 @@ mod tests {
             .stats
             .as_ref()
             .expect("stats queue")
-            .queue
-            .try_lock()
-            .expect("idle queue")
-            .device_request(0);
-        assert_eq!(payload.len(), 20);
+            .slots
+            .request_bytes(0, 20);
         assert_eq!(u16::from_le_bytes([payload[0], payload[1]]), 5);
         assert_eq!(
             u64::from_le_bytes(payload[2..10].try_into().expect("eight bytes")),
@@ -1106,5 +1309,158 @@ mod tests {
         device.transport.raise_interrupt(CONFIG_CHANGE_INTERRUPT);
         device.handle_interrupt();
         assert_eq!(block_on(poll_once(changed.as_mut())), Some(()));
+    }
+
+    #[test]
+    fn quiesce_waits_for_inflate_and_deflate_but_not_for_the_statistics_buffer() {
+        let dma = arena();
+        let device = device_with(ALL_BALLOON_FEATURES, dma.clone());
+        let mut inflated = Pages::new(&dma, 1);
+        let mut deflated = Pages::new(&dma, 1);
+        let mut inflate_ranges = [inflated.range(1)];
+        let mut deflate_ranges = [deflated.range(1)];
+        let mut inflate = pin!(device.inflate(&mut inflate_ranges));
+        let mut deflate = pin!(device.deflate(&mut deflate_ranges));
+        assert!(block_on(poll_once(inflate.as_mut())).is_none());
+        assert!(block_on(poll_once(deflate.as_mut())).is_none());
+        // The statistics buffer sits with the device until it asks.
+        let stats = [MemoryStat {
+            tag: MemoryStatTag::Free,
+            value: 7,
+        }];
+        let mut submit = pin!(device.submit_stats(&stats));
+        assert!(block_on(poll_once(submit.as_mut())).is_none());
+
+        let mut answers = [(0_u16, 0_u16), (1, 0)].into_iter();
+        let mut passes = 0;
+        device
+            .quiesce(|| {
+                passes += 1;
+                if let Some((queue, token)) = answers.next() {
+                    complete(&device, queue, token);
+                }
+                false
+            })
+            .expect("the device answers inside the deadline");
+        assert_eq!(passes, 2, "one pass per queue that had a request");
+
+        assert_eq!(block_on(poll_once(inflate.as_mut())), Some(Ok(())));
+        assert_eq!(block_on(poll_once(deflate.as_mut())), Some(Ok(())));
+        assert!(
+            block_on(poll_once(submit.as_mut())).is_none(),
+            "the statistics buffer is still posted"
+        );
+    }
+
+    #[test]
+    fn quiesce_gives_up_when_the_deadline_passes() {
+        let dma = arena();
+        let device = device_with(ALL_BALLOON_FEATURES, dma.clone());
+        let mut pages = Pages::new(&dma, 1);
+        let mut ranges = [pages.range(1)];
+        let mut inflate = pin!(device.inflate(&mut ranges));
+        assert!(block_on(poll_once(inflate.as_mut())).is_none());
+
+        assert_eq!(
+            device.quiesce(|| true),
+            Err(QuiesceError::RequestsStillInFlight {
+                device: DeviceType::MemoryBalloon,
+                queue: 0,
+                count: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn a_reset_balloon_reports_nothing_held_and_serves_requests_again() {
+        let dma = arena();
+        let device = device_with(ALL_BALLOON_FEATURES, dma.clone());
+        device.set_actual(512);
+        let mut pages = Pages::new(&dma, 1);
+        let mut ranges = [pages.range(1)];
+        let mut inflate = pin!(device.inflate(&mut ranges));
+        assert!(block_on(poll_once(inflate.as_mut())).is_none());
+        let stats = [MemoryStat {
+            tag: MemoryStatTag::Free,
+            value: 7,
+        }];
+        let mut submit = pin!(device.submit_stats(&stats));
+        assert!(block_on(poll_once(submit.as_mut())).is_none());
+        device
+            .quiesce(|| {
+                complete(&device, 0, 0);
+                false
+            })
+            .expect("the device answers inside the deadline");
+
+        device.transport.reset_behind_the_driver();
+        assert_eq!(
+            device.reinitialize(),
+            Ok(DeviceReset {
+                device: DeviceType::MemoryBalloon
+            })
+        );
+
+        assert_eq!(device.actual_pages(), 0);
+        assert_eq!(
+            device.transport.read_config_u32(CONFIG_ACTUAL),
+            0,
+            "the device is told it holds nothing"
+        );
+        assert_eq!(block_on(poll_once(inflate.as_mut())), Some(Ok(())));
+        assert_eq!(
+            block_on(poll_once(submit.as_mut())),
+            Some(Ok(())),
+            "a statistics request the device will never answer is released, not parked for ever"
+        );
+        // Five queues, each programmed at bring-up and again after the
+        // reset, at the same memory.
+        let programmed = device.transport.programmed_queues();
+        assert_eq!(programmed.len(), 10);
+        for queue in 0..5_u16 {
+            let runs: Vec<_> = programmed
+                .iter()
+                .filter(|programming| programming.index == queue)
+                .collect();
+            assert_eq!(runs.len(), 2);
+            assert_eq!(runs[0], runs[1]);
+        }
+        let mut again = Pages::new(&dma, 1);
+        let mut ranges = [again.range(1)];
+        let mut inflate = pin!(device.inflate(&mut ranges));
+        assert!(block_on(poll_once(inflate.as_mut())).is_none());
+        complete(&device, 0, 0);
+        assert_eq!(block_on(poll_once(inflate.as_mut())), Some(Ok(())));
+    }
+
+    #[test]
+    fn a_device_that_offers_fewer_features_after_the_reset_is_refused() {
+        let device = device();
+        device.transport.withdraw_features(F_MUST_TELL_HOST);
+
+        assert_eq!(
+            device.reinitialize(),
+            Err(ReinitError::Renegotiate(
+                RenegotiateError::FeatureWithdrawn {
+                    device: DeviceType::MemoryBalloon,
+                    bit: 0,
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn a_device_whose_queues_moved_after_the_reset_is_refused() {
+        let device = device_with(VirtioFeatures::VERSION_1.bits() | F_PAGE_REPORTING, arena());
+        // A feature that puts a queue ahead of the reporting queue.
+        device.transport.offer_features(F_STATS_VQ);
+
+        assert_eq!(
+            device.reinitialize(),
+            Err(ReinitError::DeviceChanged {
+                device: DeviceType::MemoryBalloon,
+                what: "queue layout",
+            })
+        );
     }
 }

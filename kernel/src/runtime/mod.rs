@@ -9,13 +9,16 @@
 mod state;
 mod types;
 
-pub use state::RuntimeState;
+pub use state::{
+    FatalEscalationAction, FatalEscalationRecord, RuntimeState, SnapshotHold, SnapshotHoldBusy,
+};
 pub use types::{
-    AuthorityDomain, ComponentHostFilesystemState, ComponentHostNetwork, ComponentNetworkService,
-    ComponentNetworkState, DnsError, DnsErrorKind, ExecOutput, ExecResult, HostDirEntry,
-    HostDirLimit, HostFileSystem, HostFsError, HostFsErrorKind, HostMetadata, HostShareRestore,
-    Ipv4Address, NetworkErrorDetail, NetworkHandle, NetworkIpAddress, NetworkPacketPump,
-    ObjectIdentity, PingError, PingErrorKind, PingReply, RegisteredTcpReadBuffer, SocketReadiness,
-    TcpAccepted, TcpError, TcpErrorKind, TcpListener, TcpReadProgress, TcpWriteProgress,
-    UdpBinding, UdpDatagram, UdpError, UdpErrorKind,
+    AuthorityDomain, ComponentHostNetwork, ComponentNetworkService, ComponentNetworkState,
+    DnsError, DnsErrorKind, ExecOutput, ExecResult, HostCreation, HostDirEntry, HostDirLimit,
+    HostFileSystem, HostFilledWrite, HostFsError, HostFsErrorKind, HostMetadata, HostShareRestore,
+    HostWrite, HttpsRecord, IcmpEchoDatagram, Ipv4Address, NetworkErrorDetail, NetworkHandle,
+    NetworkIpAddress, NetworkPacketPump, ObjectIdentity, PacketFrame, PingError, PingErrorKind,
+    PingReply, RegisteredTcpReadBuffer, SocketReadiness, TcpAccepted, TcpBytesPieces,
+    TcpConnectPoll, TcpError, TcpErrorKind, TcpListener, TcpPayloadPieces, TcpReadInto,
+    TcpReadProgress, TcpWriteProgress, UdpBinding, UdpDatagram, UdpError, UdpErrorKind,
 };

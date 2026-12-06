@@ -5,12 +5,18 @@ extern crate alloc;
 mod address;
 mod checksum;
 mod congestion;
+mod delivery_rate;
 mod dhcp;
 mod dns;
 mod hash;
+mod icmp_rate;
+mod index;
 mod isn;
 mod ndp;
 mod packet;
+#[cfg(test)]
+mod path_sim;
+mod secret;
 mod stack;
 mod tcp;
 mod types;
@@ -18,6 +24,7 @@ mod types;
 use core::future::Future;
 
 use bytes::Bytes;
+use helios_hal::dma::DmaSpaceMark;
 use helios_hal::io::IoResult;
 use thiserror::Error;
 
@@ -30,21 +37,24 @@ pub use checksum::{
     tcpv4_checksum, tcpv6_checksum, udp_checksum, udp_checksum_valid, udp_pseudo_header_checksum,
 };
 pub use congestion::{
-    AckSample, BbrV3, CongestionControl, CongestionEvent, CongestionWindow, Cubic, NewReno,
-    PacingRate, RecoveryAction,
+    AckSample, BbrV3, CongestionControl, CongestionEvent, CongestionWindow, Cubic, LostPacket,
+    NewReno, PacingRate, PacketSent, RateSample, RecoveryAction, RecoveryTrigger, SendSnapshot,
 };
 pub use dhcp::{
-    DHCP_CLIENT_PORT, DHCP_SERVER_PORT, DhcpClientMessage, DhcpDnsServers, DhcpMessageType,
-    DhcpOptionBuffer, DhcpOptionWriter, DhcpPacket, DhcpServerMessage, MAX_DHCP_DNS_SERVERS,
+    DHCP_CLIENT_PORT, DHCP_SERVER_PORT, DhcpAction, DhcpClient, DhcpClientMessage, DhcpDestination,
+    DhcpDnsServers, DhcpMessageType, DhcpOptionBuffer, DhcpOptionWriter, DhcpPacket,
+    DhcpServerMessage, DhcpState, DhcpTransmit, MAX_DHCP_DNS_SERVERS, next_transaction_id,
 };
 pub use dns::{
-    DNS_MAX_ADDRESS_RECORDS, DNS_PORT, DnsMessage, DnsQuestionWriter, DnsRecordType, DnsResponse,
+    DNS_MAX_ADDRESS_RECORDS, DNS_MAX_ALPN_IDS, DNS_MAX_CNAME_CHAIN, DNS_PORT, DnsHttpsOutcome,
+    DnsHttpsRecord, DnsMessage, DnsQuery, DnsQuestionWriter, DnsRcode, DnsRecordType, DnsResponse,
+    DnsWireName, HTTPS_DEFAULT_PORT,
 };
 pub use hash::{
-    FlowHash, FlowTuple, RSS_INDIRECTION_ENTRIES, RSS_KEY_BYTES, STANDARD_RSS_KEY, flow_hash,
-    rss_indirection_entry, toeplitz,
+    DestinationPortHashes, FlowHash, FlowTuple, RSS_INDIRECTION_ENTRIES, RSS_KEY_BYTES,
+    STANDARD_RSS_KEY, flow_hash, rss_indirection_entry, toeplitz,
 };
-pub use isn::{IsnSecret, initial_sequence_number};
+pub use isn::initial_sequence_number;
 pub use ndp::{
     AdvertisedAddress, Ipv6DnsServers, Ipv6RouterConfiguration, MAX_ADVERTISED_PREFIXES,
     MAX_IPV6_DNS_SERVERS, MAX_ROUTER_SOLICITATIONS, NeighborDiscovery, OnLinkPrefix,
@@ -58,9 +68,10 @@ pub use packet::{
     NdpRecursiveDnsServers, TcpFlags, TcpHeader, TcpHeaderOptions, TcpOptions, TcpPacket,
     TcpSackBlock, TcpSackBlocks, TcpTimestampOption, TransportChecksum, TransportPorts, UdpPacket,
 };
+pub use secret::StackSecret;
 pub use stack::{
     DEFAULT_TCP_LISTEN_BACKLOG, DhcpLease, DnsQueryId, IcmpEchoKey, IcmpEchoReply,
-    Ipv4MulticastMembership, MAX_ICMP_ECHO_REPLIES, MAX_IPV4_MULTICAST_MEMBERSHIPS,
+    Ipv4MulticastMembership, MAX_ICMP_ECHO_EXCHANGES, MAX_IPV4_MULTICAST_MEMBERSHIPS,
     MAX_OUTBOUND_FRAMES, MAX_UDP_RX, MAX_UDP_SOCKETS, NeighborCache, NeighborEntry, NeighborState,
     OutboundBatchStatus, Route, RouteTable, RxChecksumOffload, SocketId, Stack, StackConfig,
     StackEvent, StackInstant, TcpAccept, TcpCloseOutcome, TcpConnectState, TcpConnectTerminalError,
@@ -241,27 +252,27 @@ impl AsRef<[u8]> for RxFrame {
     }
 }
 
-/// What one immediate receive drain came to: the frames it wrote into
-/// the caller's slice, and the refusal it stopped on.
+/// What one immediate receive drain came to: the frames it handed to
+/// the caller's sink, and the refusal it stopped on.
 ///
 /// Both halves travel together because a drain that stops partway has
-/// already taken its frames off the device, and a completed receive
-/// buffer cannot be put back. Reporting the error on its own therefore
-/// loses every frame the drain had already taken — one malformed frame
-/// costs the whole batch in front of it, and the peer retransmits data
-/// the guest did in fact receive. So the caller delivers `received`
-/// frames first and handles `refusal` afterwards.
+/// already delivered the frames in front of the refusal, and a
+/// completed receive buffer cannot be put back. Reporting the error on
+/// its own would leave the caller unable to account for those frames —
+/// they reached the stack, and its counters and receive budget have to
+/// say so. So the caller counts `received` first and handles `refusal`
+/// afterwards.
 #[derive(Debug)]
 pub struct RxDrain {
-    /// Frames written into the front of the caller's slice. They belong
-    /// to the caller whether or not the drain went on to be refused.
+    /// Frames the drain handed to the sink. They were delivered whether
+    /// or not the drain went on to be refused.
     pub received: usize,
     /// The error the drain stopped on, if it stopped on one.
     pub refusal: Option<helios_hal::io::IoError>,
 }
 
 impl RxDrain {
-    /// A drain that ran to the end of the caller's slice or to the end
+    /// A drain that ran to the end of the caller's budget or to the end
     /// of what the device had ready.
     pub const fn completed(received: usize) -> Self {
         Self {
@@ -595,6 +606,46 @@ pub struct InterfaceEventMark {
 
 /// Multi-core aware network interface contract used by packet stacks.
 pub trait NetworkInterface: Clone + Send + Sync + 'static {
+    /// A buffer the interface transmits from in place.
+    ///
+    /// [`NetworkInterface::try_transmit_scatter_immediate_on`] reads a
+    /// frame's scatter payload where it is, so the payload has to be
+    /// memory the device can reach. The caller allocates it through
+    /// [`NetworkInterface::transmit_payload`], fills the copy it was
+    /// going to make anyway, and freezes it with `Bytes::from_owner`.
+    type TxPayload: AsMut<[u8]> + AsRef<[u8]> + Send + Sync + 'static;
+
+    /// Allocates a zeroed transmit payload buffer of `bytes` bytes the
+    /// device can reach.
+    ///
+    /// [`helios_hal::io::IoError::Replenishing`] says the interface's
+    /// transmit memory has none free now and more is on its way;
+    /// [`helios_hal::io::IoError::Exhausted`] says it cannot grow, which a
+    /// write reports as back-pressure rather than as a failure. Both are
+    /// waited out the same way: call
+    /// [`NetworkInterface::want_transmit_space`], ask again, and only if
+    /// that is refused too park on
+    /// [`NetworkInterface::transmit_space_changed`]. The protocol and the
+    /// contexts that raise the signal are those of
+    /// [`helios_hal::dma::DmaMemory::want_space`].
+    fn transmit_payload(&self, bytes: usize) -> IoResult<Self::TxPayload>;
+
+    /// The interface's [`helios_hal::dma::DmaMemory::want_space`] for its
+    /// transmit memory.
+    fn want_transmit_space(&self) -> DmaSpaceMark;
+
+    /// The interface's [`helios_hal::dma::DmaMemory::space_mark`] for its
+    /// transmit memory.
+    fn transmit_space_mark(&self) -> DmaSpaceMark;
+
+    /// The interface's [`helios_hal::dma::DmaMemory::space_changed`] for
+    /// its transmit memory.
+    fn transmit_space_changed(&self, mark: DmaSpaceMark) -> impl Future<Output = ()> + Send + '_;
+
+    /// The interface's [`helios_hal::dma::DmaMemory::short_of_space`] for
+    /// its transmit memory.
+    fn transmit_short_of_space(&self) -> bool;
+
     /// Returns the hardware MAC address programmed for this interface.
     fn mac_address(&self) -> EthernetAddress;
 
@@ -611,6 +662,32 @@ pub trait NetworkInterface: Clone + Send + Sync + 'static {
         1
     }
 
+    /// Makes queue pairs `0..pairs` the ones the device delivers
+    /// received frames on and reads transmissions from.
+    ///
+    /// A multiqueue device activates its pairs by count, never one by
+    /// one, so the live pairs are always a prefix of the
+    /// [`Self::queue_pair_count`] pairs brought up. Every pair keeps its
+    /// rings and buffers while it is not live, so raising the count
+    /// again resumes it where it stopped. `pairs` is at least one and at
+    /// most [`Self::queue_pair_count`].
+    ///
+    /// Synchronous: the device answers a control command in the time a
+    /// descriptor completes, and the caller polls for the answer. The
+    /// caller serialises calls; two in flight at once is a caller bug.
+    /// An `Err` means the device refused the count and kept the one it
+    /// had.
+    fn set_active_queue_pairs(&self, pairs: usize) -> IoResult<()>;
+
+    /// Delivers `pair`'s completion interrupts to `processor` from the
+    /// next one on.
+    ///
+    /// No interrupt is lost across the change: one already raised is
+    /// handled where it was sent, and one raised while the delivery is
+    /// being changed arrives at the new destination. The caller
+    /// serialises calls and names an online processor.
+    fn steer_queue_pair(&self, pair: usize, processor: helios_hal::cpu::ProcessorId);
+
     /// Returns hardware capabilities used to select stack data paths.
     fn capabilities(&self) -> InterfaceCapabilities {
         InterfaceCapabilities {
@@ -619,55 +696,43 @@ pub trait NetworkInterface: Clone + Send + Sync + 'static {
         }
     }
 
-    /// Attempts to receive one frame into caller-owned storage.
-    fn try_receive<'a>(
-        &'a self,
-        buffer: &'a mut PacketBuffer,
-    ) -> impl Future<Output = IoResult<bool>> + Send + 'a;
-
-    /// Attempts to receive one frame as an owning device buffer.
-    fn try_receive_frame(&self) -> impl Future<Output = IoResult<Option<RxFrame>>> + Send;
-
-    /// Attempts to receive owning device buffers from one RX queue pair
-    /// without waiting for any async lock or event.
+    /// Drains up to `budget` frames from one RX queue pair without
+    /// waiting for any lock or event, handing each one to `sink` while
+    /// the pair is still held.
+    ///
+    /// This is the interface's only receive path. A frame goes from the
+    /// ring to `sink` and from `sink` back to the device inside one
+    /// hold of the pair, so no frame is ever off the ring and
+    /// undelivered outside the pair's holder: two processors draining
+    /// one pair cannot hand its frames on in an order the ring never
+    /// had. The frame is lent, not given — the buffer under it is the
+    /// driver's, on loan for this one pass, and goes back to the device
+    /// before the pair is released. A sink that needs the bytes later
+    /// copies them.
+    ///
+    /// `sink` runs with the pair held, so it may take locks that rank
+    /// below the pair (a shard's) and must never wait for the pair
+    /// itself.
     ///
     /// One pair, not all of them: the caller sweeps the pairs itself so
     /// it can start at the one its own processor owns and skip a pair
-    /// somebody else is already draining. `None` means this pair could
-    /// not be entered without waiting.
+    /// somebody else is already draining. `None` means another
+    /// processor holds this pair; that holder is delivering its frames,
+    /// and when it lets go with completions still on the ring it wakes
+    /// the pair's waiters, so a caller turned away here parks rather
+    /// than retries.
     ///
-    /// A device error does not discard the drain. It arrives in the
-    /// [`RxDrain`] beside the frames the drain had already written, so
-    /// the caller delivers those before it reports the refusal.
-    fn try_receive_frames_immediate_on<'a, 'slots>(
-        &'a self,
+    /// A device error ends the drain, but every frame taken before it
+    /// has already been through `sink`; [`RxDrain::received`] counts
+    /// them and [`RxDrain::refusal`] carries the error.
+    fn try_receive_frames_immediate_on<Sink>(
+        &self,
         queue_idx: usize,
-        frames: &'slots mut [Option<RxFrame>],
+        budget: usize,
+        sink: Sink,
     ) -> Option<RxDrain>
     where
-        'a: 'slots,
-    {
-        let _ = (queue_idx, frames);
-        None
-    }
-
-    /// Releases an owning device RX frame back to the interface.
-    fn repost_rx_frame<'a>(
-        &'a self,
-        frame: RxFrame,
-    ) -> impl Future<Output = IoResult<()>> + Send + 'a;
-
-    /// Releases owning device RX frames without waiting for any async lock or event.
-    fn repost_rx_frames_immediate<'a, 'slots>(
-        &'a self,
-        frames: &'slots mut [Option<RxFrame>],
-    ) -> IoResult<Option<()>>
-    where
-        'a: 'slots,
-    {
-        let _ = frames;
-        Ok(None)
-    }
+        Sink: FnMut(&RxFrame);
 
     /// Whether the interface currently has carrier.
     ///
@@ -735,6 +800,70 @@ pub trait NetworkInterface: Clone + Send + Sync + 'static {
         mark: InterfaceEventMark,
     ) -> impl Future<Output = ()> + Send + '_;
 
+    /// Samples this interface's background event counters for one queue
+    /// pair (used by a queue pair's background packet pump).
+    fn background_event_mark(&self, queue_idx: usize) -> InterfaceEventMark {
+        self.event_mark(queue_idx)
+    }
+
+    /// Waits until the interface reports a background event past `mark` on
+    /// `queue_idx` (or, while `mark.device` is armed, on the interface as a
+    /// whole). Background waiters are skipped while a direct foreground
+    /// waiter is parked on the same queue pair.
+    fn wait_for_background_event_since(
+        &self,
+        queue_idx: usize,
+        mark: InterfaceEventMark,
+    ) -> impl Future<Output = ()> + Send + '_ {
+        self.wait_for_event_since(queue_idx, mark)
+    }
+
+    /// Waits for an event on `queue_idx` as a direct foreground drainer,
+    /// taking drain priority ahead of the queue pair's background waiter.
+    fn wait_for_direct_event_since(
+        &self,
+        queue_idx: usize,
+        mark: InterfaceEventMark,
+    ) -> impl Future<Output = ()> + Send + '_ {
+        self.wait_for_event_since(queue_idx, mark)
+    }
+
+    /// Wakes `queue_idx`'s background waiter if no direct foreground waiter
+    /// is parked and completions remain pending on the pair.
+    fn wake_background_if_pending(&self, queue_idx: usize) {
+        let _ = queue_idx;
+    }
+
+    /// Polls `queue_idx` for pending completions while its owning processor
+    /// is idle-polling, keeping interrupts suppressed and raising the pair's
+    /// event directly without taking an interrupt. Returns `true` if a
+    /// waiter was woken.
+    fn poll_completions_on(&self, queue_idx: usize) -> bool {
+        let _ = queue_idx;
+        false
+    }
+
+    /// Re-enables interrupts on `queue_idx` under `LocalInterruptsMasked`
+    /// right before its owning processor halts, fences, and re-tests for
+    /// pending completions. Returns `true` if parking must be aborted.
+    fn prepare_park_on(&self, queue_idx: usize) -> bool {
+        let _ = queue_idx;
+        false
+    }
+
+    /// Suppresses interrupts on `queue_idx` after its owning processor
+    /// leaves a halt and resumes active / idle-polling execution.
+    fn leave_park_on(&self, queue_idx: usize) {
+        let _ = queue_idx;
+    }
+
+    /// Re-enables interrupts on `queue_idx` unconditionally and wakes
+    /// waiters if any completion arrived while suppressed (used on
+    /// processor offline hand-off).
+    fn enable_interrupts_on(&self, queue_idx: usize) {
+        let _ = queue_idx;
+    }
+
     /// Interrupts this queue pair's own message has raised since boot.
     ///
     /// The distribution across pairs is what says whether steering is
@@ -764,26 +893,14 @@ pub trait NetworkInterface: Clone + Send + Sync + 'static {
         let _ = queue_idx;
         0
     }
-}
 
-/// Batch-oriented optional fast path for interfaces with queue-level access.
-pub trait NetworkInterfaceBatch: NetworkInterface {
-    /// Receives into caller-owned packet buffers without allocating.
-    fn receive_batch<'a>(
-        &'a self,
-        frames: &'a mut [PacketBuffer],
-    ) -> impl Future<Output = IoResult<usize>> + Send + 'a {
-        async move {
-            let mut received = 0;
-            for frame in frames {
-                frame.clear();
-                if !self.try_receive(frame).await? {
-                    break;
-                }
-                received += 1;
-            }
-            Ok(received)
-        }
+    /// Received frames dropped on this queue pair because they exceeded
+    /// the driver's receive frame limit without violating a limit the
+    /// device promised. Zero for an interface that does not track
+    /// per-queue receive length errors.
+    fn rx_length_errors(&self, queue_idx: usize) -> u64 {
+        let _ = queue_idx;
+        0
     }
 }
 

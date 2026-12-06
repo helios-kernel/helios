@@ -26,6 +26,9 @@ use helios_hal::pmm::PhysFrame;
 use helios_hal::vmm::{AddressSpaceError, PageFlags, VirtAddr, VirtRange};
 use spin::Once;
 
+use super::grant::DeviceGrant;
+use super::lease::DmaBuffer;
+
 /// The address space's surface for buffers and the views of them.
 pub struct DeviceVmHooks {
     /// Take a physically contiguous run of `bytes`, zeroed and mapped
@@ -85,6 +88,73 @@ pub struct DeviceVmHooks {
     pub mapping_granule: fn() -> u64,
 }
 
+impl DeviceVmHooks {
+    /// Hook table for an installed address space `S`, generated once for
+    /// every backend that maps at [`PhysFrame::SIZE`].
+    ///
+    /// `kernel_alias` maps a physical frame to its address in the kernel's
+    /// direct map, which belongs to the backend's physical-memory layout.
+    pub const fn for_address_space<S: crate::InstalledAddressSpace>(
+        kernel_alias: fn(PhysFrame) -> VirtAddr,
+    ) -> Self {
+        Self {
+            allocate_run: installed_allocate_run::<S>,
+            free_run: installed_free_run::<S>,
+            substitute_memory: installed_substitute_memory::<S>,
+            substitute_device: installed_substitute_device::<S>,
+            restore: installed_restore::<S>,
+            withdraw: installed_withdraw::<S>,
+            mapping_granule: frame_mapping_granule,
+            kernel_alias,
+        }
+    }
+}
+
+fn installed_allocate_run<S: crate::InstalledAddressSpace>(
+    bytes: usize,
+    placement: DmaPlacement,
+) -> Result<PhysicalRange, AddressSpaceError> {
+    S::installed().allocate_run(bytes, placement)
+}
+
+fn installed_free_run<S: crate::InstalledAddressSpace>(
+    run: PhysicalRange,
+    align: u64,
+) -> Result<(), AddressSpaceError> {
+    S::installed().free_run(run, align)
+}
+
+fn installed_substitute_memory<S: crate::InstalledAddressSpace>(
+    virt: VirtRange,
+    physical: PhysicalRange,
+    flags: PageFlags,
+) -> Result<(), AddressSpaceError> {
+    S::installed().substitute_memory(virt, physical, flags)
+}
+
+fn installed_substitute_device<S: crate::InstalledAddressSpace>(
+    virt: VirtRange,
+    region: DeviceRegion,
+) -> Result<(), AddressSpaceError> {
+    S::installed().substitute_device(virt, region)
+}
+
+fn installed_restore<S: crate::InstalledAddressSpace>(
+    virt: VirtRange,
+) -> Result<(), AddressSpaceError> {
+    S::installed().restore(virt)
+}
+
+fn installed_withdraw<S: crate::InstalledAddressSpace>(
+    virt: VirtRange,
+) -> Result<(), AddressSpaceError> {
+    S::installed().withdraw(virt)
+}
+
+fn frame_mapping_granule() -> u64 {
+    PhysFrame::SIZE as u64
+}
+
 /// The interrupt controller's masking surface.
 ///
 /// Completion is not here: a backend completes a source at its
@@ -99,8 +169,26 @@ pub struct DeviceInterruptHooks {
     pub unmask: fn(u32),
 }
 
+/// The platform's surface for stopping a granted device's bus mastering
+/// when its owner lets go or is killed.
+///
+/// Called from task context in [`GrantLease`](super::GrantLease)'s drop
+/// before any pinned DMA buffer returns to the pool.
+pub struct DeviceDmaHooks {
+    /// Stop `grant` from issuing DMA into `buffers` — by disabling bus
+    /// mastering, resetting the function, or unmapping `buffers` from its
+    /// IOMMU domain.
+    ///
+    /// Returns `true` only when hardware guarantees no further DMA from
+    /// `grant` can reach `buffers` after this call returns. Returning
+    /// `false` leaves those buffers quarantined on the published device
+    /// until a later owner resets the hardware and releases them.
+    pub quiesce: fn(&DeviceGrant, &[DmaBuffer]) -> bool,
+}
+
 static VM_HOOKS: Once<&'static DeviceVmHooks> = Once::new();
 static INTERRUPT_HOOKS: Once<&'static DeviceInterruptHooks> = Once::new();
+static DMA_HOOKS: Once<&'static DeviceDmaHooks> = Once::new();
 
 /// Install the backend's buffer and view surface. Called once during
 /// bring-up, before any grant is published.
@@ -120,6 +208,29 @@ pub fn install_device_interrupt_hooks(hooks: &'static DeviceInterruptHooks) {
         core::ptr::eq(*installed, hooks),
         "device interrupt hooks were installed more than once"
     );
+}
+
+/// Install the backend's DMA-quiesce surface. Called once during
+/// bring-up, before any grant is published.
+///
+/// Optional: a backend that installs no table cannot prove a granted
+/// device stopped bus mastering, so reclaimed DMA buffers stay
+/// quarantined with the device rather than returning to the pool.
+pub fn install_device_dma_hooks(hooks: &'static DeviceDmaHooks) {
+    let installed = DMA_HOOKS.call_once(|| hooks);
+    assert!(
+        core::ptr::eq(*installed, hooks),
+        "device DMA hooks were installed more than once"
+    );
+}
+
+/// Ask the platform to stop `grant`'s DMA into `buffers` before they are
+/// returned to the pool. Returns `false` when no DMA-quiesce hook is
+/// installed or the platform cannot guarantee the device is quiet.
+pub(crate) fn quiesce_device_dma(grant: &DeviceGrant, buffers: &[DmaBuffer]) -> bool {
+    DMA_HOOKS
+        .get()
+        .is_some_and(|hooks| (hooks.quiesce)(grant, buffers))
 }
 
 /// The installed buffer and view surface.
@@ -169,11 +280,12 @@ pub(crate) mod test_hooks {
     //! has that thread's recording free it, so every test keeps its
     //! buffers on the thread that allocated them.
 
-    use super::{DeviceInterruptHooks, DeviceVmHooks};
+    use super::{DeviceDmaHooks, DeviceInterruptHooks, DeviceVmHooks};
+    use crate::device::{DeviceGrant, DeviceName, DmaBuffer};
     use alloc::alloc::{Layout, alloc_zeroed, dealloc};
     use alloc::vec::Vec;
     use core::cell::RefCell;
-    use helios_hal::device::{DeviceRegion, DmaPlacement};
+    use helios_hal::device::{DeviceRegion, DeviceRegionAttributes, DmaPlacement};
     use helios_hal::iommu::PhysicalRange;
     use helios_hal::pmm::PhysFrame;
     use helios_hal::vmm::{AddressSpaceError, PageFlags, VirtAddr, VirtRange};
@@ -183,8 +295,12 @@ pub(crate) mod test_hooks {
     pub enum MappingChange {
         Allocated(PhysicalRange),
         Freed(PhysicalRange),
+        Quiesced,
         SubstituteMemory(VirtRange, PhysicalRange),
-        SubstituteDevice(VirtRange),
+        /// A device's own range shown at `VirtRange`, under the access
+        /// rules it was shown with: what decides the memory type the
+        /// page-table entries carry.
+        SubstituteDevice(VirtRange, DeviceRegionAttributes),
         Restore(VirtRange),
         Withdraw(VirtRange),
     }
@@ -199,6 +315,8 @@ pub(crate) mod test_hooks {
         shootdowns: u64,
         masked: Vec<u32>,
         unmasked: Vec<u32>,
+        quiesced: Vec<DeviceName>,
+        quiesce_refused: bool,
         /// Host memory standing in for the runs `allocate_run` hands
         /// out, keyed by their address.
         ///
@@ -291,7 +409,7 @@ pub(crate) mod test_hooks {
         if region.physical.bytes as usize != virt.byte_len {
             return Err(AddressSpaceError::Misaligned);
         }
-        record_shootdown(MappingChange::SubstituteDevice(virt));
+        record_shootdown(MappingChange::SubstituteDevice(virt, region.attributes));
         Ok(())
     }
 
@@ -305,12 +423,38 @@ pub(crate) mod test_hooks {
         Ok(())
     }
 
+    /// Cross-thread interrupt-controller model for concurrency tests
+    /// racing `forward` and `unmask` on a dedicated source number.
+    struct TrackedController {
+        source: u32,
+        masked: bool,
+        redundant_transitions: usize,
+    }
+
+    static TRACKED_CONTROLLER: spin::Mutex<Option<TrackedController>> = spin::Mutex::new(None);
+
     fn mask(source: u32) {
         RECORDING.with(|recording| recording.borrow_mut().masked.push(source));
+        if let Some(tracked) = TRACKED_CONTROLLER.lock().as_mut()
+            && tracked.source == source
+        {
+            if tracked.masked {
+                tracked.redundant_transitions += 1;
+            }
+            tracked.masked = true;
+        }
     }
 
     fn unmask(source: u32) {
         RECORDING.with(|recording| recording.borrow_mut().unmasked.push(source));
+        if let Some(tracked) = TRACKED_CONTROLLER.lock().as_mut()
+            && tracked.source == source
+        {
+            if !tracked.masked {
+                tracked.redundant_transitions += 1;
+            }
+            tracked.masked = false;
+        }
     }
 
     fn mapping_granule() -> u64 {
@@ -334,12 +478,35 @@ pub(crate) mod test_hooks {
         kernel_alias,
     };
 
+    fn quiesce(grant: &DeviceGrant, _buffers: &[DmaBuffer]) -> bool {
+        RECORDING.with(|recording| {
+            let mut recording = recording.borrow_mut();
+            recording.quiesced.push(*grant.name());
+            recording.changes.push(MappingChange::Quiesced);
+            !recording.quiesce_refused
+        })
+    }
+
     static INTERRUPTS: DeviceInterruptHooks = DeviceInterruptHooks { mask, unmask };
+    static DMA: DeviceDmaHooks = DeviceDmaHooks { quiesce };
 
     /// Install the recording tables, idempotently.
     pub fn install() {
         super::VM_HOOKS.call_once(|| &VM);
         super::INTERRUPT_HOOKS.call_once(|| &INTERRUPTS);
+        super::DMA_HOOKS.call_once(|| &DMA);
+    }
+
+    /// Control whether this test thread's platform DMA quiesce succeeds.
+    pub fn set_quiesce_succeeds(succeeds: bool) {
+        RECORDING.with(|recording| {
+            recording.borrow_mut().quiesce_refused = !succeeds;
+        });
+    }
+
+    /// Devices this test's thread has asked the platform to quiesce.
+    pub fn quiesced() -> Vec<DeviceName> {
+        RECORDING.with(|recording| recording.borrow().quiesced.clone())
     }
 
     /// Shootdowns this test's thread has issued.
@@ -365,5 +532,28 @@ pub(crate) mod test_hooks {
     /// The sources this test's thread has let through again.
     pub fn unmasked() -> Vec<u32> {
         RECORDING.with(|recording| recording.borrow().unmasked.clone())
+    }
+
+    /// Starts tracking cross-thread controller state for `source`.
+    pub fn track_controller(source: u32, initially_masked: bool) {
+        *TRACKED_CONTROLLER.lock() = Some(TrackedController {
+            source,
+            masked: initially_masked,
+            redundant_transitions: 0,
+        });
+    }
+
+    /// Returns `(controller_masked, redundant_transitions)` for the tracked source.
+    pub fn tracked_controller_state() -> (bool, usize) {
+        let guard = TRACKED_CONTROLLER.lock();
+        let tracked = guard
+            .as_ref()
+            .expect("track_controller must be called before querying state");
+        (tracked.masked, tracked.redundant_transitions)
+    }
+
+    /// Stops tracking cross-thread controller state.
+    pub fn clear_tracked_controller() {
+        *TRACKED_CONTROLLER.lock() = None;
     }
 }

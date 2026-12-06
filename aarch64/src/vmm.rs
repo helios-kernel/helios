@@ -36,28 +36,29 @@
 extern crate alloc;
 
 use alloc::alloc::{Layout, alloc_zeroed};
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::arch::asm;
-use core::ffi::c_int;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use helios_hal::boot::{BootMemoryKind, BootMemoryMap};
 use helios_hal::device::{DeviceRegion, DeviceRegionAttributes, DmaPlacement, MemoryKind};
 use helios_hal::iommu::PhysicalRange;
 use helios_hal::pmm::PhysFrame;
+use helios_hal::tagging::{AllocationTags, TaggedView};
 use helios_hal::vmm::{
-    AddressSpace, AddressSpaceError, PageAge, PageFlags, SwapToken, Translation, VirtAddr,
-    VirtRange,
+    AddressSpace, AddressSpaceError, CowImageId, PageAge, PageFlags, SwapToken, Translation,
+    VirtAddr, VirtRange,
 };
-use helios_kernel::runtime_memory::{
-    self, RuntimeMemoryHooks, RuntimeMemoryImage, default_memory_image_free,
-    default_memory_image_map_at, default_memory_image_new, default_page_size,
-};
+use helios_kernel::runtime_memory::{self, RuntimeMemoryHooks};
 use helios_kernel::{
-    FiberStackVmHooks, InstalledAddressSpace, MemoryOwner, ReservationLookup, ReservationTracker,
-    SwapLeafFormat, SwapSpace, SwapVmHooks, VaCursor, allocate_user_frame_uninit_on,
-    allocate_user_run_zeroed_on, current_user_memory_owner, deallocate_user_frame_on,
-    deallocate_user_run_on, install_fiber_stack_hooks, ranges_outside, swap_vm_hooks,
+    AllocationTagHooks, CowImageTable, FiberStackVmHooks, InstalledAddressSpace, MemoryOwner,
+    ReservationLookup, ReservationTracker, ResidencyVmHooks, SwapLeafFormat, SwapSpace,
+    SwapVmHooks, VaCursor, WriteFaultAction, allocate_user_frame_uninit_on,
+    allocate_user_frame_uninit_on_node, allocate_user_run_zeroed_on, current_user_memory_owner,
+    deallocate_user_frame_on, deallocate_user_run_on, install_fiber_stack_hooks,
+    install_residency_hooks, ranges_outside, residency_vm_hooks, swap_vm_hooks, user_frame_node,
     validate_range,
 };
 use spin::{Mutex, Once};
@@ -80,12 +81,17 @@ const SH_INNER: u64 = 0b11 << 8;
 const ATTR_NORMAL: u64 = 0; // MAIR index 0: outer/inner write-back cacheable.
 /// The MAIR attribute index field of a leaf descriptor, AttrIndx[2:0].
 const ATTR_INDEX_MASK: u64 = 0b111 << crate::PAGE_ATTR_INDEX_SHIFT;
+const GP: u64 = 1 << 50;
 const PXN: u64 = 1 << 53;
 const UXN: u64 = 1 << 54;
 const PT_ADDR_MASK: u64 = 0x0000_ffff_ffff_f000;
 
 const AP_KERNEL_RW: u64 = 0b00 << 6;
 const AP_KERNEL_RO: u64 = 0b10 << 6;
+const AP_MASK: u64 = 0b11 << 6;
+/// Software-defined bit 55 marking a valid read-only copy-on-write leaf
+/// backed by a shared image frame in `cow_images`.
+const COW_BIT: u64 = 1 << 55;
 
 /// Layout of the descriptor that replaces a swapped-out page.
 ///
@@ -111,12 +117,33 @@ fn swap_descriptor_token(entry: u64) -> Option<SwapToken> {
 
 const USER_VA_BASE: usize = 0xFFFF_C000_0000_0000;
 const USER_VA_END: usize = 0xFFFF_E000_0000_0000;
+/// Second linear map of usable physical memory, carrying `MAIR_NORMAL_TAGGED`
+/// so tagged seams (`OffsetDmaPool`) reach the same physical bytes through a
+/// tag-capable mapping without changing HHDM attributes.
+const TAGGED_HHDM_BASE: usize = 0xFFFF_E000_0000_0000;
+const TAGGED_HHDM_SPAN_LIMIT: usize = 0x0000_1000_0000_0000;
+const BLOCK_2M: usize = 2 * 1024 * 1024;
+const BLOCK_DESCRIPTOR: u64 = 0b01;
+
+struct AddressSpaceState {
+    reservations: ReservationTracker,
+    cow_images: CowImageTable,
+}
+
+impl AddressSpaceState {
+    const fn new() -> Self {
+        Self {
+            reservations: ReservationTracker::new(),
+            cow_images: CowImageTable::new(),
+        }
+    }
+}
 
 /// Per-platform aarch64 user address space.
 pub struct Aarch64UserAddressSpace {
     physical_memory_offset: usize,
     va_cursor: VaCursor,
-    state: Mutex<ReservationTracker>,
+    state: Mutex<AddressSpaceState>,
     /// Everything about swapping a page that is not this backend's
     /// descriptor encoding or TLB work: the order of a swap-out, the
     /// frame, the bookkeeping rollback, the orphan queue and the ageing
@@ -139,9 +166,39 @@ impl Aarch64UserAddressSpace {
         Self {
             physical_memory_offset,
             va_cursor: VaCursor::new(USER_VA_BASE, USER_VA_END),
-            state: Mutex::new(ReservationTracker::new()),
+            state: Mutex::new(AddressSpaceState::new()),
             swap: SwapSpace::new(),
         }
+    }
+
+    fn free_cow_batches(&self, batches: Vec<Box<[PhysFrame]>>) {
+        for frames in batches {
+            for frame in frames.iter() {
+                self.dealloc_user_phys(frame.phys_addr());
+            }
+        }
+    }
+
+    /// Lock-free classification of a write permission fault on a user
+    /// virtual address, safe from synchronous exception context.
+    pub fn classify_write_fault(&self, addr: VirtAddr) -> WriteFaultAction {
+        let virt = addr.page_floor().raw();
+        if !(USER_VA_BASE..USER_VA_END).contains(&virt) {
+            return WriteFaultAction::Unhandled;
+        }
+        let Some(entry) = self.leaf_entry(virt) else {
+            return WriteFaultAction::Unhandled;
+        };
+        if entry & VALID == 0 {
+            return WriteFaultAction::Unhandled;
+        }
+        if entry & COW_BIT != 0 {
+            return WriteFaultAction::CopyOnWrite;
+        }
+        if entry & AP_MASK == AP_KERNEL_RW {
+            return WriteFaultAction::StaleTlb;
+        }
+        WriteFaultAction::Unhandled
     }
 
     /// Where `frame` appears in the kernel's own map.
@@ -159,48 +216,50 @@ impl Aarch64UserAddressSpace {
         )
     }
 
+    /// Reads one table descriptor at `index` and returns the HHDM pointer to
+    /// the child table if the descriptor is a valid table entry.
+    ///
+    /// # Safety
+    ///
+    /// `table` must point to a live, 4 KiB-aligned page-table frame whose
+    /// entries remain valid to read for the lifetime of `&self`.
+    unsafe fn child_table(&self, table: *mut u64, index: usize) -> Option<*mut u64> {
+        // SAFETY: the caller guarantees `table` is a live 512-entry page-table
+        // frame, and `index` is masked to `0..512`.
+        let slot = unsafe { table.add(index & 0x1ff) };
+        // SAFETY: `slot` points to an aligned 64-bit descriptor within `table`,
+        // which is never freed while the address space lives.
+        let entry = unsafe { slot.read_volatile() };
+        if entry & 0b11 != TABLE_DESCRIPTOR {
+            return None;
+        }
+        Some(((entry & PT_ADDR_MASK) as usize + self.physical_memory_offset) as *mut u64)
+    }
+
     /// Reads the level-3 descriptor for `virt` whether or not it is
     /// valid, which is what tells a swap entry apart from an unmapped
     /// page. Lock-free: table frames are never freed while the address
     /// space lives and a 64-bit descriptor read is single-copy atomic.
     fn leaf_entry(&self, virt: usize) -> Option<u64> {
-        let l0 = self.root();
-        let l0_entry = unsafe { l0.add((virt >> 39) & 0x1ff).read_volatile() };
-        if l0_entry & 0b11 != TABLE_DESCRIPTOR {
-            return None;
-        }
-        let l1 = ((l0_entry & PT_ADDR_MASK) as usize + self.physical_memory_offset) as *mut u64;
-        let l1_entry = unsafe { l1.add((virt >> 30) & 0x1ff).read_volatile() };
-        if l1_entry & 0b11 != TABLE_DESCRIPTOR {
-            return None;
-        }
-        let l2 = ((l1_entry & PT_ADDR_MASK) as usize + self.physical_memory_offset) as *mut u64;
-        let l2_entry = unsafe { l2.add((virt >> 21) & 0x1ff).read_volatile() };
-        if l2_entry & 0b11 != TABLE_DESCRIPTOR {
-            return None;
-        }
-        let l3 = ((l2_entry & PT_ADDR_MASK) as usize + self.physical_memory_offset) as *mut u64;
-        Some(unsafe { l3.add((virt >> 12) & 0x1ff).read_volatile() })
+        let entry_ptr = self.leaf_ptr(virt)?;
+        // SAFETY: `leaf_ptr` walked live tables, which are never freed while
+        // the address space lives, to an aligned level-3 descriptor.
+        let entry = unsafe { entry_ptr.read_volatile() };
+        Some(entry)
     }
 
     fn leaf_ptr(&self, virt: usize) -> Option<*mut u64> {
         let l0 = self.root();
-        let l0_entry = unsafe { l0.add((virt >> 39) & 0x1ff).read_volatile() };
-        if l0_entry & 0b11 != TABLE_DESCRIPTOR {
-            return None;
-        }
-        let l1 = ((l0_entry & PT_ADDR_MASK) as usize + self.physical_memory_offset) as *mut u64;
-        let l1_entry = unsafe { l1.add((virt >> 30) & 0x1ff).read_volatile() };
-        if l1_entry & 0b11 != TABLE_DESCRIPTOR {
-            return None;
-        }
-        let l2 = ((l1_entry & PT_ADDR_MASK) as usize + self.physical_memory_offset) as *mut u64;
-        let l2_entry = unsafe { l2.add((virt >> 21) & 0x1ff).read_volatile() };
-        if l2_entry & 0b11 != TABLE_DESCRIPTOR {
-            return None;
-        }
-        let l3 = ((l2_entry & PT_ADDR_MASK) as usize + self.physical_memory_offset) as *mut u64;
-        Some(unsafe { l3.add((virt >> 12) & 0x1ff) })
+        // SAFETY: `TTBR1_EL1` points to the live root L0 table frame in HHDM.
+        let l1 = unsafe { self.child_table(l0, virt >> 39) }?;
+        // SAFETY: `l1` came from a valid L0 table descriptor in HHDM.
+        let l2 = unsafe { self.child_table(l1, virt >> 30) }?;
+        // SAFETY: `l2` came from a valid L1 table descriptor in HHDM.
+        let l3 = unsafe { self.child_table(l2, virt >> 21) }?;
+        // SAFETY: `l3` came from a valid L2 table descriptor in HHDM and the
+        // level-3 index is masked to `0..512`.
+        let slot = unsafe { l3.add((virt >> 12) & 0x1ff) };
+        Some(slot)
     }
 
     /// Resolves an access-flag fault by setting the bit the aging pass
@@ -248,6 +307,8 @@ impl Aarch64UserAddressSpace {
                 Err(changed) => entry = changed,
             }
         }
+        // SAFETY: barriers and an inner-shareable TLB invalidation for the
+        // page whose access flag was just updated.
         unsafe {
             flush_tlb_pages(virt, 1);
         }
@@ -257,6 +318,7 @@ impl Aarch64UserAddressSpace {
     fn carve_reservation(&self, byte_len: usize) -> Option<VirtRange> {
         self.state
             .lock()
+            .reservations
             .reuse_free_range(byte_len)
             .or_else(|| self.va_cursor.carve(byte_len))
     }
@@ -267,7 +329,11 @@ impl Aarch64UserAddressSpace {
     }
 
     fn ensure_table(&self, parent: *mut u64, index: usize) -> *mut u64 {
+        // SAFETY: `parent` is a live 512-entry page-table frame in HHDM and
+        // `index` is masked to `0..512` by callers.
         let entry_ptr = unsafe { parent.add(index) };
+        // SAFETY: `entry_ptr` points to an aligned 64-bit descriptor in
+        // `parent`, and the caller holds `self.state`.
         let entry = unsafe { entry_ptr.read_volatile() };
         if entry & 0b11 == TABLE_DESCRIPTOR {
             let phys = (entry & PT_ADDR_MASK) as usize;
@@ -277,13 +343,20 @@ impl Aarch64UserAddressSpace {
             panic!("Aarch64 user-VA L? index {index:#x} collides with a non-table descriptor");
         }
         let layout = Layout::from_size_align(PAGE, PAGE).expect("PT layout");
+        // SAFETY: `layout` has non-zero 4 KiB size and alignment.
         let raw = unsafe { alloc_zeroed(layout) };
         let raw = NonNull::new(raw).expect("PT alloc");
         let virt = raw.as_ptr() as usize;
         let phys = virt - self.physical_memory_offset;
         let new_descriptor = (phys as u64) | TABLE_DESCRIPTOR;
+        // SAFETY: `entry_ptr` is an aligned, previously invalid slot in
+        // `parent`, `new_descriptor` references a zeroed 4 KiB table frame,
+        // and the caller holds `self.state`.
         unsafe {
             entry_ptr.write_volatile(new_descriptor);
+        }
+        // SAFETY: orders the new table descriptor before any later walk.
+        unsafe {
             asm!("dsb ishst", options(nostack, preserves_flags));
         }
         virt as *mut u64
@@ -327,6 +400,166 @@ impl Aarch64UserAddressSpace {
         }
     }
 
+    /// Maps every usable physical memory region from `handoff` into
+    /// `[TAGGED_HHDM_BASE..)` with [`crate::tagging::PAGE_ATTR_NORMAL_TAGGED_INDEX`],
+    /// using 2 MiB blocks for aligned interior spans and 4 KiB pages for
+    /// unaligned edges.
+    fn build_tagged_view(&self, handoff: &crate::LimineBootHandoff) -> TaggedView {
+        let _guard = self.state.lock();
+        let attr = (crate::tagging::PAGE_ATTR_NORMAL_TAGGED_INDEX << crate::PAGE_ATTR_INDEX_SHIFT)
+            | AP_KERNEL_RW
+            | SH_INNER
+            | AF
+            | PXN
+            | UXN;
+        let l0 = self.root();
+        let mut max_end = 0usize;
+        for region in handoff.memory_map.regions() {
+            if region.kind != BootMemoryKind::Usable {
+                continue;
+            }
+            let start = usize::try_from(region.start)
+                .unwrap_or_else(|_| panic!("AArch64 usable RAM start does not fit usize"));
+            let end = usize::try_from(region.end)
+                .unwrap_or_else(|_| panic!("AArch64 usable RAM end does not fit usize"));
+            let start = (start + PAGE - 1) & !(PAGE - 1);
+            let end = end & !(PAGE - 1);
+            if start >= end {
+                continue;
+            }
+            assert!(
+                end <= TAGGED_HHDM_SPAN_LIMIT,
+                "AArch64 usable RAM end {end:#x} exceeds tagged direct-map window"
+            );
+            max_end = max_end.max(end);
+            let mut phys = start;
+            while phys < end {
+                let virt = TAGGED_HHDM_BASE + phys;
+                if phys.is_multiple_of(BLOCK_2M) && end - phys >= BLOCK_2M {
+                    let l1 = self.ensure_table(l0, (virt >> 39) & 0x1ff);
+                    let l2 = self.ensure_table(l1, (virt >> 30) & 0x1ff);
+                    let l2_index = (virt >> 21) & 0x1ff;
+                    // SAFETY: `l2` is a live kernel table frame and we hold `self.state`.
+                    let entry_ptr = unsafe { l2.add(l2_index) };
+                    // SAFETY: `entry_ptr` points to an aligned 64-bit descriptor in `l2` and `self.state` is held.
+                    let existing = unsafe { entry_ptr.read_volatile() };
+                    assert!(
+                        existing & VALID == 0,
+                        "AArch64 tagged view 2 MiB block at {virt:#x} collided with {existing:#x}"
+                    );
+                    // SAFETY: publishes a valid 2 MiB block descriptor before `dsb ishst; isb`.
+                    unsafe {
+                        entry_ptr.write_volatile((phys as u64) | attr | BLOCK_DESCRIPTOR);
+                    }
+                    phys += BLOCK_2M;
+                } else {
+                    let l1 = self.ensure_table(l0, (virt >> 39) & 0x1ff);
+                    let l2 = self.ensure_table(l1, (virt >> 30) & 0x1ff);
+                    let l3 = self.ensure_table(l2, (virt >> 21) & 0x1ff);
+                    let l3_index = (virt >> 12) & 0x1ff;
+                    // SAFETY: `l3` is a live kernel table frame and we hold `self.state`.
+                    let entry_ptr = unsafe { l3.add(l3_index) };
+                    // SAFETY: `entry_ptr` points to an aligned 64-bit descriptor in `l3` and `self.state` is held.
+                    let existing = unsafe { entry_ptr.read_volatile() };
+                    assert!(
+                        existing & VALID == 0,
+                        "AArch64 tagged view 4 KiB page at {virt:#x} collided with {existing:#x}"
+                    );
+                    // SAFETY: publishes a valid 4 KiB page descriptor before `dsb ishst; isb`.
+                    unsafe {
+                        entry_ptr.write_volatile((phys as u64) | attr | PAGE_DESCRIPTOR);
+                    }
+                    phys += PAGE;
+                }
+            }
+        }
+        // SAFETY: orders all new valid descriptors before any subsequent walk;
+        // every modified entry transitioned from invalid to valid, so no TLBI
+        // is required.
+        unsafe {
+            asm!("dsb ishst", "isb", options(nostack, preserves_flags));
+        }
+        TaggedView::new(
+            self.physical_memory_offset,
+            TAGGED_HHDM_BASE,
+            max_end,
+            crate::cache_writeback_granule_bytes(),
+        )
+    }
+
+    /// Maps `physical_base..physical_base + size` as Device-nGnRnE 2 MiB
+    /// blocks in the higher-half direct map using heap-allocated page tables,
+    /// returning the virtual address of `physical_base`.
+    ///
+    /// Used for PCI ECAM and BAR windows whose addresses sit outside the
+    /// early static MMIO table pool.
+    fn map_device_mmio(&self, physical_base: usize, size: usize) -> usize {
+        assert!(size != 0, "AArch64 device MMIO range has zero size");
+        let end = physical_base.checked_add(size).unwrap_or_else(|| {
+            panic!("AArch64 device MMIO range overflow at {physical_base:#x}+{size:#x}")
+        });
+        let _state = self.state.lock();
+        let l0 = self.root();
+        let device_attr = crate::PAGE_ATTR_DEVICE_INDEX << crate::PAGE_ATTR_INDEX_SHIFT;
+        let attr = device_attr | AF | PXN | UXN;
+        let mut mapped_any = false;
+        let mut block = physical_base & !(BLOCK_2M - 1);
+        while block < end {
+            let virt = block
+                .checked_add(self.physical_memory_offset)
+                .unwrap_or_else(|| {
+                    panic!("AArch64 device MMIO HHDM address overflow at {block:#x}")
+                });
+            assert!(
+                virt < USER_VA_BASE,
+                "AArch64 device MMIO {block:#x} mapped at {virt:#x} collides with user VA window"
+            );
+            let l1 = self.ensure_table(l0, (virt >> 39) & 0x1ff);
+            let l2 = self.ensure_table(l1, (virt >> 30) & 0x1ff);
+            let l2_index = (virt >> 21) & 0x1ff;
+            // SAFETY: `l2` is a live 512-entry level-2 table frame in HHDM
+            // and `l2_index` is masked to `0..512`.
+            let slot = unsafe { l2.add(l2_index) };
+            // SAFETY: `slot` points to an aligned 64-bit descriptor in `l2`
+            // and `self.state` is held.
+            let existing = unsafe { slot.read_volatile() };
+            if existing & VALID != 0 {
+                assert!(
+                    existing & 0b11 == BLOCK_DESCRIPTOR,
+                    "AArch64 device MMIO 2 MiB block at {virt:#x} collided with a page table ({existing:#x})"
+                );
+                assert!(
+                    (existing & PT_ADDR_MASK) as usize == block
+                        && (existing & ATTR_INDEX_MASK) == device_attr,
+                    "AArch64 device MMIO 2 MiB block at {virt:#x} collided with {existing:#x}"
+                );
+            } else {
+                // SAFETY: `slot` is an invalid level-2 slot in `l2`, `self.state`
+                // is held, and `dsb ishst; isb` orders the store before use.
+                unsafe {
+                    slot.write_volatile((block as u64) | attr | BLOCK_DESCRIPTOR);
+                }
+                mapped_any = true;
+            }
+            block = block.checked_add(BLOCK_2M).unwrap_or_else(|| {
+                panic!("AArch64 device MMIO block iteration overflow at {block:#x}")
+            });
+        }
+        if mapped_any {
+            // SAFETY: orders all newly installed valid block descriptors
+            // before any subsequent MMIO access; every modified slot went
+            // from invalid to valid so no TLBI is required.
+            unsafe {
+                asm!("dsb ishst", "isb", options(nostack, preserves_flags));
+            }
+        }
+        physical_base
+            .checked_add(self.physical_memory_offset)
+            .unwrap_or_else(|| {
+                panic!("AArch64 device MMIO virtual address overflow at {physical_base:#x}")
+            })
+    }
+
     fn map_4k_no_flush(
         &self,
         virt: usize,
@@ -341,12 +574,18 @@ impl Aarch64UserAddressSpace {
         let l2_index = (virt >> 21) & 0x1ff;
         let l3 = self.ensure_table(l2, l2_index);
         let l3_index = (virt >> 12) & 0x1ff;
+        // SAFETY: `l3` is a live 512-entry level-3 table frame in HHDM and
+        // `l3_index` is masked to `0..512`.
         let entry_ptr = unsafe { l3.add(l3_index) };
+        // SAFETY: `entry_ptr` points to an aligned 64-bit descriptor in `l3`
+        // and the caller holds `self.state`.
         let entry = unsafe { entry_ptr.read_volatile() };
         if entry & VALID != 0 {
             return Err(AddressSpaceError::Overlap);
         }
         let descriptor = (phys as u64) | flags | PAGE_DESCRIPTOR | AF | SH_INNER;
+        // SAFETY: `entry_ptr` is a previously invalid level-3 slot in `l3`,
+        // `descriptor` maps a zeroed user frame, and `self.state` is held.
         unsafe {
             entry_ptr.write_volatile(descriptor);
         }
@@ -355,6 +594,8 @@ impl Aarch64UserAddressSpace {
 
     fn unmap_4k(&self, virt: usize) -> Result<u64, AddressSpaceError> {
         let entry = self.unmap_4k_no_flush(virt)?;
+        // SAFETY: barriers and an inner-shareable TLB invalidation for the
+        // newly unmapped page.
         unsafe {
             flush_tlb_pages(virt, 1);
         }
@@ -362,92 +603,65 @@ impl Aarch64UserAddressSpace {
     }
 
     fn unmap_4k_no_flush(&self, virt: usize) -> Result<u64, AddressSpaceError> {
-        let l0 = self.root();
-        let l0_index = (virt >> 39) & 0x1ff;
-        let l0_entry = unsafe { l0.add(l0_index).read_volatile() };
-        if l0_entry & 0b11 != TABLE_DESCRIPTOR {
-            return Err(AddressSpaceError::NotCommitted);
-        }
-        let l1 = ((l0_entry & PT_ADDR_MASK) as usize + self.physical_memory_offset) as *mut u64;
-        let l1_index = (virt >> 30) & 0x1ff;
-        let l1_entry = unsafe { l1.add(l1_index).read_volatile() };
-        if l1_entry & 0b11 != TABLE_DESCRIPTOR {
-            return Err(AddressSpaceError::NotCommitted);
-        }
-        let l2 = ((l1_entry & PT_ADDR_MASK) as usize + self.physical_memory_offset) as *mut u64;
-        let l2_index = (virt >> 21) & 0x1ff;
-        let l2_entry = unsafe { l2.add(l2_index).read_volatile() };
-        if l2_entry & 0b11 != TABLE_DESCRIPTOR {
-            return Err(AddressSpaceError::NotCommitted);
-        }
-        let l3 = ((l2_entry & PT_ADDR_MASK) as usize + self.physical_memory_offset) as *mut u64;
-        let l3_index = (virt >> 12) & 0x1ff;
-        let entry_ptr = unsafe { l3.add(l3_index) };
+        let entry_ptr = self.leaf_ptr(virt).ok_or(AddressSpaceError::NotCommitted)?;
+        // SAFETY: `leaf_ptr` walked live tables to an aligned level-3
+        // descriptor, and the caller holds `self.state`.
         let entry = unsafe { entry_ptr.read_volatile() };
         if entry & VALID == 0 {
             return Err(AddressSpaceError::NotCommitted);
         }
+        // SAFETY: `entry_ptr` is a valid level-3 descriptor slot in a live
+        // table and the caller holds `self.state` across the unmap.
         unsafe {
             entry_ptr.write_volatile(0);
         }
         Ok(entry)
     }
 
-    fn protect_4k_no_flush(&self, virt: usize, flags: u64) -> Result<u64, AddressSpaceError> {
-        let l0 = self.root();
-        let l0_index = (virt >> 39) & 0x1ff;
-        let l0_entry = unsafe { l0.add(l0_index).read_volatile() };
-        if l0_entry & 0b11 != TABLE_DESCRIPTOR {
-            return Err(AddressSpaceError::NotCommitted);
-        }
-        let l1 = ((l0_entry & PT_ADDR_MASK) as usize + self.physical_memory_offset) as *mut u64;
-        let l1_index = (virt >> 30) & 0x1ff;
-        let l1_entry = unsafe { l1.add(l1_index).read_volatile() };
-        if l1_entry & 0b11 != TABLE_DESCRIPTOR {
-            return Err(AddressSpaceError::NotCommitted);
-        }
-        let l2 = ((l1_entry & PT_ADDR_MASK) as usize + self.physical_memory_offset) as *mut u64;
-        let l2_index = (virt >> 21) & 0x1ff;
-        let l2_entry = unsafe { l2.add(l2_index).read_volatile() };
-        if l2_entry & 0b11 != TABLE_DESCRIPTOR {
-            return Err(AddressSpaceError::NotCommitted);
-        }
-        let l3 = ((l2_entry & PT_ADDR_MASK) as usize + self.physical_memory_offset) as *mut u64;
-        let l3_index = (virt >> 12) & 0x1ff;
-        let entry_ptr = unsafe { l3.add(l3_index) };
+    /// Rewrites the permissions of the leaf at `virt`, returning the entry
+    /// it replaced, or `None` when the leaf is a swap entry.
+    ///
+    /// A swap leaf carries only its token: the page's flags live in the
+    /// reservation tracker's swap entry, which a protect updates, and
+    /// swap-in maps the page with them. The leaf stays as it is.
+    fn protect_4k_no_flush(
+        &self,
+        virt: usize,
+        flags: u64,
+    ) -> Result<Option<u64>, AddressSpaceError> {
+        let entry_ptr = self.leaf_ptr(virt).ok_or(AddressSpaceError::NotCommitted)?;
+        // SAFETY: `leaf_ptr` walked live tables to an aligned level-3
+        // descriptor, and the caller holds `self.state`.
         let entry = unsafe { entry_ptr.read_volatile() };
         if entry & VALID == 0 {
-            return Err(AddressSpaceError::NotCommitted);
+            return if swap_descriptor_token(entry).is_some() {
+                Ok(None)
+            } else {
+                Err(AddressSpaceError::NotCommitted)
+            };
         }
         let phys = entry & PT_ADDR_MASK;
         // The memory type is not a permission: a substituted device
-        // region keeps the attribute index it was mapped with.
+        // region keeps the attribute index it was mapped with. A
+        // copy-on-write leaf must remain hardware read-only until a store
+        // breaks it.
         let flags = (flags & !ATTR_INDEX_MASK) | (entry & ATTR_INDEX_MASK);
+        let flags = if entry & COW_BIT != 0 {
+            (flags & !AP_MASK) | AP_KERNEL_RO | COW_BIT
+        } else {
+            flags
+        };
         let new_descriptor = phys | flags | PAGE_DESCRIPTOR | AF | SH_INNER;
+        // SAFETY: `entry_ptr` is a valid level-3 descriptor slot in a live
+        // table and the caller holds `self.state` across the update.
         unsafe {
             entry_ptr.write_volatile(new_descriptor);
         }
-        Ok(entry)
+        Ok(Some(entry))
     }
 
     fn translate_4k(&self, virt: usize) -> Option<u64> {
-        let l0 = self.root();
-        let l0_entry = unsafe { l0.add((virt >> 39) & 0x1ff).read_volatile() };
-        if l0_entry & 0b11 != TABLE_DESCRIPTOR {
-            return None;
-        }
-        let l1 = ((l0_entry & PT_ADDR_MASK) as usize + self.physical_memory_offset) as *mut u64;
-        let l1_entry = unsafe { l1.add((virt >> 30) & 0x1ff).read_volatile() };
-        if l1_entry & 0b11 != TABLE_DESCRIPTOR {
-            return None;
-        }
-        let l2 = ((l1_entry & PT_ADDR_MASK) as usize + self.physical_memory_offset) as *mut u64;
-        let l2_entry = unsafe { l2.add((virt >> 21) & 0x1ff).read_volatile() };
-        if l2_entry & 0b11 != TABLE_DESCRIPTOR {
-            return None;
-        }
-        let l3 = ((l2_entry & PT_ADDR_MASK) as usize + self.physical_memory_offset) as *mut u64;
-        let entry = unsafe { l3.add((virt >> 12) & 0x1ff).read_volatile() };
+        let entry = self.leaf_entry(virt)?;
         if entry & VALID == 0 {
             return None;
         }
@@ -455,33 +669,30 @@ impl Aarch64UserAddressSpace {
     }
 
     fn replace_4k(&self, virt: usize, new_entry: u64) -> Result<u64, AddressSpaceError> {
-        let l0 = self.root();
-        let l0_entry = unsafe { l0.add((virt >> 39) & 0x1ff).read_volatile() };
-        if l0_entry & 0b11 != TABLE_DESCRIPTOR {
-            return Err(AddressSpaceError::NotCommitted);
-        }
-        let l1 = ((l0_entry & PT_ADDR_MASK) as usize + self.physical_memory_offset) as *mut u64;
-        let l1_entry = unsafe { l1.add((virt >> 30) & 0x1ff).read_volatile() };
-        if l1_entry & 0b11 != TABLE_DESCRIPTOR {
-            return Err(AddressSpaceError::NotCommitted);
-        }
-        let l2 = ((l1_entry & PT_ADDR_MASK) as usize + self.physical_memory_offset) as *mut u64;
-        let l2_entry = unsafe { l2.add((virt >> 21) & 0x1ff).read_volatile() };
-        if l2_entry & 0b11 != TABLE_DESCRIPTOR {
-            return Err(AddressSpaceError::NotCommitted);
-        }
-        let l3 = ((l2_entry & PT_ADDR_MASK) as usize + self.physical_memory_offset) as *mut u64;
-        let entry_ptr = unsafe { l3.add((virt >> 12) & 0x1ff) };
+        let entry_ptr = self.leaf_ptr(virt).ok_or(AddressSpaceError::NotCommitted)?;
+        // SAFETY: `leaf_ptr` walked live tables to an aligned level-3
+        // descriptor, and the caller holds `self.state`.
         let old_entry = unsafe { entry_ptr.read_volatile() };
         if old_entry & VALID == 0 {
             return Err(AddressSpaceError::NotCommitted);
         }
+        // SAFETY: `entry_ptr` is a valid level-3 descriptor slot in a live
+        // table and the caller holds `self.state` across the replacement.
         unsafe {
             entry_ptr.write_volatile(new_entry);
+        }
+        // SAFETY: orders the descriptor store before the TLB invalidation.
+        unsafe {
             asm!("dsb ishst", options(nostack, preserves_flags));
+        }
+        // SAFETY: broadcasts TLB invalidation for `virt` after `dsb ishst`.
+        unsafe {
             invalidate_tlb_one(virt);
-            asm!("dsb ish", options(nostack, preserves_flags));
-            asm!("isb", options(nostack, preserves_flags));
+        }
+        // SAFETY: waits for inner-shareable TLB invalidation and synchronizes
+        // instruction/context streams before returning.
+        unsafe {
+            asm!("dsb ish", "isb", options(nostack, preserves_flags));
         }
         Ok(old_entry)
     }
@@ -498,6 +709,18 @@ impl Aarch64UserAddressSpace {
         }
         let virt = raw.as_ptr() as usize;
         Ok(virt - self.physical_memory_offset)
+    }
+
+    /// A replacement for the frame at `old_phys`, from the node that
+    /// frame is on: a relocation that moved the page to another node
+    /// would undo its placement. Not zeroed, because the caller copies
+    /// the whole page over it.
+    fn alloc_relocation_frame(&self, old_phys: usize) -> Result<usize, AddressSpaceError> {
+        let old = NonNull::new(self.hhdm_ptr(old_phys))
+            .unwrap_or_else(|| panic!("Aarch64 relocation source has a null HHDM address"));
+        let raw = allocate_user_frame_uninit_on_node(user_frame_node(old))
+            .map_err(|_| AddressSpaceError::OutOfFrames)?;
+        Ok(raw.as_ptr() as usize - self.physical_memory_offset)
     }
 
     fn hhdm_ptr(&self, phys: usize) -> *mut u8 {
@@ -534,7 +757,11 @@ impl Aarch64UserAddressSpace {
                     return Err(AddressSpaceError::NotCommitted);
                 }
             };
-            let new_phys = match self.alloc_user_frame() {
+            if old_entry & COW_BIT != 0 {
+                continue;
+            }
+            let old_phys = (old_entry & PT_ADDR_MASK) as usize;
+            let new_phys = match self.alloc_relocation_frame(old_phys) {
                 Ok(phys) => phys,
                 Err(error) => {
                     for page in pages {
@@ -543,9 +770,12 @@ impl Aarch64UserAddressSpace {
                     return Err(error);
                 }
             };
+            // SAFETY: `old_phys` is a live committed frame and `new_phys` is a
+            // freshly allocated disjoint frame; both HHDM pointers are valid
+            // and writable/readable for `PAGE` bytes.
             unsafe {
                 ptr::copy_nonoverlapping(
-                    self.hhdm_ptr((old_entry & PT_ADDR_MASK) as usize) as *const u8,
+                    self.hhdm_ptr(old_phys) as *const u8,
                     self.hhdm_ptr(new_phys),
                     PAGE,
                 );
@@ -597,8 +827,14 @@ impl Aarch64UserAddressSpace {
         }
     }
 
-    fn rollback_partial_protect(&self, start: usize, old_entries: &[u64]) {
+    /// Puts back the leaves the forward pass rewrote. `old_entries` holds
+    /// one slot per page from `start`; a swap leaf the pass left alone is
+    /// `None` and is not touched.
+    fn rollback_partial_protect(&self, start: usize, old_entries: &[Option<u64>]) {
         for (page, entry) in old_entries.iter().copied().enumerate().rev() {
+            let Some(entry) = entry else {
+                continue;
+            };
             let virt = start + page * PAGE;
             self.replace_4k(virt, entry).unwrap_or_else(|error| {
                 panic!("Aarch64 AddressSpace::protect rollback failed at {virt:#x}: {error}")
@@ -637,11 +873,15 @@ impl Aarch64UserAddressSpace {
     }
 
     fn flush_and_dealloc_entries(&self, start: usize, entries: &[u64]) {
+        // SAFETY: barriers and inner-shareable TLB invalidations for the
+        // unmapped pages before their physical frames are returned to the pool.
         unsafe {
             flush_tlb_pages(start, entries.len());
         }
         for entry in entries {
-            self.dealloc_user_frame(*entry);
+            if *entry & COW_BIT == 0 {
+                self.dealloc_user_frame(*entry);
+            }
         }
     }
 
@@ -653,14 +893,18 @@ impl Aarch64UserAddressSpace {
     fn decommit_committed_subranges(&self, range: VirtRange) -> Result<(), AddressSpaceError> {
         validate_range(range)?;
         let mut state = self.state.lock();
-        self.swap.discard(self, state.take_swap_entries_in(range));
-        let removal = state.take_committed_intersections(range)?;
+        self.swap
+            .discard(self, state.reservations.take_swap_entries_in(range));
+        let removal = state.reservations.take_committed_intersections(range)?;
         // A substitution inside the range is dropped without freeing the
         // run's frames, as a withdraw would.
         self.drop_substituted_parts(&removal.substituted);
         for subrange in removal.ranges {
             self.decommit_mapped_outside(subrange, &removal.substituted)?;
         }
+        let retired = state.cow_images.release_mapped_pages(&removal.cow_pages);
+        drop(state);
+        self.free_cow_batches(retired);
         Ok(())
     }
 
@@ -674,7 +918,8 @@ impl Aarch64UserAddressSpace {
                 .ok_or(AddressSpaceError::NotCommitted)?;
             // SAFETY: the pointer came from a walk of live tables, which
             // are never freed while the address space lives.
-            if unsafe { leaf.read_volatile() } & VALID == 0 {
+            let entry = unsafe { leaf.read_volatile() };
+            if entry & VALID == 0 {
                 return Err(AddressSpaceError::NotCommitted);
             }
             leaves.push(leaf);
@@ -758,7 +1003,7 @@ impl Aarch64UserAddressSpace {
         pte_flags: u64,
     ) -> Result<(), AddressSpaceError> {
         let mut state = self.state.lock();
-        state.check_substitutable(virt)?;
+        state.reservations.check_substitutable(virt)?;
         let leaves = self.substitutable_leaf_ptrs(virt)?;
         let mut replaced = Vec::with_capacity(leaves.len());
         // Break before make: the output address and the memory type both
@@ -769,11 +1014,13 @@ impl Aarch64UserAddressSpace {
         for leaf in &leaves {
             // SAFETY: as in `present_leaf_ptrs`, and the lock is held, so
             // nothing else rewrites this leaf.
+            let entry = unsafe { leaf.read_volatile() };
+            if entry & VALID != 0 && entry & COW_BIT == 0 {
+                replaced.push(entry);
+            }
+            // SAFETY: as in `present_leaf_ptrs`, and the lock is held across
+            // the break-before-make invalidation.
             unsafe {
-                let entry = leaf.read_volatile();
-                if entry & VALID != 0 {
-                    replaced.push(entry);
-                }
                 leaf.write_volatile(0);
             }
         }
@@ -802,7 +1049,13 @@ impl Aarch64UserAddressSpace {
         }
         // The swapped-out pages' leaves are already the substitution's,
         // which `discard` leaves alone; it only queues their tokens.
-        self.swap.discard(self, state.record_substitute(virt)?);
+        let substituted = state.reservations.record_substitute(virt)?;
+        self.swap.discard(self, substituted.swapped);
+        let retired = state
+            .cow_images
+            .release_mapped_pages(&substituted.cow_pages);
+        drop(state);
+        self.free_cow_batches(retired);
         Ok(())
     }
 
@@ -813,12 +1066,12 @@ impl Aarch64UserAddressSpace {
     ) -> Result<(), AddressSpaceError> {
         validate_range(range)?;
         let mut state = self.state.lock();
-        let plan = state.accessibility_plan(range)?;
+        let plan = state.reservations.accessibility_plan(range)?;
         for subrange in plan.protect {
-            self.protect_locked(&mut state, subrange, flags)?;
+            self.protect_locked(&mut state.reservations, subrange, flags)?;
         }
         for subrange in plan.commit {
-            self.commit_locked(&mut state, subrange, flags)?;
+            self.commit_locked(&mut state.reservations, subrange, flags)?;
         }
         Ok(())
     }
@@ -855,6 +1108,8 @@ impl Aarch64UserAddressSpace {
             mapped_pages += 1;
         }
         if mapped_pages != 0 {
+            // SAFETY: barriers and inner-shareable TLB invalidations for the
+            // newly committed pages.
             unsafe {
                 flush_tlb_pages(virt.start.raw(), mapped_pages);
             }
@@ -873,11 +1128,14 @@ impl Aarch64UserAddressSpace {
     /// reordering, gathering and early write acknowledgement that make a
     /// register file misbehave. A prefetchable region — a framebuffer,
     /// an aperture — is real memory behind a bus window and says so, so
-    /// it keeps the normal cacheable attributes.
+    /// it keeps the normal cacheable attributes. Write-combining memory
+    /// selects index 6, Normal non-cacheable: stores may gather, and no
+    /// cache holds a line another agent reads without snooping.
     fn device_pte(&self, attributes: DeviceRegionAttributes) -> u64 {
         let index = match attributes.kind {
             MemoryKind::Device => crate::PAGE_ATTR_DEVICE_INDEX,
             MemoryKind::Normal => ATTR_NORMAL,
+            MemoryKind::WriteCombining => crate::PAGE_ATTR_NORMAL_NC_INDEX,
         };
         let access = if attributes.writable {
             AP_KERNEL_RW
@@ -906,14 +1164,21 @@ impl Aarch64UserAddressSpace {
     ) -> Result<(), AddressSpaceError> {
         let pte_flags = page_flags_to_pte(flags)?;
         state.ensure_committed(virt)?;
+        // Pages the pass walked, a swap leaf it skipped included: the
+        // flush covers the whole walked run, and an invalidation of a page
+        // whose leaf did not change is harmless.
         let mut protected_pages = 0;
-        let mut old_entries = Vec::new();
+        // One slot per walked page: the entry the pass replaced, `None`
+        // for a swap leaf it left alone.
+        let mut old_entries: Vec<Option<u64>> = Vec::new();
         for offset in (0..virt.byte_len).step_by(PAGE) {
             match self.protect_4k_no_flush(virt.start.raw() + offset, pte_flags) {
                 Ok(entry) => old_entries.push(entry),
                 Err(error) => {
                     self.rollback_partial_protect(virt.start.raw(), &old_entries);
                     if protected_pages != 0 {
+                        // SAFETY: barriers and inner-shareable TLB
+                        // invalidations for the rolled-back range.
                         unsafe {
                             flush_tlb_pages(virt.start.raw(), protected_pages);
                         }
@@ -924,6 +1189,8 @@ impl Aarch64UserAddressSpace {
             protected_pages += 1;
         }
         if protected_pages != 0 {
+            // SAFETY: barriers and inner-shareable TLB invalidations for the
+            // newly protected pages.
             unsafe {
                 flush_tlb_pages(virt.start.raw(), protected_pages);
             }
@@ -960,6 +1227,11 @@ impl SwapLeafFormat for Aarch64UserAddressSpace {
         // processor translates the page any more. A processor racing it
         // with a store either landed before the invalidation completed,
         // and the caller's copy sees it, or faults on the swap entry.
+        if let Some(current) = self.leaf_entry(addr.raw())
+            && current & COW_BIT != 0
+        {
+            return Err(AddressSpaceError::Substituted);
+        }
         let old_entry = self.replace_4k(addr.raw(), swap_descriptor(token))?;
         let frame = self.hhdm_ptr((old_entry & PT_ADDR_MASK) as usize);
         Ok(NonNull::new(frame)
@@ -988,14 +1260,24 @@ impl SwapLeafFormat for Aarch64UserAddressSpace {
             .checked_sub(self.physical_memory_offset)
             .expect("a user frame lies in the kernel's physical memory map");
         let descriptor = (phys as u64) | pte_flags | PAGE_DESCRIPTOR | AF | SH_INNER;
-        // SAFETY: as above. The frame's bytes are ordered before the
-        // descriptor that exposes them, and the descriptor before any
-        // walk that can see it.
+        if flags.contains(PageFlags::EXECUTE) {
+            // The bytes were written through the direct map, and the frame's
+            // earlier user may have left its own code in an instruction
+            // cache: publish them before the leaf makes them fetchable.
+            crate::make_instructions_coherent(frame.as_ptr(), PAGE);
+        }
+        // SAFETY: orders the restored frame's bytes before the descriptor write.
         unsafe {
             asm!("dmb ishst", options(nostack, preserves_flags));
+        }
+        // SAFETY: as above; publishes the new page descriptor while holding
+        // `self.state`.
+        unsafe {
             entry_ptr.write_volatile(descriptor);
-            asm!("dsb ishst", options(nostack, preserves_flags));
-            asm!("isb", options(nostack, preserves_flags));
+        }
+        // SAFETY: orders the descriptor before any walk that can see it.
+        unsafe {
+            asm!("dsb ishst", "isb", options(nostack, preserves_flags));
         }
         Ok(())
     }
@@ -1005,7 +1287,8 @@ impl SwapLeafFormat for Aarch64UserAddressSpace {
             return;
         };
         // SAFETY: as in `attach`.
-        if swap_descriptor_token(unsafe { entry_ptr.read_volatile() }).is_none() {
+        let entry = unsafe { entry_ptr.read_volatile() };
+        if swap_descriptor_token(entry).is_none() {
             return;
         }
         // SAFETY: as above.
@@ -1018,7 +1301,7 @@ impl SwapLeafFormat for Aarch64UserAddressSpace {
         let entry_ptr = self.leaf_ptr(addr.raw())?;
         // SAFETY: as in `attach`.
         let entry = unsafe { entry_ptr.read_volatile() };
-        if entry & VALID == 0 {
+        if entry & VALID == 0 || entry & COW_BIT != 0 {
             return None;
         }
         // The descriptor is present and only this lock's holder makes one
@@ -1046,6 +1329,18 @@ impl InstalledAddressSpace for Aarch64UserAddressSpace {
     fn installed() -> &'static Self {
         user_as()
     }
+
+    fn decommit_committed_subranges(&self, range: VirtRange) -> Result<(), AddressSpaceError> {
+        Aarch64UserAddressSpace::decommit_committed_subranges(self, range)
+    }
+
+    fn ensure_accessible_subranges(
+        &self,
+        range: VirtRange,
+        flags: PageFlags,
+    ) -> Result<(), AddressSpaceError> {
+        Aarch64UserAddressSpace::ensure_accessible_subranges(self, range, flags)
+    }
 }
 
 impl AddressSpace for Aarch64UserAddressSpace {
@@ -1059,51 +1354,72 @@ impl AddressSpace for Aarch64UserAddressSpace {
         let range = self
             .carve_reservation(byte_len)
             .ok_or(AddressSpaceError::OutOfFrames)?;
-        self.state.lock().reserve(range);
+        self.state.lock().reservations.reserve(range);
         Ok(range)
     }
 
     fn release(&self, virt: VirtRange) -> Result<(), AddressSpaceError> {
         let mut state = self.state.lock();
-        let released = state.release(virt)?;
+        let released = state.reservations.release(virt)?;
+        let cow_pages = released.cow_pages();
         for region in &released.committed {
             if region.substituted {
                 self.drop_substituted_leaves(region.range);
                 continue;
             }
             for offset in (0..region.range.byte_len).step_by(PAGE) {
-                if let Ok(entry) = self.unmap_4k(region.range.start.raw() + offset) {
+                if let Ok(entry) = self.unmap_4k(region.range.start.raw() + offset)
+                    && entry & COW_BIT == 0
+                {
                     self.dealloc_user_frame(entry);
                 }
             }
         }
         self.swap.discard(self, released.swapped);
-        state.push_free_range(virt);
+        state.reservations.push_free_range(virt);
+        let retired = state.cow_images.release_mapped_pages(&cow_pages);
+        drop(state);
+        self.free_cow_batches(retired);
         Ok(())
     }
 
     fn commit(&self, virt: VirtRange, flags: PageFlags) -> Result<(), AddressSpaceError> {
         validate_range(virt)?;
         let mut state = self.state.lock();
-        self.commit_locked(&mut state, virt, flags)
+        self.commit_locked(&mut state.reservations, virt, flags)
     }
 
     fn decommit(&self, virt: VirtRange) -> Result<(), AddressSpaceError> {
         validate_range(virt)?;
         let mut state = self.state.lock();
-        let removed = state.record_decommit(virt)?;
+        let removed = state.reservations.record_decommit(virt)?;
+        // The unmap pass skips every page that has no pool frame to give
+        // back: a substituted part, whose frames are not the pool's, and a
+        // swapped page, whose leaf `discard` clears. An invalid leaf
+        // anywhere else is still refused.
+        let mut frameless = removed.substituted.clone();
+        frameless.extend(
+            removed
+                .swapped
+                .iter()
+                .map(|entry| VirtRange::new(entry.addr, PAGE)),
+        );
+        frameless.sort_by_key(|part| part.start.raw());
         self.swap.discard(self, removed.swapped);
         // A substitution inside the range is dropped without freeing the
         // run's frames, as a withdraw would.
         self.drop_substituted_parts(&removed.substituted);
-        self.decommit_mapped_outside(virt, &removed.substituted)?;
+        self.decommit_mapped_outside(virt, &frameless)?;
+        let retired = state.cow_images.release_mapped_pages(&removed.cow_pages);
+        drop(state);
+        self.free_cow_batches(retired);
         Ok(())
     }
 
     fn protect(&self, virt: VirtRange, flags: PageFlags) -> Result<(), AddressSpaceError> {
         validate_range(virt)?;
         let mut state = self.state.lock();
-        self.protect_locked(&mut state, virt, flags)
+        self.protect_locked(&mut state.reservations, virt, flags)
     }
 
     /// One allocation out of the user pool, taken on the executing
@@ -1200,7 +1516,7 @@ impl AddressSpace for Aarch64UserAddressSpace {
     fn restore(&self, virt: VirtRange) -> Result<(), AddressSpaceError> {
         validate_range(virt)?;
         let mut state = self.state.lock();
-        let regions = state.substituted_regions(virt)?;
+        let regions = state.reservations.substituted_regions(virt)?;
         let mut page_flags = Vec::with_capacity(virt.byte_len / PAGE);
         for region in &regions {
             let pte_flags = page_flags_to_pte(region.flags)?;
@@ -1242,7 +1558,7 @@ impl AddressSpace for Aarch64UserAddressSpace {
         unsafe {
             asm!("dsb ishst", "isb", options(nostack, preserves_flags));
         }
-        state.record_restore(virt)
+        state.reservations.record_restore(virt)
     }
 
     /// The reservation lock is held across the leaf removal, the
@@ -1250,9 +1566,9 @@ impl AddressSpace for Aarch64UserAddressSpace {
     fn withdraw(&self, virt: VirtRange) -> Result<(), AddressSpaceError> {
         validate_range(virt)?;
         let mut state = self.state.lock();
-        state.substituted_regions(virt)?;
+        state.reservations.substituted_regions(virt)?;
         self.drop_substituted_leaves(virt);
-        state.record_withdraw(virt)
+        state.reservations.record_withdraw(virt)
     }
 
     fn prepare_demand_commit(
@@ -1265,7 +1581,7 @@ impl AddressSpace for Aarch64UserAddressSpace {
         // commit has no way to report a bad flag combination.
         let _ = page_flags_to_pte(flags)?;
         let mut state = self.state.lock();
-        state.precheck_commit(virt)?;
+        state.reservations.precheck_commit(virt)?;
         // One walk per leaf table, not per page: every page of a block
         // shares the table the walk builds, and this runs under the
         // reservation lock on every store creation.
@@ -1278,8 +1594,12 @@ impl AddressSpace for Aarch64UserAddressSpace {
         // resident until something faults on them. Offering the policy a
         // fiber stack would also let it take away the very stack a fault
         // handler is standing on.
-        self.swap
-            .discard(self, state.record_commit(virt, flags, MemoryOwner::NONE)?);
+        self.swap.discard(
+            self,
+            state
+                .reservations
+                .record_commit(virt, flags, MemoryOwner::NONE)?,
+        );
         Ok(())
     }
 
@@ -1308,12 +1628,14 @@ impl AddressSpace for Aarch64UserAddressSpace {
             return Err(AddressSpaceError::Overlap);
         }
         let descriptor = (phys as u64) | pte_flags | PAGE_DESCRIPTOR | AF | SH_INNER;
-        // SAFETY: as above; the store publishes a complete descriptor
-        // and the barrier orders it before any walk that can see it.
+        // SAFETY: as above; the store publishes a complete descriptor for the
+        // demand-committed page.
         unsafe {
             entry_ptr.write_volatile(descriptor);
-            asm!("dsb ishst", options(nostack, preserves_flags));
-            asm!("isb", options(nostack, preserves_flags));
+        }
+        // SAFETY: orders the descriptor before any walk that can see it.
+        unsafe {
+            asm!("dsb ishst", "isb", options(nostack, preserves_flags));
         }
         // No TLB maintenance and no shootdown: the architecture does not
         // let a TLB hold an invalid descriptor, so the page going from
@@ -1332,10 +1654,12 @@ impl AddressSpace for Aarch64UserAddressSpace {
             return Err(AddressSpaceError::NotDemandCommit);
         }
         let mut state = self.state.lock();
-        let removed = state.record_decommit(virt)?;
+        let removed = state.reservations.record_decommit(virt)?;
         debug_assert!(
-            removed.swapped.is_empty() && removed.substituted.is_empty(),
-            "a demand-commit region is never offered to the swap policy or substituted"
+            removed.swapped.is_empty()
+                && removed.substituted.is_empty()
+                && removed.cow_pages.is_empty(),
+            "a demand-commit region is never offered to the swap policy, substituted, or cow-mapped"
         );
         self.swap.discard(self, removed.swapped);
         self.unmap_demand_pages(mapped);
@@ -1346,7 +1670,7 @@ impl AddressSpace for Aarch64UserAddressSpace {
         if addr.raw() < USER_VA_BASE || addr.raw() >= USER_VA_END {
             return Translation::Unmapped;
         }
-        let committed = match self.state.lock().lookup(addr) {
+        let committed = match self.state.lock().reservations.lookup(addr) {
             ReservationLookup::Unreserved => return Translation::Unmapped,
             ReservationLookup::Reserved => return Translation::Reserved,
             ReservationLookup::Committed(region) => region,
@@ -1371,12 +1695,12 @@ impl AddressSpace for Aarch64UserAddressSpace {
         out: &mut [u8],
     ) -> Result<PageFlags, AddressSpaceError> {
         self.swap
-            .swap_out_page(&mut self.state.lock(), self, addr, token, out)
+            .swap_out_page(&mut self.state.lock().reservations, self, addr, token, out)
     }
 
     fn swap_in_page(&self, addr: VirtAddr, bytes: &[u8]) -> Result<SwapToken, AddressSpaceError> {
         self.swap
-            .swap_in_page(&mut self.state.lock(), self, addr, bytes)
+            .swap_in_page(&mut self.state.lock().reservations, self, addr, bytes)
     }
 
     fn swapped_token(&self, addr: VirtAddr) -> Option<SwapToken> {
@@ -1388,13 +1712,24 @@ impl AddressSpace for Aarch64UserAddressSpace {
         Visit: FnMut(VirtAddr, PageFlags, PageAge) -> bool,
     {
         self.swap
-            .scan_committed_pages(&self.state.lock(), self, owner, visit)
+            .scan_committed_pages(&self.state.lock().reservations, self, owner, visit)
     }
 
     fn owned_resident_bytes(&self, owner: u64) -> u64 {
         self.state
             .lock()
+            .reservations
             .owned_resident_bytes(MemoryOwner::new(owner))
+    }
+
+    fn visit_owned_resident_bytes<Visit>(&self, mut visit: Visit)
+    where
+        Visit: FnMut(u64, u64),
+    {
+        self.state
+            .lock()
+            .reservations
+            .visit_owned_resident_bytes(|owner, bytes| visit(owner.raw(), bytes));
     }
 
     fn drain_orphaned_swap_tokens<Visit>(&self, visit: Visit) -> usize
@@ -1407,9 +1742,9 @@ impl AddressSpace for Aarch64UserAddressSpace {
     fn relocate(&self, virt: VirtRange) -> Result<(), AddressSpaceError> {
         validate_range(virt)?;
         let state = self.state.lock();
-        state.ensure_committed(virt)?;
+        state.reservations.ensure_committed(virt)?;
         // A substitution has no pool frames to copy and free.
-        state.ensure_unsubstituted(virt)?;
+        state.reservations.ensure_unsubstituted(virt)?;
 
         let pages = self.build_relocation_plan(virt)?;
         for (index, page) in pages.iter().enumerate() {
@@ -1425,13 +1760,241 @@ impl AddressSpace for Aarch64UserAddressSpace {
         }
         Ok(())
     }
+
+    fn create_cow_image(&self, data: &[u8]) -> Result<CowImageId, AddressSpaceError> {
+        if data.is_empty() {
+            return Err(AddressSpaceError::EmptyRange);
+        }
+        if !data.len().is_multiple_of(PAGE) {
+            return Err(AddressSpaceError::Misaligned);
+        }
+        let page_count = data.len() / PAGE;
+        let mut frames: Vec<PhysFrame> = Vec::with_capacity(page_count);
+        for chunk in data.as_chunks::<PAGE>().0 {
+            let raw = match allocate_user_frame_uninit_on(
+                crate::current_processor_runtime().logical_id(),
+            ) {
+                Ok(raw) => raw,
+                Err(_) => {
+                    for frame in frames {
+                        self.dealloc_user_phys(frame.phys_addr());
+                    }
+                    return Err(AddressSpaceError::OutOfFrames);
+                }
+            };
+            // SAFETY: `raw` is a freshly allocated exclusive `PAGE`-byte frame
+            // in HHDM, disjoint from `chunk`.
+            unsafe {
+                ptr::copy_nonoverlapping(chunk.as_ptr(), raw.as_ptr(), PAGE);
+            }
+            let phys = raw.as_ptr() as usize - self.physical_memory_offset;
+            frames.push(PhysFrame::from_phys_addr(phys));
+        }
+        // SAFETY: orders image frame writes before any descriptor publishes them.
+        unsafe {
+            asm!("dmb ishst", options(nostack, preserves_flags));
+        }
+        Ok(self
+            .state
+            .lock()
+            .cow_images
+            .insert(frames.into_boxed_slice()))
+    }
+
+    fn release_cow_image(&self, image: CowImageId) -> Result<(), AddressSpaceError> {
+        let frames = self.state.lock().cow_images.release_handle(image)?;
+        if let Some(frames) = frames {
+            for frame in frames.iter() {
+                self.dealloc_user_phys(frame.phys_addr());
+            }
+        }
+        Ok(())
+    }
+
+    fn map_cow_image(
+        &self,
+        virt: VirtRange,
+        image: CowImageId,
+        flags: PageFlags,
+    ) -> Result<(), AddressSpaceError> {
+        validate_range(virt)?;
+        if !flags.contains(PageFlags::READ) {
+            return Err(AddressSpaceError::InvalidFlags);
+        }
+        let pte_flags = page_flags_to_pte(flags)?;
+        let cow_pte_flags = (pte_flags & !AP_MASK) | AP_KERNEL_RO | COW_BIT;
+
+        let mut state = self.state.lock();
+        let page_count = {
+            let frames = state.cow_images.frames_if_live(image)?;
+            if frames.len() * PAGE != virt.byte_len {
+                return Err(AddressSpaceError::CowImageLengthMismatch);
+            }
+            frames.len()
+        };
+        state.reservations.precheck_cow_map(virt)?;
+
+        for block in virt.block_starts(LEAF_TABLE_SPAN) {
+            self.ensure_leaf_table(block.raw());
+        }
+        let mut leaves = Vec::with_capacity(page_count);
+        let mut old_private = Vec::new();
+        let mut had_valid = false;
+        for offset in (0..virt.byte_len).step_by(PAGE) {
+            let leaf = self
+                .leaf_ptr(virt.start.raw() + offset)
+                .expect("leaf table was just ensured");
+            // SAFETY: `leaf` is an aligned level-3 descriptor in a live table
+            // and `state` is held.
+            let old = unsafe { leaf.read_volatile() };
+            if old & VALID != 0 {
+                had_valid = true;
+                if old & COW_BIT == 0 {
+                    old_private.push(old);
+                }
+                // Break before make: invalidate valid descriptors before
+                // changing their output address to the image frames.
+                // SAFETY: as above.
+                unsafe {
+                    leaf.write_volatile(0);
+                }
+            }
+            leaves.push(leaf);
+        }
+        if had_valid {
+            // SAFETY: barriers and inner-shareable TLB invalidation only.
+            unsafe {
+                flush_tlb_pages(virt.start.raw(), page_count);
+            }
+        }
+        let frames = state
+            .cow_images
+            .frames_if_live(image)
+            .expect("image stayed live under the reservation lock");
+        for (leaf, frame) in leaves.into_iter().zip(frames.iter().copied()) {
+            let descriptor =
+                (frame.phys_addr() as u64) | cow_pte_flags | PAGE_DESCRIPTOR | AF | SH_INNER;
+            // SAFETY: `leaf` is invalid and `state` is held.
+            unsafe {
+                leaf.write_volatile(descriptor);
+            }
+        }
+        // SAFETY: orders the new descriptors before any later walk.
+        unsafe {
+            asm!("dsb ishst", "isb", options(nostack, preserves_flags));
+        }
+
+        state.cow_images.add_mapped_pages(image, page_count);
+        let owner = current_user_memory_owner(crate::current_processor_runtime().logical_id());
+        let replaced = state
+            .reservations
+            .record_cow_map(virt, flags, owner, image)?;
+        self.swap.discard(self, replaced.swapped);
+        let retired = state
+            .cow_images
+            .release_mapped_pages(&replaced.displaced_cow_pages);
+        drop(state);
+
+        for entry in old_private {
+            self.dealloc_user_frame(entry);
+        }
+        self.free_cow_batches(retired);
+        Ok(())
+    }
+
+    fn resolve_cow_fault(&self, addr: VirtAddr) -> Result<bool, AddressSpaceError> {
+        let page_va = addr.page_floor();
+        if !(USER_VA_BASE..USER_VA_END).contains(&page_va.raw()) {
+            return Ok(false);
+        }
+        let mut state = self.state.lock();
+        let region = match state.reservations.lookup(page_va) {
+            ReservationLookup::Committed(region)
+                if !region.substituted && region.flags.contains(PageFlags::WRITE) =>
+            {
+                region
+            }
+            _ => return Ok(false),
+        };
+        let Some(leaf) = self.leaf_ptr(page_va.raw()) else {
+            return Ok(false);
+        };
+        // SAFETY: `leaf_ptr` walked live tables and `state` is held.
+        let old = unsafe { leaf.read_volatile() };
+        if old & VALID == 0 {
+            return Ok(false);
+        }
+        if old & COW_BIT == 0 {
+            if old & AP_MASK == AP_KERNEL_RW {
+                // SAFETY: barriers and TLB invalidation only.
+                unsafe {
+                    flush_tlb_pages(page_va.raw(), 1);
+                }
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if region.cow_image.is_none() {
+            return Ok(false);
+        }
+
+        let src_phys = (old & PT_ADDR_MASK) as usize;
+        let dst_phys = self.alloc_relocation_frame(src_phys)?;
+        let dst_ptr = self.hhdm_ptr(dst_phys);
+        // SAFETY: `src_phys` is a live shared image frame kept alive under
+        // `state`, and `dst_phys` is a freshly allocated exclusive frame.
+        unsafe {
+            ptr::copy_nonoverlapping(self.hhdm_ptr(src_phys) as *const u8, dst_ptr, PAGE);
+        }
+        if region.flags.contains(PageFlags::EXECUTE) {
+            crate::make_instructions_coherent(dst_ptr, PAGE);
+        }
+        let pte_flags = page_flags_to_pte(region.flags)?;
+        // SAFETY: orders the copied bytes before publishing the new leaf.
+        unsafe {
+            asm!("dmb ishst", options(nostack, preserves_flags));
+        }
+        // Break before make: invalidate old shared leaf, shoot down, then install
+        // the private writable descriptor.
+        // SAFETY: `leaf` is a live level-3 slot and `state` is held.
+        unsafe {
+            leaf.write_volatile(0);
+        }
+        // SAFETY: barriers and inner-shareable TLB invalidation only.
+        unsafe {
+            flush_tlb_pages(page_va.raw(), 1);
+        }
+        let new_descriptor = (dst_phys as u64) | pte_flags | PAGE_DESCRIPTOR | AF | SH_INNER;
+        // SAFETY: `leaf` is invalid and `state` is held.
+        unsafe {
+            leaf.write_volatile(new_descriptor);
+        }
+        // SAFETY: orders the new descriptor before retrying the store.
+        unsafe {
+            asm!("dsb ishst", "isb", options(nostack, preserves_flags));
+        }
+
+        let image = state.reservations.record_cow_break(page_va)?;
+        let retired = state.cow_images.release_mapped_pages(&[(image, 1)]);
+        drop(state);
+        self.free_cow_batches(retired);
+        Ok(true)
+    }
 }
 
 fn page_flags_to_pte(flags: PageFlags) -> Result<u64, AddressSpaceError> {
     if flags.is_empty() {
         return Err(AddressSpaceError::InvalidFlags);
     }
-    let mut pte = (ATTR_NORMAL << 2) | PXN | UXN;
+    let attr_index = if flags.contains(PageFlags::TAGGED) {
+        if !crate::tagging::Aarch64AllocationTags::checking() {
+            return Err(AddressSpaceError::InvalidFlags);
+        }
+        crate::tagging::PAGE_ATTR_NORMAL_TAGGED_INDEX
+    } else {
+        ATTR_NORMAL
+    };
+    let mut pte = (attr_index << crate::PAGE_ATTR_INDEX_SHIFT) | PXN | UXN;
     if flags.contains(PageFlags::WRITE) {
         pte |= AP_KERNEL_RW;
     } else {
@@ -1439,36 +2002,185 @@ fn page_flags_to_pte(flags: PageFlags) -> Result<u64, AddressSpaceError> {
     }
     if flags.contains(PageFlags::EXECUTE) {
         pte &= !PXN;
+        if crate::cfi::branch_target_identification_enabled() {
+            pte |= GP;
+        }
     }
     Ok(pte)
 }
 
+unsafe extern "C" {
+    static __helios_text_start: u8;
+    static __helios_text_end: u8;
+}
+
+/// Marks every executable page of the kernel's `.text` segment with the
+/// Stage-1 Guarded Page (`GP`, bit 50) attribute in `TTBR1_EL1` and
+/// invalidates the inner-shareable TLB.
+///
+/// Called once on the bootstrap processor when `FEAT_BTI` is present, before
+/// any secondary processor starts. Panics if the kernel text mapping is
+/// missing or straddles an unexpected block descriptor.
+pub(crate) fn guard_kernel_text(physical_memory_offset: usize) {
+    let start = core::ptr::addr_of!(__helios_text_start) as usize;
+    let end = core::ptr::addr_of!(__helios_text_end) as usize;
+    assert!(
+        start < end && start.is_multiple_of(PAGE) && end.is_multiple_of(PAGE),
+        "AArch64 kernel text range [{start:#x}, {end:#x}) is not page-aligned"
+    );
+    let root = (read_ttbr1_el1() + physical_memory_offset) as *mut u64;
+    let mut va = start;
+    let mut guarded_entries = 0usize;
+    while va < end {
+        let l0_idx = (va >> 39) & 0x1ff;
+        let l1_idx = (va >> 30) & 0x1ff;
+        let l2_idx = (va >> 21) & 0x1ff;
+        let l3_idx = (va >> 12) & 0x1ff;
+        // SAFETY: `root` points to the live 512-entry L0 kernel table in HHDM
+        // and `l0_idx` is masked to `0..512`.
+        let l0_slot = unsafe { root.add(l0_idx) };
+        // SAFETY: `TTBR1_EL1` holds the live 4-level kernel page table
+        // reachable through HHDM, and no other processor mutates it during
+        // bootstrap bring-up.
+        let l0_entry = unsafe { l0_slot.read_volatile() };
+        assert!(
+            l0_entry & TABLE_DESCRIPTOR == TABLE_DESCRIPTOR,
+            "AArch64 kernel text {va:#x} has no L0 table descriptor"
+        );
+        let l1 = ((l0_entry & PT_ADDR_MASK) as usize + physical_memory_offset) as *mut u64;
+        // SAFETY: `l1` is a live 512-entry L1 table in HHDM and `l1_idx` is
+        // masked to `0..512`.
+        let l1_slot = unsafe { l1.add(l1_idx) };
+        // SAFETY: `l1_slot` points to an aligned L1 descriptor during single-core
+        // bootstrap bring-up.
+        let l1_entry = unsafe { l1_slot.read_volatile() };
+        assert!(
+            l1_entry & TABLE_DESCRIPTOR == TABLE_DESCRIPTOR,
+            "AArch64 kernel text {va:#x} is not mapped via an L1 table descriptor"
+        );
+        let l2 = ((l1_entry & PT_ADDR_MASK) as usize + physical_memory_offset) as *mut u64;
+        // SAFETY: `l2` is a live 512-entry L2 table in HHDM and `l2_idx` is
+        // masked to `0..512`.
+        let l2_slot = unsafe { l2.add(l2_idx) };
+        // SAFETY: `l2_slot` points to an aligned L2 descriptor during single-core
+        // bootstrap bring-up.
+        let l2_entry = unsafe { l2_slot.read_volatile() };
+        assert!(
+            l2_entry & VALID != 0,
+            "AArch64 kernel text {va:#x} has no valid L2 descriptor"
+        );
+        if l2_entry & TABLE_DESCRIPTOR != TABLE_DESCRIPTOR {
+            // 2 MiB block descriptor covering kernel text.
+            let block_span = 2 * 1024 * 1024;
+            let block_start = va & !(block_span - 1);
+            let block_end = block_start + block_span;
+            assert!(
+                block_start >= start && block_end <= end,
+                "AArch64 kernel text {va:#x} shares a 2 MiB block [{block_start:#x}, \
+                 {block_end:#x}) with non-text sections"
+            );
+            if l2_entry & PXN == 0 {
+                // SAFETY: `l2_slot` is a live executable 2 MiB kernel text
+                // block descriptor during single-core bootstrap bring-up.
+                unsafe {
+                    l2_slot.write_volatile(l2_entry | GP);
+                }
+                guarded_entries += 1;
+            }
+            va = block_end;
+            continue;
+        }
+        let l3 = ((l2_entry & PT_ADDR_MASK) as usize + physical_memory_offset) as *mut u64;
+        // SAFETY: `l3` is a live 512-entry L3 table in HHDM and `l3_idx` is
+        // masked to `0..512`.
+        let l3_slot = unsafe { l3.add(l3_idx) };
+        // SAFETY: `l3_slot` points to an aligned L3 descriptor during single-core
+        // bootstrap bring-up.
+        let l3_entry = unsafe { l3_slot.read_volatile() };
+        assert!(
+            l3_entry & VALID != 0,
+            "AArch64 kernel text {va:#x} has no valid L3 descriptor"
+        );
+        if l3_entry & PXN == 0 {
+            // SAFETY: `l3_slot` is a live executable 4 KiB kernel text page
+            // descriptor during single-core bootstrap bring-up.
+            unsafe {
+                l3_slot.write_volatile(l3_entry | GP);
+            }
+            guarded_entries += 1;
+        }
+        va += PAGE;
+    }
+    assert!(
+        guarded_entries > 0,
+        "AArch64 kernel text [{start:#x}, {end:#x}) had no executable pages to guard"
+    );
+    // SAFETY: broadcasts TLB invalidation for all EL1 translations so every
+    // processor observes `GP=1` on kernel text before executing indirect
+    // branches.
+    unsafe {
+        asm!(
+            "dsb ishst",
+            "tlbi vmalle1is",
+            "dsb ish",
+            "isb",
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
 fn read_ttbr1_el1() -> usize {
     let value: usize;
+    // SAFETY: reading `TTBR1_EL1` at EL1 has no side effects or memory-safety
+    // preconditions.
     unsafe {
         asm!("mrs {value}, ttbr1_el1", value = out(reg) value, options(nomem, nostack, preserves_flags));
     }
     value & PT_ADDR_MASK as usize
 }
 
+/// Invalidates the inner-shareable TLB entry for the page containing `virt`.
+///
+/// # Safety
+///
+/// Broadcasts an EL1 TLB invalidation for `virt >> 12`; the caller must
+/// bracket it with the `dsb ishst` and `dsb ish; isb` barriers required by
+/// ARMv8-A.
 unsafe fn invalidate_tlb_one(virt: usize) {
     let va_page = virt >> 12;
+    // SAFETY: `tlbi vaale1is` invalidates a translation entry by VA and has no
+    // memory-safety preconditions beyond executing at EL1.
     unsafe {
         asm!("tlbi vaale1is, {va_page}", va_page = in(reg) va_page, options(nostack, preserves_flags));
     }
 }
 
+/// Invalidates the inner-shareable TLB entries for `pages` consecutive 4 KiB
+/// pages starting at `start`.
+///
+/// # Safety
+///
+/// Broadcasts EL1 TLB invalidations across the inner-shareable domain; requires
+/// execution at EL1.
 unsafe fn flush_tlb_pages(start: usize, pages: usize) {
     if pages == 0 {
         return;
     }
+    // SAFETY: orders prior page-table writes before TLB invalidation.
     unsafe {
         asm!("dsb ishst", options(nostack, preserves_flags));
-        for page in 0..pages {
+    }
+    for page in 0..pages {
+        // SAFETY: `invalidate_tlb_one` is bracketed by `dsb ishst` above and
+        // `dsb ish; isb` below.
+        unsafe {
             invalidate_tlb_one(start + page * PAGE);
         }
-        asm!("dsb ish", options(nostack, preserves_flags));
-        asm!("isb", options(nostack, preserves_flags));
+    }
+    // SAFETY: waits for all inner-shareable TLB invalidations to complete and
+    // synchronizes the instruction stream.
+    unsafe {
+        asm!("dsb ish", "isb", options(nostack, preserves_flags));
     }
 }
 
@@ -1479,6 +2191,12 @@ unsafe fn flush_tlb_pages(start: usize, pages: usize) {
 /// access is a single atomic load.
 static USER_AS: Once<Aarch64UserAddressSpace> = Once::new();
 
+/// Maps a physical MMIO region as Device-nGnRnE in the higher-half direct
+/// map using heap-backed page tables and returns its virtual base address.
+pub(crate) fn map_device_mmio(physical_base: usize, size: usize) -> usize {
+    user_as().map_device_mmio(physical_base, size)
+}
+
 /// Initialise the boot-time user address space and register its
 /// runtime custom-virtual-memory hooks. Must be called once on the
 /// bootstrap hart, before any runtime engine is constructed. The
@@ -1488,6 +2206,7 @@ pub fn install_user_address_space(physical_memory_offset: usize) {
     USER_AS.call_once(|| Aarch64UserAddressSpace::new(physical_memory_offset));
     runtime_memory::install_hooks(&AARCH64_VMM_HOOKS);
     helios_kernel::install_swap_hooks(&AARCH64_SWAP_HOOKS);
+    install_residency_hooks(&AARCH64_RESIDENCY_HOOKS);
     install_fiber_stack_hooks(&AARCH64_FIBER_STACK_HOOKS);
 }
 
@@ -1502,195 +2221,29 @@ fn user_as() -> &'static Aarch64UserAddressSpace {
         .expect("Aarch64UserAddressSpace accessed before install_user_address_space")
 }
 
-const ENOMEM: c_int = 12;
-const EINVAL: c_int = 22;
-
-const PROT_READ: u32 = 1 << 0;
-const PROT_WRITE: u32 = 1 << 1;
-const PROT_EXEC: u32 = 1 << 2;
-
-fn prot_to_flags(prot: u32) -> PageFlags {
-    let mut flags = PageFlags::empty();
-    if prot & PROT_READ != 0 {
-        flags |= PageFlags::READ;
-    }
-    if prot & PROT_WRITE != 0 {
-        flags |= PageFlags::WRITE;
-    }
-    if prot & PROT_EXEC != 0 {
-        flags |= PageFlags::EXECUTE;
-    }
-    flags
-}
-
-fn round_up_to_page(size: usize) -> usize {
-    (size + PAGE - 1) & !(PAGE - 1)
-}
-
-extern "C" fn aarch64_mmap_new(size: usize, prot_flags: u32, ret: &mut *mut u8) -> c_int {
-    let size = round_up_to_page(size);
-    let address_space = user_as();
-    let range = match address_space.reserve(size) {
-        Ok(range) => range,
-        Err(error) => {
-            tracing::error!(
-                target: "helios_aarch64::vmm",
-                size,
-                prot_flags,
-                ?error,
-                "mmap_new reserve failed"
-            );
-            return ENOMEM;
-        }
-    };
-    if prot_flags != 0 {
-        let flags = prot_to_flags(prot_flags);
-        if let Err(error) = address_space.commit(range, flags) {
-            tracing::error!(
-                target: "helios_aarch64::vmm",
-                size,
-                prot_flags,
-                ?error,
-                "mmap_new commit failed"
-            );
-            let _ = address_space.release(range);
-            return ENOMEM;
-        }
-    }
-    *ret = range.start.raw() as *mut u8;
-    tracing::trace!(
-        target: "helios_aarch64::vmm",
-        size,
-        prot_flags,
-        addr = range.start.raw(),
-        "mmap_new ok"
-    );
-    0
-}
-
-extern "C" fn aarch64_mmap_remap(addr: *mut u8, size: usize, prot_flags: u32) -> c_int {
-    // The runtime's `mmap_remap` semantically rebinds an existing
-    // mapping to fresh anonymous-zero pages with `prot_flags`. Our
-    // AddressSpace cannot atomically swap to brand-new frames in a
-    // single transaction (that's what `relocate` will eventually
-    // do), so the closest faithful sequence is decommit→commit:
-    // decommit releases the old frames back to the kernel
-    // allocator, commit grabs fresh frames from the unified user-memory
-    // pool and maps them at the same virtual range with the requested flags. The
-    // intermediate window where the range is uncommitted is
-    // invisible to the runtime because remap is called between
-    // instances on a slot the runtime guarantees no thread is
-    // touching.
-    let size = round_up_to_page(size);
-    let address_space = user_as();
-    let range = VirtRange::new(VirtAddr::new(addr as usize), size);
-    match address_space.decommit_committed_subranges(range) {
-        Ok(()) => {}
-        Err(error) => {
-            tracing::error!(
-                target: "helios_aarch64::vmm",
-                addr = addr as usize,
-                size,
-                ?error,
-                "mmap_remap decommit failed"
-            );
-            return EINVAL;
-        }
-    }
-    if prot_flags != 0 {
-        let flags = prot_to_flags(prot_flags);
-        if address_space.commit(range, flags).is_err() {
-            return ENOMEM;
-        }
-    }
-    0
-}
-
-extern "C" fn aarch64_munmap(ptr: *mut u8, size: usize) -> c_int {
-    let size = round_up_to_page(size);
-    let address_space = user_as();
-    let range = VirtRange::new(VirtAddr::new(ptr as usize), size);
-    match address_space.release(range) {
-        Ok(()) => {
-            tracing::trace!(target: "helios_aarch64::vmm", addr = ptr as usize, size, "munmap ok");
-            0
-        }
-        Err(error) => {
-            tracing::error!(
-                target: "helios_aarch64::vmm",
-                addr = ptr as usize,
-                size,
-                ?error,
-                "munmap failed"
-            );
-            EINVAL
-        }
-    }
-}
-
-extern "C" fn aarch64_mprotect(ptr: *mut u8, size: usize, prot_flags: u32) -> c_int {
-    let size = round_up_to_page(size);
-    let address_space = user_as();
-    let range = VirtRange::new(VirtAddr::new(ptr as usize), size);
-    if prot_flags == 0 {
-        return match address_space.decommit_committed_subranges(range) {
-            Ok(()) => 0,
-            Err(error) => {
-                tracing::error!(
-                    target: "helios_aarch64::vmm",
-                    addr = ptr as usize,
-                    size,
-                    ?error,
-                    "mprotect(prot=0) decommit failed"
-                );
-                EINVAL
-            }
-        };
-    }
-    let flags = prot_to_flags(prot_flags);
-    match address_space.ensure_accessible_subranges(range, flags) {
-        Ok(()) => 0,
-        Err(error) => {
-            tracing::error!(
-                target: "helios_aarch64::vmm",
-                addr = ptr as usize,
-                size,
-                prot_flags,
-                ?error,
-                "mprotect failed"
-            );
-            EINVAL
-        }
-    }
-}
-
-/// Runtime custom-virtual-memory hook table for the aarch64
-/// backend. Address-space mutations route through the singleton
-/// `Aarch64UserAddressSpace`; COW image creation is opted out of
-/// (`default_memory_image_new` returns `NULL`), so the runtime falls
-/// back to per-instance memcpy initialization for now.
-pub static AARCH64_VMM_HOOKS: RuntimeMemoryHooks = RuntimeMemoryHooks {
-    mmap_new: aarch64_mmap_new,
-    mmap_remap: aarch64_mmap_remap,
-    munmap: aarch64_munmap,
-    mprotect: aarch64_mprotect,
-    page_size: default_page_size,
-    memory_image_new: default_memory_image_new,
-    memory_image_free: default_memory_image_free,
-    memory_image_map_at: default_memory_image_map_at,
-};
-
-const _: () = {
-    // Pin the C ABI so a runtime ABI revision that changes the
-    // `RuntimeMemoryImage` opaque ptr type fails the build instead
-    // of mismatching at link time.
-    let _: extern "C" fn(*const u8, usize, &mut *mut RuntimeMemoryImage) -> c_int =
-        default_memory_image_new;
-};
+/// Runtime custom-virtual-memory hook table for the aarch64 backend.
+/// Address-space mutations and copy-on-write memory images route through the
+/// singleton `Aarch64UserAddressSpace`.
+pub static AARCH64_VMM_HOOKS: RuntimeMemoryHooks =
+    runtime_memory::runtime_memory_hooks::<Aarch64UserAddressSpace>();
 
 /// The kernel's view of this backend's swap surface.
 pub static AARCH64_SWAP_HOOKS: SwapVmHooks =
     swap_vm_hooks::<Aarch64UserAddressSpace>(crate::read_counter);
+
+/// The kernel's view of how much of the user pool each instance holds.
+pub static AARCH64_RESIDENCY_HOOKS: ResidencyVmHooks =
+    residency_vm_hooks::<Aarch64UserAddressSpace>();
+
+/// Builds the tagged linear view of usable RAM in TTBR1.
+pub(crate) fn build_tagged_view(
+    physical_memory_offset: usize,
+    handoff: &crate::LimineBootHandoff,
+) -> TaggedView {
+    let address_space = user_as();
+    assert_eq!(address_space.physical_memory_offset, physical_memory_offset);
+    address_space.build_tagged_view(handoff)
+}
 
 /// The arena's address-space surface for this backend.
 ///
@@ -1699,12 +2252,10 @@ pub static AARCH64_SWAP_HOOKS: SwapVmHooks =
 /// typed route the kernel's fiber-stack arena takes to the same address
 /// space, and one of its entries runs in page-fault context where the
 /// other's may not.
-static AARCH64_FIBER_STACK_HOOKS: FiberStackVmHooks = FiberStackVmHooks {
-    reserve: |bytes| user_as().reserve(bytes),
-    prepare_demand_commit: |virt, flags| user_as().prepare_demand_commit(virt, flags),
-    commit_demand_page: |addr, frame, flags| user_as().commit_demand_page(addr, frame, flags),
-    end_demand_commit: |virt, mapped| user_as().end_demand_commit(virt, mapped),
-};
+static AARCH64_FIBER_STACK_HOOKS: FiberStackVmHooks =
+    FiberStackVmHooks::for_address_space::<Aarch64UserAddressSpace>(AllocationTagHooks::of::<
+        crate::tagging::Aarch64AllocationTags,
+    >());
 
 /// Resolves an access-flag fault raised by the swap policy's aging pass.
 pub fn resolve_access_flag_fault(addr: usize) -> bool {
@@ -1712,4 +2263,28 @@ pub fn resolve_access_flag_fault(addr: usize) -> bool {
         return false;
     };
     address_space.set_access_flag(VirtAddr::new(addr))
+}
+
+/// Lock-free classification of a write permission fault in the user address space.
+pub fn classify_write_fault(addr: usize) -> WriteFaultAction {
+    let Some(address_space) = USER_AS.get() else {
+        return WriteFaultAction::Unhandled;
+    };
+    address_space.classify_write_fault(VirtAddr::new(addr))
+}
+
+/// Flushes stale TLB translations for the page containing `addr`.
+pub fn invalidate_local_page(addr: usize) {
+    // SAFETY: barriers and inner-shareable TLB invalidation only.
+    unsafe {
+        flush_tlb_pages(addr & !(PAGE - 1), 1);
+    }
+}
+
+/// Resolves a copy-on-write write fault on the faulting fiber's stack.
+pub fn resolve_cow_fault(addr: usize) -> Result<bool, AddressSpaceError> {
+    let Some(address_space) = USER_AS.get() else {
+        return Ok(false);
+    };
+    address_space.resolve_cow_fault(VirtAddr::new(addr))
 }

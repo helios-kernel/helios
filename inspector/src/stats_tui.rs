@@ -2,8 +2,8 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{Event as CrosstermEvent, KeyCode, KeyEvent, KeyModifiers};
 use futures_lite::future;
-use helios_inspector_protocol::system::instances;
-use helios_inspector_protocol::system::stats::{self, MemoryPressure};
+use helios_wit_rpc::inspector::helios::system::instances;
+use helios_wit_rpc::inspector_snapshot::{self as inspect, MemoryPressure};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
@@ -13,7 +13,8 @@ use ratatui::widgets::{
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::serial::RpcClient;
+use helios_ops::transport::ProtocolClient;
+
 use crate::system;
 use crate::tui::{self, TerminalError};
 
@@ -23,7 +24,7 @@ const LIVE_STATS_PERIOD_MS: u64 = 1_000;
 /// against.
 const STATS_VIEW: &str = "stats view";
 
-pub async fn run(client: &mut RpcClient) -> Result<(), TerminalError> {
+pub async fn run(client: &ProtocolClient) -> Result<(), TerminalError> {
     let mut session = tui::Session::open(false, STATS_VIEW)?;
     let events = tui::spawn_events();
     let mut app = App::new(LIVE_STATS_PERIOD_MS);
@@ -72,7 +73,7 @@ pub async fn run(client: &mut RpcClient) -> Result<(), TerminalError> {
 
 struct App {
     period_ms: u64,
-    sample: Option<stats::Sample>,
+    sample: Option<inspect::KernelSnapshot>,
     instances: Vec<instances::Instance>,
     last_updated: Option<Instant>,
     status: String,
@@ -112,9 +113,9 @@ impl App {
         }
     }
 
-    async fn refresh(&mut self, client: &mut RpcClient) {
+    async fn refresh(&mut self, client: &ProtocolClient) {
         match (
-            system::fetch_stats(client).await,
+            system::fetch_kernel_snapshot(client).await,
             system::fetch_instances(client).await,
         ) {
             (Ok(sample), Ok(instances)) => {
@@ -151,7 +152,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
     draw_status(frame, layout[2], app);
 }
 
-fn draw_summary(frame: &mut ratatui::Frame<'_>, area: Rect, sample: &stats::Sample) {
+fn draw_summary(frame: &mut ratatui::Frame<'_>, area: Rect, sample: &inspect::KernelSnapshot) {
     let cards = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
@@ -203,7 +204,7 @@ fn draw_summary(frame: &mut ratatui::Frame<'_>, area: Rect, sample: &stats::Samp
 fn draw_main_panels(
     frame: &mut ratatui::Frame<'_>,
     area: Rect,
-    sample: &stats::Sample,
+    sample: &inspect::KernelSnapshot,
     instances: &[instances::Instance],
 ) {
     let sections = Layout::default()
@@ -257,7 +258,7 @@ fn draw_main_panels(
 }
 
 /// The input devices the kernel drains, and who is reading them.
-fn draw_input_panel(frame: &mut ratatui::Frame<'_>, area: Rect, sample: &stats::Sample) {
+fn draw_input_panel(frame: &mut ratatui::Frame<'_>, area: Rect, sample: &inspect::KernelSnapshot) {
     if sample.inputs.is_empty() {
         let empty = Paragraph::new(Text::from(vec![Line::from(Span::styled(
             "no input devices on this machine",
@@ -314,7 +315,7 @@ fn draw_input_panel(frame: &mut ratatui::Frame<'_>, area: Rect, sample: &stats::
 }
 
 /// The playback streams the kernel pumps, and who is playing them.
-fn draw_audio_panel(frame: &mut ratatui::Frame<'_>, area: Rect, sample: &stats::Sample) {
+fn draw_audio_panel(frame: &mut ratatui::Frame<'_>, area: Rect, sample: &inspect::KernelSnapshot) {
     if sample.audio.is_empty() {
         let empty = Paragraph::new(Text::from(vec![Line::from(Span::styled(
             "no playback streams on this machine",
@@ -377,7 +378,11 @@ fn draw_audio_panel(frame: &mut ratatui::Frame<'_>, area: Rect, sample: &stats::
 }
 
 /// The hardware the kernel does not drive itself, and who holds it.
-fn draw_devices_panel(frame: &mut ratatui::Frame<'_>, area: Rect, sample: &stats::Sample) {
+fn draw_devices_panel(
+    frame: &mut ratatui::Frame<'_>,
+    area: Rect,
+    sample: &inspect::KernelSnapshot,
+) {
     let rows = sample.devices.iter().map(|device| {
         let owner = if device.claimed { "held" } else { "free" };
         let style = if device.claimed {
@@ -475,15 +480,18 @@ fn draw_instances_panel(
             Cell::from(format_duration(instance.uptime)),
             Cell::from(format!("{:>5.1}%", f64::from(instance.cpu_busy) / 10.0)),
             Cell::from(format_bytes(instance.memory_bytes)),
+            Cell::from(format_bytes(instance.storage_bytes)),
         ])
     });
-    let header = Row::new(["id", "name", "started", "uptime", "cpu", "memory"])
-        .style(
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )
-        .bottom_margin(1);
+    let header = Row::new([
+        "id", "name", "started", "uptime", "cpu", "memory", "storage",
+    ])
+    .style(
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )
+    .bottom_margin(1);
     let table = Table::new(
         rows,
         [
@@ -493,6 +501,7 @@ fn draw_instances_panel(
             Constraint::Length(8),
             Constraint::Length(7),
             Constraint::Length(12),
+            Constraint::Length(12),
         ],
     )
     .header(header)
@@ -501,7 +510,7 @@ fn draw_instances_panel(
     frame.render_widget(table, area);
 }
 
-fn draw_cpu_chart(frame: &mut ratatui::Frame<'_>, area: Rect, sample: &stats::Sample) {
+fn draw_cpu_chart(frame: &mut ratatui::Frame<'_>, area: Rect, sample: &inspect::KernelSnapshot) {
     let bars: Vec<Bar<'_>> = sample
         .processors
         .utilization
@@ -533,7 +542,7 @@ fn draw_cpu_chart(frame: &mut ratatui::Frame<'_>, area: Rect, sample: &stats::Sa
     frame.render_widget(chart, area);
 }
 
-fn draw_memory_panel(frame: &mut ratatui::Frame<'_>, area: Rect, sample: &stats::Sample) {
+fn draw_memory_panel(frame: &mut ratatui::Frame<'_>, area: Rect, sample: &inspect::KernelSnapshot) {
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -582,12 +591,44 @@ fn draw_memory_panel(frame: &mut ratatui::Frame<'_>, area: Rect, sample: &stats:
             Span::raw(memory.free_detail()),
         ]),
     ];
+    lines.extend(node_lines(sample));
     lines.extend(balloon_lines(sample));
     lines.extend(swap_lines(sample));
     let details = Paragraph::new(Text::from(lines))
         .block(Block::default().title("Memory").borders(Borders::ALL))
         .wrap(Wrap { trim: true });
     frame.render_widget(details, layout[2]);
+}
+
+/// How the user pool is split across NUMA nodes, one line per node.
+///
+/// A machine with one node reports one record that repeats the gauges
+/// above it, so nothing is drawn for it. The off-node count is the number
+/// worth seeing: a node whose processors keep being served from another
+/// node has run its own memory out.
+fn node_lines(sample: &inspect::KernelSnapshot) -> Vec<Line<'static>> {
+    if sample.memory.nodes.len() < 2 {
+        return Vec::new();
+    }
+    sample
+        .memory
+        .nodes
+        .iter()
+        .map(|node| {
+            Line::from(vec![
+                Span::styled(
+                    format!("node {:<4}", node.id),
+                    Style::default().fg(Color::Cyan),
+                ),
+                Span::raw(format!(
+                    "{} free of {}, {} off-node",
+                    format_bytes(node.available_bytes),
+                    format_bytes(node.total_bytes),
+                    node.off_node_allocations
+                )),
+            ])
+        })
+        .collect()
 }
 
 /// What the host is holding through the memory balloon, on a machine
@@ -597,7 +638,7 @@ fn draw_memory_panel(frame: &mut ratatui::Frame<'_>, area: Rect, sample: &stats:
 /// balloon that stopped short of what the host asked for is the case
 /// worth seeing, so the target is shown alongside whenever the two
 /// differ.
-fn balloon_lines(sample: &stats::Sample) -> Vec<Line<'static>> {
+fn balloon_lines(sample: &inspect::KernelSnapshot) -> Vec<Line<'static>> {
     let Some(balloon) = &sample.balloon else {
         return Vec::new();
     };
@@ -624,7 +665,7 @@ fn balloon_lines(sample: &stats::Sample) -> Vec<Line<'static>> {
 /// The number that matters when a guest feels slow is the mean fault
 /// latency, so it is shown next to how much is out rather than in a
 /// panel of its own.
-fn swap_lines(sample: &stats::Sample) -> Vec<Line<'static>> {
+fn swap_lines(sample: &inspect::KernelSnapshot) -> Vec<Line<'static>> {
     let Some(swap) = &sample.swap else {
         return Vec::new();
     };
@@ -650,7 +691,7 @@ fn swap_lines(sample: &stats::Sample) -> Vec<Line<'static>> {
 
 /// The block device the kernel identified at boot, or the fact that it
 /// has none.
-fn draw_block_panel(frame: &mut ratatui::Frame<'_>, area: Rect, sample: &stats::Sample) {
+fn draw_block_panel(frame: &mut ratatui::Frame<'_>, area: Rect, sample: &inspect::KernelSnapshot) {
     let lines = match &sample.block {
         Some(block) => {
             let mut features = Vec::new();
@@ -708,7 +749,11 @@ fn draw_block_panel(frame: &mut ratatui::Frame<'_>, area: Rect, sample: &stats::
 
 /// How well the in-kernel 9p client's caches are keeping the guest from
 /// re-walking the host share, or the fact that there is no share.
-fn draw_host_share_panel(frame: &mut ratatui::Frame<'_>, area: Rect, sample: &stats::Sample) {
+fn draw_host_share_panel(
+    frame: &mut ratatui::Frame<'_>,
+    area: Rect,
+    sample: &inspect::KernelSnapshot,
+) {
     let lines = match &sample.host_share {
         Some(cache) => {
             let hits =
@@ -767,7 +812,7 @@ fn draw_host_share_panel(frame: &mut ratatui::Frame<'_>, area: Rect, sample: &st
 
 /// What the platform's translation unit confines, or the fact that the
 /// machine has none and its devices reach all of memory.
-fn draw_iommu_panel(frame: &mut ratatui::Frame<'_>, area: Rect, sample: &stats::Sample) {
+fn draw_iommu_panel(frame: &mut ratatui::Frame<'_>, area: Rect, sample: &inspect::KernelSnapshot) {
     let lines = match &sample.iommu {
         Some(iommu) => {
             let mut lines = vec![
@@ -815,7 +860,11 @@ fn draw_iommu_panel(frame: &mut ratatui::Frame<'_>, area: Rect, sample: &stats::
 /// drains it, so the frame and interrupt counts spread down the column;
 /// a device that cannot steer leaves everything on shard 0, which is
 /// what the summary line names.
-fn draw_network_panel(frame: &mut ratatui::Frame<'_>, area: Rect, sample: &stats::Sample) {
+fn draw_network_panel(
+    frame: &mut ratatui::Frame<'_>,
+    area: Rect,
+    sample: &inspect::KernelSnapshot,
+) {
     let lines = match &sample.network {
         Some(network) if !network.queues.is_empty() => {
             let rx: u64 = network.queues.iter().map(|queue| queue.rx_frames).sum();
@@ -879,8 +928,17 @@ fn draw_network_panel(frame: &mut ratatui::Frame<'_>, area: Rect, sample: &stats
                         Span::raw("       "),
                         Span::styled(
                             format!(
-                                "{} sock  {} shut  {}B win  {} ack  {} winupd  {} rexmit",
+                                "{} sock  {} orphan (fw1 {} fw2 {} closing {} last-ack {} tw {} other {} rexmit-armed {})  {}B orphan-queued  {} shut  {}B win  {} ack  {} winupd  {} rexmit",
                                 queue.tcp_sockets,
+                                queue.tcp_orphan_sockets,
+                                queue.tcp_orphan_fin_wait_1,
+                                queue.tcp_orphan_fin_wait_2,
+                                queue.tcp_orphan_closing,
+                                queue.tcp_orphan_last_ack,
+                                queue.tcp_orphan_time_wait,
+                                queue.tcp_orphan_other_state,
+                                queue.tcp_orphan_retransmit_armed,
+                                queue.tcp_orphan_send_queued_bytes,
                                 queue.tcp_receive_backpressured_sockets,
                                 queue.tcp_receive_window_bytes,
                                 queue.tcp_acks_sent,
@@ -946,7 +1004,7 @@ struct MemoryView {
 }
 
 impl MemoryView {
-    fn new(sample: &stats::Sample) -> Self {
+    fn new(sample: &inspect::KernelSnapshot) -> Self {
         let total_bytes = (sample.memory.total_bytes != 0).then_some(sample.memory.total_bytes);
         let available_bytes = total_bytes
             .map(|total| sample.memory.available_bytes.min(total))
@@ -1084,7 +1142,7 @@ pub(crate) fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn peak_cpu_busy(sample: &stats::Sample) -> u16 {
+fn peak_cpu_busy(sample: &inspect::KernelSnapshot) -> u16 {
     sample
         .processors
         .utilization
@@ -1094,11 +1152,11 @@ fn peak_cpu_busy(sample: &stats::Sample) -> u16 {
         .unwrap_or(0)
 }
 
-fn peak_cpu_percent(sample: &stats::Sample) -> String {
+fn peak_cpu_percent(sample: &inspect::KernelSnapshot) -> String {
     format!("{:.1}%", f64::from(peak_cpu_busy(sample)) / 10.0)
 }
 
-fn busiest_core_text(sample: &stats::Sample) -> String {
+fn busiest_core_text(sample: &inspect::KernelSnapshot) -> String {
     sample
         .processors
         .utilization
@@ -1132,5 +1190,80 @@ fn memory_pressure_label(pressure: MemoryPressure) -> &'static str {
         MemoryPressure::Elevated => "elevated",
         MemoryPressure::High => "high",
         MemoryPressure::Critical => "critical",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(nodes: Vec<inspect::MemoryNode>) -> inspect::KernelSnapshot {
+        inspect::KernelSnapshot {
+            timestamp: 0,
+            uptime: 0,
+            wall_clock: 0,
+            processors: inspect::Processors {
+                configured: 0,
+                online: 0,
+                utilization: Vec::new(),
+                guest_isa_level: String::new(),
+                guest_isa_extras: Vec::new(),
+            },
+            memory: inspect::Memory {
+                total_bytes: 0,
+                available_bytes: 0,
+                pressure: MemoryPressure::Nominal,
+                nodes,
+            },
+            block: None,
+            iommu: None,
+            balloon: None,
+            swap: None,
+            host_share: None,
+            network: None,
+            devices: Vec::new(),
+            inputs: Vec::new(),
+            audio: Vec::new(),
+            containers: Vec::new(),
+            hv_vms: Vec::new(),
+        }
+    }
+
+    fn node(id: u32, total_bytes: u64, available_bytes: u64, off: u64) -> inspect::MemoryNode {
+        inspect::MemoryNode {
+            id,
+            total_bytes,
+            available_bytes,
+            off_node_allocations: off,
+        }
+    }
+
+    fn text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn a_single_node_draws_no_node_lines() {
+        assert!(node_lines(&sample(vec![node(0, 1 << 30, 1 << 29, 0)])).is_empty());
+        assert!(node_lines(&sample(Vec::new())).is_empty());
+    }
+
+    #[test]
+    fn each_node_gets_a_line_with_its_own_numbers() {
+        let lines = node_lines(&sample(vec![
+            node(0, 1 << 30, 1 << 29, 0),
+            node(1, 2 << 30, 1 << 20, 12),
+        ]));
+        let lines: Vec<_> = lines.iter().map(text).collect();
+        assert_eq!(
+            lines,
+            [
+                "node 0   512.0 MiB free of 1.0 GiB, 0 off-node",
+                "node 1   1.0 MiB free of 2.0 GiB, 12 off-node",
+            ]
+        );
     }
 }

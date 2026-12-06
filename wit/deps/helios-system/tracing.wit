@@ -1,6 +1,8 @@
 package helios:system@0.1.0;
 
 interface tracing {
+  use filters.{filter-error};
+
   /// Monotonic nanoseconds since system boot.
   type mono-nanos = u64;
 
@@ -42,6 +44,8 @@ interface tracing {
     /// Minimum included level. `none` means no level filter.
     min-level: option<level>,
     /// Prefix matches on tracing target. Empty means no target restriction.
+    /// At most 8 prefixes of at most 128 bytes each; a larger list is
+    /// refused with `filter-error`.
     target-prefixes: list<string>,
   }
 
@@ -49,6 +53,9 @@ interface tracing {
   variant target-error {
     /// The kernel gates no diagnostic target under the name given.
     unknown-target(string),
+    /// The caller does not hold the right to observe the machine, which
+    /// flipping a kernel-wide diagnostic gate requires.
+    denied,
   }
 
   /// Enables or disables a kernel diagnostic target by name.
@@ -61,9 +68,43 @@ interface tracing {
   /// producing an empty log.
   set-target-enabled: func(target: string, enabled: bool) -> result<_, target-error>;
 
+  /// One cursor-addressed page from the guest trace ring.
+  record cursor-page {
+    /// Matching events strictly after the requested cursor, oldest first.
+    events: list<event>,
+    /// Sequence number of the last ring entry this call examined. Pass this
+    /// back as `after` on the next call to continue without gaps or duplicates.
+    next-cursor: u64,
+    /// Number of ring entries strictly after `after` that the guest evicted
+    /// before this call read them. Zero when no entry past the cursor was lost.
+    dropped: u64,
+    /// True when retained ring entries past `next-cursor` remain unread
+    /// because `limit` capped this page.
+    has-more: bool,
+  }
+
   /// Returns at most `limit` newest matching events, ordered oldest to newest.
-  recent: func(filter: filter, limit: u32) -> list<event>;
+  ///
+  /// A caller that holds the right to observe the machine sees every
+  /// event, the kernel's own included. Any other caller sees only the
+  /// events its own instance wrote.
+  recent: func(filter: filter, limit: u32) -> result<list<event>, filter-error>;
+
+  /// Reads at most `limit` matching events after `after`, ordered oldest to
+  /// newest.
+  ///
+  /// When `after` is `none`, returns no events and reports the ring's current
+  /// tail sequence number in `next-cursor` with `dropped` = 0, so a caller can
+  /// anchor a capture before running a command. When `after` is `some(cursor)`,
+  /// reports how many entries strictly after `cursor` were evicted before this
+  /// read and resumes at the oldest retained entry. Visibility follows the
+  /// same rule as `recent`; a caller with no trace-read right sees an empty
+  /// page with `dropped` = 0 and `next-cursor` unchanged.
+  after: func(filter: filter, after: option<u64>, limit: u32) -> result<cursor-page, filter-error>;
 
   /// Subscribes to future matching events.
-  subscribe: func(filter: filter) -> stream<event>;
+  ///
+  /// The stream's visibility is fixed when it is created, by the same
+  /// rule as `recent`.
+  subscribe: func(filter: filter) -> result<stream<event>, filter-error>;
 }

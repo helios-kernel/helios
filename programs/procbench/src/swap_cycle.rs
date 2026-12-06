@@ -5,16 +5,19 @@
 //! role. The child fills a region with a per-page pattern and blocks on
 //! its stdin. The parent waits out the idle threshold, then holds a
 //! growing allocation that it keeps touching, so the child is the only
-//! eviction candidate, until the swap-out counter covers the child's
-//! pages. It then wakes the child, which verifies every byte, and
-//! requires the swap-in counter to cover them as well.
+//! eviction candidate, until the child reports no resident bytes of its
+//! own (`child.resident-bytes`; the machine-wide swap-out counter also
+//! counts other instances' pages and the child's pages outside the
+//! region, so it only feeds the deadline and the metrics). It then wakes
+//! the child, which verifies every byte, and requires the swap-in
+//! counter to cover the region's pages as well.
 
 use std::hint::black_box;
 use std::io::{self, Read as _, Write as _};
 use std::time::{Duration, Instant};
 
 use helios_api::wit_bindgen::StreamReader;
-use helios_api::{stats, task};
+use helios_api::{inspect, task};
 use helios_bench_metrics::report_metric;
 
 use crate::{ChildSpec, ProcbenchError, READ_CHUNK_BYTES, wait_child};
@@ -116,7 +119,7 @@ impl SplitMix64 {
 /// laid out as little-endian words.
 fn fill_page(seed: u64, index: u64, page: &mut [u8]) {
     let mut generator = SplitMix64(seed ^ index);
-    for word in page.chunks_exact_mut(size_of::<u64>()) {
+    for word in page.as_chunks_mut::<{ size_of::<u64>() }>().0 {
         word.copy_from_slice(&generator.next().to_le_bytes());
     }
 }
@@ -128,13 +131,49 @@ struct Counters {
     pages_in: u64,
 }
 
+struct SwapMemorySample {
+    pages_out: u64,
+    pages_in: u64,
+    memory_total_bytes: u64,
+    memory_available_bytes: u64,
+}
+
+fn read_u64(entries: &[inspect::Entry], path: &str) -> Option<u64> {
+    entries.iter().find_map(|entry| {
+        if entry.path == path {
+            match entry.value {
+                inspect::Value::Unsigned64(v) => Some(v),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    })
+}
+
+fn swap_memory_sample() -> Result<SwapMemorySample, ProcbenchError> {
+    let snap = inspect::snapshot_prefixes(&["/kernel/swap", "/kernel/memory"], 64)
+        .map_err(|_| ProcbenchError::SwapUnavailable)?;
+    let pages_out =
+        read_u64(&snap.entries, "/kernel/swap/pages-out").ok_or(ProcbenchError::SwapUnavailable)?;
+    let pages_in =
+        read_u64(&snap.entries, "/kernel/swap/pages-in").ok_or(ProcbenchError::SwapUnavailable)?;
+    let memory_total_bytes = read_u64(&snap.entries, "/kernel/memory/total-bytes").unwrap_or(0);
+    let memory_available_bytes =
+        read_u64(&snap.entries, "/kernel/memory/available-bytes").unwrap_or(0);
+    Ok(SwapMemorySample {
+        pages_out,
+        pages_in,
+        memory_total_bytes,
+        memory_available_bytes,
+    })
+}
+
 fn swap_counters() -> Result<Counters, ProcbenchError> {
-    let swap = stats::snapshot()
-        .swap
-        .ok_or(ProcbenchError::SwapUnavailable)?;
+    let sample = swap_memory_sample()?;
     Ok(Counters {
-        pages_out: swap.pages_out,
-        pages_in: swap.pages_in,
+        pages_out: sample.pages_out,
+        pages_in: sample.pages_in,
     })
 }
 
@@ -242,21 +281,23 @@ pub(crate) async fn swap_cycle(options: Options, child: ChildSpec) -> Result<(),
     let mut previous = baseline.pages_out;
     loop {
         hog.touch().await;
-        let sample = stats::snapshot();
-        let swap = sample.swap.ok_or(ProcbenchError::SwapUnavailable)?;
-        let evicted = swap.pages_out.saturating_sub(baseline.pages_out);
-        if evicted >= child_pages {
+        let sample = swap_memory_sample()?;
+        // The machine-wide counter also moves for the parent's and other
+        // instances' pages, so only the child's own figure ends the wait.
+        let resident_bytes = handle.resident_bytes();
+        if resident_bytes == 0 {
             break;
         }
+        let evicted = sample.pages_out.saturating_sub(baseline.pages_out);
         // A fail-fast guard against driving the machine into the OOM band
         // when swap never starts; it is not an estimate of pressure.
-        if swap.pages_out == baseline.pages_out
-            && sample.memory.available_bytes.saturating_mul(8) < sample.memory.total_bytes
+        if sample.pages_out == baseline.pages_out
+            && sample.memory_available_bytes.saturating_mul(8) < sample.memory_total_bytes
         {
             return Err(ProcbenchError::MemoryFloor {
-                available_bytes: sample.memory.available_bytes,
-                total_bytes: sample.memory.total_bytes,
-                pages_out: swap.pages_out,
+                available_bytes: sample.memory_available_bytes,
+                total_bytes: sample.memory_total_bytes,
+                pages_out: sample.pages_out,
                 baseline_pages_out: baseline.pages_out,
             });
         }
@@ -268,16 +309,17 @@ pub(crate) async fn swap_cycle(options: Options, child: ChildSpec) -> Result<(),
         {
             return Err(ProcbenchError::SwapOutDeadline {
                 waited: started.elapsed(),
-                pages_out: swap.pages_out,
+                resident_bytes,
+                pages_out: sample.pages_out,
                 baseline_pages_out: baseline.pages_out,
                 child_pages,
                 hog_bytes: hog.chunks.len() * HOG_STEP_BYTES,
             });
         }
-        if swap.pages_out == previous {
+        if sample.pages_out == previous {
             hog.grow()?;
         }
-        previous = swap.pages_out;
+        previous = sample.pages_out;
         task::sleep(SWAP_TICK).await;
     }
 
@@ -332,7 +374,12 @@ pub(crate) async fn swap_child(args: impl Iterator<Item = String>) -> Result<(),
         .try_reserve_exact(bytes)
         .map_err(|_| ProcbenchError::HogAllocation { bytes })?;
     region.resize(bytes, 0);
-    for (index, page) in region.chunks_exact_mut(PAGE_BYTES).enumerate() {
+    for (index, page) in region
+        .as_chunks_mut::<PAGE_BYTES>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
         fill_page(seed, index as u64, page);
     }
     if let Some(page) = corrupt_page {
@@ -356,7 +403,7 @@ pub(crate) async fn swap_child(args: impl Iterator<Item = String>) -> Result<(),
     }
 
     let mut expected = [0u8; PAGE_BYTES];
-    for (index, page) in region.chunks_exact(PAGE_BYTES).enumerate() {
+    for (index, page) in region.as_chunks::<PAGE_BYTES>().0.iter().enumerate() {
         fill_page(seed, index as u64, &mut expected);
         if let Some(offset) = page.iter().zip(&expected).position(|(a, e)| a != e) {
             return Err(ProcbenchError::PageMismatch {

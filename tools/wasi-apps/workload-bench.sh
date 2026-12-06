@@ -8,7 +8,7 @@ cargo_bin="${CARGO:-cargo}"
 arch="${HELIOS_WORKLOAD_BENCH_ARCH:-aarch64}"
 target_label="${HELIOS_WORKLOAD_BENCH_TARGET_LABEL:-${arch}-hvf}"
 iterations="${HELIOS_WORKLOAD_BENCH_ITERATIONS:-5}"
-inspector="${HELIOS_INSPECTOR_BIN:-target/release/helios-inspector}"
+inspector="${HELIOS_INSPECTOR_BIN:-target/release/helios}"
 manifest="${HELIOS_WORKLOAD_BENCH_MANIFEST:-tools/wasi-apps/workloads.json}"
 
 if [[ ! "${iterations}" =~ ^[0-9]+$ ]] || (( iterations == 0 )); then
@@ -85,6 +85,14 @@ if [[ -n "${HELIOS_WORKLOAD_BENCH_VM_MEMORY:-}" ]]; then
     command+=(--memory "${HELIOS_WORKLOAD_BENCH_VM_MEMORY}")
 fi
 
+# How the host backs guest RAM. The Fedora baseline's is preallocated
+# (`guest_ram_backend` in fedora_qemu_baseline.py), so a comparison boots
+# Helios with `prealloc` too: otherwise only Helios pays a host page
+# fault on the first touch of every page (#491).
+if [[ -n "${HELIOS_WORKLOAD_BENCH_GUEST_RAM:-}" ]]; then
+    command+=(--guest-ram "${HELIOS_WORKLOAD_BENCH_GUEST_RAM}")
+fi
+
 # The inspector requires the profile's native accelerator when nobody
 # names one, so a host that means to measure the emulator has to say so.
 # Naming it here also puts the accelerator in the run record every
@@ -123,6 +131,14 @@ if [[ -n "${HELIOS_WORKLOAD_BENCH_RUNTIME_DIR:-}" ]]; then
     runtime_dir="${HELIOS_WORKLOAD_BENCH_RUNTIME_DIR}/$(basename "${log%.jsonl}")"
     mkdir -p "${runtime_dir}"
     command+=(--runtime-dir "${runtime_dir}" --keep-runtime-dir)
+    # Keep bring-up logs and packet captures for CI upload while dropping
+    # per-boot disk and firmware images (`kernel.uefi.img`, `data.img`,
+    # `edk2-*-vars.fd`) once the guest exits so multi-boot suites do not
+    # exhaust the runner's disk.
+    prune_runtime_dir_images() {
+        rm -f "${runtime_dir}"/*.img "${runtime_dir}"/*.fd "${runtime_dir}"/*.qcow2 "${runtime_dir}"/*.iso
+    }
+    trap prune_runtime_dir_images EXIT
     # A network workload that fails leaves an exit status and nothing
     # about the wire. The capture sits between the virtio-net device and
     # the host backend, so it records what the guest driver actually
@@ -208,6 +224,12 @@ if [[ -n "${HELIOS_WORKLOAD_BENCH_HOST_TCP_ECHO_PORT:-}" ]]; then
 fi
 if [[ "${HELIOS_WORKLOAD_BENCH_KEEP_GOING:-0}" == "1" ]]; then
     command+=(--keep-going)
+fi
+
+# Diagnosis: the guest's network counters on stderr before each workload's
+# first iteration and after its last, outside every measured interval.
+if [[ "${HELIOS_WORKLOAD_BENCH_NETWORK_COUNTERS:-0}" == "1" ]]; then
+    command+=(--network-counters)
 fi
 
 if [[ -n "${HELIOS_WORKLOAD_BENCH_PROFILE_OUTPUT:-}" ]]; then

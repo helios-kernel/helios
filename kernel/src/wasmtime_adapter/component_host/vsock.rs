@@ -21,11 +21,15 @@ use alloc::vec::Vec;
 
 use helios_hal::cpu::Cpu;
 use helios_hal::vsock::{VsockAddress, VsockShutdown};
-use wasmtime::component::{Accessor, ComponentType, Lift, Linker, Lower, Resource, ResourceType};
+use wasmtime::component::{
+    Access, Accessor, ComponentType, Lift, Linker, Lower, Resource, ResourceType,
+};
 
-use crate::wasmtime_adapter::bindings::debugger::bindings as debugger_bindings;
 use crate::wasmtime_adapter::bindings::program::bindings as program_bindings;
-use crate::{ComponentHostVsockService, VsockError, VsockListenerId, VsockStreamId};
+use crate::{
+    ComponentVsockService, RetiredNetworkHandle, SocketRetirementSender, VsockError,
+    VsockListenerId, VsockStreamId,
+};
 
 use super::StoreData;
 
@@ -33,14 +37,64 @@ pub(super) const VSOCK_INSTANCE: &str = "helios:system/vsock@0.1.0";
 
 /// The kernel-side view of an open `vsock-stream` resource.
 pub struct ComponentVsockStream {
-    pub service: ComponentHostVsockService,
-    pub stream: VsockStreamId,
+    pub stream: Option<VsockStreamId>,
+    retire: SocketRetirementSender,
+}
+
+impl ComponentVsockStream {
+    pub fn new(stream: VsockStreamId, retire: SocketRetirementSender) -> Self {
+        Self {
+            stream: Some(stream),
+            retire,
+        }
+    }
+
+    pub fn take(&mut self) -> Option<VsockStreamId> {
+        self.stream.take()
+    }
+
+    pub fn retirement(&self) -> SocketRetirementSender {
+        self.retire.clone()
+    }
+}
+
+impl Drop for ComponentVsockStream {
+    fn drop(&mut self) {
+        if let Some(id) = self.stream.take() {
+            self.retire.push(RetiredNetworkHandle::VsockStream(id));
+        }
+    }
 }
 
 /// The kernel-side view of a bound `vsock-listener` resource.
 pub struct ComponentVsockListener {
-    pub service: ComponentHostVsockService,
-    pub listener: VsockListenerId,
+    pub listener: Option<VsockListenerId>,
+    retire: SocketRetirementSender,
+}
+
+impl ComponentVsockListener {
+    pub fn new(listener: VsockListenerId, retire: SocketRetirementSender) -> Self {
+        Self {
+            listener: Some(listener),
+            retire,
+        }
+    }
+
+    pub fn take(&mut self) -> Option<VsockListenerId> {
+        self.listener.take()
+    }
+
+    pub fn retirement(&self) -> SocketRetirementSender {
+        self.retire.clone()
+    }
+}
+
+impl Drop for ComponentVsockListener {
+    fn drop(&mut self) {
+        if let Some(id) = self.listener.take() {
+            self.retire.push(RetiredNetworkHandle::VsockListener(id));
+        }
+    }
 }
 
 /// One world's generated types for `helios:system/vsock`.
@@ -109,42 +163,6 @@ fn denied<Bindings: VsockBindings>() -> Bindings::Error {
     )
 }
 
-/// Marker for the `debugger` world's generated vsock types.
-pub(super) struct DebuggerVsock;
-
-impl VsockBindings for DebuggerVsock {
-    type Error = debugger_bindings::helios::system::vsock::VsockError;
-    type Address = debugger_bindings::helios::system::vsock::VsockAddress;
-
-    fn error(kind: VsockErrorKind, detail: String) -> Self::Error {
-        use debugger_bindings::helios::system::vsock::VsockErrorKind as Wit;
-        Self::Error {
-            kind: match kind {
-                VsockErrorKind::Unavailable => Wit::Unavailable,
-                VsockErrorKind::AddressInUse => Wit::AddressInUse,
-                VsockErrorKind::ConnectionRefused => Wit::ConnectionRefused,
-                VsockErrorKind::ConnectionReset => Wit::ConnectionReset,
-                VsockErrorKind::Closed => Wit::Closed,
-                VsockErrorKind::Timeout => Wit::Timeout,
-                VsockErrorKind::PermissionDenied => Wit::PermissionDenied,
-                VsockErrorKind::Internal => Wit::Internal,
-            },
-            detail,
-        }
-    }
-
-    fn address(address: VsockAddress) -> Self::Address {
-        Self::Address {
-            cid: address.cid,
-            port: address.port,
-        }
-    }
-
-    fn to_address(address: &Self::Address) -> VsockAddress {
-        VsockAddress::new(address.cid, address.port)
-    }
-}
-
 /// Marker for the `init` world's generated vsock types.
 pub(super) struct ProgramVsock;
 
@@ -183,18 +201,34 @@ impl VsockBindings for ProgramVsock {
 
 /// The service a call may use, once the caller's capability and the
 /// machine's device have both been checked.
-type Authorised<Bindings> = Result<ComponentHostVsockService, <Bindings as VsockBindings>::Error>;
+type Authorised<VsockImpl, Bindings> = Result<VsockImpl, <Bindings as VsockBindings>::Error>;
 
-fn authorise<Bindings, CpuImpl, Net, HostFs>(
-    store: &StoreData<CpuImpl, Net, HostFs>,
-) -> Authorised<Bindings>
+fn has_host_link_authority<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
+) -> bool
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    VsockImpl: ComponentVsockService,
+{
+    store
+        .process_authority()
+        .derive_machine_control_cap()
+        .is_ok()
+}
+
+fn authorise<Bindings, CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
+) -> Authorised<VsockImpl, Bindings>
 where
     Bindings: VsockBindings,
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
+    VsockImpl: ComponentVsockService,
 {
-    if store.debug_port().is_none() {
+    if !has_host_link_authority(store) {
         return Err(denied::<Bindings>());
     }
     store
@@ -203,100 +237,92 @@ where
         .ok_or_else(unavailable::<Bindings>)
 }
 
-pub(super) fn add_vsock_to_linker<Bindings, CpuImpl, Net, HostFs>(
-    linker: &mut Linker<StoreData<CpuImpl, Net, HostFs>>,
+pub(super) fn add_vsock_to_linker<Bindings, CpuImpl, Net, StorageImpl, VsockImpl>(
+    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> wasmtime::Result<()>
 where
     Bindings: VsockBindings,
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
+    VsockImpl: ComponentVsockService,
 {
     let mut instance = linker.instance(VSOCK_INSTANCE)?;
-    instance.resource_concurrent(
+    instance.resource_async(
         "vsock-stream",
         ResourceType::host::<ComponentVsockStream>(),
-        |accessor, rep| {
-            Box::pin(async move {
-                let stream = accessor.with(|mut access| {
-                    let resource = Resource::<ComponentVsockStream>::new_own(rep);
-                    access.get().table.delete(resource)
-                })?;
+        |mut caller, rep| {
+            let resource = Resource::<ComponentVsockStream>::new_own(rep);
+            let service = caller.data().runtime_state.vsock_service();
+            let deleted = caller.data_mut().table.delete(resource);
+            Box::new(async move {
+                let mut stream = deleted?;
                 // A dropped handle is a closed connection; the peer is
                 // told rather than left waiting on a stream nothing will
                 // ever read again.
-                if let Err(error) = stream.service.close(stream.stream).await {
+                if let (Some(service), Some(id)) = (service, stream.take())
+                    && let Err(error) = service.close(id).await
+                {
                     tracing::debug!(%error, "dropped vsock stream could not be closed cleanly");
                 }
-                Ok::<_, wasmtime::Error>(())
+                Ok(())
             })
         },
     )?;
-    instance.resource_concurrent(
+    instance.resource(
         "vsock-listener",
         ResourceType::host::<ComponentVsockListener>(),
-        |accessor, rep| {
-            Box::pin(async move {
-                let listener = accessor.with(|mut access| {
-                    let resource = Resource::<ComponentVsockListener>::new_own(rep);
-                    access.get().table.delete(resource)
-                })?;
-                if let Err(error) = listener.service.close_listener(listener.listener) {
-                    tracing::debug!(%error, "dropped vsock listener was already gone");
-                }
-                Ok::<_, wasmtime::Error>(())
-            })
+        |mut caller, rep| {
+            let resource = Resource::<ComponentVsockListener>::new_own(rep);
+            let mut listener = caller.data_mut().table.delete(resource)?;
+            if let Some(id) = listener.take()
+                && let Some(service) = caller.data().runtime_state.vsock_service()
+                && let Err(error) = service.close_listener(id)
+            {
+                tracing::debug!(%error, "dropped vsock listener was already gone");
+            }
+            Ok(())
         },
     )?;
-    instance.func_wrap_concurrent(
+    instance.func_wrap_concurrent_immediate(
         "guest-cid",
-        |accessor: &Accessor<StoreData<CpuImpl, Net, HostFs>>, (): ()| {
-            Box::pin(async move {
-                let cid = accessor.with(|mut access| {
-                    let store = access.get();
-                    Ok::<_, wasmtime::Error>(
-                        (store.debug_port().is_some())
-                            .then(|| store.runtime_state.vsock_service())
-                            .flatten()
-                            .map(|service| service.guest_cid()),
-                    )
-                })?;
-                Ok::<_, wasmtime::Error>((cid,))
-            })
+        |caller: Access<'_, StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>, (): ()| {
+            let store = caller.data();
+            let cid = has_host_link_authority(store)
+                .then(|| store.runtime_state.vsock_service())
+                .flatten()
+                .map(|service| service.guest_cid());
+            Ok((cid,))
         },
     )?;
-    instance.func_wrap_concurrent(
+    instance.func_wrap_concurrent_immediate(
         "listen",
-        |accessor: &Accessor<StoreData<CpuImpl, Net, HostFs>>, (port, backlog): (u32, u32)| {
-            Box::pin(async move {
-                let response = accessor.with(|mut access| {
-                    let service = match authorise::<Bindings, _, _, _>(access.get()) {
-                        Ok(service) => service,
-                        Err(error) => return Ok::<_, wasmtime::Error>(Err(error)),
-                    };
-                    let listener = match service.listen(port, backlog as usize) {
-                        Ok(listener) => listener,
-                        Err(error) => {
-                            return Ok::<_, wasmtime::Error>(Err(convert_error::<Bindings>(error)));
-                        }
-                    };
-                    Ok(Ok(access
-                        .get()
-                        .table
-                        .push(ComponentVsockListener { service, listener })?))
-                })?;
-                Ok::<_, wasmtime::Error>((response,))
-            })
+        |mut caller: Access<'_, StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
+         (port, backlog): (u32, u32)| {
+            let service = match authorise::<Bindings, _, _, _, _>(caller.data()) {
+                Ok(service) => service,
+                Err(error) => return Ok((Err(error),)),
+            };
+            let listener = match service.listen(port, backlog as usize) {
+                Ok(listener) => listener,
+                Err(error) => return Ok((Err(convert_error::<Bindings>(error)),)),
+            };
+            let retire = caller.data().retirement.sender();
+            let resource = caller
+                .data_mut()
+                .table
+                .push(ComponentVsockListener::new(listener, retire))?;
+            Ok((Ok(resource),))
         },
     )?;
     instance.func_wrap_concurrent(
         "connect",
-        |accessor: &Accessor<StoreData<CpuImpl, Net, HostFs>>,
+        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (address, timeout): (Bindings::Address, u64)| {
             Box::pin(async move {
                 let peer = Bindings::to_address(&address);
                 let service = accessor.with(|mut access| {
-                    Ok::<_, wasmtime::Error>(authorise::<Bindings, _, _, _>(access.get()))
+                    Ok::<_, wasmtime::Error>(authorise::<Bindings, _, _, _, _>(access.get()))
                 })?;
                 let service = match service {
                     Ok(service) => service,
@@ -305,10 +331,11 @@ where
                 let response = match service.connect(peer, timeout).await {
                     Ok(stream) => {
                         let pushed = accessor.with(|mut access| {
-                            access.get().table.push(ComponentVsockStream {
-                                service: service.clone(),
-                                stream,
-                            })
+                            let retire = access.get().retirement.sender();
+                            access
+                                .get()
+                                .table
+                                .push(ComponentVsockStream::new(stream, retire))
                         })?;
                         Ok(pushed)
                     }
@@ -318,43 +345,77 @@ where
             })
         },
     )?;
-    instance.func_wrap_concurrent(
+    instance.func_wrap_concurrent_immediate(
         "[method]vsock-listener.port",
-        |accessor: &Accessor<StoreData<CpuImpl, Net, HostFs>>,
+        |caller: Access<'_, StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (resource,): (Resource<ComponentVsockListener>,)| {
+            let listener = caller.data().table.get(&resource)?;
+            let result = match (
+                listener.listener,
+                caller.data().runtime_state.vsock_service(),
+            ) {
+                (Some(id), Some(service)) => {
+                    service.listener_port(id).map_err(convert_error::<Bindings>)
+                }
+                (Some(_), None) => Err(unavailable::<Bindings>()),
+                (None, _) => Err(convert_error::<Bindings>(VsockError::Closed)),
+            };
+            Ok((result,))
+        },
+    )?;
+    instance.func_wrap_concurrent(
+        "[method]vsock-listener.wait-readable",
+        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
+         (resource, timeout): (Resource<ComponentVsockListener>, u64)| {
             Box::pin(async move {
-                let response = accessor.with(|mut access| {
-                    let listener = access.get().table.get(&resource)?;
-                    Ok::<_, wasmtime::Error>(
-                        listener
-                            .service
-                            .listener_port(listener.listener)
-                            .map_err(convert_error::<Bindings>),
-                    )
+                let (service, listener_id) = accessor.with(|mut access| {
+                    let id = access.get().table.get(&resource)?.listener;
+                    Ok::<_, wasmtime::Error>((access.get().runtime_state.vsock_service(), id))
                 })?;
+                let Some(id) = listener_id else {
+                    return Ok::<_, wasmtime::Error>((Err(convert_error::<Bindings>(
+                        VsockError::Closed,
+                    )),));
+                };
+                let Some(service) = service else {
+                    return Ok::<_, wasmtime::Error>((Err(unavailable::<Bindings>()),));
+                };
+                let response = service
+                    .wait_readable(id, timeout)
+                    .await
+                    .map_err(convert_error::<Bindings>);
                 Ok::<_, wasmtime::Error>((response,))
             })
         },
     )?;
     instance.func_wrap_concurrent(
         "[method]vsock-listener.accept",
-        |accessor: &Accessor<StoreData<CpuImpl, Net, HostFs>>,
+        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (resource, timeout): (Resource<ComponentVsockListener>, u64)| {
             Box::pin(async move {
-                let listener = accessor.with(|mut access| {
-                    let listener = access.get().table.get(&resource)?;
-                    Ok::<_, wasmtime::Error>((listener.service.clone(), listener.listener))
+                let (service, listener_id) = accessor.with(|mut access| {
+                    let id = access.get().table.get(&resource)?.listener;
+                    Ok::<_, wasmtime::Error>((access.get().runtime_state.vsock_service(), id))
                 })?;
+                let Some(id) = listener_id else {
+                    return Ok::<_, wasmtime::Error>((Err(convert_error::<Bindings>(
+                        VsockError::Closed,
+                    )),));
+                };
+                let Some(service) = service else {
+                    return Ok::<_, wasmtime::Error>((Err(unavailable::<Bindings>()),));
+                };
                 tracing::debug!(timeout, "vsock listener accept requested");
-                let accepted = listener.0.accept(listener.1, timeout).await;
+                let accepted = service.accept(id, timeout).await;
                 tracing::debug!(ok = accepted.is_ok(), "vsock listener accept returned");
                 let response = match accepted {
                     Ok(stream) => {
                         let pushed = accessor.with(|mut access| {
-                            access.get().table.push(ComponentVsockStream {
-                                service: listener.0.clone(),
-                                stream,
-                            })
+                            let retire = access.get().retirement.sender();
+                            access
+                                .get()
+                                .table
+                                .push(ComponentVsockStream::new(stream, retire))
                         })?;
                         Ok(pushed)
                     }
@@ -364,56 +425,57 @@ where
             })
         },
     )?;
-    instance.func_wrap_concurrent(
+    instance.func_wrap_concurrent_immediate(
         "[method]vsock-listener.close",
-        |accessor: &Accessor<StoreData<CpuImpl, Net, HostFs>>,
+        |mut caller: Access<'_, StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (resource,): (Resource<ComponentVsockListener>,)| {
-            Box::pin(async move {
-                let response = accessor.with(|mut access| {
-                    let listener = access.get().table.get(&resource)?;
-                    Ok::<_, wasmtime::Error>(
-                        listener
-                            .service
-                            .close_listener(listener.listener)
-                            .map_err(convert_error::<Bindings>),
-                    )
-                })?;
-                Ok::<_, wasmtime::Error>((response,))
-            })
+            let id = caller.data_mut().table.get_mut(&resource)?.take();
+            let result = match (id, caller.data().runtime_state.vsock_service()) {
+                (Some(id), Some(service)) => service
+                    .close_listener(id)
+                    .map_err(convert_error::<Bindings>),
+                (Some(_), None) => Err(unavailable::<Bindings>()),
+                (None, _) => Err(convert_error::<Bindings>(VsockError::Closed)),
+            };
+            Ok((result,))
         },
     )?;
-    instance.func_wrap_concurrent(
+    instance.func_wrap_concurrent_immediate(
         "[method]vsock-stream.peer",
-        |accessor: &Accessor<StoreData<CpuImpl, Net, HostFs>>,
+        |caller: Access<'_, StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (resource,): (Resource<ComponentVsockStream>,)| {
-            Box::pin(async move {
-                let response = accessor.with(|mut access| {
-                    let stream = access.get().table.get(&resource)?;
-                    Ok::<_, wasmtime::Error>(
-                        stream
-                            .service
-                            .peer(stream.stream)
-                            .map(Bindings::address)
-                            .map_err(convert_error::<Bindings>),
-                    )
-                })?;
-                Ok::<_, wasmtime::Error>((response,))
-            })
+            let stream = caller.data().table.get(&resource)?;
+            let result = match (stream.stream, caller.data().runtime_state.vsock_service()) {
+                (Some(id), Some(service)) => service
+                    .peer(id)
+                    .map(Bindings::address)
+                    .map_err(convert_error::<Bindings>),
+                (Some(_), None) => Err(unavailable::<Bindings>()),
+                (None, _) => Err(convert_error::<Bindings>(VsockError::Closed)),
+            };
+            Ok((result,))
         },
     )?;
     instance.func_wrap_concurrent(
         "[method]vsock-stream.read",
-        |accessor: &Accessor<StoreData<CpuImpl, Net, HostFs>>,
+        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (resource, max_bytes, timeout): (Resource<ComponentVsockStream>, u32, u64)| {
             Box::pin(async move {
-                let stream = accessor.with(|mut access| {
-                    let stream = access.get().table.get(&resource)?;
-                    Ok::<_, wasmtime::Error>((stream.service.clone(), stream.stream))
+                let (service, stream_id) = accessor.with(|mut access| {
+                    let id = access.get().table.get(&resource)?.stream;
+                    Ok::<_, wasmtime::Error>((access.get().runtime_state.vsock_service(), id))
                 })?;
+                let Some(id) = stream_id else {
+                    return Ok::<_, wasmtime::Error>((Err(convert_error::<Bindings>(
+                        VsockError::Closed,
+                    )),));
+                };
+                let Some(service) = service else {
+                    return Ok::<_, wasmtime::Error>((Err(unavailable::<Bindings>()),));
+                };
                 tracing::debug!(max_bytes, timeout, "vsock stream read requested");
-                let response = stream
-                    .0
-                    .read(stream.1, max_bytes as usize, timeout)
+                let response = service
+                    .read(id, max_bytes as usize, timeout)
                     .await
                     .map_err(convert_error::<Bindings>);
                 match &response {
@@ -429,17 +491,24 @@ where
     )?;
     instance.func_wrap_concurrent(
         "[method]vsock-stream.write",
-        |accessor: &Accessor<StoreData<CpuImpl, Net, HostFs>>,
+        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (resource, bytes, timeout): (Resource<ComponentVsockStream>, Vec<u8>, u64)| {
             Box::pin(async move {
-                let stream = accessor.with(|mut access| {
-                    let stream = access.get().table.get(&resource)?;
-                    Ok::<_, wasmtime::Error>((stream.service.clone(), stream.stream))
+                let (service, stream_id) = accessor.with(|mut access| {
+                    let id = access.get().table.get(&resource)?.stream;
+                    Ok::<_, wasmtime::Error>((access.get().runtime_state.vsock_service(), id))
                 })?;
+                let Some(id) = stream_id else {
+                    return Ok::<_, wasmtime::Error>((Err(convert_error::<Bindings>(
+                        VsockError::Closed,
+                    )),));
+                };
+                let Some(service) = service else {
+                    return Ok::<_, wasmtime::Error>((Err(unavailable::<Bindings>()),));
+                };
                 tracing::debug!(len = bytes.len(), timeout, "vsock stream write requested");
-                let response = stream
-                    .0
-                    .write(stream.1, &bytes, timeout)
+                let response = service
+                    .write(id, &bytes, timeout)
                     .await
                     .map(|written| written as u64)
                     .map_err(convert_error::<Bindings>);
@@ -453,17 +522,24 @@ where
     )?;
     instance.func_wrap_concurrent(
         "[method]vsock-stream.shutdown-send",
-        |accessor: &Accessor<StoreData<CpuImpl, Net, HostFs>>,
+        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (resource,): (Resource<ComponentVsockStream>,)| {
             Box::pin(async move {
-                let stream = accessor.with(|mut access| {
-                    let stream = access.get().table.get(&resource)?;
-                    Ok::<_, wasmtime::Error>((stream.service.clone(), stream.stream))
+                let (service, stream_id) = accessor.with(|mut access| {
+                    let id = access.get().table.get(&resource)?.stream;
+                    Ok::<_, wasmtime::Error>((access.get().runtime_state.vsock_service(), id))
                 })?;
-                let response = stream
-                    .0
+                let Some(id) = stream_id else {
+                    return Ok::<_, wasmtime::Error>((Err(convert_error::<Bindings>(
+                        VsockError::Closed,
+                    )),));
+                };
+                let Some(service) = service else {
+                    return Ok::<_, wasmtime::Error>((Err(unavailable::<Bindings>()),));
+                };
+                let response = service
                     .shutdown(
-                        stream.1,
+                        id,
                         VsockShutdown {
                             receive: false,
                             send: true,
@@ -477,21 +553,66 @@ where
     )?;
     instance.func_wrap_concurrent(
         "[method]vsock-stream.close",
-        |accessor: &Accessor<StoreData<CpuImpl, Net, HostFs>>,
+        |accessor: &Accessor<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
          (resource,): (Resource<ComponentVsockStream>,)| {
             Box::pin(async move {
-                let stream = accessor.with(|mut access| {
-                    let stream = access.get().table.get(&resource)?;
-                    Ok::<_, wasmtime::Error>((stream.service.clone(), stream.stream))
+                let (service, stream_id) = accessor.with(|mut access| {
+                    let id = access.get().table.get_mut(&resource)?.take();
+                    Ok::<_, wasmtime::Error>((access.get().runtime_state.vsock_service(), id))
                 })?;
-                let response = stream
-                    .0
-                    .close(stream.1)
-                    .await
-                    .map_err(convert_error::<Bindings>);
+                let Some(id) = stream_id else {
+                    return Ok::<_, wasmtime::Error>((Err(convert_error::<Bindings>(
+                        VsockError::Closed,
+                    )),));
+                };
+                let Some(service) = service else {
+                    return Ok::<_, wasmtime::Error>((Err(unavailable::<Bindings>()),));
+                };
+                let response = service.close(id).await.map_err(convert_error::<Bindings>);
                 Ok::<_, wasmtime::Error>((response,))
             })
         },
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ProgramVsock, authorise, program_bindings};
+    use crate::wasmtime_adapter::component_host::service::test_store::store_data_authorized;
+    use crate::{MachineAuthorityRights, ProcessAuthority, TerminalAuthorityRights};
+
+    #[test]
+    fn vsock_denies_root_and_terminal_authorities_and_requires_machine_control() {
+        let root_store = store_data_authorized(ProcessAuthority::root(), |_| {});
+        assert!(matches!(
+            authorise::<ProgramVsock, _, _, _, _>(&root_store),
+            Err(program_bindings::helios::system::vsock::VsockError {
+                kind: program_bindings::helios::system::vsock::VsockErrorKind::PermissionDenied,
+                ..
+            })
+        ));
+
+        let mut terminal_only = ProcessAuthority::empty();
+        terminal_only.grant_terminal_rights(TerminalAuthorityRights::all());
+        let terminal_store = store_data_authorized(terminal_only, |_| {});
+        assert!(matches!(
+            authorise::<ProgramVsock, _, _, _, _>(&terminal_store),
+            Err(program_bindings::helios::system::vsock::VsockError {
+                kind: program_bindings::helios::system::vsock::VsockErrorKind::PermissionDenied,
+                ..
+            })
+        ));
+
+        let mut machine_control = ProcessAuthority::empty();
+        machine_control.grant_machine_rights(MachineAuthorityRights::CONTROL);
+        let control_store = store_data_authorized(machine_control, |_| {});
+        assert!(matches!(
+            authorise::<ProgramVsock, _, _, _, _>(&control_store),
+            Err(program_bindings::helios::system::vsock::VsockError {
+                kind: program_bindings::helios::system::vsock::VsockErrorKind::Unavailable,
+                ..
+            })
+        ));
+    }
 }

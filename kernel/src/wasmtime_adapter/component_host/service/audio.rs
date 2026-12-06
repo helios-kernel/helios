@@ -52,15 +52,24 @@ use super::super::StoreData;
 /// to the instance. `available` and `claim` check the instance's audio
 /// device class, and an instance without it is told what a machine with
 /// no sound device tells every program: no streams, and `unavailable`.
-pub(in crate::wasmtime_adapter::component_host) fn add_audio_to_linker<CpuImpl, Net, HostFs>(
-    linker: &mut Linker<StoreData<CpuImpl, Net, HostFs>>,
+pub(in crate::wasmtime_adapter::component_host) fn add_audio_to_linker<
+    CpuImpl,
+    Net,
+    StorageImpl,
+    VsockImpl,
+>(
+    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> wasmtime::Result<()>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    audio_wit::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, HostFs>>>(linker, |state| state)
+    audio_wit::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>(
+        linker,
+        |state| state,
+    )
 }
 
 /// A player's hold on one playback stream, as its store records it.
@@ -158,11 +167,12 @@ const fn to_wit_feedback(item: Feedback) -> audio_wit::Feedback {
     }
 }
 
-impl<CpuImpl, Net, HostFs> StoreData<CpuImpl, Net, HostFs>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     /// The queue into the playback task, checked against the generation
     /// the handle names.
@@ -189,11 +199,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, HostFs> audio_wit::Host for StoreData<CpuImpl, Net, HostFs>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> audio_wit::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn available(&mut self) -> wasmtime::Result<Vec<audio_wit::StreamInfo>> {
         // Without the audio class the list is the one a machine with no
@@ -243,11 +255,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, HostFs> audio_wit::HostPlayback for StoreData<CpuImpl, Net, HostFs>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> audio_wit::HostPlayback
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn info(
         &mut self,
@@ -280,11 +294,12 @@ where
     }
 }
 
-impl<CpuImpl, Net, HostFs> StoreData<CpuImpl, Net, HostFs>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn release_playback(&mut self, stream: u32, generation: u64) {
         let held = self
@@ -427,7 +442,7 @@ impl<T: 'static> StreamConsumer<T> for SampleStreamConsumer {
         mut source: Source<'_, Self::Item>,
         _finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
-        if source.remaining(&mut store) == 0 {
+        if source.remaining(&mut store)? == 0 {
             return Poll::Ready(Ok(StreamResult::Completed));
         }
         let mut cursor = match self.writer.poll_cursor(cx) {
@@ -449,13 +464,14 @@ impl<T: 'static> StreamConsumer<T> for SampleStreamConsumer {
     }
 }
 
-impl<CpuImpl, Net, HostFs, U> audio_wit::HostPlaybackWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, HostFs>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> audio_wit::HostPlaybackWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     U: 'static,
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
-    HostFs: crate::HostFileSystem,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     async fn negotiate(
         accessor: &Accessor<U, Self>,

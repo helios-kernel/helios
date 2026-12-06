@@ -49,30 +49,9 @@ refused rather than timed twice. The run record names both revisions of
 each (`*_git_sha` beside `*_inspector_git_sha`, and the two forks under
 `pins`).
 
-The fork is the one the column's own commit pins in
-`.github/actions/checkout-wasmtime/action.yml`. Run 38968194856 built the
-baseline of a pin bump against the candidate's fork and the baseline
-kernel did not link (#486); had it linked, the pair would have timed the
-bump's fork on both sides and hidden what it changed. Where the fork
-lives is constrained by the profile: the kernel reaches it through the
-`../wasmtime` workspace path dependency, and cargo hashes a path
-dependency outside the workspace by its absolute path — into the crate
-hash of every crate that depends on it, the kernel's own included. A
-baseline that reached its fork through a link compiled every crate under
-another hash and matched none of its profile's symbols, so the pair
-timed a profile-guided candidate against a 94%-unprofiled baseline
-(#359). So the fork sits at one absolute path per revision, and the
-profile collection of a column (`kernel-profile.yml`, its `root` input)
-lays its checkout out the same way:
-
-- a baseline that pins the candidate's revision is the candidate's
-  sibling and shares its `../wasmtime`, the layout of every other build
-  and of the fetched profile;
-- a baseline that pins another revision is laid out in a directory of
-  its own beside the candidate, `wasmtime-fork-<revision12>/`, whose
-  `wasmtime` is that revision and whose baseline checkout sits beside
-  it. The workflow checks the fork out there; this module refuses to
-  build against anything else.
+Each side compiles against the Wasmtime fork revision locked in its own
+commit's `Cargo.lock` git dependency: Cargo fetches and hashes each git
+revision independently, so no sibling `../wasmtime` checkout is needed.
 """
 
 from __future__ import annotations
@@ -82,7 +61,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from helios_bench import REPO_ROOT
-from helios_bench.manifest import WASMTIME_ACTION, WasmtimePin, wasmtime_pin
+from helios_bench.manifest import CARGO_LOCK, WasmtimePin, wasmtime_pin
 
 # Where the baseline's warm build directory lives: under the candidate's
 # `target/`, so the runner cache that restores `target/` restores the
@@ -92,20 +71,10 @@ WORKTREES = REPO_ROOT / "target" / "perf-baselines" / "worktrees"
 BUILD_DIR = "target"
 # What `--baseline-ref` means when it is given without a value.
 MERGE_BASE = "merge-base"
-MERGE_BASE_AGAINST = "origin/dev"
+MERGE_BASE_AGAINST = "origin/main"
 ARTIFACTS = "artifacts"
-# The vendored fork the kernel builds against, as a workspace path
-# dependency on `../wasmtime/crates/wasmtime` (docs/wasmtime.md): the
-# directory of that name beside a checkout is the fork it builds against.
-WASMTIME = "wasmtime"
 # The baseline checkout's name: `<candidate dir>-baseline-<sha12>`.
 CHECKOUT_INFIX = "-baseline-"
-# The directory, beside the candidate, that holds a fork revision other
-# than the candidate's and the baseline checkouts that pin it:
-# `wasmtime-fork-<revision12>`. `kernel-profile.yml` is handed the same
-# name as its `root`, so the column's profile is collected against the
-# fork at this absolute path (#359, #486).
-FORK_ROOT_PREFIX = "wasmtime-fork-"
 # Where `helios-cli profile-fetch` keeps the kernel profile a release
 # build reads, relative to a checkout (`helios-profdata`'s store). The
 # baseline worktree links the candidate's rather than fetching its own,
@@ -120,19 +89,9 @@ class Baseline:
 
     ref: str
     sha: str
-    # The baseline checkout, beside the fork its commit pins (`checkout_path`).
+    # The baseline checkout (`checkout_path`).
     worktree: Path
     wasmtime: WasmtimePin
-    # The directory holding the checkout and that fork, relative to the
-    # candidate's parent: empty when the fork is the candidate's own
-    # (`fork_root`).
-    fork_root: str
-
-    @property
-    def wasmtime_checkout(self) -> Path:
-        """The fork the baseline kernel compiles against, as its
-        `../wasmtime` names it."""
-        return self.worktree.parent / WASMTIME
 
 
 def git(*arguments: str, cwd: Path | None = None) -> str:
@@ -151,7 +110,7 @@ def git(*arguments: str, cwd: Path | None = None) -> str:
 def resolve_sha(ref: str) -> str:
     """The commit a `--baseline-ref` names.
 
-    Without a value the flag means the merge base with `dev`: the commit
+    Without a value the flag means the merge base with `main`: the commit
     the branch is a change to, which is the only ref that makes the
     paired columns differ by the pull request and nothing else.
     """
@@ -167,26 +126,13 @@ def build_dir(sha: str) -> Path:
 
 
 def pinned_wasmtime(sha: str) -> WasmtimePin:
-    """The fork revision commit `sha` pins, read from that commit."""
-    return wasmtime_pin(git("show", f"{sha}:{WASMTIME_ACTION.as_posix()}"), f"{sha}:{WASMTIME_ACTION}")
+    """The fork revision commit `sha` locks in `Cargo.lock`."""
+    return wasmtime_pin(git("show", f"{sha}:{CARGO_LOCK.as_posix()}"), f"{sha}:{CARGO_LOCK}")
 
 
-def fork_root(pin: WasmtimePin) -> str:
-    """Where a baseline pinning `pin` is laid out, relative to the
-    candidate's parent: beside the candidate when the candidate pins the
-    same fork, in `wasmtime-fork-<revision12>/` when it does not."""
-    candidate = wasmtime_pin((REPO_ROOT / WASMTIME_ACTION).read_text(encoding="utf-8"), str(WASMTIME_ACTION))
-    if pin == candidate:
-        return ""
-    return f"{FORK_ROOT_PREFIX}{pin.revision[:12]}"
-
-
-def checkout_path(sha: str, root: str) -> Path:
-    """The baseline checkout: in the candidate's parent's `root`, beside
-    the fork it builds against, so that the kernel's `../wasmtime` path
-    dependency names that fork by the absolute path its profile was
-    collected against (#359, #486)."""
-    return REPO_ROOT.parent / root / f"{REPO_ROOT.name}{CHECKOUT_INFIX}{sha[:12]}"
+def checkout_path(sha: str) -> Path:
+    """The baseline checkout, laid out beside the candidate."""
+    return REPO_ROOT.parent / f"{REPO_ROOT.name}{CHECKOUT_INFIX}{sha[:12]}"
 
 
 def resolve(ref: str) -> Baseline:
@@ -202,13 +148,11 @@ def resolve(ref: str) -> Baseline:
             "a run pairs a candidate with another commit, not with itself"
         )
     pin = pinned_wasmtime(sha)
-    root = fork_root(pin)
-    return Baseline(ref=ref, sha=sha, worktree=checkout_path(sha, root), wasmtime=pin, fork_root=root)
+    return Baseline(ref=ref, sha=sha, worktree=checkout_path(sha), wasmtime=pin)
 
 
 def prepare(baseline: Baseline) -> Path:
     """Creates or reuses the baseline worktree and everything it shares."""
-    require_wasmtime(baseline)
     checkout = ensure_worktree(baseline.sha, baseline.worktree)
     link_build_dir(baseline.sha, checkout)
     link_profile_store(checkout)
@@ -217,7 +161,7 @@ def prepare(baseline: Baseline) -> Path:
 
 
 def ensure_worktree(sha: str, checkout: Path) -> Path:
-    """The worktree of `sha` at `checkout`, beside the fork it pins.
+    """The worktree of `sha` at `checkout`.
 
     Reused when it is already there, registered to this repository, and
     still at that commit. The build it saves lives in `build_dir(sha)`
@@ -257,33 +201,6 @@ def link_build_dir(sha: str, checkout: Path) -> None:
     directory = build_dir(sha)
     directory.mkdir(parents=True, exist_ok=True)
     link_to(directory, checkout / BUILD_DIR)
-
-
-def require_wasmtime(baseline: Baseline) -> None:
-    """The fork the baseline pins is at its `../wasmtime`, or the run stops.
-
-    A baseline that shares the candidate's pin reaches the candidate's
-    own checkout by being laid out beside it; nothing is linked, so
-    nothing can differ. One that pins another revision needs that
-    revision checked out at `wasmtime-fork-<revision12>/wasmtime` — the
-    workflow's step does it, and a local run is told the command — and a
-    checkout there at any other commit is refused rather than built.
-    """
-    fork = baseline.wasmtime_checkout
-    if not (fork / "crates" / "wasmtime").is_dir():
-        raise SystemExit(
-            f"{fork} is not the Wasmtime checkout the baseline {baseline.sha[:12]} builds against; "
-            f"check out {baseline.wasmtime.repository} at {baseline.wasmtime.revision} there "
-            f"(git clone https://github.com/{baseline.wasmtime.repository} {fork} && "
-            f"git -C {fork} checkout --detach {baseline.wasmtime.revision}); see docs/wasmtime.md"
-        )
-    if baseline.fork_root:
-        head = git("rev-parse", "HEAD", cwd=fork)
-        if head != baseline.wasmtime.revision:
-            raise SystemExit(
-                f"{fork} is at {head}, but the baseline {baseline.sha[:12]} pins "
-                f"{baseline.wasmtime.repository} at {baseline.wasmtime.revision}"
-            )
 
 
 def is_registered_worktree(checkout: Path) -> bool:

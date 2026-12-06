@@ -20,6 +20,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TextIO
 
 import linux_workload_runner as runner
 from owned_tcp_server import OwnedTCPServer
@@ -220,6 +221,7 @@ def run_isolated(
     timeout_seconds: int = DEFAULT_HELIOS_TIMEOUT_SECONDS,
     cwd: Path | None = None,
     stderr_lines: list[str] | None = None,
+    stdout: TextIO | None = None,
 ) -> None:
     """Runs `command` in a process group of its own, torn down on return.
 
@@ -232,6 +234,7 @@ def run_isolated(
         cwd=cwd or repo_root(),
         env=env,
         start_new_session=True,
+        stdout=stdout,
         stderr=subprocess.PIPE if stderr_lines is not None else None,
         text=stderr_lines is not None,
         errors="replace" if stderr_lines is not None else None,
@@ -400,7 +403,7 @@ def is_stale_helios_benchmark_process(command: str) -> bool:
     argv0 = command.split(None, 1)[0] if command.strip() else ""
     executable = Path(argv0).name
     inspector_workload = (
-        executable == "helios-inspector"
+        executable == "helios"
         and " vm " in f" {command} "
         and " workload-bench" in f" {command} "
     )
@@ -731,7 +734,7 @@ def workload_bench_script() -> Path:
 def inspector_bin() -> Path:
     return Path(
         os.environ.get(
-            "HELIOS_INSPECTOR_BIN", str(repo_root() / "target" / "release" / "helios-inspector")
+            "HELIOS_INSPECTOR_BIN", str(repo_root() / "target" / "release" / "helios")
         )
     )
 
@@ -863,7 +866,7 @@ def image_tools(image: HeliosImage) -> tuple[Path, Path]:
     if own_checkout(image):
         return inspector_bin(), helios_cli_bin()
     release = image.workspace_root / "target" / "release"
-    return release / "helios-inspector", release / "helios-cli"
+    return release / "helios", release / "helios-cli"
 
 
 def require_image_tools(image: HeliosImage) -> None:
@@ -1374,6 +1377,25 @@ def build_helios(
         ) from error
 
 
+RUNTIME_DIR_IMAGE_SUFFIXES = (".img", ".fd", ".qcow2", ".iso")
+
+
+def prune_runtime_dir_images(runtime_dir: Path) -> None:
+    """Drop per-boot VM disk and firmware images once the guest has exited.
+
+    `workload-bench.sh` passes `--keep-runtime-dir` so bring-up logs and
+    packet captures survive on disk for CI upload (`bench-runtime/**/*.log`
+    and `bench-runtime/**/*.pcap`). Leaving `kernel.uefi.img` and `data.img`
+    behind across 160+ boots in a paired suite (and its noise retry) fills a
+    CI runner's disk before the retry finishes.
+    """
+    if not runtime_dir.is_dir():
+        return
+    for entry in runtime_dir.iterdir():
+        if entry.is_file() and entry.suffix in RUNTIME_DIR_IMAGE_SUFFIXES:
+            entry.unlink(missing_ok=True)
+
+
 def run_helios_once(
     image: HeliosImage,
     manifest: Path,
@@ -1438,17 +1460,20 @@ def run_helios_once(
         # between them stays like with like (#475); `run_helios` has
         # already refused an image whose own tooling cannot sample.
         env["HELIOS_WORKLOAD_BENCH_INSTRUCTION_PROFILE_OUTPUT"] = str(profile)
+    boot_runtime_dir: Path | None = None
     runtime_dir = env.get("HELIOS_WORKLOAD_BENCH_RUNTIME_DIR")
     if runtime_dir:
-        # One runtime directory per boot. Each unit is its own VM, and a
-        # shared directory means the second one's QEMU log, guest console
-        # and raw debug-serial capture overwrite the first's — so a
-        # failure in the earlier boot leaves no evidence. The image's own
-        # name is part of the path because a paired run boots the same
-        # unit twice, and its profile boot is a third.
-        env["HELIOS_WORKLOAD_BENCH_RUNTIME_DIR"] = str(
-            Path(runtime_dir) / image.name / (log.stem if profile_for is None else f"{log.stem}-profile")
-        )
+        # One runtime directory per boot. `workload-bench.sh` already puts
+        # each invocation under `$(basename "${log%.jsonl}")`, so the driver
+        # scopes by image name (a paired run boots the same unit under more
+        # than one image) and puts profile boots under `profile-boot/` so
+        # they do not share a directory with the timed boot whose log name
+        # they match.
+        base = Path(runtime_dir) / image.name
+        if profile_for is not None:
+            base = base / PROFILE_BOOT_DIR
+        env["HELIOS_WORKLOAD_BENCH_RUNTIME_DIR"] = str(base)
+        boot_runtime_dir = base / log.name.removesuffix(".jsonl")
     if classes:
         env["HELIOS_WORKLOAD_BENCH_CLASSES"] = ",".join(classes)
     if names:
@@ -1470,13 +1495,17 @@ def run_helios_once(
     env.pop("HELIOS_WORKLOAD_BENCH_BUILD_ONLY", None)
     env.update(harness_environment(image, paired))
     stderr_lines: list[str] | None = [] if sampling else None
-    run_isolated(
-        [str(workload_bench_script())],
-        env=env,
-        timeout_seconds=timeout_seconds,
-        cwd=repo_root(),
-        stderr_lines=stderr_lines,
-    )
+    try:
+        run_isolated(
+            [str(workload_bench_script())],
+            env=env,
+            timeout_seconds=timeout_seconds,
+            cwd=repo_root(),
+            stderr_lines=stderr_lines,
+        )
+    finally:
+        if boot_runtime_dir is not None:
+            prune_runtime_dir_images(boot_runtime_dir)
     if stderr_lines is None:
         return None
     return sampled_boot(image, profile, stderr_lines)
@@ -1509,6 +1538,8 @@ def run_linux(
     native_bin_dir: Path | None,
     control_workload: dict | None,
     keep_going: bool,
+    compiler_plugin_wasm: Path | None,
+    compiler: runner.CompilerRequest,
 ) -> tuple[Path | None, Path | None, dict]:
     return run_fedora_qemu_linux(
         repo_root(),
@@ -1537,6 +1568,8 @@ def run_linux(
         native_bin_dir=native_bin_dir,
         control_workload=control_workload,
         keep_going=keep_going,
+        compiler_plugin_wasm=compiler_plugin_wasm,
+        compiler=compiler,
     )
 
 
@@ -1595,6 +1628,22 @@ def parse_jsonl(path: Path | None) -> tuple[dict, dict[str, dict]]:
             if record["type"] == "summary":
                 summaries[record["workload"]] = record
     return run_record, summaries
+
+
+def guest_isa_level_name(run_record: dict) -> str:
+    """The ISA level name a Helios side's `run` record says its guest compiled for.
+
+    The record's `level` and `extras` are the name split at its `+`
+    (`IsaLevel::base_name` and `IsaLevel::extras` in `artifact/src/isa.rs`), so
+    joining them gives the exact name the kernel sends the compiler plugin.
+    """
+    guest_isa = run_record.get("guest_isa")
+    if guest_isa is None:
+        raise SystemExit(
+            "the Helios run record carries no `guest_isa`, so the ISA level the Linux compile asks for "
+            "is not known"
+        )
+    return "+".join([guest_isa["level"], *guest_isa["extras"]])
 
 
 def parse_linux_jsonl(path: Path | None) -> dict[str, dict]:
@@ -2615,7 +2664,35 @@ def build_parser() -> argparse.ArgumentParser:
         "--native-bin-dir",
         type=Path,
         default=None,
-        help="Static Linux binaries from tools/bench/native/build.sh; defaults to artifacts/bench-native/<guest-arch>.",
+        help="Linux binaries from tools/bench/native/build.sh; defaults to artifacts/bench-native/<guest-arch>.",
+    )
+    parser.add_argument(
+        "--compiler-plugin-wasm",
+        type=Path,
+        default=None,
+        help=(
+            "The compiler plugin's core module (kernel-prebuild's compiler_plugin.wasm) that a "
+            "Linux counterpart naming {compiler_plugin} hosts."
+        ),
+    )
+    parser.add_argument(
+        "--compiler-target",
+        default=None,
+        help="The Helios kernel target triple a counterpart naming {compiler_target} compiles for.",
+    )
+    parser.add_argument(
+        "--compiler-isa-level",
+        default=None,
+        help=(
+            "The name of the ISA level the Helios guest compiled for, such as x86-64-v4+vbmi+bitalg, "
+            "that a counterpart naming {compiler_isa_level} compiles for."
+        ),
+    )
+    parser.add_argument(
+        "--compiler-workers",
+        type=int,
+        default=None,
+        help="The kernel's compiler worker count a counterpart naming {compiler_workers} compiles with.",
     )
     parser.add_argument("--linux-vm-qemu-bin", default=None)
     parser.add_argument(
@@ -3052,6 +3129,16 @@ def main() -> None:
                 helios_jsonl = error.log
                 profile_failure = error
         if not args.skip_linux:
+            compiler_isa_level = args.compiler_isa_level
+            if not args.skip_helios:
+                # The level is the processor's, so the Linux compile asks for
+                # the one this invocation's Helios guest just reported.
+                if compiler_isa_level is not None:
+                    raise SystemExit(
+                        "--compiler-isa-level names the level of a run that does not time Helios; "
+                        "this run times it, and the Linux compile follows the level its guest reports"
+                    )
+                compiler_isa_level = guest_isa_level_name(parse_jsonl(helios_jsonl)[0])
             linux_json, wasmtime_linux_json, linux_provenance = run_linux(
                 args.manifest,
                 out_dir,
@@ -3079,6 +3166,8 @@ def main() -> None:
                 args.native_bin_dir,
                 control_workload,
                 args.keep_going,
+                args.compiler_plugin_wasm,
+                runner.CompilerRequest(args.compiler_target, args.compiler_workers, compiler_isa_level),
             )
         if args.wasmtime_profile_workload:
             wasmtime_profiles = run_wasmtime_profiles(

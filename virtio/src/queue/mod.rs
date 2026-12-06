@@ -17,26 +17,43 @@
 //! submitted a chain is the task that reaps it.
 
 mod packed;
+mod slots;
 mod split;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use slots::{
+    ControlSlots, Lend, Part, ResponseSpan, ResponseWindow, SlotPool, control_slots,
+    exchange_blocking,
+};
 
 use core::alloc::Layout;
 
 use alloc::boxed::Box;
 use helios_hal::io::{IoError, IoResult};
-use helios_hal::iommu::PhysicalRange;
+use helios_hal::iommu::DmaAccess;
 
-use crate::bus::{DeviceBus, DmaBuffer, DmaPool};
+use helios_hal::dma::{DeviceAddress, DmaBuffer, DmaError, DmaMemory};
+
+use crate::bus::DeviceBus;
 use crate::features::NegotiatedFeatures;
+use crate::resume::ReinitError;
 use crate::transport::VirtioTransport;
 
 use packed::PackedRing;
 use split::SplitRing;
 
+/// What a device may do with memory it both reads and writes: rings, and
+/// every buffer whose direction is not one-way.
+pub(crate) const READ_WRITE: DmaAccess = DmaAccess::READ.union(DmaAccess::WRITE);
+
 /// The DMA buffer type a transport's bus hands out.
-pub(crate) type TransportBuffer<T> =
-    <<<T as VirtioTransport>::Bus as DeviceBus>::DmaPool as DmaPool>::Buffer;
+pub type TransportBuffer<T> =
+    <<<T as VirtioTransport>::Bus as DeviceBus>::DmaPool as DmaMemory>::Buffer;
+
+/// The foreign-mapping guard type a transport's bus hands out.
+pub type TransportForeignMapping<T> =
+    <<<T as VirtioTransport>::Bus as DeviceBus>::DmaPool as DmaMemory>::ForeignMapping;
 
 /// Both ring layouts use 16-byte descriptors, so one indirect table
 /// stride covers both.
@@ -68,6 +85,20 @@ pub enum VirtqueueError {
     Full { needed: usize },
     #[error("virtqueue ring memory could not be allocated")]
     RingAllocation,
+    #[error("{bytes} bytes at {address:#x} are not reachable by the device")]
+    Unreachable { address: usize, bytes: usize },
+    #[error("the device's memory refused the buffer: {0}")]
+    Memory(DmaError),
+    #[error("a control slot holds {capacity} bytes and the request needs {needed}")]
+    ControlSlotOverflow { needed: usize, capacity: usize },
+    #[error("a descriptor chain lists a readable buffer after a writable one")]
+    ReadableAfterWritable,
+    #[error("a chain names bytes up to {end} of lent buffer {buffer}, which holds {len}")]
+    LentOutOfRange {
+        buffer: usize,
+        end: usize,
+        len: usize,
+    },
     #[error("this queue did not negotiate VIRTIO_F_RING_RESET")]
     ResetUnsupported,
     #[error("the device completed descriptor {id}, which is not a chain in flight on this queue")]
@@ -85,9 +116,15 @@ impl From<VirtqueueError> for IoError {
                 Self::Unsupported
             }
             VirtqueueError::EmptyChain => Self::DeviceFault,
-            VirtqueueError::ChainTooLong { .. } => Self::OutOfBounds,
+            VirtqueueError::ChainTooLong { .. }
+            | VirtqueueError::ControlSlotOverflow { .. }
+            | VirtqueueError::LentOutOfRange { .. } => Self::OutOfBounds,
+            VirtqueueError::ReadableAfterWritable => Self::DeviceFault,
             VirtqueueError::Full { .. } => Self::DeviceFault,
-            VirtqueueError::RingAllocation => Self::DeviceFault,
+            VirtqueueError::RingAllocation | VirtqueueError::Unreachable { .. } => {
+                Self::DeviceFault
+            }
+            VirtqueueError::Memory(error) => Self::from(error),
             VirtqueueError::ResetUnsupported => Self::Unsupported,
             VirtqueueError::UnexpectedUsedId { .. }
             | VirtqueueError::SpuriousCompletion
@@ -200,6 +237,19 @@ impl InFlightHeads {
         self.bits.fill(0);
     }
 
+    /// How many chain heads the device owns.
+    fn count(&self) -> usize {
+        self.bits
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, id: u16) -> bool {
+        self.bits[usize::from(id) / 64] & (1 << (id % 64)) != 0
+    }
+
     fn insert(&mut self, id: u16) {
         let word = &mut self.bits[usize::from(id) / 64];
         assert!(
@@ -298,11 +348,13 @@ impl<B: DmaBuffer> IndirectTables<B> {
             offset + self.stride <= self.memory.len(),
             "indirect table {id} is outside the queue's table memory"
         );
+        // SAFETY: `offset + self.stride <= self.memory.len()` was just
+        // checked, so `offset` stays within the resident DMA buffer.
         unsafe { self.memory.as_ptr().add(offset) }
     }
 
     fn table_addr(&self, id: u16) -> u64 {
-        self.memory.phys_addr() + (usize::from(id) * self.stride) as u64
+        self.memory.device_address().get() + (usize::from(id) * self.stride) as u64
     }
 
     fn entries(&self) -> usize {
@@ -350,7 +402,7 @@ impl<B: DmaBuffer> RingCore<B> {
         features: NegotiatedFeatures,
     ) -> Result<Self, VirtqueueError>
     where
-        P: DmaPool<Buffer = B>,
+        P: DmaMemory<Buffer = B>,
     {
         let chain_limit = usize::from(chain_limit);
         let indirect = if features.indirect() && chain_limit >= INDIRECT_MIN_CHAIN {
@@ -359,7 +411,7 @@ impl<B: DmaBuffer> RingCore<B> {
                 .map_err(|_| VirtqueueError::RingAllocation)?;
             Some(IndirectTables {
                 memory: dma
-                    .allocate_zeroed(layout)
+                    .allocate_resident(layout, DmaAccess::READ)
                     .map_err(|_| VirtqueueError::RingAllocation)?,
                 stride,
                 entries: chain_limit,
@@ -516,6 +568,19 @@ trait RingOps<T: VirtioTransport>: Sized {
     /// holds only briefly, without draining anything.
     fn has_pending_used(&self) -> bool;
 
+    /// Suppresses device completion interrupts while the owning processor
+    /// is actively running or idle-polling, and stops republishing
+    /// `used_event` on every popped completion.
+    fn suppress_interrupts(&mut self);
+
+    /// Re-enables device completion interrupts, issues a full store-load
+    /// fence, and reports whether a completion is already pending in the
+    /// used ring.
+    fn enable_interrupts_and_check_used(&mut self) -> bool;
+
+    /// Whether completion interrupts are currently suppressed on this ring.
+    fn interrupts_suppressed(&self) -> bool;
+
     fn should_notify(&self) -> bool;
 
     /// The VIRTIO_F_NOTIFICATION_DATA payload for the current ring
@@ -530,6 +595,9 @@ trait RingOps<T: VirtioTransport>: Sized {
     fn has_room_for(&self, buffers: usize) -> bool;
 
     fn next_id(&self) -> u16;
+
+    /// Chains the device owns right now.
+    fn in_flight_chains(&self) -> usize;
 
     /// Drops every in-flight chain and re-programs the device-side queue
     /// after a [`VirtioTransport::reset_queue`].
@@ -568,6 +636,27 @@ impl<T: VirtioTransport> Ring<T> {
         match self {
             Self::Split(ring) => ring.has_pending_used(),
             Self::Packed(ring) => ring.has_pending_used(),
+        }
+    }
+
+    fn suppress_interrupts(&mut self) {
+        match self {
+            Self::Split(ring) => ring.suppress_interrupts(),
+            Self::Packed(ring) => ring.suppress_interrupts(),
+        }
+    }
+
+    fn enable_interrupts_and_check_used(&mut self) -> bool {
+        match self {
+            Self::Split(ring) => ring.enable_interrupts_and_check_used(),
+            Self::Packed(ring) => ring.enable_interrupts_and_check_used(),
+        }
+    }
+
+    fn interrupts_suppressed(&self) -> bool {
+        match self {
+            Self::Split(ring) => ring.interrupts_suppressed(),
+            Self::Packed(ring) => ring.interrupts_suppressed(),
         }
     }
 
@@ -613,6 +702,13 @@ impl<T: VirtioTransport> Ring<T> {
         }
     }
 
+    fn in_flight_chains(&self) -> usize {
+        match self {
+            Self::Split(ring) => ring.in_flight_chains(),
+            Self::Packed(ring) => ring.in_flight_chains(),
+        }
+    }
+
     fn reprogram(&mut self, transport: &T, index: u16) {
         match self {
             Self::Split(ring) => ring.reprogram(transport, index),
@@ -643,6 +739,9 @@ pub(crate) fn negotiated_queue_size<T: VirtioTransport>(
 /// A virtqueue in whichever layout the device and driver agreed on.
 pub struct VirtQueue<T: VirtioTransport> {
     index: u16,
+    /// Descriptors, and so the identifiers a chain can be headed by; a
+    /// re-initialisation checks the device still offers a queue this deep.
+    size: u16,
     features: NegotiatedFeatures,
     ring: Ring<T>,
     /// Set when the device broke the used-ring contract. A faulted queue
@@ -741,10 +840,121 @@ impl<T: VirtioTransport> VirtQueue<T> {
 
         Ok(Self {
             index,
+            size,
             features,
             ring,
             faulted: false,
         })
+    }
+
+    /// Descriptors in the ring, which is how many chains it holds at
+    /// once and how many identifiers a chain can be headed by.
+    pub fn size(&self) -> u16 {
+        self.size
+    }
+
+    /// Submits the chain `parts` describes, staging its control bytes in
+    /// the slot of the identifier it will be headed by, and makes it
+    /// available to the device immediately.
+    ///
+    /// Returns the identifier and where the response bytes will be.
+    /// `lent` is what the [`Part::LentRead`] and [`Part::LentWrite`] parts
+    /// name.
+    ///
+    /// # Safety
+    ///
+    /// The caller owns the slot of [`VirtQueue::next_free_descriptor`]:
+    /// no chain headed by it is in flight and no reply of an earlier chain
+    /// headed by it is still being read. Under the queue lock that is the
+    /// completion table reporting the identifier idle.
+    pub(crate) unsafe fn submit_parts<L: Lend>(
+        &mut self,
+        transport: &T,
+        slots: &ControlSlots<TransportBuffer<T>>,
+        parts: &[Part<'_>],
+        lent: &mut L,
+    ) -> IoResult<(u16, ResponseSpan)> {
+        let mut chain = [ChainEntry {
+            addr: 0,
+            len: 0,
+            writable: false,
+        }; MAX_CHAIN_BUFFERS];
+        self.ensure_driven()?;
+        let head = self.ring.next_id();
+        // SAFETY: the caller owns the slot of the next identifier, which
+        // is `head`.
+        let (used, span) =
+            unsafe { slots.stage(transport.bus().dma(), head, parts, lent, &mut chain)? };
+        let token = self.ring.submit(&chain[..used], true)?;
+        assert_eq!(
+            token, head,
+            "the ring headed a chain by a different identifier than it announced"
+        );
+        Ok((token, span))
+    }
+
+    /// Chains the device owns right now.
+    ///
+    /// A chain stays counted from its submission until its completion is
+    /// popped, so this is what a quiesce waits to reach zero.
+    pub(crate) fn in_flight_chains(&self) -> usize {
+        self.ring.in_flight_chains()
+    }
+
+    /// Re-programs the queue on a device that was reset, at the memory it
+    /// already has, with fresh indices and every identifier back in the
+    /// pool.
+    ///
+    /// The device has dropped the queue along with everything else, so
+    /// this needs neither [`VIRTIO_F_RING_RESET`] nor a per-queue reset
+    /// register, and it works on both ring layouts. The caller has
+    /// renegotiated the features first and sets `DRIVER_OK` after the
+    /// last queue.
+    ///
+    /// Chains still in flight are abandoned: the device that owned them
+    /// is gone. A queue the driver drains to a stop first (a request
+    /// queue) is expected to have none, which is a contract this asserts;
+    /// use [`VirtQueue::reinitialize_discarding`] for a queue whose
+    /// in-flight chains are posted receive buffers.
+    ///
+    /// # Panics
+    ///
+    /// When a chain is still in flight. The caller quiesced the device, so
+    /// one that remains means a request was submitted after that.
+    ///
+    /// # Errors
+    ///
+    /// [`ReinitError::QueueShrunk`] when the device no longer offers a
+    /// queue as deep as this one: the ring memory cannot be programmed
+    /// at a smaller size.
+    ///
+    /// [`VIRTIO_F_RING_RESET`]: crate::transport::VirtioFeatures::RING_RESET
+    pub(crate) fn reinitialize(&mut self, transport: &T) -> Result<(), ReinitError> {
+        assert_eq!(
+            self.in_flight_chains(),
+            0,
+            "virtio queue {} was re-initialised with requests still in flight",
+            self.index
+        );
+        self.reinitialize_discarding(transport)
+    }
+
+    /// [`VirtQueue::reinitialize`] for a queue whose in-flight chains are
+    /// receive buffers the device owned: they are dropped, and the caller
+    /// posts its pool again from its own records.
+    pub(crate) fn reinitialize_discarding(&mut self, transport: &T) -> Result<(), ReinitError> {
+        let offered = transport.queue_max_size(self.index);
+        if offered < self.size {
+            return Err(ReinitError::QueueShrunk {
+                device: transport.device_type(),
+                queue: self.index,
+                size: self.size,
+                offered,
+            });
+        }
+        self.ring.reprogram(transport, self.index);
+        self.faulted = false;
+        Ok(())
     }
 
     /// The features this queue was built with.
@@ -760,30 +970,12 @@ impl<T: VirtioTransport> VirtQueue<T> {
         inputs: &[&[u8]],
         outputs: &mut [&mut [u8]],
     ) -> IoResult<u16> {
-        self.submit_with_payload(transport, inputs, None, outputs)
-    }
-
-    /// Submits one chain that carries, between its read-only buffers
-    /// and its writable ones, a run of memory named by its physical
-    /// address rather than by a pointer.
-    ///
-    /// This is how a command whose body belongs to a guest reaches the
-    /// device: the pages are the guest's, pinned by whoever owns them,
-    /// and the device reads them where they are instead of being handed
-    /// a copy this driver would have to allocate.
-    pub fn submit_with_payload(
-        &mut self,
-        transport: &T,
-        inputs: &[&[u8]],
-        payload: Option<PhysicalRange>,
-        outputs: &mut [&mut [u8]],
-    ) -> IoResult<u16> {
         let mut chain = [ChainEntry {
             addr: 0,
             len: 0,
             writable: false,
         }; MAX_CHAIN_BUFFERS];
-        let used = build_chain(transport, inputs, payload, outputs, &mut chain)?;
+        let used = build_chain(transport, inputs, outputs, &mut chain)?;
         self.ensure_driven()?;
         Ok(self.ring.submit(&chain[..used], true)?)
     }
@@ -806,6 +998,29 @@ impl<T: VirtioTransport> VirtQueue<T> {
         self.submit_deferred(transport, parts, &mut [])
     }
 
+    /// Posts every buffer of a pool on a queue that was just
+    /// re-programmed, and publishes them together.
+    ///
+    /// `buffer_for_token` records which buffer each descriptor identifier
+    /// carries, which is the pairing a completion is decoded by. The pool
+    /// is posted in order, so buffer `n` is the `n`th entry; whatever the
+    /// device wrote into a buffer before the reset is overwritten by the
+    /// next completion and never read.
+    pub(crate) fn restock<'a>(
+        &mut self,
+        transport: &T,
+        buffers: impl Iterator<Item = &'a mut [u8]>,
+        buffer_for_token: &mut [u16],
+    ) -> IoResult<()> {
+        for (index, buffer) in buffers.enumerate() {
+            let token = self.submit_output_deferred(transport, buffer)?;
+            buffer_for_token[usize::from(token)] =
+                u16::try_from(index).expect("a pool was built from a u16 count");
+        }
+        self.publish();
+        Ok(())
+    }
+
     /// Stages one writable buffer without publishing it.
     pub(crate) fn submit_output_deferred(
         &mut self,
@@ -826,7 +1041,7 @@ impl<T: VirtioTransport> VirtQueue<T> {
             len: 0,
             writable: false,
         }; MAX_CHAIN_BUFFERS];
-        let used = build_chain(transport, inputs, None, outputs, &mut chain)?;
+        let used = build_chain(transport, inputs, outputs, &mut chain)?;
         self.ensure_driven()?;
         Ok(self.ring.submit(&chain[..used], false)?)
     }
@@ -844,6 +1059,24 @@ impl<T: VirtioTransport> VirtQueue<T> {
     /// without draining a ring that belongs to another CPU.
     pub fn has_pending_used(&self) -> bool {
         self.ring.has_pending_used()
+    }
+
+    /// Suppresses device completion interrupts while the owning processor
+    /// is running or idle-polling, so completions consumed via `pop_used`
+    /// do not republish `used_event` on every frame.
+    pub fn suppress_interrupts(&mut self) {
+        self.ring.suppress_interrupts();
+    }
+
+    /// Re-enables device completion interrupts, issues a `SeqCst` fence,
+    /// and re-tests whether a completion is already pending in the ring.
+    pub fn enable_interrupts_and_check_used(&mut self) -> bool {
+        self.ring.enable_interrupts_and_check_used()
+    }
+
+    /// Whether completion interrupts are currently suppressed on this queue.
+    pub fn interrupts_suppressed(&self) -> bool {
+        self.ring.interrupts_suppressed()
     }
 
     /// Reaps the next completed chain.
@@ -1036,6 +1269,17 @@ impl<T: VirtioTransport> VirtQueue<T> {
         u32::try_from(written).expect("device response length fits a u32")
     }
 
+    /// Device side, tests only: the heads of the chains the device owns.
+    #[cfg(test)]
+    pub(crate) fn device_in_flight_heads(&self) -> alloc::vec::Vec<u16> {
+        match &self.ring {
+            Ring::Split(ring) => ring.device_in_flight_heads(),
+            Ring::Packed(_) => {
+                panic!("device_in_flight_heads drives the split ring")
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn device_chain(&self, id: u16) -> alloc::vec::Vec<(u64, u32, bool)> {
         match &self.ring {
@@ -1050,19 +1294,13 @@ impl<T: VirtioTransport> VirtQueue<T> {
 }
 
 /// Translates a driver's buffers into device addresses.
-///
-/// `payload` is a run of memory the driver does not hold a pointer to —
-/// a guest's own pinned pages — and it goes on the wire between the
-/// read-only buffers and the writable ones, which is where a command
-/// whose body is the guest's carries it.
 fn build_chain<T: VirtioTransport>(
     transport: &T,
     inputs: &[&[u8]],
-    payload: Option<PhysicalRange>,
     outputs: &mut [&mut [u8]],
     chain: &mut [ChainEntry; MAX_CHAIN_BUFFERS],
 ) -> Result<usize, VirtqueueError> {
-    let buffers = inputs.len() + usize::from(payload.is_some()) + outputs.len();
+    let buffers = inputs.len() + outputs.len();
     if buffers == 0 {
         return Err(VirtqueueError::EmptyChain);
     }
@@ -1079,10 +1317,6 @@ fn build_chain<T: VirtioTransport>(
         chain[used] = entry(dma, input, false)?;
         used += 1;
     }
-    if let Some(payload) = payload {
-        chain[used] = foreign_entry(dma, payload)?;
-        used += 1;
-    }
     for output in outputs.iter() {
         chain[used] = entry(dma, output, true)?;
         used += 1;
@@ -1090,35 +1324,45 @@ fn build_chain<T: VirtioTransport>(
     Ok(used)
 }
 
-/// One read-only descriptor over memory the driver never mapped.
-fn foreign_entry<P: DmaPool>(
-    dma: &P,
-    payload: PhysicalRange,
+/// One descriptor over a pre-translated device address whose backing is
+/// owned by the request or driver until the chain completes.
+fn device_entry(
+    address: DeviceAddress,
+    len: usize,
+    writable: bool,
 ) -> Result<ChainEntry, VirtqueueError> {
-    if payload.bytes == 0 {
+    if len == 0 {
         return Err(VirtqueueError::EmptyChain);
     }
-    let len = u32::try_from(payload.bytes).map_err(|_| VirtqueueError::ChainTooLong {
-        actual: payload.bytes as usize,
+    let len = u32::try_from(len).map_err(|_| VirtqueueError::ChainTooLong {
+        actual: len,
         limit: u32::MAX as usize,
     })?;
     Ok(ChainEntry {
-        addr: dma
-            .device_range(payload.start, payload.bytes)
-            .map_err(|_| VirtqueueError::RingAllocation)?,
+        addr: address.get(),
         len,
-        writable: false,
+        writable,
     })
 }
 
-fn entry<P: DmaPool>(dma: &P, buffer: &[u8], writable: bool) -> Result<ChainEntry, VirtqueueError> {
+fn entry<P: DmaMemory>(
+    dma: &P,
+    buffer: &[u8],
+    writable: bool,
+) -> Result<ChainEntry, VirtqueueError> {
     if buffer.is_empty() {
         return Err(VirtqueueError::EmptyChain);
     }
     Ok(ChainEntry {
         addr: dma
-            .dma_addr(buffer.as_ptr())
-            .map_err(|_| VirtqueueError::RingAllocation)?,
+            .device_range(buffer)
+            .map_err(|error| match error {
+                DmaError::Unreachable { address, bytes } => {
+                    VirtqueueError::Unreachable { address, bytes }
+                }
+                other => VirtqueueError::Memory(other),
+            })?
+            .get(),
         len: u32::try_from(buffer.len()).map_err(|_| VirtqueueError::ChainTooLong {
             actual: buffer.len(),
             limit: u32::MAX as usize,

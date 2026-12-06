@@ -3,14 +3,16 @@
 //! Backends own physical memory; the kernel borrows frames through this
 //! trait. The allocator hands out 4 KiB frames (and contiguous runs of
 //! them) backed by some pool the backend wired up at boot — typically the
-//! buddy heap built from `Platform::memory_regions`.
+//! buddy heap built from the regions the backend primed the kernel with.
 //!
 //! # SMP contract
 //!
 //! All methods take `&self` and are safe to call from any processor at
 //! any time. Implementations are expected to use per-CPU caches that feed
-//! from a global freelist so the steady-state path is lock-free; locked
-//! contention happens only on cache refill or drain.
+//! from each node's own free lists so the steady-state path is lock-free;
+//! locked contention happens only on cache refill or drain. A frame
+//! belongs to the node whose memory it lies in: a free returns it to that
+//! node, whichever processor calls.
 //!
 //! Frames are stable: the allocator does not relocate them behind the
 //! caller's back. Coalescing of the *free* portion of the pool may happen
@@ -28,6 +30,8 @@
 use core::future::Future;
 
 use thiserror::Error;
+
+use crate::numa::NodeId;
 
 /// A single 4 KiB physical frame, identified by its frame number.
 ///
@@ -122,9 +126,10 @@ pub struct FrameAllocStats {
     /// Largest contiguous free run, in frames. Used by the kernel
     /// pressure monitor to decide when to invoke compaction.
     pub largest_free_run: usize,
-    /// Free frames currently shown to a free-page consumer through
-    /// [`PhysFrameAllocator::free_runs`]. They are still the guest's to
-    /// allocate; their contents are not.
+    /// Free frames marked *reported*: shown to a free-page consumer
+    /// through [`PhysFrameAllocator::free_runs`], or returned through
+    /// [`PhysFrameAllocator::deallocate_reported`]. They are still the
+    /// guest's to allocate; their contents are not.
     pub reported_frames: usize,
 }
 
@@ -146,25 +151,31 @@ impl FrameAllocStats {
 
 /// Physical-frame allocator. See module docs for the SMP contract.
 pub trait PhysFrameAllocator: Send + Sync + 'static {
-    /// Allocate `count` contiguous frames.
+    /// Nodes the allocator pools memory for, as [`NumaTopology`] named
+    /// them: every [`NodeId`] below this is valid for the methods below.
+    ///
+    /// [`NumaTopology`]: crate::numa::NumaTopology
+    fn node_count(&self) -> usize;
+
+    /// Allocate `count` contiguous frames from `node` and from no other
+    /// node.
     ///
     /// When `zero_first_use` is `true`, the implementation guarantees the
     /// frames contain only zero bytes when this call returns. When
-    /// `false`, the caller is responsible for zeroing before exposing
-    /// the frames to user code; this is an opt-out for hot paths that
-    /// will overwrite the entire region anyway (image map-in, swap-in).
-    ///
-    /// A run that was handed to [`PhysFrameAllocator::free_runs`] is
-    /// zeroed whatever the caller asked for: whoever the run was shown
-    /// to is entitled to have discarded its contents, so `false` is not
-    /// a promise the allocator can keep for it.
+    /// `false`, the caller opts out of zeroing — even for frames marked
+    /// *reported* — so callers that overwrite every byte or hand the
+    /// frames directly to the host (balloon inflation) do not write to
+    /// discarded pages. In both cases any *reported* marks on the
+    /// allocated frames are cleared because the pool no longer owns them.
     fn allocate(
         &self,
+        node: NodeId,
         count: usize,
         zero_first_use: bool,
     ) -> Result<PhysFrameRange, FrameAllocError>;
 
-    /// Shows contiguous runs of currently free memory to `visit`.
+    /// Shows contiguous runs of `node`'s currently free memory to
+    /// `visit`.
     ///
     /// This is the free-page reporting primitive: a consumer that wants
     /// to know which memory the guest has no use for — a virtio balloon
@@ -179,7 +190,8 @@ pub trait PhysFrameAllocator: Send + Sync + 'static {
     /// large. Returns how many runs `visit` was called with.
     ///
     /// Every visited run is marked *reported*, which is what makes a
-    /// later [`PhysFrameAllocator::allocate`] of it zero the memory.
+    /// later user-memory allocation (or [`PhysFrameAllocator::allocate`]
+    /// with `zero_first_use = true`) zero the memory.
     ///
     /// The visit is a future because the consumer that matters is a
     /// device: telling a host about a run means putting it on a
@@ -189,6 +201,7 @@ pub trait PhysFrameAllocator: Send + Sync + 'static {
     /// it would be handed to someone whose writes then vanish.
     fn free_runs<Visit, Visited>(
         &self,
+        node: NodeId,
         min_frames: usize,
         max_runs: usize,
         visit: Visit,
@@ -197,14 +210,45 @@ pub trait PhysFrameAllocator: Send + Sync + 'static {
         Visit: FnMut(PhysFrameRange) -> Visited + Send,
         Visited: Future<Output = ()> + Send;
 
-    /// Return frames to the pool.
+    /// Return frames to the node they came from, whichever processor
+    /// calls.
     ///
-    /// # Safety contract (logical, not `unsafe`)
-    /// The caller must guarantee that no live mapping references any
-    /// frame in `range`: page-table entries are already cleared and any
-    /// TLB shootdown has completed. Returning a still-mapped frame is a
-    /// use-after-free.
-    fn deallocate(&self, range: PhysFrameRange);
+    /// # Safety
+    ///
+    /// - `range` must either be empty or have been allocated as a single run
+    ///   from this allocator and not previously returned.
+    /// - No live mapping or reference may access any frame in `range`:
+    ///   page-table entries must already be cleared and any required TLB
+    ///   shootdown must have completed. Returning a still-mapped or
+    ///   still-referenced frame is a use-after-free.
+    unsafe fn deallocate(&self, range: PhysFrameRange);
 
-    fn stats(&self) -> FrameAllocStats;
+    /// Return frames to the node they came from already marked
+    /// *reported*.
+    ///
+    /// [`PhysFrameAllocator::deallocate`] returns frames whose contents
+    /// are still what the guest wrote. This returns frames whose contents
+    /// the guest can no longer vouch for, because something outside it
+    /// held them and was entitled to discard them — a host that took
+    /// them through a memory balloon and then returned or forgot them.
+    /// They carry the same mark as a run [`PhysFrameAllocator::free_runs`]
+    /// visited: a later user-memory allocation (or
+    /// [`PhysFrameAllocator::allocate`] with `zero_first_use = true`)
+    /// zeroes them, and until then they count in
+    /// [`FrameAllocStats::reported_frames`].
+    ///
+    /// Concurrency: callable from any processor, like every method here.
+    /// The mark is set while the caller still owns the frames and before
+    /// they reach a free list, so no allocation on another processor can
+    /// be handed one of them unmarked.
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`PhysFrameAllocator::deallocate`]: `range`
+    /// must either be empty or have been allocated as a single run from
+    /// this allocator, not previously returned, and have no live mapping
+    /// or reference remaining.
+    unsafe fn deallocate_reported(&self, range: PhysFrameRange);
+
+    fn stats(&self, node: NodeId) -> FrameAllocStats;
 }

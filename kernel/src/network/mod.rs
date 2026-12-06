@@ -3,18 +3,18 @@
 //! `service` hosts the `NetworkService` that wraps `helios-netstack`
 //! for component-host TCP/UDP/DNS access. `control` exposes the
 //! capability-checked admin API used by privileged components.
-//! `socket_stack` provides per-task socket lifecycle bookkeeping.
 //! `http` holds the transport-neutral HTTP value types that cross the
 //! boundary between a program and the `http-client` kernel plugin.
 
 mod control;
 mod http;
 mod service;
-mod socket_stack;
+mod virtio;
 
 pub use control::{
-    Ipv4Cidr, Ipv4Route, MacAddress, NetworkAdminBackend, NetworkBridgeRequest,
-    NetworkBridgeSecurity, NetworkControl, NetworkControlError, NetworkPortId,
+    InetTcpSocket, InetUdpSocket, Ipv4Cidr, Ipv4Route, MacAddress, NetworkAdminBackend,
+    NetworkBridgeRequest, NetworkBridgeSecurity, NetworkControl, NetworkControlError,
+    NetworkPortId,
 };
 pub use http::{
     HTTP_FORBIDDEN_FIELD_NAMES, HTTP_MAX_FIELD_SECTION_BYTES, HTTP_MAX_FIELD_VALUE_BYTES, HttpBody,
@@ -27,7 +27,7 @@ pub use http::{
 pub use service::{
     NetworkQueueStats, NetworkService, NetworkStats, TcpListenerId, TcpStreamId, UdpSocketId,
 };
-pub use socket_stack::SocketStack;
+pub use virtio::{QueuePairSteering, SingleLineSteering, VirtioNetworkAdapter};
 
 /// The established-connection fixture the retirement tests in
 /// `wasmtime_adapter` need. Its wiring is private to `network::service`
@@ -49,10 +49,11 @@ pub(crate) use service::fixture::EstablishedTcpFixture;
 /// loop, which awaits the install this publishes
 /// ([`crate::RuntimeState::wait_for_network_service`]).
 #[cfg(feature = "wasmtime-runtime")]
-impl<CpuImpl, WatchdogImpl> crate::Kernel<CpuImpl, WatchdogImpl>
+impl<CpuImpl, WatchdogImpl, MeasuredBootImpl> crate::Kernel<CpuImpl, WatchdogImpl, MeasuredBootImpl>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     WatchdogImpl: helios_hal::watchdog::Watchdog + Clone,
+    MeasuredBootImpl: helios_hal::measured_boot::MeasuredBoot,
 {
     /// Installs the network service over `device`.
     ///
@@ -69,21 +70,24 @@ where
     /// Publishing the service is what releases them: each pump is
     /// pinned to the processor that owns its pair and was already
     /// parked on this install completing.
-    pub fn install_network_interface<ProgramService, HostFsService, DeviceImpl>(
+    pub fn install_network_interface<ProgramService, StorageImpl, VsockImpl, DeviceImpl>(
         &self,
         runtime_state: &crate::RuntimeState<
             ProgramService,
             NetworkService<CpuImpl, DeviceImpl>,
-            HostFsService,
+            StorageImpl,
+            VsockImpl,
         >,
         device: DeviceImpl,
     ) where
         ProgramService: Clone + Send + Sync + 'static,
-        HostFsService: Clone + Send + Sync + 'static,
+        StorageImpl: crate::Storage,
+        VsockImpl: Clone,
         DeviceImpl: crate::NetworkDevice,
     {
         let service = NetworkService::new(
             self.cpu.clone(),
+            crate::memory::user_memory_pool(),
             runtime_state.profiles(),
             runtime_state.uptime_clock(),
             self.timer(),

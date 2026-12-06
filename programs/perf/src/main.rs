@@ -2,7 +2,10 @@ use std::env;
 use std::fmt::{self, Write as _};
 use std::io::{self, Write as _};
 
-use helios_api::profiling::{self, Filter, MetricFilter, Scope};
+use helios_api::profiling::{
+    self, ControlError, Filter, FilterError, FoldedSample, MetricFilter, MetricSample, Scope,
+};
+use serde::Serialize;
 
 const DEFAULT_LIMIT: u32 = 40;
 
@@ -40,8 +43,11 @@ enum PerfError {
     InvalidScope(String),
     InvalidLimit(String),
     FoldedMetrics,
+    FilterRefused(FilterError),
+    ControlRefused(ControlError),
     Io(io::Error),
     Fmt(fmt::Error),
+    Json(serde_json::Error),
 }
 
 impl fmt::Display for PerfError {
@@ -55,8 +61,19 @@ impl fmt::Display for PerfError {
             Self::InvalidScope(scope) => write!(f, "invalid perf scope: {scope}"),
             Self::InvalidLimit(limit) => write!(f, "invalid perf limit: {limit}"),
             Self::FoldedMetrics => f.write_str("metrics output does not support folded format"),
+            Self::FilterRefused(FilterError::TooManyPrefixes(limit)) => {
+                write!(f, "perf takes at most {limit} --prefix flags")
+            }
+            Self::FilterRefused(FilterError::PrefixTooLong(limit)) => {
+                write!(f, "a perf --prefix is at most {limit} bytes")
+            }
+            Self::ControlRefused(ControlError::Denied) => f.write_str(
+                "perf cannot control machine-wide profiling: this program was not granted the \
+                 right to observe the machine",
+            ),
             Self::Io(error) => write!(f, "{error}"),
             Self::Fmt(error) => write!(f, "{error}"),
+            Self::Json(error) => write!(f, "{error}"),
         }
     }
 }
@@ -73,20 +90,26 @@ impl From<fmt::Error> for PerfError {
     }
 }
 
+impl From<serde_json::Error> for PerfError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json(error)
+    }
+}
+
 #[helios_api::main]
 async fn main() -> Result<(), PerfError> {
     let options = Options::parse(env::args().skip(1))?;
     match options.command {
         Command::Enable => {
-            profiling::set_enabled(true);
+            profiling::set_enabled(true).map_err(PerfError::ControlRefused)?;
             print_status("enabled")?;
         }
         Command::Disable => {
-            profiling::set_enabled(false);
+            profiling::set_enabled(false).map_err(PerfError::ControlRefused)?;
             print_status("disabled")?;
         }
         Command::Clear => {
-            profiling::clear();
+            profiling::clear().map_err(PerfError::ControlRefused)?;
             print_status("cleared")?;
         }
         Command::Folded => write_folded(&options)?,
@@ -175,7 +198,8 @@ fn write_folded(options: &Options) -> Result<(), PerfError> {
             stack_prefixes: options.prefixes.clone(),
         },
         options.limit,
-    );
+    )
+    .map_err(PerfError::FilterRefused)?;
     let mut output = String::new();
     match options.format {
         OutputFormat::Text => {
@@ -190,21 +214,7 @@ fn write_folded(options: &Options) -> Result<(), PerfError> {
             }
         }
         OutputFormat::Json => {
-            output.push('[');
-            for (index, sample) in samples.iter().enumerate() {
-                if index != 0 {
-                    output.push(',');
-                }
-                write!(
-                    output,
-                    "{{\"scope\":\"{}\",\"stack\":\"{}\",\"weight\":{}}}",
-                    scope_name(sample.scope),
-                    JsonStr(&sample.stack),
-                    sample.weight
-                )?;
-            }
-            output.push(']');
-            output.push('\n');
+            output = format_folded_json(&samples)?;
         }
         OutputFormat::Folded => {
             for sample in &samples {
@@ -225,7 +235,8 @@ fn write_metrics(options: &Options) -> Result<(), PerfError> {
             name_prefixes: options.prefixes.clone(),
         },
         options.limit,
-    );
+    )
+    .map_err(PerfError::FilterRefused)?;
     let mut output = String::new();
     match options.format {
         OutputFormat::Text => {
@@ -260,30 +271,7 @@ fn write_metrics(options: &Options) -> Result<(), PerfError> {
             }
         }
         OutputFormat::Json => {
-            output.push('[');
-            for (index, sample) in samples.iter().enumerate() {
-                if index != 0 {
-                    output.push(',');
-                }
-                write!(
-                    output,
-                    "{{\"scope\":\"{}\",\"name\":\"{}\",\"count\":{},\"total_events\":{},\"total_nanos\":{},\"min_nanos\":{},\"max_nanos\":{},\"total_bytes\":{},\"bytes_per_second\":{},\"total_reference_cycles\":{},\"total_cpu_cycles\":{},\"total_instructions_retired\":{}}}",
-                    scope_name(sample.scope),
-                    JsonStr(&sample.name),
-                    sample.count,
-                    sample.total_events,
-                    sample.total_nanos,
-                    sample.min_nanos,
-                    sample.max_nanos,
-                    sample.total_bytes,
-                    bytes_per_second(sample.total_bytes, sample.total_nanos),
-                    sample.total_reference_cycles,
-                    sample.total_cpu_cycles,
-                    sample.total_instructions_retired
-                )?;
-            }
-            output.push(']');
-            output.push('\n');
+            output = format_metrics_json(&samples)?;
         }
         OutputFormat::Folded => return Err(PerfError::FoldedMetrics),
     }
@@ -319,33 +307,161 @@ fn bytes_per_second(total_bytes: u64, total_nanos: u64) -> u64 {
     bytes_per_second.min(u128::from(u64::MAX)) as u64
 }
 
-struct JsonStr<'a>(&'a str);
+#[derive(Serialize)]
+struct FoldedSampleJson<'a> {
+    scope: &'static str,
+    stack: &'a str,
+    weight: u64,
+}
 
-impl fmt::Display for JsonStr<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for ch in self.0.chars() {
-            match ch {
-                '"' => f.write_str("\\\"")?,
-                '\\' => f.write_str("\\\\")?,
-                '\n' => f.write_str("\\n")?,
-                '\r' => f.write_str("\\r")?,
-                '\t' => f.write_str("\\t")?,
-                ch if ch.is_control() => write!(f, "\\u{:04x}", ch as u32)?,
-                ch => f.write_char(ch)?,
-            }
-        }
-        Ok(())
-    }
+#[derive(Serialize)]
+struct MetricSampleJson<'a> {
+    scope: &'static str,
+    name: &'a str,
+    count: u64,
+    total_events: u64,
+    total_nanos: u64,
+    min_nanos: u64,
+    max_nanos: u64,
+    total_bytes: u64,
+    bytes_per_second: u64,
+    total_reference_cycles: u64,
+    total_cpu_cycles: u64,
+    total_instructions_retired: u64,
+}
+
+fn format_folded_json(samples: &[FoldedSample]) -> Result<String, serde_json::Error> {
+    let records: Vec<FoldedSampleJson<'_>> = samples
+        .iter()
+        .map(|sample| FoldedSampleJson {
+            scope: scope_name(sample.scope),
+            stack: &sample.stack,
+            weight: sample.weight,
+        })
+        .collect();
+    let mut output = serde_json::to_string(&records)?;
+    output.push('\n');
+    Ok(output)
+}
+
+fn format_metrics_json(samples: &[MetricSample]) -> Result<String, serde_json::Error> {
+    let records: Vec<MetricSampleJson<'_>> = samples
+        .iter()
+        .map(|sample| MetricSampleJson {
+            scope: scope_name(sample.scope),
+            name: &sample.name,
+            count: sample.count,
+            total_events: sample.total_events,
+            total_nanos: sample.total_nanos,
+            min_nanos: sample.min_nanos,
+            max_nanos: sample.max_nanos,
+            total_bytes: sample.total_bytes,
+            bytes_per_second: bytes_per_second(sample.total_bytes, sample.total_nanos),
+            total_reference_cycles: sample.total_reference_cycles,
+            total_cpu_cycles: sample.total_cpu_cycles,
+            total_instructions_retired: sample.total_instructions_retired,
+        })
+        .collect();
+    let mut output = serde_json::to_string(&records)?;
+    output.push('\n');
+    Ok(output)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::bytes_per_second;
+    use helios_api::profiling::{FoldedSample, MetricSample, Scope};
+
+    use super::{bytes_per_second, format_folded_json, format_metrics_json};
 
     #[test]
     fn byte_rate_uses_nanosecond_duration() {
         assert_eq!(bytes_per_second(1_500, 1_000), 1_500_000_000);
         assert_eq!(bytes_per_second(0, 1_000), 0);
         assert_eq!(bytes_per_second(1_500, 0), 0);
+    }
+
+    #[test]
+    fn folded_json_serializes_typed_records_and_escapes_strings() {
+        let empty = format_folded_json(&[]).expect("empty folded samples serialize");
+        assert_eq!(empty, "[]\n");
+
+        let samples = [
+            FoldedSample {
+                scope: Scope::Kernel,
+                stack: "kernel::main;\"quoted\"\\path\n\r\t\x01".to_owned(),
+                weight: 42,
+            },
+            FoldedSample {
+                scope: Scope::User,
+                stack: "user::中文::日本語::한국어".to_owned(),
+                weight: 7,
+            },
+        ];
+        let encoded = format_folded_json(&samples).expect("folded samples serialize");
+        assert_eq!(
+            encoded,
+            "[{\"scope\":\"kernel\",\"stack\":\"kernel::main;\\\"quoted\\\"\\\\path\\n\\r\\t\\u0001\",\"weight\":42},\
+             {\"scope\":\"user\",\"stack\":\"user::中文::日本語::한국어\",\"weight\":7}]\n"
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&encoded).expect("folded output is valid JSON");
+        assert_eq!(parsed[0]["scope"], "kernel");
+        assert_eq!(parsed[0]["stack"], samples[0].stack);
+        assert_eq!(parsed[0]["weight"], 42);
+        assert_eq!(parsed[1]["scope"], "user");
+        assert_eq!(parsed[1]["stack"], samples[1].stack);
+        assert_eq!(parsed[1]["weight"], 7);
+    }
+
+    #[test]
+    fn metrics_json_serializes_typed_records_with_expected_schema() {
+        let empty = format_metrics_json(&[]).expect("empty metric samples serialize");
+        assert_eq!(empty, "[]\n");
+
+        let samples = [
+            MetricSample {
+                scope: Scope::Kernel,
+                name: "net.tcp.\"tx\"\\中文日本語한국어".to_owned(),
+                count: 5,
+                total_events: 12,
+                total_nanos: 1_000,
+                min_nanos: 100,
+                max_nanos: 300,
+                total_bytes: 1_500,
+                total_reference_cycles: 900,
+                total_cpu_cycles: 1_100,
+                total_instructions_retired: 2_200,
+            },
+            MetricSample {
+                scope: Scope::User,
+                name: "idle\tprobe".to_owned(),
+                count: 1,
+                total_events: 1,
+                total_nanos: 0,
+                min_nanos: 0,
+                max_nanos: 0,
+                total_bytes: 64,
+                total_reference_cycles: 0,
+                total_cpu_cycles: 0,
+                total_instructions_retired: 0,
+            },
+        ];
+        let encoded = format_metrics_json(&samples).expect("metric samples serialize");
+        assert_eq!(
+            encoded,
+            "[{\"scope\":\"kernel\",\"name\":\"net.tcp.\\\"tx\\\"\\\\中文日本語한국어\",\
+             \"count\":5,\"total_events\":12,\"total_nanos\":1000,\"min_nanos\":100,\
+             \"max_nanos\":300,\"total_bytes\":1500,\"bytes_per_second\":1500000000,\
+             \"total_reference_cycles\":900,\"total_cpu_cycles\":1100,\
+             \"total_instructions_retired\":2200},\
+             {\"scope\":\"user\",\"name\":\"idle\\tprobe\",\"count\":1,\"total_events\":1,\
+             \"total_nanos\":0,\"min_nanos\":0,\"max_nanos\":0,\"total_bytes\":64,\
+             \"bytes_per_second\":0,\"total_reference_cycles\":0,\"total_cpu_cycles\":0,\
+             \"total_instructions_retired\":0}]\n"
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&encoded).expect("metrics output is valid JSON");
+        assert_eq!(parsed[0]["bytes_per_second"], 1_500_000_000_u64);
+        assert_eq!(parsed[1]["bytes_per_second"], 0);
     }
 }

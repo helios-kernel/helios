@@ -3,7 +3,7 @@
 A guest that draws needs a display adapter, a keyboard and two pointers,
 one that makes a sound needs a sound device, and a host that wants to
 prove what came out of either needs to read it back.
-`helios-inspector vm` attaches the devices, reads the scanout through
+`helios vm` attaches the devices, reads the scanout through
 QEMU's machine protocol and records the playback to a file, so the
 evidence is a PNG and a WAV a lane can keep rather than a window somebody
 watched and a speaker somebody heard.
@@ -15,7 +15,7 @@ uses for its other virtio devices:
 
 | Device | PCI machine (x86-64) | MMIO machine (aarch64, riscv64) |
 | --- | --- | --- |
-| Display | `virtio-gpu-pci` | `virtio-gpu-device` |
+| Display | `virtio-vga` (non-IOMMU 2D), `virtio-gpu-pci` (`--iommu`) | `virtio-gpu-device` |
 | Keyboard | `virtio-keyboard-pci` | `virtio-keyboard-device` |
 | Absolute pointer | `virtio-tablet-pci` | `virtio-tablet-device` |
 | Relative pointer | `virtio-mouse-pci` | `virtio-mouse-device` |
@@ -25,26 +25,68 @@ modes of one: an absolute position moves the tablet, a relative offset
 moves the mouse, and a guest given only one of them ignores half of an
 input script.
 
-On the PCI machine the same step passes `-vga none`. The machine would
-otherwise create a VGA adapter of its own, and QEMU's console 0 — the one
-`screendump` captures — would be that adapter's rather than the guest's.
-A capture of a display the guest never drove looks exactly like one the
-guest failed to draw into, which is the one thing a capture must not do.
+On the PCI machine (`x86-64`), non-IOMMU 2D sessions pass `-vga none`
+and attach `-device virtio-vga` on console 0. Pure `virtio-gpu-pci`
+exposes no linear framebuffer BAR, so EDK2 OVMF's `VirtioGpuDxe`
+publishes a `PixelBltOnly` GOP (`FrameBufferBase = 0`) and early boot
+stages before the kernel's `virtio-gpu` driver attaches have no linear
+framebuffer to draw into. `virtio-vga` combines the linear VGA/GOP
+framebuffer BAR and the modern `virtio-gpu` PCI device on the same
+single console 0, preserving firmware GOP-to-`virtio-gpu` continuity,
+while `-vga none` still prevents `q35` from creating a duplicate default
+VGA adapter that `screendump` or a host window would read instead of the
+guest's display. When `--iommu` is enabled, legacy VGA regions cannot sit
+behind `iommu_platform=on,disable-legacy=on`, so `x86-64` keeps
+`virtio-gpu-pci`.
 
-Without `--desktop` nothing changes: the machine is the machine every
-existing lane boots.
+Without `--desktop` (or `--gui`, or `--renderer`), nothing changes: the
+machine is the machine every existing lane boots.
 
 ## `--display`
 
-`--display <none|cocoa|gtk|sdl>` is the host display backend QEMU opens.
-The default is `none`, which is what every lane boots and what the
-capture recipe below uses: the guest still has its display device, and
-QEMU still holds its surface, so `screendump` returns exactly what a
-window would have shown.
+`--display <none|cocoa|gtk|sdl|egl-headless>` is the host display
+backend QEMU opens.
+The default when using `--desktop` alone is `none`, which is what every
+lane boots and what the capture recipe below uses: the guest still has
+its display device, and QEMU still holds its surface, so `screendump`
+returns exactly what a window would have shown.
 
 A backend this host's QEMU was not built with is refused by QEMU, naming
 itself. Nothing substitutes another one — the same rule the accelerator
 follows.
+
+## `--gui`
+
+`--gui` is the interactive on-screen mode for `helios vm`, whereas
+`--desktop` attaches the desktop devices while staying headless by
+default (`--display none`):
+
+- `--gui` implies `--desktop` and selects the host's native window
+  backend (`cocoa` on macOS, `gtk` on Linux and other hosts) when
+  `--display` is omitted. Passing an explicit windowed backend such as
+  `--display sdl` overrides that choice; combining `--gui` with
+  `--display none` fails at config resolution because `--display none`
+  suppresses the host window `--gui` asked for.
+- When no session subcommand is given, `helios vm --gui` prints a
+  readiness line, runs the host Touch ID / FIDO2 login broker for VT2
+  console authentication, and waits until the user closes the QEMU window
+  or presses `Ctrl-C`, instead of opening the host `nu` REPL on stdio.
+  Explicit subcommands (such as `helios vm --gui shell`,
+  `helios vm --gui stats`, or `helios vm --gui repl`) still run as
+  normal.
+- Unless `--accounts-policy <PATH>` or `--no-host-accounts` is given,
+  `helios vm` exports operator accounts enrolled via
+  `helios account create <username> --touch-id` (or `--fido2`) into
+  `/etc/helios/accounts.postcard` inside bootfs so VT2 login and remote
+  account authentication work immediately. On macOS, build `helios` with
+  `just build-helios-signed` (or sign with
+  `codesign --force --sign <identity> --identifier cool.lexo.helios`, or set
+  `HELIOS_CODESIGN_IDENTITY`): plain `cargo build` binaries are ad-hoc
+  linker-signed, so `login.keychain-db` pins their Touch ID entries to a
+  per-build CDHash that breaks after the next rebuild. Passing
+  `--console-shell` stages `/etc/helios/console-shell` so VT2 boots directly
+  into an interactive `/bin/nu` shell without login (used by CI desktop smoke
+  tests).
 
 ## `--renderer`
 
@@ -84,12 +126,16 @@ value is a backend of this host's own — `coreaudio`, `pa`, `alsa`,
 ## Capturing a scanout
 
 `screendump` writes the machine's current scanout as a PNG. It speaks to
-QEMU, not to the guest, so it needs a monitor socket; the action asks for
-one on its own, and `--keep-runtime-dir` or an explicit
-`--qmp unix:<path>,server=on,wait=off` also provides it.
+QEMU, not to the guest: the action starts QEMU with a VNC server on a
+socket in the runtime directory and reads one full frame from it per
+capture. QMP's own `screendump` refuses a console whose scanout is a GL
+or dma-buf buffer, while QEMU feeds its VNC server from the console's 2D
+surface under every display backend, `egl-headless` copying each GL
+frame into it. The action also takes a QMP socket on its own, for
+`--input` and `--kill-instance`.
 
 ```bash
-./target/release/helios-inspector vm --arch x86-64 --release --accel kvm \
+./target/release/helios vm --arch x86-64 --release --accel kvm \
     --desktop --display none \
     screendump target/probe/desktop.png
 ```
@@ -127,7 +173,7 @@ in. `--interval-ms <n>` waits between statements when the guest redraws
 between them.
 
 ```bash
-./target/release/helios-inspector vm --arch x86-64 --release --accel kvm \
+./target/release/helios vm --arch x86-64 --release --accel kvm \
     --desktop input target/probe/desktop.input
 ```
 
@@ -159,7 +205,7 @@ device's events are relayed through a queue as deep as the driver's own
 ring, and what a slow reader loses is a whole report at a time, never
 half of one — a pointer never keeps one axis of a move whose other half
 it dropped. Reports lost that way are counted per device and published on
-`helios:system/stats`, where the stats view shows them beside the events
+`helios:system/inspect` under `/kernel/input/*`, where the stats view shows them beside the events
 each device delivered.
 
 `programs/input-test` is the guest side of that: it claims every device
@@ -182,7 +228,7 @@ same `--run` options `screendump` does, plus `--settle-seconds <n>` for
 the interval between starting the program and the first statement:
 
 ```bash
-./target/release/helios-inspector vm --arch x86-64 --release --accel kvm \
+./target/release/helios vm --arch x86-64 --release --accel kvm \
     --desktop --display none \
     --boot-program dash --boot-program debugger --boot-program input-test \
     input tools/desktop/input-probe.input \
@@ -255,7 +301,7 @@ audio-test:done latency-bytes=1920 xruns=0
 ```
 
 ```bash
-./target/release/helios-inspector vm --arch x86-64 --release --accel kvm \
+./target/release/helios vm --arch x86-64 --release --accel kvm \
     --audiodev "wav:$PWD/tone.wav" \
     --boot-program dash --boot-program debugger --boot-program audio-test \
     shell -c '/bin/audio-test --seconds 2'
@@ -317,7 +363,7 @@ takes the two things that would otherwise need a second boot:
 
 `--input` — here and on the `input` action — never sends on a delay.
 Before the first statement the inspector asks the guest, through
-`helios:system/stats`, whether every input device it reports is claimed,
+`helios:system/inspect` (`/kernel/input`), whether every input device it reports is claimed,
 and keeps asking until they are or `--input-wait-seconds` runs out. A
 report sent earlier would land in the kernel's unclaimed-device drain
 rather than on the queue of whoever takes the device next, so the gate
@@ -331,7 +377,7 @@ and one taken after the drawing stopped is a capture of whatever was
 left.
 
 ```bash
-./target/release/helios-inspector vm --arch x86-64 --release --accel kvm \
+./target/release/helios vm --arch x86-64 --release --accel kvm \
     --desktop --display none \
     --boot-program dash --boot-program debugger --boot-program display-test \
     screendump \
@@ -373,11 +419,17 @@ the check cannot disagree with the desktop about a glyph, a colour or a
 cell.
 
 It claims the display through `helios:system/display` and every device
-`helios:system/input` lists, and says so on the way up. The kernel
-starts it with the display and input device classes in its authority and
-nothing else of the machine's hardware; the programs typed at its
-terminal inherit neither, so they cannot claim the display or read the
-keyboard it holds:
+`helios:system/input` lists, and says so on the way up. Its component
+manifest (`/plugins/compositor`) holds only `devices = ["display", "input"]`,
+`inspect_read = "machine"`, `trace_read = "machine"`, and the
+supervisor-routed `helios:console/tty` IPC channel (`console-tty`); it has
+zero filesystem, network, process, or machine-identity authority. Interactive
+VT2 login and `/bin/nu` shell spawning live in the separate
+`/console-session` daemon (`programs/console-session`), which authenticates
+operators via `MachineIdentity`-bound Touch ID / FIDO2 challenges brokered
+by `helios vm --gui` over `/instances/*/console-auth` inspect and the
+shared `/run` tmpfs mount, and spawns attenuated shells that never receive
+`MachineRight::Identity`, `Display`, or `Input`:
 
 ```text
 compositor:online scanout=0 width=1280 height=800
@@ -385,8 +437,21 @@ compositor:terminal columns=173 rows=45 cell-width=7 cell-height=16 origin=34,34
 compositor:device name=QEMU Virtio Mouse
 compositor:device name=QEMU Virtio Tablet
 compositor:device name=QEMU Virtio Keyboard
-compositor:shell path=/bin/dash
 ```
+
+After claiming the scanout, the compositor subscribes to `Display::changed()`
+and follows host display resizes at runtime (reallocating the scanout surface,
+resizing the VT1/VT2 terminal grids, emitting `TtyClientMsg::Resize` to
+`/console-session`, re-establishing the hardware cursor plane, and scaling
+absolute pointer axes against the live mode, logging `compositor:resize ...`).
+It runs a 2.0 s analytical SDF boot
+splash and 0.60 s cross-fade into **VT1** (the full-screen dark system log
+console fed by `helios:system/tracing` and `/components/*` readiness lines)
+on normal boots, or directly into **VT2** (the interactive terminal and
+client-surface desktop) when `/etc/helios/console-shell` is staged via
+`--console-shell`. Press `Enter` or `Alt+F2` on VT1 to switch to VT2,
+`Alt+F1` to return to VT1, and `PgUp`/`PgDn` or `Shift+Up`/`Down`/`Home`/`End`
+to navigate scrollback.
 
 and one line per frame it presents, carrying how many rectangles carried
 the change and where it put the pointer:
@@ -525,7 +590,7 @@ image that ships no compositor. A bench-lane boot is such a machine.
 Killing it is how that is shown:
 
 ```bash
-./target/release/helios-inspector instances --kill-name compositor-plugin
+./target/release/helios instances --kill-name compositor-plugin
 ```
 
 and inside a capture sequence, which is where the evidence lives: a
@@ -533,9 +598,10 @@ restart is one machine before and after, not two machines, so
 `screendump` takes it in one boot.
 
 ```bash
-./target/release/helios-inspector vm --arch x86-64 --release --accel kvm \
-    --desktop --display none \
-    --boot-program dash --boot-program debugger --boot-program compositor \
+./target/release/helios vm --arch x86-64 --release --accel kvm \
+    --desktop --display none --console-shell \
+    --boot-program nu --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+    --boot-program compositor --boot-program console-session \
     screendump --settle-seconds 20 \
       --input tools/desktop/desktop-probe.input --input-interval-ms 150 \
       --kill-instance compositor-plugin --kill-settle-ms 200 \

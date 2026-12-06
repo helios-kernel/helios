@@ -1,0 +1,23 @@
+[package]
+name = "helios-sync"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[features]
+default = []
+runtime = ["dep:bytes", "dep:heapless", "dep:helios-hal", "dep:spin", "dep:triomphe"]
+
+[dependencies]
+bytes = { version = "1.12.1", default-features = false, optional = true }
+heapless = { version = "0.7.17", default-features = false, optional = true }
+helios-hal = { workspace = true, optional = true }
+spin = { version = "0.9.8", default-features = false, features = ["mutex", "spin_mutex"], optional = true }
+triomphe = { version = "0.1.15", default-features = false, optional = true }
+
+[dev-dependencies]
+futures = { version = "0.3.31", default-features = false, features = ["alloc"] }
+futures-lite = "2.6.1"
+
+[lints]
+workspace = true
