@@ -725,16 +725,6 @@ enum Demotion {
     Refused(CompressRefusal, u64),
 }
 
-/// Why a sync's first pass starts no run for a block it took out of the
-/// dirty set.
-enum Skip {
-    /// Nothing of this disk to write.
-    Clean,
-    /// Dirty or in flight, held by someone else: settled once the first
-    /// pass's writes are done.
-    Busy,
-}
-
 /// The blocks one read request fills, in block order. Every entry is
 /// locked for the read and carries a pin the read gives back.
 struct ReadRun {
@@ -801,7 +791,8 @@ impl DirtySet {
     }
 }
 
-/// A walk that takes every id out of a [`DirtySet`] as it reaches it.
+/// A walk over a [`DirtySet`]. The submission pass only reads it; the
+/// settlement pass (`TAKE`) takes ids out as it reaches them.
 ///
 /// It takes a word of ids, and a summary word of words, at a time, so
 /// until it hands them out it holds ids the set no longer shows. Dropped
@@ -810,7 +801,7 @@ impl DirtySet {
 /// caller may not have finished with it: the set always covers every
 /// dirty entry, and an id put back for a block already clean is skipped
 /// by the next walk.
-struct Drain<'a> {
+struct DirtyWalk<'a, const TAKE: bool> {
     set: &'a DirtySet,
     next_summary: usize,
     words: u64,
@@ -821,7 +812,7 @@ struct Drain<'a> {
     current: Option<u32>,
 }
 
-impl<'a> Drain<'a> {
+impl<'a, const TAKE: bool> DirtyWalk<'a, TAKE> {
     fn new(set: &'a DirtySet) -> Self {
         Self {
             set,
@@ -848,19 +839,30 @@ impl<'a> Drain<'a> {
                 let word = self.words.trailing_zeros() as usize;
                 self.words &= self.words - 1;
                 self.word = self.summary * 64 + word;
-                self.bits = self.set.words[self.word].swap(0, Ordering::SeqCst);
+                self.bits = Self::word(&self.set.words[self.word]);
                 continue;
             }
             self.summary = self.next_summary;
             let summary = self.set.summary.get(self.summary)?;
             self.next_summary += 1;
-            self.words = summary.swap(0, Ordering::SeqCst);
+            self.words = Self::word(summary);
+        }
+    }
+
+    fn word(word: &AtomicU64) -> u64 {
+        if TAKE {
+            word.swap(0, Ordering::SeqCst)
+        } else {
+            word.load(Ordering::SeqCst)
         }
     }
 }
 
-impl Drop for Drain<'_> {
+impl<const TAKE: bool> Drop for DirtyWalk<'_, TAKE> {
     fn drop(&mut self) {
+        if !TAKE {
+            return;
+        }
         if let Some(id) = self.current {
             self.set.insert(id);
         }
@@ -2129,25 +2131,16 @@ where
         released
     }
 
-    /// The run a sync's first pass starts for the entry `id` it took out
-    /// of `disk`'s dirty set, or why it starts none.
-    fn sync_candidate(&self, disk: usize, id: u32) -> Result<BlockPages, Skip> {
-        let pending = |state: u64| state & (DIRTY | WRITEBACK) != 0;
-        if !pending(self.entry(id).state.load(Ordering::SeqCst)) {
-            return Err(Skip::Clean);
+    /// The run a sync can start now for `id` in `disk`'s dirty set.
+    fn sync_candidate(&self, disk: usize, id: u32) -> Option<BlockPages> {
+        if self.entry(id).state.load(Ordering::Acquire) & DIRTY == 0 {
+            return None;
         }
         let key = self.entry(id).key.load(Ordering::Acquire);
         if key == NO_KEY || key_disk(key) != disk {
-            return Err(Skip::Clean);
+            return None;
         }
-        if let Some(pages) = self.start_write_back(id) {
-            return Ok(pages);
-        }
-        if pending(self.entry(id).state.load(Ordering::SeqCst)) {
-            Err(Skip::Busy)
-        } else {
-            Err(Skip::Clean)
-        }
+        self.start_write_back(id)
     }
 
     /// Makes the entry `id`, taken out of `disk`'s dirty set, durable as
@@ -2199,21 +2192,15 @@ where
         // keeping a bounded number of requests in flight.
         {
             let mut runs = pin!(InFlight::<_, SYNC_RUNS_IN_FLIGHT>::new());
-            let mut drain = Drain::new(set);
-            while let Some(id) = drain.next() {
-                match self.sync_candidate(disk, id) {
-                    Err(Skip::Clean) => {}
-                    Err(Skip::Busy) => set.insert(id),
-                    Ok(pages) => {
-                        // The request owns its blocks from here: a sync
-                        // dropped with it still queued puts them back in
-                        // the dirty set, and one dropped with it in flight
-                        // leaves its completion to finish them.
-                        runs.as_mut().push(self.write_run(pages));
-                        if runs.len() == SYNC_RUNS_IN_FLIGHT {
-                            // Full: the next run waits for one to finish.
-                            poll_fn(|context| runs.as_mut().poll_next(context)).await;
-                        }
+            // Submission does not settle a block. If this sync is cancelled
+            // after the device accepts a write, the next sync must still
+            // find its tag and wait for WRITEBACK before flushing the disk.
+            let mut scan = DirtyWalk::<false>::new(set);
+            while let Some(id) = scan.next() {
+                if let Some(pages) = self.sync_candidate(disk, id) {
+                    runs.as_mut().push(self.write_run(pages));
+                    if runs.len() == SYNC_RUNS_IN_FLIGHT {
+                        poll_fn(|context| runs.as_mut().poll_next(context)).await;
                     }
                 }
             }
@@ -2224,7 +2211,7 @@ where
         }
         // Second pass: whatever was held, in flight elsewhere, or failed
         // is waited for and written.
-        let mut drain = Drain::new(set);
+        let mut drain = DirtyWalk::<true>::new(set);
         while let Some(id) = drain.next() {
             self.settle(disk, id).await;
         }

@@ -3,7 +3,7 @@
 # dependencies of fstests' README installed.
 set -euo pipefail
 
-readonly repository=https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git
+readonly repository=https://github.com/kdave/xfstests.git
 readonly tag=v2026.11.10
 # The commit the tag peels to. The tag object itself is e047468c9332a73b61a0272c98b0f093b60d8e5e.
 readonly commit=71641219a506ac62bfa231592394265ca812670e
@@ -11,7 +11,9 @@ readonly commit=71641219a506ac62bfa231592394265ca812670e
 directory=${1:?usage: fetch.sh <directory>}
 
 if [[ ! -d "$directory/.git" ]]; then
-    git clone --quiet --depth 1 --branch "$tag" "$repository" "$directory"
+    git init --quiet "$directory"
+    git -C "$directory" fetch --quiet --depth 1 "$repository" "$commit"
+    git -C "$directory" switch --quiet --detach FETCH_HEAD
 fi
 head=$(git -C "$directory" rev-parse HEAD)
 if [[ "$head" != "$commit" ]]; then

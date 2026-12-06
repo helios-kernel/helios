@@ -973,18 +973,23 @@ where
         Ok(source) => source,
         Err(error) => return Ok(Err(error)),
     };
-    let launch = ProgramLaunch::new(
-        ProgramArgv::launched(path, args),
-        env,
-        child_authority,
-        Some(caller_filesystem.descend()),
-    )
-    .with_launched_instance(child_instance)
-    .with_oom_policy(requested_policy)
-    .with_ipc_grants(ipc_grants)
-    .with_default_linux_image(caller_default_linux_image)
-    .with_inherited_sockets(inherited_sockets)
-    .with_cwd(cwd);
+    // The launch owns the child's authority. Assemble it in one place:
+    // a by-value builder chain gives each step another launch-sized stack
+    // temporary when the debug kernel polls this hostcall on the guest fiber.
+    let launch = ProgramLaunch {
+        launched_instance: Some(child_instance),
+        oom_policy: requested_policy,
+        ipc_grants,
+        default_linux_image: caller_default_linux_image,
+        inherited_sockets,
+        cwd,
+        ..ProgramLaunch::new(
+            ProgramArgv::launched(path, args),
+            env,
+            child_authority,
+            Some(caller_filesystem.descend()),
+        )
+    };
     Ok(Ok(PreparedManagedSpawn {
         service,
         compile_authority,
@@ -1053,20 +1058,35 @@ where
                 Ok(prepared) => prepared,
                 Err(error) => return Ok(Err(error)),
             };
-        let handle = match crate::exec::box_outlined(|| {
-            prepared.service.install_surface_provider(
-                prepared.context,
-                prepared.name,
-                prepared.path,
-                prepared.authority,
-                prepared.oom_policy,
-                prepared.provider_instance,
-                prepared.ipc_grants,
-                prepared.precompiled,
-            )
-        })
-        .await
-        {
+        // Wasmtime first polls this import on the supervisor's fiber. Build
+        // the compositor's store on the executor stack instead. Joining the
+        // task keeps cancellation and installation errors with the caller.
+        let spawner = prepared.context.spawner();
+        let install = spawner.try_spawn_on(
+            helios_hal::cpu::current_processor(),
+            crate::exec::box_outlined(|| async move {
+                prepared
+                    .service
+                    .install_surface_provider(
+                        prepared.context,
+                        prepared.name,
+                        prepared.path,
+                        prepared.authority,
+                        prepared.oom_policy,
+                        prepared.provider_instance,
+                        prepared.ipc_grants,
+                        prepared.precompiled,
+                    )
+                    .await
+            }),
+        );
+        let Ok(install) = install else {
+            return Ok(Err(supervisor_error(
+                rs_wit::SupervisorErrorKind::Unavailable,
+                "compositor installation processor is offline",
+            )));
+        };
+        let handle = match install.await {
             Ok(handle) => handle,
             Err(error) => return Ok(Err(error)),
         };

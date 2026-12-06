@@ -29,12 +29,13 @@ use core::ops::Range;
 use helios_hal::boot::{BootMemoryKind, BootMemoryMetadata, KernelSectionRange};
 use helios_hal::cpu::DisplacedFrameCopy;
 use helios_hal::pmm::PhysFrame;
+use helios_hal::tagging::PackedFrameTags;
 use helios_hal::{DeviceInventory, DmaModel};
 use sha2::{Digest, Sha256};
 
 use super::HibernateError;
 use super::format::{
-    ChunkDescriptor, DeviceFeatureRecord, HEADER_BYTES, HEADER_MAGIC, HibernateHeader,
+    ChunkDescriptor, DeviceFeatureRecord, FrameLayout, HEADER_BYTES, HEADER_MAGIC, HibernateHeader,
     HibernateIdentity, canonical_dram_regions, canonical_firmware_memory_map_count,
     hash_device_inventory, hash_firmware_memory_map, hash_negotiated_features,
 };
@@ -810,6 +811,7 @@ pub fn probe_and_load_hibernate_image<Storage, ReadPhysFrame, WritePhysFrame, Pe
     boot_kernel_image: Option<KernelSectionRange>,
     protected_ranges: &[Range<u64>],
     trampoline_table_pages: usize,
+    expected_layout: FrameLayout,
     mut read_phys_frame: ReadPhysFrame,
     mut write_phys_frame: WritePhysFrame,
     mut pet_watchdog: PetWatchdog,
@@ -817,7 +819,7 @@ pub fn probe_and_load_hibernate_image<Storage, ReadPhysFrame, WritePhysFrame, Pe
 where
     Storage: HibernateStorage,
     ReadPhysFrame: FnMut(u64, &mut [u8; PhysFrame::SIZE]),
-    WritePhysFrame: FnMut(u64, &[u8; PhysFrame::SIZE]),
+    WritePhysFrame: FnMut(u64, &[u8; PhysFrame::SIZE], Option<&PackedFrameTags>),
     PetWatchdog: FnMut(),
 {
     let sector_size = storage.sector_size();
@@ -851,6 +853,7 @@ where
         boot_kernel_image,
         protected_ranges,
         trampoline_table_pages,
+        expected_layout,
         &mut read_phys_frame,
         &mut write_phys_frame,
         &mut pet_watchdog,
@@ -887,6 +890,7 @@ fn load_verified_image_body<Storage, ReadPhysFrame, WritePhysFrame, PetWatchdog>
     boot_kernel_image: Option<KernelSectionRange>,
     protected_ranges: &[Range<u64>],
     trampoline_table_pages: usize,
+    expected_layout: FrameLayout,
     read_phys_frame: &mut ReadPhysFrame,
     write_phys_frame: &mut WritePhysFrame,
     pet_watchdog: &mut PetWatchdog,
@@ -894,11 +898,16 @@ fn load_verified_image_body<Storage, ReadPhysFrame, WritePhysFrame, PetWatchdog>
 where
     Storage: HibernateStorage,
     ReadPhysFrame: FnMut(u64, &mut [u8; PhysFrame::SIZE]),
-    WritePhysFrame: FnMut(u64, &[u8; PhysFrame::SIZE]),
+    WritePhysFrame: FnMut(u64, &[u8; PhysFrame::SIZE], Option<&PackedFrameTags>),
     PetWatchdog: FnMut(),
 {
     let auth_key = auth_key.ok_or(HibernateError::NoAuthenticationKey)?;
     let header = HibernateHeader::decode_verified(header_buf, auth_key)?;
+    if FrameLayout::from_context(&header.bsp_context)? != expected_layout {
+        return Err(HibernateError::InvalidHeaderField {
+            reason: "allocation-tag mode differs from the resuming machine",
+        });
+    }
     let _table_end = validate_header_bounds(&header, storage.capacity_bytes(), machine_max_frames)?;
     verify_identity(&header.identity, &header.identity_sha256, expected_identity)?;
 
@@ -942,11 +951,16 @@ where
         let compressed = &read_buf[head_pad..head_pad + comp_len];
 
         let actual = verify_and_decompress_chunk(desc, chunk_index, compressed, &mut decomp_buf)?;
-        let (frames, remainder) = decomp_buf[..actual].as_chunks::<{ PhysFrame::SIZE }>();
+        let (data, tags) =
+            decomp_buf[..actual].split_at(desc.frame_count as usize * PhysFrame::SIZE);
+        let (frames, remainder) = data.as_chunks::<{ PhysFrame::SIZE }>();
+        let (tags, _) = tags.as_chunks::<{ size_of::<PackedFrameTags>() }>();
         debug_assert!(remainder.is_empty());
         debug_assert_eq!(frames.len(), placement.staging_phys.len());
-        for (frame_bytes, &dst_phys) in frames.iter().zip(placement.staging_phys.iter()) {
-            write_phys_frame(dst_phys, frame_bytes);
+        for (i, (frame_bytes, &dst_phys)) in
+            frames.iter().zip(placement.staging_phys.iter()).enumerate()
+        {
+            write_phys_frame(dst_phys, frame_bytes, tags.get(i));
         }
         pet_watchdog();
     }
@@ -958,7 +972,13 @@ where
             if reloc.valid_bytes < PhysFrame::SIZE {
                 frame_buf[reloc.valid_bytes..].fill(0);
             }
-            write_phys_frame(reloc.staging_phys, &frame_buf);
+            // Read-only image and payload pages never carried live allocation tags.
+            let zero_tags = [0; size_of::<PackedFrameTags>()];
+            write_phys_frame(
+                reloc.staging_phys,
+                &frame_buf,
+                (expected_layout == FrameLayout::Mte).then_some(&zero_tags),
+            );
             if idx % 64 == 63 {
                 pet_watchdog();
             }

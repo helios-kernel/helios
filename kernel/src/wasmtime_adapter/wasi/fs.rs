@@ -10,14 +10,14 @@
 
 use helios_hal::fs::{
     DirEntry, FileSystem, FilledWrite, FsError as VfsError, FsResult, Landed, Metadata, NodeKind,
-    OpenFlags, Opened, PreparedWrite, RenameMode, WritePosition, WriteProgress,
+    OpenFlags, PreparedWrite, RenameMode, WritePosition, WriteProgress,
 };
 use pin_project_lite::pin_project;
 
 use super::fs_types::DescriptorFlags as WasiDescriptorFlags;
 use crate::{
-    ComponentHostNetwork, FileContents, Follow, HeldPath, MountedOpenHandle, MountedWrite,
-    Namespace, Resolved, object_identity,
+    ComponentHostNetwork, FileContents, Follow, HeldPath, MountedFs, MountedWrite, Namespace,
+    Resolved, object_identity,
 };
 
 use super::*;
@@ -307,7 +307,9 @@ where
         .await
         .map_err(fs_error_code)?;
     let fs = resolved.fs();
-    let (opened, flags) = match fs.stat(resolved.path()).await {
+    // Select the authorized operation first. Separate open futures in all
+    // three branches make the unoptimized hostcall overflow its fiber stack.
+    let (mount, open_mode, flags) = match fs.stat(resolved.path()).await {
         Ok(existing) => {
             if open_flags.contains(fs_types::OpenFlags::EXCLUSIVE)
                 && open_flags.contains(fs_types::OpenFlags::CREATE)
@@ -336,17 +338,17 @@ where
                     } else {
                         OpenFlags::empty()
                     };
-                    let opened = fs
-                        .open(resolved.path(), open_mode, now, payer)
-                        .await
-                        .map_err(fs_error_code)?;
-                    (opened, flags)
+                    (fs, open_mode, flags)
                 }
                 Some(rights) => {
                     if existing.kind != NodeKind::File {
                         return Err(fs_types::ErrorCode::IsDirectory);
                     }
-                    (truncate_file(&resolved, rights, now, payer).await?, flags)
+                    (
+                        writable_for_truncate(&resolved, rights)?,
+                        OpenFlags::TRUNCATE,
+                        flags,
+                    )
                 }
             }
         }
@@ -358,10 +360,18 @@ where
                 return Err(fs_types::ErrorCode::Invalid);
             }
             let flags = effective_open_descriptor_flags(base.flags, requested, FsNodeKind::File)?;
-            (create_file(&resolved, mutate, now, payer).await?, flags)
+            (
+                writable_for_create(&resolved, mutate)?,
+                OpenFlags::CREATE,
+                flags,
+            )
         }
         Err(error) => return Err(fs_error_code(error)),
     };
+    let opened = mount
+        .open(resolved.path(), open_mode, now, payer)
+        .await
+        .map_err(fs_error_code)?;
     let kind = node_kind(opened.metadata.kind);
     Ok(FsDescriptor {
         path: String::from(resolved.absolute()),
@@ -447,45 +457,21 @@ where
     Ok(opened)
 }
 
-/// Creates the file `resolved` names, in the directory `_mutate` proves the
-/// guest may change.
-async fn create_file<StorageImpl>(
-    resolved: &Resolved<'_, StorageImpl>,
+fn writable_for_create<'a, StorageImpl: crate::Storage>(
+    resolved: &Resolved<'a, StorageImpl>,
     _mutate: Granted<'_, Directory, Mutate>,
-    now: u64,
-    payer: &crate::StoragePayer,
-) -> FsOpResult<Opened<MountedOpenHandle>>
-where
-    StorageImpl: crate::Storage,
-{
-    resolved
-        .writable()
-        .map_err(fs_error_code)?
-        .open(resolved.path(), OpenFlags::CREATE, now, payer)
-        .await
-        .map_err(fs_error_code)
+) -> FsOpResult<&'a MountedFs<StorageImpl>> {
+    resolved.writable().map_err(fs_error_code)
 }
 
-/// Truncates the file `resolved` names: the guest may change its directory
-/// and write through the same base.
-async fn truncate_file<StorageImpl>(
-    resolved: &Resolved<'_, StorageImpl>,
+fn writable_for_truncate<'a, StorageImpl: crate::Storage>(
+    resolved: &Resolved<'a, StorageImpl>,
     _rights: (
         Granted<'_, Directory, Mutate>,
         Granted<'_, Directory, Write>,
     ),
-    now: u64,
-    payer: &crate::StoragePayer,
-) -> FsOpResult<Opened<MountedOpenHandle>>
-where
-    StorageImpl: crate::Storage,
-{
-    resolved
-        .writable()
-        .map_err(fs_error_code)?
-        .open(resolved.path(), OpenFlags::TRUNCATE, now, payer)
-        .await
-        .map_err(fs_error_code)
+) -> FsOpResult<&'a MountedFs<StorageImpl>> {
+    resolved.writable().map_err(fs_error_code)
 }
 
 /// How a path below `floor` follows a final symbolic link: when the guest

@@ -17,9 +17,8 @@
 //! hand over here. A PL031 is an AMBA primecell with no ACPI hardware
 //! ID — Linux's own driver binds it from the device tree only — and the
 //! ACPI answer is the Time and Alarm Device, which this kernel does not
-//! implement. So [`describe`] reports no RTC and the kernel's wall
-//! clock reads as uptime on an ACPI-described machine, which is the
-//! honest answer rather than a guessed `_HID` that would match nothing.
+//! implement. [`describe`] reports no RTC device; the bootloader can
+//! still hand the kernel a calendar sample from the firmware-owned RTC.
 //!
 //! Concurrency contract: everything here runs on the bootstrap
 //! processor during bring-up, before any secondary is started. The AML

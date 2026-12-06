@@ -65,6 +65,59 @@ use crate::bus::DeviceBus;
 use crate::features::RenegotiateError;
 use crate::queue::VirtQueue;
 use crate::transport::{DeviceStatus, DeviceType, VirtioTransport};
+use crate::{
+    QueueAffinity, Virtio9pDevice, VirtioBalloonDevice, VirtioBlockResource, VirtioGpuDevice,
+    VirtioInputDevice, VirtioIommuDevice, VirtioNetDevice, VirtioRngDevice, VirtioSndDevice,
+    VirtioVsockDevice,
+};
+
+/// The boot kernel's live devices, borrowed only for the final RAM handoff.
+/// The IOMMU's transport is separate: it does not use the endpoint DMA domain.
+pub struct BootDmaDevices<'a, T: VirtioTransport, I: VirtioTransport, C: QueueAffinity, B> {
+    pub host_fs: Option<&'a Virtio9pDevice<T>>,
+    pub network: Option<&'a VirtioNetDevice<T>>,
+    pub entropy: Option<&'a VirtioRngDevice<T>>,
+    pub balloon: Option<&'a VirtioBalloonDevice<T>>,
+    pub vsock: Option<&'a VirtioVsockDevice<T>>,
+    pub display: Option<&'a VirtioGpuDevice<T>>,
+    pub inputs: &'a [alloc::sync::Arc<VirtioInputDevice<T>>],
+    pub sound: Option<&'a VirtioSndDevice<T>>,
+    pub blocks: &'a [VirtioBlockResource<T, C, B>],
+    pub iommu: Option<&'a VirtioIommuDevice<I>>,
+}
+
+impl<T: VirtioTransport, I: VirtioTransport, C: QueueAffinity, B> BootDmaDevices<'_, T, I, C, B> {
+    /// Withdraws all queues before the restore trampoline overwrites their RAM.
+    /// Quiescing requests alone leaves the device free to poll an idle ring
+    /// or write into a posted receive buffer. Each reset waits for status zero.
+    ///
+    /// # Safety
+    /// The BSP must have drained every device, with IRQ handlers, other CPUs
+    /// and task submissions excluded. No boot driver may be used again after
+    /// this call. Restored drivers must initialize their devices before use.
+    pub unsafe fn reset_for_handoff(self) {
+        for transport in [
+            self.host_fs.map(|d| &d.transport),
+            self.network.map(|d| &d.transport),
+            self.entropy.map(|d| &d.transport),
+            self.balloon.map(|d| &d.transport),
+            self.vsock.map(|d| &d.transport),
+            self.display.map(|d| &d.transport),
+            self.sound.map(|d| &d.transport),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(self.inputs.iter().map(|d| &d.transport))
+        .chain(self.blocks.iter().map(VirtioBlockResource::boot_transport))
+        {
+            transport.reset();
+        }
+        // The endpoint resets above must finish under their existing mappings.
+        if let Some(iommu) = self.iommu {
+            iommu.transport.reset();
+        }
+    }
+}
 
 /// The proof that a device was reset and rebuilt.
 ///

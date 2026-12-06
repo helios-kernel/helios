@@ -30,6 +30,7 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use arrayvec::{ArrayString, ArrayVec};
 use bytes::Bytes;
@@ -205,6 +206,9 @@ impl IpcEndpoint {
     }
 }
 
+type NamedEndpoints =
+    ArrayVec<(ArrayString<MAX_IPC_GRANT_NAME_BYTES>, IpcEndpoint), MAX_IPC_GRANTS>;
+
 /// Named [`IpcEndpoint`] capabilities handed to a newly spawned instance.
 ///
 /// Each endpoint can be claimed at most once via [`Self::take`]; any
@@ -212,14 +216,14 @@ impl IpcEndpoint {
 /// store is torn down, closing both directions cleanly for their peers.
 #[derive(Debug, Default)]
 pub struct IpcEndpointGrants {
-    entries: Mutex<ArrayVec<(ArrayString<MAX_IPC_GRANT_NAME_BYTES>, IpcEndpoint), MAX_IPC_GRANTS>>,
+    // Most launches transfer no endpoints. Keep their inline capacity off
+    // the spawning fiber; a non-empty grant set allocates its storage once.
+    entries: Option<Box<Mutex<NamedEndpoints>>>,
 }
 
 impl IpcEndpointGrants {
     pub const fn new() -> Self {
-        Self {
-            entries: Mutex::new(ArrayVec::new_const()),
-        }
+        Self { entries: None }
     }
 
     pub fn insert(&mut self, name: &str, endpoint: IpcEndpoint) -> Result<(), IpcGrantError> {
@@ -231,7 +235,7 @@ impl IpcEndpointGrants {
                 max: MAX_IPC_GRANT_NAME_BYTES,
             }
         })?;
-        let entries = self.entries.get_mut();
+        let entries = self.entries.get_or_insert_with(Box::default).get_mut();
         if entries
             .iter()
             .any(|(existing, _)| existing.as_str() == name)
@@ -248,7 +252,7 @@ impl IpcEndpointGrants {
     /// Claims and removes the endpoint granted under `name`, or returns
     /// `None` if no unclaimed grant carries that name.
     pub fn take(&self, name: &str) -> Option<IpcEndpoint> {
-        let mut entries = self.entries.lock();
+        let mut entries = self.entries.as_ref()?.lock();
         let index = entries
             .iter()
             .position(|(existing, _)| existing.as_str() == name)?;
@@ -256,11 +260,13 @@ impl IpcEndpointGrants {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.lock().is_empty()
+        self.len() == 0
     }
 
     pub fn len(&self) -> usize {
-        self.entries.lock().len()
+        self.entries
+            .as_ref()
+            .map_or(0, |entries| entries.lock().len())
     }
 }
 

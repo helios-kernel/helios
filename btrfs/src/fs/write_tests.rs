@@ -1783,7 +1783,7 @@ async fn exercise_inode_flags(mut verify: impl FnMut(&std::path::Path)) {
         refused!(tx, tx.truncate_file(file, 0, when));
         refused!(tx, tx.set_times(file, Some(when), None, when));
         refused!(tx, tx.set_permissions(file, 0o600, when));
-        refused!(tx, tx.set_owner(file, Some(1), Some(2), when));
+        refused!(tx, tx.set_owner(file, Some(1), Some(2), |_| false, when));
         refused!(tx, tx.hard_link(name(&root_handle, b"alias"), file, when));
         refused!(
             tx,
@@ -7298,7 +7298,9 @@ async fn exercise_mode_and_owner(mut verify: impl FnMut(&std::path::Path)) {
         let suid = tx.lookup(&root, format!("suid-{name}").as_bytes()).await;
         let suid = suid.unwrap().unwrap();
         let before = tx.edits().inode_item(tree, suid.number()).await.unwrap().0;
-        tx.set_owner(&suid, Some(1001), None, when).await.unwrap();
+        tx.set_owner(&suid, Some(1001), None, |_| true, when)
+            .await
+            .unwrap();
         let after = tx.edits().inode_item(tree, suid.number()).await.unwrap().0;
         let metadata = tx.metadata(&suid).await.unwrap();
         assert_eq!(metadata.permissions, 0o755, "{name}");
@@ -7311,7 +7313,9 @@ async fn exercise_mode_and_owner(mut verify: impl FnMut(&std::path::Path)) {
 
         let sgid = tx.lookup(&root, format!("sgid-{name}").as_bytes()).await;
         let sgid = sgid.unwrap().unwrap();
-        tx.set_owner(&sgid, None, Some(2002), when).await.unwrap();
+        tx.set_owner(&sgid, None, Some(2002), |_| true, when)
+            .await
+            .unwrap();
         let metadata = tx.metadata(&sgid).await.unwrap();
         assert_eq!(metadata.permissions, 0o755, "{name}");
         assert_eq!((metadata.uid, metadata.gid), (0, 2002), "{name}");
@@ -7320,15 +7324,28 @@ async fn exercise_mode_and_owner(mut verify: impl FnMut(&std::path::Path)) {
         // chown still drops it for an unprivileged caller.
         let lock = tx.lookup(&root, format!("lock-{name}").as_bytes()).await;
         let lock = lock.unwrap().unwrap();
-        tx.set_owner(&lock, Some(7), Some(8), when).await.unwrap();
+        tx.set_owner(&lock, Some(7), Some(8), |_| false, when)
+            .await
+            .unwrap();
         let metadata = tx.metadata(&lock).await.unwrap();
         assert_eq!(metadata.permissions, 0o644, "{name}");
         assert_eq!((metadata.uid, metadata.gid), (7, 8), "{name}");
+        tx.set_permissions(&lock, 0o6644, when).await.unwrap();
+        tx.set_owner(&lock, Some(9), Some(10), |gid| gid == 8, when)
+            .await
+            .unwrap();
+        assert_eq!(
+            tx.metadata(&lock).await.unwrap().permissions,
+            0o2644,
+            "{name}"
+        );
 
         // S_ISGID on a directory is legitimate and survives a chown.
         let dir = tx.lookup(&root, format!("dir-{name}").as_bytes()).await;
         let dir = dir.unwrap().unwrap();
-        tx.set_owner(&dir, Some(5), Some(6), when).await.unwrap();
+        tx.set_owner(&dir, Some(5), Some(6), |_| false, when)
+            .await
+            .unwrap();
         let metadata = tx.metadata(&dir).await.unwrap();
         assert_eq!(metadata.permissions, 0o2775, "{name}");
         assert_eq!((metadata.uid, metadata.gid), (5, 6), "{name}");
@@ -7365,7 +7382,9 @@ async fn exercise_mode_and_owner(mut verify: impl FnMut(&std::path::Path)) {
         tx.set_permissions(&file, 0o600, stamp_of(1_700_000_060))
             .await
             .unwrap();
-        tx.set_owner(&file, None, None, when).await.unwrap();
+        tx.set_owner(&file, None, None, |_| false, when)
+            .await
+            .unwrap();
         let metadata = tx.metadata(&file).await.unwrap();
         assert_eq!(metadata.permissions, 0o600, "{name}");
         assert_eq!((metadata.uid, metadata.gid), (1000, 1000), "{name}");
@@ -7437,7 +7456,7 @@ async fn exercise_mode_and_owner(mut verify: impl FnMut(&std::path::Path)) {
         let sgid = read(format!("/sgid-{name}")).await;
         assert_eq!((sgid.permissions, sgid.uid, sgid.gid), (0o755, 0, 2002));
         let lock = read(format!("/lock-{name}")).await;
-        assert_eq!((lock.permissions, lock.uid, lock.gid), (0o644, 7, 8));
+        assert_eq!((lock.permissions, lock.uid, lock.gid), (0o2644, 9, 10));
         let dir = read(format!("/dir-{name}")).await;
         assert_eq!((dir.permissions, dir.uid, dir.gid), (0o3770, 5, 6));
         let file = read(format!("/{name}")).await;
@@ -7560,7 +7579,9 @@ async fn exercise_special_nodes(mut verify: impl FnMut(&std::path::Path)) {
     for name in CJK_NAMES {
         let chr = tx.lookup(&root, format!("chr-{name}").as_bytes()).await;
         let chr = chr.unwrap().unwrap();
-        tx.set_owner(&chr, Some(0), Some(0), when).await.unwrap();
+        tx.set_owner(&chr, Some(0), Some(0), |_| false, when)
+            .await
+            .unwrap();
         // chown drops the set-id bits of a non-directory.
         assert_eq!(tx.metadata(&chr).await.unwrap().permissions, 0o640);
         assert_eq!(tx.metadata(&chr).await.unwrap().rdev, null);

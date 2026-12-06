@@ -1666,7 +1666,7 @@ async fn apply_unix_metadata<S: BlockSink, U: RootUuids>(
         UnixMetadataOp::SetOwner { uid, gid } => {
             let file = resolve_target(transaction, target).await?;
             transaction
-                .set_owner(&file, uid, gid, when)
+                .set_owner(&file, uid, gid, |_| false, when)
                 .await
                 .map_err(unix_error)?;
         }

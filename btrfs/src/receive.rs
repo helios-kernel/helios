@@ -655,8 +655,15 @@ where
                 let uid = command.u64(attr::UID)? as u32;
                 let gid = command.u64(attr::GID)? as u32;
                 let target = resolve_in_subvol(tx, target_tree, path).await?;
-                tx.set_owner(target.tree, target.inode, Some(uid), Some(gid), when)
-                    .await?;
+                tx.set_owner(
+                    target.tree,
+                    target.inode,
+                    Some(uid),
+                    Some(gid),
+                    |_| true,
+                    when,
+                )
+                .await?;
             }
             cmd::UTIMES => {
                 let path = command.bytes(attr::PATH)?;

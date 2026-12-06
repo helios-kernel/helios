@@ -135,7 +135,7 @@ struct EventRing<T: VirtioTransport> {
 }
 
 pub struct VirtioInputDevice<T: VirtioTransport> {
-    transport: T,
+    pub(crate) transport: T,
     capabilities: InputCapabilities,
     events: AsyncMutex<EventRing<T>>,
     status_queue: AsyncMutex<VirtQueue<T>>,

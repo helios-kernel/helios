@@ -11,10 +11,8 @@
 # `HELIOS_VM_PROFILE` (default `--release`) the build profile flag; the
 # lane uses both defaults, a machine without KVM can run `tcg`.
 #
-# Two channels run beside each other. The guest shell is the
-# inspector's `repl`, fed `cpu list` through a FIFO at the moments the
-# check chooses and answering on stdout as it goes (a `shell` session
-# hands its output back only when it ends). QEMU is driven through the
+# The inspector script samples the guest's `cpu list` after each QMP
+# transition, without requiring an interactive terminal. QEMU is driven through the
 # QMP socket the inspector owns in the kept runtime directory; QMP takes
 # one client at a time and the inspector connects to it only to capture a
 # hung guest, so this script talks to it through `socat`, one connection
@@ -29,13 +27,13 @@ vm_options=("$@")
 accel="${HELIOS_ACCEL:-kvm}"
 read -r -a profile <<<"${HELIOS_VM_PROFILE---release}"
 mkdir -p "$runtime"
-out="$runtime/repl.out"
+queries="$(mktemp -d "$(realpath "$runtime")/queries.XXXXXX")"
+out="$queries/answers"
 serial="$runtime/debug-serial.log"
 # The inspector keeps its sockets in a short directory (a socket path
 # is limited to ~104 bytes) and links it into the runtime directory;
 # `qmp_ready` resolves the link once it exists.
 sock=
-fifo="$runtime/repl.in"
 device_id=hotplug-vcpu
 # The most each wait lasts before the check gives up with its name; the
 # boot waits also cover the inspector building the kernel.
@@ -141,7 +139,7 @@ cpu_indexes() {
     qmp query-cpus-fast | jq -c 'map(."cpu-index") | sort'
 }
 
-# The `cpu list` answers the repl has printed, in order.
+# The guest's `cpu list` answers, in order.
 cpu_answers() {
     grep -ao 'possible [0-9]* bootstrap [0-9]* online [0-9,]*' "$out" 2>/dev/null || true
 }
@@ -156,16 +154,14 @@ answered() {
 sets=
 guest_sets() {
     local limit="${1:-$wait_seconds}"
-    echo "cpu list" >&3
+    echo "$((answers_seen + 1))" >"$queries/next"
+    mv "$queries/next" "$queries/request"
     wait_for "$limit" "the guest's answer to 'cpu list'" answered
     answers_seen=$((answers_seen + 1))
     sets="$(cpu_answers | tail -n 1)"
 }
 
-rm -f "$fifo" "$out"
-mkfifo "$fifo"
-# Read-write, so opening it never blocks on the other end.
-exec 3<>"$fifo"
+echo 0 >"$queries/request"
 
 "$inspector" vm --arch x86-64 "${profile[@]}" --memory 2G --accel "$accel" \
     --smp 2 --max-processors 4 \
@@ -173,7 +169,7 @@ exec 3<>"$fifo"
     --boot-program nu --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --boot-program cpu \
     --no-compiler-plugin \
     "${vm_options[@]}" \
-    repl --shell /bin/nu <&3 2>"$runtime/inspector.log" >"$out" &
+    nu "$(dirname "${BASH_SOURCE[0]}")/hotplug.nu" "$queries" 2>"$runtime/inspector.log" &
 inspector_pid=$!
 
 wait_for "$boot_seconds" "the QMP socket" qmp_ready
@@ -235,10 +231,6 @@ guest_sets
 test "$sets" = "$base" ||
     fail "after device_del the guest's 'cpu list' said '$sets', not '$base'"
 
-# The repl's own `exit` ends the session and QEMU (its input is read-write
-# in the inspector too, so closing this end would not end it).
-echo exit >&3
-exec 3>&-
 wait "$inspector_pid" || fail "the inspector exited with a failure; see $runtime/inspector.log"
 inspector_pid=
 if grep -a 'Kernel panic' "$out" "$runtime/inspector.log" "$serial" >/dev/null 2>&1; then

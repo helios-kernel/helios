@@ -500,6 +500,12 @@ pub struct VirtioBlockResource<T: VirtioTransport, C: QueueAffinity, B> {
     resource: KernelResource<VirtioBlockDevice<T, C, B>, BlockDeviceRights>,
 }
 
+impl<T: VirtioTransport, C: QueueAffinity, B> VirtioBlockResource<T, C, B> {
+    pub(crate) fn boot_transport(&self) -> &T {
+        &self.resource.object().transport
+    }
+}
+
 /// A [`SwapBackend`] over a run of blocks on a [`BlockDevice`].
 ///
 /// Concurrency contract: every operation may run from any task on any

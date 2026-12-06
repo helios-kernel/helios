@@ -73,6 +73,8 @@ __helios_aarch64_restore_trampoline:
     ldr x8,  [x19, #0x08]       // copy_table_virt
     ldr x9,  [x19, #0x10]       // copy_count
     ldr x10, [x19, #0x18]       // direct_map_offset
+    ldr x1, [x19, #0x30]        // saved context in safe trampoline memory
+    ldr x17, [x1, #0x110]       // mte_enabled
 .Lhelios_aarch64_copy_loop:
     cbz x9, .Lhelios_aarch64_copy_done
     ldp x11, x12, [x8], #16     // x11 = src_phys, x12 = dst_phys
@@ -80,11 +82,21 @@ __helios_aarch64_restore_trampoline:
     add x12, x12, x10           // dst_virt
     mov x13, x12                // save dst_virt start for cache maintenance
     mov x16, #256               // 256 * 16 = 4096 bytes
+    cbz x17, .Lhelios_aarch64_page_loop
+.Lhelios_aarch64_tagged_page_loop:
+    ldg x1, [x11]
+    stg x1, [x12]
+    ldp x2, x3, [x11], #16
+    stp x2, x3, [x12], #16
+    subs x16, x16, #1
+    b.ne .Lhelios_aarch64_tagged_page_loop
+    b .Lhelios_aarch64_page_done
 .Lhelios_aarch64_page_loop:
     ldp x2, x3, [x11], #16
     stp x2, x3, [x12], #16
     subs x16, x16, #1
     b.ne .Lhelios_aarch64_page_loop
+.Lhelios_aarch64_page_done:
 
     // Clean D-cache to Point of Unification across the copied 4 KiB page.
     mov x2, x13

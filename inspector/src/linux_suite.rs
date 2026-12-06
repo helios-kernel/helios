@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use clap::Args as ClapArgs;
 use helios_wit_rpc::inspector::helios::system::programs::{ExecErrorKind, ExecResult};
+use helios_wit_rpc::inspector::wasi::filesystem::types::ErrorCode;
 use helios_wit_rpc::inspector_fs::{self, FsRpcError, MountBtrfsRequest};
 use serde::Serialize;
 
@@ -109,6 +110,12 @@ pub(crate) enum LinuxSuiteError {
     #[error("failed to mount private btrfs disk {serial:?} at /tmp: {source}")]
     MountPrivateBtrfs {
         serial: String,
+        #[source]
+        source: FsRpcError,
+    },
+    #[error("failed to create suite scratch directory {path}: {source}")]
+    Scratch {
+        path: String,
         #[source]
         source: FsRpcError,
     },
@@ -202,7 +209,7 @@ pub(crate) async fn run(
         })?;
     let mut results = BufWriter::new(file);
     let guest_dir = command.guest_dir.trim_end_matches('/');
-    if let Some(serial) = command.private_btrfs.as_deref() {
+    let scratch = if let Some(serial) = command.private_btrfs.as_deref() {
         inspector_fs::mount_btrfs(
             client,
             &MountBtrfsRequest {
@@ -220,13 +227,41 @@ pub(crate) async fn run(
             serial: serial.to_owned(),
             source,
         })?;
-    }
+        // The disk survives a guest loss. Reserve a fresh namespace for
+        // this boot before attributing any failure to a test case.
+        let mut session = 0_u64;
+        Some(loop {
+            let path = format!("/tmp/g{session}");
+            match inspector_fs::mkdir(client, &path).await {
+                Ok(()) => break path,
+                Err(FsRpcError::Fs {
+                    code: ErrorCode::Exist,
+                    ..
+                }) => session += 1,
+                Err(source) => return Err(LinuxSuiteError::Scratch { path, source }),
+            }
+        })
+    } else {
+        None
+    };
     for (index, case) in cases.iter().enumerate() {
+        let case_dir = if let Some(root) = &scratch {
+            let path = format!("{root}/{index}");
+            inspector_fs::mkdir(client, &path).await.map_err(|source| {
+                LinuxSuiteError::Scratch {
+                    path: path.clone(),
+                    source,
+                }
+            })?;
+            Some(path)
+        } else {
+            None
+        };
         // Printed before the launch, so a caller whose guest died can tell
         // a case that took the guest down from a session that never
         // reached its first case.
         eprintln!("linux-suite: running {} {}", case.binary, case.case);
-        let record = run_case(client, command, guest_dir, index, case, vcpus).await?;
+        let record = run_case(client, command, guest_dir, case_dir, case, vcpus).await?;
         write_record(&mut results, &command.results, case, &record)?;
         eprintln!(
             "linux-suite: {} {} {}",
@@ -242,7 +277,7 @@ async fn run_case(
     client: &RpcClient,
     command: &LinuxSuiteCommand,
     guest_dir: &str,
-    index: usize,
+    scratch: Option<String>,
     case: &Case,
     vcpus: &VcpuStateCapture,
 ) -> Result<Finished, LinuxSuiteError> {
@@ -250,14 +285,13 @@ async fn run_case(
     let args = vec![format!("--gtest_filter={}", case.case)];
     let started = Instant::now();
     let mut exec = core::pin::pin!(async {
-        if command.private_btrfs.is_some() {
-            let scratch_dir = format!("/tmp/gvisor-case-{index}");
+        if let Some(scratch_dir) = scratch {
             crate::programs::exec_in_container(
                 client,
                 ExecInContainerRequest {
                     path: path.clone(),
                     args: args.clone(),
-                    env: vec![("TEST_TMPDIR".to_owned(), scratch_dir.clone())],
+                    env: vec![("TEST_TMPDIR".to_owned(), scratch_dir)],
                     mounts: vec![
                         ContainerMountBind {
                             source_path: "/tmp".to_owned(),
@@ -272,7 +306,6 @@ async fn run_case(
                             private: false,
                         },
                     ],
-                    scratch_dir: Some(scratch_dir),
                 },
             )
             .await

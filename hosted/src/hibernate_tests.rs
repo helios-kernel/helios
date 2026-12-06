@@ -758,7 +758,8 @@ fn hibernate_full_write_path_orders_flushes_powers_off_and_round_trips() {
         &machine.auth_key,
         &identity,
         machine_max_frames,
-        |start_frame, bytes| {
+        |start_frame, bytes, tags| {
+            assert!(tags.is_empty());
             let count = (bytes.len() / PhysFrame::SIZE) as u64;
             for i in 0..count {
                 let frame = start_frame + i;
@@ -1183,8 +1184,9 @@ fn hibernate_end_to_end_boot_probe_restore_and_post_resume_continuation() {
         None,
         core::slice::from_ref(&boot_protected_range),
         4,
+        helios_kernel::hibernate::FrameLayout::Bytes,
         |_, _| {},
-        |dst_phys, frame_bytes| {
+        |dst_phys, frame_bytes, _| {
             staged_ram.insert(dst_phys, *frame_bytes);
         },
         || {},
@@ -1301,8 +1303,9 @@ fn hibernate_end_to_end_boot_probe_restore_and_post_resume_continuation() {
                 None,
                 core::slice::from_ref(&boot_protected_range),
                 4,
+                helios_kernel::hibernate::FrameLayout::Bytes,
                 |_, _| {},
-                |_, _| {},
+                |_, _, _| {},
                 || {},
             );
 
@@ -1472,8 +1475,9 @@ fn hibernate_resume_probe_refuses_tampered_or_mismatched_images_and_invalidates_
         None,
         &[],
         2,
+        helios_kernel::hibernate::FrameLayout::Bytes,
         |_, _| {},
-        |_, _| {},
+        |_, _, _| {},
         || {},
     );
     assert!(matches!(
@@ -1492,8 +1496,9 @@ fn hibernate_resume_probe_refuses_tampered_or_mismatched_images_and_invalidates_
             None,
             &[],
             2,
+            helios_kernel::hibernate::FrameLayout::Bytes,
             |_, _| {},
-            |_, _| {},
+            |_, _, _| {},
             || {},
         ),
         ResumeProbe::NoImage
@@ -1518,8 +1523,9 @@ fn hibernate_resume_probe_refuses_tampered_or_mismatched_images_and_invalidates_
         None,
         &[],
         2,
+        helios_kernel::hibernate::FrameLayout::Bytes,
         |_, _| {},
-        |_, _| {},
+        |_, _, _| {},
         || {},
     );
     assert!(matches!(
@@ -1538,8 +1544,9 @@ fn hibernate_resume_probe_refuses_tampered_or_mismatched_images_and_invalidates_
             None,
             &[],
             2,
+            helios_kernel::hibernate::FrameLayout::Bytes,
             |_, _| {},
-            |_, _| {},
+            |_, _, _| {},
             || {},
         ),
         ResumeProbe::NoImage
@@ -1566,8 +1573,9 @@ fn hibernate_resume_probe_refuses_tampered_or_mismatched_images_and_invalidates_
         None,
         &[],
         2,
+        helios_kernel::hibernate::FrameLayout::Bytes,
         |_, _| {},
-        |_, _| {},
+        |_, _, _| {},
         || {},
     );
     assert!(matches!(
@@ -1586,8 +1594,9 @@ fn hibernate_resume_probe_refuses_tampered_or_mismatched_images_and_invalidates_
             None,
             &[],
             2,
+            helios_kernel::hibernate::FrameLayout::Bytes,
             |_, _| {},
-            |_, _| {},
+            |_, _, _| {},
             || {},
         ),
         ResumeProbe::NoImage

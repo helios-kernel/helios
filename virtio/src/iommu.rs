@@ -136,7 +136,7 @@ pub struct ReservedRegion {
 
 /// The virtio-iommu device.
 pub struct VirtioIommuDevice<T: VirtioTransport> {
-    transport: T,
+    pub(crate) transport: T,
     /// Serialises whole requests and owns the buffers they use.
     ///
     /// The device answers one request at a time, so a single set of

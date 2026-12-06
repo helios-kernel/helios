@@ -59,8 +59,8 @@ impl<S: BlockSink> Transaction<S> {
     /// in `fs/attr.c` turns into a mode with `S_ISUID` and `S_ISGID` removed.
     /// Linux drops `S_ISGID` unconditionally when `S_IXGRP` is set and
     /// otherwise only when the caller is neither in the group nor holds
-    /// `CAP_FSETID`; the writer has no caller, so the bit goes in both cases,
-    /// as it would for an unprivileged caller. A directory keeps both bits.
+    /// `CAP_FSETID`. The caller supplies that decision against the old group.
+    /// A directory keeps both bits.
     ///
     /// `chown_common` asks for `ATTR_KILL_PRIV` on a non-directory as well,
     /// which `notify_change` carries to `security_inode_killpriv` and
@@ -72,6 +72,7 @@ impl<S: BlockSink> Transaction<S> {
         inode: u64,
         uid: Option<u32>,
         gid: Option<u32>,
+        in_group_or_capable: impl FnOnce(u32) -> bool,
         changed: Timestamp,
     ) -> Result<(), WriteError> {
         let (mut raw, metadata) = self.inode_item(tree, inode).await?;
@@ -85,7 +86,11 @@ impl<S: BlockSink> Transaction<S> {
             raw.gid.set(gid);
         }
         if metadata.kind != FileKind::Directory {
-            raw.mode.set(raw.mode.get() & !(S_ISUID | S_ISGID));
+            let mode = raw.mode.get();
+            let drop_sgid =
+                mode & S_ISGID != 0 && (mode & 0o010 != 0 || !in_group_or_capable(metadata.gid));
+            raw.mode
+                .set(mode & !(S_ISUID | if drop_sgid { S_ISGID } else { 0 }));
         }
         raw.ctime = changed;
         raw.transid.set(self.trees.generation());

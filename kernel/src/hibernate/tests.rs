@@ -166,7 +166,7 @@ fn build_synthetic_image(
         },
         runs,
         &mut sink,
-        |frame, dst| {
+        |frame, dst, _| {
             *dst = *frames.get(&frame).expect("frame present in synthetic RAM");
         },
         || watchdog_pets += 1,
@@ -198,7 +198,8 @@ fn round_trip_encode_and_decode_restores_every_frame_byte_for_byte() {
         &key,
         &identity,
         machine_max_frames,
-        |start_frame, bytes| {
+        |start_frame, bytes, tags| {
+            assert!(tags.is_empty());
             let (frame_chunks, remainder) = bytes.as_chunks::<{ PhysFrame::SIZE }>();
             assert!(remainder.is_empty());
             for (i, &frame_bytes) in frame_chunks.iter().enumerate() {
@@ -305,7 +306,7 @@ fn flipped_byte_in_first_middle_or_last_chunk_is_refused() {
         let flip_at = desc.data_offset as usize + (desc.compressed_len as usize / 2);
         tampered[flip_at] ^= 0x01;
 
-        let err = decode_image_into(&tampered, &key, &identity, 64, |_, _| Ok(())).unwrap_err();
+        let err = decode_image_into(&tampered, &key, &identity, 64, |_, _, _| Ok(())).unwrap_err();
         assert_eq!(
             err,
             HibernateError::ChunkChecksumMismatch {
@@ -326,7 +327,7 @@ fn wrong_mac_and_flipped_header_byte_are_refused() {
 
     // Wrong key -> InvalidMac.
     assert_eq!(
-        decode_image_into(&image, &wrong_key, &identity, 64, |_, _| Ok(())).unwrap_err(),
+        decode_image_into(&image, &wrong_key, &identity, 64, |_, _, _| Ok(())).unwrap_err(),
         HibernateError::InvalidMac
     );
 
@@ -334,7 +335,7 @@ fn wrong_mac_and_flipped_header_byte_are_refused() {
     let mut flipped_body = image.clone();
     flipped_body[20] ^= 0x80;
     assert_eq!(
-        decode_image_into(&flipped_body, &key, &identity, 64, |_, _| Ok(())).unwrap_err(),
+        decode_image_into(&flipped_body, &key, &identity, 64, |_, _, _| Ok(())).unwrap_err(),
         HibernateError::InvalidMac
     );
 
@@ -342,7 +343,7 @@ fn wrong_mac_and_flipped_header_byte_are_refused() {
     let mut flipped_mac = image.clone();
     flipped_mac[HEADER_MAC_OFFSET + 15] ^= 0x01;
     assert_eq!(
-        decode_image_into(&flipped_mac, &key, &identity, 64, |_, _| Ok(())).unwrap_err(),
+        decode_image_into(&flipped_mac, &key, &identity, 64, |_, _, _| Ok(())).unwrap_err(),
         HibernateError::InvalidMac
     );
 }
@@ -355,9 +356,13 @@ fn truncated_header_and_truncated_chunk_table_are_refused() {
     let (image, _, _) = build_synthetic_image(&key, identity, &runs, 64, 4);
 
     assert_eq!(
-        decode_image_into(&image[..HEADER_BYTES - 1], &key, &identity, 64, |_, _| Ok(
-            ()
-        ))
+        decode_image_into(
+            &image[..HEADER_BYTES - 1],
+            &key,
+            &identity,
+            64,
+            |_, _, _| Ok(())
+        )
         .unwrap_err(),
         HibernateError::TruncatedHeader {
             actual: HEADER_BYTES - 1,
@@ -371,7 +376,7 @@ fn truncated_header_and_truncated_chunk_table_are_refused() {
             &key,
             &identity,
             64,
-            |_, _| Ok(())
+            |_, _, _| Ok(())
         )
         .unwrap_err(),
         HibernateError::TruncatedChunkTable
@@ -387,7 +392,7 @@ fn image_claiming_more_frames_than_machine_is_refused() {
 
     // Machine ceiling lower than image's total_frames.
     assert_eq!(
-        decode_image_into(&image, &key, &identity, 12, |_, _| Ok(())).unwrap_err(),
+        decode_image_into(&image, &key, &identity, 12, |_, _, _| Ok(())).unwrap_err(),
         HibernateError::FrameCountExceedsMachine {
             image_frames: 16,
             machine_frames: 12,
@@ -398,7 +403,7 @@ fn image_claiming_more_frames_than_machine_is_refused() {
     let high_runs = [FrameRun::new(200, 4)];
     let (high_image, _, _) = build_synthetic_image(&key, identity, &high_runs, 256, 4);
     assert_eq!(
-        decode_image_into(&high_image, &key, &identity, 100, |_, _| Ok(())).unwrap_err(),
+        decode_image_into(&high_image, &key, &identity, 100, |_, _, _| Ok(())).unwrap_err(),
         HibernateError::FrameCountExceedsMachine {
             image_frames: 204,
             machine_frames: 100,
@@ -416,42 +421,42 @@ fn every_identity_mismatch_returns_its_own_typed_error() {
     let mut wrong_text = base;
     wrong_text.kernel_text_sha256[0] ^= 1;
     assert_eq!(
-        decode_image_into(&image, &key, &wrong_text, 64, |_, _| Ok(())).unwrap_err(),
+        decode_image_into(&image, &key, &wrong_text, 64, |_, _, _| Ok(())).unwrap_err(),
         HibernateError::KernelTextMismatch
     );
 
     let mut wrong_rodata = base;
     wrong_rodata.kernel_rodata_len += 4096;
     assert_eq!(
-        decode_image_into(&image, &key, &wrong_rodata, 64, |_, _| Ok(())).unwrap_err(),
+        decode_image_into(&image, &key, &wrong_rodata, 64, |_, _, _| Ok(())).unwrap_err(),
         HibernateError::KernelRodataMismatch
     );
 
     let mut wrong_payload_digest = base;
     wrong_payload_digest.boot_payload_sha256[31] ^= 1;
     assert_eq!(
-        decode_image_into(&image, &key, &wrong_payload_digest, 64, |_, _| Ok(())).unwrap_err(),
+        decode_image_into(&image, &key, &wrong_payload_digest, 64, |_, _, _| Ok(())).unwrap_err(),
         HibernateError::BootPayloadDigestMismatch
     );
 
     let mut wrong_payload_len = base;
     wrong_payload_len.boot_payload_len += 0x1000;
     assert_eq!(
-        decode_image_into(&image, &key, &wrong_payload_len, 64, |_, _| Ok(())).unwrap_err(),
+        decode_image_into(&image, &key, &wrong_payload_len, 64, |_, _, _| Ok(())).unwrap_err(),
         HibernateError::BootPayloadAddressMismatch
     );
 
     let mut wrong_fw_map = base;
     wrong_fw_map.firmware_memory_map_count += 1;
     assert_eq!(
-        decode_image_into(&image, &key, &wrong_fw_map, 64, |_, _| Ok(())).unwrap_err(),
+        decode_image_into(&image, &key, &wrong_fw_map, 64, |_, _, _| Ok(())).unwrap_err(),
         HibernateError::FirmwareMemoryMapMismatch
     );
 
     let mut wrong_cpus = base;
     wrong_cpus.processor_count = 8;
     assert_eq!(
-        decode_image_into(&image, &key, &wrong_cpus, 64, |_, _| Ok(())).unwrap_err(),
+        decode_image_into(&image, &key, &wrong_cpus, 64, |_, _, _| Ok(())).unwrap_err(),
         HibernateError::ProcessorCountMismatch {
             image: 4,
             machine: 8,
@@ -461,14 +466,14 @@ fn every_identity_mismatch_returns_its_own_typed_error() {
     let mut wrong_devices = base;
     wrong_devices.device_inventory_sha256[5] ^= 0xff;
     assert_eq!(
-        decode_image_into(&image, &key, &wrong_devices, 64, |_, _| Ok(())).unwrap_err(),
+        decode_image_into(&image, &key, &wrong_devices, 64, |_, _, _| Ok(())).unwrap_err(),
         HibernateError::DeviceInventoryMismatch
     );
 
     let mut wrong_features = base;
     wrong_features.negotiated_features_sha256[7] ^= 0xff;
     assert_eq!(
-        decode_image_into(&image, &key, &wrong_features, 64, |_, _| Ok(())).unwrap_err(),
+        decode_image_into(&image, &key, &wrong_features, 64, |_, _, _| Ok(())).unwrap_err(),
         HibernateError::NegotiatedFeaturesMismatch
     );
 
@@ -478,7 +483,7 @@ fn every_identity_mismatch_returns_its_own_typed_error() {
     let mut bad_image = image.clone();
     bad_image[..HEADER_BYTES].copy_from_slice(&bad_digest_header.encode_signed(&key));
     assert_eq!(
-        decode_image_into(&bad_image, &key, &base, 64, |_, _| Ok(())).unwrap_err(),
+        decode_image_into(&bad_image, &key, &base, 64, |_, _, _| Ok(())).unwrap_err(),
         HibernateError::IdentityDigestMismatch
     );
 }
@@ -501,7 +506,7 @@ fn crafted_header_with_huge_counts_and_wrong_mac_fails_before_any_allocation() {
         HibernateError::InvalidMac
     );
     assert_eq!(
-        decode_image_into(&crafted, &key, &identity, 64, |_, _| Ok(())).unwrap_err(),
+        decode_image_into(&crafted, &key, &identity, 64, |_, _, _| Ok(())).unwrap_err(),
         HibernateError::InvalidMac
     );
 }
@@ -535,7 +540,7 @@ fn ephemeral_seed_produces_no_hibernate_key_and_refuses_snapshot() {
         },
         &[FrameRun::new(0, 1)],
         &mut sink,
-        |_, dst| dst.fill(0),
+        |_, dst, _| dst.fill(0),
         || {},
     )
     .unwrap_err();
@@ -610,7 +615,7 @@ fn reservation_exhaustion_returns_typed_error_and_releases_all_reserved_frames()
         },
         &runs,
         &mut writer,
-        |frame, dst| {
+        |frame, dst, _| {
             // Incompressible noise guarantees output exceeds 4 KiB.
             let mut s = (frame.wrapping_mul(0x9e37_79b9_7f4a_7c15)) | 1;
             for byte in dst.iter_mut() {
@@ -731,14 +736,84 @@ fn normalize_physical_runs_merges_and_subtracts_exclusions() {
 }
 
 #[test]
+fn mte_tags_round_trip_with_their_frames_and_share_the_chunk_digest() {
+    let key = auth_key(0x53);
+    let identity = sample_identity();
+    let runs = [FrameRun::new(8, 3), FrameRun::new(21, 1)];
+    let mut config = SnapshotConfig::new([0x17; 16]);
+    config.chunk_frames = 2;
+    let params = EncodeParams {
+        auth_key: Some(&key),
+        identity,
+        machine_max_frames: 64,
+        config,
+        bsp_context: BspSnapshotContext::from_aarch64(&Aarch64SnapshotContext {
+            mte_enabled: 1,
+            ..Default::default()
+        }),
+    };
+    let tag = |frame: u64, i: usize| (i as u8).wrapping_mul(17).wrapping_add(frame as u8);
+    let encode = |mask: u8| {
+        let mut sink = BoundedVecSink::new(64 * 1024);
+        encode_snapshot(
+            params,
+            &runs,
+            &mut sink,
+            |frame, page, tags| {
+                *page = synthetic_frame(frame);
+                *tags.unwrap() = core::array::from_fn(|i| tag(frame, i) ^ mask);
+            },
+            || {},
+        )
+        .unwrap();
+        sink.into_inner()
+    };
+    let mut image = encode(0);
+    let mut restored = Vec::new();
+    decode_image_into(&image, &key, &identity, 64, |start, bytes, tags| {
+        let (pages, rest) = bytes.as_chunks::<{ PhysFrame::SIZE }>();
+        assert!(rest.is_empty());
+        assert_eq!(pages.len(), tags.len());
+        for (i, (page, packed)) in pages.iter().zip(tags).enumerate() {
+            let frame = start + i as u64;
+            assert_eq!(*page, synthetic_frame(frame));
+            assert_eq!(*packed, core::array::from_fn(|j| tag(frame, j)));
+            restored.push(frame);
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(restored, [8, 9, 10, 21]);
+
+    // Swap in a valid chunk with identical page bytes but different tags.
+    // The original signed descriptor must reject it before delivering pages.
+    let other = encode(0x80);
+    let first = |bytes: &[u8]| {
+        let verified = verify_image_header_and_table(bytes, &key, &identity, 64).unwrap();
+        let desc = &verified.chunks[0];
+        let start = desc.data_offset as usize;
+        start..start + desc.compressed_len as usize
+    };
+    let original = first(&image);
+    image[original].copy_from_slice(&other[first(&other)]);
+    assert!(matches!(
+        decode_image_into(&image, &key, &identity, 64, |_, _, _| panic!(
+            "bad tags delivered"
+        )),
+        Err(HibernateError::ChunkChecksumMismatch { chunk_index: 0 })
+    ));
+}
+
+#[test]
 fn encode_snapshot_with_scratch_preserves_preallocated_buffers() {
     let key = auth_key(0x73);
     let identity = sample_identity();
     let runs = [FrameRun::new(8, 130), FrameRun::new(300, 5)];
     let machine_max_frames = 512;
     let config = SnapshotConfig::new([0x5c; 16]);
-    let mut scratch = SnapshotEncodeScratch::for_runs(&runs, config.chunk_frames)
-        .expect("pre-allocated encode scratch");
+    let mut scratch =
+        SnapshotEncodeScratch::for_runs(&runs, config.chunk_frames, super::FrameLayout::Bytes)
+            .expect("pre-allocated encode scratch");
     let before = scratch.buffer_ptrs_and_caps();
 
     let mut sink = BoundedVecSink::new(16 * 1024 * 1024);
@@ -753,7 +828,7 @@ fn encode_snapshot_with_scratch_preserves_preallocated_buffers() {
         &runs,
         &mut scratch,
         &mut sink,
-        |frame, dst| {
+        |frame, dst, _| {
             *dst = synthetic_frame(frame);
         },
         || {},
@@ -775,7 +850,8 @@ fn encode_snapshot_with_scratch_preserves_preallocated_buffers() {
         &key,
         &identity,
         machine_max_frames,
-        |start_frame, bytes| {
+        |start_frame, bytes, tags| {
+            assert!(tags.is_empty());
             let (chunks, remainder) = bytes.as_chunks::<{ PhysFrame::SIZE }>();
             assert!(remainder.is_empty());
             for (idx, frame_bytes) in chunks.iter().enumerate() {
@@ -1096,7 +1172,7 @@ fn write_image_to_storage_orders_payload_flush_before_header_and_invalidation_cl
         },
         &[FrameRun::new(0, 8)],
         &mut writer,
-        |phys_frame, dst| {
+        |phys_frame, dst, _| {
             let off = (phys_frame as usize) * PhysFrame::SIZE;
             dst.copy_from_slice(&frames[off..off + PhysFrame::SIZE]);
         },
@@ -1150,7 +1226,8 @@ fn write_image_to_storage_orders_payload_flush_before_header_and_invalidation_cl
         &key,
         &identity,
         64,
-        |start_frame, bytes| {
+        |start_frame, bytes, tags| {
+            assert!(tags.is_empty());
             let off = (start_frame as usize) * PhysFrame::SIZE;
             restored[off..off + bytes.len()].copy_from_slice(bytes);
             Ok(())
@@ -1451,8 +1528,9 @@ fn probe_and_load_returns_no_image_on_blank_disk_and_invalidates_on_refusal() {
         None,
         &[],
         2,
+        super::FrameLayout::Bytes,
         |_, _| {},
-        |_, _| {},
+        |_, _, _| {},
         || {},
     );
     assert!(matches!(probe, ResumeProbe::NoImage));
@@ -1473,8 +1551,9 @@ fn probe_and_load_returns_no_image_on_blank_disk_and_invalidates_on_refusal() {
         None,
         &[],
         2,
+        super::FrameLayout::Bytes,
         |_, _| {},
-        |_, _| {},
+        |_, _, _| {},
         || {},
     );
     assert!(matches!(
@@ -1495,8 +1574,9 @@ fn probe_and_load_returns_no_image_on_blank_disk_and_invalidates_on_refusal() {
         None,
         &[],
         2,
+        super::FrameLayout::Bytes,
         |_, _| {},
-        |_, _| {},
+        |_, _, _| {},
         || {},
     );
     assert!(matches!(second_probe, ResumeProbe::NoImage));
@@ -1786,13 +1866,14 @@ fn relocated_kernel_and_payload_pass_identity_and_restore_byte_for_byte_with_ove
         Some(boot2_kernel_image),
         &protected,
         6,
+        super::FrameLayout::Bytes,
         |src_phys, dst| {
             *dst = *ram
                 .borrow()
                 .get(&src_phys)
                 .unwrap_or_else(|| panic!("missing relocated source frame {src_phys:#x}"));
         },
-        |dst_phys, src| {
+        |dst_phys, src, _| {
             ram.borrow_mut().insert(dst_phys, *src);
         },
         || {},

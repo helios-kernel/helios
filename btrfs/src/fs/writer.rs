@@ -1813,13 +1813,15 @@ impl<S: BlockSink, U: RootUuids> WriteTransaction<'_, S, U> {
     }
 
     /// Changes the owner and the group, each left as it is when `None`, and
-    /// stamps `changed`. A non-directory loses its set-id bits and its
-    /// `security.capability`.
+    /// stamps `changed`. A non-directory loses `security.capability` and
+    /// set-user-ID. A caller in the old group or with `CAP_FSETID` keeps
+    /// set-group-ID only on a file without group execute permission.
     pub async fn set_owner(
         &mut self,
         file: &InodeHandle,
         uid: Option<u32>,
         gid: Option<u32>,
+        in_group_or_capable: impl FnOnce(u32) -> bool,
         changed: Timestamp,
     ) -> Result<(), WriteError> {
         let mut operation = Mutation::new(self, Units::OWNER).await?;
@@ -1828,7 +1830,14 @@ impl<S: BlockSink, U: RootUuids> WriteTransaction<'_, S, U> {
         operation.inner_mut().roots.check_writable(file.tree)?;
         operation
             .inner_mut()
-            .set_owner(file.tree, file.inode, uid, gid, changed)
+            .set_owner(
+                file.tree,
+                file.inode,
+                uid,
+                gid,
+                in_group_or_capable,
+                changed,
+            )
             .await?;
         operation.accept()
     }

@@ -130,7 +130,7 @@ fn unlinked_open_file_keeps_orphan_item_io_and_space_until_final_release() {
         tx.write_file(&file, 0, b"updated", when(3)).await.unwrap();
         tx.truncate_file(&file, 16 * 1024, when(3)).await.unwrap();
         tx.set_permissions(&file, 0o600, when(3)).await.unwrap();
-        tx.set_owner(&file, Some(1000), Some(1000), when(3))
+        tx.set_owner(&file, Some(1000), Some(1000), |_| false, when(3))
             .await
             .unwrap();
         tx.set_times(&file, Some(when(4)), Some(when(5)), when(5))

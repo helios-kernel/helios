@@ -29,10 +29,10 @@ use helios_hal::cpu::{
 };
 use helios_hal::fs::BlockDevice as _;
 use helios_hal::pmm::PhysFrame;
-use helios_hal::rtc::RealTimeClock;
+use helios_hal::tagging::AllocationTags;
 use helios_hal::watchdog::Watchdog;
 use helios_kernel::hibernate::{
-    DeviceFeatureRecord, HIBERNATE_FREEZE_DEADLINE, HibernateDeviceController,
+    DeviceFeatureRecord, FrameLayout, HIBERNATE_FREEZE_DEADLINE, HibernateDeviceController,
     HibernateDeviceError, HibernateOutcome, HibernateRequest, HibernateRequestError,
     LoadedHibernateImage, ResumeProbe, VirtioBlockHibernateStorage, build_machine_identity,
     collect_boot_protected_ranges, compute_hibernate_reservation_bytes, dram_physical_frame_runs,
@@ -42,7 +42,7 @@ use helios_kernel::{
     DebugSerialWriter, HIBERNATE_DISK_SERIAL, HibernateHandle, Kernel, MachineGenerationHandle,
     ProviderReceiver, ResetDevice, RootEntropy, UserMemoryPool,
 };
-use helios_virtio::DeviceType;
+use helios_virtio::{BootDmaDevices, DeviceType};
 use limine::mp::MpInfo;
 
 use crate::Aarch64Cpu;
@@ -55,7 +55,6 @@ use crate::input::Aarch64VirtioInputDevice;
 use crate::iommu::Aarch64VirtioIommuDevice;
 use crate::net::Aarch64VirtioNetDevice;
 use crate::platform::PsciConduit;
-use crate::rtc::Pl031Rtc;
 use crate::snd::Aarch64VirtioSndDevice;
 use crate::vsock::Aarch64VirtioVsockDevice;
 
@@ -453,7 +452,7 @@ pub(crate) fn probe_and_resume_if_present<WatchdogImpl, MeasuredBootImpl>(
     debug_state: &crate::debug_state::RuntimeState,
     pool: &UserMemoryPool,
     root_entropy: &RootEntropy,
-    rtc: Option<&Pl031Rtc>,
+    wall_clock_seeded: bool,
     devices: &mut Aarch64HibernateDevices,
     physical_memory_offset: usize,
     extra_protected: &[Range<u64>],
@@ -516,6 +515,11 @@ pub(crate) fn probe_and_resume_if_present<WatchdogImpl, MeasuredBootImpl>(
         boot_memory.kernel_sections.image,
         &protected_ranges,
         table_pages,
+        if cpu.memory_tagging().checking.is_some() {
+            FrameLayout::Mte
+        } else {
+            FrameLayout::Bytes
+        },
         |src_phys, frame_bytes| {
             let src_virt = (src_phys as usize)
                 .checked_add(physical_memory_offset)
@@ -530,7 +534,7 @@ pub(crate) fn probe_and_resume_if_present<WatchdogImpl, MeasuredBootImpl>(
                 );
             }
         },
-        |dst_phys, frame_bytes| {
+        |dst_phys, frame_bytes, tags| {
             let dst_virt = (dst_phys as usize)
                 .checked_add(physical_memory_offset)
                 .expect("hibernate restore destination overflows HHDM");
@@ -543,6 +547,11 @@ pub(crate) fn probe_and_resume_if_present<WatchdogImpl, MeasuredBootImpl>(
                     core::ptr::with_exposed_provenance_mut::<u8>(dst_virt),
                     PhysFrame::SIZE,
                 );
+            }
+            if let Some(tags) = tags {
+                // SAFETY: the planner excludes all non-usable Boot 2 frames
+                // from direct placement and uses only usable staging pages.
+                unsafe { crate::tagging::write_frame_tags(dst_virt, tags) };
             }
         },
         || {},
@@ -570,17 +579,13 @@ pub(crate) fn probe_and_resume_if_present<WatchdogImpl, MeasuredBootImpl>(
     // Collect fresh per-boot handoff state BEFORE quiescing devices.
     let mut fresh_entropy = [0_u8; 32];
     root_entropy.fill(&mut fresh_entropy);
-    let rtc_unix_nanos = rtc.and_then(|clock| {
-        clock
-            .read()
-            .ok()
-            .and_then(|secs| u64::try_from(secs.as_nanos()).ok())
-    });
+    let boot_monotonic_ticks = cpu.now().ticks();
     let handoff = ResumeHandoff {
         image_id: loaded.header.image_id,
         fresh_entropy,
-        rtc_unix_nanos,
-        boot_monotonic_ticks: cpu.now().ticks(),
+        rtc_unix_nanos: wall_clock_seeded
+            .then(|| debug_state.wall_clock_nanos(boot_monotonic_ticks)),
+        boot_monotonic_ticks,
     };
 
     if let Err(error) = devices.quiesce_all() {
@@ -590,6 +595,21 @@ pub(crate) fn probe_and_resume_if_present<WatchdogImpl, MeasuredBootImpl>(
         );
         return;
     }
+    let boot_dma = BootDmaDevices {
+        host_fs: devices.host_fs.as_ref().map(HostFsTransportService::device),
+        network: devices.network.as_deref(),
+        entropy: devices.entropy.as_deref(),
+        balloon: devices.balloon.as_deref(),
+        vsock: devices.vsock.as_deref(),
+        display: devices.display.as_deref(),
+        inputs: &devices.inputs,
+        sound: devices.sound.as_deref(),
+        blocks: &devices.blocks,
+        iommu: devices.iommu.as_deref(),
+    };
+    // SAFETY: the image is loaded, all request queues drained and IRQs masked.
+    // No tasks or secondaries run before the non-returning trampoline.
+    unsafe { boot_dma.reset_for_handoff() };
 
     tracing::info!(
         image_id = format_args!("{:032x}", u128::from_be_bytes(handoff.image_id)),
@@ -989,6 +1009,14 @@ fn build_trampoline_page_tables(
         .find(|index| (mair >> (index * 8)) & 0xff == 0xff)
         .unwrap_or(0);
     let attr_field = wb_attr_idx << 2;
+    // The trampoline has no separate tagged alias. Its direct map is
+    // accessed with canonical match-all pointers and must support LDG/STG
+    // for displaced pages; executable mappings retain their normal type.
+    let data_attr = if crate::tagging::Aarch64AllocationTags::checking() {
+        crate::tagging::PAGE_ATTR_NORMAL_TAGGED_INDEX << 2
+    } else {
+        attr_field
+    };
 
     let mut next_frame = 0_usize;
     let mut alloc_table = || -> u64 {
@@ -1030,7 +1058,7 @@ fn build_trampoline_page_tables(
         let l1_idx = hhdm_l1_base + g;
         assert!(l1_idx < 512, "HHDM exceeds one L1 table during restore");
         let phys = (g as u64) * GIB;
-        hhdm_l1[l1_idx] = phys | BLOCK_DESC | attr_field | SH_INNER | AF | PXN | UXN;
+        hhdm_l1[l1_idx] = phys | BLOCK_DESC | data_attr | SH_INNER | AF | PXN | UXN;
     }
 
     // 2. Map `V_enter` -> `enter_copy_phys` and `V_finish` ->

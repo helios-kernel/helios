@@ -6,10 +6,11 @@ use alloc::vec::Vec;
 use core::ops::Range;
 use core::time::Duration;
 
-use helios_hal::boot::BootMemoryMetadata;
+use helios_hal::boot::{BootMemoryKind, BootMemoryMetadata};
 use helios_hal::cpu::{BspSnapshotContext, Cpu, ResumeHandoff, SnapshotPoint};
 use helios_hal::measured_boot::MeasuredBoot;
 use helios_hal::pmm::{PhysFrame, PhysFrameRange};
+use helios_hal::tagging::{PackedFrameTags, SnapshotTagReader};
 use helios_hal::watchdog::Watchdog;
 use lz4_flex::block::{
     CompressError, CompressTable, compress_into_with_table, get_maximum_output_size,
@@ -18,8 +19,8 @@ use sha2::{Digest, Sha256};
 
 use super::HibernateError;
 use super::format::{
-    CHUNK_DESCRIPTOR_BYTES, ChunkDescriptor, DEFAULT_CHUNK_FRAMES, FORMAT_VERSION, HEADER_BYTES,
-    HibernateHeader, HibernateIdentity,
+    CHUNK_DESCRIPTOR_BYTES, ChunkDescriptor, DEFAULT_CHUNK_FRAMES, FORMAT_VERSION, FrameLayout,
+    HEADER_BYTES, HibernateHeader, HibernateIdentity,
 };
 use crate::memory::{BalloonHandle, HibernateReservation, UserMemoryPool};
 use crate::{FrozenMachine, HibernateAuthKey, Kernel, kernel_heap_regions};
@@ -376,23 +377,28 @@ pub struct SnapshotEncodeScratch {
     table: Box<CompressTable>,
     descriptors: Vec<ChunkDescriptor>,
     chunk_frames: u32,
+    layout: FrameLayout,
 }
 
 impl SnapshotEncodeScratch {
     /// Pre-allocates all working memory needed to encode `frame_runs` at
     /// `chunk_frames` frames per chunk so [`encode_snapshot_with_scratch`]
     /// performs zero heap allocations, reallocations, or deallocations.
-    pub fn for_runs(frame_runs: &[FrameRun], chunk_frames: u32) -> Result<Self, HibernateError> {
+    pub fn for_runs(
+        frame_runs: &[FrameRun],
+        chunk_frames: u32,
+        layout: FrameLayout,
+    ) -> Result<Self, HibernateError> {
         if chunk_frames == 0 {
             return Err(HibernateError::InvalidHeaderField {
                 reason: "chunk_frames must be non-zero",
             });
         }
-        let max_chunk_bytes = (chunk_frames as usize).checked_mul(PhysFrame::SIZE).ok_or(
-            HibernateError::InvalidHeaderField {
+        let max_chunk_bytes = chunk_frames
+            .checked_mul(layout.record_bytes() as u32)
+            .ok_or(HibernateError::InvalidHeaderField {
                 reason: "chunk_frames overflows chunk byte size",
-            },
-        )?;
+            })? as usize;
         let chunk_count = count_snapshot_chunks(frame_runs, chunk_frames);
         Ok(Self {
             raw_buf: vec![0_u8; max_chunk_bytes],
@@ -400,6 +406,7 @@ impl SnapshotEncodeScratch {
             table: Box::new(CompressTable::large()),
             descriptors: Vec::with_capacity(chunk_count),
             chunk_frames,
+            layout,
         })
     }
 
@@ -478,7 +485,7 @@ pub fn encode_snapshot_with_scratch<Sink, ReadFrame, PetWatchdog>(
 ) -> Result<HibernateHeader, HibernateError>
 where
     Sink: SnapshotSink,
-    ReadFrame: FnMut(u64, &mut [u8; PhysFrame::SIZE]),
+    ReadFrame: FnMut(u64, &mut [u8; PhysFrame::SIZE], Option<&mut PackedFrameTags>),
     PetWatchdog: FnMut(),
 {
     let EncodeParams {
@@ -494,13 +501,16 @@ where
             reason: "chunk_frames must be non-zero",
         });
     }
-    let max_chunk_bytes = (config.chunk_frames as usize)
-        .checked_mul(PhysFrame::SIZE)
+    let layout = FrameLayout::from_context(&bsp_context)?;
+    let max_chunk_bytes = config
+        .chunk_frames
+        .checked_mul(layout.record_bytes() as u32)
         .ok_or(HibernateError::InvalidHeaderField {
             reason: "chunk_frames overflows chunk byte size",
-        })?;
+        })? as usize;
     let needed_chunks = count_snapshot_chunks(frame_runs, config.chunk_frames);
-    if scratch.chunk_frames != config.chunk_frames
+    if scratch.layout != layout
+        || scratch.chunk_frames != config.chunk_frames
         || scratch.raw_buf.len() < max_chunk_bytes
         || scratch.comp_buf.len() < get_maximum_output_size(max_chunk_bytes)
         || scratch.descriptors.capacity() < needed_chunks
@@ -538,14 +548,17 @@ where
             let chunk_frames =
                 (run.frame_count - offset_in_run).min(u64::from(config.chunk_frames)) as u32;
             let start_frame = run.start_phys_frame + offset_in_run;
-            let uncompressed_len = (chunk_frames as usize) * PhysFrame::SIZE;
-
-            for i in 0..chunk_frames as usize {
-                let dst: &mut [u8; PhysFrame::SIZE] = (&mut scratch.raw_buf
-                    [i * PhysFrame::SIZE..(i + 1) * PhysFrame::SIZE])
-                    .try_into()
-                    .unwrap();
-                read_frame(start_frame + i as u64, dst);
+            let uncompressed_len = chunk_frames as usize * layout.record_bytes();
+            let (data, tags) = scratch.raw_buf[..uncompressed_len]
+                .split_at_mut(chunk_frames as usize * PhysFrame::SIZE);
+            let (tags, _) = tags.as_chunks_mut::<{ size_of::<PackedFrameTags>() }>();
+            for (i, dst) in data
+                .as_chunks_mut::<{ PhysFrame::SIZE }>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                read_frame(start_frame + i as u64, dst, tags.get_mut(i));
             }
 
             let chunk_index = scratch.descriptors.len() as u32;
@@ -632,11 +645,15 @@ pub fn encode_snapshot<Sink, ReadFrame, PetWatchdog>(
 ) -> Result<HibernateHeader, HibernateError>
 where
     Sink: SnapshotSink,
-    ReadFrame: FnMut(u64, &mut [u8; PhysFrame::SIZE]),
+    ReadFrame: FnMut(u64, &mut [u8; PhysFrame::SIZE], Option<&mut PackedFrameTags>),
     PetWatchdog: FnMut(),
 {
     let _ = params.auth_key.ok_or(HibernateError::NoAuthenticationKey)?;
-    let mut scratch = SnapshotEncodeScratch::for_runs(frame_runs, params.config.chunk_frames)?;
+    let mut scratch = SnapshotEncodeScratch::for_runs(
+        frame_runs,
+        params.config.chunk_frames,
+        FrameLayout::from_context(&params.bsp_context)?,
+    )?;
     encode_snapshot_with_scratch(
         params,
         frame_runs,
@@ -742,11 +759,12 @@ pub(crate) fn collect_snapshot_runs_and_scratch(
     balloon: Option<&BalloonHandle>,
     reservation_ranges: &[PhysFrameRange],
     chunk_frames: u32,
+    layout: FrameLayout,
 ) -> Result<(Vec<FrameRun>, SnapshotEncodeScratch), HibernateError> {
     let mut regions_before = kernel_heap_regions();
     let mut frame_runs =
         collect_snapshot_physical_runs(user_pool, boot_memory, balloon, reservation_ranges);
-    let mut scratch = SnapshotEncodeScratch::for_runs(&frame_runs, chunk_frames)?;
+    let mut scratch = SnapshotEncodeScratch::for_runs(&frame_runs, chunk_frames, layout)?;
     while kernel_heap_regions() != regions_before {
         regions_before = kernel_heap_regions();
         frame_runs =
@@ -754,6 +772,40 @@ pub(crate) fn collect_snapshot_runs_and_scratch(
         scratch.reserve_for_runs(&frame_runs);
     }
     Ok((frame_runs, scratch))
+}
+
+/// Reads only enumerated live frames while the machine is frozen. AArch64
+/// maps only fully usable RAM in its tagged alias; kernel image and firmware
+/// pages have no live allocation tags.
+pub(super) unsafe fn read_frozen_frame(
+    boot: &BootMemoryMetadata,
+    reader: Option<SnapshotTagReader>,
+    frame: u64,
+    dst: &mut [u8; PhysFrame::SIZE],
+    tags: Option<&mut PackedFrameTags>,
+) {
+    let phys = frame * PhysFrame::SIZE as u64;
+    let direct = phys as usize + boot.physical_memory_offset;
+    // SAFETY: caller supplies a frozen live frame mapped in the direct map.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            core::ptr::with_exposed_provenance::<u8>(direct),
+            dst.as_mut_ptr(),
+            dst.len(),
+        )
+    };
+    if let Some(tags) = tags {
+        if boot.firmware_memory_map.iter().any(|r| {
+            r.kind == BootMemoryKind::Usable
+                && r.start <= phys
+                && phys + PhysFrame::SIZE as u64 <= r.end
+        }) {
+            // SAFETY: this whole page is usable and hence also has a tagged alias.
+            unsafe { reader.expect("MTE snapshot needs a tag reader")(direct, tags) };
+        } else {
+            tags.fill(0);
+        }
+    }
 }
 
 /// Completed atomic hibernate snapshot still holding the frozen machine
@@ -852,16 +904,21 @@ where
     // Drain frame slabs, enumerate live physical runs, and pre-allocate all
     // LZ4 encoding scratch BEFORE `capture_bsp_state` so neither `user_pool`
     // nor the kernel heap mutates after the snapshot point.
+    let reader = cpu.snapshot_tag_reader();
     let (frame_runs, encode_scratch) = collect_snapshot_runs_and_scratch(
         user_pool,
         boot_memory,
         balloon,
         &excluded_ranges,
         config.chunk_frames,
+        if reader.is_some() {
+            FrameLayout::Mte
+        } else {
+            FrameLayout::Bytes
+        },
     )?;
     let max_phys = boot_memory.max_physical_address();
     let machine_max_frames = max_phys.div_ceil(PhysFrame::SIZE as u64);
-    let direct_offset = boot_memory.physical_memory_offset;
 
     // Double-return snapshot point on the BSP: snapshot encoding runs inside
     // the callback strictly below the saved stack pointer so the capture frame
@@ -883,18 +940,9 @@ where
                     .as_mut()
                     .expect("encode scratch live during snapshot encoding"),
                 &mut writer,
-                |phys_frame, dst| {
-                    let direct_addr = (phys_frame as usize) * PhysFrame::SIZE + direct_offset;
-                    // SAFETY: `phys_frame` came from `collect_snapshot_physical_runs`
-                    // while the machine is frozen (`FrozenMachine`), and every live
-                    // RAM frame is mapped readable at `phys + physical_memory_offset`.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            core::ptr::with_exposed_provenance::<u8>(direct_addr),
-                            dst.as_mut_ptr(),
-                            PhysFrame::SIZE,
-                        );
-                    }
+                |frame, dst, tags| {
+                    // SAFETY: the frozen machine owns the enumerated live frames.
+                    unsafe { read_frozen_frame(boot_memory, reader, frame, dst, tags) }
                 },
                 || frozen.pet_watchdog(),
             );
