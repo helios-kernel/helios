@@ -226,7 +226,10 @@ fi
 
 echo "== fstests generic/quick"
 check_status=0
-(cd "$fstests" && ./check -g generic/quick -E "$here/expunged.txt") || check_status=$?
+# generic/615 stops its stat reader after writeback. If the launching
+# process ignored SIGPIPE, an orphaned stat prints EPIPE into the golden
+# output instead of terminating when that reader closes the pipe.
+(cd "$fstests" && env --default-signal=PIPE ./check -g generic/quick -E "$here/expunged.txt") || check_status=$?
 ((check_status == 0)) || failed+=("fstests ./check exited $check_status")
 
 echo "== btrfs check"
