@@ -2286,7 +2286,10 @@ jobs:
     name: smoke-x86-64
     needs: [changes, build-helios-cli-x64, kernel-profile, wasm-release, wasi-artifacts]
     if: ${{ !cancelled() && needs.changes.result == 'success' && needs.build-helios-cli-x64.result == 'success' && needs.wasm-release.result == 'success' && needs.wasi-artifacts.result == 'success' && contains(fromJSON(needs.changes.outputs.lanes), 'smoke-x86-64') && (needs.kernel-profile.result == 'success' || needs.kernel-profile.result == 'skipped') }}
-    runs-on: ubuntu-24.04
+    # QEMU 8.2 reports only the status header as written for PCM_INFO.
+    # Use the distro QEMU with upstream 633487df8d30; the guest must
+    # continue to reject genuinely short virtio-snd replies.
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
       actions: read
