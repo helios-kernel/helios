@@ -2616,16 +2616,7 @@ impl<S: Storage> MountedFs<S> {
             Self::Root(root) => root.read_whole(path).await,
             Self::Overlay(overlay) => overlay.read_whole(path).await,
             Self::Boot(boot) => boot.file_contents(path).map(FileContents::Boot),
-            Self::Memory(fs) => read_all(fs, path).await.map(FileContents::Written),
-            Self::Host(fs) => read_all(fs, path).await.map(FileContents::Written),
-            Self::Erofs(fs) => read_all(fs, path).await.map(FileContents::Written),
-            Self::Btrfs(fs) => read_all(fs, path).await.map(FileContents::Written),
-            #[cfg(feature = "linux")]
-            Self::Dev(fs) => read_all(fs, path).await.map(FileContents::Written),
-            #[cfg(feature = "linux")]
-            Self::Proc(fs) => read_all(fs, path).await.map(FileContents::Written),
-            #[cfg(feature = "linux")]
-            Self::Sys(fs) => read_all(fs, path).await.map(FileContents::Written),
+            _ => read_all(self, path).await.map(FileContents::Written),
         }
     }
 
