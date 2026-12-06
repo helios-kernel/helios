@@ -32,7 +32,7 @@ use helios_hal::pmm::PhysFrame;
 use helios_hal::rtc::RealTimeClock;
 use helios_hal::watchdog::Watchdog;
 use helios_kernel::hibernate::{
-    DeviceFeatureRecord, HIBERNATE_FREEZE_DEADLINE, HibernateDeviceController,
+    DeviceFeatureRecord, FrameLayout, HIBERNATE_FREEZE_DEADLINE, HibernateDeviceController,
     HibernateDeviceError, HibernateOutcome, HibernateRequest, HibernateRequestError,
     LoadedHibernateImage, ResumeProbe, VirtioBlockHibernateStorage, build_machine_identity,
     collect_boot_protected_ranges, compute_hibernate_reservation_bytes, dram_physical_frame_runs,
@@ -42,7 +42,7 @@ use helios_kernel::{
     DebugSerialWriter, HIBERNATE_DISK_SERIAL, HibernateHandle, Kernel, MachineGenerationHandle,
     ProviderReceiver, ResetDevice, RootEntropy, UserMemoryPool,
 };
-use helios_virtio::DeviceType;
+use helios_virtio::{BootDmaDevices, DeviceType};
 use limine::mp::MpInfo;
 
 use crate::RiscvCpu;
@@ -505,6 +505,7 @@ pub(crate) fn probe_and_resume_if_present<WatchdogImpl, MeasuredBootImpl>(
         boot_memory.kernel_sections.image,
         &protected_ranges,
         table_pages,
+        FrameLayout::Bytes,
         |src_phys, frame_bytes| {
             let src_virt = (src_phys as usize)
                 .checked_add(physical_memory_offset)
@@ -519,7 +520,7 @@ pub(crate) fn probe_and_resume_if_present<WatchdogImpl, MeasuredBootImpl>(
                 );
             }
         },
-        |dst_phys, frame_bytes| {
+        |dst_phys, frame_bytes, _tags| {
             let dst_virt = (dst_phys as usize)
                 .checked_add(physical_memory_offset)
                 .expect("hibernate destination physical frame overflows HHDM");
@@ -573,6 +574,21 @@ pub(crate) fn probe_and_resume_if_present<WatchdogImpl, MeasuredBootImpl>(
         );
         return;
     }
+    let boot_dma = BootDmaDevices {
+        host_fs: devices.host_fs.as_ref().map(HostFsTransportService::device),
+        network: devices.network.as_deref(),
+        entropy: devices.entropy.as_deref(),
+        balloon: devices.balloon.as_deref(),
+        vsock: devices.vsock.as_deref(),
+        display: devices.display.as_deref(),
+        inputs: &devices.inputs,
+        sound: devices.sound.as_deref(),
+        blocks: &devices.blocks,
+        iommu: devices.iommu.as_deref(),
+    };
+    // SAFETY: secondaries are stopped, IRQs masked and request queues drained.
+    // Only the non-returning trampoline runs after this handoff.
+    unsafe { boot_dma.reset_for_handoff() };
 
     tracing::info!(
         image_id = format_args!("{:032x}", u128::from_be_bytes(handoff.image_id)),
