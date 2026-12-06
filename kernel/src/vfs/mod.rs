@@ -239,8 +239,12 @@ fn pinned_lookup<F: core::future::Future>(make: impl FnOnce() -> F) -> core::pin
 }
 
 macro_rules! lookup_future {
-    ($op:expr, io) => { pinned_lookup(|| $op) };
-    ($op:expr) => { $op };
+    ($op:expr, io) => {
+        pinned_lookup(|| $op)
+    };
+    ($op:expr) => {
+        $op
+    };
 }
 
 /// Defines [`MountedFs`] over the closed set of filesystem kinds, with a
@@ -280,7 +284,7 @@ macro_rules! mount_kinds {
 
             async fn stat_handle(&self, handle: &MountedOpenHandle) -> FsResult<Metadata> {
                 match (self, handle) {
-                    $((Self::$kind(fs), MountedOpenHandle::$kind(handle)) => fs.stat_handle(handle).await,)+
+                    $((Self::$kind(fs), MountedOpenHandle::$kind(handle)) => lookup_future!(fs.stat_handle(handle) $(, $lookup)?).await,)+
                     _ => Err(FsError::CrossDevice),
                 }
             }
@@ -432,14 +436,14 @@ macro_rules! mount_kinds {
 
             async fn open_dir(&self, path: FsPath<'_>) -> FsResult<MountedDir<S>> {
                 match self {
-                    $(Self::$kind(fs) => fs.open_dir(path).await.map(MountedDir::$kind),)+
+                    $(Self::$kind(fs) => lookup_future!(fs.open_dir(path) $(, $lookup)?).await.map(MountedDir::$kind),)+
                 }
             }
 
             async fn open_dir_handle(&self, handle: &MountedOpenHandle) -> FsResult<MountedDir<S>> {
                 match (self, handle) {
                     $((Self::$kind(fs), MountedOpenHandle::$kind(handle)) => {
-                        fs.open_dir_handle(handle).await.map(MountedDir::$kind)
+                        lookup_future!(fs.open_dir_handle(handle) $(, $lookup)?).await.map(MountedDir::$kind)
                     })+
                     _ => Err(FsError::CrossDevice),
                 }
@@ -561,7 +565,7 @@ macro_rules! mount_kinds {
 
         impl<S: Storage> DirStream for MountedDir<S> {
             async fn read(&self, cookie: DirCookie, max_entries: usize) -> FsResult<Vec<DirEntry>> {
-                match self { $(Self::$kind(dir) => dir.read(cookie, max_entries).await,)+ }
+                match self { $(Self::$kind(dir) => lookup_future!(dir.read(cookie, max_entries) $(, $lookup)?).await,)+ }
             }
 
             async fn rewind(&mut self) -> FsResult<()> {
