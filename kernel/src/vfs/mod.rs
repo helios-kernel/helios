@@ -230,11 +230,24 @@ macro_rules! delegate_path_handles {
 }
 pub(crate) use delegate_path_handles;
 
+// Keep device I/O state out of the mounted lookup future. Otherwise even a
+// bootfs open reserves the largest disk tree walk at each level of the WASI
+// hostcall. Construct the selected future out of line so its temporaries
+// do not occupy the caller's stack in unoptimized builds either.
+fn pinned_lookup<F: core::future::Future>(make: impl FnOnce() -> F) -> core::pin::Pin<Box<F>> {
+    Box::pin(make())
+}
+
+macro_rules! lookup_future {
+    ($op:expr, io) => { pinned_lookup(|| $op) };
+    ($op:expr) => { $op };
+}
+
 /// Defines [`MountedFs`] over the closed set of filesystem kinds, with a
 /// [`FileSystem`] implementation that forwards each operation to the kind
 /// it holds. Adding a kind is one line here.
 macro_rules! mount_kinds {
-    ($($(#[$doc:meta])* $kind:ident($fs:ty => $open:ty)),+ $(,)?) => {
+    ($($(#[$doc:meta])* $kind:ident($fs:ty => $open:ty $(, $lookup:ident)?)),+ $(,)?) => {
         /// A mounted filesystem of one of the kinds the kernel builds.
         pub enum MountedFs<S: Storage> {
             $($(#[$doc])* $kind($fs),)+
@@ -262,7 +275,7 @@ macro_rules! mount_kinds {
             type Dir = MountedDir<S>;
 
             async fn stat(&self, path: FsPath<'_>) -> FsResult<Metadata> {
-                match self { $(Self::$kind(fs) => fs.stat(path).await,)+ }
+                match self { $(Self::$kind(fs) => lookup_future!(fs.stat(path) $(, $lookup)?).await,)+ }
             }
 
             async fn stat_handle(&self, handle: &MountedOpenHandle) -> FsResult<Metadata> {
@@ -280,7 +293,7 @@ macro_rules! mount_kinds {
                 payer: &crate::StoragePayer,
             ) -> FsResult<Opened<MountedOpenHandle>> {
                 match self {
-                    $(Self::$kind(fs) => fs.open(path, flags, now, payer).await.map(|opened| Opened {
+                    $(Self::$kind(fs) => lookup_future!(fs.open(path, flags, now, payer) $(, $lookup)?).await.map(|opened| Opened {
                         metadata: opened.metadata,
                         handle: MountedOpenHandle::$kind(opened.handle),
                     }),)+
@@ -506,7 +519,7 @@ macro_rules! mount_kinds {
             }
 
             async fn read_link(&self, path: FsPath<'_>) -> FsResult<String> {
-                match self { $(Self::$kind(fs) => fs.read_link(path).await,)+ }
+                match self { $(Self::$kind(fs) => lookup_future!(fs.read_link(path) $(, $lookup)?).await,)+ }
             }
 
             async fn sync(&self, path: FsPath<'_>) -> FsResult<()> {
@@ -982,11 +995,11 @@ macro_rules! define_mounted_fs {
             /// A tree in kernel memory, shared by every namespace that sees it.
             Memory(MemoryFs => OwnedFsPath),
             /// The host share over 9p.
-            Host(HostShare<S::HostShare> => OwnedFsPath),
+            Host(HostShare<S::HostShare> => OwnedFsPath, io),
             /// An EROFS image on a mount-source disk, read-only.
-            Erofs(ErofsFs<S::Disk> => OwnedFsPath),
+            Erofs(ErofsFs<S::Disk> => OwnedFsPath, io),
             /// A btrfs image on a mount-source disk.
-            Btrfs(BtrfsFs<S::Disk> => BtrfsOpenHandle),
+            Btrfs(BtrfsFs<S::Disk> => BtrfsOpenHandle, io),
             $($extra)*
         }
     };
