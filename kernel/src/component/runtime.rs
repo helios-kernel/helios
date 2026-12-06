@@ -50,17 +50,18 @@ pub const FIBER_STACK_HOST_RESERVE: usize = 64 * 1024;
 ///
 /// Host code runs from the top of the stack down to the first guest entry
 /// (fiber start, instantiation, the pooling allocator) before any guest
-/// check commits the reserve. That path needs the host reserve too:
-/// even starting the root supervisor crossed the old 16 KiB window
-/// before the first check (helios#1096).
-pub const FIBER_STACK_ENTRY_RESERVE: usize = FIBER_STACK_HOST_RESERVE;
+/// check commits the reserve, and that span measured at most 8,192 bytes
+/// (helios#535). 16 KiB is that plus a page of measurement resolution,
+/// rounded up to a multiple of [`FIBER_STACK_COMMIT_STEP`].
+pub const FIBER_STACK_ENTRY_RESERVE: usize = 16 * 1024;
 
 /// The bytes committed beyond [`FIBER_STACK_HOST_RESERVE`] each time the
 /// runtime asks the kernel to commit below a stack pointer (`G`).
 ///
 /// It trades trips through the runtime's slow path against committed
 /// memory: a descent commits `G` ahead of its reserve, so it takes one trip
-/// per `G` of depth. 16 KiB is one trip per four pages (helios#535).
+/// per `G` of depth. 16 KiB is one trip per four pages, the same size as
+/// [`FIBER_STACK_ENTRY_RESERVE`] (helios#535).
 pub const FIBER_STACK_COMMIT_STEP: usize = 16 * 1024;
 
 /// How many component instances the kernel serves at once.
