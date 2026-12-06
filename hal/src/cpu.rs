@@ -5,6 +5,7 @@ use core::time::Duration;
 use strength_reduce::StrengthReducedU64;
 
 use crate::entropy::{EntropyQuality, EntropyUnavailable};
+use crate::tagging::MemoryTagging;
 
 /// Logical processor identifier.
 ///
@@ -287,12 +288,17 @@ pub struct ControlFlowIntegrity {
     /// own return addresses; a return address saved without signing (an
     /// exception frame, assembly) is not covered.
     pub return_addresses: Option<ReturnAddressSigning>,
+    /// Every executable kernel and runtime code page is guarded so indirect
+    /// branches must land on a valid landing pad (Arm FEAT_BTI, PTE `GP`
+    /// and `SCTLR_EL1.BT1`).
+    pub branch_targets_identified: bool,
 }
 
 impl ControlFlowIntegrity {
     /// A backend that enabled no control-flow integrity mechanism.
     pub const NONE: Self = Self {
         return_addresses: None,
+        branch_targets_identified: false,
     };
 }
 
@@ -305,7 +311,568 @@ pub struct ReturnAddressSigning {
     pub faults_at_authentication: bool,
 }
 
+/// One 4 KiB physical page copy performed by an architecture restore
+/// trampoline when a hibernate image frame collided with boot-kernel memory.
+///
+/// Layout is fixed `#[repr(C)]` (`src_phys` at offset 0, `dst_phys` at
+/// offset 8, size 16 bytes) so assembly restore stubs can index it directly.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DisplacedFrameCopy {
+    pub src_phys: u64,
+    pub dst_phys: u64,
+}
+
+/// Fresh per-boot state passed from the boot kernel across the restore
+/// trampoline into the resumed image kernel's snapshot continuation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResumeHandoff {
+    /// 128-bit image identifier from the authenticated hibernate header.
+    pub image_id: [u8; 16],
+    /// Fresh 256-bit cryptographic entropy gathered by the boot kernel.
+    pub fresh_entropy: [u8; 32],
+    /// Wall-clock nanoseconds since the Unix epoch read from the boot kernel's
+    /// real-time clock, when available.
+    pub rtc_unix_nanos: Option<u64>,
+    /// Boot kernel monotonic tick counter when `rtc_unix_nanos` was sampled.
+    pub boot_monotonic_ticks: u64,
+}
+
+/// Fixed-layout POD wire encoding of [`ResumeHandoff`] placed on the restore
+/// trampoline page so assembly stubs can hand its physical address back into
+/// [`Cpu::capture_bsp_state`] across the page-table switch.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResumeHandoffWire {
+    pub image_id: [u8; 16],
+    pub fresh_entropy: [u8; 32],
+    pub has_rtc_unix_nanos: u64,
+    pub rtc_unix_nanos: u64,
+    pub boot_monotonic_ticks: u64,
+}
+
+impl ResumeHandoff {
+    pub const fn to_wire(self) -> ResumeHandoffWire {
+        match self.rtc_unix_nanos {
+            Some(nanos) => ResumeHandoffWire {
+                image_id: self.image_id,
+                fresh_entropy: self.fresh_entropy,
+                has_rtc_unix_nanos: 1,
+                rtc_unix_nanos: nanos,
+                boot_monotonic_ticks: self.boot_monotonic_ticks,
+            },
+            None => ResumeHandoffWire {
+                image_id: self.image_id,
+                fresh_entropy: self.fresh_entropy,
+                has_rtc_unix_nanos: 0,
+                rtc_unix_nanos: 0,
+                boot_monotonic_ticks: self.boot_monotonic_ticks,
+            },
+        }
+    }
+
+    pub const fn from_wire(wire: ResumeHandoffWire) -> Self {
+        Self {
+            image_id: wire.image_id,
+            fresh_entropy: wire.fresh_entropy,
+            rtc_unix_nanos: if wire.has_rtc_unix_nanos != 0 {
+                Some(wire.rtc_unix_nanos)
+            } else {
+                None
+            },
+            boot_monotonic_ticks: wire.boot_monotonic_ticks,
+        }
+    }
+}
+
+/// Result of capturing the bootstrap processor's architectural state and
+/// running a suspend continuation strictly below the saved stack frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotPoint<T> {
+    /// Initial capture path: the suspend continuation ran with the captured
+    /// [`BspSnapshotContext`] strictly below the saved stack frame and
+    /// returned `T` without powering off (for example, an error aborting
+    /// hibernation before shutdown, or a test hook that does not exit).
+    Captured(T),
+    /// Resume path: control was restored on a later boot by an architecture
+    /// restore trampoline jumping back into the saved live capture frame,
+    /// carrying the boot kernel's [`ResumeHandoff`] into the restored machine.
+    Resumed(ResumeHandoff),
+}
+
+/// Stack-allocated continuation slot shared by bare-metal backends whose
+/// assembly capture stub keeps its caller's stack frame live while invoking an
+/// `extern "C"` trampoline strictly below the saved stack pointer.
+///
+/// The backend places a `BspSuspendSlot` on `capture_bsp_state`'s live stack
+/// frame, passes its raw pointer through the assembly stub's opaque argument
+/// to a monomorphized `extern "C"` trampoline, and calls
+/// [`BspSuspendSlot::invoke`] from inside that trampoline. Moving the closure
+/// out of the slot before calling it (ordered with a compiler fence) ensures
+/// that any RAM snapshot encoded inside the callback records an empty slot, so
+/// returning through the live frame on a future resume never drops `F` twice
+/// or reads an uninitialized `T`.
+pub struct BspSuspendSlot<F, T> {
+    func: Option<F>,
+    output: Option<T>,
+}
+
+impl<F, T> BspSuspendSlot<F, T>
+where
+    F: FnOnce(BspSnapshotContext) -> T,
+{
+    pub const fn new(func: F) -> Self {
+        Self {
+            func: Some(func),
+            output: None,
+        }
+    }
+
+    /// Invokes the stored closure from inside a backend's `extern "C"`
+    /// suspend trampoline and stores its return value when it returns.
+    ///
+    /// # Safety
+    ///
+    /// `slot` must point to a valid, exclusively owned [`BspSuspendSlot`]
+    /// created by the enclosing [`Cpu::capture_bsp_state`] call, and must be
+    /// invoked at most once.
+    pub unsafe fn invoke(slot: *mut core::ffi::c_void, context: BspSnapshotContext) {
+        let slot_ptr = slot.cast::<Self>();
+        // SAFETY: caller guarantees `slot_ptr` is the unique live
+        // `BspSuspendSlot` for this capture invocation. Releasing the
+        // temporary reference before calling `func` avoids holding an active
+        // `&mut` across the snapshot read of live RAM.
+        let func = unsafe { (*slot_ptr).func.take() }
+            .expect("BSP suspend trampoline invoked without a closure");
+        // Ensure `slot.func = None` is visible in memory before `func` reads
+        // live RAM through the direct map to encode a hibernate snapshot.
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        let output = func(context);
+        // SAFETY: `func` has returned and `slot_ptr` remains exclusively owned
+        // by the enclosing `capture_bsp_state` frame.
+        unsafe {
+            (*slot_ptr).output = Some(output);
+        }
+    }
+
+    /// Extracts the return value written by [`Self::invoke`] on the
+    /// non-resuming return path.
+    pub fn take_output(&mut self) -> T {
+        self.output
+            .take()
+            .expect("BSP suspend trampoline returned without producing an output")
+    }
+}
+
+/// Architecture tag carried inside [`BspSnapshotContext`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum SnapshotArch {
+    None = 0,
+    X86_64 = 1,
+    Aarch64 = 2,
+    Riscv64 = 3,
+    Hosted = 4,
+}
+
+impl SnapshotArch {
+    pub const fn from_u32(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::None),
+            1 => Some(Self::X86_64),
+            2 => Some(Self::Aarch64),
+            3 => Some(Self::Riscv64),
+            4 => Some(Self::Hosted),
+            _ => None,
+        }
+    }
+}
+
+/// Returned by [`Cpu::capture_bsp_state`] when a backend does not support
+/// capturing bootstrap processor snapshot state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("this CPU backend does not support bootstrap processor snapshot capture")]
+pub struct SnapshotUnsupported;
+
+/// Fixed byte capacity of [`BspSnapshotContext::data`], large enough for
+/// any supported architecture's serialized register state.
+pub const BSP_SNAPSHOT_CONTEXT_BYTES: usize = 512;
+
+/// x86-64 bootstrap processor architectural state saved at the snapshot
+/// point.
+///
+/// Layout is `#[repr(C)]` and pinned by offset assertions in `helios-x86`
+/// so the assembly capture and restore stubs can index fields directly.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct X86_64SnapshotContext {
+    pub rbx: u64,
+    pub rbp: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub rsp: u64,
+    pub rip: u64,
+    pub rflags: u64,
+    pub cr3: u64,
+    pub cr0: u64,
+    pub cr4: u64,
+    pub efer: u64,
+    pub fs_base: u64,
+    pub gs_base: u64,
+    pub mxcsr: u32,
+    pub fcw: u16,
+    pub reserved: u16,
+}
+
+impl X86_64SnapshotContext {
+    pub const SERIALIZED_BYTES: usize = 16 * 8;
+
+    pub fn encode_into(&self, dst: &mut [u8]) -> usize {
+        assert!(dst.len() >= Self::SERIALIZED_BYTES);
+        let words = [
+            self.rbx,
+            self.rbp,
+            self.r12,
+            self.r13,
+            self.r14,
+            self.r15,
+            self.rsp,
+            self.rip,
+            self.rflags,
+            self.cr3,
+            self.cr0,
+            self.cr4,
+            self.efer,
+            self.fs_base,
+            self.gs_base,
+        ];
+        for (i, word) in words.iter().enumerate() {
+            dst[i * 8..(i + 1) * 8].copy_from_slice(&word.to_le_bytes());
+        }
+        let tail = words.len() * 8;
+        dst[tail..tail + 4].copy_from_slice(&self.mxcsr.to_le_bytes());
+        dst[tail + 4..tail + 6].copy_from_slice(&self.fcw.to_le_bytes());
+        dst[tail + 6..tail + 8].copy_from_slice(&0u16.to_le_bytes());
+        Self::SERIALIZED_BYTES
+    }
+
+    pub fn decode(src: &[u8]) -> Option<Self> {
+        if src.len() != Self::SERIALIZED_BYTES {
+            return None;
+        }
+        let word =
+            |i: usize| -> u64 { u64::from_le_bytes(src[i * 8..(i + 1) * 8].try_into().unwrap()) };
+        let tail = 15 * 8;
+        Some(Self {
+            rbx: word(0),
+            rbp: word(1),
+            r12: word(2),
+            r13: word(3),
+            r14: word(4),
+            r15: word(5),
+            rsp: word(6),
+            rip: word(7),
+            rflags: word(8),
+            cr3: word(9),
+            cr0: word(10),
+            cr4: word(11),
+            efer: word(12),
+            fs_base: word(13),
+            gs_base: word(14),
+            mxcsr: u32::from_le_bytes(src[tail..tail + 4].try_into().unwrap()),
+            fcw: u16::from_le_bytes(src[tail + 4..tail + 6].try_into().unwrap()),
+            reserved: 0,
+        })
+    }
+}
+
+/// AArch64 bootstrap processor architectural state saved at the snapshot
+/// point.
+///
+/// Layout is `#[repr(C)]` and pinned by offset assertions in
+/// `helios-aarch64`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Aarch64SnapshotContext {
+    /// `x19`-`x30`.
+    pub callee_saved: [u64; 12],
+    pub sp: u64,
+    /// `d8`-`d15`.
+    pub fp_callee_saved: [u64; 8],
+    pub fpcr: u64,
+    pub tpidr_el1: u64,
+    pub sp_el0: u64,
+    pub ttbr0_el1: u64,
+    pub ttbr1_el1: u64,
+    pub mair_el1: u64,
+    pub tcr_el1: u64,
+    pub sctlr_el1: u64,
+    pub vbar_el1: u64,
+    pub cpacr_el1: u64,
+    pub daif: u64,
+    pub apia_lo: u64,
+    pub apia_hi: u64,
+    pub mte_enabled: u64,
+    pub gcr_el1: u64,
+    pub rgsr_el1: u64,
+}
+
+impl Aarch64SnapshotContext {
+    pub const WORD_COUNT: usize = 12 + 1 + 8 + 16;
+    pub const SERIALIZED_BYTES: usize = Self::WORD_COUNT * 8;
+
+    pub fn encode_into(&self, dst: &mut [u8]) -> usize {
+        assert!(dst.len() >= Self::SERIALIZED_BYTES);
+        let mut cursor = 0usize;
+        let mut push = |value: u64| {
+            dst[cursor..cursor + 8].copy_from_slice(&value.to_le_bytes());
+            cursor += 8;
+        };
+        for word in self.callee_saved {
+            push(word);
+        }
+        push(self.sp);
+        for word in self.fp_callee_saved {
+            push(word);
+        }
+        for word in [
+            self.fpcr,
+            self.tpidr_el1,
+            self.sp_el0,
+            self.ttbr0_el1,
+            self.ttbr1_el1,
+            self.mair_el1,
+            self.tcr_el1,
+            self.sctlr_el1,
+            self.vbar_el1,
+            self.cpacr_el1,
+            self.daif,
+            self.apia_lo,
+            self.apia_hi,
+            self.mte_enabled,
+            self.gcr_el1,
+            self.rgsr_el1,
+        ] {
+            push(word);
+        }
+        debug_assert_eq!(cursor, Self::SERIALIZED_BYTES);
+        cursor
+    }
+
+    pub fn decode(src: &[u8]) -> Option<Self> {
+        if src.len() != Self::SERIALIZED_BYTES {
+            return None;
+        }
+        let word =
+            |i: usize| -> u64 { u64::from_le_bytes(src[i * 8..(i + 1) * 8].try_into().unwrap()) };
+        let callee_saved = core::array::from_fn(&word);
+        let sp = word(12);
+        let fp_callee_saved = core::array::from_fn(|i| word(13 + i));
+        let base = 21;
+        Some(Self {
+            callee_saved,
+            sp,
+            fp_callee_saved,
+            fpcr: word(base),
+            tpidr_el1: word(base + 1),
+            sp_el0: word(base + 2),
+            ttbr0_el1: word(base + 3),
+            ttbr1_el1: word(base + 4),
+            mair_el1: word(base + 5),
+            tcr_el1: word(base + 6),
+            sctlr_el1: word(base + 7),
+            vbar_el1: word(base + 8),
+            cpacr_el1: word(base + 9),
+            daif: word(base + 10),
+            apia_lo: word(base + 11),
+            apia_hi: word(base + 12),
+            mte_enabled: word(base + 13),
+            gcr_el1: word(base + 14),
+            rgsr_el1: word(base + 15),
+        })
+    }
+}
+
+/// RISC-V 64-bit bootstrap processor architectural state saved at the
+/// snapshot point.
+///
+/// Layout is `#[repr(C)]` and pinned by offset assertions in
+/// `helios-riscv`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Riscv64SnapshotContext {
+    pub ra: u64,
+    pub sp: u64,
+    pub gp: u64,
+    pub tp: u64,
+    /// `s0`-`s11`.
+    pub s: [u64; 12],
+    /// `fs0`-`fs11`.
+    pub fs: [u64; 12],
+    pub fcsr: u64,
+    pub sscratch: u64,
+    pub sie: u64,
+    pub satp: u64,
+    pub stvec: u64,
+    pub sstatus: u64,
+}
+
+impl Riscv64SnapshotContext {
+    pub const WORD_COUNT: usize = 4 + 12 + 12 + 6;
+    pub const SERIALIZED_BYTES: usize = Self::WORD_COUNT * 8;
+
+    pub fn encode_into(&self, dst: &mut [u8]) -> usize {
+        assert!(dst.len() >= Self::SERIALIZED_BYTES);
+        let mut cursor = 0usize;
+        let mut push = |value: u64| {
+            dst[cursor..cursor + 8].copy_from_slice(&value.to_le_bytes());
+            cursor += 8;
+        };
+        push(self.ra);
+        push(self.sp);
+        push(self.gp);
+        push(self.tp);
+        for word in self.s {
+            push(word);
+        }
+        for word in self.fs {
+            push(word);
+        }
+        for word in [
+            self.fcsr,
+            self.sscratch,
+            self.sie,
+            self.satp,
+            self.stvec,
+            self.sstatus,
+        ] {
+            push(word);
+        }
+        debug_assert_eq!(cursor, Self::SERIALIZED_BYTES);
+        cursor
+    }
+
+    pub fn decode(src: &[u8]) -> Option<Self> {
+        if src.len() != Self::SERIALIZED_BYTES {
+            return None;
+        }
+        let word =
+            |i: usize| -> u64 { u64::from_le_bytes(src[i * 8..(i + 1) * 8].try_into().unwrap()) };
+        Some(Self {
+            ra: word(0),
+            sp: word(1),
+            gp: word(2),
+            tp: word(3),
+            s: core::array::from_fn(|i| word(4 + i)),
+            fs: core::array::from_fn(|i| word(16 + i)),
+            fcsr: word(28),
+            sscratch: word(29),
+            sie: word(30),
+            satp: word(31),
+            stvec: word(32),
+            sstatus: word(33),
+        })
+    }
+}
+
+/// Architecture-neutral container for the bootstrap processor's saved
+/// snapshot state, serialized in deterministic little-endian byte order
+/// with zero uninitialized padding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BspSnapshotContext {
+    pub arch: SnapshotArch,
+    pub len: u32,
+    pub data: [u8; BSP_SNAPSHOT_CONTEXT_BYTES],
+}
+
+impl Default for BspSnapshotContext {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl BspSnapshotContext {
+    pub const fn empty() -> Self {
+        Self {
+            arch: SnapshotArch::None,
+            len: 0,
+            data: [0; BSP_SNAPSHOT_CONTEXT_BYTES],
+        }
+    }
+
+    pub fn from_x86_64(ctx: &X86_64SnapshotContext) -> Self {
+        let mut out = Self::empty();
+        out.arch = SnapshotArch::X86_64;
+        out.len = ctx.encode_into(&mut out.data) as u32;
+        out
+    }
+
+    pub fn from_aarch64(ctx: &Aarch64SnapshotContext) -> Self {
+        let mut out = Self::empty();
+        out.arch = SnapshotArch::Aarch64;
+        out.len = ctx.encode_into(&mut out.data) as u32;
+        out
+    }
+
+    pub fn from_riscv64(ctx: &Riscv64SnapshotContext) -> Self {
+        let mut out = Self::empty();
+        out.arch = SnapshotArch::Riscv64;
+        out.len = ctx.encode_into(&mut out.data) as u32;
+        out
+    }
+
+    pub fn hosted(token: u64) -> Self {
+        let mut out = Self::empty();
+        out.arch = SnapshotArch::Hosted;
+        out.len = 8;
+        out.data[..8].copy_from_slice(&token.to_le_bytes());
+        out
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.data[..self.len as usize]
+    }
+
+    pub fn as_x86_64(&self) -> Option<X86_64SnapshotContext> {
+        (self.arch == SnapshotArch::X86_64)
+            .then(|| X86_64SnapshotContext::decode(self.as_bytes()))
+            .flatten()
+    }
+
+    pub fn as_aarch64(&self) -> Option<Aarch64SnapshotContext> {
+        (self.arch == SnapshotArch::Aarch64)
+            .then(|| Aarch64SnapshotContext::decode(self.as_bytes()))
+            .flatten()
+    }
+
+    pub fn as_riscv64(&self) -> Option<Riscv64SnapshotContext> {
+        (self.arch == SnapshotArch::Riscv64)
+            .then(|| Riscv64SnapshotContext::decode(self.as_bytes()))
+            .flatten()
+    }
+}
+
 pub trait Cpu: Send + Sync + 'static {
+    type Hypervisor: crate::hv::Hypervisor;
+
+    /// Hardware virtualization is absent unless the backend exposes a usable
+    /// factory, including Stage-2 translation and hardware-bounded entry.
+    fn hv(&self) -> Option<&Self::Hypervisor> {
+        None
+    }
+
+    type Native: crate::native::NativeExecution;
+
+    /// Native user execution is absent unless the backend exposes a
+    /// capability meeting every property of [`crate::native`]'s contract,
+    /// its isolation contract included; the refusal says which part is
+    /// missing.
+    fn native(&self) -> Result<&Self::Native, crate::native::NativeUnavailable> {
+        Err(crate::native::NativeUnavailable::Unsupported)
+    }
+
     /// How this platform's timer interrupt is scheduled.
     ///
     /// A deadline published for another processor has to reach that
@@ -338,13 +905,32 @@ pub trait Cpu: Send + Sync + 'static {
     /// logger setup; all other processors wait until that work is complete.
     fn bootstrap_processor(&self) -> ProcessorId;
 
-    /// Parks the current processor until some external event makes forward progress
-    /// possible again.
+    /// Parks the current processor until an interrupt or wake makes forward
+    /// progress possible again, consuming the [`LocalInterruptsMasked`] guard
+    /// the caller acquired before its final readiness test.
     ///
-    /// Typical implementations are `wfi` on bare metal and `thread::park()` in
-    /// hosted mode. The contract is only "stop burning CPU until woken", not any
-    /// stronger fairness guarantee.
-    fn park_current(&self);
+    /// # Contract
+    ///
+    /// * The caller masks local interrupts with
+    ///   [`crate::critical_section::LocalInterruptsMasked::new`] before testing
+    ///   for ready work or arming its timer deadline, then hands that guard
+    ///   here. Because interrupts stay masked from before the test until the
+    ///   halt, no local interrupt handler (device completion, timer expiry,
+    ///   wake IPI) can run in that gap and leave queued work unobserved.
+    /// * Any interrupt raised after the mask stays pending in the interrupt
+    ///   controller and ends the halt: on x86-64 `sti; hlt` atomically
+    ///   re-enables interrupts and halts (returning immediately on a pending
+    ///   interrupt); on AArch64 and RISC-V `wfi` completes on any pending
+    ///   enabled interrupt even while `PSTATE.I` or `sstatus.SIE` masks it.
+    /// * Each bare-metal backend pairs [`Cpu::wake_processor`] with a
+    ///   per-processor `wake_pending` latch set before signalling the IPI;
+    ///   `park_current` tests and clears that latch while interrupts are still
+    ///   masked and skips the halt when set.
+    /// * The call consumes `masked` and restores the interrupt state it
+    ///   replaced before returning, delivering any interrupt that ended the
+    ///   halt. On bare-metal backends, entering under an outer interrupt mask
+    ///   (`!masked.was_enabled()`) is a contract violation and panics.
+    fn park_current(&self, masked: crate::critical_section::LocalInterruptsMasked);
 
     /// What [`Cpu::mask_to_wake_only`] answers: the narrowed mask, put
     /// back when the value drops. It is the calling processor's own
@@ -419,7 +1005,8 @@ pub trait Cpu: Send + Sync + 'static {
     /// requested processor, because that is a real bring-up failure.
     ///
     /// The call returns only after that processor has enabled every
-    /// mechanism [`Cpu::control_flow_integrity`] names.
+    /// mechanism [`Cpu::control_flow_integrity`] names, and every mechanism
+    /// [`Cpu::memory_tagging`] names.
     fn start_processor(&self, processor: ProcessorId);
 
     /// Nudges a processor that may currently be parked so it can observe newly
@@ -557,6 +1144,20 @@ pub trait Cpu: Send + Sync + 'static {
         ControlFlowIntegrity::NONE
     }
 
+    /// The memory tagging this backend enabled on every processor.
+    ///
+    /// The default [`MemoryTagging::NONE`] means the backend enabled
+    /// nothing. The value is the same on every processor.
+    fn memory_tagging(&self) -> MemoryTagging {
+        MemoryTagging::NONE
+    }
+
+    /// How to capture allocation tags for usable RAM while the machine is
+    /// frozen. An untagged machine has no tag payload in its snapshot.
+    fn snapshot_tag_reader(&self) -> Option<crate::tagging::SnapshotTagReader> {
+        None
+    }
+
     /// Zero-initializes `size` bytes starting at `ptr`.
     ///
     /// The default implementation falls through to
@@ -577,6 +1178,63 @@ pub trait Cpu: Send + Sync + 'static {
         }
     }
 
+    /// Captures the bootstrap processor's architectural state on a live stack
+    /// frame and invokes `on_captured` strictly below that saved frame.
+    ///
+    /// While `on_captured` executes (for example, to encode RAM into a
+    /// hibernate image, flush it to storage, and power the machine off), the
+    /// capture frame and every caller frame at or above the saved stack
+    /// pointer remain live and untouched on the stack.
+    ///
+    /// - If `on_captured` returns `T` without powering off (for example, an
+    ///   aborting error before shutdown or a returning test hook), this
+    ///   returns `Ok(SnapshotPoint::Captured(value))`.
+    /// - When a restore trampoline later restores RAM and jumps back into the
+    ///   saved context, execution resumes on the intact live frame and returns
+    ///   `Ok(SnapshotPoint::Resumed(handoff))`.
+    fn capture_bsp_state<T, F>(
+        &self,
+        _on_captured: F,
+    ) -> Result<SnapshotPoint<T>, SnapshotUnsupported>
+    where
+        F: FnOnce(BspSnapshotContext) -> T,
+    {
+        Err(SnapshotUnsupported)
+    }
+
+    /// Waits until a secondary processor that entered [`Cpu::stop_current`]
+    /// has finished saving its state and reached its hardware stopped state.
+    ///
+    /// Used by hibernate freeze after every online secondary has committed to
+    /// stopping, before RAM is snapshotted, so every secondary's saved context
+    /// is guaranteed complete in memory.
+    fn wait_processor_stopped(&self, _processor: ProcessorId) {}
+
+    /// Restores bootstrap-processor architectural state that does not survive
+    /// power-off and a restore-trampoline transition (such as x86 XCR0,
+    /// SMEP/SMAP, PAT, MTRRs, APIC and IDT; AArch64 GICv3, PAC/MTE and PAN;
+    /// RISC-V PLIC, timer and trap vectors).
+    ///
+    /// Called on the bootstrap processor inside the
+    /// [`SnapshotPoint::Resumed`] continuation while the machine is still
+    /// frozen.
+    fn restore_bsp_post_resume_state(&self) {}
+
+    /// Advances the platform monotonic tick offset after a hibernate resume so
+    /// [`Cpu::now`] continues strictly above `floor` on every processor even
+    /// when the underlying hardware counter restarted near zero on the new
+    /// boot.
+    ///
+    /// Backends whose [`Cpu::set_deadline`] programs a hardware comparator
+    /// translate deadlines back into raw hardware ticks by subtracting the same
+    /// offset.
+    ///
+    /// Called on the bootstrap processor inside the
+    /// [`SnapshotPoint::Resumed`] continuation immediately after
+    /// [`Cpu::restore_bsp_post_resume_state`] while the machine is still
+    /// frozen.
+    fn continue_timebase(&self, _floor: Instant) {}
+
     /// Powers the machine off and never returns.
     fn shutdown(&self) -> !;
 
@@ -595,12 +1253,14 @@ mod tests {
     #[test]
     fn no_control_flow_integrity_names_no_mechanism() {
         assert_eq!(ControlFlowIntegrity::NONE.return_addresses, None);
+        const { assert!(!ControlFlowIntegrity::NONE.branch_targets_identified) };
         assert_ne!(
             ControlFlowIntegrity::NONE,
             ControlFlowIntegrity {
                 return_addresses: Some(ReturnAddressSigning {
                     faults_at_authentication: false,
                 }),
+                branch_targets_identified: false,
             }
         );
     }
@@ -815,5 +1475,96 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn invoke_slot<F, T>(slot: &mut super::BspSuspendSlot<F, T>, ctx: super::BspSnapshotContext)
+    where
+        F: FnOnce(super::BspSnapshotContext) -> T,
+    {
+        // SAFETY: `slot` is exclusively owned by the test and invoked once.
+        unsafe {
+            super::BspSuspendSlot::<F, T>::invoke((&raw mut *slot).cast(), ctx);
+        }
+    }
+
+    #[test]
+    fn bsp_suspend_slot_clears_closure_before_invoking_and_propagates_result() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::{BspSnapshotContext, BspSuspendSlot};
+
+        struct DropCounter<'a>(&'a AtomicUsize);
+        impl Drop for DropCounter<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let drops = AtomicUsize::new(0);
+        let guard = DropCounter(&drops);
+        let mut slot = BspSuspendSlot::new(move |ctx: BspSnapshotContext| -> Result<u64, u32> {
+            let _keep_guard = &guard;
+            assert_eq!(ctx, BspSnapshotContext::hosted(42));
+            Err(7)
+        });
+        assert!(slot.func.is_some());
+        assert!(slot.output.is_none());
+
+        invoke_slot(&mut slot, BspSnapshotContext::hosted(42));
+        assert!(slot.func.is_none());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(slot.take_output(), Err(7));
+        assert!(slot.output.is_none());
+        drop(slot);
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            1,
+            "dropping an already-invoked slot must never double-drop the closure"
+        );
+    }
+
+    #[test]
+    fn bsp_suspend_slot_is_empty_while_callback_runs_for_ram_snapshot() {
+        use core::cell::Cell;
+
+        use super::{BspSnapshotContext, BspSuspendSlot};
+
+        fn check_empty<F, T>(ptr: *const ()) -> (bool, bool) {
+            // SAFETY: `ptr` points to the live `BspSuspendSlot<F, T>` while
+            // `invoke` is executing the moved-out closure and holds no `&mut`.
+            let slot = unsafe { &*ptr.cast::<BspSuspendSlot<F, T>>() };
+            (slot.func.is_none(), slot.output.is_none())
+        }
+
+        type SlotChecker = fn(*const ()) -> (bool, bool);
+
+        let slot_ptr: Cell<*const ()> = Cell::new(core::ptr::null());
+        let checker: Cell<Option<SlotChecker>> = Cell::new(None);
+        let observed = Cell::new((false, false));
+
+        let closure = |ctx: BspSnapshotContext| -> u64 {
+            assert_eq!(ctx, BspSnapshotContext::hosted(9));
+            let check = checker.get().expect("checker initialized");
+            observed.set(check(slot_ptr.get()));
+            99
+        };
+        fn register_checker<F, T>(
+            _slot: &BspSuspendSlot<F, T>,
+            checker: &Cell<Option<SlotChecker>>,
+        ) {
+            checker.set(Some(check_empty::<F, T>));
+        }
+
+        let mut slot = BspSuspendSlot::new(closure);
+        register_checker(&slot, &checker);
+        slot_ptr.set((&raw const slot).cast());
+        invoke_slot(&mut slot, BspSnapshotContext::hosted(9));
+        assert_eq!(
+            observed.get(),
+            (true, true),
+            "both func and output must be None while the callback runs"
+        );
+        assert!(slot.func.is_none());
+        assert_eq!(slot.take_output(), 99);
     }
 }

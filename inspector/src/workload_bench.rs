@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use clap::{Args as ClapArgs, ValueEnum};
-use helios_inspector_protocol::RpcError;
-use helios_inspector_protocol::debugger::filesystem as debugger_fs;
-use helios_inspector_protocol::system::programs::{
+use helios_wit_rpc::RpcError;
+use helios_wit_rpc::inspector::helios::system::programs::{
     self as system_programs, ExecErrorKind, ExecResult,
 };
+use helios_wit_rpc::inspector_fs::{self, FsRpcError};
 use serde::{Deserialize, Serialize};
 
 use crate::programs::ProgramError;
@@ -53,7 +53,7 @@ const NETWORK_COUNTER_DEADLINE_SECONDS: u32 = 10;
 const GUEST_ISA_DEADLINE_SECONDS: u32 = 10;
 
 /// The instruction-set level the guest kernel compiled guest code for, as
-/// the guest reports it through `helios:system/stats`.
+/// the guest reports it through `helios:system/inspect`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct GuestIsa {
     /// The level name, such as `x86-64-v4`.
@@ -62,8 +62,8 @@ pub(crate) struct GuestIsa {
     pub(crate) extras: Vec<String>,
 }
 
-impl From<&helios_inspector_protocol::system::stats::Processors> for GuestIsa {
-    fn from(processors: &helios_inspector_protocol::system::stats::Processors) -> Self {
+impl From<&helios_wit_rpc::inspector_snapshot::Processors> for GuestIsa {
+    fn from(processors: &helios_wit_rpc::inspector_snapshot::Processors) -> Self {
         Self {
             level: processors.guest_isa_level.clone(),
             extras: processors.guest_isa_extras.clone(),
@@ -130,7 +130,7 @@ pub(crate) enum WorkloadBenchError {
     UploadAotWasm {
         path: String,
         #[source]
-        source: RpcError,
+        source: FsRpcError,
     },
     #[error("failed to AOT compile workload {workload}: {source}")]
     AotCompile {
@@ -178,6 +178,11 @@ pub(crate) enum WorkloadBenchError {
         #[from]
         source: HostCpuError,
     },
+    #[error("{source}")]
+    GitSha {
+        #[from]
+        source: GitShaError,
+    },
 }
 
 impl WorkloadBenchError {
@@ -192,9 +197,8 @@ impl WorkloadBenchError {
     pub(crate) fn guest_panic(&self) -> Option<&str> {
         match self {
             Self::RunWorkload { source, .. } => source.guest_panic(),
-            Self::UploadAotWasm { source, .. } | Self::AotCompile { source, .. } => {
-                source.guest_panic()
-            }
+            Self::UploadAotWasm { source, .. } => source.guest_panic(),
+            Self::AotCompile { source, .. } => source.guest_panic(),
             Self::Guest { source } => source.guest_panic(),
             Self::WorkloadTimedOut { .. }
             | Self::GuestStepTimedOut { .. }
@@ -209,7 +213,8 @@ impl WorkloadBenchError {
             | Self::EmptyMedianSample
             | Self::WriteRecord { .. }
             | Self::EncodeRecord { .. }
-            | Self::HostCpu { .. } => None,
+            | Self::HostCpu { .. }
+            | Self::GitSha { .. } => None,
         }
     }
 }
@@ -390,6 +395,8 @@ pub(crate) enum GitShaError {
         #[source]
         source: std::string::FromUtf8Error,
     },
+    #[error("git rev-parse HEAD printed nothing")]
+    EmptyOutput,
 }
 
 #[derive(Debug, Clone, ClapArgs)]
@@ -655,7 +662,12 @@ pub(crate) fn required_boot_programs(
     command: &WorkloadBenchCommand,
 ) -> Result<Vec<String>, WorkloadSelectionError> {
     let workloads = select_workloads(command)?;
-    let mut programs = vec!["dash".to_owned(), "debugger".to_owned()];
+    let mut programs = vec![
+        "dash".to_owned(),
+        "inspector-host".to_owned(),
+        "inspector-tls".to_owned(),
+        "inspector-worker".to_owned(),
+    ];
     for workload in workloads {
         if matches!(
             workload.runner,
@@ -686,12 +698,18 @@ pub(crate) async fn run_inner(
         "guest ISA level",
         GUEST_ISA_DEADLINE_SECONDS,
         vcpus,
-        async { Ok::<_, WorkloadBenchError>(crate::system::fetch_stats(client).await?.processors) },
+        async {
+            Ok::<_, WorkloadBenchError>(
+                crate::system::fetch_kernel_snapshot_prefixes(client, &["/kernel/processors"], 256)
+                    .await?
+                    .processors,
+            )
+        },
     )
     .await?;
     write_record(&JsonlRecord::Run {
         schema_version: 1,
-        git_sha: git_sha().unwrap_or_else(|_| "unknown".to_owned()),
+        git_sha: git_sha()?,
         host_cpu: host_cpu()?,
         vm: provenance,
         guest_isa: GuestIsa::from(&processors),
@@ -873,8 +891,8 @@ async fn measure_workload(
                 workload.throughput_bytes,
                 output.elapsed_ms,
             ),
-            stdout: stream_validation(workload, &output.stdout, false),
-            stderr: stream_validation(workload, &output.stderr, workload.stderr_empty),
+            stdout: stream_validation(&output.stdout, &workload.stdout_contains, false),
+            stderr: stream_validation(&output.stderr, &[], workload.stderr_empty),
             validation,
         })?;
         // Untimed: the iteration's interval closed when its runner returned
@@ -988,16 +1006,12 @@ async fn run_shell_workload(
         command,
     )?;
     let started = Instant::now();
-    let output = crate::programs::exec(
-        client,
-        crate::programs::REMOTE_SHELL_PATH,
-        &["-c".to_owned(), script],
-    )
-    .await
-    .map_err(|source| WorkloadBenchError::RunWorkload {
-        workload: workload.name.clone(),
-        source,
-    })?;
+    let output = crate::programs::exec(client, "/bin/dash", &["-c".to_owned(), script])
+        .await
+        .map_err(|source| WorkloadBenchError::RunWorkload {
+            workload: workload.name.clone(),
+            source,
+        })?;
     let elapsed_ms = elapsed_millis(started);
     launched_output(workload, elapsed_ms, output)
 }
@@ -1087,7 +1101,7 @@ async fn run_aot_workload(
         source,
     })?;
     if iteration == 1 {
-        debugger_fs::write(client, remote_path, &wasm, false)
+        inspector_fs::write_file(client, remote_path, &wasm, false)
             .await
             .map_err(|source| WorkloadBenchError::UploadAotWasm {
                 path: wasm_path.display().to_string(),
@@ -1096,20 +1110,18 @@ async fn run_aot_workload(
     }
 
     let started = Instant::now();
-    let outcome = system_programs::aot(
-        client,
-        &system_programs::AotRequest {
+    let outcome = system_programs::RpcClient::new(client.peer())
+        .aot(system_programs::AotRequest {
             source_path: remote_path.clone(),
             destination_path: destination_path.clone(),
             hint: system_programs::AotHint::Performance,
             profile: false,
-        },
-    )
-    .await
-    .map_err(|source| WorkloadBenchError::AotCompile {
-        workload: workload.name.clone(),
-        source,
-    })?;
+        })
+        .await
+        .map_err(|source| WorkloadBenchError::AotCompile {
+            workload: workload.name.clone(),
+            source,
+        })?;
     let elapsed_ms = elapsed_millis(started);
     let result = outcome.map_err(|error| WorkloadBenchError::AotRefused {
         workload: workload.name.clone(),
@@ -1379,23 +1391,15 @@ fn validate_output(
 }
 
 fn stream_validation<'a>(
-    workload: &'a Workload,
     bytes: &[u8],
+    contains: &'a [String],
     empty_required: bool,
 ) -> StreamValidation<'a> {
     let text = String::from_utf8_lossy(bytes);
-    let contains_ok = empty_required
-        || workload
-            .stdout_contains
-            .iter()
-            .all(|expected| text.contains(expected));
+    let contains_ok = contains.iter().all(|expected| text.contains(expected));
     StreamValidation {
         bytes: bytes.len(),
-        contains: if empty_required {
-            &[]
-        } else {
-            &workload.stdout_contains
-        },
+        contains,
         contains_ok,
         empty_required,
         empty_ok: !empty_required || bytes.is_empty(),
@@ -1531,7 +1535,12 @@ async fn write_guest_network_counters(
         "network counters",
         NETWORK_COUNTER_DEADLINE_SECONDS,
         vcpus,
-        async { Ok::<_, WorkloadBenchError>(crate::system::fetch_stats(client).await?) },
+        async {
+            Ok::<_, WorkloadBenchError>(
+                crate::system::fetch_kernel_snapshot_prefixes(client, &["/kernel/network"], 0)
+                    .await?,
+            )
+        },
     )
     .await;
     render_network_counters(
@@ -1549,7 +1558,7 @@ fn render_network_counters(
     sink: &mut impl std::io::Write,
     workload: &str,
     when: &str,
-    sample: Result<Option<helios_inspector_protocol::system::stats::Network>, WorkloadBenchError>,
+    sample: Result<Option<helios_wit_rpc::inspector_snapshot::Network>, WorkloadBenchError>,
 ) {
     let _ = writeln!(sink, "--- workload {workload} {when} network counters ---");
     match sample {
@@ -1557,7 +1566,7 @@ fn render_network_counters(
             for queue in network.queues {
                 let _ = writeln!(
                     sink,
-                    "shard {} rx={} tx={} irq={} refused={} device-refused={} \
+                    "shard {} rx={} tx={} irq={} refused={} device-refused={} length-errors={} \
                      sockets={} orphan-sockets={} orphan-fin-wait-1={} orphan-fin-wait-2={} \
                      orphan-closing={} orphan-last-ack={} orphan-time-wait={} \
                      orphan-other-state={} orphan-retransmit-armed={} \
@@ -1570,6 +1579,7 @@ fn render_network_counters(
                     queue.interrupts,
                     queue.rx_refused_frames,
                     queue.rx_device_refusals,
+                    queue.rx_length_errors,
                     queue.tcp_sockets,
                     queue.tcp_orphan_sockets,
                     queue.tcp_orphan_fin_wait_1,
@@ -1674,7 +1684,15 @@ fn host_cpu() -> Result<String, HostCpuError> {
 }
 
 fn git_sha() -> Result<String, GitShaError> {
-    let output = std::process::Command::new("git")
+    git_sha_in(None)
+}
+
+fn git_sha_in(dir: Option<&Path>) -> Result<String, GitShaError> {
+    let mut command = std::process::Command::new("git");
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
+    let output = command
         .arg("rev-parse")
         .arg("HEAD")
         .output()
@@ -1684,10 +1702,14 @@ fn git_sha() -> Result<String, GitShaError> {
             status: output.status,
         });
     }
-    Ok(String::from_utf8(output.stdout)
+    let sha = String::from_utf8(output.stdout)
         .map_err(|source| GitShaError::NotUtf8 { source })?
         .trim()
-        .to_owned())
+        .to_owned();
+    if sha.is_empty() {
+        return Err(GitShaError::EmptyOutput);
+    }
+    Ok(sha)
 }
 
 #[cfg(test)]
@@ -1829,7 +1851,7 @@ mod tests {
 
     #[test]
     fn network_counter_block_names_workload_and_moment_and_carries_orphans() {
-        use helios_inspector_protocol::system::stats::{Network, NetworkQueue};
+        use helios_wit_rpc::inspector_snapshot::{Network, NetworkQueue};
         let queue = NetworkQueue {
             id: 3,
             rx_frames: 0,
@@ -1837,6 +1859,7 @@ mod tests {
             interrupts: 0,
             rx_refused_frames: 0,
             rx_device_refusals: 0,
+            rx_length_errors: 0,
             tcp_acks_sent: 0,
             tcp_window_updates_sent: 0,
             tcp_retransmits_sent: 0,
@@ -2091,7 +2114,7 @@ mod tests {
     /// as a list.
     #[test]
     fn the_run_record_carries_the_guest_isa() {
-        let processors = helios_inspector_protocol::system::stats::Processors {
+        let processors = helios_wit_rpc::inspector_snapshot::Processors {
             configured: 2,
             online: 2,
             utilization: Vec::new(),
@@ -2188,8 +2211,8 @@ mod tests {
             metrics: BTreeMap::new(),
             throughput_bytes: None,
             throughput_mib_per_second: None,
-            stdout: stream_validation(&workload, &output.stdout, false),
-            stderr: stream_validation(&workload, &output.stderr, false),
+            stdout: stream_validation(&output.stdout, &workload.stdout_contains, false),
+            stderr: stream_validation(&output.stderr, &[], workload.stderr_empty),
             validation: ValidationSummary { ok: true },
         };
         let encoded: serde_json::Value =
@@ -2214,8 +2237,8 @@ mod tests {
             metrics: BTreeMap::new(),
             throughput_bytes: None,
             throughput_mib_per_second: None,
-            stdout: stream_validation(&workload, &[], false),
-            stderr: stream_validation(&workload, &[], false),
+            stdout: stream_validation(&[], &workload.stdout_contains, false),
+            stderr: stream_validation(&[], &[], workload.stderr_empty),
             validation: ValidationSummary { ok: true },
         };
         let encoded: serde_json::Value =
@@ -2262,5 +2285,56 @@ mod tests {
             ),
             "the failure must name the step and the deadline, got {timed_out}"
         );
+    }
+
+    #[test]
+    fn git_sha_fails_outside_a_git_repository_instead_of_returning_unknown() {
+        let non_repo = tempfile::tempdir().expect("scratch directory");
+        let err = git_sha_in(Some(non_repo.path()))
+            .expect_err("git rev-parse HEAD must fail outside a git repository");
+        let bench_err = WorkloadBenchError::from(err);
+        assert!(
+            matches!(bench_err, WorkloadBenchError::GitSha { .. }),
+            "expected typed GitSha error, got {bench_err}"
+        );
+        assert!(bench_err.guest_panic().is_none());
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("inspector crate lives under repo root");
+        let sha = git_sha_in(Some(repo_root)).expect("git_sha must resolve inside the repo");
+        assert!(!sha.is_empty() && sha != "unknown");
+    }
+
+    #[test]
+    fn stream_validation_checks_each_stream_against_its_own_expectations() {
+        let mut workload = timeout_test_workload("curl-local-http");
+        workload.stdout_contains = vec!["HTTP/1.1 200 OK".to_owned()];
+        workload.stderr_empty = false;
+
+        let stdout_val =
+            stream_validation(b"HTTP/1.1 200 OK\nbody\n", &workload.stdout_contains, false);
+        assert_eq!(stdout_val.contains, workload.stdout_contains.as_slice());
+        assert!(stdout_val.contains_ok);
+        assert!(!stdout_val.empty_required);
+        assert!(stdout_val.empty_ok);
+
+        // When stderr_empty is false, stderr is not checked against stdout_contains.
+        let stderr_val = stream_validation(b"progress: 100%\n", &[], workload.stderr_empty);
+        assert!(stderr_val.contains.is_empty());
+        assert!(stderr_val.contains_ok);
+        assert!(!stderr_val.empty_required);
+        assert!(stderr_val.empty_ok);
+
+        // When stderr_empty is true, non-empty stderr fails empty_ok while keeping its own empty contains list.
+        let stderr_strict = stream_validation(b"unexpected warning\n", &[], true);
+        assert!(stderr_strict.contains.is_empty());
+        assert!(stderr_strict.contains_ok);
+        assert!(stderr_strict.empty_required);
+        assert!(!stderr_strict.empty_ok);
+
+        // Missing expected stdout substring fails stdout contains_ok.
+        let stdout_missing = stream_validation(b"other output", &workload.stdout_contains, false);
+        assert!(!stdout_missing.contains_ok);
     }
 }

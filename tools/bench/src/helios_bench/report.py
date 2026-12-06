@@ -303,7 +303,7 @@ class RunInfo(BaseModel):
         default=None,
         description=(
             "functions the `helios` kernel's profile-use build listed as uncovered "
-            "(`helios.pgo-uncovered.txt` beside the kernel image, docs/pgo.md); "
+            "(`helios-kernel.pgo-uncovered.txt` beside the kernel image, docs/pgo.md); "
             "None when the build was not a profile-use one or recorded no list"
         ),
     )
@@ -329,6 +329,27 @@ class RunInfo(BaseModel):
             "column's kernel was built against: the baseline commit built a second time, so "
             "the comparison can measure how far two builds of one commit move apart (#479); "
             "None when the run built no rebuild column"
+        ),
+    )
+    kernel_profile_cpu: str | None = Field(
+        default=None,
+        description=(
+            "the host CPU model that collected the `helios` column's kernel profile, when "
+            "recorded beside the `.profdata` (#906)"
+        ),
+    )
+    baseline_kernel_profile_cpu: str | None = Field(
+        default=None,
+        description=(
+            "the host CPU model that collected the `helios_baseline` column's kernel profile, "
+            "when recorded beside the `.profdata` (#906)"
+        ),
+    )
+    baseline_rebuild_kernel_profile_cpu: str | None = Field(
+        default=None,
+        description=(
+            "the host CPU model that collected the `helios_baseline_rebuild` column's kernel "
+            "profile, when recorded beside the `.profdata` (#906)"
         ),
     )
     baseline_rebuild_kernel_pgo_uncovered: int | None = Field(

@@ -37,17 +37,49 @@
 //! ever changed with atomic read-modify-writes.
 
 use core::arch::{asm, global_asm};
+use core::cell::UnsafeCell;
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use helios_hal::cpu::ProcessorId;
 
 use super::{
-    _hart_restart, MAX_TRACKED_HARTS, ONLINE_HARTS, hart_bit, hart_status,
-    helios_current_processor, mark_hart_online, trap, vmm,
+    _hart_restart, _hart_restart_virtual, MAX_TRACKED_HARTS, ONLINE_HARTS, hart_bit,
+    hart_id_for_processor, hart_map, hart_status, helios_current_processor, mark_hart_online, trap,
+    vmm,
 };
 
 global_asm!(include_str!("hart_lifecycle.S"));
+
+/// Arguments passed by physical address in `a1` to `_hart_restart` when
+/// restarting a stopped hart via SBI HSM `hart_start`.
+#[repr(C)]
+struct RestartArgs {
+    restart_satp: u64,
+    kernel_satp: u64,
+    virtual_entry: usize,
+    context_virt: usize,
+}
+
+impl RestartArgs {
+    const fn empty() -> Self {
+        Self {
+            restart_satp: 0,
+            kernel_satp: 0,
+            virtual_entry: 0,
+            context_virt: 0,
+        }
+    }
+}
+
+struct RestartSlot(UnsafeCell<RestartArgs>);
+
+// SAFETY: each slot is written exclusively by the one restarter of `hart`
+// while `hart` is `STOPPED` in SBI HSM, and read by `hart` after `hart_start`.
+unsafe impl Sync for RestartSlot {}
+
+static RESTART_ARGS: [RestartSlot; MAX_TRACKED_HARTS] =
+    [const { RestartSlot(UnsafeCell::new(RestartArgs::empty())) }; MAX_TRACKED_HARTS];
 
 /// What `stop_current` must carry across the stop, in the layout
 /// `hart_lifecycle.S` and `secondary_entry.S` index.
@@ -68,6 +100,10 @@ struct SavedContext {
 }
 
 const _: () = {
+    assert!(offset_of!(RestartArgs, restart_satp) == 0x00);
+    assert!(offset_of!(RestartArgs, kernel_satp) == 0x08);
+    assert!(offset_of!(RestartArgs, virtual_entry) == 0x10);
+    assert!(offset_of!(RestartArgs, context_virt) == 0x18);
     assert!(offset_of!(SavedContext, ra) == 0x00);
     assert!(offset_of!(SavedContext, sp) == 0x08);
     assert!(offset_of!(SavedContext, tp) == 0x10);
@@ -116,18 +152,20 @@ pub(super) fn stop_current() {
         sie: 0,
         interrupts_enabled: 0,
     };
-    // SAFETY: reading `sscratch` and `sie` has no side effects.
+    // SAFETY: reading `sscratch` has no side effects.
     unsafe {
         asm!("csrr {}, sscratch", out(reg) context.sscratch, options(nomem, nostack));
+    }
+    // SAFETY: reading `sie` has no side effects.
+    unsafe {
         asm!("csrr {}, sie", out(reg) context.sie, options(nomem, nostack));
     }
     context.interrupts_enabled = usize::from(riscv::register::sstatus::read().sie());
 
-    // SAFETY: the departing hart answers no interrupt from here until it
-    // is restarted, and nothing it could take needs servicing: the kernel
-    // has torn its per-processor owners down.
+    riscv::interrupt::supervisor::disable();
+    // SAFETY: `sstatus.SIE` is already clear and this hart is stopping, so
+    // masking all supervisor interrupt enable bits in `sie` is safe.
     unsafe {
-        riscv::interrupt::supervisor::disable();
         asm!("csrw sie, zero", options(nomem, nostack));
     }
     // A far deadline withdraws the pending timer interrupt and leaves the
@@ -141,10 +179,14 @@ pub(super) fn stop_current() {
         __helios_hart_suspend(&raw mut context);
     }
 
-    // SAFETY: restoring the interrupt state the caller ran with.
+    // SAFETY: restoring the `sie` mask saved before stopping.
     unsafe {
         asm!("csrw sie, {}", in(reg) context.sie, options(nomem, nostack));
-        if context.interrupts_enabled != 0 {
+    }
+    if context.interrupts_enabled != 0 {
+        // SAFETY: interrupts were enabled on entry to `stop_current` and
+        // `sie` has just been restored.
+        unsafe {
             riscv::interrupt::supervisor::enable();
         }
     }
@@ -169,22 +211,59 @@ extern "C" fn helios_hart_stop(context: *const SavedContext) -> ! {
 #[unsafe(no_mangle)]
 extern "C" fn helios_hart_resume(hart_id: usize, context: &SavedContext) -> ! {
     let hart = helios_current_processor();
-    debug_assert_eq!(usize::from(hart.id()), hart_id);
+    debug_assert_eq!(hart_id_for_processor(hart), hart_id);
     // Rejoin the running mask before the flush: see the module docs.
     mark_hart_online(hart);
     // SAFETY: the root table was installed at boot, before any hart
-    // stopped.
+    // stopped, and everything running here is in the identity-mapped window.
     unsafe {
         vmm::activate_paging();
+    }
+    // SAFETY: `stvec` points at this backend's trap entry and is never
+    // redirected elsewhere.
+    unsafe {
         trap::install_trap_vector();
+    }
+    // SAFETY: restores the hart's trap stack top saved in `context.sscratch`
+    // while supervisor interrupts are still masked.
+    unsafe {
         asm!("csrw sscratch, {}", in(reg) context.sscratch, options(nomem, nostack));
+    }
+    // SAFETY: clears any stale pending supervisor software interrupt bit
+    // (`sip.SSIP`) before resuming execution.
+    unsafe {
         asm!("csrc sip, {}", in(reg) 1usize << 1, options(nomem, nostack));
     }
+    super::wake_pending_slot(hart).store(false, Ordering::Release);
     sbi_rt::set_timer(u64::MAX);
+    if let Some(runtime) = super::installed_hart_runtime()
+        && let Some(interrupts) = runtime.external_interrupts
+    {
+        interrupts.open();
+    }
     parked_slot(hart).store(0, Ordering::Release);
     // SAFETY: `context` is the one `__helios_hart_suspend` filled for
     // this hart.
     unsafe { __helios_hart_resume_return(context) }
+}
+
+pub(super) fn wait_hart_stopped(hart: ProcessorId) {
+    let slot = parked_slot(hart);
+    while slot.load(Ordering::Acquire) == 0 {
+        core::hint::spin_loop();
+    }
+    loop {
+        match hart_status(hart) {
+            sbi_spec::hsm::hart_state::STOPPED => return,
+            sbi_spec::hsm::hart_state::STARTED | sbi_spec::hsm::hart_state::STOP_PENDING => {
+                core::hint::spin_loop();
+            }
+            state => panic!(
+                "hart {} reported unexpected SBI HSM state {state} while stopping",
+                hart.id()
+            ),
+        }
+    }
 }
 
 pub(super) fn restart_processor(hart: ProcessorId) {
@@ -207,14 +286,28 @@ pub(super) fn restart_processor(hart: ProcessorId) {
             ),
         }
     }
-    let ret = sbi_rt::hart_start(
-        usize::from(hart.id()),
-        core::ptr::addr_of!(_hart_restart).addr(),
-        context,
-    );
+    let restart_phys = vmm::kernel_virt_to_phys(core::ptr::addr_of!(_hart_restart).addr());
+    let restart_satp = vmm::build_restart_satp(restart_phys);
+    let kernel_satp = vmm::kernel_satp();
+    let slot_index = usize::from(hart.id());
+    let hart_id = hart_id_for_processor(hart);
+    let restart_slot = &RESTART_ARGS[slot_index];
+    // SAFETY: `hart` is `STOPPED` in SBI HSM and has not been started again,
+    // so this restarter has exclusive access to `RESTART_ARGS[slot_index]`.
+    unsafe {
+        restart_slot.0.get().write(RestartArgs {
+            restart_satp,
+            kernel_satp,
+            virtual_entry: core::ptr::addr_of!(_hart_restart_virtual).addr(),
+            context_virt: context,
+        });
+    }
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let restart_args_phys = vmm::kernel_virt_to_phys(restart_slot.0.get().addr());
+    let ret = sbi_rt::hart_start(hart_id, restart_phys, restart_args_phys);
     assert!(
         ret.is_ok(),
-        "failed to restart hart {} via SBI HSM: error={} value={}",
+        "failed to restart processor {} (hart {hart_id}) via SBI HSM: error={} value={}",
         hart.id(),
         ret.error,
         ret.value
@@ -226,28 +319,41 @@ pub(super) fn restart_processor(hart: ProcessorId) {
 ///
 /// The mask is [`ONLINE_HARTS`], not every hart: SBI refuses a fence that
 /// names a hart that is not started, and a stopped hart flushes its whole
-/// TLB before rejoining. A hart can leave between reading the mask and the
-/// call, which SBI reports as an invalid parameter; the mask is then read
-/// again, and an error that survives an unchanged mask is a real one.
+/// TLB before rejoining. Logical processor bits are translated into physical
+/// SBI `HartMask` batches at this boundary. A hart can leave between reading
+/// the mask and the call, which SBI reports as an invalid parameter; the mask
+/// is then read again, and an error that survives an unchanged mask is a real
+/// one.
 pub(super) fn remote_sfence_vma(start: usize, len: usize) {
     let own = hart_bit(helios_current_processor());
+    let map = hart_map();
     let mut previous = 0;
-    loop {
+    'retry: loop {
         let mask = ONLINE_HARTS.load(Ordering::SeqCst) & !own;
         if mask == 0 {
             return;
         }
-        let ret = sbi_rt::remote_sfence_vma(sbi_rt::HartMask::from_mask_base(mask, 0), start, len);
-        if ret.is_ok() {
-            return;
+        for batch in map.sbi_hart_mask_batches(mask) {
+            let ret = sbi_rt::remote_sfence_vma(
+                sbi_rt::HartMask::from_mask_base(batch.mask, batch.base),
+                start,
+                len,
+            );
+            if ret.is_ok() {
+                continue;
+            }
+            assert!(
+                ret.error == sbi_spec::binary::RET_ERR_INVALID_PARAM && mask != previous,
+                "SBI remote_sfence_vma failed for user VA {start:#x}+{len:#x} on logical mask \
+                 {mask:#x} (hart mask={:#x} base={:#x}): error={} value={}",
+                batch.mask,
+                batch.base,
+                ret.error,
+                ret.value
+            );
+            previous = mask;
+            continue 'retry;
         }
-        assert!(
-            ret.error == sbi_spec::binary::RET_ERR_INVALID_PARAM && mask != previous,
-            "SBI remote_sfence_vma failed for user VA {start:#x}+{len:#x} on harts {mask:#x}: \
-             error={} value={}",
-            ret.error,
-            ret.value
-        );
-        previous = mask;
+        return;
     }
 }

@@ -34,6 +34,7 @@
 
 use alloc::alloc::{Layout, alloc_zeroed, handle_alloc_error};
 use alloc::boxed::Box;
+use arm_sysregs::el1::accessors::{read_apiakeyhi_el1, read_apiakeylo_el1};
 use core::arch::{asm, global_asm, naked_asm};
 use core::cell::UnsafeCell;
 use core::mem::{offset_of, size_of};
@@ -44,6 +45,7 @@ use smccc::psci::{self, AffinityState, LowestAffinityLevel};
 use smccc::{Call, Hvc, Smc};
 
 use crate::gic::Gic;
+use crate::isolation::UserIsolation;
 use crate::platform::PsciConduit;
 
 const PAGE_BYTES: usize = 4096;
@@ -68,8 +70,8 @@ const TABLE_DESCRIPTOR: u64 = 0b11;
 /// `TCR_EL1` fields of the TTBR0 half the identity map uses: a 48-bit
 /// address space, 4 KiB granule, write-back write-allocate inner
 /// shareable table walks, walks enabled.
-const IDMAP_TCR_TTBR0_MASK: u64 = 0xffff;
-const IDMAP_TCR_TTBR0: u64 = 16 | (0b01 << 8) | (0b01 << 10) | (0b11 << 12);
+pub(crate) const IDMAP_TCR_TTBR0_MASK: u64 = 0xffff;
+pub(crate) const IDMAP_TCR_TTBR0: u64 = 16 | (0b01 << 8) | (0b01 << 10) | (0b11 << 12);
 
 const RUNNING: u8 = 0;
 const STOPPING: u8 = 1;
@@ -120,6 +122,14 @@ pub(crate) struct ResumeContext {
     continuation: u64,
     /// Physical address of the entry code, `CPU_ON`'s entry point.
     entry_physical: u64,
+    /// The host may run at EL1 or EL2; PSCI resumes at the highest level.
+    exception_level: u64,
+    hcr: u64,
+    apia_lo: u64,
+    apia_hi: u64,
+    mte_enabled: u64,
+    gcr: u64,
+    rgsr: u64,
     idmap: [Table; 3],
 }
 
@@ -141,6 +151,16 @@ const _: () = {
     assert!(offset_of!(ResumeContext, idmap_ttbr0) == 272);
     assert!(offset_of!(ResumeContext, self_virtual) == 280);
     assert!(offset_of!(ResumeContext, continuation) == 288);
+    assert!(offset_of!(ResumeContext, exception_level) == 304);
+    assert!(offset_of!(ResumeContext, hcr) == 312);
+    assert!(offset_of!(ResumeContext, apia_lo) == 320);
+    assert!(offset_of!(ResumeContext, apia_hi) == 328);
+    assert!(offset_of!(ResumeContext, mte_enabled) == 336);
+    assert!(offset_of!(ResumeContext, gcr) == 344);
+    assert!(offset_of!(ResumeContext, rgsr) == 352);
+    // ARM DEN0022D §5.1.10 (`SYSTEM_OFF`) and §5.1.11 (`SYSTEM_RESET`).
+    assert!(psci::PSCI_SYSTEM_OFF == 0x8400_0008);
+    assert!(psci::PSCI_SYSTEM_RESET == 0x8400_0009);
 };
 
 impl ResumeContext {
@@ -176,6 +196,10 @@ impl Psci {
         Self { conduit }
     }
 
+    pub(crate) fn conduit(self) -> PsciConduit {
+        self.conduit
+    }
+
     fn cpu_on(self, mpidr: u64, entry: u64, context: u64) -> Result<(), psci::Error> {
         fn call<C: Call>(mpidr: u64, entry: u64, context: u64) -> Result<(), psci::Error> {
             psci::cpu_on::<C>(mpidr, entry, context)
@@ -190,6 +214,86 @@ impl Psci {
         match self.conduit {
             PsciConduit::Hvc => psci::affinity_info::<Hvc>(mpidr, LowestAffinityLevel::All),
             PsciConduit::Smc => psci::affinity_info::<Smc>(mpidr, LowestAffinityLevel::All),
+        }
+    }
+
+    pub(crate) fn wait_affinity_off(self, mpidr: u64, timebase: Timebase) {
+        let target = mpidr & PSCI_TARGET_MASK;
+        let deadline = crate::read_counter()
+            .checked_add(timebase.frequency() * OFF_DEADLINE_SECONDS)
+            .unwrap_or_else(|| panic!("AArch64 processor power-off deadline overflow"));
+        loop {
+            let state = self.affinity_info(target).unwrap_or_else(|error| {
+                panic!("PSCI AFFINITY_INFO for {mpidr:#x} failed: {error}")
+            });
+            if state == AffinityState::Off {
+                return;
+            }
+            assert!(
+                crate::read_counter() <= deadline,
+                "AArch64 processor {mpidr:#x} did not power off \
+                 (PSCI AFFINITY_INFO reports {state:?})"
+            );
+            core::hint::spin_loop();
+        }
+    }
+
+    pub(crate) fn cpu_off_current(conduit: PsciConduit) -> ! {
+        let result = match conduit {
+            PsciConduit::Hvc => psci::cpu_off::<Hvc>(),
+            PsciConduit::Smc => psci::cpu_off::<Smc>(),
+        };
+        match result {
+            Ok(()) => panic!("PSCI CPU_OFF returned success, which the specification forbids"),
+            Err(error) => panic!("PSCI CPU_OFF failed on secondary processor: {error}"),
+        }
+    }
+
+    /// Powers the machine off through PSCI `SYSTEM_OFF` (`0x8400_0008`,
+    /// ARM DEN0022D §5.1.10).
+    ///
+    /// `SYSTEM_OFF` does not return on success; returning at all is a firmware
+    /// failure.
+    pub(crate) fn system_off(self) -> ! {
+        let result = match self.conduit {
+            PsciConduit::Hvc => psci::system_off::<Hvc>(),
+            PsciConduit::Smc => psci::system_off::<Smc>(),
+        };
+        match result {
+            Ok(()) => panic!(
+                "PSCI SYSTEM_OFF ({:#x}) via {:?} returned success, which ARM DEN0022D forbids",
+                psci::PSCI_SYSTEM_OFF,
+                self.conduit
+            ),
+            Err(error) => panic!(
+                "PSCI SYSTEM_OFF ({:#x}) via {:?} failed: {error}",
+                psci::PSCI_SYSTEM_OFF,
+                self.conduit
+            ),
+        }
+    }
+
+    /// Reboots the machine through PSCI `SYSTEM_RESET` (`0x8400_0009`,
+    /// ARM DEN0022D §5.1.11).
+    ///
+    /// `SYSTEM_RESET` does not return on success; returning at all is a
+    /// firmware failure.
+    pub(crate) fn system_reset(self) -> ! {
+        let result = match self.conduit {
+            PsciConduit::Hvc => psci::system_reset::<Hvc>(),
+            PsciConduit::Smc => psci::system_reset::<Smc>(),
+        };
+        match result {
+            Ok(()) => panic!(
+                "PSCI SYSTEM_RESET ({:#x}) via {:?} returned success, which ARM DEN0022D forbids",
+                psci::PSCI_SYSTEM_RESET,
+                self.conduit
+            ),
+            Err(error) => panic!(
+                "PSCI SYSTEM_RESET ({:#x}) via {:?} failed: {error}",
+                psci::PSCI_SYSTEM_RESET,
+                self.conduit
+            ),
         }
     }
 }
@@ -221,7 +325,14 @@ impl ProcessorPower {
     /// `mpidr` is the calling processor's own `MPIDR_EL1`. Returns at
     /// once, stopping nothing, when [`ProcessorPower::restart`] already
     /// ran for this stop.
-    pub(crate) fn stop(&self, psci: Psci, mpidr: u64, gic: &Gic, wake_pending: &AtomicBool) {
+    pub(crate) fn stop(
+        &self,
+        psci: Psci,
+        mpidr: u64,
+        gic: &Gic,
+        wake_pending: &AtomicBool,
+        isolation: UserIsolation,
+    ) {
         let daif = crate::read_daif();
         crate::mask_irq();
         let context = self.context.get();
@@ -267,7 +378,10 @@ impl ProcessorPower {
 
         // Restarted: the entry code restored the translation regime, the
         // vectors, the runtime pointer and the callee-saved registers. What
-        // is left is the processor's own hardware state.
+        // is left is the processor's own hardware state: SCTLR_EL1 came
+        // back with SPAN clear, but PSTATE.PAN is not part of what the
+        // entry restores.
+        isolation.enable_on_current_processor();
         crate::enable_pmu_for_current_processor();
         gic.attach_current_processor(mpidr);
         wake_pending.store(false, Ordering::Release);
@@ -317,23 +431,7 @@ impl ProcessorPower {
             core::hint::spin_loop();
         }
         let target = mpidr & PSCI_TARGET_MASK;
-        let deadline = crate::read_counter()
-            .checked_add(timebase.frequency() * OFF_DEADLINE_SECONDS)
-            .unwrap_or_else(|| panic!("AArch64 processor power-off deadline overflow"));
-        loop {
-            let state = psci.affinity_info(target).unwrap_or_else(|error| {
-                panic!("PSCI AFFINITY_INFO for {mpidr:#x} failed: {error}")
-            });
-            if state == AffinityState::Off {
-                break;
-            }
-            assert!(
-                crate::read_counter() <= deadline,
-                "AArch64 processor {mpidr:#x} did not power off after it announced its stop \
-                 (PSCI AFFINITY_INFO reports {state:?})"
-            );
-            core::hint::spin_loop();
-        }
+        psci.wait_affinity_off(mpidr, timebase);
         // SAFETY: `Stopping` was published after these two words were
         // written, and nothing writes them again until the processor runs.
         let (entry, context) = unsafe {
@@ -342,6 +440,22 @@ impl ProcessorPower {
         };
         psci.cpu_on(target, entry, context)
             .unwrap_or_else(|error| panic!("PSCI CPU_ON for {mpidr:#x} failed: {error}"));
+    }
+
+    /// Waits until the processor has entered `STOPPING` and firmware reports
+    /// it powered off via `PSCI AFFINITY_INFO`.
+    pub(crate) fn wait_stopped(&self, psci: Psci, mpidr: u64, timebase: Timebase) {
+        let deadline = crate::read_counter()
+            .checked_add(timebase.frequency() * OFF_DEADLINE_SECONDS)
+            .unwrap_or_else(|| panic!("AArch64 processor stop wait deadline overflow"));
+        while self.state.load(Ordering::Acquire) != STOPPING {
+            assert!(
+                crate::read_counter() <= deadline,
+                "AArch64 processor {mpidr:#x} did not enter STOPPING state before deadline"
+            );
+            core::hint::spin_loop();
+        }
+        psci.wait_affinity_off(mpidr, timebase);
     }
 }
 
@@ -418,6 +532,18 @@ unsafe fn prepare_context(context: *mut ResumeContext, psci: Psci) {
     context.sp_el0 = read_system_register!("sp_el0");
     context.fpcr = read_system_register!("fpcr");
     context.conduit = psci.conduit as u64;
+    context.apia_lo = read_apiakeylo_el1().bits();
+    context.apia_hi = read_apiakeyhi_el1().bits();
+    let (mte_enabled, gcr, rgsr) = crate::tagging::save_registers();
+    context.mte_enabled = u64::from(mte_enabled);
+    context.gcr = gcr;
+    context.rgsr = rgsr;
+    context.exception_level = crate::current_exception_level();
+    context.hcr = if context.exception_level == 2 << 2 {
+        read_system_register!("hcr_el2")
+    } else {
+        0
+    };
 
     // The identity map needs a Normal write-back attribute and the one
     // that is there is whichever index the live MAIR gives it.
@@ -502,6 +628,7 @@ unsafe extern "C" fn save_and_power_off(
     power_off: unsafe extern "C" fn(*const ResumeContext) -> u64,
 ) -> u64 {
     naked_asm!(
+        "hint #34",
         "stp x19, x20, [x0, #0]",
         "stp x21, x22, [x0, #16]",
         "stp x23, x24, [x0, #32]",

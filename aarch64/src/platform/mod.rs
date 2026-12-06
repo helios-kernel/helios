@@ -30,7 +30,9 @@ use core::ptr::NonNull;
 
 use arm_gic::{IntId, Trigger};
 pub(crate) use helios_firmware::MPIDR_AFFINITY_MASK;
-use helios_firmware::{DeviceTreeNuma, FirmwareNumaError, ProcessorIdentities};
+use helios_firmware::{
+    DeviceTreeNuma, FirmwareIommuError, FirmwareNumaError, ProcessorIdentities, VirtioIommuTopology,
+};
 use helios_hal::numa::NumaTopology;
 use r_efi::efi::SystemTable;
 use thiserror::Error;
@@ -63,7 +65,10 @@ const MAX_GRANTABLE_DEVICES: usize = 8;
 /// A machine that describes more is refused rather than described
 /// partially: a processor whose redistributor the kernel cannot name
 /// is one it cannot take an interrupt on.
-const MAX_PROCESSORS: usize = 64;
+const MAX_PROCESSORS: usize = helios_firmware::MAX_GIC_PROCESSORS;
+
+/// Redistributor discovery ranges the description can hold.
+const MAX_REDISTRIBUTOR_REGIONS: usize = helios_firmware::MAX_GIC_REDISTRIBUTOR_REGIONS;
 
 /// A physical MMIO window, as the firmware describes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,12 +161,12 @@ pub(crate) struct RedistributorAffinity {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GicDescription {
     pub(crate) distributor: MmioRegion,
-    /// The redistributor discovery range: one frame pair per processor,
-    /// laid out back to back with the stride the frames report.
-    pub(crate) redistributor: MmioRegion,
+    /// Every redistributor discovery range the firmware published: each holds
+    /// one or more contiguous frame pairs, terminated by `GICR_TYPER.Last`.
+    pub(crate) redistributor_regions: Slots<MmioRegion, MAX_REDISTRIBUTOR_REGIONS>,
     /// The processor each redistributor frame belongs to, when the
     /// firmware names them. ACPI does, through the MADT's GICC entries;
-    /// a device tree gives only the range, and the driver matches each
+    /// a device tree gives only the ranges, and the driver matches each
     /// frame by the affinity it reports for itself. Both are correct —
     /// this is the firmware's own answer where there is one.
     pub(crate) redistributors: Slots<RedistributorAffinity, MAX_PROCESSORS>,
@@ -231,6 +236,30 @@ impl fmt::Display for PlatformSource {
     }
 }
 
+/// Maximum PCI memory-mapped BAR windows one host bridge may declare.
+pub(crate) const MAX_PCI_MEMORY_WINDOWS: usize = 4;
+
+/// One PCI MMIO aperture (32-bit or 64-bit) exported by the host bridge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PciMemoryWindowDesc {
+    pub(crate) pci_base: u64,
+    pub(crate) cpu_base: u64,
+    pub(crate) size: u64,
+}
+
+/// The PCIe ECAM host bridge as described by either Devicetree
+/// (`pci-host-ecam-generic`) or ACPI (`MCFG` + `PNP0A08`/`PNP0A03` `_CRS`/`_PRT`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PciHostDescription {
+    pub(crate) ecam_base: usize,
+    pub(crate) segment: u16,
+    pub(crate) bus_start: u8,
+    pub(crate) bus_end: u8,
+    pub(crate) memory_windows: Slots<PciMemoryWindowDesc, MAX_PCI_MEMORY_WINDOWS>,
+    /// Root-bus INTx routing table indexed by `[device (0..32)][pin - 1 (0..4)]`.
+    pub(crate) intx: [[Option<SpiInterrupt>; 4]; 32],
+}
+
 /// The machine, as its firmware describes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PlatformDescription {
@@ -242,10 +271,14 @@ pub(crate) struct PlatformDescription {
     /// runs; it just cannot take a processor offline, and says so when
     /// asked to.
     pub(crate) psci: Option<PsciConduit>,
-    /// The real-time clock, when the platform has one. A machine
-    /// without one leaves the kernel's wall clock reading as uptime.
+    /// The real-time clock accessible to the kernel, if there is one.
     pub(crate) rtc: Option<MmioRegion>,
     pub(crate) virtio: Slots<VirtioMmioSlot, MAX_VIRTIO_MMIO_SLOTS>,
+    /// The PCIe ECAM host bridge, when the firmware describes one.
+    pub(crate) pci: Option<PciHostDescription>,
+    /// The `virtio-iommu-pci` translation topology, from Devicetree
+    /// `iommu-map` or ACPI `VIOT`, when present.
+    pub(crate) iommu: Option<VirtioIommuTopology>,
     /// Hardware no kernel driver claims, offered to driver plugins.
     pub(crate) grantable: Slots<GrantableDevice, MAX_GRANTABLE_DEVICES>,
     /// The TPM 2.0, when the firmware describes one: the ACPI TPM2
@@ -320,6 +353,8 @@ pub(crate) enum PlatformError {
     Acpi(#[from] AcpiError),
     #[error("the firmware's NUMA description is refused: {0}")]
     Numa(#[from] FirmwareNumaError),
+    #[error("the firmware's IOMMU description is refused: {0}")]
+    Iommu(#[from] FirmwareIommuError),
     #[error("the firmware's own device tree cannot be read: {0}")]
     FirmwareTree(#[from] FirmwareTreeError),
     #[error(

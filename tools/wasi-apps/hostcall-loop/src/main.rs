@@ -12,6 +12,17 @@ use helios_bench_metrics::report_metric;
 use thiserror::Error;
 use wasi::clocks::monotonic_clock;
 
+wit_bindgen::generate!({
+    path: "../../../wit/deps/clocks.wit",
+    inline: "
+        package helios:hostcall-loop;
+        world hostcall-loop {
+            import wasi:clocks/monotonic-clock@0.3.0;
+        }
+    ",
+    generate_all,
+});
+
 #[derive(Debug, Error)]
 enum HostcallLoopError {
     #[error("usage: hostcall-loop <calls>")]
@@ -55,6 +66,9 @@ fn main() -> Result<(), HostcallLoopError> {
     let elapsed = Duration::from_nanos(last - started);
 
     println!("hostcall-loop:{calls}");
-    report_metric("ns_per_call", format!("{:.2}", elapsed.as_nanos() as f64 / calls as f64));
+    report_metric(
+        "ns_per_call",
+        format!("{:.2}", elapsed.as_nanos() as f64 / calls as f64),
+    );
     Ok(())
 }

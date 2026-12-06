@@ -12,22 +12,31 @@
 //! have to split its records, and a bounded range-set would have to drop
 //! one, which is exactly the case where the guarantee matters.
 //!
-//! Concurrency contract: the bitmap sits behind an
-//! [`IrqSafeMutex`] taken for the length of a word walk and never held
-//! across an await. The lock masks interrupts while it is held because
-//! it is reached from the frame allocators, which an interrupt handler
-//! also reaches (#206). It is grown only from
-//! [`ReportedFrames::cover`], which runs during single-processor
-//! bring-up.
+//! # Concurrency contract
+//!
+//! The span (`base_frame`, `frames`, and `words` backing) is established
+//! during single-processor pool initialization through
+//! [`ReportedFrames::cover`] (`&mut self`) and is immutable once shared.
+//! Every runtime operation (`mark`, `take_bytes`, `count`) is lock-free
+//! over `AtomicU64` bitmap words and a cache-padded `AtomicUsize` count:
+//! - [`ReportedFrames::take_bytes`] checks `count` with an `Acquire` load
+//!   first; when nothing is reported it returns `false` without touching
+//!   the bitmap or taking any lock. When frames are reported, it reads
+//!   the overlapping bitmap words first and issues `fetch_and` (`AcqRel`)
+//!   only on words that actually carry a set bit in the covered range.
+//! - [`ReportedFrames::mark`] sets bits with `fetch_or` (`AcqRel`) and
+//!   adds only the bits that transitioned `0 -> 1` to `count` (`Release`).
+//! - Every frame is owned exclusively while marked (before returning to
+//!   the pool) and owned exclusively while taken (after allocation), so
+//!   distinct processors only ever share a word through distinct bits.
 
 extern crate alloc;
 
-use core::future::Future;
-
-use alloc::vec;
 use alloc::vec::Vec;
+use core::future::Future;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use crate::memory::irq_safe::IrqSafeMutex;
+use crossbeam_utils::CachePadded;
 use helios_hal::pmm::{PhysFrame, PhysFrameRange};
 
 /// Runs a single [`visit_free_runs`] pass holds at once.
@@ -44,36 +53,86 @@ const BITS_PER_WORD: usize = u64::BITS as usize;
 
 /// The frames a pool has shown to a free-page consumer.
 pub(crate) struct ReportedFrames {
-    bits: IrqSafeMutex<FrameBitmap>,
+    base_frame: usize,
+    frames: usize,
+    words: Vec<AtomicU64>,
+    /// Number of currently marked frames. Alone on its cache line so
+    /// concurrent `take_bytes` fast-path loads never share a line with
+    /// unrelated node fields, and written only when bits actually change.
+    count: CachePadded<AtomicUsize>,
 }
 
 impl ReportedFrames {
     pub(crate) const fn new() -> Self {
         Self {
-            bits: IrqSafeMutex::new(FrameBitmap::empty()),
+            base_frame: 0,
+            frames: 0,
+            words: Vec::new(),
+            count: CachePadded::new(AtomicUsize::new(0)),
         }
     }
 
     /// Grows the map to cover the byte range `[start, end)`.
     ///
-    /// Called once per memory region a backend publishes, before any
-    /// allocation is served from it.
-    pub(crate) fn cover(&self, start: usize, end: usize) {
+    /// Called once per memory region during single-processor pool
+    /// construction, before any allocation is served from it.
+    pub(crate) fn cover(&mut self, start: usize, end: usize) {
         if end <= start {
             return;
         }
         let first = start / PhysFrame::SIZE;
         let last = end.div_ceil(PhysFrame::SIZE);
-        self.bits.with(|bits| bits.cover(first, last));
+        if self.frames == 0 {
+            self.base_frame = first;
+            self.frames = last - first;
+            self.words = zero_atomic_words(self.frames.div_ceil(BITS_PER_WORD));
+            return;
+        }
+        let base = self.base_frame.min(first);
+        let span_end = (self.base_frame + self.frames).max(last);
+        if base == self.base_frame && span_end == self.base_frame + self.frames {
+            return;
+        }
+        let mut grown = zero_atomic_words((span_end - base).div_ceil(BITS_PER_WORD));
+        for index in 0..self.frames {
+            let word = *self.words[index / BITS_PER_WORD].get_mut();
+            if word & (1_u64 << (index % BITS_PER_WORD)) != 0 {
+                let moved = self.base_frame + index - base;
+                *grown[moved / BITS_PER_WORD].get_mut() |= 1_u64 << (moved % BITS_PER_WORD);
+            }
+        }
+        self.base_frame = base;
+        self.frames = span_end - base;
+        self.words = grown;
     }
 
     /// Records that `range` has been shown to a consumer.
     pub(crate) fn mark(&self, range: PhysFrameRange) {
-        self.bits.with(|bits| {
-            for frame in 0..range.frame_count {
-                bits.set(range.start.index() + frame);
-            }
-        });
+        if range.is_empty() || self.frames == 0 {
+            return;
+        }
+        let first = range.start.index();
+        let last = first.saturating_add(range.frame_count);
+        let pool_end = self.base_frame + self.frames;
+        if last <= self.base_frame || first >= pool_end {
+            return;
+        }
+        let rel_start = first.saturating_sub(self.base_frame);
+        let rel_end = last.min(pool_end) - self.base_frame;
+        let mut added = 0_usize;
+        let mut idx = rel_start;
+        while idx < rel_end {
+            let word_idx = idx / BITS_PER_WORD;
+            let bit_idx = idx % BITS_PER_WORD;
+            let take = (rel_end - idx).min(BITS_PER_WORD - bit_idx);
+            let mask = bit_mask(bit_idx, take);
+            let prev = self.words[word_idx].fetch_or(mask, Ordering::AcqRel);
+            added += (mask & !prev).count_ones() as usize;
+            idx += take;
+        }
+        if added != 0 {
+            self.count.fetch_add(added, Ordering::Release);
+        }
     }
 
     /// Clears the bytes `[start, start + len)` and reports whether any
@@ -87,50 +146,65 @@ impl ReportedFrames {
     /// consumer left behind.
     #[must_use]
     pub(crate) fn take_bytes(&self, start: usize, len: usize) -> bool {
-        if len == 0 {
+        if len == 0 || self.frames == 0 || self.count.load(Ordering::Acquire) == 0 {
             return false;
         }
-        let covered = start.div_ceil(PhysFrame::SIZE)..(start + len) / PhysFrame::SIZE;
-        self.bits.with(|bits| {
-            let mut found = false;
-            for frame in start / PhysFrame::SIZE..(start + len).div_ceil(PhysFrame::SIZE) {
-                if !bits.get(frame) {
-                    continue;
-                }
+        let end = start.saturating_add(len);
+        let touched_start = start / PhysFrame::SIZE;
+        let touched_end = end.div_ceil(PhysFrame::SIZE);
+        let pool_end = self.base_frame + self.frames;
+        if touched_end <= self.base_frame || touched_start >= pool_end {
+            return false;
+        }
+        let rel_start = touched_start.saturating_sub(self.base_frame);
+        let rel_end = touched_end.min(pool_end) - self.base_frame;
+
+        let covered_start = start.div_ceil(PhysFrame::SIZE);
+        let covered_end = end / PhysFrame::SIZE;
+        let (cov_start, cov_end) = if covered_start < covered_end
+            && covered_end > self.base_frame
+            && covered_start < pool_end
+        {
+            (
+                covered_start.saturating_sub(self.base_frame),
+                covered_end.min(pool_end) - self.base_frame,
+            )
+        } else {
+            (0, 0)
+        };
+
+        let mut found = false;
+        let mut cleared = 0_usize;
+        let mut idx = rel_start;
+        while idx < rel_end {
+            let word_idx = idx / BITS_PER_WORD;
+            let bit_idx = idx % BITS_PER_WORD;
+            let take = (rel_end - idx).min(BITS_PER_WORD - bit_idx);
+            let inspect_mask = bit_mask(bit_idx, take);
+            let word = self.words[word_idx].load(Ordering::Acquire);
+            if word & inspect_mask != 0 {
                 found = true;
-                if covered.contains(&frame) {
-                    bits.clear(frame);
+                let clear_start = idx.max(cov_start);
+                let clear_end = (idx + take).min(cov_end);
+                if clear_start < clear_end {
+                    let clear_mask = bit_mask(clear_start % BITS_PER_WORD, clear_end - clear_start);
+                    if word & clear_mask != 0 {
+                        let prev = self.words[word_idx].fetch_and(!clear_mask, Ordering::AcqRel);
+                        cleared += (prev & clear_mask).count_ones() as usize;
+                    }
                 }
             }
-            found
-        })
-    }
-
-    /// Clears the marks over `[start, start + len)` when the bitmap can
-    /// be taken without waiting, and reports whether it was.
-    ///
-    /// This is the page-fault path's form. That path zeroes the frame
-    /// unconditionally, so a mark it fails to clear costs one redundant
-    /// zeroing the next time the frame is handed out and nothing else —
-    /// whereas waiting for the lock would be waiting on whatever the
-    /// fault interrupted, which may be the context holding it.
-    pub(crate) fn try_clear_bytes(&self, start: usize, len: usize) -> bool {
-        if len == 0 {
-            return false;
+            idx += take;
         }
-        let covered = start.div_ceil(PhysFrame::SIZE)..(start + len) / PhysFrame::SIZE;
-        self.bits
-            .try_with(|bits| {
-                for frame in covered {
-                    bits.clear(frame);
-                }
-            })
-            .is_some()
+        if cleared != 0 {
+            self.count.fetch_sub(cleared, Ordering::Release);
+        }
+        found
     }
 
     /// How many frames are currently marked.
     pub(crate) fn count(&self) -> usize {
-        self.bits.with(|bits| bits.count())
+        self.count.load(Ordering::Acquire)
     }
 }
 
@@ -140,78 +214,20 @@ impl Default for ReportedFrames {
     }
 }
 
-/// One bit per frame over a contiguous span of frame indices.
-struct FrameBitmap {
-    base_frame: usize,
-    frames: usize,
-    words: Vec<u64>,
+fn zero_atomic_words(len: usize) -> Vec<AtomicU64> {
+    let mut words = Vec::with_capacity(len);
+    words.resize_with(len, || AtomicU64::new(0));
+    words
 }
 
-impl FrameBitmap {
-    const fn empty() -> Self {
-        Self {
-            base_frame: 0,
-            frames: 0,
-            words: Vec::new(),
-        }
+fn bit_mask(bit_idx: usize, count: usize) -> u64 {
+    debug_assert!(bit_idx < BITS_PER_WORD);
+    debug_assert!(count > 0 && bit_idx + count <= BITS_PER_WORD);
+    if count == BITS_PER_WORD {
+        u64::MAX
+    } else {
+        ((1_u64 << count) - 1) << bit_idx
     }
-
-    fn cover(&mut self, first: usize, last: usize) {
-        if self.frames == 0 {
-            self.base_frame = first;
-            self.frames = last - first;
-            self.words = vec![0; self.frames.div_ceil(BITS_PER_WORD)];
-            return;
-        }
-        let base = self.base_frame.min(first);
-        let end = (self.base_frame + self.frames).max(last);
-        if base == self.base_frame && end == self.base_frame + self.frames {
-            return;
-        }
-        let mut grown = vec![0_u64; (end - base).div_ceil(BITS_PER_WORD)];
-        for index in 0..self.frames {
-            if word_bit(&self.words, index) {
-                let moved = self.base_frame + index - base;
-                grown[moved / BITS_PER_WORD] |= 1 << (moved % BITS_PER_WORD);
-            }
-        }
-        self.base_frame = base;
-        self.frames = end - base;
-        self.words = grown;
-    }
-
-    fn get(&self, frame: usize) -> bool {
-        self.index_of(frame)
-            .is_some_and(|index| word_bit(&self.words, index))
-    }
-
-    fn set(&mut self, frame: usize) {
-        if let Some(index) = self.index_of(frame) {
-            self.words[index / BITS_PER_WORD] |= 1 << (index % BITS_PER_WORD);
-        }
-    }
-
-    fn clear(&mut self, frame: usize) {
-        if let Some(index) = self.index_of(frame) {
-            self.words[index / BITS_PER_WORD] &= !(1 << (index % BITS_PER_WORD));
-        }
-    }
-
-    fn count(&self) -> usize {
-        self.words
-            .iter()
-            .map(|word| word.count_ones() as usize)
-            .sum()
-    }
-
-    fn index_of(&self, frame: usize) -> Option<usize> {
-        let index = frame.checked_sub(self.base_frame)?;
-        (index < self.frames).then_some(index)
-    }
-}
-
-fn word_bit(words: &[u64], index: usize) -> bool {
-    words[index / BITS_PER_WORD] & (1 << (index % BITS_PER_WORD)) != 0
 }
 
 /// Shows free runs of `min_frames` frames to `visit`, holding each one
@@ -275,7 +291,7 @@ mod tests {
 
     #[test]
     fn taking_a_marked_range_reports_it_and_clears_it() {
-        let reported = ReportedFrames::new();
+        let mut reported = ReportedFrames::new();
         reported.cover(0, 64 * PhysFrame::SIZE);
 
         assert!(!take(&reported, range(0, 4)), "nothing has been reported");
@@ -294,7 +310,7 @@ mod tests {
     /// piece has to carry the clobbered mark that the run had.
     #[test]
     fn a_reported_run_stays_marked_where_it_was_not_taken() {
-        let reported = ReportedFrames::new();
+        let mut reported = ReportedFrames::new();
         reported.cover(0, 64 * PhysFrame::SIZE);
         reported.mark(range(16, 8));
 
@@ -312,7 +328,7 @@ mod tests {
     /// region can start below the first one.
     #[test]
     fn growing_the_map_downwards_keeps_the_marks_it_had() {
-        let reported = ReportedFrames::new();
+        let mut reported = ReportedFrames::new();
         reported.cover(64 * PhysFrame::SIZE, 128 * PhysFrame::SIZE);
         reported.mark(range(70, 2));
 
@@ -326,7 +342,7 @@ mod tests {
     /// must not panic the caller that asks about it either.
     #[test]
     fn frames_outside_the_published_regions_are_never_marked() {
-        let reported = ReportedFrames::new();
+        let mut reported = ReportedFrames::new();
         reported.cover(0, 8 * PhysFrame::SIZE);
         reported.mark(range(100, 4));
         assert_eq!(reported.count(), 0);
@@ -334,9 +350,77 @@ mod tests {
     }
 
     #[test]
+    fn sub_frame_take_leaves_partial_frames_marked_and_clears_whole_interior_frames() {
+        let mut reported = ReportedFrames::new();
+        reported.cover(0, 16 * PhysFrame::SIZE);
+        reported.mark(range(4, 3));
+        assert_eq!(reported.count(), 3);
+
+        // Half of frame 4, all of frame 5, half of frame 6.
+        assert!(reported.take_bytes(
+            4 * PhysFrame::SIZE + PhysFrame::SIZE / 2,
+            2 * PhysFrame::SIZE
+        ));
+        assert_eq!(
+            reported.count(),
+            2,
+            "only the completely covered interior frame 5 is cleared"
+        );
+        assert!(!take(&reported, range(5, 1)));
+        assert!(take(&reported, range(4, 1)));
+        assert!(take(&reported, range(6, 1)));
+        assert_eq!(reported.count(), 0);
+    }
+
+    #[test]
+    fn remarking_and_multi_word_ranges_keep_exact_atomic_counts() {
+        let mut reported = ReportedFrames::new();
+        reported.cover(0, 256 * PhysFrame::SIZE);
+
+        // Span across three 64-frame words.
+        reported.mark(range(32, 130));
+        assert_eq!(reported.count(), 130);
+
+        // Re-marking an overlapping slice must not double-count.
+        reported.mark(range(60, 40));
+        assert_eq!(reported.count(), 130);
+
+        assert!(take(&reported, range(60, 80)));
+        assert_eq!(reported.count(), 50);
+        assert!(take(&reported, range(32, 130)));
+        assert_eq!(reported.count(), 0);
+    }
+
+    #[test]
+    fn concurrent_threads_mark_and_take_distinct_frames_in_shared_words() {
+        let mut reported = ReportedFrames::new();
+        reported.cover(0, 256 * PhysFrame::SIZE);
+
+        std::thread::scope(|scope| {
+            for thread in 0..4_usize {
+                let reported = &reported;
+                scope.spawn(move || {
+                    for _ in 0..200 {
+                        // Interleave frame indices across threads so every
+                        // thread shares the same 64-bit bitmap words.
+                        for slot in (thread..256).step_by(4) {
+                            let run = range(slot, 1);
+                            assert!(!take(reported, run));
+                            reported.mark(run);
+                            assert!(take(reported, run));
+                            assert!(!take(reported, run));
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(reported.count(), 0);
+    }
+
+    #[test]
     fn a_pass_visits_and_releases_every_run_it_took() {
         use futures_lite::future::block_on;
-        let reported = ReportedFrames::new();
+        let mut reported = ReportedFrames::new();
         reported.cover(0, 64 * PhysFrame::SIZE);
         let mut next = 0usize;
         let mut freed = alloc::vec::Vec::new();
@@ -366,7 +450,7 @@ mod tests {
 
     #[test]
     fn a_pool_with_no_run_that_large_visits_nothing() {
-        let reported = ReportedFrames::new();
+        let mut reported = ReportedFrames::new();
         reported.cover(0, 64 * PhysFrame::SIZE);
         let visited = futures_lite::future::block_on(visit_free_runs(
             &reported,

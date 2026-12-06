@@ -12,6 +12,11 @@ mod acpi;
 #[cfg(feature = "devicetree")]
 mod devicetree;
 mod error;
+#[cfg(feature = "acpi")]
+mod gic;
+#[cfg(feature = "devicetree")]
+mod hart;
+mod iommu;
 
 #[cfg(feature = "acpi")]
 pub use self::acpi::{
@@ -21,6 +26,21 @@ pub use self::acpi::{
 #[cfg(feature = "devicetree")]
 pub use devicetree::{DeviceTreeMemory, DeviceTreeNuma};
 pub use error::{FirmwareNumaError, NodeName};
+#[cfg(feature = "acpi")]
+pub use gic::{
+    FirmwareMmioRegion, MAX_GIC_PROCESSORS, MAX_GIC_REDISTRIBUTOR_REGIONS, MadtGicDescription,
+    MadtGicError, MadtGicRedistributorAffinity, parse_madt_gic,
+};
+#[cfg(feature = "devicetree")]
+pub use hart::{
+    MAX_RISCV_HARTS, RiscvHartMap, RiscvHartMapError, SbiHartMaskBatch, SbiHartMaskBatches,
+    cpu_node_is_usable,
+};
+#[cfg(feature = "devicetree")]
+pub use iommu::parse_devicetree_pci_iommu;
+pub use iommu::{FirmwareIommuError, MAX_PCI_IOMMU_RANGES, PciIommuRange, VirtioIommuTopology};
+#[cfg(feature = "acpi")]
+pub use iommu::{VIOT_SIGNATURE, parse_viot};
 
 use helios_hal::cpu::ProcessorId;
 

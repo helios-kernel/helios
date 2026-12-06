@@ -1,12 +1,12 @@
 //! Sv48 paging for the RISC-V backend.
 //!
-//! The kernel boots in machine→supervisor mode via OpenSBI with
-//! paging disabled (`satp = 0`); every address is a physical address.
-//! This module brings up Sv48 with an identity map covering all
-//! physical memory the kernel will ever touch, so paging activation is
-//! a no-op for kernel addresses, then carves a high user-VA window
-//! 0x0000_2000_0000_0000..0x0000_4000_0000_0000 (32 TiB) for
-//! [`RiscvUserAddressSpace`] dynamic mappings.
+//! Limine enters the kernel in supervisor mode with Sv48 paging already
+//! enabled, the kernel mapped in the higher half (`0xffffffff80000000..`),
+//! and physical memory mapped through the higher-half direct map (HHDM).
+//! This module adopts Limine's live Sv48 root table, maps any MMIO windows
+//! not already covered by the HHDM on demand, and carves a lower-half
+//! user-VA window `0x0000_2000_0000_0000..0x0000_4000_0000_0000` (32 TiB)
+//! for [`RiscvUserAddressSpace`] dynamic mappings.
 //!
 //! # Why Sv48 and not Sv39
 //!
@@ -17,27 +17,6 @@
 //! address space cannot hold one engine's worth. Sv48 gives 256 TiB,
 //! and the window carved here matches the x86 backend's so a VA in a
 //! fault trace reads the same on both.
-//!
-//! # Why upfront identity-map then enable
-//!
-//! After `csrw satp` the next instruction fetch goes through the
-//! MMU. If the page tables do not cover the kernel's instruction
-//! pointer, stack, or heap, the hart traps immediately into a
-//! recursive page fault and dies silently before any diagnostic can
-//! reach the serial port. Identity-mapping every region the kernel
-//! has actually touched (or will reach in normal operation) makes
-//! activation visible only to subsequent user-VA mapping work, never
-//! to existing kernel code paths.
-//!
-//! # Allocation model
-//!
-//! The identity map is one root-level leaf: Sv48's largest page is
-//! 512 GiB, so a single PTE covers every physical address the platform
-//! exposes and the map needs no page-table allocation at all. That
-//! matters because paging comes up before the kernel heap does. The
-//! user-VA window allocates fresh L2/L1/L0 tables on demand for
-//! fine-grained mappings, by which time the heap exists; each table is
-//! one 4 KiB physical frame from the kernel global allocator.
 //!
 //! # Why user pages are not marked `U`
 //!
@@ -52,38 +31,39 @@
 //!
 //! # SMP
 //!
-//! `enable_paging` runs on every hart that comes online. The bootstrap
-//! hart sets up the root table, secondary harts share it via `satp`.
-//! Every address-space mutation invalidates this hart's TLB entries
-//! and dispatches one `sbi_rt::remote_sfence_vma` range fence to every
-//! other running hart (a stopped hart flushes on restart), after the last page-table write and before any frame
-//! goes back to the user-memory pool.
+//! Limine starts every secondary hart on the same Sv48 root table as the
+//! bootstrap hart; [`activate_paging`] still refreshes `satp` and flushes
+//! the local TLB on secondary entry and hotplug restart. Every
+//! address-space mutation invalidates this hart's TLB entries and
+//! dispatches one `sbi_rt::remote_sfence_vma` range fence to every other
+//! running hart (a stopped hart flushes on restart), after the last
+//! page-table write and before any frame goes back to the user-memory
+//! pool.
 
 extern crate alloc;
 
 use alloc::alloc::{Layout, alloc_zeroed};
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::ffi::c_int;
 use core::ptr;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use helios_hal::device::{DeviceRegion, DeviceRegionAttributes, DmaPlacement};
 use helios_hal::iommu::PhysicalRange;
 use helios_hal::pmm::PhysFrame;
 use helios_hal::vmm::{
-    AddressSpace, AddressSpaceError, PageFlags, Translation, VirtAddr, VirtRange,
+    AddressSpace, AddressSpaceError, CowImageId, PageFlags, Translation, VirtAddr, VirtRange,
 };
-use helios_kernel::runtime_memory::{
-    self, RuntimeMemoryHooks, default_memory_image_free, default_memory_image_map_at,
-    default_memory_image_new, default_page_size,
-};
+use helios_kernel::runtime_memory::{self, RuntimeMemoryHooks};
 use helios_kernel::{
-    FiberStackVmHooks, MemoryOwner, ReservationLookup, ReservationTracker, VaCursor,
-    allocate_user_frame_uninit_on_node, allocate_user_frame_zeroed_on, allocate_user_run_zeroed_on,
-    deallocate_user_frame_on, deallocate_user_run_on, install_fiber_stack_hooks, ranges_outside,
-    user_frame_node, validate_range,
+    AllocationTagHooks, CowImageTable, FiberStackVmHooks, InstalledAddressSpace, MemoryOwner,
+    ReservationLookup, ReservationTracker, ResidencyVmHooks, VaCursor, WriteFaultAction,
+    allocate_user_frame_uninit_on, allocate_user_frame_uninit_on_node,
+    allocate_user_frame_zeroed_on, allocate_user_run_zeroed_on, current_user_memory_owner,
+    deallocate_user_frame_on, deallocate_user_run_on, install_fiber_stack_hooks,
+    install_residency_hooks, ranges_outside, residency_vm_hooks, user_frame_node, validate_range,
 };
 use spin::{Mutex, Once};
 
@@ -105,28 +85,26 @@ const PTE_WRITE: u64 = 1 << 2;
 const PTE_EXECUTE: u64 = 1 << 3;
 const PTE_ACCESSED: u64 = 1 << 6;
 const PTE_DIRTY: u64 = 1 << 7;
+/// RSW bit 0 (bit 8) reserved for supervisor software by the RISC-V
+/// Privileged Spec, marking a valid read-only copy-on-write leaf backed by a
+/// shared image frame in `cow_images`.
+const PTE_COW: u64 = 1 << 8;
 const PTE_PPN_SHIFT: u32 = 10;
 const PTE_FLAGS_MASK: u64 = (1 << PTE_PPN_SHIFT) - 1;
 const PTE_LEAF_MASK: u64 = PTE_READ | PTE_WRITE | PTE_EXECUTE;
 
 const SATP_MODE_SHIFT: u32 = 60;
+const SATP_MODE_MASK: u64 = 0xf << SATP_MODE_SHIFT;
 const SATP_MODE_SV48: u64 = 9 << SATP_MODE_SHIFT;
+const SATP_PPN_MASK: u64 = (1 << 44) - 1;
 
 const GIB: usize = 1 << 30;
-/// Bytes one root-level leaf maps in Sv48: 512 GiB, the mode's largest
-/// page size. Every physical address a RISC-V platform helios targets
-/// exposes — MMIO below 1 GiB, RAM from 0x8000_0000 up — is inside the
-/// first one, so the kernel identity map is a single PTE.
+/// Bytes one root-level leaf maps in Sv48: 512 GiB.
 const KERNEL_IDENTITY_BYTES: usize = 1 << (PAGE_SHIFT + LEVEL_BITS * (LEVELS as u32 - 1));
 
-/// Highest physical address the kernel identity map reaches. Physical
-/// memory the firmware reports past this point is unreachable and the
-/// backend refuses to boot rather than faulting on it later.
-pub const KERNEL_IDENTITY_LIMIT: usize = KERNEL_IDENTITY_BYTES;
-
-/// User-VA window. Starts well clear of the identity map so address
-/// values are unambiguous when debugging fault traces, and matches the
-/// x86 backend's window so the two read alike.
+/// User-VA window. Lives in the lower canonical half (root entries 64..128),
+/// clear of Limine's higher-half direct map and kernel image, and matches the
+/// x86 backend's window so fault traces read alike.
 const USER_VA_BASE: usize = 0x0000_2000_0000_0000;
 const USER_VA_END: usize = 0x0000_4000_0000_0000;
 
@@ -143,13 +121,60 @@ fn level_index(virt: usize, level: usize) -> usize {
     (virt >> (PAGE_SHIFT + LEVEL_BITS * level as u32)) & (PTE_COUNT - 1)
 }
 
+fn level_span(level: usize) -> usize {
+    1 << (PAGE_SHIFT + LEVEL_BITS * level as u32)
+}
+
 fn entry_phys(entry: u64) -> usize {
     ((entry >> PTE_PPN_SHIFT) << PAGE_SHIFT) as usize
+}
+
+/// The slot of entry `index` in `table`.
+///
+/// # Safety
+///
+/// `table` is a live, 4 KiB-aligned page table and `index < PTE_COUNT`.
+unsafe fn pte_slot(table: *mut [u64; PTE_COUNT], index: usize) -> *mut u64 {
+    debug_assert!(index < PTE_COUNT);
+    // SAFETY: the caller's contract keeps the offset inside the table.
+    unsafe { table.cast::<u64>().add(index) }
+}
+
+/// Loads a page-table entry with acquire ordering.
+///
+/// Every entry a walker can reach without an exclusive lock is published by
+/// [`store_pte`], so an entry read here is ordered after whatever its writer
+/// did before publishing it: a new table's zeroing or a frame's initialization.
+///
+/// # Safety
+///
+/// `entry` is an 8-byte-aligned entry of a live page table.
+unsafe fn load_pte(entry: *const u64) -> u64 {
+    // SAFETY: the caller's contract guarantees `entry` is aligned and live;
+    // a 64-bit atomic load on RV64 is single-copy atomic.
+    unsafe { AtomicU64::from_ptr(entry.cast_mut()) }.load(Ordering::Acquire)
+}
+
+/// Publishes a page-table entry with release ordering, so a hart that loads it
+/// with [`load_pte`] sees everything written before the store.
+///
+/// # Safety
+///
+/// `entry` is an 8-byte-aligned entry of a live page table, and no other hart
+/// concurrently stores to `entry` (either because the caller holds the owning
+/// lock, or because the slot belongs to a prepared demand-commit page that only
+/// the faulting fiber populates).
+unsafe fn store_pte(entry: *mut u64, value: u64) {
+    // SAFETY: the caller's contract guarantees `entry` is aligned, live, and
+    // serialized against concurrent writers to the same slot.
+    unsafe { AtomicU64::from_ptr(entry) }.store(value, Ordering::Release);
 }
 
 #[repr(align(4096))]
 struct PageTable(UnsafeCell<[u64; PTE_COUNT]>);
 
+// SAFETY: `RESTART_ROOT_TABLE` is only mutated under `RESTART_TABLE_LOCK`
+// before `sbi_rt::hart_start` publishes it to a restarting hart.
 unsafe impl Sync for PageTable {}
 
 impl PageTable {
@@ -157,73 +182,124 @@ impl PageTable {
         Self(UnsafeCell::new([0; PTE_COUNT]))
     }
 
-    /// The table's entries as a raw array pointer.
-    ///
-    /// The root table is a `static` shared by every hart, so there is
-    /// never a `&mut PageTable` to hand out; who may write it is decided
-    /// by the paging bring-up order rather than by the borrow checker,
-    /// and each caller states which side of that order it is on.
     fn entries_ptr(&self) -> *mut [u64; PTE_COUNT] {
         self.0.get()
     }
-
-    fn phys_addr(&self) -> usize {
-        self.entries_ptr().cast::<u64>() as usize
-    }
 }
 
-/// Boot-time root page table. `static` so it is in BSS at a stable
-/// physical address before paging is enabled. Only the bootstrap hart
-/// initialises it; secondaries share it via the same `satp` value.
-static ROOT_TABLE: PageTable = PageTable::new();
+/// Scratch root page table used exclusively during SBI HSM hotplug restart so
+/// `_hart_restart` can turn Sv48 paging on at its physical address before
+/// jumping into the higher-half kernel and switching to the live root table.
+static RESTART_ROOT_TABLE: PageTable = PageTable::new();
+static RESTART_TABLE_LOCK: Mutex<()> = Mutex::new(());
+static MMIO_MAP_LOCK: Mutex<()> = Mutex::new(());
 
+static PHYSICAL_MEMORY_OFFSET: AtomicUsize = AtomicUsize::new(0);
+static KERNEL_VIRTUAL_BASE: AtomicUsize = AtomicUsize::new(0);
+static KERNEL_PHYSICAL_BASE: AtomicUsize = AtomicUsize::new(0);
 static PAGING_ROOT_PHYS: AtomicUsize = AtomicUsize::new(0);
 static USER_AS: Once<RiscvUserAddressSpace> = Once::new();
 
-/// Initialise the root table with the kernel identity map. The
-/// caller is responsible for invoking `activate_paging` on each hart
-/// that should run paged.
-///
-/// # Safety
-/// Must be called exactly once, before any hart writes `satp`. The
-/// returned `&'static RiscvUserAddressSpace` is the user-VA address
-/// space owned by this kernel; it survives for the lifetime of the
-/// process.
-pub unsafe fn install_kernel_paging() -> &'static RiscvUserAddressSpace {
-    // SAFETY: the caller guarantees this runs once, before any hart
-    // writes `satp`, so the bootstrap hart is the only writer.
-    let entries = unsafe { &mut *ROOT_TABLE.entries_ptr() };
-    for entry in entries.iter_mut() {
-        *entry = 0;
-    }
-    // A single 512 GiB leaf at root index 0: PPN 0, so virtual equals
-    // physical across the whole identity window. Nothing is allocated,
-    // which is what lets paging come up before the kernel heap does.
-    entries[0] = PTE_VALID | PTE_READ | PTE_WRITE | PTE_EXECUTE | PTE_ACCESSED | PTE_DIRTY;
-    let root_phys = ROOT_TABLE.phys_addr();
+pub(crate) fn physical_memory_offset() -> usize {
+    let offset = PHYSICAL_MEMORY_OFFSET.load(Ordering::Acquire);
     assert!(
-        root_phys.is_multiple_of(PAGE_SIZE),
-        "Sv48 root table is not page-aligned"
+        offset != 0,
+        "physical memory offset read before adopt_limine_paging"
     );
-    PAGING_ROOT_PHYS.store(root_phys, Ordering::Release);
-    USER_AS.call_once(|| RiscvUserAddressSpace::new(root_phys))
+    offset
 }
 
-/// Switch the calling hart into Sv48 paging using the root table
-/// installed by [`install_kernel_paging`].
-///
-/// # Safety
-/// `install_kernel_paging` must have completed on the bootstrap hart
-/// before any hart calls this function. The caller must ensure no
-/// instruction or data in flight relies on a physical address outside
-/// the identity-mapped window.
-pub unsafe fn activate_paging() {
+pub(crate) fn phys_to_virt(phys: usize) -> usize {
+    phys.checked_add(physical_memory_offset())
+        .unwrap_or_else(|| panic!("physical address {phys:#x} overflows HHDM"))
+}
+
+pub(crate) fn hhdm_virt_to_phys(virt: usize) -> usize {
+    let offset = physical_memory_offset();
+    virt.checked_sub(offset)
+        .unwrap_or_else(|| panic!("HHDM address {virt:#x} is below offset {offset:#x}"))
+}
+
+pub(crate) fn kernel_virt_to_phys(virt: usize) -> usize {
+    let vbase = KERNEL_VIRTUAL_BASE.load(Ordering::Acquire);
+    let pbase = KERNEL_PHYSICAL_BASE.load(Ordering::Acquire);
+    assert!(
+        vbase != 0,
+        "kernel virtual base read before adopt_limine_paging"
+    );
+    let offset = virt.checked_sub(vbase).unwrap_or_else(|| {
+        panic!("kernel virtual address {virt:#x} precedes kernel base {vbase:#x}")
+    });
+    pbase
+        .checked_add(offset)
+        .unwrap_or_else(|| panic!("kernel physical address overflow for virtual address {virt:#x}"))
+}
+
+pub(crate) fn kernel_satp() -> u64 {
     let root_phys = PAGING_ROOT_PHYS.load(Ordering::Acquire);
     assert!(
         root_phys != 0,
-        "Sv48 root table not installed before activate_paging"
+        "Sv48 root table not installed before kernel_satp"
     );
-    let satp = SATP_MODE_SV48 | (root_phys as u64 >> PAGE_SHIFT);
+    SATP_MODE_SV48 | (root_phys as u64 >> PAGE_SHIFT)
+}
+
+/// Adopts the live Sv48 page-table root installed by Limine and initializes
+/// [`RiscvUserAddressSpace`].
+///
+/// # Safety
+/// Must be called exactly once on the bootstrap hart before any secondary hart
+/// starts or any dynamic mapping is created.
+pub unsafe fn adopt_limine_paging(
+    hhdm_offset: usize,
+    kernel_virtual_base: usize,
+    kernel_physical_base: usize,
+) -> &'static RiscvUserAddressSpace {
+    let satp = riscv::register::satp::read().bits() as u64;
+    assert_eq!(
+        satp & SATP_MODE_MASK,
+        SATP_MODE_SV48,
+        "Limine did not enter the RISC-V kernel in Sv48 mode (satp={satp:#x})"
+    );
+    let root_phys = ((satp & SATP_PPN_MASK) << PAGE_SHIFT) as usize;
+    assert!(
+        root_phys != 0 && root_phys.is_multiple_of(PAGE_SIZE),
+        "Limine Sv48 root table address {root_phys:#x} is invalid"
+    );
+    PHYSICAL_MEMORY_OFFSET.store(hhdm_offset, Ordering::Release);
+    KERNEL_VIRTUAL_BASE.store(kernel_virtual_base, Ordering::Release);
+    KERNEL_PHYSICAL_BASE.store(kernel_physical_base, Ordering::Release);
+    PAGING_ROOT_PHYS.store(root_phys, Ordering::Release);
+
+    let root_table = phys_to_virt(root_phys) as *mut [u64; PTE_COUNT];
+    let first_user = level_index(USER_VA_BASE, LEVELS - 1);
+    let last_user = level_index(USER_VA_END - 1, LEVELS - 1);
+    for index in first_user..=last_user {
+        // SAFETY: `root_table` is the active Sv48 root table mapped through
+        // Limine's HHDM, and `index < PTE_COUNT`.
+        let slot = unsafe { pte_slot(root_table, index) };
+        // SAFETY: `slot` is an aligned entry of the live root table.
+        let entry = unsafe { load_pte(slot) };
+        assert_eq!(
+            entry & PTE_VALID,
+            0,
+            "Limine pre-populated Sv48 root entry {index} inside the user-VA window"
+        );
+    }
+
+    USER_AS.call_once(|| RiscvUserAddressSpace::new(root_phys))
+}
+
+/// Switch the calling hart onto the adopted Sv48 root table and flush its TLB.
+///
+/// # Safety
+/// `adopt_limine_paging` must have completed on the bootstrap hart before any
+/// hart calls this function.
+pub unsafe fn activate_paging() {
+    let satp = kernel_satp();
+    // SAFETY: `adopt_limine_paging` completed before this call, `satp`
+    // encodes Sv48 mode and the page-aligned physical address of the shared
+    // root table, and `sfence.vma zero, zero` flushes any stale translations.
     unsafe {
         core::arch::asm!(
             "csrw satp, {satp}",
@@ -232,12 +308,6 @@ pub unsafe fn activate_paging() {
             options(nostack, preserves_flags),
         );
     }
-    // `satp.MODE` is WARL: a hart that does not implement Sv48 discards
-    // the whole write and stays in bare mode, where the identity map
-    // happens to make execution look fine right up until the first user
-    // mapping is dereferenced. Reading the register back is the only way
-    // to tell the two apart, and there is no 39-bit configuration to
-    // fall back to, so a hart that refuses Sv48 stops here.
     let installed = riscv::register::satp::read().bits() as u64;
     assert!(
         installed == satp,
@@ -245,10 +315,179 @@ pub unsafe fn activate_paging() {
     );
 }
 
+/// Builds a temporary Sv48 root table for SBI HSM hotplug restart containing
+/// the live kernel's upper half (`256..512`) plus a 512 GiB RWX identity leaf
+/// covering `restart_phys`.
+pub(crate) fn build_restart_satp(restart_phys: usize) -> u64 {
+    let _guard = RESTART_TABLE_LOCK.lock();
+    let root_phys = PAGING_ROOT_PHYS.load(Ordering::Acquire);
+    assert!(
+        root_phys != 0,
+        "Sv48 root table not installed before build_restart_satp"
+    );
+    let live_root = phys_to_virt(root_phys) as *mut [u64; PTE_COUNT];
+    // SAFETY: `RESTART_TABLE_LOCK` serializes writes to `RESTART_ROOT_TABLE`,
+    // and no hart reads it until `sbi_rt::hart_start` publishes its `satp`.
+    let restart_entries = unsafe { &mut *RESTART_ROOT_TABLE.entries_ptr() };
+    for entry in restart_entries.iter_mut() {
+        *entry = 0;
+    }
+    // Upper-half root entries (`256..512`) hold Limine's higher-half kernel and
+    // HHDM mappings. Read each slot atomically instead of forming `&[u64; 512]`
+    // over the live root table while other harts may mutate entries in it.
+    for (index, dst) in restart_entries.iter_mut().enumerate().skip(256) {
+        // SAFETY: `live_root` is the active Sv48 root table mapped in HHDM and
+        // `index < PTE_COUNT`.
+        let slot = unsafe { pte_slot(live_root, index) };
+        // SAFETY: `slot` is an aligned entry of the live root table.
+        *dst = unsafe { load_pte(slot) };
+    }
+
+    let id_idx =
+        (restart_phys >> (PAGE_SHIFT + LEVEL_BITS * (LEVELS as u32 - 1))) & (PTE_COUNT - 1);
+    assert!(
+        id_idx < 256,
+        "restart entry physical address {restart_phys:#x} lies outside the lower 256 TiB"
+    );
+    let ppn = ((id_idx as u64) << (LEVEL_BITS * (LEVELS as u32 - 1))) << PTE_PPN_SHIFT;
+    restart_entries[id_idx] =
+        ppn | PTE_VALID | PTE_READ | PTE_WRITE | PTE_EXECUTE | PTE_ACCESSED | PTE_DIRTY;
+    core::sync::atomic::fence(Ordering::SeqCst);
+
+    let table_phys = kernel_virt_to_phys(RESTART_ROOT_TABLE.entries_ptr() as usize);
+    SATP_MODE_SV48 | (table_phys as u64 >> PAGE_SHIFT)
+}
+
+/// Ensures physical MMIO range `phys..phys + bytes` is mapped read-write in
+/// the higher-half direct map and returns its virtual base address.
+///
+/// Any page or superpage already mapped at `phys + hhdm_offset -> phys` with
+/// read+write permission (for example Limine's lower-4 GiB HHDM superpages) is
+/// reused untouched; unmapped pages (such as 64-bit PCI BARs above 4 GiB) are
+/// mapped with 4 KiB supervisor RW leaves on demand.
+pub(crate) fn map_mmio_range(phys: usize, bytes: usize) -> usize {
+    assert!(
+        bytes != 0,
+        "cannot map a zero-length MMIO range at {phys:#x}"
+    );
+    let hhdm = physical_memory_offset();
+    let end = phys
+        .checked_add(bytes)
+        .unwrap_or_else(|| panic!("MMIO range {phys:#x}+{bytes:#x} overflows usize"));
+    let page_start = phys & !(PAGE_SIZE - 1);
+    let page_end = (end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+    let root_phys = PAGING_ROOT_PHYS.load(Ordering::Acquire);
+    assert!(
+        root_phys != 0,
+        "map_mmio_range called before adopt_limine_paging"
+    );
+
+    let _guard = MMIO_MAP_LOCK.lock();
+    let root_table = phys_to_virt(root_phys) as *mut [u64; PTE_COUNT];
+    let mut cursor = page_start;
+    let mut mapped_any = false;
+    while cursor < page_end {
+        let virt = cursor
+            .checked_add(hhdm)
+            .unwrap_or_else(|| panic!("MMIO address {cursor:#x} overflows HHDM"));
+        let mut table = root_table;
+        let mut covered_span = None;
+        for level in (1..LEVELS).rev() {
+            let index = level_index(virt, level);
+            // SAFETY: `table` points to a live Sv48 page table mapped in HHDM
+            // and `index < PTE_COUNT`.
+            let entry_ptr = unsafe { pte_slot(table, index) };
+            // SAFETY: `entry_ptr` is an aligned entry of a live page table.
+            let entry = unsafe { load_pte(entry_ptr) };
+            if entry & PTE_VALID != 0 {
+                if entry & PTE_LEAF_MASK != 0 {
+                    let span = level_span(level);
+                    let leaf_phys = entry_phys(entry);
+                    let expected_leaf_phys = cursor & !(span - 1);
+                    assert!(
+                        leaf_phys == expected_leaf_phys
+                            && (entry & (PTE_READ | PTE_WRITE)) == (PTE_READ | PTE_WRITE),
+                        "Sv48 HHDM leaf at {virt:#x} (level {level}) maps {leaf_phys:#x} \
+                         with flags {entry:#x}, expected RW mapping of {expected_leaf_phys:#x}"
+                    );
+                    covered_span = Some(span - (cursor & (span - 1)));
+                    break;
+                }
+                table = phys_to_virt(entry_phys(entry)) as *mut [u64; PTE_COUNT];
+            } else {
+                let layout = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE)
+                    .expect("Sv48 page-table layout is well-formed");
+                // SAFETY: `layout` has non-zero `PAGE_SIZE` size and alignment.
+                let raw = unsafe { alloc_zeroed(layout) };
+                let raw = NonNull::new(raw).expect("Sv48 MMIO page-table allocation failed");
+                let child_phys = hhdm_virt_to_phys(raw.as_ptr() as usize);
+                let new_entry = ((child_phys as u64) >> PAGE_SHIFT) << PTE_PPN_SHIFT | PTE_VALID;
+                // SAFETY: `entry_ptr` is an aligned entry of a live page table
+                // and `MMIO_MAP_LOCK` serializes MMIO page-table mutations;
+                // release ordering publishes the zeroed child table before it
+                // becomes reachable.
+                unsafe { store_pte(entry_ptr, new_entry) };
+                table = raw.as_ptr().cast::<[u64; PTE_COUNT]>();
+            }
+        }
+        if let Some(advance) = covered_span {
+            cursor = cursor.saturating_add(advance);
+            continue;
+        }
+        let leaf_index = level_index(virt, 0);
+        // SAFETY: `table` is a live level-0 page table and `leaf_index < PTE_COUNT`.
+        let leaf_ptr = unsafe { pte_slot(table, leaf_index) };
+        // SAFETY: `leaf_ptr` is an aligned entry of a live page table.
+        let existing = unsafe { load_pte(leaf_ptr) };
+        if existing & PTE_VALID != 0 {
+            assert!(
+                entry_phys(existing) == cursor
+                    && (existing & (PTE_READ | PTE_WRITE)) == (PTE_READ | PTE_WRITE),
+                "Sv48 HHDM 4K leaf at {virt:#x} conflicts with MMIO physical address {cursor:#x}"
+            );
+        } else {
+            let ppn = (cursor as u64) >> PAGE_SHIFT;
+            // SAFETY: `leaf_ptr` points to an empty leaf PTE under `MMIO_MAP_LOCK`.
+            unsafe {
+                store_pte(
+                    leaf_ptr,
+                    (ppn << PTE_PPN_SHIFT)
+                        | PTE_VALID
+                        | PTE_READ
+                        | PTE_WRITE
+                        | PTE_ACCESSED
+                        | PTE_DIRTY,
+                );
+            }
+            mapped_any = true;
+        }
+        cursor += PAGE_SIZE;
+    }
+    if mapped_any {
+        let virt_start = page_start + hhdm;
+        flush_tlb_pages(virt_start, (page_end - page_start) / PAGE_SIZE);
+    }
+    phys + hhdm
+}
+
 /// Get the user address space registered at boot. Returns `None`
-/// before [`install_kernel_paging`] has run.
+/// before [`adopt_limine_paging`] has run.
 pub fn user_address_space() -> Option<&'static RiscvUserAddressSpace> {
     USER_AS.get()
+}
+
+struct AddressSpaceState {
+    reservations: ReservationTracker,
+    cow_images: CowImageTable,
+}
+
+impl AddressSpaceState {
+    const fn new() -> Self {
+        Self {
+            reservations: ReservationTracker::new(),
+            cow_images: CowImageTable::new(),
+        }
+    }
 }
 
 /// Sv48-backed user address space. Tracks reservations in a software
@@ -258,7 +497,7 @@ pub fn user_address_space() -> Option<&'static RiscvUserAddressSpace> {
 pub struct RiscvUserAddressSpace {
     root_phys: usize,
     va_cursor: VaCursor,
-    state: Mutex<ReservationTracker>,
+    state: Mutex<AddressSpaceState>,
 }
 
 #[derive(Clone, Copy)]
@@ -274,8 +513,34 @@ impl RiscvUserAddressSpace {
         Self {
             root_phys,
             va_cursor: VaCursor::new(USER_VA_BASE, USER_VA_END),
-            state: Mutex::new(ReservationTracker::new()),
+            state: Mutex::new(AddressSpaceState::new()),
         }
+    }
+
+    fn free_cow_batches(&self, batches: Vec<Box<[PhysFrame]>>) {
+        for frames in batches {
+            for frame in frames.iter() {
+                self.dealloc_user_phys(frame.phys_addr());
+            }
+        }
+    }
+
+    /// Lock-free classification of a store page fault on a user virtual address.
+    pub fn classify_write_fault(&self, addr: VirtAddr) -> WriteFaultAction {
+        let virt = addr.page_floor().raw();
+        if !(USER_VA_BASE..USER_VA_END).contains(&virt) {
+            return WriteFaultAction::Unhandled;
+        }
+        let Some((_, entry)) = self.translate_4k(virt) else {
+            return WriteFaultAction::Unhandled;
+        };
+        if entry & PTE_COW != 0 {
+            return WriteFaultAction::CopyOnWrite;
+        }
+        if entry & PTE_WRITE != 0 {
+            return WriteFaultAction::StaleTlb;
+        }
+        WriteFaultAction::Unhandled
     }
 
     /// Page-table attributes for one device region.
@@ -306,7 +571,7 @@ impl RiscvUserAddressSpace {
     fn free_pinned_run(&self, phys: usize, bytes: usize, align: usize) {
         let layout = Layout::from_size_align(bytes, align)
             .unwrap_or_else(|_| panic!("RISC-V pinned run has an invalid layout"));
-        let ptr = NonNull::new(phys as *mut u8)
+        let ptr = NonNull::new(phys_to_virt(phys) as *mut u8)
             .unwrap_or_else(|| panic!("RISC-V pinned run has a null pointer"));
         deallocate_user_run_on(crate::current_hart_id(), ptr, layout);
     }
@@ -314,36 +579,56 @@ impl RiscvUserAddressSpace {
     fn carve_reservation(&self, byte_len: usize) -> Option<VirtRange> {
         self.state
             .lock()
+            .reservations
             .reuse_free_range(byte_len)
             .or_else(|| self.va_cursor.carve(byte_len))
     }
 
-    /// The root table this address space maps through.
-    ///
-    /// The table lives at a fixed physical address rather than inside
-    /// the address space value, so it is reached by pointer; callers
-    /// hold the reservation lock that serialises table edits.
+    /// The root table this address space maps through, reached through HHDM.
     fn root_table(&self) -> *mut [u64; PTE_COUNT] {
-        self.root_phys as *mut [u64; PTE_COUNT]
+        phys_to_virt(self.root_phys) as *mut [u64; PTE_COUNT]
     }
 
-    fn ensure_intermediate(table: &mut [u64; PTE_COUNT], index: usize) -> &mut [u64; PTE_COUNT] {
-        let entry = &mut table[index];
-        if *entry & PTE_VALID != 0 {
+    /// The table `table[index]` points at, building it first when the entry is
+    /// empty.
+    ///
+    /// The new table is zeroed before the entry that makes it reachable is
+    /// stored, and the store is a release: a hart walking these tables without
+    /// the reservation lock ([`Self::leaf_entry`], which the demand-commit
+    /// fault path calls) loads the entry with acquire and so reads the table's
+    /// zeroed words, never stale contents from before the zeroing.
+    ///
+    /// # Safety
+    ///
+    /// `table` is a live, 4 KiB-aligned page table, `index < PTE_COUNT`, and
+    /// the caller holds the reservation lock so no other hart stores to it.
+    unsafe fn ensure_intermediate(
+        table: *mut [u64; PTE_COUNT],
+        index: usize,
+    ) -> *mut [u64; PTE_COUNT] {
+        // SAFETY: the caller's contract guarantees `table` is live and
+        // `index < PTE_COUNT`.
+        let slot = unsafe { pte_slot(table, index) };
+        // SAFETY: `slot` is an aligned entry of a live page table.
+        let entry = unsafe { load_pte(slot) };
+        if entry & PTE_VALID != 0 {
             assert!(
-                *entry & PTE_LEAF_MASK == 0,
+                entry & PTE_LEAF_MASK == 0,
                 "Sv48 user-VA index {index:#x} collides with a leaf mapping"
             );
-            let phys = entry_phys(*entry);
-            return unsafe { &mut *(phys as *mut [u64; PTE_COUNT]) };
+            return phys_to_virt(entry_phys(entry)) as *mut [u64; PTE_COUNT];
         }
         let layout = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE)
             .expect("Sv48 page-table layout is well-formed");
+        // SAFETY: `layout` has non-zero `PAGE_SIZE` size and alignment.
         let raw = unsafe { alloc_zeroed(layout) };
         let raw = NonNull::new(raw).expect("Sv48 page-table allocation failed");
-        let phys = raw.as_ptr() as usize;
-        *entry = ((phys as u64) >> PAGE_SHIFT) << PTE_PPN_SHIFT | PTE_VALID;
-        unsafe { &mut *(phys as *mut [u64; PTE_COUNT]) }
+        let phys = hhdm_virt_to_phys(raw.as_ptr() as usize);
+        let new_entry = ((phys as u64) >> PAGE_SHIFT) << PTE_PPN_SHIFT | PTE_VALID;
+        // SAFETY: the caller holds the reservation lock; release ordering
+        // publishes the zeroed child table before making it reachable.
+        unsafe { store_pte(slot, new_entry) };
+        raw.as_ptr().cast::<[u64; PTE_COUNT]>()
     }
 
     /// Pointer to the leaf entry for `virt`, allocating the
@@ -352,22 +637,32 @@ impl RiscvUserAddressSpace {
     /// The caller holds this address space's reservation lock, so no
     /// other hart is editing its tables.
     fn ensure_leaf_entry(&self, virt: usize) -> *mut u64 {
-        let mut table = unsafe { &mut *self.root_table() };
+        let mut table = self.root_table();
         for level in (1..LEVELS).rev() {
-            table = Self::ensure_intermediate(table, level_index(virt, level));
+            // SAFETY: `table` is a live page table, `level_index < PTE_COUNT`,
+            // and the caller holds the reservation lock.
+            table = unsafe { Self::ensure_intermediate(table, level_index(virt, level)) };
         }
-        &mut table[level_index(virt, 0)]
+        // SAFETY: `table` is a live leaf page table and `level_index(virt, 0) < PTE_COUNT`.
+        unsafe { pte_slot(table, level_index(virt, 0)) }
     }
 
     /// Pointer to the leaf entry for `virt`, or `None` when the walk
     /// runs into a missing table.
     ///
-    /// The caller holds this address space's reservation lock, so no
-    /// other hart is editing its tables.
+    /// Takes no lock so the demand-commit fault path can call it concurrently
+    /// with other harts. Intermediate tables are never freed while the address
+    /// space lives, and every entry is loaded with acquire ordering to pair
+    /// with [`Self::ensure_intermediate`]'s release store.
     fn leaf_entry(&self, virt: usize) -> Option<*mut u64> {
         let mut table = self.root_table();
         for level in (1..LEVELS).rev() {
-            let entry = unsafe { (*table)[level_index(virt, level)] };
+            let index = level_index(virt, level);
+            // SAFETY: `table` is the root or a table named by a valid entry
+            // (and intermediate tables are never freed), and `index < PTE_COUNT`.
+            let slot = unsafe { pte_slot(table, index) };
+            // SAFETY: `slot` is an aligned entry of a live page table.
+            let entry = unsafe { load_pte(slot) };
             if entry & PTE_VALID == 0 {
                 return None;
             }
@@ -375,9 +670,10 @@ impl RiscvUserAddressSpace {
                 entry & PTE_LEAF_MASK == 0,
                 "Sv48 user VA {virt:#x} resolves through a leaf mapping at level {level}"
             );
-            table = entry_phys(entry) as *mut [u64; PTE_COUNT];
+            table = phys_to_virt(entry_phys(entry)) as *mut [u64; PTE_COUNT];
         }
-        Some(unsafe { &raw mut (*table)[level_index(virt, 0)] })
+        // SAFETY: `table` is a live leaf page table and `level_index(virt, 0) < PTE_COUNT`.
+        Some(unsafe { pte_slot(table, level_index(virt, 0)) })
     }
 
     /// Builds every table level above the leaf for `virt`, leaving the
@@ -387,12 +683,11 @@ impl RiscvUserAddressSpace {
     /// what makes `ensure_intermediate`'s heap allocation safe here and
     /// impossible in fault context.
     fn ensure_leaf_table(&self, virt: usize) {
-        // SAFETY: the root table is a live page table reached through
-        // the HHDM, and the caller holds the reservation lock, so no
-        // other processor is editing this walk.
-        let mut table = unsafe { &mut *self.root_table() };
+        let mut table = self.root_table();
         for level in (1..LEVELS).rev() {
-            table = Self::ensure_intermediate(table, level_index(virt, level));
+            // SAFETY: `table` is a live page table, `level_index < PTE_COUNT`,
+            // and the caller holds the reservation lock.
+            table = unsafe { Self::ensure_intermediate(table, level_index(virt, level)) };
         }
     }
 
@@ -430,13 +725,19 @@ impl RiscvUserAddressSpace {
         flags: u64,
     ) -> Result<(), AddressSpaceError> {
         let entry_ptr = self.ensure_leaf_entry(virt);
-        let entry = unsafe { entry_ptr.read_volatile() };
+        // SAFETY: `entry_ptr` points to a live leaf PTE and the caller holds
+        // the reservation lock.
+        let entry = unsafe { load_pte(entry_ptr) };
         if entry & PTE_VALID != 0 {
             return Err(AddressSpaceError::Overlap);
         }
         let ppn = (phys as u64) >> PAGE_SHIFT;
+        // SAFETY: `entry_ptr` points to a live leaf PTE, the reservation lock
+        // is held, and release ordering publishes the zeroed frame before it
+        // becomes reachable.
         unsafe {
-            entry_ptr.write_volatile(
+            store_pte(
+                entry_ptr,
                 (ppn << PTE_PPN_SHIFT) | flags | PTE_VALID | PTE_ACCESSED | PTE_DIRTY,
             );
         }
@@ -447,12 +748,16 @@ impl RiscvUserAddressSpace {
         let entry_ptr = self
             .leaf_entry(virt)
             .ok_or(AddressSpaceError::NotCommitted)?;
-        let entry = unsafe { entry_ptr.read_volatile() };
+        // SAFETY: `entry_ptr` points to a live leaf PTE and the caller holds
+        // the reservation lock.
+        let entry = unsafe { load_pte(entry_ptr) };
         if entry & PTE_VALID == 0 {
             return Err(AddressSpaceError::NotCommitted);
         }
+        // SAFETY: `entry_ptr` points to a live leaf PTE and the reservation
+        // lock is held; the caller flushes the TLB before freeing the frame.
         unsafe {
-            entry_ptr.write_volatile(0);
+            store_pte(entry_ptr, 0);
         }
         Ok(entry)
     }
@@ -461,13 +766,23 @@ impl RiscvUserAddressSpace {
         let entry_ptr = self
             .leaf_entry(virt)
             .ok_or(AddressSpaceError::NotCommitted)?;
-        let old_entry = unsafe { entry_ptr.read_volatile() };
+        // SAFETY: `entry_ptr` points to a live leaf PTE and the caller holds
+        // the reservation lock.
+        let old_entry = unsafe { load_pte(entry_ptr) };
         if old_entry & PTE_VALID == 0 {
             return Err(AddressSpaceError::NotCommitted);
         }
         let ppn = old_entry >> PTE_PPN_SHIFT;
+        let flags = if old_entry & PTE_COW != 0 {
+            (flags & !PTE_WRITE) | PTE_COW
+        } else {
+            flags
+        };
+        // SAFETY: `entry_ptr` points to a live leaf PTE and the reservation
+        // lock is held.
         unsafe {
-            entry_ptr.write_volatile(
+            store_pte(
+                entry_ptr,
                 (ppn << PTE_PPN_SHIFT) | flags | PTE_VALID | PTE_ACCESSED | PTE_DIRTY,
             );
         }
@@ -478,18 +793,26 @@ impl RiscvUserAddressSpace {
         let entry_ptr = self
             .leaf_entry(virt)
             .ok_or(AddressSpaceError::NotCommitted)?;
-        let old_entry = unsafe { entry_ptr.read_volatile() };
+        // SAFETY: `entry_ptr` points to a live leaf PTE and the caller holds
+        // the reservation lock.
+        let old_entry = unsafe { load_pte(entry_ptr) };
         if old_entry & PTE_VALID == 0 {
             return Err(AddressSpaceError::NotCommitted);
         }
+        // SAFETY: `entry_ptr` points to a live leaf PTE and the reservation
+        // lock is held; release ordering publishes any frame copy before the
+        // new leaf entry.
         unsafe {
-            entry_ptr.write_volatile(new_entry);
+            store_pte(entry_ptr, new_entry);
         }
         Ok(old_entry)
     }
 
     fn translate_4k(&self, virt: usize) -> Option<(usize, u64)> {
-        let entry = unsafe { self.leaf_entry(virt)?.read_volatile() };
+        let entry_ptr = self.leaf_entry(virt)?;
+        // SAFETY: `entry_ptr` points to a live leaf PTE; acquire ordering pairs
+        // with `store_pte` (including concurrent `commit_demand_page`).
+        let entry = unsafe { load_pte(entry_ptr) };
         if entry & PTE_VALID == 0 {
             return None;
         }
@@ -503,7 +826,7 @@ impl RiscvUserAddressSpace {
     fn alloc_user_frame(&self) -> Result<usize, AddressSpaceError> {
         let raw = allocate_user_frame_zeroed_on(crate::current_hart_id())
             .map_err(|_| AddressSpaceError::OutOfFrames)?;
-        Ok(raw.as_ptr() as usize)
+        Ok(hhdm_virt_to_phys(raw.as_ptr() as usize))
     }
 
     /// A replacement for the frame at `old_phys`, from the node that
@@ -511,15 +834,15 @@ impl RiscvUserAddressSpace {
     /// would undo its placement. Not zeroed, because the caller copies
     /// the whole page over it.
     fn alloc_relocation_frame(&self, old_phys: usize) -> Result<usize, AddressSpaceError> {
-        let old = NonNull::new(old_phys as *mut u8)
+        let old = NonNull::new(phys_to_virt(old_phys) as *mut u8)
             .unwrap_or_else(|| panic!("RISC-V relocation source is a null frame"));
         let raw = allocate_user_frame_uninit_on_node(user_frame_node(old))
             .map_err(|_| AddressSpaceError::OutOfFrames)?;
-        Ok(raw.as_ptr() as usize)
+        Ok(hhdm_virt_to_phys(raw.as_ptr() as usize))
     }
 
     fn dealloc_user_phys(&self, phys: usize) {
-        let ptr = NonNull::new(phys as *mut u8)
+        let ptr = NonNull::new(phys_to_virt(phys) as *mut u8)
             .unwrap_or_else(|| panic!("RISC-V user-frame dealloc received null pointer"));
         deallocate_user_frame_on(crate::current_hart_id(), ptr);
     }
@@ -540,6 +863,9 @@ impl RiscvUserAddressSpace {
                     return Err(AddressSpaceError::NotCommitted);
                 }
             };
+            if old_entry & PTE_COW != 0 {
+                continue;
+            }
             let new_phys = match self.alloc_relocation_frame(old_phys) {
                 Ok(phys) => phys,
                 Err(error) => {
@@ -549,8 +875,15 @@ impl RiscvUserAddressSpace {
                     return Err(error);
                 }
             };
+            // SAFETY: `old_phys` is the committed frame from `translate_4k` and
+            // `new_phys` is a freshly allocated disjoint `PAGE_SIZE` frame, both
+            // directly addressable through the higher-half direct map.
             unsafe {
-                ptr::copy_nonoverlapping(old_phys as *const u8, new_phys as *mut u8, PAGE_SIZE);
+                ptr::copy_nonoverlapping(
+                    phys_to_virt(old_phys) as *const u8,
+                    phys_to_virt(new_phys) as *mut u8,
+                    PAGE_SIZE,
+                );
             }
             pages.push(RelocationPage {
                 virt: virt_addr,
@@ -649,7 +982,9 @@ impl RiscvUserAddressSpace {
     fn flush_and_dealloc_entries(&self, start: usize, entries: &[u64]) {
         flush_tlb_pages(start, entries.len());
         for entry in entries {
-            self.dealloc_user_phys(entry_phys(*entry));
+            if *entry & PTE_COW == 0 {
+                self.dealloc_user_phys(entry_phys(*entry));
+            }
         }
     }
 
@@ -663,13 +998,16 @@ impl RiscvUserAddressSpace {
     fn decommit_committed_subranges(&self, range: VirtRange) -> Result<(), AddressSpaceError> {
         validate_range(range)?;
         let mut state = self.state.lock();
-        let removal = state.take_committed_intersections(range)?;
+        let removal = state.reservations.take_committed_intersections(range)?;
         // A substitution inside the range is dropped without freeing the
         // run's frames, as a withdraw would.
         self.drop_substituted_parts(&removal.substituted);
         for subrange in removal.ranges {
             self.decommit_mapped_outside(subrange, &removal.substituted)?;
         }
+        let retired = state.cow_images.release_mapped_pages(&removal.cow_pages);
+        drop(state);
+        self.free_cow_batches(retired);
         Ok(())
     }
 
@@ -683,7 +1021,7 @@ impl RiscvUserAddressSpace {
                 .ok_or(AddressSpaceError::NotCommitted)?;
             // SAFETY: the pointer came from a walk of live tables, and
             // the caller holds the reservation lock.
-            if unsafe { leaf.read_volatile() } & PTE_VALID == 0 {
+            if unsafe { load_pte(leaf) } & PTE_VALID == 0 {
                 return Err(AddressSpaceError::NotCommitted);
             }
             leaves.push(leaf);
@@ -744,15 +1082,23 @@ impl RiscvUserAddressSpace {
         pte_flags: u64,
     ) -> Result<(), AddressSpaceError> {
         let mut state = self.state.lock();
-        state.check_substitutable(virt)?;
+        state.reservations.check_substitutable(virt)?;
         let leaves = self.present_leaf_ptrs(virt)?;
         let mut replaced = Vec::with_capacity(leaves.len());
         for (index, leaf) in leaves.into_iter().enumerate() {
             let ppn = ((physical + index * PAGE_SIZE) as u64) >> PAGE_SHIFT;
-            // SAFETY: as in `present_leaf_ptrs`.
+            // SAFETY: `leaf` came from `present_leaf_ptrs` and the caller
+            // holds the reservation lock.
+            let old_entry = unsafe { load_pte(leaf) };
+            if old_entry & PTE_COW == 0 {
+                replaced.push(old_entry);
+            }
+            // SAFETY: `leaf` came from `present_leaf_ptrs`, the reservation
+            // lock is held, and release ordering replaces one valid leaf with
+            // another.
             unsafe {
-                replaced.push(leaf.read_volatile());
-                leaf.write_volatile(
+                store_pte(
+                    leaf,
                     (ppn << PTE_PPN_SHIFT) | pte_flags | PTE_VALID | PTE_ACCESSED | PTE_DIRTY,
                 );
             }
@@ -763,8 +1109,13 @@ impl RiscvUserAddressSpace {
         }
         // This backend never swaps, so every page was committed and no
         // swap extent is orphaned.
-        let orphaned = state.record_substitute(virt)?;
-        debug_assert!(orphaned.is_empty());
+        let substituted = state.reservations.record_substitute(virt)?;
+        debug_assert!(substituted.swapped.is_empty());
+        let retired = state
+            .cow_images
+            .release_mapped_pages(&substituted.cow_pages);
+        drop(state);
+        self.free_cow_batches(retired);
         Ok(())
     }
 
@@ -777,12 +1128,12 @@ impl RiscvUserAddressSpace {
     ) -> Result<(), AddressSpaceError> {
         validate_range(range)?;
         let mut state = self.state.lock();
-        let plan = state.accessibility_plan(range)?;
+        let plan = state.reservations.accessibility_plan(range)?;
         for subrange in plan.protect {
-            self.protect_locked(&mut state, subrange, flags)?;
+            self.protect_locked(&mut state.reservations, subrange, flags)?;
         }
         for subrange in plan.commit {
-            self.commit_locked(&mut state, subrange, flags)?;
+            self.commit_locked(&mut state.reservations, subrange, flags)?;
         }
         Ok(())
     }
@@ -817,8 +1168,11 @@ impl RiscvUserAddressSpace {
 
         // This backend has no swap, so committing over the range can
         // never orphan a swap extent; the assertion keeps that true if
-        // swap reaches this architecture (#25).
-        let orphaned = state.record_commit(virt, flags, MemoryOwner::NONE)?;
+        // swap reaches this architecture (#25). The region is the
+        // instance's whose turn this hart is in: the OOM killer ranks an
+        // instance by what it holds of the pool.
+        let owner = current_user_memory_owner(crate::current_hart_id());
+        let orphaned = state.record_commit(virt, flags, owner)?;
         debug_assert!(orphaned.is_empty());
         Ok(())
     }
@@ -858,13 +1212,14 @@ impl AddressSpace for RiscvUserAddressSpace {
         let range = self
             .carve_reservation(byte_len)
             .ok_or(AddressSpaceError::OutOfFrames)?;
-        self.state.lock().reserve(range);
+        self.state.lock().reservations.reserve(range);
         Ok(range)
     }
 
     fn release(&self, virt: VirtRange) -> Result<(), AddressSpaceError> {
         let mut state = self.state.lock();
-        let released = state.release(virt)?;
+        let released = state.reservations.release(virt)?;
+        let cow_pages = released.cow_pages();
         // This backend has no swap, so a released reservation never holds
         // a swap token; the assertion keeps that true if swap ever reaches
         // this architecture (#25).
@@ -876,25 +1231,32 @@ impl AddressSpace for RiscvUserAddressSpace {
                 self.decommit_mapped_range(region.range)?;
             }
         }
-        state.push_free_range(virt);
+        state.reservations.push_free_range(virt);
+        let retired = state.cow_images.release_mapped_pages(&cow_pages);
+        drop(state);
+        self.free_cow_batches(retired);
         Ok(())
     }
 
     fn commit(&self, virt: VirtRange, flags: PageFlags) -> Result<(), AddressSpaceError> {
         validate_range(virt)?;
         let mut state = self.state.lock();
-        self.commit_locked(&mut state, virt, flags)
+        self.commit_locked(&mut state.reservations, virt, flags)
     }
 
     fn decommit(&self, virt: VirtRange) -> Result<(), AddressSpaceError> {
         validate_range(virt)?;
         let mut state = self.state.lock();
-        let removed = state.record_decommit(virt)?;
+        let removed = state.reservations.record_decommit(virt)?;
         debug_assert!(removed.swapped.is_empty());
         // A substitution inside the range is dropped without freeing the
         // run's frames, as a withdraw would.
         self.drop_substituted_parts(&removed.substituted);
-        self.decommit_mapped_outside(virt, &removed.substituted)
+        self.decommit_mapped_outside(virt, &removed.substituted)?;
+        let retired = state.cow_images.release_mapped_pages(&removed.cow_pages);
+        drop(state);
+        self.free_cow_batches(retired);
+        Ok(())
     }
 
     /// One allocation out of the user pool, taken on the executing hart.
@@ -920,11 +1282,11 @@ impl AddressSpace for RiscvUserAddressSpace {
             .ok_or(AddressSpaceError::Misaligned)?;
         let layout =
             Layout::from_size_align(bytes, align).map_err(|_| AddressSpaceError::Misaligned)?;
-        // The kernel identity-maps physical memory on this backend, so
-        // the pointer is the physical address.
+        // User-pool runs live in the higher-half direct map; subtract the
+        // direct-map offset to obtain the physical range.
         let raw = allocate_user_run_zeroed_on(crate::current_hart_id(), layout)
             .map_err(|_| AddressSpaceError::OutOfFrames)?;
-        let phys = raw.as_ptr() as usize;
+        let phys = hhdm_virt_to_phys(raw.as_ptr() as usize);
         if !placement.accepts(phys as u64, bytes as u64) {
             self.free_pinned_run(phys, bytes, align);
             return Err(AddressSpaceError::OutOfFrames);
@@ -990,7 +1352,7 @@ impl AddressSpace for RiscvUserAddressSpace {
     fn restore(&self, virt: VirtRange) -> Result<(), AddressSpaceError> {
         validate_range(virt)?;
         let mut state = self.state.lock();
-        let regions = state.substituted_regions(virt)?;
+        let regions = state.reservations.substituted_regions(virt)?;
         let mut page_flags = Vec::with_capacity(virt.byte_len / PAGE_SIZE);
         for region in &regions {
             let pte_flags = page_flags_to_pte(region.flags)?;
@@ -1014,9 +1376,12 @@ impl AddressSpace for RiscvUserAddressSpace {
         }
         for ((leaf, phys), pte_flags) in leaves.into_iter().zip(fresh).zip(page_flags) {
             let ppn = (phys as u64) >> PAGE_SHIFT;
-            // SAFETY: as in `substitute_leaves`.
+            // SAFETY: `leaf` came from `present_leaf_ptrs`, the reservation
+            // lock is held, and release ordering publishes the zeroed user
+            // frame before installing its leaf entry.
             unsafe {
-                leaf.write_volatile(
+                store_pte(
+                    leaf,
                     (ppn << PTE_PPN_SHIFT) | pte_flags | PTE_VALID | PTE_ACCESSED | PTE_DIRTY,
                 );
             }
@@ -1024,7 +1389,7 @@ impl AddressSpace for RiscvUserAddressSpace {
         // What was shown here is not ours to free; the fence is so that
         // no hart keeps reading it through the old leaf.
         flush_tlb_pages(virt.start.raw(), virt.byte_len / PAGE_SIZE);
-        state.record_restore(virt)
+        state.reservations.record_restore(virt)
     }
 
     /// The reservation lock is held across the leaf removal, the
@@ -1032,15 +1397,15 @@ impl AddressSpace for RiscvUserAddressSpace {
     fn withdraw(&self, virt: VirtRange) -> Result<(), AddressSpaceError> {
         validate_range(virt)?;
         let mut state = self.state.lock();
-        state.substituted_regions(virt)?;
+        state.reservations.substituted_regions(virt)?;
         self.drop_substituted_leaves(virt);
-        state.record_withdraw(virt)
+        state.reservations.record_withdraw(virt)
     }
 
     fn protect(&self, virt: VirtRange, flags: PageFlags) -> Result<(), AddressSpaceError> {
         validate_range(virt)?;
         let mut state = self.state.lock();
-        self.protect_locked(&mut state, virt, flags)
+        self.protect_locked(&mut state.reservations, virt, flags)
     }
 
     fn prepare_demand_commit(
@@ -1053,7 +1418,7 @@ impl AddressSpace for RiscvUserAddressSpace {
         // commit has no way to report a bad flag combination.
         let _ = page_flags_to_pte(flags)?;
         let mut state = self.state.lock();
-        state.precheck_commit(virt)?;
+        state.reservations.precheck_commit(virt)?;
         // One walk per leaf table, not per page: every page of a block
         // shares the table the walk builds, and this runs under the
         // reservation lock on every store creation.
@@ -1065,7 +1430,9 @@ impl AddressSpace for RiscvUserAddressSpace {
         // this region: its pages are not resident until something faults
         // on them, and ageing one would offer the policy the very stack
         // its fault handler is standing on.
-        let orphaned = state.record_commit(virt, flags, MemoryOwner::NONE)?;
+        let orphaned = state
+            .reservations
+            .record_commit(virt, flags, MemoryOwner::NONE)?;
         debug_assert!(orphaned.is_empty());
         Ok(())
     }
@@ -1086,17 +1453,19 @@ impl AddressSpace for RiscvUserAddressSpace {
             .ok_or(AddressSpaceError::NotDemandCommit)?;
         // SAFETY: the walk above ran through live tables, and the leaf
         // it names belongs to a prepared demand-commit region, which
-        // only the fiber running on it ever faults on. This backend
-        // identity-maps physical memory, so the pool's pointer is the
-        // physical address.
-        let entry = unsafe { entry_ptr.read_volatile() };
+        // only the fiber running on it ever faults on. The pool frame's
+        // pointer lives in the higher-half direct map.
+        let entry = unsafe { load_pte(entry_ptr) };
         if entry & PTE_VALID != 0 {
             return Err(AddressSpaceError::Overlap);
         }
-        let ppn = (frame.as_ptr() as u64) >> PAGE_SHIFT;
-        // SAFETY: as above; the store publishes a complete leaf.
+        let phys = hhdm_virt_to_phys(frame.as_ptr() as usize);
+        let ppn = (phys as u64) >> PAGE_SHIFT;
+        // SAFETY: as above; the release store publishes a complete leaf after
+        // the frame's zeroing.
         unsafe {
-            entry_ptr.write_volatile(
+            store_pte(
+                entry_ptr,
                 (ppn << PTE_PPN_SHIFT) | pte_flags | PTE_VALID | PTE_ACCESSED | PTE_DIRTY,
             );
         }
@@ -1127,8 +1496,12 @@ impl AddressSpace for RiscvUserAddressSpace {
             return Err(AddressSpaceError::NotDemandCommit);
         }
         let mut state = self.state.lock();
-        let removed = state.record_decommit(virt)?;
-        debug_assert!(removed.swapped.is_empty() && removed.substituted.is_empty());
+        let removed = state.reservations.record_decommit(virt)?;
+        debug_assert!(
+            removed.swapped.is_empty()
+                && removed.substituted.is_empty()
+                && removed.cow_pages.is_empty()
+        );
         self.unmap_demand_pages(mapped);
         Ok(())
     }
@@ -1137,7 +1510,8 @@ impl AddressSpace for RiscvUserAddressSpace {
         if addr.raw() < USER_VA_BASE || addr.raw() >= USER_VA_END {
             return Translation::Unmapped;
         }
-        let committed = match self.state.lock().lookup(addr) {
+        let state = self.state.lock();
+        let committed = match state.reservations.lookup(addr) {
             ReservationLookup::Unreserved => return Translation::Unmapped,
             ReservationLookup::Reserved => return Translation::Reserved,
             ReservationLookup::Committed(region) => region,
@@ -1155,9 +1529,9 @@ impl AddressSpace for RiscvUserAddressSpace {
     fn relocate(&self, virt: VirtRange) -> Result<(), AddressSpaceError> {
         validate_range(virt)?;
         let state = self.state.lock();
-        state.ensure_committed(virt)?;
+        state.reservations.ensure_committed(virt)?;
         // A substitution has no pool frames to copy and free.
-        state.ensure_unsubstituted(virt)?;
+        state.reservations.ensure_unsubstituted(virt)?;
 
         let pages = self.build_relocation_plan(virt)?;
         for (index, page) in pages.iter().enumerate() {
@@ -1170,13 +1544,232 @@ impl AddressSpace for RiscvUserAddressSpace {
         }
         // Every entry now points at its new frame; the old frames stay
         // out of the pool until no hart can still translate to them.
-        flush_tlb_pages(virt.start.raw(), virt.byte_len / PAGE_SIZE);
+        if !pages.is_empty() {
+            flush_tlb_pages(virt.start.raw(), virt.byte_len / PAGE_SIZE);
+        }
         for page in &pages {
             self.dealloc_user_phys(page.old_phys);
         }
         Ok(())
     }
+
+    /// Every committed page is resident: this backend has no swap.
+    fn owned_resident_bytes(&self, owner: u64) -> u64 {
+        self.state
+            .lock()
+            .reservations
+            .owned_resident_bytes(MemoryOwner::new(owner))
+    }
+
+    fn visit_owned_resident_bytes<Visit>(&self, mut visit: Visit)
+    where
+        Visit: FnMut(u64, u64),
+    {
+        self.state
+            .lock()
+            .reservations
+            .visit_owned_resident_bytes(|owner, bytes| visit(owner.raw(), bytes));
+    }
+
+    fn create_cow_image(&self, data: &[u8]) -> Result<CowImageId, AddressSpaceError> {
+        if data.is_empty() {
+            return Err(AddressSpaceError::EmptyRange);
+        }
+        if !data.len().is_multiple_of(PAGE_SIZE) {
+            return Err(AddressSpaceError::Misaligned);
+        }
+        let page_count = data.len() / PAGE_SIZE;
+        let mut frames: Vec<PhysFrame> = Vec::with_capacity(page_count);
+        for chunk in data.as_chunks::<PAGE_SIZE>().0 {
+            let raw = match allocate_user_frame_uninit_on(crate::current_hart_id()) {
+                Ok(raw) => raw,
+                Err(_) => {
+                    for frame in frames {
+                        self.dealloc_user_phys(frame.phys_addr());
+                    }
+                    return Err(AddressSpaceError::OutOfFrames);
+                }
+            };
+            // SAFETY: `raw` is a freshly allocated exclusive `PAGE_SIZE` frame
+            // in the higher-half direct map, disjoint from `chunk`.
+            unsafe {
+                ptr::copy_nonoverlapping(chunk.as_ptr(), raw.as_ptr(), PAGE_SIZE);
+            }
+            let phys = hhdm_virt_to_phys(raw.as_ptr() as usize);
+            frames.push(PhysFrame::from_phys_addr(phys));
+        }
+        Ok(self
+            .state
+            .lock()
+            .cow_images
+            .insert(frames.into_boxed_slice()))
+    }
+
+    fn release_cow_image(&self, image: CowImageId) -> Result<(), AddressSpaceError> {
+        let frames = self.state.lock().cow_images.release_handle(image)?;
+        if let Some(frames) = frames {
+            for frame in frames.iter() {
+                self.dealloc_user_phys(frame.phys_addr());
+            }
+        }
+        Ok(())
+    }
+
+    fn map_cow_image(
+        &self,
+        virt: VirtRange,
+        image: CowImageId,
+        flags: PageFlags,
+    ) -> Result<(), AddressSpaceError> {
+        validate_range(virt)?;
+        if !flags.contains(PageFlags::READ) {
+            return Err(AddressSpaceError::InvalidFlags);
+        }
+        let pte_flags = page_flags_to_pte(flags)?;
+        let cow_pte_flags = (pte_flags & !PTE_WRITE) | PTE_COW;
+
+        let mut state = self.state.lock();
+        let page_count = {
+            let frames = state.cow_images.frames_if_live(image)?;
+            if frames.len() * PAGE_SIZE != virt.byte_len {
+                return Err(AddressSpaceError::CowImageLengthMismatch);
+            }
+            frames.len()
+        };
+        state.reservations.precheck_cow_map(virt)?;
+
+        let mut leaves = Vec::with_capacity(page_count);
+        for offset in (0..virt.byte_len).step_by(PAGE_SIZE) {
+            leaves.push(self.ensure_leaf_entry(virt.start.raw() + offset));
+        }
+
+        let frames = state
+            .cow_images
+            .frames_if_live(image)
+            .expect("image stayed live under the reservation lock");
+        let mut old_private = Vec::new();
+        for (leaf, frame) in leaves.into_iter().zip(frames.iter().copied()) {
+            // SAFETY: `ensure_leaf_entry` returned a live leaf PTE and `state`
+            // is held.
+            let old = unsafe { load_pte(leaf) };
+            if old & PTE_VALID != 0 && old & PTE_COW == 0 {
+                old_private.push(entry_phys(old));
+            }
+            let ppn = (frame.phys_addr() as u64) >> PAGE_SHIFT;
+            // SAFETY: as above; release ordering publishes the image frame
+            // bytes before installing the read-only CoW leaf.
+            unsafe {
+                store_pte(
+                    leaf,
+                    (ppn << PTE_PPN_SHIFT) | cow_pte_flags | PTE_VALID | PTE_ACCESSED | PTE_DIRTY,
+                );
+            }
+        }
+        flush_tlb_pages(virt.start.raw(), page_count);
+
+        state.cow_images.add_mapped_pages(image, page_count);
+        let owner = current_user_memory_owner(crate::current_hart_id());
+        let replaced = state
+            .reservations
+            .record_cow_map(virt, flags, owner, image)?;
+        debug_assert!(replaced.swapped.is_empty());
+        let retired = state
+            .cow_images
+            .release_mapped_pages(&replaced.displaced_cow_pages);
+        drop(state);
+
+        for phys in old_private {
+            self.dealloc_user_phys(phys);
+        }
+        self.free_cow_batches(retired);
+        Ok(())
+    }
+
+    fn resolve_cow_fault(&self, addr: VirtAddr) -> Result<bool, AddressSpaceError> {
+        let page_va = addr.page_floor();
+        if !(USER_VA_BASE..USER_VA_END).contains(&page_va.raw()) {
+            return Ok(false);
+        }
+        let mut state = self.state.lock();
+        let region = match state.reservations.lookup(page_va) {
+            ReservationLookup::Committed(region)
+                if !region.substituted && region.flags.contains(PageFlags::WRITE) =>
+            {
+                region
+            }
+            _ => return Ok(false),
+        };
+        let Some(leaf) = self.leaf_entry(page_va.raw()) else {
+            return Ok(false);
+        };
+        // SAFETY: `leaf_entry` walked live tables and `state` is held.
+        let old = unsafe { load_pte(leaf) };
+        if old & PTE_VALID == 0 {
+            return Ok(false);
+        }
+        if old & PTE_COW == 0 {
+            if old & PTE_WRITE != 0 {
+                flush_tlb_pages(page_va.raw(), 1);
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if region.cow_image.is_none() {
+            return Ok(false);
+        }
+
+        let src_phys = entry_phys(old);
+        let dst_phys = self.alloc_relocation_frame(src_phys)?;
+        // SAFETY: `src_phys` is a live shared image frame kept alive under
+        // `state` and `dst_phys` is a freshly allocated exclusive frame, both
+        // reachable through the higher-half direct map.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                phys_to_virt(src_phys) as *const u8,
+                phys_to_virt(dst_phys) as *mut u8,
+                PAGE_SIZE,
+            );
+        }
+        let pte_flags = page_flags_to_pte(region.flags)?;
+        let ppn = (dst_phys as u64) >> PAGE_SHIFT;
+        // SAFETY: `leaf` is a live leaf PTE, `state` is held, and release
+        // ordering publishes the copied bytes before making the page writable.
+        unsafe {
+            store_pte(
+                leaf,
+                (ppn << PTE_PPN_SHIFT) | pte_flags | PTE_VALID | PTE_ACCESSED | PTE_DIRTY,
+            );
+        }
+        flush_tlb_pages(page_va.raw(), 1);
+
+        let image = state.reservations.record_cow_break(page_va)?;
+        let retired = state.cow_images.release_mapped_pages(&[(image, 1)]);
+        drop(state);
+        self.free_cow_batches(retired);
+        Ok(true)
+    }
 }
+
+impl InstalledAddressSpace for RiscvUserAddressSpace {
+    fn installed() -> &'static Self {
+        user_as()
+    }
+
+    fn decommit_committed_subranges(&self, range: VirtRange) -> Result<(), AddressSpaceError> {
+        RiscvUserAddressSpace::decommit_committed_subranges(self, range)
+    }
+
+    fn ensure_accessible_subranges(
+        &self,
+        range: VirtRange,
+        flags: PageFlags,
+    ) -> Result<(), AddressSpaceError> {
+        RiscvUserAddressSpace::ensure_accessible_subranges(self, range, flags)
+    }
+}
+
+/// The kernel's view of how much of the user pool each instance holds.
+static RISCV_RESIDENCY_HOOKS: ResidencyVmHooks = residency_vm_hooks::<RiscvUserAddressSpace>();
 
 /// Invalidate `pages` translations starting at `start` on this hart and
 /// on every other hart in the system.
@@ -1191,6 +1784,8 @@ fn flush_tlb_pages(start: usize, pages: usize) {
     }
     for page in 0..pages {
         let virt = start + page * PAGE_SIZE;
+        // SAFETY: `sfence.vma` with a virtual address operand is a
+        // supervisor-legal local TLB invalidation for `virt`.
         unsafe {
             core::arch::asm!(
                 "sfence.vma {addr}, zero",
@@ -1204,7 +1799,8 @@ fn flush_tlb_pages(start: usize, pages: usize) {
 }
 
 fn page_flags_to_pte(flags: PageFlags) -> Result<u64, AddressSpaceError> {
-    if flags.is_empty() {
+    // RISC-V has no allocation-tag storage to map.
+    if flags.is_empty() || flags.contains(PageFlags::TAGGED) {
         return Err(AddressSpaceError::InvalidFlags);
     }
     let mut pte = 0u64;
@@ -1247,6 +1843,7 @@ const _: () = {
 /// runtime engine is constructed.
 pub fn install_runtime_memory_hooks() {
     runtime_memory::install_hooks(&RISCV_VMM_HOOKS);
+    install_residency_hooks(&RISCV_RESIDENCY_HOOKS);
     install_fiber_stack_hooks(&RISCV_FIBER_STACK_HOOKS);
 }
 
@@ -1257,205 +1854,45 @@ pub fn install_runtime_memory_hooks() {
 /// route the kernel's fiber-stack arena takes to the same address space,
 /// and one of its entries runs in trap context where the other's may
 /// not.
-static RISCV_FIBER_STACK_HOOKS: FiberStackVmHooks = FiberStackVmHooks {
-    reserve: |bytes| user_as().reserve(bytes),
-    prepare_demand_commit: |virt, flags| user_as().prepare_demand_commit(virt, flags),
-    commit_demand_page: |addr, frame, flags| user_as().commit_demand_page(addr, frame, flags),
-    end_demand_commit: |virt, mapped| user_as().end_demand_commit(virt, mapped),
-};
-
-/// The machine's one user address space.
-pub(crate) fn user_address_space_or_panic() -> &'static RiscvUserAddressSpace {
-    user_as()
-}
+static RISCV_FIBER_STACK_HOOKS: FiberStackVmHooks =
+    FiberStackVmHooks::for_address_space::<RiscvUserAddressSpace>(AllocationTagHooks::NONE);
 
 fn user_as() -> &'static RiscvUserAddressSpace {
-    user_address_space().expect("RiscvUserAddressSpace accessed before install_kernel_paging")
-}
-
-const ENOMEM: c_int = 12;
-const EINVAL: c_int = 22;
-
-const PROT_READ: u32 = 1 << 0;
-const PROT_WRITE: u32 = 1 << 1;
-const PROT_EXEC: u32 = 1 << 2;
-
-fn prot_to_flags(prot: u32) -> PageFlags {
-    let mut flags = PageFlags::empty();
-    if prot & PROT_READ != 0 {
-        flags |= PageFlags::READ;
-    }
-    if prot & PROT_WRITE != 0 {
-        flags |= PageFlags::WRITE;
-    }
-    if prot & PROT_EXEC != 0 {
-        flags |= PageFlags::EXECUTE;
-    }
-    flags
-}
-
-fn round_up_to_page(size: usize) -> usize {
-    (size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
-}
-
-extern "C" fn riscv_mmap_new(size: usize, prot_flags: u32, ret: &mut *mut u8) -> c_int {
-    let size = round_up_to_page(size);
-    let address_space = user_as();
-    let range = match address_space.reserve(size) {
-        Ok(range) => range,
-        Err(error) => {
-            tracing::error!(
-                target: "helios_riscv::vmm",
-                size,
-                prot_flags,
-                ?error,
-                "mmap_new reserve failed"
-            );
-            return ENOMEM;
-        }
-    };
-    if prot_flags != 0 {
-        let flags = prot_to_flags(prot_flags);
-        if let Err(error) = address_space.commit(range, flags) {
-            tracing::error!(
-                target: "helios_riscv::vmm",
-                size,
-                prot_flags,
-                ?error,
-                "mmap_new commit failed"
-            );
-            let _ = address_space.release(range);
-            return ENOMEM;
-        }
-    }
-    *ret = range.start.raw() as *mut u8;
-    tracing::trace!(
-        target: "helios_riscv::vmm",
-        size,
-        prot_flags,
-        addr = range.start.raw(),
-        "mmap_new ok"
-    );
-    0
-}
-
-extern "C" fn riscv_mmap_remap(addr: *mut u8, size: usize, prot_flags: u32) -> c_int {
-    // The runtime's `mmap_remap` rebinds an existing mapping to fresh
-    // anonymous-zero pages with `prot_flags`. This address space cannot
-    // swap to brand-new frames in a single transaction, so the closest
-    // faithful sequence is decommit→commit: decommit returns the old
-    // frames to the user-memory pool, commit takes fresh zeroed ones and
-    // maps them over the same range. The window where the range is
-    // uncommitted is invisible to the runtime, which only remaps a slot
-    // between instances, with no thread touching it.
-    let size = round_up_to_page(size);
-    let address_space = user_as();
-    let range = VirtRange::new(VirtAddr::new(addr as usize), size);
-    if let Err(error) = address_space.decommit_committed_subranges(range) {
-        tracing::error!(
-            target: "helios_riscv::vmm",
-            addr = addr as usize,
-            size,
-            ?error,
-            "mmap_remap decommit failed"
-        );
-        return EINVAL;
-    }
-    if prot_flags != 0 {
-        let flags = prot_to_flags(prot_flags);
-        if let Err(error) = address_space.commit(range, flags) {
-            tracing::error!(
-                target: "helios_riscv::vmm",
-                addr = addr as usize,
-                size,
-                prot_flags,
-                ?error,
-                "mmap_remap commit failed"
-            );
-            return ENOMEM;
-        }
-    }
-    0
-}
-
-extern "C" fn riscv_munmap(ptr: *mut u8, size: usize) -> c_int {
-    let size = round_up_to_page(size);
-    let address_space = user_as();
-    let range = VirtRange::new(VirtAddr::new(ptr as usize), size);
-    match address_space.release(range) {
-        Ok(()) => {
-            tracing::trace!(target: "helios_riscv::vmm", addr = ptr as usize, size, "munmap ok");
-            0
-        }
-        Err(error) => {
-            tracing::error!(
-                target: "helios_riscv::vmm",
-                addr = ptr as usize,
-                size,
-                ?error,
-                "munmap failed"
-            );
-            EINVAL
-        }
-    }
-}
-
-extern "C" fn riscv_mprotect(ptr: *mut u8, size: usize, prot_flags: u32) -> c_int {
-    let size = round_up_to_page(size);
-    let address_space = user_as();
-    let range = VirtRange::new(VirtAddr::new(ptr as usize), size);
-    if prot_flags == 0 {
-        return match address_space.decommit_committed_subranges(range) {
-            Ok(()) => 0,
-            Err(error) => {
-                tracing::error!(
-                    target: "helios_riscv::vmm",
-                    addr = ptr as usize,
-                    size,
-                    ?error,
-                    "mprotect(prot=0) decommit failed"
-                );
-                EINVAL
-            }
-        };
-    }
-    let flags = prot_to_flags(prot_flags);
-    match address_space.ensure_accessible_subranges(range, flags) {
-        Ok(()) => 0,
-        Err(error) => {
-            tracing::error!(
-                target: "helios_riscv::vmm",
-                addr = ptr as usize,
-                size,
-                prot_flags,
-                ?error,
-                "mprotect failed"
-            );
-            EINVAL
-        }
-    }
+    user_address_space().expect("RiscvUserAddressSpace accessed before adopt_limine_paging")
 }
 
 /// Runtime custom-virtual-memory hook table for the riscv backend.
-/// Address-space mutations route through the singleton
-/// `RiscvUserAddressSpace`; COW image creation is opted out of
-/// (`default_memory_image_new` returns `NULL`), so the runtime falls
-/// back to per-instance memcpy initialization.
-pub static RISCV_VMM_HOOKS: RuntimeMemoryHooks = RuntimeMemoryHooks {
-    mmap_new: riscv_mmap_new,
-    mmap_remap: riscv_mmap_remap,
-    munmap: riscv_munmap,
-    mprotect: riscv_mprotect,
-    page_size: default_page_size,
-    memory_image_new: default_memory_image_new,
-    memory_image_free: default_memory_image_free,
-    memory_image_map_at: default_memory_image_map_at,
-};
+/// Address-space mutations and copy-on-write memory images route through the
+/// singleton `RiscvUserAddressSpace`.
+pub static RISCV_VMM_HOOKS: RuntimeMemoryHooks =
+    runtime_memory::runtime_memory_hooks::<RiscvUserAddressSpace>();
 
-const _: () = {
-    // Pin the C ABI so a runtime ABI revision that changes the
-    // `RuntimeMemoryImage` opaque ptr type fails the build instead
-    // of mismatching at link time.
-    let _: extern "C" fn(*const u8, usize, &mut *mut runtime_memory::RuntimeMemoryImage) -> c_int =
-        default_memory_image_new;
-};
+/// Lock-free classification of a store page fault in the user address space.
+pub(crate) fn classify_write_fault(addr: usize) -> WriteFaultAction {
+    let Some(space) = USER_AS.get() else {
+        return WriteFaultAction::Unhandled;
+    };
+    space.classify_write_fault(VirtAddr::new(addr))
+}
+
+/// Flushes this hart's local TLB entry for the page containing `addr`.
+pub(crate) fn invalidate_local_page(addr: usize) {
+    let virt = addr & !(PAGE_SIZE - 1);
+    // SAFETY: `sfence.vma` with a virtual address operand is a supervisor-legal
+    // local TLB invalidation.
+    unsafe {
+        core::arch::asm!(
+            "sfence.vma {addr}, zero",
+            addr = in(reg) virt,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// Resolves a copy-on-write store page fault in the user address space.
+pub(crate) fn resolve_cow_fault(addr: usize) -> Result<bool, AddressSpaceError> {
+    let Some(space) = USER_AS.get() else {
+        return Ok(false);
+    };
+    space.resolve_cow_fault(VirtAddr::new(addr))
+}

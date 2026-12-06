@@ -116,6 +116,9 @@ where
         if !self.is_empty() {
             runtime_state.retire_network_handles(self);
         }
+        self.drain_snapshot_releases(|token| {
+            runtime_state.release_snapshot_hold(token);
+        });
     }
 
     fn take_stop(&self) -> Option<Error> {
@@ -309,7 +312,7 @@ mod tests {
     use crate::test_support::{ManualClockCpu, TestCpu, TestNetworkService, TestRuntimeState};
     use crate::wasmtime_adapter::engine::build_component_engine_for_platform;
     use crate::{
-        InstanceActivity, InstanceRegistry, KillOutcome, KillReason, MemoryOwner,
+        InstanceActivity, InstanceRegistry, KillOutcome, KillReason, MemoryOwner, UserResidency,
         configure_user_memory_owner_processors, current_user_memory_owner,
     };
 
@@ -498,7 +501,12 @@ mod tests {
 
         assert!(poll_once(driven.as_mut()).is_pending());
         assert_eq!(
-            registry.request_kill(instance.id(), KillReason::Operator, 5),
+            registry.request_kill(
+                instance.id(),
+                KillReason::Operator,
+                5,
+                &UserResidency::default()
+            ),
             KillOutcome::Requested
         );
         assert_eq!(
@@ -527,7 +535,12 @@ mod tests {
         let condemner = registry.clone();
         let call = poll_fn(move |_| {
             assert_eq!(
-                condemner.request_kill(instance.id(), KillReason::OutOfMemory, 0),
+                condemner.request_kill(
+                    instance.id(),
+                    KillReason::OutOfMemory,
+                    0,
+                    &UserResidency::default()
+                ),
                 KillOutcome::Requested
             );
             Poll::Ready(Ok::<u32, InstanceKilled>(0))
@@ -641,7 +654,12 @@ mod tests {
         assert!(!dropped.load(Ordering::Acquire));
 
         assert_eq!(
-            registry.request_kill(instance.id(), KillReason::OutOfMemory, 5),
+            registry.request_kill(
+                instance.id(),
+                KillReason::OutOfMemory,
+                5,
+                &UserResidency::default()
+            ),
             KillOutcome::Requested
         );
         assert_eq!(wakes.wakes(), 1, "the condemnation wakes the turn");
@@ -670,7 +688,12 @@ mod tests {
         let instance = registry.register("condemned", 0);
         let activity = InstanceActivity::new(instance.clone(), 0);
         assert_eq!(
-            registry.request_kill(instance.id(), KillReason::SupervisorRestart, 0),
+            registry.request_kill(
+                instance.id(),
+                KillReason::SupervisorRestart,
+                0,
+                &UserResidency::default()
+            ),
             KillOutcome::Requested
         );
         let call = poll_fn(|_| -> Poll<Result<u32, InstanceKilled>> {
@@ -744,7 +767,12 @@ mod tests {
             );
 
             assert_eq!(
-                registry.request_kill(instance.id(), KillReason::Operator, 0),
+                registry.request_kill(
+                    instance.id(),
+                    KillReason::Operator,
+                    0,
+                    &UserResidency::default()
+                ),
                 KillOutcome::Requested
             );
             assert_eq!(wakes.wakes(), 1, "the condemnation wakes the turn");
@@ -822,7 +850,12 @@ mod tests {
             assert_eq!(live_stacks(), 1, "the blocked guest holds its fiber stack");
 
             assert_eq!(
-                registry.request_kill(instance.id(), KillReason::Operator, 0),
+                registry.request_kill(
+                    instance.id(),
+                    KillReason::Operator,
+                    0,
+                    &UserResidency::default()
+                ),
                 KillOutcome::Requested
             );
             assert_eq!(wakes.wakes(), 1, "the condemnation wakes the turn");

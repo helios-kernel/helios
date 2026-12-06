@@ -91,11 +91,13 @@ pub const KERNEL_HEAP_RESERVE_FRACTION: usize = 16;
 /// enough that a sixteenth is not a working set.
 pub const KERNEL_HEAP_MIN_RESERVE_BYTES: usize = 32 * 1024 * 1024;
 
-/// What the kernel heap takes out of the user pool in one grow.
+/// What the kernel heap prefers to take out of the user pool in one grow.
 ///
 /// Large enough that a hundred live instances cost a dozen transfers
 /// rather than hundreds, and that each one comes out of the pool's
-/// buddy as a single aligned block rather than scattering it.
+/// buddy as a single aligned block rather than scattering it. When the
+/// pool is fragmented and holds no intact block this large, heap growth
+/// falls back to the largest buddy block that can cover the request.
 pub const KERNEL_HEAP_GROWTH_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 
 /// The share of the machine one processor's executor task arena takes.

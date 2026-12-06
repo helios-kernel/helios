@@ -1,10 +1,11 @@
-use helios_hal::fs::{FsResult, PreparedWrite, WriteProgress};
+use helios_hal::fs::{FilledWrite, FsResult, Landed, PreparedWrite, WriteProgress};
 use helios_hal::vmm::{VirtAddr, VirtRange};
 use thiserror::Error;
 
 use super::*;
 use crate::RegisteredTcpReadBuffer;
 use crate::memory::{GuestResidency, SwapFaultError};
+use crate::{FrameReservation, PagedBytes, UserMemoryPool};
 
 pub(super) struct Preview1IovLayout {
     pub(super) iovs: Preview1Iovs,
@@ -135,18 +136,18 @@ impl Preview1AsyncMemory {
         }
     }
 
-    /// The linear memory `instance` exports, or the shared memory its
+    /// The linear memory `store`'s guest exports, or the shared memory its
     /// store imported when it exports none.
-    pub(super) fn of_instance<CpuImpl, Net, StorageImpl>(
-        store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
-        instance: &wasmtime::Instance,
+    pub(super) fn of_store<CpuImpl, Net, StorageImpl, VsockImpl>(
+        store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     ) -> Result<Self, ProgramExecError>
     where
         CpuImpl: Cpu + Clone,
         Net: ComponentHostNetwork,
         StorageImpl: crate::Storage,
+        VsockImpl: crate::ComponentVsockService,
     {
-        p1_memory_from_instance(store, instance)
+        p1_memory_from_store(store)
             .map(Self::new)
             .ok_or(ProgramExecError {
                 kind: ProgramExecErrorKind::InvalidBinary,
@@ -352,6 +353,47 @@ impl Preview1AsyncMemory {
         .await
     }
 
+    /// Copies the `len` guest bytes at `ptr` into pages charged to
+    /// `instance`, faulting in any swapped-out pages first.
+    pub(super) async fn capture_window(
+        &self,
+        pool: &'static UserMemoryPool,
+        instance: &crate::RegisteredInstance,
+        ptr: GuestAddress,
+        len: usize,
+    ) -> Result<Result<ChargedPages, PageCaptureError>, GuestAccessError> {
+        self.read(ptr, len, |source| capture_slice(pool, instance, source))
+            .await
+    }
+
+    /// Copies all of linear memory into charged user pages, leaving
+    /// all-zero pages as holes, faulting in any swapped-out pages first.
+    pub(super) async fn capture_memory_sparse(
+        &self,
+        pool: &'static UserMemoryPool,
+        instance: &crate::RegisteredInstance,
+    ) -> Result<Result<ChargedPages, PageCaptureError>, GuestAccessError> {
+        self.read(GuestAddress::wasm32(0), self.memory.len, |source| {
+            capture_sparse_slice(pool, instance, source)
+        })
+        .await
+    }
+
+    /// Writes `pages` into guest memory at `ptr`, faulting in any
+    /// swapped-out destination pages first.
+    pub(super) async fn restore_pages(
+        &self,
+        pages: &PagedBytes,
+        ptr: GuestAddress,
+    ) -> Result<(), GuestAccessError> {
+        let len = usize::try_from(pages.len()).map_err(|_| GuestAccessError::OutOfBounds)?;
+        self.write(ptr, len, |destination| {
+            let copied = pages.read(0, destination);
+            debug_assert_eq!(copied, len, "the pages hold exactly the captured length");
+        })
+        .await
+    }
+
     /// Whether the `len` guest bytes at `ptr` lie inside linear memory,
     /// for a call that hands the range on without touching it.
     pub(super) fn check_bounds(
@@ -425,24 +467,17 @@ pub(super) fn cjk_bytes(len: usize) -> Vec<u8> {
 }
 
 /// The caller's linear memory, as an async host function reaches it.
-pub(super) fn p1_async_memory<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn p1_async_memory<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> Option<Preview1AsyncMemory>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     p1_memory(caller).map(Preview1AsyncMemory::new)
 }
-
-/// The most guest bytes one host call holds in kernel memory at once when
-/// it has to copy them out of linear memory. A transfer larger than this
-/// moves in successive chunks, so what a call holds never grows with the
-/// guest's length. 64 KiB is the largest UDP payload (`u16::MAX` rounded to
-/// a power of two) and the WASI UDP default buffer size
-/// (`DEFAULT_WASI_UDP_BUFFER_BYTES`).
-pub(super) const P1_IO_CHUNK_BYTES: usize = 64 * 1024;
 
 /// The size of a preview1 `iovec`: a `u32` buffer address and a `u32`
 /// length (WASI snapshot preview1 `iovec`/`ciovec` layout).
@@ -538,8 +573,8 @@ pub(super) fn nul_terminated_list_size<'a>(
     })
 }
 
-pub(super) fn p1_write_string_array<'a, CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn p1_write_string_array<'a, CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     pointers: GuestAddress,
     buffer: GuestAddress,
     values: impl Iterator<Item = &'a str>,
@@ -548,6 +583,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_memory(caller) else {
         return p1::errno::FAULT;
@@ -570,17 +606,16 @@ where
     status
 }
 
-pub(super) fn p1_memory<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn p1_memory<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> Option<Preview1Memory>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    if let Some(memory) = caller
-        .get_export("memory")
-        .and_then(|export| export.into_memory())
+    if let Some(memory) = p1_caller_export(caller, "memory").and_then(|export| export.into_memory())
     {
         let data = memory.data(&mut *caller);
         return Some(Preview1Memory {
@@ -596,16 +631,16 @@ where
     })
 }
 
-pub(super) fn p1_memory_from_instance<CpuImpl, Net, StorageImpl>(
-    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
-    instance: &wasmtime::Instance,
+pub(super) fn p1_memory_from_store<CpuImpl, Net, StorageImpl, VsockImpl>(
+    store: &mut wasmtime::Store<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> Option<Preview1Memory>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    if let Some(memory) = instance.get_memory(&mut *store, "memory") {
+    if let Some(memory) = p1_store_export(store, "memory").and_then(|export| export.into_memory()) {
         let data = memory.data(&mut *store);
         return Some(Preview1Memory {
             base: data.as_ptr() as usize,
@@ -626,11 +661,221 @@ pub(super) fn preview1_read_memory(
     len: usize,
 ) -> Result<Vec<u8>, ProgramExecError> {
     let start = preview1_memory_start(memory, ptr, len)?;
+    // SAFETY: the bounds check above proves `start <= memory.len`, so
+    // `memory.base + start` stays within the guest linear memory allocation.
+    let start_ptr = unsafe { (memory.base as *const u8).add(start) };
     // SAFETY: the bounds check above proves `start..start + len` lies
     // inside the guest's linear memory, which stays mapped for as long
     // as the borrow of `memory` lasts.
-    let source = unsafe { core::slice::from_raw_parts((memory.base as *const u8).add(start), len) };
+    let source = unsafe { core::slice::from_raw_parts(start_ptr, len) };
     Ok(source.to_vec())
+}
+
+/// Bytes in one user-pool frame: the unit a page capture is charged in.
+const CAPTURE_PAGE_BYTES: usize = helios_hal::pmm::PhysFrame::SIZE;
+
+/// A page of zeros, which a snapshot compares a source page against to
+/// leave it a hole.
+const ZERO_PAGE: [u8; CAPTURE_PAGE_BYTES] = [0; CAPTURE_PAGE_BYTES];
+
+/// Guest bytes copied into user-pool frames and charged to the instance
+/// that asked for the copy.
+///
+/// # Concurrency
+///
+/// - Until it is shared, a `ChargedPages` has one owner: the task driving
+///   the store that captured it. That owner may still patch it with
+///   [`Self::patch`].
+/// - Once it is wrapped in a [`SharedPages`], nothing writes it. Any
+///   number of processors read it through `&self` with no
+///   synchronisation (a [`PagedBytes`] read walks the tree and copies), which
+///   is what lets a stored checkpoint, an in-flight rewind and a fork
+///   child hold one copy.
+/// - The last holder to drop it, on whichever processor that is, frees
+///   the frames on that processor and, after them, releases the charge,
+///   so the bytes leave the capturing instance's footprint when the
+///   frames go back to the pool. The charge holds the instance's registry
+///   entry, so it never outlives it.
+pub(super) struct ChargedPages {
+    pub(super) data: PagedBytes,
+    pub(super) charge: crate::UserMemoryCharge,
+}
+
+/// A captured copy several holders read and none writes.
+pub(super) type SharedPages = triomphe::Arc<ChargedPages>;
+
+impl ChargedPages {
+    /// Charges `instance` for every frame `data` holds, index nodes
+    /// included: a kill of the instance returns them all.
+    fn new(data: PagedBytes, instance: &crate::RegisteredInstance) -> Self {
+        let charge = instance.charge_user_memory(data.frames() * CAPTURE_PAGE_BYTES as u64);
+        Self { data, charge }
+    }
+
+    /// Overwrites `bytes.len()` bytes at `at`, which must lie inside a page
+    /// this copy already holds, so the write takes no frame. Only before the
+    /// copy is shared.
+    pub(super) fn patch(&mut self, pool: &'static UserMemoryPool, at: u64, bytes: &[u8]) {
+        let end = at + bytes.len() as u64;
+        let mut frames = FrameReservation::take(pool, self.data.frames_to_commit(at..end))
+            .expect("an empty reservation is always granted");
+        debug_assert_eq!(
+            frames.available(),
+            0,
+            "a patch lies inside pages already captured"
+        );
+        let mut done = 0;
+        self.data.write(at, bytes.len(), &mut frames, |run| {
+            run.copy_from_slice(&bytes[done..done + run.len()]);
+            done += run.len();
+        });
+    }
+}
+
+/// Why guest bytes were not captured into pages.
+#[derive(Debug, Error)]
+pub(super) enum PageCaptureError {
+    /// The range is not inside the guest's memory.
+    #[cfg(test)]
+    #[error("the captured range lies outside guest memory: {0}")]
+    OutOfBounds(ProgramExecError),
+    /// The user pool refused the frames. Nothing is held: what the
+    /// capture had taken is back in the pool.
+    #[error("the user pool could not hold {requested_bytes} bytes of captured pages: {source}")]
+    OutOfMemory {
+        /// What the capture needed when the pool refused: the OOM request
+        /// for the pool, so the killer covers the whole footprint.
+        requested_bytes: u64,
+        #[source]
+        source: crate::FrameShortage,
+    },
+}
+
+/// Copies `source` into pages charged to `instance`, whole and in order.
+fn capture_slice(
+    pool: &'static UserMemoryPool,
+    instance: &crate::RegisteredInstance,
+    source: &[u8],
+) -> Result<ChargedPages, PageCaptureError> {
+    let len = source.len();
+    let mut data = PagedBytes::new(pool);
+    let needed = data.frames_to_commit(0..len as u64);
+    let mut frames =
+        FrameReservation::take(pool, needed).map_err(|source| PageCaptureError::OutOfMemory {
+            requested_bytes: needed * CAPTURE_PAGE_BYTES as u64,
+            source,
+        })?;
+    let mut done = 0;
+    data.write(0, len, &mut frames, |run| {
+        // Every byte of the run, because a whole page arrives from the
+        // pool uninitialised: the runs are consecutive and sum to `len`.
+        run.copy_from_slice(&source[done..done + run.len()]);
+        done += run.len();
+    });
+    debug_assert_eq!(done, len, "the runs cover the whole window");
+    Ok(ChargedPages::new(data, instance))
+}
+
+/// Copies all of `source` into pages charged to `instance`, page by page,
+/// leaving every all-zero page a hole.
+fn capture_sparse_slice(
+    pool: &'static UserMemoryPool,
+    instance: &crate::RegisteredInstance,
+    source: &[u8],
+) -> Result<ChargedPages, PageCaptureError> {
+    let mut data = PagedBytes::new(pool);
+    let mut at = 0;
+    while at < source.len() {
+        let run = CAPTURE_PAGE_BYTES.min(source.len() - at);
+        let page = &source[at..at + run];
+        if page != &ZERO_PAGE[..run] {
+            let range = at as u64..(at + run) as u64;
+            let needed = data.frames_to_commit(range);
+            let mut frames = FrameReservation::take(pool, needed).map_err(|shortage| {
+                PageCaptureError::OutOfMemory {
+                    requested_bytes: (data.frames() + needed) * CAPTURE_PAGE_BYTES as u64,
+                    source: shortage,
+                }
+            })?;
+            let mut done = 0;
+            data.write(at as u64, run, &mut frames, |chunk| {
+                // Every byte of the chunk, as in `capture_slice`.
+                chunk.copy_from_slice(&page[done..done + chunk.len()]);
+                done += chunk.len();
+            });
+        }
+        at += run;
+    }
+    drop(data.set_len(source.len() as u64));
+    Ok(ChargedPages::new(data, instance))
+}
+
+/// Copies the `len` guest bytes at `ptr` into pages charged to
+/// `instance`, whole and in order: a stack window.
+///
+/// The frames are reserved first, so a shortfall answers with nothing
+/// copied and nothing held.
+#[cfg(test)]
+pub(super) fn capture_window(
+    pool: &'static UserMemoryPool,
+    instance: &crate::RegisteredInstance,
+    memory: Preview1Memory,
+    ptr: GuestAddress,
+    len: usize,
+) -> Result<ChargedPages, PageCaptureError> {
+    let start = preview1_memory_start(memory, ptr, len).map_err(PageCaptureError::OutOfBounds)?;
+    // SAFETY: the bounds check above proves `start <= memory.len`, so
+    // `memory.base + start` stays within the guest linear memory allocation.
+    let start_ptr = unsafe { (memory.base as *const u8).add(start) };
+    // SAFETY: the bounds check above proves `start..start + len` lies
+    // inside the guest's linear memory, which stays mapped for the
+    // duration of this call.
+    let source = unsafe { core::slice::from_raw_parts(start_ptr, len) };
+    capture_slice(pool, instance, source)
+}
+
+/// Copies all of `memory` into pages charged to `instance`, page by page,
+/// leaving every all-zero page a hole.
+///
+/// Each non-zero page reserves what it needs just before it is copied, so
+/// the frames held are those of the non-zero pages and their index, and a
+/// shortfall at any page drops what was taken so far and answers with
+/// nothing held. The length is the memory's, so holes read back as zeros.
+#[cfg(test)]
+pub(super) fn capture_memory_sparse(
+    pool: &'static UserMemoryPool,
+    instance: &crate::RegisteredInstance,
+    memory: Preview1Memory,
+) -> Result<ChargedPages, PageCaptureError> {
+    // SAFETY: `0..memory.len` is the guest memory view that stays mapped for
+    // the duration of this call.
+    let source = unsafe { core::slice::from_raw_parts(memory.base as *const u8, memory.len) };
+    capture_sparse_slice(pool, instance, source)
+}
+
+/// Writes `pages` into guest memory at `ptr`, page runs straight from the
+/// frames into the destination: no intermediate buffer holds them.
+#[cfg(test)]
+pub(super) fn restore_pages(
+    pages: &PagedBytes,
+    memory: Preview1Memory,
+    ptr: GuestAddress,
+) -> Result<(), ProgramExecError> {
+    let len = usize::try_from(pages.len()).map_err(|_| ProgramExecError {
+        kind: ProgramExecErrorKind::InvalidBinary,
+        detail: ProgramExecErrorDetail::GuestMemoryAccessOverflow,
+    })?;
+    let start = preview1_memory_start(memory, ptr, len)?;
+    // SAFETY: the bounds check above proves `start <= memory.len`, so
+    // `memory.base + start` stays within the guest linear memory allocation.
+    let start_ptr = unsafe { (memory.base as *mut u8).add(start) };
+    // SAFETY: the bounds check above proves `start..start + len` lies
+    // inside the guest memory view captured for this call, and nothing else
+    // reaches the destination while the rewind restores it.
+    let destination = unsafe { core::slice::from_raw_parts_mut(start_ptr, len) };
+    let copied = pages.read(0, destination);
+    debug_assert_eq!(copied, len, "the pages hold exactly the captured length");
+    Ok(())
 }
 
 pub(super) fn preview1_read_memory_into(
@@ -639,15 +884,14 @@ pub(super) fn preview1_read_memory_into(
     bytes: &mut [u8],
 ) -> Result<(), ProgramExecError> {
     let start = preview1_memory_start(memory, ptr, bytes.len())?;
+    // SAFETY: the bounds check above proves `start <= memory.len`, so
+    // `memory.base + start` stays within the guest linear memory allocation.
+    let start_ptr = unsafe { (memory.base as *const u8).add(start) };
     // SAFETY: preview1/WASIX host calls run synchronously on the owning
     // store task. The bounds check above proves the source range lies inside
     // the guest memory view captured for this host call.
     unsafe {
-        core::ptr::copy_nonoverlapping(
-            (memory.base as *const u8).add(start),
-            bytes.as_mut_ptr(),
-            bytes.len(),
-        );
+        core::ptr::copy_nonoverlapping(start_ptr, bytes.as_mut_ptr(), bytes.len());
     }
     Ok(())
 }
@@ -686,14 +930,13 @@ pub(super) fn preview1_write_memory(
     if end > memory.len {
         return p1::errno::FAULT;
     }
+    // SAFETY: the bounds check above proves `start <= memory.len`, so
+    // `memory.base + start` stays within the guest linear memory allocation.
+    let start_ptr = unsafe { (memory.base as *mut u8).add(start) };
     // SAFETY: the bounds check above proves the destination range lies inside
     // the guest memory view captured for this host call.
     unsafe {
-        core::ptr::copy_nonoverlapping(
-            bytes.as_ptr(),
-            (memory.base as *mut u8).add(start),
-            bytes.len(),
-        );
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), start_ptr, bytes.len());
     }
     p1::errno::SUCCESS
 }
@@ -743,7 +986,7 @@ pub(super) async fn p1_read_iovs_with_byte_len(
 }
 
 /// The guest bytes `layout`'s iovecs name, copied out one bounded chunk at
-/// a time ([`P1_IO_CHUNK_BYTES`]) so a gathered write holds kernel memory
+/// a time ([`GUEST_IO_CHUNK_BYTES`]) so a gathered write holds kernel memory
 /// for a chunk, never for the whole transfer.
 ///
 /// Each span of a chunk is read through the accessor, so a span whose page
@@ -781,7 +1024,7 @@ impl Preview1Gather {
 
     /// The length of the next chunk.
     pub(super) fn next_len(&self) -> usize {
-        self.remaining.min(P1_IO_CHUNK_BYTES)
+        self.remaining.min(GUEST_IO_CHUNK_BYTES)
     }
 
     /// Copies the next `destination.len()` bytes, which is at most
@@ -832,21 +1075,21 @@ impl Preview1Gather {
 
     /// Lands everything `write` staged straight from the guest's buffers
     /// into the filesystem's own destinations, so each byte is copied
-    /// once, and answers the offset the write began at.
+    /// once, and answers where the write began and how many bytes landed.
     ///
     /// Before each round is submitted, every page its bytes come from is
     /// brought in, and the final check that finds them all present runs
-    /// in the poll that fills them: `submit` runs its fill before it
-    /// returns, so nothing awaits between the two.
+    /// in the poll that fills them: `fill` returns synchronously, so
+    /// nothing awaits between the two.
     pub(super) async fn submit_staged<Write: PreparedWrite>(
         &mut self,
         memory: &Preview1AsyncMemory,
         mut write: Write,
-    ) -> Result<FsResult<u64>, GuestAccessError> {
+    ) -> Result<FsResult<Landed>, GuestAccessError> {
         loop {
             self.bring_in(memory, write.staged_len()).await?;
-            let submitted = write.submit(|_, destination| self.fill_present(memory, destination));
-            match submitted.await {
+            let submitted = write.fill(|_, destination| self.fill_present(memory, destination));
+            match submitted.submit().await {
                 Ok(WriteProgress::More(next)) => write = next,
                 Ok(WriteProgress::Done(landed)) => return Ok(Ok(landed)),
                 Err(error) => return Ok(Err(error)),
@@ -894,7 +1137,7 @@ impl Preview1Gather {
     /// Copies the next `destination.len()` bytes, which is at most
     /// [`Self::remaining`], into `destination`, from pages the caller saw
     /// present in this poll ([`Self::bring_in`]).
-    fn fill_present(&mut self, memory: &Preview1AsyncMemory, destination: &mut [u8]) {
+    pub(super) fn fill_present(&mut self, memory: &Preview1AsyncMemory, destination: &mut [u8]) {
         debug_assert!(
             destination.len() <= self.remaining,
             "a gathered round is no longer than what is left"
@@ -946,26 +1189,39 @@ impl Preview1Gather {
     }
 }
 
-/// Sends everything `gather` still holds through `send`, one chunk at a
-/// time, and reports how many bytes went. An empty transfer reaches `send`
-/// once. A refusal after some chunks went leaves them sent: the guest meets
-/// the refusal on its next call.
-pub(super) async fn p1_send_gathered<SendChunk, ChunkSent>(
+/// A stream a gathered send goes out on, one chunk at a time.
+pub(super) trait Preview1ChunkedStream {
+    /// Takes the next `len` bytes out of `gather` and sends them, answering
+    /// how many bytes the stream accepted (`<= len`).
+    fn send(
+        &mut self,
+        memory: &Preview1AsyncMemory,
+        gather: &mut Preview1Gather,
+        len: usize,
+    ) -> impl Future<Output = Result<Result<usize, i32>, GuestAccessError>> + Send;
+}
+
+/// Sends everything `gather` still holds on `stream`, one chunk at a
+/// time, and reports how many bytes went. An empty transfer reaches `stream`
+/// once. A partial chunk or a refusal after some bytes went leaves those bytes
+/// sent: the guest meets the refusal on its next call.
+pub(super) async fn p1_send_gathered(
     memory: &Preview1AsyncMemory,
     gather: &mut Preview1Gather,
-    mut send: SendChunk,
-) -> Result<u32, P1Stop>
-where
-    SendChunk: FnMut(Vec<u8>) -> ChunkSent,
-    ChunkSent: Future<Output = Result<(), i32>>,
-{
+    stream: &mut impl Preview1ChunkedStream,
+) -> Result<u32, P1Stop> {
     let mut sent = 0_u32;
     loop {
-        let chunk = gather.next_chunk(memory).await?.unwrap_or_default();
-        let len = chunk.len();
-        match send(chunk).await {
-            // The iovecs' sum fits a `u32`, so no count of it overflows.
-            Ok(()) => sent += len as u32,
+        let len = gather.next_len();
+        match stream.send(memory, gather, len).await? {
+            Ok(written) => {
+                debug_assert!(written <= len, "stream accepted more bytes than offered");
+                // The iovecs' sum fits a `u32`, so no count of it overflows.
+                sent += written as u32;
+                if written < len {
+                    break;
+                }
+            }
             Err(_) if sent > 0 => break,
             Err(errno) => return Err(P1Stop::Errno(errno)),
         }
@@ -982,15 +1238,26 @@ pub(super) trait Preview1ChunkedFile {
     type Refusal;
 
     /// Takes the next `len` bytes out of `gather`, lands them at
-    /// `position`, and answers the end of the file they reached. A page of
-    /// the guest's buffers that cannot come back from swap ends the write.
+    /// `position`, and answers the end of the file they reached and how
+    /// many of them landed: fewer than `len` when the file ran out of
+    /// space after storing a prefix. A page of the guest's buffers that
+    /// cannot come back from swap ends the write.
     fn land(
         &mut self,
         memory: &Preview1AsyncMemory,
         gather: &mut Preview1Gather,
         position: WritePosition,
         len: usize,
-    ) -> impl Future<Output = Result<Result<u64, Self::Refusal>, GuestAccessError>> + Send;
+    ) -> impl Future<Output = Result<Result<ChunkLanded, Self::Refusal>, GuestAccessError>> + Send;
+}
+
+/// What one chunk of a gathered write left in the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ChunkLanded {
+    /// The end of the file the stored bytes reached.
+    pub(super) end: u64,
+    /// The bytes stored, at most the chunk's length.
+    pub(super) len: usize,
 }
 
 /// What a gathered write to a file came to: the end of the file its last
@@ -1007,7 +1274,7 @@ pub(super) type Preview1Landed<Refusal> = Result<(u64, u32), Refusal>;
 /// so it never lands on what another writer appended in between; a
 /// positioned write continues where its last chunk ended. A refusal after
 /// some chunks landed is a short write: the guest meets the refusal on its
-/// next call.
+/// next call. A chunk the file stored only a prefix of ends the write there.
 pub(super) async fn p1_write_gathered<File: Preview1ChunkedFile + Send>(
     memory: &Preview1AsyncMemory,
     gather: &mut Preview1Gather,
@@ -1015,23 +1282,26 @@ pub(super) async fn p1_write_gathered<File: Preview1ChunkedFile + Send>(
     file: &mut File,
 ) -> Result<Preview1Landed<File::Refusal>, GuestAccessError> {
     let len = gather.next_len();
-    let mut end = match file.land(memory, gather, position, len).await? {
-        Ok(end) => end,
+    let first = match file.land(memory, gather, position, len).await? {
+        Ok(landed) => landed,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    let mut end = first.end;
     // The iovecs' sum fits a `u32`, so no count of it overflows.
-    let mut written = len as u32;
-    while gather.remaining() > 0 {
+    let mut written = first.len as u32;
+    let mut short = first.len < len;
+    while gather.remaining() > 0 && !short {
         let next = match position {
             WritePosition::End => WritePosition::End,
             WritePosition::At(_) => WritePosition::At(end),
         };
         let len = gather.next_len();
-        let Ok(chunk_end) = file.land(memory, gather, next, len).await? else {
+        let Ok(chunk) = file.land(memory, gather, next, len).await? else {
             break;
         };
-        end = chunk_end;
-        written += len as u32;
+        end = chunk.end;
+        written += chunk.len as u32;
+        short = chunk.len < len;
     }
     Ok(Ok((end, written)))
 }
@@ -1324,21 +1594,23 @@ mod tests {
     }
 
     impl PreparedWrite for RecordingWrite {
+        type Filled = FsResult<WriteProgress<Self>>;
+
         fn staged_len(&self) -> usize {
             self.len
         }
 
-        fn submit<F>(
-            self,
-            mut fill: F,
-        ) -> impl Future<Output = FsResult<WriteProgress<Self>>> + Send
+        fn fill<F>(self, mut fill: F) -> Self::Filled
         where
             F: FnMut(usize, &mut [u8]),
         {
             let mut destination = vec![0_u8; self.len];
             fill(0, &mut destination);
             *self.landed.lock().expect("the record is not poisoned") = Some(destination);
-            core::future::ready(Ok(WriteProgress::Done(0)))
+            Ok(WriteProgress::Done(Landed {
+                offset: 0,
+                len: self.len,
+            }))
         }
     }
 
@@ -1414,7 +1686,13 @@ mod tests {
         assert_eq!(swap.queued_faults(), 1, "the page was asked for");
 
         swap.serve();
-        assert!(matches!(poll_once(submit.as_mut()), Some(Ok(Ok(0)))));
+        assert!(matches!(
+            poll_once(submit.as_mut()),
+            Some(Ok(Ok(Landed {
+                offset: 0,
+                len: 600
+            })))
+        ));
         assert!(
             landed.lock().expect("unpoisoned").as_deref() == Some(&source[..]),
             "the bytes landed as the guest wrote them"

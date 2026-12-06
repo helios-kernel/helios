@@ -46,11 +46,11 @@ fn platform(
 ) -> Platform<HostedConsole, HostedCpu> {
     let cpu = HostedCpu::new(processor, machine.clone());
     if processor == BOOTSTRAP {
-        helios_kernel::prime_bootstrap_allocator(
+        let pool = helios_kernel::prime_bootstrap_allocator(
             machine.bootstrap_memory_regions(),
             &SingleNode::new(processors),
-            processor,
         );
+        machine.install_executor_group(helios_kernel::ExecutorGroup::new(pool));
     }
     Platform::new(HostedConsole::new(), cpu)
         .with_topology(
@@ -80,7 +80,7 @@ fn a_secondary_goes_offline_hands_its_timers_and_work_over_and_comes_back() {
     machine.register_thread(BOOTSTRAP, thread::current());
 
     let (registered_tx, registered_rx) = mpsc::channel();
-    let (sleep_tx, sleep_rx) = mpsc::channel::<Sleep<HostedCpu>>();
+    let (sleep_tx, sleep_rx) = mpsc::channel::<Pin<Box<Sleep<HostedCpu>>>>();
     let release = Arc::new(Notify::new());
     {
         let machine = machine.clone();
@@ -95,15 +95,17 @@ fn a_secondary_goes_offline_hands_its_timers_and_work_over_and_comes_back() {
                 while !machine.is_started(SECONDARY) {
                     thread::park();
                 }
-                let kernel = helios_kernel::init(platform(&machine, SECONDARY, 2));
+                let kernel =
+                    helios_kernel::init(platform(&machine, SECONDARY, 2), machine.executor_group());
                 HostedCpu::new(SECONDARY, machine.clone()).install_timer(kernel.timer());
 
                 // A sleep first polled here is registered on this
                 // processor's timer base; it is due long after the
-                // processor has gone offline.
-                let mut sleep = kernel.timer().sleep_for(Duration::from_millis(300));
+                // processor has gone offline. Boxed, because a polled
+                // sleep is linked where it lies and cannot move.
+                let mut sleep = Box::pin(kernel.timer().sleep_for(Duration::from_millis(300)));
                 let mut context = Context::from_waker(Waker::noop());
-                assert!(Pin::new(&mut sleep).poll(&mut context).is_pending());
+                assert!(sleep.as_mut().poll(&mut context).is_pending());
                 sleep_tx
                     .send(sleep)
                     .expect("the test thread takes the sleep");
@@ -118,11 +120,13 @@ fn a_secondary_goes_offline_hands_its_timers_and_work_over_and_comes_back() {
         .recv()
         .expect("the secondary registers its thread");
 
-    let kernel = helios_kernel::init(platform(&machine, BOOTSTRAP, 2));
+    let platform = platform(&machine, BOOTSTRAP, 2);
+    let kernel = helios_kernel::init(platform, machine.executor_group());
     let cpu = HostedCpu::new(BOOTSTRAP, machine.clone());
     cpu.install_timer(kernel.timer());
     cpu.start_processor(SECONDARY);
     let control = kernel.processor_control();
+    let executor_group = kernel.executor_group();
     let timer = kernel.timer();
     let spawner = kernel.spawner();
 
@@ -179,7 +183,7 @@ fn a_secondary_goes_offline_hands_its_timers_and_work_over_and_comes_back() {
         }
         assert!(!control.online_set().contains(SECONDARY));
         assert_eq!(control.online_set().count(), 1);
-        assert_eq!(helios_kernel::online_processor_count(), 1);
+        assert_eq!(executor_group.online_processor_count(), 1);
         // The sets as `helios:system/processors` reads them: the
         // possible set is unchanged, and only the secondary left.
         assert_eq!(control.possible_processors(), 2);
@@ -268,7 +272,8 @@ fn a_lone_processor_fires_consecutive_sleeps() {
             .name("helios-timer-p0".to_owned())
             .spawn(move || {
                 machine.register_thread(BOOTSTRAP, thread::current());
-                let kernel = helios_kernel::init(platform(&machine, BOOTSTRAP, 1));
+                let platform = platform(&machine, BOOTSTRAP, 1);
+                let kernel = helios_kernel::init(platform, machine.executor_group());
                 HostedCpu::new(BOOTSTRAP, machine.clone()).install_timer(kernel.timer());
                 let timer = kernel.timer();
                 kernel.run_local_future(async move {

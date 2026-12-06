@@ -53,11 +53,11 @@ fn a_lone_processor_fires_consecutive_sleeps() {
             let cpu = HostedCpu::new(processor, machine.clone());
             // The host machine reports no NUMA description: one node
             // holds the processor and all of the reserved heap.
-            helios_kernel::prime_bootstrap_allocator(
+            let pool = helios_kernel::prime_bootstrap_allocator(
                 machine.bootstrap_memory_regions(),
                 &SingleNode::new(1),
-                processor,
             );
+            let group = helios_kernel::ExecutorGroup::new(pool);
             let platform = Platform::new(HostedConsole::new(), cpu.clone())
                 .with_topology(
                     ProcessorTopology::start_all_secondaries(processor, 1)
@@ -66,7 +66,7 @@ fn a_lone_processor_fires_consecutive_sleeps() {
                 .with_dma_model(DmaModel::Translated)
                 .with_devices(DeviceInventory::new());
             let kernel: &'static Kernel<HostedCpu> =
-                Box::leak(Box::new(helios_kernel::init(platform)));
+                Box::leak(Box::new(helios_kernel::init(platform, group)));
             cpu.install_timer(kernel.timer());
             loop {
                 while let Ok(job) = jobs.try_recv() {

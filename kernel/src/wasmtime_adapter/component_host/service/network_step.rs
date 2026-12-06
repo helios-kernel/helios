@@ -28,35 +28,97 @@ use helios_hal::cpu::{Cpu, ProcessorId, current_processor};
 use helios_hal::measured_boot::MeasuredBoot;
 use helios_hal::watchdog::Watchdog;
 
-use crate::exec::{LocalJoinHandle, OfflineRefusal, ProcessorStep};
+use crate::exec::{IdlePoller, LocalJoinHandle, OfflineRefusal, ProcessorStep};
 use crate::{ComponentHostNetwork, Kernel};
 
 use super::HostRuntimeState;
 
-/// This processor's packet pump and the hand-off of its queue pair.
-pub(super) struct NetworkStep<CpuImpl, Net, StorageImpl>
+/// Per-processor [`IdlePoller`] that polls this processor's local network
+/// queue pair while running or idle-polling (with virtio-net interrupts
+/// suppressed) and re-arms interrupts under `LocalInterruptsMasked` right
+/// before halting.
+pub(super) struct NetworkIdlePoller<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl>,
+    debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
+    processor: ProcessorId,
+}
+
+impl<CpuImpl, Net, StorageImpl, VsockImpl> NetworkIdlePoller<CpuImpl, Net, StorageImpl, VsockImpl>
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
+{
+    pub(super) fn new(
+        debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
+        processor: ProcessorId,
+    ) -> Self {
+        Self {
+            debug_state,
+            processor,
+        }
+    }
+}
+
+impl<CpuImpl, Net, StorageImpl, VsockImpl> IdlePoller
+    for NetworkIdlePoller<CpuImpl, Net, StorageImpl, VsockImpl>
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
+{
+    fn poll(&self) -> bool {
+        self.debug_state
+            .network_service_ref()
+            .is_some_and(|service| service.poll_local_queue_pair(self.processor))
+    }
+
+    fn prepare_park(&self) -> bool {
+        self.debug_state
+            .network_service_ref()
+            .is_some_and(|service| service.prepare_park_queue_pair(self.processor))
+    }
+
+    fn leave_park(&self) {
+        if let Some(service) = self.debug_state.network_service_ref() {
+            service.leave_park_queue_pair(self.processor);
+        }
+    }
+}
+
+/// This processor's packet pump and the hand-off of its queue pair.
+pub(super) struct NetworkStep<CpuImpl, Net, StorageImpl, VsockImpl>
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
+{
+    debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     /// The running pump while the processor is online.
     pump: RefCell<Option<LocalJoinHandle<()>>>,
 }
 
-impl<CpuImpl, Net, StorageImpl> NetworkStep<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> NetworkStep<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     /// The processor's first bring-up: starts its pump. The routing
     /// table's boot layout already names the pair it drains, so nothing
     /// is handed over.
     pub(super) fn start<KernelCpu, WatchdogImpl, MeasuredBootImpl>(
         kernel: &Kernel<KernelCpu, WatchdogImpl, MeasuredBootImpl>,
-        debug_state: &HostRuntimeState<CpuImpl, Net, StorageImpl>,
+        debug_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     ) -> Self
     where
         KernelCpu: Cpu + Clone,
@@ -67,6 +129,23 @@ where
             debug_state: debug_state.clone(),
             pump: RefCell::new(None),
         };
+        if debug_state.orphaned_socket_retirement().claim_reaper() {
+            let debug_state = debug_state.clone();
+            kernel
+                .spawn(async move {
+                    debug_state
+                        .orphaned_socket_retirement()
+                        .run_reaper_with(|| {
+                            let network = debug_state.network_service();
+                            let vsock = debug_state.vsock_service();
+                            debug_state
+                                .orphaned_socket_retirement()
+                                .retire_into_with_vsock(network.as_ref(), vsock.as_ref());
+                        })
+                        .await;
+                })
+                .detach();
+        }
         step.spawn_pump(kernel);
         step
     }
@@ -100,11 +179,13 @@ where
     }
 }
 
-impl<CpuImpl, Net, StorageImpl> ProcessorStep for NetworkStep<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> ProcessorStep
+    for NetworkStep<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     /// Takes up a pair when the device has one that is not live, then
     /// starts the pump that drains it.

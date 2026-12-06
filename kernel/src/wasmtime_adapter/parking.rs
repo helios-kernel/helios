@@ -116,6 +116,7 @@ where
                 .cpu()
                 .timebase()
                 .nanos_to_ticks_ceil_saturating(timeout_nanos);
+            let unparked = core::pin::pin!(unparked);
             let timeout = core::pin::pin!(timer.sleep_until(timer.now().saturating_add(ticks)));
             select(unparked, timeout).await;
         }

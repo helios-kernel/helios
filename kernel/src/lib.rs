@@ -1,12 +1,12 @@
 #![no_std]
 #![cfg_attr(target_os = "none", feature(alloc_error_handler))]
-#![allow(hidden_glob_reexports)]
 extern crate alloc;
 extern crate self as helios_kernel;
 #[cfg(not(target_os = "none"))]
 extern crate std;
 
 mod audio;
+pub mod audit;
 mod bootfs;
 mod bring_up;
 mod buffer;
@@ -18,23 +18,32 @@ mod display;
 mod embedded;
 mod exec;
 mod gpu;
+pub mod hibernate;
 mod host_fs;
+pub mod hv;
 mod input;
+pub mod inspect;
 mod instance;
 mod io;
+mod ipc;
 #[cfg(feature = "wasmtime-runtime")]
 mod isa;
 #[cfg(feature = "wasmtime-runtime")]
 pub use isa::GuestIsa;
 mod kernel_exception;
 mod limine_tpm_event_log;
+#[cfg(feature = "linux")]
+mod linux_container;
 mod log;
 mod machine;
 mod memory;
+#[cfg(feature = "wasmtime-runtime")]
+mod memory_tagging;
 mod network;
 mod process;
 mod profiling;
 mod runtime;
+mod settings;
 mod signing_key;
 mod surface;
 #[cfg(test)]
@@ -59,9 +68,9 @@ pub mod runtime_memory {
     //! so bare-metal backends can install their `RuntimeMemoryHooks`
     //! tables without reaching into kernel-private modules.
     pub use crate::wasmtime_adapter::custom_vm::{
-        RuntimeMemoryHooks, RuntimeMemoryImage, default_memory_image_free,
-        default_memory_image_map_at, default_memory_image_new, default_page_size, install_hooks,
-        publish_code_memory, unpublish_code_memory,
+        RuntimeMemoryHooks, RuntimeMemoryImage, address_space_memory_image_free,
+        address_space_memory_image_map_at, address_space_memory_image_new, default_page_size,
+        install_hooks, publish_code_memory, runtime_memory_hooks, unpublish_code_memory,
     };
 }
 pub use audio::{
@@ -75,61 +84,72 @@ pub use buffer::{
     BYTES_PER_PIXEL, Buffer, BufferError, GuestMemory, MAX_VIEWS, Span, ViewError, ViewGroup,
     ViewId, ViewTable, WASM_PAGE_BYTES,
 };
-pub(crate) use component::ComponentCache;
+#[cfg(feature = "unix")]
+pub use component::ComponentFileOutput;
 pub use component::{
     COMPONENT_ASYNC_STACK_SIZE, CompiledComponent, ComponentExecContext, ComponentExecutor,
     ComponentExitStatus, ComponentFsNodeKind, ComponentFsPathError, ComponentFsResourceError,
-    ComponentOutputMode, ComponentOutputRoute, ComponentOutputSink, ComponentOutputStreamKind,
-    ComponentRawMutex, ComponentRawMutexGuard, ComponentRawRwLock, ComponentRawRwLockReadGuard,
-    ComponentRawRwLockWriteGuard, ComponentResourceTableError, ComponentRunResult,
-    ComponentRuntimeEngine, ComponentRuntimeFactory, ComponentRuntimeState, ComponentSerialPort,
-    ComponentStoreData, ComponentTcpBackend, ComponentTcpStream, ComponentUdpBackend,
-    ComponentUdpSocket, ComponentWorld, DeadlinePollable, InstanceKilled, LocalOutputSink,
+    ComponentInputRoute, ComponentLaunchSpec, ComponentOutputMode, ComponentOutputRoute,
+    ComponentOutputSink, ComponentOutputStreamKind, ComponentRawMutex, ComponentRawMutexGuard,
+    ComponentRawRwLock, ComponentRawRwLockReadGuard, ComponentRawRwLockWriteGuard,
+    ComponentResourceTableError, ComponentRunResult, ComponentRuntimeEngine,
+    ComponentRuntimeFactory, ComponentRuntimeState, ComponentSamplingSession, ComponentSerialPort,
+    ComponentSnapshotHold, ComponentStoreData, ComponentStoreServices, ComponentTcpBackend,
+    ComponentTcpListener, ComponentTcpStream, ComponentTcpStreamHandle, ComponentUdpBackend,
+    ComponentUdpSocket, ComponentWorld, DefaultLinuxCredentials, DefaultLinuxImage,
+    FIBER_STACK_COMMIT_STEP, FIBER_STACK_ENTRY_RESERVE, FIBER_STACK_HOST_RESERVE, InheritedSocket,
+    InheritedSockets, InstanceKilled, LocalOutputSink, PerProcessorProvider,
     ProviderAlreadyInstalled, ProviderError, ProviderReceiver, ProviderSender, ProviderSlot,
     RawMutexGuardResource, RawMutexResource, RawRwLockReadGuardResource, RawRwLockResource,
-    RawRwLockWriteGuardResource, RetiredNetworkHandle, SerialPortResource, SocketRetirementQueue,
-    SocketRetirementSender, StoreSocketRetirement, TcpStreamResource, UdpSocketResource,
-    directory_prefix, map_resource_table_error, parent_path, path_is_within_directory,
-    provider_channel, resolve_absolute_path, resolve_child_path, resolve_guest_path,
-    retire_queued_handles, store_kernel_heap_bytes, strip_directory_prefix,
+    RawRwLockWriteGuardResource, RetiredNetworkHandle, RuntimeSocketRetirement, SerialPortResource,
+    SnapshotRetirementSender, SocketRetirementQueue, SocketRetirementSender, StoreFilesystem,
+    StoreSocketRetirement, TcpStreamResource, UdpSocketResource, directory_prefix,
+    map_resource_table_error, parent_path, path_is_within_directory, provider_channel,
+    resolve_absolute_path, resolve_child_path, resolve_guest_path, retire_queued_handles,
+    retire_queued_handles_with_vsock, store_kernel_heap_bytes, strip_directory_prefix,
     wait_until_runtime_deadline,
 };
+pub(crate) use component::{CacheLookup, ComponentCache};
 pub use device::{
-    DEFAULT_DMA_BUDGET_BYTES, DeviceGrant, DeviceGrantRegistry, DeviceInterruptHooks,
-    DeviceInterruptRoute, DeviceName, DeviceOwnership, DeviceVmHooks, DmaBudget, DmaBuffer,
-    DmaBufferHandle, GrantError, GrantHandle, GrantInterrupt, GrantLease, GrantStats,
-    GrantedDeviceSnapshot, InterruptEvent, InterruptRelay, InterruptStats, MAX_DEVICE_NAME,
-    MAX_DMA_BUFFERS, MAX_GRANT_INTERRUPTS, MAX_GRANT_REGIONS, MAX_GRANTS, PublishedDevice,
-    install_device_interrupt_hooks, install_device_vm_hooks,
+    DEFAULT_DMA_BUDGET_BYTES, DeviceDmaHooks, DeviceGrant, DeviceGrantRegistry,
+    DeviceInterruptHooks, DeviceInterruptRoute, DeviceName, DeviceOwnership, DeviceVmHooks,
+    DmaBudget, DmaBuffer, DmaBufferHandle, GrantError, GrantHandle, GrantInterrupt, GrantLease,
+    GrantStats, GrantedDeviceSnapshot, InterruptEvent, InterruptRelay, InterruptStats,
+    MAX_DEVICE_NAME, MAX_DMA_BUFFERS, MAX_GRANT_INTERRUPTS, MAX_GRANT_REGIONS, MAX_GRANTS,
+    PublishedDevice, install_device_dma_hooks, install_device_interrupt_hooks,
+    install_device_vm_hooks,
 };
 pub use display::{
     DisplayClaim, DisplayOwnership, DisplaySender, DisplayService, DisplayServiceError, FrameToken,
-    MAX_CLAIMED_SCANOUTS, MAX_PINNED_FRAMES, REQUEST_QUEUE_DEPTH, SequenceSignal,
-    install_display_device,
+    MAX_CLAIMED_SCANOUTS, MAX_PINNED_FRAMES, REQUEST_QUEUE_DEPTH, install_display_device,
 };
 pub use embedded::{BootPayload, EmbeddedComponent, EmbeddedInit};
 pub use exec::{
     CompactionBudget, CompactionPolicy, CompactionReport, CompactionTarget, Compactor,
     DEFAULT_PERF_METRIC_CAPACITY, DEFAULT_PROFILE_STACK_CAPACITY, DEFAULT_TRACE_HISTORY_CAPACITY,
-    Executor, ExecutorRunStats, FoldedProfileSample, FreezeError, FrozenMachine, GUEST_TIME_SLICE,
-    IdleOutcome, InstanceSpawner, JoinHandle, KernelClock, LocalJoinHandle,
-    MAX_FILTER_PREFIX_BYTES, MAX_FILTER_PREFIXES, Mutex, MutexGuard, Notified, Notify,
-    NotifyWaiter, ObservationScope, OfflineError, OfflineRefusal, OnlineError, OnlineSet,
-    OwnInstance, OwnedRawMutexLease, OwnedRawRwLockReadLease, OwnedRawRwLockWriteLease,
-    PerfMetricFilter, PerfMetricHistory, PerfMetricSample, PerfSample, PinnedTasks, PrefixSet,
-    PrefixSetError, PressureLevel, ProcessorControl, ProcessorLifecycle, ProfileFilter,
-    ProfileHistory, ProfileScope, ProfileSink, ProgressChanged, ProgressMark, ProgressSignal,
-    RawMutex, RawMutexLease, RawRwLock, RawRwLockReadLease, RawRwLockWriteLease, ReadyLink, RwLock,
-    RwLockReadGuard, RwLockWriteGuard, Sleep, Spawner, StatsSample, TaskCapacityError, TaskFunding,
-    Timer, TraceEvent, TraceField, TraceFilter, TraceHistory, TraceLevel, TraceLog, TraceValue,
-    UptimeClock, YieldNow, elapsed_millis, matches_perf_metric_filter, matches_profile_filter,
-    matches_trace_filter, monotonic_nanos, online_processor_count, parse_console_text,
-    wall_clock_offset_nanos, yield_now,
+    Executor, ExecutorGroup, ExecutorRunStats, FoldedProfileSample, FreezeError, FrozenMachine,
+    GUEST_TIME_SLICE, IdleOutcome, IdlePoller, InstanceSpawner, JoinHandle, KernelClock,
+    LocalJoinHandle, MAX_FILTER_PREFIX_BYTES, MAX_FILTER_PREFIXES, MachineObservation, Mutex,
+    MutexGuard, NoIdlePoller, NoObservation, Notified, Notify, NotifyWaiter, ObservationScope,
+    OfflineError, OfflineRefusal, OnlineError, OnlineSet, OwnInstance, OwnedRawMutexLease,
+    OwnedRawRwLockReadLease, OwnedRawRwLockWriteLease, PerfMetricFilter, PerfMetricHistory,
+    PerfMetricSample, PerfSample, PinnedSpawnError, PinnedTasks, PrefixSet, PrefixSetError,
+    PressureLevel, ProcessorControl, ProcessorLifecycle, ProfileFilter, ProfileHistory,
+    ProfileScope, ProfileSink, ProgressChanged, ProgressMark, ProgressSignal, RawMutex,
+    RawMutexLease, RawRwLock, RawRwLockReadLease, RawRwLockWriteLease, ReadyLink, RwLock,
+    RwLockReadGuard, RwLockWriteGuard, SequenceSignal, SharedTimeline, SignalTimeline, Sleep,
+    Spawner, SubtreeObservation, TaskCapacityError, TaskFunding, Timeline, TimelineError,
+    TimelinePoint, TimelineSource, Timer, TraceCursorPage, TraceEvent, TraceField, TraceFilter,
+    TraceHistory, TraceLevel, TraceLog, TraceValue, UptimeClock, YieldNow, elapsed_millis,
+    matches_perf_metric_filter, matches_profile_filter, matches_trace_filter, monotonic_nanos,
+    parse_console_text, wait_timelines, wall_clock_offset_nanos, yield_now,
 };
 pub use gpu::{
-    ContextRecord, ContextShared, Gpu3dOwnership, Gpu3dSender, Gpu3dService, Gpu3dServiceError,
-    Gpu3dSession, MAX_EXECUTE_BYTES, MAX_GPU_BLOBS, MAX_GPU_CONTEXTS, MAX_GPU_VIEWS,
-    MAX_MACHINE_GPU_BLOBS, MAX_MACHINE_GPU_CONTEXTS, RingTimeline, SessionId, install_gpu3d_device,
+    BlobCreate, BlobHold, BlobMapping, CompletionSignal, Gpu3dOwnership, Gpu3dService,
+    Gpu3dServiceError, GpuBlob, GpuClient, GpuContext, GpuFenceReader, GpuImage, GpuSession,
+    InlineCommands, MAX_EXECUTE_BYTES, MAX_GPU_BLOBS, MAX_GPU_CONTEXTS, MAX_GPU_VIEWS,
+    MAX_MACHINE_GPU_BLOBS, MAX_MACHINE_GPU_CONTEXTS, SessionId, SubmitCommands, SubmitCompletion,
+    install_gpu3d_device,
 };
 pub use helios_hal::Platform;
 pub use helios_netstack::{
@@ -139,116 +159,160 @@ pub use helios_netstack::{
 };
 pub use host_fs::{
     FilledHostFsWrite, HOST_SHARE_GUEST_MOUNT_PATH, HOST_SHARE_MOUNT_TAG, HostFsCacheStats,
-    HostFsClient, HostFsTransport, HostFsWrite, UnsupportedHostFileSystem,
+    HostFsClient, HostFsTransport, HostFsWrite, Virtio9pTransport,
 };
 pub use input::{
     DeviceIndex, EVENT_QUEUE_DEPTH, EventBurst, InputClaim, InputDeviceSnapshot, InputEvents,
     InputLedSender, InputOwnership, InputService, InputServiceError, MAX_CLAIMED_DEVICES,
     MAX_REPORT_EVENTS, install_input_devices,
 };
+pub use inspect::{
+    ComponentPublication, DEFAULT_INSPECT_LIMIT, INSPECT_FORMAT_VERSION, INSPECT_HEADER_BYTES,
+    INSPECT_HEADER_MAGIC, InspectEntry, InspectNamespace, InspectPublication, InspectPublishError,
+    InspectRegistry, InspectSnapshot, InspectValue, KernelTelemetrySnapshot, MAX_BLOB_VALUE_BYTES,
+    MAX_COMPONENT_ENTRIES, MAX_INSPECT_LIMIT, MAX_INSPECT_SPAN_BYTES, MAX_PUBLICATION_NAME_BYTES,
+    MAX_PUBLICATIONS_PER_INSTANCE, MAX_RELATIVE_PATH_BYTES, MAX_SEQLOCK_RETRIES,
+    MAX_TEXT_VALUE_BYTES, PublicationStatus, emit_kernel_entries, is_valid_publication_name,
+    is_valid_relative_path,
+};
 pub use instance::{
-    CondemnedMemory, InstanceActivity, InstanceId, InstanceProfileTotal, InstanceRegistry,
-    InstanceSnapshot, KernelHeapCharge, KillOutcome, KillReason, MemoryPool, OOM_RECLAIM_GRACE,
+    CondemnedMemory, InspectReadPin, InstanceActivity, InstanceId, InstanceProfileTotal,
+    InstanceRegistry, InstanceSnapshot, KernelHeapCharge, KillOutcome, KillReason,
+    LinearMemoryCharge, MemoryPool, OOM_RECLAIM_GRACE, OffProcessor, OffProcessorRefused,
     OomKillDecision, OomKillOutcome, OomPolicy, OomVictim, ProcessorTurn, RegisteredInstance,
-    StoreTurns, allow_instance_resource_growth,
+    StoragePayer, StorageShare, StoreTurns, UserMemoryCharge, allow_instance_resource_growth,
 };
 pub use io::{
-    BlockCache, BlockCacheError, BlockCacheLimits, BlockInstallError, BlockMut, BlockPages,
-    BlockRef, BlockRouteError, BlockSelfCheckError, BlockService, BlockStats, ByteReadWait,
-    ByteReader, ByteWriteWait, ByteWriter, CACHE_BLOCK_BYTES, CacheLayoutError, CachedDisk,
-    CachedDiskStats, ClosedPeer, DebugConsole, DebugSerialAccess, DebugSerialInterrupt,
-    DebugSerialWriter, DiskRefusal, DiskRole, ExternalInterruptHandler, ExternalInterruptRoutes,
-    IommuDomains, IommuEndpointStats, IommuReport, IommuStats, MAX_BLOCK_DEVICES,
-    MAX_DEVICE_INTERRUPTS, MAX_INPUT_DEVICES, MAX_IOMMU_ENDPOINTS, MAX_NETWORK_INTERRUPTS,
-    PanicSerial, PollKey, PollRegistration, PollRegistry, PollRegistryError, PollSourceKind,
-    RecordingConsole, SCRATCH_DISK_SERIAL, ScratchDisk, ScratchDiskStats, SerialReader, TryRead,
-    TryWrite, admit_block_devices, byte_channel, emit_panic_report, install_block_devices,
-    install_scratch_swap, read_debug_serial, read_serial, try_read_serial, wake_queue_owners,
+    ArenaBuffer, ArenaStats, BlockCache, BlockCacheError, BlockCacheLimits, BlockInstallError,
+    BlockMut, BlockPages, BlockRef, BlockRouteError, BlockSelfCheckError, BlockService, BlockStats,
+    ByteReadWait, ByteReader, ByteWriteWait, ByteWriter, CACHE_BLOCK_BYTES, CacheLayoutError,
+    CachedDisk, CachedDiskStats, ChunkClass, ChunkDomain, ChunkGrowth, ChunkSource, ClosedPeer,
+    DMA_ARENA_RETAINED_CHUNKS, DMA_ARENA_RETIRE_INTERVAL, DebugConsole, DebugSerialAccess,
+    DebugSerialInterrupt, DebugSerialWriter, DeviceChunkDomain, DeviceForeignMapping,
+    DirectChunkDomain, DiskRefusal, DiskRole, DmaArena, DmaArenas, Elastic,
+    ExternalInterruptHandler, ExternalInterruptRoutes, Fixed, GrowthDemand, HIBERNATE_DISK_SERIAL,
+    IommuChunkDomain, IommuDomains, IommuEndpointStats, IommuForeignMapping, IommuReport,
+    IommuStats, LentChunk, MAX_BLOCK_DEVICES, MAX_DEVICE_INTERRUPTS, MAX_INPUT_DEVICES,
+    MAX_IOMMU_ENDPOINTS, MAX_NETWORK_INTERRUPTS, PanicSerial, PollKey, PollRegistration,
+    PollRegistry, PollRegistryError, PollSourceKind, RecordingConsole, SCRATCH_DISK_SERIAL,
+    ScratchDisk, ScratchDiskStats, SerialReader, SharedDmaArena, TryRead, TryWrite,
+    admit_block_devices, attach_panic_framebuffer, byte_channel, detach_panic_framebuffer,
+    emit_panic_report, install_block_devices, install_scratch_swap, maintain_dma_arenas,
+    read_debug_serial, read_serial, try_read_serial, wake_queue_owners,
+};
+pub use ipc::{
+    IPC_MAX_CHUNK_BYTES, IpcEndpoint, IpcEndpointGrants, IpcError, IpcGrantError,
+    MAX_IPC_GRANT_NAME_BYTES, MAX_IPC_GRANTS, ipc_channel,
 };
 pub use kernel_exception::{
     KernelException, KernelExceptionCause, KernelExceptionDispatch, KernelNativeTrapHandler,
     dispatch_native_trap, install_native_trap_handler,
 };
 pub use limine_tpm_event_log::LimineTpmEventLogRequest;
+#[cfg(feature = "linux")]
+pub use linux_container::{
+    ContainerConfig, ContainerError, ContainerFilesystem, ContainerId, ContainerMount,
+    ContainerMountSharing, ContainerMountSnapshot, ContainerMountSpec, ContainerNodeInfo,
+    ContainerOpenOutcome, ContainerProcessGuard, ContainerResolved, LinuxContainer,
+    LinuxContainerSnapshot,
+};
 pub use machine::{
     AdvanceCause, DeviceResets, GENERATION_PROBE_INTERVAL, Generation, MachineGeneration,
     MachineGenerationHandle, ResetDevice, UnhandledAdvances, install_generation_reactions,
     spawn_generation_probe,
 };
 pub use memory::{
-    AGE_BATCH_PAGES, AccessibilityPlan, BalloonHandle, BalloonStats, BootMemoryPlan,
-    BootRegionSplitter, COMPRESSED_PAGE_BYTES, CommittedRegion, CommittedRemoval, CompressRefusal,
-    CompressedPage, CompressedPool, CompressedPoolError, CompressedPoolStats,
-    DEFAULT_COMPRESSION_LEVEL, DEFAULT_POOL_PERCENT, Decommitted, ENTROPY_RESEED_INTERVAL,
-    EntropyPool, EntropySources, FIBER_STACK_GUARD_BYTES, FREE_PAGE_REPORT_INTERVAL, FiberStack,
-    FiberStackArenaStats, FiberStackError, FiberStackVmHooks, HardwareEntropySource,
-    IDLE_SWAP_AFTER, INCOMPRESSIBLE_BYTES, InstalledAddressSpace, KERNEL_HEAP_BOOTSTRAP_BYTES,
-    KERNEL_HEAP_GROWTH_CHUNK_BYTES, KERNEL_HEAP_MAX_BOOT_FRACTION, KERNEL_HEAP_MIN_RESERVE_BYTES,
-    KERNEL_HEAP_RESERVE_FRACTION, LocalMemory, LocalSlice, Locality, MemoryNodeStats, MemoryOwner,
-    NoCryptographicEntropy, NoEntropyDevice, NodeLocalArena, NodeMemory, NodeRun, PerProcessor,
-    ROOT_ENTROPY_MATERIAL_BYTES, RegionShares, ReleasedReservation, ReservationLookup,
-    ReservationTracker, RootEntropy, RootEntropyHandle, SWAP_BATCH_BYTES, SWAP_TICK, StackFault,
-    SwapDisabled, SwapEntry, SwapFaultError, SwapFaultIn, SwapHandle, SwapLeafFormat, SwapSpace,
-    SwapStats, SwapVmHooks, TASK_ARENA_FRACTION, TASK_ARENA_MIN_BYTES, USER_POOL_MIN_REGION_BYTES,
-    UserHeapStats, UserMemoryOwnerScope, UserMemoryOwners, UserMemoryPool, VaCursor,
+    AGE_BATCH_PAGES, AccessibilityPlan, AllocationTagHooks, BalloonHandle, BalloonStats,
+    BootMemoryPlan, BootRegionSplitter, COMPRESSED_PAGE_BYTES, CommittedRegion, CommittedRemoval,
+    CompressRefusal, CompressedPage, CompressedPool, CompressedPoolError, CompressedPoolStats,
+    CowImageTable, CowMapReplaced, DEFAULT_COMPRESSION_LEVEL, DEFAULT_POOL_PERCENT, Decommitted,
+    DetachedPages, ENTROPY_RESEED_INTERVAL, EntropyPool, EntropySources, FIBER_STACK_GUARD_BYTES,
+    FREE_PAGE_REPORT_INTERVAL, FiberStack, FiberStackArenaStats, FiberStackError,
+    FiberStackVmHooks, FrameReservation, FrameShortage, HardwareEntropySource,
+    HibernateReservation, IDLE_SWAP_AFTER, INCOMPRESSIBLE_BYTES, InstalledAddressSpace,
+    KERNEL_HEAP_BOOTSTRAP_BYTES, KERNEL_HEAP_GROWTH_CHUNK_BYTES, KERNEL_HEAP_MAX_BOOT_FRACTION,
+    KERNEL_HEAP_MIN_RESERVE_BYTES, KERNEL_HEAP_RESERVE_FRACTION, LocalMemory, LocalSlice, Locality,
+    MemoryNodeStats, MemoryOwner, NativePage, NativePages, NativeSlice, NativeSpace,
+    NativeSpaceRegistry, NoCryptographicEntropy, NoEntropyDevice, NodeLocalArena, NodeMemory,
+    NodeRun, PagedBytes, PerProcessor, ROOT_ENTROPY_MATERIAL_BYTES, RandomBytesLimitSetting,
+    RegionShares, RegisteredNativeSpace, ReleasedReservation, ReservationLookup,
+    ReservationTracker, ResidencyVmHooks, RootEntropy, RootEntropyHandle, SWAP_BATCH_BYTES,
+    SWAP_TICK, SharedPageObject, StackFault, StackReserveError, Substituted, SwapDisabled,
+    SwapEntry, SwapFaultError, SwapFaultIn, SwapHandle, SwapLeafFormat, SwapSpace, SwapStats,
+    SwapVmHooks, TASK_ARENA_FRACTION, TASK_ARENA_MIN_BYTES, USER_POOL_MIN_REGION_BYTES,
+    UserHeapStats, UserMemoryOwnerScope, UserMemoryOwners, UserMemoryPool, UserPoolChunks,
+    UserResidency, UserTranslation, VaCursor, WeakSharedPageObject, WriteFaultAction,
     allocate_user_frame_uninit_on, allocate_user_frame_uninit_on_node, allocate_user_frame_zeroed,
     allocate_user_frame_zeroed_on, allocate_user_run_zeroed_on, claim_fiber_stack,
-    configure_user_memory_owner_processors, current_user_memory_owner, deallocate_user_frame,
-    deallocate_user_frame_on, deallocate_user_run_on, disable_swap, enter_user_memory_owner,
-    fiber_stack_arena_stats, fiber_stack_demand_commits_on, install_entropy_device,
-    install_fiber_stack_arena, install_fiber_stack_hooks, install_memory_balloon, install_swap,
+    classify_stack_fault, commit_fiber_stack_reserve, configure_user_memory_owner_processors,
+    current_user_memory_owner, deallocate_user_frame, deallocate_user_frame_on,
+    deallocate_user_run_on, disable_swap, enter_user_memory_owner, fiber_stack_arena_stats,
+    fiber_stack_reserve_commits_on, install_entropy_device, install_fiber_stack_arena,
+    install_fiber_stack_hooks, install_memory_balloon, install_residency_hooks, install_swap,
     install_swap_hooks, install_user_memory_pool, installed_swap_handle, installed_swap_hooks,
-    kernel_reserve_for, largest_servable_user_bytes, page_fault_frame_reserve_bytes,
-    ranges_outside, resolve_stack_fault, seed_root_entropy, swap_vm_hooks, swapped_token,
-    task_arena_bytes_for, user_frame_node, user_heap_stats, user_mapping_kernel_heap_bytes,
-    user_node_stats, validate_range,
+    kernel_reserve_for, largest_servable_user_bytes, ranges_outside, residency_vm_hooks,
+    seed_root_entropy, swap_vm_hooks, swapped_token, task_arena_bytes_for, user_frame_node,
+    user_heap_stats, user_mapping_kernel_heap_bytes, user_node_stats, validate_range,
 };
 pub use network::{
     HTTP_FORBIDDEN_FIELD_NAMES, HTTP_MAX_FIELD_SECTION_BYTES, HTTP_MAX_FIELD_VALUE_BYTES, HttpBody,
     HttpDnsErrorPayload, HttpErrorCode, HttpExchange, HttpFieldName, HttpFieldSizePayload,
     HttpFields, HttpHeaderError, HttpMethod, HttpRequestHead, HttpRequestOptions,
     HttpRequestOptionsError, HttpResponse, HttpResponseHead, HttpScheme, HttpSyntaxError,
-    HttpSyntaxKind, HttpTlsAlertReceivedPayload, Ipv4Cidr, Ipv4Route, MacAddress,
-    NetworkAdminBackend, NetworkBridgeRequest, NetworkBridgeSecurity, NetworkControl,
+    HttpSyntaxKind, HttpTlsAlertReceivedPayload, InetTcpSocket, InetUdpSocket, Ipv4Cidr, Ipv4Route,
+    MacAddress, NetworkAdminBackend, NetworkBridgeRequest, NetworkBridgeSecurity, NetworkControl,
     NetworkControlError, NetworkPortId, NetworkQueueStats, NetworkService, NetworkStats,
-    SocketStack, TcpListenerId, TcpStreamId, UdpSocketId, validate_http_authority,
-    validate_http_path_with_query, validate_http_status_code,
+    QueuePairSteering, SingleLineSteering, TcpListenerId, TcpStreamId, UdpSocketId,
+    VirtioNetworkAdapter, validate_http_authority, validate_http_path_with_query,
+    validate_http_status_code,
 };
 pub use process::{
-    AudioClaimCap, ClockAuthorityRights, CompileAuthority, ComponentStdioRefusal,
-    ControlProcessorsCap, DescriptorEntry, DescriptorId, DescriptorLimit, DescriptorTable,
-    DescriptorTableError, DeviceClassRights, DeviceGrantClaimCap, DiagnosticAuthorityRights,
-    DirectoryAuthorityRights, DirectoryCap, DirectoryPreopen, DisplayClaimCap, DnsCap,
-    ExecAuthority, ForkAuthority, FutexKey, FutexTable, FutexWaitRegistration, GpuOpenCap,
-    GuestAddress, InputClaimCap, JoinAuthority, LinkAuthorityRights, LinkSourceCap,
-    LinkTargetDirectoryCap, MachineAuthorityRights, MountAuthorityRights, MountCap, MulticastCap,
-    NetworkAdminCap, NetworkAuthorityRights, NetworkCap, ObserveMachineCap, PrivilegedBindCap,
-    ProcessAuthority, ProcessAuthorityError, ProcessAuthorityRights, ProcessId,
-    ProcessMemoryIdentity, ProcessRecord, ProcessState, ProcessTable, ProcessTableError,
-    ProgramExecError, ProgramExecErrorDetail, ProgramExecErrorKind, ProgramOutOfMemory,
-    RuntimeMessage, SetWallClockCap, SignalAuthority, SpawnAuthority, SymlinkCreateCap,
-    SymlinkReadCap, TcpCap, TerminalAuthorityRights, TerminalInputCap, TerminalOutputCap, ThreadId,
-    ThreadRecord, ThreadState, ThreadTable, ThreadTableError, TtyControlCap, UdpCap,
-    UnbindableStdio, UnmountCap,
+    AudioClaimCap, AuthorityScope, BtrfsDedupeCap, BtrfsDeviceAdminCap, BtrfsMountAdminCap,
+    BtrfsReceiveCap, BtrfsReflinkCap, BtrfsSendCap, BtrfsSnapshotCap, BtrfsSubvolCreateCap,
+    BtrfsSubvolDeleteCap, BtrfsSubvolReadCap, BtrfsSubvolReadOnlyCap, ClockAuthorityRights,
+    CompileAuthority, CompilerMaxInputBytesSetting, ComponentStdioRefusal,
+    DEFAULT_COMPILER_MAX_INPUT_BYTES, DeviceClassRights, DeviceGrantClaimCap,
+    DiagnosticAuthorityRights, DiagnosticsControlCap, DirectoryAuthorityRights, DirectoryCap,
+    DirectoryPreopen, DisplayClaimCap, DnsCap, ExecAuthority, ForkAuthority, GpuOpenCap,
+    InputClaimCap, InspectReadCap, InstanceControlCap, JoinAuthority, LinkAuthorityRights,
+    LinkSourceCap, LinkTargetDirectoryCap, LinuxImageRefusal, MachineAuthorityRights,
+    MachineControlCap, MachineIdentityCap, MountAuthorityRights, MountCap, MulticastCap,
+    NetworkAdminCap, NetworkAuthorityRights, NetworkCap, PrivilegedBindCap, ProcessAuthority,
+    ProcessAuthorityError, ProcessAuthorityRights, ProfileReadCap, ProgramExecError,
+    ProgramExecErrorDetail, ProgramExecErrorKind, ProgramOutOfMemory, RequestedAuthorityScope,
+    RootSupervisorCap, RuntimeMessage, SetWallClockCap, SettingsAuthorityRights, SignalAuthority,
+    SpawnAuthority, SymlinkCreateCap, SymlinkReadCap, TcpCap, TerminalAuthorityRights,
+    TerminalInputCap, TerminalOutputCap, TraceReadCap, TtyControlCap, UdpCap, UnbindableStdio,
+    UnmountCap, VirtualizeCap, WriteSettingsCap,
 };
 pub use profiling::{
     CodeAttribution, InstructionProfile, InstructionProfileError, InstructionSampler,
     KernelLlvmProfile, LlvmProfile, LlvmProfileError, MAX_PROFILE_READ, ProfileSection,
     SAMPLE_DRAIN_INTERVAL_MILLIS, SAMPLE_RING_CAPACITY, SampleCapture, SampledCode,
-    WasmFunctionSample,
+    SamplingSession, WasmFunctionSample,
 };
 pub use runtime::{
     AuthorityDomain, ComponentHostNetwork, ComponentNetworkService, ComponentNetworkState,
-    DnsError, DnsErrorKind, ExecOutput, ExecResult, HostDirEntry, HostDirLimit, HostFileSystem,
-    HostFilledWrite, HostFsError, HostFsErrorKind, HostMetadata, HostShareRestore, HostWrite,
+    DnsError, DnsErrorKind, ExecOutput, ExecResult, FatalEscalationAction, FatalEscalationRecord,
+    HostCreation, HostDirEntry, HostDirLimit, HostFileSystem, HostFilledWrite, HostFsError,
+    HostFsErrorKind, HostMetadata, HostShareRestore, HostWrite, HttpsRecord, IcmpEchoDatagram,
     Ipv4Address, NetworkErrorDetail, NetworkHandle, NetworkIpAddress, NetworkPacketPump,
-    ObjectIdentity, PingError, PingErrorKind, PingReply, RegisteredTcpReadBuffer, RuntimeState,
-    SocketReadiness, TcpAccepted, TcpError, TcpErrorKind, TcpListener, TcpReadInto,
+    ObjectIdentity, PacketFrame, PingError, PingErrorKind, PingReply, RegisteredTcpReadBuffer,
+    RuntimeState, SnapshotHold, SnapshotHoldBusy, SocketReadiness, TcpAccepted, TcpBytesPieces,
+    TcpConnectPoll, TcpError, TcpErrorKind, TcpListener, TcpPayloadPieces, TcpReadInto,
     TcpReadProgress, TcpWriteProgress, UdpBinding, UdpDatagram, UdpError, UdpErrorKind,
 };
+pub use settings::{
+    Holds, SETTING_COUNT, Setting, SettingCell, SettingEntry, SettingUnit, SettingValue,
+    SettingWriteError, Settings,
+};
 pub use signing_key::{
-    CwasmSigningKey, PAYLOAD_REGISTER, ProvisionCause, SeedSource, SettledSigningKey,
-    SigningKeyError, settle_signing_key,
+    CwasmSigningKey, HIBERNATE_AUTH_INFO, HibernateAuthKey, MACHINE_IDENTITY_INFO,
+    MACHINE_IDENTITY_SIGNATURE_PREFIX, MAX_MACHINE_IDENTITY_CHALLENGE_BYTES,
+    MAX_MACHINE_IDENTITY_DOMAIN_BYTES, MachineIdentityKey, MachineIdentitySignError,
+    MachineIdentityVerifyError, PAYLOAD_REGISTER, ProvisionCause, SeedSource, SettledSigningKey,
+    SigningKeyError, machine_identity_signing_message, settle_boot_signing_keys,
+    settle_signing_key,
 };
 pub use surface::{
     MAX_INSTANCE_SURFACES, MAX_LIVE_SURFACES, ReturnedSurface, ReturnedSurfaces,
@@ -257,26 +321,37 @@ pub use surface::{
     SurfaceServiceError, SurfaceShared,
 };
 pub use vfs::{
-    AttachedStorage, BOOT_DEVICE, DiskImage, ErofsError, ErofsFs, FileContents, Follow, HeldPath,
-    HostShare, HostShareWrite, MAX_MOUNTS, MAX_SYMLINK_DEPTH, MemoryFs, MemoryWrite, MountError,
-    MountHold, MountRequestError, MountSource, MountTable, MountedFs, MountedWrite, Namespace,
-    NoDisks, ROOT_LAYER_DEVICE, ReaderError, Resolved, RootFs, RootWrite, Storage,
-    UnsupportedStorage, object_identity, request_mount, request_unmount, symlink_target,
+    AttachedStorage, BOOT_DEVICE, BtrfsManagementError, BtrfsOpenHandle, BtrfsVolumeRequest,
+    DeviceIdAllocator, DiskImage, ErofsError, ErofsFs, FileContents, Follow, FsDescriptor,
+    FsDescriptorFlags, HeldPath, HostShare, HostShareWrite, MAX_MOUNTS, MAX_SYMLINK_DEPTH,
+    MemoryFs, MemoryStorageBudget, MemoryStorageSetting, MemoryUnixMetadata, MemoryWrite,
+    MountError, MountFlags, MountGrant, MountHold, MountRequest, MountRequestError, MountSharing,
+    MountSource, MountTable, MountedFs, MountedOpenHandle, MountedWrite, Namespace, NoDisks,
+    OverlayFs, OverlayLower, PinnedLower, PrivateMountClaim, PrivateMountClaimError, ROOT_GRANT,
+    ROOT_LAYER_DEVICE, ReaderError, Resolved, RootFs, RootWrite, SharedOwner, Storage,
+    UnixAttributes, XattrSetMode, object_identity, request_mount, request_unmount, symlink_target,
     within_directory,
 };
+#[cfg(feature = "linux")]
+pub use vfs::{
+    ContainerNetSnapshot, DevFs, FifoKey, FifoRegistry, NetIfSnapshot, NetRouteSnapshot,
+    ProcCaller, ProcFdEntry, ProcFs, ProcLimitEntry, ProcMapEntry, ProcMountEntry,
+    ProcProcessRecord, ProcRegistry, ProcThreadRecord, PtyRegistry, SharedUts, SysFs,
+};
 pub use vsock::{
-    ComponentHostVsockService, MAX_VSOCK_BACKLOG, MAX_VSOCK_CONNECTIONS, MAX_VSOCK_LISTENERS,
+    ComponentVsockService, MAX_VSOCK_BACKLOG, MAX_VSOCK_CONNECTIONS, MAX_VSOCK_LISTENERS, NoVsock,
     VSOCK_RECEIVE_WINDOW_BYTES, VsockError, VsockListenerId, VsockService, VsockStreamId,
     install_vsock_device,
 };
 #[cfg(feature = "wasmtime-runtime")]
 pub use wasmtime_adapter::component_host::{
-    ChildExit, ChildHandle, ComponentBindingSet, ComponentHostProcessorRole, HostRuntimeState,
+    ChildExit, ChildHandle, ChildTermination, ComponentBindingSet, ComponentHostProcessorRole,
+    ContainerHandle, HostRuntimeState, ProviderHandle, RootComponentError, SignalTermination,
     UserProgramService, component_host_processor_role, component_host_processors_to_start,
     component_host_system_processor, component_host_worker_count,
     install_component_host_program_service, install_program_service,
-    run_component_host_processor_forever, run_embedded_component_forever,
-    run_program_workers_forever, system_component_should_run_on,
+    run_component_host_processor_forever, run_program_workers_forever, run_root_component_forever,
+    run_root_component_once, system_component_should_run_on,
 };
 // Concrete runtime helpers are crate-internal only.
 // External consumers use the ComponentRuntimeFactory trait.
@@ -337,6 +412,10 @@ use crate::memory::IrqSafeMutex;
 /// free lists to unlink and coalesce the adjacent free blocks.
 type KernelHeap = Talc<Manual, DefaultBinning>;
 pub const HEAP_SIZE_CLASS_COUNT: usize = 12;
+/// Maximum number of claimed `(start, end)` heap regions tracked without
+/// heap allocation inside [`KernelAllocator`]. Covers initial boot regions
+/// plus on-demand growth blocks lent from the user pool.
+pub const MAX_KERNEL_HEAP_REGIONS: usize = 256;
 const BOOT_UNINITIALIZED: u8 = 0;
 const BOOT_INITIALIZING: u8 = 1;
 const BOOT_READY: u8 = 2;
@@ -391,6 +470,10 @@ impl HeapStats {
 struct KernelHeapState {
     allocator: KernelHeap,
     counters: HeapCounters,
+    /// Every `(start, end)` direct-map range claimed by `allocator` (initial
+    /// boot regions + every `lend_chunk` growth block), recorded without
+    /// allocating so snapshot enumeration can include the entire kernel heap.
+    regions: ArrayVec<(usize, usize), MAX_KERNEL_HEAP_REGIONS>,
 }
 
 /// The heap and its counters share the same IRQ-safe lock.
@@ -408,6 +491,7 @@ impl KernelHeapState {
         Self {
             allocator: Talc::new(Manual),
             counters: HeapCounters::new(),
+            regions: ArrayVec::new_const(),
         }
     }
 
@@ -469,26 +553,74 @@ impl KernelHeapState {
         unsafe { self.allocator.claim(start.as_ptr(), len) }.unwrap_or_else(|| {
             panic!("kernel heap region of {len} bytes is too small to establish allocator metadata")
         });
+        self.record_region(start.as_ptr() as usize, end);
     }
 
-    fn growth_bytes(&self, layout: Layout) -> Option<usize> {
+    /// Coalesces adjacent growth chunks while keeping disjoint regions in
+    /// insertion order so fragmented growth does not waste slots in the
+    /// fixed-capacity snapshot table.
+    fn record_region(&mut self, start: usize, end: usize) {
+        let mut merged_start = start;
+        let mut merged_end = end;
+        let mut target = None;
+        let mut index = 0;
+        while index < self.regions.len() {
+            let (region_start, region_end) = self.regions[index];
+            if region_end == merged_start || merged_end == region_start {
+                merged_start = merged_start.min(region_start);
+                merged_end = merged_end.max(region_end);
+                if target.is_none() {
+                    target = Some(index);
+                    index += 1;
+                } else {
+                    self.regions.remove(index);
+                }
+            } else {
+                index += 1;
+            }
+        }
+        if let Some(slot) = target {
+            self.regions[slot] = (merged_start, merged_end);
+        } else {
+            assert!(
+                !self.regions.is_full(),
+                "kernel heap claimed more than {MAX_KERNEL_HEAP_REGIONS} disjoint regions"
+            );
+            self.regions.push((merged_start, merged_end));
+        }
+    }
+
+    /// Smallest power-of-two buddy block guaranteed to serve `layout` (plus
+    /// initial allocator metadata if the heap has not claimed its first region).
+    fn min_growth_bytes(&self, layout: Layout) -> Option<usize> {
         let metadata = if self.allocator.is_metadata_established() {
             0
         } else {
             talc::min_first_heap_layout::<DefaultBinning>().size()
         };
-        layout
+        let chunk = layout
             .size()
-            .checked_add(layout.align())?
+            .checked_add(size_of::<usize>())?
+            .checked_next_multiple_of(CHUNK_UNIT)?;
+        let align_pad = layout.align().saturating_sub(CHUNK_UNIT);
+        chunk
+            .checked_add(align_pad)?
             .checked_add(CHUNK_UNIT * 2)?
             .checked_add(metadata)?
             .checked_next_power_of_two()
+            .map(|bytes| bytes.max(helios_hal::pmm::PhysFrame::SIZE))
+    }
+
+    fn growth_bytes(&self, layout: Layout) -> Option<usize> {
+        self.min_growth_bytes(layout)
             .map(|bytes| bytes.max(memory::KERNEL_HEAP_GROWTH_CHUNK_BYTES))
     }
 
     /// Serves `layout` out of the heap, or answers null.
     fn allocate(&mut self, layout: Layout) -> *mut u8 {
         assert_ne!(layout.size(), 0, "kernel heap allocation has zero size");
+        // SAFETY: `layout` has non-zero size (asserted above) and `self` holds
+        // exclusive mutable access to `self.allocator`.
         unsafe { self.allocator.try_allocate(layout) }.map_or(ptr::null_mut(), ptr::NonNull::as_ptr)
     }
 
@@ -541,12 +673,15 @@ impl KernelAllocator {
     /// The range must be memory nothing else owns and it must outlive
     /// the kernel; see [`KernelHeapState::insert`].
     unsafe fn add_to_heap(&self, start: usize, end: usize) {
-        self.heap.with(|heap| unsafe {
-            heap.insert(start, end);
+        self.heap.with(|heap| {
+            // SAFETY: forwarded from the caller's `add_to_heap` contract.
+            unsafe {
+                heap.insert(start, end);
+            }
         });
     }
 
-    /// Returns one allocation to the heap.
+    /// Returns one allocation to the heap and answers the remaining free bytes.
     ///
     /// # Safety
     ///
@@ -558,12 +693,20 @@ impl KernelAllocator {
     /// deallocation; a `realloc`, whose free is the second half of one
     /// operation, records the reallocation here and nothing at its
     /// allocation.
-    unsafe fn free(&self, ptr: *mut u8, layout: Layout, record: impl FnOnce(&mut HeapCounters)) {
+    unsafe fn free(
+        &self,
+        ptr: *mut u8,
+        layout: Layout,
+        record: impl FnOnce(&mut HeapCounters),
+    ) -> usize {
         let ptr = ptr::NonNull::new(ptr).expect("the global allocator was handed a null pointer");
         self.heap.with(|heap| {
+            // SAFETY: forwarded from the caller's `free` contract (`ptr` was
+            // allocated from this heap under `layout`).
             unsafe { heap.deallocate(ptr, layout) };
             record(&mut heap.counters);
-        });
+            heap.free_bytes()
+        })
     }
 
     /// Records what the boot memory map came to and what the kernel
@@ -612,31 +755,102 @@ impl KernelAllocator {
     ///
     /// Two things ask for memory here, and they are not the same
     /// request. A failed allocation must be retried after a lend or the
-    /// kernel dies, so it is never throttled. Topping the heap back up
-    /// to its reserve is housekeeping, and it backs off when the pool
-    /// has nothing to give: a lend costs a buddy allocation and a
-    /// frame-slab drain, and retrying it on every kernel allocation
-    /// would turn memory pressure into a throughput cliff exactly when
-    /// throughput matters.
-    ///
-    /// Growth is attempted at most once per allocation. A pool that
-    /// cannot serve one chunk cannot serve two, and a null return from
-    /// here reaches `alloc_error_handler`, which panics — a kernel
-    /// out-of-memory is fatal by contract, not something to spin on.
+    /// kernel dies, so it is never throttled and accepts any buddy block
+    /// large enough to satisfy `layout` (preferring
+    /// [`memory::KERNEL_HEAP_GROWTH_CHUNK_BYTES`] when unfragmented).
+    /// Topping the heap back up to its reserve is housekeeping: it asks
+    /// for chunks down to [`memory::USER_POOL_MIN_REGION_BYTES`] while
+    /// the region table has headroom, and backs off when the pool has
+    /// nothing to give.
     fn alloc_growing(&self, layout: Layout, record: impl Fn(&mut HeapCounters) + Copy) -> *mut u8 {
-        let (ptr, free) = self.try_alloc(layout, record);
-        if !ptr.is_null() && free >= self.reserve_bytes() {
-            return ptr;
-        }
-        if !ptr.is_null() && !self.top_up_is_due() {
-            return ptr;
-        }
+        self.alloc_growing_with(layout, record, memory::lend_user_memory_to_kernel_heap_in)
+    }
 
-        let Some(wanted) = self.heap.with(|heap| heap.growth_bytes(layout)) else {
+    fn alloc_growing_with(
+        &self,
+        layout: Layout,
+        record: impl Fn(&mut HeapCounters) + Copy,
+        lend: impl FnMut(usize, usize) -> Option<(usize, usize)>,
+    ) -> *mut u8 {
+        let (ptr, free) = self.try_alloc(layout, record);
+        if !ptr.is_null() {
+            if free < self.reserve_bytes() && self.top_up_is_due() {
+                self.top_up_with(layout, lend);
+            }
             return ptr;
+        }
+        self.grow_for_miss_with(layout, record, lend)
+    }
+
+    /// Grows the heap to satisfy a missed allocation of `layout`, claiming
+    /// the lent block and serving `layout` inside the same heap lock so no
+    /// concurrent processor can steal the new block before this miss retries.
+    fn grow_for_miss_with(
+        &self,
+        layout: Layout,
+        record: impl Fn(&mut HeapCounters) + Copy,
+        mut lend: impl FnMut(usize, usize) -> Option<(usize, usize)>,
+    ) -> *mut u8 {
+        let Some((min_bytes, preferred_bytes)) = self.heap.with(|heap| {
+            let min_bytes = heap.min_growth_bytes(layout)?;
+            let preferred = min_bytes.max(memory::KERNEL_HEAP_GROWTH_CHUNK_BYTES);
+            Some((min_bytes, preferred))
+        }) else {
+            return ptr::null_mut();
         };
-        match memory::lend_user_memory_to_kernel_heap(wanted) {
+
+        match lend(min_bytes, preferred_bytes) {
             Some((start, end)) => {
+                self.top_up_backoff.store(0, Ordering::Relaxed);
+                self.heap.with(|heap| {
+                    // SAFETY: `lend` hands over an unaliased block from the
+                    // `'static` user pool for good, so it outlives the kernel
+                    // and nothing else owns it.
+                    unsafe {
+                        heap.insert(start, end);
+                    }
+                    let allocated = heap.allocate(layout);
+                    if !allocated.is_null() {
+                        record(&mut heap.counters);
+                    }
+                    allocated
+                })
+            }
+            None => {
+                self.top_up_backoff
+                    .store(KERNEL_HEAP_TOP_UP_BACKOFF, Ordering::Relaxed);
+                // Another processor may have lent or freed memory while this
+                // miss was trying to grow.
+                self.try_alloc(layout, record).0
+            }
+        }
+    }
+
+    /// Housekeeping reserve top-up: takes the largest available chunk down
+    /// to [`memory::USER_POOL_MIN_REGION_BYTES`] while the region table has
+    /// headroom, leaving the upper half of [`MAX_KERNEL_HEAP_REGIONS`]
+    /// reserved for actual allocation misses.
+    fn top_up_with(
+        &self,
+        layout: Layout,
+        mut lend: impl FnMut(usize, usize) -> Option<(usize, usize)>,
+    ) {
+        let Some((min_bytes, preferred_bytes)) = self.heap.with(|heap| {
+            if heap.regions.len() >= MAX_KERNEL_HEAP_REGIONS / 2 {
+                return None;
+            }
+            let preferred = heap.growth_bytes(layout)?;
+            let min_bytes = memory::USER_POOL_MIN_REGION_BYTES.min(preferred);
+            Some((min_bytes, preferred))
+        }) else {
+            return;
+        };
+
+        match lend(min_bytes, preferred_bytes) {
+            Some((start, end)) => {
+                // SAFETY: `lend` hands over an unaliased block from the
+                // `'static` user pool for good, so it outlives the kernel and
+                // nothing else owns it.
                 unsafe {
                     self.add_to_heap(start, end);
                 }
@@ -646,12 +860,97 @@ impl KernelAllocator {
                 .top_up_backoff
                 .store(KERNEL_HEAP_TOP_UP_BACKOFF, Ordering::Relaxed),
         }
+    }
 
-        if ptr.is_null() {
-            self.try_alloc(layout, record).0
-        } else {
-            ptr
+    /// In-place shrink/grow reallocation with fallback to allocate + copy +
+    /// free, injected with `lend` so tests can exercise growth without
+    /// mutating the global user pool.
+    ///
+    /// # Safety
+    ///
+    /// Same as [`GlobalAlloc::realloc`].
+    unsafe fn realloc_with(
+        &self,
+        ptr: *mut u8,
+        layout: Layout,
+        new_size: usize,
+        mut lend: impl FnMut(usize, usize) -> Option<(usize, usize)>,
+    ) -> *mut u8 {
+        let old_size = layout.size();
+        if new_size <= old_size {
+            self.heap.with(|heap| {
+                if new_size < old_size {
+                    // SAFETY: forwarded from `GlobalAlloc::realloc`; `ptr` was
+                    // allocated by this heap with `layout`, and
+                    // `0 < new_size < old_size`.
+                    unsafe { heap.allocator.shrink(ptr, layout, new_size) };
+                }
+                heap.counters.record_realloc(old_size, new_size);
+            });
+            return ptr;
         }
+
+        // SAFETY: `GlobalAlloc::realloc` requires `new_size` to be non-zero
+        // and rounded up to `layout.align()` not to exceed `isize::MAX`.
+        let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
+
+        enum GrowAttempt {
+            InPlace { free: usize },
+            Moved { new_ptr: *mut u8 },
+            NeedsGrowth,
+        }
+
+        let attempt = self.heap.with(|heap| {
+            // SAFETY: forwarded from `GlobalAlloc::realloc`; `ptr` was
+            // allocated by this heap with `layout`, and `new_size > old_size`.
+            if unsafe { heap.allocator.try_grow_in_place(ptr, layout, new_size) } {
+                heap.counters.record_realloc(old_size, new_size);
+                return GrowAttempt::InPlace {
+                    free: heap.free_bytes(),
+                };
+            }
+            let new_ptr = heap.allocate(new_layout);
+            if !new_ptr.is_null() {
+                GrowAttempt::Moved { new_ptr }
+            } else {
+                GrowAttempt::NeedsGrowth
+            }
+        });
+
+        let new_ptr = match attempt {
+            GrowAttempt::InPlace { free } => {
+                if free < self.reserve_bytes() && self.top_up_is_due() {
+                    self.top_up_with(new_layout, lend);
+                }
+                return ptr;
+            }
+            GrowAttempt::Moved { new_ptr } => new_ptr,
+            GrowAttempt::NeedsGrowth => {
+                let new_ptr = self.grow_for_miss_with(new_layout, |_| {}, &mut lend);
+                if new_ptr.is_null() {
+                    return ptr::null_mut();
+                }
+                new_ptr
+            }
+        };
+
+        // SAFETY: `ptr` and `new_ptr` are distinct live allocations of at least
+        // `old_size` and `new_size` bytes respectively, and `old_size < new_size`,
+        // so `old_size` bytes are valid to copy without overlap.
+        unsafe {
+            ptr::copy_nonoverlapping(ptr, new_ptr, old_size);
+        }
+        // SAFETY: forwarded from `GlobalAlloc::realloc`; `ptr` was allocated by
+        // this allocator with `layout` and is no longer used after the copy.
+        let free = unsafe {
+            self.free(ptr, layout, |counters| {
+                counters.record_realloc(old_size, new_size);
+            })
+        };
+        if free < self.reserve_bytes() && self.top_up_is_due() {
+            self.top_up_with(new_layout, lend);
+        }
+        new_ptr
     }
 
     /// Whether a reserve top-up should be attempted, counting down the
@@ -673,12 +972,19 @@ impl KernelAllocator {
         self.heap.with(|heap| heap.stats())
     }
 
+    fn claimed_regions(&self) -> ArrayVec<(usize, usize), MAX_KERNEL_HEAP_REGIONS> {
+        self.heap.with(|heap| heap.regions.clone())
+    }
+
     fn set_size_class_metrics_enabled(&self, enabled: bool) {
         self.heap
             .with(|heap| heap.counters.size_class_metrics_enabled = enabled);
     }
 }
 
+// SAFETY: `KernelAllocator` serialises all heap mutations through
+// `IrqSafeMutex`, upholds `GlobalAlloc` alignment/size requirements via
+// `talc::Talc`, and never unwinds or frees foreign pointers.
 unsafe impl GlobalAlloc for KernelAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let size = layout.size();
@@ -689,6 +995,8 @@ unsafe impl GlobalAlloc for KernelAllocator {
         let size = layout.size();
         let ptr = self.alloc_growing(layout, |counters| counters.record_alloc(size));
         if !ptr.is_null() {
+            // SAFETY: `ptr` is non-null, properly aligned, and points to a
+            // newly allocated, exclusively owned block of at least `size` bytes.
             unsafe {
                 ptr::write_bytes(ptr, 0, size);
             }
@@ -698,26 +1006,21 @@ unsafe impl GlobalAlloc for KernelAllocator {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         let size = layout.size();
+        // SAFETY: forwarded from `GlobalAlloc::dealloc`; `ptr` was allocated by
+        // this allocator with `layout`.
         unsafe { self.free(ptr, layout, |counters| counters.record_dealloc(size)) };
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
-        // A reallocation is one operation: it is charged once, in the
-        // free below, which is the critical section that ends it.
-        let new_ptr = self.alloc_growing(new_layout, |_| {});
-        if new_ptr.is_null() {
-            return ptr::null_mut();
-        }
-
-        let old_size = layout.size();
+        // SAFETY: forwarded from `GlobalAlloc::realloc`.
         unsafe {
-            ptr::copy_nonoverlapping(ptr, new_ptr, old_size.min(new_size));
-            self.free(ptr, layout, |counters| {
-                counters.record_realloc(old_size, new_size);
-            });
+            self.realloc_with(
+                ptr,
+                layout,
+                new_size,
+                memory::lend_user_memory_to_kernel_heap_in,
+            )
         }
-        new_ptr
     }
 }
 
@@ -865,6 +1168,53 @@ const MAX_BOOT_MEMORY_REGIONS: usize = 128;
 /// user pool has already refused once.
 const KERNEL_HEAP_TOP_UP_BACKOFF: usize = 1024;
 
+/// Owned static-dispatch handle derived from [`Kernel::hibernate_handle`] so a
+/// BSP-pinned detached task can freeze the machine and capture a hibernate
+/// snapshot without borrowing the [`Kernel`] owned by the BSP run loop.
+#[derive(Clone)]
+pub struct HibernateHandle<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog + Clone> {
+    freeze: exec::FreezeHandle,
+    timer: Timer<CpuImpl>,
+    watchdog: WatchdogImpl,
+    topology: ProcessorTopology,
+    dma_model: DmaModel,
+    devices: DeviceInventory,
+    boot_memory: Option<helios_hal::boot::BootMemoryMetadata>,
+}
+
+impl<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog + Clone> HibernateHandle<CpuImpl, WatchdogImpl> {
+    pub fn topology(&self) -> ProcessorTopology {
+        self.topology
+    }
+
+    pub fn dma_model(&self) -> DmaModel {
+        self.dma_model
+    }
+
+    pub fn devices(&self) -> DeviceInventory {
+        self.devices
+    }
+
+    pub fn boot_memory(&self) -> Option<&helios_hal::boot::BootMemoryMetadata> {
+        self.boot_memory.as_ref()
+    }
+
+    pub async fn freeze_for_hibernate(
+        &self,
+        arrival_deadline: Duration,
+        interrupt_guests: impl FnOnce(),
+    ) -> Result<FrozenMachine<CpuImpl, WatchdogImpl>, FreezeError> {
+        self.freeze
+            .freeze_for_hibernate(
+                &self.timer,
+                self.watchdog.clone(),
+                arrival_deadline,
+                interrupt_guests,
+            )
+            .await
+    }
+}
+
 pub struct Kernel<
     CpuImpl: Cpu + Clone,
     WatchdogImpl: Watchdog + Clone = NoWatchdog,
@@ -886,6 +1236,9 @@ pub struct Kernel<
     topology: ProcessorTopology,
     dma_model: DmaModel,
     devices: DeviceInventory,
+    boot_memory: Option<helios_hal::boot::BootMemoryMetadata>,
+    native_spaces:
+        NativeSpaceRegistry<<CpuImpl::Native as helios_hal::native::NativeExecution>::Space>,
 }
 
 impl<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog + Clone, MeasuredBootImpl: MeasuredBoot>
@@ -899,6 +1252,11 @@ impl<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog + Clone, MeasuredBootImpl: Mea
 
     pub fn spawner(&self) -> Spawner<CpuImpl> {
         self.executor.spawner(self.cpu.clone())
+    }
+
+    /// The shared executor group this processor belongs to.
+    pub fn executor_group(&self) -> ExecutorGroup {
+        self.executor.group()
     }
 
     pub fn timer(&self) -> Timer<CpuImpl> {
@@ -915,6 +1273,16 @@ impl<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog + Clone, MeasuredBootImpl: Mea
 
     pub fn devices(&self) -> DeviceInventory {
         self.devices
+    }
+
+    pub fn boot_memory(&self) -> Option<&helios_hal::boot::BootMemoryMetadata> {
+        self.boot_memory.as_ref()
+    }
+
+    pub fn native_spaces(
+        &self,
+    ) -> NativeSpaceRegistry<<CpuImpl::Native as helios_hal::native::NativeExecution>::Space> {
+        self.native_spaces.clone()
     }
 
     pub fn spawn<Fut>(&self, future: Fut) -> JoinHandle<Fut::Output>
@@ -987,6 +1355,39 @@ impl<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog + Clone, MeasuredBootImpl: Mea
             .await
     }
 
+    /// Freezes the machine for hibernation: stops every online secondary
+    /// through [`Cpu::stop_current`] so its architectural context is saved in
+    /// RAM before snapshotting, and restarts every stopped secondary through
+    /// [`Cpu::restart_processor`] when the returned [`FrozenMachine`] thaws.
+    pub async fn freeze_for_hibernate(
+        &self,
+        arrival_deadline: Duration,
+        interrupt_guests: impl FnOnce(),
+    ) -> Result<FrozenMachine<CpuImpl, WatchdogImpl>, FreezeError> {
+        self.executor
+            .freeze_for_hibernate(
+                &self.timer,
+                self.watchdog.clone(),
+                arrival_deadline,
+                interrupt_guests,
+            )
+            .await
+    }
+
+    /// Creates an owned [`HibernateHandle`] for a BSP-pinned hibernate service
+    /// task spawned with [`Self::spawn_local_detached`].
+    pub fn hibernate_handle(&self) -> HibernateHandle<CpuImpl, WatchdogImpl> {
+        HibernateHandle {
+            freeze: self.executor.freeze_handle(),
+            timer: self.timer.clone(),
+            watchdog: self.watchdog.clone(),
+            topology: self.topology,
+            dma_model: self.dma_model,
+            devices: self.devices,
+            boot_memory: self.boot_memory.clone(),
+        }
+    }
+
     pub fn run_until_stalled(&self) -> usize {
         self.run_until_stalled_with_stats().progress_count()
     }
@@ -1007,19 +1408,12 @@ impl<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog + Clone, MeasuredBootImpl: Mea
         // nothing, which is where a processor asked to go offline tears
         // itself down and stops.
         self.service_lifecycle(steps);
-        // The page-fault path that commits a fiber stack page takes its
-        // frame from this processor's reserve and may not wait on the
-        // pool's lock to refill it, so the refill happens here instead:
-        // every executor loop on every processor comes through this
-        // call, outside fault context and holding nothing. It is one
-        // relaxed load when the reserve is full, which is nearly always.
-        memory::top_up_frame_reserve(current_processor());
         let mut progress = 0;
         let mut stats = KernelRunStats::default();
 
         loop {
-            let fired = self.timer.fire_expired();
             let executor_stats = self.executor.run_until_stalled_with_stats(&self.timer);
+            let fired = executor_stats.timer_fired_count();
             let ran = executor_stats.runnable_count();
 
             stats.timer_fired_count += fired;
@@ -1044,7 +1438,13 @@ impl<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog + Clone, MeasuredBootImpl: Mea
     /// first. The outcome says whether the wake arrived during the
     /// poll or after the park, for the host-side profile.
     pub fn park_until_work(&self) -> IdleOutcome {
-        self.executor.park_until_work(&self.timer, || false)
+        self.park_until_work_with_poller(&NoIdlePoller)
+    }
+
+    /// [`Self::park_until_work`] with a local device completion poller.
+    pub fn park_until_work_with_poller<Poller: IdlePoller>(&self, poller: &Poller) -> IdleOutcome {
+        self.executor
+            .park_until_work_with_poller(&self.timer, || false, poller)
     }
 
     pub fn run(&self) -> ! {
@@ -1054,9 +1454,18 @@ impl<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog + Clone, MeasuredBootImpl: Mea
     /// [`Self::run`] for a run loop whose layer owns per-processor state
     /// of its own, as [`Self::run_until_stalled_with_steps`] describes.
     pub(crate) fn run_with_steps<Steps: exec::ProcessorStep>(&self, steps: &Steps) -> ! {
+        self.run_with_steps_and_poller(steps, &NoIdlePoller)
+    }
+
+    /// [`Self::run_with_steps`] with a local device completion poller.
+    pub(crate) fn run_with_steps_and_poller<Steps: exec::ProcessorStep, Poller: IdlePoller>(
+        &self,
+        steps: &Steps,
+        poller: &Poller,
+    ) -> ! {
         loop {
             if self.run_until_stalled_with_steps(steps).progress_count() == 0 {
-                self.park_until_work();
+                self.park_until_work_with_poller(poller);
             }
         }
     }
@@ -1065,6 +1474,20 @@ impl<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog + Clone, MeasuredBootImpl: Mea
     where
         Fut: Future + 'static,
         Fut::Output: 'static,
+    {
+        self.run_local_future_with_poller(future, &NoIdlePoller)
+    }
+
+    /// [`Self::run_local_future`] with a local device completion poller.
+    pub fn run_local_future_with_poller<Fut, Poller>(
+        &self,
+        future: Fut,
+        poller: &Poller,
+    ) -> Fut::Output
+    where
+        Fut: Future + 'static,
+        Fut::Output: 'static,
+        Poller: IdlePoller,
     {
         let parker = Arc::new(LocalFutureParker::new(self.cpu.clone()));
         let waker = Waker::from(parker.clone());
@@ -1086,8 +1509,11 @@ impl<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog + Clone, MeasuredBootImpl: Mea
                         // processor that halts without publishing
                         // `Parked` is one whose cross-processor wakes
                         // arrive on the next scheduler tick.
-                        self.executor
-                            .park_until_work(&self.timer, || parker.is_notified());
+                        self.executor.park_until_work_with_poller(
+                            &self.timer,
+                            || parker.is_notified(),
+                            poller,
+                        );
                     }
                 }
             }
@@ -1095,8 +1521,9 @@ impl<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog + Clone, MeasuredBootImpl: Mea
     }
 
     /// Spawns this processor's watchdog pet when the watchdog is
-    /// enabled: a silent local task that pets the watchdog whenever the
-    /// executor records progress, at most once per check interval.
+    /// enabled: a silent local task that sleeps for the check interval,
+    /// samples the progress counter, and pets the watchdog whenever
+    /// progress advanced since the previous sample.
     fn spawn_watchdog_pet(&self) -> Option<LocalJoinHandle<()>> {
         if !self.watchdog.is_enabled() {
             return None;
@@ -1114,26 +1541,23 @@ impl<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog + Clone, MeasuredBootImpl: Mea
             interval > Duration::ZERO,
             "watchdog check interval computed as zero for timeout {timeout:?}"
         );
-
-        let min_pet_ticks = self.cpu.timebase().duration_to_ticks(interval);
         assert!(
-            min_pet_ticks != 0,
+            self.cpu.timebase().duration_to_ticks(interval) != 0,
             "watchdog pet interval {interval:?} converted to zero timer ticks"
         );
 
-        let cpu = self.cpu.clone();
+        let timer = self.timer();
         let watchdog = self.watchdog.clone();
-        let progress_notify = self.spawner().progress_notify();
+        let progress = self.spawner().progress_counter();
         Some(self.spawner().spawn_local_silent(async move {
-            let mut last_pet_at = cpu.now();
+            let mut last_progress = progress.snapshot();
             loop {
-                progress_notify.notified().await;
-                let now = cpu.now();
-                if now.ticks().saturating_sub(last_pet_at.ticks()) < min_pet_ticks {
-                    continue;
+                timer.sleep_for(interval).await;
+                let current_progress = progress.snapshot();
+                if current_progress != last_progress {
+                    watchdog.pet();
+                    last_progress = current_progress;
                 }
-                watchdog.pet();
-                last_pet_at = now;
             }
         }))
     }
@@ -1232,17 +1656,19 @@ impl<CpuImpl: Cpu + Clone> Wake for LocalFutureParker<CpuImpl> {
 /// that one call, not through the platform.
 pub fn init<Console, CpuImpl, MeasuredBootImpl>(
     platform: Platform<Console, CpuImpl, NoWatchdog, MeasuredBootImpl>,
+    executor_group: ExecutorGroup,
 ) -> Kernel<CpuImpl, NoWatchdog, MeasuredBootImpl>
 where
     Console: core::fmt::Write + Send + 'static,
     CpuImpl: Cpu + Clone,
     MeasuredBootImpl: MeasuredBoot,
 {
-    init_with_watchdog(platform)
+    init_with_watchdog(platform, executor_group)
 }
 
 pub fn init_with_watchdog<Console, CpuImpl, WatchdogImpl, MeasuredBootImpl>(
     platform: Platform<Console, CpuImpl, WatchdogImpl, MeasuredBootImpl>,
+    executor_group: ExecutorGroup,
 ) -> Kernel<CpuImpl, WatchdogImpl, MeasuredBootImpl>
 where
     Console: core::fmt::Write + Send + 'static,
@@ -1259,6 +1685,7 @@ where
         dma_model,
         devices,
         measured_boot,
+        boot_memory,
     } = platform;
     let current_processor = current_processor();
     // The device is settled once, by the bootstrap processor's bring-up;
@@ -1280,6 +1707,12 @@ where
         "platform topology processor count {} does not match CPU processor count {}",
         topology.configured_processors,
         cpu.processor_count()
+    );
+    assert!(
+        executor_group.possible_processors() == topology.configured_processors,
+        "executor group has {} processors but platform topology has {}",
+        executor_group.possible_processors(),
+        topology.configured_processors
     );
     assert!(
         cpu.timebase().frequency() == timer_frequency_hz,
@@ -1318,9 +1751,7 @@ where
     } else {
         ProgressCounter::new()
     };
-    // The bootstrap processor asserted above that the locality names
-    // `topology.configured_processors`; secondaries start only after.
-    let executor = Executor::new(progress, memory::user_memory_pool(), current_processor);
+    let executor = Executor::new(executor_group, progress, current_processor);
     if current_processor == topology.bootstrap_processor {
         // Logged here and not with the memory policy: the task arenas,
         // which are nearly all of it, exist only once the executor does.
@@ -1341,6 +1772,8 @@ where
         topology,
         dma_model,
         devices,
+        boot_memory,
+        native_spaces: NativeSpaceRegistry::new(),
     };
     #[cfg(helios_watchdog_self_test)]
     assert!(
@@ -1388,12 +1821,12 @@ where
 fn init_allocator<Regions, Numa>(
     memory_regions: Regions,
     numa: &Numa,
-    bootstrap: ProcessorId,
 ) -> &'static memory::UserMemoryPool
 where
     Regions: IntoIterator<Item = MemoryRegion>,
     Numa: NumaTopology,
 {
+    let bootstrap = current_processor();
     let processor_count = numa.processor_count();
     assert!(
         usize::from(bootstrap.id()) < processor_count,
@@ -1437,6 +1870,8 @@ where
     for region in bootstrap_first {
         let shares = splitter.split(region.start, region.end);
         if let Some(kernel) = shares.kernel {
+            // SAFETY: `shares.kernel` is a disjoint sub-range of a usable boot
+            // memory region that outlives the kernel and is not handed to the user pool.
             unsafe {
                 ALLOCATOR.add_to_heap(kernel.start, kernel.end);
             }
@@ -1469,10 +1904,6 @@ where
     // and the answer is per-processor; build that table out of the pool
     // it describes.
     memory::configure_user_memory_owner_processors(pool);
-    // And the frames the page-fault path is allowed to take, which come
-    // out of this same pool and are held per processor because a fault
-    // may not wait on its lock.
-    memory::configure_frame_reserve(pool);
     pool
 }
 
@@ -1480,15 +1911,13 @@ where
 /// bootstrap processor before anything else runs.
 ///
 /// This is the one way memory enters the kernel. `numa` is read here,
-/// once, and the kernel keeps its own copy of the answers. `bootstrap`
-/// is the processor making this call: the backend names it because
-/// [`helios_hal::cpu::current_processor`] is published only once the
-/// backend's processor runtime exists, which is after the heap this call
-/// creates. `init` checks it against the platform topology.
+/// once, and the kernel keeps its own copy of the answers. The backend
+/// must have already seeded [`helios_hal::cpu::current_processor`], which
+/// names the bootstrap processor making this call and which `init` checks
+/// against the platform topology.
 pub fn prime_bootstrap_allocator<Regions, Numa>(
     memory_regions: Regions,
     numa: &Numa,
-    bootstrap: ProcessorId,
 ) -> &'static memory::UserMemoryPool
 where
     Regions: IntoIterator<Item = MemoryRegion>,
@@ -1500,7 +1929,7 @@ where
         Ordering::AcqRel,
         Ordering::Acquire,
     ) {
-        Ok(_) => init_allocator(memory_regions, numa, bootstrap),
+        Ok(_) => init_allocator(memory_regions, numa),
         Err(state) => panic!("bootstrap allocator observed invalid boot state {state}"),
     }
 }
@@ -1585,10 +2014,11 @@ fn finish_bootstrap<Console, CpuImpl>(
 
 fn wait_for_bootstrap<CpuImpl: Cpu>(cpu: &CpuImpl) {
     loop {
+        let masked = helios_hal::critical_section::LocalInterruptsMasked::new();
         if BOOT_STATE.load(Ordering::Acquire) == BOOT_READY {
             return;
         }
-        cpu.park_current();
+        cpu.park_current(masked);
     }
 }
 
@@ -1616,6 +2046,13 @@ pub fn panic_log_message(
 
 pub fn heap_stats() -> HeapStats {
     ALLOCATOR.stats()
+}
+
+/// Every `(start, end)` direct-map range currently claimed by the kernel
+/// global allocator (initial boot regions plus every growth block lent from
+/// the user pool), returned without allocating on the heap.
+pub fn kernel_heap_regions() -> ArrayVec<(usize, usize), MAX_KERNEL_HEAP_REGIONS> {
+    ALLOCATOR.claimed_regions()
 }
 
 pub fn set_kernel_heap_size_class_metrics_enabled(enabled: bool) {
@@ -1713,6 +2150,22 @@ impl KernelHeapHeadroom {
         }
     }
 
+    /// The kernel heap a direct kernel-heap allocation of `bytes` cannot
+    /// find above the reserve, or `None` when it fits.
+    pub const fn allocation_shortfall_bytes(self, bytes: usize) -> Option<usize> {
+        if bytes == 0 {
+            return None;
+        }
+        match self
+            .reserve_bytes
+            .saturating_add(bytes)
+            .checked_sub(self.available_bytes)
+        {
+            None | Some(0) => None,
+            Some(shortfall) => Some(shortfall),
+        }
+    }
+
     /// The kernel heap a user-memory grow of `growth_bytes` cannot find
     /// above the reserve, or `None` when its kernel-side cost fits.
     ///
@@ -1725,18 +2178,7 @@ impl KernelHeapHeadroom {
     /// A grow of nothing needs nothing, even from a heap under its
     /// reserve: this answers a grow request, not a health check.
     pub const fn growth_shortfall_bytes(self, growth_bytes: usize) -> Option<usize> {
-        let cost = user_mapping_kernel_heap_bytes(growth_bytes);
-        if cost == 0 {
-            return None;
-        }
-        match self
-            .reserve_bytes
-            .saturating_add(cost)
-            .checked_sub(self.available_bytes)
-        {
-            None | Some(0) => None,
-            Some(shortfall) => Some(shortfall),
-        }
+        self.allocation_shortfall_bytes(user_mapping_kernel_heap_bytes(growth_bytes))
     }
 }
 
@@ -1804,6 +2246,8 @@ mod tests {
         let mut heap = Box::new(AlignedHeap([0; TEST_HEAP_BYTES]));
         let allocator = KernelAllocator::empty();
         let start = heap.0.as_mut_ptr() as usize;
+        // SAFETY: `heap` is an exclusively owned `Box<AlignedHeap>` that
+        // outlives `allocator` and is not accessed otherwise.
         unsafe {
             allocator.add_to_heap(start, start + TEST_HEAP_BYTES);
         }
@@ -1820,6 +2264,7 @@ mod tests {
 
         let mut live = ArrayVec::<*mut u8, 6>::new();
         for layout in layouts {
+            // SAFETY: every layout in `layouts` has non-zero size.
             let ptr = unsafe { GlobalAlloc::alloc(&allocator, layout) };
             assert!(!ptr.is_null(), "the test heap refused {layout:?}");
             assert!(
@@ -1839,6 +2284,8 @@ mod tests {
         assert_eq!(held.total_bytes, empty.total_bytes);
 
         for (ptr, layout) in live.into_iter().zip(layouts) {
+            // SAFETY: `ptr` was allocated by `allocator` with `layout` above
+            // and is not used after this deallocation.
             unsafe {
                 GlobalAlloc::dealloc(&allocator, ptr, layout);
             }
@@ -1855,6 +2302,8 @@ mod tests {
         let mut backing = Box::new(AlignedHeap([0; TEST_HEAP_BYTES]));
         let start = backing.0.as_mut_ptr() as usize;
         let mut heap = KernelHeapState::new();
+        // SAFETY: `backing` is an exclusively owned `Box<AlignedHeap>` that
+        // outlives `heap` and is not accessed otherwise.
         unsafe { heap.insert(start, start + TEST_HEAP_BYTES) };
         let empty_free = heap.free_bytes();
         let metadata = heap.allocated_bytes();
@@ -1875,9 +2324,13 @@ mod tests {
                 counters.allocated_bytes + counters.overhead_bytes()
             );
             assert!(heap.free_bytes() < before);
+            // SAFETY: `allocation` was returned by `heap.allocate(layout)`
+            // above and is not used after this deallocation.
             unsafe { heap.deallocate(allocation, layout) };
             assert_eq!(heap.free_bytes(), before);
         }
+        // SAFETY: `first` was returned by `heap.allocate(small)` above and is
+        // not used after this deallocation.
         unsafe { heap.deallocate(first, small) };
         assert_eq!(heap.free_bytes(), empty_free);
         assert_eq!(heap.allocated_bytes(), metadata);
@@ -1890,6 +2343,8 @@ mod tests {
         let mut heap = KernelHeapState::new();
         for region in [&mut first_region, &mut second_region] {
             let start = region.0.as_mut_ptr() as usize;
+            // SAFETY: `region` is an exclusively owned `Box<AlignedHeap>` that
+            // outlives `heap` and is not accessed otherwise.
             unsafe { heap.insert(start, start + TEST_HEAP_BYTES) };
         }
         let empty_free = heap.free_bytes();
@@ -1901,6 +2356,8 @@ mod tests {
                 break;
             };
             assert!((ptr.as_ptr() as usize).is_multiple_of(layout.align()));
+            // SAFETY: `ptr` is an exclusively owned, aligned, live allocation
+            // of `layout.size()` bytes returned by `heap.allocate(layout)`.
             unsafe { ptr.as_ptr().write_bytes(index as u8, layout.size()) };
             live.push((ptr, layout, index as u8));
         }
@@ -1912,8 +2369,12 @@ mod tests {
         );
         for parity in 0..2 {
             for &(ptr, layout, value) in live.iter().skip(parity).step_by(2) {
+                // SAFETY: `ptr` points to `layout.size()` initialized bytes of
+                // a live allocation still held by `heap`.
                 let bytes = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), layout.size()) };
                 assert!(bytes.iter().all(|&byte| byte == value));
+                // SAFETY: `ptr` was returned by `heap.allocate(layout)` above,
+                // the slice borrow has ended, and `ptr` is not used again.
                 unsafe { heap.deallocate(ptr, layout) };
             }
         }
@@ -1932,6 +2393,8 @@ mod tests {
                 let mut heap = KernelHeapState::new();
                 if initialized {
                     let start = boot.0.as_mut_ptr() as usize;
+                    // SAFETY: `boot` is an exclusively owned `Box<AlignedHeap>`
+                    // that outlives `heap` and is not accessed otherwise.
                     unsafe { heap.insert(start, start + TEST_HEAP_BYTES) };
                 }
                 let layout = Layout::from_size_align(size, align).expect("valid growth layout");
@@ -1939,11 +2402,15 @@ mod tests {
                 assert!(bytes.is_power_of_two());
                 region = Box::<[u8]>::new_uninit_slice(bytes);
                 let start = region.as_mut_ptr() as usize;
+                // SAFETY: `region` is an exclusively owned `bytes`-byte buffer
+                // that outlives `heap` and is not accessed otherwise.
                 unsafe { heap.insert(start, start + bytes) };
                 let available = heap.free_bytes();
                 let ptr =
                     ptr::NonNull::new(heap.allocate(layout)).expect("grown heap serves request");
                 assert!((ptr.as_ptr() as usize).is_multiple_of(align));
+                // SAFETY: `ptr` was returned by `heap.allocate(layout)` above
+                // and is not used after this deallocation.
                 unsafe { heap.deallocate(ptr, layout) };
                 assert_eq!(heap.free_bytes(), available);
             }
@@ -1962,18 +2429,25 @@ mod tests {
         let mut heap = Box::new(AlignedHeap([0; TEST_HEAP_BYTES]));
         let allocator = KernelAllocator::empty();
         let start = heap.0.as_mut_ptr() as usize;
+        // SAFETY: `heap` is an exclusively owned `Box<AlignedHeap>` that
+        // outlives `allocator` and is not accessed otherwise.
         unsafe {
             allocator.add_to_heap(start, start + TEST_HEAP_BYTES);
         }
 
         let layout = Layout::from_size_align(64, 8).expect("valid allocation layout");
+        // SAFETY: `layout` has non-zero size (64 bytes).
         let ptr = unsafe { GlobalAlloc::alloc(&allocator, layout) };
         assert!(!ptr.is_null());
 
+        // SAFETY: `ptr` was allocated by `&allocator` with `layout`, `128` is
+        // non-zero, and `128` rounded to align 8 does not overflow `isize::MAX`.
         let reallocated = unsafe { GlobalAlloc::realloc(&allocator, ptr, layout, 128) };
         assert!(!reallocated.is_null());
 
         let grown_layout = Layout::from_size_align(128, 8).expect("valid grown layout");
+        // SAFETY: `reallocated` was returned by `GlobalAlloc::realloc` with
+        // `grown_layout` above and is not used after this deallocation.
         unsafe {
             GlobalAlloc::dealloc(&allocator, reallocated, grown_layout);
         }
@@ -1991,10 +2465,10 @@ mod tests {
     /// The allocator has to serve a caller that is already inside a
     /// machine-wide critical section.
     ///
-    /// The path is real: a virtio interrupt ends in
-    /// [`Notify::notify_all`], which is `event_listener::Event::notify`;
-    /// the kernel builds `event-listener` with its `critical-section`
-    /// feature, so the notify takes a critical section and allocates its
+    /// The path is real: a virtio interrupt ends in `virtio`'s
+    /// `Notify::notify_all`, which is `event_listener::Event::notify`;
+    /// `virtio` builds `event-listener` with its `critical-section`
+    /// feature, so that notify takes a critical section and allocates its
     /// shared state inside one the first time it runs. If the kernel
     /// heap ever took a lock that could not nest inside the section its
     /// own caller holds, that first notify would hang the processor.
@@ -2010,20 +2484,27 @@ mod tests {
         let mut heap = Box::new(AlignedHeap([0; TEST_HEAP_BYTES]));
         let allocator = KernelAllocator::empty();
         let start = heap.0.as_mut_ptr() as usize;
+        // SAFETY: `heap` is an exclusively owned `Box<AlignedHeap>` that
+        // outlives `allocator` and is not accessed otherwise.
         unsafe {
             allocator.add_to_heap(start, start + TEST_HEAP_BYTES);
         }
 
         let layout = Layout::from_size_align(64, 8).expect("valid allocation layout");
         critical_section::with(|_| {
+            // SAFETY: `layout` has non-zero size (64 bytes).
             let ptr = unsafe { GlobalAlloc::alloc(&allocator, layout) };
             assert!(
                 !ptr.is_null(),
                 "the kernel heap refused an allocation issued from inside a critical section"
             );
+            // SAFETY: `ptr` was allocated by `&allocator` with `layout`, `128` is
+            // non-zero, and `128` rounded to align 8 does not overflow `isize::MAX`.
             let grown = unsafe { GlobalAlloc::realloc(&allocator, ptr, layout, 128) };
             assert!(!grown.is_null());
             let grown_layout = Layout::from_size_align(128, 8).expect("valid grown layout");
+            // SAFETY: `grown` was returned by `GlobalAlloc::realloc` with
+            // `grown_layout` above and is not used after this deallocation.
             unsafe {
                 GlobalAlloc::dealloc(&allocator, grown, grown_layout);
             }
@@ -2035,4 +2516,379 @@ mod tests {
         assert_eq!(stats.deallocation_count, 1);
         assert_eq!(stats.requested_live_bytes, 0);
     }
+    #[derive(Clone)]
+    struct RecordingWatchdog {
+        timeout: Duration,
+        progress: ProgressCounter,
+        pets: Arc<core::sync::atomic::AtomicUsize>,
+    }
+
+    impl Watchdog for RecordingWatchdog {
+        fn progress(&self) -> ProgressCounter {
+            self.progress.clone()
+        }
+
+        fn is_enabled(&self) -> bool {
+            true
+        }
+
+        fn timeout(&self) -> Duration {
+            self.timeout
+        }
+
+        fn arm(&self) {}
+
+        fn pet(&self) {
+            self.pets.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn disarm(&self) {}
+    }
+
+    /// Issue #617: scheduling tasks raises zero watchdog notifications; the
+    /// watchdog supervisor samples the progress counter at its pet interval,
+    /// pets only when progress advanced, does not feed itself when stalled,
+    /// and stops immediately when cancelled.
+    #[test]
+    fn watchdog_supervisor_samples_progress_at_pet_interval_without_per_schedule_notifications() {
+        let p0 = ProcessorId::new(0);
+        test_processor_identity::set(p0);
+        let cpu = test_support::ManualClockCpu::new();
+        let pets = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let progress = ProgressCounter::new();
+        let watchdog = RecordingWatchdog {
+            timeout: Duration::from_millis(40),
+            progress: progress.clone(),
+            pets: pets.clone(),
+        };
+        let group = ExecutorGroup::new(test_support::single_node_pool(1));
+        let executor = Executor::new(group, progress.clone(), p0);
+        let timer = executor.timer(cpu.clone());
+        let kernel = Kernel {
+            cpu: cpu.clone(),
+            executor,
+            timer: timer.clone(),
+            watchdog,
+            watchdog_pet: core::cell::RefCell::new(None),
+            measured_boot: spin::Mutex::new(None::<NoMeasuredBoot>),
+            topology: ProcessorTopology::start_all_secondaries(p0, 1),
+            dma_model: DmaModel::Translated,
+            devices: DeviceInventory::new(),
+            boot_memory: None,
+            native_spaces: NativeSpaceRegistry::new(),
+        };
+
+        let pet_handle = kernel
+            .spawn_watchdog_pet()
+            .expect("enabled watchdog spawns a supervisor");
+
+        // Initial poll arms the first interval sleep (timeout / 4 = 10 ms).
+        let initial = kernel.executor.run_until_stalled_with_stats(&timer);
+        assert_eq!(initial.local_runnable_count(), 1);
+        assert_eq!(timer.registered_sleeps(), 1);
+        assert_eq!(pets.load(Ordering::SeqCst), 0);
+
+        // Scheduling many global and local tasks before the pet interval
+        // elapses must not wake the watchdog task or pet the watchdog.
+        let spawner = kernel.spawner();
+        for _ in 0..100 {
+            spawner.spawn_detached(async {});
+            spawner.spawn_local_detached(async {});
+        }
+        let burst = kernel.executor.run_until_stalled_with_stats(&timer);
+        assert_eq!(burst.global_runnable_count(), 100);
+        assert_eq!(
+            burst.local_runnable_count(),
+            100,
+            "watchdog supervisor must not wake on per-schedule progress"
+        );
+        assert_eq!(pets.load(Ordering::SeqCst), 0);
+
+        // Advancing one pet interval (10 ms) wakes the supervisor once and
+        // pets because progress advanced.
+        const INTERVAL_NANOS: u64 = 10_000_000;
+        cpu.advance(INTERVAL_NANOS);
+        let sampled = kernel.executor.run_until_stalled_with_stats(&timer);
+        assert_eq!(sampled.local_runnable_count(), 1);
+        assert_eq!(pets.load(Ordering::SeqCst), 1);
+
+        // With progress stalled, subsequent intervals wake the silent
+        // supervisor without advancing progress and without petting.
+        let stalled_epoch = progress.snapshot();
+        for _ in 0..3 {
+            cpu.advance(INTERVAL_NANOS);
+            let tick = kernel.executor.run_until_stalled_with_stats(&timer);
+            assert_eq!(tick.local_runnable_count(), 1);
+            assert_eq!(progress.snapshot(), stalled_epoch);
+            assert_eq!(pets.load(Ordering::SeqCst), 1);
+        }
+
+        // New progress is picked up on the next interval sample.
+        progress.record_progress();
+        cpu.advance(INTERVAL_NANOS);
+        let resumed = kernel.executor.run_until_stalled_with_stats(&timer);
+        assert_eq!(resumed.local_runnable_count(), 1);
+        assert_eq!(pets.load(Ordering::SeqCst), 2);
+
+        // Cancelling the supervisor stops it immediately and unlinks its sleep.
+        drop(pet_handle);
+        kernel.executor.run_until_stalled_with_stats(&timer);
+        assert_eq!(timer.registered_sleeps(), 0);
+        progress.record_progress();
+        cpu.advance(INTERVAL_NANOS);
+        let after_stop = kernel.executor.run_until_stalled_with_stats(&timer);
+        assert_eq!(after_stop.runnable_count(), 0);
+        assert_eq!(pets.load(Ordering::SeqCst), 2);
+    }
+
+    /// A kernel heap miss must succeed whenever the user pool holds any buddy
+    /// block large enough for the allocation, even when the pool is far smaller
+    /// than `KERNEL_HEAP_GROWTH_CHUNK_BYTES` and fragmented down to small
+    /// buddies, and fail only when no buddy can cover the request.
+    #[test]
+    fn kernel_allocator_grows_from_fragmented_pool_without_64_mib_buddy() {
+        let pool_bytes = 4 * 1024 * 1024;
+        let pool_layout =
+            Layout::from_size_align(pool_bytes, pool_bytes).expect("aligned pool layout");
+        // SAFETY: `pool_bytes` is a non-zero power of two; leaked for the test
+        // pool lifetime.
+        let pool_base = unsafe { alloc::alloc::alloc(pool_layout) } as usize;
+        assert_ne!(pool_base, 0);
+        let pool = memory::UserMemoryPool::single_node(1, &[(pool_base, pool_base + pool_bytes)]);
+
+        // Fragment the pool: pin every other 64 KiB block so no buddy >= 128 KiB
+        // remains intact, while ~2 MiB is still free in 64 KiB blocks.
+        let block_layout = Layout::from_size_align(64 * 1024, helios_hal::pmm::PhysFrame::SIZE)
+            .expect("64 KiB layout");
+        let mut all_blocks = Vec::new();
+        while let Ok((ptr, _)) = pool.allocate_uninit_on(ProcessorId::new(0), block_layout) {
+            all_blocks.push(ptr);
+        }
+        let mut pinned = Vec::new();
+        for (idx, ptr) in all_blocks.into_iter().enumerate() {
+            if idx % 2 == 0 {
+                pinned.push(ptr);
+            } else {
+                pool.deallocate_bytes_on(ProcessorId::new(0), ptr, block_layout);
+            }
+        }
+        assert_eq!(
+            pool.lend_chunk(128 * 1024),
+            None,
+            "no intact 128 KiB buddy remains in the fragmented pool"
+        );
+
+        let mut boot = Box::new(AlignedHeap([0; TEST_HEAP_BYTES]));
+        let allocator = KernelAllocator::empty();
+        let boot_start = boot.0.as_mut_ptr() as usize;
+        // SAFETY: `boot` outlives `allocator` and is exclusively owned.
+        unsafe {
+            allocator.add_to_heap(boot_start, boot_start + TEST_HEAP_BYTES);
+        }
+
+        // Request larger than the 16 KiB boot heap: must grow from the
+        // fragmented 64 KiB buddies even though no 64 MiB buddy exists.
+        let request = Layout::from_size_align(32 * 1024, 64).expect("32 KiB layout");
+        let ptr = allocator.alloc_growing_with(
+            request,
+            |counters| counters.record_alloc(request.size()),
+            |min_bytes, preferred_bytes| pool.lend_chunk_in(min_bytes, preferred_bytes),
+        );
+        assert!(
+            !ptr.is_null(),
+            "kernel heap must grow from fragmented 64 KiB buddies"
+        );
+        // SAFETY: `ptr` was allocated with `request` above.
+        unsafe {
+            ptr::write_bytes(ptr, 0x7e, request.size());
+        }
+        // SAFETY: `ptr` was allocated by `allocator` with `request` and is no
+        // longer used after this deallocation.
+        unsafe {
+            GlobalAlloc::dealloc(&allocator, ptr, request);
+        }
+
+        // A request needing a 256 KiB buddy cannot be covered by any 64 KiB
+        // buddy and must fail cleanly with null.
+        let impossible = Layout::from_size_align(200 * 1024, 64).expect("200 KiB layout");
+        let null_ptr = allocator.alloc_growing_with(
+            impossible,
+            |counters| counters.record_alloc(impossible.size()),
+            |min_bytes, preferred_bytes| pool.lend_chunk_in(min_bytes, preferred_bytes),
+        );
+        assert!(null_ptr.is_null());
+
+        for ptr in pinned {
+            pool.deallocate_bytes_on(ProcessorId::new(0), ptr, block_layout);
+        }
+    }
+
+    #[test]
+    fn kernel_heap_coalesces_adjacent_claimed_regions() {
+        let mut backing = Box::new([0_u8; TEST_HEAP_BYTES * 3]);
+        let base = backing.as_mut_ptr() as usize;
+        let allocator = KernelAllocator::empty();
+        // Insert first, third, then middle: all three should coalesce into one.
+        // SAFETY: the first slice is a disjoint part of `backing` and outlives
+        // `allocator`.
+        unsafe {
+            allocator.add_to_heap(base, base + TEST_HEAP_BYTES);
+        }
+        // SAFETY: the third slice is a disjoint part of `backing` and outlives
+        // `allocator`.
+        unsafe {
+            allocator.add_to_heap(base + 2 * TEST_HEAP_BYTES, base + 3 * TEST_HEAP_BYTES);
+        }
+        assert_eq!(allocator.claimed_regions().len(), 2);
+        // SAFETY: the middle slice is a disjoint part of `backing` and outlives
+        // `allocator`.
+        unsafe {
+            allocator.add_to_heap(base + TEST_HEAP_BYTES, base + 2 * TEST_HEAP_BYTES);
+        }
+        assert_eq!(
+            allocator.claimed_regions().as_slice(),
+            &[(base, base + 3 * TEST_HEAP_BYTES)]
+        );
+    }
+
+    #[test]
+    fn kernel_allocator_realloc_shrinks_in_place_even_when_heap_is_full() {
+        let mut heap = Box::new(AlignedHeap([0; TEST_HEAP_BYTES]));
+        let allocator = KernelAllocator::empty();
+        let start = heap.0.as_mut_ptr() as usize;
+        // SAFETY: `heap` outlives `allocator` and is exclusively owned.
+        unsafe {
+            allocator.add_to_heap(start, start + TEST_HEAP_BYTES);
+        }
+
+        // Take almost the entire heap so a copy-based shrink of 6 KiB cannot
+        // allocate a second block.
+        let big = Layout::from_size_align(10 * 1024, 16).expect("10 KiB layout");
+        // SAFETY: `big` has non-zero size.
+        let ptr = unsafe { GlobalAlloc::alloc(&allocator, big) };
+        assert!(!ptr.is_null());
+        // SAFETY: `ptr` is a live 10 KiB allocation.
+        let bytes = unsafe { core::slice::from_raw_parts_mut(ptr, big.size()) };
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        let free_before_shrink = allocator.stats().available_bytes();
+        assert!(
+            free_before_shrink < 6 * 1024,
+            "remaining free space {free_before_shrink} must be smaller than the shrunk size"
+        );
+
+        let shrunk_size = 6 * 1024;
+        // SAFETY: `ptr` was allocated with `big`, and `shrunk_size` is non-zero.
+        let shrunk = unsafe { allocator.realloc_with(ptr, big, shrunk_size, |_, _| None) };
+        assert_eq!(shrunk, ptr, "shrink must happen in place without copying");
+        assert!(
+            allocator.stats().available_bytes() > free_before_shrink,
+            "shrinking in place must return the tail to the heap"
+        );
+        // SAFETY: `shrunk` is a live `shrunk_size`-byte allocation.
+        let slice = unsafe { core::slice::from_raw_parts(shrunk, shrunk_size) };
+        for (i, &byte) in slice.iter().enumerate() {
+            assert_eq!(byte, (i % 251) as u8);
+        }
+        let shrunk_layout = Layout::from_size_align(shrunk_size, 16).expect("shrunk layout");
+        // SAFETY: `shrunk` was reallocated with `shrunk_layout` and the slice
+        // borrow above has ended.
+        unsafe {
+            GlobalAlloc::dealloc(&allocator, shrunk, shrunk_layout);
+        }
+
+        let stats = allocator.stats();
+        assert_eq!(stats.allocation_count, 1);
+        assert_eq!(stats.reallocation_count, 1);
+        assert_eq!(stats.deallocation_count, 1);
+        assert_eq!(stats.requested_live_bytes, 0);
+        assert_eq!(stats.total_reallocation_bytes, shrunk_size as u64);
+    }
+
+    #[test]
+    fn kernel_allocator_realloc_grows_in_place_and_falls_back_when_blocked() {
+        let mut heap = Box::new(AlignedHeap([0; TEST_HEAP_BYTES]));
+        let allocator = KernelAllocator::empty();
+        let start = heap.0.as_mut_ptr() as usize;
+        // SAFETY: `heap` outlives `allocator` and is exclusively owned.
+        unsafe {
+            allocator.add_to_heap(start, start + TEST_HEAP_BYTES);
+        }
+
+        let initial = Layout::from_size_align(128, 16).expect("128 B layout");
+        // SAFETY: `initial` has non-zero size.
+        let ptr = unsafe { GlobalAlloc::alloc(&allocator, initial) };
+        assert!(!ptr.is_null());
+        // SAFETY: `ptr` is a live 128-byte allocation.
+        let bytes = unsafe { core::slice::from_raw_parts_mut(ptr, initial.size()) };
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(3).wrapping_add(1);
+        }
+
+        // Space immediately above `ptr` is free, so growing to 512 bytes
+        // succeeds in place without moving.
+        // SAFETY: `ptr` was allocated with `initial`.
+        let grown_in_place = unsafe { allocator.realloc_with(ptr, initial, 512, |_, _| None) };
+        assert_eq!(
+            grown_in_place, ptr,
+            "grow with free space above must succeed in place"
+        );
+        // SAFETY: first 128 bytes of `grown_in_place` remain initialized.
+        let slice = unsafe { core::slice::from_raw_parts(grown_in_place, initial.size()) };
+        for (i, &byte) in slice.iter().enumerate() {
+            assert_eq!(byte, (i as u8).wrapping_mul(3).wrapping_add(1));
+        }
+        assert_eq!(allocator.stats().requested_live_bytes, 512);
+        assert_eq!(allocator.stats().reallocation_count, 1);
+
+        // Pin an allocation right above `grown_in_place` so a further grow
+        // cannot happen in place and must fall back to allocate + copy + free.
+        let blocker_layout = Layout::from_size_align(64, 16).expect("64 B blocker");
+        // SAFETY: `blocker_layout` has non-zero size.
+        let blocker = unsafe { GlobalAlloc::alloc(&allocator, blocker_layout) };
+        assert!(!blocker.is_null());
+
+        let grown_layout = Layout::from_size_align(512, 16).expect("512 B layout");
+        // SAFETY: `grown_in_place` was reallocated to 512 bytes with align 16.
+        let moved =
+            unsafe { allocator.realloc_with(grown_in_place, grown_layout, 2048, |_, _| None) };
+        assert!(!moved.is_null());
+        assert_ne!(
+            moved, grown_in_place,
+            "blocked grow must relocate to a fresh block"
+        );
+        // SAFETY: first 128 bytes were copied to `moved`.
+        let slice = unsafe { core::slice::from_raw_parts(moved, initial.size()) };
+        for (i, &byte) in slice.iter().enumerate() {
+            assert_eq!(byte, (i as u8).wrapping_mul(3).wrapping_add(1));
+        }
+        // SAFETY: `moved` was reallocated to 2048 bytes with align 16.
+        unsafe {
+            GlobalAlloc::dealloc(
+                &allocator,
+                moved,
+                Layout::from_size_align(2048, 16).expect("2048 B layout"),
+            );
+        }
+        // SAFETY: `blocker` was allocated with `blocker_layout`.
+        unsafe {
+            GlobalAlloc::dealloc(&allocator, blocker, blocker_layout);
+        }
+
+        let stats = allocator.stats();
+        assert_eq!(stats.allocation_count, 2);
+        assert_eq!(stats.reallocation_count, 2);
+        assert_eq!(stats.deallocation_count, 2);
+        assert_eq!(stats.requested_live_bytes, 0);
+    }
 }
+
+#[cfg(feature = "unix")]
+mod unix;
+#[cfg(feature = "unix")]
+pub use helios_unix::DescriptorLimit;
+#[cfg(feature = "unix")]
+pub use unix::DescriptorLimitSetting;
+#[cfg(feature = "unix")]
+pub(crate) use unix::UnixNetwork;

@@ -2,6 +2,10 @@ mod address;
 use address::*;
 mod error;
 use error::*;
+mod icmp;
+use icmp::*;
+mod packet;
+use packet::*;
 mod pump;
 use pump::*;
 mod routes;
@@ -19,7 +23,6 @@ use identifiers::*;
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::sync::Arc as StdArc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::num::NonZeroU32;
@@ -29,33 +32,35 @@ use core::time::Duration;
 
 use bytes::Bytes;
 use helios_hal::cpu::{Cpu, HardwarePerfCounterDelta, HardwarePerfCounters, current_processor};
+use helios_hal::dma::DmaSpaceMark;
 use helios_hal::io::IoError;
 use helios_netstack::{
-    DEFAULT_HOP_LIMIT, DHCP_CLIENT_PORT, DHCP_SERVER_PORT, DNS_PORT, DhcpAction, DhcpClient,
-    DhcpDestination, DhcpDnsServers, DhcpLease, DhcpPacket, DhcpTransmit, DnsQuery,
-    DnsQuestionWriter, DnsRecordType, DnsResponse, EthernetFrame, EthernetProtocol, FlowTuple,
-    IcmpEchoKey, IcmpEchoReply, Icmpv4Packet, Icmpv6Packet, InterfaceEventMark, IpAddress, IpCidr,
-    IpProtocol, Ipv4Address, Ipv4Cidr, Ipv4Packet, Ipv6Address, Ipv6AddressEntry, Ipv6Cidr,
-    Ipv6Packet, IsnSecret, MAX_OUTBOUND_FRAMES, NeighborCache, NeighborEntry,
-    NetworkInterface as NetworkDevice, OutboundBatchStatus, Route, RouteTable, RxChecksumOffload,
-    RxDrain, RxFrame, SegmentationOffload, Stack, StackConfig, StackError, StackEvent,
-    StackInstant, TcpCloseKind, TcpConnectState, TcpConnectTerminalError, TcpEndpoint,
-    TcpListenBacklog, TcpPacket, TcpReadIntoState, TcpReadState, TcpReceiveDiagnostics,
-    TcpSendState, TcpStackCounters, UdpEgress, UdpEndpoint, UdpPacket, UdpPayload,
-    UdpSocketBinding, UdpSocketError, flow_hash, next_transaction_id,
+    ArpOperation, ArpPacket, DEFAULT_HOP_LIMIT, DHCP_CLIENT_PORT, DHCP_SERVER_PORT,
+    DNS_MAX_CNAME_CHAIN, DNS_PORT, DestinationPortHashes, DhcpAction, DhcpClient, DhcpDestination,
+    DhcpDnsServers, DhcpLease, DhcpPacket, DhcpTransmit, DnsHttpsOutcome, DnsQuery,
+    DnsQuestionWriter, DnsRecordType, DnsResponse, DnsWireName, EthernetFrame, EthernetProtocol,
+    FlowTuple, IcmpEchoKey, IcmpEchoReply, Icmpv4Packet, Icmpv6Packet, InterfaceEventMark,
+    IpAddress, IpCidr, IpProtocol, Ipv4Address, Ipv4Cidr, Ipv4MulticastMembership, Ipv4Packet,
+    Ipv6Address, Ipv6AddressEntry, Ipv6Packet, MAX_IPV4_MULTICAST_MEMBERSHIPS, MAX_OUTBOUND_FRAMES,
+    NeighborCache, NeighborEntry, NetworkInterface as NetworkDevice, OutboundBatchStatus, Route,
+    RouteTable, RxChecksumOffload, RxFrame, SegmentationOffload, Stack, StackConfig, StackError,
+    StackEvent, StackInstant, StackSecret, TcpCloseKind, TcpConnectState, TcpConnectTerminalError,
+    TcpEndpoint, TcpListenBacklog, TcpPacket, TcpReadIntoState, TcpReadState,
+    TcpReceiveDiagnostics, TcpSendState, TcpStackCounters, UdpEgress, UdpEndpoint, UdpPacket,
+    UdpPayload, UdpSocketBinding, UdpSocketError, flow_hash, next_transaction_id,
 };
 use spin::{Mutex as SpinMutex, RwLock as SpinRwLock};
 
-use crate::SocketReadiness;
 use crate::{
-    ComponentNetworkService, DnsError, DnsErrorKind, Ipv4Address as KernelIpv4Address,
+    ComponentNetworkService, DnsError, DnsErrorKind, HttpsRecord, Ipv4Address as KernelIpv4Address,
     Ipv4Cidr as KernelIpv4Cidr, Ipv4Route as KernelIpv4Route, MacAddress, NetworkAdminBackend,
     NetworkBridgeRequest, NetworkControlError, NetworkErrorDetail, NetworkIpAddress, NetworkPortId,
-    PingError, PingErrorKind, PingReply, ProfileSink, ProgressMark, ProgressSignal,
+    PacketFrame, PingError, PingErrorKind, PingReply, ProfileSink, ProgressMark, ProgressSignal,
     RegisteredTcpReadBuffer, RootEntropyHandle, TcpAccepted, TcpError, TcpErrorKind, TcpListener,
     TcpReadInto, TcpReadProgress, TcpWriteProgress, Timer, UdpBinding, UdpDatagram, UdpError,
     UdpErrorKind, UptimeClock,
 };
+use crate::{SocketReadiness, TcpConnectPoll};
 use triomphe::Arc;
 
 const EPHEMERAL_PORT_START: u16 = 49_152;
@@ -69,8 +74,8 @@ const EPHEMERAL_PORT_END: u16 = 65_535;
 /// also where unqualified control-plane operations run, so a route the
 /// ARP reply taught and the query that reads it meet on one shard.
 ///
-/// A Neighbor Advertisement is received here too, and is then also
-/// offered to every other shard as the answer to a resolution that
+/// A Neighbor Advertisement or an ARP reply is received here too, and
+/// is then also offered to every other shard as the answer to a resolution that
 /// shard is pending (`RxFrameOwner::ResolutionAnswer`).
 const DEFAULT_SHARD_IDX: usize = 0;
 
@@ -114,6 +119,7 @@ const NETWORK_PROGRESS_WAIT: Duration = Duration::from_micros(50);
 /// instead. DHCP has deadlines of its own, which the client names, and
 /// bounds its wait by those (`NetworkService::configuration_wait`).
 const NETWORK_RETRANSMIT_WAIT: Duration = Duration::from_millis(250);
+const NETWORK_RETRANSMIT_WAIT_NANOS: u64 = NETWORK_RETRANSMIT_WAIT.as_nanos() as u64;
 // AArch64/HVF local TCP diagnostics showed that matching the borrowed RX
 // batch to the virtio polling budget moves receive work in the right
 // direction without changing protocol semantics: the two 64 MiB TCP
@@ -178,25 +184,57 @@ where
     /// the interface exactly once without a task or a device poll of
     /// its own.
     link_up: AtomicBool,
+    packet_taps: PacketTapRegistry,
+    icmp_sockets: IcmpSocketRegistry,
 }
 
+/// Shared interface control-plane state replicated to every shard.
+///
+/// # SMP contract
+///
+/// Lock order is strictly `Shard -> ControlPlane`: no method on this
+/// type ever locks a shard. Mutations run in place under `state.write()`
+/// and increment `generation` (with `Release` ordering) only when a
+/// replicated table actually changed. Shards compare their per-shard
+/// `applied_generation` against `generation` (with `Acquire` ordering)
+/// before locking either the shard or `state`, so an unchanged control
+/// plane costs one atomic load per shard and zero table copies.
 struct NetworkControlPlane {
-    ipv4_addresses: SnapshotCell<NetworkIpv4AddressTable>,
+    generation: AtomicU64,
+    ipv4_configured: AtomicBool,
+    ipv6_configured: AtomicBool,
+    ipv6_resolver_ready: AtomicBool,
+    active_multicast_memberships: AtomicUsize,
+    state: SpinRwLock<ControlPlaneState>,
+}
+
+struct ControlPlaneState {
+    ipv4_addresses: NetworkIpv4AddressTable,
     /// SLAAC-configured and link-local IPv6 addresses. Republished to
     /// every shard the same way the IPv4 table is, so a socket created
     /// on any processor sees the addresses autoconfiguration installed
     /// on the shard that received the Router Advertisement.
-    ipv6_addresses: SnapshotCell<NetworkIpv6AddressTable>,
-    routes: SnapshotCell<RouteTable>,
-    neighbors: SnapshotCell<NeighborCache>,
-    dns_servers: SnapshotCell<DhcpDnsServers>,
+    ipv6_addresses: NetworkIpv6AddressTable,
+    routes: RouteTable,
+    neighbors: NeighborCache,
+    dns_servers: DhcpDnsServers,
     /// Recursive resolvers learned from a Router Advertisement's RDNSS
     /// option, the IPv6 counterpart of the DHCPv4 resolver list.
-    ipv6_dns_servers: SnapshotCell<NetworkIpv6DnsServers>,
+    ipv6_dns_servers: NetworkIpv6DnsServers,
+    /// Active IPv4 multicast memberships owned by bound UDP sockets,
+    /// keyed by `(slot, group, interface)`.
+    socket_multicast_v4: Vec<SocketMulticastMembership>,
+    /// Reference-counted aggregate IPv4 multicast memberships across
+    /// all sockets, replicated to every shard's `Stack`.
+    ipv4_multicast_memberships: Vec<Ipv4MulticastMembership>,
 }
 
-struct SnapshotCell<T> {
-    current: SpinRwLock<StdArc<T>>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SocketMulticastMembership {
+    slot: usize,
+    group: Ipv4Address,
+    interface: Ipv4Address,
+    joins: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -245,6 +283,11 @@ pub struct NetworkQueueStats {
     /// taken are delivered anyway, so this climbing beside a climbing
     /// `rx_frames` is a device fault rate rather than a dead pair.
     pub rx_device_refusals: u64,
+    /// Received frames the driver dropped because they exceeded its
+    /// receive frame limit without violating a limit the device
+    /// promised (for example, frames from a wider host link or carrying
+    /// a VLAN tag when the device did not negotiate an MTU).
+    pub rx_length_errors: u64,
     /// Acknowledgements this shard has put on the wire, duplicates
     /// included.
     pub tcp_acks_sent: u64,
@@ -399,109 +442,534 @@ impl From<UdpSocketId> for ReplicaHandle {
     }
 }
 
+/// Capacity of `helios_netstack::Stack`'s fixed IPv4 address table.
+const MAX_IPV4_ADDRESSES: usize = 8;
+
 impl NetworkControlPlane {
     fn new() -> Self {
         Self {
-            ipv4_addresses: SnapshotCell::new(NetworkIpv4AddressTable::new()),
-            ipv6_addresses: SnapshotCell::new(NetworkIpv6AddressTable::new()),
-            routes: SnapshotCell::new(RouteTable::new()),
-            neighbors: SnapshotCell::new(NeighborCache::new()),
-            dns_servers: SnapshotCell::new(DhcpDnsServers::new()),
-            ipv6_dns_servers: SnapshotCell::new(NetworkIpv6DnsServers::default()),
+            generation: AtomicU64::new(0),
+            ipv4_configured: AtomicBool::new(false),
+            ipv6_configured: AtomicBool::new(false),
+            ipv6_resolver_ready: AtomicBool::new(false),
+            active_multicast_memberships: AtomicUsize::new(0),
+            state: SpinRwLock::new(ControlPlaneState {
+                ipv4_addresses: NetworkIpv4AddressTable::new(),
+                ipv6_addresses: NetworkIpv6AddressTable::new(),
+                routes: RouteTable::new(),
+                neighbors: NeighborCache::new(),
+                dns_servers: DhcpDnsServers::new(),
+                ipv6_dns_servers: NetworkIpv6DnsServers::default(),
+                socket_multicast_v4: Vec::new(),
+                ipv4_multicast_memberships: Vec::new(),
+            }),
         }
     }
 
-    fn synchronize_shard(&self, shard: &mut NetworkShard) {
+    #[inline]
+    fn generation(&self) -> u64 {
+        self.generation.load(AtomicOrdering::Acquire)
+    }
+
+    #[inline]
+    fn bump_generation(&self) {
+        self.generation.fetch_add(1, AtomicOrdering::Release);
+    }
+
+    #[inline]
+    fn is_ipv4_configured(&self) -> bool {
+        self.ipv4_configured.load(AtomicOrdering::Acquire)
+    }
+
+    #[inline]
+    fn has_ipv6_address(&self) -> bool {
+        self.ipv6_configured.load(AtomicOrdering::Acquire)
+    }
+
+    #[inline]
+    fn has_ipv6_resolver(&self) -> bool {
+        self.ipv6_resolver_ready.load(AtomicOrdering::Acquire)
+    }
+
+    fn refresh_readiness_flags(&self, state: &ControlPlaneState) {
+        let has_ipv4 = !state.ipv4_addresses.entries.is_empty();
+        let has_ipv6 = !state.ipv6_addresses.entries.is_empty();
+        let has_ipv6_dns = !state.ipv6_dns_servers.entries.is_empty();
+        self.ipv4_configured
+            .store(has_ipv4, AtomicOrdering::Release);
+        self.ipv6_configured
+            .store(has_ipv6, AtomicOrdering::Release);
+        self.ipv6_resolver_ready
+            .store(has_ipv6 && has_ipv6_dns, AtomicOrdering::Release);
+    }
+
+    fn synchronize_shard_cell(&self, cell: &ShardCell) -> bool {
+        let generation = self.generation();
+        if cell.applied_generation.load(AtomicOrdering::Acquire) == generation {
+            return false;
+        }
+        let mut shard = cell.inner.lock();
+        self.synchronize_locked_shard(&mut shard, &cell.applied_generation)
+    }
+
+    fn synchronize_locked_shard(&self, shard: &mut NetworkShard, applied: &AtomicU64) -> bool {
+        let generation = self.generation();
+        if applied.load(AtomicOrdering::Relaxed) == generation {
+            return false;
+        }
+        let state = self.state.read();
+        let generation = self.generation();
+        if applied.load(AtomicOrdering::Relaxed) == generation {
+            return false;
+        }
         shard
             .stack
-            .replace_ipv4_addresses(self.ipv4_addresses.load_full().entries.iter().copied());
+            .replace_ipv4_addresses(state.ipv4_addresses.entries.iter().copied());
         shard
             .stack
-            .replace_ipv6_address_entries(self.ipv6_addresses.load_full().entries.iter().copied());
+            .replace_ipv6_address_entries(state.ipv6_addresses.entries.iter().copied());
         shard
             .stack
-            .replace_ipv6_dns_servers(self.ipv6_dns_servers.load_full().entries.iter().copied());
+            .replace_ipv6_dns_servers(state.ipv6_dns_servers.entries.iter().copied());
+        shard.stack.replace_routes(state.routes.clone());
+        shard.stack.replace_neighbors(state.neighbors.iter());
         shard
             .stack
-            .replace_routes(self.routes.load_full().as_ref().clone());
-        shard
-            .stack
-            .replace_neighbors(self.neighbors.load_full().iter());
-        shard.dns_servers = self.dns_servers.load_full().as_ref().clone();
+            .replace_ipv4_multicast_memberships(state.ipv4_multicast_memberships.iter().copied());
+        shard.dns_servers = state.dns_servers.clone();
+        drop(state);
+        applied.store(generation, AtomicOrdering::Release);
+        #[cfg(test)]
+        {
+            shard.control_plane_syncs += 1;
+        }
+        true
     }
 
     /// Drops everything the interface learned from the link.
     ///
-    /// The shards pick this up through `synchronize_shard` on their next
-    /// poll, so the reset does not have to reach into them.
+    /// The shards pick this up through `synchronize_shard_cell` on their
+    /// next poll, so the reset does not have to reach into them.
     fn reset_link_configuration(&self) {
-        self.ipv4_addresses
-            .store(StdArc::new(NetworkIpv4AddressTable::new()));
-        self.ipv6_addresses
-            .store(StdArc::new(NetworkIpv6AddressTable::new()));
-        self.ipv6_dns_servers
-            .store(StdArc::new(NetworkIpv6DnsServers::default()));
-        self.routes.store(StdArc::new(RouteTable::new()));
-        self.neighbors.store(StdArc::new(NeighborCache::new()));
-        self.dns_servers.store(StdArc::new(DhcpDnsServers::new()));
+        let mut state = self.state.write();
+        state.ipv4_addresses.clear();
+        state.ipv6_addresses.entries.clear();
+        state.ipv6_dns_servers.entries.clear();
+        state.routes = RouteTable::new();
+        state.neighbors.clear();
+        state.dns_servers.clear();
+        state.socket_multicast_v4.clear();
+        state.ipv4_multicast_memberships.clear();
+        self.active_multicast_memberships
+            .store(0, AtomicOrdering::Release);
+        self.refresh_readiness_flags(&state);
+        self.bump_generation();
     }
 
+    fn shard_matches(state: &ControlPlaneState, shard: &NetworkShard) -> bool {
+        state
+            .ipv4_addresses
+            .entries
+            .iter()
+            .copied()
+            .eq(shard.stack.ipv4_addresses())
+            && state
+                .ipv6_addresses
+                .entries
+                .iter()
+                .copied()
+                .eq(shard.stack.ipv6_address_entries())
+            && state
+                .ipv6_dns_servers
+                .entries
+                .iter()
+                .copied()
+                .eq(shard.stack.ipv6_dns_servers())
+            && state.routes == *shard.stack.routes()
+            && state.dns_servers == shard.dns_servers
+            && shard.stack.neighbors().all(|entry| {
+                state.neighbors.get(entry.ip).is_some_and(|existing| {
+                    existing.updated_at > entry.updated_at
+                        || (existing.mac == entry.mac && existing.state == entry.state)
+                })
+            })
+    }
+
+    /// Publishes interface configuration learned by `shard` into the
+    /// shared control plane, merging its neighbor entries per IP rather
+    /// than replacing the cache so entries learned on other shards are
+    /// never erased. Only bumps `generation` when something actually
+    /// changed.
     fn publish_from_shard(&self, shard: &NetworkShard) {
-        self.ipv4_addresses
-            .store(StdArc::new(NetworkIpv4AddressTable {
-                entries: shard.stack.ipv4_addresses().collect(),
-            }));
-        self.ipv6_addresses
-            .store(StdArc::new(NetworkIpv6AddressTable {
-                entries: shard.stack.ipv6_address_entries().collect(),
-            }));
-        self.ipv6_dns_servers
-            .store(StdArc::new(NetworkIpv6DnsServers {
-                entries: shard.stack.ipv6_dns_servers().collect(),
-            }));
-        self.routes.store(StdArc::new(shard.stack.routes().clone()));
-        let mut neighbors = NeighborCache::new();
-        for entry in shard.stack.neighbors() {
-            neighbors.learn(entry, |address| shard.stack.routes().is_gateway(address));
+        {
+            let state = self.state.read();
+            if Self::shard_matches(&state, shard) {
+                return;
+            }
         }
-        self.neighbors.store(StdArc::new(neighbors));
-        self.dns_servers
-            .store(StdArc::new(shard.dns_servers.clone()));
+        let mut state = self.state.write();
+        let mut changed = false;
+
+        if !state
+            .ipv4_addresses
+            .entries
+            .iter()
+            .copied()
+            .eq(shard.stack.ipv4_addresses())
+        {
+            state.ipv4_addresses.entries.clear();
+            state
+                .ipv4_addresses
+                .entries
+                .extend(shard.stack.ipv4_addresses());
+            Self::prune_multicast_memberships(&mut state, &self.active_multicast_memberships);
+            changed = true;
+        }
+        if !state
+            .ipv6_addresses
+            .entries
+            .iter()
+            .copied()
+            .eq(shard.stack.ipv6_address_entries())
+        {
+            state.ipv6_addresses.entries.clear();
+            state
+                .ipv6_addresses
+                .entries
+                .extend(shard.stack.ipv6_address_entries());
+            changed = true;
+        }
+        if !state
+            .ipv6_dns_servers
+            .entries
+            .iter()
+            .copied()
+            .eq(shard.stack.ipv6_dns_servers())
+        {
+            state.ipv6_dns_servers.entries.clear();
+            state
+                .ipv6_dns_servers
+                .entries
+                .extend(shard.stack.ipv6_dns_servers());
+            changed = true;
+        }
+        if state.routes != *shard.stack.routes() {
+            state.routes = shard.stack.routes().clone();
+            changed = true;
+        }
+        if state.dns_servers != shard.dns_servers {
+            state.dns_servers = shard.dns_servers.clone();
+            changed = true;
+        }
+        for entry in shard.stack.neighbors() {
+            let existing = state.neighbors.get(entry.ip);
+            if existing.is_some_and(|current| current.updated_at > entry.updated_at) {
+                continue;
+            }
+            let entry_changed = existing
+                .is_none_or(|current| current.mac != entry.mac || current.state != entry.state);
+            let ControlPlaneState {
+                routes, neighbors, ..
+            } = &mut *state;
+            neighbors.learn(entry, |address| routes.is_gateway(address));
+            if entry_changed {
+                changed = true;
+            }
+        }
+        if changed {
+            self.refresh_readiness_flags(&state);
+            self.bump_generation();
+        }
     }
 
     fn update_routes(
         &self,
         update: impl FnOnce(&mut RouteTable) -> Result<(), NetworkControlError>,
     ) -> Result<(), NetworkControlError> {
-        let mut routes = self.routes.load_full().as_ref().clone();
-        update(&mut routes)?;
-        self.routes.store(StdArc::new(routes));
+        let mut state = self.state.write();
+        let before = state.routes.clone();
+        update(&mut state.routes)?;
+        if state.routes != before {
+            self.bump_generation();
+        }
         Ok(())
     }
 
-    fn update_ipv4_addresses(
-        &self,
-        update: impl FnOnce(&mut NetworkIpv4AddressTable) -> Result<(), NetworkControlError>,
-    ) -> Result<(), NetworkControlError> {
-        let mut addresses = self.ipv4_addresses.load_full().as_ref().clone();
-        update(&mut addresses)?;
-        self.ipv4_addresses.store(StdArc::new(addresses));
+    fn add_ipv4_address(&self, cidr: Ipv4Cidr) -> Result<(), NetworkControlError> {
+        let mut state = self.state.write();
+        let already_present = state.ipv4_addresses.entries.contains(&cidr);
+        if !already_present && state.ipv4_addresses.entries.len() >= MAX_IPV4_ADDRESSES {
+            return Err(NetworkControlError::InvalidAddress);
+        }
+        let connected_route = Route {
+            destination: IpCidr::Ipv4(cidr),
+            gateway: None,
+            expires_at: None,
+        };
+        let routes_before = state.routes.clone();
+        state
+            .routes
+            .add(connected_route)
+            .map_err(|_| NetworkControlError::InvalidRoute)?;
+        let mut changed = state.routes != routes_before;
+        if !already_present {
+            state.ipv4_addresses.add(cidr);
+            changed = true;
+        }
+        if changed {
+            self.refresh_readiness_flags(&state);
+            self.bump_generation();
+        }
         Ok(())
     }
 
-    /// Records a neighbor a shard learned. The table is bounded like the
-    /// stacks' own and evicts by the same policy, keeping the routes'
-    /// gateways, so a flood of learned addresses cannot grow it.
+    fn remove_ipv4_address(&self, cidr: Ipv4Cidr) {
+        let mut state = self.state.write();
+        let count_before = state.ipv4_addresses.entries.len();
+        state.ipv4_addresses.remove(cidr);
+        let routes_before = state.routes.clone();
+        state.routes.remove(Route {
+            destination: IpCidr::Ipv4(cidr),
+            gateway: None,
+            expires_at: None,
+        });
+        let changed =
+            state.ipv4_addresses.entries.len() != count_before || state.routes != routes_before;
+        if changed {
+            Self::prune_multicast_memberships(&mut state, &self.active_multicast_memberships);
+            self.refresh_readiness_flags(&state);
+            self.bump_generation();
+        }
+    }
+
+    fn clear_ipv4_addresses(&self) {
+        let mut state = self.state.write();
+        if state.ipv4_addresses.entries.is_empty() && state.ipv4_multicast_memberships.is_empty() {
+            return;
+        }
+        {
+            let ControlPlaneState {
+                ipv4_addresses,
+                routes,
+                ..
+            } = &mut *state;
+            for cidr in ipv4_addresses.entries.drain(..) {
+                routes.remove(Route {
+                    destination: IpCidr::Ipv4(cidr),
+                    gateway: None,
+                    expires_at: None,
+                });
+            }
+        }
+        state.socket_multicast_v4.clear();
+        state.ipv4_multicast_memberships.clear();
+        self.active_multicast_memberships
+            .store(0, AtomicOrdering::Release);
+        self.refresh_readiness_flags(&state);
+        self.bump_generation();
+    }
+
+    fn prune_multicast_memberships(state: &mut ControlPlaneState, active: &AtomicUsize) {
+        let addresses = &state.ipv4_addresses.entries;
+        state.socket_multicast_v4.retain(|entry| {
+            addresses
+                .iter()
+                .any(|cidr| cidr.address() == entry.interface)
+        });
+        state.ipv4_multicast_memberships.retain(|entry| {
+            addresses
+                .iter()
+                .any(|cidr| cidr.address() == entry.interface)
+        });
+        active.store(state.socket_multicast_v4.len(), AtomicOrdering::Release);
+    }
+
+    /// Records a neighbor a shard learned in place under the control
+    /// plane's write lock so concurrent learners never clobber one
+    /// another and no learn clones the table. The table is bounded like
+    /// the stacks' own and evicts by the same policy, keeping the
+    /// routes' gateways, so a flood of learned addresses cannot grow it.
     fn learn_neighbor(&self, entry: NeighborEntry) {
-        let routes = self.routes.load_full();
-        let mut neighbors = self.neighbors.load_full().as_ref().clone();
+        let mut state = self.state.write();
+        let existing = state.neighbors.get(entry.ip);
+        if existing.is_some_and(|current| current.updated_at > entry.updated_at) {
+            return;
+        }
+        let changed =
+            existing.is_none_or(|current| current.mac != entry.mac || current.state != entry.state);
+        let ControlPlaneState {
+            routes, neighbors, ..
+        } = &mut *state;
         neighbors.learn(entry, |address| routes.is_gateway(address));
-        self.neighbors.store(StdArc::new(neighbors));
+        if changed {
+            self.bump_generation();
+        }
+    }
+
+    fn join_multicast_v4(
+        &self,
+        slot: usize,
+        group: Ipv4Address,
+        interface: Ipv4Address,
+    ) -> Result<bool, UdpError> {
+        let mut state = self.state.write();
+        let interface = resolve_multicast_interface(&state.ipv4_addresses, interface)?;
+        if !group.is_multicast() {
+            return Err(multicast_join_error(StackError::InvalidMulticastGroup));
+        }
+        let aggregate_index = state
+            .ipv4_multicast_memberships
+            .iter()
+            .position(|entry| entry.group == group && entry.interface == interface);
+        if aggregate_index.is_none()
+            && state.ipv4_multicast_memberships.len() >= MAX_IPV4_MULTICAST_MEMBERSHIPS
+        {
+            return Err(multicast_join_error(
+                StackError::MulticastMembershipTableFull,
+            ));
+        }
+        if let Some(existing) = state.socket_multicast_v4.iter_mut().find(|entry| {
+            entry.slot == slot && entry.group == group && entry.interface == interface
+        }) {
+            existing.joins = existing
+                .joins
+                .checked_add(1)
+                .expect("per-socket IPv4 multicast join count overflowed");
+        } else {
+            state.socket_multicast_v4.push(SocketMulticastMembership {
+                slot,
+                group,
+                interface,
+                joins: 1,
+            });
+            self.active_multicast_memberships
+                .store(state.socket_multicast_v4.len(), AtomicOrdering::Release);
+        }
+        match aggregate_index {
+            Some(index) => {
+                let current = state.ipv4_multicast_memberships[index];
+                let next_joins = current
+                    .joins()
+                    .checked_add(1)
+                    .expect("aggregate IPv4 multicast join count overflowed");
+                state.ipv4_multicast_memberships[index] =
+                    Ipv4MulticastMembership::new(group, interface, next_joins);
+            }
+            None => {
+                state
+                    .ipv4_multicast_memberships
+                    .push(Ipv4MulticastMembership::new(group, interface, 1));
+            }
+        }
+        self.bump_generation();
+        Ok(true)
+    }
+
+    fn leave_multicast_v4(
+        &self,
+        slot: usize,
+        group: Ipv4Address,
+        interface: Ipv4Address,
+    ) -> Result<bool, UdpError> {
+        let mut state = self.state.write();
+        let interface = resolve_multicast_interface(&state.ipv4_addresses, interface)?;
+        if !group.is_multicast() {
+            return Err(multicast_leave_error(StackError::InvalidMulticastGroup));
+        }
+        let Some(socket_index) = state.socket_multicast_v4.iter().position(|entry| {
+            entry.slot == slot && entry.group == group && entry.interface == interface
+        }) else {
+            return Err(multicast_leave_error(
+                StackError::MulticastMembershipNotFound,
+            ));
+        };
+        let socket_entry = &mut state.socket_multicast_v4[socket_index];
+        socket_entry.joins = socket_entry
+            .joins
+            .checked_sub(1)
+            .expect("per-socket IPv4 multicast join count underflowed");
+        if socket_entry.joins == 0 {
+            state.socket_multicast_v4.swap_remove(socket_index);
+            self.active_multicast_memberships
+                .store(state.socket_multicast_v4.len(), AtomicOrdering::Release);
+        }
+        let aggregate_index = state
+            .ipv4_multicast_memberships
+            .iter()
+            .position(|entry| entry.group == group && entry.interface == interface)
+            .expect("per-socket IPv4 multicast membership missing from aggregate table");
+        let current = state.ipv4_multicast_memberships[aggregate_index];
+        let next_joins = current
+            .joins()
+            .checked_sub(1)
+            .expect("aggregate IPv4 multicast join count underflowed");
+        if next_joins == 0 {
+            state
+                .ipv4_multicast_memberships
+                .swap_remove(aggregate_index);
+        } else {
+            state.ipv4_multicast_memberships[aggregate_index] =
+                Ipv4MulticastMembership::new(group, interface, next_joins);
+        }
+        self.bump_generation();
+        Ok(true)
+    }
+
+    /// Releases every IPv4 multicast membership held by UDP socket `slot`.
+    ///
+    /// Returns `true` when at least one membership was released and the
+    /// control-plane generation advanced.
+    fn release_socket_multicast_v4(&self, slot: usize) -> bool {
+        if self
+            .active_multicast_memberships
+            .load(AtomicOrdering::Acquire)
+            == 0
+        {
+            return false;
+        }
+        let mut state = self.state.write();
+        let mut released = false;
+        let mut index = 0;
+        while index < state.socket_multicast_v4.len() {
+            if state.socket_multicast_v4[index].slot != slot {
+                index += 1;
+                continue;
+            }
+            let removed = state.socket_multicast_v4.swap_remove(index);
+            released = true;
+            let aggregate_index = state
+                .ipv4_multicast_memberships
+                .iter()
+                .position(|entry| {
+                    entry.group == removed.group && entry.interface == removed.interface
+                })
+                .expect("per-socket IPv4 multicast membership missing from aggregate table");
+            let current = state.ipv4_multicast_memberships[aggregate_index];
+            let next_joins = current
+                .joins()
+                .checked_sub(removed.joins)
+                .expect("aggregate IPv4 multicast join count underflowed");
+            if next_joins == 0 {
+                state
+                    .ipv4_multicast_memberships
+                    .swap_remove(aggregate_index);
+            } else {
+                state.ipv4_multicast_memberships[aggregate_index] =
+                    Ipv4MulticastMembership::new(removed.group, removed.interface, next_joins);
+            }
+        }
+        if released {
+            self.active_multicast_memberships
+                .store(state.socket_multicast_v4.len(), AtomicOrdering::Release);
+            self.bump_generation();
+        }
+        released
     }
 
     fn list_ipv4_routes(&self) -> Vec<KernelIpv4Route> {
-        self.routes
-            .load_full()
+        self.state
+            .read()
+            .routes
             .iter()
             .filter_map(|route| match (route.destination, route.gateway) {
                 (IpCidr::Ipv4(destination), Some(IpAddress::Ipv4(gateway))) => {
@@ -517,40 +985,68 @@ impl NetworkControlPlane {
             .collect()
     }
 
-    fn list_ipv6_addresses(&self) -> Vec<Ipv6Cidr> {
-        self.ipv6_addresses
-            .load_full()
-            .entries
-            .iter()
-            .map(Ipv6AddressEntry::cidr)
-            .collect()
-    }
-
     fn list_ipv4_addresses(&self) -> Vec<KernelIpv4Cidr> {
-        self.ipv4_addresses
-            .load_full()
+        self.state
+            .read()
+            .ipv4_addresses
             .entries
             .iter()
             .copied()
             .map(map_ipv4_cidr)
             .collect()
     }
-}
 
-impl<T> SnapshotCell<T> {
-    fn new(value: T) -> Self {
-        Self {
-            current: SpinRwLock::new(StdArc::new(value)),
+    fn owns_ip_address(&self, address: NetworkIpAddress) -> bool {
+        match address {
+            NetworkIpAddress::Ipv4(address) => {
+                let target = map_kernel_ipv4_address(address);
+                target.is_loopback()
+                    || self
+                        .state
+                        .read()
+                        .ipv4_addresses
+                        .entries
+                        .iter()
+                        .any(|cidr| cidr.address() == target)
+            }
+            NetworkIpAddress::Ipv6(address) => {
+                address.is_loopback()
+                    || self
+                        .state
+                        .read()
+                        .ipv6_addresses
+                        .entries
+                        .iter()
+                        .any(|entry| entry.cidr().address() == address)
+            }
         }
     }
+}
 
-    fn load_full(&self) -> StdArc<T> {
-        self.current.read().clone()
+fn resolve_multicast_interface(
+    addresses: &NetworkIpv4AddressTable,
+    interface: Ipv4Address,
+) -> Result<Ipv4Address, UdpError> {
+    let Some(primary) = addresses.entries.first().copied() else {
+        return Err(UdpError {
+            kind: UdpErrorKind::Unavailable,
+            detail: NetworkErrorDetail::UdpMulticastInterfaceUnavailable,
+        });
+    };
+    if interface == Ipv4Address::UNSPECIFIED {
+        return Ok(primary.address());
     }
-
-    fn store(&self, value: StdArc<T>) {
-        *self.current.write() = value;
+    if !addresses
+        .entries
+        .iter()
+        .any(|cidr| cidr.address() == interface)
+    {
+        return Err(UdpError {
+            kind: UdpErrorKind::Unavailable,
+            detail: NetworkErrorDetail::UdpMulticastInterfaceUnavailable,
+        });
     }
+    Ok(interface)
 }
 
 impl NetworkIpv4AddressTable {
@@ -723,17 +1219,19 @@ where
         } else {
             SegmentationOffload::none()
         };
-        // The key of the initial sequence number function (RFC 6528) is
+        // The secret of the stack's keyed functions (the initial sequence
+        // number function of RFC 6528 and the socket indexes' hash) is
         // drawn once, here, and shared by every shard's stack, so a
         // flow's number does not depend on which shard opens it.
-        let mut isn_key = [0_u8; IsnSecret::BYTES];
-        root_entropy.fill(&mut isn_key);
-        let stack_config = StackConfig::new(mac, max_frame_len, IsnSecret::from_bytes(isn_key))
-            .with_rx_budget(rx_poll_budget)
-            .with_rx_checksum_offload(rx_checksum_offload)
-            .with_tx_checksum_offload(tx_checksum_offload)
-            .with_direct_tx_dma(capabilities.direct_tx_dma)
-            .with_segmentation_offload(segmentation);
+        let mut stack_secret = [0_u8; StackSecret::BYTES];
+        root_entropy.fill(&mut stack_secret);
+        let stack_config =
+            StackConfig::new(mac, max_frame_len, StackSecret::from_bytes(stack_secret))
+                .with_rx_budget(rx_poll_budget)
+                .with_rx_checksum_offload(rx_checksum_offload)
+                .with_tx_checksum_offload(tx_checksum_offload)
+                .with_direct_tx_dma(capabilities.direct_tx_dma)
+                .with_segmentation_offload(segmentation);
         let stack_rx_budget = Stack::new(stack_config).config().rx_budget;
         let state = NetworkShardSet::new(pool, |index| {
             let staggered_xid = transaction_id.wrapping_add(index as u32);
@@ -761,6 +1259,8 @@ where
                 poll: NetworkPollState::new(rx_poll_budget, tx_completion_budget, rx_poll_budget),
                 stack_rx_budget,
                 link_up: AtomicBool::new(device.link_state().is_up()),
+                packet_taps: PacketTapRegistry::new(),
+                icmp_sockets: IcmpSocketRegistry::new(),
                 device,
             }),
         }
@@ -791,6 +1291,7 @@ where
                         interrupts: self.inner.device.queue_interrupts(idx),
                         rx_refused_frames: self.inner.state.refused_frame_count(idx),
                         rx_device_refusals: self.inner.state.device_refusal_count(idx),
+                        rx_length_errors: self.inner.device.rx_length_errors(idx),
                         tcp_acks_sent: tcp.acks_sent,
                         tcp_window_updates_sent: tcp.window_updates_sent,
                         tcp_retransmits_sent: tcp.retransmits_sent,
@@ -944,6 +1445,13 @@ where
     /// answers the same — and it has to be answerable before a shard is
     /// chosen, since the answer is half of the flow the choice hashes.
     fn local_address_for(&self, destination: IpAddress) -> Option<IpAddress> {
+        match destination {
+            IpAddress::Ipv4(ipv4) if ipv4.is_loopback() => return Some(IpAddress::Ipv4(ipv4)),
+            IpAddress::Ipv6(ipv6) if ipv6.is_loopback() => {
+                return Some(IpAddress::Ipv6(Ipv6Address::LOOPBACK));
+            }
+            _ => {}
+        }
         self.inner.state.with(|state| match destination {
             IpAddress::Ipv4(_) => state
                 .stack
@@ -970,8 +1478,8 @@ where
         addresses: impl IntoIterator<Item = NetworkIpAddress>,
     ) -> Option<ConnectCandidates> {
         ConnectCandidates::new(
-            !self.inner.control.list_ipv4_addresses().is_empty(),
-            !self.inner.control.list_ipv6_addresses().is_empty(),
+            self.inner.control.is_ipv4_configured(),
+            self.inner.control.has_ipv6_address(),
             addresses,
         )
     }
@@ -1016,10 +1524,7 @@ where
     /// Whether IPv6 autoconfiguration produced both an address to send
     /// from and a resolver to send to.
     fn has_ipv6_resolver(&self) -> bool {
-        self.inner
-            .state
-            .with(|state| state.stack.ipv6_dns_servers().next().is_some())
-            && !self.inner.control.list_ipv6_addresses().is_empty()
+        self.inner.control.has_ipv6_resolver()
     }
 
     async fn wait_for_configured<Error>(
@@ -1029,6 +1534,11 @@ where
         configuration_error: fn(NetworkConfigurationError) -> Error,
         ready: impl Fn(bool) -> bool,
     ) -> Result<(), Error> {
+        self.synchronize_link_state();
+        if ready(self.inner.control.is_ipv4_configured()) {
+            self.synchronize_control_plane();
+            return Ok(());
+        }
         loop {
             // Interface configuration runs on the default shard, which
             // is where the DHCP exchange and the Router Advertisements
@@ -1057,7 +1567,7 @@ where
     }
 
     async fn drive_ipv4_configuration(&self) -> Result<bool, NetworkConfigurationError> {
-        self.drive_network(NetworkPollSource::Configuration)
+        self.drive_network_for_pair(NetworkPollSource::Configuration, self.default_pair())
             .await
             .map_err(NetworkConfigurationError::Device)?;
         let now = StackInstant::from_nanos(self.now_nanos());
@@ -1069,7 +1579,11 @@ where
         // `publish_from_shard` republishes the resulting addresses and
         // routes to the rest of the set.
         let (configured, lease_changed, driven) = {
-            let mut state = self.inner.state.shard_for_default().lock();
+            let default_cell = self.inner.state.default_shard_cell();
+            let mut state = default_cell.inner.lock();
+            self.inner
+                .control
+                .synchronize_locked_shard(&mut state, &default_cell.applied_generation);
             let dhcp = state.drive_dhcp(now);
             let ipv6 = state.drive_ipv6_autoconfig(now);
             // A lease that ended leaves the shard unconfigured, and the
@@ -1090,7 +1604,7 @@ where
             self.synchronize_control_plane();
         }
         driven.map_err(NetworkConfigurationError::Control)?;
-        self.drive_network(NetworkPollSource::Configuration)
+        self.drive_network_for_pair(NetworkPollSource::Configuration, self.default_pair())
             .await
             .map_err(NetworkConfigurationError::Device)?;
         Ok(configured)
@@ -1110,7 +1624,11 @@ where
     /// the same machines directly instead of waiting a round.
     fn drive_interface_configuration(&self) {
         let now = StackInstant::from_nanos(self.now_nanos());
-        let mut state = self.inner.state.shard_for_default().lock();
+        let default_cell = self.inner.state.default_shard_cell();
+        let mut state = default_cell.inner.lock();
+        self.inner
+            .control
+            .synchronize_locked_shard(&mut state, &default_cell.applied_generation);
         let dhcp = state.drive_dhcp(now);
         if let Err(error) = dhcp.result {
             tracing::debug!(?error, "failed to drive DHCP");
@@ -1124,9 +1642,19 @@ where
     }
 
     async fn drive_ping(&self) -> Result<(), PingError> {
-        self.drive_network(NetworkPollSource::Ping)
+        self.drive_network_for_pair(NetworkPollSource::Ping, self.default_pair())
             .await
             .map_err(|error| PingError::from_io(error, NetworkErrorDetail::VirtioAdvanceFailed))
+    }
+
+    fn pair_of_handle<H: Into<ShardHandle>>(&self, handle: H) -> usize {
+        self.inner
+            .pairs
+            .pair_of_shard(self.inner.state.shard_idx_for_handle(handle))
+    }
+
+    fn default_pair(&self) -> usize {
+        self.inner.pairs.pair_of_shard(DEFAULT_SHARD_IDX)
     }
 
     async fn drive_network(&self, source: NetworkPollSource) -> Result<(), IoError> {
@@ -1134,10 +1662,30 @@ where
         Ok(())
     }
 
+    async fn drive_network_for_pair(
+        &self,
+        source: NetworkPollSource,
+        owner_pair: usize,
+    ) -> Result<(), IoError> {
+        let _ = self
+            .poll_network_once_for_pair(source, Some(owner_pair))
+            .await?;
+        Ok(())
+    }
+
     fn synchronize_control_plane(&self) {
-        self.inner
-            .state
-            .for_each(|state| self.inner.control.synchronize_shard(state));
+        for cell in self.inner.state.shards.iter() {
+            self.inner.control.synchronize_shard_cell(cell);
+        }
+    }
+
+    fn synchronize_pair_control_plane(&self, pair_idx: usize) {
+        let layout = self.inner.pairs.layout();
+        for (shard_idx, cell) in self.inner.state.shards.iter().enumerate() {
+            if layout.pair_of_shard(shard_idx) == pair_idx {
+                self.inner.control.synchronize_shard_cell(cell);
+            }
+        }
     }
 
     /// Acts on a carrier change the device reported.
@@ -1151,6 +1699,9 @@ where
     /// poll round.
     fn synchronize_link_state(&self) {
         let link_up = self.inner.device.link_state().is_up();
+        if self.inner.link_up.load(AtomicOrdering::Acquire) == link_up {
+            return;
+        }
         if self.inner.link_up.swap(link_up, AtomicOrdering::AcqRel) == link_up {
             return;
         }
@@ -1291,16 +1842,40 @@ where
     /// link and configuration events arrive on no pair, and nobody else
     /// may act on them.
     fn pump_shard_wait(&self, pair: usize, interface_wide: bool) -> NetworkWait {
-        let mut wait = self.network_wait(pair, self.inner.state.shard_wait(pair));
+        let mut device = self.inner.device.background_event_mark(pair);
         if !interface_wide {
-            wait.device.device = None;
+            device.device = None;
         }
-        wait
+        NetworkWait {
+            shard: self.inner.state.shard_wait(pair),
+            queue_idx: pair,
+            device,
+            role: NetworkWaitRole::Pump,
+        }
     }
 
     /// Samples the wait for the shard that owns `handle`.
     fn shard_wait_for_handle<H: Into<ShardHandle>>(&self, handle: H) -> NetworkWait {
         self.shard_wait(self.inner.state.shard_idx_for_handle(handle))
+    }
+
+    /// Samples the wait for a TCP reader on `handle`, claiming direct
+    /// reader-before-pump drain priority when the caller is running on the
+    /// processor that drains `handle`'s queue pair.
+    fn direct_reader_wait_for_handle<H: Into<ShardHandle>>(&self, handle: H) -> NetworkWait {
+        let idx = self.inner.state.shard_idx_for_handle(handle);
+        let queue_idx = self.inner.pairs.pair_of_shard(idx);
+        let role = if self.inner.pairs.drained_by(current_processor()) == Some(queue_idx) {
+            NetworkWaitRole::DirectReader
+        } else {
+            NetworkWaitRole::Operation
+        };
+        NetworkWait {
+            shard: self.inner.state.shard_wait(idx),
+            queue_idx,
+            device: self.inner.device.event_mark(queue_idx),
+            role,
+        }
     }
 
     /// Samples the wait for the shard that unqualified operations run
@@ -1322,6 +1897,7 @@ where
             shard,
             queue_idx,
             device: self.inner.device.event_mark(queue_idx),
+            role: NetworkWaitRole::Operation,
         }
     }
 
@@ -1385,10 +1961,43 @@ where
         // completion on another pair is not progress this operation can
         // use, and on a device with per-queue interrupts that pair's
         // message is already delivered to this processor.
-        let event = self
-            .inner
-            .device
-            .wait_for_event_since(wait.queue_idx, wait.device);
+        match wait.role {
+            NetworkWaitRole::Operation => {
+                let event = self
+                    .inner
+                    .device
+                    .wait_for_event_since(wait.queue_idx, wait.device);
+                self.race_arrival_event_timer(arrival, event, duration)
+                    .await;
+            }
+            NetworkWaitRole::DirectReader => {
+                let event = self
+                    .inner
+                    .device
+                    .wait_for_direct_event_since(wait.queue_idx, wait.device);
+                self.race_arrival_event_timer(arrival, event, duration)
+                    .await;
+            }
+            NetworkWaitRole::Pump => {
+                let event = self
+                    .inner
+                    .device
+                    .wait_for_background_event_since(wait.queue_idx, wait.device);
+                self.race_arrival_event_timer(arrival, event, duration)
+                    .await;
+            }
+        }
+    }
+
+    async fn race_arrival_event_timer<ArrivalFut, EventFut>(
+        &self,
+        mut arrival: core::pin::Pin<&mut ArrivalFut>,
+        event: EventFut,
+        duration: Duration,
+    ) where
+        ArrivalFut: core::future::Future<Output = ()>,
+        EventFut: core::future::Future<Output = ()>,
+    {
         let mut event = core::pin::pin!(event);
         if core::future::poll_fn(|cx| {
             Poll::Ready(arrival.as_mut().poll(cx).is_ready() || event.as_mut().poll(cx).is_ready())
@@ -1550,6 +2159,11 @@ where
 
     pub fn hardware_address(&self) -> [u8; 6] {
         self.inner.device.mac_address()
+    }
+
+    /// Whether the stack currently owns `address` as a configured local address.
+    pub fn owns_ip_address(&self, address: NetworkIpAddress) -> bool {
+        self.inner.control.owns_ip_address(address)
     }
 
     pub async fn ipv4_cidr(&self) -> Option<crate::Ipv4Cidr> {
@@ -1892,6 +2506,47 @@ pub(crate) mod fixture {
             segments
         }
     }
+
+    impl<C, I> NetworkService<C, I>
+    where
+        C: Cpu + Clone,
+        I: helios_netstack::NetworkInterface,
+    {
+        /// Installs static test IPv4/IPv6 interface addresses and an optional
+        /// reachable neighbor entry, then publishes and syncs them across shards.
+        pub(crate) fn configure_test_addresses(
+            &self,
+            ipv4: &[helios_netstack::Ipv4Cidr],
+            ipv6: &[helios_netstack::Ipv6Cidr],
+            neighbor: Option<(helios_netstack::IpAddress, [u8; 6])>,
+        ) {
+            {
+                let mut shard = self.inner.state.shard_at(DEFAULT_SHARD_IDX).lock();
+                for &cidr in ipv4 {
+                    shard
+                        .stack
+                        .add_ipv4_address(cidr)
+                        .expect("test IPv4 address should be accepted");
+                }
+                for &cidr in ipv6 {
+                    shard
+                        .stack
+                        .add_ipv6_address(cidr)
+                        .expect("test IPv6 address should be accepted");
+                }
+                if let Some((ip, mac)) = neighbor {
+                    shard.stack.learn_neighbor(helios_netstack::NeighborEntry {
+                        ip,
+                        mac,
+                        state: helios_netstack::NeighborState::Reachable,
+                        updated_at: StackInstant::from_nanos(0),
+                    });
+                }
+                self.inner.control.publish_from_shard(&shard);
+            }
+            self.synchronize_control_plane();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1899,13 +2554,25 @@ mod tests {
     /// The peer's hardware address in the frames these tests build.
     const PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 2];
 
+    use super::{
+        DEFAULT_SHARD_IDX, RxFrameOwner, map_ipv4_cidr, rx_frame_owner, udp_configuration_error,
+        udp_configuration_timeout,
+    };
+    use crate::{
+        NetworkAdminBackend, NetworkErrorDetail, NetworkPortId, TcpError, TcpErrorKind,
+        TcpStreamId, TcpWriteProgress,
+    };
+    use core::future::Future;
+    use core::sync::atomic::AtomicU64;
+    use core::time::Duration;
     use helios_netstack::{
         ArpOperation, ArpPacket, ETHERNET_FRAME_BYTES, EthernetFrame, EthernetProtocol,
         IcmpEchoKey, Icmpv4Packet, Icmpv6Packet, IpAddress, IpProtocol, Ipv4Address, Ipv4Cidr,
-        Ipv4Packet, Ipv6Address, Ipv6Cidr, Ipv6Packet, IsnSecret, MAX_OUTBOUND_FRAMES,
-        NeighborEntry, NeighborState, StackConfig, StackInstant, TCP_RECEIVE_WINDOW_BYTES,
-        TcpEndpoint, TcpFlags, TcpHeader, TcpListenBacklog, TcpPacket, TransportChecksum,
-        UdpEndpoint, UdpPacket, UdpPayload, UdpSocketBinding, internet_checksum,
+        Ipv4Packet, Ipv6Address, Ipv6Cidr, Ipv6Packet, MAX_OUTBOUND_FRAMES, NeighborEntry,
+        NeighborState, StackConfig, StackError, StackInstant, StackSecret,
+        TCP_RECEIVE_WINDOW_BYTES, TCP_TRANSMIT_BUFFER_BYTES, TcpEndpoint, TcpFlags, TcpHeader,
+        TcpListenBacklog, TcpPacket, TransportChecksum, UdpEndpoint, UdpPacket, UdpPayload,
+        UdpSocketBinding, internet_checksum,
     };
 
     use alloc::vec::Vec;
@@ -2145,7 +2812,7 @@ mod tests {
         StackConfig::new(
             [0x02, 0, 0, 0, 0, 1],
             ETHERNET_FRAME_BYTES,
-            IsnSecret::from_bytes([0x5a; IsnSecret::BYTES]),
+            StackSecret::from_bytes([0x5a; StackSecret::BYTES]),
         )
         .with_rx_budget(8)
     }
@@ -2182,7 +2849,11 @@ mod tests {
     /// for the whole set.
     fn bind_udp(shard: &mut NetworkShard, slot: usize, local_port: u16) -> UdpSocketId {
         shard
-            .install_udp_bind(slot, local_port)
+            .install_udp_bind(
+                slot,
+                NetworkIpAddress::Ipv4(crate::Ipv4Address::new([0, 0, 0, 0])),
+                local_port,
+            )
             .expect("test UDP socket should bind");
         UdpSocketId(ReplicaHandle::new(slot).get())
     }
@@ -2707,7 +3378,11 @@ mod tests {
         let (service, cpu) = dhcp_bound_service();
         // A second shard, which an earlier sync gave the lease.
         let mut other = test_network_shard();
-        service.inner.control.synchronize_shard(&mut other);
+        let other_generation = AtomicU64::new(0);
+        service
+            .inner
+            .control
+            .synchronize_locked_shard(&mut other, &other_generation);
         assert_eq!(other.stack.ipv4_addresses().count(), 1);
 
         cpu.advance(1800 * SECOND);
@@ -2723,7 +3398,10 @@ mod tests {
         // The poll round runs the sync again, and it has nothing to
         // put back.
         service.synchronize_control_plane();
-        service.inner.control.synchronize_shard(&mut other);
+        service
+            .inner
+            .control
+            .synchronize_locked_shard(&mut other, &other_generation);
 
         assert!(service.inner.control.list_ipv4_addresses().is_empty());
         service.inner.state.for_each(|shard| {
@@ -3513,7 +4191,11 @@ mod tests {
                         .stack
                         .add_ipv4_address(Ipv4Cidr::new(local, 24))
                         .expect("test address should be accepted");
-                    shard.install_udp_bind(slot, 49_153)
+                    shard.install_udp_bind(
+                        slot,
+                        NetworkIpAddress::Ipv4(crate::Ipv4Address::new([0, 0, 0, 0])),
+                        49_153,
+                    )
                 },
                 NetworkShard::remove_udp_replica,
             )
@@ -3838,66 +4520,10 @@ mod tests {
         /// The `tcp-latency` request: sixteen bytes, which every
         /// congestion window and send queue has room for.
         const REQUEST: &[u8] = b"0123456789abcdef";
-
-        let local = Ipv4Address::new([192, 0, 2, 10]);
-        let peer = Ipv4Address::new([192, 0, 2, 20]);
         let service = test_network_service();
         let state = &service.inner.state;
         let owner = super::DEFAULT_SHARD_IDX;
-
-        let stream = {
-            let mut shard = state.shard_at(owner).lock();
-            shard
-                .stack
-                .add_ipv4_address(Ipv4Cidr::new(local, 24))
-                .expect("test address should be accepted");
-            shard.stack.learn_neighbor(NeighborEntry {
-                ip: IpAddress::Ipv4(peer),
-                mac: PEER_MAC,
-                state: NeighborState::Reachable,
-                updated_at: StackInstant::from_nanos(0),
-            });
-            service.inner.control.publish_from_shard(&shard);
-            let socket = shard
-                .stack
-                .open_tcp_connect(
-                    TcpEndpoint {
-                        address: IpAddress::Ipv4(local),
-                        port: 49_152,
-                    },
-                    TcpEndpoint {
-                        address: IpAddress::Ipv4(peer),
-                        port: 7,
-                    },
-                    7,
-                )
-                .expect("the test connection should allocate a socket");
-            shard.insert_tcp_stream(socket)
-        };
-
-        let (syn_ack, syn_ack_len) = ipv4_tcp_frame(
-            peer,
-            local,
-            TcpHeader {
-                source_port: 7,
-                destination_port: 49_152,
-                sequence: 100,
-                acknowledgement: 8,
-                flags: TcpFlags::SYN.union(TcpFlags::ACK),
-                window_size: u16::MAX,
-            },
-            &[],
-        );
-        state
-            .shard_at(owner)
-            .lock()
-            .stack
-            .receive_frame(&syn_ack[..syn_ack_len], StackInstant::from_nanos(1))
-            .expect("the SYN-ACK should establish the connection");
-
-        // Everything the handshake owed is already queued; the frame
-        // this test is about is the one the write produces.
-        while state.shard_at(owner).lock().stack.take_outbound().is_some() {}
+        let stream = established_tcp_stream(&service);
 
         block_on(service.tcp_write_all_bytes(stream, Bytes::from_static(REQUEST), u64::MAX))
             .expect("a sixteen-byte write into an open window should complete");
@@ -3929,6 +4555,310 @@ mod tests {
             Some(REQUEST),
             "the write must publish its own segment rather than leave it \
              for the packet pump's next wake"
+        );
+    }
+
+    /// A piece the interface refused for want of transmit memory.
+    fn refused(detail: NetworkErrorDetail) -> Result<Bytes, TcpError> {
+        Err(TcpError {
+            kind: TcpErrorKind::Unavailable,
+            detail,
+        })
+    }
+
+    /// A piece refused while the interface replenishes its transmit memory
+    /// is drawn again once the interface says it is ready, and the write
+    /// completes with it.
+    #[test]
+    fn a_write_whose_transmit_memory_is_replenishing_draws_its_piece_again() {
+        const REQUEST: &[u8] = b"0123456789abcdef";
+        let device = RecordingNetworkInterface::new(1);
+        let service = test_network_service_on(device.clone());
+        let stream = established_tcp_stream(&service);
+        let mut draws = 0_usize;
+        let pieces = core::iter::from_fn(|| {
+            draws += 1;
+            match draws {
+                1 | 2 => {
+                    // The interface's memory is back as the refusal is
+                    // answered, which is what ends the park.
+                    device.raise_space_signal();
+                    Some(refused(NetworkErrorDetail::TransmitMemoryReplenishing))
+                }
+                3 => Some(Ok(Bytes::from_static(REQUEST))),
+                _ => None,
+            }
+        });
+
+        block_on(service.tcp_write_all(stream, pieces, u64::MAX))
+            .expect("a piece drawn again after a replenish should be written");
+
+        assert_eq!(
+            draws, 4,
+            "two refusals, the piece, and the end of the write"
+        );
+    }
+
+    /// Exhausted transmit memory holds the write back as a full send queue
+    /// does, so it fails only by its deadline and never as an error of its
+    /// own.
+    #[test]
+    fn a_write_whose_transmit_memory_is_exhausted_fails_only_by_its_deadline() {
+        let service = test_network_service();
+        let stream = established_tcp_stream(&service);
+        let pieces =
+            core::iter::repeat_with(|| refused(NetworkErrorDetail::TransmitMemoryExhausted));
+
+        let error = block_on(service.tcp_write_all(stream, pieces, 0))
+            .expect_err("a write that is never given memory cannot complete");
+
+        assert_eq!(error.kind, TcpErrorKind::Timeout);
+        assert_eq!(error.detail, NetworkErrorDetail::TcpWriteTimeout);
+    }
+
+    /// The deadline covers a replenish as well: memory that is always on
+    /// its way and never arrives ends the write when its time is up.
+    #[test]
+    fn a_write_whose_transmit_memory_keeps_replenishing_fails_by_its_deadline() {
+        let service = test_network_service();
+        let stream = established_tcp_stream(&service);
+        let pieces =
+            core::iter::repeat_with(|| refused(NetworkErrorDetail::TransmitMemoryReplenishing));
+
+        let error = block_on(service.tcp_write_all(stream, pieces, 0))
+            .expect_err("a write that is never given memory cannot complete");
+
+        assert_eq!(error.kind, TcpErrorKind::Timeout);
+        assert_eq!(error.detail, NetworkErrorDetail::TcpWriteTimeout);
+    }
+
+    /// A waker that reports each wake on a channel, so a test that parked
+    /// a future can wait for the one wake it is owed instead of assuming
+    /// another thread ran.
+    struct ChannelWaker(std::sync::mpsc::Sender<()>);
+
+    impl std::task::Wake for ChannelWaker {
+        fn wake(self: std::sync::Arc<Self>) {
+            let _ = self.0.send(());
+        }
+    }
+
+    /// How long a test waits for a wake it is owed. A wake that never
+    /// comes fails the test with this bound instead of hanging it.
+    const OWED_WAKE: Duration = Duration::from_secs(5);
+
+    fn channel_waker() -> (core::task::Waker, std::sync::mpsc::Receiver<()>) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        (
+            core::task::Waker::from(std::sync::Arc::new(ChannelWaker(sender))),
+            receiver,
+        )
+    }
+
+    /// One draw of a `REQUEST`-sized piece from the interface's transmit
+    /// memory, as a write's iterator makes it.
+    fn draw_request_piece(
+        service: &super::NetworkService<TestCpu, RecordingNetworkInterface>,
+        request: &[u8],
+    ) -> Result<Bytes, TcpError> {
+        service
+            .tcp_transmit_payload(request.len())
+            .map(|mut payload| {
+                payload.copy_from_slice(request);
+                Bytes::from_owner(payload)
+            })
+    }
+
+    /// A write refused `Exhausted` is released by the interface's space
+    /// signal alone: the signal comes from another thread, raises no
+    /// shard arrival and no queue event, and the write completes with its
+    /// deadline still far off.
+    #[test]
+    fn a_write_held_back_by_transmit_memory_is_released_by_the_space_signal() {
+        const REQUEST: &[u8] = b"0123456789abcdef";
+        let device = RecordingNetworkInterface::new(1);
+        let service = test_network_service_on(device.clone());
+        let stream = established_tcp_stream(&service);
+        device.refuse_transmit_payloads(helios_hal::io::IoError::Exhausted);
+        let mut written = false;
+        let pieces = core::iter::from_fn(|| {
+            if written {
+                return None;
+            }
+            let piece = draw_request_piece(&service, REQUEST);
+            written = piece.is_ok();
+            Some(piece)
+        });
+        let mut write = core::pin::pin!(service.tcp_write_all(
+            stream,
+            pieces,
+            Duration::from_secs(60).as_nanos() as u64,
+        ));
+        let (waker, woken) = channel_waker();
+        let mut cx = core::task::Context::from_waker(&waker);
+
+        assert!(
+            write.as_mut().poll(&mut cx).is_pending(),
+            "a write refused for want of transmit memory parks"
+        );
+        std::thread::scope(|scope| {
+            scope.spawn(|| device.release_transmit_space());
+        });
+        woken
+            .recv_timeout(OWED_WAKE)
+            .expect("the space signal must wake the parked write; no arrival or event is coming");
+        assert!(
+            matches!(
+                write.as_mut().poll(&mut cx),
+                core::task::Poll::Ready(Ok(()))
+            ),
+            "the write must draw its piece again and complete"
+        );
+    }
+
+    /// The space signal is armed before the piece is asked for again: one
+    /// raised after the write declared its wait, while that second ask is
+    /// still being answered, ends the park before it begins.
+    #[test]
+    fn a_space_signal_raised_after_the_wait_was_declared_ends_the_park() {
+        const REQUEST: &[u8] = b"0123456789abcdef";
+        let device = RecordingNetworkInterface::new(1);
+        let service = test_network_service_on(device.clone());
+        let stream = established_tcp_stream(&service);
+        device.refuse_transmit_payloads(helios_hal::io::IoError::Exhausted);
+        let mut draws = 0_usize;
+        let pieces = core::iter::from_fn(|| {
+            draws += 1;
+            match draws {
+                // The first refusal.
+                1 => Some(draw_request_piece(&service, REQUEST)),
+                // The ask that tests the declared wait: refused, and the
+                // memory comes back while it is being answered.
+                2 => {
+                    let refused = draw_request_piece(&service, REQUEST);
+                    device.release_transmit_space();
+                    Some(refused)
+                }
+                3 => Some(draw_request_piece(&service, REQUEST)),
+                _ => None,
+            }
+        });
+        let mut write = core::pin::pin!(service.tcp_write_all(
+            stream,
+            pieces,
+            Duration::from_secs(60).as_nanos() as u64,
+        ));
+        let (waker, _woken) = channel_waker();
+        let mut cx = core::task::Context::from_waker(&waker);
+
+        assert!(
+            matches!(
+                write.as_mut().poll(&mut cx),
+                core::task::Poll::Ready(Ok(()))
+            ),
+            "a signal raised between the declaration and the park must not be slept through"
+        );
+    }
+
+    /// A reset ends a write held back for transmit memory with the
+    /// connection's error, not with the write's timeout.
+    #[test]
+    fn a_reset_ends_a_write_held_back_for_transmit_memory() {
+        const REQUEST: &[u8] = b"0123456789abcdef";
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let peer = Ipv4Address::new([192, 0, 2, 20]);
+        let device = RecordingNetworkInterface::new(1);
+        let service = test_network_service_on(device.clone());
+        let state = &service.inner.state;
+        let owner = super::DEFAULT_SHARD_IDX;
+        let stream = established_tcp_stream(&service);
+        device.refuse_transmit_payloads(helios_hal::io::IoError::Exhausted);
+        let pieces = core::iter::repeat_with(|| draw_request_piece(&service, REQUEST));
+        let mut write = core::pin::pin!(service.tcp_write_all(
+            stream,
+            pieces,
+            Duration::from_secs(60).as_nanos() as u64,
+        ));
+        let (waker, woken) = channel_waker();
+        let mut cx = core::task::Context::from_waker(&waker);
+        assert!(
+            write.as_mut().poll(&mut cx).is_pending(),
+            "a write refused for want of transmit memory parks"
+        );
+
+        let (reset, reset_len) = ipv4_tcp_frame(
+            peer,
+            local,
+            TcpHeader {
+                source_port: 7,
+                destination_port: 49_152,
+                sequence: 101,
+                acknowledgement: 8,
+                flags: TcpFlags::RST.union(TcpFlags::ACK),
+                window_size: 0,
+            },
+            &[],
+        );
+        state
+            .shard_at(owner)
+            .lock()
+            .stack
+            .receive_frame(&reset[..reset_len], StackInstant::from_nanos(2))
+            .expect("an in-window RST should be accepted");
+        state.arrival_for(state.shard_wait(owner).target).signal();
+        woken
+            .recv_timeout(OWED_WAKE)
+            .expect("the shard's arrival must wake the parked write");
+
+        let core::task::Poll::Ready(Err(error)) = write.as_mut().poll(&mut cx) else {
+            panic!("a write on a reset connection must end, not park again");
+        };
+        assert_eq!(error.kind, TcpErrorKind::ConnectionReset);
+        assert_eq!(error.detail, NetworkErrorDetail::TcpConnectionReset);
+    }
+
+    /// Writability includes the interface's transmit memory: a stream with
+    /// send room is not writable while the memory is short, and a
+    /// `tcp_write_ready` parked on it resolves on the space signal alone.
+    #[test]
+    fn writability_waits_for_transmit_memory() {
+        let device = RecordingNetworkInterface::new(1);
+        let service = test_network_service_on(device.clone());
+        let stream = established_tcp_stream(&service);
+        assert!(
+            matches!(service.tcp_send_room(stream), Ok(TcpWriteProgress::Room(_))),
+            "an established stream with an empty send queue has room"
+        );
+
+        device.refuse_transmit_payloads(helios_hal::io::IoError::Exhausted);
+        assert!(
+            matches!(service.tcp_send_room(stream), Ok(TcpWriteProgress::Pending)),
+            "room the interface cannot back with memory is not writable"
+        );
+        let mut ready = core::pin::pin!(service.tcp_write_ready(stream));
+        let (waker, woken) = channel_waker();
+        let mut cx = core::task::Context::from_waker(&waker);
+        assert!(
+            ready.as_mut().poll(&mut cx).is_pending(),
+            "the writability wait parks while the memory is short"
+        );
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| device.release_transmit_space());
+        });
+        woken
+            .recv_timeout(OWED_WAKE)
+            .expect("the space signal must wake the writability wait");
+        assert!(
+            matches!(
+                ready.as_mut().poll(&mut cx),
+                core::task::Poll::Ready(Ok(()))
+            ),
+            "the wait resolves once the memory is back"
+        );
+        assert!(
+            matches!(service.tcp_send_room(stream), Ok(TcpWriteProgress::Room(_))),
+            "the room is reported again after the release"
         );
     }
 
@@ -4115,6 +5045,72 @@ mod tests {
             block_on(poll_once(parked.as_mut())).is_none(),
             "a read that was never blocking the pump must not wake it"
         );
+    }
+
+    /// An established TCP connection to a reachable neighbour on the
+    /// default shard, with everything the handshake owed already taken
+    /// off its outbound queue.
+    fn established_tcp_stream(
+        service: &super::NetworkService<TestCpu, RecordingNetworkInterface>,
+    ) -> TcpStreamId {
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let peer = Ipv4Address::new([192, 0, 2, 20]);
+        let state = &service.inner.state;
+        let owner = super::DEFAULT_SHARD_IDX;
+
+        let stream = {
+            let mut shard = state.shard_at(owner).lock();
+            shard
+                .stack
+                .add_ipv4_address(Ipv4Cidr::new(local, 24))
+                .expect("test address should be accepted");
+            shard.stack.learn_neighbor(NeighborEntry {
+                ip: IpAddress::Ipv4(peer),
+                mac: PEER_MAC,
+                state: NeighborState::Reachable,
+                updated_at: StackInstant::from_nanos(0),
+            });
+            service.inner.control.publish_from_shard(&shard);
+            let socket = shard
+                .stack
+                .open_tcp_connect(
+                    TcpEndpoint {
+                        address: IpAddress::Ipv4(local),
+                        port: 49_152,
+                    },
+                    TcpEndpoint {
+                        address: IpAddress::Ipv4(peer),
+                        port: 7,
+                    },
+                    7,
+                )
+                .expect("the test connection should allocate a socket");
+            shard.insert_tcp_stream(socket)
+        };
+
+        let (syn_ack, syn_ack_len) = ipv4_tcp_frame(
+            peer,
+            local,
+            TcpHeader {
+                source_port: 7,
+                destination_port: 49_152,
+                sequence: 100,
+                acknowledgement: 8,
+                flags: TcpFlags::SYN.union(TcpFlags::ACK),
+                window_size: u16::MAX,
+            },
+            &[],
+        );
+        state
+            .shard_at(owner)
+            .lock()
+            .stack
+            .receive_frame(&syn_ack[..syn_ack_len], StackInstant::from_nanos(1))
+            .expect("the SYN-ACK should establish the connection");
+
+        // Everything the handshake owed is already queued.
+        while state.shard_at(owner).lock().stack.take_outbound().is_some() {}
+        stream
     }
 
     /// A service over an interface that reports events and moves no
@@ -5072,7 +6068,7 @@ mod tests {
             .shard_at(OWNER)
             .lock()
             .stack
-            .tcp_send(socket, b"hello")
+            .tcp_send_bytes(socket, &mut Bytes::from_static(b"hello"))
             .expect("data should queue on the established socket");
         let wire = poll();
 
@@ -5110,6 +6106,134 @@ mod tests {
         a_pending_resolution_on_another_shard_leaves_the_resolved_neighbor(ResolutionFamily::Ipv6);
     }
 
+    /// Issue #847: a writer parked on a shut peer window sleeps until
+    /// the stack's next protocol deadline. The pacing time the last
+    /// send left behind is long past, and a deadline already past
+    /// would arm a zero timer and spin the writer through the stack
+    /// for as long as the window stays shut.
+    #[test]
+    fn a_writer_parked_on_a_closed_window_does_not_drive_the_stack_until_it_opens() {
+        const PEER_PORT: u16 = 80;
+        const LOCAL_PORT: u16 = 49_152;
+        const LOCAL_SEQUENCE: u32 = 7;
+        const PEER_SEQUENCE: u32 = 100;
+        const FIRST_WRITE: &[u8] = b"hello";
+        // The drives a connect, a send and a parked write take, with
+        // room over. A spinning writer passes it within one poll.
+        const DRIVES_UNTIL_PARKED: u64 = 8;
+        const SECOND: u64 = 1_000_000_000;
+        const HANDSHAKE_ROUND_TRIP: u64 = 10_000_000;
+
+        let family = ResolutionFamily::Ipv4;
+        let device = RecordingNetworkInterface::accepting_transmissions(1);
+        let cpu = ManualClockCpu::new();
+        let service = super::NetworkService::new(
+            cpu.clone(),
+            crate::test_support::single_node_pool(1),
+            crate::test_support::test_profile_sink(),
+            crate::test_support::test_uptime_clock(),
+            crate::test_support::test_timer(cpu.clone()),
+            device.clone(),
+            test_root_entropy(),
+        );
+        let state = &service.inner.state;
+        family.configure(&mut state.shard_at(0).lock());
+        service
+            .inner
+            .control
+            .publish_from_shard(&state.shard_at(0).lock());
+        let stream = {
+            let mut shard = state.shard_at(0).lock();
+            let socket = shard
+                .stack
+                .open_tcp_connect(
+                    TcpEndpoint {
+                        address: family.local(),
+                        port: LOCAL_PORT,
+                    },
+                    TcpEndpoint {
+                        address: family.peer(),
+                        port: PEER_PORT,
+                    },
+                    LOCAL_SEQUENCE,
+                )
+                .expect("the test connection should allocate a socket");
+            shard.insert_tcp_stream(socket)
+        };
+        let poll = || {
+            block_on(service.poll_network_once(NetworkPollSource::Tcp))
+                .expect("the poll should drive the device");
+        };
+        let from_peer = |sequence_offset: u32, acknowledged: u32, flags, window_size| {
+            device.deliver_on(
+                0,
+                &family.tcp_from_peer(TcpHeader {
+                    source_port: PEER_PORT,
+                    destination_port: LOCAL_PORT,
+                    sequence: PEER_SEQUENCE.wrapping_add(sequence_offset),
+                    acknowledgement: LOCAL_SEQUENCE.wrapping_add(acknowledged),
+                    flags,
+                    window_size,
+                }),
+            );
+        };
+
+        poll();
+        device.deliver_on(0, &family.resolution_reply());
+        poll();
+        poll();
+        // The handshake's round trip is what gives the connection the
+        // pacing rate its sends are spaced by.
+        cpu.advance(HANDSHAKE_ROUND_TRIP);
+        from_peer(0, 1, TcpFlags::SYN.union(TcpFlags::ACK), u16::MAX);
+        poll();
+
+        // The peer takes the first write, then shuts its window, long
+        // after the pacing time that write set.
+        block_on(service.tcp_write_some_bytes(stream, Bytes::from_static(FIRST_WRITE), u64::MAX))
+            .expect("the established stream should take a write");
+        cpu.advance(SECOND);
+        from_peer(1, 1 + FIRST_WRITE.len() as u32, TcpFlags::ACK, 0);
+        poll();
+
+        // A write that fills the send queue and has nowhere to send it.
+        let drives_before = device.receive_drains();
+        device.panic_past_receive_drains(drives_before + DRIVES_UNTIL_PARKED);
+        let writer = service.tcp_write_all_bytes(
+            stream,
+            Bytes::from(alloc::vec![0xa5; TCP_TRANSMIT_BUFFER_BYTES + 4096]),
+            u64::MAX,
+        );
+        let mut writer = core::pin::pin!(writer);
+        assert!(
+            block_on(poll_once(writer.as_mut())).is_none(),
+            "the write parks on the closed window"
+        );
+        let drives_parked = device.receive_drains() - drives_before;
+        assert!(drives_parked <= DRIVES_UNTIL_PARKED);
+        // The window opens: the wake the ACK raises is the one drive
+        // that sends again. Once the window drains the transmit queue,
+        // the remaining 4 KiB either finishes on this poll or stays parked.
+        let frames_before = device.transmitted_frames().len();
+        from_peer(1, 1 + FIRST_WRITE.len() as u32, TcpFlags::ACK, u16::MAX);
+        if let Some(result) = block_on(poll_once(writer.as_mut())) {
+            result.expect("the opened window write succeeds rather than failing");
+        }
+        let wire = device.transmitted_frames()[frames_before..]
+            .iter()
+            .map(|frame| family.classify(frame))
+            .collect::<Vec<_>>();
+        assert!(
+            wire.iter()
+                .any(|wire| matches!(wire, Wire::Tcp { payload, .. } if !payload.is_empty())),
+            "the opened window releases the queued bytes: {wire:?}"
+        );
+        assert!(
+            device.receive_drains() - drives_before <= 2 * DRIVES_UNTIL_PARKED,
+            "the window opening costs a bounded number of drives"
+        );
+    }
+
     /// One poll of the receive path of queue pair `pair`, as that pair's
     /// pump runs it: it takes the pair's frames and never synchronizes
     /// the control plane.
@@ -5141,7 +6265,24 @@ mod tests {
     /// by the dispatch itself, and its waiters are signalled.
     #[test]
     fn a_neighbor_advertisement_answers_the_shard_that_asked_without_a_synchronization() {
-        let family = ResolutionFamily::Ipv6;
+        a_resolution_reply_answers_the_shard_that_asked_without_a_synchronization(
+            ResolutionFamily::Ipv6,
+        );
+    }
+
+    /// Issue #899: an ARP reply is answered the same way, so a connect
+    /// on a shard other than the default one does not wait for the
+    /// control plane's next synchronization.
+    #[test]
+    fn an_arp_reply_answers_the_shard_that_asked_without_a_synchronization() {
+        a_resolution_reply_answers_the_shard_that_asked_without_a_synchronization(
+            ResolutionFamily::Ipv4,
+        );
+    }
+
+    fn a_resolution_reply_answers_the_shard_that_asked_without_a_synchronization(
+        family: ResolutionFamily,
+    ) {
         let fixture = ConnectOnSecondShard::open(family);
         let service = &fixture.service;
         block_on(service.poll_network_once(NetworkPollSource::Tcp))
@@ -5196,8 +6337,9 @@ mod tests {
             service
                 .inner
                 .control
+                .state
+                .read()
                 .neighbors
-                .load_full()
                 .iter()
                 .any(learned),
             "the control plane holds it"
@@ -5209,7 +6351,36 @@ mod tests {
     /// plane (RFC 4861 section 7.2.5).
     #[test]
     fn an_unasked_neighbor_advertisement_creates_no_entry_on_any_shard() {
-        let family = ResolutionFamily::Ipv6;
+        an_unasked_resolution_reply_creates_no_entry_on_any_shard(ResolutionFamily::Ipv6);
+    }
+
+    /// An ARP reply nobody asked for is not learned through the answer
+    /// path, on any shard but the one that received it.
+    #[test]
+    fn an_unasked_arp_reply_is_not_offered_to_another_shard() {
+        let family = ResolutionFamily::Ipv4;
+        let device = RecordingNetworkInterface::accepting_transmissions(2);
+        let service = test_network_service_smp(2, device.clone());
+        let state = &service.inner.state;
+        for idx in 0..2 {
+            family.configure(&mut state.shard_at(idx).lock());
+        }
+
+        device.deliver_on(0, &family.resolution_reply());
+        poll_pair_without_synchronizing(&service, 0);
+
+        assert!(
+            state
+                .shard_at(1)
+                .lock()
+                .stack
+                .neighbors()
+                .all(|entry| entry.ip != family.peer()),
+            "shard 1 took an address nobody asked for"
+        );
+    }
+
+    fn an_unasked_resolution_reply_creates_no_entry_on_any_shard(family: ResolutionFamily) {
         let device = RecordingNetworkInterface::accepting_transmissions(2);
         let service = test_network_service_smp(2, device.clone());
         let state = &service.inner.state;
@@ -5237,8 +6408,9 @@ mod tests {
             service
                 .inner
                 .control
+                .state
+                .read()
                 .neighbors
-                .load_full()
                 .iter()
                 .all(|entry| entry.ip != family.peer()),
             "the control plane took an address nobody asked for"
@@ -5389,13 +6561,17 @@ mod tests {
         }
     }
 
-    /// A Neighbor Advertisement answers whichever shard asked, so it
-    /// belongs to every shard; a Neighbor Solicitation and ARP, which
-    /// only the default shard's control plane answers, stay with it.
+    /// A Neighbor Advertisement and an ARP reply answer whichever shard
+    /// asked, so they belong to every shard; a Neighbor Solicitation and
+    /// an ARP request, which only the default shard's control plane
+    /// answers, stay with it.
     #[test]
     fn a_neighbor_advertisement_is_an_answer_for_every_shard() {
         let advertisement = ResolutionFamily::Ipv6.resolution_reply();
-        let arp = ResolutionFamily::Ipv4.resolution_reply();
+        let arp_reply = ResolutionFamily::Ipv4.resolution_reply();
+        let (arp_request, arp_request_len) =
+            arp_request_frame(ResolutionFamily::PEER_V4, ResolutionFamily::LOCAL_V4);
+        let arp_request = &arp_request[..arp_request_len];
         let mut solicitation = [0; ETHERNET_FRAME_BYTES];
         let mut offset = EthernetFrame::encode_header(
             &mut solicitation,
@@ -5438,10 +6614,17 @@ mod tests {
                 super::DEFAULT_SHARD_IDX,
                 "a solicitation is the default shard's to answer"
             );
+            assert!(
+                matches!(
+                    super::rx_frame_owner(&unhashed(&arp_reply), shard_count),
+                    super::RxFrameOwner::ResolutionAnswer
+                ),
+                "an ARP reply answers a resolution on any of {shard_count} shards"
+            );
             assert_eq!(
-                owning_shard(&unhashed(&arp), shard_count),
+                owning_shard(&unhashed(arp_request), shard_count),
                 super::DEFAULT_SHARD_IDX,
-                "ARP is the default shard's"
+                "an ARP request is the default shard's"
             );
         }
     }
@@ -5617,6 +6800,355 @@ mod tests {
         ports
     }
 
+    /// The start of the window `first..=last` at the keyed position
+    /// `keyed`, for a destination no connect has advanced yet.
+    fn fresh_start(first: u16, last: u16, keyed: u32) -> super::ConnectStart {
+        super::ConnectStart::new(first, last, keyed, super::ConnectCounters::default())
+    }
+
+    /// The candidates of the window `first..=last` for the connect of
+    /// `connect_request` from shard `accepting` of `shard_count`, from
+    /// the keyed start `keyed` with the destination's counters at zero.
+    fn classified_candidates(
+        first: u16,
+        last: u16,
+        keyed: u32,
+        accepting: usize,
+        shard_count: usize,
+    ) -> super::EphemeralCandidates {
+        let owners = connect_request().port_owners(shard_count);
+        super::EphemeralCandidates::classify(fresh_start(first, last, keyed), |port| {
+            owners.owner_of(port) == accepting
+        })
+    }
+
+    /// The first port a connect from `shard` to `request`'s destination
+    /// tries: the own port its start names.
+    fn first_connect_port(shard: &NetworkShard, request: &super::TcpConnectRequest) -> u16 {
+        let owners = request.port_owners(shard.shard_count);
+        let (start, _) = shard.connect_start(request);
+        super::EphemeralCandidates::classify(start, |port| owners.owner_of(port) == shard.shard_idx)
+            .own_ports()
+            .next()
+            .expect("the shard owns a port of its window")
+            .port
+    }
+
+    /// The owner of a port through [`super::PortOwners`] is what
+    /// `shard_idx_for_flow` answers for every port of the ephemeral
+    /// range, on several shard counts, in both families, and the
+    /// default shard answers when the families form no tuple.
+    #[test]
+    fn port_owners_equal_the_flow_owner_for_every_ephemeral_port() {
+        let v4_local = IpAddress::Ipv4(Ipv4Address::new([192, 0, 2, 7]));
+        let v4_remote = IpAddress::Ipv4(Ipv4Address::new([198, 51, 100, 9]));
+        let v6 = connect_request();
+        for (local, remote, remote_port) in [
+            (v4_local, v4_remote, 443),
+            (v6.local, v6.destination, v6.port),
+        ] {
+            for shard_count in [1usize, 3, 4, 7] {
+                let owners = super::PortOwners::new(local, remote, remote_port, shard_count);
+                for port in super::EPHEMERAL_PORT_START..=super::EPHEMERAL_PORT_END {
+                    assert_eq!(
+                        owners.owner_of(port),
+                        super::shard_idx_for_flow(local, port, remote, remote_port, shard_count),
+                        "port {port} on {shard_count} shards to {remote:?}"
+                    );
+                }
+            }
+        }
+        let mixed = super::PortOwners::new(v4_local, v6.destination, 443, 4);
+        assert_eq!(mixed.owner_of(49_200), super::DEFAULT_SHARD_IDX);
+    }
+
+    /// Issue #790: every keyed start a destination can have, on every
+    /// shard of a set, counted by the port its first connect takes with
+    /// every port free. Each own port is taken `floor(W / n)` or
+    /// `ceil(W / n)` times of the `W` starts and no foreign port is
+    /// taken, however the shard's own ports are spaced in its window.
+    /// Shard counts that do not divide the range leave the last window
+    /// longer than the others.
+    #[test]
+    fn an_ephemeral_connect_takes_each_own_port_equally_often() {
+        for shard_count in [3usize, 4, 7] {
+            for accepting in 0..shard_count {
+                let shard = NetworkShard::new(
+                    test_stack_config(),
+                    1,
+                    accepting,
+                    shard_count,
+                    test_root_entropy(),
+                );
+                let (first, last) = shard.ephemeral_window();
+                let window = u32::from(last - first) + 1;
+                let mut taken = alloc::collections::BTreeMap::<u16, u32>::new();
+                // The classification does not depend on the start.
+                let owners = connect_request().port_owners(shard_count);
+                let is_own: Vec<bool> = (first..=last)
+                    .map(|port| owners.owner_of(port) == accepting)
+                    .collect();
+                let own_count = is_own.iter().filter(|own| **own).count() as u32;
+                assert!(own_count != 0, "the fixture needs an own port");
+                for keyed in 0..window {
+                    let candidates = super::EphemeralCandidates::classify(
+                        fresh_start(first, last, keyed),
+                        |port| is_own[usize::from(port - first)],
+                    );
+                    let port = candidates
+                        .own_ports()
+                        .next()
+                        .expect("an own port exists")
+                        .port;
+                    *taken.entry(port).or_default() += 1;
+                }
+                assert_eq!(
+                    taken.len() as u32,
+                    own_count,
+                    "every own port is the first candidate of some start \
+                     (shards {shard_count}, accepting {accepting})"
+                );
+                for (port, times) in &taken {
+                    assert_eq!(
+                        owners.owner_of(*port),
+                        accepting,
+                        "a foreign port {port} was taken first"
+                    );
+                    assert!(
+                        *times == window / own_count || *times == window.div_ceil(own_count),
+                        "port {port} was taken {times} times of {window} starts over \
+                         {own_count} own ports (shards {shard_count}, accepting {accepting})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The own ports are tried in rank order from the start rank, each
+    /// once, and the foreign ports each once from the keyed place, so
+    /// together they are the window exactly once.
+    #[test]
+    fn the_candidates_cover_the_window_once() {
+        let first = super::EPHEMERAL_PORT_START;
+        let last = first + 1023;
+        for draw in [0, 1, 511, 1022, 1023] {
+            let candidates = classified_candidates(first, last, draw, 1, 4);
+            let own: Vec<u16> = candidates
+                .own_ports()
+                .map(|candidate| candidate.port)
+                .collect();
+            let foreign: Vec<u16> = candidates
+                .foreign_ports()
+                .map(|candidate| candidate.port)
+                .collect();
+            let mut all = [own.clone(), foreign.clone()].concat();
+            all.sort_unstable();
+            assert_eq!(all, (first..=last).collect::<Vec<u16>>());
+            let lowest = own
+                .iter()
+                .position(|port| Some(port) == own.iter().min())
+                .expect("an own port exists");
+            let mut ascending = own;
+            ascending.rotate_left(lowest);
+            assert!(ascending.windows(2).all(|pair| pair[0] < pair[1]));
+            assert_eq!(
+                foreign.first().copied(),
+                (first + draw as u16..=last)
+                    .chain(first..first + draw as u16)
+                    .find(|port| !ascending.contains(port)),
+                "the foreign ports start at the keyed place"
+            );
+        }
+    }
+
+    /// A connect opens on an own port whenever one is free: with every
+    /// own port but one held, every draw takes that one.
+    #[test]
+    fn an_ephemeral_connect_takes_the_one_free_own_port() {
+        const SHARDS: usize = 64;
+        let (first, last) = {
+            let shard = NetworkShard::new(test_stack_config(), 1, 0, SHARDS, test_root_entropy());
+            shard.ephemeral_window()
+        };
+        let window = u32::from(last - first) + 1;
+        let own: Vec<u16> = classified_candidates(first, last, 0, 0, SHARDS)
+            .own_ports()
+            .map(|candidate| candidate.port)
+            .collect();
+        assert!(own.len() > 2, "the fixture needs several own ports");
+        for draw in (0..window).step_by(7).chain([window - 1]) {
+            let state = connect_shard_set(SHARDS);
+            let free = own[draw as usize % own.len()];
+            let mut shard = state.shard_at(0).lock();
+            for port in own.iter().filter(|port| **port != free) {
+                hold_four_tuple(&mut shard, *port);
+            }
+            let candidates = classified_candidates(first, last, draw, 0, SHARDS);
+
+            shard
+                .open_tcp_connect_along_own_flows(&candidates, connect_request())
+                .expect("an in-use candidate is not a failure")
+                .expect("the one free own port opens");
+
+            assert_eq!(
+                queued_syn_source_ports(&mut shard)
+                    .into_iter()
+                    .filter(|port| *port == free)
+                    .count(),
+                1,
+                "draw {draw} did not take the one free own port"
+            );
+        }
+    }
+
+    /// The owners of the local ports of a flow to the resolver
+    /// [`connect_remote`] on the DNS port, as `open_resolver_socket`
+    /// builds them.
+    fn resolver_owners(shard_count: usize) -> super::PortOwners {
+        super::PortOwners::new(
+            IpAddress::Ipv6(connect_local()),
+            IpAddress::Ipv6(connect_remote()),
+            super::DNS_PORT,
+            shard_count,
+        )
+    }
+
+    /// Binds `port` on `shard` the way a datagram socket holds it.
+    fn hold_udp_port(shard: &mut NetworkShard, port: u16) {
+        shard
+            .stack
+            .open_udp(UdpSocketBinding::wildcard(port))
+            .expect("a free datagram port binds");
+    }
+
+    /// Issue #831: every draw the resolver's port allocation can make,
+    /// on every shard of a set, through the allocation function with
+    /// every port free. Each own port is returned `floor(W / n)` or
+    /// `ceil(W / n)` times of the `W` draws and no foreign port is,
+    /// however the shard's own ports are spaced in its window.
+    #[test]
+    fn a_resolver_port_is_drawn_equally_often_from_each_own_port() {
+        for shard_count in [3usize, 4, 7] {
+            let state = connect_shard_set(shard_count);
+            let owners = resolver_owners(shard_count);
+            for accepting in 0..shard_count {
+                let shard = state.shard_at(accepting).lock();
+                let (first, last) = shard.ephemeral_window();
+                let window = u32::from(last - first) + 1;
+                let is_own: Vec<bool> = (first..=last)
+                    .map(|port| owners.owner_of(port) == accepting)
+                    .collect();
+                let own_count = is_own.iter().filter(|own| **own).count() as u32;
+                assert!(own_count != 0, "the fixture needs an own port");
+                let mut taken = alloc::collections::BTreeMap::<u16, u32>::new();
+                for draw in 0..window {
+                    let candidates = super::EphemeralCandidates::classify(
+                        super::ConnectStart::new(
+                            first,
+                            last,
+                            draw,
+                            super::ConnectCounters::default(),
+                        ),
+                        |port| is_own[usize::from(port - first)],
+                    );
+                    let port = shard
+                        .allocate_udp_local_port_for(&candidates)
+                        .expect("every port is free");
+                    *taken.entry(port).or_default() += 1;
+                }
+                assert_eq!(
+                    taken.len() as u32,
+                    own_count,
+                    "every own port is returned for some draw \
+                     (shards {shard_count}, accepting {accepting})"
+                );
+                for (port, times) in &taken {
+                    assert!(
+                        is_own[usize::from(port - first)],
+                        "a foreign port {port} was returned"
+                    );
+                    assert!(
+                        *times == window / own_count || *times == window.div_ceil(own_count),
+                        "port {port} was returned {times} times of {window} draws over \
+                         {own_count} own ports (shards {shard_count}, accepting {accepting})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The allocation takes an own port whenever one is free: with
+    /// every own port but one bound, every draw returns that one.
+    #[test]
+    fn a_resolver_port_is_the_one_free_own_port() {
+        const SHARDS: usize = 64;
+        let state = connect_shard_set(SHARDS);
+        let owners = resolver_owners(SHARDS);
+        let mut shard = state.shard_at(0).lock();
+        let (first, last) = shard.ephemeral_window();
+        let window = u32::from(last - first) + 1;
+        let own: Vec<u16> = (first..=last)
+            .filter(|port| owners.owner_of(*port) == 0)
+            .collect();
+        assert!(own.len() > 2, "the fixture needs several own ports");
+        let free = own[own.len() / 2];
+        for port in own.iter().filter(|port| **port != free) {
+            hold_udp_port(&mut shard, *port);
+        }
+        for draw in 0..window {
+            let candidates = super::EphemeralCandidates::classify(
+                super::ConnectStart::new(first, last, draw, super::ConnectCounters::default()),
+                |port| owners.owner_of(port) == 0,
+            );
+            assert_eq!(
+                shard.allocate_udp_local_port_for(&candidates).ok(),
+                Some(free),
+                "draw {draw} did not take the one free own port"
+            );
+        }
+    }
+
+    /// With no own port free a free foreign port is returned, and with
+    /// the whole window bound the allocation fails.
+    #[test]
+    fn a_resolver_port_falls_back_to_a_foreign_port_then_fails() {
+        // A window small enough to bind whole: the stack holds
+        // `MAX_UDP_SOCKETS` datagram sockets, and the window is 128.
+        const SHARDS: usize = 128;
+        let state = connect_shard_set(SHARDS);
+        let owners = resolver_owners(SHARDS);
+        // Classifies under the shard's own lock, so it comes first.
+        // The first shard whose window holds an own port.
+        let (accepting, candidates) = (0..SHARDS)
+            .map(|accepting| {
+                (
+                    accepting,
+                    state.classify_ephemeral_window(accepting, &owners),
+                )
+            })
+            .find(|(_, candidates)| candidates.own_ports().next().is_some())
+            .expect("the fixture needs a shard with an own port");
+        let mut shard = state.shard_at(accepting).lock();
+        let (first, last) = shard.ephemeral_window();
+        for candidate in candidates.own_ports() {
+            hold_udp_port(&mut shard, candidate.port);
+        }
+
+        let port = shard
+            .allocate_udp_local_port_for(&candidates)
+            .expect("a foreign port is free");
+        assert!((first..=last).contains(&port));
+        assert_ne!(owners.owner_of(port), accepting, "an own port was returned");
+
+        for foreign in (first..=last).filter(|port| owners.owner_of(*port) != accepting) {
+            hold_udp_port(&mut shard, foreign);
+        }
+        let error = shard
+            .allocate_udp_local_port_for(&candidates)
+            .expect_err("the whole window is bound");
+        assert_eq!(error.detail, crate::NetworkErrorDetail::UdpNoEphemeralPorts);
+    }
+
     /// Issue #788: a walk that starts on ports whose four-tuple to this
     /// remote a lingering connection still holds takes the next
     /// candidate instead of failing the connect.
@@ -5629,10 +7161,10 @@ mod tests {
         for offset in 0..HELD {
             hold_four_tuple(&mut shard, first + offset);
         }
-        let walk = super::EphemeralWalk::starting_at(first, last, 0);
+        let candidates = classified_candidates(first, last, 0, 0, 1);
 
         shard
-            .open_tcp_connect_along_own_flows(walk, connect_request(), 1)
+            .open_tcp_connect_along_own_flows(&candidates, connect_request())
             .expect("an in-use candidate is not a failure")
             .expect("the candidate after the held ones opens");
 
@@ -5643,6 +7175,62 @@ mod tests {
             ports, expected,
             "the new connection takes the first port after the held run"
         );
+    }
+
+    /// Issue #899: a connection belongs to the processor its caller
+    /// names, not to whichever processor polls the connect task, so a
+    /// connect handed to the global queue still opens on its owner's
+    /// shard.
+    #[test]
+    fn a_connect_opens_on_the_shard_of_the_processor_that_requested_it() {
+        for requested in 0..2u16 {
+            let device = RecordingNetworkInterface::accepting_transmissions(2);
+            let service = test_network_service_smp(2, device);
+            let state = &service.inner.state;
+            for idx in 0..2 {
+                let mut shard = state.shard_at(idx).lock();
+                shard
+                    .stack
+                    .add_ipv6_address(Ipv6Cidr::new(connect_local(), 64))
+                    .expect("test address should be accepted");
+                shard.stack.learn_neighbor(NeighborEntry {
+                    ip: IpAddress::Ipv6(connect_remote()),
+                    mac: PEER_MAC,
+                    state: NeighborState::Reachable,
+                    updated_at: StackInstant::from_nanos(0),
+                });
+            }
+
+            // The task that runs the connect is polled by processor 0,
+            // wherever the caller asked for it to belong.
+            crate::test_processor_identity::set(helios_hal::cpu::ProcessorId::new(0));
+            let mut connect = core::pin::pin!(service.tcp_connect_address(
+                crate::NetworkIpAddress::Ipv6(connect_remote()),
+                CONNECT_REMOTE_PORT,
+                0,
+                helios_netstack::DEFAULT_HOP_LIMIT,
+                helios_hal::cpu::ProcessorId::new(requested),
+                u64::MAX,
+            ));
+            assert!(
+                block_on(poll_once(connect.as_mut())).is_none(),
+                "no peer answers, so the handshake is still open"
+            );
+
+            for idx in 0..2 {
+                let has_connection = state
+                    .shard_at(idx)
+                    .lock()
+                    .stack
+                    .next_tcp_deadline()
+                    .is_some();
+                assert_eq!(
+                    has_connection,
+                    idx == usize::from(requested),
+                    "a connect requested for processor {requested} opened on shard {idx}"
+                );
+            }
+        }
     }
 
     /// A connect that does not name its port keeps succeeding as
@@ -5674,19 +7262,20 @@ mod tests {
     /// four-tuple is free again, as it is for a guest that closed second
     /// or whose peer holds no state), never take a local port twice
     /// while the accepting shard's own-flow candidates of the window are
-    /// not exhausted. The design's bound: a connect takes the first
-    /// own-flow candidate at or after its start and the next start is the
-    /// port after it, so the taken ports ascend through the window's own
-    /// flow candidates and the first repeat is the connect after the last
-    /// of them. This is the issue #881 reuse, which the previous uniformly
-    /// random start made likely within a few connects.
+    /// not exhausted. The design's bound: a connect takes the first free
+    /// own port at or after its start rank and the next start is the rank
+    /// after it, so the taken ports ascend through the window's own ports
+    /// and the first repeat is the connect after the last of them. This
+    /// is the issue #881 reuse, which the previous uniformly random start
+    /// made likely within a few connects.
     #[test]
     fn closed_connects_to_one_remote_walk_the_window_before_reusing_a_port() {
         const CONNECTS: usize = 600;
         let state = connect_shard_set(2);
         let (first, last) = state.shard_at(0).lock().ephemeral_window();
+        let owners = connect_request().port_owners(2);
         let own_candidates = (first..=last)
-            .filter(|port| connect_request().owner_of(*port, 2) == 0)
+            .filter(|port| owners.owner_of(*port) == 0)
             .count();
         assert!(
             own_candidates > CONNECTS,
@@ -5722,13 +7311,7 @@ mod tests {
     fn different_remotes_start_at_unrelated_offsets() {
         let state = connect_shard_set(1);
         let shard = state.shard_at(0).lock();
-        let start = |request: &super::TcpConnectRequest| {
-            shard
-                .connect_walk(request)
-                .0
-                .next()
-                .expect("a walk has a first candidate")
-        };
+        let start = |request: &super::TcpConnectRequest| first_connect_port(&shard, request);
         let base = connect_request();
         let mut starts = Vec::new();
         for step in 0..8_u8 {
@@ -5784,7 +7367,7 @@ mod tests {
                         port: CONNECT_REMOTE_PORT + port,
                         ..connect_request()
                     };
-                    shard.connect_walk(&request).0.next().expect("a first port") - first
+                    first_connect_port(&shard, &request) - first
                 })
                 .collect()
         };
@@ -5827,16 +7410,20 @@ mod tests {
             hold_four_tuple(&mut state.shard_at(0).lock(), *port);
         }
         hold_four_tuple(&mut state.shard_at(1).lock(), foreign[0]);
-        let walk = super::EphemeralWalk::starting_at(first, first + 63, 0);
+        let candidates = classified_candidates(first, first + 63, 0, 0, 2);
 
         let own_flow = state
             .shard_at(0)
             .lock()
-            .open_tcp_connect_along_own_flows(walk, connect_request(), 2)
+            .open_tcp_connect_along_own_flows(&candidates, connect_request())
             .expect("an in-use candidate is not a failure");
         assert!(own_flow.is_none(), "every own-shard candidate is held");
         let stream = state
-            .open_tcp_connect_along_foreign_flows(walk, 0, connect_request())
+            .open_tcp_connect_along_foreign_flows(
+                &candidates,
+                &connect_request().port_owners(2),
+                connect_request(),
+            )
             .expect("the second foreign candidate opens")
             .stream;
 
@@ -5860,16 +7447,20 @@ mod tests {
         for port in &foreign {
             hold_four_tuple(&mut state.shard_at(1).lock(), *port);
         }
-        let walk = super::EphemeralWalk::starting_at(first, first + 63, 0);
+        let candidates = classified_candidates(first, first + 63, 0, 0, 2);
 
         let own_flow = state
             .shard_at(0)
             .lock()
-            .open_tcp_connect_along_own_flows(walk, connect_request(), 2)
+            .open_tcp_connect_along_own_flows(&candidates, connect_request())
             .expect("an in-use candidate is not a failure");
         assert!(own_flow.is_none());
         let error = state
-            .open_tcp_connect_along_foreign_flows(walk, 0, connect_request())
+            .open_tcp_connect_along_foreign_flows(
+                &candidates,
+                &connect_request().port_owners(2),
+                connect_request(),
+            )
             .err()
             .expect("no candidate is free");
         assert_eq!(error.detail, crate::NetworkErrorDetail::TcpNoEphemeralPorts);
@@ -6275,7 +7866,11 @@ mod tests {
                         state: NeighborState::Reachable,
                         updated_at: StackInstant::from_nanos(0),
                     });
-                    shard.install_udp_bind(slot, 49_153)
+                    shard.install_udp_bind(
+                        slot,
+                        NetworkIpAddress::Ipv6(Ipv6Address::UNSPECIFIED),
+                        49_153,
+                    )
                 },
                 NetworkShard::remove_udp_replica,
             )
@@ -6337,40 +7932,46 @@ mod tests {
         let local = Ipv4Address::new([192, 0, 2, 10]);
         let peer = Ipv4Address::new([192, 0, 2, 20]);
         let group = Ipv4Address::new([224, 0, 0, 251]);
-        let mut state = test_network_shard();
-        state
-            .stack
-            .add_ipv4_address(Ipv4Cidr::new(local, 24))
-            .expect("test address should be accepted");
-        let socket = bind_udp(&mut state, FIRST_TEST_UDP_SLOT, 4040);
+        let device = RecordingNetworkInterface::accepting_transmissions(1);
+        let service = test_network_service_smp(1, device.clone());
+        block_on(service.add_address(
+            NetworkPortId::new(0),
+            map_ipv4_cidr(Ipv4Cidr::new(local, 24)),
+        ))
+        .expect("test address should be accepted");
+        let binding = block_on(service.udp_bind(
+            NetworkIpAddress::Ipv4(crate::Ipv4Address::new([0, 0, 0, 0])),
+            4040,
+        ))
+        .expect("UDP bind should succeed");
+        let socket = binding.socket;
         let (first, first_len) = ipv4_udp_frame(peer, 5353, group, 4040, b"first");
         let (second, second_len) = ipv4_udp_frame(peer, 5353, group, 4040, b"second");
         let (third, third_len) = ipv4_udp_frame(peer, 5353, group, 4040, b"third");
 
-        state
-            .stack
-            .receive_frame(&first[..first_len], StackInstant::from_nanos(1))
-            .expect("unjoined multicast frame should parse");
+        device.deliver_on(0, &first[..first_len]);
+        block_on(service.poll_network_once(NetworkPollSource::Udp))
+            .expect("poll should drain unjoined multicast frame");
         assert!(
-            state
+            service
+                .inner
+                .state
+                .shard_at(0)
+                .lock()
                 .poll_udp_receive(socket, usize::MAX)
                 .expect("UDP receive should poll")
                 .is_none()
         );
 
-        state
-            .join_multicast_v4(
-                map_ipv4_address(group),
-                crate::Ipv4Address::new([0, 0, 0, 0]),
-            )
-            .expect("unspecified multicast interface should resolve to primary IPv4");
-        state
-            .stack
-            .receive_frame(&second[..second_len], StackInstant::from_nanos(2))
-            .expect("joined multicast frame should parse");
-        let datagram = state
-            .poll_udp_receive(socket, usize::MAX)
-            .expect("UDP receive should poll")
+        block_on(service.udp_join_multicast_v4(
+            socket,
+            map_ipv4_address(group),
+            crate::Ipv4Address::new([0, 0, 0, 0]),
+        ))
+        .expect("unspecified multicast interface should resolve to primary IPv4");
+        device.deliver_on(0, &second[..second_len]);
+        let datagram = block_on(service.udp_receive(socket, u32::MAX, 0))
+            .expect("UDP receive should succeed")
             .expect("joined multicast frame should be queued");
         assert_eq!(
             datagram.address,
@@ -6379,18 +7980,21 @@ mod tests {
         assert_eq!(datagram.port, 5353);
         assert_eq!(datagram.bytes.as_ref(), b"second");
 
-        state
-            .leave_multicast_v4(
-                map_ipv4_address(group),
-                crate::Ipv4Address::new([0, 0, 0, 0]),
-            )
-            .expect("unspecified multicast interface should leave primary IPv4");
-        state
-            .stack
-            .receive_frame(&third[..third_len], StackInstant::from_nanos(3))
-            .expect("left multicast frame should parse");
+        block_on(service.udp_leave_multicast_v4(
+            socket,
+            map_ipv4_address(group),
+            crate::Ipv4Address::new([0, 0, 0, 0]),
+        ))
+        .expect("unspecified multicast interface should leave primary IPv4");
+        device.deliver_on(0, &third[..third_len]);
+        block_on(service.poll_network_once(NetworkPollSource::Udp))
+            .expect("poll should drain left multicast frame");
         assert!(
-            state
+            service
+                .inner
+                .state
+                .shard_at(0)
+                .lock()
                 .poll_udp_receive(socket, usize::MAX)
                 .expect("UDP receive should poll")
                 .is_none()
@@ -6403,34 +8007,367 @@ mod tests {
         let other = Ipv4Address::new([192, 0, 2, 11]);
         let group = Ipv4Address::new([224, 0, 0, 251]);
         let unicast = Ipv4Address::new([192, 0, 2, 20]);
-        let mut state = test_network_shard();
-        state
-            .stack
-            .add_ipv4_address(Ipv4Cidr::new(local, 24))
-            .expect("test address should be accepted");
+        let device = RecordingNetworkInterface::accepting_transmissions(1);
+        let service = test_network_service_smp(1, device);
+        block_on(service.add_address(
+            NetworkPortId::new(0),
+            map_ipv4_cidr(Ipv4Cidr::new(local, 24)),
+        ))
+        .expect("test address should be accepted");
+        let socket = block_on(service.udp_bind(
+            NetworkIpAddress::Ipv4(crate::Ipv4Address::new([0, 0, 0, 0])),
+            4040,
+        ))
+        .expect("UDP bind should succeed")
+        .socket;
 
-        let error = state
-            .join_multicast_v4(map_ipv4_address(group), map_ipv4_address(other))
-            .expect_err("unowned multicast interface should fail");
+        let error = block_on(service.udp_join_multicast_v4(
+            socket,
+            map_ipv4_address(group),
+            map_ipv4_address(other),
+        ))
+        .expect_err("unowned multicast interface should fail");
         assert_eq!(
             error.detail,
             crate::NetworkErrorDetail::UdpMulticastInterfaceUnavailable
         );
 
-        let error = state
-            .join_multicast_v4(map_ipv4_address(unicast), map_ipv4_address(local))
-            .expect_err("unicast multicast group should fail");
+        let error = block_on(service.udp_join_multicast_v4(
+            socket,
+            map_ipv4_address(unicast),
+            map_ipv4_address(local),
+        ))
+        .expect_err("unicast multicast group should fail");
         assert_eq!(
             error.detail,
             crate::NetworkErrorDetail::UdpMulticastJoinFailed
         );
 
-        let error = state
-            .leave_multicast_v4(map_ipv4_address(group), map_ipv4_address(local))
-            .expect_err("unjoined multicast group leave should fail");
+        let error = block_on(service.udp_leave_multicast_v4(
+            socket,
+            map_ipv4_address(group),
+            map_ipv4_address(local),
+        ))
+        .expect_err("unjoined multicast group leave should fail");
         assert_eq!(
             error.detail,
             crate::NetworkErrorDetail::UdpMulticastLeaveFailed
+        );
+    }
+
+    #[test]
+    fn multicast_membership_replicates_to_non_default_shards_and_is_owned_per_socket() {
+        const SHARDS: usize = 4;
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let peer = Ipv4Address::new([192, 0, 2, 20]);
+        let group = Ipv4Address::new([224, 0, 0, 251]);
+        let unspecified = crate::Ipv4Address::new([0, 0, 0, 0]);
+        let dst_port = 4040u16;
+
+        let device = RecordingNetworkInterface::accepting_transmissions(SHARDS);
+        let service = test_network_service_smp(SHARDS, device.clone());
+        block_on(service.add_address(
+            NetworkPortId::new(0),
+            map_ipv4_cidr(Ipv4Cidr::new(local, 24)),
+        ))
+        .expect("test address should be accepted");
+
+        // Choose a peer source port whose flow hash steers the multicast
+        // datagram to a non-default shard.
+        let (peer_port, target_shard) = (10_000u16..20_000)
+            .find_map(|port| {
+                let (frame, len) = ipv4_udp_frame(peer, port, group, dst_port, b"probe");
+                let rx = RxFrame::new(Bytes::copy_from_slice(&frame[..len]));
+                match rx_frame_owner(&rx, SHARDS) {
+                    RxFrameOwner::Shard(idx) if idx != DEFAULT_SHARD_IDX => Some((port, idx)),
+                    _ => None,
+                }
+            })
+            .expect("a source port must hash to a non-default shard");
+        assert_ne!(target_shard, DEFAULT_SHARD_IDX);
+
+        let first = block_on(service.udp_bind(NetworkIpAddress::Ipv4(unspecified), dst_port))
+            .expect("first UDP bind should succeed")
+            .socket;
+        let second = block_on(service.udp_bind(NetworkIpAddress::Ipv4(unspecified), 4041))
+            .expect("second UDP bind should succeed")
+            .socket;
+
+        // Join on `first` and verify every shard receives the membership
+        // and delivers a group datagram steered to `target_shard`.
+        block_on(service.udp_join_multicast_v4(first, map_ipv4_address(group), unspecified))
+            .expect("first socket multicast join should succeed");
+        for shard_idx in 0..SHARDS {
+            let shard = service.inner.state.shard_at(shard_idx).lock();
+            assert_eq!(
+                shard.stack.ipv4_multicast_memberships().count(),
+                1,
+                "shard {shard_idx} should hold the replicated multicast membership"
+            );
+        }
+
+        let (frame1, len1) = ipv4_udp_frame(peer, peer_port, group, dst_port, b"shard-rx-1");
+        device.deliver_on(target_shard, &frame1[..len1]);
+        let received = block_on(service.udp_receive(first, u32::MAX, 0))
+            .expect("UDP receive on non-default shard should succeed")
+            .expect("multicast datagram on non-default shard should be delivered");
+        assert_eq!(received.bytes.as_ref(), b"shard-rx-1");
+        assert_eq!(received.port, peer_port);
+
+        // `second` never joined: its leave must fail and must not drop
+        // `first`'s membership.
+        let err =
+            block_on(service.udp_leave_multicast_v4(second, map_ipv4_address(group), unspecified))
+                .expect_err("unjoined socket must not leave another socket's group");
+        assert_eq!(
+            err.detail,
+            crate::NetworkErrorDetail::UdpMulticastLeaveFailed
+        );
+
+        // `second` joins and then leaves; `first`'s membership survives.
+        block_on(service.udp_join_multicast_v4(second, map_ipv4_address(group), unspecified))
+            .expect("second socket multicast join should succeed");
+        block_on(service.udp_leave_multicast_v4(second, map_ipv4_address(group), unspecified))
+            .expect("second socket multicast leave should undo only its own join");
+
+        let (frame2, len2) = ipv4_udp_frame(peer, peer_port, group, dst_port, b"shard-rx-2");
+        device.deliver_on(target_shard, &frame2[..len2]);
+        let received = block_on(service.udp_receive(first, u32::MAX, 0))
+            .expect("UDP receive after second socket leave should succeed")
+            .expect("first socket should still receive group datagrams");
+        assert_eq!(received.bytes.as_ref(), b"shard-rx-2");
+
+        // Closing `first` releases its membership from every shard.
+        service.udp_close(first);
+        for shard_idx in 0..SHARDS {
+            let shard = service.inner.state.shard_at(shard_idx).lock();
+            assert_eq!(
+                shard.stack.ipv4_multicast_memberships().count(),
+                0,
+                "closing the last joined socket must clear shard {shard_idx}'s membership"
+            );
+        }
+
+        // A freshly bound socket on the same port must not receive group
+        // traffic left behind by the closed socket.
+        let third = block_on(service.udp_bind(NetworkIpAddress::Ipv4(unspecified), dst_port))
+            .expect("rebind after close should succeed")
+            .socket;
+        let (frame3, len3) = ipv4_udp_frame(peer, peer_port, group, dst_port, b"shard-rx-3");
+        device.deliver_on(target_shard, &frame3[..len3]);
+        block_on(service.poll_network_once(NetworkPollSource::Udp))
+            .expect("poll should drain unjoined multicast frame");
+        assert!(
+            service
+                .inner
+                .state
+                .shard_at(target_shard)
+                .lock()
+                .poll_udp_receive(third, usize::MAX)
+                .expect("UDP receive should poll")
+                .is_none(),
+            "multicast membership must not outlive the closed socket"
+        );
+        service.udp_close(second);
+        service.udp_close(third);
+    }
+
+    #[test]
+    fn concurrent_neighbor_learns_and_publish_from_shard_preserve_all_entries() {
+        const SHARDS: usize = 4;
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let device = RecordingNetworkInterface::accepting_transmissions(SHARDS);
+        let service = test_network_service_smp(SHARDS, device);
+        block_on(service.add_address(
+            NetworkPortId::new(0),
+            map_ipv4_cidr(Ipv4Cidr::new(local, 24)),
+        ))
+        .expect("test address should be accepted");
+
+        // Concurrent neighbor learns across threads must never clobber one
+        // another.
+        std::thread::scope(|scope| {
+            for worker in 0..SHARDS {
+                let control = &service.inner.control;
+                scope.spawn(move || {
+                    for offset in 0..4u8 {
+                        let last_octet = 20 + (worker as u8) * 4 + offset;
+                        control.learn_neighbor(NeighborEntry {
+                            ip: IpAddress::Ipv4(Ipv4Address::new([192, 0, 2, last_octet])),
+                            mac: [0x02, 0x00, 0x00, 0x00, worker as u8, offset],
+                            state: NeighborState::Reachable,
+                            updated_at: StackInstant::from_nanos(100),
+                        });
+                    }
+                });
+            }
+        });
+
+        // Publishing from the default shard (which has not synced the
+        // concurrent learns yet) must merge rather than overwrite them.
+        {
+            let default_shard = service.inner.state.shard_at(DEFAULT_SHARD_IDX).lock();
+            service.inner.control.publish_from_shard(&default_shard);
+        }
+        service.synchronize_control_plane();
+
+        for shard_idx in 0..SHARDS {
+            let shard = service.inner.state.shard_at(shard_idx).lock();
+            for worker in 0..SHARDS {
+                for offset in 0..4u8 {
+                    let last_octet = 20 + (worker as u8) * 4 + offset;
+                    let ip = IpAddress::Ipv4(Ipv4Address::new([192, 0, 2, last_octet]));
+                    let expected_mac = [0x02, 0x00, 0x00, 0x00, worker as u8, offset];
+                    let found = shard.stack.neighbors().find(|entry| entry.ip == ip);
+                    assert_eq!(
+                        found.map(|entry| entry.mac),
+                        Some(expected_mac),
+                        "shard {shard_idx} lost neighbor 192.0.2.{last_octet}"
+                    );
+                }
+            }
+        }
+
+        // A timestamp-only refresh of an unchanged neighbor must not bump
+        // the control-plane generation.
+        let generation_before = service.inner.control.generation();
+        service.inner.control.learn_neighbor(NeighborEntry {
+            ip: IpAddress::Ipv4(Ipv4Address::new([192, 0, 2, 20])),
+            mac: [0x02, 0x00, 0x00, 0x00, 0, 0],
+            state: NeighborState::Reachable,
+            updated_at: StackInstant::from_nanos(200),
+        });
+        assert_eq!(
+            service.inner.control.generation(),
+            generation_before,
+            "timestamp-only neighbor refresh must not advance control-plane generation"
+        );
+    }
+
+    #[test]
+    fn unchanged_control_plane_generation_skips_shard_resync_on_poll() {
+        const SHARDS: usize = 4;
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let device = RecordingNetworkInterface::accepting_transmissions(SHARDS);
+        let service = test_network_service_smp(SHARDS, device);
+        block_on(service.add_address(
+            NetworkPortId::new(0),
+            map_ipv4_cidr(Ipv4Cidr::new(local, 24)),
+        ))
+        .expect("test address should be accepted");
+
+        // One initial sync after configuration brought every shard up to
+        // date.
+        let syncs_after_config: Vec<u64> = (0..SHARDS)
+            .map(|idx| service.inner.state.shard_at(idx).lock().control_plane_syncs)
+            .collect();
+        assert!(syncs_after_config.iter().all(|count| *count >= 1));
+
+        // Repeated polls and sync calls with no control-plane mutation must
+        // not copy any tables into any shard.
+        let generation_before = service.inner.control.generation();
+        for _ in 0..5 {
+            block_on(service.poll_network_once(NetworkPollSource::Tcp))
+                .expect("poll should succeed");
+            service.synchronize_control_plane();
+        }
+        assert_eq!(service.inner.control.generation(), generation_before);
+        for (idx, expected) in syncs_after_config.iter().enumerate() {
+            assert_eq!(
+                service.inner.state.shard_at(idx).lock().control_plane_syncs,
+                *expected,
+                "shard {idx} resynced despite unchanged control-plane generation"
+            );
+        }
+
+        // A real neighbor change advances generation and triggers exactly
+        // one resync per shard, after which polls are no-ops again.
+        service.inner.control.learn_neighbor(NeighborEntry {
+            ip: IpAddress::Ipv4(Ipv4Address::new([192, 0, 2, 99])),
+            mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x99],
+            state: NeighborState::Reachable,
+            updated_at: StackInstant::from_nanos(10),
+        });
+        assert_eq!(service.inner.control.generation(), generation_before + 1);
+        block_on(service.poll_network_once(NetworkPollSource::Tcp)).expect("poll should succeed");
+        block_on(service.poll_network_once(NetworkPollSource::Tcp)).expect("poll should succeed");
+        for (idx, expected) in syncs_after_config.iter().enumerate() {
+            assert_eq!(
+                service.inner.state.shard_at(idx).lock().control_plane_syncs,
+                expected + 1,
+                "shard {idx} should resync exactly once for one generation bump"
+            );
+        }
+    }
+
+    #[test]
+    fn wait_for_configured_fast_path_skips_configuration_drive_when_already_configured() {
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let device = RecordingNetworkInterface::accepting_transmissions(2);
+        let service = test_network_service_smp(2, device.clone());
+        block_on(service.add_address(
+            NetworkPortId::new(0),
+            map_ipv4_cidr(Ipv4Cidr::new(local, 24)),
+        ))
+        .expect("test address should be accepted");
+
+        let drains_before = device.receive_drains();
+        let tx_before = device.transmitted_frames().len();
+        let syncs_before = service.inner.state.shard_at(0).lock().control_plane_syncs;
+
+        block_on(service.wait_for_ipv4_configured(
+            1_000_000,
+            udp_configuration_timeout,
+            udp_configuration_error,
+        ))
+        .expect("configured interface should answer readiness immediately");
+
+        assert_eq!(
+            device.receive_drains(),
+            drains_before,
+            "already-configured wait_for_ipv4_configured must not poll the device"
+        );
+        assert_eq!(
+            device.transmitted_frames().len(),
+            tx_before,
+            "already-configured wait_for_ipv4_configured must not transmit DHCP/RS frames"
+        );
+        assert_eq!(
+            service.inner.state.shard_at(0).lock().control_plane_syncs,
+            syncs_before,
+            "already-configured fast path must not resync an up-to-date shard"
+        );
+
+        // IPv6-only resolver readiness must also take the fast path without
+        // polling the device.
+        let ipv6_device = RecordingNetworkInterface::accepting_transmissions(2);
+        let ipv6_service = test_network_service_smp(2, ipv6_device.clone());
+        {
+            let mut shard = ipv6_service.inner.state.shard_at(0).lock();
+            shard
+                .stack
+                .add_ipv6_address(Ipv6Cidr::new(
+                    Ipv6Address::new([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                    64,
+                ))
+                .expect("IPv6 address should install");
+            shard.stack.replace_ipv6_dns_servers([Ipv6Address::new([
+                0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 53,
+            ])]);
+            ipv6_service.inner.control.publish_from_shard(&shard);
+        }
+        ipv6_service.synchronize_control_plane();
+        let drains_before = ipv6_device.receive_drains();
+        block_on(ipv6_service.wait_for_dns_configured(
+            1_000_000,
+            udp_configuration_timeout,
+            udp_configuration_error,
+        ))
+        .expect("IPv6 resolver readiness should take the fast path");
+        assert_eq!(
+            ipv6_device.receive_drains(),
+            drains_before,
+            "already-configured IPv6 DNS readiness must not poll the device"
         );
     }
 
@@ -6521,6 +8458,7 @@ mod tests {
             received_frames: 0,
             reclaimed_tx: 0,
             transmitted_frames: 8,
+            deferred_tx: false,
         });
         assert_eq!(poll.budget().tx_frames, 16);
 
@@ -6528,6 +8466,7 @@ mod tests {
             received_frames: 0,
             reclaimed_tx: 0,
             transmitted_frames: 0,
+            deferred_tx: false,
         });
         assert_eq!(poll.budget().tx_frames, 8);
     }
@@ -6543,11 +8482,13 @@ mod tests {
             received_frames: 0,
             reclaimed_tx: 8,
             transmitted_frames: 8,
+            deferred_tx: false,
         };
         let rx_full = NetworkPollProgress {
             received_frames: 8,
             reclaimed_tx: 0,
             transmitted_frames: 0,
+            deferred_tx: false,
         };
 
         assert!(!tx_only.receive_saturated(budget));
@@ -6562,6 +8503,7 @@ mod tests {
                 received_frames: 0,
                 reclaimed_tx: 0,
                 transmitted_frames: 0,
+                deferred_tx: false,
             }
             .is_idle()
         );
@@ -6571,16 +8513,25 @@ mod tests {
                 received_frames: 1,
                 reclaimed_tx: 0,
                 transmitted_frames: 0,
+                deferred_tx: false,
             },
             NetworkPollProgress {
                 received_frames: 0,
                 reclaimed_tx: 1,
                 transmitted_frames: 0,
+                deferred_tx: false,
             },
             NetworkPollProgress {
                 received_frames: 0,
                 reclaimed_tx: 0,
                 transmitted_frames: 1,
+                deferred_tx: false,
+            },
+            NetworkPollProgress {
+                received_frames: 0,
+                reclaimed_tx: 0,
+                transmitted_frames: 0,
+                deferred_tx: true,
             },
         ] {
             assert!(!progress.is_idle());
@@ -6599,6 +8550,7 @@ mod tests {
             received_frames: 1,
             reclaimed_tx: 0,
             transmitted_frames: 0,
+            deferred_tx: false,
         };
         let budget = NetworkPollBudget {
             rx_frames: 8,
@@ -6626,11 +8578,13 @@ mod tests {
             received_frames: 0,
             reclaimed_tx: 1,
             transmitted_frames: 0,
+            deferred_tx: false,
         };
         let idle = NetworkPollProgress {
             received_frames: 0,
             reclaimed_tx: 0,
             transmitted_frames: 0,
+            deferred_tx: false,
         };
         let budget = NetworkPollBudget {
             rx_frames: 8,
@@ -6868,6 +8822,499 @@ mod tests {
         );
     }
 
+    /// #651: a driver-refused receive drain still lets the poll drive
+    /// TCP timers and transmit queued egress rather than returning
+    /// early out of the receive loop.
+    #[test]
+    fn a_refused_receive_drain_still_drives_tcp_and_transmits_egress() {
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let peer = Ipv4Address::new([192, 0, 2, 20]);
+        let device = RecordingNetworkInterface::accepting_transmissions(1);
+        let service = test_network_service_on(device.clone());
+        let state = &service.inner.state;
+        let owner = super::DEFAULT_SHARD_IDX;
+
+        let stream = {
+            let mut shard = state.shard_at(owner).lock();
+            shard
+                .stack
+                .add_ipv4_address(Ipv4Cidr::new(local, 24))
+                .expect("test address should be accepted");
+            shard.stack.learn_neighbor(NeighborEntry {
+                ip: IpAddress::Ipv4(peer),
+                mac: PEER_MAC,
+                state: NeighborState::Reachable,
+                updated_at: StackInstant::from_nanos(0),
+            });
+            service.inner.control.publish_from_shard(&shard);
+            let socket = shard
+                .stack
+                .open_tcp_connect(
+                    TcpEndpoint {
+                        address: IpAddress::Ipv4(local),
+                        port: 49_152,
+                    },
+                    TcpEndpoint {
+                        address: IpAddress::Ipv4(peer),
+                        port: 80,
+                    },
+                    7,
+                )
+                .expect("the test connection should allocate a socket");
+            shard.insert_tcp_stream(socket)
+        };
+        let (syn_ack, syn_ack_len) = ipv4_tcp_frame(
+            peer,
+            local,
+            TcpHeader {
+                source_port: 80,
+                destination_port: 49_152,
+                sequence: 100,
+                acknowledgement: 8,
+                flags: TcpFlags::SYN.union(TcpFlags::ACK),
+                window_size: u16::MAX,
+            },
+            &[],
+        );
+        state
+            .shard_at(owner)
+            .lock()
+            .stack
+            .receive_frame(&syn_ack[..syn_ack_len], StackInstant::from_nanos(1))
+            .expect("the SYN-ACK should establish the connection");
+        while state.shard_at(owner).lock().stack.take_outbound().is_some() {}
+
+        // Queue outbound TCP data that needs `drive_tcp` to segment and
+        // `submit_network_transmit` to put on the wire, then deliver an
+        // ARP request followed by a receive refusal on pair 0.
+        let mut payload = Bytes::from_static(b"after-refusal");
+        state
+            .with_handle(stream, |shard| {
+                shard.try_write_tcp_bytes(stream, &mut payload)
+            })
+            .expect("the established socket should queue outbound bytes");
+        assert!(payload.is_empty());
+
+        let (arp, arp_len) = arp_request_frame(peer, local);
+        device.deliver_on(0, &arp[..arp_len]);
+        device.refuse_on(0, helios_hal::io::IoError::DeviceFault);
+
+        let poll = NetworkPollState::new(
+            service.inner.poll.base_rx_budget,
+            service.inner.poll.base_tx_completion_budget,
+            service.inner.poll.base_tx_frame_budget,
+        );
+        let Err(error) = block_on(service.poll_network_once_with_tcp_read(
+            NetworkPollSource::Pump,
+            None,
+            true,
+            NetworkPollScope::Pair {
+                pair: 0,
+                interface_wide: true,
+            },
+            &poll,
+        )) else {
+            panic!("a pump still sees a refusal on its own pair");
+        };
+        assert_eq!(error, helios_hal::io::IoError::DeviceFault);
+
+        let queue = service.stats().queues[owner];
+        assert_eq!(queue.rx_frames, 1);
+        assert_eq!(queue.rx_device_refusals, 1);
+
+        let transmitted = device.transmitted_frames();
+        assert!(
+            transmitted.iter().any(|frame| {
+                EthernetFrame::parse(frame)
+                    .filter(|eth| eth.protocol == EthernetProtocol::Arp)
+                    .and_then(|eth| ArpPacket::parse(eth.payload))
+                    .is_some_and(|arp| arp.operation == ArpOperation::Reply)
+            }),
+            "the ARP reply generated before the refusal must still be transmitted"
+        );
+        assert!(
+            transmitted.iter().any(|frame| {
+                EthernetFrame::parse(frame)
+                    .filter(|eth| eth.protocol == EthernetProtocol::Ipv4)
+                    .and_then(|eth| Ipv4Packet::parse(eth.payload))
+                    .filter(|ip| ip.protocol == IpProtocol::Tcp)
+                    .and_then(|ip| TcpPacket::parse(ip.payload))
+                    .is_some_and(|tcp| tcp.payload == b"after-refusal")
+            }),
+            "TCP timers and transmit must still run after a refused receive drain"
+        );
+    }
+
+    /// #651: a driver-refused receive drain on pair 1 is counted
+    /// against pair 1 and does not fail a stream whose own shard lives
+    /// on pair 0, while a stream on pair 1 still observes its own
+    /// pair's refusal.
+    #[test]
+    fn a_refused_receive_drain_only_reaches_operations_on_the_refusing_pair() {
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let peer = Ipv4Address::new([198, 51, 100, 20]);
+        let device = RecordingNetworkInterface::accepting_transmissions(2);
+        let service = test_network_service_smp(2, device.clone());
+        let state = &service.inner.state;
+
+        let open_established = |owner: usize| {
+            let local_port = (49_152u16..)
+                .find(|port| {
+                    super::shard_idx_for_flow(
+                        IpAddress::Ipv4(local),
+                        *port,
+                        IpAddress::Ipv4(peer),
+                        80,
+                        2,
+                    ) == owner
+                })
+                .expect("some ephemeral port hashes to the target shard");
+            let mut shard = state.shard_at(owner).lock();
+            shard
+                .stack
+                .add_ipv4_address(Ipv4Cidr::new(local, 24))
+                .expect("test address should be accepted");
+            shard.stack.learn_neighbor(NeighborEntry {
+                ip: IpAddress::Ipv4(peer),
+                mac: PEER_MAC,
+                state: NeighborState::Reachable,
+                updated_at: StackInstant::from_nanos(0),
+            });
+            service.inner.control.publish_from_shard(&shard);
+            let socket = shard
+                .stack
+                .open_tcp_connect(
+                    TcpEndpoint {
+                        address: IpAddress::Ipv4(local),
+                        port: local_port,
+                    },
+                    TcpEndpoint {
+                        address: IpAddress::Ipv4(peer),
+                        port: 80,
+                    },
+                    7,
+                )
+                .expect("the test connection should allocate a socket");
+            let stream = shard.insert_tcp_stream(socket);
+            let (syn_ack, syn_ack_len) = ipv4_tcp_frame(
+                peer,
+                local,
+                TcpHeader {
+                    source_port: 80,
+                    destination_port: local_port,
+                    sequence: 100,
+                    acknowledgement: 8,
+                    flags: TcpFlags::SYN.union(TcpFlags::ACK),
+                    window_size: u16::MAX,
+                },
+                &[],
+            );
+            shard
+                .stack
+                .receive_frame(&syn_ack[..syn_ack_len], StackInstant::from_nanos(1))
+                .expect("the SYN-ACK should establish the connection");
+            while shard.stack.take_outbound().is_some() {}
+            stream
+        };
+
+        let stream_pair_0 = open_established(0);
+        let stream_pair_1 = open_established(1);
+
+        // Pair 1 faults while pair 0's stream writes: pair 0 must
+        // succeed and transmit its data, and pair 1's refusal is still
+        // counted against pair 1.
+        device.refuse_on(1, helios_hal::io::IoError::DeviceFault);
+        let written = block_on(service.tcp_write_some_bytes(
+            stream_pair_0,
+            Bytes::from_static(b"pair-zero-ok"),
+            u64::MAX,
+        ))
+        .expect("a refusal on pair 1 must not fail a stream on pair 0");
+        assert_eq!(written, b"pair-zero-ok".len());
+        let stats = service.stats();
+        assert_eq!(stats.queues[0].rx_device_refusals, 0);
+        assert_eq!(stats.queues[1].rx_device_refusals, 1);
+        assert!(
+            device.transmitted_frames().iter().any(|frame| {
+                EthernetFrame::parse(frame)
+                    .filter(|eth| eth.protocol == EthernetProtocol::Ipv4)
+                    .and_then(|eth| Ipv4Packet::parse(eth.payload))
+                    .filter(|ip| ip.protocol == IpProtocol::Tcp)
+                    .and_then(|ip| TcpPacket::parse(ip.payload))
+                    .is_some_and(|tcp| tcp.payload == b"pair-zero-ok")
+            }),
+            "pair 0's write still reaches the wire"
+        );
+
+        // A refusal on pair 1 DOES reach a stream whose own pair is 1.
+        device.refuse_on(1, helios_hal::io::IoError::DeviceFault);
+        let err = block_on(service.drive_tcp_for_stream(stream_pair_1))
+            .expect_err("a stream on pair 1 must observe a refusal on pair 1");
+        assert_eq!(err.detail, NetworkErrorDetail::VirtioAdvanceFailed);
+        assert_eq!(service.stats().queues[1].rx_device_refusals, 2);
+    }
+
+    /// #651: frames dispatched as `RxFrameDispatch::Backpressured` are
+    /// already off the ring and must consume the poll's RX budget so a
+    /// peer flooding a full receive queue cannot spin the drain loop
+    /// without yielding, while refusals remain counted separately in
+    /// `rx_refused_frames`.
+    #[test]
+    fn backpressured_receive_frames_consume_the_poll_rx_budget() {
+        const SEGMENT_BYTES: usize = 64;
+
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let peer = Ipv4Address::new([192, 0, 2, 20]);
+        let device = RecordingNetworkInterface::accepting_transmissions(1);
+        let service = test_network_service_on(device.clone());
+        let state = &service.inner.state;
+        let owner = super::DEFAULT_SHARD_IDX;
+
+        let _stream = {
+            let mut shard = state.shard_at(owner).lock();
+            shard
+                .stack
+                .add_ipv4_address(Ipv4Cidr::new(local, 24))
+                .expect("test address should be accepted");
+            service.inner.control.publish_from_shard(&shard);
+            let socket = shard
+                .stack
+                .open_tcp_connect(
+                    TcpEndpoint {
+                        address: IpAddress::Ipv4(local),
+                        port: 49_152,
+                    },
+                    TcpEndpoint {
+                        address: IpAddress::Ipv4(peer),
+                        port: 80,
+                    },
+                    7,
+                )
+                .expect("the test connection should allocate a socket");
+            shard.insert_tcp_stream(socket)
+        };
+        let (syn_ack, syn_ack_len) = ipv4_tcp_frame(
+            peer,
+            local,
+            TcpHeader {
+                source_port: 80,
+                destination_port: 49_152,
+                sequence: 100,
+                acknowledgement: 8,
+                flags: TcpFlags::SYN.union(TcpFlags::ACK),
+                window_size: u16::MAX,
+            },
+            &[],
+        );
+        state
+            .shard_at(owner)
+            .lock()
+            .stack
+            .receive_frame(&syn_ack[..syn_ack_len], StackInstant::from_nanos(1))
+            .expect("the SYN-ACK should establish the connection");
+
+        // Fill the socket's out-of-order receive queue with
+        // non-contiguous segments inside the open window until the
+        // stack refuses the next one with `ReceiveBackpressure`.
+        let payload = [0u8; SEGMENT_BYTES];
+        let mut sequence = 101u32 + SEGMENT_BYTES as u32;
+        let mut segments = 0usize;
+        loop {
+            assert!(
+                segments <= 128,
+                "out-of-order receive queue should saturate within its bounded capacity"
+            );
+            let (segment, segment_len) = ipv4_tcp_frame(
+                peer,
+                local,
+                TcpHeader {
+                    source_port: 80,
+                    destination_port: 49_152,
+                    sequence,
+                    acknowledgement: 8,
+                    flags: TcpFlags::ACK,
+                    window_size: u16::MAX,
+                },
+                &payload,
+            );
+            match state.shard_at(owner).lock().stack.receive_frame(
+                &segment[..segment_len],
+                StackInstant::from_nanos(2 + segments as u64),
+            ) {
+                Ok(_) => {
+                    sequence = sequence.wrapping_add((SEGMENT_BYTES * 2) as u32);
+                    segments += 1;
+                }
+                Err(StackError::ReceiveBackpressure) => break,
+                Err(error) => panic!("unexpected receive error while filling queue: {error:?}"),
+            }
+        }
+        while state.shard_at(owner).lock().stack.take_outbound().is_some() {}
+
+        let rx_budget = service
+            .inner
+            .poll
+            .budget()
+            .rx_frames
+            .min(service.inner.stack_rx_budget);
+        let overflow = 5usize;
+        let (segment, segment_len) = ipv4_tcp_frame(
+            peer,
+            local,
+            TcpHeader {
+                source_port: 80,
+                destination_port: 49_152,
+                sequence,
+                acknowledgement: 8,
+                flags: TcpFlags::ACK,
+                window_size: u16::MAX,
+            },
+            &payload,
+        );
+        for _ in 0..(rx_budget + overflow) {
+            device.deliver_on(0, &segment[..segment_len]);
+        }
+
+        let (progress, budget) =
+            block_on(service.poll_network_receive_once(NetworkPollSource::Pump))
+                .expect("the poll should stop at its receive budget");
+        assert_eq!(
+            progress.received_frames, rx_budget,
+            "every backpressured frame taken off the ring consumes the poll's RX budget"
+        );
+        let stats = service.stats().queues[owner];
+        assert_eq!(
+            stats.rx_frames, 0,
+            "refused frames must stay out of rx_frames"
+        );
+        assert_eq!(
+            stats.rx_refused_frames, rx_budget as u64,
+            "refusals stay counted separately in rx_refused_frames"
+        );
+        let mut cadence = NetworkPumpCadence::new();
+        assert_ne!(
+            cadence.complete(progress, budget),
+            NetworkPumpAction::Wait,
+            "a backpressured drain is not idle"
+        );
+
+        // The remaining frames past the budget stayed on the ring for
+        // the next poll round.
+        let (second, _) = block_on(service.poll_network_receive_once(NetworkPollSource::Pump))
+            .expect("the second poll drains the remaining backpressured frames");
+        assert_eq!(second.received_frames, overflow);
+        assert_eq!(
+            service.stats().queues[owner].rx_refused_frames,
+            (rx_budget + overflow) as u64
+        );
+    }
+
+    /// #651: when transmit comes back `OutboundBatchStatus::Deferred`
+    /// because another processor holds the pair's TX ring lock, a pump
+    /// must not treat the round as idle and park on its timer; it
+    /// yields to retry, and an operation that hits deferral wakes the
+    /// pair's parked pump.
+    #[test]
+    fn deferred_egress_keeps_the_pump_from_parking_and_wakes_it_from_operations() {
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let peer = Ipv4Address::new([192, 0, 2, 20]);
+        let device = RecordingNetworkInterface::accepting_transmissions(2);
+        let service = test_network_service_smp(2, device.clone());
+        let state = &service.inner.state;
+        let owner = super::DEFAULT_SHARD_IDX;
+
+        {
+            let mut shard = state.shard_at(owner).lock();
+            shard
+                .stack
+                .add_ipv4_address(Ipv4Cidr::new(local, 24))
+                .expect("test address should be accepted");
+            service.inner.control.publish_from_shard(&shard);
+            // Queue an outbound ARP reply on shard 0 without sending it.
+            let (arp, arp_len) = arp_request_frame(peer, local);
+            shard
+                .stack
+                .receive_frame(&arp[..arp_len], StackInstant::from_nanos(1))
+                .expect("ARP request should queue a reply");
+        }
+
+        let poll = NetworkPollState::new(
+            service.inner.poll.base_rx_budget,
+            service.inner.poll.base_tx_completion_budget,
+            service.inner.poll.base_tx_frame_budget,
+        );
+        let mut cadence = NetworkPumpCadence::new();
+
+        // Another processor holds pair 0's TX lock (e.g. reclaiming
+        // completions in a receive-only burst).
+        let tx_hold = device.hold_tx(0);
+        let deferred = block_on(service.poll_network_once_with_tcp_read(
+            NetworkPollSource::Pump,
+            None,
+            true,
+            NetworkPollScope::Pair {
+                pair: 0,
+                interface_wide: true,
+            },
+            &poll,
+        ))
+        .expect("a deferred submit is not a device error");
+        assert_eq!(deferred.progress.transmitted_frames, 0);
+        assert!(deferred.progress.deferred_tx);
+        assert!(!deferred.progress.is_idle());
+        assert_eq!(
+            cadence.complete(deferred.progress, deferred.budget),
+            NetworkPumpAction::Yield,
+            "a pump with deferred egress yields to retry instead of parking on its timer"
+        );
+        assert!(device.transmitted_frames().is_empty());
+
+        // An interface-scoped operation that hits `Deferred` on pair 0
+        // wakes pair 0's parked pump so the queued frame is not left
+        // behind when the operation returns.
+        let pump_wait = service.pump_shard_wait(0, true);
+        let mut parked_pump = core::pin::pin!(
+            service.wait_for_shard_progress(pump_wait, core::time::Duration::from_secs(3600))
+        );
+        assert!(block_on(poll_once(parked_pump.as_mut())).is_none());
+
+        let (op_progress, _) = block_on(service.poll_network_once(NetworkPollSource::Tcp))
+            .expect("the operation poll handles deferred egress cleanly");
+        assert!(op_progress.deferred_tx);
+        assert!(
+            block_on(poll_once(parked_pump.as_mut())).is_some(),
+            "a deferred submit from an operation must wake the pair's parked pump"
+        );
+
+        // Once the TX lock holder releases it, the next pump round
+        // transmits the queued ARP reply and stops reporting deferred.
+        drop(tx_hold);
+        let sent = block_on(service.poll_network_once_with_tcp_read(
+            NetworkPollSource::Pump,
+            None,
+            true,
+            NetworkPollScope::Pair {
+                pair: 0,
+                interface_wide: true,
+            },
+            &poll,
+        ))
+        .expect("the pump transmits once the TX lock is released");
+        assert!(sent.progress.transmitted_frames >= 1);
+        assert!(!sent.progress.deferred_tx);
+        let transmitted = device.transmitted_frames();
+        assert_eq!(transmitted.len(), sent.progress.transmitted_frames);
+        assert!(
+            transmitted.iter().any(|frame| {
+                EthernetFrame::parse(frame)
+                    .filter(|eth| eth.protocol == EthernetProtocol::Arp)
+                    .and_then(|eth| ArpPacket::parse(eth.payload))
+                    .is_some_and(|arp| arp.operation == ArpOperation::Reply)
+            }),
+            "the deferred ARP reply must be transmitted once the TX lock is released"
+        );
+    }
+
     #[test]
     fn a_receive_sweep_covers_every_queue_pair_starting_with_the_local_one() {
         for pair_count in 1..=8usize {
@@ -6881,5 +9328,1000 @@ mod tests {
                 assert_eq!(sorted, (0..pair_count).collect::<Vec<_>>());
             }
         }
+    }
+
+    fn configure_ipv4_dns_service() -> (
+        super::NetworkService<TestCpu, RecordingNetworkInterface>,
+        RecordingNetworkInterface,
+        Ipv4Address,
+        Ipv4Address,
+    ) {
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let resolver = Ipv4Address::new([192, 0, 2, 53]);
+        let device = RecordingNetworkInterface::accepting_transmissions(1);
+        let service = test_network_service_on(device.clone());
+        service.inner.state.with_mut(|shard| {
+            shard
+                .stack
+                .add_ipv4_address(Ipv4Cidr::new(local, 24))
+                .expect("test IPv4 configuration should succeed");
+            let _ = shard.dns_servers.try_push(resolver);
+            shard.stack.learn_neighbor(NeighborEntry {
+                ip: IpAddress::Ipv4(resolver),
+                mac: [0x02, 0, 0, 0, 0, 53],
+                state: NeighborState::Reachable,
+                updated_at: StackInstant::from_nanos(0),
+            });
+            service.inner.control.publish_from_shard(shard);
+        });
+        service.synchronize_control_plane();
+        (service, device, local, resolver)
+    }
+
+    fn decode_transmitted_udp_dns(frame: &[u8]) -> Option<(u16, u16, &[u8])> {
+        let ethernet = EthernetFrame::parse(frame)?;
+        if ethernet.protocol != EthernetProtocol::Ipv4 {
+            return None;
+        }
+        let ipv4 = Ipv4Packet::parse(ethernet.payload)?;
+        if ipv4.protocol != IpProtocol::Udp {
+            return None;
+        }
+        let udp = UdpPacket::parse(ipv4.payload)?;
+        if udp.destination_port != super::DNS_PORT || udp.payload.len() < 12 {
+            return None;
+        }
+        let id = u16::from_be_bytes([udp.payload[0], udp.payload[1]]);
+        Some((udp.source_port, id, udp.payload))
+    }
+
+    fn encode_https_reply_payload(
+        query_id: u16,
+        qname: &str,
+        flags: u16,
+        records: &[(&str, u16, u32, Vec<u8>)],
+    ) -> Vec<u8> {
+        let push_labels = |out: &mut Vec<u8>, domain: &str| {
+            if domain == "." {
+                out.push(0);
+                return;
+            }
+            for label in domain.split('.') {
+                out.push(label.len() as u8);
+                out.extend_from_slice(label.as_bytes());
+            }
+            out.push(0);
+        };
+        let mut out = Vec::new();
+        out.extend_from_slice(&query_id.to_be_bytes());
+        out.extend_from_slice(&flags.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&(records.len() as u16).to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        push_labels(&mut out, qname);
+        out.extend_from_slice(&65u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        for (owner, rtype, ttl, rdata) in records {
+            push_labels(&mut out, owner);
+            out.extend_from_slice(&rtype.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&ttl.to_be_bytes());
+            out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            out.extend_from_slice(rdata);
+        }
+        out
+    }
+
+    #[test]
+    fn dns_resolve_https_short_circuits_ip_literals_and_rejects_malformed_names() {
+        let service = test_network_service();
+        assert_eq!(
+            block_on(service.dns_resolve_https("192.0.2.1", 443, SECOND)).expect("IPv4 literal"),
+            None
+        );
+        assert_eq!(
+            block_on(service.dns_resolve_https("2001:db8::1", 443, SECOND)).expect("IPv6 literal"),
+            None
+        );
+        assert_eq!(
+            block_on(service.dns_resolve_https("[2001:db8::1]", 8443, SECOND))
+                .expect("bracketed IPv6 literal"),
+            None
+        );
+        let err = block_on(service.dns_resolve_https("", 443, SECOND))
+            .expect_err("empty hostname must fail query construction");
+        assert_eq!(err.kind, crate::DnsErrorKind::UnresolvedHost);
+    }
+
+    #[test]
+    fn dns_resolve_https_queries_prefixed_qname_chases_alias_and_handles_rcodes() {
+        let (service, device, local, resolver) = configure_ipv4_dns_service();
+        let waker = core::task::Waker::noop();
+        let mut cx = core::task::Context::from_waker(waker);
+
+        // 1. Non-443 port sends `_8443._https.example.com` Type 65 and decodes ServiceMode.
+        {
+            let mut fut = core::pin::pin!(service.dns_resolve_https("example.com", 8443, SECOND));
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            let tx = device.transmitted_frames();
+            let (client_port, query_id, dns_wire) = tx
+                .iter()
+                .rev()
+                .find_map(|frame| decode_transmitted_udp_dns(frame))
+                .expect("expected outbound UDP DNS query");
+            let expected_qname =
+                super::DnsWireName::https_qname("example.com", 8443).expect("valid qname");
+            assert_eq!(
+                &dns_wire[12..12 + expected_qname.as_wire().len()],
+                expected_qname.as_wire()
+            );
+
+            // ServiceMode: priority 1, target `.`, alpn=["h3"], port=8443, TTL 120s.
+            let rdata = alloc::vec![
+                0, 1, 0, // priority=1, target="."
+                0, 1, 0, 3, 2, b'h', b'3', // alpn=["h3"]
+                0, 3, 0, 2, 0x20, 0xfb, // port=8443
+            ];
+            let reply = encode_https_reply_payload(
+                query_id,
+                "_8443._https.example.com",
+                0x8180,
+                &[("_8443._https.example.com", 65, 120, rdata)],
+            );
+            let (frame, len) =
+                ipv4_udp_frame(resolver, super::DNS_PORT, local, client_port, &reply);
+            device.deliver_on(0, &frame[..len]);
+
+            let core::task::Poll::Ready(Ok(Some(record))) = fut.as_mut().poll(&mut cx) else {
+                panic!("expected Ready(Ok(Some(HttpsRecord)))");
+            };
+            assert_eq!(record.alpn, alloc::vec![alloc::string::String::from("h3")]);
+            assert_eq!(record.port, Some(8443));
+            assert_eq!(record.ttl_nanos, 120 * SECOND);
+        }
+
+        // 2. External AliasMode hop re-queries target and clamps TTL to minimum across hops.
+        {
+            let before = device.transmitted_frames().len();
+            let mut fut = core::pin::pin!(service.dns_resolve_https("alias.test", 443, SECOND));
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            let tx = device.transmitted_frames();
+            let (client_port, first_id, _) = decode_transmitted_udp_dns(&tx[before])
+                .expect("expected first AliasMode hop query");
+
+            let mut alias_rdata = alloc::vec![0, 0];
+            alias_rdata.extend_from_slice(
+                super::DnsWireName::from_host("real.test")
+                    .expect("valid host")
+                    .as_wire(),
+            );
+            let first_reply = encode_https_reply_payload(
+                first_id,
+                "alias.test",
+                0x8180,
+                &[("alias.test", 65, 45, alias_rdata)],
+            );
+            let (frame, len) =
+                ipv4_udp_frame(resolver, super::DNS_PORT, local, client_port, &first_reply);
+            device.deliver_on(0, &frame[..len]);
+
+            let before_second = device.transmitted_frames().len();
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            let tx = device.transmitted_frames();
+            let (_, second_id, second_wire) = decode_transmitted_udp_dns(&tx[before_second])
+                .expect("expected follow-up query for real.test");
+            let real_wire = super::DnsWireName::from_host("real.test").unwrap();
+            assert_eq!(
+                &second_wire[12..12 + real_wire.as_wire().len()],
+                real_wire.as_wire()
+            );
+
+            let service_rdata = alloc::vec![0, 1, 0, 0, 1, 0, 3, 2, b'h', b'3'];
+            let second_reply = encode_https_reply_payload(
+                second_id,
+                "real.test",
+                0x8180,
+                &[("real.test", 65, 300, service_rdata)],
+            );
+            let (frame, len) =
+                ipv4_udp_frame(resolver, super::DNS_PORT, local, client_port, &second_reply);
+            device.deliver_on(0, &frame[..len]);
+
+            let core::task::Poll::Ready(Ok(Some(record))) = fut.as_mut().poll(&mut cx) else {
+                panic!("expected Ready(Ok(Some(HttpsRecord))) after AliasMode hop");
+            };
+            assert_eq!(record.alpn, alloc::vec![alloc::string::String::from("h3")]);
+            assert_eq!(record.ttl_nanos, 45 * SECOND);
+        }
+
+        // 3. NXDOMAIN -> Ok(None), SERVFAIL -> Err(DnsError).
+        for (rcode_flags, expect_none) in [(0x8183u16, true), (0x8182u16, false)] {
+            let before = device.transmitted_frames().len();
+            let mut fut = core::pin::pin!(service.dns_resolve_https("missing.test", 443, SECOND));
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            let tx = device.transmitted_frames();
+            let (client_port, query_id, _) =
+                decode_transmitted_udp_dns(&tx[before]).expect("expected query");
+            let reply = encode_https_reply_payload(query_id, "missing.test", rcode_flags, &[]);
+            let (frame, len) =
+                ipv4_udp_frame(resolver, super::DNS_PORT, local, client_port, &reply);
+            device.deliver_on(0, &frame[..len]);
+
+            let core::task::Poll::Ready(outcome) = fut.as_mut().poll(&mut cx) else {
+                panic!("expected Ready after DNS response");
+            };
+            if expect_none {
+                assert_eq!(outcome.expect("NXDOMAIN must return Ok(None)"), None);
+            } else {
+                let err = outcome.expect_err("SERVFAIL must surface a DnsError");
+                assert_eq!(err.detail, crate::NetworkErrorDetail::DnsLookupFailed);
+            }
+        }
+    }
+
+    #[test]
+    fn dns_resolve_https_enforces_combined_cross_packet_and_in_packet_hop_budget() {
+        let (service, device, local, resolver) = configure_ipv4_dns_service();
+        let waker = core::task::Waker::noop();
+        let mut cx = core::task::Context::from_waker(waker);
+
+        // 1 external AliasMode hop + `DNS_MAX_CNAME_CHAIN` in-packet CNAME hops
+        // totals `DNS_MAX_CNAME_CHAIN + 1` hops and must resolve to `Ok(None)`.
+        for (in_packet_cnames, expect_some) in [
+            (super::DNS_MAX_CNAME_CHAIN, false),
+            (super::DNS_MAX_CNAME_CHAIN - 1, true),
+        ] {
+            let before = device.transmitted_frames().len();
+            let mut fut = core::pin::pin!(service.dns_resolve_https("start.test", 443, SECOND));
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            let tx = device.transmitted_frames();
+            let (client_port, first_id, _) = tx[before..]
+                .iter()
+                .rev()
+                .find_map(|frame| decode_transmitted_udp_dns(frame))
+                .expect("expected initial query");
+
+            let mut alias_rdata = alloc::vec![0, 0];
+            alias_rdata.extend_from_slice(
+                super::DnsWireName::from_host("hop1.test")
+                    .expect("valid host")
+                    .as_wire(),
+            );
+            let first_reply = encode_https_reply_payload(
+                first_id,
+                "start.test",
+                0x8180,
+                &[("start.test", 65, 120, alias_rdata)],
+            );
+            let (frame, len) =
+                ipv4_udp_frame(resolver, super::DNS_PORT, local, client_port, &first_reply);
+            device.deliver_on(0, &frame[..len]);
+
+            let before_second = device.transmitted_frames().len();
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            let tx = device.transmitted_frames();
+            let (_, second_id, _) = tx[before_second..]
+                .iter()
+                .rev()
+                .find_map(|frame| decode_transmitted_udp_dns(frame))
+                .expect("expected follow-up query");
+
+            let names: alloc::vec::Vec<alloc::string::String> = (1..=in_packet_cnames + 1)
+                .map(|idx| alloc::format!("hop{idx}.test"))
+                .collect();
+            let mut records = alloc::vec::Vec::new();
+            for pair in names.windows(2) {
+                records.push((
+                    pair[0].as_str(),
+                    5u16,
+                    120u32,
+                    super::DnsWireName::from_host(&pair[1])
+                        .expect("valid host")
+                        .as_wire()
+                        .to_vec(),
+                ));
+            }
+            records.push((
+                names[in_packet_cnames].as_str(),
+                65u16,
+                120u32,
+                alloc::vec![0, 1, 0, 0, 1, 0, 3, 2, b'h', b'3'],
+            ));
+            let second_reply = encode_https_reply_payload(second_id, "hop1.test", 0x8180, &records);
+            let (frame, len) =
+                ipv4_udp_frame(resolver, super::DNS_PORT, local, client_port, &second_reply);
+            device.deliver_on(0, &frame[..len]);
+
+            let core::task::Poll::Ready(outcome) = fut.as_mut().poll(&mut cx) else {
+                panic!("expected Ready after second DNS response");
+            };
+            let record = outcome.expect("chain budget check must not fail with DnsError");
+            assert_eq!(record.is_some(), expect_some);
+        }
+    }
+
+    #[test]
+    fn loopback_ipv4_and_ipv6_tcp_and_udp_work_without_dhcp_or_nic_tx() {
+        fn poll_ready<F: core::future::Future>(
+            mut fut: core::pin::Pin<&mut F>,
+            cx: &mut core::task::Context<'_>,
+        ) -> F::Output {
+            for _ in 0..16 {
+                if let core::task::Poll::Ready(out) = fut.as_mut().poll(cx) {
+                    return out;
+                }
+            }
+            panic!("loopback future did not complete within 16 polls");
+        }
+
+        let device = RecordingNetworkInterface::accepting_transmissions(1);
+        let service = test_network_service_on(device.clone());
+        let waker = core::task::Waker::noop();
+        let mut cx = core::task::Context::from_waker(waker);
+
+        for loopback in [
+            NetworkIpAddress::Ipv4(crate::Ipv4Address::new([127, 0, 0, 1])),
+            NetworkIpAddress::Ipv6(Ipv6Address::LOOPBACK),
+        ] {
+            let listener = {
+                let fut = core::pin::pin!(service.tcp_listen(loopback, 0, 4, 64));
+                poll_ready(fut, &mut cx).expect("loopback tcp listen must succeed without DHCP")
+            };
+            assert_ne!(listener.local_port, 0);
+
+            let client = {
+                let fut = core::pin::pin!(service.tcp_connect_address(
+                    loopback,
+                    listener.local_port,
+                    0,
+                    64,
+                    helios_hal::cpu::current_processor(),
+                    SECOND,
+                ));
+                poll_ready(fut, &mut cx).expect("loopback tcp connect must succeed without DHCP")
+            };
+            let accepted = {
+                let fut = core::pin::pin!(service.tcp_accept(listener.listener, SECOND));
+                poll_ready(fut, &mut cx).expect("loopback tcp accept must succeed")
+            };
+
+            {
+                let fut = core::pin::pin!(service.tcp_write_all_bytes(
+                    client,
+                    Bytes::from_static(b"hello"),
+                    SECOND,
+                ));
+                poll_ready(fut, &mut cx).expect("loopback tcp write");
+            }
+            let received = {
+                let fut = core::pin::pin!(service.tcp_read(accepted.stream, 32, SECOND));
+                poll_ready(fut, &mut cx).expect("loopback tcp read")
+            };
+            let received: alloc::vec::Vec<u8> = received
+                .into_iter()
+                .flat_map(|chunk| chunk.to_vec())
+                .collect();
+            assert_eq!(received.as_slice(), b"hello");
+
+            service.tcp_close(client);
+            service.tcp_close(accepted.stream);
+            service.tcp_listener_close(listener.listener);
+
+            let udp_server = {
+                let fut = core::pin::pin!(service.udp_bind(loopback, 0));
+                poll_ready(fut, &mut cx).expect("loopback udp bind must succeed")
+            };
+            let udp_client = {
+                let fut = core::pin::pin!(service.udp_bind(loopback, 0));
+                poll_ready(fut, &mut cx).expect("loopback udp client bind must succeed")
+            };
+            let sent = {
+                let fut = core::pin::pin!(service.udp_send_address(
+                    udp_client.socket,
+                    loopback,
+                    udp_server.local_port,
+                    b"dgram",
+                    SECOND,
+                ));
+                poll_ready(fut, &mut cx).expect("loopback udp send_address")
+            };
+            assert_eq!(sent, 5);
+            let dgram = {
+                let fut = core::pin::pin!(service.udp_receive(udp_server.socket, 64, SECOND));
+                poll_ready(fut, &mut cx)
+                    .expect("loopback udp receive")
+                    .expect("loopback udp datagram must arrive")
+            };
+            assert_eq!(dgram.bytes.as_ref(), b"dgram");
+            assert_eq!(dgram.address, loopback);
+
+            service.udp_close(udp_client.socket);
+            service.udp_close(udp_server.socket);
+        }
+
+        assert!(
+            device.transmitted_frames().is_empty(),
+            "loopback traffic must never be transmitted onto the NIC"
+        );
+    }
+
+    #[test]
+    fn nonblocking_tcp_connect_start_defers_immediate_reset_to_poll() {
+        fn poll_ready<F: core::future::Future>(
+            mut fut: core::pin::Pin<&mut F>,
+            cx: &mut core::task::Context<'_>,
+        ) -> F::Output {
+            for _ in 0..16 {
+                if let core::task::Poll::Ready(out) = fut.as_mut().poll(cx) {
+                    return out;
+                }
+            }
+            panic!("non-blocking connect future did not complete within 16 polls");
+        }
+
+        let device = RecordingNetworkInterface::accepting_transmissions(1);
+        let service = test_network_service_on(device);
+        let waker = core::task::Waker::noop();
+        let mut cx = core::task::Context::from_waker(waker);
+
+        for loopback in [
+            NetworkIpAddress::Ipv4(crate::Ipv4Address::new([127, 0, 0, 1])),
+            NetworkIpAddress::Ipv6(Ipv6Address::LOOPBACK),
+        ] {
+            let (stream, progress) = {
+                let fut = core::pin::pin!(service.tcp_connect_start(loopback, 65_432, 0, 64));
+                poll_ready(fut, &mut cx)
+                    .expect("non-blocking connect start must return Pending even on immediate RST")
+            };
+            assert_eq!(progress, crate::TcpConnectPoll::Pending);
+
+            let error = {
+                let fut = core::pin::pin!(service.tcp_connect_poll(stream));
+                poll_ready(fut, &mut cx).expect_err("subsequent poll must report the peer RST")
+            };
+            assert_eq!(
+                error.detail,
+                crate::NetworkErrorDetail::TcpClosedDuringConnect
+            );
+
+            service.tcp_close(stream);
+
+            let listener = {
+                let fut = core::pin::pin!(service.tcp_listen(loopback, 0, 4, 64));
+                poll_ready(fut, &mut cx).expect("loopback tcp listen must succeed")
+            };
+            let (client, progress) = {
+                let fut = core::pin::pin!(service.tcp_connect_start(
+                    loopback,
+                    listener.local_port,
+                    0,
+                    64,
+                ));
+                poll_ready(fut, &mut cx).expect(
+                    "non-blocking connect start must return Pending even on immediate loopback handshake",
+                )
+            };
+            assert_eq!(progress, crate::TcpConnectPoll::Pending);
+
+            let polled = {
+                let fut = core::pin::pin!(service.tcp_connect_poll(client));
+                poll_ready(fut, &mut cx).expect("subsequent poll must report Connected")
+            };
+            assert_eq!(polled, crate::TcpConnectPoll::Connected);
+
+            service.tcp_close(client);
+            service.tcp_listener_close(listener.listener);
+        }
+    }
+
+    fn configure_ipv4_manual_clock_service() -> (
+        super::NetworkService<ManualClockCpu, RecordingNetworkInterface>,
+        ManualClockCpu,
+        RecordingNetworkInterface,
+        Ipv4Address,
+        Ipv4Address,
+        Ipv4Address,
+    ) {
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let peer = Ipv4Address::new([192, 0, 2, 20]);
+        let resolver = Ipv4Address::new([192, 0, 2, 53]);
+        let cpu = ManualClockCpu::new();
+        let device = RecordingNetworkInterface::accepting_transmissions(1);
+        let service = super::NetworkService::new(
+            cpu.clone(),
+            crate::test_support::single_node_pool(1),
+            crate::test_support::test_profile_sink(),
+            crate::test_support::test_uptime_clock(),
+            crate::test_support::test_timer(cpu.clone()),
+            device.clone(),
+            test_root_entropy(),
+        );
+        service.inner.state.with_mut(|shard| {
+            shard
+                .stack
+                .add_ipv4_address(Ipv4Cidr::new(local, 24))
+                .expect("test IPv4 configuration should succeed");
+            let _ = shard.dns_servers.try_push(resolver);
+            shard.stack.learn_neighbor(NeighborEntry {
+                ip: IpAddress::Ipv4(peer),
+                mac: [0x02, 0, 0, 0, 0, 20],
+                state: NeighborState::Reachable,
+                updated_at: StackInstant::from_nanos(0),
+            });
+            shard.stack.learn_neighbor(NeighborEntry {
+                ip: IpAddress::Ipv4(resolver),
+                mac: [0x02, 0, 0, 0, 0, 53],
+                state: NeighborState::Reachable,
+                updated_at: StackInstant::from_nanos(0),
+            });
+            service.inner.control.publish_from_shard(shard);
+        });
+        service.synchronize_control_plane();
+        (service, cpu, device, local, peer, resolver)
+    }
+
+    fn decode_dns_query_qtype(dns_wire: &[u8]) -> Option<u16> {
+        let mut cursor = 12;
+        while cursor < dns_wire.len() {
+            let label_len = usize::from(dns_wire[cursor]);
+            cursor += 1;
+            if label_len == 0 {
+                break;
+            }
+            cursor = cursor.checked_add(label_len)?;
+        }
+        if cursor + 4 > dns_wire.len() {
+            return None;
+        }
+        Some(u16::from_be_bytes([dns_wire[cursor], dns_wire[cursor + 1]]))
+    }
+
+    fn encode_dns_address_reply_payload(
+        query_id: u16,
+        host: &str,
+        qtype: u16,
+        rdata: &[u8],
+    ) -> Vec<u8> {
+        let push_labels = |out: &mut Vec<u8>, domain: &str| {
+            for label in domain.split('.') {
+                out.push(label.len() as u8);
+                out.extend_from_slice(label.as_bytes());
+            }
+            out.push(0);
+        };
+        let mut out = Vec::new();
+        out.extend_from_slice(&query_id.to_be_bytes());
+        out.extend_from_slice(&0x8180u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        push_labels(&mut out, host);
+        out.extend_from_slice(&qtype.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        push_labels(&mut out, host);
+        out.extend_from_slice(&qtype.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&60u32.to_be_bytes());
+        out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        out.extend_from_slice(rdata);
+        out
+    }
+
+    #[test]
+    fn cancelled_tcp_connect_reclaims_stream_slot_and_stack_socket() {
+        let (service, _cpu, device, _local, peer, _resolver) =
+            configure_ipv4_manual_clock_service();
+        let peer_addr = NetworkIpAddress::Ipv4(crate::Ipv4Address::new(peer.octets()));
+        let waker = core::task::Waker::noop();
+        let mut cx = core::task::Context::from_waker(waker);
+
+        // 1. Mid-flight cancellation at wait_for_tcp_progress releases both the
+        //    stream table slot and the stack socket immediately.
+        {
+            let mut connect = core::pin::pin!(service.tcp_connect_address(
+                peer_addr,
+                80,
+                49_500,
+                64,
+                helios_hal::cpu::current_processor(),
+                5 * SECOND,
+            ));
+            assert!(
+                connect.as_mut().poll(&mut cx).is_pending(),
+                "connect without SYN-ACK must park"
+            );
+            service.inner.state.with(|shard| {
+                assert_eq!(shard.tcp_streams.iter().count(), 1);
+                assert_eq!(shard.stack.tcp_counters().sockets, 1);
+            });
+        }
+        service.inner.state.with(|shard| {
+            assert_eq!(
+                shard.tcp_streams.iter().count(),
+                0,
+                "dropping an in-flight connect must release its stream slot"
+            );
+            let counters = shard.stack.tcp_counters();
+            assert_eq!(
+                counters.sockets, 0,
+                "dropping an in-flight connect must reclaim its stack socket"
+            );
+            assert_eq!(counters.orphan_sockets, 0);
+        });
+
+        // 2. The same local port is immediately usable again, and an early
+        //    drive_tcp() error also retires the stream and stack socket.
+        device.refuse_on(0, helios_hal::io::IoError::DeviceFault);
+        let Err(error) = block_on(service.tcp_connect_address(
+            peer_addr,
+            80,
+            49_500,
+            64,
+            helios_hal::cpu::current_processor(),
+            5 * SECOND,
+        )) else {
+            panic!("refused receive drain must fail drive_tcp");
+        };
+        assert_eq!(error.detail, crate::NetworkErrorDetail::VirtioAdvanceFailed);
+        service.inner.state.with(|shard| {
+            assert_eq!(
+                shard.tcp_streams.iter().count(),
+                0,
+                "an early drive_tcp error must release the stream slot"
+            );
+            assert_eq!(
+                shard.stack.tcp_counters().sockets,
+                0,
+                "an early drive_tcp error must reclaim the stack socket"
+            );
+        });
+    }
+
+    #[test]
+    fn cancelled_dns_lookup_reclaims_resolver_socket_and_port() {
+        let (service, _cpu, device, local, _peer, resolver) = configure_ipv4_manual_clock_service();
+        let waker = core::task::Waker::noop();
+        let mut cx = core::task::Context::from_waker(waker);
+
+        // 1. Mid-flight cancellation of dual-family dns_resolve releases the
+        //    resolver UDP socket and its ephemeral port.
+        let client_port = {
+            let mut lookup = core::pin::pin!(service.dns_resolve("example.com", 5 * SECOND));
+            assert!(
+                lookup.as_mut().poll(&mut cx).is_pending(),
+                "lookup without answers must park"
+            );
+            let tx = device.transmitted_frames();
+            let (port, _, _) = tx
+                .iter()
+                .find_map(|frame| decode_transmitted_udp_dns(frame))
+                .expect("lookup should transmit a DNS query");
+            let connected = UdpSocketBinding::connected(
+                UdpEndpoint {
+                    address: IpAddress::Ipv4(local),
+                    port,
+                },
+                UdpEndpoint {
+                    address: IpAddress::Ipv4(resolver),
+                    port: super::DNS_PORT,
+                },
+            );
+            service.inner.state.with(|shard| {
+                assert!(
+                    !shard.stack.udp_binding_free(connected),
+                    "resolver socket must hold its binding while lookup is in flight"
+                );
+            });
+            port
+        };
+        let connected = UdpSocketBinding::connected(
+            UdpEndpoint {
+                address: IpAddress::Ipv4(local),
+                port: client_port,
+            },
+            UdpEndpoint {
+                address: IpAddress::Ipv4(resolver),
+                port: super::DNS_PORT,
+            },
+        );
+        service.inner.state.with(|shard| {
+            assert!(
+                shard.stack.udp_binding_free(connected),
+                "dropping dns_resolve mid-flight must release its UDP resolver socket"
+            );
+            assert!(
+                shard
+                    .stack
+                    .udp_binding_free(UdpSocketBinding::wildcard(client_port)),
+                "dropping dns_resolve mid-flight must free its ephemeral port"
+            );
+        });
+
+        // 2. Mid-flight cancellation of dns_resolve_https releases its socket too.
+        let before = device.transmitted_frames().len();
+        let https_port = {
+            let mut lookup =
+                core::pin::pin!(service.dns_resolve_https("example.com", 443, 5 * SECOND));
+            assert!(
+                lookup.as_mut().poll(&mut cx).is_pending(),
+                "HTTPS lookup without answer must park"
+            );
+            let tx = device.transmitted_frames();
+            let (port, _, _) = tx[before..]
+                .iter()
+                .find_map(|frame| decode_transmitted_udp_dns(frame))
+                .expect("HTTPS lookup should transmit a DNS query");
+            port
+        };
+        service.inner.state.with(|shard| {
+            assert!(
+                shard
+                    .stack
+                    .udp_binding_free(UdpSocketBinding::wildcard(https_port)),
+                "dropping dns_resolve_https mid-flight must release its resolver socket and port"
+            );
+        });
+    }
+
+    #[test]
+    fn dns_resolver_only_retransmits_unanswered_questions_after_retransmit_interval() {
+        const MILLISECOND: u64 = 1_000_000;
+        const DNS_QTYPE_A: u16 = 1;
+        const DNS_QTYPE_AAAA: u16 = 28;
+        const DNS_QTYPE_HTTPS: u16 = 65;
+
+        let (service, cpu, device, local, _peer, resolver) = configure_ipv4_manual_clock_service();
+        let waker = core::task::Waker::noop();
+        let mut cx = core::task::Context::from_waker(waker);
+
+        let dns_queries_since = |start: usize| -> Vec<(u16, u16, u16)> {
+            device.transmitted_frames()[start..]
+                .iter()
+                .filter_map(|frame| {
+                    let (port, id, wire) = decode_transmitted_udp_dns(frame)?;
+                    let qtype = decode_dns_query_qtype(wire)?;
+                    Some((port, id, qtype))
+                })
+                .collect()
+        };
+
+        // 1. Dual-family A + AAAA lookup.
+        {
+            let mut lookup = core::pin::pin!(service.dns_resolve("example.com", 5 * SECOND));
+            assert!(lookup.as_mut().poll(&mut cx).is_pending());
+
+            let initial = dns_queries_since(0);
+            assert_eq!(initial.len(), 2, "initial poll sends one A and one AAAA");
+            let client_port = initial[0].0;
+            assert_eq!(initial[1].0, client_port);
+            let a_id = initial
+                .iter()
+                .find(|(_, _, qtype)| *qtype == DNS_QTYPE_A)
+                .expect("initial batch contains A query")
+                .1;
+            let aaaa_id = initial
+                .iter()
+                .find(|(_, _, qtype)| *qtype == DNS_QTYPE_AAAA)
+                .expect("initial batch contains AAAA query")
+                .1;
+
+            // Unrelated device and shard wakes before NETWORK_RETRANSMIT_WAIT
+            // must not trigger any retransmission.
+            cpu.advance(50 * MILLISECOND);
+            for _ in 0..3 {
+                device.complete_on(0);
+                service.inner.state.raise_shard_progress(0);
+                assert!(lookup.as_mut().poll(&mut cx).is_pending());
+            }
+            assert_eq!(
+                dns_queries_since(0).len(),
+                2,
+                "unrelated wakes before the retransmit interval must not resend queries"
+            );
+
+            // Delivering the A answer wakes the lookup and banks A, but must
+            // not retransmit the still-pending AAAA query before the interval.
+            cpu.advance(50 * MILLISECOND);
+            let a_reply = encode_dns_address_reply_payload(
+                a_id,
+                "example.com",
+                DNS_QTYPE_A,
+                &[192, 0, 2, 99],
+            );
+            let (frame, len) =
+                ipv4_udp_frame(resolver, super::DNS_PORT, local, client_port, &a_reply);
+            device.deliver_on(0, &frame[..len]);
+            assert!(lookup.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(
+                dns_queries_since(0).len(),
+                2,
+                "banking the A answer must not retransmit AAAA early"
+            );
+
+            // One millisecond before the original 250 ms retransmit deadline:
+            // still no retransmission.
+            cpu.advance(149 * MILLISECOND);
+            device.complete_on(0);
+            assert!(lookup.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(
+                dns_queries_since(0).len(),
+                2,
+                "wakes before the original retransmit deadline must not resend"
+            );
+
+            // Reaching 250 ms from initial send fires the parked timer (proving
+            // the intermediate wakes did not push the retransmit deadline out)
+            // and retransmits only the unanswered AAAA question.
+            cpu.advance(MILLISECOND);
+            assert!(
+                service.inner.timer.fire_expired() >= 1,
+                "retransmit timer must expire at the original 250 ms deadline"
+            );
+            assert!(lookup.as_mut().poll(&mut cx).is_pending());
+            let after_retry = dns_queries_since(0);
+            assert_eq!(
+                after_retry.len(),
+                3,
+                "only the unanswered AAAA question should be retransmitted"
+            );
+            assert_eq!(after_retry[2], (client_port, aaaa_id, DNS_QTYPE_AAAA));
+
+            // Another unrelated wake before the second retransmit window does
+            // not resend again.
+            cpu.advance(100 * MILLISECOND);
+            device.complete_on(0);
+            assert!(lookup.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(dns_queries_since(0).len(), 3);
+
+            // Answering AAAA completes the lookup with both families.
+            let aaaa_bytes = Ipv6Address::new([
+                0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99,
+            ]);
+            let aaaa_reply = encode_dns_address_reply_payload(
+                aaaa_id,
+                "example.com",
+                DNS_QTYPE_AAAA,
+                &aaaa_bytes.octets(),
+            );
+            let (frame, len) =
+                ipv4_udp_frame(resolver, super::DNS_PORT, local, client_port, &aaaa_reply);
+            device.deliver_on(0, &frame[..len]);
+            let core::task::Poll::Ready(Ok(addresses)) = lookup.as_mut().poll(&mut cx) else {
+                panic!("expected lookup to complete once both answers arrive");
+            };
+            assert_eq!(addresses.len(), 2);
+            assert!(
+                addresses.contains(&NetworkIpAddress::Ipv4(crate::Ipv4Address::new([
+                    192, 0, 2, 99
+                ])))
+            );
+            assert!(addresses.contains(&NetworkIpAddress::Ipv6(aaaa_bytes)));
+        }
+
+        // 2. HTTPS (Type 65) lookup obeys the same retransmission pacing.
+        {
+            let start = device.transmitted_frames().len();
+            let mut lookup =
+                core::pin::pin!(service.dns_resolve_https("example.com", 443, 5 * SECOND));
+            assert!(lookup.as_mut().poll(&mut cx).is_pending());
+            let initial = dns_queries_since(start);
+            assert_eq!(initial.len(), 1);
+            assert_eq!(initial[0].2, DNS_QTYPE_HTTPS);
+
+            cpu.advance(100 * MILLISECOND);
+            device.complete_on(0);
+            service.inner.state.raise_shard_progress(0);
+            assert!(lookup.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(
+                dns_queries_since(start).len(),
+                1,
+                "unrelated wakes must not retransmit HTTPS query early"
+            );
+
+            cpu.advance(150 * MILLISECOND);
+            assert!(service.inner.timer.fire_expired() >= 1);
+            assert!(lookup.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(
+                dns_queries_since(start).len(),
+                2,
+                "HTTPS query should retransmit once the interval elapses"
+            );
+        }
+    }
+
+    /// Issue #899 (item 3): a reader parked on a connection whose queue pair
+    /// is drained by its own processor takes foreground drain priority and
+    /// wakes ahead of the background packet pump; a reader running on another
+    /// processor does not suppress the pair's pump.
+    #[test]
+    fn a_direct_reader_on_its_own_processor_wakes_before_the_background_pump() {
+        let device = RecordingNetworkInterface::new(2);
+        let service = test_network_service_smp(2, device.clone());
+        let stream = super::ShardHandle::new(1, 0);
+
+        // 1. Reader on processor 1 (the processor that drains pair 1).
+        crate::test_processor_identity::set(helios_hal::cpu::ProcessorId::new(1));
+        service.inner.timer.bring_base_online();
+        let pump_wait = service.pump_shard_wait(1, false);
+        let reader_wait = service.direct_reader_wait_for_handle(stream);
+        assert_eq!(reader_wait.role, super::NetworkWaitRole::DirectReader);
+
+        let mut pump = core::pin::pin!(
+            service.wait_for_shard_progress(pump_wait, core::time::Duration::from_secs(3600))
+        );
+        {
+            let mut reader = core::pin::pin!(
+                service.wait_for_shard_progress(reader_wait, core::time::Duration::from_secs(3600))
+            );
+            assert!(block_on(poll_once(pump.as_mut())).is_none());
+            assert!(block_on(poll_once(reader.as_mut())).is_none());
+
+            device.complete_on(1);
+            assert!(
+                block_on(poll_once(reader.as_mut())).is_some(),
+                "local reader must wake on pair 1's completion"
+            );
+            assert!(
+                block_on(poll_once(pump.as_mut())).is_none(),
+                "background pump must stay asleep while the local reader drains pair 1"
+            );
+        }
+
+        // 2. Once the direct reader has left, the pump wakes normally.
+        device.complete_on(1);
+        assert!(
+            block_on(poll_once(pump.as_mut())).is_some(),
+            "pump must wake when no direct reader is parked"
+        );
+
+        // 3. Reader on processor 0 (foreign to pair 1) does not suppress pair 1's pump.
+        crate::test_processor_identity::set(helios_hal::cpu::ProcessorId::new(0));
+        let pump_wait = service.pump_shard_wait(1, false);
+        let reader_wait = service.direct_reader_wait_for_handle(stream);
+        assert_eq!(reader_wait.role, super::NetworkWaitRole::Operation);
+
+        let mut pump = core::pin::pin!(
+            service.wait_for_shard_progress(pump_wait, core::time::Duration::from_secs(3600))
+        );
+        let mut reader = core::pin::pin!(
+            service.wait_for_shard_progress(reader_wait, core::time::Duration::from_secs(3600))
+        );
+        assert!(block_on(poll_once(pump.as_mut())).is_none());
+        assert!(block_on(poll_once(reader.as_mut())).is_none());
+
+        device.complete_on(1);
+        assert!(block_on(poll_once(reader.as_mut())).is_some());
+        assert!(
+            block_on(poll_once(pump.as_mut())).is_some(),
+            "a foreign-processor reader must not suppress the pair's background pump"
+        );
+    }
+
+    /// Issue #899 (item 2 + hotplug): departing processors re-enable device
+    /// interrupts on any queue pair they hand off or stop so no pair stays
+    /// suppressed with no processor polling it.
+    #[test]
+    fn hand_off_pair_re_enables_interrupts_on_moved_and_stopped_pairs() {
+        // Case 1: Adopted departure (3 CPUs, 2 pairs; CPU 1 hands pair 1 to idle CPU 2).
+        let adopted_dev = RecordingNetworkInterface::new(2);
+        let adopted_svc = test_network_service_smp(3, adopted_dev.clone());
+        let online3 = crate::exec::OnlineSet::new(3);
+        for id in 0..3 {
+            online3.insert(helios_hal::cpu::ProcessorId::new(id));
+        }
+        adopted_svc.hand_off_pair(helios_hal::cpu::ProcessorId::new(1), &online3);
+        assert_eq!(adopted_dev.enabled_interrupt_pairs(), [1]);
+
+        // Case 2: Shrunk departure (2 CPUs, 2 pairs; CPU 1 departs and pair 1 stops).
+        let shrunk_dev = RecordingNetworkInterface::new(2);
+        let shrunk_svc = test_network_service_smp(2, shrunk_dev.clone());
+        let online2 = crate::exec::OnlineSet::new(2);
+        for id in 0..2 {
+            online2.insert(helios_hal::cpu::ProcessorId::new(id));
+        }
+        shrunk_svc.hand_off_pair(helios_hal::cpu::ProcessorId::new(1), &online2);
+        assert_eq!(shrunk_dev.enabled_interrupt_pairs(), [1]);
     }
 }

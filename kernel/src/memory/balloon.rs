@@ -80,7 +80,9 @@
 
 extern crate alloc;
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 
 use arrayvec::ArrayVec;
@@ -193,6 +195,13 @@ struct BalloonShared {
     /// not happened yet, so the service's next park would return
     /// immediately and its loop would stop yielding to the executor.
     work: Notify,
+    /// Seqlock generation counter guarding `inflated_len`,
+    /// `inflated_starts`, and `inflated_counts`. Odd while the single
+    /// writer (`BalloonService`) updates the mirror, even when quiescent.
+    inflated_seq: AtomicU64,
+    inflated_len: AtomicUsize,
+    inflated_starts: Box<[AtomicUsize; MAX_INFLATED_RUNS]>,
+    inflated_counts: Box<[AtomicUsize; MAX_INFLATED_RUNS]>,
 }
 
 impl BalloonHandle {
@@ -206,7 +215,49 @@ impl BalloonHandle {
                 resync_requested: AtomicBool::new(false),
                 reports_forgotten: AtomicU64::new(0),
                 work: Notify::new(),
+                inflated_seq: AtomicU64::new(0),
+                inflated_len: AtomicUsize::new(0),
+                inflated_starts: Box::new(core::array::from_fn(|_| AtomicUsize::new(0))),
+                inflated_counts: Box::new(core::array::from_fn(|_| AtomicUsize::new(0))),
             }),
+        }
+    }
+
+    /// Lock-free read-only snapshot of every inflated [`PhysFrameRange`]
+    /// currently held by the balloon service.
+    ///
+    /// Uses a seqlock mirrored by the single owning task (`BalloonService`),
+    /// avoiding any `Mutex` behind the async balloon API. When called under
+    /// `FrozenMachine`, the writer is parked and the first pass always
+    /// succeeds without retrying.
+    pub fn inflated_runs(&self) -> Vec<PhysFrameRange> {
+        let mut out = Vec::new();
+        loop {
+            let seq1 = self.shared.inflated_seq.load(Ordering::Acquire);
+            if seq1 & 1 != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let len = self
+                .shared
+                .inflated_len
+                .load(Ordering::Acquire)
+                .min(MAX_INFLATED_RUNS);
+            out.clear();
+            out.reserve(len);
+            for i in 0..len {
+                let start = self.shared.inflated_starts[i].load(Ordering::Relaxed);
+                let frame_count = self.shared.inflated_counts[i].load(Ordering::Relaxed);
+                out.push(PhysFrameRange {
+                    start: PhysFrame::from_phys_addr(start),
+                    frame_count,
+                });
+            }
+            core::sync::atomic::fence(Ordering::Acquire);
+            let seq2 = self.shared.inflated_seq.load(Ordering::Acquire);
+            if seq1 == seq2 {
+                return out;
+            }
         }
     }
 
@@ -468,8 +519,12 @@ impl<Pool: PhysFrameAllocator, Device: MemoryBalloon + Clone> BalloonService<Poo
         }
         let returned = self.held_frames();
         for run in self.runs.drain(..) {
-            PhysFrameAllocator::deallocate_reported(self.pool, run);
+            // SAFETY: every run in `self.runs` was allocated from `self.pool`,
+            // was held exclusively by the balloon with no guest mappings or
+            // references, and is drained here so it is returned once.
+            unsafe { PhysFrameAllocator::deallocate_reported(self.pool, run) };
         }
+        self.publish_inflated_clear();
         self.synced_resets = resets;
         self.floor_notice = None;
         self.handle
@@ -485,6 +540,44 @@ impl<Pool: PhysFrameAllocator, Device: MemoryBalloon + Clone> BalloonService<Poo
             returned_frames = returned,
             "memory balloon resynchronised with its reset device"
         );
+    }
+
+    fn publish_inflated_push(&self, index: usize, run: PhysFrameRange) {
+        let seq = self.handle.shared.inflated_seq.load(Ordering::Relaxed);
+        self.handle
+            .shared
+            .inflated_seq
+            .store(seq + 1, Ordering::Release);
+        self.handle.shared.inflated_starts[index].store(run.start.phys_addr(), Ordering::Relaxed);
+        self.handle.shared.inflated_counts[index].store(run.frame_count, Ordering::Relaxed);
+        self.handle
+            .shared
+            .inflated_len
+            .store(index + 1, Ordering::Release);
+        self.handle
+            .shared
+            .inflated_seq
+            .store(seq + 2, Ordering::Release);
+    }
+
+    fn publish_inflated_pop(&self, new_len: usize) {
+        let seq = self.handle.shared.inflated_seq.load(Ordering::Relaxed);
+        self.handle
+            .shared
+            .inflated_seq
+            .store(seq + 1, Ordering::Release);
+        self.handle
+            .shared
+            .inflated_len
+            .store(new_len, Ordering::Release);
+        self.handle
+            .shared
+            .inflated_seq
+            .store(seq + 2, Ordering::Release);
+    }
+
+    fn publish_inflated_clear(&self) {
+        self.publish_inflated_pop(0);
     }
 
     fn publish_actual(&self) {
@@ -560,16 +653,26 @@ impl<Pool: PhysFrameAllocator, Device: MemoryBalloon + Clone> BalloonService<Poo
                 run_frames /= 2;
                 continue;
             };
-            let mut ranges = [unsafe { range_bytes(range) }];
+            // SAFETY: `range` was just allocated exclusively to this service by
+            // `self.pool.allocate` and has not been handed back yet.
+            let bytes = unsafe { range_bytes(range) };
+            let mut ranges = [bytes];
             if let Err(error) = self.device.inflate(&mut ranges).await {
-                // The host never took the frames, so they are still the
-                // guest's; handing them back is the only correct move.
-                PhysFrameAllocator::deallocate(self.pool, range);
+                // The host refused or partially processed the request; return
+                // the frames marked reported because `allocate(..., false)`
+                // cleared any earlier marks without zeroing, so the next user
+                // allocation will zero them before use.
+                // SAFETY: `range` was just allocated from `self.pool`, was not
+                // retained in `self.runs`, and has no live mappings or
+                // references once `ranges` is no longer used.
+                unsafe { PhysFrameAllocator::deallocate_reported(self.pool, range) };
                 tracing::warn!(?error, "memory balloon inflate request failed");
                 break;
             }
             wanted -= range.frame_count;
+            let idx = self.runs.len();
             self.runs.push(range);
+            self.publish_inflated_push(idx, range);
             if self.runs.len().is_multiple_of(ACTUAL_PUBLISH_RUNS) && !self.device_reset_unsynced()
             {
                 self.publish_actual();
@@ -594,15 +697,25 @@ impl<Pool: PhysFrameAllocator, Device: MemoryBalloon + Clone> BalloonService<Poo
             if self.held_frames() - run.frame_count < target || self.device_reset_unsynced() {
                 break;
             }
-            let mut ranges = [unsafe { range_bytes(run) }];
+            // SAFETY: `run` is held exclusively in `self.runs` and has not been
+            // returned to the pool yet.
+            let bytes = unsafe { range_bytes(run) };
+            let mut ranges = [bytes];
             if let Err(error) = self.device.deflate(&mut ranges).await {
                 tracing::warn!(?error, "memory balloon deflate request failed");
                 break;
             }
             // VIRTIO_BALLOON_F_MUST_TELL_HOST: the frames go back into
             // the pool only after the host has been told, never before.
+            // The host held them and may have discarded their contents,
+            // so they return marked reported and are zeroed before the
+            // pool serves them to user memory again.
             self.runs.pop();
-            PhysFrameAllocator::deallocate(self.pool, run);
+            self.publish_inflated_pop(self.runs.len());
+            // SAFETY: `run` was allocated from `self.pool`, popped from
+            // `self.runs` so it is returned once, and has no live mappings or
+            // references.
+            unsafe { PhysFrameAllocator::deallocate_reported(self.pool, run) };
             released += run.frame_count;
             if self.runs.len().is_multiple_of(ACTUAL_PUBLISH_RUNS) && !self.device_reset_unsynced()
             {
@@ -643,7 +756,10 @@ impl<Pool: PhysFrameAllocator, Device: MemoryBalloon + Clone> BalloonService<Poo
                     move |run| {
                         let device = device.clone();
                         async move {
-                            let mut ranges = [unsafe { range_bytes(run) }];
+                            // SAFETY: `free_runs` holds `run` reserved exclusively
+                            // for the duration of this async visit.
+                            let bytes = unsafe { range_bytes(run) };
+                            let mut ranges = [bytes];
                             if let Err(error) = device.hint_free_pages(&mut ranges).await {
                                 tracing::warn!(?error, "memory balloon free-page hint failed");
                             }
@@ -732,7 +848,10 @@ where
                 named += run.frame_count;
                 let device = reporter.clone();
                 async move {
-                    let mut ranges = [unsafe { range_bytes(run) }];
+                    // SAFETY: `free_runs` holds `run` reserved exclusively for
+                    // the duration of this async visit.
+                    let bytes = unsafe { range_bytes(run) };
+                    let mut ranges = [bytes];
                     if let Err(error) = device.report_free(&mut ranges).await {
                         tracing::warn!(?error, "memory balloon free-page report failed");
                     }
@@ -848,8 +967,11 @@ const fn pages_to_bytes(pages: u32) -> u64 {
 ///
 /// `range` must be a run the caller holds exclusively — one the pool
 /// allocated to it, or one reserved for the length of a
-/// [`PhysFrameAllocator::free_runs`] visit.
+/// [`PhysFrameAllocator::free_runs`] visit — and the returned `'a` slice
+/// must neither outlive that exclusive hold nor alias another reference.
 unsafe fn range_bytes<'a>(range: PhysFrameRange) -> &'a mut [u8] {
+    // SAFETY: `range` spans `range.byte_size()` valid, exclusively held
+    // direct-map bytes starting at `range.start.phys_addr()` for `'a`.
     unsafe {
         core::slice::from_raw_parts_mut(range.start.phys_addr() as *mut u8, range.byte_size())
     }
@@ -878,6 +1000,8 @@ mod tests {
     /// A pool over a leaked, page-aligned block of host memory.
     fn pool(bytes: usize) -> &'static UserMemoryPool {
         let layout = Layout::from_size_align(bytes, PhysFrame::SIZE).expect("pool layout");
+        // SAFETY: `bytes` is a non-zero test pool size and the allocation is
+        // intentionally leaked for the `'static` test pool lifetime.
         let start = unsafe { alloc::alloc::alloc(layout) } as usize;
         assert!(start != 0, "host allocation for the user pool failed");
         Box::leak(Box::new(UserMemoryPool::single_node(
@@ -908,6 +1032,11 @@ mod tests {
         /// Requests answered before the queue starts failing, so a test
         /// can drive a stats loop that would otherwise never end.
         stats_budget: Mutex<usize>,
+        /// When set, `report_free` fills reported ranges with this sentinel
+        /// byte so tests can detect whether a subsequent inflate writes to them.
+        report_fill: Mutex<Option<u8>>,
+        /// First byte of each range handed to `inflate`, in order.
+        inflate_first_bytes: Mutex<Vec<u8>>,
     }
 
     impl FakeBalloon {
@@ -989,6 +1118,14 @@ mod tests {
         }
 
         async fn inflate(&self, ranges: &mut [&mut [u8]]) -> Result<(), IoError> {
+            {
+                let mut first_bytes = self.inner.inflate_first_bytes.lock();
+                for range in ranges.iter() {
+                    if let Some(&first) = range.first() {
+                        first_bytes.push(first);
+                    }
+                }
+            }
             let taken = {
                 let mut inflated = self.inner.inflated_frames.lock();
                 inflated.push(frames_of(ranges));
@@ -1011,6 +1148,11 @@ mod tests {
         }
 
         async fn report_free(&self, ranges: &mut [&mut [u8]]) -> Result<(), IoError> {
+            if let Some(fill) = *self.inner.report_fill.lock() {
+                for range in ranges.iter_mut() {
+                    range.fill(fill);
+                }
+            }
             self.inner.reported_frames.lock().push(frames_of(ranges));
             Ok(())
         }
@@ -1117,7 +1259,9 @@ mod tests {
         device.set_target_pages(0);
         block_on(service.adjust());
         assert_eq!(free_frames(pool), before);
-        PhysFrameAllocator::deallocate(pool, outside);
+        // SAFETY: `outside` was allocated from `pool` above, never mapped or
+        // referenced, and is returned once here.
+        unsafe { PhysFrameAllocator::deallocate(pool, outside) };
     }
 
     /// Lowering the target is how the host gives memory back, and the
@@ -1459,7 +1603,9 @@ mod tests {
         );
 
         for range in held {
-            PhysFrameAllocator::deallocate(pool, range);
+            // SAFETY: every range in `held` was allocated from `pool` above,
+            // never mapped or referenced, and is consumed once here.
+            unsafe { PhysFrameAllocator::deallocate(pool, range) };
         }
         assert!(block_on(report_free_memory_once(pool, &device, &handle)) > 0);
         assert_eq!(
@@ -1531,5 +1677,50 @@ mod tests {
             block_on(futures_lite::future::poll_once(changed.as_mut())).is_none(),
             "nothing has changed yet"
         );
+    }
+
+    /// Inflating the balloon must not write zeroes into frames that free-page
+    /// reporting already handed to the host, and deflating must return those
+    /// frames marked reported so the next user-memory allocation zeroes them.
+    #[test]
+    fn inflation_does_not_zero_reported_frames_and_deflation_marks_them_reported() {
+        let pool = pool(32 * 1024 * 1024);
+        let device = FakeBalloon::new(false);
+        *device.inner.report_fill.lock() = Some(0xa5);
+        let (mut service, handle) = service(pool, device.clone());
+
+        let reported = block_on(report_free_memory_once(pool, &device, &handle));
+        assert!(reported >= INFLATE_RUN_FRAMES);
+
+        // Inflate one run; it comes from the reported free memory and must
+        // arrive at `inflate` with its sentinel untouched (not zeroed).
+        device.set_target_pages(u32::try_from(INFLATE_RUN_FRAMES).expect("target fits"));
+        block_on(service.adjust());
+        assert_eq!(service.held_frames(), INFLATE_RUN_FRAMES);
+        let first_bytes = device.inner.inflate_first_bytes.lock().clone();
+        assert_eq!(first_bytes, [0xa5]);
+
+        // Deflate back to 0: the returned run must carry reported marks so
+        // the next user-memory allocation zeroes it.
+        device.set_target_pages(0);
+        block_on(service.adjust());
+        assert_eq!(service.held_frames(), 0);
+        let stats = PhysFrameAllocator::stats(pool, NodeId::FIRST);
+        assert!(
+            stats.reported_frames >= INFLATE_RUN_FRAMES,
+            "deflated frames return marked reported"
+        );
+
+        let layout = Layout::from_size_align(INFLATE_RUN_FRAMES * PhysFrame::SIZE, PhysFrame::SIZE)
+            .expect("run layout");
+        let (ptr, size) = pool
+            .allocate_uninit_on(helios_hal::cpu::ProcessorId::new(0), layout)
+            .expect("reallocate deflated run");
+        // SAFETY: `ptr` is an exclusively owned `size`-byte allocation just
+        // returned by `pool.allocate_uninit_on`.
+        let first = unsafe { core::ptr::read_volatile(ptr.as_ptr()) };
+        assert_eq!(first, 0, "user allocation zeroes deflated frames");
+        assert_eq!(size, INFLATE_RUN_FRAMES * PhysFrame::SIZE);
+        pool.deallocate_bytes_on(helios_hal::cpu::ProcessorId::new(0), ptr, layout);
     }
 }

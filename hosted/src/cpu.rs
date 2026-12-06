@@ -3,7 +3,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::thread;
 
-use helios_hal::cpu::{Cpu, Instant, ProcessorId, Timebase, TimerInterrupt, current_processor};
+use helios_hal::cpu::{
+    BspSnapshotContext, Cpu, Instant, ProcessorId, SnapshotPoint, SnapshotUnsupported, Timebase,
+    TimerInterrupt, current_processor,
+};
+use helios_hal::critical_section::LocalInterruptsMasked;
 use helios_hal::entropy::{EntropyQuality, EntropyUnavailable};
 use helios_kernel::Timer;
 
@@ -71,6 +75,13 @@ extern "Rust" fn helios_current_processor() -> ProcessorId {
 }
 
 impl Cpu for HostedCpu {
+    type Hypervisor = core::convert::Infallible;
+    type Native = core::convert::Infallible;
+
+    fn hv(&self) -> Option<&Self::Hypervisor> {
+        None
+    }
+
     // The timer thread wakes each processor at the deadline last set for it.
     const TIMER_INTERRUPT: TimerInterrupt = TimerInterrupt::Deadline;
 
@@ -89,7 +100,8 @@ impl Cpu for HostedCpu {
     /// so a raise between the check and the park leaves its unpark
     /// token, the park returns at once and the interrupt is taken on the
     /// way out. Either way the interrupt step runs here, on the owner.
-    fn park_current(&self) {
+    fn park_current(&self, masked: LocalInterruptsMasked) {
+        drop(masked);
         let processor = current_processor();
         self.machine.take_timer_interrupt(processor);
         thread::park();
@@ -138,8 +150,16 @@ impl Cpu for HostedCpu {
         self.machine.restart_processor(processor);
     }
 
+    fn wait_processor_stopped(&self, processor: ProcessorId) {
+        self.machine.wait_processor_stopped(processor);
+    }
+
     fn now(&self) -> Instant {
         self.machine.now()
+    }
+
+    fn continue_timebase(&self, floor: Instant) {
+        self.machine.continue_timebase(floor);
     }
 
     fn timebase(&self) -> Timebase {
@@ -173,6 +193,26 @@ impl Cpu for HostedCpu {
         // such as the Wasmtime pooling allocator can pre-reserve
         // 4 GiB+ per instance without burning RAM.
         true
+    }
+
+    fn capture_bsp_state<T, F>(
+        &self,
+        on_captured: F,
+    ) -> Result<SnapshotPoint<T>, SnapshotUnsupported>
+    where
+        F: FnOnce(BspSnapshotContext) -> T,
+    {
+        let context = BspSnapshotContext::hosted(u64::from(current_processor().id()));
+        #[cfg(test)]
+        if let Some(handoff) = self.machine.take_next_resume_handoff() {
+            return Ok(SnapshotPoint::Resumed(handoff));
+        }
+        Ok(SnapshotPoint::Captured(on_captured(context)))
+    }
+
+    #[cfg(test)]
+    fn restore_bsp_post_resume_state(&self) {
+        self.machine.record_bsp_post_resume_restore();
     }
 
     fn shutdown(&self) -> ! {
@@ -235,8 +275,29 @@ pub(crate) fn detect_host_native_feature(_feature: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use helios_artifact::cwasm_target_isa_levels;
+    use helios_hal::cpu::{ProcessorId, current_processor};
 
-    use super::detect_host_native_feature;
+    use super::{detect_host_native_feature, set_current_processor};
+
+    /// A hosted processor thread answers `current_processor()` as soon as its
+    /// identity is seeded — before priming the allocator — and fails fast if
+    /// asked before seeding.
+    #[test]
+    fn current_processor_answers_once_seeded_and_panics_before() {
+        let unseeded = std::thread::spawn(current_processor).join();
+        assert!(
+            unseeded.is_err(),
+            "asking current_processor on an unseeded hosted thread must panic"
+        );
+
+        let seeded = std::thread::spawn(|| {
+            set_current_processor(ProcessorId::new(3));
+            current_processor()
+        })
+        .join()
+        .expect("seeded hosted thread answers current_processor");
+        assert_eq!(seeded, ProcessorId::new(3));
+    }
 
     /// The probe has to answer every feature of every level of the host's
     /// own target, or the level selection stage 3 adds fails at boot.

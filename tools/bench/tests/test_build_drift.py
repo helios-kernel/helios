@@ -304,3 +304,48 @@ def test_a_rebuild_column_sampled_unlike_the_others_is_refused() -> None:
     )
     with pytest.raises(SystemExit, match="rebuild column"):
         evaluate_paired(rebuilt)
+
+
+def test_cross_cpu_profile_collection_marks_paired_gate_inconclusive() -> None:
+    """#906: collecting `baseline` and `baseline-rebuild` on one CPU model and
+    `candidate` on another collapses `|baseline - rebuild|` while exposing
+    `candidate` to cross-host PGO drift; the gate marks the run inconclusive
+    and blocking instead of drawing a verdict."""
+    plain = paired_report(candidate=21.0, baseline=20.0, run_id="9060", seed=3)
+    rebuilt = with_rebuild(
+        plain, {"hostcall-loop": 20.05, "quickjs-loop": 100.2, "fs-smallfiles": 25.0}, seed=3
+    )
+    rebuilt.run.baseline_ref = "merge-base"
+    rebuilt.run.baseline_kernel_profile_cpu = "AMD EPYC 7763 64-Core Processor"
+    rebuilt.run.baseline_rebuild_kernel_profile_cpu = "AMD EPYC 7763 64-Core Processor"
+    rebuilt.run.kernel_profile_cpu = "AMD EPYC 9V74 80-Core Processor"
+
+    result = evaluate_paired(rebuilt)
+    assert result.profile_host_mismatch
+    assert result.inconclusive
+    assert result.blocking
+    assert result.regressions == []
+    text = render_gate(gate_report(rebuilt, None), rebuilt.run.lane)
+    assert "**Blocking: inconclusive**" in text
+    assert "AMD EPYC 7763 64-Core Processor" in text
+    assert "AMD EPYC 9V74 80-Core Processor" in text
+
+
+def test_same_cpu_profile_collection_still_enforces_real_regressions() -> None:
+    """When all three columns record the same collecting CPU model, the gate
+    evaluates normally and still blocks on a real regression."""
+    plain = paired_report(candidate=21.0, baseline=20.0, run_id="9061", seed=3)
+    rebuilt = with_rebuild(
+        plain, {"hostcall-loop": 20.1, "quickjs-loop": 100.5, "fs-smallfiles": 25.0}, seed=3
+    )
+    rebuilt.run.baseline_ref = "merge-base"
+    cpu = "AMD EPYC 7763 64-Core Processor"
+    rebuilt.run.baseline_kernel_profile_cpu = cpu
+    rebuilt.run.baseline_rebuild_kernel_profile_cpu = cpu
+    rebuilt.run.kernel_profile_cpu = cpu
+
+    result = evaluate_paired(rebuilt)
+    assert not result.profile_host_mismatch
+    assert not result.inconclusive
+    assert result.blocking
+    assert {row.workload for row in result.headline_regressions} == {"hostcall-loop"}

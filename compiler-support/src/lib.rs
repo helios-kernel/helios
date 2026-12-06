@@ -1,6 +1,7 @@
 use helios_artifact::{
-    CWASM_MEMORY_GUARD_SIZE, CWASM_MEMORY_RESERVATION, CwasmTarget, cwasm_target_code_protection,
-    cwasm_target_guest_stack_limit_offset, cwasm_target_supports_wasm_simd,
+    CWASM_MEMORY_GUARD_SIZE, CWASM_MEMORY_RESERVATION, CWASM_STACK_LIMIT_LARGE_FRAME, CwasmTarget,
+    cwasm_target_code_protection, cwasm_target_guest_stack_limit_offset,
+    cwasm_target_supports_wasm_simd,
 };
 use std::cell::{Cell, RefCell};
 use std::env;
@@ -438,6 +439,9 @@ pub fn codegen_config(target: &CwasmTarget<'_>, hint: AotCompileHint) -> Result<
             source,
         })?;
     for flag in target.cranelift_flags() {
+        // SAFETY: `target.cranelift_flags()` yields only the ISA feature flags
+        // and target settings defined for `target`'s `CwasmTarget`, which are
+        // verified against host probes and `module_version` at load time.
         unsafe {
             config.cranelift_flag_enable(flag);
         }
@@ -528,6 +532,13 @@ fn build_engine_config(
     if let Some(offset) = cwasm_target_guest_stack_limit_offset(triple) {
         config.stack_limit_location(StackLimitLocation::PerProcessor { offset });
     }
+    // A function with a large frame checks the stack in its prologue, which
+    // the kernel engine requires of every artifact it loads (Wasmtime
+    // compares the threshold exactly). The threshold is only valid with the
+    // null collector, which is the one collector this build has (`gc-null` is
+    // the only collector feature in the workspace, so `Collector::Auto`
+    // resolves to it).
+    config.stack_limit_large_frame(Some(CWASM_STACK_LIMIT_LARGE_FRAME));
     // Wasmtime validates `max_wasm_stack <= async_stack_size`; keep the async
     // fiber stack comfortably above the wasm stack limit with host headroom.
     config.max_wasm_stack(MAX_WASM_STACK);
@@ -568,7 +579,7 @@ mod tests {
 
     /// The marker `CwasmCodeProtection::module_version` puts in the version
     /// string, which sits uncompressed in the artifact's engine section.
-    const SIGNING_MARKER: &[u8] = b"+return-address-signing";
+    const SIGNING_MARKER: &[u8] = b"+return-address-signing+bti";
 
     fn contains_marker(bytes: &[u8]) -> bool {
         bytes
@@ -621,6 +632,8 @@ mod tests {
         let same = build_engine_config(&target, AotCompileHint::Performance, 1)
             .expect("the engine config builds");
         let same_engine = Engine::new(&same).expect("the engine builds");
+        // SAFETY: `artifact.bytes` is the unmodified output of
+        // `precompile_artifact` produced earlier in this test.
         unsafe { Module::deserialize(&same_engine, &artifact.bytes) }
             .expect("an artifact deserializes into an engine with the config it was built under");
 
@@ -628,6 +641,7 @@ mod tests {
             .expect("the engine config builds");
         let version = CwasmCodeProtection {
             return_addresses_signed: true,
+            branch_targets_identified: true,
         }
         .module_version(ModuleVersionStrategy::WasmtimeVersion.as_str())
         .expect("signed code has its own version");
@@ -635,6 +649,8 @@ mod tests {
             .module_version(ModuleVersionStrategy::Custom(version))
             .expect("the version string is accepted");
         let engine = Engine::new(&requiring_signed).expect("the engine builds");
+        // SAFETY: `artifact.bytes` is the unmodified output of
+        // `precompile_artifact` produced earlier in this test.
         let error = unsafe { Module::deserialize(&engine, &artifact.bytes) }
             .expect_err("unsigned code must not load into an engine that requires signing");
         let debug = format!("{error:?}");
@@ -652,6 +668,155 @@ mod tests {
                             target.level().name()
                         )
                     });
+            }
+        }
+    }
+
+    fn push_leb_u32(out: &mut Vec<u8>, mut value: u32) {
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    fn push_section(module: &mut Vec<u8>, id: u8, payload: &[u8]) {
+        module.push(id);
+        push_leb_u32(
+            module,
+            u32::try_from(payload.len()).expect("section fits u32"),
+        );
+        module.extend_from_slice(payload);
+    }
+
+    fn br_table_module(tables: &[(u32, u8)]) -> Vec<u8> {
+        let mut module = Vec::new();
+        module.extend_from_slice(b"\0asm\x01\0\0\0");
+        // Type 0: (param i32) -> (result i32)
+        push_section(&mut module, 0x01, &[0x01, 0x60, 0x01, 0x7f, 0x01, 0x7f]);
+        // Function 0 uses type 0
+        push_section(&mut module, 0x03, &[0x01, 0x00]);
+        // Export "f" -> func 0
+        push_section(&mut module, 0x07, &[0x01, 0x01, b'f', 0x00, 0x00]);
+
+        let mut body = Vec::new();
+        body.push(0x00); // 0 locals
+        // Outer `$default` block: every table's default branch jumps past all
+        // remaining inline jump tables to return 0 at the end of the function.
+        body.extend_from_slice(&[0x02, 0x40]); // block $default
+        for &(targets, hit_val) in tables {
+            body.extend_from_slice(&[
+                0x02, 0x40, // block $hit
+                0x20, 0x00, // local.get 0
+                0x0e, // br_table
+            ]);
+            push_leb_u32(&mut body, targets);
+            body.resize(body.len() + usize::try_from(targets).unwrap(), 0x00); // all hit $hit (0)
+            body.push(0x01); // default jumps to outer $default (depth 1)
+            body.extend_from_slice(&[
+                0x0b, // end $hit
+                0x41, hit_val, // i32.const hit_val
+                0x0f,    // return
+            ]);
+        }
+        body.extend_from_slice(&[
+            0x0b, // end $default
+            0x41, 0x00, // i32.const 0
+            0x0b, // end function
+        ]);
+
+        let mut code_section = Vec::with_capacity(body.len() + 8);
+        code_section.push(0x01); // 1 function body
+        push_leb_u32(
+            &mut code_section,
+            u32::try_from(body.len()).expect("body fits u32"),
+        );
+        code_section.extend_from_slice(&body);
+        push_section(&mut module, 0x0a, &code_section);
+        module
+    }
+
+    /// Regression test for #503 (GHSA-mghf-wjfp-p5xm / Wasmtime #14826):
+    /// 1. `br_table` up to `MAX_BR_TABLE_TARGETS` (65_520) compiles on aarch64,
+    ///    and 5 chained 60_000-entry tables (300_000 > 2^18 entries = 1.2 MiB of
+    ///    inline jump tables) branch cleanly to a default target > 1 MiB away.
+    /// 2. Single `br_table`s above 65_520 (including > 2^18 targets) are
+    ///    refused cleanly during translation.
+    #[test]
+    fn aarch64_large_br_table_past_adr_range_compiles() {
+        let floor = cwasm_target_isa_levels("aarch64-unknown-none")
+            .floor()
+            .name();
+        let target = CwasmTarget::new("aarch64-unknown-none", floor).expect("a defined level");
+
+        let max_single = br_table_module(&[(65_520, 5)]);
+        precompile_artifact(&max_single, &target, AotCompileHint::Performance)
+            .expect("aarch64 65_520-target br_table precompiles");
+
+        let over_one_mib_default = br_table_module(&[
+            (60_000, 5),
+            (60_000, 6),
+            (60_000, 7),
+            (60_000, 8),
+            (60_000, 9),
+        ]);
+        precompile_artifact(&over_one_mib_default, &target, AotCompileHint::Performance)
+            .expect("aarch64 br_tables pushing default branch past 1 MiB precompile");
+
+        for oversized in [65_521_u32, (1 << 18) + 64] {
+            let module = br_table_module(&[(oversized, 5)]);
+            let error = precompile_artifact(&module, &target, AotCompileHint::Performance)
+                .err()
+                .unwrap_or_else(|| panic!("br_table with {oversized} targets must be rejected"));
+            let rendered = format!("{error:?}");
+            assert!(
+                rendered.contains("exceeds the implementation limit of 65520"),
+                "unexpected error for {oversized} targets: {rendered}"
+            );
+        }
+
+        #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))]
+        {
+            #[cfg(target_os = "linux")]
+            const HOST_AARCH64_TARGET: &str = "aarch64-unknown-linux-gnu";
+            #[cfg(target_os = "macos")]
+            const HOST_AARCH64_TARGET: &str = "aarch64-apple-darwin";
+            let host_floor = cwasm_target_isa_levels(HOST_AARCH64_TARGET).floor().name();
+            let host_target =
+                CwasmTarget::new(HOST_AARCH64_TARGET, host_floor).expect("a defined level");
+            let config = build_engine_config(&host_target, AotCompileHint::Performance, 1)
+                .expect("host config builds");
+            let engine = wasmtime::Engine::new(&config).expect("host engine builds");
+            for (module_bytes, n) in [(&max_single, 65_520_u32), (&over_one_mib_default, 60_000)] {
+                let artifact =
+                    precompile_artifact(module_bytes, &host_target, AotCompileHint::Performance)
+                        .expect("host artifact precompiles");
+                // SAFETY: `artifact.bytes` is the unmodified output of
+                // `precompile_artifact` for `host_target` produced just above.
+                let module = unsafe { wasmtime::Module::deserialize(&engine, &artifact.bytes) }
+                    .expect("host artifact deserializes");
+                let mut store = wasmtime::Store::new(&engine, ());
+                let instance =
+                    wasmtime::Instance::new(&mut store, &module, &[]).expect("instantiates");
+                let f = instance
+                    .get_typed_func::<u32, u32>(&mut store, "f")
+                    .expect("exported f");
+                for (idx, expected) in [
+                    (0, 5),
+                    (5, 5),
+                    (n - 1, 5),
+                    (n, 0),
+                    (n + 37_600, 0),
+                    (u32::MAX, 0),
+                ] {
+                    assert_eq!(f.call(&mut store, idx).expect("call succeeds"), expected);
+                }
             }
         }
     }
@@ -698,11 +863,16 @@ mod tests {
                 .expect("the minimal module precompiles");
             let mut config = build_engine_config(target, AotCompileHint::Performance, 1)
                 .expect("the engine config builds");
+            // SAFETY: the deserialized `Module` below is never instantiated or
+            // executed; this test only inspects which feature probes Wasmtime
+            // queries and whether denied features are rejected.
             unsafe {
                 config.detect_host_feature(recording_probe);
             }
             let engine = Engine::new(&config).expect("the engine builds");
             ASKED.with(|asked| asked.borrow_mut().clear());
+            // SAFETY: `artifact.bytes` is the unmodified output of
+            // `precompile_artifact` produced in this function.
             let outcome = unsafe { Module::deserialize(&engine, &artifact.bytes) };
             (ASKED.with(|asked| asked.take()), outcome)
         }

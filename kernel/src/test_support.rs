@@ -9,32 +9,58 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use helios_hal::cpu::{Cpu, Instant, ProcessorId, Timebase, TimerInterrupt};
+use helios_hal::critical_section::LocalInterruptsMasked;
 use helios_hal::numa::{MemoryAffinity, NodeDistance, NodeId, NumaTopology};
 
 use crate::memory::{Locality, NodeRun, UserMemoryPool};
 
 /// The processor-local interrupt mask for the kernel's own unit tests.
 ///
-/// `with_local_interrupts_masked` reaches its implementation by
-/// linkage, so a binary that links this crate has to install one. A
-/// bare-metal backend installs its `InterruptOps`; a test binary runs
-/// as a host process, where nothing preempts a thread and then
-/// allocates, so there is nothing to mask and the spin lock inside each
-/// `IrqSafeMutex` is the whole exclusion. This is the same arrangement
-/// the `critical-section` dev-dependency's `std` feature provides for
-/// `critical_section::with` here.
+/// `with_local_interrupts_masked` and [`LocalInterruptsMasked`] reach their
+/// implementation by linkage, so a binary that links this crate has to install
+/// one. Tracking the per-thread nesting depth mirrors a real backend's
+/// interrupt flag: `mask` returns `true` on the outermost acquisition and
+/// `restore` checks that guards drop in strict LIFO order, allowing tests to
+/// observe nesting, unwind restoration, and whether interrupts are masked
+/// across the idle re-test and `park_current`.
 struct TestInterruptMask;
+
+std::thread_local! {
+    static LOCAL_MASK_DEPTH: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Whether the calling test thread currently holds a [`LocalInterruptsMasked`]
+/// guard.
+pub(crate) fn local_interrupts_masked() -> bool {
+    LOCAL_MASK_DEPTH.with(|depth| depth.get() > 0)
+}
+
+/// Whether interrupts are currently enabled on the calling test thread.
+pub(crate) fn test_interrupts_enabled() -> bool {
+    !local_interrupts_masked()
+}
 
 impl helios_hal::critical_section::LocalInterruptMask for TestInterruptMask {
     fn mask() -> bool {
-        false
+        LOCAL_MASK_DEPTH.with(|depth| {
+            let previous = depth.get();
+            depth.set(previous + 1);
+            previous == 0
+        })
     }
 
     unsafe fn restore(was_enabled: bool) {
-        debug_assert!(
-            !was_enabled,
-            "the host test mask never reports interrupts as enabled"
-        );
+        LOCAL_MASK_DEPTH.with(|depth| {
+            let previous = depth.get();
+            assert!(previous > 0, "test local interrupt mask depth underflowed");
+            let next = previous - 1;
+            depth.set(next);
+            assert_eq!(
+                was_enabled,
+                next == 0,
+                "test local interrupt mask restore token did not match nesting depth"
+            );
+        });
     }
 }
 
@@ -81,6 +107,8 @@ impl TestCpu {
 }
 
 impl Cpu for TestCpu {
+    type Hypervisor = core::convert::Infallible;
+    type Native = core::convert::Infallible;
     const TIMER_INTERRUPT: TimerInterrupt = TimerInterrupt::Deadline;
 
     fn has_lazy_commit_virtual_memory(&self) -> bool {
@@ -99,7 +127,7 @@ impl Cpu for TestCpu {
         ProcessorId::new(0)
     }
 
-    fn park_current(&self) {}
+    fn park_current(&self, _masked: LocalInterruptsMasked) {}
 
     type WakeOnlyMask = ();
 
@@ -174,12 +202,38 @@ pub(crate) fn test_root_entropy() -> crate::RootEntropyHandle {
 /// stands for, as [`crate::Executor::timer`] brings one online on every
 /// processor, on a group of its own so no other test's sleeps share it.
 pub(crate) fn test_timer<CpuImpl: Cpu + Clone>(cpu: CpuImpl) -> crate::Timer<CpuImpl> {
-    crate::Executor::isolated(
+    let group = crate::ExecutorGroup::new(single_node_pool(cpu.processor_count()));
+    crate::Executor::new(
+        group,
         helios_hal::watchdog::ProgressCounter::new(),
-        single_node_pool(cpu.processor_count()),
         helios_hal::cpu::current_processor(),
     )
     .timer(cpu)
+}
+
+/// More sleeps than a timer held before #705, when its inbox and its
+/// sleep-state pool each had 4096 entries and a push past either
+/// panicked the kernel: three times that, and one more.
+pub(crate) const PAST_THE_OLD_TIMER_CAPACITY: usize = 3 * 4096 + 1;
+
+/// A waker that counts how many times it is woken.
+#[derive(Default)]
+pub(crate) struct CountingWaker(AtomicUsize);
+
+impl CountingWaker {
+    pub(crate) fn wakes(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+impl std::task::Wake for CountingWaker {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// Host memory each node of a test pool owns: enough for the per-processor
@@ -375,6 +429,8 @@ impl ManualClockCpu {
 }
 
 impl Cpu for ManualClockCpu {
+    type Hypervisor = core::convert::Infallible;
+    type Native = core::convert::Infallible;
     const TIMER_INTERRUPT: TimerInterrupt = TimerInterrupt::Deadline;
 
     fn processor_count(&self) -> usize {
@@ -385,7 +441,7 @@ impl Cpu for ManualClockCpu {
         ProcessorId::new(0)
     }
 
-    fn park_current(&self) {}
+    fn park_current(&self, _masked: LocalInterruptsMasked) {}
 
     type WakeOnlyMask = ();
 
@@ -489,6 +545,8 @@ impl RecordingSmpCpu {
 }
 
 impl Cpu for RecordingSmpCpu {
+    type Hypervisor = core::convert::Infallible;
+    type Native = core::convert::Infallible;
     const TIMER_INTERRUPT: TimerInterrupt = TimerInterrupt::Deadline;
 
     fn processor_count(&self) -> usize {
@@ -499,8 +557,8 @@ impl Cpu for RecordingSmpCpu {
         ProcessorId::new(0)
     }
 
-    fn park_current(&self) {
-        self.base.park_current();
+    fn park_current(&self, masked: LocalInterruptsMasked) {
+        self.base.park_current(masked);
     }
 
     type WakeOnlyMask = <TestCpu as Cpu>::WakeOnlyMask;
@@ -579,15 +637,10 @@ pub(crate) fn test_profile_sink() -> crate::ProfileSink {
     )
 }
 
-/// The proof that an instance may observe the whole machine, derived
-/// the way a kernel host function derives it: from an authority that was
-/// granted the right.
-pub(crate) fn test_observe_machine_cap() -> crate::ObserveMachineCap {
-    let mut authority = crate::ProcessAuthority::empty();
-    authority.grant_diagnostic_rights(crate::DiagnosticAuthorityRights::OBSERVE_MACHINE);
-    authority
-        .derive_observe_machine_cap()
-        .expect("an authority granted the right derives its proof")
+/// Machine-wide observation scope for subsystem tests below the
+/// component host boundary.
+pub(crate) fn test_observe_machine_cap() -> crate::MachineObservation {
+    crate::MachineObservation
 }
 
 /// The uptime clock a test service reads, at a 1 GHz timebase whose
@@ -609,6 +662,7 @@ pub(crate) fn test_uptime_clock() -> crate::UptimeClock {
 #[derive(Clone, Default)]
 pub(crate) struct TestRuntimeState {
     network: Option<TestNetworkService>,
+    orphaned_sockets: crate::RuntimeSocketRetirement,
 }
 
 #[cfg(feature = "wasmtime-runtime")]
@@ -616,7 +670,12 @@ impl TestRuntimeState {
     pub(crate) fn with_network(network: TestNetworkService) -> Self {
         Self {
             network: Some(network),
+            orphaned_sockets: crate::RuntimeSocketRetirement::new(),
         }
+    }
+
+    pub(crate) fn orphaned_socket_retirement(&self) -> crate::RuntimeSocketRetirement {
+        self.orphaned_sockets.clone()
     }
 }
 
@@ -692,13 +751,22 @@ impl crate::component::ComponentRuntimeState for TestRuntimeState {
         match self.network.as_ref() {
             Some(service) => {
                 crate::retire_queued_handles(retired, service);
+                if !self.orphaned_sockets.is_empty() {
+                    self.orphaned_sockets.retire_into(service);
+                }
             }
             None => assert!(
-                retired.is_empty(),
+                retired.is_empty() && self.orphaned_sockets.is_empty(),
                 "a network-less test runtime state was handed a socket to retire"
             ),
         }
     }
+
+    fn orphaned_socket_retirement(&self) -> Option<crate::RuntimeSocketRetirement> {
+        Some(self.orphaned_sockets.clone())
+    }
+
+    fn release_snapshot_hold(&self, _: u64) {}
 }
 
 /// A network interface that moves no frames and does nothing but report
@@ -749,8 +817,12 @@ enum PendingReceive {
 }
 
 struct RecordingInterfaceState {
-    /// Events each queue pair has reported.
+    /// Events each queue pair has reported on its foreground channel.
     queues: alloc::vec::Vec<AtomicU64>,
+    /// Events each queue pair has reported on its background (pump) channel.
+    background_queues: alloc::vec::Vec<AtomicU64>,
+    /// Number of direct foreground waiters currently parked on each pair.
+    direct_waiters: alloc::vec::Vec<AtomicUsize>,
     /// What each queue pair is holding for the next drain, in arrival
     /// order. A test that wants to prove the kernel takes a frame off
     /// the device has to put one there first.
@@ -760,12 +832,21 @@ struct RecordingInterfaceState {
     /// `pending` so the device side can keep completing into a held
     /// ring.
     holds: alloc::vec::Vec<spin::Mutex<()>>,
+    /// Each queue pair's transmit hold, the stand-in for the driver's
+    /// transmit state: taken with `try_lock` on submit and reclaim so a
+    /// test can script `OutboundBatchStatus::Deferred`.
+    tx_holds: alloc::vec::Vec<spin::Mutex<()>>,
     /// A drain a test asked to stop partway through its pass.
     pause: spin::Mutex<Option<Arc<DrainPause>>>,
     /// Wakes whatever is parked on the same pair's counter — a per-queue
     /// interrupt reaches the pair's listeners and nobody else's, the
     /// way the real driver's does.
     queue_signals: alloc::vec::Vec<crate::ProgressSignal>,
+    /// Wakes the pair's background packet pump when no direct reader is
+    /// parked on the pair.
+    background_signals: alloc::vec::Vec<crate::ProgressSignal>,
+    /// Pairs on which `enable_interrupts_on` was called, in order.
+    enabled_interrupts: spin::Mutex<alloc::vec::Vec<usize>>,
     /// Events reported on the interface-wide channel: the ones that
     /// belong to no queue pair. A pair's own completions stay on the
     /// pair's counter — every pair has a packet pump parked on it, so
@@ -781,6 +862,23 @@ struct RecordingInterfaceState {
     /// Every frame the transmit ring took, headers and payload joined,
     /// in the order it took them.
     transmitted: spin::Mutex<alloc::vec::Vec<alloc::vec::Vec<u8>>>,
+    /// The refusal [`RecordingNetworkInterface::refuse_transmit_payloads`]
+    /// scripted, answered by every payload request until
+    /// [`RecordingNetworkInterface::release_transmit_space`] clears it.
+    payload_refusal: spin::Mutex<Option<helios_hal::io::IoError>>,
+    /// The generation a space waiter marks, which only moves forward.
+    /// The counter is what a mark carries; the signal is what parks and
+    /// wakes, and is raised after the counter moves.
+    space: AtomicU64,
+    /// Wakes whatever is parked on the transmit memory.
+    space_signal: crate::ProgressSignal,
+    /// How many times a stack drive has drained a receive ring: every
+    /// interface-scope drive drains each shard's pair once, so this is
+    /// the drive count.
+    receive_drains: AtomicU64,
+    /// The drain count past which the next drain panics, so a test of a
+    /// loop that must not spin ends at a message instead of never.
+    receive_drain_ceiling: AtomicU64,
     /// The pair each taken frame was submitted on, in the same order.
     transmitted_on: spin::Mutex<alloc::vec::Vec<usize>>,
     /// The live pair count the device was last told.
@@ -807,23 +905,71 @@ impl RecordingNetworkInterface {
         Self {
             inner: Arc::new(RecordingInterfaceState {
                 queues: (0..queue_pairs).map(|_| AtomicU64::new(0)).collect(),
+                background_queues: (0..queue_pairs).map(|_| AtomicU64::new(0)).collect(),
+                direct_waiters: (0..queue_pairs).map(|_| AtomicUsize::new(0)).collect(),
                 pending: (0..queue_pairs)
                     .map(|_| spin::Mutex::new(alloc::collections::VecDeque::new()))
                     .collect(),
                 holds: (0..queue_pairs).map(|_| spin::Mutex::new(())).collect(),
+                tx_holds: (0..queue_pairs).map(|_| spin::Mutex::new(())).collect(),
                 pause: spin::Mutex::new(None),
                 queue_signals: (0..queue_pairs)
                     .map(|_| crate::ProgressSignal::new())
                     .collect(),
+                background_signals: (0..queue_pairs)
+                    .map(|_| crate::ProgressSignal::new())
+                    .collect(),
+                enabled_interrupts: spin::Mutex::new(alloc::vec::Vec::new()),
                 device: AtomicU64::new(0),
                 device_signal: crate::ProgressSignal::new(),
                 accept_transmissions,
                 transmitted: spin::Mutex::new(alloc::vec::Vec::new()),
+                payload_refusal: spin::Mutex::new(None),
+                space: AtomicU64::new(0),
+                space_signal: crate::ProgressSignal::new(),
+                receive_drains: AtomicU64::new(0),
+                receive_drain_ceiling: AtomicU64::new(u64::MAX),
                 transmitted_on: spin::Mutex::new(alloc::vec::Vec::new()),
                 live_pairs: AtomicUsize::new(queue_pairs),
                 steered: spin::Mutex::new(alloc::vec::Vec::new()),
             }),
         }
+    }
+
+    /// Makes every transmit payload request answer `error` until
+    /// [`Self::release_transmit_space`], the way a transmit arena with
+    /// every page held does. The interface then reports itself short of
+    /// space, as a refused allocation leaves a pool.
+    pub(crate) fn refuse_transmit_payloads(&self, error: helios_hal::io::IoError) {
+        *self.inner.payload_refusal.lock() = Some(error);
+    }
+
+    /// Gives the transmit memory back, as a free on any processor does:
+    /// the scripted refusal is cleared and the space signal raised, with
+    /// no shard arrival and no queue event.
+    pub(crate) fn release_transmit_space(&self) {
+        *self.inner.payload_refusal.lock() = None;
+        self.raise_space_signal();
+    }
+
+    /// Raises the space signal and leaves the refusal as it is, for a
+    /// test that wants a waiter woken into a second refusal.
+    pub(crate) fn raise_space_signal(&self) {
+        self.inner.space.fetch_add(1, Ordering::AcqRel);
+        self.inner.space_signal.signal();
+    }
+
+    /// How many times the stack has drained a receive ring since the
+    /// interface was built.
+    pub(crate) fn receive_drains(&self) -> u64 {
+        self.inner.receive_drains.load(Ordering::Acquire)
+    }
+
+    /// Makes the drain that would take the count past `ceiling` panic.
+    pub(crate) fn panic_past_receive_drains(&self, ceiling: u64) {
+        self.inner
+            .receive_drain_ceiling
+            .store(ceiling, Ordering::Release);
     }
 
     /// The frames the transmit ring has taken since the interface was
@@ -868,6 +1014,13 @@ impl RecordingNetworkInterface {
             .lock()
             .push_back(PendingReceive::Refusal(error));
         self.complete_on(queue_idx);
+    }
+
+    /// Holds `queue_idx`'s transmit ring lock until the returned guard
+    /// drops, the way another processor reclaiming completions holds
+    /// the pair's TX state while a pump tries to submit egress.
+    pub(crate) fn hold_tx(&self, queue_idx: usize) -> spin::MutexGuard<'_, ()> {
+        self.inner.tx_holds[self.inner.pair(queue_idx)].lock()
     }
 
     /// Makes the next drain of `queue_idx` that has lent `frames` frames
@@ -944,8 +1097,18 @@ impl RecordingNetworkInterface {
     /// parked on another pair learns of the frame from the pump that
     /// drains it, through that shard's arrival signal.
     pub(crate) fn complete_on(&self, queue_idx: usize) {
-        self.inner.queues[queue_idx].fetch_add(1, Ordering::AcqRel);
-        self.inner.queue_signals[queue_idx].signal();
+        let pair = self.inner.pair(queue_idx);
+        self.inner.queues[pair].fetch_add(1, Ordering::SeqCst);
+        self.inner.queue_signals[pair].signal();
+        if self.inner.direct_waiters[pair].load(Ordering::SeqCst) == 0 {
+            self.inner.background_queues[pair].fetch_add(1, Ordering::SeqCst);
+            self.inner.background_signals[pair].signal();
+        }
+    }
+
+    /// Pairs on which `enable_interrupts_on` was called, in order.
+    pub(crate) fn enabled_interrupt_pairs(&self) -> alloc::vec::Vec<usize> {
+        self.inner.enabled_interrupts.lock().clone()
     }
 
     /// Raises an event that belongs to no queue pair — a link or
@@ -968,13 +1131,80 @@ impl RecordingInterfaceState {
 
     fn mark(&self, queue_idx: usize) -> helios_netstack::InterfaceEventMark {
         helios_netstack::InterfaceEventMark {
-            queue: self.queues[self.pair(queue_idx)].load(Ordering::Acquire),
-            device: Some(self.device.load(Ordering::Acquire)),
+            queue: self.queues[self.pair(queue_idx)].load(Ordering::SeqCst),
+            device: Some(self.device.load(Ordering::SeqCst)),
+        }
+    }
+
+    fn background_mark(&self, queue_idx: usize) -> helios_netstack::InterfaceEventMark {
+        helios_netstack::InterfaceEventMark {
+            queue: self.background_queues[self.pair(queue_idx)].load(Ordering::SeqCst),
+            device: Some(self.device.load(Ordering::SeqCst)),
+        }
+    }
+}
+
+struct RecordingDirectGuard<'a> {
+    state: &'a RecordingInterfaceState,
+    pair: usize,
+    resolved: bool,
+}
+
+impl RecordingDirectGuard<'_> {
+    fn mark_resolved(&mut self) {
+        self.resolved = true;
+    }
+}
+
+impl Drop for RecordingDirectGuard<'_> {
+    fn drop(&mut self) {
+        let prev = self.state.direct_waiters[self.pair].fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 && !self.resolved && !self.state.pending[self.pair].lock().is_empty() {
+            self.state.background_queues[self.pair].fetch_add(1, Ordering::SeqCst);
+            self.state.background_signals[self.pair].signal();
         }
     }
 }
 
 impl helios_netstack::NetworkInterface for RecordingNetworkInterface {
+    /// The recording interface reads nothing through a device, so a
+    /// payload is plain memory.
+    type TxPayload = alloc::vec::Vec<u8>;
+
+    fn transmit_payload(&self, bytes: usize) -> helios_hal::io::IoResult<Self::TxPayload> {
+        match *self.inner.payload_refusal.lock() {
+            Some(error) => Err(error),
+            None => Ok(alloc::vec![0; bytes]),
+        }
+    }
+
+    fn want_transmit_space(&self) -> helios_hal::dma::DmaSpaceMark {
+        self.transmit_space_mark()
+    }
+
+    fn transmit_space_mark(&self) -> helios_hal::dma::DmaSpaceMark {
+        helios_hal::dma::DmaSpaceMark::new(self.inner.space.load(Ordering::Acquire))
+    }
+
+    fn transmit_space_changed(
+        &self,
+        mark: helios_hal::dma::DmaSpaceMark,
+    ) -> impl core::future::Future<Output = ()> + Send + '_ {
+        // Armed here, as a driver must. The counter moves before the
+        // signal is raised, so a raise that lands after this mark moves
+        // the signal and a raise that landed before it moved the counter.
+        let armed = self.inner.space_signal.mark();
+        async move {
+            if self.inner.space.load(Ordering::Acquire) == mark.get() {
+                self.inner.space_signal.changed(armed).await;
+            }
+        }
+    }
+
+    fn transmit_short_of_space(&self) -> bool {
+        self.inner.payload_refusal.lock().is_some()
+    }
+
     fn mac_address(&self) -> [u8; 6] {
         [0x02, 0, 0, 0, 0, 1]
     }
@@ -1010,6 +1240,12 @@ impl helios_netstack::NetworkInterface for RecordingNetworkInterface {
     where
         Sink: FnMut(&helios_netstack::RxFrame),
     {
+        let drains = self.inner.receive_drains.fetch_add(1, Ordering::AcqRel) + 1;
+        let ceiling = self.inner.receive_drain_ceiling.load(Ordering::Acquire);
+        assert!(
+            drains <= ceiling,
+            "the stack was driven {drains} times, past the {ceiling} the test allows"
+        );
         let pair = self.inner.pair(queue_idx);
         let drain = {
             // The pair is held for the whole pass and each frame reaches
@@ -1050,10 +1286,13 @@ impl helios_netstack::NetworkInterface for RecordingNetworkInterface {
         queue_idx: usize,
         frames: &[helios_netstack::TxFrameRef<'_>],
     ) -> helios_hal::io::IoResult<Option<usize>> {
+        let pair = self.inner.pair(queue_idx);
+        let Some(_hold) = self.inner.tx_holds[pair].try_lock() else {
+            return Ok(None);
+        };
         if !self.inner.accept_transmissions {
             return Ok(Some(0));
         }
-        let pair = self.inner.pair(queue_idx);
         assert!(
             pair < self.live_pairs(),
             "a frame was submitted on pair {pair}, which the device does not read: {} pairs are live",
@@ -1074,9 +1313,13 @@ impl helios_netstack::NetworkInterface for RecordingNetworkInterface {
 
     fn reclaim_transmit_completions_immediate_on(
         &self,
-        _: usize,
+        queue_idx: usize,
         _: usize,
     ) -> helios_hal::io::IoResult<Option<usize>> {
+        let pair = self.inner.pair(queue_idx);
+        let Some(_hold) = self.inner.tx_holds[pair].try_lock() else {
+            return Ok(None);
+        };
         Ok(Some(0))
     }
 
@@ -1124,6 +1367,108 @@ impl helios_netstack::NetworkInterface for RecordingNetworkInterface {
             .await;
         }
     }
+
+    fn background_event_mark(&self, queue_idx: usize) -> helios_netstack::InterfaceEventMark {
+        self.inner.background_mark(queue_idx)
+    }
+
+    fn wait_for_background_event_since(
+        &self,
+        queue_idx: usize,
+        mark: helios_netstack::InterfaceEventMark,
+    ) -> impl core::future::Future<Output = ()> + Send + '_ {
+        let pair_idx = self.inner.pair(queue_idx);
+        let queue = self.inner.background_signals[pair_idx].mark();
+        let device_changed = mark.device.map(|_| {
+            let sampled = self.inner.device_signal.mark();
+            self.inner.device_signal.changed(sampled)
+        });
+        async move {
+            let queue_changed = self.inner.background_signals[pair_idx].changed(queue);
+            let mut queue_changed = core::pin::pin!(queue_changed);
+            let mut device_changed = core::pin::pin!(device_changed);
+            core::future::poll_fn(|cx| {
+                let current = self.inner.background_mark(queue_idx);
+                if current.queue != mark.queue
+                    || (mark.device.is_some() && current.device != mark.device)
+                {
+                    return core::task::Poll::Ready(());
+                }
+                if core::future::Future::poll(queue_changed.as_mut(), cx).is_ready() {
+                    return core::task::Poll::Ready(());
+                }
+                if let Some(device_changed) = device_changed.as_mut().as_pin_mut()
+                    && core::future::Future::poll(device_changed, cx).is_ready()
+                {
+                    return core::task::Poll::Ready(());
+                }
+                core::task::Poll::Pending
+            })
+            .await;
+        }
+    }
+
+    fn wait_for_direct_event_since(
+        &self,
+        queue_idx: usize,
+        mark: helios_netstack::InterfaceEventMark,
+    ) -> impl core::future::Future<Output = ()> + Send + '_ {
+        let pair_idx = self.inner.pair(queue_idx);
+        self.inner.direct_waiters[pair_idx].fetch_add(1, Ordering::SeqCst);
+        let guard = RecordingDirectGuard {
+            state: &self.inner,
+            pair: pair_idx,
+            resolved: false,
+        };
+        let queue = self.inner.queue_signals[pair_idx].mark();
+        let device_changed = mark.device.map(|_| {
+            let sampled = self.inner.device_signal.mark();
+            self.inner.device_signal.changed(sampled)
+        });
+        async move {
+            let mut guard = guard;
+            let queue_changed = self.inner.queue_signals[pair_idx].changed(queue);
+            let mut queue_changed = core::pin::pin!(queue_changed);
+            let mut device_changed = core::pin::pin!(device_changed);
+            core::future::poll_fn(|cx| {
+                let current = self.inner.mark(queue_idx);
+                if current.queue != mark.queue
+                    || (mark.device.is_some() && current.device != mark.device)
+                {
+                    guard.mark_resolved();
+                    return core::task::Poll::Ready(());
+                }
+                if core::future::Future::poll(queue_changed.as_mut(), cx).is_ready() {
+                    guard.mark_resolved();
+                    return core::task::Poll::Ready(());
+                }
+                if let Some(device_changed) = device_changed.as_mut().as_pin_mut()
+                    && core::future::Future::poll(device_changed, cx).is_ready()
+                {
+                    guard.mark_resolved();
+                    return core::task::Poll::Ready(());
+                }
+                core::task::Poll::Pending
+            })
+            .await;
+            drop(guard);
+        }
+    }
+
+    fn wake_background_if_pending(&self, queue_idx: usize) {
+        let pair = self.inner.pair(queue_idx);
+        if self.inner.direct_waiters[pair].load(Ordering::SeqCst) == 0
+            && !self.inner.pending[pair].lock().is_empty()
+        {
+            self.inner.background_queues[pair].fetch_add(1, Ordering::SeqCst);
+            self.inner.background_signals[pair].signal();
+        }
+    }
+
+    fn enable_interrupts_on(&self, queue_idx: usize) {
+        let pair = self.inner.pair(queue_idx);
+        self.inner.enabled_interrupts.lock().push(pair);
+    }
 }
 
 /// The network service the kernel's own tests drive.
@@ -1139,7 +1484,7 @@ mod network {
 
     use bytes::Bytes;
 
-    use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     use triomphe::Arc;
 
@@ -1176,48 +1521,11 @@ mod network {
         closed: Arc<TestClosedStreams>,
         closed_udp: Arc<TestClosedStreams>,
         closed_listeners: Arc<TestClosedStreams>,
-        /// The failure switch a stream test arms: once set, the calls a
-        /// device poll sits behind — `tcp_read`, `tcp_write_all_bytes`,
-        /// `tcp_write_ready` — fail the way a device fault fails them,
-        /// while the synchronous probes keep answering: `tcp_try_read`
-        /// still drains and the send side reports a full queue, since a
-        /// device that cannot be polled also cannot drain one.
-        drive_failure: Arc<AtomicBool>,
-        /// Bytes `tcp_write_all` accepted — the evidence a parked batch
-        /// was retried rather than dropped.
-        bytes_written: Arc<AtomicU64>,
     }
 
     impl TestNetworkService {
         pub(crate) fn new() -> Self {
             Self::default()
-        }
-
-        /// Arm the driving calls to fail — see `drive_failure`.
-        pub(crate) fn fail_drives(&self) {
-            self.drive_failure.store(true, Ordering::Release);
-        }
-
-        /// Disarm the switch, so a retried write can show what a parked
-        /// batch kept.
-        pub(crate) fn heal_drives(&self) {
-            self.drive_failure.store(false, Ordering::Release);
-        }
-
-        /// Total bytes `tcp_write_all` has accepted.
-        pub(crate) fn bytes_written(&self) -> u64 {
-            self.bytes_written.load(Ordering::Acquire)
-        }
-
-        /// The error a real device fault surfaces as from a driving
-        /// call, when the switch is armed.
-        fn drive_error(&self) -> Option<crate::TcpError> {
-            self.drive_failure
-                .load(Ordering::Acquire)
-                .then_some(crate::TcpError {
-                    kind: crate::TcpErrorKind::Internal,
-                    detail: crate::NetworkErrorDetail::VirtioAdvanceFailed,
-                })
         }
 
         /// The TCP retirement log this service writes to, which is
@@ -1244,6 +1552,7 @@ mod network {
         type TcpStream = u64;
         type TcpListener = u64;
         type UdpSocket = u64;
+        type TxPayload = alloc::vec::Vec<u8>;
 
         // The in-memory doubles model an always-ready loopback peer.
         fn tcp_readiness(
@@ -1281,6 +1590,10 @@ mod network {
 
         fn hardware_address(&self) -> [u8; 6] {
             [2, 0, 0, 0, 0, 1]
+        }
+
+        fn owns_ip_address(&self, address: crate::NetworkIpAddress) -> bool {
+            address == crate::NetworkIpAddress::Ipv4(crate::Ipv4Address::new([127, 0, 0, 1]))
         }
 
         fn revalidate_lease(&self) -> impl Future<Output = ()> + Send + '_ {
@@ -1322,6 +1635,24 @@ mod network {
             )]))
         }
 
+        fn dns_resolve_https(
+            &self,
+            _: &str,
+            _: u16,
+            _: u64,
+        ) -> impl core::future::Future<
+            Output = Result<Option<crate::HttpsRecord>, crate::DnsError>,
+        > + Send
+        + '_ {
+            core::future::ready(Ok(None))
+        }
+
+        fn dns_servers(&self) -> Vec<crate::NetworkIpAddress> {
+            vec![crate::NetworkIpAddress::Ipv4(crate::Ipv4Address::new([
+                10, 0, 2, 3,
+            ]))]
+        }
+
         fn tcp_connect(
             &self,
             _: &str,
@@ -1350,6 +1681,7 @@ mod network {
             _: u16,
             local_port: u16,
             _: u8,
+            _: helios_hal::cpu::ProcessorId,
             _: u64,
         ) -> impl core::future::Future<Output = Result<Self::TcpStream, crate::TcpError>> + Send + '_
         {
@@ -1358,6 +1690,42 @@ mod network {
             } else {
                 u64::from(local_port)
             }))
+        }
+
+        fn tcp_connect_start(
+            &self,
+            _: crate::NetworkIpAddress,
+            _: u16,
+            local_port: u16,
+            _: u8,
+        ) -> impl core::future::Future<
+            Output = Result<(Self::TcpStream, crate::TcpConnectPoll), crate::TcpError>,
+        > + Send
+        + '_ {
+            let id = if local_port == 0 {
+                7
+            } else {
+                u64::from(local_port)
+            };
+            core::future::ready(Ok((id, crate::TcpConnectPoll::Connected)))
+        }
+
+        fn tcp_connect_poll(
+            &self,
+            _: Self::TcpStream,
+        ) -> impl core::future::Future<Output = Result<crate::TcpConnectPoll, crate::TcpError>> + Send + '_
+        {
+            core::future::ready(Ok(crate::TcpConnectPoll::Connected))
+        }
+
+        fn tcp_local_endpoint(
+            &self,
+            _: Self::TcpStream,
+        ) -> Result<Option<(crate::NetworkIpAddress, u16)>, crate::TcpError> {
+            Ok(Some((
+                crate::NetworkIpAddress::Ipv4(crate::Ipv4Address::new([127, 0, 0, 1])),
+                40000,
+            )))
         }
 
         fn tcp_listen(
@@ -1403,21 +1771,20 @@ mod network {
             }))
         }
 
-        fn tcp_write_all(
-            &self,
+        fn tcp_transmit_payload(&self, bytes: usize) -> Result<Self::TxPayload, crate::TcpError> {
+            Ok(alloc::vec![0; bytes])
+        }
+
+        fn tcp_write_all<'a, Pieces>(
+            &'a self,
             _: Self::TcpStream,
-            bytes: &[u8],
+            mut pieces: Pieces,
             _: u64,
-        ) -> impl core::future::Future<Output = Result<(), crate::TcpError>> + Send + '_ {
-            let written = bytes.len() as u64;
-            let failure = self.drive_error();
-            core::future::ready(match failure {
-                Some(error) => Err(error),
-                None => {
-                    self.bytes_written.fetch_add(written, Ordering::AcqRel);
-                    Ok(())
-                }
-            })
+        ) -> impl core::future::Future<Output = Result<(), crate::TcpError>> + Send + 'a
+        where
+            Pieces: Iterator<Item = Result<Bytes, crate::TcpError>> + Send + 'a,
+        {
+            core::future::ready(pieces.try_for_each(|piece| piece.map(|_| ())))
         }
 
         fn tcp_read(
@@ -1427,19 +1794,7 @@ mod network {
             _: u64,
         ) -> impl core::future::Future<Output = Result<Option<Bytes>, crate::TcpError>> + Send + '_
         {
-            let failure = self.drive_error();
-            core::future::ready(match failure {
-                Some(error) => Err(error),
-                None => Ok(Some(Bytes::from_static(&[4, 2]))),
-            })
-        }
-
-        fn tcp_try_read(
-            &self,
-            _: Self::TcpStream,
-            _: usize,
-        ) -> Result<crate::TcpReadProgress, crate::TcpError> {
-            Ok(crate::TcpReadProgress::Data(Bytes::from_static(&[4, 2])))
+            core::future::ready(Ok(Some(Bytes::from_static(&[4, 2]))))
         }
 
         /// The same reply as [`Self::tcp_read`], as much of it as the
@@ -1451,49 +1806,19 @@ mod network {
             _: u64,
         ) -> impl core::future::Future<Output = Result<crate::TcpReadInto, crate::TcpError>> + Send + 'a
         {
-            let failure = self.drive_error();
-            core::future::ready(match failure {
-                Some(error) => Err(error),
-                None => Ok(crate::TcpReadInto::Data(
-                    helios_netstack::TcpReceiveBuffer::write_from(buffer, &[4, 2]),
-                )),
-            })
+            core::future::ready(Ok(crate::TcpReadInto::Data(
+                helios_netstack::TcpReceiveBuffer::write_from(buffer, &[4, 2]),
+            )))
         }
 
-        fn tcp_send_room(
-            &self,
-            _: Self::TcpStream,
-        ) -> Result<crate::TcpWriteProgress, crate::TcpError> {
-            Ok(match self.drive_failure.load(Ordering::Acquire) {
-                // A device whose polls fail drains nothing: the send
-                // queue reads as full.
-                true => crate::TcpWriteProgress::Pending,
-                false => crate::TcpWriteProgress::Room(usize::MAX),
-            })
-        }
-
-        fn tcp_try_write(
-            &self,
-            _: Self::TcpStream,
-            bytes: &mut Bytes,
-        ) -> Result<crate::TcpWriteProgress, crate::TcpError> {
-            if self.drive_failure.load(Ordering::Acquire) {
-                return Ok(crate::TcpWriteProgress::Pending);
-            }
-            let written = bytes.len();
-            bytes.clear();
-            Ok(crate::TcpWriteProgress::Room(written))
-        }
-
-        fn tcp_write_ready(
-            &self,
-            _: Self::TcpStream,
-        ) -> impl core::future::Future<Output = Result<(), crate::TcpError>> + Send + '_ {
-            let failure = self.drive_error();
-            core::future::ready(match failure {
-                Some(error) => Err(error),
-                None => Ok(()),
-            })
+        fn tcp_peek_into<'a>(
+            &'a self,
+            stream: Self::TcpStream,
+            buffer: &'a mut crate::RegisteredTcpReadBuffer<'_>,
+            timeout_nanos: u64,
+        ) -> impl core::future::Future<Output = Result<crate::TcpReadInto, crate::TcpError>> + Send + 'a
+        {
+            self.tcp_read_into(stream, buffer, timeout_nanos)
         }
 
         fn tcp_shutdown_send(
@@ -1513,6 +1838,7 @@ mod network {
 
         fn udp_bind(
             &self,
+            _: crate::NetworkIpAddress,
             local_port: u16,
         ) -> impl core::future::Future<
             Output = Result<crate::UdpBinding<Self::UdpSocket>, crate::UdpError>,
@@ -1576,8 +1902,21 @@ mod network {
             core::future::ready(Ok(None))
         }
 
+        fn udp_peek(
+            &self,
+            socket: Self::UdpSocket,
+            max_bytes: u32,
+            timeout_nanos: u64,
+        ) -> impl core::future::Future<
+            Output = Result<Option<crate::UdpDatagram>, crate::UdpError>,
+        > + Send
+        + '_ {
+            self.udp_receive(socket, max_bytes, timeout_nanos)
+        }
+
         fn udp_join_multicast_v4(
             &self,
+            _: Self::UdpSocket,
             _: crate::Ipv4Address,
             _: crate::Ipv4Address,
         ) -> impl core::future::Future<Output = Result<(), crate::UdpError>> + Send + '_ {
@@ -1586,6 +1925,7 @@ mod network {
 
         fn udp_leave_multicast_v4(
             &self,
+            _: Self::UdpSocket,
             _: crate::Ipv4Address,
             _: crate::Ipv4Address,
         ) -> impl core::future::Future<Output = Result<(), crate::UdpError>> + Send + '_ {
@@ -1817,6 +2157,168 @@ pub(crate) fn recording_udp_network_service()
     let service = TestNetworkService::new();
     let closed = service.closed_udp_sockets();
     (service, closed)
+}
+
+/// A [`crate::HostFileSystem`] for a test that needs a host share type
+/// but never reaches one: every operation answers
+/// [`helios_hal::io::IoError::Unsupported`].
+#[derive(Clone)]
+pub(crate) struct UnsupportedHostFileSystem;
+
+fn unsupported_host_fs<T>() -> core::future::Ready<Result<T, crate::HostFsError>> {
+    core::future::ready(Err(crate::HostFsError::Transport(
+        helios_hal::io::IoError::Unsupported,
+    )))
+}
+
+impl crate::HostFileSystem for UnsupportedHostFileSystem {
+    type Write = core::convert::Infallible;
+
+    /// There is no share here, so there is nothing to have cached.
+    fn cache_stats(&self) -> Option<crate::HostFsCacheStats> {
+        None
+    }
+
+    /// No session and no cache, so a restore leaves nothing to drop.
+    fn after_machine_restore(
+        &self,
+        _restore: crate::HostShareRestore,
+    ) -> impl core::future::Future<Output = ()> + Send + '_ {
+        core::future::ready(())
+    }
+
+    /// No session, so nothing to release for a snapshot.
+    fn prepare_snapshot(&self) -> impl core::future::Future<Output = ()> + Send + '_ {
+        core::future::ready(())
+    }
+
+    fn snapshot_finished(&self) {}
+
+    fn stat_path(
+        &self,
+        _path: &str,
+    ) -> impl core::future::Future<Output = Result<crate::HostMetadata, crate::HostFsError>> + Send + '_
+    {
+        unsupported_host_fs()
+    }
+    fn read_dir(
+        &self,
+        _path: &str,
+        _limit: crate::HostDirLimit,
+    ) -> impl core::future::Future<Output = Result<Vec<crate::HostDirEntry>, crate::HostFsError>>
+    + Send
+    + '_ {
+        unsupported_host_fs()
+    }
+    fn read_file(
+        &self,
+        _path: &str,
+    ) -> impl core::future::Future<Output = Result<Vec<u8>, crate::HostFsError>> + Send + '_ {
+        unsupported_host_fs()
+    }
+    fn read_file_range(
+        &self,
+        _path: &str,
+        _offset: u64,
+        _max_bytes: u32,
+    ) -> impl core::future::Future<Output = Result<Vec<u8>, crate::HostFsError>> + Send + '_ {
+        unsupported_host_fs()
+    }
+    fn prepare_write(
+        &self,
+        _path: &str,
+        _position: helios_hal::fs::WritePosition,
+        _len: usize,
+    ) -> impl core::future::Future<Output = Result<Self::Write, crate::HostFsError>> + Send + '_
+    {
+        unsupported_host_fs()
+    }
+    fn sync_file(
+        &self,
+        _path: &str,
+    ) -> impl core::future::Future<Output = Result<(), crate::HostFsError>> + Send + '_ {
+        unsupported_host_fs()
+    }
+    fn truncate_file(
+        &self,
+        _path: &str,
+    ) -> impl core::future::Future<Output = Result<(), crate::HostFsError>> + Send + '_ {
+        unsupported_host_fs()
+    }
+    fn set_file_size(
+        &self,
+        _path: &str,
+        _size: u64,
+    ) -> impl core::future::Future<Output = Result<(), crate::HostFsError>> + Send + '_ {
+        unsupported_host_fs()
+    }
+    fn set_times(
+        &self,
+        _path: &str,
+        _access_nanos: Option<u64>,
+        _modified_nanos: Option<u64>,
+    ) -> impl core::future::Future<Output = Result<(), crate::HostFsError>> + Send + '_ {
+        unsupported_host_fs()
+    }
+    fn create_file(
+        &self,
+        _path: &str,
+        _creation: crate::HostCreation,
+    ) -> impl core::future::Future<Output = Result<(), crate::HostFsError>> + Send + '_ {
+        unsupported_host_fs()
+    }
+    fn create_directory(
+        &self,
+        _path: &str,
+        _creation: crate::HostCreation,
+    ) -> impl core::future::Future<Output = Result<(), crate::HostFsError>> + Send + '_ {
+        unsupported_host_fs()
+    }
+    fn remove(
+        &self,
+        _path: &str,
+        _directory: bool,
+    ) -> impl core::future::Future<Output = Result<(), crate::HostFsError>> + Send + '_ {
+        unsupported_host_fs()
+    }
+    fn rename(
+        &self,
+        _source: &str,
+        _destination: &str,
+    ) -> impl core::future::Future<Output = Result<(), crate::HostFsError>> + Send + '_ {
+        unsupported_host_fs()
+    }
+    fn hard_link(
+        &self,
+        _source: &str,
+        _destination: &str,
+    ) -> impl core::future::Future<Output = Result<(), crate::HostFsError>> + Send + '_ {
+        unsupported_host_fs()
+    }
+    fn symlink(
+        &self,
+        _target: &str,
+        _link_path: &str,
+        _gid: u32,
+    ) -> impl core::future::Future<Output = Result<(), crate::HostFsError>> + Send + '_ {
+        unsupported_host_fs()
+    }
+    fn read_link(
+        &self,
+        _path: &str,
+    ) -> impl core::future::Future<Output = Result<alloc::string::String, crate::HostFsError>> + Send + '_
+    {
+        unsupported_host_fs()
+    }
+}
+
+/// The storage of a test machine with neither a host share nor a disk.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UnsupportedStorage;
+
+impl crate::Storage for UnsupportedStorage {
+    type HostShare = UnsupportedHostFileSystem;
+    type Disk = crate::NoDisks;
 }
 
 #[test]

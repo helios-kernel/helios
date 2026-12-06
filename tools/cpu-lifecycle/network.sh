@@ -3,7 +3,7 @@
 # queue pair per processor, starts the `tcp-throughput` download the
 # benchmark lane runs against its host server, takes the guest's highest
 # processor offline and back repeatedly while the bytes flow
-# (tools/cpu-lifecycle/network-guest.sh), and asserts that the transfer
+# (tools/cpu-lifecycle/network-guest.nu), and asserts that the transfer
 # completed and that the `virtio-net online` line reported the live pair
 # count after each change (#495).
 #
@@ -14,8 +14,9 @@
 # peer is reached on the bridge's address, `HELIOS_NET_HOST` (default
 # `10.77.0.1`, the address `net-setup` gives the bridge). Run from the
 # repository root: the guest's host share is `<runtime-dir>/share`, which
-# holds a copy of `artifacts/wasi-tools/tcp-throughput.wasm` and the
-# markers the host peer writes as the transfer progresses.
+# holds a copy of `artifacts/wasi-tools/tcp-throughput.wasm`, the test
+# parameters, and the markers the host peer writes as the transfer
+# progresses.
 set -euo pipefail
 
 inspector="${1:?inspector binary}"
@@ -44,16 +45,13 @@ begun_bytes=67108864
 
 mkdir -p "$runtime"
 out="$runtime/shell.out"
-script="$runtime/network-guest.sh"
 share="$runtime/share"
 rm -rf "$share"
 mkdir "$share"
-cp artifacts/wasi-tools/tcp-throughput.wasm "$share/"
-{
-    printf 'host=%s\nport=%s\nbytes=%s\ncycles=%s\n' \
-        "$host" "$download_port" "$bytes" "$cycles"
-    cat "$here/network-guest.sh"
-} >"$script"
+tcp_throughput_wasm="${HELIOS_TCP_THROUGHPUT_WASM:-artifacts/wasi-tools/tcp-throughput.wasm}"
+cp "$tcp_throughput_wasm" "$share/tcp-throughput.wasm"
+jq -cn --arg host "$host" --arg port "$download_port" --arg bytes "$bytes" --argjson cycles "$cycles" \
+    '{host: $host, port: $port, bytes: $bytes, cycles: $cycles}' >"$share/params.json"
 
 # The host peer, the same server `workload-bench` runs `tcp-throughput`
 # against, writing its progress markers into the guest's share.
@@ -68,10 +66,10 @@ trap 'kill "$peer" 2>/dev/null || true' EXIT
 "$inspector" vm --arch x86-64 --release --memory 2G --accel kvm \
     --runtime-dir "$runtime" --keep-runtime-dir \
     --smp "$processors" --net-backend tap --net-queues "$processors" \
-    --boot-program dash --boot-program debugger --boot-program cpu \
+    --boot-program nu --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --boot-program cpu \
     --shared-dir "$share" \
     "$@" \
-    shell "$script" 2>&1 >"$out" | tee "$runtime/inspector.log"
+    shell --shell /bin/nu "$here/network-guest.nu" 2>&1 >"$out" | tee "$runtime/inspector.log"
 cat "$out"
 
 fail() {
@@ -119,6 +117,8 @@ test "$offlines" -eq "$cycles" || fail "$offlines departures of $target, not $cy
 test "$onlines" -eq "$cycles" || fail "$onlines returns of $target, not $cycles"
 count="$(grep -Fcx "sets:offline possible $possible bootstrap $bootstrap online $without_target" "$out" || true)"
 test "$count" -eq "$cycles" || fail "$count offline sets read, not $cycles"
+online_count="$(grep -Fcx "sets:online possible $possible bootstrap $bootstrap online $all" "$out" || true)"
+test "$online_count" -eq "$cycles" || fail "$online_count online sets read, not $cycles"
 expect_line "sets:after possible $possible bootstrap $bootstrap online $all"
 expect_line "after:ok"
 

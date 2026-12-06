@@ -33,6 +33,12 @@ pub(crate) struct VirtioBlockDevice {
     device: X86VirtioBlockDevice,
 }
 
+impl VirtioBlockDevice {
+    pub(crate) fn device(&self) -> &X86VirtioBlockDevice {
+        &self.device
+    }
+}
+
 /// One block function the bootstrap processor brought up, together with
 /// the IDT vector its messages are delivered on.
 pub(crate) struct BlockInterrupt {
@@ -76,7 +82,7 @@ where
                 &pci.access(),
                 *address,
                 pci,
-                *dma,
+                dma.clone(),
                 Some(msix_vector),
                 cpu.clone(),
                 BlockDeviceRights::READ | BlockDeviceRights::WRITE,
@@ -94,21 +100,42 @@ where
         })
         .collect();
 
-    let devices = discovered
+    let devices: Vec<_> = discovered
         .iter()
         .map(|interrupt| interrupt.device.device.clone())
         .collect();
     let state = debug_state.clone();
-    // Swap is not wired on this backend (see the caller), so the scratch
-    // disk is proved and counted but nothing writes to it yet.
+    let spawner = kernel.spawner();
+    let timer = kernel.timer();
+    let native_spaces = kernel.native_spaces();
+    let swap_cpu = cpu.clone();
+    if !devices.is_empty() {
+        debug_state.begin_block_discovery();
+    }
     helios_kernel::install_block_devices(
         kernel,
         root,
         devices,
-        move |service, _scratch, mount_sources| {
+        move |service, scratch, mount_sources, hibernate| {
             state.install_block_service(service);
             if let Some(cache) = mount_sources {
                 state.install_mount_sources(cache);
+            }
+            if let Some(hibernate) = hibernate {
+                state.install_hibernate_disk(hibernate);
+            }
+            state.finish_block_discovery();
+            if let Some(swap) = helios_kernel::install_scratch_swap(
+                state.instance_registry(),
+                native_spaces,
+                scratch,
+                spawner,
+                timer,
+                swap_cpu,
+                "virtio-blk",
+                helios_virtio::VirtioBlockSwapBackend::new,
+            ) {
+                state.install_swap(swap);
             }
         },
     );

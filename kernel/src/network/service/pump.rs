@@ -12,6 +12,13 @@ pub(super) struct NetworkPollProgress {
     pub(super) received_frames: usize,
     pub(super) reclaimed_tx: usize,
     pub(super) transmitted_frames: usize,
+    pub(super) deferred_tx: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct NetworkTransmitOutcome {
+    pub(super) transmitted_frames: usize,
+    pub(super) deferred: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -71,7 +78,16 @@ pub(super) enum NetworkPollScope {
     /// Every queue pair's rings and every shard's timers and egress,
     /// plus the interface-wide duties — what an operation driving the
     /// stack itself needs.
-    Interface,
+    ///
+    /// `owner_pair` names the queue pair that belongs to the caller
+    /// when the operation is scoped to a single shard (a TCP stream,
+    /// a resolver socket, default-shard configuration or ping). A
+    /// driver-refused receive drain on another pair is still counted
+    /// against that pair and never fails an operation whose own pair
+    /// it does not concern; `None` means every pair belongs to the
+    /// caller (a replicated listener or datagram socket, or an
+    /// unqualified poll).
+    Interface { owner_pair: Option<usize> },
     /// One queue pair: its rings, and the shards whose egress submits
     /// on it. `interface_wide` is set on the pump that owns pair 0
     /// alone, the one pair live for the interface's whole life — link
@@ -87,7 +103,7 @@ impl NetworkPollScope {
     /// carries the duties no pair owns.
     pub(super) const fn interface_wide(self) -> bool {
         match self {
-            Self::Interface => true,
+            Self::Interface { .. } => true,
             Self::Pair { interface_wide, .. } => interface_wide,
         }
     }
@@ -98,8 +114,20 @@ impl NetworkPollScope {
     /// pair's pump still covers every shard the pair carries.
     pub(super) fn serves_shard_on(self, shard_pair: usize) -> bool {
         match self {
-            Self::Interface => true,
+            Self::Interface { .. } => true,
             Self::Pair { pair, .. } => shard_pair == pair,
+        }
+    }
+
+    /// Whether a driver-refused receive drain on `pair_idx` concerns
+    /// the caller of this poll.
+    pub(super) const fn reports_refusal_on(self, pair_idx: usize) -> bool {
+        match self {
+            Self::Interface {
+                owner_pair: Some(owner),
+            } => pair_idx == owner,
+            Self::Interface { owner_pair: None } => true,
+            Self::Pair { pair, .. } => pair_idx == pair,
         }
     }
 
@@ -108,7 +136,9 @@ impl NetworkPollScope {
     /// pair it owns.
     pub(super) fn pairs(self, local_pair: usize, pair_count: usize) -> NetworkPollPairs {
         match self {
-            Self::Interface => NetworkPollPairs::Sweep(receive_pair_order(local_pair, pair_count)),
+            Self::Interface { .. } => {
+                NetworkPollPairs::Sweep(receive_pair_order(local_pair, pair_count))
+            }
             Self::Pair { pair, .. } => NetworkPollPairs::One(core::iter::once(pair)),
         }
     }
@@ -151,7 +181,10 @@ impl Iterator for NetworkPollPairs {
 
 impl NetworkPollProgress {
     pub(super) const fn is_idle(self) -> bool {
-        self.received_frames == 0 && self.reclaimed_tx == 0 && self.transmitted_frames == 0
+        self.received_frames == 0
+            && self.reclaimed_tx == 0
+            && self.transmitted_frames == 0
+            && !self.deferred_tx
     }
 
     pub(super) const fn receive_saturated(self, budget: NetworkPollBudget) -> bool {
@@ -501,28 +534,45 @@ where
         &self,
         source: NetworkPollSource,
     ) -> Result<(NetworkPollProgress, NetworkPollBudget), IoError> {
+        self.poll_network_once_for_pair(source, None).await
+    }
+
+    pub(super) async fn poll_network_once_for_pair(
+        &self,
+        source: NetworkPollSource,
+        owner_pair: Option<usize>,
+    ) -> Result<(NetworkPollProgress, NetworkPollBudget), IoError> {
         let outcome = self
             .poll_network_once_with_tcp_read(
                 source,
                 None,
                 true,
-                NetworkPollScope::Interface,
+                NetworkPollScope::Interface { owner_pair },
                 &self.inner.poll,
             )
             .await?;
         Ok((outcome.progress, outcome.budget))
     }
 
+    #[cfg(test)]
     pub(super) async fn poll_network_receive_once(
         &self,
         source: NetworkPollSource,
+    ) -> Result<(NetworkPollProgress, NetworkPollBudget), IoError> {
+        self.poll_network_receive_once_for_pair(source, None).await
+    }
+
+    pub(super) async fn poll_network_receive_once_for_pair(
+        &self,
+        source: NetworkPollSource,
+        owner_pair: Option<usize>,
     ) -> Result<(NetworkPollProgress, NetworkPollBudget), IoError> {
         let outcome = self
             .poll_network_once_with_tcp_read(
                 source,
                 None,
                 false,
-                NetworkPollScope::Interface,
+                NetworkPollScope::Interface { owner_pair },
                 &self.inner.poll,
             )
             .await?;
@@ -543,9 +593,10 @@ where
         source: NetworkPollSource,
         budget: NetworkPollBudget,
         scope: NetworkPollScope,
-    ) -> Result<(usize, usize), IoError> {
+    ) -> Result<NetworkTransmitOutcome, IoError> {
         let mut transmitted = 0usize;
         let mut transmitted_bytes = 0usize;
+        let mut deferred = false;
         let transmit_started = self.profile_start();
         let mut transmit_stop = NetworkTransmitStop::Drained;
         let shard_count = self.inner.state.shard_count();
@@ -554,6 +605,7 @@ where
         let layout = self.inner.pairs.layout();
         while transmitted < budget.tx_frames {
             let mut immediate_submitted = false;
+            deferred = false;
             for shard_idx in 0..shard_count {
                 let shard_pair = layout.pair_of_shard(shard_idx);
                 if !scope.serves_shard_on(shard_pair) {
@@ -566,11 +618,29 @@ where
                 let immediate_started = self.profile_start();
                 let mut immediate_device_started = None;
                 let mut immediate_device_finished = None;
+                let mut loopback_frames: Vec<RxFrame> = Vec::new();
+                let mut offered_to_device = 0usize;
                 let immediate = {
                     let mut state = self.inner.state.shard_at(shard_idx).lock();
                     state.stack.try_submit_outbound_slices(
                         remaining_budget.min(NETWORK_TX_BATCH_FRAMES),
                         |frames| {
+                            let loopback_prefix = frames
+                                .iter()
+                                .take_while(|frame| is_loopback_tx_frame(frame))
+                                .count();
+                            if loopback_prefix != 0 {
+                                loopback_frames.reserve(loopback_prefix);
+                                for frame in &frames[..loopback_prefix] {
+                                    loopback_frames.push(tx_frame_to_loopback_rx(frame));
+                                }
+                                return Ok(Some(loopback_prefix));
+                            }
+                            let device_prefix = frames
+                                .iter()
+                                .take_while(|frame| !is_loopback_tx_frame(frame))
+                                .count();
+                            offered_to_device = device_prefix;
                             immediate_device_started = self.profile_start();
                             // Zero-copy: only the header prefix is
                             // copied into the device's slot, and the
@@ -580,22 +650,40 @@ where
                             // A shard submits on the live pair it
                             // folds onto, which is also how the scope's
                             // `serves_shard_on` picked this shard.
-                            let result = self
-                                .inner
-                                .device
-                                .try_transmit_scatter_immediate_on(shard_pair, frames);
+                            let result = self.inner.device.try_transmit_scatter_immediate_on(
+                                shard_pair,
+                                &frames[..device_prefix],
+                            );
                             immediate_device_finished = self.profile_start();
                             result
                         },
                     )
                 }?;
+                if !loopback_frames.is_empty() {
+                    let now = StackInstant::from_nanos(self.now_nanos());
+                    let mut batch = RxBatchDelivery::new();
+                    for frame in &loopback_frames {
+                        self.deliver_rx_frame(frame, now, &mut batch);
+                    }
+                    self.inner.state.notify_arrivals(&batch.arrivals);
+                }
                 match immediate {
-                    // `Deferred`: another processor holds this queue
-                    // pair's ring and is already draining the same
-                    // frames. Nothing to do but come back.
-                    OutboundBatchStatus::Empty | OutboundBatchStatus::Deferred => {}
+                    OutboundBatchStatus::Empty => {}
+                    // Another processor holds this queue pair's TX ring
+                    // lock — possibly only to reclaim completions rather
+                    // than to submit — so queued frames remain on this
+                    // shard. Record the deferral so a pump does not
+                    // treat the round as idle, and when an operation
+                    // hits it, wake the pair's pump so the frames do not
+                    // wait for its timer.
+                    OutboundBatchStatus::Deferred => {
+                        deferred = true;
+                        if !matches!(scope, NetworkPollScope::Pair { .. }) {
+                            self.inner.state.raise_shard_progress(shard_pair);
+                        }
+                    }
                     OutboundBatchStatus::Submitted {
-                        offered,
+                        offered: _,
                         accepted,
                         accepted_bytes,
                     } => {
@@ -616,7 +704,7 @@ where
                         self.inner.state.record_transmitted(shard_idx, accepted);
                         transmitted += accepted;
                         transmitted_bytes = transmitted_bytes.saturating_add(accepted_bytes);
-                        if accepted < offered {
+                        if offered_to_device != 0 && accepted < offered_to_device {
                             transmit_stop = NetworkTransmitStop::RingFull;
                             break;
                         }
@@ -641,7 +729,10 @@ where
                 transmitted_bytes,
             );
         }
-        Ok((transmitted, transmitted_bytes))
+        Ok(NetworkTransmitOutcome {
+            transmitted_frames: transmitted,
+            deferred,
+        })
     }
 }
 
@@ -681,6 +772,10 @@ where
             Departure::Idle => return,
             Departure::Adopted { pair, by } => {
                 self.inner.device.steer_queue_pair(pair, by);
+                // Re-enable interrupts on the moved pair after steering so
+                // completions never stall while `departing` stops polling
+                // and `by` picks up ownership.
+                self.inner.device.enable_interrupts_on(pair);
                 pairs.publish_owner(pair, by);
                 pairs.publish_drain(by, Some(pair));
             }
@@ -689,12 +784,16 @@ where
                 self.set_live_pairs(active);
                 if let Some(by) = by {
                     self.inner.device.steer_queue_pair(pair, by);
+                    self.inner.device.enable_interrupts_on(pair);
                     pairs.publish_owner(pair, by);
                     pairs.publish_drain(by, Some(pair));
                 }
                 let stopped = active;
                 let fold_owner = pairs.owner(pairs.layout().pair_of_shard(stopped));
                 self.inner.device.steer_queue_pair(stopped, fold_owner);
+                // Nobody idle-polls a stopped pair anymore, so any late
+                // completion on it must arrive by interrupt on `fold_owner`.
+                self.inner.device.enable_interrupts_on(stopped);
                 pairs.publish_owner(stopped, fold_owner);
             }
         }
@@ -773,6 +872,27 @@ where
     fn take_up_queue_pair(&self, arriving: helios_hal::cpu::ProcessorId) {
         self.take_up_pair(arriving);
     }
+
+    fn poll_local_queue_pair(&self, processor: helios_hal::cpu::ProcessorId) -> bool {
+        let Some(pair) = self.inner.pairs.drained_by(processor) else {
+            return false;
+        };
+        self.inner.device.poll_completions_on(pair)
+    }
+
+    fn prepare_park_queue_pair(&self, processor: helios_hal::cpu::ProcessorId) -> bool {
+        let Some(pair) = self.inner.pairs.drained_by(processor) else {
+            return false;
+        };
+        self.inner.device.prepare_park_on(pair)
+    }
+
+    fn leave_park_queue_pair(&self, processor: helios_hal::cpu::ProcessorId) {
+        let Some(pair) = self.inner.pairs.drained_by(processor) else {
+            return;
+        };
+        self.inner.device.leave_park_on(pair);
+    }
 }
 
 impl NetworkPollState {
@@ -849,6 +969,18 @@ impl NetworkPumpCadence {
         if progress.is_idle() {
             self.reset();
             return NetworkPumpAction::Wait;
+        }
+
+        // Queued egress was deferred behind another processor's TX ring
+        // hold and nothing else moved this round: yield one executor
+        // turn rather than spinning on the hold or parking on a timer.
+        if progress.deferred_tx
+            && progress.received_frames == 0
+            && progress.reclaimed_tx == 0
+            && progress.transmitted_frames == 0
+        {
+            self.reset();
+            return NetworkPumpAction::Yield;
         }
 
         self.busy_rounds = self.busy_rounds.saturating_add(1);
@@ -932,4 +1064,49 @@ pub(super) const fn tcp_read_profile_phase(
         (Prefix::IntoPolling, Outcome::Ready) => "tcp-read-into-polling-ready",
         (Prefix::IntoPolling, Outcome::Eof) => "tcp-read-into-polling-eof",
     }
+}
+
+/// Returns `true` when `frame` is an Ethernet IPv4 or IPv6 frame whose
+/// destination address is a host loopback address (`127.0.0.0/8` or `::1`).
+fn is_loopback_tx_frame(frame: &helios_netstack::TxFrameRef<'_>) -> bool {
+    const ETH_HEADER_LEN: usize = 14;
+    const ETHERTYPE_IPV4: [u8; 2] = [0x08, 0x00];
+    const ETHERTYPE_IPV6: [u8; 2] = [0x86, 0xdd];
+    let bytes = frame.bytes;
+    if bytes.len() < ETH_HEADER_LEN {
+        return false;
+    }
+    match [bytes[12], bytes[13]] {
+        ETHERTYPE_IPV4 => {
+            bytes.len() >= ETH_HEADER_LEN + 20
+                && Ipv4Address::new([bytes[30], bytes[31], bytes[32], bytes[33]]).is_loopback()
+        }
+        ETHERTYPE_IPV6 => {
+            if bytes.len() < ETH_HEADER_LEN + 40 {
+                return false;
+            }
+            let mut dst = [0u8; 16];
+            dst.copy_from_slice(&bytes[38..54]);
+            Ipv6Address::new(dst).is_loopback()
+        }
+        _ => false,
+    }
+}
+
+/// Materializes an outbound loopback frame into an owned `RxFrame` for
+/// in-kernel receive delivery, carrying validated checksum and any
+/// segmentation metadata.
+fn tx_frame_to_loopback_rx(frame: &helios_netstack::TxFrameRef<'_>) -> RxFrame {
+    let payload_len = frame.payload.map_or(0, bytes::Bytes::len);
+    let mut raw = Vec::with_capacity(frame.bytes.len() + payload_len);
+    raw.extend_from_slice(frame.bytes);
+    if let Some(payload) = frame.payload {
+        raw.extend_from_slice(payload.as_ref());
+    }
+    let offload = helios_netstack::RxFrameOffload {
+        checksum: helios_netstack::RxChecksumReport::Validated,
+        large_receive_segment_bytes: frame.segmentation.map(|seg| seg.segment_bytes),
+        flow_hash: None,
+    };
+    RxFrame::with_offload(bytes::Bytes::from(raw), offload)
 }

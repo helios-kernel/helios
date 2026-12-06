@@ -15,13 +15,20 @@ use helios_virtio::{DeviceType, VirtioGpuDevice, VirtioPciTransport};
 use pci_types::PciAddress;
 
 use crate::iommu::X86DmaPool;
-use crate::pci::{PciRoot, VirtioFunctions};
+use crate::net::{MsixDelivery, PciFunction};
+use crate::pci::VirtioFunctions;
 
-type X86VirtioGpuDevice = VirtioGpuDevice<VirtioPciTransport<X86DmaPool>>;
+pub(crate) type X86VirtioGpuDevice = VirtioGpuDevice<VirtioPciTransport<X86DmaPool>>;
 
 #[derive(Clone)]
 pub(crate) struct VirtioDisplayDevice {
     device: Arc<X86VirtioGpuDevice>,
+}
+
+impl VirtioDisplayDevice {
+    pub(crate) fn device(&self) -> &Arc<X86VirtioGpuDevice> {
+        &self.device
+    }
 }
 
 impl ExternalInterruptHandler for VirtioDisplayDevice {
@@ -35,23 +42,27 @@ pub(crate) fn discover(virtio: &VirtioFunctions) -> Option<PciAddress> {
     virtio.find_virtio_function(DeviceType::Gpu)
 }
 
-/// Brings up the virtio-gpu function at `address` and hands it to the
-/// kernel.
-#[allow(clippy::too_many_arguments)]
+/// Brings up the virtio-gpu function and hands it to the kernel.
 pub(crate) fn install<WatchdogImpl, MeasuredBootImpl>(
     cpu: &crate::X86Cpu,
     kernel: &helios_kernel::Kernel<crate::X86Cpu, WatchdogImpl, MeasuredBootImpl>,
-    pci: &PciRoot,
-    address: PciAddress,
-    dma: X86DmaPool,
-    vector: u8,
-    destination_apic_id: u32,
+    function: PciFunction<'_>,
+    delivery: MsixDelivery,
     debug_state: &crate::debug_state::RuntimeState,
 ) -> VirtioDisplayDevice
 where
     WatchdogImpl: helios_hal::watchdog::Watchdog + Clone,
     MeasuredBootImpl: helios_hal::measured_boot::MeasuredBoot,
 {
+    let PciFunction {
+        root: pci,
+        address,
+        dma,
+    } = function;
+    let MsixDelivery {
+        vector,
+        destination_apic_id,
+    } = delivery;
     let msix_vector = pci.bind_msix_vector(address, vector, destination_apic_id);
     let device = helios_virtio::gpu_from_pci(&pci.access(), address, pci, dma, Some(msix_vector))
         .unwrap_or_else(|error| {

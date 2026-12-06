@@ -1,4 +1,4 @@
-/// The guest vsock port the debugger serves inspector RPC on.
+/// The guest vsock port `inspector-host` listens on for inspector RPC.
 ///
 /// Both ends need the same number and neither can discover it: the guest
 /// binds it before anything is listening for it, and the host connects
@@ -6,15 +6,14 @@
 /// this crate is the one both ends already share.
 pub const VSOCK_RPC_PORT: u32 = 1024;
 
-pub mod debugger;
+#[cfg(feature = "auth")]
+pub mod auth;
 pub mod error;
-mod wire;
-
-pub mod system;
-#[cfg(feature = "host")]
+pub mod mux;
+#[cfg(feature = "tls")]
+pub mod tls;
 pub mod transport;
+pub mod wire;
 
-pub use error::DispatchError;
-pub use error::RpcError;
-#[cfg(feature = "host")]
 pub use error::TransportError;
+pub use error::WireError;

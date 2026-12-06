@@ -3,56 +3,55 @@ use std::thread::JoinHandle;
 
 use futures_io::{AsyncRead, AsyncWrite};
 use futures_lite::future;
-use helios_inspector_protocol::transport::Client;
+use helios_wit_rpc::{Endpoint, PeerHandle};
 
+use crate::ready::ConsoleEcho;
 use crate::runtime;
 
-/// Holds a transport's reader role for as long as it lives.
-///
-/// A connection is read by whoever is waiting on a call, so a session
-/// that spends time waiting on something else (the operator's next line)
-/// reads nothing, and a guest that keeps talking fills the transport and
-/// blocks on it. This runs the client's `route_frames` on a thread of
-/// its own, the same reader the driven sessions hold on their executor:
-/// calls made meanwhile are answered by it, because it routes each frame
-/// into the invocation that named it, and a waiter that finds the reader
-/// busy parks on its own invocation's signal.
-///
-/// Dropping it stops the reader and joins the thread. The stop is a
-/// channel the reader's future races, so the thread leaves its read
-/// through the executor and nothing polls.
+/// Owns the WIT-RPC connection driver independently of any RPC future. Dropping
+/// the last session handle stops the driver, closes the connection and joins
+/// its thread. The executor races a stop channel, without polling or a Tokio
+/// runtime.
 pub(crate) struct FrameReader {
     stop: async_channel::Sender<()>,
     thread: Option<JoinHandle<()>>,
+    _console: ConsoleEcho,
 }
 
 impl FrameReader {
-    pub(crate) fn start<R, W>(client: &Client<R, W>) -> io::Result<Self>
+    pub(crate) fn start<R, W>(read: R, write: W) -> io::Result<(PeerHandle, Self)>
     where
         R: AsyncRead + Send + Unpin + 'static,
         W: AsyncWrite + Send + Unpin + 'static,
     {
         let (stop, stopped) = async_channel::bounded::<()>(1);
-        let client = client.clone();
+        let (console, console_sink) = ConsoleEcho::remote_serial();
+        let endpoint = Endpoint::new(read, write, ());
+        let handle = endpoint.handle();
+        handle.set_remote_serial_sink(console_sink);
         let thread = std::thread::Builder::new()
             .name("rpc-frame-reader".to_owned())
             .spawn(move || {
                 runtime::block_on(future::or(
                     async {
                         // A transport that fails or closes is recorded on
-                        // the client, and every call in flight or made
+                        // the peer handle, and every call in flight or made
                         // later reports it.
-                        let _ = client.route_frames().await;
+                        let _ = endpoint.drive().await;
                     },
                     async {
                         let _ = stopped.recv().await;
                     },
                 ));
             })?;
-        Ok(Self {
-            stop,
-            thread: Some(thread),
-        })
+        Ok((
+            handle,
+            Self {
+                stop,
+                thread: Some(thread),
+                _console: console,
+            },
+        ))
     }
 }
 
@@ -75,7 +74,6 @@ mod tests {
     use std::time::Duration;
 
     use async_io::Async;
-    use helios_inspector_protocol::transport::Client;
 
     use super::FrameReader;
 
@@ -97,11 +95,11 @@ mod tests {
     #[test]
     fn guest_is_drained_while_no_call_is_in_flight() {
         let (host, mut guest) = UnixStream::pair().expect("create socket pair");
-        let client = Client::new(
+        let (_handle, reader) = FrameReader::start(
             Async::new(host.try_clone().expect("clone read half")).expect("register read half"),
             Async::new(host).expect("register write half"),
-        );
-        let reader = FrameReader::start(&client).expect("start reader");
+        )
+        .expect("start reader");
 
         let (done, finished) = mpsc::channel();
         let guest_thread = std::thread::spawn(move || {
@@ -117,5 +115,27 @@ mod tests {
         );
         guest_thread.join().expect("guest thread");
         drop(reader);
+    }
+
+    #[test]
+    fn frame_reader_drops_cleanly_while_cloned_peer_handle_outlives_it() {
+        let (host, mut guest) = UnixStream::pair().expect("create socket pair");
+        let (handle, reader) = FrameReader::start(
+            Async::new(host.try_clone().expect("clone read half")).expect("register read half"),
+            Async::new(host).expect("register write half"),
+        )
+        .expect("start reader");
+
+        let surviving_handle = handle.clone();
+        guest
+            .write_all(b"INFO [helios_kernel] stray console line\n")
+            .expect("write stray console line");
+        drop(guest);
+
+        // Dropping the reader must join both the frame-reader thread and its
+        // console-echo thread even though `surviving_handle` still holds a
+        // reference to `MuxShared` (and therefore its cloned `ConsoleLineSink`).
+        drop(reader);
+        drop(surviving_handle);
     }
 }

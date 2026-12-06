@@ -17,10 +17,9 @@ tools/wasi-apps/build.sh
 This script:
 
 1. Downloads the official CPython 3.14.4 WASI build
-   (`brettcannon/cpython-wasi-build`) and the wasmtime
-   `wasi_snapshot_preview1.command.wasm` adapter.
-2. Wraps the preview1 core module into a WASI P2 component via
-   `wasm-tools component new --adapt …`.
+   (`brettcannon/cpython-wasi-build`).
+2. Stages its `python.wasm`, a WASI Preview 1 core module the kernel runs
+   as it is, with `wasm-tools strip`.
 3. Compiles the stdlib to bytecode with the interpreter it just staged
    (`python.wasm -m compileall --invalidation-mode unchecked-hash`,
    run under the wasmtime CLI of the same pinned release), so every
@@ -52,7 +51,7 @@ This script:
 
 Artifacts produced:
 
-- `artifacts/python3-root/python3.wasm` — real CPython 3.14 component.
+- `artifacts/python3-root/python3.wasm` — real CPython 3.14 Preview 1 core module.
 - `artifacts/python3-root/lib/python3.14/` — CPython standard library,
   with unchecked-hash bytecode under every `__pycache__/`.
 - `artifacts/wasix/dash/dash.wasm` — standard WASIX dash raw module.
@@ -160,7 +159,7 @@ root, boot artifact sources — resolve against the checkout the CLI is *run*
 in: the nearest directory at or above the current one whose `Cargo.toml`
 declares `[workspace]`. Running outside a checkout is a hard error naming the
 directory that was searched; pass `--workspace-root <path>` or set
-`HELIOS_WORKSPACE_ROOT` to name the checkout explicitly. `helios-inspector`
+`HELIOS_WORKSPACE_ROOT` to name the checkout explicitly. `helios`
 resolves its own repository paths the same way, so a binary built in one
 worktree and reused from another operates on the tree it is run in.
 
@@ -251,8 +250,8 @@ unix_seconds=1788381063
 The kernel logs `wall clock seeded source=<device> unix_seconds=<n>` as
 it reads the device; that line reaches the serial on backends that
 mirror kernel logs there (AArch64) and stays in the trace history on the
-others. `helios:system/stats` carries the same wall clock in every
-snapshot.
+others. `helios:system/inspect` carries the same wall clock under
+`/kernel/clock/wall-clock-nanos`.
 
 The staged coreutils module provides ordinary shell helpers used by the
 WASIX shell smoke tests:
@@ -419,22 +418,26 @@ Expected output contains:
 ## Implementation Notes
 
 - `artifacts/python3-root/python3.wasm` is the real CPython interpreter
-  converted from WASI preview1 to the preview2 component we run. In bootfs
+  as a WASI preview1 core module. In bootfs
   the stdlib is mounted under `usr/local/lib/python3.14/`, matching the
   upstream CPython build prefix. The tree is read-only in the guest, so
   the bytecode `build.sh` compiles is the only bytecode CPython will
   ever have there: without it every run recompiles its import closure
   from source (#374).
-- `tools/wasi-apps/curl` uses `helios_api::http` (`wasi:http/client`)
-  instead of host libc sockets, so it runs correctly inside helios. The
-  kernel forwards each request to the `http-client` kernel plugin
-  (`programs/http-client`), which hosts zenwave's native backend over
-  `helios_api::http_kit` (`wasi:sockets` and the monotonic clock); the
-  plugin must be provisioned (`--boot-program http-client`) or
-  `wasi:http/client` reports `configuration-error`. `https://` runs rustls
-  against the Mozilla roots compiled in (`webpki-roots`), checking validity
-  against `wasi:clocks/wall-clock`; an untrusted, expired or mismatched
-  certificate is the typed `TLS-certificate-error`.
+- `tools/wasi-apps/curl` uses `helios_api::http` (the re-exported `zenwave`
+  HTTP client backed by `WasiBackend` over `wasi:http/client`) instead of
+  host libc sockets, so it runs correctly inside helios. The kernel forwards
+  each request to the `http-client` kernel plugin (`programs/http-client`),
+  which hosts zenwave's native backend over `helios_api::http_kit`
+  (`wasi:sockets` and the monotonic clock); the plugin must be provisioned
+  (`--boot-program http-client`) or `wasi:http/client` reports
+  `configuration-error`. `https://` runs rustls against the Mozilla roots
+  compiled in (`webpki-roots`) plus the optional PEM bundle at
+  `/etc/ssl/certs/ca-certificates.crt`, checking validity against
+  `wasi:clocks/wall-clock`; an untrusted, expired or mismatched certificate
+  surfaces as a TLS certificate error. CI supplies its own CA through bootfs
+  and serves valid, expired, wrong-host and self-signed certificates on the
+  runner with `tools/wasi-apps/tls-smoke.py`.
 - `tools/wasi-apps/extract-webc-wasm.pl` extracts the single raw wasm atom
   from the pinned Wasmer WEBc images. The build script validates both WEBc
   and raw wasm SHA-256 digests before staging.

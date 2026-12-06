@@ -49,8 +49,9 @@ mod gpu3d;
 
 pub use gpu3d::{
     BlobCaching, BlobId, BlobMemory, BlobRequest, BlobScanout, BlobUsage, CapsetId, CapsetInfo,
-    CapsetList, CommandStream, ContextId, ContextName, FenceId, Gpu3d, Gpu3dError, Gpu3dResult,
-    Gpu3dTable, MAX_CAPSETS, MAX_CONTEXT_NAME, MAX_RINGS, RingCount, RingIndex, Submission,
+    CapsetList, CommandStream, ContextId, ContextName, FenceId, Gpu3d, Gpu3dCapabilities,
+    Gpu3dError, Gpu3dResult, Gpu3dTable, MAX_CAPSETS, MAX_CONTEXT_NAME, MAX_RINGS, RingCount,
+    RingIndex, Submission,
 };
 
 /// Largest number of scanouts a display device may present.
@@ -218,6 +219,26 @@ pub struct ScanoutInfo {
 
 /// Every scanout a device presents, in scanout order.
 pub type ScanoutList = ArrayVec<ScanoutInfo, MAX_SCANOUTS>;
+
+/// A sample of a [`DisplayDevice`]'s topology-change signal.
+///
+/// The signal is a generation that only moves forward: a mark names the
+/// generation a caller observed before calling [`DisplayDevice::scanouts`],
+/// and [`DisplayDevice::display_changed`] resolves once the device has
+/// announced a change after it. The value is meaningful only to the device
+/// that produced it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayChangeMark(u64);
+
+impl DisplayChangeMark {
+    pub const fn new(generation: u64) -> Self {
+        Self(generation)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
 
 /// The pointer image on the hardware cursor plane.
 ///
@@ -470,11 +491,23 @@ pub trait DisplayDevice: Send + Sync + 'static {
         position: Point,
     ) -> impl Future<Output = DisplayResult<()>> + Send + '_;
 
-    /// Resolves when the device's set of scanouts changes.
+    /// Samples the topology-change signal's current generation.
+    ///
+    /// A caller that follows the device's topology takes a mark *before*
+    /// calling [`DisplayDevice::scanouts`] and passes that mark to
+    /// [`DisplayDevice::display_changed`] afterwards. Any change announced
+    /// while `scanouts` was in flight or before the wait begins has already
+    /// moved the generation past the mark, so `display_changed` resolves
+    /// immediately rather than sleeping through it.
+    fn display_change_mark(&self) -> DisplayChangeMark;
+
+    /// Resolves once the device has announced a topology change after `mark`.
     ///
     /// A monitor plugged in, unplugged, or resized by the host is the
     /// event; what changed is read back with [`DisplayDevice::scanouts`].
-    fn display_changed(&self) -> impl Future<Output = ()> + Send + '_;
+    /// Ready immediately when a change was already announced after `mark`
+    /// was sampled with [`DisplayDevice::display_change_mark`].
+    fn display_changed(&self, mark: DisplayChangeMark) -> impl Future<Output = ()> + Send + '_;
 }
 
 /// A shared display device is a display device.
@@ -575,8 +608,12 @@ impl<Device: DisplayDevice + ?Sized> DisplayDevice for alloc::sync::Arc<Device> 
         Device::move_cursor(self, scanout, position)
     }
 
-    fn display_changed(&self) -> impl Future<Output = ()> + Send + '_ {
-        Device::display_changed(self)
+    fn display_change_mark(&self) -> DisplayChangeMark {
+        Device::display_change_mark(self)
+    }
+
+    fn display_changed(&self, mark: DisplayChangeMark) -> impl Future<Output = ()> + Send + '_ {
+        Device::display_changed(self, mark)
     }
 }
 

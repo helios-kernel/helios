@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use clap::Args as ClapArgs;
-use helios_inspector_protocol::RpcError;
-use helios_inspector_protocol::system::profiling::{
+use helios_wit_rpc::RpcError;
+use helios_wit_rpc::inspector::helios::system::profiling::{
     self as system_profiling, ProfileSection, RawProfileError,
 };
 
@@ -136,13 +136,20 @@ impl From<RawProfileError> for GuestProfileRefusal {
 /// per window.
 const WINDOW_BYTES: u32 = 256 * 1024;
 
-/// Writes the guest kernel's LLVM raw profile, then merges it.
+/// Inspect or collect profiling data (`instructions`, `folded`, `metrics`, `llvm-raw`),
+/// or collect the guest kernel's LLVM raw profile directly to `<output>`.
 #[derive(Debug, Clone, ClapArgs)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 pub(super) struct ProfileCommand {
+    /// Unified profiling subcommand (`instructions`, `folded`, `metrics`, `llvm-raw`).
+    #[command(subcommand)]
+    pub(super) subcommand: Option<crate::ops_cli::ProfileOpsCommand>,
+
     /// Path the raw profile is written to. The merged profile is written
     /// beside it with a `.profdata` extension unless `--profdata` names
     /// another path.
-    pub(super) output: PathBuf,
+    #[arg(id = "raw_profile_output", value_name = "OUTPUT", required = true)]
+    pub(super) output: Option<PathBuf>,
 
     /// Path for the merged profile `-C profile-use` reads.
     #[arg(long)]
@@ -150,10 +157,16 @@ pub(super) struct ProfileCommand {
 }
 
 impl ProfileCommand {
+    fn raw_output_path(&self) -> &Path {
+        self.output
+            .as_deref()
+            .expect("clap requires `output` when no profile subcommand is selected")
+    }
+
     fn profdata_path(&self) -> PathBuf {
         self.profdata
             .clone()
-            .unwrap_or_else(|| self.output.with_extension("profdata"))
+            .unwrap_or_else(|| self.raw_output_path().with_extension("profdata"))
     }
 }
 
@@ -162,7 +175,7 @@ pub(super) async fn run(
     client: &RpcClient,
     command: &ProfileCommand,
 ) -> Result<(), RawProfileCollectError> {
-    collect(client, &command.output, &command.profdata_path()).await
+    collect(client, command.raw_output_path(), &command.profdata_path()).await
 }
 
 /// Collects into `raw`, then merges into `raw` with a `.profdata`
@@ -187,7 +200,9 @@ async fn collect(
     let profdata_tool = super::find_executable_in_path("llvm-profdata")
         .ok_or(RawProfileCollectError::ProfdataMissing)?;
 
-    let size = system_profiling::raw_profile_size(client)
+    let profiling_client = system_profiling::RpcClient::new(client.peer());
+    let size = profiling_client
+        .raw_profile_size()
         .await
         .map_err(|source| RawProfileCollectError::AskSize { source })?
         .map_err(GuestProfileRefusal::from)?;
@@ -205,7 +220,8 @@ async fn collect(
     let mut file = File::create(raw).map_err(on_file("create"))?;
     let mut offset = 0u64;
     while offset < size {
-        let window = system_profiling::raw_profile_read(client, offset, WINDOW_BYTES)
+        let window = profiling_client
+            .raw_profile_read(offset, WINDOW_BYTES)
             .await
             .map_err(|source| RawProfileCollectError::ReadWindow {
                 offset,

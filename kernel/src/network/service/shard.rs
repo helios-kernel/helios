@@ -51,8 +51,9 @@ use helios_hal::cpu::ProcessorId;
 pub(super) enum RxFrameOwner {
     /// One shard, which takes the frame and nobody else does.
     Shard(usize),
-    /// A Neighbor Advertisement, which answers a resolution that any
-    /// shard may be pending. The default shard takes it as the receiver,
+    /// A Neighbor Advertisement or an ARP reply, which answers a
+    /// resolution that any shard may be pending. The default shard takes
+    /// it as the receiver,
     /// and every other shard is offered it as the answer to its own
     /// pending resolution, which is all it can do there
     /// (`Stack::answer_resolution`).
@@ -72,7 +73,7 @@ pub(super) enum RxFrameOwner {
 /// Three kinds of frame have no flow the hash can name and belong to
 /// [`DEFAULT_SHARD_IDX`]:
 ///
-/// * ARP, ICMP echo and the neighbour discovery that is not an
+/// * an ARP request, ICMP echo and the neighbour discovery that is not an
 ///   advertisement, which carry no ports;
 /// * anything unparseable, which the owning stack will drop;
 /// * the DHCP client's exchange, which is broadcast at a moment when
@@ -82,9 +83,9 @@ pub(super) enum RxFrameOwner {
 /// it, so the flow it concerns is recoverable and the error is routed to
 /// that flow's shard rather than to a shard with no socket to tell.
 ///
-/// A Neighbor Advertisement is the one frame that belongs to the whole
-/// node: the shard that asked for the address is whichever shard's
-/// socket needed it, and no hash names that shard, so the frame is a
+/// A Neighbor Advertisement and an ARP reply are the frames that belong
+/// to the whole node: the shard that asked for the address is whichever
+/// shard's socket needed it, and no hash names that shard, so the frame is a
 /// [`RxFrameOwner::ResolutionAnswer`]. With a single shard that is the
 /// default shard alone.
 pub(super) fn rx_frame_owner(frame: &RxFrame, shard_count: usize) -> RxFrameOwner {
@@ -98,7 +99,7 @@ pub(super) fn rx_frame_owner(frame: &RxFrame, shard_count: usize) -> RxFrameOwne
     }
     match frame_flow(frame.as_ref()) {
         Some(FrameFlow::Tuple(tuple)) => RxFrameOwner::Shard(flow_hash(&tuple).bucket(shard_count)),
-        Some(FrameFlow::NeighborAdvertisement) => RxFrameOwner::ResolutionAnswer,
+        Some(FrameFlow::ResolutionAnswer) => RxFrameOwner::ResolutionAnswer,
         None => RxFrameOwner::Shard(DEFAULT_SHARD_IDX),
     }
 }
@@ -107,8 +108,8 @@ pub(super) fn rx_frame_owner(frame: &RxFrame, shard_count: usize) -> RxFrameOwne
 enum FrameFlow {
     /// A flow the hash names.
     Tuple(FlowTuple),
-    /// A Neighbor Advertisement.
-    NeighborAdvertisement,
+    /// A Neighbor Advertisement or an ARP reply.
+    ResolutionAnswer,
 }
 
 /// What a frame belongs to, or `None` when it has no flow and no
@@ -124,7 +125,11 @@ fn frame_flow(frame: &[u8]) -> Option<FrameFlow> {
             let packet = Ipv6Packet::parse(ethernet.payload)?;
             (packet.next_header, packet.payload)
         }
-        _ => return None,
+        EthernetProtocol::Arp => {
+            return ArpPacket::parse(ethernet.payload)
+                .filter(|packet| packet.operation == ArpOperation::Reply)
+                .map(|_| FrameFlow::ResolutionAnswer);
+        }
     };
     match protocol {
         IpProtocol::Tcp | IpProtocol::Udp => {
@@ -175,7 +180,7 @@ fn icmpv4_quoted_flow(bytes: &[u8]) -> Option<FlowTuple> {
 fn icmpv6_flow(bytes: &[u8]) -> Option<FrameFlow> {
     let original = match Icmpv6Packet::parse(bytes)? {
         Icmpv6Packet::NeighborAdvertisement { .. } => {
-            return Some(FrameFlow::NeighborAdvertisement);
+            return Some(FrameFlow::ResolutionAnswer);
         }
         Icmpv6Packet::DestinationUnreachable(unreachable) => unreachable.original,
         Icmpv6Packet::PacketTooBig(packet_too_big) => packet_too_big.original,
@@ -227,6 +232,45 @@ pub(super) fn shard_idx_for_flow(
         .unwrap_or(DEFAULT_SHARD_IDX)
 }
 
+/// The owner of every local port of one connect: what
+/// [`shard_idx_for_flow`] answers for the flow between two endpoints,
+/// for any local port, without hashing the whole tuple per port.
+///
+/// Concurrency contract: a plain value, a pure function of the
+/// endpoints, owned by the one connect that built it.
+#[derive(Clone, Copy)]
+pub(super) struct PortOwners {
+    /// `None` when the endpoints' families form no tuple, which
+    /// [`DEFAULT_SHARD_IDX`] owns for every port.
+    hashes: Option<DestinationPortHashes>,
+    shard_count: usize,
+}
+
+impl PortOwners {
+    /// The owners for flows between `local` and `remote` on
+    /// `shard_count` shards; the tuple is the receive direction, as in
+    /// [`shard_idx_for_flow`].
+    pub(super) fn new(
+        local: IpAddress,
+        remote: IpAddress,
+        remote_port: u16,
+        shard_count: usize,
+    ) -> Self {
+        Self {
+            hashes: FlowTuple::between(remote, remote_port, local, 0)
+                .map(|tuple| DestinationPortHashes::of(&tuple)),
+            shard_count,
+        }
+    }
+
+    /// The shard the flow hashes to once it has `local_port`.
+    pub(super) fn owner_of(&self, local_port: u16) -> usize {
+        self.hashes
+            .map(|hashes| hashes.hash(local_port).bucket(self.shard_count))
+            .unwrap_or(DEFAULT_SHARD_IDX)
+    }
+}
+
 pub(super) struct NetworkShard {
     pub(super) stack: Box<Stack>,
     /// This shard's index inside the parent `NetworkShardSet`.
@@ -252,6 +296,10 @@ pub(super) struct NetworkShard {
     /// address to hash a flow with, so it demuxes there.
     pub(super) dhcp: DhcpClient,
     pub(super) dns_servers: DhcpDnsServers,
+    /// Number of full control-plane table copies this shard has applied.
+    /// Used by unit tests to prove unchanged polls perform zero copies.
+    #[cfg(test)]
+    pub(super) control_plane_syncs: u64,
 }
 
 /// One shard's stack and the per-shard words beside it.
@@ -298,6 +346,12 @@ pub(super) struct ShardCell {
     /// the frame signals after it has released the lock, and a waiter
     /// parks on the signal without taking the lock at all.
     pub(super) arrival: ProgressSignal,
+    /// Control-plane generation last applied to this shard's `Stack`.
+    ///
+    /// Written only while holding `inner` and read with `Acquire` before
+    /// taking `inner`, so an unchanged control plane skips both locking
+    /// the shard and copying any tables.
+    pub(super) applied_generation: AtomicU64,
 }
 
 /// Shards that took a frame during one receive batch.
@@ -497,6 +551,21 @@ pub(super) struct ShardWait {
 /// So the two marks are taken together, in the one call that also
 /// decides which shard and which queue pair the operation belongs to,
 /// and [`NetworkService::wait_for_shard_progress`] takes nothing else.
+/// Which device event channel a [`NetworkWait`] parks on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NetworkWaitRole {
+    /// Ordinary foreground operation (connect, write, UDP, DNS, or a read
+    /// running on a different processor than the pair's owner).
+    Operation,
+    /// A TCP reader parked on the queue pair its own processor drains:
+    /// wakes ahead of the background packet pump so the reader drains the
+    /// ring directly before the pump runs an extra round.
+    DirectReader,
+    /// A queue pair's background packet pump: wakes only when no direct
+    /// reader is parked on the same pair (or on an interface-wide event).
+    Pump,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct NetworkWait {
     pub(super) shard: ShardWait,
@@ -505,6 +574,7 @@ pub(super) struct NetworkWait {
     /// two would otherwise park on a pair whose mark it never sampled.
     pub(super) queue_idx: usize,
     pub(super) device: InterfaceEventMark,
+    pub(super) role: NetworkWaitRole,
 }
 
 /// Which arrival signal an operation parks on.
@@ -618,6 +688,7 @@ impl NetworkShardSet {
                 rx_refused_frames: AtomicU64::new(0),
                 rx_device_refusals: AtomicU64::new(0),
                 arrival: ProgressSignal::new(),
+                applied_generation: AtomicU64::new(0),
             }),
         };
         Self {
@@ -710,12 +781,37 @@ impl NetworkShardSet {
         self.shards.len()
     }
 
+    /// Classifies shard `accepting`'s ephemeral window by `owners`
+    /// ([`EphemeralCandidates`]): the shard's own ports are those whose
+    /// flow hashes back to it. Shared by every ephemeral-port
+    /// allocation, TCP connects and datagram sockets alike.
+    ///
+    /// The shard's lock is taken only to read its window and draw from
+    /// its entropy, and released before the classification, which runs
+    /// over the whole window and touches no shard.
+    pub(super) fn classify_ephemeral_window(
+        &self,
+        accepting: usize,
+        owners: &PortOwners,
+    ) -> EphemeralCandidates {
+        let (first, last, draw) = self.shard_at(accepting).lock().ephemeral_draw();
+        let start = ConnectStart::new(first, last, draw, ConnectCounters::default());
+        EphemeralCandidates::classify(start, |port| owners.owner_of(port) == accepting)
+    }
+
     /// Picks the shard responsible for an unqualified operation
     /// (control-plane queries, admin commands that target every
     /// shard, etc.).
     #[inline]
     pub(super) fn shard_for_default(&self) -> &SpinMutex<NetworkShard> {
-        &self.shards[self.default_shard_idx()].inner
+        &self.default_shard_cell().inner
+    }
+
+    /// Cell of the default shard, exposing its `applied_generation`
+    /// alongside its lock.
+    #[inline]
+    pub(super) fn default_shard_cell(&self) -> &ShardCell {
+        &self.shards[self.default_shard_idx()]
     }
 
     /// Index of the shard [`Self::shard_for_default`] resolves to.
@@ -952,8 +1048,8 @@ impl NetworkShardSet {
     /// Non-IP and non-TCP/UDP frames (ARP, ICMP, malformed) carry no
     /// local port and route to shard 0.
     ///
-    /// A Neighbor Advertisement is received by shard 0 like any other
-    /// frame and then offered to every other shard
+    /// A Neighbor Advertisement or an ARP reply is received by shard 0
+    /// like any other frame and then offered to every other shard
     /// ([`Self::answer_resolutions`]); the returned dispatch is shard
     /// 0's. No two shard locks are ever held together, and the shards
     /// that answered are signalled after their locks are released.
@@ -998,7 +1094,7 @@ impl NetworkShardSet {
         dispatch
     }
 
-    /// Offers a Neighbor Advertisement to every shard but the default
+    /// Offers a Neighbor Advertisement or an ARP reply to every shard but the default
     /// one, in index order, as the answer to a resolution it is pending.
     ///
     /// Concurrency: each shard is locked on its own and released before
@@ -1170,6 +1266,7 @@ impl NetworkShard {
         let slot = udp_sockets.insert(UdpSocketState {
             stack_socket,
             binding,
+            bound_local_address: None,
         });
         assert_eq!(
             slot, INTERNAL_DHCP_SOCKET_INDEX,
@@ -1189,6 +1286,8 @@ impl NetworkShard {
             udp_sockets,
             dhcp,
             dns_servers: DhcpDnsServers::new(),
+            #[cfg(test)]
+            control_plane_syncs: 0,
         }
     }
 
@@ -1280,51 +1379,36 @@ impl NetworkShard {
     /// or a listener. An allocation takes the first port it finds
     /// suitable, and gives up only after the whole window has been
     /// tried. An outbound TCP connect uses
-    /// [`Self::connect_walk`] instead.
+    /// [`Self::connect_start`] instead.
     pub(super) fn ephemeral_walk(&mut self) -> EphemeralWalk {
         let (first, last) = self.ephemeral_window();
         let offset = self.entropy.below(EphemeralWalk::window_len(first, last));
         EphemeralWalk::starting_at(first, last, offset)
     }
 
-    /// The walk over this shard's window for an outbound TCP connect to
-    /// `request`'s destination (RFC 6056 §3.3.3), and the counter to
-    /// [`Self::connect_taken`] once a port is taken.
-    pub(super) fn connect_walk(&self, request: &TcpConnectRequest) -> (EphemeralWalk, ConnectSlot) {
+    /// This shard's window `(first, last)` and the draw, below the
+    /// window's length, that [`EphemeralCandidates::classify`] selects
+    /// its starting points from. The entropy stream is touched only
+    /// here, under this shard's lock, which the caller holds.
+    pub(super) fn ephemeral_draw(&mut self) -> (u16, u16, u32) {
         let (first, last) = self.ephemeral_window();
-        self.connect_ports.walk(
+        let draw = self.entropy.below(EphemeralWalk::window_len(first, last));
+        (first, last, draw)
+    }
+
+    /// Where an outbound TCP connect to `request`'s destination starts
+    /// in this shard's window (RFC 6056 §3.3.3), and the counters its
+    /// take advances through [`ConnectPortSelector::took_own`] or
+    /// [`ConnectPortSelector::took_foreign`].
+    pub(super) fn connect_start(&self, request: &TcpConnectRequest) -> (ConnectStart, ConnectSlot) {
+        let (first, last) = self.ephemeral_window();
+        self.connect_ports.start(
             first,
             last,
             request.local,
             request.destination,
             request.port,
         )
-    }
-
-    /// Records that a connect which started at `walk` took `port`.
-    pub(super) fn connect_taken(&mut self, slot: ConnectSlot, walk: &EphemeralWalk, port: u16) {
-        self.connect_ports.advance(slot, walk, walk.steps_to(port));
-    }
-
-    pub(super) fn add_ipv4_address(
-        &mut self,
-        cidr: KernelIpv4Cidr,
-    ) -> Result<(), NetworkControlError> {
-        self.stack
-            .add_ipv4_address(map_kernel_ipv4_cidr(cidr))
-            .map_err(|_| NetworkControlError::InvalidAddress)
-    }
-
-    pub(super) fn remove_ipv4_address(&mut self, cidr: KernelIpv4Cidr) {
-        self.stack.remove_ipv4_address(map_kernel_ipv4_cidr(cidr));
-    }
-
-    pub(super) fn clear_ipv4_addresses(&mut self) {
-        self.stack.clear_ipv4_addresses();
-    }
-
-    pub(super) fn list_ipv4_addresses(&self) -> Vec<KernelIpv4Cidr> {
-        self.stack.ipv4_addresses().map(map_ipv4_cidr).collect()
     }
 
     pub(super) fn set_default_ipv4_gateway(
@@ -1339,28 +1423,6 @@ impl NetworkShard {
                 expires_at: None,
             })
             .map_err(|_| NetworkControlError::InvalidRoute)
-    }
-
-    pub(super) fn add_ipv4_route(
-        &mut self,
-        route: KernelIpv4Route,
-    ) -> Result<(), NetworkControlError> {
-        self.stack
-            .routes_mut()
-            .add(Route {
-                destination: IpCidr::Ipv4(map_kernel_ipv4_cidr(route.destination())),
-                gateway: Some(IpAddress::Ipv4(map_kernel_ipv4_address(route.gateway()))),
-                expires_at: route.expires_at_nanos().map(StackInstant::from_nanos),
-            })
-            .map_err(|_| NetworkControlError::InvalidRoute)
-    }
-
-    pub(super) fn remove_ipv4_route(&mut self, route: KernelIpv4Route) {
-        self.stack.routes_mut().remove(Route {
-            destination: IpCidr::Ipv4(map_kernel_ipv4_cidr(route.destination())),
-            gateway: Some(IpAddress::Ipv4(map_kernel_ipv4_address(route.gateway()))),
-            expires_at: route.expires_at_nanos().map(StackInstant::from_nanos),
-        });
     }
 
     pub(super) fn clear_ipv4_routes(&mut self) {

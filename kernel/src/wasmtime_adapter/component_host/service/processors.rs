@@ -46,69 +46,86 @@ pub(in crate::wasmtime_adapter::component_host) fn add_processors_to_linker<
     CpuImpl,
     Net,
     StorageImpl,
+    VsockImpl,
 >(
-    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl>>,
+    linker: &mut Linker<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> wasmtime::Result<()>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    processors_wit::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl>>>(
+    processors_wit::add_to_linker::<_, HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>>(
         linker,
         |state| state,
     )
 }
 
-impl<CpuImpl, Net, StorageImpl> processors_wit::Host for StoreData<CpuImpl, Net, StorageImpl>
+impl<CpuImpl, Net, StorageImpl, VsockImpl> processors_wit::Host
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     fn sets(&mut self) -> wasmtime::Result<processors_wit::ProcessorSets> {
         Ok(processor_sets(&self.spawner().processor_control()))
     }
 }
 
-impl<CpuImpl, Net, StorageImpl, U> processors_wit::HostWithStore<U>
-    for HasSelf<StoreData<CpuImpl, Net, StorageImpl>>
+impl<CpuImpl, Net, StorageImpl, VsockImpl, U> processors_wit::HostWithStore<U>
+    for HasSelf<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>
 where
     U: 'static,
     CpuImpl: helios_hal::cpu::Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     async fn offline(
         accessor: &Accessor<U, Self>,
         processor: processors_wit::ProcessorId,
     ) -> wasmtime::Result<Result<(), processors_wit::OfflineError>> {
-        let control = accessor.with(|mut access| {
+        let (caller_id, control) = accessor.with(|mut access| {
             let data = access.get();
-            data.process_authority()
-                .derive_control_processors_cap()
-                .map(|_| data.spawner().processor_control())
+            (
+                data.instance().id(),
+                data.process_authority()
+                    .derive_machine_control_cap()
+                    .map(|_| data.spawner().processor_control()),
+            )
         });
         let Ok(control) = control else {
+            crate::audit::processor_transition(caller_id, processor, "offline", false);
             return Ok(Err(processors_wit::OfflineError::Denied));
         };
-        Ok(offline(&control, processor).await)
+        let result = offline(&control, processor).await;
+        crate::audit::processor_transition(caller_id, processor, "offline", result.is_ok());
+        Ok(result)
     }
 
     async fn online(
         accessor: &Accessor<U, Self>,
         processor: processors_wit::ProcessorId,
     ) -> wasmtime::Result<Result<(), processors_wit::OnlineError>> {
-        let control = accessor.with(|mut access| {
+        let (caller_id, control) = accessor.with(|mut access| {
             let data = access.get();
-            data.process_authority()
-                .derive_control_processors_cap()
-                .map(|_| data.spawner().processor_control())
+            (
+                data.instance().id(),
+                data.process_authority()
+                    .derive_machine_control_cap()
+                    .map(|_| data.spawner().processor_control()),
+            )
         });
         let Ok(control) = control else {
+            crate::audit::processor_transition(caller_id, processor, "online", false);
             return Ok(Err(processors_wit::OnlineError::Denied));
         };
-        Ok(online(&control, processor).await)
+        let result = online(&control, processor).await;
+        crate::audit::processor_transition(caller_id, processor, "online", result.is_ok());
+        Ok(result)
     }
 }
 

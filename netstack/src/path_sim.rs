@@ -5,8 +5,10 @@
 //! fixed propagation delay each way, and a receiver model that
 //! acknowledges by one of three policies. Time is simulated: every event
 //! carries the nanosecond it happens at, and the socket sees exactly the
-//! timestamps a real stack would. The receiver negotiates neither SACK
-//! nor timestamps, so loss recovery runs on duplicate ACKs alone.
+//! timestamps a real stack would. By default the receiver negotiates
+//! neither SACK nor timestamps, so loss recovery runs on duplicate ACKs
+//! alone; paths built with [`Path::with_sack`] negotiate SACK and emit
+//! coalesced SACK blocks in most-recently-received order.
 //!
 //! The sender side follows the stack's own order: a due retransmission
 //! first, then new data, until the socket has nothing it may send.
@@ -21,10 +23,9 @@ use core::cmp::Reverse;
 use bytes::Bytes;
 
 use crate::congestion::BbrState;
-use crate::tcp::TCP_MIN_RTO_NANOS;
 use crate::{
-    BbrV3, CongestionControl, Cubic, IpAddress, Ipv4Address, TcpEndpoint, TcpFlags, TcpOptions,
-    TcpPacket, TcpSegmentBudget, TcpSocket, TcpState, TcpTransmitSegment,
+    BbrV3, CongestionControl, Cubic, IpAddress, Ipv4Address, MAX_TCP_SACK_BLOCKS, TcpEndpoint,
+    TcpFlags, TcpOptions, TcpPacket, TcpSegmentBudget, TcpSocket, TcpState, TcpTransmitSegment,
 };
 
 const MSS: u32 = 1460;
@@ -53,34 +54,109 @@ enum AckPolicy {
     Batched(usize),
 }
 
+/// The bottleneck link: its rate and its queue.
+#[derive(Clone, Copy, Debug)]
+struct Bottleneck {
+    bytes_per_second: u64,
+    /// The tail-drop queue limit; `None` queues without bound.
+    buffer_bytes: Option<u64>,
+}
+
+impl Bottleneck {
+    fn serialization_nanos(self, bytes: u32) -> u64 {
+        u64::from(bytes) * NANOS_PER_SECOND / self.bytes_per_second
+    }
+
+    /// The bandwidth-delay product over a propagation delay of
+    /// `rtt_nanos`: the rate over the shortest round trip a segment can
+    /// see, which includes its own serialization.
+    fn bdp_bytes(self, rtt_nanos: u64) -> u64 {
+        let rtt = rtt_nanos + self.serialization_nanos(MSS);
+        self.bytes_per_second * rtt / NANOS_PER_SECOND
+    }
+
+    /// What the path holds before this queue overflows: the
+    /// bandwidth-delay product plus the buffer.
+    fn capacity_bytes(self, rtt_nanos: u64) -> u64 {
+        self.bdp_bytes(rtt_nanos) + self.buffer_bytes.expect("a tail-drop buffer")
+    }
+
+    /// The longest round trip a segment can see: the propagation delay,
+    /// its own serialization, and a full buffer ahead of it.
+    fn full_queue_rtt_nanos(self, rtt_nanos: u64) -> u64 {
+        let buffer = self.buffer_bytes.expect("a tail-drop buffer");
+        rtt_nanos
+            + self.serialization_nanos(MSS)
+            + buffer * NANOS_PER_SECOND / self.bytes_per_second
+    }
+}
+
+/// The bottleneck a path switches to at a set time, for the rest of
+/// the run. Segments already queued keep the departure times the old
+/// rate gave them.
+#[derive(Clone, Copy, Debug)]
+struct BottleneckChange {
+    at_nanos: u64,
+    bottleneck: Bottleneck,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Path {
-    bottleneck_bytes_per_second: u64,
+    bottleneck: Bottleneck,
+    change: Option<BottleneckChange>,
     /// Two-way propagation delay, half each way.
     rtt_nanos: u64,
     ack_policy: AckPolicy,
     budget: TcpSegmentBudget,
-    /// The bottleneck's tail-drop queue limit; `None` queues without
-    /// bound.
-    buffer_bytes: Option<u64>,
+    sack: bool,
 }
 
 impl Path {
     /// 50 Mbit/s over 20 ms: a BDP of 125 kB, about 86 segments.
     const fn wan(ack_policy: AckPolicy) -> Self {
         Self {
-            bottleneck_bytes_per_second: 6_250_000,
+            bottleneck: Bottleneck {
+                bytes_per_second: 6_250_000,
+                buffer_bytes: None,
+            },
+            change: None,
             rtt_nanos: 20 * MILLISECOND,
             ack_policy,
             budget: TcpSegmentBudget::wire_segments(TCP_WIRE_SEGMENT),
-            buffer_bytes: None,
+            sack: false,
         }
     }
 
     const fn with_buffer(self, buffer_bytes: u64) -> Self {
         Self {
-            buffer_bytes: Some(buffer_bytes),
+            bottleneck: Bottleneck {
+                buffer_bytes: Some(buffer_bytes),
+                ..self.bottleneck
+            },
             ..self
+        }
+    }
+
+    const fn with_sack(self) -> Self {
+        Self { sack: true, ..self }
+    }
+
+    /// From `at_nanos` on, the bottleneck is `bottleneck`.
+    const fn changing_to(self, at_nanos: u64, bottleneck: Bottleneck) -> Self {
+        Self {
+            change: Some(BottleneckChange {
+                at_nanos,
+                bottleneck,
+            }),
+            ..self
+        }
+    }
+
+    /// The bottleneck in place at `now`.
+    fn bottleneck_at(&self, now: u64) -> Bottleneck {
+        match self.change {
+            Some(change) if now >= change.at_nanos => change.bottleneck,
+            _ => self.bottleneck,
         }
     }
 
@@ -94,42 +170,87 @@ impl Path {
         }
     }
 
-    fn serialization_nanos(&self, bytes: u32) -> u64 {
-        u64::from(bytes) * NANOS_PER_SECOND / self.bottleneck_bytes_per_second
-    }
-
-    /// The bandwidth-delay product of the empty path: the bottleneck
-    /// rate over the shortest round trip a segment can see, which
-    /// includes its own serialization.
+    /// The bandwidth-delay product of the empty path at its first
+    /// bottleneck.
     fn bdp_bytes(&self) -> u64 {
-        let rtt = self.rtt_nanos + self.serialization_nanos(MSS);
-        self.bottleneck_bytes_per_second * rtt / NANOS_PER_SECOND
+        self.bottleneck.bdp_bytes(self.rtt_nanos)
     }
 }
 
 /// TCP header plus one MSS of payload: what one wire segment carries.
 const TCP_WIRE_SEGMENT: usize = 20 + MSS as usize;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct SimSackBlocks {
+    blocks: [(u32, u32); MAX_TCP_SACK_BLOCKS],
+    len: u8,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Event {
     /// Data reaches the receiver.
     Arrival { sequence: u32, len: u32 },
     /// An acknowledgement reaches the sender.
-    Ack { acknowledgement: u32 },
+    Ack {
+        acknowledgement: u32,
+        sack: SimSackBlocks,
+    },
 }
 
 #[derive(Debug, Default)]
 struct Receiver {
     next_expected: u32,
-    /// Out-of-order data, start to end. The transfers here stay far
-    /// below 4 GiB, so sequence numbers compare as plain integers.
-    out_of_order: BTreeMap<u32, u32>,
+    /// Out-of-order data, start to `(end, recency)`. The transfers here
+    /// stay far below 4 GiB, so sequence numbers compare as plain
+    /// integers.
+    out_of_order: BTreeMap<u32, (u32, u64)>,
+    next_recency: u64,
     unacknowledged_segments: u32,
-    held: Vec<u32>,
+    held: Vec<(u32, SimSackBlocks)>,
     timer: Option<u64>,
     /// In-order bytes received, with the time of each advance.
     delivered: Vec<(u64, u64)>,
     delivered_total: u64,
+}
+
+impl Receiver {
+    fn record_out_of_order(&mut self, mut start: u32, mut end: u32) {
+        let mut to_remove = Vec::new();
+        for (&existing_start, &(existing_end, _)) in &self.out_of_order {
+            if existing_end < start {
+                continue;
+            }
+            if existing_start > end {
+                break;
+            }
+            start = start.min(existing_start);
+            end = end.max(existing_end);
+            to_remove.push(existing_start);
+        }
+        for key in to_remove {
+            self.out_of_order.remove(&key);
+        }
+        self.next_recency += 1;
+        self.out_of_order.insert(start, (end, self.next_recency));
+    }
+
+    fn sack_blocks(&self) -> SimSackBlocks {
+        if self.out_of_order.is_empty() {
+            return SimSackBlocks::default();
+        }
+        let mut entries: Vec<(u32, u32, u64)> = self
+            .out_of_order
+            .iter()
+            .map(|(&start, &(end, recency))| (start, end, recency))
+            .collect();
+        entries.sort_by_key(|entry| Reverse(entry.2));
+        let mut result = SimSackBlocks::default();
+        for (start, end, _) in entries.into_iter().take(MAX_TCP_SACK_BLOCKS) {
+            result.blocks[usize::from(result.len)] = (start, end);
+            result.len += 1;
+        }
+        result
+    }
 }
 
 struct Sim<C, D>
@@ -148,8 +269,11 @@ where
     next_event_id: u64,
     receiver: Receiver,
     payload: Bytes,
-    /// Segments the bottleneck's full buffer dropped.
-    tail_drops: u64,
+    /// When the bottleneck's full buffer dropped a segment, one entry
+    /// per segment.
+    tail_drops: Vec<u64>,
+    /// Retransmissions dropped by the bottleneck's full buffer: `(time, sequence)`.
+    retransmit_tail_drops: Vec<(u64, u32)>,
 }
 
 impl<C, D> Sim<C, D>
@@ -172,6 +296,11 @@ where
         // of 7: an 8 MiB window, so the receiver never limits the
         // sender.
         let now = path.rtt_nanos;
+        let syn_ack_options: &[u8] = if path.sack {
+            &[3, 3, 7, 4, 2, 1, 1, 1]
+        } else {
+            &[3, 3, 7, 0]
+        };
         let _ = socket.on_segment(
             TcpPacket {
                 source_port: 80,
@@ -180,7 +309,7 @@ where
                 acknowledgement: INITIAL_SEQUENCE + 1,
                 flags: TcpFlags::SYN.union(TcpFlags::ACK),
                 window_size: u16::MAX,
-                options: TcpOptions::parse(&[3, 3, 7, 0]).expect("window scale option parses"),
+                options: TcpOptions::parse(syn_ack_options).expect("SYN-ACK options parse"),
                 payload: &[],
             },
             Bytes::new(),
@@ -201,7 +330,8 @@ where
                 ..Receiver::default()
             },
             payload: Bytes::from(alloc::vec![0x5a; 64 * 1024]),
-            tail_drops: 0,
+            tail_drops: Vec::new(),
+            retransmit_tail_drops: Vec::new(),
         }
     }
 
@@ -260,19 +390,22 @@ where
             let len = piece.min(segment.sequence_len - offset);
             let sequence = segment.header.sequence + offset;
             offset += len;
+            let bottleneck = self.path.bottleneck_at(self.now);
             let queued_bytes = self.link_free_at.saturating_sub(self.now)
-                * self.path.bottleneck_bytes_per_second
+                * bottleneck.bytes_per_second
                 / NANOS_PER_SECOND;
-            if self
-                .path
+            if bottleneck
                 .buffer_bytes
                 .is_some_and(|buffer| queued_bytes + u64::from(len) > buffer)
             {
-                self.tail_drops += 1;
+                self.tail_drops.push(self.now);
+                if segment.retransmission {
+                    self.retransmit_tail_drops.push((self.now, sequence));
+                }
                 continue;
             }
             let start = self.link_free_at.max(self.now);
-            self.link_free_at = start + self.path.serialization_nanos(len);
+            self.link_free_at = start + bottleneck.serialization_nanos(len);
             if !(self.drop)(&self.socket, self.now, sequence, segment.retransmission) {
                 let arrival = self.link_free_at + self.path.rtt_nanos / 2;
                 self.schedule(arrival, Event::Arrival { sequence, len });
@@ -282,18 +415,32 @@ where
 
     fn acknowledge(&mut self) {
         let acknowledgement = self.receiver.next_expected;
+        let sack = if self.path.sack {
+            self.receiver.sack_blocks()
+        } else {
+            SimSackBlocks::default()
+        };
         self.receiver.unacknowledged_segments = 0;
         self.receiver.timer = None;
         self.schedule(
             self.now + self.path.rtt_nanos / 2,
-            Event::Ack { acknowledgement },
+            Event::Ack {
+                acknowledgement,
+                sack,
+            },
         );
     }
 
     fn flush_held(&mut self) {
         let at = self.now + self.path.rtt_nanos / 2;
-        for acknowledgement in core::mem::take(&mut self.receiver.held) {
-            self.schedule(at, Event::Ack { acknowledgement });
+        for (acknowledgement, sack) in core::mem::take(&mut self.receiver.held) {
+            self.schedule(
+                at,
+                Event::Ack {
+                    acknowledgement,
+                    sack,
+                },
+            );
         }
         self.receiver.timer = None;
     }
@@ -304,7 +451,7 @@ where
         let in_order = sequence == receiver.next_expected;
         if in_order {
             receiver.next_expected += len;
-            while let Some((&start, &end)) = receiver.out_of_order.first_key_value()
+            while let Some((&start, &(end, _))) = receiver.out_of_order.first_key_value()
                 && start <= receiver.next_expected
             {
                 receiver.out_of_order.pop_first();
@@ -314,7 +461,7 @@ where
             receiver.delivered_total = total;
             receiver.delivered.push((self.now, total));
         } else if sequence > receiver.next_expected {
-            receiver.out_of_order.insert(sequence, sequence + len);
+            receiver.record_out_of_order(sequence, sequence + len);
         }
         // RFC 5681 section 4.2: an out-of-order segment, a duplicate,
         // or one that fills a hole is acknowledged at once.
@@ -331,7 +478,12 @@ where
             }
             AckPolicy::Batched(count) => {
                 let acknowledgement = self.receiver.next_expected;
-                self.receiver.held.push(acknowledgement);
+                let sack = if self.path.sack {
+                    self.receiver.sack_blocks()
+                } else {
+                    SimSackBlocks::default()
+                };
+                self.receiver.held.push((acknowledgement, sack));
                 if immediate || self.receiver.held.len() >= count {
                     self.flush_held();
                 } else if self.receiver.timer.is_none() {
@@ -341,7 +493,23 @@ where
         }
     }
 
-    fn on_ack(&mut self, acknowledgement: u32) {
+    fn on_ack(&mut self, acknowledgement: u32, sack: SimSackBlocks) {
+        let mut raw_options = [1u8; 40];
+        let options = if self.path.sack && sack.len != 0 {
+            let count = usize::from(sack.len);
+            let unpadded = 2 + count * 8;
+            let padded = unpadded.div_ceil(4) * 4;
+            raw_options[0] = 5;
+            raw_options[1] = u8::try_from(unpadded).expect("SACK option length fits u8");
+            for (index, &(left, right)) in sack.blocks[..count].iter().enumerate() {
+                let offset = 2 + index * 8;
+                raw_options[offset..offset + 4].copy_from_slice(&left.to_be_bytes());
+                raw_options[offset + 4..offset + 8].copy_from_slice(&right.to_be_bytes());
+            }
+            TcpOptions::parse(&raw_options[..padded]).expect("SACK options parse")
+        } else {
+            TcpOptions::empty()
+        };
         let _ = self.socket.on_segment(
             TcpPacket {
                 source_port: 80,
@@ -350,7 +518,7 @@ where
                 acknowledgement,
                 flags: TcpFlags::ACK,
                 window_size: u16::MAX,
-                options: TcpOptions::empty(),
+                options,
                 payload: &[],
             },
             Bytes::new(),
@@ -385,8 +553,11 @@ where
                 self.events.pop();
                 match event {
                     Event::Arrival { sequence, len } => self.on_arrival(sequence, len),
-                    Event::Ack { acknowledgement } => {
-                        self.on_ack(acknowledgement);
+                    Event::Ack {
+                        acknowledgement,
+                        sack,
+                    } => {
+                        self.on_ack(acknowledgement, sack);
                         observe(&self.socket, self.now);
                     }
                 }
@@ -439,6 +610,8 @@ struct BbrObservation {
     inflight_longterm: Option<u64>,
     inflight_shortterm: Option<u64>,
     in_loss_recovery: bool,
+    cwnd_limited: bool,
+    retransmission_timeout_nanos: u64,
 }
 
 fn observe_bbr(socket: &TcpSocket<BbrV3>, now: u64) -> BbrObservation {
@@ -460,6 +633,8 @@ fn observe_bbr(socket: &TcpSocket<BbrV3>, now: u64) -> BbrObservation {
         inflight_longterm: bbr.inflight_longterm(),
         inflight_shortterm: bbr.inflight_shortterm(),
         in_loss_recovery: bbr.in_loss_recovery(),
+        cwnd_limited: socket.cwnd_limited(),
+        retransmission_timeout_nanos: socket.retransmission_timeout_nanos(),
     }
 }
 
@@ -483,7 +658,7 @@ fn assert_bbr_converged<D>(path: Path, observations: &[BbrObservation], sim: &Si
 where
     D: FnMut(&TcpSocket<BbrV3>, u64, u32, bool) -> bool,
 {
-    let rate = path.bottleneck_bytes_per_second;
+    let rate = path.bottleneck.bytes_per_second;
     let last = observations.last().expect("the flow was acknowledged");
     assert!(
         matches!(
@@ -713,41 +888,235 @@ fn the_short_term_bound_a_loss_sets_is_reset_by_the_next_refill() {
     assert_bbr_converged(path, &observations, &sim);
 }
 
+/// Consecutive observations across which ProbeBW_UP, outside loss
+/// recovery, raised the long-term bound.
+fn raised_in_probe_bw_up(
+    observations: &[BbrObservation],
+) -> impl Iterator<Item = &[BbrObservation]> {
+    observations.windows(2).filter(|pair| {
+        pair.iter().all(|observation| {
+            observation.state == BbrState::ProbeBwUp && !observation.in_loss_recovery
+        }) && pair[1].inflight_longterm > pair[0].inflight_longterm
+    })
+}
+
 #[test]
-fn the_long_term_bound_rises_in_probes_after_the_bottleneck_buffer_overflows() {
-    // A tail-drop bottleneck buffer of one BDP: a probe that queues more
-    // than that loses packets, and the loss sets the long-term bound.
-    // Each later ProbeBW_UP round that fills the window without loss
-    // raises it again (draft section 5.3.3.9,
-    // `ProbeInflightLongtermUpward`).
+fn the_long_term_bound_rises_in_probes_once_the_path_has_room_above_it() {
+    // The one-BDP tail-drop buffer below: the first probe that
+    // overflows it sets the long-term bound at what the path held, about
+    // two BDPs. At 3 s the bottleneck quadruples, with a buffer of its
+    // own new BDP, so the bound sits near half the new BDP and caps the
+    // flow near half the new rate. Only ProbeBW_UP can lift it: on an
+    // ACK that finds the flow window-limited at the bound without loss,
+    // `ProbeInflightLongtermUpward` raises it and, once a round,
+    // `RaiseInflightLongtermSlope` doubles the rate it rises at (draft
+    // section 5.3.3.9).
+    let wan = Path::wan(AckPolicy::EverySegment);
+    let quadrupled = Bottleneck {
+        bytes_per_second: 4 * wan.bottleneck.bytes_per_second,
+        buffer_bytes: None,
+    };
+    let faster = Bottleneck {
+        buffer_bytes: Some(quadrupled.bdp_bytes(wan.rtt_nanos)),
+        ..quadrupled
+    };
+    let change_at = seconds(3);
+    let path = wan
+        .with_buffer(wan.bdp_bytes())
+        .changing_to(change_at, faster);
+    let (observations, sim) = run_bbr(path, change_at + seconds(9), no_drops);
+    assert!(
+        sim.tail_drops.iter().any(|&at| at < change_at),
+        "the probes never overflowed the first buffer"
+    );
+    let bound_at_change = observations
+        .iter()
+        .rfind(|observation| observation.now < change_at)
+        .and_then(|observation| observation.inflight_longterm)
+        .expect("a loss before the change set the bound");
+    let faster_bdp = faster.bdp_bytes(path.rtt_nanos);
+    assert!(
+        bound_at_change < faster_bdp,
+        "the bound {bound_at_change} B already covered the new {faster_bdp} B BDP"
+    );
+    let raises: Vec<_> = raised_in_probe_bw_up(&observations).collect();
+    for pair in &raises {
+        assert!(
+            pair[1].cwnd_limited,
+            "the bound rose from {:?} to {:?} at {} ns with the window not full",
+            pair[0].inflight_longterm, pair[1].inflight_longterm, pair[1].now
+        );
+    }
+    let raised_after_change = raises
+        .iter()
+        .filter(|pair| pair[1].now >= change_at)
+        .count();
+    assert!(
+        raised_after_change >= 2,
+        "ProbeBW_UP raised the bound {raised_after_change} times after the change"
+    );
+    // The next ProbeBW cycle after the change starts at most
+    // `BBR.ProbeBWMaxWait` (3 s) after the one before it; three more
+    // seconds of slack leave the last two to the converged flow.
+    let (from, to) = (change_at + seconds(7), change_at + seconds(9));
+    let rate = faster.bytes_per_second;
+    let goodput = sim.goodput(from, to);
+    assert!(
+        goodput * 100 >= rate * 90,
+        "goodput {goodput} B/s against a {rate} B/s bottleneck; last={:?}",
+        observations.last()
+    );
+}
+
+#[test]
+fn the_long_term_bound_stays_where_the_bottleneck_buffer_overflowed() {
+    // The complement on a constant path: once the one-BDP buffer has
+    // overflowed, the bound records what the path held, and every later
+    // probe ends on the bandwidth plateau before the window fills at the
+    // bound, so nothing moves it (`ProbeInflightLongtermUpward` returns
+    // while `!C.is_cwnd_limited || C.cwnd < BBR.inflight_longterm`).
     let wan = Path::wan(AckPolicy::EverySegment);
     let path = wan.with_buffer(wan.bdp_bytes());
     let (observations, sim) = run_bbr(path, seconds(9), no_drops);
-    assert_ne!(sim.tail_drops, 0, "the probes never overflowed the buffer");
-    let set = observations
-        .iter()
-        .position(|observation| observation.inflight_longterm.is_some())
-        .expect("a loss sets inflight_longterm");
-    let raised_in_up = observations[set..]
-        .windows(2)
-        .filter(|pair| {
-            pair[0].state == BbrState::ProbeBwUp
-                && pair[1].state == BbrState::ProbeBwUp
-                && !pair[0].in_loss_recovery
-                && !pair[1].in_loss_recovery
-                && pair[1].inflight_longterm > pair[0].inflight_longterm
-        })
-        .count();
     assert!(
-        raised_in_up >= 2,
-        "inflight_longterm rose {raised_in_up} times in ProbeBW_UP"
+        !sim.tail_drops.is_empty(),
+        "the probes never overflowed the buffer"
     );
-    let last = observations.last().expect("observed");
-    let rate = path.bottleneck_bytes_per_second;
-    let goodput = sim.goodput(last.now - seconds(2), last.now);
+    let first_episode_end = observations
+        .iter()
+        .skip_while(|observation| !observation.in_loss_recovery)
+        .find(|observation| !observation.in_loss_recovery)
+        .expect("the first loss episode ended");
+    let bound = first_episode_end
+        .inflight_longterm
+        .expect("the first loss set the bound");
+    for observation in observations
+        .iter()
+        .filter(|observation| observation.now >= first_episode_end.now)
+    {
+        assert_eq!(
+            observation.inflight_longterm,
+            Some(bound),
+            "the bound moved at {} ns",
+            observation.now
+        );
+    }
+    // The dropped segment found the buffer full, so the volume in flight
+    // before it, the least `InflightAtLoss` returns, is the path's
+    // capacity less the segment on the wire and the dropped one. The
+    // bound rises above that only to the `RS.tx_in_flight` of a segment
+    // that was delivered (`AdaptLongTermModel`), which the window it was
+    // sent under bounds.
+    let capacity = path.bottleneck.capacity_bytes(path.rtt_nanos);
+    let widest = observations
+        .iter()
+        .take_while(|observation| observation.now <= first_episode_end.now)
+        .map(|observation| observation.cwnd)
+        .max()
+        .expect("observed");
+    assert!(
+        (capacity - 2 * u64::from(MSS)..=widest).contains(&bound),
+        "the bound {bound} B against a {capacity} B path and a widest window of {widest} B"
+    );
+    let rate = path.bottleneck.bytes_per_second;
+    let goodput = sim.goodput(seconds(7), seconds(9));
     assert!(
         goodput * 100 >= rate * 90,
         "goodput {goodput} B/s against a {rate} B/s bottleneck"
+    );
+}
+
+/// The loss-recovery episodes `observations` saw, as start and end
+/// times; one still open at the last observation ends there.
+fn recovery_episodes(observations: &[BbrObservation]) -> Vec<(u64, u64)> {
+    let mut episodes = Vec::new();
+    let mut open = None;
+    for observation in observations {
+        match (open, observation.in_loss_recovery) {
+            (None, true) => open = Some(observation.now),
+            (Some(start), false) => {
+                episodes.push((start, observation.now));
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    if let (Some(start), Some(last)) = (open, observations.last()) {
+        episodes.push((start, last.now));
+    }
+    episodes
+}
+
+#[test]
+fn bbr_repairs_each_run_a_coalesced_burst_loses_to_the_bottleneck_buffer() {
+    // The tail-drop buffer of one BDP above, behind a sender that
+    // coalesces each pass into one burst under one send time: every
+    // ProbeBW_UP overflows the buffer and drops runs of consecutive
+    // segments, which a peer without SACK names one per round trip.
+    let wan = Path::wan(AckPolicy::EverySegment).coalescing();
+    let path = wan.with_buffer(wan.bdp_bytes());
+    let (observations, sim) = run_bbr(path, seconds(9), no_drops);
+    assert!(
+        !sim.tail_drops.is_empty(),
+        "the probes never overflowed the buffer"
+    );
+    let rto = observations
+        .iter()
+        .find(|observation| observation.in_loss_recovery)
+        .expect("a loss opened an episode")
+        .retransmission_timeout_nanos;
+    // Karn's rule keeps a resent segment's round trip out of the
+    // estimator, so recovery never inflates the timer it relies on.
+    for observation in &observations {
+        assert!(
+            observation.retransmission_timeout_nanos <= rto,
+            "the RTO grew to {} ns at {} ns from {rto} ns",
+            observation.retransmission_timeout_nanos,
+            observation.now
+        );
+    }
+    // Every round trip here is at most `full_rtt`. Fast recovery ends at
+    // the latest when the retransmission timer fires: one RTO after the
+    // first partial ACK, which comes a round trip after the fast
+    // retransmission (`rto + full_rtt`), or, when the fast retransmission
+    // is itself lost, that segment's own unbacked-off timer (`rto`).
+    // After a timeout, go-back-N repairs at least the front hole every
+    // round trip. Everything sent before the previous episode opened was
+    // acknowledged before it ended, so every hole this episode can face
+    // was dropped after `previous_start`. So an episode lasts at most
+    // `rto + full_rtt` plus a round trip per segment dropped since then.
+    let full_rtt = path.bottleneck.full_queue_rtt_nanos(path.rtt_nanos);
+    let holes_in = |from: u64, to: u64| {
+        let count = sim
+            .tail_drops
+            .iter()
+            .filter(|&&at| (from..to).contains(&at))
+            .count();
+        u64::try_from(count).expect("a drop count fits")
+    };
+    let mut previous_start = 0;
+    for (start, end) in recovery_episodes(&observations) {
+        let holes = holes_in(previous_start, end);
+        let bound = rto + full_rtt + holes * full_rtt;
+        assert!(
+            end - start <= bound,
+            "the episode from {start} ns lasted {} ns, over the {bound} ns that {holes} holes allow",
+            end - start
+        );
+        previous_start = start;
+    }
+    // One hole a round trip: each segment the buffer drops costs the flow
+    // at most one longest round trip of the bottleneck's time, so over
+    // the ProbeBW cycles after Startup the flow moves the bottleneck rate
+    // for all but those round trips.
+    let (from, to) = (seconds(1), seconds(9));
+    let lost_nanos = holes_in(from, to) * full_rtt;
+    let rate = path.bottleneck.bytes_per_second;
+    let floor = rate * (to - from).saturating_sub(lost_nanos) / (to - from);
+    let goodput = sim.goodput(from, to);
+    assert!(
+        goodput >= floor,
+        "goodput {goodput} B/s under the {floor} B/s that the dropped segments leave"
     );
 }
 
@@ -794,10 +1163,10 @@ fn the_window_recovers_after_a_retransmission_timeout() {
     let timeout: BbrObservation = at_timeout
         .get()
         .expect("the retransmission timer resent the segment");
-    assert!(
-        timeout.now - fast_retransmitted_at >= TCP_MIN_RTO_NANOS,
-        "the second resend came {} ns after the first, sooner than any timeout",
-        timeout.now - fast_retransmitted_at
+    assert_eq!(
+        timeout.now - fast_retransmitted_at,
+        timeout.retransmission_timeout_nanos,
+        "a lost fast retransmission times out after one unbacked-off RTO",
     );
     let before = observations
         .iter()
@@ -874,11 +1243,15 @@ fn rfc9438_w_cubic(w_max: f64, cwnd_epoch: f64, t: f64) -> f64 {
 /// queue stays empty and the round trip is the propagation delay.
 fn cubic_path(ack_policy: AckPolicy) -> Path {
     Path {
-        bottleneck_bytes_per_second: 12_500_000,
+        bottleneck: Bottleneck {
+            bytes_per_second: 12_500_000,
+            buffer_bytes: None,
+        },
+        change: None,
         rtt_nanos: 100 * MILLISECOND,
         ack_policy,
         budget: TcpSegmentBudget::wire_segments(TCP_WIRE_SEGMENT),
-        buffer_bytes: None,
+        sack: false,
     }
 }
 
@@ -1056,4 +1429,141 @@ fn cubic_follows_rfc9438_into_the_convex_region() {
              RFC 9438 says {expected:.2}"
         );
     }
+}
+
+#[test]
+fn sack_repairs_three_non_adjacent_holes_in_one_round_trip() {
+    let path = Path::wan(AckPolicy::EverySegment).with_sack();
+    let first_hole = Cell::new(None);
+    let dropped_holes = Cell::new([false; 3]);
+    let retransmitted_at = Cell::new([None; 3]);
+    let (observations, sim) = run_bbr(path, seconds(8), |socket, now, sequence, retransmission| {
+        if !retransmission {
+            if first_hole.get().is_none()
+                && now >= seconds(3)
+                && socket.congestion().state() == BbrState::ProbeBwCruise
+            {
+                first_hole.set(Some(sequence));
+                let mut dropped = dropped_holes.get();
+                dropped[0] = true;
+                dropped_holes.set(dropped);
+                return true;
+            }
+            if let Some(base) = first_hole.get() {
+                let mut dropped = dropped_holes.get();
+                for (index, offset) in [0, 2 * MSS, 4 * MSS].into_iter().enumerate() {
+                    if !dropped[index] && sequence == base + offset {
+                        dropped[index] = true;
+                        dropped_holes.set(dropped);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if let Some(base) = first_hole.get() {
+            let mut times = retransmitted_at.get();
+            for (index, offset) in [0, 2 * MSS, 4 * MSS].into_iter().enumerate() {
+                if sequence == base + offset && times[index].is_none() {
+                    times[index] = Some(now);
+                    retransmitted_at.set(times);
+                }
+            }
+        }
+        false
+    });
+
+    assert!(dropped_holes.get().iter().all(|&dropped| dropped));
+    let resend_times: [u64; 3] = retransmitted_at
+        .get()
+        .map(|time| time.expect("every dropped hole is retransmitted during SACK recovery"));
+    let first_resend = resend_times[0];
+    let last_resend = *resend_times.iter().max().expect("three resend times");
+    // All three non-adjacent holes are detected and resent in the same
+    // round trip, well before the first resend can draw a cumulative ACK.
+    assert!(
+        last_resend - first_resend < path.rtt_nanos,
+        "three holes took {} ns to resend across a {} ns RTT: {resend_times:?}",
+        last_resend - first_resend,
+        path.rtt_nanos
+    );
+    let episodes = recovery_episodes(&observations);
+    assert_eq!(episodes.len(), 1, "expected a single recovery episode");
+    let (start, end) = episodes[0];
+    assert!(
+        end - start < 2 * path.rtt_nanos,
+        "SACK recovery lasted {} ns for 3 holes on a {} ns RTT path",
+        end - start,
+        path.rtt_nanos
+    );
+    assert_bbr_converged(path, &observations, &sim);
+}
+
+#[test]
+fn sack_holds_goodput_near_bottleneck_rate_with_half_bdp_buffer() {
+    let wan = Path::wan(AckPolicy::EverySegment).with_sack();
+    let half_bdp = wan.bdp_bytes() / 2;
+    let rate = wan.bottleneck.bytes_per_second;
+
+    // BBRv3 with wire-sized segments and with coalesced bursts on a
+    // half-BDP tail-drop bottleneck buffer.
+    for path in [
+        wan.with_buffer(half_bdp),
+        wan.coalescing().with_buffer(half_bdp),
+    ] {
+        let (observations, sim) = run_bbr(path, seconds(9), no_drops);
+        assert!(
+            !sim.tail_drops.is_empty(),
+            "half-BDP buffer should drop segments during bandwidth probes"
+        );
+        let goodput = sim.goodput(seconds(2), seconds(9));
+        assert!(
+            goodput * 100 >= rate * 90,
+            "BBRv3 + SACK goodput {goodput} B/s below 90% of {rate} B/s bottleneck (tail_drops={})",
+            sim.tail_drops.len()
+        );
+        // Every recovery episode whose own retransmissions survive the
+        // bottleneck buffer repairs its drop burst before RTO expires
+        // (only a dropped retransmission itself, as during Startup's 2.77x
+        // overshoot into a full half-BDP buffer, falls back to RTO).
+        let rto = observations
+            .iter()
+            .find(|observation| observation.in_loss_recovery)
+            .expect("buffer overflow opened a recovery episode")
+            .retransmission_timeout_nanos;
+        let mut fast_episodes = 0usize;
+        for (start, end) in recovery_episodes(&observations) {
+            let retransmit_dropped = sim
+                .retransmit_tail_drops
+                .iter()
+                .any(|&(at, _)| (start..end).contains(&at));
+            if !retransmit_dropped {
+                fast_episodes += 1;
+                assert!(
+                    end - start < rto,
+                    "SACK recovery episode from {start} to {end} ({} ns) reached RTO ({rto} ns)",
+                    end - start
+                );
+            }
+        }
+        assert!(
+            fast_episodes >= 1,
+            "expected at least one fast SACK recovery episode without dropped retransmissions"
+        );
+    }
+
+    // Unpaced CUBIC on the same half-BDP tail-drop bottleneck buffer with
+    // SACK also holds high goodput across buffer overflows.
+    let cubic_path = wan.with_buffer(half_bdp);
+    let mut sim = Sim::new(Cubic::new(MSS), cubic_path, no_drops);
+    sim.run_until(seconds(9), |_, _| {});
+    assert!(
+        !sim.tail_drops.is_empty(),
+        "CUBIC should overflow the half-BDP bottleneck buffer"
+    );
+    let cubic_goodput = sim.goodput(seconds(2), seconds(9));
+    assert!(
+        cubic_goodput * 100 >= rate * 85,
+        "CUBIC + SACK goodput {cubic_goodput} B/s below 85% of {rate} B/s bottleneck"
+    );
 }

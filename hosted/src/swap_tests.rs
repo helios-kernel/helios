@@ -55,27 +55,30 @@ fn token(raw: u32) -> SwapToken {
 }
 
 fn fill(range: VirtRange, seed: u8) {
-    unsafe {
-        let bytes = range.start.raw() as *mut u8;
-        for index in 0..range.byte_len {
-            bytes
-                .add(index)
-                .write_volatile(seed.wrapping_add(index as u8));
-        }
+    let bytes = range.start.raw() as *mut u8;
+    for index in 0..range.byte_len {
+        // SAFETY: `index < range.byte_len`, and callers pass a committed
+        // read-write range of `range.byte_len` bytes.
+        let ptr = unsafe { bytes.add(index) };
+        // SAFETY: `ptr` points to a committed, writable byte inside `range`.
+        unsafe { ptr.write_volatile(seed.wrapping_add(index as u8)) };
     }
 }
 
 fn check(range: VirtRange, seed: u8) {
-    unsafe {
-        let bytes = range.start.raw() as *const u8;
-        for index in 0..range.byte_len {
-            assert_eq!(
-                bytes.add(index).read_volatile(),
-                seed.wrapping_add(index as u8),
-                "byte {index} of {:#x} came back wrong",
-                range.start.raw()
-            );
-        }
+    let bytes = range.start.raw() as *const u8;
+    for index in 0..range.byte_len {
+        // SAFETY: `index < range.byte_len`, and callers pass a committed
+        // readable range of `range.byte_len` bytes.
+        let ptr = unsafe { bytes.add(index) };
+        // SAFETY: `ptr` points to a committed, readable byte inside `range`.
+        let actual = unsafe { ptr.read_volatile() };
+        assert_eq!(
+            actual,
+            seed.wrapping_add(index as u8),
+            "byte {index} of {:#x} came back wrong",
+            range.start.raw()
+        );
     }
 }
 
@@ -109,9 +112,11 @@ fn a_swapped_page_comes_back_with_its_bytes_and_its_flags() {
     );
     assert_eq!(address_space.swapped_token(range.start), Some(token(1)));
 
-    let stored = block_on(backend.swap_out(&page)).expect("backend swap out");
-    let mut restored = vec![0_u8; PAGE];
-    block_on(backend.swap_in(stored, &mut restored)).expect("backend swap in");
+    let mut staged = backend.buffer(PAGE).expect("staging buffer");
+    staged.copy_from_slice(&page);
+    let (stored, _staged) = block_on(backend.swap_out(staged)).expect("backend swap out");
+    let restored = backend.buffer(PAGE).expect("staging buffer");
+    let ((), restored) = block_on(backend.swap_in(stored, restored)).expect("backend swap in");
 
     let recovered = address_space
         .swap_in_page(range.start, &restored)
@@ -122,6 +127,47 @@ fn a_swapped_page_comes_back_with_its_bytes_and_its_flags() {
         Translation::Committed { flags, .. } => {
             assert_eq!(flags, PageFlags::READ | PageFlags::WRITE)
         }
+        other => panic!("expected the page back committed, got {other:?}"),
+    }
+    address_space.release(range).expect("release");
+}
+
+#[test]
+fn protecting_a_range_with_a_swapped_page_keeps_its_bytes_and_applies_the_flags() {
+    machine();
+    let address_space = HostedAddressSpace::new();
+    let backend = swap_file("protect-over-swapped");
+    let range = address_space.reserve(3 * PAGE).expect("reserve");
+    commit_owned(&address_space, range, MemoryOwner::new(6));
+    fill(range, 0x70);
+
+    let middle = VirtAddr::new(range.start.raw() + PAGE);
+    let mut page = vec![0_u8; PAGE];
+    address_space
+        .swap_out_page(middle, token(51), &mut page)
+        .expect("swap out the middle page");
+    let mut staged = backend.buffer(PAGE).expect("staging buffer");
+    staged.copy_from_slice(&page);
+    let (stored, staged) = block_on(backend.swap_out(staged)).expect("backend swap out");
+
+    address_space
+        .protect(range, PageFlags::READ)
+        .expect("a swapped page is committed, so protect reaches it");
+    assert_eq!(
+        address_space.swapped_token(middle),
+        Some(token(51)),
+        "a protect leaves the page swapped out"
+    );
+
+    let ((), restored) = block_on(backend.swap_in(stored, staged)).expect("backend swap in");
+    assert_eq!(address_space.swap_in_page(middle, &restored), Ok(token(51)));
+    check(range, 0x70);
+    match address_space.translate(middle) {
+        Translation::Committed { flags, .. } => assert_eq!(
+            flags,
+            PageFlags::READ,
+            "the page comes back with the flags the protect asked for"
+        ),
         other => panic!("expected the page back committed, got {other:?}"),
     }
     address_space.release(range).expect("release");
@@ -273,6 +319,30 @@ fn decommitting_a_range_surrenders_the_tokens_inside_it() {
     let mut orphaned = Vec::new();
     address_space.drain_orphaned_swap_tokens(|token| orphaned.push(token));
     assert_eq!(orphaned, [token(31)]);
+}
+
+#[test]
+fn decommitting_a_range_with_a_swapped_page_in_the_middle_surrenders_its_token() {
+    machine();
+    let address_space = HostedAddressSpace::new();
+    let range = address_space.reserve(3 * PAGE).expect("reserve");
+    commit_owned(&address_space, range, MemoryOwner::new(7));
+    let mut page = vec![0_u8; PAGE];
+    address_space
+        .swap_out_page(
+            VirtAddr::new(range.start.raw() + PAGE),
+            token(61),
+            &mut page,
+        )
+        .expect("page out");
+
+    address_space
+        .decommit(range)
+        .expect("a swapped page is committed, so decommit reaches it");
+    let mut orphaned = Vec::new();
+    address_space.drain_orphaned_swap_tokens(|token| orphaned.push(token));
+    assert_eq!(orphaned, [token(61)]);
+    address_space.release(range).expect("release");
 }
 
 #[test]

@@ -88,7 +88,7 @@ use helios_hal::cpu::{Cpu, ProcessorId, current_processor};
 use helios_hal::measured_boot::MeasuredBoot;
 use helios_hal::watchdog::Watchdog;
 
-use super::executor::{ExecutorGroup, PinnedTasks, machine_executor_group};
+use super::executor::{ExecutorGroup, PinnedTasks};
 use super::sync::{Notify, RawMutex, RawMutexLease};
 use crate::Kernel;
 use crate::memory::{PerProcessor, UserMemoryPool};
@@ -309,6 +309,7 @@ impl ProcessorLifecycles {
     /// Whether `processor` has been asked to go offline. `SeqCst`: the
     /// parker half of the request handshake, read after the processor
     /// has published `Parked`.
+    #[inline]
     pub(crate) fn departure_requested(&self, processor: ProcessorId) -> bool {
         self.cell(processor).state() == LifecycleState::Departing
     }
@@ -419,11 +420,11 @@ pub trait ProcessorLifecycle {
 #[derive(Clone)]
 pub struct ProcessorControl<CpuImpl: Cpu + Clone> {
     cpu: CpuImpl,
-    group: &'static ExecutorGroup,
+    group: ExecutorGroup,
 }
 
 impl<CpuImpl: Cpu + Clone> ProcessorControl<CpuImpl> {
-    pub(crate) fn new(cpu: CpuImpl, group: &'static ExecutorGroup) -> Self {
+    pub(crate) fn new(cpu: CpuImpl, group: ExecutorGroup) -> Self {
         Self { cpu, group }
     }
 
@@ -501,7 +502,7 @@ impl<CpuImpl: Cpu + Clone> ProcessorControl<CpuImpl> {
         // `SeqCst` store, then the target's idle state: the requester
         // half of the handshake `departure_requested` describes.
         cell.publish(LifecycleState::Departing);
-        if self.group.needs_wake(processor) {
+        if self.group.claim_parked_wake(processor) {
             self.cpu.wake_processor(processor);
         }
         match cell.settled(LifecycleState::Departing).await {
@@ -574,12 +575,6 @@ impl<CpuImpl: Cpu + Clone> ProcessorLifecycle for ProcessorControl<CpuImpl> {
             ),
         }
     }
-}
-
-/// How many processors are online, or zero before the first processor
-/// has built its executor — when none is.
-pub fn online_processor_count() -> usize {
-    machine_executor_group().map_or(0, |group| group.online().count())
 }
 
 /// One per-processor owner's half of the lifecycle.
@@ -924,7 +919,7 @@ impl<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog + Clone, MeasuredBootImpl: Mea
 #[cfg(test)]
 mod tests {
     use core::future::{Future as _, pending};
-    use core::pin::Pin;
+    use core::pin::pin;
     use core::task::{Context, Poll};
 
     use futures::task::noop_waker_ref;
@@ -977,12 +972,12 @@ mod tests {
     #[test]
     fn a_pinned_local_task_refuses_the_departure_until_it_is_gone() {
         let cpu = RecordingSmpCpu::new(0, 2);
-        let executor0 = Executor::isolated(ProgressCounter::new(), single_node_pool(2), P0);
-        let group = executor0.group();
+        let group = super::ExecutorGroup::new(single_node_pool(2));
+        let _executor0 = Executor::new(group, ProgressCounter::new(), P0);
         group.bring_processor_online(P0);
 
         test_processor_identity::set(P1);
-        let executor1 = executor0.sibling(ProgressCounter::new(), P1);
+        let executor1 = Executor::new(group, ProgressCounter::new(), P1);
         group.bring_processor_online(P1);
         let spawner1 = executor1.spawner(cpu.clone());
         let pinned = spawner1.spawn_local(pending::<()>());
@@ -1017,12 +1012,13 @@ mod tests {
     #[test]
     fn a_departing_processors_pending_sleep_fires_on_its_successor() {
         let cpu = ManualClockCpu::new();
+        let group = super::ExecutorGroup::new(single_node_pool(2));
         test_processor_identity::set(P0);
-        let executor0 = Executor::isolated(ProgressCounter::new(), single_node_pool(2), P0);
+        let executor0 = Executor::new(group, ProgressCounter::new(), P0);
         let timer0 = executor0.timer(cpu.clone());
 
         test_processor_identity::set(P1);
-        let executor1 = executor0.sibling(ProgressCounter::new(), P1);
+        let executor1 = Executor::new(group, ProgressCounter::new(), P1);
         let timer1 = executor1.timer(cpu.clone());
         // Whole multiples of the wheel's 50 µs quantum on this
         // one-tick-per-nanosecond clock, so each is due exactly at its
@@ -1030,10 +1026,11 @@ mod tests {
         const DUE: u64 = 200_000;
         const CANCELLED_DUE: u64 = 100_000;
         let mut context = Context::from_waker(noop_waker_ref());
-        let mut sleep = timer1.sleep_until(Instant::new(DUE));
-        assert!(Pin::new(&mut sleep).poll(&mut context).is_pending());
-        let mut cancelled = timer1.sleep_until(Instant::new(CANCELLED_DUE));
-        assert!(Pin::new(&mut cancelled).poll(&mut context).is_pending());
+        let mut sleep = pin!(timer1.sleep_until(Instant::new(DUE)));
+        assert!(sleep.as_mut().poll(&mut context).is_pending());
+        // Boxed, so that dropping it drops the sleep and not a borrow.
+        let mut cancelled = alloc::boxed::Box::pin(timer1.sleep_until(Instant::new(CANCELLED_DUE)));
+        assert!(cancelled.as_mut().poll(&mut context).is_pending());
         drop(cancelled);
 
         timer1.migrate_base(P0);
@@ -1050,6 +1047,6 @@ mod tests {
         assert!(timer0.is_due(Instant::new(DUE)));
         cpu.advance(DUE);
         assert_eq!(timer0.fire_expired(), 1);
-        assert_eq!(Pin::new(&mut sleep).poll(&mut context), Poll::Ready(()));
+        assert_eq!(sleep.as_mut().poll(&mut context), Poll::Ready(()));
     }
 }

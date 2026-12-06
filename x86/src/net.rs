@@ -17,48 +17,54 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 
-use helios_hal::io::{IoError, IoResult};
+use helios_hal::cpu::{Cpu, ProcessorId};
 use helios_hal::watchdog::Watchdog;
-use helios_kernel::{
-    ExternalInterruptHandler, InterfaceCapabilities, InterfaceEventMark, Kernel, LinkState,
-    NetworkDevice,
-};
+use helios_kernel::{ExternalInterruptHandler, Kernel, QueuePairSteering, VirtioNetworkAdapter};
 use helios_virtio::{DeviceType, VirtioNetDevice, VirtioPciTransport};
 use pci_types::PciAddress;
-
-use helios_hal::cpu::{Cpu, ProcessorId};
 
 use crate::X86Cpu;
 use crate::debug_state::RuntimeState;
 use crate::iommu::X86DmaPool;
 use crate::pci::{MsixMessage, MsixTable, PciRoot, VirtioFunctions};
 
-type X86VirtioNetDevice = VirtioNetDevice<VirtioPciTransport<X86DmaPool>>;
+pub(crate) type X86VirtioNetDevice = VirtioNetDevice<VirtioPciTransport<X86DmaPool>>;
+pub(crate) type VirtioNetworkDevice =
+    VirtioNetworkAdapter<VirtioPciTransport<X86DmaPool>, PairMessages>;
 
+/// Per-MSI-X-vector interrupt route handle for the x86 virtio-net function.
+///
+/// The device is shared; the role is not. One handle per message is registered
+/// in the interrupt routing table, so dispatch is a table lookup and the
+/// handler knows what it was woken for without scanning anything.
 #[derive(Clone)]
-pub(crate) struct VirtioNetworkDevice {
+pub(crate) struct VirtioNetworkInterrupt {
     inner: Arc<X86VirtioNetDevice>,
-    /// Which of the device's MSI-X messages this handle answers.
-    ///
-    /// The device is shared; the role is not. One clone per message is
-    /// registered in the interrupt routing table, so dispatch is a table
-    /// lookup and the handler knows what it was woken for without
-    /// scanning anything.
     role: InterruptRole,
-    /// Where each queue pair's message is delivered, for steering.
-    messages: PairMessages,
+}
+
+impl VirtioNetworkInterrupt {
+    pub(crate) fn device(&self) -> &Arc<X86VirtioNetDevice> {
+        &self.inner
+    }
 }
 
 /// The MSI-X entries the queue pairs raise, and how to point one at a
 /// processor.
 #[derive(Clone)]
-struct PairMessages {
+pub(crate) struct PairMessages {
     cpu: X86Cpu,
     table: MsixTable,
     /// Entries with a pair of their own, after the configuration entry:
     /// pair `i < steered` raises entry `1 + i`, and the pairs past them
     /// share the last one (`MsixBinding::per_queue_pair`).
     steered: usize,
+}
+
+impl QueuePairSteering for PairMessages {
+    fn steer_queue_pair(&self, pair: usize, processor: ProcessorId) {
+        self.steer(pair, processor);
+    }
 }
 
 impl PairMessages {
@@ -210,12 +216,12 @@ where
             });
     let device = Arc::new(device);
     let queue_pairs = device.queue_pair_count();
-    let configuration = VirtioNetworkDevice {
+    let adapter = VirtioNetworkDevice::from_shared(device.clone(), pair_messages);
+    kernel.install_network_interface(debug_state, adapter);
+    let configuration = VirtioNetworkInterrupt {
         inner: device.clone(),
         role: InterruptRole::Configuration,
-        messages: pair_messages.clone(),
     };
-    kernel.install_network_interface(debug_state, configuration.clone());
     tracing::info!(
         pair_budget = pair_budget.get(),
         queue_pairs,
@@ -235,10 +241,9 @@ where
             .map(|pair_idx| {
                 (
                     queue_vectors[pair_idx],
-                    VirtioNetworkDevice {
+                    VirtioNetworkInterrupt {
                         inner: device.clone(),
                         role: InterruptRole::QueuePair(pair_idx),
-                        messages: pair_messages.clone(),
                     },
                 )
             })
@@ -250,107 +255,15 @@ where
 /// Every interrupt message the network device raises, with the IDT
 /// vector each one arrives on.
 pub(crate) struct NetworkInterrupts {
-    pub(crate) queues: alloc::vec::Vec<(u8, VirtioNetworkDevice)>,
-    pub(crate) configuration: VirtioNetworkDevice,
+    pub(crate) queues: alloc::vec::Vec<(u8, VirtioNetworkInterrupt)>,
+    pub(crate) configuration: VirtioNetworkInterrupt,
 }
 
-impl ExternalInterruptHandler for VirtioNetworkDevice {
+impl ExternalInterruptHandler for VirtioNetworkInterrupt {
     fn handle_interrupt(&self) {
         match self.role {
             InterruptRole::Configuration => self.inner.handle_configuration_interrupt(),
             InterruptRole::QueuePair(pair_idx) => self.inner.handle_interrupt_on(pair_idx),
         }
-    }
-}
-
-impl NetworkDevice for VirtioNetworkDevice {
-    fn mac_address(&self) -> [u8; 6] {
-        self.inner.mac_address()
-    }
-
-    fn max_frame_len(&self) -> usize {
-        self.inner.max_frame_len()
-    }
-
-    fn queue_pair_count(&self) -> usize {
-        self.inner.queue_pair_count()
-    }
-
-    fn set_active_queue_pairs(&self, pairs: usize) -> IoResult<()> {
-        self.inner.set_active_queue_pairs(pairs)
-    }
-
-    /// Retargets the pair's MSI-X entry at `processor`'s local APIC, and
-    /// records the owner the driver reports for the pair.
-    fn steer_queue_pair(&self, pair: usize, processor: ProcessorId) {
-        self.inner.steer_pair(pair, processor);
-        self.messages.steer(pair, processor);
-    }
-
-    fn capabilities(&self) -> InterfaceCapabilities {
-        self.inner.interface_capabilities()
-    }
-
-    fn link_state(&self) -> LinkState {
-        self.inner.link_state()
-    }
-
-    fn try_receive_frames_immediate_on<Sink>(
-        &self,
-        queue_idx: usize,
-        budget: usize,
-        sink: Sink,
-    ) -> Option<helios_virtio::RxDrain>
-    where
-        Sink: FnMut(&helios_virtio::RxFrame),
-    {
-        self.inner
-            .try_receive_frames_immediate_on_pair(queue_idx, budget, sink)
-    }
-
-    fn try_transmit_scatter_immediate_on(
-        &self,
-        queue_idx: usize,
-        frames: &[helios_kernel::TxFrameRef<'_>],
-    ) -> Result<Option<usize>, IoError> {
-        self.inner
-            .try_transmit_scatter_immediate_on_pair(queue_idx, frames)
-    }
-
-    fn reclaim_transmit_completions_immediate_on(
-        &self,
-        queue_idx: usize,
-        budget: usize,
-    ) -> Result<Option<usize>, IoError> {
-        self.inner
-            .reclaim_transmit_completions_immediate_on_pair(queue_idx, budget)
-    }
-
-    fn event_mark(&self, queue_idx: usize) -> InterfaceEventMark {
-        self.inner.interrupt_mark(queue_idx)
-    }
-
-    fn wait_for_event_since(
-        &self,
-        queue_idx: usize,
-        mark: InterfaceEventMark,
-    ) -> impl core::future::Future<Output = ()> + Send + '_ {
-        // Not an `async fn`: the driver arms both listeners against
-        // `mark` when this is called, and an `async fn` body would defer
-        // that to the first poll, which is exactly the window the mark
-        // exists to close.
-        self.inner.wait_for_interrupt_since(queue_idx, mark)
-    }
-
-    fn queue_interrupts(&self, queue_idx: usize) -> u64 {
-        self.inner.queue_interrupts(queue_idx)
-    }
-
-    fn rx_pool_stalls(&self, queue_idx: usize) -> u64 {
-        self.inner.rx_pool_stalls(queue_idx)
-    }
-
-    fn rx_pool_free(&self, queue_idx: usize) -> u32 {
-        self.inner.rx_pool_free(queue_idx)
     }
 }

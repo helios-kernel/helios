@@ -11,9 +11,12 @@ pub mod cpu;
 pub mod critical_section;
 pub mod device;
 pub mod display;
+pub mod dma;
 pub mod entropy;
 pub mod fs;
+pub mod fs_management;
 pub mod generation;
+pub mod hv;
 pub mod input;
 pub mod interrupt;
 pub mod io;
@@ -22,12 +25,14 @@ pub mod measured_boot;
 pub mod measured_boot_model;
 pub mod memory;
 pub mod mmio;
+pub mod native;
 pub mod numa;
 pub mod pmm;
 pub mod processor_hotplug;
 pub mod resource;
 pub mod rtc;
 pub mod serial;
+pub mod tagging;
 pub mod vmm;
 pub mod vmm_test_harness;
 pub mod vsock;
@@ -211,6 +216,9 @@ pub struct Platform<
     /// The platform's measured-boot device, present only when the chain
     /// that loaded the kernel measured it into that device.
     pub measured_boot: Option<MeasuredBootImpl>,
+    /// Boot-time kernel image section boundaries, firmware memory map,
+    /// bootloader-reclaimable ranges, DTB range, and payload metadata.
+    pub boot_memory: Option<boot::BootMemoryMetadata>,
 }
 
 impl<Console: Write + Send + 'static, Cpu: cpu::Cpu> Platform<Console, Cpu> {
@@ -239,6 +247,7 @@ where
             devices: DeviceInventory::new(),
             watchdog,
             measured_boot: None,
+            boot_memory: None,
         }
     }
 }
@@ -265,6 +274,7 @@ where
             devices,
             watchdog,
             measured_boot: _,
+            boot_memory,
         } = self;
         Platform {
             console,
@@ -275,6 +285,14 @@ where
             devices,
             watchdog,
             measured_boot,
+            boot_memory,
+        }
+    }
+
+    pub fn with_boot_memory(self, boot_memory: boot::BootMemoryMetadata) -> Self {
+        Self {
+            boot_memory: Some(boot_memory),
+            ..self
         }
     }
 
@@ -345,6 +363,8 @@ mod tests {
     }
 
     impl cpu::Cpu for TestCpu {
+        type Hypervisor = core::convert::Infallible;
+        type Native = core::convert::Infallible;
         const TIMER_INTERRUPT: cpu::TimerInterrupt = cpu::TimerInterrupt::Deadline;
 
         fn processor_count(&self) -> usize {
@@ -355,7 +375,7 @@ mod tests {
             ProcessorId::new(1)
         }
 
-        fn park_current(&self) {
+        fn park_current(&self, _masked: critical_section::LocalInterruptsMasked) {
             panic!("test CPU should not park")
         }
 

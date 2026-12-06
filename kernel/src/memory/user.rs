@@ -23,8 +23,9 @@
 //!   and free-page reporting included. The lock masks the local
 //!   processor's interrupts while held: the kernel's global allocator
 //!   lends itself memory out of this pool from wherever it was called, an
-//!   interrupt handler included (#206). A node's reported-frame bitmap has
-//!   the same kind of lock, its `total_bytes` is an atomic a lend lowers.
+//!   interrupt handler included (#206). A node's reported-frame bitmap is
+//!   lock-free (`AtomicU64` words and a cache-padded atomic count; see
+//!   [`ReportedFrames`]), and its `total_bytes` is an atomic a lend lowers.
 //!   Each node pool sits on its own cache line. No path holds two nodes'
 //!   buddy locks at once, and the only nesting is a node's buddy lock
 //!   around a drain of that node's frame-slab lists.
@@ -46,8 +47,9 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::alloc::Layout;
 use core::future::Future;
+use core::ops::Range;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use arrayvec::ArrayVec;
 use crossbeam_utils::CachePadded;
@@ -57,6 +59,8 @@ use helios_hal::pmm::{
     FrameAllocError, FrameAllocStats, PhysFrame, PhysFrameAllocator, PhysFrameRange,
 };
 
+use crate::exec::{ProgressMark, ProgressSignal};
+use crate::io::{ChunkSource, LentChunk};
 use crate::memory::frame_pool::FramePool;
 use crate::memory::frame_slab::FrameSlabCache;
 use crate::memory::irq_safe::IrqSafeMutex;
@@ -78,10 +82,20 @@ pub struct UserMemoryPool {
     arenas: NodeArenas,
     /// Where each processor and each byte of the pool sits.
     locality: Locality,
-    /// The processor that primed the pool. The kernel heap's boot share
-    /// sits on its node, and the heap grows from that node's memory
-    /// order.
+    /// The processor that primed the pool. `kernel::init` checks it
+    /// against the platform topology's bootstrap processor.
     bootstrap: ProcessorId,
+    /// The lowest address and one past the highest address of the regions
+    /// [`Self::new`] was given: every block the pool lends lies in between.
+    span_start: usize,
+    span_end: usize,
+    /// A borrower was refused a chunk and waits for memory to come back,
+    /// and nothing has come back since. Written by a refused borrower
+    /// (`want_chunk`) and cleared by the one free that wins the `swap`.
+    /// Alone on its line: every free on every processor reads it.
+    chunk_wanted: CachePadded<AtomicBool>,
+    /// Raised past a waiter's mark by the free that clears `chunk_wanted`.
+    returned_signal: ProgressSignal,
 }
 
 /// One node's share of the pool.
@@ -102,7 +116,7 @@ impl NodePool {
     fn new(regions: &[(usize, usize)]) -> Self {
         let mut heap = FramePool::new();
         heap.initialize(regions);
-        let reported = ReportedFrames::new();
+        let mut reported = ReportedFrames::new();
         for &(start, end) in regions {
             reported.cover(start, end);
         }
@@ -159,7 +173,11 @@ fn lend_from_nodes(
         let pool = nodes[candidate.index()].as_ref()?;
         let ptr = allocate(candidate, pool)?;
         pool.total_bytes.fetch_sub(bytes, Ordering::Release);
-        Some(ptr.as_ptr() as usize)
+        let start = ptr.as_ptr() as usize;
+        // Lent memory leaves the pool; clear any reported marks without
+        // zeroing so `reported_frames` counts only frames the pool owns.
+        let _ = pool.reported.take_bytes(start, bytes);
+        Some(start)
     })
 }
 
@@ -254,6 +272,8 @@ impl UserMemoryPool {
         };
         let frame_slab = FrameSlabCache::new(&locality, &arenas, &buddies);
         let off_node = PerProcessor::build(&locality, &arenas, &buddies, |_, _| AtomicU64::new(0));
+        let span_start = runs.iter().map(|run| run.start).min().unwrap_or(0);
+        let span_end = runs.iter().map(|run| run.end).max().unwrap_or(0);
         Self {
             nodes,
             frame_slab,
@@ -261,6 +281,58 @@ impl UserMemoryPool {
             arenas,
             locality,
             bootstrap,
+            span_start,
+            span_end,
+            chunk_wanted: CachePadded::new(AtomicBool::new(false)),
+            returned_signal: ProgressSignal::new(),
+        }
+    }
+
+    /// The kernel addresses every block the pool lends lies in.
+    pub fn span(&self) -> Range<usize> {
+        self.span_start..self.span_end
+    }
+
+    /// After a refused [`Self::lend_chunk`]: marks the pool wanted, so the
+    /// next free raises the return signal, and samples that signal.
+    ///
+    /// The caller lends once more and only if that is refused too parks on
+    /// [`Self::chunk_returned`] with the mark. Wait-free.
+    ///
+    /// Needs no fence, unlike an arena's `want_space`. The lend takes each
+    /// node's buddy lock, and on failure each frame-slab shard's lock in
+    /// turn (`allocate_block`), and every free runs inside one of those
+    /// locks before the check of `chunk_wanted` that follows it (see
+    /// [`Self::note_returned`]). Either the free's section precedes the
+    /// lend's on that lock, and the lend sees the memory; or the lend's
+    /// section precedes the free's, the flag store precedes the lend, and
+    /// the lock's release/acquire hands it to the free, whose check then
+    /// sees it.
+    pub fn want_chunk(&self) -> ProgressMark {
+        let mark = self.returned_signal.mark();
+        self.chunk_wanted.store(true, Ordering::Relaxed);
+        mark
+    }
+
+    /// Resolves once memory came back to the pool after `mark`.
+    ///
+    /// Resolving says a lend is worth asking for again, not that it will
+    /// succeed.
+    pub fn chunk_returned(&self, mark: ProgressMark) -> impl Future<Output = ()> + Send + '_ {
+        self.returned_signal.changed(mark)
+    }
+
+    /// The gate at the end of every free: raises the return signal when a
+    /// borrower waits for memory.
+    ///
+    /// One relaxed load of a line only a refused borrower writes. Wait-free
+    /// without a waiter, and otherwise one interrupt-safe broadcast, so it
+    /// is safe in an interrupt handler on any processor.
+    fn note_returned(&self) {
+        if self.chunk_wanted.load(Ordering::Relaxed)
+            && self.chunk_wanted.swap(false, Ordering::AcqRel)
+        {
+            self.returned_signal.signal();
         }
     }
 
@@ -285,44 +357,153 @@ impl UserMemoryPool {
             .unwrap_or_else(|| panic!("node {} owns user memory but has no pool", node.index()))
     }
 
-    /// Hands `bytes` of the pool to the kernel heap, for good.
+    /// Lends `bytes` of the pool to a kernel owner that keeps it.
     ///
     /// This is the run-time half of the boot memory policy: the pool is
     /// seeded with everything the machine has and the kernel heap takes
     /// what it turns out to need out of it, rather than both guessing
-    /// their share at boot. See [`super::policy`] for why the transfer
-    /// is one-way.
+    /// their share at boot. See [`super::policy`] for why the heap's
+    /// transfer is one-way. A lender that can give a block back, such as
+    /// a device's DMA arena, returns it with [`Self::take_back`].
     ///
-    /// The kernel heap is one heap for the whole machine, so the block
-    /// comes from the bootstrap processor's memory order — where the
-    /// heap's boot share already sits — rather than from whichever
-    /// processor's allocation happened to need it. That also keeps this
-    /// path free of the executing processor's identity, which a backend
-    /// publishes only once its processor runtime exists, after the heap
-    /// is already serving allocations.
+    /// The block comes from the executing processor's memory order
+    /// ([`current_processor`]), which every backend seeds in its boot path
+    /// before the allocator serves its first call.
     ///
     /// `bytes` must be a power of two, and the block comes back aligned
     /// to its own size, so the pool loses one buddy rather than a
-    /// straddling pair.
+    /// straddling pair. The result is the block's `[start, end)` range.
     ///
     /// Called from inside the global allocator, so it must not itself
     /// allocate on the kernel heap — which is why it goes straight to a
-    /// node's buddy, skipping both the free-page reporting check and the
-    /// frame slab.
-    pub(crate) fn lend_to_kernel_heap(&self, bytes: usize) -> Option<(usize, usize)> {
-        debug_assert!(bytes.is_power_of_two(), "a lend is one buddy block");
-        let size = buddy_allocation_size(Layout::from_size_align(bytes, bytes).ok()?);
-        let home = self.locality.node_of(self.bootstrap);
-        self.locality.memory_order(home).iter().find_map(|&node| {
+    /// node's buddy, skipping the frame slab. Any free-page reporting marks
+    /// on the lent frames are cleared lock-free without zeroing so the
+    /// reported bitmap describes only frames the pool still owns. The
+    /// block's contents are unspecified: memory the pool showed to a
+    /// free-page consumer may have been discarded, and a lender zeroes
+    /// what it hands on.
+    pub(crate) fn lend_chunk(&self, bytes: usize) -> Option<(usize, usize)> {
+        self.lend_chunk_in(bytes, bytes)
+    }
+
+    /// Lends one power-of-two buddy block of at least `min_bytes` and at
+    /// most `preferred_bytes` from the executing processor's memory order
+    /// ([`current_processor`]).
+    ///
+    /// Tries `preferred_bytes` first and falls back to the largest
+    /// available buddy block down to `min_bytes`, so kernel heap growth
+    /// succeeds on a fragmented pool whenever any buddy block can cover
+    /// the request. Clears any reported marks on the lent block without
+    /// zeroing.
+    pub(crate) fn lend_chunk_in(
+        &self,
+        min_bytes: usize,
+        preferred_bytes: usize,
+    ) -> Option<(usize, usize)> {
+        debug_assert!(
+            min_bytes.is_power_of_two(),
+            "minimum lend must be a power of two"
+        );
+        debug_assert!(
+            preferred_bytes.is_power_of_two(),
+            "preferred lend must be a power of two"
+        );
+        let min_size = buddy_allocation_size(Layout::from_size_align(min_bytes, min_bytes).ok()?);
+        let preferred_size =
+            buddy_allocation_size(Layout::from_size_align(preferred_bytes, preferred_bytes).ok()?)
+                .max(min_size);
+        let home = self.locality.node_of(current_processor());
+        let order = self.locality.memory_order(home);
+
+        if order.len() == 1 {
+            let node = order[0];
             let pool = self.node_pool(node)?;
-            let ptr = self.allocate_block(node, pool, size)?;
-            // The node never sees this memory again, so it must stop
-            // counting towards the frame-slab capacity the node sizes
-            // from its own total.
-            pool.total_bytes.fetch_sub(size, Ordering::Release);
-            let start = ptr.as_ptr() as usize;
-            Some((start, start + size))
-        })
+            let (ptr, size) = self.allocate_block_in(node, pool, min_size, preferred_size)?;
+            return Some(Self::finish_lend(pool, ptr, size));
+        }
+
+        // Prefer a full `preferred_size` buddy across nodes (draining slabs on
+        // miss) so an intact block beats fragmenting the heap into small chunks.
+        for &node in order {
+            let Some(pool) = self.node_pool(node) else {
+                continue;
+            };
+            if let Some(ptr) = self.allocate_block(node, pool, preferred_size) {
+                return Some(Self::finish_lend(pool, ptr, preferred_size));
+            }
+        }
+        if preferred_size == min_size {
+            return None;
+        }
+
+        // Every node's slabs were just drained above; walk down by powers of
+        // two so the largest available buddy wins, with ties broken by
+        // `memory_order(home)`.
+        let mut candidate = preferred_size / 2;
+        while candidate >= min_size {
+            for &node in order {
+                let Some(pool) = self.node_pool(node) else {
+                    continue;
+                };
+                if let Some(ptr) = pool.heap.with(|heap| heap.allocate(candidate).ok()) {
+                    return Some(Self::finish_lend(pool, ptr, candidate));
+                }
+            }
+            candidate /= 2;
+        }
+
+        // Final pass with slab drain in case frames were freed concurrently.
+        for &node in order {
+            let Some(pool) = self.node_pool(node) else {
+                continue;
+            };
+            if let Some((ptr, size)) = self.allocate_block_in(node, pool, min_size, preferred_size)
+            {
+                return Some(Self::finish_lend(pool, ptr, size));
+            }
+        }
+        None
+    }
+
+    fn finish_lend(pool: &NodePool, ptr: NonNull<u8>, size: usize) -> (usize, usize) {
+        // While lent, the memory must stop counting towards the
+        // frame-slab capacity the node sizes from its own total.
+        pool.total_bytes.fetch_sub(size, Ordering::Release);
+        let start = ptr.as_ptr() as usize;
+        // Lent memory leaves the pool; clear any reported marks without
+        // zeroing so `reported_frames` counts only frames the pool owns.
+        let _ = pool.reported.take_bytes(start, size);
+        (start, start + size)
+    }
+
+    /// Takes back a block [`Self::lend_chunk`] lent, as the pool's free
+    /// memory again.
+    ///
+    /// `start..end` is exactly the range the lend returned, and nothing
+    /// refers to it any more.
+    pub(crate) fn take_back(&self, start: usize, end: usize) {
+        let bytes = end - start;
+        debug_assert!(bytes.is_power_of_two(), "a lend is one buddy block");
+        // SAFETY: `start..end` is a buddy block `lend_chunk` lent out and
+        // the lender no longer uses.
+        unsafe { return_to_nodes(&self.nodes, &self.locality, start, bytes) };
+        self.note_returned();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lend_to_kernel_heap(&self, bytes: usize) -> Option<(usize, usize)> {
+        self.lend_chunk(bytes)
+    }
+
+    /// Runs `act` with the home node's buddy heap lock held, as another
+    /// processor inside the pool's critical section would hold it.
+    #[cfg(test)]
+    pub(crate) fn hold_buddy_lock_while<R>(&self, act: impl FnOnce() -> R) -> R {
+        let home = self.locality.node_of(self.bootstrap);
+        self.node_pool(home)
+            .expect("the bootstrap node has a pool")
+            .heap
+            .with(|_| act())
     }
 
     /// The whole machine's user memory: every node's added up.
@@ -389,7 +570,15 @@ impl UserMemoryPool {
         processor: ProcessorId,
         layout: Layout,
     ) -> Result<NonNull<u8>, ProgramOutOfMemory> {
-        let (ptr, size) = self.allocate_uninit(processor, layout)?;
+        let (ptr, size, node) = self.allocate_raw(layout, processor)?;
+        // Clear any reported marks without double-zeroing: we zero the
+        // entire block immediately below.
+        let _ = self
+            .owning_pool(node)
+            .reported
+            .take_bytes(ptr.as_ptr() as usize, size);
+        // SAFETY: `allocate_raw` returned an exclusively owned, aligned,
+        // live user-memory block of `size` bytes.
         unsafe {
             core::ptr::write_bytes(ptr.as_ptr(), 0, size);
         }
@@ -454,6 +643,8 @@ impl UserMemoryPool {
             .reported
             .take_bytes(ptr.as_ptr() as usize, size);
         if reported {
+            // SAFETY: `ptr` points to an exclusively owned, live block of
+            // `size` bytes just allocated from `node`'s pool.
             unsafe {
                 core::ptr::write_bytes(ptr.as_ptr(), 0, size);
             }
@@ -495,8 +686,12 @@ impl UserMemoryPool {
                 // paying to zero half a gigabyte to answer a question would
                 // be absurd.
                 if let Some(ptr) = self.allocate_block(node, pool, candidate) {
-                    pool.heap
-                        .with(|heap| unsafe { heap.deallocate(ptr, candidate) });
+                    pool.heap.with(|heap| {
+                        // SAFETY: `ptr` was just returned by `allocate_block`
+                        // from `node`'s pool with size `candidate` and has not
+                        // been aliased or freed.
+                        unsafe { heap.deallocate(ptr, candidate) }
+                    });
                     best = candidate;
                     break;
                 }
@@ -550,10 +745,42 @@ impl UserMemoryPool {
         pool.heap.with(|heap| {
             heap.allocate(size)
                 .or_else(|_| {
-                    self.frame_slab.drain(node, |ptr| unsafe {
-                        heap.deallocate(ptr, PhysFrame::SIZE);
+                    self.frame_slab.drain(node, |ptr| {
+                        // SAFETY: every cached frame on `node`'s frame slab was
+                        // allocated as a single `PhysFrame::SIZE` block from
+                        // `node`'s buddy and is now exclusively owned by the drain.
+                        unsafe {
+                            heap.deallocate(ptr, PhysFrame::SIZE);
+                        }
                     });
                     heap.allocate(size)
+                })
+                .ok()
+        })
+    }
+
+    /// The largest available buddy block of `node` in `[min_size, max_size]`,
+    /// draining every processor's cached frames of `node` when `max_size` misses.
+    fn allocate_block_in(
+        &self,
+        node: NodeId,
+        pool: &NodePool,
+        min_size: usize,
+        max_size: usize,
+    ) -> Option<(NonNull<u8>, usize)> {
+        pool.heap.with(|heap| {
+            heap.allocate(max_size)
+                .map(|ptr| (ptr, max_size))
+                .or_else(|_| {
+                    self.frame_slab.drain(node, |ptr| {
+                        // SAFETY: every cached frame on `node`'s frame slab was
+                        // allocated as a single `PhysFrame::SIZE` block from
+                        // `node`'s buddy and is now exclusively owned by the drain.
+                        unsafe {
+                            heap.deallocate(ptr, PhysFrame::SIZE);
+                        }
+                    });
+                    heap.allocate_largest_in(min_size, max_size)
                 })
                 .ok()
         })
@@ -581,55 +808,6 @@ impl UserMemoryPool {
             pool_bytes: stats.total_bytes,
             reserved_bytes: 0,
         }
-    }
-
-    /// One zeroed user frame, or `None` when taking it would have
-    /// meant waiting on a lock.
-    ///
-    /// This is the page-fault path's allocation. A fault arrives inside
-    /// whatever the interrupted code was doing, and that code may be
-    /// holding a node's lock on this processor — the kernel heap grows
-    /// out of this pool from inside the global allocator — so a blocking
-    /// acquire here would spin on a word only the interrupted context can
-    /// clear. The caller keeps a per-processor reserve for exactly the
-    /// times this answers `None`; see [`super::frame_reserve`].
-    ///
-    /// It walks the same memory order as every other allocation. For each
-    /// node the frame-slab list is tried first because it is the cheaper
-    /// lock and the one most likely to be free; the node's buddy is tried
-    /// only through [`IrqSafeMutex::try_with`], and no drain is attempted.
-    /// Zeroing happens outside every lock.
-    pub(crate) fn try_allocate_frame_on(&self, processor: ProcessorId) -> Option<NonNull<u8>> {
-        let home = self.locality.node_of(processor);
-        let (ptr, pool, node) = self.locality.memory_order(home).iter().find_map(|&node| {
-            let pool = self.node_pool(node)?;
-            self.frame_slab
-                .try_allocate_on(processor, node)
-                .or_else(|| {
-                    pool.heap
-                        .try_with(|heap| heap.allocate(PhysFrame::SIZE).ok())
-                        .flatten()
-                })
-                .map(|ptr| (ptr, pool, node))
-        })?;
-        if node != home {
-            self.count_off_node(processor);
-        }
-        // A frame the pool showed to a free-page consumer may have been
-        // discarded by it, so the zeroing below is not an optimisation
-        // that can be skipped for a frame the caller will overwrite: it
-        // is what makes the page readable at all. Because it happens
-        // either way, the mark is cleared only if the bitmap is free —
-        // the blocking form would be waiting on whatever this fault
-        // interrupted.
-        let _ = pool
-            .reported
-            .try_clear_bytes(ptr.as_ptr() as usize, PhysFrame::SIZE);
-        // SAFETY: `ptr` is one exclusively owned page from this pool.
-        unsafe {
-            core::ptr::write_bytes(ptr.as_ptr(), 0, PhysFrame::SIZE);
-        }
-        Some(ptr)
     }
 
     /// Returns a byte allocation to the pool, in the executing
@@ -667,6 +845,145 @@ impl UserMemoryPool {
         }
     }
 
+    /// Drains every processor's frame-slab cache on every node back into
+    /// its owning buddy pool.
+    ///
+    /// Calling this while the machine is frozen (`FrozenMachine`) ensures
+    /// cached free frames are marked free in each [`FramePool`] occupancy
+    /// bitmap and are omitted from a hibernate snapshot.
+    pub fn drain_all_frame_slabs(&self) {
+        for (index, pool) in self.nodes.iter().enumerate() {
+            let Some(pool) = pool.as_ref() else {
+                continue;
+            };
+            let node = NodeId::new(index);
+            pool.heap.with(|heap| {
+                self.frame_slab.drain(node, |ptr| {
+                    // SAFETY: every cached frame on `node`'s frame slab was
+                    // allocated as a single `PhysFrame::SIZE` block from
+                    // `node`'s buddy and is exclusively owned by this drain.
+                    unsafe { heap.deallocate(ptr, PhysFrame::SIZE) };
+                });
+            });
+        }
+    }
+
+    /// Enumerates every allocated direct-map byte range `[start, end)`
+    /// across all NUMA node pools (including buddy metadata, live user
+    /// frames, per-processor `NodeArenas`, and lent chunks), after
+    /// draining all per-processor frame slabs and subtracting every range
+    /// in `excluded_runs` (such as balloon-inflated runs and pre-freeze
+    /// hibernate reservation blocks).
+    ///
+    /// Intended to be called while the machine is frozen so no concurrent
+    /// allocation or free races with the scan.
+    pub fn allocated_ranges(&self, excluded_runs: &[PhysFrameRange]) -> Vec<Range<usize>> {
+        self.drain_all_frame_slabs();
+        let mut ranges = Vec::new();
+        for pool in self.nodes.iter().filter_map(|node| node.as_ref()) {
+            let mut cursor = 0_usize;
+            loop {
+                let mut batch = ArrayVec::<Range<usize>, 128>::new();
+                let more = pool
+                    .heap
+                    .with(|heap| heap.scan_allocated_runs(&mut cursor, &mut batch));
+                ranges.extend(batch);
+                if !more {
+                    break;
+                }
+            }
+        }
+        if excluded_runs.is_empty() || ranges.is_empty() {
+            return ranges;
+        }
+        let mut exclusions: Vec<Range<usize>> = excluded_runs
+            .iter()
+            .filter(|run| !run.is_empty())
+            .map(|run| {
+                let start = run.start.phys_addr();
+                start..start + run.byte_size()
+            })
+            .collect();
+        exclusions.sort_unstable_by_key(|range| range.start);
+        subtract_sorted_ranges(ranges, &exclusions)
+    }
+
+    /// Reserves `target_bytes` (rounded up to whole frames) of free user
+    /// memory before freezing the machine so a hibernate snapshot can write
+    /// its compressed image without allocating during the freeze.
+    ///
+    /// Fails with [`ProgramOutOfMemory`] (releasing all partially acquired
+    /// blocks on drop) if the pool cannot provide `target_bytes`.
+    pub fn reserve_hibernate_frames(
+        &self,
+        target_bytes: usize,
+    ) -> Result<HibernateReservation<'_>, ProgramOutOfMemory> {
+        let wanted = target_bytes.next_multiple_of(PhysFrame::SIZE);
+        let mut reservation = HibernateReservation {
+            pool: self,
+            blocks: Vec::new(),
+            total_bytes: 0,
+        };
+        let processor = current_processor();
+        let mut remaining = wanted;
+        // Try buddy chunks up to 2 MiB first, halving down to single 4 KiB
+        // frames so fragmented pools still yield every free frame.
+        let mut block_bytes =
+            (2 * 1024 * 1024).min(previous_power_of_two(remaining).max(PhysFrame::SIZE));
+        while remaining > 0 {
+            block_bytes = block_bytes.min(previous_power_of_two(remaining).max(PhysFrame::SIZE));
+            let layout = Layout::from_size_align(block_bytes, PhysFrame::SIZE)
+                .expect("hibernate reservation layout is valid");
+            match self.allocate_raw(layout, processor) {
+                Ok((ptr, size, _node)) => {
+                    reservation.blocks.push((ptr, size));
+                    reservation.total_bytes += size;
+                    remaining = remaining.saturating_sub(size);
+                }
+                Err(_) if block_bytes > PhysFrame::SIZE => {
+                    block_bytes /= 2;
+                }
+                Err(oom) => {
+                    // `reservation` drops here and returns all acquired blocks.
+                    return Err(oom);
+                }
+            }
+        }
+        Ok(reservation)
+    }
+
+    /// Reserves up to `max_bytes` (rounded up to whole frames) of free user
+    /// memory, stopping early if the pool runs dry.
+    pub fn reserve_hibernate_frames_up_to(&self, max_bytes: usize) -> HibernateReservation<'_> {
+        let wanted = max_bytes.next_multiple_of(PhysFrame::SIZE);
+        let mut reservation = HibernateReservation {
+            pool: self,
+            blocks: Vec::new(),
+            total_bytes: 0,
+        };
+        let processor = current_processor();
+        let mut remaining = wanted;
+        let mut block_bytes =
+            (2 * 1024 * 1024).min(previous_power_of_two(remaining).max(PhysFrame::SIZE));
+        while remaining > 0 {
+            block_bytes = block_bytes.min(previous_power_of_two(remaining).max(PhysFrame::SIZE));
+            let layout = Layout::from_size_align(block_bytes, PhysFrame::SIZE)
+                .expect("hibernate reservation layout is valid");
+            match self.allocate_raw(layout, processor) {
+                Ok((ptr, size, _node)) => {
+                    reservation.blocks.push((ptr, size));
+                    reservation.total_bytes += size;
+                    remaining = remaining.saturating_sub(size);
+                }
+                Err(_) if block_bytes > PhysFrame::SIZE => {
+                    block_bytes /= 2;
+                }
+                Err(_) => break,
+            }
+        }
+        reservation
+    }
+
     /// Returns a byte allocation to the node it lies on. A single frame
     /// goes onto `processor`'s list for that node; anything larger goes
     /// back to the node's buddy.
@@ -679,12 +996,132 @@ impl UserMemoryPool {
                 .frame_slab
                 .deallocate_on(processor, node, ptr, total_frames)
             {
+                self.note_returned();
                 return;
             }
         }
-        pool.heap.with(|heap| unsafe {
-            heap.deallocate(ptr, buddy_allocation_size(layout));
+        pool.heap.with(|heap| {
+            // SAFETY: `ptr` is an exclusively owned `buddy_allocation_size(layout)`-byte
+            // block originally allocated from `node`'s buddy pool and not yet returned.
+            unsafe {
+                heap.deallocate(ptr, buddy_allocation_size(layout));
+            }
         });
+        self.note_returned();
+    }
+}
+
+/// Free user-memory blocks reserved ahead of freezing the machine to hold
+/// a compressed hibernate image in RAM.
+///
+/// Every block is returned to its owning [`UserMemoryPool`] automatically
+/// when this reservation drops (on error, thaw, or completion).
+pub struct HibernateReservation<'a> {
+    pool: &'a UserMemoryPool,
+    blocks: Vec<(NonNull<u8>, usize)>,
+    total_bytes: usize,
+}
+
+impl HibernateReservation<'_> {
+    /// Total reserved capacity across all backing blocks, in bytes.
+    pub fn capacity_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    /// Reserved `(direct_map_ptr, byte_len)` backing blocks.
+    pub fn blocks(&self) -> &[(NonNull<u8>, usize)] {
+        &self.blocks
+    }
+
+    /// Direct-map [`PhysFrameRange`] list covering every reserved block, so
+    /// the snapshot inventory can exclude the destination buffer itself.
+    pub fn frame_ranges(&self) -> Vec<PhysFrameRange> {
+        self.blocks
+            .iter()
+            .map(|&(ptr, size)| PhysFrameRange::from_phys_addr(ptr.as_ptr() as usize, size))
+            .collect()
+    }
+}
+
+impl Drop for HibernateReservation<'_> {
+    fn drop(&mut self) {
+        let processor = current_processor();
+        for (ptr, size) in self.blocks.drain(..) {
+            let layout = Layout::from_size_align(size, PhysFrame::SIZE)
+                .expect("reserved block size is a valid frame layout");
+            self.pool.deallocate_bytes_on(processor, ptr, layout);
+        }
+    }
+}
+
+/// Subtracts sorted `exclusions` from `ranges`, returning sorted disjoint
+/// remaining ranges.
+fn subtract_sorted_ranges(
+    mut ranges: Vec<Range<usize>>,
+    exclusions: &[Range<usize>],
+) -> Vec<Range<usize>> {
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut out = Vec::with_capacity(ranges.len());
+    let mut ex_idx = 0_usize;
+    for range in ranges {
+        let mut cursor = range.start;
+        while ex_idx < exclusions.len() && exclusions[ex_idx].end <= cursor {
+            ex_idx += 1;
+        }
+        let mut scan = ex_idx;
+        while scan < exclusions.len() && exclusions[scan].start < range.end {
+            let ex = &exclusions[scan];
+            if ex.start > cursor {
+                out.push(cursor..ex.start);
+            }
+            if ex.end > cursor {
+                cursor = ex.end;
+            }
+            if cursor >= range.end {
+                break;
+            }
+            scan += 1;
+        }
+        if cursor < range.end {
+            out.push(cursor..range.end);
+        }
+    }
+    out
+}
+
+/// The user memory pool as an arena's [`ChunkSource`]: a chunk is one buddy
+/// block lent by [`UserMemoryPool::lend_chunk`] and given back by
+/// [`UserMemoryPool::take_back`].
+#[derive(Clone, Copy)]
+pub struct UserPoolChunks(&'static UserMemoryPool);
+
+impl UserPoolChunks {
+    pub const fn new(pool: &'static UserMemoryPool) -> Self {
+        Self(pool)
+    }
+}
+
+impl ChunkSource for UserPoolChunks {
+    fn lend(&self, bytes: usize) -> Option<LentChunk> {
+        let (start, end) = self.0.lend_chunk(bytes)?;
+        Some(LentChunk::new(start, end - start))
+    }
+
+    fn take_back(&self, chunk: LentChunk) {
+        self.0
+            .take_back(chunk.start(), chunk.start() + chunk.bytes());
+    }
+
+    fn span(&self) -> Range<usize> {
+        self.0.span()
+    }
+
+    fn want_chunk(&self) -> ProgressMark {
+        self.0.want_chunk()
+    }
+
+    fn chunk_returned(&self, mark: ProgressMark) -> impl Future<Output = ()> + Send + '_ {
+        self.0.chunk_returned(mark)
     }
 }
 
@@ -723,7 +1160,17 @@ impl PhysFrameAllocator for UserMemoryPool {
                 available: self.stats_on(node).available_bytes() / PhysFrame::SIZE,
             })?;
         let size = buddy_allocation_size(layout);
-        if !self.zero_if_reported(node, ptr, size) && zero_first_use {
+        // Clear any reported marks because these frames are leaving the pool.
+        // Only zero when the caller asked for zeroes (`zero_first_use`);
+        // balloon inflation passes `false` so it does not fault discarded host
+        // pages back in right before handing them to the host.
+        let _ = self
+            .owning_pool(node)
+            .reported
+            .take_bytes(ptr.as_ptr() as usize, size);
+        if zero_first_use {
+            // SAFETY: `ptr` points to an exclusively owned, live block of
+            // `size` bytes just allocated from `node`'s pool.
             unsafe {
                 core::ptr::write_bytes(ptr.as_ptr(), 0, size);
             }
@@ -761,13 +1208,19 @@ impl PhysFrameAllocator for UserMemoryPool {
                         )
                     })
             },
-            |range| PhysFrameAllocator::deallocate(self, range),
+            |range| {
+                // SAFETY: `range` was just reserved from `self` by
+                // `allocate_on_node` above for this free-page report visit,
+                // was never mapped or referenced, and is returned once after
+                // the visit finishes.
+                unsafe { PhysFrameAllocator::deallocate(self, range) }
+            },
             visit,
         )
         .await
     }
 
-    fn deallocate(&self, range: PhysFrameRange) {
+    unsafe fn deallocate(&self, range: PhysFrameRange) {
         if range.is_empty() {
             return;
         }
@@ -776,7 +1229,7 @@ impl PhysFrameAllocator for UserMemoryPool {
         self.deallocate_bytes(ptr, frame_layout(range.frame_count));
     }
 
-    fn deallocate_reported(&self, range: PhysFrameRange) {
+    unsafe fn deallocate_reported(&self, range: PhysFrameRange) {
         if range.is_empty() {
             return;
         }
@@ -786,7 +1239,8 @@ impl PhysFrameAllocator for UserMemoryPool {
         // the run lies on, the one `deallocate` returns it to.
         let node = self.locality.node_of_address(range.start.phys_addr());
         self.owning_pool(node).reported.mark(range);
-        PhysFrameAllocator::deallocate(self, range);
+        // SAFETY: forwarded from the caller's `deallocate_reported` contract.
+        unsafe { PhysFrameAllocator::deallocate(self, range) };
     }
 
     fn stats(&self, node: NodeId) -> FrameAllocStats {
@@ -883,20 +1337,16 @@ pub(crate) fn installed_user_memory_pool() -> Option<&'static UserMemoryPool> {
     if ptr.is_null() {
         None
     } else {
+        // SAFETY: `USER_MEMORY_POOL` is only set once via `install_user_memory_pool`
+        // to a leaked `'static` allocation, published with `Release`/`Acquire`.
         Some(unsafe { &*ptr })
     }
 }
 
 /// The memory step of a processor going offline: every frame it holds
-/// for itself — its page-fault reserve and its frame-slab lists — goes
-/// back to the buddy of the node the frame lies on. Run on the departing
-/// processor.
-///
-/// The reserve is released first and in this processor's name, so its
-/// frames land on this processor's lists for their nodes, which the
-/// drain after it then empties.
+/// for itself in its frame-slab lists goes back to the buddy of the node
+/// the frame lies on. Run on the departing processor.
 pub(crate) fn release_processor_frames(processor: ProcessorId) {
-    super::frame_reserve::release(processor);
     if let Some(pool) = installed_user_memory_pool() {
         pool.release_processor_frames(processor);
     }
@@ -922,6 +1372,12 @@ pub fn user_node_stats() -> Vec<MemoryNodeStats> {
     user_memory_pool().node_stats()
 }
 
+/// Every node's share of the user pool, or an empty vector before the pool is
+/// installed at bootstrap.
+pub(crate) fn try_user_node_stats() -> Vec<MemoryNodeStats> {
+    installed_user_memory_pool().map_or_else(Vec::new, UserMemoryPool::node_stats)
+}
+
 /// User memory the pool can still hand out, or nothing at all before
 /// the pool exists.
 ///
@@ -932,9 +1388,13 @@ pub(crate) fn user_pool_available_bytes() -> usize {
     installed_user_memory_pool().map_or(0, |pool| pool.stats().available_bytes())
 }
 
-/// See [`UserMemoryPool::lend_to_kernel_heap`].
-pub(crate) fn lend_user_memory_to_kernel_heap(bytes: usize) -> Option<(usize, usize)> {
-    installed_user_memory_pool()?.lend_to_kernel_heap(bytes)
+/// The kernel heap's lend, which it never gives back. See
+/// [`UserMemoryPool::lend_chunk_in`].
+pub(crate) fn lend_user_memory_to_kernel_heap_in(
+    min_bytes: usize,
+    preferred_bytes: usize,
+) -> Option<(usize, usize)> {
+    installed_user_memory_pool()?.lend_chunk_in(min_bytes, preferred_bytes)
 }
 
 /// See [`UserMemoryPool::largest_servable_bytes`].
@@ -1004,11 +1464,6 @@ pub fn allocate_user_run_zeroed_on(
 /// memory to the wrong free list.
 pub fn deallocate_user_run_on(processor: ProcessorId, ptr: NonNull<u8>, layout: Layout) {
     user_memory_pool().deallocate_bytes_on(processor, ptr, layout);
-}
-
-/// See [`UserMemoryPool::try_allocate_frame_on`].
-pub(crate) fn try_allocate_user_frame_zeroed_on(processor: ProcessorId) -> Option<NonNull<u8>> {
-    installed_user_memory_pool()?.try_allocate_frame_on(processor)
 }
 
 pub fn deallocate_user_frame(ptr: NonNull<u8>) {
@@ -1119,6 +1574,7 @@ mod tests {
         );
         let layout = Layout::from_size_align(bytes + alignment + offset, PhysFrame::SIZE)
             .expect("pool layout");
+        // SAFETY: `alignment` is a power of two >= 1, so `layout` has non-zero size.
         let base = unsafe { alloc::alloc::alloc(layout) } as usize;
         assert!(base != 0, "host allocation for the user pool failed");
         let start = base.next_multiple_of(alignment) + offset;
@@ -1179,6 +1635,7 @@ mod tests {
     fn the_granularity_bound_overstates_what_the_pool_serves() {
         let bytes = 8 * 1024 * 1024;
         let layout = Layout::from_size_align(bytes * 2, bytes).expect("fragmented pool layout");
+        // SAFETY: `bytes * 2` is 16 MiB, so `layout` has non-zero size.
         let start = unsafe { alloc::alloc::alloc(layout) }.expose_provenance();
         assert_ne!(start, 0, "host allocation for fragmented pool failed");
         let pool = UserMemoryPool::single_node(
@@ -1286,6 +1743,8 @@ mod tests {
     }
 
     fn tail_byte(address: usize, bytes: usize) -> u8 {
+        // SAFETY: test callers pass the base and non-zero byte size of a live,
+        // initialized user-memory allocation, so the last byte is valid to read.
         unsafe { core::ptr::read_volatile((address + bytes - 1) as *const u8) }
     }
 
@@ -1300,7 +1759,9 @@ mod tests {
         assert_eq!(range.frame_count, 64);
         assert!(PhysFrameAllocator::stats(&pool, NodeId::FIRST).free_frames() < free_before);
 
-        PhysFrameAllocator::deallocate(&pool, range);
+        // SAFETY: `range` was allocated from `&pool` above, never mapped or
+        // referenced, and is returned once here.
+        unsafe { PhysFrameAllocator::deallocate(&pool, range) };
         assert_eq!(
             PhysFrameAllocator::stats(&pool, NodeId::FIRST).free_frames(),
             free_before,
@@ -1350,6 +1811,8 @@ mod tests {
         let mut reported = None;
         assert_eq!(
             block_on(pool.free_runs(NodeId::FIRST, 16, 1, |run| {
+                // SAFETY: `run` is an exclusively owned, live frame range in
+                // the test pool's leaked host backing for the duration of this visit.
                 unsafe {
                     core::ptr::write_bytes(run.start.phys_addr() as *mut u8, 0xc3, run.byte_size());
                 }
@@ -1524,14 +1987,6 @@ mod tests {
         assert_eq!(node_of(&ranges, frame), 1, "node 0 has nothing left");
         assert_eq!(pool.off_node_allocations(NodeId::new(0)), 1);
         assert_eq!(pool.off_node_allocations(NodeId::new(1)), 0);
-
-        let faulted = pool.try_allocate_frame_on(P0).expect("fault frame");
-        assert_eq!(
-            node_of(&ranges, faulted),
-            1,
-            "the fault path walks the same order"
-        );
-        assert_eq!(pool.off_node_allocations(NodeId::new(0)), 2);
     }
 
     #[test]
@@ -1735,29 +2190,175 @@ mod tests {
         );
     }
 
-    /// The kernel heap grows out of the bootstrap processor's node, and the
-    /// memory it takes stops counting towards that node's frame cache.
+    /// A kernel-heap lend follows the executing processor's memory order —
+    /// its own node first, then its nearest node when its own is exhausted —
+    /// and the memory it takes stops counting towards the serving node's
+    /// frame cache.
     #[test]
-    fn a_lend_comes_from_the_bootstrap_node() {
+    fn a_lend_follows_the_executing_processors_memory_order() {
         let (pool, ranges) = machine_pool(&Machine {
-            processor_nodes: alloc::vec![1, 0],
+            processor_nodes: alloc::vec![1, 0, 2],
             #[rustfmt::skip]
             distances: alloc::vec![
-                10, 20,
-                20, 10,
+                10, 30, 20,
+                30, 10, 20,
+                20, 20, 10,
             ],
         });
+        let node_0 = pool.owning_pool(NodeId::new(0));
         let node_1 = pool.owning_pool(NodeId::new(1));
-        let before = node_1.total_bytes.load(Ordering::Acquire);
+        let node_2 = pool.owning_pool(NodeId::new(2));
 
-        let (start, end) = pool.lend_to_kernel_heap(64 * 1024).expect("a lend");
+        crate::test_processor_identity::set(P0);
+        let before_1 = node_1.total_bytes.load(Ordering::Acquire);
+        let (start, end) = pool.lend_to_kernel_heap(64 * 1024).expect("a P0 lend");
         let lent = NonNull::new(start as *mut u8).expect("lend start");
-        assert_eq!(node_of(&ranges, lent), 1, "P0, the bootstrap, is on node 1");
+        assert_eq!(node_of(&ranges, lent), 1, "P0 is on node 1");
         assert_eq!(end - start, 64 * 1024);
         assert_eq!(
             node_1.total_bytes.load(Ordering::Acquire),
-            before - 64 * 1024
+            before_1 - 64 * 1024
         );
+
+        crate::test_processor_identity::set(P1);
+        let before_0 = node_0.total_bytes.load(Ordering::Acquire);
+        let (start, end) = pool.lend_to_kernel_heap(64 * 1024).expect("a P1 lend");
+        let lent = NonNull::new(start as *mut u8).expect("lend start");
+        assert_eq!(node_of(&ranges, lent), 0, "P1 is on node 0");
+        assert_eq!(end - start, 64 * 1024);
+        assert_eq!(
+            node_0.total_bytes.load(Ordering::Acquire),
+            before_0 - 64 * 1024
+        );
+
+        // Exhaust node 0: P1's next lend must follow P1's memory order to
+        // node 2 (distance 20) rather than node 1 (distance 30, bootstrap's).
+        let _held = exhaust(&pool, NodeId::new(0));
+        let before_2 = node_2.total_bytes.load(Ordering::Acquire);
+        let (start, end) = pool
+            .lend_to_kernel_heap(64 * 1024)
+            .expect("a fallback lend");
+        let lent = NonNull::new(start as *mut u8).expect("fallback lend start");
+        assert_eq!(
+            node_of(&ranges, lent),
+            2,
+            "node 2 is nearer to P1's node 0 than node 1 is"
+        );
+        assert_eq!(end - start, 64 * 1024);
+        assert_eq!(
+            node_2.total_bytes.load(Ordering::Acquire),
+            before_2 - 64 * 1024
+        );
+
+        crate::test_processor_identity::set(P0);
+    }
+
+    /// A lender that gives its block back leaves the pool as it found it:
+    /// the buddy block is free again and the frame-slab capacity, which
+    /// the lend subtracted, is restored.
+    #[test]
+    fn a_lent_chunk_comes_back_as_the_pools_free_memory() {
+        let pool = pool(4 * 1024 * 1024);
+        let before = pool.stats();
+        let node_0 = pool.owning_pool(NodeId::FIRST);
+        let capacity = node_0.total_bytes.load(Ordering::Acquire);
+        let chunk_bytes = 64 * 1024;
+
+        let (start, end) = pool.lend_chunk(chunk_bytes).expect("the pool has room");
+        assert_eq!(end - start, chunk_bytes);
+        assert_eq!(start % chunk_bytes, 0, "a lend is aligned to its own size");
+        assert_eq!(
+            pool.stats().allocated_bytes,
+            before.allocated_bytes + chunk_bytes,
+            "a lent chunk is out of the pool's free memory"
+        );
+        assert_eq!(
+            node_0.total_bytes.load(Ordering::Acquire),
+            capacity - chunk_bytes,
+            "a lent chunk is out of the frame-slab capacity"
+        );
+
+        pool.take_back(start, end);
+        assert_eq!(pool.stats(), before);
+        assert_eq!(node_0.total_bytes.load(Ordering::Acquire), capacity);
+        assert!(
+            pool.lend_chunk(chunk_bytes).is_some(),
+            "the returned block serves the next lend"
+        );
+    }
+
+    #[test]
+    fn a_wanted_chunk_is_signalled_by_the_next_free_and_only_then() {
+        let pool = pool(4 * 1024 * 1024);
+        let frame = Layout::from_size_align(PhysFrame::SIZE, PhysFrame::SIZE).expect("frame");
+        let run = Layout::from_size_align(4 * PhysFrame::SIZE, PhysFrame::SIZE).expect("run");
+        let frames = [
+            pool.allocate_zeroed(frame).expect("a frame"),
+            pool.allocate_zeroed(frame).expect("a frame"),
+            pool.allocate_zeroed(frame).expect("a frame"),
+        ];
+        let blocks = [
+            pool.allocate_zeroed(run).expect("a run"),
+            pool.allocate_zeroed(run).expect("a run"),
+        ];
+
+        // Nobody wants a chunk: a free raises nothing.
+        let start = pool.returned_signal.mark();
+        pool.deallocate_bytes(frames[0], frame);
+        assert_eq!(pool.returned_signal.mark(), start, "a free with no waiter");
+
+        // One refused borrower: the next free, a slab-cached single frame,
+        // raises the signal once, and a second free finds the flag clear.
+        let mark = pool.want_chunk();
+        assert_eq!(mark, start);
+        pool.deallocate_bytes(frames[1], frame);
+        assert_eq!(
+            pool.frame_slab.cached_bytes(NodeId::FIRST),
+            2 * PhysFrame::SIZE,
+            "the frames were cached by the slab, not freed to the buddy heap"
+        );
+        assert_eq!(
+            pool.returned_signal.mark().generation(),
+            mark.generation() + 1
+        );
+        pool.deallocate_bytes(frames[2], frame);
+        assert_eq!(
+            pool.returned_signal.mark().generation(),
+            mark.generation() + 1,
+            "one signal per wait"
+        );
+
+        // The same for a free that goes to the buddy heap.
+        let mark = pool.want_chunk();
+        pool.deallocate_bytes(blocks[0], run);
+        assert_eq!(
+            pool.returned_signal.mark().generation(),
+            mark.generation() + 1
+        );
+        pool.deallocate_bytes(blocks[1], run);
+        assert_eq!(
+            pool.returned_signal.mark().generation(),
+            mark.generation() + 1
+        );
+    }
+
+    #[test]
+    fn the_pool_serves_as_an_arenas_chunk_source() {
+        let pool: &'static UserMemoryPool = Box::leak(Box::new(pool(4 * 1024 * 1024)));
+        let source = UserPoolChunks::new(pool);
+        let chunk_bytes = 64 * 1024;
+        let span = source.span();
+        let chunk = source.lend(chunk_bytes).expect("the pool has room");
+        assert_eq!(chunk.bytes(), chunk_bytes);
+        assert_eq!(chunk.start() % chunk_bytes, 0);
+        assert!(
+            span.contains(&chunk.start()) && span.contains(&(chunk.start() + chunk_bytes - 1)),
+            "a lent chunk lies inside the span {span:x?}"
+        );
+        let mark = source.want_chunk();
+        source.take_back(chunk);
+        block_on(source.chunk_returned(mark));
+        assert!(source.lend(chunk_bytes).is_some());
     }
 
     /// A run handed back through `deallocate_reported` is one whose
@@ -1773,10 +2374,15 @@ mod tests {
 
         let run = PhysFrameAllocator::allocate(&pool, node, 16, false).expect("a 16-frame run");
         assert_eq!(node_of(&ranges, frame_ptr(run)), 1);
+        // SAFETY: `run` is an exclusively owned, live 16-frame range allocated
+        // from the test pool's leaked host backing.
         unsafe {
             core::ptr::write_bytes(run.start.phys_addr() as *mut u8, 0xc3, run.byte_size());
         }
-        PhysFrameAllocator::deallocate_reported(&pool, run);
+        // SAFETY: `run` was allocated from `&pool` above, has no live
+        // mappings or references after the write_bytes completes, and is
+        // returned once here.
+        unsafe { PhysFrameAllocator::deallocate_reported(&pool, run) };
         let stats = PhysFrameAllocator::stats(&pool, node);
         assert_eq!(stats.free_frames(), free_before, "the run is free again");
         assert_eq!(stats.reported_frames, run.frame_count);
@@ -1798,5 +2404,133 @@ mod tests {
             "the run is zeroed on reuse"
         );
         assert_eq!(PhysFrameAllocator::stats(&pool, node).reported_frames, 0);
+    }
+
+    /// Memory lent out of the pool leaves the reported bitmap without being
+    /// zeroed, so `reported_frames` never counts frames the pool no longer
+    /// owns.
+    #[test]
+    fn lend_chunk_clears_reported_marks_without_zeroing() {
+        let pool = pool(4 * 1024 * 1024);
+        let chunk_frames = 16;
+        let chunk_bytes = chunk_frames * PhysFrame::SIZE;
+
+        let mut reported_run = None;
+        assert_eq!(
+            block_on(pool.free_runs(NodeId::FIRST, chunk_frames, 1, |run| {
+                // SAFETY: `run` is exclusively held for the visit inside the
+                // test pool's leaked host backing.
+                unsafe {
+                    core::ptr::write_bytes(run.start.phys_addr() as *mut u8, 0xc3, run.byte_size());
+                }
+                reported_run = Some(run);
+                core::future::ready(())
+            })),
+            1
+        );
+        let reported_run = reported_run.expect("one run was reported");
+        assert_eq!(
+            PhysFrameAllocator::stats(&pool, NodeId::FIRST).reported_frames,
+            chunk_frames
+        );
+
+        let (start, end) = pool.lend_chunk(chunk_bytes).expect("lend reported buddy");
+        assert_eq!(start, reported_run.start.phys_addr());
+        assert_eq!(end - start, chunk_bytes);
+        assert_eq!(
+            PhysFrameAllocator::stats(&pool, NodeId::FIRST).reported_frames,
+            0,
+            "lent frames must leave the reported bitmap"
+        );
+        assert_eq!(
+            tail_byte(start, chunk_bytes),
+            0xc3,
+            "lend_chunk clears reported marks without zeroing the frames"
+        );
+    }
+
+    /// When no intact preferred-size buddy exists, `lend_chunk_in` falls back
+    /// to the largest available buddy down to `min_bytes`.
+    #[test]
+    fn lend_chunk_in_falls_back_to_smaller_buddy_when_fragmented() {
+        // 4 MiB misaligned pool: largest intact buddy is at most 2 MiB.
+        let pool = misaligned_pool(4 * 1024 * 1024);
+        assert_eq!(pool.lend_chunk(4 * 1024 * 1024), None);
+
+        let (start, end) = pool
+            .lend_chunk_in(PhysFrame::SIZE, 4 * 1024 * 1024)
+            .expect("fragmented pool serves a smaller buddy");
+        let len = end - start;
+        assert!((PhysFrame::SIZE..4 * 1024 * 1024).contains(&len));
+        assert!(len.is_power_of_two());
+        assert_eq!(start % len, 0);
+    }
+
+    /// `PhysFrameAllocator::allocate` with `zero_first_use = false` clears
+    /// reported marks without touching the frames, whereas `zero_first_use = true`
+    /// zeroes them.
+    #[test]
+    fn phys_frame_allocate_honors_zero_first_use_on_reported_frames() {
+        let pool = pool(4 * 1024 * 1024);
+        let run_frames = 16;
+
+        let mut reported = None;
+        assert_eq!(
+            block_on(pool.free_runs(NodeId::FIRST, run_frames, 1, |run| {
+                // SAFETY: `run` is exclusively held for the visit inside the
+                // test pool's leaked host backing.
+                unsafe {
+                    core::ptr::write_bytes(run.start.phys_addr() as *mut u8, 0x5a, run.byte_size());
+                }
+                reported = Some(run);
+                core::future::ready(())
+            })),
+            1
+        );
+        let reported = reported.expect("one run was reported");
+        assert_eq!(
+            PhysFrameAllocator::stats(&pool, NodeId::FIRST).reported_frames,
+            run_frames
+        );
+
+        let unzeroed = pool
+            .allocate(NodeId::FIRST, run_frames, false)
+            .expect("allocate without zeroing");
+        assert_eq!(unzeroed, reported);
+        assert_eq!(
+            PhysFrameAllocator::stats(&pool, NodeId::FIRST).reported_frames,
+            0,
+            "reported marks leave the bitmap once allocated"
+        );
+        assert_eq!(
+            tail_byte(unzeroed.start.phys_addr(), unzeroed.byte_size()),
+            0x5a,
+            "zero_first_use = false must not write to reported frames"
+        );
+
+        // SAFETY: `unzeroed` was allocated from `pool` above, has no live
+        // mappings or references, and is returned once here.
+        unsafe { PhysFrameAllocator::deallocate_reported(&pool, unzeroed) };
+        assert_eq!(
+            PhysFrameAllocator::stats(&pool, NodeId::FIRST).reported_frames,
+            run_frames
+        );
+
+        let zeroed = pool
+            .allocate(NodeId::FIRST, run_frames, true)
+            .expect("allocate with zeroing");
+        assert_eq!(zeroed, reported);
+        assert_eq!(
+            PhysFrameAllocator::stats(&pool, NodeId::FIRST).reported_frames,
+            0
+        );
+        assert_eq!(
+            tail_byte(zeroed.start.phys_addr(), zeroed.byte_size()),
+            0,
+            "zero_first_use = true zeroes returned frames"
+        );
+        // SAFETY: `zeroed` was allocated from `pool` above, has no live
+        // mappings or references, and is returned once here.
+        unsafe { PhysFrameAllocator::deallocate(&pool, zeroed) };
     }
 }

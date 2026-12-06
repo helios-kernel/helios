@@ -8,7 +8,7 @@
 //! the fault path, and a backend names its address space once instead of
 //! writing the forwarding glue.
 
-use helios_hal::vmm::{AddressSpace, AddressSpaceError, PageFlags, SwapToken, VirtAddr};
+use helios_hal::vmm::{AddressSpace, AddressSpaceError, PageFlags, SwapToken, VirtAddr, VirtRange};
 
 use super::{CommittedPageVisitor, OrphanedTokenVisitor, SwapVmHooks};
 
@@ -20,6 +20,18 @@ pub trait InstalledAddressSpace: AddressSpace + 'static {
     /// Called from trap context for [`AddressSpace::swapped_token`], so it
     /// must be a load of an already-initialised static and nothing more.
     fn installed() -> &'static Self;
+
+    /// Decommits every committed subrange overlapping `range` within a live
+    /// reservation, leaving uncommitted pages uncommitted.
+    fn decommit_committed_subranges(&self, range: VirtRange) -> Result<(), AddressSpaceError>;
+
+    /// Makes every page in `range` accessible with `flags`, re-protecting
+    /// already-committed subranges and committing uncommitted ones.
+    fn ensure_accessible_subranges(
+        &self,
+        range: VirtRange,
+        flags: PageFlags,
+    ) -> Result<(), AddressSpaceError>;
 }
 
 /// The hook table for `S`, whose forwarders reach it through

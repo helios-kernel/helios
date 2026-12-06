@@ -10,8 +10,8 @@ import subprocess
 import tomllib
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 
-import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from helios_bench import REPO_ROOT, TOOLS_BENCH_ROOT, WASI_APPS_ROOT
@@ -19,9 +19,9 @@ from helios_bench.wasi_apps import fedora_baseline
 
 MANIFEST_PATH = TOOLS_BENCH_ROOT / "manifest.toml"
 WORKLOADS_PATH = WASI_APPS_ROOT / "workloads.json"
-# Where a commit pins its Wasmtime fork, relative to the checkout.
-WASMTIME_ACTION = Path(".github") / "actions" / "checkout-wasmtime" / "action.yml"
-WASMTIME_ACTION_PATH = REPO_ROOT / WASMTIME_ACTION
+# Where a commit locks its Wasmtime git dependency, relative to the checkout.
+CARGO_LOCK = Path("Cargo.lock")
+CARGO_LOCK_PATH = REPO_ROOT / CARGO_LOCK
 MANIFEST_SCHEMA_VERSION = 1
 
 
@@ -175,6 +175,7 @@ class Lane(BaseModel):
             # fits in the suite and not in the collection profiles
             # nothing.
             "memory": self.memory,
+            "vcpus": str(self.vcpus),
         }
 
 
@@ -210,21 +211,29 @@ class WasmtimePin(BaseModel, frozen=True):
     revision: str
 
 
-def wasmtime_pin(action_text: str, source: str) -> WasmtimePin:
-    """The pin `.github/actions/checkout-wasmtime/action.yml` states.
+def wasmtime_pin(lock_text: str, source: str) -> WasmtimePin:
+    """The Wasmtime git dependency `Cargo.lock` locks.
 
     `source` names where the text came from, for the refusal.
     """
-    action = yaml.safe_load(action_text)
-    for step in action["runs"]["steps"]:
-        with_ = step.get("with", {})
-        if with_.get("repository", "").endswith("/wasmtime") and "ref" in with_:
-            return WasmtimePin(repository=str(with_["repository"]), revision=str(with_["ref"]))
-    raise SystemExit(f"{source}: no checkout step pins a wasmtime ref")
+    lock = tomllib.loads(lock_text)
+    for package in lock.get("package", []):
+        if package.get("name") != "wasmtime":
+            continue
+        pkg_source = package.get("source")
+        if not isinstance(pkg_source, str) or not pkg_source.startswith("git+"):
+            continue
+        parsed = urlparse(pkg_source.removeprefix("git+"))
+        revision = parsed.fragment
+        repository = parsed.path.strip("/").removesuffix(".git")
+        if not repository or not re.fullmatch(r"[0-9a-f]{40}", revision):
+            raise SystemExit(f"{source}: malformed wasmtime git source {pkg_source!r}")
+        return WasmtimePin(repository=repository, revision=revision)
+    raise SystemExit(f"{source}: no wasmtime git package locked")
 
 
-def vendored_wasmtime_pin(path: Path = WASMTIME_ACTION_PATH) -> WasmtimePin:
-    """The Wasmtime tree this checkout builds against, from its one pin."""
+def vendored_wasmtime_pin(path: Path = CARGO_LOCK_PATH) -> WasmtimePin:
+    """The Wasmtime fork revision this checkout builds against, from `Cargo.lock`."""
     return wasmtime_pin(path.read_text(encoding="utf-8"), str(path))
 
 

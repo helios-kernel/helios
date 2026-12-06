@@ -40,14 +40,15 @@
 //! covers all the guest state the properties above allow.
 //!
 //! Every other switch happens in Rust host code, where SysV makes vector
-//! registers and k-masks caller-saved, or inside that trampoline. Fiber
-//! switches therefore save only the callee-saved GPRs. MXCSR and the x87
-//! control word are callee-saved but unchanged across a switch. x86 has no
-//! asynchronous preemption and disables swap with
-//! `SwapDisabled::NoSwapHooks`; a stack fault commits in place and never
-//! blocks a fiber. A fiber that blocked inside a fault handler on x86 (swap,
-//! #25) would be interrupted at an arbitrary instruction and would need a full
-//! XSAVE of the enabled XCR0 set.
+//! registers and k-masks caller-saved, inside the stack-limit trampoline, or
+//! inside the swap-fault trampoline (`exceptions.rs`, `exceptions.S`). Fiber
+//! switches therefore save only the callee-saved GPRs, while MXCSR and the x87
+//! control word are callee-saved and unchanged across a switch. A page fault
+//! on a swapped-out page interrupts guest code at an arbitrary instruction and
+//! suspends the fiber, so its trampoline saves every enabled `XCR0` component
+//! on the faulting fiber's stack with `XSAVE64` before entering Rust and
+//! restores it with `XRSTOR64` before `iretq`, while ordinary interrupt and
+//! exception entry keeps `FXSAVE64`/`FXRSTOR64`.
 //!
 //! XCR0 is every user state component CPUID.(0DH,0):EDX:EAX reports, not
 //! only the vector components guest code uses. Under KVM, which is the
@@ -148,11 +149,15 @@ fn supported_xcr0() -> u64 {
 /// Sets CR4.OSXSAVE and XCR0 on the executing processor and checks the
 /// write took.
 fn program(xcr0: u64) {
+    // SAFETY: `supported_xcr0` verified CPUID leaf 0xD and XSAVE support;
+    // enabling `CR4.OSXSAVE` exposes `XGETBV`/`XSETBV` to ring 0.
     unsafe {
         Cr4::update(|flags| flags.insert(Cr4Flags::OSXSAVE));
     }
     let low = xcr0 as u32;
     let high = (xcr0 >> 32) as u32;
+    // SAFETY: `CR4.OSXSAVE` is enabled and `xcr0` was masked against CPUID
+    // leaf `(0xD, 0)` with complete x87/SSE/AVX/AVX-512 bit combinations.
     unsafe {
         core::arch::asm!(
             "xsetbv",
@@ -162,6 +167,7 @@ fn program(xcr0: u64) {
             options(nostack, preserves_flags),
         );
     }
+    // SAFETY: `CR4.OSXSAVE` is enabled and `XCR0` (`ecx = 0`) is always valid.
     let read_back = unsafe {
         let eax: u32;
         let edx: u32;
@@ -183,6 +189,44 @@ fn program(xcr0: u64) {
 pub(crate) fn xsave_sizes() -> (u32, u32) {
     let leaf = __cpuid_count(0xD, 0);
     (leaf.ebx, leaf.ecx)
+}
+
+/// Active `XCR0` user-state mask programmed on every processor (`XGETBV(0)`).
+#[cfg(feature = "native-users")]
+pub(crate) fn current_xcr0() -> u64 {
+    // SAFETY: `OSXSAVE` is enabled before any native context is created.
+    unsafe {
+        let eax: u32;
+        let edx: u32;
+        core::arch::asm!(
+            "xgetbv",
+            in("ecx") 0_u32,
+            lateout("eax") eax,
+            lateout("edx") edx,
+            options(nomem, nostack, preserves_flags),
+        );
+        u64::from(eax) | (u64::from(edx) << 32)
+    }
+}
+
+/// Hardware-supported `MXCSR` feature mask (Intel SDM vol. 1, §11.6.6).
+/// Bits outside this mask raise `#GP` when loaded by `XRSTOR`/`LDMXCSR`.
+#[cfg(feature = "native-users")]
+pub(crate) fn mxcsr_mask() -> u32 {
+    #[repr(C, align(16))]
+    struct FxSave([u8; 512]);
+    let mut area = FxSave([0; 512]);
+    // SAFETY: `area` is 16-byte aligned and 512 bytes long, matching `FXSAVE64`.
+    unsafe {
+        core::arch::asm!(
+            "fxsave64 [{}]",
+            in(reg) area.0.as_mut_ptr(),
+            options(nostack, preserves_flags),
+        );
+    }
+    let mask = u32::from_le_bytes(area.0[28..32].try_into().unwrap());
+    // Intel SDM vol. 1, §11.6.6: 0 means the default mask 0x0000_ffbf.
+    if mask == 0 { 0x0000_ffbf } else { mask }
 }
 
 /// What CPUID.(EAX=0DH,ECX=1) reports about supervisor state. Helios

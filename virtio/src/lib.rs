@@ -31,12 +31,12 @@ pub use balloon::{
     BALLOON_PAGE_SIZE, FREE_PAGE_CMD_ID_DONE, FREE_PAGE_CMD_ID_STOP, VirtioBalloonDevice,
 };
 pub use block::{
-    BlockRequestCounts, QueueAffinity, SECTOR_SIZE, VirtioBlockDevice, VirtioBlockResource,
-    VirtioBlockSwapBackend, VirtioBlockSwapError, VirtioBlockSwapToken,
+    BlockRequestCounts, PolledBlockError, QueueAffinity, SECTOR_SIZE, VirtioBlockDevice,
+    VirtioBlockResource, VirtioBlockSwapBackend, VirtioBlockSwapError, VirtioBlockSwapToken,
 };
 pub use bus::{
-    DeviceBus, DmaAddressing, DmaBuffer, DmaPool, IdentityDmaBuffer, IdentityDmaPool, MmioBus,
-    OffsetDmaBuffer, OffsetDmaPool, PlatformDmaBuffer, PlatformDmaPool,
+    DeviceBus, IdentityDmaBuffer, IdentityDmaPool, MmioBus, OffsetDmaBuffer, OffsetDmaPool,
+    PlatformDmaBuffer, PlatformDmaPool,
 };
 pub use discovery::{
     InterruptController, InterruptTrigger, MmioCandidate, MmioInterrupt, NodeInterrupt,
@@ -64,12 +64,13 @@ pub use net::{
 };
 pub use p9::Virtio9pDevice;
 pub use pci::{
-    MsixBinding, PciMmioMapper, VIRTIO_PCI_VENDOR_ID, VirtioPciBus, VirtioPciTransport,
-    balloon_from_pci, block_from_pci, gpu_from_pci, input_from_pci, iommu_from_pci, net_from_pci,
-    p9_from_pci, rng_from_pci, snd_from_pci, virtio_pci_device_type, vsock_from_pci,
+    MsixBinding, PciMmioMapper, VIRTIO_PCI_VENDOR_ID, VirtioBusTransport, VirtioPciBus,
+    VirtioPciTransport, balloon_from_pci, block_from_pci, gpu_from_bus_transport, gpu_from_pci,
+    input_from_bus_transport, input_from_pci, iommu_from_pci, net_from_pci, p9_from_pci,
+    rng_from_pci, snd_from_bus_transport, snd_from_pci, virtio_pci_device_type, vsock_from_pci,
 };
-pub use queue::{MAX_CHAIN_BUFFERS, VirtQueue, VirtqueueError};
-pub use resume::{DeviceReset, QuiesceError, ReinitError};
+pub use queue::{MAX_CHAIN_BUFFERS, TransportBuffer, VirtQueue, VirtqueueError};
+pub use resume::{BootDmaDevices, DeviceReset, QuiesceError, ReinitError};
 pub use rng::VirtioRngDevice;
 pub use snd::VirtioSndDevice;
 pub use transport::{

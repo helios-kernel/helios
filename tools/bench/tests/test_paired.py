@@ -297,7 +297,9 @@ def three_images(driver, tmp_path) -> list:
     return [*images, rebuild]
 
 
-def run_three(driver, tmp_path, images: list, unit_orders: dict[str, str] | None) -> list[str]:
+def run_three(
+    driver, tmp_path, images: list, unit_orders: dict[str, str] | None, *, skip_build=False
+) -> list[str]:
     driver.run_helios(
         Path("tools/wasi-apps/workloads.json"),
         images,
@@ -309,13 +311,26 @@ def run_three(driver, tmp_path, images: list, unit_orders: dict[str, str] | None
         timeout_seconds=60,
         side_timeout_seconds=600,
         build_timeout_seconds=60,
-        skip_build=False,
+        skip_build=skip_build,
         control_workload=None,
         keep_going=True,
         unit_orders=unit_orders,
         profile_boot=False,
     )
     return [guest for _, guest, _, _ in boot_order(tmp_path / "order")]
+
+
+def test_repeat_measurement_boots_the_same_three_images_without_building(driver, tmp_path, monkeypatch):
+    images = three_images(driver, tmp_path)
+    first_order = run_three(driver, tmp_path, images, None)
+    first_builds = (tmp_path / "builds").read_text()
+    assert first_builds.splitlines() == ["built"] * 3
+    artifacts = [driver.guest_artifact_digest(image, "x86-64", "kvm") for image in images]
+    monkeypatch.setattr(driver, "build_helios", lambda *args: pytest.fail("repeat pass rebuilt an image"))
+
+    assert run_three(driver, tmp_path, images, None, skip_build=True) == first_order * 2
+    assert (tmp_path / "builds").read_text() == first_builds
+    assert [driver.guest_artifact_digest(image, "x86-64", "kvm") for image in images] == artifacts
 
 
 def test_a_rebuilt_side_boots_three_images_with_the_baseline_in_the_middle(driver, tmp_path) -> None:
@@ -437,8 +452,8 @@ def test_each_image_is_booted_by_the_tooling_of_its_own_checkout(driver, tmp_pat
     order = boot_order(run_side(driver, tmp_path, images_of(driver, tmp_path, paired=True)))
 
     expected = {
-        "candidate": str(tmp_path / "candidate" / "target" / "release" / "helios-inspector"),
-        "baseline": str(tmp_path / "baseline" / "target" / "release" / "helios-inspector"),
+        "candidate": str(tmp_path / "candidate" / "target" / "release" / "helios"),
+        "baseline": str(tmp_path / "baseline" / "target" / "release" / "helios"),
     }
     for _harness, guest, inspector, _names in order:
         assert inspector == expected[guest]
@@ -452,7 +467,7 @@ def test_a_baseline_boot_without_its_own_inspector_is_refused(driver, tmp_path, 
     and it can never be answered by the candidate's inspector, which is
     the skew of #356.
     """
-    inspector = tmp_path / "baseline" / "target" / "release" / "helios-inspector"
+    inspector = tmp_path / "baseline" / "target" / "release" / "helios"
     monkeypatch.setenv("HELIOS_TEST_TOOLS_ABSENT", str(inspector))
     with pytest.raises(driver.HeliosRunFailed) as error:
         run_side(driver, tmp_path, images_of(driver, tmp_path, paired=True))
@@ -494,7 +509,6 @@ def test_the_driver_parses_the_baseline_flags_the_plan_emits(tmp_path, reuse) ->
             sha="a" * 40,
             worktree=tmp_path / "worktree",
             wasmtime=BASELINE_FORK,
-            fork_root="",
         ),
         network=NetworkOptions(reuse_host_listeners=reuse),
     )
@@ -778,7 +792,7 @@ def test_a_kernel_path_that_fails_is_a_failure_not_an_empty_count(tmp_path) -> N
     """A nonzero `kernel-path` names what refused, rather than reading None."""
     lane = load_manifest().lane("x86-64-kvm")
     checkout = fake_checkout(tmp_path / "candidate")
-    inspector = checkout / "target" / "release" / "helios-inspector"
+    inspector = checkout / "target" / "release" / "helios"
     inspector.parent.mkdir(parents=True)
     inspector.write_text("#!/bin/sh\necho 'the profile is not in the store' >&2\nexit 3\n", encoding="utf-8")
     inspector.chmod(0o755)
@@ -945,7 +959,7 @@ def test_a_profile_use_pairing_plans_two_distinct_kernel_paths(tmp_path, monkeyp
     reads the fetched profile (#226), and one cargo profile is one output
     directory, so until #327 the second build overwrote the first and
     both images resolved to
-    `target/x86_64-unknown-none/profile-use/helios`: run 34437890235
+    `target/x86_64-unknown-none/profile-use/helios-kernel`: run 34437890235
     refused itself on the identical-images guard. The driver asks the
     inspector where each image lives, per image and with that image's
     profile in the question, so the pairing turns on the inspector
@@ -1212,9 +1226,7 @@ def test_a_paired_baseline_can_carry_its_own_profile(tmp_path) -> None:
         out_dir=tmp_path / "out",
         advisory=True,
         sides=frozenset({Side.HELIOS, Side.HELIOS_BASELINE, Side.HELIOS_BASELINE_REBUILD}),
-        baseline=Baseline(
-            ref="dev", sha="b" * 40, worktree=tmp_path / "worktree", wasmtime=BASELINE_FORK, fork_root=""
-        ),
+        baseline=Baseline(ref="dev", sha="b" * 40, worktree=tmp_path / "worktree", wasmtime=BASELINE_FORK),
         baseline_profile_use=profile,
         baseline_rebuild_profile_use=rebuild,
     )
@@ -1255,9 +1267,7 @@ def test_a_per_run_baseline_profile_needs_its_rebuild(tmp_path) -> None:
         "out_dir": tmp_path / "out",
         "advisory": True,
         "sides": frozenset({Side.HELIOS, Side.HELIOS_BASELINE, Side.HELIOS_BASELINE_REBUILD}),
-        "baseline": Baseline(
-            ref="dev", sha="b" * 40, worktree=tmp_path / "worktree", wasmtime=BASELINE_FORK, fork_root=""
-        ),
+        "baseline": Baseline(ref="dev", sha="b" * 40, worktree=tmp_path / "worktree", wasmtime=BASELINE_FORK),
     }
     with pytest.raises(SystemExit, match="--baseline-rebuild-profile-use"):
         RunOptions(**common, baseline_profile_use=profile)
@@ -1294,7 +1304,7 @@ def test_the_plain_control_reads_no_profile(tmp_path) -> None:
             advisory=True,
             sides=frozenset({Side.HELIOS, Side.HELIOS_BASELINE}),
             baseline=Baseline(
-                ref="dev", sha="b" * 40, worktree=tmp_path / "worktree", wasmtime=BASELINE_FORK, fork_root=""
+                ref="dev", sha="b" * 40, worktree=tmp_path / "worktree", wasmtime=BASELINE_FORK
             ),
             baseline_profile_use=profile,
             plain_baseline=True,
@@ -1326,9 +1336,7 @@ def test_a_per_column_baseline_profile_names_itself(tmp_path, monkeypatch) -> No
         out_dir=tmp_path / "out",
         advisory=True,
         sides=frozenset({Side.HELIOS, Side.HELIOS_BASELINE, Side.HELIOS_BASELINE_REBUILD}),
-        baseline=Baseline(
-            ref="dev", sha="b" * 40, worktree=tmp_path / "worktree", wasmtime=BASELINE_FORK, fork_root=""
-        ),
+        baseline=Baseline(ref="dev", sha="b" * 40, worktree=tmp_path / "worktree", wasmtime=BASELINE_FORK),
         profile_use=tmp_path / "pgo-candidate" / "helios-kernel.profdata",
         baseline_profile_use=profile,
         baseline_rebuild_profile_use=rebuild,
@@ -1429,7 +1437,7 @@ def test_a_baseline_that_predates_the_sampler_is_refused_before_any_boot(
     """Sampling one column alone is the bug, so a baseline whose own
     inspector cannot sample refuses the run, naming why, before either
     image boots."""
-    inspector = tmp_path / "baseline" / "target" / "release" / "helios-inspector"
+    inspector = tmp_path / "baseline" / "target" / "release" / "helios"
     monkeypatch.setenv("HELIOS_TEST_SAMPLER_ABSENT", str(inspector))
     with pytest.raises(driver.AsymmetricInstructionSampling) as error:
         sampled_side(driver, tmp_path, monkeypatch)
@@ -1490,7 +1498,7 @@ def test_a_pairing_sampled_unalike_is_refused(paired_regression_report: Report, 
 def test_a_sampled_candidate_refuses_the_cross_run_table_and_keeps_the_paired_one(
     paired_regression_report: Report, baseline_report: Report
 ) -> None:
-    """`dev` is never sampled, so a sampled candidate's cross-run shift is
+    """`main` is never sampled, so a sampled candidate's cross-run shift is
     partly the sampler; the paired table, sampled alike, still stands."""
     paired_regression_report.run.instruction_sampling = sampling()
     paired_regression_report.run.baseline_instruction_sampling = sampling()
@@ -1506,22 +1514,47 @@ def test_a_sampled_candidate_refuses_the_cross_run_table_and_keeps_the_paired_on
         evaluate(baseline_report, paired_regression_report)
 
 
-def test_an_unpaired_sampled_run_against_dev_is_refused(
+def test_standalone_gate_reports_no_revision_comparison(baseline_report: Report, tmp_path, capsys) -> None:
+    candidate = tmp_path / "candidate.json"
+    output = tmp_path / "gate.md"
+    save_report(baseline_report, candidate)
+    with pytest.raises(SystemExit) as result:
+        cli_main(["gate", "--candidate", str(candidate), "--out", str(output)])
+    assert result.value.code == 0
+    text = output.read_text(encoding="utf-8")
+    assert capsys.readouterr().out == text
+    assert "Revision comparison not evaluated" in text
+    assert "No significant regression" not in text
+
+
+def test_paired_regression_still_fails_without_main_report(
+    paired_regression_report: Report, tmp_path
+) -> None:
+    candidate = tmp_path / "candidate.json"
+    output = tmp_path / "gate.md"
+    save_report(paired_regression_report, candidate)
+    with pytest.raises(SystemExit) as result:
+        cli_main(["gate", "--candidate", str(candidate), "--out", str(output)])
+    assert result.value.code == 1
+    assert "Revision comparison not evaluated" not in output.read_text(encoding="utf-8")
+
+
+def test_an_unpaired_sampled_run_against_main_is_refused(
     regressed_report: Report, baseline_report: Report, tmp_path
 ) -> None:
     regressed_report.run.instruction_sampling = sampling()
     candidate = tmp_path / "candidate.json"
-    dev = tmp_path / "dev.json"
+    baseline = tmp_path / "main.json"
     save_report(regressed_report, candidate)
-    save_report(baseline_report, dev)
+    save_report(baseline_report, baseline)
     with pytest.raises(SystemExit, match="not paired and the cross-run comparison is refused"):
-        cli_main(["gate", "--candidate", str(candidate), "--baseline", str(dev)])
+        cli_main(["gate", "--candidate", str(candidate), "--baseline", str(baseline)])
 
 
-def test_a_sampled_dev_report_refuses_an_unsampled_candidate(
+def test_a_sampled_main_report_refuses_an_unsampled_candidate(
     regressed_report: Report, baseline_report: Report
 ) -> None:
-    """The other direction: a sampled dispatch on `dev` is the newest dev
+    """The other direction: a sampled dispatch on `main` is the newest main
     report the next run's gate fetches."""
     baseline_report.run.instruction_sampling = sampling()
     report = gate_report(regressed_report, baseline_report)
@@ -1541,7 +1574,6 @@ def test_the_sampling_record_reaches_the_run_record(tmp_path, monkeypatch) -> No
             sha="a" * 40,
             worktree=tmp_path / "worktree",
             wasmtime=BASELINE_FORK,
-            fork_root="",
         ),
     )
     monkeypatch.setenv("HELIOS_BENCH_INSTRUCTION_PROFILE", "1")

@@ -52,12 +52,13 @@
 
 use bitflags::bitflags;
 use core::future::Future;
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 use core::ptr::NonNull;
 
 use thiserror::Error;
 
 use crate::device::{DeviceRegion, DmaPlacement};
+use crate::dma::{BufError, BufResult};
 use crate::iommu::PhysicalRange;
 use crate::pmm::PhysFrame;
 
@@ -151,6 +152,11 @@ bitflags! {
         const READ    = 1 << 0;
         const WRITE   = 1 << 1;
         const EXECUTE = 1 << 2;
+        /// The mapping is tag-capable: the memory it shows carries
+        /// allocation tags ([`crate::tagging`]). A backend that cannot map
+        /// tag-capable memory on the executing processor refuses the flag
+        /// with [`AddressSpaceError::InvalidFlags`].
+        const TAGGED  = 1 << 3;
     }
 }
 
@@ -203,6 +209,35 @@ pub enum AddressSpaceError {
     DemandCommitUnsupported,
     #[error("the page is not inside a prepared demand-commit region")]
     NotDemandCommit,
+    #[error("this address space cannot create or map copy-on-write images")]
+    CowUnsupported,
+    #[error("copy-on-write image handle is not live")]
+    InvalidCowImage,
+    #[error("range length does not match the copy-on-write image")]
+    CowImageLengthMismatch,
+}
+
+/// Opaque handle to a reference-counted copy-on-write frame image owned by
+/// an [`AddressSpace`].
+///
+/// The image holds an immutable sequence of physical frames initialised from
+/// caller-supplied bytes. Mapping it into one or more reservations shares
+/// those frames read-only until a store faults on a page, at which point the
+/// address space allocates a private writable copy for that page alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CowImageId(NonZeroU64);
+
+impl CowImageId {
+    pub const fn new(raw: u64) -> Option<Self> {
+        match NonZeroU64::new(raw) {
+            Some(raw) => Some(Self(raw)),
+            None => None,
+        }
+    }
+
+    pub const fn raw(self) -> u64 {
+        self.0.get()
+    }
 }
 
 /// Identity of one swapped-out page's backing store.
@@ -261,35 +296,55 @@ pub trait SwapBackend: Send + Sync + 'static {
     /// Reasons a swap operation can fail.
     type Error: core::fmt::Display + core::fmt::Debug + Send + Sync + 'static;
 
-    /// Persist `bytes` away from RAM and return a token that can
-    /// later resurrect them via `swap_in`. The implementation owns
-    /// the lifecycle of the storage and decides eviction order on
-    /// its own.
+    /// Memory a page is staged in on its way to and from the storage:
+    /// plain kernel memory. A backend on a device copies it through memory
+    /// of the device's own when it transfers it, so the device never
+    /// reaches the buffer.
+    type Buffer: AsRef<[u8]> + AsMut<[u8]> + Send + Sync + 'static;
+
+    /// Allocates a zeroed staging buffer of plain kernel memory, able to
+    /// hold `bytes` bytes. It refuses a length the storage cannot
+    /// transfer.
+    ///
+    /// The buffer may be longer than `bytes` when the storage transfers in
+    /// whole units: the caller uses the first `bytes` bytes and the
+    /// backend stores and restores the whole buffer.
+    fn buffer(&self, bytes: usize) -> Result<Self::Buffer, Self::Error>;
+
+    /// Persist `page` away from RAM and return a token that can
+    /// later resurrect it via `swap_in`, together with `page`. The
+    /// implementation owns the lifecycle of the storage and decides
+    /// eviction order on its own.
+    ///
+    /// The page is the request's until the storage has finished with it
+    /// (see [`crate::dma`]'s "Buffers a request owns"), so a backend on a
+    /// device keeps it while the device reads it, whatever happens to
+    /// this future.
     ///
     /// A `swap_out` dropped before it resolves hands out no token, so
     /// the storage it allocated stays the implementation's to reclaim:
     /// it gives the storage back once no write the dropped call issued
     /// can still land there, and never hands it to another page before.
-    fn swap_out<'a>(
-        &'a self,
-        bytes: &'a [u8],
-    ) -> impl Future<Output = Result<Self::Token, Self::Error>> + Send + 'a;
+    fn swap_out(
+        &self,
+        page: Self::Buffer,
+    ) -> impl Future<Output = BufResult<Self::Token, Self::Buffer, Self::Error>> + Send + '_;
 
-    /// Restore previously swapped-out bytes into `dst`. After this
-    /// returns successfully, the token is no longer valid (the
-    /// storage may be reclaimed) and must not be passed to
-    /// [`Self::release`].
+    /// Restore previously swapped-out bytes into `page` and hand it
+    /// back. After this returns successfully, the token is no longer
+    /// valid (the storage may be reclaimed) and must not be passed to
+    /// [`Self::release`]. Owned the way `swap_out`'s page is.
     ///
     /// Only a successful `swap_in` consumes the token. One that fails,
     /// or is dropped before it resolves, leaves the token valid and its
     /// storage intact: the caller still holds the token, so retrying or
     /// releasing it later neither loses the page's only copy nor frees
     /// storage that has gone to another page.
-    fn swap_in<'a>(
-        &'a self,
+    fn swap_in(
+        &self,
         token: Self::Token,
-        dst: &'a mut [u8],
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'a;
+        page: Self::Buffer,
+    ) -> impl Future<Output = BufResult<(), Self::Buffer, Self::Error>> + Send + '_;
 
     /// Discard the storage behind `token` without reading it back.
     ///
@@ -319,13 +374,25 @@ pub struct NoSwapError;
 impl SwapBackend for NoSwap {
     type Token = ();
     type Error = NoSwapError;
+    type Buffer = [u8; 0];
 
-    async fn swap_out(&self, _bytes: &[u8]) -> Result<Self::Token, Self::Error> {
+    fn buffer(&self, _bytes: usize) -> Result<Self::Buffer, Self::Error> {
         Err(NoSwapError)
     }
 
-    async fn swap_in(&self, _token: Self::Token, _dst: &mut [u8]) -> Result<(), Self::Error> {
-        Err(NoSwapError)
+    async fn swap_out(
+        &self,
+        page: Self::Buffer,
+    ) -> BufResult<Self::Token, Self::Buffer, Self::Error> {
+        Err(BufError::returned(NoSwapError, page))
+    }
+
+    async fn swap_in(
+        &self,
+        _token: Self::Token,
+        page: Self::Buffer,
+    ) -> BufResult<(), Self::Buffer, Self::Error> {
+        Err(BufError::returned(NoSwapError, page))
     }
 
     async fn release(&self, _token: Self::Token) {}
@@ -686,10 +753,29 @@ pub trait AddressSpace: Send + Sync + 'static {
         0
     }
 
-    /// Bytes this address space currently has committed for `owner`.
-    fn owned_resident_bytes(&self, _owner: u64) -> u64 {
-        0
-    }
+    /// Bytes of this address space's own pool it holds for `owner` right
+    /// now. A swapped-out page holds none, and neither does a page whose
+    /// leaf shows memory that is not the pool's.
+    ///
+    /// `owner` is the opaque tag the kernel attached at commit; this
+    /// layer never interprets it. Every backend answers, because the
+    /// kernel ranks and accounts what a kill returns by it, and a
+    /// backend that answered nothing would make every instance look
+    /// free to kill.
+    fn owned_resident_bytes(&self, owner: u64) -> u64;
+
+    /// [`Self::owned_resident_bytes`] for every owner at once, in one
+    /// pass under whatever lock the backend holds its records in.
+    ///
+    /// `visit` receives `(owner, bytes)` parts: an owner may be visited
+    /// more than once, and the sum of its parts is what
+    /// [`Self::owned_resident_bytes`] answers for it at the moment of
+    /// the pass. The untagged owner the kernel attaches to its own
+    /// mappings is not visited. `visit` runs with the backend's lock
+    /// held, so it must not call back into this address space.
+    fn visit_owned_resident_bytes<Visit>(&self, visit: Visit)
+    where
+        Visit: FnMut(u64, u64);
 
     /// Take the swap tokens this address space dropped on its own.
     ///
@@ -706,6 +792,52 @@ pub trait AddressSpace: Send + Sync + 'static {
         Visit: FnMut(SwapToken),
     {
         0
+    }
+
+    /// Allocates an immutable, reference-counted frame image initialised with
+    /// `data`. `data.len()` must be a non-zero multiple of `PhysFrame::SIZE`.
+    fn create_cow_image(&self, _data: &[u8]) -> Result<CowImageId, AddressSpaceError> {
+        Err(AddressSpaceError::CowUnsupported)
+    }
+
+    /// Drops the caller's handle to `image`.
+    ///
+    /// Existing copy-on-write mappings created from `image` stay valid until
+    /// they are unmapped or broken by writes; the image's frames return to the
+    /// address space's pool once both the handle and the last mapping are gone.
+    fn release_cow_image(&self, _image: CowImageId) -> Result<(), AddressSpaceError> {
+        Err(AddressSpaceError::CowUnsupported)
+    }
+
+    /// Maps `image` privately copy-on-write at `virt` with logical permissions
+    /// `flags`.
+    ///
+    /// `virt` must lie inside an existing reservation, have the exact byte
+    /// length of `image`, and not overlap a substituted region. Any existing
+    /// anonymous or copy-on-write mapping in `virt` is replaced atomically with
+    /// respect to the reservation lock, with a full TLB shootdown before any
+    /// displaced frames return to the pool. Hardware leaf entries are installed
+    /// read-only even when `flags` includes [`PageFlags::WRITE`]; the first
+    /// store to a page triggers [`Self::resolve_cow_fault`].
+    fn map_cow_image(
+        &self,
+        _virt: VirtRange,
+        _image: CowImageId,
+        _flags: PageFlags,
+    ) -> Result<(), AddressSpaceError> {
+        Err(AddressSpaceError::CowUnsupported)
+    }
+
+    /// Resolves a write fault at `addr` when `addr` lies in a writable
+    /// copy-on-write mapping.
+    ///
+    /// Returns `Ok(true)` once `addr`'s page is backed by a private writable
+    /// frame (including when another processor already resolved the same page),
+    /// `Ok(false)` when `addr` is not a writable copy-on-write page, and
+    /// `Err(AddressSpaceError::OutOfFrames)` when the private copy frame could
+    /// not be allocated.
+    fn resolve_cow_fault(&self, _addr: VirtAddr) -> Result<bool, AddressSpaceError> {
+        Err(AddressSpaceError::CowUnsupported)
     }
 }
 

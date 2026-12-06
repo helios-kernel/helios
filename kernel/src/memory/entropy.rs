@@ -47,10 +47,34 @@ use thiserror::Error;
 use triomphe::Arc;
 
 use crate::machine::{Generation, MachineGeneration, MachineGenerationHandle};
+use crate::settings::{Setting, SettingUnit};
 use crate::{Kernel, Timer};
 
 /// Bytes the root DRBG draws from a hardware source per seed or reseed.
 pub const ROOT_ENTROPY_MATERIAL_BYTES: usize = 64;
+
+/// Default byte ceiling on a single guest random-bytes request: 64 MiB.
+const DEFAULT_MAX_RANDOM_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Machine-wide limit on the byte list returned by a single random-bytes
+/// request.
+pub struct RandomBytesLimitSetting;
+
+impl Setting for RandomBytesLimitSetting {
+    const NAME: &'static str = "random.max-bytes";
+    const DESCRIPTION: &'static str = "Largest byte list a single random-bytes request may return.";
+    const UNIT: SettingUnit = SettingUnit::Bytes;
+    type Value = u64;
+    const DEFAULT: u64 = DEFAULT_MAX_RANDOM_BYTES;
+
+    fn to_raw(value: u64) -> u64 {
+        value
+    }
+
+    fn from_raw(raw: u64) -> u64 {
+        raw
+    }
+}
 
 /// Domain separators, so material that reaches the hash through two
 /// different paths cannot collide into the same key.
@@ -58,6 +82,7 @@ const SEED_DOMAIN: &[u8] = b"helios.entropy.root.seed.v1";
 const RESEED_DOMAIN: &[u8] = b"helios.entropy.root.reseed.v1";
 const DERIVE_DOMAIN: &[u8] = b"helios.entropy.pool.derive.v1";
 const REKEY_DOMAIN: &[u8] = b"helios.entropy.root.rekey.v1";
+const RESUME_MIX_DOMAIN: &[u8] = b"helios.entropy.root.resume-mix.v1";
 
 /// A kernel image that reaches this has no way to produce unpredictable
 /// bytes, so it cannot serve a guest's random source, seed an address-space
@@ -196,6 +221,29 @@ impl RootEntropy {
         let mut state = self.state.lock();
         Self::fold(&mut state, material);
         state.sources.cpu = true;
+    }
+
+    /// Mixes fresh boot-kernel entropy into the root DRBG immediately after
+    /// resuming from a hibernate image, ensuring every subsequent draw
+    /// diverges from pre-hibernate output even before the async reseed task
+    /// runs.
+    pub fn mix_resume_entropy(&self, fresh_entropy: &[u8; 32]) {
+        let (latest, cause) = self.generation.latest_advance();
+        let mut state = self.state.lock();
+        let mut carry = [0_u8; 32];
+        state.drbg.fill_bytes(&mut carry);
+
+        let mut hash = Sha256::new();
+        hash.update(RESUME_MIX_DOMAIN);
+        hash.update(carry);
+        hash.update(fresh_entropy);
+        hash.update(cause);
+        hash.update(latest.get().to_le_bytes());
+        state.drbg = ChaCha20Rng::from_seed(hash.finalize().into());
+        state.generation = latest;
+        state.rekeys = state.rekeys.saturating_add(1);
+        state.reseeds = state.reseeds.saturating_add(1);
+        state.generated = 0;
     }
 
     fn fold(state: &mut RootState, material: &[u8; ROOT_ENTROPY_MATERIAL_BYTES]) {

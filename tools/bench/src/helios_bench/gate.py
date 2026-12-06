@@ -6,7 +6,7 @@ Two comparisons, and the difference between them is the whole point:
   report — two images timed on one host, in one job, minutes apart. There
   is no change of machine between the columns, so the comparison is
   enforced whether or not the report is publishable.
-- **Cross-run.** The candidate against the newest `dev` report of the
+- **Cross-run.** The candidate against the newest `main` report of the
   same lane, taken in another job on another runner. A shared runner does
   not pin the CPU model, so this one is only as good as the machines
   happened to be alike: it enforces when both reports are publishable
@@ -260,7 +260,7 @@ def cross_run_sampling_mismatch(baseline: Report, candidate: Report) -> Sampling
 
 GATE_TITLES = {
     GateKind.PAIRED: "Paired, one host, one job",
-    GateKind.CROSS_RUN: "Cross-run, against the latest `dev` report",
+    GateKind.CROSS_RUN: "Cross-run, against the latest `main` report",
 }
 
 
@@ -464,6 +464,15 @@ class GateResult:
     sampling_period_nanos: int | None
     blocking: bool
     enforced: bool
+    #: The host CPU model recorded beside each column's kernel profile,
+    #: keyed by the column's name, when the collections wrote metadata
+    #: (#906).
+    profile_hosts: dict[str, str] = field(default_factory=dict)
+    #: True when a paired commit comparison's columns collected their
+    #: kernel profiles on different host CPU models: two profiles from
+    #: one CPU and a third from another collapse `|baseline - rebuild|`
+    #: while diverging from `candidate` (#906).
+    profile_host_mismatch: bool = False
 
     @property
     def inconclusive(self) -> bool:
@@ -472,12 +481,14 @@ class GateResult:
         The floor is what the control workload says the machine moved by
         during the run. Past the bound the gate holds a single row's
         dispersion to, that movement hides any effect a change could have;
-        and a column whose profile left more than `UNDERPROFILED_SHARE` of
+        a column whose profile left more than `UNDERPROFILED_SHARE` of
         the kernel uncovered is not the profiled image the pairing is
-        between. Either way no row gets a verdict: the run is rerun, not
-        read.
+        between; and columns whose profiles were collected on different
+        host CPU models carry cross-host profile drift that `baseline` vs
+        `baseline-rebuild` cannot measure (#906). Either way no row gets
+        a verdict: the run is rerun, not read.
         """
-        return self.noise_floor > self.floor_bound or bool(self.underprofiled)
+        return self.noise_floor > self.floor_bound or bool(self.underprofiled) or self.profile_host_mismatch
 
     @property
     def regressions(self) -> list[GateRow]:
@@ -516,7 +527,7 @@ class GateReport:
 
     paired: GateResult | None
     cross_run: GateResult | None
-    #: Set, with `cross_run` None, when the latest `dev` report and the
+    #: Set, with `cross_run` None, when the latest `main` report and the
     #: candidate were sampled differently: the cross-run comparison is
     #: refused and neither blocks nor passes, while the paired one stands.
     cross_run_refused: SamplingMismatch | None = None
@@ -859,17 +870,19 @@ def blocks(
     incomplete: list[str],
     rows: list[GateRow],
     underprofiled: list[str],
+    profile_host_mismatch: bool = False,
 ) -> bool:
     """Whether an enforced comparison fails the check.
 
     A floor past the bound blocks before any row is read: the host was too
     noisy to measure the change, and a green check on such a run would let
-    a real regression through as noise. An under-profiled column blocks
-    the same way: what ran is not the comparison the table answers.
+    a real regression through as noise. An under-profiled column or a
+    cross-CPU profile collection blocks the same way: what ran is not the
+    comparison the table answers.
     """
     if not enforced:
         return False
-    if floor > bound or underprofiled:
+    if floor > bound or underprofiled or profile_host_mismatch:
         return True
     return bool(incomplete) or any(row.regression and row.headline for row in rows)
 
@@ -1092,6 +1105,20 @@ def evaluate_paired(candidate: Report) -> GateResult | None:
         for name, (uncovered, functions) in pgo_uncovered.items()
         if candidate.run.baseline_ref is not None and uncovered / functions > UNDERPROFILED_SHARE
     ]
+    profile_hosts = {
+        column.value: cpu
+        for column, cpu in (
+            (Column.BASELINE, candidate.run.baseline_kernel_profile_cpu),
+            (Column.CANDIDATE, candidate.run.kernel_profile_cpu),
+            (Column.BASELINE_REBUILD, candidate.run.baseline_rebuild_kernel_profile_cpu),
+        )
+        if cpu is not None
+    }
+    # A commit pairing's per-column profiles must be collected on one host CPU
+    # model: collecting `baseline` and `baseline-rebuild` on one CPU and
+    # `candidate` on another collapses `|baseline - rebuild|` while diverging
+    # from `candidate` (#906).
+    profile_host_mismatch = candidate.run.baseline_ref is not None and len(set(profile_hosts.values())) > 1
     # A report written before #486 recorded one fork for the run; it names
     # no column's, rather than the candidate's for both.
     baseline_wasmtime = candidate.pins.baseline_wasmtime_revision
@@ -1152,16 +1179,18 @@ def evaluate_paired(candidate: Report) -> GateResult | None:
         pgo_uncovered=pgo_uncovered,
         underprofiled=underprofiled,
         sampling_period_nanos=sampling_period(candidate.run.instruction_sampling),
-        blocking=blocks(True, floor, bound, incomplete_headlines, rows, underprofiled),
+        blocking=blocks(True, floor, bound, incomplete_headlines, rows, underprofiled, profile_host_mismatch),
         enforced=True,
+        profile_hosts=profile_hosts,
+        profile_host_mismatch=profile_host_mismatch,
     )
 
 
 def gate_report(candidate: Report, baseline: Report | None) -> GateReport:
     """Both comparisons the candidate can take part in.
 
-    A `dev` report sampled differently from the candidate — the candidate
-    asked for an instruction profile and `dev`'s run did not, or the other
+    A `main` report sampled differently from the candidate — the candidate
+    asked for an instruction profile and `main`'s run did not, or the other
     way round — refuses the cross-run comparison and leaves the paired
     one, whose columns the driver sampled alike, standing.
     """

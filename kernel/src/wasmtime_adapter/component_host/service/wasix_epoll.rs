@@ -1,19 +1,20 @@
 use super::*;
 use crate::memory::SwapFaultError;
 
-pub(super) fn add_wasix_epoll_imports<CpuImpl, Net, StorageImpl>(
-    linker: &mut CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn add_wasix_epoll_imports<CpuImpl, Net, StorageImpl, VsockImpl>(
+    linker: &mut CoreLinker<Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
 ) -> Result<(), ProgramExecError>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     linker
         .func_wrap(
             WASIX_MODULE,
             "epoll_create",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              ret_fd: i32|
              -> i32 { wasix_epoll_create(&mut caller, ret_fd as u32) },
         )
@@ -22,7 +23,7 @@ where
         .func_wrap(
             WASIX_MODULE,
             "epoll_ctl",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              epfd: i32,
              op: i32,
              fd: i32,
@@ -34,13 +35,13 @@ where
         .func_wrap_async(
             WASIX_MODULE,
             "epoll_wait",
-            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+            |mut caller: Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
              (epfd, events, maxevents, timeout, ret_nevents): (i32, i32, i32, i64, i32)| {
                 Box::new(async move {
                     // A page of the guest's that could not be read back is
                     // memory it has lost: it traps rather than reading an
                     // errno out of memory that is not there.
-                    wasix_epoll_wait(
+                    let errno = wasix_epoll_wait(
                         &mut caller,
                         epfd,
                         events as u32,
@@ -49,7 +50,8 @@ where
                         ret_nevents as u32,
                     )
                     .await
-                    .map_err(wasmtime::Error::new)
+                    .map_err(wasmtime::Error::new)?;
+                    p1_finish_errno_call(&mut caller, errno).await
                 })
             },
         )
@@ -57,14 +59,15 @@ where
     Ok(())
 }
 
-pub(super) fn wasix_epoll_create<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn wasix_epoll_create<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     ret_fd: u32,
 ) -> i32
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     let Some(memory) = p1_memory(caller) else {
         return p1::errno::FAULT;
@@ -72,17 +75,23 @@ where
     let fd = match caller
         .data_mut()
         .descriptors
-        .insert(Preview1Descriptor::Epoll(EpollDescriptor {
-            interests: Vec::new(),
-        })) {
+        .insert(Preview1Descriptor::Epoll(EpollDescriptor::new()))
+    {
         Ok(fd) => fd,
         Err(errno) => return errno,
     };
     p1_write_u32(caller, memory, GuestAddress::wasm32(ret_fd), fd)
 }
 
-pub(super) fn wasix_epoll_ctl<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+struct DecodedEpollEvent {
+    events: u32,
+    one_shot: bool,
+    edge_triggered: bool,
+    data: EpollUserData,
+}
+
+pub(super) fn wasix_epoll_ctl<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     epfd: i32,
     op: i32,
     fd: i32,
@@ -92,54 +101,71 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    match caller.data().descriptors.get(epfd) {
-        Some(Preview1Descriptor::Epoll(_)) => {}
-        Some(_) => return p1::errno::INVAL,
-        None => return p1::errno::BADF,
+    let precheck = caller.data().descriptors.with(|descriptors| {
+        match descriptors.get(epfd) {
+            Some(Preview1Descriptor::Epoll(_)) => {}
+            Some(_) => return p1::errno::INVAL,
+            None => return p1::errno::BADF,
+        }
+        if descriptors.get(fd).is_none() {
+            return p1::errno::BADF;
+        }
+        p1::errno::SUCCESS
+    });
+    if precheck != p1::errno::SUCCESS {
+        return precheck;
     }
-    if caller.data().descriptors.get(fd).is_none() {
-        return p1::errno::BADF;
-    }
-    let interest = if op == WASIX_EPOLL_CTL_DEL {
+    let decoded = if op == WASIX_EPOLL_CTL_DEL {
         None
     } else {
         let Some(memory) = p1_memory(caller) else {
             return p1::errno::FAULT;
         };
-        match wasix_read_epoll_event(caller, memory, GuestAddress::wasm32(event), fd) {
+        match wasix_read_epoll_event(caller, memory, GuestAddress::wasm32(event)) {
             Ok(event) => Some(event),
             Err(errno) => return errno,
         }
     };
-    let Some(Preview1Descriptor::Epoll(epoll)) = caller.data_mut().descriptors.get_mut(epfd) else {
-        return p1::errno::BADF;
-    };
-    let existing = epoll
-        .interests
-        .iter()
-        .position(|registered| registered.fd == fd);
-    match (op, existing, interest) {
-        (WASIX_EPOLL_CTL_ADD, Some(_), _) => p1::errno::EXIST,
-        (WASIX_EPOLL_CTL_ADD, None, Some(interest)) => {
-            epoll.interests.push(interest);
-            p1::errno::SUCCESS
+    caller.data().descriptors.with(|descriptors| {
+        let Some(Preview1Descriptor::Epoll(epoll)) = descriptors.get(epfd) else {
+            return p1::errno::BADF;
+        };
+        let Some(target) = descriptors.get_entry(fd) else {
+            return p1::errno::BADF;
+        };
+        let description = target.open_description();
+        let result = match (op, decoded) {
+            (WASIX_EPOLL_CTL_ADD, Some(decoded)) => epoll.add(EpollInterest {
+                fd,
+                description,
+                events: decoded.events,
+                one_shot: decoded.one_shot,
+                edge_triggered: decoded.edge_triggered,
+                data: decoded.data,
+            }),
+            (WASIX_EPOLL_CTL_MOD, Some(decoded)) => epoll.modify(EpollInterest {
+                fd,
+                description,
+                events: decoded.events,
+                one_shot: decoded.one_shot,
+                edge_triggered: decoded.edge_triggered,
+                data: decoded.data,
+            }),
+            (WASIX_EPOLL_CTL_DEL, None) => epoll.remove(fd, &description),
+            _ => return p1::errno::INVAL,
+        };
+        match result {
+            Ok(()) => p1::errno::SUCCESS,
+            Err(helios_unix::InterestError::Exists) => p1::errno::EXIST,
+            Err(helios_unix::InterestError::NotFound) => p1::errno::NOENT,
         }
-        (WASIX_EPOLL_CTL_MOD, Some(index), Some(interest)) => {
-            epoll.interests[index] = interest;
-            p1::errno::SUCCESS
-        }
-        (WASIX_EPOLL_CTL_MOD, None, _) | (WASIX_EPOLL_CTL_DEL, None, _) => p1::errno::NOENT,
-        (WASIX_EPOLL_CTL_DEL, Some(index), None) => {
-            epoll.interests.remove(index);
-            p1::errno::SUCCESS
-        }
-        _ => p1::errno::INVAL,
-    }
+    })
 }
 
-pub(super) async fn wasix_epoll_wait<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn wasix_epoll_wait<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     epfd: i32,
     events: u32,
     maxevents: i32,
@@ -150,6 +176,7 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
     if maxevents <= 0 {
         return Ok(p1::errno::INVAL);
@@ -161,11 +188,17 @@ where
         Ok(maxevents) => maxevents,
         Err(_) => return Ok(p1::errno::INVAL),
     };
-    match caller.data().descriptors.get(epfd) {
-        Some(Preview1Descriptor::Epoll(_)) => {}
-        Some(_) => return Ok(p1::errno::INVAL),
-        None => return Ok(p1::errno::BADF),
-    }
+    let epoll = match caller
+        .data()
+        .descriptors
+        .with(|descriptors| match descriptors.get(epfd) {
+            Some(Preview1Descriptor::Epoll(epoll)) => Ok(epoll.clone()),
+            Some(_) => Err(p1::errno::INVAL),
+            None => Err(p1::errno::BADF),
+        }) {
+        Ok(epoll) => epoll,
+        Err(errno) => return Ok(errno),
+    };
     // A negative timeout blocks indefinitely; otherwise anchor the deadline
     // once so the wait loop cannot restart its countdown on every re-probe.
     let deadline_nanos = if timeout < 0 {
@@ -174,7 +207,7 @@ where
         Some(caller.data().now_nanos().saturating_add(timeout as u64))
     };
 
-    let ready = loop {
+    let (ready, deliveries) = loop {
         // Arm the interests before testing them: a waiter's notification
         // generation is sampled when it is built, so a byte landing
         // between a descriptor's probe and its waiter's creation would be
@@ -183,9 +216,9 @@ where
             Ok(wait) => wait,
             Err(errno) => return Ok(errno),
         };
-        let ready = wasix_collect_epoll_events(caller, epfd, maxevents).await;
+        let (ready, deliveries) = wasix_collect_epoll_events(caller, &epoll, maxevents).await;
         if !ready.is_empty() {
-            break ready;
+            break (ready, deliveries);
         }
         let remaining = match deadline_nanos {
             None => None,
@@ -194,13 +227,20 @@ where
                 if now >= deadline {
                     // Includes `timeout == 0`, which makes epoll_wait a
                     // non-blocking readiness snapshot.
-                    break ready;
+                    break (ready, deliveries);
                 }
                 Some(Duration::from_nanos(deadline - now))
             }
         };
+        if caller.data().has_deliverable_catch() {
+            return Ok(p1::errno::INTR);
+        }
         let timer = caller.data().timer();
-        p1_wait_step(&timer, &mut wait, remaining).await;
+        let signals = caller.data().signals();
+        let active_handlers = caller.data().active_signal_handlers;
+        if p1_wait_step(&timer, &mut wait, remaining, &signals, active_handlers).await {
+            return Ok(p1::errno::INTR);
+        }
     };
 
     let returned = match u32::try_from(ready.len()) {
@@ -218,7 +258,12 @@ where
     )
     .await;
     match written {
-        Ok(()) => Ok(p1::errno::SUCCESS),
+        Ok(()) => {
+            for (fd, description, sample) in deliveries {
+                epoll.delivered(fd, &description, sample);
+            }
+            Ok(p1::errno::SUCCESS)
+        }
         Err(GuestAccessError::OutOfBounds) => Ok(p1::errno::FAULT),
         Err(GuestAccessError::Swap(error)) => Err(error),
     }
@@ -268,38 +313,61 @@ pub(super) fn poll_epoll_wait_targets(
 /// with an infinite timeout it parked forever, and with a timeout it always
 /// timed out. `p1_add_wait_target` covers every descriptor kind, flagging the
 /// poll-driven ones for re-probing.
-pub(super) fn wasix_epoll_wait_set<CpuImpl, Net, StorageImpl>(
-    caller: &Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) fn wasix_epoll_wait_set<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     epfd: i32,
 ) -> Result<P1WaitSet, i32>
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    let interests = match caller.data().descriptors.get(epfd) {
-        Some(Preview1Descriptor::Epoll(epoll)) => epoll.interests.clone(),
-        Some(_) => return Err(p1::errno::INVAL),
-        None => return Err(p1::errno::BADF),
-    };
+    let targets = caller
+        .data()
+        .descriptors
+        .with(|descriptors| match descriptors.get(epfd) {
+            Some(Preview1Descriptor::Epoll(epoll)) => Ok(epoll
+                .interests()
+                .into_iter()
+                .filter_map(|interest| {
+                    let (live_fd, _) =
+                        descriptors.resolve_description(interest.fd, &interest.description)?;
+                    Some((live_fd, interest.events, interest.edge_triggered))
+                })
+                .collect::<Vec<_>>()),
+            Some(_) => Err(p1::errno::INVAL),
+            None => Err(p1::errno::BADF),
+        })?;
     let mut wait = P1WaitSet::new();
-    for interest in interests {
-        if interest.events & WASIX_EPOLL_TYPE_EPOLLIN != 0 {
-            p1_add_wait_target(caller.data(), interest.fd, P1_EVENTTYPE_FD_READ, &mut wait);
+    for (live_fd, events, edge_triggered) in targets {
+        if events & WASIX_EPOLL_TYPE_EPOLLIN != 0 {
+            p1_add_epoll_wait_target(
+                caller.data(),
+                live_fd,
+                P1_EVENTTYPE_FD_READ,
+                edge_triggered,
+                &mut wait,
+            );
         }
-        if interest.events & WASIX_EPOLL_TYPE_EPOLLOUT != 0 {
-            p1_add_wait_target(caller.data(), interest.fd, P1_EVENTTYPE_FD_WRITE, &mut wait);
+        if events & WASIX_EPOLL_TYPE_EPOLLOUT != 0 {
+            p1_add_epoll_wait_target(
+                caller.data(),
+                live_fd,
+                P1_EVENTTYPE_FD_WRITE,
+                edge_triggered,
+                &mut wait,
+            );
         }
     }
     Ok(wait)
 }
 
-pub(super) fn wasix_read_epoll_event<T>(
+fn wasix_read_epoll_event<T>(
     caller: &mut Caller<'_, T>,
     memory: Preview1Memory,
     ptr: GuestAddress,
-    fd: i32,
-) -> Result<EpollInterest, i32> {
+) -> Result<DecodedEpollEvent, i32> {
     let events = p1_try_read_u32(caller, memory, ptr).map_err(|_| p1::errno::FAULT)?;
     let user_data = EpollUserData {
         ptr: p1_try_read_u32(
@@ -327,9 +395,10 @@ pub(super) fn wasix_read_epoll_event<T>(
         )
         .map_err(|_| p1::errno::FAULT)?,
     };
-    Ok(EpollInterest {
-        fd,
-        events,
+    Ok(DecodedEpollEvent {
+        events: events & !(WASIX_EPOLL_TYPE_EPOLLONESHOT | WASIX_EPOLL_TYPE_EPOLLET),
+        one_shot: events & WASIX_EPOLL_TYPE_EPOLLONESHOT != 0,
+        edge_triggered: events & WASIX_EPOLL_TYPE_EPOLLET != 0,
         data: user_data,
     })
 }
@@ -359,45 +428,100 @@ pub(super) fn wasix_encode_epoll_event(event: &EpollInterest, record: &mut [u8])
     );
 }
 
-pub(super) async fn wasix_collect_epoll_events<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
-    epfd: i32,
-    maxevents: u32,
-) -> Vec<EpollInterest>
+fn wasix_descriptor_readiness_epoch<CpuImpl, Net, StorageImpl, VsockImpl>(
+    descriptor: &Preview1Descriptor<Net, VsockImpl>,
+    store: &Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>,
+) -> helios_unix::ReadinessEpoch
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    let interests = match caller.data().descriptors.get(epfd) {
-        Some(Preview1Descriptor::Epoll(epoll)) => epoll.interests.clone(),
-        _ => return Vec::new(),
-    };
+    if let Preview1Descriptor::Stdin { .. } = descriptor {
+        return match store.output_mode.stdin_route() {
+            crate::ComponentInputRoute::Child(stdin_rx) => helios_unix::ReadinessEpoch {
+                read: stdin_rx.read_generation(),
+                write: 0,
+            },
+            crate::ComponentInputRoute::Serial
+            | crate::ComponentInputRoute::Closed
+            | crate::ComponentInputRoute::File(_) => helios_unix::ReadinessEpoch::default(),
+        };
+    }
+    descriptor.readiness_epoch()
+}
+
+type EpollDelivery = (
+    i32,
+    helios_unix::OpenDescriptionToken,
+    helios_unix::ReadinessSample,
+);
+
+pub(super) async fn wasix_collect_epoll_events<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
+    epoll: &EpollDescriptor,
+    maxevents: u32,
+) -> (Vec<EpollInterest>, Vec<EpollDelivery>)
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
+{
+    let interests = epoll.interests();
     let mut ready = Vec::new();
-    let mut oneshot_fds = Vec::new();
+    let mut deliveries = Vec::new();
     for mut interest in interests {
         if ready.len() >= maxevents as usize {
             break;
         }
-        let events = wasix_epoll_ready_mask(caller, interest.fd, interest.events).await;
+        let resolved = caller.data().descriptors.with(|descriptors| {
+            descriptors
+                .resolve_description(interest.fd, &interest.description)
+                .map(|(live_fd, entry)| {
+                    (
+                        live_fd,
+                        wasix_descriptor_readiness_epoch(&entry.descriptor, caller.data()),
+                    )
+                })
+        });
+        let Some((live_fd, epoch)) = resolved else {
+            continue;
+        };
+        let raw_events = wasix_epoll_ready_mask(caller, live_fd, interest.events).await;
+        if !interest.description.is_alive() {
+            continue;
+        }
+        let sample = helios_unix::ReadinessSample {
+            events: raw_events,
+            read_ready: raw_events
+                & (WASIX_EPOLL_TYPE_EPOLLIN
+                    | WASIX_EPOLL_TYPE_EPOLLERR
+                    | WASIX_EPOLL_TYPE_EPOLLHUP)
+                != 0,
+            write_ready: raw_events
+                & (WASIX_EPOLL_TYPE_EPOLLOUT
+                    | WASIX_EPOLL_TYPE_EPOLLERR
+                    | WASIX_EPOLL_TYPE_EPOLLHUP)
+                != 0,
+            epoch,
+        };
+        let events = if interest.edge_triggered {
+            epoll.check_edge(interest.fd, &interest.description, sample)
+        } else {
+            raw_events
+        };
         if events == 0 {
             continue;
         }
-        let oneshot = interest.events & WASIX_EPOLL_TYPE_EPOLLONESHOT != 0;
-        interest.events = events;
-        if oneshot {
-            oneshot_fds.push(interest.fd);
+        if interest.one_shot || interest.edge_triggered {
+            deliveries.push((interest.fd, interest.description.clone(), sample));
         }
+        interest.events = events;
         ready.push(interest);
     }
-    if !oneshot_fds.is_empty()
-        && let Some(Preview1Descriptor::Epoll(epoll)) = caller.data_mut().descriptors.get_mut(epfd)
-    {
-        epoll
-            .interests
-            .retain(|interest| !oneshot_fds.contains(&interest.fd));
-    }
-    ready
+    (ready, deliveries)
 }
 
 /// Compute the ready mask for one registered interest.
@@ -407,8 +531,8 @@ where
 /// readable, so they never raised `EPOLLIN`. The tri-state readiness makes
 /// "ready with nothing buffered" (end-of-stream, a drained regular file)
 /// distinguishable from "would block".
-pub(super) async fn wasix_epoll_ready_mask<CpuImpl, Net, StorageImpl>(
-    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl>>,
+pub(super) async fn wasix_epoll_ready_mask<CpuImpl, Net, StorageImpl, VsockImpl>(
+    caller: &mut Caller<'_, Preview1ProgramStore<CpuImpl, Net, StorageImpl, VsockImpl>>,
     fd: i32,
     interest: u32,
 ) -> u32
@@ -416,9 +540,33 @@ where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
 {
-    if caller.data().descriptors.get(fd).is_none() {
-        return WASIX_EPOLL_TYPE_EPOLLERR | WASIX_EPOLL_TYPE_EPOLLHUP;
+    let Some(descriptor) = caller.data().descriptors.get_cloned(fd) else {
+        return 0;
+    };
+    if let Preview1Descriptor::Socket(socket) = descriptor {
+        if matches!(socket.tcp_state(), Some(UnixTcpSocket::Connecting { .. })) {
+            let Some(service) = caller.data().runtime_state.network_service() else {
+                return WASIX_EPOLL_TYPE_EPOLLERR;
+            };
+            match wasix_poll_connecting(&socket, &service).await {
+                Some(Ok(crate::TcpConnectPoll::Pending)) => return 0,
+                Some(Ok(crate::TcpConnectPoll::Connected)) => {}
+                Some(Err(_)) => {
+                    return (WASIX_EPOLL_TYPE_EPOLLOUT
+                        | WASIX_EPOLL_TYPE_EPOLLERR
+                        | WASIX_EPOLL_TYPE_EPOLLHUP)
+                        & (interest | WASIX_EPOLL_TYPE_EPOLLERR | WASIX_EPOLL_TYPE_EPOLLHUP);
+                }
+                None => {}
+            }
+        } else if socket.handle().is_none() && socket.pending_error() != 0 {
+            return (WASIX_EPOLL_TYPE_EPOLLOUT
+                | WASIX_EPOLL_TYPE_EPOLLERR
+                | WASIX_EPOLL_TYPE_EPOLLHUP)
+                & (interest | WASIX_EPOLL_TYPE_EPOLLERR | WASIX_EPOLL_TYPE_EPOLLHUP);
+        }
     }
     let mut ready = 0;
     if interest & WASIX_EPOLL_TYPE_EPOLLIN != 0 {
@@ -463,9 +611,13 @@ mod tests {
     /// event mask, then the user data at its fixed offsets, padding zeroed.
     #[test]
     fn an_epoll_event_is_laid_out_as_wasix_defines_it() {
+        let desc = helios_unix::OpenDescription::new();
         let event = EpollInterest {
             fd: 3,
+            description: desc.token(),
             events: WASIX_EPOLL_TYPE_EPOLLIN,
+            one_shot: false,
+            edge_triggered: false,
             data: EpollUserData {
                 ptr: 0x1122_3344,
                 fd: 7,
@@ -582,14 +734,22 @@ mod tests {
 
     /// Two ready interests whose records run from a present page onto
     /// one swap has taken, with the count slot on page zero.
-    fn events_over_an_evicted_page() -> (crate::memory::GuestSwap, GuestAddress, [EpollInterest; 2])
-    {
+    fn events_over_an_evicted_page() -> (
+        crate::memory::GuestSwap,
+        GuestAddress,
+        helios_unix::OpenDescription,
+        [EpollInterest; 2],
+    ) {
         let mut swap = crate::memory::GuestSwap::new(2);
         swap.evict(1);
+        let desc = helios_unix::OpenDescription::new();
         let events = GuestAddress::wasm32((TEST_PAGE - WASIX_EPOLL_EVENT_SIZE as usize) as u32);
         let ready = [3, 4].map(|fd| EpollInterest {
             fd,
+            description: desc.token(),
             events: WASIX_EPOLL_TYPE_EPOLLIN,
+            one_shot: false,
+            edge_triggered: false,
             data: EpollUserData {
                 ptr: 0x1000 + fd as u32,
                 fd: fd as u32,
@@ -597,14 +757,14 @@ mod tests {
                 data2: 0x0102_0304_0506_0708,
             },
         });
-        (swap, events, ready)
+        (swap, events, desc, ready)
     }
 
     /// `epoll_wait`'s records wait for a page that is out, then land as a
     /// present page would have them, the count after them.
     #[test]
     fn epoll_events_land_on_an_evicted_page_once_it_is_back() {
-        let (mut swap, events, ready) = events_over_an_evicted_page();
+        let (mut swap, events, _desc, ready) = events_over_an_evicted_page();
         let memory = Preview1AsyncMemory::over_swap(&swap);
         let mut write = core::pin::pin!(wasix_write_epoll_events(
             &memory,
@@ -631,7 +791,7 @@ mod tests {
     /// The records' page cannot come back, so `epoll_wait` traps.
     #[test]
     fn epoll_events_for_a_lost_page_trap() {
-        let (mut swap, events, ready) = events_over_an_evicted_page();
+        let (mut swap, events, _desc, ready) = events_over_an_evicted_page();
         swap.fail_reads(1);
         let memory = Preview1AsyncMemory::over_swap(&swap);
         let mut write = core::pin::pin!(wasix_write_epoll_events(

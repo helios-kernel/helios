@@ -1,38 +1,30 @@
 extern crate alloc;
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::num::NonZeroU32;
 
 use fdt::Fdt;
 use helios_hal::cpu::{Cpu, ProcessorId};
-use helios_hal::io::IoError;
 use helios_hal::watchdog::Watchdog;
 use helios_kernel::{
-    DebugSerialInterrupt, DeviceInterruptRoute, ExternalInterruptHandler, ExternalInterruptRoutes,
-    GrantInterrupt, InterfaceCapabilities, InterfaceEventMark, Kernel, LinkState, NetworkDevice,
+    DebugSerialInterrupt, DeviceInterruptRoute, ExternalInterruptRoutes, GrantInterrupt, Kernel,
+    NetworkDevice, SingleLineSteering, VirtioNetworkAdapter,
 };
-use helios_virtio::{InterruptController, MmioInterrupt};
+use helios_virtio::{
+    DeviceType, InterruptController, MmioInterrupt, VirtioBusTransport, VirtioNetDevice,
+};
 use plic::Plic;
 use spin::{Mutex, Once};
 
 use crate::RiscvCpu;
 use crate::debug_state::RuntimeState;
+use crate::iommu::{self, Confinement, RiscvDmaArenas, RiscvVirtioTransport};
+use crate::pci::{PciHostController, VirtioFunctions};
 
-type RiscvVirtioNetTransport = helios_virtio::VirtioMmioTransport<helios_virtio::MmioBus>;
-type RiscvVirtioNetDevice = helios_virtio::VirtioNetDevice<RiscvVirtioNetTransport>;
-
-#[derive(Clone)]
-pub(crate) struct VirtioNetworkDevice {
-    inner: Arc<RiscvVirtioNetDevice>,
-    /// Held so the interrupt handler can steer by IPI.
-    ///
-    /// The transport has one interrupt line, and the hart that takes
-    /// its PLIC's interrupts notices every queue pair's completions
-    /// whichever hart owns the pair. Waking the owners is the only
-    /// steering a single-source transport can do.
-    cpu: RiscvCpu,
-}
+type RiscvVirtioNetTransport = RiscvVirtioTransport;
+pub(crate) type RiscvVirtioNetDevice = VirtioNetDevice<RiscvVirtioNetTransport>;
+pub(crate) type VirtioNetworkDevice =
+    VirtioNetworkAdapter<RiscvVirtioNetTransport, SingleLineSteering<RiscvCpu>>;
 
 /// The debug UART's route handler, keyed by the port's access type:
 /// it masks the port's receive interrupt through `DebugTransport` and
@@ -135,18 +127,6 @@ pub(crate) struct ExternalInterrupts {
     routes: DeviceRoutes,
 }
 
-impl ExternalInterruptHandler for VirtioNetworkDevice {
-    fn handle_interrupt(&self) {
-        let progress = self.inner.handle_interrupt();
-        helios_kernel::wake_queue_owners(
-            &self.cpu,
-            progress
-                .iter()
-                .map(|pair| self.inner.queue_pair_owner(pair)),
-        );
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct PlicContext(pub(crate) usize);
 
@@ -181,24 +161,32 @@ impl PlicInterrupt {
 /// PLIC line the device tree routes it to.
 pub(crate) struct NetworkInterrupt {
     line: PlicInterrupt,
-    device: VirtioNetworkDevice,
+    pub(crate) device: VirtioNetworkDevice,
 }
 
-pub(crate) fn install_network_service<WatchdogImpl>(
-    cpu: &RiscvCpu,
-    kernel: &Kernel<RiscvCpu, WatchdogImpl>,
-    fdt: &Fdt<'_>,
+pub(crate) fn install_network_service<WatchdogImpl, MeasuredBootImpl>(
+    devices: &mut crate::PlatformDevices<'_, '_>,
+    kernel: &Kernel<RiscvCpu, WatchdogImpl, MeasuredBootImpl>,
     debug_state: &RuntimeState,
 ) -> Option<NetworkInterrupt>
 where
     WatchdogImpl: Watchdog + Clone,
+    MeasuredBootImpl: helios_hal::measured_boot::MeasuredBoot,
 {
     // The pair budget is the processor count: every activated pair is
     // drained by the one packet pump its owning hart runs, so a device
     // advertising more pairs than the machine has harts is clamped to
     // what has a pump rather than left to collect frames nobody drains.
-    let pair_budget = helios_virtio::QueuePairBudget::new(cpu.processor_count());
-    let Some((device, line)) = discover_network_device(cpu, fdt, pair_budget) else {
+    let pair_budget = helios_virtio::QueuePairBudget::new(devices.cpu.processor_count());
+    let Some((device, line)) = discover_network_device(
+        devices.cpu,
+        devices.fdt,
+        devices.pci,
+        devices.pci_virtio,
+        devices.arenas,
+        devices.confinement.as_deref_mut(),
+        pair_budget,
+    ) else {
         tracing::warn!("virtio network device was not discovered on the platform bus");
         return None;
     };
@@ -235,10 +223,13 @@ impl ExternalInterrupts {
     }
 
     /// Give `source` a priority and record it for the taking hart to
-    /// enable in [`Self::open`].
+    /// enable in [`Self::open`]. Shared PCI INTx lines may attach multiple
+    /// devices to the same source, so the armed list is deduplicated.
     fn enable_source(&mut self, source: InterruptSourceId) {
         self.plic.set_priority(source, 1);
-        self.armed.push(source);
+        if !self.armed.contains(&source) {
+            self.armed.push(source);
+        }
         self.routed = true;
     }
 
@@ -247,6 +238,7 @@ impl ExternalInterrupts {
     /// started it and before it sets `sie.SEIE`.
     fn open(&self) {
         for &source in &self.armed {
+            self.plic.set_priority(source, 1);
             self.set_source_enabled(source, true);
         }
         self.plic.set_threshold(self.context, 0);
@@ -313,17 +305,33 @@ impl InterruptDomains {
     /// device wired to it fails at attach rather than never
     /// interrupting.
     pub(crate) fn discover(fdt: &Fdt<'_>, bootstrap_hart: ProcessorId) -> Self {
-        let domains = helios_virtio::plic_descriptions(fdt, bootstrap_hart.id())
+        let bootstrap_physical_hart = crate::hart_id_for_processor(bootstrap_hart);
+        let bootstrap_hart_id = u16::try_from(bootstrap_physical_hart).unwrap_or_else(|_| {
+            panic!(
+                "bootstrap physical hart id {bootstrap_physical_hart:#x} exceeds PLIC hart id range"
+            )
+        });
+        let domains = helios_virtio::plic_descriptions(fdt, bootstrap_hart_id)
             .filter_map(|plic| {
                 let taking = plic.taking?;
+                let taking_processor = crate::processor_for_hart_id(u64::from(taking.hart))
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "PLIC at {:#x} selected physical hart {}, which is not among the \
+                             usable harts",
+                            plic.controller.base(),
+                            taking.hart
+                        )
+                    });
+                let plic_virt = crate::vmm::map_mmio_range(plic.controller.base(), 0x0400_0000);
                 // SAFETY: the device tree names this window as a PLIC's
-                // registers, and the kernel's identity map covers the
-                // platform's MMIO.
-                let registers = unsafe { Plic::from_addr(plic.controller.base()) };
+                // registers, and `map_mmio_range` maps the 64 MiB PLIC
+                // register window in the higher-half direct map.
+                let registers = unsafe { Plic::from_addr(plic_virt) };
                 Some(ExternalInterrupts::new(
                     registers,
                     plic.controller,
-                    ProcessorId::new(taking.hart),
+                    taking_processor,
                     PlicContext(taking.context),
                 ))
             })
@@ -536,99 +544,9 @@ impl HartInterrupts {
     }
 }
 
-pub(crate) fn has_network_device(fdt: &Fdt<'_>) -> bool {
-    crate::count_virtio_mmio_devices(fdt, helios_virtio::DeviceType::Network) != 0
-}
-
-impl NetworkDevice for VirtioNetworkDevice {
-    fn mac_address(&self) -> [u8; 6] {
-        self.inner.mac_address()
-    }
-
-    fn max_frame_len(&self) -> usize {
-        self.inner.max_frame_len()
-    }
-
-    fn queue_pair_count(&self) -> usize {
-        self.inner.queue_pair_count()
-    }
-
-    fn set_active_queue_pairs(&self, pairs: usize) -> helios_hal::io::IoResult<()> {
-        self.inner.set_active_queue_pairs(pairs)
-    }
-
-    /// The PLIC source is the device's one line, so there is no message
-    /// to retarget: steering is the owner the handler wakes.
-    fn steer_queue_pair(&self, pair: usize, processor: helios_hal::cpu::ProcessorId) {
-        self.inner.steer_pair(pair, processor);
-    }
-
-    fn capabilities(&self) -> InterfaceCapabilities {
-        self.inner.interface_capabilities()
-    }
-
-    fn link_state(&self) -> LinkState {
-        self.inner.link_state()
-    }
-
-    fn try_receive_frames_immediate_on<Sink>(
-        &self,
-        queue_idx: usize,
-        budget: usize,
-        sink: Sink,
-    ) -> Option<helios_virtio::RxDrain>
-    where
-        Sink: FnMut(&helios_virtio::RxFrame),
-    {
-        self.inner
-            .try_receive_frames_immediate_on_pair(queue_idx, budget, sink)
-    }
-
-    fn try_transmit_scatter_immediate_on(
-        &self,
-        queue_idx: usize,
-        frames: &[helios_kernel::TxFrameRef<'_>],
-    ) -> Result<Option<usize>, IoError> {
-        self.inner
-            .try_transmit_scatter_immediate_on_pair(queue_idx, frames)
-    }
-
-    fn reclaim_transmit_completions_immediate_on(
-        &self,
-        queue_idx: usize,
-        budget: usize,
-    ) -> Result<Option<usize>, IoError> {
-        self.inner
-            .reclaim_transmit_completions_immediate_on_pair(queue_idx, budget)
-    }
-
-    fn event_mark(&self, queue_idx: usize) -> InterfaceEventMark {
-        self.inner.interrupt_mark(queue_idx)
-    }
-
-    fn wait_for_event_since(
-        &self,
-        queue_idx: usize,
-        mark: InterfaceEventMark,
-    ) -> impl core::future::Future<Output = ()> + Send + '_ {
-        // Not an `async fn`: the driver arms both listeners against
-        // `mark` when this is called, and an `async fn` body would defer
-        // that to the first poll, which is exactly the window the mark
-        // exists to close.
-        self.inner.wait_for_interrupt_since(queue_idx, mark)
-    }
-
-    fn queue_interrupts(&self, queue_idx: usize) -> u64 {
-        self.inner.queue_interrupts(queue_idx)
-    }
-
-    fn rx_pool_stalls(&self, queue_idx: usize) -> u64 {
-        self.inner.rx_pool_stalls(queue_idx)
-    }
-
-    fn rx_pool_free(&self, queue_idx: usize) -> u32 {
-        self.inner.rx_pool_free(queue_idx)
-    }
+pub(crate) fn has_network_device(fdt: &Fdt<'_>, pci_virtio: Option<&VirtioFunctions>) -> bool {
+    pci_virtio.is_some_and(|v| v.count(DeviceType::Network) != 0)
+        || crate::count_virtio_mmio_devices(fdt, DeviceType::Network) != 0
 }
 
 impl plic::HartContext for PlicContext {
@@ -646,27 +564,72 @@ impl plic::InterruptSource for InterruptSourceId {
 fn discover_network_device(
     cpu: &RiscvCpu,
     fdt: &Fdt<'_>,
+    pci: Option<&PciHostController>,
+    pci_virtio: Option<&VirtioFunctions>,
+    arenas: &mut RiscvDmaArenas,
+    confinement: Option<&mut Confinement>,
     pair_budget: helios_virtio::QueuePairBudget,
 ) -> Option<(VirtioNetworkDevice, PlicInterrupt)> {
-    let candidate = helios_virtio::mmio_candidates(fdt).find(|candidate| {
-        crate::matches_virtio_mmio_device(candidate.base, helios_virtio::DeviceType::Network)
-    })?;
+    if let (Some(pci), Some(function)) =
+        (pci, pci_virtio.and_then(|v| v.first(DeviceType::Network)))
+    {
+        pci.assign_unassigned_memory_bars(function.address);
+        let dma = iommu::dma_pool(
+            arenas,
+            confinement,
+            Some(function.address),
+            iommu::LARGE_DMA_CHUNK_BYTES,
+            cpu.processor_count(),
+        );
+        let transport =
+            VirtioBusTransport::pci(&pci.config_access(), function.address, pci, dma, None)
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "failed to initialize virtio-net PCI transport at {}: {error}",
+                        function.address
+                    )
+                });
+        let device = VirtioNetDevice::new(transport, pair_budget).unwrap_or_else(|error| {
+            panic!(
+                "failed to initialize virtio-net PCI device at {}: {error}",
+                function.address
+            )
+        });
+        return Some((
+            VirtioNetworkDevice::new(device, SingleLineSteering::new(cpu.clone())),
+            function.line,
+        ));
+    }
+
+    let candidate = helios_virtio::mmio_candidates(fdt)
+        .find(|candidate| crate::matches_virtio_mmio_device(candidate.base, DeviceType::Network))?;
     let base = candidate.base;
-    let header = core::ptr::NonNull::new(base as *mut u8)
+    let virt_base = crate::vmm::map_mmio_range(base, candidate.size);
+    let header = core::ptr::NonNull::new(virt_base as *mut u8)
         .unwrap_or_else(|| panic!("virtio MMIO base {base:#x} was unexpectedly null"));
     let line = candidate
         .interrupt
         .and_then(PlicInterrupt::from_specifier)
         .unwrap_or_else(|| panic!("virtio-net node at {base:#x} has no valid interrupt source"));
-    let device = unsafe { helios_virtio::net_from_mmio(header, candidate.size, pair_budget) }
+    let dma = iommu::dma_pool(
+        arenas,
+        None,
+        None,
+        iommu::LARGE_DMA_CHUNK_BYTES,
+        cpu.processor_count(),
+    );
+    // SAFETY: `header` points to the identity-mapped `candidate.size`-byte
+    // virtio-net MMIO register block discovered in the device tree, and no
+    // other driver accesses this device's registers.
+    let transport = unsafe { VirtioBusTransport::mmio(header, candidate.size, dma) }
         .unwrap_or_else(|error| {
-            panic!("failed to initialize virtio-net device at {base:#x}: {error}")
+            panic!("failed to initialize virtio-net MMIO transport at {base:#x}: {error}")
         });
+    let device = VirtioNetDevice::new(transport, pair_budget).unwrap_or_else(|error| {
+        panic!("failed to initialize virtio-net device at {base:#x}: {error}")
+    });
     Some((
-        VirtioNetworkDevice {
-            inner: Arc::new(device),
-            cpu: cpu.clone(),
-        },
+        VirtioNetworkDevice::new(device, SingleLineSteering::new(cpu.clone())),
         line,
     ))
 }

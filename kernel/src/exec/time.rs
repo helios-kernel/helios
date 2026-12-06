@@ -214,6 +214,8 @@ mod tests {
     }
 
     impl Cpu for TestCpu {
+        type Hypervisor = core::convert::Infallible;
+        type Native = core::convert::Infallible;
         const TIMER_INTERRUPT: TimerInterrupt = TimerInterrupt::Deadline;
 
         fn processor_count(&self) -> usize {
@@ -224,7 +226,7 @@ mod tests {
             ProcessorId::new(0)
         }
 
-        fn park_current(&self) {}
+        fn park_current(&self, _masked: helios_hal::critical_section::LocalInterruptsMasked) {}
 
         type WakeOnlyMask = ();
 
@@ -303,6 +305,8 @@ mod tests {
     }
 
     impl ComponentRuntimeState for TestRuntimeState {
+        fn release_snapshot_hold(&self, _: u64) {}
+
         fn uptime_nanos(&self, current_ticks: u64) -> u64 {
             current_ticks
         }
