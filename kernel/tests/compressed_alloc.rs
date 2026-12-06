@@ -38,7 +38,8 @@ static HEAP: CountAlloc = CountAlloc;
 fn decoding_on_a_cold_processor_never_allocates() {
     let pool = CompressedPool::new(usize::MAX, 2);
     let source = include_bytes!("../src/memory/compressed.rs");
-    let page = core::array::from_fn(|i| source[i]);
+    // Repeat a kilobyte of text so even the fastest level admits the page.
+    let page = core::array::from_fn(|i| source[i % 1024]);
     let pattern = core::array::from_fn(|i| (i % 251) as u8);
     let mut stored = Vec::new();
     for level in [-7, 1, 3, 4] {
