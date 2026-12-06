@@ -536,7 +536,8 @@ mod tests {
         .unwrap();
 
         let pulled = PulledImage {
-            reference: helios_oci::ImageReference::parse("ghcr.io/lexoliu/worker:v1").unwrap(),
+            reference: helios_oci::ImageReference::parse("ghcr.io/helios-kernel/worker:v1")
+                .unwrap(),
             manifest_digest: helios_oci::Digest::sha256(b"manifest"),
             arch: helios_oci::Arch::Aarch64,
             config: helios_oci::ImageConfig {

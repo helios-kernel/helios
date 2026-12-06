@@ -40,7 +40,7 @@ from helios_bench.wasi_apps import gap_bench
 CONTROL = "quickjs-loop"
 NAMES = ["hostcall-loop", "quickjs-loop", "fs-smallfiles"]
 
-BASELINE_FORK = WasmtimePin(repository="lexoliu/wasmtime", revision="2fb47b20" + "0" * 32)
+BASELINE_FORK = WasmtimePin(repository="helios-kernel/wasmtime", revision="2fb47b20" + "0" * 32)
 
 
 def tight(center: float, seed: int):
