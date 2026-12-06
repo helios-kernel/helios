@@ -31,6 +31,7 @@ use helios_hal::critical_section::{LocalInterruptsMasked, ProcessorIdentity};
 use helios_hal::entropy::{EntropyQuality, EntropyUnavailable};
 use helios_hal::numa::NumaTopology;
 use helios_hal::pmm::PhysFrame;
+use helios_hal::rtc::UnixSeconds;
 use helios_hal::serial::ByteSerial;
 use helios_hal::tagging::MemoryTagging;
 use helios_hal::{
@@ -52,7 +53,7 @@ use limine::memmap::{
 };
 use limine::mp::MpInfo;
 use limine::request::{
-    DtbRequest, EfiRequest, ExecutableAddressRequest, ExecutableCmdlineRequest,
+    DateAtBootRequest, DtbRequest, EfiRequest, ExecutableAddressRequest, ExecutableCmdlineRequest,
     ExecutableFileRequest, FirmwareTypeRequest, FlantermParamsRequest, FramebufferRequest,
     HhdmRequest, MemmapRequest, ModulesRequest, MpRequest, RsdpRequest, StackSizeRequest,
 };
@@ -352,6 +353,8 @@ static MODULE_REQUEST: ModulesRequest = ModulesRequest::new();
 static MP_REQUEST: MpRequest = MpRequest::new(0);
 #[used]
 static FIRMWARE_TYPE_REQUEST: FirmwareTypeRequest = FirmwareTypeRequest::new();
+#[used]
+static DATE_AT_BOOT_REQUEST: DateAtBootRequest = DateAtBootRequest::new();
 #[used]
 static DEVICE_TREE_BLOB_REQUEST: DtbRequest = DtbRequest::new();
 #[used]
@@ -882,6 +885,7 @@ extern "C" fn aarch64_kernel_main() -> ! {
     // before anything else runs, so `helios_current_processor` answers from
     // the allocator's first call onwards (before `ProcessorRuntime` exists).
     write_processor_identity(ProcessorIdentity::bootstrapping(0));
+    let boot_ticks = read_counter();
     assert!(
         BASE_REVISION.is_supported() || BASE_REVISION.actual_revision() == Some(6),
         "Limine bootloader does not support the required base protocol revision"
@@ -947,7 +951,7 @@ extern "C" fn aarch64_kernel_main() -> ! {
     let debug_state = debug_state::RuntimeState::new(
         cpu.timebase(),
         cpu.processor_count(),
-        cpu.now().ticks(),
+        boot_ticks,
         payload,
         helios_kernel::GuestIsa::for_build_target(cpu.native_feature_probe()),
     );
@@ -1152,14 +1156,28 @@ extern "C" fn aarch64_kernel_main() -> ! {
     let rtc = platform
         .rtc
         .map(|region| rtc::map(region, physical_memory_offset, &handoff));
-    match &rtc {
+    let wall_clock_seeded = match &rtc {
         Some(rtc) => {
             debug_state.seed_wall_clock(cpu.now().ticks(), rtc);
+            true
+        }
+        None if let Some(sample) = DATE_AT_BOOT_REQUEST.response() => {
+            // With UEFI the firmware owns the RTC. Limine samples it just
+            // before entering the kernel; this is not a runtime RTC handle.
+            let seconds =
+                u64::try_from(sample.timestamp).expect("firmware RTC predates Unix epoch");
+            debug_state.seed_wall_clock_at(
+                boot_ticks,
+                UnixSeconds::new(seconds),
+                "limine-date-at-boot",
+            );
+            true
         }
         None => {
-            tracing::warn!("the platform describes no PL031; the wall clock reads as uptime");
+            tracing::warn!("no RTC or firmware calendar sample; the wall clock reads as uptime");
+            false
         }
-    }
+    };
     let gic = platform_state.install_gic(gic::Gic::new(
         &platform.gic,
         platform_state.processor_mpidrs(),
@@ -1278,7 +1296,7 @@ extern "C" fn aarch64_kernel_main() -> ! {
         &debug_state,
         pool,
         &root_entropy,
-        rtc.as_ref(),
+        wall_clock_seeded,
         &mut hibernate_devices,
         physical_memory_offset,
         &[],
@@ -1713,7 +1731,15 @@ impl Cpu for Aarch64Cpu {
                     ResumeHandoffWire::default(),
                 );
             }
-            Ok(SnapshotPoint::Resumed(ResumeHandoff::from_wire(wire)))
+            let mut handoff = ResumeHandoff::from_wire(wire);
+            // Boot 2 sampled the unadjusted counter. It kept running during
+            // the displaced-page copy; the image's old timebase offset does
+            // not belong to Boot 2 and has not yet been reestablished.
+            if let Some(wall) = &mut handoff.rtc_unix_nanos {
+                let elapsed = read_counter() - handoff.boot_monotonic_ticks;
+                *wall += self.timebase().ticks_to_nanos(elapsed);
+            }
+            Ok(SnapshotPoint::Resumed(handoff))
         }
     }
 

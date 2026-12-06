@@ -271,8 +271,7 @@ pub(crate) struct PlatformDescription {
     /// runs; it just cannot take a processor offline, and says so when
     /// asked to.
     pub(crate) psci: Option<PsciConduit>,
-    /// The real-time clock, when the platform has one. A machine
-    /// without one leaves the kernel's wall clock reading as uptime.
+    /// The real-time clock accessible to the kernel, if there is one.
     pub(crate) rtc: Option<MmioRegion>,
     pub(crate) virtio: Slots<VirtioMmioSlot, MAX_VIRTIO_MMIO_SLOTS>,
     /// The PCIe ECAM host bridge, when the firmware describes one.

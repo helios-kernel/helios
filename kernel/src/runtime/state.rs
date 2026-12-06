@@ -885,15 +885,21 @@ where
         Rtc: RealTimeClock,
     {
         let wall = Self::read_rtc(rtc);
+        self.seed_wall_clock_at(current_ticks, wall, Rtc::SOURCE);
+        wall
+    }
+
+    /// Seeds the clock from an RTC sample already taken at `sample_ticks`,
+    /// for example by firmware just before it handed control to the kernel.
+    pub fn seed_wall_clock_at(&self, sample_ticks: u64, wall: UnixSeconds, source: &'static str) {
         self.inner
             .wall_clock
-            .seed(self.offset_for(current_ticks, wall));
+            .seed(self.offset_for(sample_ticks, wall));
         tracing::info!(
             "wall clock seeded source={} unix_seconds={}",
-            Rtc::SOURCE,
+            source,
             wall.get()
         );
-        wall
     }
 
     /// Moves the wall clock to `wall`, a reading the real-time clock

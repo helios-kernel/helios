@@ -29,7 +29,6 @@ use helios_hal::cpu::{
 };
 use helios_hal::fs::BlockDevice as _;
 use helios_hal::pmm::PhysFrame;
-use helios_hal::rtc::RealTimeClock;
 use helios_hal::tagging::AllocationTags;
 use helios_hal::watchdog::Watchdog;
 use helios_kernel::hibernate::{
@@ -56,7 +55,6 @@ use crate::input::Aarch64VirtioInputDevice;
 use crate::iommu::Aarch64VirtioIommuDevice;
 use crate::net::Aarch64VirtioNetDevice;
 use crate::platform::PsciConduit;
-use crate::rtc::Pl031Rtc;
 use crate::snd::Aarch64VirtioSndDevice;
 use crate::vsock::Aarch64VirtioVsockDevice;
 
@@ -454,7 +452,7 @@ pub(crate) fn probe_and_resume_if_present<WatchdogImpl, MeasuredBootImpl>(
     debug_state: &crate::debug_state::RuntimeState,
     pool: &UserMemoryPool,
     root_entropy: &RootEntropy,
-    rtc: Option<&Pl031Rtc>,
+    wall_clock_seeded: bool,
     devices: &mut Aarch64HibernateDevices,
     physical_memory_offset: usize,
     extra_protected: &[Range<u64>],
@@ -581,17 +579,13 @@ pub(crate) fn probe_and_resume_if_present<WatchdogImpl, MeasuredBootImpl>(
     // Collect fresh per-boot handoff state BEFORE quiescing devices.
     let mut fresh_entropy = [0_u8; 32];
     root_entropy.fill(&mut fresh_entropy);
-    let rtc_unix_nanos = rtc.and_then(|clock| {
-        clock
-            .read()
-            .ok()
-            .and_then(|secs| u64::try_from(secs.as_nanos()).ok())
-    });
+    let boot_monotonic_ticks = cpu.now().ticks();
     let handoff = ResumeHandoff {
         image_id: loaded.header.image_id,
         fresh_entropy,
-        rtc_unix_nanos,
-        boot_monotonic_ticks: cpu.now().ticks(),
+        rtc_unix_nanos: wall_clock_seeded
+            .then(|| debug_state.wall_clock_nanos(boot_monotonic_ticks)),
+        boot_monotonic_ticks,
     };
 
     if let Err(error) = devices.quiesce_all() {
