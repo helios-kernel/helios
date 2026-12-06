@@ -62,7 +62,9 @@ use crossbeam_utils::CachePadded;
 use helios_hal::cpu::current_processor;
 use helios_hal::pmm::PhysFrame;
 use spin::Mutex;
-use zrip::{CompressContext, CompressError, DecompressContext};
+use zrip_core::error::CompressError;
+use zrip_decode::context::DecompressContext;
+use zrip_encode::context::CompressContext;
 
 /// Bytes in the pages the pool compresses.
 pub const COMPRESSED_PAGE_BYTES: usize = PhysFrame::SIZE;
@@ -226,7 +228,7 @@ pub struct CompressedPage {
 /// Whether zstd has the compression level `level`. The level table is
 /// the encoder's; it is asked rather than copied.
 fn level_exists(level: i32) -> bool {
-    zrip::encode::strategy::level_params(level).is_some()
+    zrip_encode::strategy::level_params(level).is_some()
 }
 
 impl CompressedPool {
