@@ -20,9 +20,10 @@
 //!   take no lock shared with another processor. Both reuse the executing
 //!   processor's workspace: an encoder built the first time that
 //!   processor compresses, and rebuilt only when the level changes, and a
-//!   decoder built the first time it decompresses. The workspace sits
-//!   behind a spin lock that only tasks on that processor take; nothing
-//!   an interrupt handler runs reaches it.
+//!   decoder whose entire workspace is reserved when the pool is built.
+//!   Decoding writes directly to the caller's page without allocating.
+//!   The workspace sits behind a spin lock that only tasks on that
+//!   processor take; nothing an interrupt handler runs reaches it.
 //! - **Accounting is lock-free.** Storing a page reserves its bytes
 //!   against the limit with one compare-and-swap loop on the pool's
 //!   stored-bytes word; dropping a page gives them back with one
@@ -61,7 +62,9 @@ use crossbeam_utils::CachePadded;
 use helios_hal::cpu::current_processor;
 use helios_hal::pmm::PhysFrame;
 use spin::Mutex;
-use zrip::{CompressContext, CompressError, DecompressContext};
+use zrip_core::error::CompressError;
+use zrip_decode::context::DecompressContext;
+use zrip_encode::context::CompressContext;
 
 /// Bytes in the pages the pool compresses.
 pub const COMPRESSED_PAGE_BYTES: usize = PhysFrame::SIZE;
@@ -141,11 +144,19 @@ struct Settings {
 }
 
 /// One processor's zstd state.
-#[derive(Default)]
 struct Workspace {
     /// The encoder and the level it was built for.
     encoder: Option<(i32, CompressContext)>,
-    decoder: Option<DecompressContext>,
+    decoder: DecompressContext,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Self {
+            encoder: None,
+            decoder: DecompressContext::with_block_capacity(COMPRESSED_PAGE_BYTES),
+        }
+    }
 }
 
 impl Workspace {
@@ -217,7 +228,7 @@ pub struct CompressedPage {
 /// Whether zstd has the compression level `level`. The level table is
 /// the encoder's; it is asked rather than copied.
 fn level_exists(level: i32) -> bool {
-    zrip::encode::strategy::level_params(level).is_some()
+    zrip_encode::strategy::level_params(level).is_some()
 }
 
 impl CompressedPool {
@@ -327,6 +338,12 @@ impl CompressedPool {
             }
             Err(error) => panic!("zstd refused a page at a level the pool accepted: {error:?}"),
         };
+        self.store(row, &frame[..len])
+    }
+
+    fn store(&self, row: &ProcessorRow, frame: &[u8]) -> Result<CompressedPage, CompressRefusal> {
+        let shared = &self.shared;
+        let len = frame.len();
         let holdings = &shared.holdings;
         let mut stored = holdings.stored_bytes.load(Ordering::Relaxed);
         loop {
@@ -351,7 +368,7 @@ impl CompressedPool {
         holdings.stored_pages.fetch_add(1, Ordering::Relaxed);
         row.counters.stores.fetch_add(1, Ordering::Relaxed);
         Ok(CompressedPage {
-            bytes: Box::from(&frame[..len]),
+            bytes: Box::from(frame),
             pool: Arc::clone(shared),
         })
     }
@@ -369,17 +386,14 @@ impl CompressedPage {
         let mut workspace = row.workspace.lock();
         let decoded = workspace
             .decoder
-            .get_or_insert_with(DecompressContext::new)
-            .decompress_with_limit(&self.bytes, COMPRESSED_PAGE_BYTES)
+            .decompress_to_slice(&self.bytes, page)
             .unwrap_or_else(|error| {
                 panic!("a page the pool compressed does not decompress: {error:?}")
             });
         assert_eq!(
-            decoded.len(),
-            COMPRESSED_PAGE_BYTES,
+            decoded, COMPRESSED_PAGE_BYTES,
             "a compressed page decompressed to the wrong length"
         );
-        page.copy_from_slice(&decoded);
         row.counters.loads.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -393,6 +407,10 @@ impl Drop for CompressedPage {
         holdings.stored_pages.fetch_sub(1, Ordering::Relaxed);
     }
 }
+
+#[cfg(test)]
+#[path = "compressed_alloc.rs"]
+mod alloc_tests;
 
 #[cfg(test)]
 mod tests {

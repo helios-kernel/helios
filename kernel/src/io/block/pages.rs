@@ -32,9 +32,8 @@
 //! the cache's `start_writeback`). `fill` allocates no page and takes no
 //! lock an interrupt handler can reach: decompression uses the executing
 //! processor's workspace in the compressed pool, behind a spin lock that
-//! only tasks on that processor take. The decoder in that workspace is
-//! built on the processor's first decompression and keeps its tables, so
-//! that is the one kernel-heap allocation a write-back can still make.
+//! only tasks on that processor take. The pool reserves every decoder's
+//! workspace at construction, so even the first `fill` allocates nothing.
 //! The completion and the drop of a
 //! buffer may run in the device's interrupt handler, so neither blocks nor
 //! takes a lock an interrupt handler cannot take: the cache's half is the
