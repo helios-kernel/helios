@@ -338,6 +338,12 @@ impl CompressedPool {
             }
             Err(error) => panic!("zstd refused a page at a level the pool accepted: {error:?}"),
         };
+        self.store(row, &frame[..len])
+    }
+
+    fn store(&self, row: &ProcessorRow, frame: &[u8]) -> Result<CompressedPage, CompressRefusal> {
+        let shared = &self.shared;
+        let len = frame.len();
         let holdings = &shared.holdings;
         let mut stored = holdings.stored_bytes.load(Ordering::Relaxed);
         loop {
@@ -362,7 +368,7 @@ impl CompressedPool {
         holdings.stored_pages.fetch_add(1, Ordering::Relaxed);
         row.counters.stores.fetch_add(1, Ordering::Relaxed);
         Ok(CompressedPage {
-            bytes: Box::from(&frame[..len]),
+            bytes: Box::from(frame),
             pool: Arc::clone(shared),
         })
     }
@@ -402,6 +408,10 @@ impl Drop for CompressedPage {
         holdings.stored_pages.fetch_sub(1, Ordering::Relaxed);
     }
 }
+
+#[cfg(test)]
+#[path = "compressed_alloc.rs"]
+mod alloc_tests;
 
 #[cfg(test)]
 mod tests {
