@@ -1542,6 +1542,10 @@ impl Cpu for Aarch64Cpu {
         // `FrozenMachine` still holds `Aarch64WakeOnlyMask`, so keep the GIC
         // CPU interface priority mask at wake-only until `FrozenMachine` thaws.
         let _ = gic::raise_priority_mask_to_wake_only();
+        // The trampoline masked all exceptions. Restore IRQ delivery only
+        // after the image's vectors and the wake-only GIC state are live.
+        // SAFETY: the BSP has restored its vector base and interrupt routes.
+        unsafe { unmask_irq() };
     }
 
     fn wake_processor(&self, processor: ProcessorId) {
