@@ -150,12 +150,6 @@ struct OpenDir {
     identity: Identity,
     handle: Option<InodeHandle>,
     bound: DirBound,
-    /// Whether this stream has already served a `readdir`. Linux FUSE handles
-    /// `lseek(dirfd, 0, SEEK_SET)` (`rewinddir(3)`) in the VFS without sending
-    /// a request, so a `readdir` at offset `0` once `started` is true signals
-    /// a rewind and refreshes `bound`, while the initial `readdir(0)` keeps
-    /// the bound captured at `opendir`.
-    started: bool,
 }
 
 /// One open file handle (`FUSE_OPEN` / `FUSE_CREATE` / `FUSE_TMPFILE` ..
@@ -1091,7 +1085,6 @@ impl<S: BlockSink, B> State<S, B> {
                 identity,
                 handle: dir_handle,
                 bound,
-                started: false,
             },
         );
         self.increment_open_count(ino);
@@ -1137,33 +1130,16 @@ impl<S: BlockSink, B> State<S, B> {
                 Err(error) => return Err(read_errno(&error)),
             }
         };
-        let (open_started, open_bound) = {
-            let open = self.open_dirs.get(&fh.0).ok_or(Errno::EBADF)?;
-            (open.started, open.bound)
-        };
-        let bound = if offset == 0 && open_started {
-            // Refresh the upper `DIR_INDEX` bound on rewind (`rewinddir(3)` ->
-            // `lseek(dirfd, 0, SEEK_SET)` in the Linux VFS, which FUSE does not
-            // forward to the daemon), matching Linux `fs/btrfs/inode.c`, commit
-            // `fd968e683bd9`.
-            let refreshed = snapshot
+        let open = self.open_dirs.get_mut(&fh.0).ok_or(Errno::EBADF)?;
+        if offset == 0 {
+            // FUSE does not forward rewinddir, even between opendir and
+            // the first read. Offset zero starts a new bounded pass.
+            open.bound = snapshot
                 .dir_bound(&directory)
                 .await
                 .map_err(|error| read_errno(&error))?;
-            self.open_dirs
-                .get_mut(&fh.0)
-                .expect("open directory handle checked above")
-                .bound = refreshed;
-            refreshed
-        } else {
-            if !open_started {
-                self.open_dirs
-                    .get_mut(&fh.0)
-                    .expect("open directory handle checked above")
-                    .started = true;
-            }
-            open_bound
-        };
+        }
+        let bound = open.bound;
         // The format stores neither `.` nor `..`; the kernel reports both.
         for (cookie, entry_ino, name) in [(1, ino, "."), (2, parent_ino, "..")] {
             if offset < cookie && emit(entry_ino, cookie, FileType::Directory, OsStr::new(name)) {
@@ -2339,7 +2315,7 @@ mod tests {
     }
 
     #[test]
-    fn opendir_keeps_open_bound_on_first_readdir_and_refreshes_on_rewind() {
+    fn readdir_refreshes_the_bound_at_offset_zero_even_on_the_first_read() {
         let (_image, mut state) = test_state();
         let owner = Owner {
             uid: 0,
@@ -2361,8 +2337,8 @@ mod tests {
                 .expect("create initial cjk");
         }
 
-        // Open `work`, then add an entry before the first `readdir(0)`. The
-        // open-time bound hides the entry added after `opendir`.
+        // generic/471 rewinds after creating entries but before reading;
+        // FUSE sees only opendir followed by READDIR at offset zero.
         let fh = block_on(state.opendir(dir)).expect("opendir");
         block_on(state.create(
             dir,
@@ -2375,8 +2351,8 @@ mod tests {
         .expect("create after-open");
         let first_pass = list_names(&mut state, dir, fh);
         assert!(
-            !first_pass.iter().any(|name| name == "after-open"),
-            "first readdir(0) must keep opendir's bound: {first_pass:?}"
+            first_pass.iter().any(|name| name == "after-open"),
+            "a rewind before the first read must see the new entry: {first_pass:?}"
         );
 
         // A second `readdir(0)` on the same handle (`rewinddir(3)`) refreshes

@@ -10,7 +10,6 @@ use helios_wit_rpc::inspector::helios::system::programs::{
     MountRight, NetworkGrant, NetworkRight, ProcessGrant, ProcessRight, SettingsGrant,
     SettingsRight, TerminalGrant, TerminalRight,
 };
-use helios_wit_rpc::inspector_fs;
 
 use crate::serial::RpcClient;
 
@@ -33,7 +32,6 @@ pub(crate) struct ExecInContainerRequest {
     pub(crate) args: Vec<String>,
     pub(crate) env: Vec<(String, String)>,
     pub(crate) mounts: Vec<ContainerMountBind>,
-    pub(crate) scratch_dir: Option<String>,
 }
 
 /// Why a program the inspector asked the guest to run did not run.
@@ -54,12 +52,6 @@ pub(crate) enum ProgramError {
     Invoke {
         #[source]
         source: RpcError,
-    },
-    #[error("failed to prepare container scratch directory {path:?}: {source}")]
-    PrepareScratchDir {
-        path: String,
-        #[source]
-        source: Box<inspector_fs::FsRpcError>,
     },
     #[error("{}: {detail}", exec_error_kind_label(*kind))]
     Refused { kind: ExecErrorKind, detail: String },
@@ -255,14 +247,6 @@ pub async fn exec_in_container(
     mut request: ExecInContainerRequest,
 ) -> Result<ExecResult, ProgramError> {
     request.path = normalize_absolute(&request.path)?;
-    if let Some(scratch) = &request.scratch_dir {
-        inspector_fs::mkdir(client, scratch)
-            .await
-            .map_err(|source| ProgramError::PrepareScratchDir {
-                path: scratch.clone(),
-                source: Box::new(source),
-            })?;
-    }
     let root = ContainerMount {
         source_path: "/".to_owned(),
         target_path: "/".to_owned(),
