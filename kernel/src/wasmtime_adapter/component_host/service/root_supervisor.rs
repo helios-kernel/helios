@@ -973,7 +973,7 @@ where
         Ok(source) => source,
         Err(error) => return Ok(Err(error)),
     };
-    // The launch owns the child's inline grants. Assemble it in one place:
+    // The launch owns the child's authority. Assemble it in one place:
     // a by-value builder chain gives each step another launch-sized stack
     // temporary when the debug kernel polls this hostcall on the guest fiber.
     let launch = ProgramLaunch {

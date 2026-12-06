@@ -370,11 +370,6 @@ impl<
         }
     }
 
-    pub(super) fn with_oom_policy(mut self, oom_policy: crate::OomPolicy) -> Self {
-        self.oom_policy = oom_policy;
-        self
-    }
-
     pub(super) fn with_launched_instance(
         mut self,
         launched_instance: crate::RegisteredInstance,
