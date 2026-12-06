@@ -40,11 +40,11 @@ fn decoding_on_a_cold_processor_never_allocates() {
     let source = include_bytes!("../src/memory/compressed.rs");
     // Repeat a kilobyte of text so even the fastest level admits the page.
     let page = core::array::from_fn(|i| source[i % 1024]);
-    let pattern = core::array::from_fn(|i| (i % 251) as u8);
+    let short_run = core::array::from_fn(|i| source[i % 40]);
     let mut stored = Vec::new();
     for level in [-7, 1, 3, 4] {
         pool.set_level(level).unwrap();
-        for bytes in [[0; COMPRESSED_PAGE_BYTES], pattern, page] {
+        for bytes in [[0; COMPRESSED_PAGE_BYTES], short_run, page] {
             stored.push((pool.compress(&bytes).unwrap(), bytes));
         }
     }
