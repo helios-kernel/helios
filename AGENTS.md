@@ -444,7 +444,10 @@ does.
   `core::hint::spin_loop()` is for sub-microsecond hardware synchronisation
   only: a UART FIFO drain, a virtio descriptor completion, critical-section
   contention. Readiness, channel messages and transport replies are awaited
-  through `Notify`, oneshot channels, or `yield_now().await`.
+  through `Notify`, oneshot channels, or `yield_now().await`. The one
+  permitted spin on software state is the executor's bounded, adaptive idle
+  haltpoll window, entered only when a processor's run queues are empty and
+  backed by the interrupt-masked parked-state handshake so no wake is lost.
 - A signal is armed before the condition is tested, never after, so that a
   wake-up between the test and the park cannot be lost. `Notify::notify_all`
   is a broadcast to waits that already exist; `notify_one` and
