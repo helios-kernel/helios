@@ -230,17 +230,17 @@ macro_rules! delegate_path_handles {
 }
 pub(crate) use delegate_path_handles;
 
-// Keep device I/O state out of the mounted lookup future. Otherwise even a
+// Keep device I/O state out of the mounted operation's future. Otherwise even a
 // bootfs open reserves the largest disk tree walk at each level of the WASI
 // hostcall. Construct the selected future out of line so its temporaries
 // do not occupy the caller's stack in unoptimized builds either.
-fn pinned_lookup<F: core::future::Future>(make: impl FnOnce() -> F) -> core::pin::Pin<Box<F>> {
+fn pin_mount_io<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
     Box::pin(make())
 }
 
-macro_rules! lookup_future {
+macro_rules! mount_future {
     ($op:expr, io) => {
-        pinned_lookup(|| $op)
+        pin_mount_io(|| $op)
     };
     ($op:expr) => {
         $op
@@ -251,7 +251,7 @@ macro_rules! lookup_future {
 /// [`FileSystem`] implementation that forwards each operation to the kind
 /// it holds. Adding a kind is one line here.
 macro_rules! mount_kinds {
-    ($($(#[$doc:meta])* $kind:ident($fs:ty => $open:ty $(, $lookup:ident)?)),+ $(,)?) => {
+    ($($(#[$doc:meta])* $kind:ident($fs:ty => $open:ty $(, $io:ident)?)),+ $(,)?) => {
         /// A mounted filesystem of one of the kinds the kernel builds.
         pub enum MountedFs<S: Storage> {
             $($(#[$doc])* $kind($fs),)+
@@ -279,12 +279,12 @@ macro_rules! mount_kinds {
             type Dir = MountedDir<S>;
 
             async fn stat(&self, path: FsPath<'_>) -> FsResult<Metadata> {
-                match self { $(Self::$kind(fs) => lookup_future!(fs.stat(path) $(, $lookup)?).await,)+ }
+                match self { $(Self::$kind(fs) => mount_future!(fs.stat(path) $(, $io)?).await,)+ }
             }
 
             async fn stat_handle(&self, handle: &MountedOpenHandle) -> FsResult<Metadata> {
                 match (self, handle) {
-                    $((Self::$kind(fs), MountedOpenHandle::$kind(handle)) => lookup_future!(fs.stat_handle(handle) $(, $lookup)?).await,)+
+                    $((Self::$kind(fs), MountedOpenHandle::$kind(handle)) => mount_future!(fs.stat_handle(handle) $(, $io)?).await,)+
                     _ => Err(FsError::CrossDevice),
                 }
             }
@@ -297,7 +297,7 @@ macro_rules! mount_kinds {
                 payer: &crate::StoragePayer,
             ) -> FsResult<Opened<MountedOpenHandle>> {
                 match self {
-                    $(Self::$kind(fs) => lookup_future!(fs.open(path, flags, now, payer) $(, $lookup)?).await.map(|opened| Opened {
+                    $(Self::$kind(fs) => mount_future!(fs.open(path, flags, now, payer) $(, $io)?).await.map(|opened| Opened {
                         metadata: opened.metadata,
                         handle: MountedOpenHandle::$kind(opened.handle),
                     }),)+
@@ -312,8 +312,7 @@ macro_rules! mount_kinds {
                 payer: &crate::StoragePayer,
             ) -> FsResult<Opened<MountedOpenHandle>> {
                 match self {
-                    $(Self::$kind(fs) => fs
-                        .open_tmpfile(directory, exclusive, now, payer)
+                    $(Self::$kind(fs) => mount_future!(fs.open_tmpfile(directory, exclusive, now, payer) $(, $io)?)
                         .await
                         .map(|opened| Opened {
                             metadata: opened.metadata,
@@ -328,7 +327,7 @@ macro_rules! mount_kinds {
                 offset: u64,
                 max_bytes: usize,
             ) -> FsResult<Bytes> {
-                match self { $(Self::$kind(fs) => fs.read_at(path, offset, max_bytes).await,)+ }
+                match self { $(Self::$kind(fs) => mount_future!(fs.read_at(path, offset, max_bytes) $(, $io)?).await,)+ }
             }
 
             async fn read_handle_at(
@@ -339,7 +338,7 @@ macro_rules! mount_kinds {
             ) -> FsResult<Bytes> {
                 match (self, handle) {
                     $((Self::$kind(fs), MountedOpenHandle::$kind(handle)) => {
-                        fs.read_handle_at(handle, offset, max_bytes).await
+                        mount_future!(fs.read_handle_at(handle, offset, max_bytes) $(, $io)?).await
                     })+
                     _ => Err(FsError::CrossDevice),
                 }
@@ -355,7 +354,7 @@ macro_rules! mount_kinds {
             ) -> FsResult<MountedWrite<S>> {
                 match self {
                     $(Self::$kind(fs) => {
-                        fs.prepare_write(path, position, len, now, payer).await.map(MountedWrite::$kind)
+                        mount_future!(fs.prepare_write(path, position, len, now, payer) $(, $io)?).await.map(MountedWrite::$kind)
                     })+
                 }
             }
@@ -370,7 +369,7 @@ macro_rules! mount_kinds {
             ) -> FsResult<MountedWrite<S>> {
                 match (self, handle) {
                     $((Self::$kind(fs), MountedOpenHandle::$kind(handle)) => {
-                        fs.prepare_write_handle(handle, position, len, now, payer)
+                        mount_future!(fs.prepare_write_handle(handle, position, len, now, payer) $(, $io)?)
                             .await
                             .map(MountedWrite::$kind)
                     })+
@@ -385,7 +384,7 @@ macro_rules! mount_kinds {
                 now: u64,
                 payer: &crate::StoragePayer,
             ) -> FsResult<()> {
-                match self { $(Self::$kind(fs) => fs.set_size(path, size, now, payer).await,)+ }
+                match self { $(Self::$kind(fs) => mount_future!(fs.set_size(path, size, now, payer) $(, $io)?).await,)+ }
             }
 
             async fn set_size_handle(
@@ -397,7 +396,7 @@ macro_rules! mount_kinds {
             ) -> FsResult<()> {
                 match (self, handle) {
                     $((Self::$kind(fs), MountedOpenHandle::$kind(handle)) => {
-                        fs.set_size_handle(handle, size, now, payer).await
+                        mount_future!(fs.set_size_handle(handle, size, now, payer) $(, $io)?).await
                     })+
                     _ => Err(FsError::CrossDevice),
                 }
@@ -413,7 +412,7 @@ macro_rules! mount_kinds {
             ) -> FsResult<()> {
                 match self {
                     $(Self::$kind(fs) => {
-                        fs.set_times(path, access_nanos, modified_nanos, now, payer).await
+                        mount_future!(fs.set_times(path, access_nanos, modified_nanos, now, payer) $(, $io)?).await
                     })+
                 }
             }
@@ -428,7 +427,7 @@ macro_rules! mount_kinds {
             ) -> FsResult<()> {
                 match (self, handle) {
                     $((Self::$kind(fs), MountedOpenHandle::$kind(handle)) => {
-                        fs.set_times_handle(handle, access_nanos, modified_nanos, now, payer).await
+                        mount_future!(fs.set_times_handle(handle, access_nanos, modified_nanos, now, payer) $(, $io)?).await
                     })+
                     _ => Err(FsError::CrossDevice),
                 }
@@ -436,14 +435,14 @@ macro_rules! mount_kinds {
 
             async fn open_dir(&self, path: FsPath<'_>) -> FsResult<MountedDir<S>> {
                 match self {
-                    $(Self::$kind(fs) => lookup_future!(fs.open_dir(path) $(, $lookup)?).await.map(MountedDir::$kind),)+
+                    $(Self::$kind(fs) => mount_future!(fs.open_dir(path) $(, $io)?).await.map(MountedDir::$kind),)+
                 }
             }
 
             async fn open_dir_handle(&self, handle: &MountedOpenHandle) -> FsResult<MountedDir<S>> {
                 match (self, handle) {
                     $((Self::$kind(fs), MountedOpenHandle::$kind(handle)) => {
-                        lookup_future!(fs.open_dir_handle(handle) $(, $lookup)?).await.map(MountedDir::$kind)
+                        mount_future!(fs.open_dir_handle(handle) $(, $io)?).await.map(MountedDir::$kind)
                     })+
                     _ => Err(FsError::CrossDevice),
                 }
@@ -455,7 +454,7 @@ macro_rules! mount_kinds {
                 now: u64,
                 payer: &crate::StoragePayer,
             ) -> FsResult<()> {
-                match self { $(Self::$kind(fs) => fs.create_directory(path, now, payer).await,)+ }
+                match self { $(Self::$kind(fs) => mount_future!(fs.create_directory(path, now, payer) $(, $io)?).await,)+ }
             }
 
             async fn remove_directory(
@@ -464,7 +463,7 @@ macro_rules! mount_kinds {
                 now: u64,
                 payer: &crate::StoragePayer,
             ) -> FsResult<()> {
-                match self { $(Self::$kind(fs) => fs.remove_directory(path, now, payer).await,)+ }
+                match self { $(Self::$kind(fs) => mount_future!(fs.remove_directory(path, now, payer) $(, $io)?).await,)+ }
             }
 
             async fn unlink(
@@ -473,7 +472,7 @@ macro_rules! mount_kinds {
                 now: u64,
                 payer: &crate::StoragePayer,
             ) -> FsResult<()> {
-                match self { $(Self::$kind(fs) => fs.unlink(path, now, payer).await,)+ }
+                match self { $(Self::$kind(fs) => mount_future!(fs.unlink(path, now, payer) $(, $io)?).await,)+ }
             }
 
             async fn rename(
@@ -484,7 +483,7 @@ macro_rules! mount_kinds {
                 now: u64,
                 payer: &crate::StoragePayer,
             ) -> FsResult<()> {
-                match self { $(Self::$kind(fs) => fs.rename(source, destination, mode, now, payer).await,)+ }
+                match self { $(Self::$kind(fs) => mount_future!(fs.rename(source, destination, mode, now, payer) $(, $io)?).await,)+ }
             }
 
             async fn link(
@@ -494,7 +493,7 @@ macro_rules! mount_kinds {
                 now: u64,
                 payer: &crate::StoragePayer,
             ) -> FsResult<()> {
-                match self { $(Self::$kind(fs) => fs.link(existing, link, now, payer).await,)+ }
+                match self { $(Self::$kind(fs) => mount_future!(fs.link(existing, link, now, payer) $(, $io)?).await,)+ }
             }
 
             async fn link_handle(
@@ -506,7 +505,7 @@ macro_rules! mount_kinds {
             ) -> FsResult<()> {
                 match (self, handle) {
                     $((Self::$kind(fs), MountedOpenHandle::$kind(handle)) => {
-                        fs.link_handle(handle, link, now, payer).await
+                        mount_future!(fs.link_handle(handle, link, now, payer) $(, $io)?).await
                     })+
                     _ => Err(FsError::CrossDevice),
                 }
@@ -519,34 +518,34 @@ macro_rules! mount_kinds {
                 now: u64,
                 payer: &crate::StoragePayer,
             ) -> FsResult<()> {
-                match self { $(Self::$kind(fs) => fs.symlink(target, link, now, payer).await,)+ }
+                match self { $(Self::$kind(fs) => mount_future!(fs.symlink(target, link, now, payer) $(, $io)?).await,)+ }
             }
 
             async fn read_link(&self, path: FsPath<'_>) -> FsResult<String> {
-                match self { $(Self::$kind(fs) => lookup_future!(fs.read_link(path) $(, $lookup)?).await,)+ }
+                match self { $(Self::$kind(fs) => mount_future!(fs.read_link(path) $(, $io)?).await,)+ }
             }
 
             async fn sync(&self, path: FsPath<'_>) -> FsResult<()> {
-                match self { $(Self::$kind(fs) => fs.sync(path).await,)+ }
+                match self { $(Self::$kind(fs) => mount_future!(fs.sync(path) $(, $io)?).await,)+ }
             }
 
             async fn sync_handle(&self, handle: &MountedOpenHandle) -> FsResult<()> {
                 match (self, handle) {
                     $((Self::$kind(fs), MountedOpenHandle::$kind(handle)) => {
-                        fs.sync_handle(handle).await
+                        mount_future!(fs.sync_handle(handle) $(, $io)?).await
                     })+
                     _ => Err(FsError::CrossDevice),
                 }
             }
 
             async fn sync_data(&self, path: FsPath<'_>) -> FsResult<()> {
-                match self { $(Self::$kind(fs) => fs.sync_data(path).await,)+ }
+                match self { $(Self::$kind(fs) => mount_future!(fs.sync_data(path) $(, $io)?).await,)+ }
             }
 
             async fn sync_data_handle(&self, handle: &MountedOpenHandle) -> FsResult<()> {
                 match (self, handle) {
                     $((Self::$kind(fs), MountedOpenHandle::$kind(handle)) => {
-                        fs.sync_data_handle(handle).await
+                        mount_future!(fs.sync_data_handle(handle) $(, $io)?).await
                     })+
                     _ => Err(FsError::CrossDevice),
                 }
@@ -565,7 +564,7 @@ macro_rules! mount_kinds {
 
         impl<S: Storage> DirStream for MountedDir<S> {
             async fn read(&self, cookie: DirCookie, max_entries: usize) -> FsResult<Vec<DirEntry>> {
-                match self { $(Self::$kind(dir) => lookup_future!(dir.read(cookie, max_entries) $(, $lookup)?).await,)+ }
+                match self { $(Self::$kind(dir) => mount_future!(dir.read(cookie, max_entries) $(, $io)?).await,)+ }
             }
 
             async fn rewind(&mut self) -> FsResult<()> {
