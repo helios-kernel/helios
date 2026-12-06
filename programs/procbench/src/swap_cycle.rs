@@ -60,6 +60,7 @@ const FILLED_PREFIX: &str = "filled=";
 const VERIFIED_PREFIX: &str = "verified=";
 
 /// The parent's options.
+#[derive(Debug)]
 pub(crate) struct Options {
     mib: u64,
     seed: u64,
@@ -122,6 +123,41 @@ fn fill_page(seed: u64, index: u64, page: &mut [u8]) {
     for word in page.as_chunks_mut::<{ size_of::<u64>() }>().0 {
         word.copy_from_slice(&generator.next().to_le_bytes());
     }
+}
+
+/// Fills every page in `region` with its per-page pattern and, when
+/// `corrupt_page` is set, flips the first byte of that page.
+fn fill_region(seed: u64, region: &mut [u8], corrupt_page: Option<u64>) {
+    let (pages, remainder) = region.as_chunks_mut::<PAGE_BYTES>();
+    debug_assert!(remainder.is_empty());
+    for (index, page) in pages.iter_mut().enumerate() {
+        fill_page(seed, index as u64, page);
+    }
+    if let Some(page) = corrupt_page {
+        // `Options::parse` bounds the index by the page count.
+        let index = usize::try_from(page).expect("page fits usize");
+        pages[index][0] ^= 0xFF;
+    }
+}
+
+/// Checks every page in `region` against its expected pattern, returning the
+/// first mismatching page and byte offset.
+fn verify_region(seed: u64, region: &[u8]) -> Result<(), ProcbenchError> {
+    let (pages, remainder) = region.as_chunks::<PAGE_BYTES>();
+    debug_assert!(remainder.is_empty());
+    let mut expected = [0u8; PAGE_BYTES];
+    for (index, page) in pages.iter().enumerate() {
+        fill_page(seed, index as u64, &mut expected);
+        if let Some(offset) = page.iter().zip(&expected).position(|(a, e)| a != e) {
+            return Err(ProcbenchError::PageMismatch {
+                page: index as u64,
+                offset,
+                expected: expected[offset],
+                actual: page[offset],
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The swap counters at one instant.
@@ -374,18 +410,7 @@ pub(crate) async fn swap_child(args: impl Iterator<Item = String>) -> Result<(),
         .try_reserve_exact(bytes)
         .map_err(|_| ProcbenchError::HogAllocation { bytes })?;
     region.resize(bytes, 0);
-    for (index, page) in region
-        .as_chunks_mut::<PAGE_BYTES>()
-        .0
-        .iter_mut()
-        .enumerate()
-    {
-        fill_page(seed, index as u64, page);
-    }
-    if let Some(page) = corrupt_page {
-        // `Options::parse` bounds the index by the page count.
-        region[usize::try_from(page).expect("page fits usize") * PAGE_BYTES] ^= 0xFF;
-    }
+    fill_region(seed, &mut region, corrupt_page);
 
     // Blocking here is what leaves the child idle: nothing runs in it
     // until the parent writes to its stdin.
@@ -402,20 +427,127 @@ pub(crate) async fn swap_child(args: impl Iterator<Item = String>) -> Result<(),
         return Err(ProcbenchError::NeverWoken);
     }
 
-    let mut expected = [0u8; PAGE_BYTES];
-    for (index, page) in region.as_chunks::<PAGE_BYTES>().0.iter().enumerate() {
-        fill_page(seed, index as u64, &mut expected);
-        if let Some(offset) = page.iter().zip(&expected).position(|(a, e)| a != e) {
-            return Err(ProcbenchError::PageMismatch {
-                page: index as u64,
-                offset,
-                expected: expected[offset],
-                actual: page[offset],
-            });
-        }
-    }
+    verify_region(seed, &region)?;
     println!("{VERIFIED_PREFIX}{pages}");
     io::stdout()
         .flush()
         .map_err(|source| ProcbenchError::ChildIo { source })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fill_and_verify_round_trip() {
+        let mut region = vec![0u8; 8 * PAGE_BYTES];
+        fill_region(DEFAULT_SEED, &mut region, None);
+        verify_region(DEFAULT_SEED, &region).expect("uncorrupted region should verify");
+
+        let mismatch = verify_region(DEFAULT_SEED ^ 1, &region)
+            .expect_err("wrong seed should report page 0 mismatch");
+        assert!(
+            matches!(mismatch, ProcbenchError::PageMismatch { page: 0, .. }),
+            "expected page 0 mismatch, got {mismatch:?}"
+        );
+    }
+
+    #[test]
+    fn corrupt_page_reports_exact_page_and_byte() {
+        let mut region = vec![0u8; 16 * PAGE_BYTES];
+        fill_region(DEFAULT_SEED, &mut region, Some(7));
+
+        let err = verify_region(DEFAULT_SEED, &region)
+            .expect_err("corrupted page should fail verification");
+        match err {
+            ProcbenchError::PageMismatch {
+                page,
+                offset,
+                expected,
+                actual,
+            } => {
+                assert_eq!(page, 7);
+                assert_eq!(offset, 0);
+                assert_eq!(actual, expected ^ 0xFF);
+            }
+            other => panic!("expected PageMismatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn verify_reports_first_mismatching_page_and_offset() {
+        let mut region = vec![0u8; 8 * PAGE_BYTES];
+        fill_region(DEFAULT_SEED, &mut region, None);
+
+        // Corrupt a later page and two offsets in an earlier page; verify
+        // must report the lowest page index and lowest offset within it.
+        region[5 * PAGE_BYTES + 12] ^= 0x01;
+        region[2 * PAGE_BYTES + 4000] ^= 0x80;
+        let expected_byte = region[2 * PAGE_BYTES + 317];
+        region[2 * PAGE_BYTES + 317] ^= 0x5A;
+
+        let err = verify_region(DEFAULT_SEED, &region)
+            .expect_err("multi-page corruption should report first mismatch");
+        match err {
+            ProcbenchError::PageMismatch {
+                page,
+                offset,
+                expected,
+                actual,
+            } => {
+                assert_eq!(page, 2);
+                assert_eq!(offset, 317);
+                assert_eq!(expected, expected_byte);
+                assert_eq!(actual, expected_byte ^ 0x5A);
+            }
+            other => panic!("expected PageMismatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn options_parse_validates_corrupt_page_bounds() {
+        let mut args = [
+            "--mib",
+            "4",
+            "--seed",
+            "42",
+            "--corrupt-page",
+            "1023",
+            "/bin/procbench",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .peekable();
+        let options = Options::parse(&mut args).expect("valid options");
+        assert_eq!(options.mib, 4);
+        assert_eq!(options.seed, 42);
+        assert_eq!(options.corrupt_page, Some(1023));
+        assert_eq!(args.next().as_deref(), Some("/bin/procbench"));
+
+        let mut oob = ["--mib", "1", "--corrupt-page", "256", "/bin/procbench"]
+            .into_iter()
+            .map(str::to_owned)
+            .peekable();
+        let err = Options::parse(&mut oob).expect_err("page == pages must fail");
+        assert!(
+            matches!(
+                err,
+                ProcbenchError::CorruptPageOutOfRange {
+                    page: 256,
+                    pages: 256
+                }
+            ),
+            "expected CorruptPageOutOfRange, got {err:?}"
+        );
+
+        let mut zero_mib = ["--mib", "0", "/bin/procbench"]
+            .into_iter()
+            .map(str::to_owned)
+            .peekable();
+        let err = Options::parse(&mut zero_mib).expect_err("--mib 0 must fail");
+        assert!(
+            matches!(err, ProcbenchError::Usage),
+            "expected Usage, got {err:?}"
+        );
+    }
 }
