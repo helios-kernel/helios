@@ -1152,6 +1152,12 @@ pub trait Cpu: Send + Sync + 'static {
         MemoryTagging::NONE
     }
 
+    /// How to capture allocation tags for usable RAM while the machine is
+    /// frozen. An untagged machine has no tag payload in its snapshot.
+    fn snapshot_tag_reader(&self) -> Option<crate::tagging::SnapshotTagReader> {
+        None
+    }
+
     /// Zero-initializes `size` bytes starting at `ptr`.
     ///
     /// The default implementation falls through to

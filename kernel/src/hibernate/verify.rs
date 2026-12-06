@@ -174,6 +174,7 @@ pub(crate) fn verify_and_parse_chunk_table(
     }
 
     let header_bytes_u64 = HEADER_BYTES as u64;
+    let layout = super::FrameLayout::from_context(&header.bsp_context)?;
     let chunk_count = header.chunk_count as usize;
     let mut chunks = Vec::with_capacity(chunk_count);
     let mut total_frames_acc = 0_u64;
@@ -196,16 +197,17 @@ pub(crate) fn verify_and_parse_chunk_table(
                 reason: "chunk frame_count out of bounds",
             });
         }
-        let expected_uncompressed = desc.frame_count.checked_mul(header.frame_size).ok_or(
-            HibernateError::InvalidChunkDescriptor {
+        let expected_uncompressed = desc
+            .frame_count
+            .checked_mul(layout.record_bytes() as u32)
+            .ok_or(HibernateError::InvalidChunkDescriptor {
                 chunk_index,
                 reason: "uncompressed_len overflow",
-            },
-        )?;
+            })?;
         if desc.uncompressed_len != expected_uncompressed {
             return Err(HibernateError::InvalidChunkDescriptor {
                 chunk_index,
-                reason: "uncompressed_len does not equal frame_count * frame_size",
+                reason: "uncompressed_len does not match the frame data and tag layout",
             });
         }
         let chunk_end_frame = desc
@@ -335,7 +337,7 @@ pub fn verify_image_header_and_table(
 }
 
 /// Verifies the hibernate image end-to-end and streams each decompressed
-/// chunk's bytes to `write_chunk(start_phys_frame, decompressed_bytes)`.
+/// chunk's page bytes and allocation tags to `write_chunk`.
 ///
 /// Every chunk's SHA-256 is verified **before** calling `lz4_flex`
 /// decompression into a buffer bounded by the exact `uncompressed_len`.
@@ -347,7 +349,7 @@ pub fn decode_image_into<F>(
     mut write_chunk: F,
 ) -> Result<HibernateHeader, HibernateError>
 where
-    F: FnMut(u64, &[u8]) -> Result<(), HibernateError>,
+    F: FnMut(u64, &[u8], &[helios_hal::tagging::PackedFrameTags]) -> Result<(), HibernateError>,
 {
     let verified =
         verify_image_header_and_table(image, auth_key, expected_identity, machine_max_frames)?;
@@ -371,7 +373,9 @@ where
         let compressed = &image[start..end];
 
         let actual = verify_and_decompress_chunk(desc, chunk_index, compressed, &mut decomp_buf)?;
-        write_chunk(desc.start_phys_frame, &decomp_buf[..actual])?;
+        let (data, tags) = decomp_buf[..actual]
+            .split_at(desc.frame_count as usize * helios_hal::pmm::PhysFrame::SIZE);
+        write_chunk(desc.start_phys_frame, data, tags.as_chunks().0)?;
     }
 
     Ok(verified.header)

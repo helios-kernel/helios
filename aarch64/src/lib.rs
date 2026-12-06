@@ -1624,6 +1624,13 @@ impl Cpu for Aarch64Cpu {
         self.state.memory_tagging
     }
 
+    fn snapshot_tag_reader(&self) -> Option<helios_hal::tagging::SnapshotTagReader> {
+        self.state
+            .memory_tagging
+            .checking
+            .map(|_| tagging::read_frame_tags as _)
+    }
+
     unsafe fn zero_memory(&self, ptr: NonNull<u8>, size: usize) {
         // SAFETY: caller has guaranteed the buffer is writable; the
         // helper uses `dc zva` for cache-line aligned blocks and

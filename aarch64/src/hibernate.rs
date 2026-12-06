@@ -30,9 +30,10 @@ use helios_hal::cpu::{
 use helios_hal::fs::BlockDevice as _;
 use helios_hal::pmm::PhysFrame;
 use helios_hal::rtc::RealTimeClock;
+use helios_hal::tagging::AllocationTags;
 use helios_hal::watchdog::Watchdog;
 use helios_kernel::hibernate::{
-    DeviceFeatureRecord, HIBERNATE_FREEZE_DEADLINE, HibernateDeviceController,
+    DeviceFeatureRecord, FrameLayout, HIBERNATE_FREEZE_DEADLINE, HibernateDeviceController,
     HibernateDeviceError, HibernateOutcome, HibernateRequest, HibernateRequestError,
     LoadedHibernateImage, ResumeProbe, VirtioBlockHibernateStorage, build_machine_identity,
     collect_boot_protected_ranges, compute_hibernate_reservation_bytes, dram_physical_frame_runs,
@@ -516,6 +517,11 @@ pub(crate) fn probe_and_resume_if_present<WatchdogImpl, MeasuredBootImpl>(
         boot_memory.kernel_sections.image,
         &protected_ranges,
         table_pages,
+        if cpu.memory_tagging().checking.is_some() {
+            FrameLayout::Mte
+        } else {
+            FrameLayout::Bytes
+        },
         |src_phys, frame_bytes| {
             let src_virt = (src_phys as usize)
                 .checked_add(physical_memory_offset)
@@ -530,7 +536,7 @@ pub(crate) fn probe_and_resume_if_present<WatchdogImpl, MeasuredBootImpl>(
                 );
             }
         },
-        |dst_phys, frame_bytes| {
+        |dst_phys, frame_bytes, tags| {
             let dst_virt = (dst_phys as usize)
                 .checked_add(physical_memory_offset)
                 .expect("hibernate restore destination overflows HHDM");
@@ -543,6 +549,11 @@ pub(crate) fn probe_and_resume_if_present<WatchdogImpl, MeasuredBootImpl>(
                     core::ptr::with_exposed_provenance_mut::<u8>(dst_virt),
                     PhysFrame::SIZE,
                 );
+            }
+            if let Some(tags) = tags {
+                // SAFETY: the planner excludes all non-usable Boot 2 frames
+                // from direct placement and uses only usable staging pages.
+                unsafe { crate::tagging::write_frame_tags(dst_virt, tags) };
             }
         },
         || {},
@@ -989,6 +1000,14 @@ fn build_trampoline_page_tables(
         .find(|index| (mair >> (index * 8)) & 0xff == 0xff)
         .unwrap_or(0);
     let attr_field = wb_attr_idx << 2;
+    // The trampoline has no separate tagged alias. Its direct map is
+    // accessed with canonical match-all pointers and must support LDG/STG
+    // for displaced pages; executable mappings retain their normal type.
+    let data_attr = if crate::tagging::Aarch64AllocationTags::checking() {
+        crate::tagging::PAGE_ATTR_NORMAL_TAGGED_INDEX << 2
+    } else {
+        attr_field
+    };
 
     let mut next_frame = 0_usize;
     let mut alloc_table = || -> u64 {
@@ -1030,7 +1049,7 @@ fn build_trampoline_page_tables(
         let l1_idx = hhdm_l1_base + g;
         assert!(l1_idx < 512, "HHDM exceeds one L1 table during restore");
         let phys = (g as u64) * GIB;
-        hhdm_l1[l1_idx] = phys | BLOCK_DESC | attr_field | SH_INNER | AF | PXN | UXN;
+        hhdm_l1[l1_idx] = phys | BLOCK_DESC | data_attr | SH_INNER | AF | PXN | UXN;
     }
 
     // 2. Map `V_enter` -> `enter_copy_phys` and `V_finish` ->

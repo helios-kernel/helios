@@ -496,6 +496,7 @@ pub(crate) fn probe_and_resume_if_present<WatchdogImpl, MeasuredBootImpl>(
         boot_memory.kernel_sections.image,
         &protected_ranges,
         table_pages,
+        helios_kernel::hibernate::FrameLayout::Bytes,
         |src_phys, frame_bytes| {
             let src_virt = (src_phys as usize)
                 .checked_add(physical_memory_offset)
@@ -510,7 +511,7 @@ pub(crate) fn probe_and_resume_if_present<WatchdogImpl, MeasuredBootImpl>(
                 );
             }
         },
-        |dst_phys, frame_bytes| {
+        |dst_phys, frame_bytes, _tags| {
             let dst_virt = (dst_phys as usize)
                 .checked_add(physical_memory_offset)
                 .expect("hibernate restore destination overflows HHDM");

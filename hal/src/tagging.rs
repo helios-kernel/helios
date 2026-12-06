@@ -19,6 +19,14 @@
 
 use core::ptr::NonNull;
 
+/// Arm MTE stores a four-bit allocation tag per 16-byte granule. The
+/// lower nibble describes the lower-addressed granule of each pair.
+pub type PackedFrameTags = [u8; crate::pmm::PhysFrame::SIZE / 32];
+
+/// Reads tags for a frozen, page-aligned RAM page in the tagged view.
+/// The argument is the page's ordinary direct-map address.
+pub type SnapshotTagReader = unsafe fn(usize, &mut PackedFrameTags);
+
 /// A four-bit tag: the allocation tag stored with a granule, or the logical
 /// tag in a pointer's top byte.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

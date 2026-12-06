@@ -33,7 +33,7 @@ mod tests;
 
 pub use format::{
     CHUNK_DESCRIPTOR_BYTES, ChunkDescriptor, DEFAULT_CHUNK_FRAMES, DeviceFeatureRecord,
-    FORMAT_VERSION, HEADER_BYTES, HEADER_MAC_BYTES, HEADER_MAC_OFFSET, HEADER_MAGIC,
+    FORMAT_VERSION, FrameLayout, HEADER_BYTES, HEADER_MAC_BYTES, HEADER_MAC_OFFSET, HEADER_MAGIC,
     HibernateHeader, HibernateIdentity, MAX_CHUNKS, canonical_dram_regions,
     canonical_firmware_memory_map_count, hash_device_inventory, hash_firmware_memory_map,
     hash_negotiated_features,

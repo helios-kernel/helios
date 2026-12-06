@@ -43,11 +43,12 @@ use helios_virtio::{PolledBlockError, QueueAffinity, VirtioBlockResource, Virtio
 use thiserror::Error;
 
 use super::HibernateError;
-use super::format::{DeviceFeatureRecord, HEADER_BYTES, HibernateHeader};
+use super::format::{DeviceFeatureRecord, FrameLayout, HEADER_BYTES, HibernateHeader};
 use super::resume::build_machine_identity;
 use super::snapshot::{
     AtomicSnapshotParams, EncodeParams, ReservationWriter, SnapshotConfig, SnapshotEncodeScratch,
     SnapshotSink, collect_snapshot_runs_and_scratch, encode_snapshot_with_scratch,
+    read_frozen_frame,
 };
 use crate::machine::{AdvanceCause, MachineGeneration};
 use crate::memory::{RootEntropy, UserMemoryPool};
@@ -701,12 +702,18 @@ where
     //    LZ4 encoding scratch BEFORE the double-return snapshot point so
     //    neither `user_pool` nor the kernel heap mutates after
     //    `capture_bsp_state`.
+    let reader = cpu.snapshot_tag_reader();
     let (frame_runs, encode_scratch) = match collect_snapshot_runs_and_scratch(
         user_pool,
         boot_memory,
         balloon,
         &excluded_ranges,
         config.chunk_frames,
+        if reader.is_some() {
+            FrameLayout::Mte
+        } else {
+            FrameLayout::Bytes
+        },
     ) {
         Ok(pair) => pair,
         Err(error) => {
@@ -718,7 +725,6 @@ where
     };
     let max_phys = boot_memory.max_physical_address();
     let machine_max_frames = max_phys.div_ceil(PhysFrame::SIZE as u64);
-    let direct_offset = boot_memory.physical_memory_offset;
 
     // 6. Double-return BSP snapshot point. Record `pre_hibernate_now` right
     //    before capture so the resumed continuation can advance the monotonic
@@ -750,19 +756,9 @@ where
                     .as_mut()
                     .expect("encode scratch live during snapshot encoding"),
                 &mut writer,
-                |phys_frame, dst| {
-                    let direct_addr = (phys_frame as usize) * PhysFrame::SIZE + direct_offset;
-                    // SAFETY: `phys_frame` came from `collect_snapshot_physical_runs`
-                    // while the machine is frozen (`FrozenMachine`) and all devices are
-                    // quiesced, and every live RAM frame is mapped readable at
-                    // `phys + physical_memory_offset`.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            core::ptr::with_exposed_provenance::<u8>(direct_addr),
-                            dst.as_mut_ptr(),
-                            PhysFrame::SIZE,
-                        );
-                    }
+                |frame, dst, tags| {
+                    // SAFETY: the machine is frozen and all devices have been quiesced.
+                    unsafe { read_frozen_frame(boot_memory, reader, frame, dst, tags) }
                 },
                 || frozen.pet_watchdog(),
             );

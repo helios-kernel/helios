@@ -18,17 +18,50 @@ use core::ops::Range;
 use helios_hal::boot::{BootMemoryKind, BootMemoryRegion};
 use helios_hal::cpu::{BSP_SNAPSHOT_CONTEXT_BYTES, BspSnapshotContext, SnapshotArch};
 use helios_hal::pmm::PhysFrame;
+use helios_hal::tagging::PackedFrameTags;
 use helios_hal::{DeviceInventory, DmaModel};
 use sha2::{Digest, Sha256};
 
 use super::HibernateError;
 use crate::HibernateAuthKey;
 
-/// Magic identifying a Helios hibernate image (version 1).
+/// Magic identifying a Helios hibernate image; the following word is its version.
 pub const HEADER_MAGIC: [u8; 8] = *b"HLSHIB01";
 
 /// Current wire format version.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
+
+/// A v2 chunk stores contiguous frame bytes, then the packed tags of the
+/// same frames in the same order. The authenticated BSP context selects
+/// the layout: the tag stream cannot be omitted from an MTE image.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum FrameLayout {
+    Bytes,
+    Mte,
+}
+
+impl FrameLayout {
+    pub fn from_context(context: &BspSnapshotContext) -> Result<Self, HibernateError> {
+        if context.arch != SnapshotArch::Aarch64 {
+            return Ok(Self::Bytes);
+        }
+        match context.as_aarch64().map(|ctx| ctx.mte_enabled) {
+            Some(0) => Ok(Self::Bytes),
+            Some(1) => Ok(Self::Mte),
+            _ => Err(HibernateError::InvalidHeaderField {
+                reason: "invalid AArch64 snapshot context or MTE mode",
+            }),
+        }
+    }
+
+    pub(crate) const fn record_bytes(self) -> usize {
+        PhysFrame::SIZE
+            + match self {
+                Self::Bytes => 0,
+                Self::Mte => size_of::<PackedFrameTags>(),
+            }
+    }
+}
 
 /// Fixed byte length of the serialized header (one 4 KiB page).
 pub const HEADER_BYTES: usize = 4096;
@@ -411,7 +444,7 @@ pub struct ChunkDescriptor {
     pub frame_count: u32,
     /// Byte length of the compressed LZ4 block payload in the image.
     pub compressed_len: u32,
-    /// Exact byte length after decompression (`frame_count * frame_size`).
+    /// Exact byte length after decompression, including per-frame tags.
     pub uncompressed_len: u32,
     /// Chunk encoding flags (`0` = LZ4 block via `lz4_flex`).
     pub flags: u32,

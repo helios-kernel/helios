@@ -26,7 +26,9 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use helios_hal::dma::{DmaBuffer, DmaMemory};
 use helios_hal::iommu::DmaAccess;
-use helios_hal::tagging::{AllocationTags, MemoryTagging, Tag, TagChecking, TagSet, TaggedView};
+use helios_hal::tagging::{
+    AllocationTags, MemoryTagging, PackedFrameTags, Tag, TagChecking, TagSet, TaggedView,
+};
 use helios_virtio::OffsetDmaPool;
 use spin::Once;
 
@@ -472,6 +474,39 @@ unsafe fn load_allocation_tag(granule: usize) -> Tag {
         );
     }
     logical_tag(tagged)
+}
+
+/// # Safety
+/// `direct` is a frozen, page-aligned frame fully mapped in the tagged view,
+/// and allocation-tag access is enabled on this processor.
+pub(crate) unsafe fn read_frame_tags(direct: usize, tags: &mut PackedFrameTags) {
+    let mut ptr = TAGGED_VIEW.get().expect("MTE initialized").tagged(direct);
+    for pair in tags {
+        // SAFETY: both granules belong to this page's tagged alias.
+        let lo = unsafe { load_allocation_tag(ptr) };
+        // SAFETY: the second granule is also in the page.
+        let hi = unsafe { load_allocation_tag(ptr + GRANULE_BYTES) };
+        *pair = lo.raw() | hi.raw() << 4;
+        ptr += 2 * GRANULE_BYTES;
+    }
+}
+
+/// # Safety
+/// `direct` is an exclusively owned restore destination in usable RAM, with
+/// an active tagged alias. No other processor may access it until the
+/// restore trampoline's publication barrier.
+pub(crate) unsafe fn write_frame_tags(direct: usize, tags: &PackedFrameTags) {
+    let mut ptr = TAGGED_VIEW.get().expect("MTE initialized").tagged(direct);
+    for &pair in tags {
+        for nibble in [pair & 15, pair >> 4] {
+            let tagged = Aarch64AllocationTags::apply(ptr, Tag::new(nibble));
+            // SAFETY: STG writes only this granule's tag in the owned frame.
+            unsafe {
+                asm!(".arch_extension memtag", "stg {tagged}, [{ptr}]", tagged = in(reg) tagged, ptr = in(reg) ptr, options(nostack, preserves_flags))
+            };
+            ptr += GRANULE_BYTES;
+        }
+    }
 }
 
 /// Per-processor record used by [`verify_on_current_processor`] to catch one
