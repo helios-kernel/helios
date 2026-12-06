@@ -196,6 +196,8 @@ def test_every_selected_review_job_has_a_fifteen_minute_limit(ci_jobs, tmp_path)
         {
             "linux-syscalls-build-x86-64",
             "linux-syscalls-build-aarch64",
+            "linux-syscalls-inspector-x86-64",
+            "linux-syscalls-inspector-aarch64",
             "linux-syscalls-image-x86-64",
             "linux-syscalls-image-aarch64",
             "linux-syscalls-x86-64",
@@ -696,10 +698,20 @@ def test_ci_speedup_caches_cli_qemu_inspector_and_prunes_main_caches(ci_jobs):
         build_step = next(step for step in steps if "stow build" in step.get("run", ""))
         assert build_step["env"].get("CARGO_PROFILE_RELEASE_PANIC") == "unwind", builder
 
-    for image_job_name in ("linux-syscalls-image-x86-64", "linux-syscalls-image-aarch64"):
-        steps = ci_jobs[image_job_name]["steps"]
-        inspector_step = next(step for step in steps if step.get("id") == "inspector-cache")
-        assert inspector_step["uses"] == "./helios/.github/actions/artifact-restore", image_job_name
+    for arch in ("x86-64", "aarch64"):
+        producer_name = f"linux-syscalls-inspector-{arch}"
+        producer = ci_jobs[producer_name]
+        image = ci_jobs[f"linux-syscalls-image-{arch}"]
+        assert producer["needs"] == "changes"
+        assert producer["runs-on"] == image["runs-on"]
+        assert producer_name in image["needs"]
+        cache = next(step for step in producer["steps"] if step.get("id") == "inspector-cache")
+        assert cache["uses"] == "./helios/.github/actions/artifact-restore"
+        upload = next(step for step in producer["steps"] if step.get("uses") == "actions/upload-artifact@v4")
+        for consumer in (image, ci_jobs[f"linux-syscalls-{arch}"]):
+            download = next(s for s in consumer["steps"] if s.get("name") == "Download the release inspector")
+            assert download["uses"] == "actions/download-artifact@v4"
+            assert download["with"]["name"] == upload["with"]["name"]
 
     for job_name, job in ci_jobs.items():
         for step in job.get("steps", []):
