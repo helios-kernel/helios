@@ -231,8 +231,8 @@ macro_rules! delegate_path_handles {
 pub(crate) use delegate_path_handles;
 
 // Keep device I/O state out of the mounted operation's future. Otherwise even a
-// bootfs open reserves the largest disk tree walk at each level of the WASI
-// hostcall. Construct and poll the selected device operation out of line.
+// bootfs open reserves the largest disk tree walk at each level of its
+// caller. Construct and poll the selected device operation out of line.
 macro_rules! mount_future {
     ($op:expr, io) => {
         crate::exec::box_outlined(|| $op)
