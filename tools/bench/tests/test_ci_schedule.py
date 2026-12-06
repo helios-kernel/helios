@@ -638,7 +638,7 @@ def test_prebuilt_wasm_action_downloads_via_rest_and_retries_transient_lag(tmp_p
         **os.environ,
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "STATE_FILE": str(state_file),
-        "GITHUB_REPOSITORY": "lexoliu/helios",
+        "GITHUB_REPOSITORY": "helios-kernel/helios",
         "GITHUB_RUN_ID": "45338743742",
         "GITHUB_RUN_ATTEMPT": "1",
         "PROFILE": "debug",

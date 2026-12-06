@@ -944,7 +944,7 @@ left of it Helios is slower, and bars inside the noise floor mean nothing.
 ## Results
 
 <!-- helios-bench:begin run=33959252438 -->
-Rendered from CI run [33959252438](https://github.com/lexoliu/helios/actions/runs/33959252438) by `helios-bench render docs --run 33959252438`; the reports it was rendered from are committed under `docs/benchmarks/runs/33959252438/`.
+Rendered from CI run [33959252438](https://github.com/helios-kernel/helios/actions/runs/33959252438) by `helios-bench render docs --run 33959252438`; the reports it was rendered from are committed under `docs/benchmarks/runs/33959252438/`.
 
 ### Lane `x86-64-kvm`
 

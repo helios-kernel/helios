@@ -50,7 +50,7 @@ WORKLOADS = [
     workload("hostcall-loop", "hostcall"),
 ]
 
-BASELINE_FORK = WasmtimePin(repository="lexoliu/wasmtime", revision="2fb47b20" + "0" * 32)
+BASELINE_FORK = WasmtimePin(repository="helios-kernel/wasmtime", revision="2fb47b20" + "0" * 32)
 
 
 def boot_order(order_log: Path) -> list[tuple[str, str, str, str]]:

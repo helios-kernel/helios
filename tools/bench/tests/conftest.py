@@ -135,7 +135,7 @@ def make_report(
     control = build_control("quickjs-loop", control_sides, THRESHOLDS)
     run = RunInfo(
         id=run_id,
-        url=f"https://github.com/lexoliu/helios/actions/runs/{run_id}",
+        url=f"https://github.com/helios-kernel/helios/actions/runs/{run_id}",
         attempt=1,
         lane="x86-64-kvm",
         runner_label="helios-bench-arm-hvf" if publishable else "macos-15",
