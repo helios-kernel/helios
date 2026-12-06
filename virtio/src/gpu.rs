@@ -479,7 +479,7 @@ impl RequestSubject {
 }
 
 pub struct VirtioGpuDevice<T: VirtioTransport> {
-    transport: T,
+    pub(crate) transport: T,
     control: AsyncMutex<VirtQueue<T>>,
     control_inflight: InFlight<{ CONTROL_QUEUE_SIZE as usize }, GpuLent<T>>,
     /// Every control command and its response, one slot per descriptor.

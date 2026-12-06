@@ -22,7 +22,7 @@ const REQUEST_CHAIN_LIMIT: u16 = 1;
 const CHUNK_BYTES: usize = 256;
 
 pub struct VirtioRngDevice<T: VirtioTransport> {
-    transport: T,
+    pub(crate) transport: T,
     queue: Mutex<VirtQueue<T>>,
     inflight: InFlight<{ REQUEST_QUEUE_SIZE as usize }>,
     /// The memory the device writes entropy into, one slot per descriptor.

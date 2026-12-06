@@ -261,7 +261,7 @@ impl<T: VirtioTransport> BalloonQueue<T> {
 
 /// A virtio memory-balloon device.
 pub struct VirtioBalloonDevice<T: VirtioTransport> {
-    transport: T,
+    pub(crate) transport: T,
     inflate: BalloonQueue<T>,
     deflate: BalloonQueue<T>,
     stats: Option<BalloonQueue<T>>,

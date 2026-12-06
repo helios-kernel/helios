@@ -169,7 +169,7 @@ struct VsockEventState<T: VirtioTransport> {
 }
 
 pub struct VirtioVsockDevice<T: VirtioTransport> {
-    transport: T,
+    pub(crate) transport: T,
     guest_cid: u64,
     rx: AsyncMutex<VsockRxState<T>>,
     tx_queue: AsyncMutex<VirtQueue<T>>,

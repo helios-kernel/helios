@@ -911,7 +911,7 @@ struct DescriptorBitSet {
 }
 
 pub struct VirtioNetDevice<T: VirtioTransport> {
-    transport: T,
+    pub(crate) transport: T,
     /// One entry per `VIRTIO_NET_F_MQ` queue pair. Single-queue
     /// devices (and devices that did not negotiate MQ) carry a
     /// single pair so the rest of the implementation does not need

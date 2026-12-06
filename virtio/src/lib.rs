@@ -70,7 +70,7 @@ pub use pci::{
     rng_from_pci, snd_from_bus_transport, snd_from_pci, virtio_pci_device_type, vsock_from_pci,
 };
 pub use queue::{MAX_CHAIN_BUFFERS, TransportBuffer, VirtQueue, VirtqueueError};
-pub use resume::{DeviceReset, QuiesceError, ReinitError};
+pub use resume::{BootDmaDevices, DeviceReset, QuiesceError, ReinitError};
 pub use rng::VirtioRngDevice;
 pub use snd::VirtioSndDevice;
 pub use transport::{

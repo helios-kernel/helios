@@ -56,7 +56,7 @@ const P9_FEATURE_MOUNT_TAG: u64 = 1 << 0;
 /// feature negotiation, mount-tag discovery, queue submission and interrupt
 /// wakeups.
 pub struct Virtio9pDevice<T: VirtioTransport> {
-    transport: T,
+    pub(crate) transport: T,
     queue: Mutex<VirtQueue<T>>,
     /// Completion slots, each parking the request and response buffer of
     /// the chain it heads.

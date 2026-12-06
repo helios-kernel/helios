@@ -38,7 +38,7 @@ use helios_kernel::{
     DebugSerialWriter, HIBERNATE_DISK_SERIAL, HibernateHandle, Kernel, MachineGenerationHandle,
     ProviderReceiver, ResetDevice, RootEntropy, UserMemoryPool,
 };
-use helios_virtio::DeviceType;
+use helios_virtio::{BootDmaDevices, DeviceType};
 
 use crate::X86Cpu;
 use crate::balloon::X86VirtioBalloonDevice;
@@ -550,8 +550,6 @@ pub(crate) fn probe_and_resume_if_present<WatchdogImpl, MeasuredBootImpl>(
         boot_monotonic_ticks: cpu.now().ticks(),
     };
 
-    // Quiesce boot-kernel devices so no boot-kernel DMA runs while the
-    // trampoline overwrites memory.
     if let Err(error) = devices.quiesce_all() {
         tracing::error!(
             %error,
@@ -559,6 +557,21 @@ pub(crate) fn probe_and_resume_if_present<WatchdogImpl, MeasuredBootImpl>(
         );
         return;
     }
+    let boot_dma = BootDmaDevices {
+        host_fs: devices.host_fs.as_ref().map(HostFsTransportService::device),
+        network: devices.network.as_deref(),
+        entropy: devices.entropy.as_deref(),
+        balloon: devices.balloon.as_deref(),
+        vsock: devices.vsock.as_deref(),
+        display: devices.display.as_deref(),
+        inputs: &devices.inputs,
+        sound: devices.sound.as_deref(),
+        blocks: &devices.blocks,
+        iommu: devices.iommu.as_deref(),
+    };
+    // SAFETY: the image is loaded, all request queues drained and IRQs masked.
+    // No tasks or secondaries run before the non-returning trampoline.
+    unsafe { boot_dma.reset_for_handoff() };
 
     tracing::info!(
         image_id = format_args!("{:032x}", u128::from_be_bytes(handoff.image_id)),

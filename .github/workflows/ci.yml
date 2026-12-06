@@ -1968,6 +1968,8 @@ jobs:
           host_after="$(date +%s)"
           cat "$hib_dir/resume.out"
           grep -aF 'resumed from hibernate image' "$hib_dir/debug-serial.log"
+          # A later device reset can hide a stale boot ring from guest RPCs.
+          awk '/Virtqueue size exceeded/ {print; exit 1}' "$hib_dir/qemu.log"
           gen="$(sed -n 's/^generation=//p' "$hib_dir/resume.out" | tr -d '\r')"
           workers="$(sed -n 's/^worker2_count=//p' "$hib_dir/resume.out" | tr -d '\r')"
           e2="$(sed -n 's/^e2=//p' "$hib_dir/resume.out" | tr -d '\r')"
@@ -2629,6 +2631,8 @@ jobs:
           host_after="$(date +%s)"
           cat "$hib_dir/resume.out"
           grep -aF 'resumed from hibernate image' "$hib_dir/debug-serial.log"
+          # A later device reset can hide a stale boot ring from guest RPCs.
+          awk '/Virtqueue size exceeded/ {print; exit 1}' "$hib_dir/qemu.log"
           gen="$(sed -n 's/^generation=//p' "$hib_dir/resume.out" | tr -d '\r')"
           workers="$(sed -n 's/^worker2_count=//p' "$hib_dir/resume.out" | tr -d '\r')"
           e2="$(sed -n 's/^e2=//p' "$hib_dir/resume.out" | tr -d '\r')"

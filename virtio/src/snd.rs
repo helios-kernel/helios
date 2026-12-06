@@ -362,7 +362,7 @@ struct EventRing<T: VirtioTransport> {
 }
 
 pub struct VirtioSndDevice<T: VirtioTransport> {
-    transport: T,
+    pub(crate) transport: T,
     control: AsyncMutex<VirtQueue<T>>,
     control_inflight: InFlight<{ CONTROL_QUEUE_SIZE as usize }>,
     /// Control requests and their replies, one slot per descriptor.
