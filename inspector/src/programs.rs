@@ -85,7 +85,6 @@ impl ProgramError {
     pub(crate) fn guest_panic(&self) -> Option<&str> {
         match self {
             Self::Invoke { source } => source.guest_panic(),
-            Self::PrepareScratchDir { source, .. } => source.guest_panic(),
             Self::PathNotUtf8 { .. }
             | Self::PathParentTraversal { .. }
             | Self::PathPrefix { .. }
