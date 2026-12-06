@@ -1466,6 +1466,27 @@ fn a_failed_write_back_dropped_in_flight_stays_dirty_with_its_error_recorded() {
 }
 
 #[test]
+fn sync_waits_for_a_write_submitted_by_a_cancelled_sync() {
+    let disk = MemoryDisk::with_blocks("images", CACHE_BLOCK_BYTES, 8);
+    let cache = cache_over(&disk, 8, 1);
+    let view = cache.disk(0);
+    block_on(view.overwrite(3)).unwrap().fill(0x35);
+    disk.pause();
+    assert!(poll_up_to(view.sync(), 1).is_none());
+    assert_eq!(disk.accepted(), 1);
+
+    let mut next = pin!(view.sync());
+    assert!(
+        next.as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    disk.resume();
+    block_on(next).unwrap();
+    assert_eq!(disk.bytes_at(3 * CACHE_BLOCK_BYTES, 4), [0x35; 4]);
+}
+
+#[test]
 fn a_sync_dropped_part_way_leaves_every_block_it_did_not_write_for_the_next_sync() {
     let disk = MemoryDisk::with_blocks("images", CACHE_BLOCK_BYTES, 32);
     let cache = cache_over(&disk, 32, 1);
