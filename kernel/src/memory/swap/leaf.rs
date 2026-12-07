@@ -45,13 +45,12 @@ pub trait SwapLeafFormat {
     fn swapped_token(&self, addr: VirtAddr) -> Option<SwapToken>;
 
     /// Turns the present leaf at `addr` into a swap entry carrying
-    /// `token`.
+    /// `token`, without invalidating TLB translations yet.
     ///
-    /// On return every processor has dropped its translation of the page:
-    /// the local invalidate plus whatever the format needs to reach the
-    /// others, completed. Returns the frame's kernel alias, still
-    /// allocated and now unreachable by any translation; the caller reads
-    /// it and frees it.
+    /// Returns the frame's kernel alias, still allocated. The caller
+    /// calls [`Self::detached`] covering every page this method succeeded
+    /// on before reading, freeing, or exposing any of those frames, so a
+    /// batch of adjacent pages shares one shootdown.
     ///
     /// `tracker` already records the page as swapped out.
     fn detach(
@@ -60,6 +59,14 @@ pub trait SwapLeafFormat {
         addr: VirtAddr,
         token: SwapToken,
     ) -> Result<NonNull<u8>, AddressSpaceError>;
+
+    /// Called after `pages` consecutive pages from `start` had their
+    /// leaves replaced with swap entries by [`Self::detach`].
+    ///
+    /// On return every processor has dropped its translation of
+    /// `[start, start + pages * PhysFrame::SIZE)`: the local invalidate
+    /// plus whatever remote shootdown this format owes, completed.
+    fn detached(&self, start: VirtAddr, pages: usize);
 
     /// Turns the swap entry carrying `expected` at `addr` into a present
     /// leaf for `frame` with `flags`, accessed flag set.

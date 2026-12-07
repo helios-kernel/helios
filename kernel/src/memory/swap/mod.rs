@@ -48,16 +48,19 @@
 //! between them is how long the instance has to have been off.
 //!
 //! The bar holds at the moment of each detach, not at the moment a
-//! victim was picked. A pass picks its victims once and then awaits the
-//! device for every page, and any victim may begin a turn during one of
-//! those awaits. So the only way to a detach is
-//! [`SwapVmHooks::detach_page`], which takes the
+//! victim was picked. A pass picks its victims once, detaches the batch
+//! in one hold (issuing one shootdown per contiguous run), and then
+//! awaits the device for each page; any victim may begin a turn during
+//! one of those awaits. So the only way to a detach is
+//! [`SwapVmHooks::detach_pages`], which takes the
 //! [`OffProcessor`] proof that
-//! [`InstanceRegistry::while_off_processor`] lends: the page's instance
+//! [`InstanceRegistry::while_off_processor`] lends: the pages' instance
 //! had no store on a processor when the hold was granted, and none can
-//! begin a turn until the detach — leaf, shootdown and copy — is done.
-//! A victim that is running when its next page comes up refuses the
-//! hold, and the pass leaves it.
+//! begin a turn until the batch detach — leaves and shootdowns — is
+//! done. Each detached page keeps its frame allocated until its write
+//! lands; if a write fails, a fault arrives, or the instance begins a
+//! turn before the remaining pages are written, they are put back by
+//! remapping those same frames with zero allocation.
 //!
 //! "On a processor" is a store's processor turn (`crate::StoreTurns`):
 //! the poll of the future that drives its guest, synchronous host calls
@@ -108,7 +111,8 @@ use helios_hal::cpu::{Cpu, Timebase};
 use helios_hal::native::{NativeError, NativeExecution, UserSpace};
 use helios_hal::pmm::PhysFrame;
 use helios_hal::vmm::{
-    AddressSpaceError, PageAge, PageFlags, SwapBackend, SwapToken, VirtAddr, VirtRange,
+    AddressSpaceError, DetachedPage, PageAge, PageFlags, PutBackError, SwapBackend, SwapToken,
+    VirtAddr, VirtRange,
 };
 use spin::Once;
 use thiserror::Error;
@@ -228,11 +232,17 @@ pub struct SwapStats {
 /// its state on its own stack and the hook only has to be able to reach
 /// it.
 pub struct SwapVmHooks {
-    /// Detach one committed page, copying it into the caller's buffer.
-    /// Reached only through [`Self::detach_page`], which asks for the
-    /// proof that the page's instance is off every processor.
-    pub(crate) swap_out_page:
-        fn(VirtAddr, SwapToken, &mut [u8]) -> Result<PageFlags, AddressSpaceError>,
+    /// Detach a batch of committed pages, issuing one shootdown per
+    /// contiguous run and leaving each detached page's frame allocated.
+    /// Reached only through [`Self::detach_pages`], which asks for the
+    /// proof that the pages' instance is off every processor.
+    pub(crate) detach_pages: DetachPagesFn,
+    /// Put a detached page back by remapping its still-allocated frame,
+    /// allocating nothing.
+    pub put_back_page: fn(DetachedPage) -> Result<(), PutBackError>,
+    /// Return a detached page's frame to the address space's pool once
+    /// its bytes have been written out or discarded.
+    pub free_detached_page: fn(DetachedPage),
     /// Reinstate one page from the caller's buffer.
     pub swap_in_page: fn(VirtAddr, &[u8]) -> Result<SwapToken, AddressSpaceError>,
     /// The token the entry at this address carries. Lock-free; the
@@ -254,24 +264,27 @@ pub struct SwapVmHooks {
 }
 
 impl SwapVmHooks {
-    /// Detach the committed page at `addr`, which belongs to the instance
-    /// `off` holds off every processor, leaving `token` in its entry and
-    /// its bytes in `out`.
+    /// Detach a batch of committed pages belonging to the instance `off`
+    /// holds off every processor, issuing one shootdown per contiguous run
+    /// and appending one outcome per request to `out`.
     ///
     /// The proof is what keeps a page from leaving an instance that may
     /// be inside a host call (see the module docs); every path that takes
-    /// a page out of memory, whatever it does with the bytes afterwards,
+    /// pages out of memory, whatever it does with the bytes afterwards,
     /// comes through here.
-    pub fn detach_page(
+    pub fn detach_pages(
         &self,
         _off: &OffProcessor<'_>,
-        addr: VirtAddr,
-        token: SwapToken,
-        out: &mut [u8],
-    ) -> Result<PageFlags, AddressSpaceError> {
-        (self.swap_out_page)(addr, token, out)
+        requests: &[(VirtAddr, SwapToken)],
+        out: &mut Vec<Result<DetachedPage, AddressSpaceError>>,
+    ) {
+        (self.detach_pages)(requests, out);
     }
 }
+
+/// Function pointer shape for [`SwapVmHooks::detach_pages`].
+pub(crate) type DetachPagesFn =
+    fn(&[(VirtAddr, SwapToken)], &mut Vec<Result<DetachedPage, AddressSpaceError>>);
 
 /// What [`SwapVmHooks::scan_committed_pages`] calls for each page it
 /// walks: the caller's context, the page, its flags and its age.
@@ -1504,16 +1517,15 @@ where
     /// Swaps up to `budget` bytes of `instance`'s pages out, and reports
     /// how many bytes actually left memory.
     ///
-    /// The plan is a scan taken once, and the instance was off every
-    /// processor when it was nominated; neither is true for long. Each
-    /// page is detached under a hold of its own
-    /// ([`InstanceRegistry::while_off_processor`]), taken after the
-    /// previous page's device write has landed, and the first refusal —
-    /// the instance began a turn, or is gone — ends the instance's part
-    /// of the pass. The hold covers the detach and nothing after it: the
-    /// device write runs with the page already out, and a turn that
-    /// begins then meets a swapped page the way it would after any
-    /// earlier pass.
+    /// The plan is a scan taken once, sorted by virtual address so adjacent
+    /// pages across region boundaries share a shootdown. The whole batch is
+    /// detached under one hold ([`InstanceRegistry::while_off_processor`]),
+    /// issuing one shootdown per contiguous run while keeping each detached
+    /// frame allocated. The hold covers the detach and nothing after it:
+    /// device writes run with the pages already out, and each frame is freed
+    /// once its write lands. If a fault arrives, the instance starts running,
+    /// or a backend write fails, the remaining detached pages are put back
+    /// by remapping their still-allocated frames with zero allocation.
     async fn evict_owner(
         &mut self,
         instance: InstanceId,
@@ -1537,21 +1549,13 @@ where
                 plan.consider(addr, page_age)
             },
         );
-
-        let mut moved = 0_usize;
-        for addr in plan.pages {
-            // The swap device is the resource both halves of this task
-            // contend for, and a fault has a fiber stopped behind it.
-            // Give the device up at the first page boundary after one
-            // arrives rather than making it wait out the batch.
-            if !self.handle.shared.faults.is_empty() {
-                break;
-            }
-            match self.swap_out(instance, addr).await {
-                Ok(()) => moved += PhysFrame::SIZE,
-                Err(()) => break,
-            }
+        if plan.pages.is_empty() || !self.handle.shared.faults.is_empty() {
+            return 0;
         }
+        plan.pages.sort_unstable();
+        plan.pages.dedup();
+
+        let moved = self.swap_out_batch(instance, &plan.pages).await;
         if moved != 0 {
             tracing::debug!(
                 target: "helios_kernel::swap",
@@ -1563,19 +1567,124 @@ where
         moved
     }
 
-    /// Swaps out the page at `addr`, which belongs to `instance`.
-    async fn swap_out(&mut self, instance: InstanceId, addr: VirtAddr) -> Result<(), ()> {
-        // The index has to exist before the page can be detached: the
-        // page-table entry carries it, and the entry has to be in place
-        // before the frame goes back to the pool.
-        let Some(handle) = self.map.reserve() else {
-            tracing::warn!(
+    /// Detaches `addrs` belonging to `instance` in one batch and writes each
+    /// detached page to the backend, returning how many bytes left memory.
+    async fn swap_out_batch(&mut self, instance: InstanceId, addrs: &[VirtAddr]) -> usize {
+        if addrs.is_empty() {
+            return 0;
+        }
+        // Every index has to exist before the batch is detached: each
+        // page-table entry carries its index before any frame is touched.
+        let mut requests = Vec::with_capacity(addrs.len());
+        for &addr in addrs {
+            let Some(handle) = self.map.reserve() else {
+                tracing::warn!(
+                    target: "helios_kernel::swap",
+                    addr = addr.raw(),
+                    "swap map is full"
+                );
+                break;
+            };
+            requests.push((addr, handle));
+        }
+        if requests.is_empty() {
+            return 0;
+        }
+
+        // Detaching files every entry, replaces every leaf, and issues one
+        // TLB shootdown per contiguous run, all under the address space's
+        // lock while `while_off_processor` holds every store of `instance`
+        // off every processor. Each detached page keeps its frame allocated.
+        let hooks = self.hooks;
+        let mut outcomes = Vec::with_capacity(requests.len());
+        let held = self.registry.while_off_processor(instance, |off| {
+            hooks.detach_pages(off, &requests, &mut outcomes);
+        });
+        if let Err(refused) = held {
+            tracing::debug!(
                 target: "helios_kernel::swap",
-                addr = addr.raw(),
-                "swap map is full"
+                instance = instance.raw(),
+                pages = requests.len(),
+                %refused,
+                "instance cannot be held off the processors; leaving its pages"
             );
-            return Err(());
-        };
+            for (_, handle) in requests {
+                self.map.free(handle);
+            }
+            return 0;
+        }
+
+        debug_assert_eq!(outcomes.len(), requests.len());
+        let mut detached_pages = Vec::with_capacity(outcomes.len());
+        for ((addr, handle), outcome) in requests.into_iter().zip(outcomes) {
+            match outcome {
+                Ok(detached) => detached_pages.push(detached),
+                Err(error) => {
+                    tracing::debug!(
+                        target: "helios_kernel::swap",
+                        addr = addr.raw(),
+                        ?error,
+                        "page could not be detached for swap-out"
+                    );
+                    self.map.free(handle);
+                }
+            }
+        }
+
+        let mut moved = 0_usize;
+        let mut remaining = detached_pages.into_iter();
+        while let Some(detached) = remaining.next() {
+            // The swap device is the resource both halves of this task
+            // contend for, and a fault has a fiber stopped behind it; an
+            // instance that just began a turn also wants its remaining
+            // pages back without faulting. Put back every unwritten page
+            // by remapping its still-allocated frame and leave the pass.
+            if !self.handle.shared.faults.is_empty()
+                || self.registry.while_off_processor(instance, |_| ()).is_err()
+            {
+                if matches!(
+                    self.put_back_or_rehome(detached).await,
+                    PutBackOutcome::Rehomed
+                ) {
+                    moved += PhysFrame::SIZE;
+                }
+                for rest in remaining {
+                    if matches!(self.put_back_or_rehome(rest).await, PutBackOutcome::Rehomed) {
+                        moved += PhysFrame::SIZE;
+                    }
+                }
+                break;
+            }
+            match self.write_detached_page(detached).await {
+                Ok(()) => moved += PhysFrame::SIZE,
+                Err(()) => {
+                    for rest in remaining {
+                        if matches!(self.put_back_or_rehome(rest).await, PutBackOutcome::Rehomed) {
+                            moved += PhysFrame::SIZE;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        moved
+    }
+
+    /// Swaps out a single page at `addr`, which belongs to `instance`.
+    #[cfg(test)]
+    async fn swap_out(&mut self, instance: InstanceId, addr: VirtAddr) -> Result<(), ()> {
+        if self.swap_out_batch(instance, &[addr]).await == PhysFrame::SIZE {
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
+    /// Writes one already-detached page to the backend, freeing its frame on
+    /// success or putting that same frame back on failure.
+    async fn write_detached_page(&mut self, detached: DetachedPage) -> Result<(), ()> {
+        let addr = detached.addr();
+        let handle = detached.token();
         let mut page = match self.take_page() {
             Ok(page) => page,
             Err(error) => {
@@ -1585,109 +1694,120 @@ where
                     %error,
                     "swap backend could not supply a staging page"
                 );
-                // Nothing was detached, so the index goes straight back.
-                self.map.free(handle);
-                return Err(());
+                return match self.put_back_or_rehome(detached).await {
+                    PutBackOutcome::Rehomed => Ok(()),
+                    PutBackOutcome::Restored | PutBackOutcome::LostOrDiscarded => Err(()),
+                };
             }
         };
-        // Detaching files the entry, replaces the leaf, shoots the TLB
-        // down on every processor and only then copies the page into our
-        // buffer and hands the frame back, all under the address space's
-        // own lock: a store from a processor that was still running the
-        // instance has landed in the frame before the copy, or faulted.
-        // The hold around it keeps every store of the instance off every
-        // processor until it is done.
-        let hooks = self.hooks;
-        let detached = self.registry.while_off_processor(instance, |off| {
-            hooks.detach_page(off, addr, handle, &mut page.as_mut()[..PhysFrame::SIZE])
-        });
-        match detached {
-            Ok(Ok(_flags)) => {}
-            Ok(Err(error)) => {
-                tracing::debug!(
-                    target: "helios_kernel::swap",
-                    addr = addr.raw(),
-                    ?error,
-                    "page could not be detached for swap-out"
-                );
-                self.page = Some(page);
-                self.map.free(handle);
-                return Err(());
-            }
-            Err(refused) => {
-                tracing::debug!(
-                    target: "helios_kernel::swap",
-                    instance = instance.raw(),
-                    addr = addr.raw(),
-                    %refused,
-                    "instance cannot be held off the processors; leaving its pages"
-                );
-                self.page = Some(page);
-                self.map.free(handle);
-                return Err(());
-            }
-        }
+        page.as_mut()[..PhysFrame::SIZE].copy_from_slice(detached.bytes());
         // From here the page is not present and its entry points at an
         // empty slot. A guest faulting on it in this window queues a
         // request that this same loop serves, and it only gets there
-        // after this function returns, so the gap is never observed.
+        // after this pass returns, so the gap is never observed.
         match self.backend.swap_out(page).await {
             Ok((token, page)) => {
                 self.page = Some(page);
                 self.map.fill(handle, token);
+                (self.hooks.free_detached_page)(detached);
+                let counters = &self.handle.shared.counters;
+                counters.pages_out.fetch_add(1, Ordering::AcqRel);
+                counters
+                    .used_bytes
+                    .fetch_add(PhysFrame::SIZE as u64, Ordering::AcqRel);
+                Ok(())
             }
             Err(failure) => {
-                // The device stopped answering with the page in flight and
-                // still holds the only copy of it: the page's bytes exist
-                // nowhere the kernel can reach, so the index is lost.
-                let Some(page) = failure.buffers else {
-                    self.map.mark_lost(handle);
-                    tracing::error!(
-                        target: "helios_kernel::swap",
-                        addr = addr.raw(),
-                        index = handle.raw(),
-                        error = %failure.error,
-                        "swap device stopped answering while it held a page; the page is lost"
-                    );
-                    return Err(());
-                };
+                // Keep the staging buffer if the device returned it; even if
+                // the device swallowed it, `detached` still holds the page's
+                // frame so we can remap it back without losing the page.
+                self.page = failure.buffers;
                 tracing::warn!(
                     target: "helios_kernel::swap",
                     addr = addr.raw(),
                     error = %failure.error,
                     "swap backend refused a page; putting it back"
                 );
-                // The staging buffer holds the page's only copy. The index
-                // is released only once the page is resident again.
-                match (self.hooks.swap_in_page)(addr, &page.as_ref()[..PhysFrame::SIZE]) {
-                    Ok(_) => {
-                        self.page = Some(page);
-                        self.map.free(handle);
-                        return Err(());
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            target: "helios_kernel::swap",
-                            addr = addr.raw(),
-                            ?error,
-                            "the address space refused a page put back after a refused write; \
-                             offering it to the swap backend again"
-                        );
-                        // The backend may have taken the write this time,
-                        // which makes this a completed swap-out; if not,
-                        // the page is lost and says so.
-                        self.rehome(handle, addr, page).await?;
-                    }
+                match self.put_back_or_rehome(detached).await {
+                    PutBackOutcome::Rehomed => Ok(()),
+                    PutBackOutcome::Restored | PutBackOutcome::LostOrDiscarded => Err(()),
                 }
             }
         }
-        let counters = &self.handle.shared.counters;
-        counters.pages_out.fetch_add(1, Ordering::AcqRel);
-        counters
-            .used_bytes
-            .fetch_add(PhysFrame::SIZE as u64, Ordering::AcqRel);
-        Ok(())
     }
+
+    /// Remaps `detached`'s still-allocated frame back into the address space
+    /// without allocating. If the address space refuses while still holding
+    /// `detached.token()`, offers the bytes to the backend via [`Self::rehome`].
+    async fn put_back_or_rehome(&mut self, detached: DetachedPage) -> PutBackOutcome {
+        let addr = detached.addr();
+        let handle = detached.token();
+        match (self.hooks.put_back_page)(detached) {
+            Ok(()) => {
+                self.map.free(handle);
+                PutBackOutcome::Restored
+            }
+            Err(PutBackError {
+                page: detached,
+                error,
+            }) => {
+                if error == AddressSpaceError::NotSwapped
+                    || (self.hooks.swapped_token)(addr) != Some(handle)
+                {
+                    // The page was unmapped, decommitted, committed over, or
+                    // substituted while detached; `handle` is already queued in
+                    // orphan tokens. Keep the index reserved as `Lost` until
+                    // `release_orphaned_tokens` consumes it.
+                    (self.hooks.free_detached_page)(detached);
+                    self.map.mark_lost(handle);
+                    return PutBackOutcome::LostOrDiscarded;
+                }
+                tracing::warn!(
+                    target: "helios_kernel::swap",
+                    addr = addr.raw(),
+                    ?error,
+                    "the address space refused a page put back after a refused write; \
+                     offering it to the swap backend again"
+                );
+                let mut buf = match self.take_page() {
+                    Ok(buf) => buf,
+                    Err(buf_err) => {
+                        (self.hooks.free_detached_page)(detached);
+                        self.map.mark_lost(handle);
+                        tracing::error!(
+                            target: "helios_kernel::swap",
+                            addr = addr.raw(),
+                            index = handle.raw(),
+                            error = %buf_err,
+                            "swapped-out page lost: no staging buffer available to rehome it"
+                        );
+                        return PutBackOutcome::LostOrDiscarded;
+                    }
+                };
+                buf.as_mut()[..PhysFrame::SIZE].copy_from_slice(detached.bytes());
+                (self.hooks.free_detached_page)(detached);
+                // The backend may have taken the write this time, which makes
+                // this a completed swap-out; if not, the page is lost and says so.
+                if self.rehome(handle, addr, buf).await.is_ok() {
+                    let counters = &self.handle.shared.counters;
+                    counters.pages_out.fetch_add(1, Ordering::AcqRel);
+                    counters
+                        .used_bytes
+                        .fetch_add(PhysFrame::SIZE as u64, Ordering::AcqRel);
+                    PutBackOutcome::Rehomed
+                } else {
+                    PutBackOutcome::LostOrDiscarded
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PutBackOutcome {
+    Restored,
+    Rehomed,
+    LostOrDiscarded,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2156,7 +2276,20 @@ pub(crate) mod native_test_harness {
     }
 
     static NOOP_HOOKS: SwapVmHooks = SwapVmHooks {
-        swap_out_page: |_, _, _| Err(AddressSpaceError::NotCommitted),
+        detach_pages: |requests, out| {
+            out.extend(
+                requests
+                    .iter()
+                    .map(|_| Err(AddressSpaceError::NotCommitted)),
+            );
+        },
+        put_back_page: |page| {
+            Err(super::PutBackError {
+                page,
+                error: AddressSpaceError::NotSwapped,
+            })
+        },
+        free_detached_page: |_| {},
         swap_in_page: |_, _| Err(AddressSpaceError::NotSwapped),
         swapped_token: |_| None,
         scan_committed_pages: |_, _, _| 0,

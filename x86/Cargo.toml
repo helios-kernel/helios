@@ -5,10 +5,12 @@ edition.workspace = true
 publish = false
 
 [features]
+default = ["hv"]
+# Intel VT-x (VMX, EPT, VMCS) hardware virtualization (`helios_hal::hv`).
+hv = ["dep:triomphe"]
 # Native user execution (`helios_hal::native`): ring-three address spaces
 # and contexts, and the exception stubs that route user traps to them.
 native-users = []
-default = []
 
 [dependencies]
 acpi = { workspace = true, features = ["aml"] }
@@ -28,6 +30,7 @@ helios-x86-vmm.workspace = true
 # so it must not contain libm's CPUID-dispatched FMA/FMA4 paths.
 libm = { version = "0.2.16", default-features = false, features = ["force-soft-floats"] }
 tracing.workspace = true
+triomphe = { version = "0.1.16", optional = true, default-features = false }
 limine = "0.5.0"
 pci_types = "0.10.1"
 spin = { version = "0.9.8", default-features = false, features = ["once", "mutex", "spin_mutex"] }
