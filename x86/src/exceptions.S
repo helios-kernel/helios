@@ -60,6 +60,12 @@ helios_x86_interrupt_tlb_shootdown:
     push {tlb_shootdown_vector}
     jmp helios_x86_interrupt_common
 
+.global helios_x86_interrupt_hv_ipi
+helios_x86_interrupt_hv_ipi:
+    push 0
+    push {hv_ipi_vector}
+    jmp helios_x86_interrupt_common
+
 .global helios_x86_interrupt_network
 helios_x86_interrupt_network:
     push 0

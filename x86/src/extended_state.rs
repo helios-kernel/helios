@@ -192,7 +192,7 @@ pub(crate) fn xsave_sizes() -> (u32, u32) {
 }
 
 /// Active `XCR0` user-state mask programmed on every processor (`XGETBV(0)`).
-#[cfg(feature = "native-users")]
+#[cfg(any(feature = "native-users", feature = "hv"))]
 pub(crate) fn current_xcr0() -> u64 {
     // SAFETY: `OSXSAVE` is enabled before any native context is created.
     unsafe {
@@ -211,7 +211,7 @@ pub(crate) fn current_xcr0() -> u64 {
 
 /// Hardware-supported `MXCSR` feature mask (Intel SDM vol. 1, §11.6.6).
 /// Bits outside this mask raise `#GP` when loaded by `XRSTOR`/`LDMXCSR`.
-#[cfg(feature = "native-users")]
+#[cfg(any(feature = "native-users", feature = "hv"))]
 pub(crate) fn mxcsr_mask() -> u32 {
     #[repr(C, align(16))]
     struct FxSave([u8; 512]);
