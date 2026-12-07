@@ -274,6 +274,21 @@ fn drain_sorted(space: &X86UserAddressSpace<SwapHost>) -> Vec<SwapToken> {
     out
 }
 
+fn swap_out_one(
+    space: &X86UserAddressSpace<SwapHost>,
+    addr: VirtAddr,
+    tok: SwapToken,
+) -> (PageFlags, Vec<u8>) {
+    let mut out = Vec::new();
+    space.detach_pages(&[(addr, tok)], &mut out);
+    assert_eq!(out.len(), 1);
+    let detached = out.pop().unwrap().expect("swap out");
+    let flags = detached.flags();
+    let bytes = detached.bytes().to_vec();
+    space.free_detached_page(detached);
+    (flags, bytes)
+}
+
 #[test]
 fn l1tf_safe_swap_leaf_encoding_and_round_trip() {
     let _turn = serialise();
@@ -292,8 +307,7 @@ fn l1tf_safe_swap_leaf_encoding_and_round_trip() {
         write_committed_page(&space, addr, fill);
 
         memory.take_shootdowns();
-        let mut buf = vec![0_u8; PAGE];
-        let flags = space.swap_out_page(addr, tok, &mut buf).expect("swap out");
+        let (flags, buf) = swap_out_one(&space, addr, tok);
         assert_eq!(flags, RW);
         assert!(buf.iter().all(|&b| b == fill));
         assert_eq!(memory.take_shootdowns(), [(addr.raw(), PAGE)]);
@@ -442,12 +456,25 @@ fn commit_decommit_release_substitute_and_protect_handle_swapped_pages() {
     let range = space.reserve(6 * PAGE).expect("reserve");
     space.commit(range, RW).expect("commit");
 
-    let mut scratch = vec![0_u8; PAGE];
-    for i in 0..6 {
-        let addr = VirtAddr::new(range.start.raw() + i * PAGE);
-        space
-            .swap_out_page(addr, token(i as u32 + 1), &mut scratch)
-            .expect("swap out");
+    let requests: Vec<(VirtAddr, SwapToken)> = (0..6)
+        .map(|i| {
+            (
+                VirtAddr::new(range.start.raw() + i * PAGE),
+                token(i as u32 + 1),
+            )
+        })
+        .collect();
+    memory.take_shootdowns();
+    let mut detached = Vec::new();
+    space.detach_pages(&requests, &mut detached);
+    assert_eq!(
+        memory.take_shootdowns(),
+        [(range.start.raw(), 6 * PAGE)],
+        "detaching six adjacent pages issues one shootdown"
+    );
+    let scratch = vec![0_u8; PAGE];
+    for outcome in detached {
+        space.free_detached_page(outcome.expect("detach"));
     }
 
     // 1. Commit over page 0 discards token 1 and maps a fresh frame.
@@ -538,10 +565,7 @@ fn protect_and_decommit_span_swapped_pages_and_preserve_bytes_and_flags() {
     write_committed_page(&space, middle, 0x70);
     write_committed_page(&space, page2, 0x22);
 
-    let mut swapped_bytes = vec![0_u8; PAGE];
-    space
-        .swap_out_page(middle, token(71), &mut swapped_bytes)
-        .expect("swap out middle");
+    let (_, swapped_bytes) = swap_out_one(&space, middle, token(71));
     assert!(swapped_bytes.iter().all(|&b| b == 0x70));
 
     // `ensure_accessible_subranges` across [present, swapped, present, uncommitted]
@@ -584,10 +608,7 @@ fn protect_and_decommit_span_swapped_pages_and_preserve_bytes_and_flags() {
 
     // `decommit` over a range with a swapped page in the middle clears all leaves
     // and surrenders the swapped page's token.
-    let mut scratch = vec![0_u8; PAGE];
-    space
-        .swap_out_page(middle, token(72), &mut scratch)
-        .expect("swap out middle again");
+    let _ = swap_out_one(&space, middle, token(72));
     space
         .decommit(committed)
         .expect("decommit over range with swapped page in the middle");
@@ -597,5 +618,98 @@ fn protect_and_decommit_span_swapped_pages_and_preserve_bytes_and_flags() {
     }
 
     space.release(range).expect("release");
+    assert_eq!(pool_allocated_bytes(), before);
+}
+
+#[test]
+fn batch_detach_shoots_down_per_run_and_put_back_remaps_same_frame() {
+    let _turn = serialise();
+    let before = pool_allocated_bytes();
+    let (memory, space) = fresh(11);
+    let range = space.reserve(6 * PAGE).expect("reserve");
+    space.commit(range, RW).expect("commit");
+    assert_eq!(pool_allocated_bytes(), before + 6 * PAGE);
+
+    let mut original_frames = Vec::new();
+    for i in 0..6 {
+        let addr = VirtAddr::new(range.start.raw() + i * PAGE);
+        write_committed_page(&space, addr, 0x30 + i as u8);
+        match space.translate(addr) {
+            Translation::Committed { frame, .. } => original_frames.push(frame),
+            other => panic!("expected committed page, got {other:?}"),
+        }
+    }
+
+    // Two contiguous runs: [0, 1, 2] and [4, 5] (skipping page 3).
+    let indices = [0_usize, 1, 2, 4, 5];
+    let requests: Vec<(VirtAddr, SwapToken)> = indices
+        .iter()
+        .enumerate()
+        .map(|(n, &i)| {
+            (
+                VirtAddr::new(range.start.raw() + i * PAGE),
+                token(n as u32 + 1),
+            )
+        })
+        .collect();
+    memory.take_shootdowns();
+    let mut outcomes = Vec::new();
+    space.detach_pages(&requests, &mut outcomes);
+    assert_eq!(
+        memory.take_shootdowns(),
+        [
+            (range.start.raw(), 3 * PAGE),
+            (range.start.raw() + 4 * PAGE, 2 * PAGE),
+        ],
+        "one shootdown per contiguous run"
+    );
+    assert_eq!(
+        pool_allocated_bytes(),
+        before + 6 * PAGE,
+        "frames stay allocated until freed or put back"
+    );
+
+    let mut iter = outcomes.into_iter().map(|r| r.expect("detach"));
+    // Free first two pages; put back the remaining three using the exact same frames.
+    let d0 = iter.next().unwrap();
+    assert!(d0.bytes().iter().all(|&b| b == 0x30));
+    space.free_detached_page(d0);
+    let d1 = iter.next().unwrap();
+    assert!(d1.bytes().iter().all(|&b| b == 0x31));
+    space.free_detached_page(d1);
+    assert_eq!(pool_allocated_bytes(), before + 4 * PAGE);
+
+    let after_frees = pool_allocated_bytes();
+    memory.take_shootdowns();
+    for (detached, idx) in iter.zip([2_usize, 4, 5]) {
+        let addr = VirtAddr::new(range.start.raw() + idx * PAGE);
+        space.put_back_page(detached).expect("put back");
+        assert_eq!(
+            pool_allocated_bytes(),
+            after_frees,
+            "put_back_page allocates no frames"
+        );
+        match space.translate(addr) {
+            Translation::Committed { frame, flags } => {
+                assert_eq!(
+                    frame, original_frames[idx],
+                    "put_back_page remaps the exact same frame"
+                );
+                assert_eq!(flags, RW);
+            }
+            other => panic!("expected committed page after put-back, got {other:?}"),
+        }
+        assert_eq!(
+            read_committed_page(&space, addr),
+            vec![0x30 + idx as u8; PAGE]
+        );
+    }
+    assert!(
+        memory.take_shootdowns().is_empty(),
+        "put_back_page issues no remote shootdown"
+    );
+
+    space.release(range).expect("release");
+    assert_eq!(drain_sorted(&space), [token(1), token(2)]);
     assert_eq!(pool_allocated_bytes(), before);
 }

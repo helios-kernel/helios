@@ -77,7 +77,8 @@ impl fmt::Display for BlockCandidate {
 }
 
 /// Brings up every block device on the PCI and platform buses and hands
-/// them to the kernel, which gives each the role its serial names.
+/// them to the kernel, which gives each the role its serial names and returns
+/// the scratch disk for swap.
 pub(crate) fn install<WatchdogImpl, MeasuredBootImpl>(
     devices: &mut crate::PlatformDevices<'_, '_>,
     kernel: &helios_kernel::Kernel<RiscvCpu, WatchdogImpl, MeasuredBootImpl>,
@@ -88,6 +89,7 @@ where
     WatchdogImpl: helios_hal::watchdog::Watchdog + Clone,
     MeasuredBootImpl: helios_hal::measured_boot::MeasuredBoot,
 {
+    let swap_cpu = devices.cpu.clone();
     let discovered = discover_block_devices(
         devices.cpu,
         devices.fdt,
@@ -96,19 +98,22 @@ where
         devices.arenas,
         devices.confinement.as_deref_mut(),
     );
-    let devices: Vec<_> = discovered
+    let block_devices: Vec<_> = discovered
         .iter()
         .map(|interrupt| interrupt.device.inner.clone())
         .collect();
     let state = debug_state.clone();
-    if !devices.is_empty() {
+    let spawner = kernel.spawner();
+    let timer = kernel.timer();
+    let native_spaces = kernel.native_spaces();
+    if !block_devices.is_empty() {
         debug_state.begin_block_discovery();
     }
     helios_kernel::install_block_devices(
         kernel,
         root,
-        devices,
-        move |service, _scratch, mount_sources, hibernate| {
+        block_devices,
+        move |service, scratch, mount_sources, hibernate| {
             state.install_block_service(service);
             if let Some(cache) = mount_sources {
                 state.install_mount_sources(cache);
@@ -117,6 +122,18 @@ where
                 state.install_hibernate_disk(hibernate);
             }
             state.finish_block_discovery();
+            if let Some(swap) = helios_kernel::install_scratch_swap(
+                state.instance_registry(),
+                native_spaces,
+                scratch,
+                spawner,
+                timer,
+                swap_cpu,
+                "virtio-blk",
+                helios_virtio::VirtioBlockSwapBackend::new,
+            ) {
+                state.install_swap(swap);
+            }
         },
     );
     for interrupt in &discovered {

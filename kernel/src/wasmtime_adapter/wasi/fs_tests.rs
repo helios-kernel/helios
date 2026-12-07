@@ -46,6 +46,7 @@ fn root() -> FsDescriptor {
         identity: None,
         mount: None,
         open: None,
+        drm: crate::vfs::DrmAttachment::NONE,
     }
 }
 

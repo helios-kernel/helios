@@ -115,7 +115,8 @@
 //! - User mode cannot read kernel memory through a speculative load the
 //!   privilege check refuses only at retirement: the processor declares
 //!   itself unaffected by rogue data cache load, x86
-//!   `IA32_ARCH_CAPABILITIES.RDCL_NO` and AArch64 `ID_AA64PFR0_EL1.CSV3`.
+//!   `IA32_ARCH_CAPABILITIES.RDCL_NO` (or AMD's `AuthenticAMD` architectural
+//!   immunity) and AArch64 `ID_AA64PFR0_EL1.CSV3`.
 //!   No processor that lacks it runs user code, because the kernel's half
 //!   stays mapped and no page-table isolation separates it.
 
@@ -127,6 +128,7 @@ use core::ptr::NonNull;
 
 use thiserror::Error;
 
+use crate::device::DeviceRegion;
 use crate::hv::RegisterId;
 use crate::vmm::{PageFlags, SwapToken, VirtAddr, VirtRange};
 
@@ -209,6 +211,71 @@ pub enum RegionKind {
     /// so the caller attaches the shared object's frame (or raises `SIGBUS`
     /// past EOF).
     Shared,
+    /// Shared device-memory mapping (e.g. a host-visible GPU aperture or
+    /// pinned DMA buffer): hardware PTEs carry the region's memory kind,
+    /// stay shared across [`UserSpace::clone_cow`], are never swapped out or
+    /// zero-discarded, and release their [`SharedDeviceMapping`] lease only
+    /// after unmapping and completing any TLB shootdown.
+    Device,
+}
+
+/// A reference-counted device-memory mapping backed by a static destructor.
+///
+/// Dropping the last [`Arc<SharedDeviceMapping>`] releases the underlying
+/// aperture placement or pinned DMA buffer after every user translation and
+/// TLB entry referencing it has been removed.
+#[derive(Debug)]
+pub struct SharedDeviceMapping {
+    region: DeviceRegion,
+    kernel_alias: Option<NonNull<u8>>,
+    context: NonNull<()>,
+    drop_fn: fn(NonNull<()>),
+}
+
+// SAFETY: `SharedDeviceMapping` owns an immutable device physical region and a
+// static destructor invoked once its last `Arc` drops after every user
+// translation has been invalidated.
+unsafe impl Send for SharedDeviceMapping {}
+// SAFETY: `SharedDeviceMapping` exposes only immutable region metadata and
+// synchronises teardown through `Arc` refcounting.
+unsafe impl Sync for SharedDeviceMapping {}
+
+impl SharedDeviceMapping {
+    /// Wraps a device physical region released by `drop_fn(context)` on drop.
+    ///
+    /// # Safety
+    ///
+    /// `region` must be frame-aligned and remain valid until `drop_fn(context)`
+    /// runs on drop. When `kernel_alias` is `Some(ptr)`, `[ptr, ptr +
+    /// region.physical.bytes)` must remain valid for direct kernel memory reads
+    /// and writes until `drop_fn(context)` runs.
+    pub const unsafe fn new(
+        region: DeviceRegion,
+        kernel_alias: Option<NonNull<u8>>,
+        context: NonNull<()>,
+        drop_fn: fn(NonNull<()>),
+    ) -> Self {
+        Self {
+            region,
+            kernel_alias,
+            context,
+            drop_fn,
+        }
+    }
+
+    pub const fn region(&self) -> DeviceRegion {
+        self.region
+    }
+
+    pub const fn kernel_alias(&self) -> Option<NonNull<u8>> {
+        self.kernel_alias
+    }
+}
+
+impl Drop for SharedDeviceMapping {
+    fn drop(&mut self) {
+        (self.drop_fn)(self.context);
+    }
 }
 
 /// A reference-counted 4 KiB user frame backed by a static deallocator.
@@ -521,6 +588,31 @@ pub unsafe trait UserSpace: Send + Sync + 'static {
         Err(NativeError::NotMapped)
     }
 
+    /// Maps `range` directly onto `mapping` starting at page-aligned byte
+    /// `offset`, using `flags` and the mapping's hardware memory kind.
+    fn map_device_at(
+        &self,
+        _range: VirtRange,
+        _flags: PageFlags,
+        _mapping: Arc<SharedDeviceMapping>,
+        _offset: u64,
+    ) -> Result<(), NativeError> {
+        Err(NativeError::NotMapped)
+    }
+
+    /// Maps `byte_len` bytes of `mapping` starting at page-aligned byte
+    /// `offset` at the first free range at or above `hint`, else anywhere.
+    fn map_device_anywhere(
+        &self,
+        _hint: VirtAddr,
+        _byte_len: usize,
+        _flags: PageFlags,
+        _mapping: Arc<SharedDeviceMapping>,
+        _offset: u64,
+    ) -> Result<VirtRange, NativeError> {
+        Err(NativeError::NotMapped)
+    }
+
     /// Copies `output.len()` bytes from mapped pages starting at `address`
     /// through the kernel direct map regardless of user [`PageFlags::READ`]
     /// permission (e.g., after `mprotect(PROT_NONE)`).
@@ -765,6 +857,27 @@ unsafe impl UserSpace for Infallible {
     }
 
     fn install_private_frame(&self, _: VirtAddr, _: SharedFrame) -> Result<(), NativeError> {
+        match *self {}
+    }
+
+    fn map_device_at(
+        &self,
+        _: VirtRange,
+        _: PageFlags,
+        _: Arc<SharedDeviceMapping>,
+        _: u64,
+    ) -> Result<(), NativeError> {
+        match *self {}
+    }
+
+    fn map_device_anywhere(
+        &self,
+        _: VirtAddr,
+        _: usize,
+        _: PageFlags,
+        _: Arc<SharedDeviceMapping>,
+        _: u64,
+    ) -> Result<VirtRange, NativeError> {
         match *self {}
     }
 

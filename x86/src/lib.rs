@@ -144,6 +144,7 @@ global_asm!(
     cr0_set = const CR0_SET.bits() as u32,
     cr0_clear = const !(CR0_CLEAR.bits() as u32),
 );
+global_asm!(include_str!("mem.S"));
 
 mod vmm;
 pub use vmm::X86UserAddressSpace;
