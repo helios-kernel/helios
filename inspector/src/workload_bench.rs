@@ -643,6 +643,9 @@ struct Workload {
     #[serde(rename = "vm_memory")]
     _vm_memory: Option<String>,
     #[serde(default)]
+    #[serde(rename = "iteration_budget_seconds")]
+    _iteration_budget_seconds: Option<u64>,
+    #[serde(default)]
     sample_host_rss: bool,
 }
 
@@ -2389,6 +2392,7 @@ mod tests {
             destination_path: None,
             throughput_bytes: None,
             _vm_memory: None,
+            _iteration_budget_seconds: None,
             sample_host_rss: false,
         }
     }

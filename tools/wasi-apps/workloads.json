@@ -964,7 +964,8 @@
       "headline": true,
       "runner": "program",
       "description": "Evict a 64 MiB idle child carrying mixed zero, text, and random pages under memory pressure; measures resume latency, per-tier swap counters, compression ratio, and host-side QEMU RSS.",
-      "vm_memory": "1G",
+      "vm_memory": "1536M",
+      "iteration_budget_seconds": 90,
       "sample_host_rss": true,
       "program": "/bin/procbench",
       "args": [

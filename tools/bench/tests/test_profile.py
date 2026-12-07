@@ -61,7 +61,7 @@ def test_profile_serves_network_endpoints_and_validates_all_workloads(tmp_path, 
     monkeypatch.setattr(driver, "run_isolated", inspect)
     monkeypatch.setattr(profile_mod.subprocess, "run", fake_merge)
     collect_workloads(lane, REPO_ROOT, tmp_path / "workloads.profraw", "helios0", "helios-br0", 4, 60)
-    assert [memory for memory, _ in seen_groups] == [lane.memory, "1G"]
+    assert [memory for memory, _ in seen_groups] == [lane.memory, "1536M"]
     assert seen_groups[1][1] == ["swap-cycle"]
     assert len(merged) == 1
     assert merged[0][:4] == ["llvm-profdata", "merge", "--output", str(tmp_path / "workloads.profraw")]

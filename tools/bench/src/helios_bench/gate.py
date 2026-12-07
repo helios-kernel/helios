@@ -161,6 +161,18 @@ PAGE_BYTES = 4096
 #: median needs twenty.
 MIN_SAMPLES_BEYOND_PERCENTILE = 10
 
+#: Harness-side context measurements reported beside a workload's results
+#: rather than gated as pass/fail regressions:
+#: - `hog_bytes`: pressure-inducer allocation size chosen by `swap-cycle`'s hog loop;
+#: - `host_rss_before_eviction_bytes`: host QEMU RSS sampled before eviction begins,
+#:   paired as context beside `host_rss_after_eviction_bytes`.
+DIAGNOSTIC_METRICS: frozenset[str] = frozenset(
+    {
+        "hog_bytes",
+        "host_rss_before_eviction_bytes",
+    }
+)
+
 #: Suffix of the metric each `LatencySamples::report` prints its sample
 #: count under. It is context for the percentiles beside it rather than a
 #: measurement of anything, so it is never a row.
@@ -614,7 +626,11 @@ def compare_series(
     """
     unit = DURATION if measurement == ELAPSED else metric_unit(measurement)
     needed = None if measurement == ELAPSED else samples_needed(measurement)
-    diagnostic = unit.diagnostic or (needed is not None and (samples is None or samples < needed))
+    diagnostic = (
+        unit.diagnostic
+        or measurement in DIAGNOSTIC_METRICS
+        or (needed is not None and (samples is None or samples < needed))
+    )
     shift = relative_shift(before.median, after.median)
     disjoint = not intervals_overlap(before, after)
     if unit.drifts_with_the_host:
@@ -689,6 +705,8 @@ def diagnostic_reason(
     measurement: str, samples: float | None, needed: float | None, unit: Unit | None = None
 ) -> str:
     """Why a row is reported rather than blocked on."""
+    if measurement in DIAGNOSTIC_METRICS:
+        return "harness context reported beside the workload's measurements rather than as a pass/fail gate"
     if unit is not None and unit.diagnostic:
         return "a counter recorded for tier attribution rather than as a pass/fail gate"
     if needed == float("inf"):

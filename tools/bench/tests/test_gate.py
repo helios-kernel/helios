@@ -489,6 +489,14 @@ def test_memory_swap_metric_units_and_diagnostic_counters(paired_flat_report: Re
     workload.cells[Side.HELIOS].metrics["faults_disk_count"] = series_stats([20000.0] * 10, config)
     workload.cells[Side.HELIOS_BASELINE].metrics["store_compression_ratio"] = series_stats([2.5] * 10, config)
     workload.cells[Side.HELIOS].metrics["store_compression_ratio"] = series_stats([3.1] * 10, config)
+    workload.cells[Side.HELIOS_BASELINE].metrics["hog_bytes"] = series_stats([67108864.0] * 10, config)
+    workload.cells[Side.HELIOS].metrics["hog_bytes"] = series_stats([100663296.0] * 10, config)
+    workload.cells[Side.HELIOS_BASELINE].metrics["host_rss_before_eviction_bytes"] = series_stats(
+        [1073741824.0] * 10, config
+    )
+    workload.cells[Side.HELIOS].metrics["host_rss_before_eviction_bytes"] = series_stats(
+        [1107296256.0] * 10, config
+    )
 
     result = evaluate_paired(paired_flat_report)
     by_metric = {(r.workload, r.measurement): r for r in result.rows}
@@ -496,3 +504,7 @@ def test_memory_swap_metric_units_and_diagnostic_counters(paired_flat_report: Re
     assert disk_row.diagnostic and not disk_row.regression
     ratio_row = by_metric["hostcall-loop", "store_compression_ratio"]
     assert ratio_row.improvement and not ratio_row.regression
+    hog_row = by_metric["hostcall-loop", "hog_bytes"]
+    assert hog_row.diagnostic and not hog_row.regression
+    rss_before_row = by_metric["hostcall-loop", "host_rss_before_eviction_bytes"]
+    assert rss_before_row.diagnostic and not rss_before_row.regression

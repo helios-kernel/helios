@@ -59,7 +59,7 @@ const STALL_DEADLINE: Duration = Duration::from_secs(30);
 /// `PressureLevel::from_free_fraction` in `kernel/src/exec/compaction.rs`
 /// (free fraction 25 % to 50 %), so a step this size cannot cross it
 /// within one tick.
-const HOG_STEP_BYTES: usize = 8 * 1024 * 1024;
+const HOG_STEP_BYTES: usize = 16 * 1024 * 1024;
 
 /// How long to wait after dropping the hog for `virtio-balloon` free-page
 /// reporting (`FREE_PAGE_REPORT_INTERVAL = 2s` in `kernel/src/memory/balloon.rs`)
