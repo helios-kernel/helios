@@ -8,7 +8,14 @@
 //! the fault path, and a backend names its address space once instead of
 //! writing the forwarding glue.
 
-use helios_hal::vmm::{AddressSpace, AddressSpaceError, PageFlags, SwapToken, VirtAddr, VirtRange};
+extern crate alloc;
+
+use alloc::vec::Vec;
+
+use helios_hal::vmm::{
+    AddressSpace, AddressSpaceError, DetachedPage, PageFlags, PutBackError, SwapToken, VirtAddr,
+    VirtRange,
+};
 
 use super::{CommittedPageVisitor, OrphanedTokenVisitor, SwapVmHooks};
 
@@ -42,7 +49,9 @@ pub trait InstalledAddressSpace: AddressSpace + 'static {
 /// the fault entry, which holds no `Cpu`, reaches it.
 pub const fn swap_vm_hooks<S: InstalledAddressSpace>(now_ticks: fn() -> u64) -> SwapVmHooks {
     SwapVmHooks {
-        swap_out_page: swap_out_page::<S>,
+        detach_pages: detach_pages::<S>,
+        put_back_page: put_back_page::<S>,
+        free_detached_page: free_detached_page::<S>,
         swap_in_page: swap_in_page::<S>,
         swapped_token: swapped_token::<S>,
         scan_committed_pages: scan_committed_pages::<S>,
@@ -52,12 +61,19 @@ pub const fn swap_vm_hooks<S: InstalledAddressSpace>(now_ticks: fn() -> u64) -> 
     }
 }
 
-fn swap_out_page<S: InstalledAddressSpace>(
-    addr: VirtAddr,
-    token: SwapToken,
-    out: &mut [u8],
-) -> Result<PageFlags, AddressSpaceError> {
-    S::installed().swap_out_page(addr, token, out)
+fn detach_pages<S: InstalledAddressSpace>(
+    requests: &[(VirtAddr, SwapToken)],
+    out: &mut Vec<Result<DetachedPage, AddressSpaceError>>,
+) {
+    S::installed().detach_pages(requests, out);
+}
+
+fn put_back_page<S: InstalledAddressSpace>(page: DetachedPage) -> Result<(), PutBackError> {
+    S::installed().put_back_page(page)
+}
+
+fn free_detached_page<S: InstalledAddressSpace>(page: DetachedPage) {
+    S::installed().free_detached_page(page);
 }
 
 fn swap_in_page<S: InstalledAddressSpace>(

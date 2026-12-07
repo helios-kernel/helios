@@ -28,7 +28,7 @@ use core::convert::Infallible;
 
 use bytes::{Bytes, BytesMut};
 use crc::{CRC_32_ISCSI, Crc};
-use erofs_rs::DirPosition;
+use erofs_rs::DirCursor;
 use erofs_rs::r#async::EroFS;
 use erofs_rs::backend::AsyncImage;
 use erofs_rs::types::{DirentFileType, FeatureCompat, FileType, Inode, SUPER_BLOCK_OFFSET};
@@ -154,11 +154,21 @@ where
 
     /// The inode at `path`, without following a final symbolic link.
     async fn inode(&self, path: FsPath<'_>) -> FsResult<Inode> {
+        let mut nid = self.reader().super_block().root_inode_id();
+        if !path.is_root() {
+            for segment in path.as_str().split('/') {
+                nid = self
+                    .reader()
+                    .get_child_nid(nid, segment.as_bytes())
+                    .await
+                    .map_err(|error| self.fs_error(error))?
+                    .ok_or(FsError::NoEntry)?;
+            }
+        }
         self.reader()
-            .lookup(path.as_str())
+            .get_inode(nid)
             .await
-            .map_err(|error| self.fs_error(error))?
-            .ok_or(FsError::NoEntry)
+            .map_err(|error| self.fs_error(error))
     }
 
     fn metadata(&self, inode: &Inode) -> FsResult<Metadata> {
@@ -323,11 +333,16 @@ where
         let mut listing = self
             .fs
             .reader()
-            .read_dir_inode_at(self.inode, DirPosition::new(cookie.raw()))
+            .read_dir_inode(self.inode)
+            .map_err(|error| self.fs.fs_error(error))?
+            .resume_from(DirCursor::from_u64(cookie.raw()))
             .await
             .map_err(|error| match error {
                 // A cookie this directory never handed out.
                 erofs_rs::Error::OutOfRange(..) => FsError::Invalid,
+                erofs_rs::Error::OutOfBounds(ref msg) if msg == "invalid directory cursor" => {
+                    FsError::Invalid
+                }
                 error => self.fs.fs_error(error),
             })?;
         let mut entries = Vec::new();
@@ -360,11 +375,12 @@ where
                     node_kind(inode.file_type())?
                 }
             };
+            let next = entry.cursor.to_u64().ok_or(FsError::Overflow)?;
             entries.push(DirEntry {
                 name,
                 kind,
                 inode: entry.nid(),
-                next: DirCookie::new(listing.position().raw()),
+                next: DirCookie::new(next),
             });
         }
         Ok(entries)

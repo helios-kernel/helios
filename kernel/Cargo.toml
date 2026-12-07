@@ -51,9 +51,10 @@ crossbeam-utils.workspace = true
 critical-section = "1.2.0"
 crc = { version = "3.4.0", default-features = false }
 # The reader of upstream `erofs-rs` imports `rustix`, which does not build
-# for `target_os = "none"`; the fork's reader does not, and it publishes
-# the path lookup and resumable listings the mount kind is built on.
-erofs-rs = { git = "https://github.com/lexoliu/erofs-rs", branch = "no-std-bare-metal", default-features = false, features = ["deflate", "lz4"] }
+# for `target_os = "none"`; the `helios` branch rebases the bare-metal
+# `FileType`, DEFLATE `windowbits == 0`, typed `AsyncImage::Error`, and
+# inode `ReadDir` / `DirCursor` u64 cookie changes onto upstream `main`.
+erofs-rs = { git = "https://github.com/lexoliu/erofs-rs", branch = "helios", default-features = false, features = ["deflate", "lz4"] }
 futures = { version = "0.3.31", default-features = false, features = ["alloc"] }
 hashbrown = { version = "0.16.1", default-features = false, features = ["allocator-api2", "default-hasher", "equivalent", "inline-more"] }
 heapless = { version = "0.7.17", default-features = false }
@@ -106,7 +107,7 @@ ferrosys = { version = "0.8.0", default-features = false, features = ["btrfs"] }
 critical-section = { version = "1.2.0", features = ["std"] }
 # The image builder writes the EROFS fixtures that run on every host;
 # `mkfs.erofs` writes the ones CI runs (see `vfs/erofs/tests.rs`).
-erofs-rs = { git = "https://github.com/lexoliu/erofs-rs", branch = "no-std-bare-metal", default-features = false, features = ["deflate", "lz4", "std"] }
+erofs-rs = { git = "https://github.com/lexoliu/erofs-rs", branch = "helios", default-features = false, features = ["deflate", "lz4", "std"] }
 tempfile.workspace = true
 # The console-gate tests drive the real `KernelConsoleSubscriber` through
 # `tracing::subscriber::with_default`, which is a std-only dispatcher.
