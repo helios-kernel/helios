@@ -16,9 +16,7 @@ pub(super) const fn bounded_chunk_len(remaining: usize, limit: usize) -> usize {
 ///
 /// `Source::read` advances the write by what it moved, and a consumer that
 /// reports `Completed` ends the guest's `stream.write` with that count: a
-/// guest that writes once and does not loop loses the rest. A consumer
-/// therefore reads chunk after chunk until the source is empty
-/// ([`drain_write`]) and reports `Completed` only then.
+/// guest that writes once and does not loop loses the rest.
 pub(super) fn read_bounded_chunk<T: 'static>(
     source: &mut Source<'_, u8>,
     store: &mut StoreContextMut<'_, T>,
@@ -32,37 +30,6 @@ pub(super) fn read_bounded_chunk<T: 'static>(
     Ok(bytes)
 }
 
-/// The loop of a consumer whose sink takes owned [`Bytes`]: take one chunk
-/// of the write into `pending`, hand it to `flush`, and take the next until
-/// the source is empty. `flush` answers `Ready(None)` when `pending` went
-/// out whole, `Ready(Some(result))` to end the poll with `result` (the sink
-/// closed), and `Pending` when the sink is full, which parks with `pending`
-/// kept for the next poll. Kernel memory holds one chunk, never the write.
-///
-/// `Completed` is reported only when the source is empty, which is also
-/// where a zero-length write ends.
-pub(super) fn drain_write<T: 'static>(
-    source: &mut Source<'_, u8>,
-    store: &mut StoreContextMut<'_, T>,
-    pending: &mut Option<Bytes>,
-    mut flush: impl FnMut(&mut StoreContextMut<'_, T>, &mut Option<Bytes>) -> Poll<Option<StreamResult>>,
-) -> Poll<Result<StreamResult>> {
-    loop {
-        if pending.is_none() {
-            let bytes = read_bounded_chunk(source, store, GUEST_IO_CHUNK_BYTES)?;
-            if bytes.is_empty() {
-                return Poll::Ready(Ok(StreamResult::Completed));
-            }
-            *pending = Some(Bytes::from(bytes));
-        }
-        match flush(store, pending) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Some(result)) => return Poll::Ready(Ok(result)),
-            Poll::Ready(None) => {}
-        }
-    }
-}
-
 pub(super) struct SerialStreamConsumer<T, CpuImpl, Net, StorageImpl, VsockImpl>
 where
     CpuImpl: Cpu + Clone,
@@ -73,9 +40,9 @@ where
     pub(super) getter: fn(&mut T) -> &mut StoreData<CpuImpl, Net, StorageImpl, VsockImpl>,
     pub(super) stream: OutputStreamKind,
     pub(super) result: Option<oneshot::Sender<core::result::Result<(), cli_types::ErrorCode>>>,
-    /// Batch that the sink could not take yet. Held here — never dropped
-    /// — until the child channel behind this stream has room again.
-    pub(super) pending: Option<Bytes>,
+    /// Cached child pipe writer for `ComponentOutputSink::Child`, avoiding
+    /// handle clone/drop atomics on every `poll_consume`.
+    pub(super) child_writer: Option<crate::ByteWriter>,
     pub(super) write_wait: Option<crate::ByteWriteWait>,
     /// The debug console's transmit wait, kept armed across polls so a
     /// serial sink parked on a busy port is woken by its release.
@@ -109,7 +76,7 @@ where
             getter,
             stream,
             result: Some(result),
-            pending: None,
+            child_writer: None,
             write_wait: None,
             serial_wait: None,
         }
@@ -145,34 +112,49 @@ where
 {
     type Item = u8;
 
-    /// Deliver local output directly from the stream's source buffer, and
-    /// copy a child-pipe write one chunk of [`GUEST_IO_CHUNK_BYTES`] at most
-    /// at a time ([`drain_write`]) so the guest's single `stream.write`
-    /// takes all of it without buffering an unbounded guest write on the
-    /// kernel heap.
+    /// Deliver local and child-pipe output directly from the stream's source
+    /// buffer without intermediate kernel heap allocations.
     ///
-    /// A child-pipe sink is bounded, so it parks — `pending` keeps the
-    /// bytes and `poll_write_output_bytes` registers the waker — instead
-    /// of dropping the batch or reporting a spurious error; the poll after
-    /// the wake carries on with the rest of the write.
+    /// A child-pipe sink is bounded, so when its ring buffer is full the
+    /// unconsumed tail remains in the guest's source buffer while `write_wait`
+    /// keeps the waker armed; the poll after the wake continues from the exact
+    /// remaining slice. A vanished reader is swallowed like a POSIX write to a
+    /// closed pipe with SIGPIPE suppressed.
     fn poll_consume(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         mut store: wasmtime::StoreContextMut<'_, T>,
-        mut source: Source<'_, Self::Item>,
+        source: Source<'_, Self::Item>,
         finish: bool,
     ) -> Poll<Result<StreamResult>> {
+        let consumer = &mut *self;
+        if let Some(writer) = consumer.child_writer.as_ref() {
+            return poll_consume_child_pipe(writer, &mut consumer.write_wait, cx, store, source);
+        }
+
+        let mut child_writer = None;
+        let mut is_file = false;
         let local_output = {
-            let state = (self.getter)(store.data_mut());
-            match state.output_mode().sink(self.stream, state.instance().id()) {
+            let state = (consumer.getter)(store.data_mut());
+            match state
+                .output_mode()
+                .sink(consumer.stream, state.instance().id())
+            {
                 crate::ComponentOutputSink::Local(sink) => Some((
                     sink,
                     state.cpu.clone(),
                     state.runtime_state.clone(),
                     state.serial_writer(),
-                    state.serial_trace_mirror(self.stream),
+                    state.serial_trace_mirror(consumer.stream),
                 )),
-                crate::ComponentOutputSink::Child(_) | crate::ComponentOutputSink::File(_) => None,
+                crate::ComponentOutputSink::Child(writer) => {
+                    child_writer = Some(writer.clone());
+                    None
+                }
+                crate::ComponentOutputSink::File(_) => {
+                    is_file = true;
+                    None
+                }
             }
         };
         if let Some((sink, cpu, runtime, writer, line_mirror)) = local_output {
@@ -181,7 +163,7 @@ where
             }
             // Arm before trying the port. Unconsumed bytes remain owned by
             // the stream while it is parked; no guest borrow survives a poll.
-            let wait = self
+            let wait = consumer
                 .serial_wait
                 .get_or_insert_with(|| writer.debug_serial_output_waiter());
             let mut source = source.as_direct(store);
@@ -202,22 +184,44 @@ where
                 }
             }
         }
+        if let Some(writer) = child_writer {
+            let writer = consumer.child_writer.insert(writer);
+            return poll_consume_child_pipe(writer, &mut consumer.write_wait, cx, store, source);
+        }
+        if is_file {
+            debug_assert!(
+                false,
+                "file-backed component output must use FileStdioWriteConsumer"
+            );
+            tracing::error!("SerialStreamConsumer reached a file-backed output sink");
+        }
+        Poll::Ready(Ok(StreamResult::Completed))
+    }
+}
 
-        let consumer = &mut *self;
-        let getter = consumer.getter;
-        let stream = consumer.stream;
-        let write_wait = &mut consumer.write_wait;
-        let serial_wait = &mut consumer.serial_wait;
-        drain_write(
-            &mut source,
-            &mut store,
-            &mut consumer.pending,
-            |store, pending| {
-                getter(store.data_mut())
-                    .poll_write_output_bytes(stream, cx, write_wait, serial_wait, pending)
-                    .map(|()| None)
-            },
-        )
+fn poll_consume_child_pipe<T: 'static>(
+    writer: &crate::ByteWriter,
+    write_wait: &mut Option<crate::ByteWriteWait>,
+    cx: &mut Context<'_>,
+    store: wasmtime::StoreContextMut<'_, T>,
+    source: Source<'_, u8>,
+) -> Poll<Result<StreamResult>> {
+    let mut direct = source.as_direct(store);
+    loop {
+        let bytes = direct.remaining()?;
+        if bytes.is_empty() {
+            return Poll::Ready(Ok(StreamResult::Completed));
+        }
+        let wait = write_wait.get_or_insert_with(|| writer.wait_state());
+        match writer.poll_write_slice(cx, wait, bytes) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Ok(written)) => direct.mark_read(written),
+            Poll::Ready(Err(_closed)) => {
+                let len = bytes.len();
+                direct.mark_read(len);
+                return Poll::Ready(Ok(StreamResult::Completed));
+            }
+        }
     }
 }
 
@@ -305,14 +309,14 @@ impl Drop for ChannelStreamProducer {
     }
 }
 
-impl<T> StreamProducer<T> for ChannelStreamProducer {
+impl<T: 'static> StreamProducer<T> for ChannelStreamProducer {
     type Item = u8;
     type Buffer = BytesStreamBuffer;
 
     fn poll_produce(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        _: wasmtime::StoreContextMut<'_, T>,
+        mut store: wasmtime::StoreContextMut<'_, T>,
         mut destination: Destination<'_, Self::Item, Self::Buffer>,
         finish: bool,
     ) -> Poll<Result<StreamResult>> {
@@ -322,36 +326,67 @@ impl<T> StreamProducer<T> for ChannelStreamProducer {
             return Poll::Ready(Ok(StreamResult::Cancelled));
         }
 
-        loop {
-            let reader = self.reader.clone();
-            match reader.poll_read(cx, &mut self.read_wait) {
-                Poll::Pending => {
-                    return Poll::Pending;
-                }
-                Poll::Ready(None) => {
-                    self.finish();
-                    return Poll::Ready(Ok(StreamResult::Dropped));
-                }
-                Poll::Ready(Some(bytes)) => {
-                    if bytes.is_empty() {
-                        continue;
+        let this = &mut *self;
+        match destination.remaining(&mut store)? {
+            Some(0) => match this.reader.poll_readable(cx, &mut this.read_wait) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(()) => {
+                    if !this.reader.has_buffered_data()
+                        && (this.reader.is_writer_closed() || this.reader.is_reader_closed())
+                    {
+                        this.finish();
+                        Poll::Ready(Ok(StreamResult::Dropped))
+                    } else {
+                        Poll::Ready(Ok(StreamResult::Completed))
                     }
-                    destination.set_buffer(BytesStreamBuffer::new(bytes));
-                    return Poll::Ready(Ok(StreamResult::Completed));
+                }
+            },
+            Some(_) => {
+                // Guest reader: copy directly from the channel ring buffer into
+                // guest linear memory with zero kernel heap allocations.
+                let mut direct = destination.as_direct(store, 0);
+                let buf = direct.remaining()?;
+                match this.reader.poll_read_into(cx, &mut this.read_wait, buf) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(0) => {
+                        this.finish();
+                        Poll::Ready(Ok(StreamResult::Dropped))
+                    }
+                    Poll::Ready(n) => {
+                        direct.mark_written(n);
+                        Poll::Ready(Ok(StreamResult::Completed))
+                    }
                 }
             }
+            None => loop {
+                match this.reader.poll_read(cx, &mut this.read_wait) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(None) => {
+                        this.finish();
+                        return Poll::Ready(Ok(StreamResult::Dropped));
+                    }
+                    Poll::Ready(Some(bytes)) => {
+                        if bytes.is_empty() {
+                            continue;
+                        }
+                        destination.set_buffer(BytesStreamBuffer::new(bytes));
+                        return Poll::Ready(Ok(StreamResult::Completed));
+                    }
+                }
+            },
         }
     }
 }
 
 /// Bridges a wasmtime component stream consumer to a kernel
 /// [`ByteWriter`](crate::ByteWriter). Used for `child.stdin` so the
-/// parent-supplied stream is copied into the child's stdin channel.
+/// parent-supplied stream is copied directly into the child's stdin channel.
 pub(crate) struct ChannelStreamConsumer {
     pub(super) writer: crate::ByteWriter,
     pub(super) completion: Option<oneshot::Sender<core::result::Result<(), ()>>>,
-    /// Batch the channel could not take yet, kept until it fits.
-    pub(super) pending: Option<Bytes>,
+    /// True while the consumer parked with unread bytes remaining in the
+    /// source stream so dropping mid-write reports `Err(())`.
+    pub(super) undelivered: bool,
     pub(super) write_wait: Option<crate::ByteWriteWait>,
 }
 
@@ -365,7 +400,7 @@ impl ChannelStreamConsumer {
         Self {
             writer,
             completion: Some(completion),
-            pending: None,
+            undelivered: false,
             write_wait: None,
         }
     }
@@ -380,7 +415,7 @@ impl ChannelStreamConsumer {
         Self {
             writer,
             completion: None,
-            pending: None,
+            undelivered: false,
             write_wait: None,
         }
     }
@@ -394,11 +429,7 @@ impl ChannelStreamConsumer {
 
 impl Drop for ChannelStreamConsumer {
     fn drop(&mut self) {
-        let result = if self.pending.is_some() {
-            Err(())
-        } else {
-            Ok(())
-        };
+        let result = if self.undelivered { Err(()) } else { Ok(()) };
         self.finish(result);
     }
 }
@@ -406,50 +437,43 @@ impl Drop for ChannelStreamConsumer {
 impl<T: 'static> StreamConsumer<T> for ChannelStreamConsumer {
     type Item = u8;
 
-    /// Copy the parent's whole write into the child's stdin channel, one
-    /// chunk at a time ([`drain_write`]), parking on a full channel the way
-    /// [`TcpWriteConsumer`](super::net::TcpWriteConsumer) parks on a busy
-    /// socket.
-    ///
-    /// The channel bounds how many chunks it queues, not their size, so a
-    /// chunk is [`GUEST_IO_CHUNK_BYTES`] at most and what the channel
-    /// holds is that many bytes per slot. The guest's single `stream.write`
-    /// takes all of the write: `Completed` is reported once the source is
-    /// empty. A closed channel completes the consumer with `Err(())` and
-    /// ends the stream with `Dropped`, discarding the chunk in hand and
-    /// leaving the rest of the write unread. `finish` is not consulted:
-    /// the forwarding is allowed to run on.
+    /// Copy the parent's whole write directly from the source buffer into the
+    /// child's stdin ring buffer with zero kernel heap allocations, parking on
+    /// a full ring while unconsumed bytes stay in the source buffer.
     fn poll_consume(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        mut store: wasmtime::StoreContextMut<'_, T>,
-        mut source: Source<'_, Self::Item>,
+        store: wasmtime::StoreContextMut<'_, T>,
+        source: Source<'_, Self::Item>,
         _: bool,
     ) -> Poll<Result<StreamResult>> {
         let consumer = &mut *self;
-        let writer = &consumer.writer;
-        let write_wait = &mut consumer.write_wait;
-        let mut closed = false;
-        let polled = drain_write(
-            &mut source,
-            &mut store,
-            &mut consumer.pending,
-            |_, pending| {
-                let wait = write_wait.get_or_insert_with(|| writer.wait_state());
-                match writer.poll_write(cx, wait, pending) {
-                    Poll::Pending => Poll::Pending,
-                    Poll::Ready(Ok(())) => Poll::Ready(None),
-                    Poll::Ready(Err(_closed)) => {
-                        closed = true;
-                        Poll::Ready(Some(StreamResult::Dropped))
-                    }
+        let mut direct = source.as_direct(store);
+        loop {
+            let bytes = direct.remaining()?;
+            if bytes.is_empty() {
+                consumer.undelivered = false;
+                return Poll::Ready(Ok(StreamResult::Completed));
+            }
+            let wait = consumer
+                .write_wait
+                .get_or_insert_with(|| consumer.writer.wait_state());
+            match consumer.writer.poll_write_slice(cx, wait, bytes) {
+                Poll::Pending => {
+                    consumer.undelivered = true;
+                    return Poll::Pending;
                 }
-            },
-        );
-        if closed {
-            consumer.finish(Err(()));
+                Poll::Ready(Ok(written)) => {
+                    direct.mark_read(written);
+                    consumer.undelivered = !direct.remaining()?.is_empty();
+                }
+                Poll::Ready(Err(_closed)) => {
+                    consumer.undelivered = false;
+                    consumer.finish(Err(()));
+                    return Poll::Ready(Ok(StreamResult::Dropped));
+                }
+            }
         }
-        polled
     }
 }
 
@@ -761,7 +785,7 @@ mod tests {
             prefilled += 1;
         }
         assert!(prefilled > 0);
-        let drained = block_on(reader.read()).expect("prefilled slot drains");
+        let drained = block_on(reader.read_limit(4)).expect("prefilled bytes drain");
         assert_eq!(drained.as_ref(), b"fill");
 
         let guest = long_guest_write();
@@ -873,7 +897,7 @@ mod tests {
             phase: u8,
         }
 
-        impl<T> StreamProducer<T> for CancelThenDrainProducer {
+        impl<T: 'static> StreamProducer<T> for CancelThenDrainProducer {
             type Item = u8;
             type Buffer = BytesStreamBuffer;
 
@@ -1033,7 +1057,7 @@ mod tests {
             ran: Option<oneshot::Sender<()>>,
         }
 
-        impl<T> StreamProducer<T> for CancelThenDropProducer {
+        impl<T: 'static> StreamProducer<T> for CancelThenDropProducer {
             type Item = u8;
             type Buffer = BytesStreamBuffer;
 
@@ -1271,6 +1295,44 @@ mod direct_output_tests {
         owner.join().expect("port owner completed");
         assert_eq!(reads.skipped.load(Ordering::Relaxed), bytes.len());
         assert_eq!(reads.moved.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn child_pipe_consumers_consume_source_without_moving_bytes() {
+        let payload = "first\n中文\n日本語\n한국어\ntail".as_bytes();
+        let reads = Arc::new(Reads::default());
+        let mut config = wasmtime::Config::new();
+        config
+            .wasm_component_model(true)
+            .wasm_component_model_async(true);
+        let engine = wasmtime::Engine::new(&config).expect("stream engine");
+        let (writer, reader) = crate::byte_channel();
+        let (tx, rx) = oneshot::channel();
+        let mut store = wasmtime::Store::new(&engine, test_store::store_data_with(|_| {}));
+        let source = TrackedBuffer {
+            bytes: payload,
+            reads: reads.clone(),
+        };
+        futures_lite::future::block_on(store.run_concurrent(async |accessor| {
+            accessor
+                .with(|mut store| {
+                    StreamReader::new(&mut store, source)?
+                        .pipe(store, ChannelStreamConsumer::new(writer, tx))
+                })
+                .expect("connect stream");
+            rx.await
+                .expect("completion sent")
+                .expect("delivery completed");
+        }))
+        .expect("stream event loop");
+        assert_eq!(reads.skipped.load(Ordering::Relaxed), payload.len());
+        assert_eq!(reads.moved.load(Ordering::Relaxed), 0);
+        let mut out = alloc::vec![0u8; payload.len()];
+        assert_eq!(
+            reader.try_read_into(&mut out),
+            crate::TryReadInto::Ready(payload.len())
+        );
+        assert_eq!(out.as_slice(), payload);
     }
 }
 

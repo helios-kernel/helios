@@ -1,5 +1,5 @@
 //! Async byte-stream channels used to connect a spawned child component's
-//! stdio streams to the parent that spawned it.
+//! stdio streams, pipes, and socketpairs.
 //!
 //! Writers can be cloned freely, and EOF is delivered once *every* writer
 //! has been dropped. Readers can be cloned too — a guest's threads share a
@@ -10,97 +10,120 @@
 //! Every operation is async — nothing here ever spins or blocks the
 //! cooperative executor.
 //!
+//! # Storage and zero-allocation steady state
+//!
+//! Buffered bytes live in a contiguous power-of-two ring buffer bounded at
+//! [`BYTE_CHANNEL_CAPACITY_BYTES`]. Small channels (control traffic, short
+//! stdout lines, ping-pong pipes) stay inside an inline
+//! [`BYTE_CHANNEL_INLINE_BYTES`] buffer with zero heap allocations beyond the
+//! channel allocation itself. Larger transfers grow lazily on the heap up to
+//! [`BYTE_CHANNEL_CAPACITY_BYTES`] and reuse that slab for the lifetime of the
+//! channel. Direct slice operations ([`ByteWriter::try_write_slice`],
+//! [`ByteWriter::poll_write_slice`], [`ByteWriter::try_write_with`],
+//! [`ByteReader::try_read_into`], [`ByteReader::poll_read_into`]) copy
+//! directly between caller buffers and the ring with zero steady-state heap
+//! allocations.
+//!
 //! # Flow control
 //!
-//! The queue holds at most [`BYTE_CHANNEL_CHUNK_CAPACITY`] chunks. That
-//! bound is *flow control*, not an assertion: a guest that prints faster
-//! than its reader drains must be made to wait, never to kill the kernel.
-//! [`ByteWriter::try_write`] reports [`TryWrite::Full`] and hands the
-//! chunk back to the caller; [`ByteWriter::write`] parks the calling task
-//! on the `writable` signal until room appears. No byte is ever dropped
-//! on a full channel and a transiently full channel is never reported as
-//! an error.
+//! The ring holds at most [`BYTE_CHANNEL_CAPACITY_BYTES`] bytes. That bound is
+//! *flow control*, not an assertion: a guest that writes faster than its
+//! reader drains must be made to wait, never to kill the kernel.
+//! [`ByteWriter::try_write`] reports [`TryWrite::Full`] and hands the chunk
+//! back to the caller; [`ByteWriter::try_write_slice`] reports
+//! [`TryWriteSlice::Full`] when the ring is completely full;
+//! [`ByteWriter::write`] and [`ByteWriter::poll_write_slice`] park the calling
+//! task on the `writable` signal until room appears. No byte is ever dropped
+//! on a full channel and a transiently full channel is never reported as an
+//! error.
 //!
-//! A parked writer is resumed as soon as a pop frees a slot — the resume
-//! threshold is "the queue is no longer full", identical to the predicate
-//! the writer parked on. A lower watermark (say, half capacity) would
-//! batch wakeups better, but it deadlocks peers that alternate: a reader
-//! that consumes part of a burst and then waits for the writer's next
-//! chunk would never let the writer past a half-full queue. POSIX pipes
-//! wake writers on any read progress for the same reason, and wakeups are
-//! already coalesced here — a broadcast drains the waker set, and a pop
-//! only signals when the queue was full, so one park costs exactly one
-//! wakeup.
+//! A parked writer is resumed as soon as any read frees room — the resume
+//! threshold is "the ring is no longer full", identical to the predicate the
+//! writer parked on. A lower watermark would deadlock peers that alternate: a
+//! reader that consumes part of a burst and then waits for the writer's next
+//! chunk would never let the writer past a half-full buffer.
 //!
 //! # Concurrency contract (SMP)
 //!
-//! - `ByteChunks` is the only mutable queue state and lives behind a
-//!   `spin::Mutex`. It is held for the duration of a push/pop/clear and
-//!   never across a wake or an `.await`.
+//! - `ByteQueue` holds the ring buffer behind a `spin::Mutex` together with an
+//!   atomic `buffered` byte count updated under the lock (`Release`) and
+//!   observed lock-free (`Acquire`) on readiness and empty-read fast paths.
+//!   The lock is held only for the duration of a ring copy or clear and never
+//!   across a wake or an `.await`.
+//! - `queue`, `readable`, and `writable` sit on separate cache lines
+//!   (`CachePadded`) so a producer on one CPU and a consumer on another do not
+//!   false-share wake signals against ring transfers.
 //! - The close flags (`reader_closed`, `writer_closed`) and the handle
 //!   counters are plain atomics. Close is published with `Release` and
-//!   observed with `Acquire`, so a writer that sees "open" and then
-//!   pushes under the queue lock cannot race a `close_reader` that
-//!   already drained the queue: `close_reader` sets the flag *while
-//!   holding* the queue lock.
-//! - Each direction has its own [`ByteSignal`]. A signal is a broadcast:
-//!   a generation counter plus a waker set guarded by its own
-//!   `spin::Mutex`. It stores no permit, so no wake outlives the queue
-//!   state it was raised for and no waiter can take a wake another
-//!   waiter needed. The two signals are independent, so a drain on one
-//!   CPU and a write on another never contend on the same lock.
-//! - A waiter arms before it tests: its [`SignalWait`] samples the
-//!   generation when it is created and again each time it completes, and
-//!   only then is the queue or a close flag read. A broadcast raised
-//!   after that sample completes the wait, whenever the waiter parks.
+//!   observed with `Acquire`, so a writer that sees "open" and then pushes
+//!   under the queue lock cannot race a `close_reader` that already drained
+//!   the ring: `close_reader` sets the flag *while holding* the queue lock.
+//! - Each direction has its own [`ByteSignal`]. A signal is a broadcast: a
+//!   generation counter plus a waker set guarded by its own `spin::Mutex`. It
+//!   stores no permit, so no wake outlives the queue state it was raised for
+//!   and no waiter can take a wake another waiter needed. `notify_all` drains
+//!   the entire waker set under a single lock acquisition and increments
+//!   `drain_epoch` (`Release`), letting woken waiters skip locking `wakers`
+//!   during cleanup.
 //! - Wakeup safety (no lost wakeups) rests on a Dekker-style handshake
 //!   between [`ByteSignal::poll_notified`] and the notifiers. A waiter
 //!   compares the generation with its sample, registers its waker, then
 //!   compares *again* before reporting `Pending`. A notifier advances the
 //!   generation first and only then looks at the waiter count. Both the
-//!   generation and the waiter count are stored and loaded `SeqCst` so
-//!   that the store-then-load pairs on the two sides cannot be
-//!   reordered: if the notifier's count load misses a registration, its
-//!   generation store is ordered before the waiter's second load, and
-//!   the waiter returns `Ready` instead of parking.
+//!   generation and the waiter count are stored and loaded `SeqCst` so that
+//!   the store-then-load pairs on the two sides cannot be reordered: if the
+//!   notifier's count load misses a registration, its generation store is
+//!   ordered before the waiter's second load, and the waiter returns `Ready`
+//!   instead of parking.
 
 extern crate alloc;
 
-use alloc::collections::VecDeque;
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
-use heapless::{Deque, Vec as HeapVec};
+use crossbeam_utils::CachePadded;
+use heapless::Vec as HeapVec;
 use spin::Mutex;
 use triomphe::Arc;
 
-const BYTE_CHANNEL_CHUNK_CAPACITY: usize = 256;
-// Keep process/stdio/socketpair setup cheap while preserving the common
-// 64-chunk burst shape: 16 chunks stay in the channel allocation and the first
-// overflow reserve covers the remaining 48 chunks. Local divan keeps the
-// 64-chunk case at 2.304 KiB while create/drop and 16-chunk transfers move to
-// a 768 B channel allocation instead of the old inline-64 2.304 KiB slab.
-const BYTE_CHANNEL_INLINE_CHUNKS: usize = 16;
-const BYTE_CHANNEL_OVERFLOW_INITIAL_CHUNKS: usize = 48;
-/// Waiters parked without touching the allocator. One reader and one
-/// writer task per channel is the norm; guest threads sharing a pipe can
-/// exceed it, and those spill into [`WakerSet::overflow`] rather than
-/// panicking a kernel that a guest can drive.
-const BYTE_CHANNEL_WAKER_CAPACITY: usize = 8;
+/// Maximum bytes buffered in one channel before backpressure parks writers.
+///
+/// 256 KiB (power of two, four 64 KiB stream chunks) allows concurrent SMP
+/// producer/consumer pipelining without lockstep backpressure while staying
+/// inside a single core's L2 cache and bounding worst-case per-pipe kernel
+/// memory.
+pub const BYTE_CHANNEL_CAPACITY_BYTES: usize = 256 * 1024;
+/// Inline ring buffer capacity inside `ByteChannel`. Covers small control
+/// pipes, shell status lines, and ping-pong payloads with zero heap
+/// allocations beyond the channel itself.
+const BYTE_CHANNEL_INLINE_BYTES: usize = 512;
+/// Minimum heap allocation when a channel spills past the inline ring.
+const BYTE_CHANNEL_HEAP_INITIAL_BYTES: usize = 4096;
+/// Maximum bytes materialized in a single `Bytes`-returning read (`read`,
+/// `try_read`, `poll_read`), matching the kernel's 64 KiB guest I/O chunk
+/// bound.
+const BYTE_CHANNEL_READ_CHUNK_BYTES: usize = 64 * 1024;
+/// Waiters parked without touching the allocator. One reader and one writer
+/// task per channel is the norm; guest threads sharing a pipe can exceed it,
+/// and those spill into [`WakerSet::overflow`] rather than panicking a kernel
+/// that a guest can drive.
+const BYTE_CHANNEL_WAKER_CAPACITY: usize = 4;
 
-/// A single byte-stream channel, closable from both ends. Producers push
-/// reference-counted byte chunks; consumers await and receive the same chunks
-/// back without forcing an extra copy at adapter boundaries.
+/// A single byte-stream channel, closable from both ends.
 struct ByteChannel {
-    queue: ByteQueue,
+    /// Contiguous ring buffer and lock-free occupancy counter, padded away
+    /// from the wake signals so producer/consumer transfers do not false-share
+    /// signal atomics across processors.
+    queue: CachePadded<ByteQueue>,
     /// Wakes every parked consumer when new bytes or a close event are
     /// available.
-    readable: ByteSignal,
-    /// Notifies producers parked on a full queue that a slot was freed or
-    /// that the channel closed under them.
-    writable: ByteSignal,
+    readable: CachePadded<ByteSignal>,
+    /// Notifies producers parked on a full ring that room appeared or that the
+    /// channel closed under them.
+    writable: CachePadded<ByteSignal>,
     /// Set to `true` once every `ByteWriter` cloneable handle has been
     /// dropped, signalling EOF to the reader.
     writer_closed: AtomicBool,
@@ -114,9 +137,9 @@ struct ByteChannel {
 impl ByteChannel {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            queue: ByteQueue::new(),
-            readable: ByteSignal::new(),
-            writable: ByteSignal::new(),
+            queue: CachePadded::new(ByteQueue::new()),
+            readable: CachePadded::new(ByteSignal::new()),
+            writable: CachePadded::new(ByteSignal::new()),
             writer_closed: AtomicBool::new(false),
             reader_closed: AtomicBool::new(false),
             writer_handles: AtomicUsize::new(1),
@@ -124,20 +147,43 @@ impl ByteChannel {
         })
     }
 
-    fn push(&self, bytes: Bytes) -> Result<QueuePush, ClosedPeer> {
+    fn push_all_bytes(&self, bytes: Bytes) -> Result<QueuePush, ClosedPeer> {
         self.queue
-            .push_if_open(bytes, &self.reader_closed, &self.writer_closed)
+            .push_all_if_open(bytes, &self.reader_closed, &self.writer_closed)
     }
 
-    /// Pop one chunk and release a writer parked on a full queue.
-    ///
-    /// The wakeup is only issued when the queue *was* full, which is the
-    /// only state a writer can park in, so a steady drain of a channel
-    /// nobody is blocked on costs one comparison.
-    fn pop(&self) -> Option<Bytes> {
-        let (bytes, was_full) = self.queue.pop();
-        if was_full && bytes.is_some() {
+    fn push_slice(&self, src: &[u8]) -> TryWriteSlice {
+        let result = self
+            .queue
+            .push_slice_if_open(src, &self.reader_closed, &self.writer_closed);
+        if matches!(result, TryWriteSlice::Written(n) if n > 0) {
+            self.readable.notify_all();
+        }
+        result
+    }
+
+    fn push_with(&self, max_len: usize, fill: impl FnMut(&mut [u8])) -> TryWriteSlice {
+        let result =
+            self.queue
+                .push_with_if_open(max_len, fill, &self.reader_closed, &self.writer_closed);
+        if matches!(result, TryWriteSlice::Written(n) if n > 0) {
+            self.readable.notify_all();
+        }
+        result
+    }
+
+    fn notify_writable_after_read(&self, was_full: bool) {
+        if was_full || self.writable.has_waiters() {
             self.writable.notify_all();
+        }
+    }
+
+    /// Pop up to [`BYTE_CHANNEL_READ_CHUNK_BYTES`] bytes and release parked
+    /// writers when the ring was full (or has parked writers).
+    fn pop(&self) -> Option<Bytes> {
+        let (bytes, was_full) = self.queue.pop_limit(BYTE_CHANNEL_READ_CHUNK_BYTES);
+        if bytes.is_some() {
+            self.notify_writable_after_read(was_full);
         }
         bytes
     }
@@ -161,190 +207,350 @@ impl ByteChannel {
 }
 
 struct ByteQueue {
-    chunks: Mutex<ByteChunks>,
+    /// Mirrors `ring.len`; stored with `Release` under `ring` lock so
+    /// readiness checks and empty-read fast paths need not acquire the spin
+    /// lock.
+    buffered: AtomicUsize,
+    ring: Mutex<ByteRing>,
 }
 
-struct ByteChunks {
-    inline: Deque<Bytes, BYTE_CHANNEL_INLINE_CHUNKS>,
-    overflow: Option<VecDeque<Bytes>>,
+struct ByteRing {
+    inline: [u8; BYTE_CHANNEL_INLINE_BYTES],
+    heap: Option<Box<[u8]>>,
+    /// Read cursor (`0 <= head < cap`). Reset to `0` whenever `len == 0` so
+    /// ping-pong and bursty traffic stay contiguous on the first cache lines.
+    head: usize,
+    /// Unread byte count (`0 <= len <= BYTE_CHANNEL_CAPACITY_BYTES`).
     len: usize,
 }
 
-/// Outcome of a push against the bounded queue.
+/// Outcome of an all-or-nothing `Bytes` push against the bounded ring.
 enum QueuePush {
     Pushed,
-    /// The queue is at capacity; the chunk is handed back untouched.
+    /// The ring does not have enough room for the entire chunk; the chunk is
+    /// handed back untouched.
     Full(Bytes),
 }
 
 impl ByteQueue {
     const fn new() -> Self {
         Self {
-            chunks: Mutex::new(ByteChunks::new()),
+            buffered: AtomicUsize::new(0),
+            ring: Mutex::new(ByteRing::new()),
         }
     }
 
-    fn push_if_open(
+    fn buffered_len(&self) -> usize {
+        self.buffered.load(Ordering::Acquire)
+    }
+
+    fn push_all_if_open(
         &self,
         bytes: Bytes,
         reader_closed: &AtomicBool,
         writer_closed: &AtomicBool,
     ) -> Result<QueuePush, ClosedPeer> {
-        let mut chunks = self.chunks.lock();
+        let mut ring = self.ring.lock();
         if reader_closed.load(Ordering::Acquire) || writer_closed.load(Ordering::Acquire) {
             return Err(ClosedPeer);
         }
-        Ok(chunks.push(bytes))
+        if ring.available_space() < bytes.len() {
+            return Ok(QueuePush::Full(bytes));
+        }
+        let written = ring.write_slice(&bytes);
+        debug_assert_eq!(written, bytes.len());
+        self.buffered.store(ring.len, Ordering::Release);
+        Ok(QueuePush::Pushed)
     }
 
-    /// Pops one chunk, reporting whether the queue was full beforehand.
-    fn pop(&self) -> (Option<Bytes>, bool) {
-        let mut chunks = self.chunks.lock();
-        let was_full = chunks.is_full();
-        (chunks.pop(), was_full)
+    fn push_slice_if_open(
+        &self,
+        src: &[u8],
+        reader_closed: &AtomicBool,
+        writer_closed: &AtomicBool,
+    ) -> TryWriteSlice {
+        let mut ring = self.ring.lock();
+        if reader_closed.load(Ordering::Acquire) || writer_closed.load(Ordering::Acquire) {
+            return TryWriteSlice::Closed;
+        }
+        if src.is_empty() {
+            return TryWriteSlice::Written(0);
+        }
+        if ring.is_full() {
+            return TryWriteSlice::Full;
+        }
+        let written = ring.write_slice(src);
+        self.buffered.store(ring.len, Ordering::Release);
+        TryWriteSlice::Written(written)
+    }
+
+    fn push_with_if_open(
+        &self,
+        max_len: usize,
+        fill: impl FnMut(&mut [u8]),
+        reader_closed: &AtomicBool,
+        writer_closed: &AtomicBool,
+    ) -> TryWriteSlice {
+        let mut ring = self.ring.lock();
+        if reader_closed.load(Ordering::Acquire) || writer_closed.load(Ordering::Acquire) {
+            return TryWriteSlice::Closed;
+        }
+        if max_len == 0 {
+            return TryWriteSlice::Written(0);
+        }
+        if ring.is_full() {
+            return TryWriteSlice::Full;
+        }
+        let written = ring.write_with(max_len, fill);
+        self.buffered.store(ring.len, Ordering::Release);
+        TryWriteSlice::Written(written)
+    }
+
+    /// Reads up to `dst.len()` bytes directly into `dst`, reporting the count
+    /// copied and whether the ring was full beforehand.
+    fn read_into(&self, dst: &mut [u8]) -> (usize, bool) {
+        let mut ring = self.ring.lock();
+        let was_full = ring.is_full();
+        let read = ring.read_into(dst);
+        if read > 0 {
+            self.buffered.store(ring.len, Ordering::Release);
+        }
+        (read, was_full)
     }
 
     fn pop_limit(&self, limit: usize) -> (Option<Bytes>, bool) {
-        let mut chunks = self.chunks.lock();
-        let was_full = chunks.is_full();
-        let front = if !chunks.inline.is_empty() {
-            chunks.inline.front_mut()
-        } else {
-            chunks.overflow.as_mut().and_then(VecDeque::front_mut)
-        };
-        if let Some(front) = front
-            && front.len() > limit
-        {
-            return (Some(front.split_to(limit)), false);
+        if self.buffered.load(Ordering::Acquire) == 0 || limit == 0 {
+            return (None, false);
         }
-        (chunks.pop(), was_full)
+        let mut ring = self.ring.lock();
+        let was_full = ring.is_full();
+        let bytes = ring.pop_bytes(limit);
+        if bytes.is_some() {
+            self.buffered.store(ring.len, Ordering::Release);
+        }
+        (bytes, was_full)
     }
 
     /// Copies up to `limit` buffered bytes without consuming them (for `tee(2)`).
     fn peek_limit(&self, limit: usize) -> Option<Bytes> {
-        let chunks = self.chunks.lock();
-        if chunks.is_empty() {
+        if self.buffered.load(Ordering::Acquire) == 0 || limit == 0 {
             return None;
         }
-        let front = if !chunks.inline.is_empty() {
-            chunks.inline.front()
-        } else {
-            chunks.overflow.as_ref().and_then(VecDeque::front)
-        };
-        if let Some(front) = front
-            && front.len() >= limit
-        {
-            return Some(front.slice(..limit));
-        }
-        let mut out = Vec::new();
-        for chunk in chunks.inline.iter() {
-            let take = (limit - out.len()).min(chunk.len());
-            out.extend_from_slice(&chunk[..take]);
-            if out.len() == limit {
-                return Some(Bytes::from(out));
-            }
-        }
-        if let Some(overflow) = chunks.overflow.as_ref() {
-            for chunk in overflow.iter() {
-                let take = (limit - out.len()).min(chunk.len());
-                out.extend_from_slice(&chunk[..take]);
-                if out.len() == limit {
-                    break;
-                }
-            }
-        }
-        Some(Bytes::from(out))
+        self.ring.lock().peek_bytes(limit)
     }
 
     fn is_empty(&self) -> bool {
-        self.chunks.lock().is_empty()
+        self.buffered.load(Ordering::Acquire) == 0
     }
 
     fn is_full(&self) -> bool {
-        self.chunks.lock().is_full()
+        self.buffered.load(Ordering::Acquire) >= BYTE_CHANNEL_CAPACITY_BYTES
     }
 
     fn close_reader(&self, reader_closed: &AtomicBool) {
-        let mut chunks = self.chunks.lock();
+        let mut ring = self.ring.lock();
         reader_closed.store(true, Ordering::Release);
-        chunks.clear();
+        ring.clear();
+        self.buffered.store(0, Ordering::Release);
     }
 
     #[cfg(test)]
     const fn capacity(&self) -> usize {
-        BYTE_CHANNEL_CHUNK_CAPACITY
+        BYTE_CHANNEL_CAPACITY_BYTES
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.chunks.lock().len
+        self.buffered.load(Ordering::Acquire)
     }
 }
 
-impl ByteChunks {
+impl ByteRing {
     const fn new() -> Self {
         Self {
-            inline: Deque::new(),
-            overflow: None,
+            inline: [0u8; BYTE_CHANNEL_INLINE_BYTES],
+            heap: None,
+            head: 0,
             len: 0,
         }
     }
 
-    fn push(&mut self, bytes: Bytes) -> QueuePush {
-        if self.is_full() {
-            return QueuePush::Full(bytes);
+    #[inline]
+    fn buf(&self) -> &[u8] {
+        match self.heap.as_deref() {
+            Some(heap) => heap,
+            None => &self.inline,
         }
-        if let Some(overflow) = self.overflow.as_mut() {
-            overflow.push_back(bytes);
-            self.len += 1;
-            debug_assert!(self.len <= BYTE_CHANNEL_CHUNK_CAPACITY);
-            return QueuePush::Pushed;
-        }
-
-        match self.inline.push_back(bytes) {
-            Ok(()) => {
-                self.len += 1;
-            }
-            Err(bytes) => {
-                let mut overflow = VecDeque::with_capacity(BYTE_CHANNEL_OVERFLOW_INITIAL_CHUNKS);
-                overflow.push_back(bytes);
-                self.overflow = Some(overflow);
-                self.len += 1;
-            }
-        }
-        debug_assert!(self.len <= BYTE_CHANNEL_CHUNK_CAPACITY);
-        QueuePush::Pushed
     }
 
-    fn pop(&mut self) -> Option<Bytes> {
-        if let Some(bytes) = self.inline.pop_front() {
-            self.len -= 1;
-            return Some(bytes);
+    #[inline]
+    fn buf_mut(&mut self) -> &mut [u8] {
+        match self.heap.as_deref_mut() {
+            Some(heap) => heap,
+            None => &mut self.inline,
         }
-        let overflow = self.overflow.as_mut()?;
-        let bytes = overflow.pop_front();
-        if bytes.is_some() {
-            self.len -= 1;
-        }
-        if overflow.is_empty() {
-            self.overflow = None;
-        }
-        bytes
     }
 
-    fn is_empty(&self) -> bool {
-        self.len == 0
+    #[inline]
+    fn cap(&self) -> usize {
+        self.buf().len()
     }
 
+    #[inline]
+    fn available_space(&self) -> usize {
+        BYTE_CHANNEL_CAPACITY_BYTES.saturating_sub(self.len)
+    }
+
+    #[inline]
     fn is_full(&self) -> bool {
-        self.len >= BYTE_CHANNEL_CHUNK_CAPACITY
+        self.len >= BYTE_CHANNEL_CAPACITY_BYTES
+    }
+
+    fn grow_for(&mut self, incoming: usize) {
+        let needed = self.len + incoming;
+        debug_assert!(needed <= BYTE_CHANNEL_CAPACITY_BYTES);
+        let new_cap = needed
+            .next_power_of_two()
+            .clamp(BYTE_CHANNEL_HEAP_INITIAL_BYTES, BYTE_CHANNEL_CAPACITY_BYTES);
+        debug_assert!(new_cap.is_power_of_two());
+        debug_assert!(new_cap >= needed);
+
+        let mut next = alloc::vec![0u8; new_cap].into_boxed_slice();
+        if self.len > 0 {
+            let old = self.buf();
+            let first = (old.len() - self.head).min(self.len);
+            next[..first].copy_from_slice(&old[self.head..self.head + first]);
+            let second = self.len - first;
+            if second > 0 {
+                next[first..self.len].copy_from_slice(&old[..second]);
+            }
+        }
+        self.heap = Some(next);
+        self.head = 0;
+    }
+
+    fn write_slice(&mut self, src: &[u8]) -> usize {
+        let take = src.len().min(self.available_space());
+        if take == 0 {
+            return 0;
+        }
+        if self.len == 0 {
+            self.head = 0;
+        }
+        if self.len + take > self.cap() {
+            self.grow_for(take);
+        }
+        let cap = self.cap();
+        let tail = (self.head + self.len) & (cap - 1);
+        let first = (cap - tail).min(take);
+        let buf = self.buf_mut();
+        buf[tail..tail + first].copy_from_slice(&src[..first]);
+        let second = take - first;
+        if second > 0 {
+            buf[..second].copy_from_slice(&src[first..take]);
+        }
+        self.len += take;
+        debug_assert!(self.len <= BYTE_CHANNEL_CAPACITY_BYTES);
+        take
+    }
+
+    fn write_with(&mut self, max_len: usize, mut fill: impl FnMut(&mut [u8])) -> usize {
+        let take = max_len.min(self.available_space());
+        if take == 0 {
+            return 0;
+        }
+        if self.len == 0 {
+            self.head = 0;
+        }
+        if self.len + take > self.cap() {
+            self.grow_for(take);
+        }
+        let cap = self.cap();
+        let tail = (self.head + self.len) & (cap - 1);
+        let first = (cap - tail).min(take);
+        let buf = self.buf_mut();
+        fill(&mut buf[tail..tail + first]);
+        let second = take - first;
+        if second > 0 {
+            fill(&mut buf[..second]);
+        }
+        self.len += take;
+        debug_assert!(self.len <= BYTE_CHANNEL_CAPACITY_BYTES);
+        take
+    }
+
+    fn read_into(&mut self, dst: &mut [u8]) -> usize {
+        let take = dst.len().min(self.len);
+        if take == 0 {
+            return 0;
+        }
+        let cap = self.cap();
+        let first = (cap - self.head).min(take);
+        let buf = self.buf();
+        dst[..first].copy_from_slice(&buf[self.head..self.head + first]);
+        let second = take - first;
+        if second > 0 {
+            dst[first..take].copy_from_slice(&buf[..second]);
+        }
+        self.len -= take;
+        if self.len == 0 {
+            self.head = 0;
+        } else {
+            self.head = (self.head + take) & (cap - 1);
+        }
+        take
+    }
+
+    fn pop_bytes(&mut self, limit: usize) -> Option<Bytes> {
+        let take = self.len.min(limit);
+        if take == 0 {
+            return None;
+        }
+        let cap = self.cap();
+        let first = (cap - self.head).min(take);
+        let second = take - first;
+        let mut out = Vec::with_capacity(take);
+        let buf = self.buf();
+        out.extend_from_slice(&buf[self.head..self.head + first]);
+        if second > 0 {
+            out.extend_from_slice(&buf[..second]);
+        }
+        self.len -= take;
+        if self.len == 0 {
+            self.head = 0;
+        } else {
+            self.head = (self.head + take) & (cap - 1);
+        }
+        Some(Bytes::from(out))
+    }
+
+    fn peek_bytes(&self, limit: usize) -> Option<Bytes> {
+        let take = self.len.min(limit);
+        if take == 0 {
+            return None;
+        }
+        let cap = self.cap();
+        let first = (cap - self.head).min(take);
+        let second = take - first;
+        let mut out = Vec::with_capacity(take);
+        let buf = self.buf();
+        out.extend_from_slice(&buf[self.head..self.head + first]);
+        if second > 0 {
+            out.extend_from_slice(&buf[..second]);
+        }
+        Some(Bytes::from(out))
     }
 
     fn clear(&mut self) {
-        self.inline.clear();
-        self.overflow = None;
+        self.head = 0;
         self.len = 0;
+        self.heap = None;
     }
+}
+
+struct WakerEntry {
+    id: u64,
+    waker: Waker,
 }
 
 /// Parked wakers for one direction of one channel.
@@ -354,9 +560,10 @@ impl ByteChunks {
 /// of parked tasks is guest-driven: a guest's threads can all block writing
 /// to the same pipe.
 struct WakerSet {
-    inline: HeapVec<Waker, BYTE_CHANNEL_WAKER_CAPACITY>,
-    overflow: Option<Vec<Waker>>,
+    inline: HeapVec<WakerEntry, BYTE_CHANNEL_WAKER_CAPACITY>,
+    overflow: Option<Vec<WakerEntry>>,
     len: usize,
+    next_id: u64,
 }
 
 impl WakerSet {
@@ -365,68 +572,54 @@ impl WakerSet {
             inline: HeapVec::new(),
             overflow: None,
             len: 0,
+            next_id: 1,
         }
     }
 
-    fn push(&mut self, waker: Waker) {
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        id
+    }
+
+    fn push(&mut self, entry: WakerEntry) {
         if let Some(overflow) = self.overflow.as_mut() {
-            overflow.push(waker);
+            overflow.push(entry);
             self.len += 1;
             return;
         }
-        match self.inline.push(waker) {
+        match self.inline.push(entry) {
             Ok(()) => self.len += 1,
-            Err(waker) => {
-                self.overflow = Some(alloc::vec![waker]);
+            Err(entry) => {
+                self.overflow = Some(alloc::vec![entry]);
                 self.len += 1;
             }
         }
     }
 
-    fn pop(&mut self) -> Option<Waker> {
-        if let Some(overflow) = self.overflow.as_mut() {
-            let waker = overflow.pop();
-            let drained = overflow.is_empty();
-            if drained {
-                self.overflow = None;
-            }
-            if waker.is_some() {
-                self.len -= 1;
-                return waker;
-            }
-        }
-        let waker = self.inline.pop();
-        if waker.is_some() {
-            self.len -= 1;
-        }
-        waker
-    }
-
-    /// Replace a previously registered waker in place, keeping the set
-    /// free of duplicates for a repeatedly polled future.
-    fn replace(&mut self, registered: &Waker, waker: Waker) -> bool {
+    /// Replace a previously registered waker in place by its ID, avoiding
+    /// clones when the waker is unchanged.
+    fn replace(&mut self, id: u64, waker: &Waker) -> bool {
         if let Some(overflow) = self.overflow.as_mut()
-            && let Some(stored) = overflow
-                .iter_mut()
-                .find(|stored| stored.will_wake(registered))
+            && let Some(stored) = overflow.iter_mut().find(|entry| entry.id == id)
         {
-            *stored = waker;
+            if !stored.waker.will_wake(waker) {
+                stored.waker = waker.clone();
+            }
             return true;
         }
-        if let Some(stored) = self
-            .inline
-            .iter_mut()
-            .find(|stored| stored.will_wake(registered))
-        {
-            *stored = waker;
+        if let Some(stored) = self.inline.iter_mut().find(|entry| entry.id == id) {
+            if !stored.waker.will_wake(waker) {
+                stored.waker = waker.clone();
+            }
             return true;
         }
         false
     }
 
-    fn remove(&mut self, waker: &Waker) {
+    fn remove(&mut self, id: u64) {
         if let Some(overflow) = self.overflow.as_mut()
-            && let Some(index) = overflow.iter().position(|stored| stored.will_wake(waker))
+            && let Some(index) = overflow.iter().position(|entry| entry.id == id)
         {
             overflow.swap_remove(index);
             let drained = overflow.is_empty();
@@ -436,11 +629,7 @@ impl WakerSet {
             self.len -= 1;
             return;
         }
-        if let Some(index) = self
-            .inline
-            .iter()
-            .position(|stored| stored.will_wake(waker))
-        {
+        if let Some(index) = self.inline.iter().position(|entry| entry.id == id) {
             self.inline.swap_remove(index);
             self.len -= 1;
         }
@@ -459,6 +648,10 @@ struct ByteSignal {
     /// Number of wakers currently parked in `wakers`. Mutated only under
     /// the `wakers` lock, read without it on the notify fast path.
     waiters: AtomicUsize,
+    /// Incremented under `wakers` whenever [`Self::notify_all`] drains the
+    /// entire waker set. A waiter whose registration epoch differs from
+    /// `drain_epoch` knows its waker was already removed without locking.
+    drain_epoch: AtomicU64,
     wakers: Mutex<WakerSet>,
 }
 
@@ -467,6 +660,7 @@ impl ByteSignal {
         Self {
             generation: AtomicU64::new(0),
             waiters: AtomicUsize::new(0),
+            drain_epoch: AtomicU64::new(0),
             wakers: Mutex::new(WakerSet::new()),
         }
     }
@@ -476,14 +670,38 @@ impl ByteSignal {
         self.generation.load(Ordering::SeqCst)
     }
 
+    fn has_waiters(&self) -> bool {
+        self.waiters.load(Ordering::Relaxed) != 0
+    }
+
     /// Release every wait armed before this call and wake every parked
     /// waiter, each of which re-evaluates the channel for itself.
     fn notify_all(&self) {
         if !self.advance() {
             return;
         }
-        while let Some(waker) = self.take_waker() {
+        let mut local_inline = HeapVec::<Waker, BYTE_CHANNEL_WAKER_CAPACITY>::new();
+        let local_overflow: Option<Vec<WakerEntry>>;
+        {
+            let mut wakers = self.wakers.lock();
+            if wakers.len == 0 {
+                return;
+            }
+            while let Some(entry) = wakers.inline.pop() {
+                let _ = local_inline.push(entry.waker);
+            }
+            local_overflow = wakers.overflow.take();
+            wakers.len = 0;
+            self.waiters.store(0, Ordering::SeqCst);
+            self.drain_epoch.fetch_add(1, Ordering::Release);
+        }
+        for waker in local_inline {
             waker.wake();
+        }
+        if let Some(overflow) = local_overflow {
+            for entry in overflow {
+                entry.waker.wake();
+            }
         }
     }
 
@@ -495,13 +713,6 @@ impl ByteSignal {
     fn advance(&self) -> bool {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.waiters.load(Ordering::SeqCst) != 0
-    }
-
-    fn take_waker(&self) -> Option<Waker> {
-        let mut wakers = self.wakers.lock();
-        let waker = wakers.pop();
-        self.waiters.store(wakers.len, Ordering::SeqCst);
-        waker
     }
 
     fn poll_notified(&self, cx: &mut Context<'_>, wait: &mut SignalWait) -> Poll<()> {
@@ -530,38 +741,44 @@ impl ByteSignal {
     }
 
     fn register_waker(&self, wait: &mut SignalWait, waker: &Waker) {
-        let new_waker = waker.clone();
         let mut wakers = self.wakers.lock();
-        if let Some(registered) = wait.registered.as_ref()
-            && wakers.replace(registered, new_waker.clone())
+        let epoch = self.drain_epoch.load(Ordering::Relaxed);
+        if let Some((id, registered_epoch)) = wait.registered
+            && registered_epoch == epoch
+            && wakers.replace(id, waker)
         {
-            wait.registered = Some(new_waker);
             return;
         }
-        wait.registered = None;
-        wakers.push(new_waker.clone());
+        let id = wakers.alloc_id();
+        wakers.push(WakerEntry {
+            id,
+            waker: waker.clone(),
+        });
         self.waiters.store(wakers.len, Ordering::SeqCst);
-        wait.registered = Some(new_waker);
+        wait.registered = Some((id, epoch));
     }
 
     fn remove_registered_waker(&self, wait: &mut SignalWait) {
-        if let Some(waker) = wait.registered.take() {
-            self.remove_waker(&waker);
+        let Some((id, registered_epoch)) = wait.registered.take() else {
+            return;
+        };
+        if self.drain_epoch.load(Ordering::Acquire) != registered_epoch {
+            return;
         }
-    }
-
-    fn remove_waker(&self, waker: &Waker) {
         let mut wakers = self.wakers.lock();
-        wakers.remove(waker);
+        if self.drain_epoch.load(Ordering::Relaxed) != registered_epoch {
+            return;
+        }
+        wakers.remove(id);
         self.waiters.store(wakers.len, Ordering::SeqCst);
     }
 }
 
 /// Reusable wait on one signal: the generation it is armed at and the
-/// waker it has registered.
+/// `(waiter_id, drain_epoch)` token of any registration in `wakers`.
 struct SignalWait {
     observed: u64,
-    registered: Option<Waker>,
+    registered: Option<(u64, u64)>,
 }
 
 impl SignalWait {
@@ -601,14 +818,15 @@ pub struct ByteReadWait {
 
 impl Drop for ByteReadWait {
     fn drop(&mut self) {
-        if let Some(waker) = self.wait.registered.take() {
-            self.channel.readable.remove_waker(&waker);
-        }
+        self.channel
+            .readable
+            .remove_registered_waker(&mut self.wait);
     }
 }
 
-/// Reusable parking state for [`ByteWriter::poll_writable`] and
-/// [`ByteWriter::poll_write`], mirroring [`ByteReadWait`].
+/// Reusable parking state for [`ByteWriter::poll_writable`],
+/// [`ByteWriter::poll_write`], and [`ByteWriter::poll_write_slice`],
+/// mirroring [`ByteReadWait`].
 pub struct ByteWriteWait {
     channel: Arc<ByteChannel>,
     wait: SignalWait,
@@ -616,9 +834,9 @@ pub struct ByteWriteWait {
 
 impl Drop for ByteWriteWait {
     fn drop(&mut self) {
-        if let Some(waker) = self.wait.registered.take() {
-            self.channel.writable.remove_waker(&waker);
-        }
+        self.channel
+            .writable
+            .remove_registered_waker(&mut self.wait);
     }
 }
 
@@ -642,12 +860,38 @@ pub struct ClosedPeer;
 pub enum TryWrite {
     /// The chunk was queued.
     Written,
-    /// The queue is at capacity. The chunk is returned untouched so the
-    /// caller can park on writability and retry with the same bytes —
-    /// nothing is dropped and nothing is reported as an error.
+    /// The ring lacks room for the full chunk. The chunk is returned untouched
+    /// so the caller can park on writability and retry — nothing is dropped
+    /// and nothing is reported as an error.
     Full(Bytes),
     /// The peer has gone away; the chunk will never be delivered.
     Closed,
+}
+
+/// Outcome of a non-blocking direct slice write ([`ByteWriter::try_write_slice`]
+/// or [`ByteWriter::try_write_with`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TryWriteSlice {
+    /// Copied `n` bytes directly into the channel ring (`n == 0` only when the
+    /// caller offered zero bytes).
+    Written(usize),
+    /// The ring is completely full (`0` bytes of free capacity).
+    Full,
+    /// The peer has gone away.
+    Closed,
+}
+
+/// Outcome of a non-blocking direct read into a caller buffer
+/// ([`ByteReader::try_read_into`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TryReadInto {
+    /// Copied `n` bytes directly into the destination slice (`n == 0` only
+    /// when the caller offered an empty slice).
+    Ready(usize),
+    /// No bytes are currently buffered and at least one writer is still open.
+    Pending,
+    /// No bytes remain and the channel is closed.
+    Eof,
 }
 
 impl Clone for ByteWriter {
@@ -711,7 +955,7 @@ impl ByteWriter {
     }
 
     /// Monotonic generation incremented whenever write readiness changes
-    /// (a full queue frees capacity or either end closes).
+    /// (a full ring frees capacity or either end closes).
     pub fn write_generation(&self) -> u64 {
         self.channel.writable.arm()
     }
@@ -722,21 +966,119 @@ impl ByteWriter {
         self.channel.writable.poll_notified(cx, &mut wait.wait)
     }
 
-    /// Push a chunk of bytes to the consumer, parking the calling task
-    /// while the queue is at capacity. Resolves once the chunk is queued
-    /// or the peer is gone.
+    /// Push bytes to the consumer, parking the calling task while the ring is
+    /// at capacity. Resolves once every byte is queued or the peer is gone.
     pub async fn write(&self, bytes: impl Into<Bytes>) -> Result<(), ClosedPeer> {
-        let mut pending = match self.try_write(bytes) {
-            TryWrite::Written => return Ok(()),
-            TryWrite::Closed => return Err(ClosedPeer),
-            TryWrite::Full(bytes) => Some(bytes),
+        let mut bytes = bytes.into();
+        if self.channel.is_closed() {
+            return Err(ClosedPeer);
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut pending = match self.try_write_slice(&bytes) {
+            TryWriteSlice::Written(n) if n == bytes.len() => return Ok(()),
+            TryWriteSlice::Written(n) => {
+                let _ = bytes.split_to(n);
+                Some(bytes)
+            }
+            TryWriteSlice::Closed => return Err(ClosedPeer),
+            TryWriteSlice::Full => Some(bytes),
         };
         let mut wait = self.wait_state();
         core::future::poll_fn(|cx| self.poll_write(cx, &mut wait, &mut pending)).await
     }
 
-    /// Non-blocking push. Reports [`TryWrite::Full`] with the chunk
-    /// handed back when the queue is at capacity.
+    /// Copy every byte of `src` into the channel without heap-allocating an
+    /// intermediate `Bytes`, parking when the ring is full.
+    pub async fn write_slice(&self, mut src: &[u8]) -> Result<(), ClosedPeer> {
+        if self.channel.is_closed() {
+            return Err(ClosedPeer);
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        match self.try_write_slice(src) {
+            TryWriteSlice::Written(n) if n == src.len() => return Ok(()),
+            TryWriteSlice::Written(n) => src = &src[n..],
+            TryWriteSlice::Closed => return Err(ClosedPeer),
+            TryWriteSlice::Full => {}
+        }
+        let mut wait = self.wait_state();
+        core::future::poll_fn(|cx| {
+            while !src.is_empty() {
+                match self.poll_write_slice(cx, &mut wait, src) {
+                    Poll::Ready(Ok(n)) => src = &src[n..],
+                    Poll::Ready(Err(closed)) => return Poll::Ready(Err(closed)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            Poll::Ready(Ok(()))
+        })
+        .await
+    }
+
+    /// Non-blocking direct slice write. Copies as many bytes from `src` as fit
+    /// in the ring buffer right now without allocating.
+    pub fn try_write_slice(&self, src: &[u8]) -> TryWriteSlice {
+        if self.channel.is_closed() {
+            return TryWriteSlice::Closed;
+        }
+        if src.is_empty() {
+            return TryWriteSlice::Written(0);
+        }
+        self.channel.push_slice(src)
+    }
+
+    /// Non-blocking zero-allocation write filled directly into the ring's
+    /// writable segments by `fill`.
+    ///
+    /// `fill` is invoked once or twice (on ring wrap-around) with contiguous
+    /// slices whose total length is at most `max_len` and at least `1` when
+    /// [`TryWriteSlice::Written`] is returned for a non-zero `max_len`.
+    pub fn try_write_with(&self, max_len: usize, fill: impl FnMut(&mut [u8])) -> TryWriteSlice {
+        if self.channel.is_closed() {
+            return TryWriteSlice::Closed;
+        }
+        if max_len == 0 {
+            return TryWriteSlice::Written(0);
+        }
+        self.channel.push_with(max_len, fill)
+    }
+
+    /// Poll-driven direct slice push for synchronous poll contexts (such as
+    /// WASI component stream consumers). Copies as many bytes as fit into the
+    /// ring without allocating, returning `Poll::Pending` only when the ring
+    /// is completely full.
+    pub fn poll_write_slice(
+        &self,
+        cx: &mut Context<'_>,
+        wait: &mut ByteWriteWait,
+        src: &[u8],
+    ) -> Poll<Result<usize, ClosedPeer>> {
+        if src.is_empty() {
+            return if self.channel.is_closed() {
+                Poll::Ready(Err(ClosedPeer))
+            } else {
+                Poll::Ready(Ok(0))
+            };
+        }
+        loop {
+            match self.try_write_slice(src) {
+                TryWriteSlice::Written(n) => return Poll::Ready(Ok(n)),
+                TryWriteSlice::Closed => return Poll::Ready(Err(ClosedPeer)),
+                TryWriteSlice::Full => {
+                    match self.channel.writable.poll_notified(cx, &mut wait.wait) {
+                        Poll::Ready(()) => continue,
+                        Poll::Pending => return Poll::Pending,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Non-blocking all-or-nothing push. Reports [`TryWrite::Full`] with the
+    /// chunk handed back when the ring cannot fit the entire chunk.
     pub fn try_write(&self, bytes: impl Into<Bytes>) -> TryWrite {
         if self.channel.is_closed() {
             return TryWrite::Closed;
@@ -745,7 +1087,7 @@ impl ByteWriter {
         if bytes.is_empty() {
             return TryWrite::Written;
         }
-        match self.channel.push(bytes) {
+        match self.channel.push_all_bytes(bytes) {
             Ok(QueuePush::Pushed) => {
                 self.channel.readable.notify_all();
                 TryWrite::Written
@@ -755,9 +1097,9 @@ impl ByteWriter {
         }
     }
 
-    /// Poll-driven push for synchronous poll contexts (a component's
-    /// stream consumers). On `Poll::Pending` the chunk stays in `pending` and the
-    /// task is registered for the next writability wakeup.
+    /// Poll-driven push for synchronous poll contexts. Writes incrementally as
+    /// room appears; on `Poll::Pending` the unwritten tail stays in `pending`
+    /// and the task is registered for the next writability wakeup.
     pub fn poll_write(
         &self,
         cx: &mut Context<'_>,
@@ -765,13 +1107,26 @@ impl ByteWriter {
         pending: &mut Option<Bytes>,
     ) -> Poll<Result<(), ClosedPeer>> {
         loop {
-            let Some(bytes) = pending.take() else {
+            let Some(mut bytes) = pending.take() else {
                 return Poll::Ready(Ok(()));
             };
-            match self.try_write(bytes) {
-                TryWrite::Written => return Poll::Ready(Ok(())),
-                TryWrite::Closed => return Poll::Ready(Err(ClosedPeer)),
-                TryWrite::Full(bytes) => {
+            if bytes.is_empty() {
+                return if self.channel.is_closed() {
+                    Poll::Ready(Err(ClosedPeer))
+                } else {
+                    Poll::Ready(Ok(()))
+                };
+            }
+            match self.try_write_slice(&bytes) {
+                TryWriteSlice::Written(n) => {
+                    if n == bytes.len() {
+                        return Poll::Ready(Ok(()));
+                    }
+                    let _ = bytes.split_to(n);
+                    *pending = Some(bytes);
+                }
+                TryWriteSlice::Closed => return Poll::Ready(Err(ClosedPeer)),
+                TryWriteSlice::Full => {
                     *pending = Some(bytes);
                     match self.channel.writable.poll_notified(cx, &mut wait.wait) {
                         Poll::Ready(()) => continue,
@@ -782,9 +1137,8 @@ impl ByteWriter {
         }
     }
 
-    /// True when a `try_write` would not report [`TryWrite::Full`]: the
-    /// queue has room, or the channel is closed and the write would fail
-    /// outright rather than block.
+    /// True when the ring has at least one byte of room, or the channel is
+    /// closed and a write would fail outright rather than block.
     pub fn is_writable(&self) -> bool {
         self.channel.is_closed() || !self.channel.queue.is_full()
     }
@@ -801,8 +1155,8 @@ impl ByteWriter {
         }
     }
 
-    /// Await room in the queue without pushing anything, for adapters
-    /// whose readiness pollable is separate from the write itself.
+    /// Await room in the ring without pushing anything, for adapters whose
+    /// readiness pollable is separate from the write itself.
     pub async fn writable(&self) {
         if self.is_writable() {
             return;
@@ -879,6 +1233,11 @@ impl ByteReader {
         }
     }
 
+    /// Number of unread bytes currently buffered in the channel.
+    pub fn buffered_len(&self) -> usize {
+        self.channel.queue.buffered_len()
+    }
+
     /// True while the shared stream still contains unread bytes.
     pub fn has_buffered_data(&self) -> bool {
         !self.channel.queue.is_empty()
@@ -887,6 +1246,11 @@ impl ByteReader {
     /// True after the final writer closes, including while buffered data remains.
     pub fn is_writer_closed(&self) -> bool {
         self.channel.writer_closed.load(Ordering::Acquire)
+    }
+
+    /// True after the reader side closes.
+    pub fn is_reader_closed(&self) -> bool {
+        self.channel.reader_closed.load(Ordering::Acquire)
     }
 
     pub fn is_readable(&self) -> bool {
@@ -911,8 +1275,72 @@ impl ByteReader {
         }
     }
 
+    /// Await unread bytes or channel closure without consuming from the ring.
+    pub async fn readable(&self) {
+        if self.is_readable() {
+            return;
+        }
+        let mut wait = self.wait_state();
+        core::future::poll_fn(|cx| self.poll_readable(cx, &mut wait)).await;
+    }
+
+    /// Non-blocking direct copy from the ring into `dst`, allocating nothing.
+    pub fn try_read_into(&self, dst: &mut [u8]) -> TryReadInto {
+        if dst.is_empty() {
+            return TryReadInto::Ready(0);
+        }
+        // Observe closure before checking occupancy: a final write published
+        // with Release before writer_closed is guaranteed visible to the
+        // Acquire load of `buffered` if `closed` is already true.
+        let closed = self.channel.is_closed();
+        if self.channel.queue.buffered_len() == 0 {
+            return if closed {
+                TryReadInto::Eof
+            } else {
+                TryReadInto::Pending
+            };
+        }
+        let (read, was_full) = self.channel.queue.read_into(dst);
+        if read > 0 {
+            self.channel.notify_writable_after_read(was_full);
+            TryReadInto::Ready(read)
+        } else if closed {
+            TryReadInto::Eof
+        } else {
+            TryReadInto::Pending
+        }
+    }
+
+    /// Poll-driven direct copy from the ring into `dst`, allocating nothing.
+    ///
+    /// Returns `Poll::Ready(0)` on EOF (or when `dst` is empty), `Poll::Ready(n)`
+    /// with `1 <= n <= dst.len()` when bytes were copied, and `Poll::Pending`
+    /// when the ring is empty and open.
+    pub fn poll_read_into(
+        &self,
+        cx: &mut Context<'_>,
+        wait: &mut ByteReadWait,
+        dst: &mut [u8],
+    ) -> Poll<usize> {
+        if dst.is_empty() {
+            return Poll::Ready(0);
+        }
+        loop {
+            match self.try_read_into(dst) {
+                TryReadInto::Ready(n) => return Poll::Ready(n),
+                TryReadInto::Eof => return Poll::Ready(0),
+                TryReadInto::Pending => {
+                    match self.channel.readable.poll_notified(cx, &mut wait.wait) {
+                        Poll::Ready(()) => continue,
+                        Poll::Pending => return Poll::Pending,
+                    }
+                }
+            }
+        }
+    }
+
     /// Await the next chunk. Returns `None` when every writer has been
-    /// dropped and the queue is drained (EOF).
+    /// dropped and the ring is drained (EOF).
     pub async fn read(&self) -> Option<Bytes> {
         // Armed before the first pop; the parking state that carries the
         // wait is only built if that pop comes back empty, and re-arms
@@ -920,12 +1348,11 @@ impl ByteReader {
         let armed = self.channel.readable.arm();
         let mut wait = None;
         loop {
+            let closed = self.channel.is_closed();
             match self.channel.pop() {
                 Some(bytes) => return Some(bytes),
                 None => {
-                    if self.channel.writer_closed.load(Ordering::Acquire)
-                        || self.channel.reader_closed.load(Ordering::Acquire)
-                    {
+                    if closed || self.channel.is_closed() {
                         // Drain races: a writer might have enqueued right
                         // before the last liveness guard dropped.
                         return self.channel.pop();
@@ -941,17 +1368,17 @@ impl ByteReader {
     }
 
     /// Reads at most `limit` bytes while keeping the unconsumed tail in the
-    /// shared queue. Duplicated read handles observe one byte stream.
+    /// shared ring. Duplicated read handles observe one byte stream.
     pub fn try_read_limit(&self, limit: usize) -> TryRead {
         if limit == 0 {
             return TryRead::Ready(Bytes::new());
         }
-        // Observe closure before taking the queue lock: a final write that
+        // Observe closure before reading from the ring: a final write that
         // precedes closure must be visible to this pop before it can report EOF.
         let closed = self.channel.is_closed();
-        let (bytes, freed_full_slot) = self.channel.queue.pop_limit(limit);
-        if freed_full_slot && bytes.is_some() {
-            self.channel.writable.notify_all();
+        let (bytes, was_full) = self.channel.queue.pop_limit(limit);
+        if bytes.is_some() {
+            self.channel.notify_writable_after_read(was_full);
         }
         match bytes {
             Some(bytes) => TryRead::Ready(bytes),
@@ -959,6 +1386,7 @@ impl ByteReader {
             None => TryRead::Pending,
         }
     }
+
     pub async fn read_limit(&self, limit: usize) -> Option<Bytes> {
         let mut wait = self.wait_state();
         core::future::poll_fn(|cx| {
@@ -1012,20 +1440,14 @@ impl ByteReader {
         .await
     }
 
-    /// Non-blocking peek: returns an immediately available chunk or
-    /// signals EOF / not-ready.
+    /// Non-blocking read: returns immediately available bytes or signals EOF /
+    /// not-ready.
     pub fn try_read(&self) -> TryRead {
+        let closed = self.channel.is_closed();
         match self.channel.pop() {
             Some(bytes) => TryRead::Ready(bytes),
-            None => {
-                if self.channel.writer_closed.load(Ordering::Acquire)
-                    || self.channel.reader_closed.load(Ordering::Acquire)
-                {
-                    TryRead::Eof
-                } else {
-                    TryRead::Pending
-                }
-            }
+            None if closed => TryRead::Eof,
+            None => TryRead::Pending,
         }
     }
 
@@ -1035,12 +1457,11 @@ impl ByteReader {
         wait: &mut ByteReadWait,
     ) -> core::task::Poll<Option<Bytes>> {
         loop {
+            let closed = self.channel.is_closed();
             match self.channel.pop() {
                 Some(bytes) => return core::task::Poll::Ready(Some(bytes)),
                 None => {
-                    if self.channel.writer_closed.load(Ordering::Acquire)
-                        || self.channel.reader_closed.load(Ordering::Acquire)
-                    {
+                    if closed || self.channel.is_closed() {
                         return core::task::Poll::Ready(self.channel.pop());
                     }
                     match self.channel.readable.poll_notified(cx, &mut wait.wait) {
@@ -1074,7 +1495,10 @@ mod tests {
     use bytes::Bytes;
     use futures::task::{ArcWake, waker};
 
-    use super::{BYTE_CHANNEL_CHUNK_CAPACITY, TryWrite, byte_channel};
+    use super::{
+        BYTE_CHANNEL_CAPACITY_BYTES, BYTE_CHANNEL_INLINE_BYTES, TryRead, TryReadInto, TryWrite,
+        TryWriteSlice, byte_channel,
+    };
 
     struct CountingWaker {
         wakes: AtomicUsize,
@@ -1099,13 +1523,18 @@ mod tests {
     }
 
     fn fill_to_capacity(writer: &super::ByteWriter) {
-        for index in 0..BYTE_CHANNEL_CHUNK_CAPACITY {
+        let block = alloc::vec![0xA5u8; 64 * 1024];
+        let mut written = 0usize;
+        while written < BYTE_CHANNEL_CAPACITY_BYTES {
+            let step = (BYTE_CHANNEL_CAPACITY_BYTES - written).min(block.len());
             assert_eq!(
-                writer.try_write(Bytes::copy_from_slice(&(index as u16).to_le_bytes())),
-                TryWrite::Written,
-                "chunk {index} should fit below capacity"
+                writer.try_write_slice(&block[..step]),
+                TryWriteSlice::Written(step),
+                "ring should accept up to BYTE_CHANNEL_CAPACITY_BYTES"
             );
+            written += step;
         }
+        assert_eq!(writer.channel.queue.len(), BYTE_CHANNEL_CAPACITY_BYTES);
     }
 
     #[test]
@@ -1136,38 +1565,135 @@ mod tests {
             writer.try_write(Bytes::from_static(b"abcdef")),
             TryWrite::Written
         );
-        assert!(
-            matches!(reader.try_read_limit(2), super::TryRead::Ready(bytes) if bytes == b"ab"[..])
-        );
+        assert!(matches!(reader.try_read_limit(2), TryRead::Ready(bytes) if bytes == b"ab"[..]));
         drop(writer);
         assert!(duplicate.is_writer_closed());
         assert!(duplicate.has_buffered_data());
         assert!(
-            matches!(duplicate.try_read_limit(8), super::TryRead::Ready(bytes) if bytes == b"cdef"[..])
+            matches!(duplicate.try_read_limit(8), TryRead::Ready(bytes) if bytes == b"cdef"[..])
         );
-        assert!(matches!(reader.try_read_limit(1), super::TryRead::Eof));
+        assert!(matches!(reader.try_read_limit(1), TryRead::Eof));
     }
 
     #[test]
-    fn byte_channel_preserves_bytes_chunks_without_copying() {
+    fn small_pingpong_transfers_stay_in_inline_ring_without_heap_spill() {
         let (writer, reader) = byte_channel();
-        let bytes = Bytes::from_static(b"helios");
-        let ptr = bytes.as_ptr();
+        let mut dst = [0u8; 64];
+        for round in 0..1024u32 {
+            let mut msg = [0u8; 64];
+            for (index, byte) in msg.iter_mut().enumerate() {
+                *byte = (round as usize + index) as u8;
+            }
+            assert_eq!(writer.try_write_slice(&msg), TryWriteSlice::Written(64));
+            assert_eq!(reader.try_read_into(&mut dst), TryReadInto::Ready(64));
+            assert_eq!(dst, msg);
+        }
+        assert!(
+            writer.channel.queue.ring.lock().heap.is_none(),
+            "64-byte pingpong traffic must stay inside the inline ring"
+        );
+    }
 
-        futures_lite::future::block_on(writer.write(bytes)).expect("reader is still open");
-        drop(writer);
+    #[test]
+    fn ring_grows_lazily_and_wraps_without_reordering_or_losing_bytes() {
+        let (writer, reader) = byte_channel();
+        let pattern: Vec<u8> = "中文日本語한국어-ring-wrap-"
+            .bytes()
+            .cycle()
+            .take(BYTE_CHANNEL_CAPACITY_BYTES * 3 + 123)
+            .collect();
+        let mut sent = 0usize;
+        let mut received = Vec::with_capacity(pattern.len());
+        let mut scratch = [0u8; 7919];
 
-        let received = futures_lite::future::block_on(reader.read())
-            .expect("queued bytes should be delivered before EOF");
-        assert_eq!(received.as_ref(), b"helios");
-        assert_eq!(received.as_ptr(), ptr);
+        // Interleave prime-sized writes and reads across inline -> heap growth
+        // and multiple full ring wrap-arounds.
+        while received.len() < pattern.len() {
+            if sent < pattern.len() {
+                let end = (sent + 13_337).min(pattern.len());
+                match writer.try_write_slice(&pattern[sent..end]) {
+                    TryWriteSlice::Written(n) => sent += n,
+                    TryWriteSlice::Full => {}
+                    TryWriteSlice::Closed => panic!("reader is still open"),
+                }
+            }
+            match reader.try_read_into(&mut scratch) {
+                TryReadInto::Ready(n) => received.extend_from_slice(&scratch[..n]),
+                TryReadInto::Pending => {}
+                TryReadInto::Eof => panic!("writer is still open"),
+            }
+        }
+        assert_eq!(received, pattern);
+    }
+
+    #[test]
+    fn peek_limit_reads_across_ring_wrap_without_consuming() {
+        let (writer, reader) = byte_channel();
+        // Advance `head` near the end of the inline ring so the next write wraps.
+        let prefix = alloc::vec![b'x'; BYTE_CHANNEL_INLINE_BYTES - 16];
+        assert_eq!(
+            writer.try_write_slice(&prefix),
+            TryWriteSlice::Written(prefix.len())
+        );
+        let mut drop_buf = alloc::vec![0u8; prefix.len() - 4];
+        assert_eq!(
+            reader.try_read_into(&mut drop_buf),
+            TryReadInto::Ready(drop_buf.len())
+        );
+        // 4 'x' bytes remain near the end; push 32 bytes that wrap past 512.
+        let payload = b"0123456789abcdef0123456789ABCDEF";
+        assert_eq!(
+            writer.try_write_slice(payload),
+            TryWriteSlice::Written(payload.len())
+        );
+        let mut expected = alloc::vec![b'x'; 4];
+        expected.extend_from_slice(payload);
+
+        match reader.try_peek_limit(expected.len()) {
+            TryRead::Ready(peeked) => assert_eq!(peeked.as_ref(), expected.as_slice()),
+            _ => panic!("wrapped ring must peek all bytes without consuming"),
+        }
+        let mut actual = alloc::vec![0u8; expected.len()];
+        assert_eq!(
+            reader.try_read_into(&mut actual),
+            TryReadInto::Ready(expected.len())
+        );
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn try_write_with_handles_ring_wrap_around() {
+        let (writer, reader) = byte_channel();
+        let pad = alloc::vec![0u8; BYTE_CHANNEL_INLINE_BYTES - 10];
+        assert_eq!(
+            writer.try_write_slice(&pad),
+            TryWriteSlice::Written(pad.len())
+        );
+        let mut discard = alloc::vec![0u8; pad.len() - 2];
+        assert_eq!(
+            reader.try_read_into(&mut discard),
+            TryReadInto::Ready(discard.len())
+        );
+        // 2 bytes left at offset 500; writing 20 bytes wraps across offset 512.
+        let payload = b"ABCDEFGHIJKLMNOPQRST";
+        let mut pos = 0usize;
+        let result = writer.try_write_with(payload.len(), |dst| {
+            dst.copy_from_slice(&payload[pos..pos + dst.len()]);
+            pos += dst.len();
+        });
+        assert_eq!(result, TryWriteSlice::Written(payload.len()));
+        assert_eq!(pos, payload.len());
+
+        let mut out = [0u8; 22];
+        assert_eq!(reader.try_read_into(&mut out), TryReadInto::Ready(22));
+        assert_eq!(&out[..2], &[0u8; 2]);
+        assert_eq!(&out[2..], payload);
     }
 
     #[test]
     fn byte_channel_queue_is_bounded_to_kernel_capacity() {
         let (writer, _) = byte_channel();
-
-        assert_eq!(writer.channel.queue.capacity(), BYTE_CHANNEL_CHUNK_CAPACITY);
+        assert_eq!(writer.channel.queue.capacity(), BYTE_CHANNEL_CAPACITY_BYTES);
     }
 
     #[test]
@@ -1185,55 +1711,6 @@ mod tests {
         .expect("queued bytes should be delivered before EOF");
 
         assert_eq!(received.as_ref(), b"poll");
-    }
-
-    #[test]
-    fn byte_channel_spills_after_inline_chunks_without_reordering() {
-        let (writer, reader) = byte_channel();
-        for value in 0..80u8 {
-            futures_lite::future::block_on(writer.write(Bytes::copy_from_slice(&[value])))
-                .expect("reader is still open");
-        }
-        drop(writer);
-
-        for value in 0..80u8 {
-            let received = futures_lite::future::block_on(reader.read())
-                .expect("queued byte should be delivered before EOF");
-            assert_eq!(received.as_ref(), &[value]);
-        }
-        assert!(futures_lite::future::block_on(reader.read()).is_none());
-    }
-
-    #[test]
-    fn byte_channel_preserves_capacity_after_inline_segment_drains() {
-        let (writer, reader) = byte_channel();
-        for value in 0..80u16 {
-            futures_lite::future::block_on(
-                writer.write(Bytes::copy_from_slice(&value.to_le_bytes())),
-            )
-            .expect("reader is still open");
-        }
-
-        for value in 0..64u16 {
-            let received = futures_lite::future::block_on(reader.read())
-                .expect("queued byte should be delivered before EOF");
-            assert_eq!(received.as_ref(), &value.to_le_bytes());
-        }
-
-        for value in 80..320u16 {
-            futures_lite::future::block_on(
-                writer.write(Bytes::copy_from_slice(&value.to_le_bytes())),
-            )
-            .expect("reader is still open");
-        }
-        drop(writer);
-
-        for value in 64..320u16 {
-            let received = futures_lite::future::block_on(reader.read())
-                .expect("queued byte should be delivered before EOF");
-            assert_eq!(received.as_ref(), &value.to_le_bytes());
-        }
-        assert!(futures_lite::future::block_on(reader.read()).is_none());
     }
 
     #[test]
@@ -1273,8 +1750,7 @@ mod tests {
         assert!(futures_lite::future::block_on(reader.read()).is_none());
     }
 
-    /// Polls `future` once with a no-op waker, reporting whether it
-    /// finished.
+    /// Polls `future` once with a no-op waker, reporting whether it finished.
     fn poll_pinned(future: core::pin::Pin<&mut impl core::future::Future<Output = ()>>) -> bool {
         let waker = core::task::Waker::noop();
         let mut context = core::task::Context::from_waker(waker);
@@ -1282,10 +1758,7 @@ mod tests {
     }
 
     /// A producer parked on something other than the queue still has
-    /// to learn that the consumer went away. Without this a TCP
-    /// bridge, which parks on a deadline-free socket read, outlived
-    /// the instance whose channel it was feeding and kept that
-    /// instance's connection open for the rest of the boot (#184).
+    /// to learn that the consumer went away (#184).
     #[test]
     fn a_writer_learns_that_its_reader_is_gone_while_parked_elsewhere() {
         let (writer, reader) = byte_channel();
@@ -1304,8 +1777,6 @@ mod tests {
         );
     }
 
-    /// The same, for a close that lands before the wait is built: the
-    /// flag is the state, the signal is only the wake-up.
     #[test]
     fn a_writer_that_asks_after_its_reader_is_gone_does_not_park() {
         let (writer, reader) = byte_channel();
@@ -1341,9 +1812,9 @@ mod tests {
             TryWrite::Closed => panic!("the reader is still open"),
         };
         assert_eq!(rejected.as_ref(), b"overflow");
-        assert_eq!(writer.channel.queue.len(), BYTE_CHANNEL_CHUNK_CAPACITY);
+        assert_eq!(writer.channel.queue.len(), BYTE_CHANNEL_CAPACITY_BYTES);
 
-        // One pop makes room, and the same bytes go in untouched.
+        // One drain frees room, and the same bytes go in untouched.
         futures_lite::future::block_on(reader.read()).expect("queued bytes are available");
         assert!(writer.is_writable());
         assert_eq!(writer.try_write(rejected), TryWrite::Written);
@@ -1369,7 +1840,8 @@ mod tests {
         assert_eq!(counter.count(), 0);
         assert!(pending.is_some(), "the parked chunk must not be dropped");
 
-        futures_lite::future::block_on(reader.read()).expect("queued bytes are available");
+        let drained =
+            futures_lite::future::block_on(reader.read()).expect("queued bytes are available");
         assert_eq!(counter.count(), 1, "the drain must wake the parked writer");
 
         assert_eq!(
@@ -1383,16 +1855,13 @@ mod tests {
         let mut received = Vec::new();
         drop(writer);
         while let Some(bytes) = futures_lite::future::block_on(reader.read()) {
-            received.push(bytes);
+            received.extend_from_slice(&bytes);
         }
-        assert_eq!(received.len(), BYTE_CHANNEL_CHUNK_CAPACITY);
         assert_eq!(
-            received
-                .last()
-                .expect("the parked chunk is the final delivery")
-                .as_ref(),
-            b"parked"
+            drained.len() + received.len(),
+            BYTE_CHANNEL_CAPACITY_BYTES + b"parked".len()
         );
+        assert!(received.ends_with(b"parked"));
     }
 
     #[test]
@@ -1412,6 +1881,27 @@ mod tests {
     }
 
     #[test]
+    fn byte_channel_write_larger_than_ring_capacity_streams_without_deadlock() {
+        let (writer, reader) = byte_channel();
+        let payload: Vec<u8> = (0..(BYTE_CHANNEL_CAPACITY_BYTES * 2 + 37))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let expected = payload.clone();
+
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                futures_lite::future::block_on(writer.write(Bytes::from(payload)))
+                    .expect("reader drains the oversized write");
+            });
+            let mut got = Vec::with_capacity(expected.len());
+            while let Some(chunk) = futures_lite::future::block_on(reader.read()) {
+                got.extend_from_slice(&chunk);
+            }
+            assert_eq!(got, expected);
+        });
+    }
+
+    #[test]
     fn byte_channel_does_not_lose_a_wakeup_when_a_drain_races_registration() {
         let (writer, reader) = byte_channel();
         fill_to_capacity(&writer);
@@ -1423,9 +1913,6 @@ mod tests {
 
         // Interleaving A: the drain broadcasts after the writer armed and
         // decided the queue was full but before the waker is registered.
-        // Nobody is parked, so no wake is sent — the generation the wait
-        // was armed at alone has to carry the writer through, or it parks
-        // forever.
         let mut wait = super::SignalWait::armed(signal);
         signal.notify_all();
         assert_eq!(
@@ -1495,10 +1982,6 @@ mod tests {
         assert_eq!(second_counter.count(), 1);
     }
 
-    /// A pipe a guest's threads share can have several readers parked on
-    /// it at once. EOF is a state every one of them has to observe: a
-    /// close that reached only one would leave the others asleep on a
-    /// channel that can never produce another byte.
     #[test]
     fn a_closing_writer_completes_every_parked_reader() {
         let (writer, reader) = byte_channel();
@@ -1543,8 +2026,6 @@ mod tests {
         );
     }
 
-    /// Data is the same: every parked reader re-reads the queue, one of
-    /// them takes the chunk, and the rest park again.
     #[test]
     fn a_write_wakes_every_parked_reader() {
         let (writer, reader) = byte_channel();
@@ -1699,5 +2180,40 @@ mod tests {
         for (index, counter) in counters.iter().enumerate() {
             assert_eq!(counter.count(), 1, "waiter {index} should have been woken");
         }
+    }
+
+    #[test]
+    fn poll_read_into_parks_and_resumes_on_write_and_eof() {
+        let (writer, reader) = byte_channel();
+        let mut wait = reader.wait_state();
+        let counter = CountingWaker::new();
+        let waker = waker(counter.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut buf = [0u8; 16];
+
+        assert!(
+            reader
+                .poll_read_into(&mut cx, &mut wait, &mut buf)
+                .is_pending()
+        );
+        assert_eq!(writer.try_write_slice(b"direct"), TryWriteSlice::Written(6));
+        assert_eq!(counter.count(), 1);
+        assert_eq!(
+            reader.poll_read_into(&mut cx, &mut wait, &mut buf),
+            Poll::Ready(6)
+        );
+        assert_eq!(&buf[..6], b"direct");
+
+        assert!(
+            reader
+                .poll_read_into(&mut cx, &mut wait, &mut buf)
+                .is_pending()
+        );
+        drop(writer);
+        assert_eq!(counter.count(), 2);
+        assert_eq!(
+            reader.poll_read_into(&mut cx, &mut wait, &mut buf),
+            Poll::Ready(0)
+        );
     }
 }

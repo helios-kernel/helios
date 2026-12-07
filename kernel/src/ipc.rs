@@ -91,19 +91,10 @@ impl IpcEndpointInner {
 
     async fn write(&self, bytes: &[u8]) -> Result<(), IpcError> {
         let writer = self.writer.lock().clone().ok_or(IpcError::Closed)?;
-        if bytes.is_empty() {
-            return writer
-                .write(Bytes::new())
-                .await
-                .map_err(|_| IpcError::Closed);
-        }
-        for chunk in bytes.chunks(IPC_MAX_CHUNK_BYTES) {
-            writer
-                .write(Bytes::copy_from_slice(chunk))
-                .await
-                .map_err(|_| IpcError::Closed)?;
-        }
-        Ok(())
+        writer
+            .write_slice(bytes)
+            .await
+            .map_err(|_| IpcError::Closed)
     }
 
     fn close_write(&self) {
