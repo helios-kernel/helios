@@ -3906,6 +3906,7 @@ name = "helios-sync"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "crossbeam-utils",
  "futures",
  "futures-lite",
  "heapless",
