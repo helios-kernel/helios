@@ -694,7 +694,7 @@ def test_ci_speedup_caches_cli_qemu_inspector_and_prunes_main_caches(ci_jobs):
         assert not any(step.get("uses", "").startswith("Swatinem/rust-cache") for step in steps), builder
         assert not any(step.get("uses", "").startswith("actions/cache") for step in steps), builder
         assert not any(step.get("with", {}).get("path") == "~/.stow" for step in steps), builder
-        stow_step = next(step for step in steps if step.get("uses") == "water-rs/stow@main")
+        stow_step = next(step for step in steps if step.get("uses") == "water-rs/stow@v0.22.6")
         assert stow_step["with"]["save-if"] == "${{ github.ref == 'refs/heads/main' }}", builder
         build_step = next(step for step in steps if "stow build" in step.get("run", ""))
         assert build_step["env"].get("CARGO_PROFILE_RELEASE_PANIC") == "unwind", builder

@@ -428,7 +428,7 @@ jobs:
       - if: steps.cache.outputs.hit != 'true'
         uses: dtolnay/rust-toolchain@stable
       - if: steps.cache.outputs.hit != 'true'
-        uses: water-rs/stow@main
+        uses: water-rs/stow@v0.22.6
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Override workspace `[profile.release] panic = "abort"` back to `unwind`
