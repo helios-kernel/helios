@@ -1732,6 +1732,10 @@ where
         container
             .proc_registry()
             .set_cpu_count(self.online_processor_count().max(1) as u32);
+        let has_gpu_3d = self
+            .gpu3d_service()
+            .is_some_and(|service| service.renders());
+        container.set_gpu_3d_available(has_gpu_3d);
         let mut list = self.inner.containers.lock();
         list.retain(|weak| weak.strong_count() > 0);
         list.push(alloc::sync::Arc::downgrade(container));
@@ -1872,6 +1876,10 @@ where
 
     fn uptime_nanos(&self, current_ticks: u64) -> u64 {
         RuntimeState::uptime_nanos(self, current_ticks)
+    }
+
+    fn uptime_clock(&self) -> crate::UptimeClock {
+        RuntimeState::uptime_clock(self)
     }
 
     fn wall_clock_offset_nanos(&self) -> i128 {

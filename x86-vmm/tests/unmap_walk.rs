@@ -352,3 +352,34 @@ fn decommit_skips_unallocated_leaf_table_blocks() {
     assert_eq!(space.translate(last.start), Translation::Reserved);
     space.release(reservation).expect("release");
 }
+
+#[test]
+fn commit_walks_each_leaf_table_once_per_block_without_local_tlb_invalidation() {
+    let (memory, space) = fresh();
+    let reservation = space.reserve(3 * 512 * PAGE).expect("reserve 3 blocks");
+    let subrange = VirtRange::new(
+        VirtAddr::new(reservation.start.raw() + 510 * PAGE),
+        516 * PAGE,
+    );
+    // Warm the intermediate tables once, then decommit so the commit under
+    // test exercises the steady-state 2 MiB block walk without counting table
+    // allocation lookups.
+    space.commit(subrange, RW).expect("warmup commit");
+    space.decommit(subrange).expect("warmup decommit");
+
+    memory.reset_counters();
+    space.commit(subrange, RW).expect("commit 516 pages");
+
+    // One CR3 read across all 516 pages, instead of 516.
+    assert_eq!(memory.root_table_calls.load(Ordering::SeqCst), 1);
+    // P4 translated once (1) + P3/P2/P1 descended once per 2 MiB block
+    // (3 * 3 = 9): 10 lookups instead of 4 * 516 = 2064.
+    assert_eq!(memory.table_pointer_calls.load(Ordering::SeqCst), 10);
+    // All 516 leaves went from not-present (P=0) to present (P=1): neither
+    // local INVLPG nor remote shootdown is needed on x86-64.
+    assert!(memory.take_local_invalidations().is_empty());
+    assert!(memory.take_shootdowns().is_empty());
+
+    space.decommit(subrange).expect("decommit");
+    space.release(reservation).expect("release");
+}

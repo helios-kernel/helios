@@ -420,9 +420,9 @@ mod tests {
         assert_eq!(ubuntu.repository, "library/ubuntu");
         assert_eq!(ubuntu.selector, ReferenceSelector::Tag("24.04".to_owned()));
 
-        let ghcr = ImageReference::parse("ghcr.io/lexoliu/helios-demo:v1.2").unwrap();
+        let ghcr = ImageReference::parse("ghcr.io/helios-kernel/helios-demo:v1.2").unwrap();
         assert_eq!(ghcr.registry, "ghcr.io");
-        assert_eq!(ghcr.repository, "lexoliu/helios-demo");
+        assert_eq!(ghcr.repository, "helios-kernel/helios-demo");
         assert_eq!(ghcr.selector, ReferenceSelector::Tag("v1.2".to_owned()));
 
         let local = ImageReference::parse("http://127.0.0.1:5000/test/app:dev").unwrap();

@@ -48,8 +48,8 @@ use helios_hal::iommu::PhysicalRange;
 use helios_hal::pmm::PhysFrame;
 use helios_hal::tagging::{AllocationTags, TaggedView};
 use helios_hal::vmm::{
-    AddressSpace, AddressSpaceError, CowImageId, PageAge, PageFlags, SwapToken, Translation,
-    VirtAddr, VirtRange,
+    AddressSpace, AddressSpaceError, CowImageId, DetachedPage, PageAge, PageFlags, PutBackError,
+    SwapToken, Translation, VirtAddr, VirtRange,
 };
 use helios_kernel::runtime_memory::{self, RuntimeMemoryHooks};
 use helios_kernel::{
@@ -668,7 +668,7 @@ impl Aarch64UserAddressSpace {
         Some(entry)
     }
 
-    fn replace_4k(&self, virt: usize, new_entry: u64) -> Result<u64, AddressSpaceError> {
+    fn replace_4k_no_flush(&self, virt: usize, new_entry: u64) -> Result<u64, AddressSpaceError> {
         let entry_ptr = self.leaf_ptr(virt).ok_or(AddressSpaceError::NotCommitted)?;
         // SAFETY: `leaf_ptr` walked live tables to an aligned level-3
         // descriptor, and the caller holds `self.state`.
@@ -681,6 +681,11 @@ impl Aarch64UserAddressSpace {
         unsafe {
             entry_ptr.write_volatile(new_entry);
         }
+        Ok(old_entry)
+    }
+
+    fn replace_4k(&self, virt: usize, new_entry: u64) -> Result<u64, AddressSpaceError> {
+        let old_entry = self.replace_4k_no_flush(virt, new_entry)?;
         // SAFETY: orders the descriptor store before the TLB invalidation.
         unsafe {
             asm!("dsb ishst", options(nostack, preserves_flags));
@@ -1222,20 +1227,25 @@ impl SwapLeafFormat for Aarch64UserAddressSpace {
         addr: VirtAddr,
         token: SwapToken,
     ) -> Result<NonNull<u8>, AddressSpaceError> {
-        // `replace_4k` stores the swap descriptor, then broadcasts the
-        // invalidation and waits for it (`dsb ish`): when it returns no
-        // processor translates the page any more. A processor racing it
-        // with a store either landed before the invalidation completed,
-        // and the caller's copy sees it, or faults on the swap entry.
+        // Replaces the leaf with the swap descriptor without flushing yet;
+        // `SwapSpace` calls `detached` once per contiguous run, broadcasting
+        // the invalidations and waiting (`dsb ish`) before any frame is read.
         if let Some(current) = self.leaf_entry(addr.raw())
             && current & COW_BIT != 0
         {
             return Err(AddressSpaceError::Substituted);
         }
-        let old_entry = self.replace_4k(addr.raw(), swap_descriptor(token))?;
+        let old_entry = self.replace_4k_no_flush(addr.raw(), swap_descriptor(token))?;
         let frame = self.hhdm_ptr((old_entry & PT_ADDR_MASK) as usize);
         Ok(NonNull::new(frame)
             .unwrap_or_else(|| panic!("Aarch64 swap-out found a null HHDM pointer for a frame")))
+    }
+
+    fn detached(&self, start: VirtAddr, pages: usize) {
+        // SAFETY: a TLB invalidation has no memory-safety preconditions.
+        unsafe {
+            flush_tlb_pages(start.raw(), pages);
+        }
     }
 
     fn attach(
@@ -1688,19 +1698,52 @@ impl AddressSpace for Aarch64UserAddressSpace {
         }
     }
 
-    fn swap_out_page(
+    fn detach_pages(
         &self,
-        addr: VirtAddr,
-        token: SwapToken,
-        out: &mut [u8],
-    ) -> Result<PageFlags, AddressSpaceError> {
+        requests: &[(VirtAddr, SwapToken)],
+        out: &mut Vec<Result<DetachedPage, AddressSpaceError>>,
+    ) {
         self.swap
-            .swap_out_page(&mut self.state.lock().reservations, self, addr, token, out)
+            .detach_pages(&mut self.state.lock().reservations, self, requests, out);
     }
 
-    fn swap_in_page(&self, addr: VirtAddr, bytes: &[u8]) -> Result<SwapToken, AddressSpaceError> {
+    fn put_back_page(&self, page: DetachedPage) -> Result<(), PutBackError> {
         self.swap
-            .swap_in_page(&mut self.state.lock().reservations, self, addr, bytes)
+            .put_back_page(&mut self.state.lock().reservations, self, page)
+    }
+
+    fn free_detached_page(&self, page: DetachedPage) {
+        self.swap.free_detached_page(page);
+    }
+
+    fn swap_in_page<Fill>(
+        &self,
+        addr: VirtAddr,
+        expected: SwapToken,
+        fill: Fill,
+    ) -> Result<(), AddressSpaceError>
+    where
+        Fill: FnOnce(&mut [u8]),
+    {
+        struct ReservationsGuard<'a>(spin::MutexGuard<'a, AddressSpaceState>);
+        impl core::ops::Deref for ReservationsGuard<'_> {
+            type Target = ReservationTracker;
+            fn deref(&self) -> &Self::Target {
+                &self.0.reservations
+            }
+        }
+        impl core::ops::DerefMut for ReservationsGuard<'_> {
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                &mut self.0.reservations
+            }
+        }
+        self.swap.swap_in_page(
+            self,
+            || ReservationsGuard(self.state.lock()),
+            addr,
+            expected,
+            fill,
+        )
     }
 
     fn swapped_token(&self, addr: VirtAddr) -> Option<SwapToken> {

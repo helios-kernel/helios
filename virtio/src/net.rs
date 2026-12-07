@@ -29,7 +29,7 @@ use core::future::Future;
 use core::mem::size_of;
 use core::num::NonZeroU16;
 use core::ops::Range;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crossbeam_utils::CachePadded;
 
 use helios_hal::cpu::ProcessorId;
@@ -47,7 +47,7 @@ use spin::Mutex as SpinMutex;
 use crate::bus::DeviceBus;
 use crate::features::{NegotiatedFeatures, RING_FEATURES, negotiate_with, renegotiate};
 use crate::notify::Notify;
-use crate::queue::{TransportBuffer, VirtQueue};
+use crate::queue::{TransportBuffer, UsedRingView, VirtQueue};
 use crate::resume::{DeviceReset, Lost, QuiesceError, ReinitError, conclude, driver_ok, settle};
 use crate::transport::{DeviceStatus, DeviceType, VirtioTransport};
 
@@ -785,6 +785,16 @@ impl<T: VirtioTransport> NetQueuePair<T> {
     /// is still seen. A pair some other drainer has entered in between
     /// is left alone: that drainer makes the same check when it lets
     /// go.
+    fn sync_rx_cursor(&self, queue: &VirtQueue<T>) {
+        self.rx_cursor
+            .store(queue.used_cursor_bits(), Ordering::Release);
+    }
+
+    fn sync_tx_cursor(&self, queue: &VirtQueue<T>) {
+        self.tx_cursor
+            .store(queue.used_cursor_bits(), Ordering::Release);
+    }
+
     fn wake_for_rx_backlog(&self) {
         let backlog = self
             .rx_state
@@ -861,11 +871,21 @@ struct NetQueuePair<T: VirtioTransport> {
     /// Number of direct foreground waiters currently parked on this pair
     /// that will drain the ring ahead of the background packet pump.
     direct_waiters: AtomicUsize,
+    /// Read-only view of the RX queue's resident DMA used ring and its last
+    /// synced driver cursor + interrupt-suppression bits for lock-free idle
+    /// polling in [`VirtioNetDevice::poll_pair_completions`].
+    rx_view: UsedRingView,
+    rx_cursor: AtomicU32,
     rx_state: SpinMutex<NetRxState<T>>,
     rx_returned: Arc<RxReturnedSlots>,
     rx_slots: Box<[Arc<RxRingSlot<T>>]>,
     /// Present only when a frame can span more than one receive slot.
     rx_reassembly: Option<RxReassemblyPool>,
+    /// Read-only view of the TX queue's resident DMA used ring and its last
+    /// synced driver cursor + interrupt-suppression bits for lock-free idle
+    /// polling in [`VirtioNetDevice::poll_pair_completions`].
+    tx_view: UsedRingView,
+    tx_cursor: AtomicU32,
     tx_state: SpinMutex<NetTxState<T>>,
 }
 
@@ -1487,6 +1507,11 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
             let tx_in_flight = DescriptorBitSet::new(tx_buffer_count);
             let tx_payloads = vec![None; tx_buffer_count].into_boxed_slice();
 
+            let rx_view = rx_queue.used_ring_view();
+            let rx_cursor = AtomicU32::new(rx_queue.used_cursor_bits());
+            let tx_view = tx_queue.used_ring_view();
+            let tx_cursor = AtomicU32::new(tx_queue.used_cursor_bits());
+
             queue_pairs.push(CachePadded::new(NetQueuePair {
                 interrupt_count: AtomicU64::new(0),
                 interrupt_owner: AtomicU16::new(pair_idx),
@@ -1495,6 +1520,8 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
                 interrupts: Notify::new(),
                 background_interrupts: Notify::new(),
                 direct_waiters: AtomicUsize::new(0),
+                rx_view,
+                rx_cursor,
                 rx_state: SpinMutex::new(NetRxState {
                     rx_queue,
                     rx_in_device,
@@ -1505,6 +1532,8 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
                 rx_returned,
                 rx_slots: rx_slots.into_boxed_slice(),
                 rx_reassembly,
+                tx_view,
+                tx_cursor,
                 tx_state: SpinMutex::new(NetTxState {
                     tx_queue,
                     tx_buffers,
@@ -2115,8 +2144,9 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
                     .tx_state
                     .try_lock()
                     .ok_or(QuiesceError::QueueBusy { device, queue })?;
-                Self::drain_tx_completions(&mut tx, usize::MAX)
-                    .map_err(|_| QuiesceError::DeviceFault { device, queue })?;
+                let reclaimed = Self::drain_tx_completions(&mut tx, usize::MAX);
+                pair.sync_tx_cursor(&tx.tx_queue);
+                reclaimed.map_err(|_| QuiesceError::DeviceFault { device, queue })?;
                 Ok(tx.tx_queue.in_flight_chains())
             })?;
         }
@@ -2190,20 +2220,20 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
         for (pair_idx, pair) in self.queue_pairs.iter().enumerate() {
             let tx_queue = tx_queue_index(pair_idx as u16);
             let rx_queue = rx_queue_index(pair_idx as u16);
-            pair.tx_state
-                .try_lock()
-                .ok_or(ReinitError::QueueBusy {
-                    device,
-                    queue: tx_queue,
-                })?
-                .tx_queue
-                .reinitialize(&self.transport)?;
+            let mut tx = pair.tx_state.try_lock().ok_or(ReinitError::QueueBusy {
+                device,
+                queue: tx_queue,
+            })?;
+            tx.tx_queue.reinitialize(&self.transport)?;
+            pair.sync_tx_cursor(&tx.tx_queue);
+            drop(tx);
             let mut rx = pair.rx_state.try_lock().ok_or(ReinitError::QueueBusy {
                 device,
                 queue: rx_queue,
             })?;
             let state = &mut *rx;
             state.rx_queue.reinitialize_discarding(&self.transport)?;
+            pair.sync_rx_cursor(&state.rx_queue);
             // The slots the device owned are the ones posted again; the
             // bits are cleared first because posting asserts the slot is
             // not already the device's.
@@ -2440,14 +2470,15 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
     where
         Sink: FnMut(&RxFrame),
     {
-        if let Err(error) = self.drain_returned_rx_buffers(pair_idx, state) {
-            return RxDrain::refused(0, error);
-        }
+        let mut reposted = match self.repost_returned_rx_buffers(pair_idx, state) {
+            Ok(count) => count,
+            Err(error) => return RxDrain::refused(0, error),
+        };
         let mut received = 0usize;
         let mut consumed = 0usize;
         let mut refusal = None;
         while consumed < budget {
-            match self.receive_next_frame(pair_idx, state) {
+            match self.receive_next_frame(pair_idx, state, &mut reposted) {
                 Ok(RxStep::Frame(frame)) => {
                     sink(&frame);
                     // The loan ends here: dropping the frame puts its
@@ -2467,9 +2498,22 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
                 }
             }
         }
-        if let Err(error) = self.drain_returned_rx_buffers(pair_idx, state) {
-            refusal.get_or_insert(error);
+        match self.repost_returned_rx_buffers(pair_idx, state) {
+            Ok(count) => reposted += count,
+            Err(error) => {
+                refusal.get_or_insert(error);
+            }
         }
+        if reposted != 0 {
+            state.rx_queue.publish();
+            // Kick the device once for the whole drain batch: after the RX ring
+            // runs dry QEMU/vhost-net re-enables notification and parks arrived
+            // packets until the guest signals fresh buffers, so batching the
+            // kick to once per drain preserves liveness while avoiding an MMIO
+            // VM-exit per frame.
+            state.rx_queue.notify(&self.transport);
+        }
+        self.queue_pairs[pair_idx].sync_rx_cursor(&state.rx_queue);
         RxDrain { received, refusal }
     }
 
@@ -2481,7 +2525,12 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
     /// caller should come back after releasing the frames it already
     /// holds. The used entries stay in the ring either way, so nothing
     /// is dropped.
-    fn receive_next_frame(&self, pair_idx: usize, state: &mut NetRxState<T>) -> IoResult<RxStep> {
+    fn receive_next_frame(
+        &self,
+        pair_idx: usize,
+        state: &mut NetRxState<T>,
+        reposted: &mut usize,
+    ) -> IoResult<RxStep> {
         let reassembly = self.queue_pairs[pair_idx].rx_reassembly.as_ref();
         if reassembly.is_some_and(|pool| !pool.has_free()) {
             self.queue_pairs[pair_idx]
@@ -2495,7 +2544,8 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
         let (slot_index, position) = Self::complete_rx_slot(state, token);
         let used_len = used_len as usize;
         if used_len < self.header_len || used_len > self.rx_buffer_len {
-            self.repost_rx_buffer(pair_idx, state, slot_index)?;
+            self.repost_rx_buffer_deferred(pair_idx, state, slot_index)?;
+            *reposted += 1;
             return Err(IoError::DeviceFault);
         }
         let slot = &self.queue_pairs[pair_idx].rx_slots[usize::from(slot_index)];
@@ -2512,20 +2562,21 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
             1
         };
         if buffers == 0 {
-            self.repost_rx_buffer(pair_idx, state, slot_index)?;
+            self.repost_rx_buffer_deferred(pair_idx, state, slot_index)?;
+            *reposted += 1;
             return Err(IoError::DeviceFault);
         }
         let offload = match self.rx_offload(header) {
             Ok(offload) => offload,
             Err(error) => {
-                self.refuse_rx_chain(pair_idx, state, slot_index, buffers - 1)?;
+                self.refuse_rx_chain(pair_idx, state, slot_index, buffers - 1, reposted)?;
                 return Err(error);
             }
         };
         // Enforce `max_receive_frame_len` with one rule on both
         // single-buffer frames and mergeable chains.
         if !self.frame_bytes_fit(0, used_len - self.header_len) {
-            return self.reject_oversized_frame(pair_idx, state, slot_index, buffers - 1);
+            return self.reject_oversized_frame(pair_idx, state, slot_index, buffers - 1, reposted);
         }
         if buffers == 1 {
             // The frame stays in the receive slot it landed in: the
@@ -2554,7 +2605,7 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
         // whether the assembly succeeded, dropped an oversized frame, or
         // faulted; the head slot is released by the assembly itself.
         let Some(assembled) =
-            self.assemble_rx_chain(pair_idx, state, head, buffers, &owner.slot)?
+            self.assemble_rx_chain(pair_idx, state, head, buffers, &owner.slot, reposted)?
         else {
             return Ok(RxStep::Dropped);
         };
@@ -2583,6 +2634,7 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
         head: RxChainHead,
         buffers: usize,
         target: &Arc<RxBufferSlot<HeapStorage>>,
+        reposted: &mut usize,
     ) -> IoResult<Option<usize>> {
         let head_slot = &self.queue_pairs[pair_idx].rx_slots[usize::from(head.slot)];
         let mut assembled = head.used_len - self.header_len;
@@ -2592,12 +2644,11 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
         let assembly = unsafe { &mut *target.buffer_ptr() };
         assembly[..assembled].copy_from_slice(&head_slot.buffer()[self.header_len..head.used_len]);
         self.repost_rx_buffer_deferred(pair_idx, state, head.slot)?;
+        *reposted += 1;
         let mut expected_position = head.position;
         for index in 1..buffers {
             expected_position += 1;
             let Some((token, used_len)) = state.rx_queue.pop_used_with_len()? else {
-                state.rx_queue.publish();
-                state.rx_queue.notify(&self.transport);
                 return Err(IoError::DeviceFault);
             };
             let (slot_index, position) = Self::complete_rx_slot(state, token);
@@ -2607,11 +2658,17 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
                 // The chain is refused whole: this buffer goes back
                 // together with the `remaining_tails` tails still
                 // sitting behind it in the used ring.
-                self.refuse_rx_chain(pair_idx, state, slot_index, remaining_tails)?;
+                self.refuse_rx_chain(pair_idx, state, slot_index, remaining_tails, reposted)?;
                 return Err(IoError::DeviceFault);
             }
             if !self.frame_bytes_fit(assembled, used_len) {
-                self.reject_oversized_frame(pair_idx, state, slot_index, remaining_tails)?;
+                self.reject_oversized_frame(
+                    pair_idx,
+                    state,
+                    slot_index,
+                    remaining_tails,
+                    reposted,
+                )?;
                 return Ok(None);
             }
             let slot = &self.queue_pairs[pair_idx].rx_slots[usize::from(slot_index)];
@@ -2620,9 +2677,12 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
             assembly[assembled..assembled + used_len].copy_from_slice(&slot.buffer()[..used_len]);
             assembled += used_len;
             self.repost_rx_buffer_deferred(pair_idx, state, slot_index)?;
+            *reposted += 1;
         }
+        // Expose the reposted slots in RAM right away so a polling host device
+        // can refill immediately, while deferring the MMIO `notify` to once at
+        // the end of `drain_rx_ring`.
         state.rx_queue.publish();
-        state.rx_queue.notify(&self.transport);
         Ok(Some(assembled))
     }
 
@@ -2649,8 +2709,10 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
         state: &mut NetRxState<T>,
         slot_index: u16,
         remaining_tails: usize,
+        reposted: &mut usize,
     ) -> IoResult<RxStep> {
-        let complete = self.refuse_rx_chain(pair_idx, state, slot_index, remaining_tails)?;
+        let complete =
+            self.refuse_rx_chain(pair_idx, state, slot_index, remaining_tails, reposted)?;
         if self.receive_limit_promised || !complete {
             return Err(IoError::DeviceFault);
         }
@@ -2689,8 +2751,10 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
         state: &mut NetRxState<T>,
         refused_slot: u16,
         tails: usize,
+        reposted: &mut usize,
     ) -> IoResult<bool> {
         self.repost_rx_buffer_deferred(pair_idx, state, refused_slot)?;
+        *reposted += 1;
         let mut complete = true;
         for _ in 0..tails {
             let Some((token, _)) = state.rx_queue.pop_used_with_len()? else {
@@ -2699,9 +2763,8 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
             };
             let (slot_index, _) = Self::complete_rx_slot(state, token);
             self.repost_rx_buffer_deferred(pair_idx, state, slot_index)?;
+            *reposted += 1;
         }
-        state.rx_queue.publish();
-        state.rx_queue.notify(&self.transport);
         Ok(complete)
     }
 
@@ -2762,10 +2825,13 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
         budget: usize,
     ) -> IoResult<Option<usize>> {
         let pair_idx = self.normalize_pair_idx(pair_idx);
-        let Some(mut state) = self.queue_pairs[pair_idx].tx_state.try_lock() else {
+        let pair = &self.queue_pairs[pair_idx];
+        let Some(mut state) = pair.tx_state.try_lock() else {
             return Ok(None);
         };
-        Ok(Some(Self::drain_tx_completions(&mut state, budget)?))
+        let reclaimed = Self::drain_tx_completions(&mut state, budget);
+        pair.sync_tx_cursor(&state.tx_queue);
+        Ok(Some(reclaimed?))
     }
 
     /// Allocates a zeroed transmit payload buffer of `bytes` bytes the
@@ -2826,22 +2892,11 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
         frames: &[helios_netstack::TxFrameRef<'_>],
     ) -> IoResult<Option<usize>> {
         let pair_idx = self.normalize_pair_idx(pair_idx);
-        let Some(mut state) = self.queue_pairs[pair_idx].tx_state.try_lock() else {
+        let pair = &self.queue_pairs[pair_idx];
+        let Some(mut state) = pair.tx_state.try_lock() else {
             return Ok(None);
         };
-        // Only when the ring has run dry: a sweep of the used ring costs
-        // more than the descriptors it reclaims while any are still free.
-        if state.tx_queue.available_descriptors() == 0 {
-            Self::drain_tx_completions(&mut state, frames.len().max(1))?;
-        }
-        let NetTxState {
-            tx_queue,
-            tx_buffers,
-            tx_buffer_len,
-            tx_in_flight,
-            tx_payloads,
-            ring_full,
-        } = &mut *state;
+        let mut reclaimed_once = false;
         let mut submitted = 0usize;
         // Placing a frame can fail after earlier frames of the batch are
         // already on the ring. Those frames must reach the device whatever
@@ -2866,10 +2921,28 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
                 // rather than counting descriptors is what lets an indirect
                 // chain cost a single ring slot instead of two.
                 let buffers = if payload.is_some() { 2 } else { 1 };
-                if !tx_queue.has_room_for(buffers) {
-                    *ring_full = true;
-                    break;
+                if !state.tx_queue.has_room_for(buffers) {
+                    if !reclaimed_once {
+                        reclaimed_once = true;
+                        let reclaim = Self::drain_tx_completions(&mut state, frames.len().max(1));
+                        pair.sync_tx_cursor(&state.tx_queue);
+                        if let Err(error) = reclaim {
+                            break 'place Err(error);
+                        }
+                    }
+                    if !state.tx_queue.has_room_for(buffers) {
+                        state.ring_full = true;
+                        break;
+                    }
                 }
+                let NetTxState {
+                    tx_queue,
+                    tx_buffers,
+                    tx_buffer_len,
+                    tx_in_flight,
+                    tx_payloads,
+                    ..
+                } = &mut *state;
                 let token = tx_queue.next_free_descriptor();
                 let token_index = usize::from(token);
                 assert!(
@@ -2906,8 +2979,8 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
             Ok(())
         };
         if submitted != 0 {
-            tx_queue.publish();
-            tx_queue.notify(&self.transport);
+            state.tx_queue.publish();
+            state.tx_queue.notify(&self.transport);
         }
         match placed {
             Ok(()) => Ok(Some(submitted)),
@@ -3111,28 +3184,44 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
     pub fn poll_pair_completions(&self, pair_idx: usize) -> bool {
         let pair_idx = self.normalize_pair_idx(pair_idx);
         let pair = &self.queue_pairs[pair_idx];
-        if let Some(mut rx) = pair.rx_state.try_lock() {
+        // SAFETY: `pair` owns `rx_state` (`VirtQueue`) for the lifetime of `&self`,
+        // keeping the DMA used ring resident while `poll_idle` reads it.
+        if !unsafe {
+            pair.rx_view
+                .poll_idle(pair.rx_cursor.load(Ordering::Acquire))
+        } && let Some(mut rx) = pair.rx_state.try_lock()
+        {
             if !rx.rx_queue.interrupts_suppressed() {
                 rx.rx_queue.suppress_interrupts();
             }
+            pair.sync_rx_cursor(&rx.rx_queue);
             if rx.rx_queue.has_pending_used() {
                 drop(rx);
                 pair.notify_polled_completion();
                 return true;
             }
         }
-        if let Some(mut tx) = pair.tx_state.try_lock() {
+        // SAFETY: `pair` owns `tx_state` (`VirtQueue`) for the lifetime of `&self`,
+        // keeping the DMA used ring resident while `poll_idle` reads it.
+        if !unsafe {
+            pair.tx_view
+                .poll_idle(pair.tx_cursor.load(Ordering::Acquire))
+        } && let Some(mut tx) = pair.tx_state.try_lock()
+        {
             if !tx.tx_queue.interrupts_suppressed() {
                 tx.tx_queue.suppress_interrupts();
             }
             if tx.tx_queue.has_pending_used() {
                 let was_full = tx.ring_full;
                 let reclaimed = Self::drain_tx_completions(&mut tx, usize::from(NET_QUEUE_SIZE));
+                pair.sync_tx_cursor(&tx.tx_queue);
                 drop(tx);
                 if reclaimed.is_err() || (reclaimed.unwrap_or(0) != 0 && was_full) {
                     pair.notify_polled_completion();
                     return true;
                 }
+            } else {
+                pair.sync_tx_cursor(&tx.tx_queue);
             }
         }
         false
@@ -3156,27 +3245,33 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
         };
         if rx.rx_queue.enable_interrupts_and_check_used() {
             rx.rx_queue.suppress_interrupts();
+            pair.sync_rx_cursor(&rx.rx_queue);
             drop(rx);
             pair.notify_polled_completion();
             return true;
         }
+        pair.sync_rx_cursor(&rx.rx_queue);
         drop(rx);
 
         let Some(mut tx) = pair.tx_state.try_lock() else {
             if let Some(mut rx) = pair.rx_state.try_lock() {
                 rx.rx_queue.suppress_interrupts();
+                pair.sync_rx_cursor(&rx.rx_queue);
             }
             return true;
         };
         if tx.tx_queue.enable_interrupts_and_check_used() {
             tx.tx_queue.suppress_interrupts();
+            pair.sync_tx_cursor(&tx.tx_queue);
             drop(tx);
             if let Some(mut rx) = pair.rx_state.try_lock() {
                 rx.rx_queue.suppress_interrupts();
+                pair.sync_rx_cursor(&rx.rx_queue);
             }
             pair.notify_polled_completion();
             return true;
         }
+        pair.sync_tx_cursor(&tx.tx_queue);
         false
     }
 
@@ -3188,9 +3283,11 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
         let pair = &self.queue_pairs[pair_idx];
         if let Some(mut rx) = pair.rx_state.try_lock() {
             rx.rx_queue.suppress_interrupts();
+            pair.sync_rx_cursor(&rx.rx_queue);
         }
         if let Some(mut tx) = pair.tx_state.try_lock() {
             tx.tx_queue.suppress_interrupts();
+            pair.sync_tx_cursor(&tx.tx_queue);
         }
     }
 
@@ -3203,53 +3300,39 @@ impl<T: VirtioTransport> VirtioNetDevice<T> {
     pub fn enable_pair_interrupts(&self, pair_idx: usize) {
         let pair_idx = self.normalize_pair_idx(pair_idx);
         let pair = &self.queue_pairs[pair_idx];
-        let rx_pending = pair
-            .rx_state
-            .lock()
-            .rx_queue
-            .enable_interrupts_and_check_used();
-        let tx_pending = pair
-            .tx_state
-            .lock()
-            .tx_queue
-            .enable_interrupts_and_check_used();
+        let rx_pending = {
+            let mut rx = pair.rx_state.lock();
+            let pending = rx.rx_queue.enable_interrupts_and_check_used();
+            pair.sync_rx_cursor(&rx.rx_queue);
+            pending
+        };
+        let tx_pending = {
+            let mut tx = pair.tx_state.lock();
+            let pending = tx.tx_queue.enable_interrupts_and_check_used();
+            pair.sync_tx_cursor(&tx.tx_queue);
+            pending
+        };
         if rx_pending || tx_pending {
             pair.notify_polled_completion();
         }
     }
 
-    fn drain_returned_rx_buffers(
+    fn repost_returned_rx_buffers(
         &self,
         pair_idx: usize,
         state: &mut NetRxState<T>,
-    ) -> IoResult<()> {
+    ) -> IoResult<usize> {
         let returned = &self.queue_pairs[pair_idx].rx_returned;
         let mut slots = returned.slots.lock();
         if slots.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
+        let mut count = 0usize;
         while let Some(slot_index) = slots.pop() {
             self.repost_rx_buffer_deferred(pair_idx, state, slot_index)?;
+            count += 1;
         }
-        state.rx_queue.publish();
-        // Kick the device: after the RX ring runs dry QEMU re-enables
-        // notification and parks arrived packets until the guest signals
-        // fresh buffers, so an unkicked repost leaves the receive path
-        // stalled until the peer retransmits.
-        state.rx_queue.notify(&self.transport);
-        Ok(())
-    }
-
-    fn repost_rx_buffer(
-        &self,
-        pair_idx: usize,
-        state: &mut NetRxState<T>,
-        slot_index: u16,
-    ) -> IoResult<()> {
-        self.repost_rx_buffer_deferred(pair_idx, state, slot_index)?;
-        state.rx_queue.publish();
-        state.rx_queue.notify(&self.transport);
-        Ok(())
+        Ok(count)
     }
 
     fn repost_rx_buffer_deferred(
@@ -6249,5 +6332,72 @@ mod tests {
             bg3.as_mut().poll(&mut cx).is_ready(),
             "dropping an unresolved direct waiter with pending completions must wake background"
         );
+    }
+
+    #[test]
+    fn batched_mergeable_rx_drain_issues_single_rx_notify() {
+        let harness = NetHarness::new(NET_FEATURE_MRG_RXBUF | NET_FEATURE_GUEST_TSO4);
+        let head = [0x11u8; 64];
+        let tail = [0x22u8; 64];
+        for chain in 0..4u16 {
+            harness.complete_chain(chain * 2, RxDeviceHeader::default(), &[&head, &tail]);
+        }
+
+        let kicks_before = harness.device.transport.kick_count();
+        let mut received_lengths = Vec::new();
+        let drained = harness
+            .device
+            .try_receive_frames_immediate_on_pair(0, 8, |frame| {
+                received_lengths.push(frame.bytes.len());
+            })
+            .expect("RX ring is uncontended");
+
+        assert!(drained.refusal.is_none());
+        assert_eq!(drained.received, 4);
+        assert_eq!(received_lengths, vec![128, 128, 128, 128]);
+        assert_eq!(
+            harness.device.transport.kick_count() - kicks_before,
+            1,
+            "draining four mergeable RX chains in one pass must coalesce RX notify into one kick"
+        );
+    }
+
+    #[test]
+    fn lock_free_poll_pair_completions_skips_ring_locks_while_idle() {
+        let harness = NetHarness::new(VirtioFeatures::RING_EVENT_IDX.bits());
+        let device = &harness.device;
+        device.suppress_pair_interrupts(0);
+
+        // While idle with interrupts suppressed, `poll_pair_completions`
+        // must observe the empty used rings lock-free without touching
+        // either ring mutex.
+        {
+            let _rx_guard = device.queue_pairs[0].rx_state.lock();
+            let _tx_guard = device.queue_pairs[0].tx_state.lock();
+            assert!(!device.poll_pair_completions(0));
+        }
+
+        // Once the device publishes a completion, `poll_pair_completions`
+        // observes it immediately and wakes waiters.
+        let mark = device.interrupt_mark(0);
+        harness.complete_chain(0, RxDeviceHeader::default(), &[&[0xdd; 64]]);
+        assert!(device.poll_pair_completions(0));
+        let mut fg = core::pin::pin!(device.wait_for_interrupt_since(0, mark));
+        let waker = core::task::Waker::noop();
+        let mut cx = core::task::Context::from_waker(waker);
+        assert!(fg.as_mut().poll(&mut cx).is_ready());
+
+        let frame = harness
+            .receive()
+            .expect("RX drain should succeed")
+            .expect("completed frame should be drained");
+        assert_eq!(frame.bytes.as_ref(), &[0xdd; 64]);
+
+        // After draining, the cursor is synced so idle polling stays lock-free.
+        {
+            let _rx_guard = device.queue_pairs[0].rx_state.lock();
+            let _tx_guard = device.queue_pairs[0].tx_state.lock();
+            assert!(!device.poll_pair_completions(0));
+        }
     }
 }
