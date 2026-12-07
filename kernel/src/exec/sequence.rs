@@ -1,3 +1,4 @@
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll};
 
@@ -20,12 +21,17 @@ use super::{Notify, NotifyWaiter};
 pub struct SequenceSignal {
     sequence: AtomicU64,
     nanos: AtomicU64,
-    published: Notify,
+    published: Arc<Notify>,
 }
 
 impl SequenceSignal {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The broadcast notifier raised whenever this signal advances or wakes.
+    pub fn notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.published)
     }
 
     /// Record event number `sequence`, taken at `nanos` on the kernel's

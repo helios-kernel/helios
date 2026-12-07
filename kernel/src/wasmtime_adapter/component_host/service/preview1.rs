@@ -879,6 +879,7 @@ where
                 identity: None,
                 mount: None,
                 open: None,
+                drm: crate::vfs::DrmAttachment::NONE,
             },
         })
     }
@@ -5894,6 +5895,7 @@ mod tests {
             identity: None,
             mount: None,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         }))
     }
 
@@ -5918,6 +5920,7 @@ mod tests {
             identity: None,
             mount: None,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         };
         let payer = crate::StoragePayer::for_test();
         let file = block_on(wasi_fs::open_at(
@@ -5977,6 +5980,7 @@ mod tests {
             identity: None,
             mount: None,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         };
         let broad_rdonly = P1_RIGHT_FD_READ
             | P1_RIGHT_FD_READDIR
@@ -6019,6 +6023,7 @@ mod tests {
             identity: None,
             mount: None,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         };
         let payer = crate::StoragePayer::for_test();
         block_on(wasi_fs::open_at(
@@ -6051,6 +6056,7 @@ mod tests {
             identity: None,
             mount: None,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         };
         let mut table =
             Preview1DescriptorTable::<crate::test_support::TestNetworkService>::from_entries(
@@ -6194,6 +6200,7 @@ mod tests {
             identity: None,
             mount: None,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         };
 
         let reader = base(P1_RIGHT_FD_READDIR);
@@ -7742,6 +7749,7 @@ mod tests {
             identity: None,
             mount: None,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         };
         let payer = crate::StoragePayer::for_test();
         block_on(wasi_fs::create_directory_at(
@@ -8018,6 +8026,7 @@ mod open_file_offset_tests {
             identity: None,
             mount: None,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         };
         let payer = crate::StoragePayer::for_test();
         let opened = block_on(wasi_fs::open_at(

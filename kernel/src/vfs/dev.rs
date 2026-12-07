@@ -18,6 +18,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::convert::Infallible;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use helios_hal::fs::{
@@ -25,7 +26,8 @@ use helios_hal::fs::{
     NodeId, NodeKind, OpenFlags, Opened, OwnedFsPath, RenameMode, WritePosition,
 };
 use helios_unix::{
-    CHAR_MAJOR_MEM, CHAR_MAJOR_TTY, CHAR_MAJOR_UNIX98_PTY_SLAVE, PtyMaster, PtyPair, encode_dev,
+    CHAR_MAJOR_DRM, CHAR_MAJOR_MEM, CHAR_MAJOR_TTY, CHAR_MAJOR_UNIX98_PTY_SLAVE,
+    CHAR_MINOR_DRM_RENDER_BASE, PtyMaster, PtyPair, encode_dev,
 };
 use triomphe::Arc;
 
@@ -49,6 +51,8 @@ const INO_FD: u64 = 12;
 const INO_STDIN: u64 = 13;
 const INO_STDOUT: u64 = 14;
 const INO_STDERR: u64 = 15;
+const INO_DRI_DIR: u64 = 16;
+const INO_DRI_RENDERD128: u64 = 17;
 const INO_PTS_BASE: u64 = 1000;
 
 /// Per-container registry of live UNIX98 PTY pairs (`/dev/pts/<n>`).
@@ -101,6 +105,7 @@ impl PtyRegistry {
 pub struct DevFs {
     device: DeviceId,
     ptys: PtyRegistry,
+    drm_render_enabled: Arc<AtomicBool>,
 }
 
 struct DevNode {
@@ -115,7 +120,23 @@ struct DevNode {
 
 impl DevFs {
     pub fn new(device: DeviceId, ptys: PtyRegistry) -> Self {
-        Self { device, ptys }
+        Self::with_drm_render(device, ptys, Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn with_drm_render(
+        device: DeviceId,
+        ptys: PtyRegistry,
+        drm_render_enabled: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            device,
+            ptys,
+            drm_render_enabled,
+        }
+    }
+
+    fn has_drm_render(&self) -> bool {
+        self.drm_render_enabled.load(Ordering::Acquire)
     }
 
     pub fn ptys(&self) -> &PtyRegistry {
@@ -261,6 +282,24 @@ impl DevFs {
                 gid: 0,
                 rdev: 0,
                 link_target: Some("/proc/self/fd/2"),
+            }),
+            "dri" if self.has_drm_render() => Ok(DevNode {
+                ino: INO_DRI_DIR,
+                kind: NodeKind::Directory,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                rdev: 0,
+                link_target: None,
+            }),
+            "dri/renderD128" if self.has_drm_render() => Ok(DevNode {
+                ino: INO_DRI_RENDERD128,
+                kind: NodeKind::CharacterDevice,
+                mode: 0o666,
+                uid: 0,
+                gid: 0,
+                rdev: encode_dev(CHAR_MAJOR_DRM, CHAR_MINOR_DRM_RENDER_BASE) as u32,
+                link_target: None,
             }),
             other => {
                 if let Some(rest) = other.strip_prefix("pts/") {
@@ -442,35 +481,46 @@ impl FileSystem for DevFs {
     async fn open_dir(&self, path: FsPath<'_>) -> FsResult<Self::Dir> {
         let s = path.as_str();
         if s.is_empty() {
+            let mut entries = alloc::vec![
+                (
+                    String::from("console"),
+                    NodeKind::CharacterDevice,
+                    INO_CONSOLE
+                ),
+                (String::from("fd"), NodeKind::Symlink, INO_FD),
+                (String::from("full"), NodeKind::CharacterDevice, INO_FULL),
+                (String::from("null"), NodeKind::CharacterDevice, INO_NULL),
+                (String::from("ptmx"), NodeKind::CharacterDevice, INO_PTMX),
+                (String::from("pts"), NodeKind::Directory, INO_PTS_DIR),
+                (
+                    String::from("random"),
+                    NodeKind::CharacterDevice,
+                    INO_RANDOM
+                ),
+                (String::from("shm"), NodeKind::Directory, INO_SHM_DIR),
+                (String::from("stderr"), NodeKind::Symlink, INO_STDERR),
+                (String::from("stdin"), NodeKind::Symlink, INO_STDIN),
+                (String::from("stdout"), NodeKind::Symlink, INO_STDOUT),
+                (String::from("tty"), NodeKind::CharacterDevice, INO_TTY),
+                (
+                    String::from("urandom"),
+                    NodeKind::CharacterDevice,
+                    INO_URANDOM
+                ),
+                (String::from("zero"), NodeKind::CharacterDevice, INO_ZERO),
+            ];
+            if self.has_drm_render() {
+                entries.insert(1, (String::from("dri"), NodeKind::Directory, INO_DRI_DIR));
+            }
+            return Ok(DevDir { entries });
+        }
+        if s == "dri" && self.has_drm_render() {
             return Ok(DevDir {
-                entries: alloc::vec![
-                    (
-                        String::from("console"),
-                        NodeKind::CharacterDevice,
-                        INO_CONSOLE
-                    ),
-                    (String::from("fd"), NodeKind::Symlink, INO_FD),
-                    (String::from("full"), NodeKind::CharacterDevice, INO_FULL),
-                    (String::from("null"), NodeKind::CharacterDevice, INO_NULL),
-                    (String::from("ptmx"), NodeKind::CharacterDevice, INO_PTMX),
-                    (String::from("pts"), NodeKind::Directory, INO_PTS_DIR),
-                    (
-                        String::from("random"),
-                        NodeKind::CharacterDevice,
-                        INO_RANDOM
-                    ),
-                    (String::from("shm"), NodeKind::Directory, INO_SHM_DIR),
-                    (String::from("stderr"), NodeKind::Symlink, INO_STDERR),
-                    (String::from("stdin"), NodeKind::Symlink, INO_STDIN),
-                    (String::from("stdout"), NodeKind::Symlink, INO_STDOUT),
-                    (String::from("tty"), NodeKind::CharacterDevice, INO_TTY),
-                    (
-                        String::from("urandom"),
-                        NodeKind::CharacterDevice,
-                        INO_URANDOM
-                    ),
-                    (String::from("zero"), NodeKind::CharacterDevice, INO_ZERO),
-                ],
+                entries: alloc::vec![(
+                    String::from("renderD128"),
+                    NodeKind::CharacterDevice,
+                    INO_DRI_RENDERD128,
+                )],
             });
         }
         if s == "pts" {
