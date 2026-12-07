@@ -1853,6 +1853,10 @@ where
         RuntimeState::uptime_nanos(self, current_ticks)
     }
 
+    fn uptime_clock(&self) -> crate::UptimeClock {
+        RuntimeState::uptime_clock(self)
+    }
+
     fn wall_clock_offset_nanos(&self) -> i128 {
         RuntimeState::wall_clock_offset_nanos(self)
     }
