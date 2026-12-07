@@ -1650,6 +1650,7 @@ pub(super) fn preview1_cwd_from_authority(authority: &ProcessAuthority) -> Optio
             identity: None,
             mount: None,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         },
     })
 }
@@ -1711,6 +1712,7 @@ impl<Net: ComponentHostNetwork, VsockImpl: crate::ComponentVsockService>
                 identity: None,
                 mount: None,
                 open: None,
+                drm: crate::vfs::DrmAttachment::NONE,
             };
             table.entries.push(Some(Preview1DescriptorEntry::new(
                 Preview1Descriptor::Preopen {
