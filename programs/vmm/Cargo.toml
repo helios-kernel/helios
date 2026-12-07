@@ -9,7 +9,7 @@ autobins = false
 command = "vmm"
 
 [dependencies]
-clap = { version = "4.6.6", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
+clap = { version = "4.6.10", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
 helios-api = { path = "../../api", default-features = false, features = ["hv", "io", "task"] }
 helios-vmm = { workspace = true }
 thiserror = { version = "2.0.21", default-features = false }

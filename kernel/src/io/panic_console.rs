@@ -315,7 +315,7 @@ impl PanicFramebufferWriter {
         else {
             return;
         };
-        for (row_idx, row) in raster.raster().iter().enumerate() {
+        for (row_idx, row) in raster.rows().enumerate() {
             let py = y0 + row_idx;
             if py >= self.fb.height as usize {
                 break;

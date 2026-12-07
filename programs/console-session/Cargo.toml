@@ -9,7 +9,7 @@ autobins = false
 target-features = ["atomics"]
 
 [dependencies]
-futures-lite = { version = "2.6.1", default-features = false, features = ["std"] }
+futures-lite = { version = "2.7.0", default-features = false, features = ["std"] }
 helios-api = { path = "../../api", default-features = false, features = [
     "channel",
     "fs",

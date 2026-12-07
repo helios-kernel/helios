@@ -13,7 +13,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use askama::Template;
 use clap::{Parser, ValueEnum};
 use helios_workspace_root::WorkspaceRoot;
-use sha2::{Digest, Sha256};
 use wasmparser::{Parser as WasmParser, Payload, Validator};
 
 /// A guest boots, compiles and runs inside this window, so the RTC-seeded
@@ -899,7 +898,7 @@ pub(crate) fn build_wasix_conformance_artifact(
         source,
     })?;
 
-    let digest = format!("{:x}", Sha256::digest(&wasm_bytes));
+    let digest = crate::artifact_cache::sha256_hex(&wasm_bytes);
     let rel_wasm_label = format!("artifacts/wasix/{name}/{name}.wasm");
     let sha_path = artifact_dir.join(format!("{name}.wasm.sha256"));
     fs::write(&sha_path, format!("{digest}  {rel_wasm_label}\n")).map_err(|source| {

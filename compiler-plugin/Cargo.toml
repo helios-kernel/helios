@@ -14,7 +14,7 @@ helios-compiler-abi.workspace = true
 helios-compiler-support.workspace = true
 tracing.workspace = true
 tracing-log = { version = "0.2.0", default-features = false, features = ["log-tracer", "std"] }
-tracing-subscriber = { version = "0.3.20", default-features = false, features = ["fmt", "std"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
 
 [lints]
 workspace = true

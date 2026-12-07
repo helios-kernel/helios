@@ -14,10 +14,10 @@ dynamic-components = ["manifest"]
 
 [dependencies]
 async-channel = { version = "2.5.0", default-features = false }
-futures-lite = { version = "2.6.1", default-features = false, features = ["alloc"] }
-serde = { version = "1.0.228", default-features = false, features = ["derive", "std"], optional = true }
+futures-lite = { version = "2.7.0", default-features = false, features = ["alloc"] }
+serde = { version = "1.0.229", default-features = false, features = ["derive", "std"], optional = true }
 thiserror = { version = "2.0.21", default-features = false }
-toml = { version = "0.8.23", default-features = false, features = ["parse"], optional = true }
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde"], optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

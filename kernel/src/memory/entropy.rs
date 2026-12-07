@@ -40,7 +40,7 @@ use helios_hal::entropy::EntropyQuality;
 use helios_hal::io::IoError;
 use helios_hal::watchdog::Watchdog;
 use rand_chacha::ChaCha20Rng;
-use rand_core::{RngCore, SeedableRng};
+use rand_core::{Rng, SeedableRng};
 use sha2::{Digest, Sha256};
 use spin::Mutex;
 use thiserror::Error;

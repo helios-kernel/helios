@@ -5,29 +5,29 @@ edition.workspace = true
 publish = false
 
 [dependencies]
-arrayvec = { version = "0.7.6", default-features = false }
-async-lock = { version = "3.4.2", default-features = false }
+arrayvec = { version = "0.7.9", default-features = false }
+async-lock = { version = "3.5.0", default-features = false }
 atomic-waker = { version = "1.1.2", default-features = false }
-bitflags = "2.11.0"
+bitflags = "2.13.2"
 fdt = { version = "0.1.5", default-features = false }
-bytes = { version = "1.10.1", default-features = false }
-event-listener = { version = "5.4.1", default-features = false, features = ["critical-section"] }
-futures-lite = { version = "2.6.1", default-features = false }
+bytes = { version = "1.12.2", default-features = false }
+event-listener = { version = "5.4.2", default-features = false, features = ["critical-section"] }
+futures-lite = { version = "2.7.0", default-features = false }
 helios-hal.workspace = true
 helios-netstack.workspace = true
 pci_types = "0.10.1"
 tracing.workspace = true
 crossbeam-utils.workspace = true
-spin = { version = "0.9.8", default-features = false, features = ["mutex", "spin_mutex"] }
-thiserror = { version = "2.0.17", default-features = false }
+spin = { version = "0.12.3", default-features = false, features = ["mutex", "spin_mutex"] }
+thiserror = { version = "2.0.21", default-features = false }
 
 [dev-dependencies]
 # Test binaries link `event_listener`'s critical-section backend, so the
 # host test build has to supply an implementation of it.
 critical-section = { version = "1.2.0", features = ["std"] }
 divan = "0.1.21"
-futures-lite = "2.6.1"
-zerocopy = { version = "0.8.27", features = ["derive"] }
+futures-lite = "2.7.0"
+zerocopy = { version = "0.8.66", features = ["derive"] }
 
 [[bench]]
 name = "net_tx_smp"

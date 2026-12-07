@@ -1236,7 +1236,7 @@ pub(crate) fn extract_webc_v3_wasm<'a>(
 
 /// Computes the lowercase hex SHA-256 digest of `bytes`.
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    crate::artifact_cache::sha256_hex(bytes)
 }
 
 /// Computes the lowercase hex SHA-256 digest of the file at `path`.
@@ -1261,7 +1261,7 @@ pub(crate) fn sha256_file(path: &Path) -> Result<String, WasiToolsError> {
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(crate::artifact_cache::encode_hex(&hasher.finalize()))
 }
 
 /// Verifies that the file at `path` hashes to `expected`.
@@ -1440,9 +1440,17 @@ pub(crate) fn extract_zip(archive_path: &Path, dest_dir: &Path) -> Result<(), Wa
                 source,
             })?;
         let Some(rel_path) = entry.enclosed_name() else {
+            let name = entry
+                .name()
+                .map_err(|source| WasiToolsError::ZipEntry {
+                    path: archive_path.to_owned(),
+                    index,
+                    source,
+                })?
+                .into_owned();
             return Err(WasiToolsError::ZipPathTraversal {
                 path: archive_path.to_owned(),
-                entry: entry.name().to_owned(),
+                entry: name,
             });
         };
         let target = dest_dir.join(rel_path);

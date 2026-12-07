@@ -11,31 +11,31 @@ path = "src/main.rs"
 [dependencies]
 # Expands a sampled kernel address into the chain of functions inlined at
 # it, from the DWARF the kernel image carries on the host (#451).
-addr2line = { version = "0.26.1", default-features = false, features = ["std"] }
-askama = "0.15.6"
+addr2line = { version = "0.27.1", default-features = false, features = ["std"] }
+askama = "0.16.1"
 async-channel = "2.5.0"
 async-io = "2.6.0"
-async-signal = "0.2.13"
+async-signal = "0.2.15"
 # Runs the blocking QMP capture of a wedged guest off the executor thread.
 blocking = "1.7.0"
-clap = { version = "4.5.48", features = ["derive", "env"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
 crossterm = "0.29.0"
-console = "0.16.1"
+console = "0.16.8"
 directories = "6.0.0"
 # Derives the expanded forms of the root secret the kernel image scan
 # searches for.
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["hazmat"] }
-indicatif = "0.18.0"
-ipnet = "2.11.0"
-libc = "0.2.177"
+indicatif = "0.18.6"
+ipnet = "2.12.3"
+libc = "0.2.191"
 rustix = { version = "1.1.6", default-features = false, features = ["std", "event"] }
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.145"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
 tempfile.workspace = true
 futures-io = "0.3.34"
-futures-lite = "2.6.1"
-futures-util = { version = "0.3.31", default-features = false, features = ["io"] }
-gimli = { version = "0.33.0", default-features = false, features = ["read", "endian-reader", "std"] }
+futures-lite = "2.7.0"
+futures-util = { version = "0.3.34", default-features = false, features = ["io"] }
+gimli = { version = "0.34.0", default-features = false, features = ["read", "endian-reader", "std"] }
 helios-artifact.workspace = true
 helios-inspector-protocol.workspace = true
 helios-inspector-shell.workspace = true
@@ -46,39 +46,39 @@ helios-profdata.workspace = true
 helios-wit-rpc = { workspace = true, features = ["inspector-rpc"] }
 helios-workspace-root.workspace = true
 # Searches the kernel image for the root secret's bytes.
-memchr = { version = "2.8.3", default-features = false, features = ["std"] }
+memchr = { version = "2.8.4", default-features = false, features = ["std"] }
 nu-ansi-term = "0.50.3"
 # Reads the kernel image's function symbols: the denominator of the
 # profile-use build's uncovered-function count (#329).
-object = { version = "0.39", default-features = false, features = ["elf", "read", "std"] }
+object = { version = "0.41", default-features = false, features = ["elf", "read", "std"] }
 # Decodes executable x86 kernel sections to enforce legacy encodings.
-iced-x86 = { version = "1.21.0", default-features = false, features = ["std", "decoder", "instr_info"] }
-ratatui = "0.30.0"
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
+ratatui = "0.30.2"
 # Encodes the frame the VNC capture reads as the `screendump` PNG.
 png = { version = "0.18.1", default-features = false }
 # Names the function each vCPU of a wedged guest was executing.
 rustc-demangle = "0.1.28"
-serialport = "4.9.0"
+serialport = "4.10.1"
 # Computes SHA-256 digests of the kernel and bootfs recorded in VM snapshot manifests.
-sha2 = { version = "0.10.9", default-features = false }
-shell-words = "1.1.0"
-thiserror = "2.0.20"
-tokio = { version = "1.53.1", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-toml = "0.8.23"
+sha2 = { version = "0.11.3", default-features = false }
+shell-words = "1.1.1"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+toml = "1.2.3"
 tracing.workspace = true
-time = { version = "0.3.47", default-features = false, features = ["formatting", "std"] }
+time = { version = "0.3.55", default-features = false, features = ["formatting", "std"] }
 
 [dev-dependencies]
 # Synthesizes an ELF for the function-count test; `write` unifies onto
 # the read-only dependency only when the tests build.
-object = { version = "0.39", default-features = false, features = ["elf", "read", "write", "std"] }
+object = { version = "0.41", default-features = false, features = ["elf", "read", "write", "std"] }
 # Writes the DWARF of the instruction-profile test's synthetic kernel.
-gimli = { version = "0.33.0", default-features = false, features = ["read", "endian-reader", "std", "write"] }
+gimli = { version = "0.34.0", default-features = false, features = ["read", "endian-reader", "std", "write"] }
 
 # AF_VSOCK exists only on Linux; the inspector's vsock transport is
 # compiled out elsewhere and reports a typed error instead.
 [target.'cfg(target_os = "linux")'.dependencies]
-vsock = "0.5.1"
+vsock = "0.5.5"
 
 [lints]
 workspace = true

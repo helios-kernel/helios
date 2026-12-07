@@ -1049,7 +1049,13 @@ fn extract_zip_safely(
                 artifact: artifact_id,
                 source,
             })?;
-        let raw_name = entry.name().to_owned();
+        let raw_name = entry
+            .name()
+            .map_err(|source| ArtifactFetchError::Archive {
+                artifact: artifact_id,
+                source,
+            })?
+            .into_owned();
         if entry.is_symlink() {
             return Err(ArtifactFetchError::SymlinkZipEntry {
                 artifact: artifact_id,

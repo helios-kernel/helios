@@ -16,16 +16,16 @@ runtime = [
 ]
 
 [dependencies]
-bytes = { version = "1.12.1", default-features = false, optional = true }
+bytes = { version = "1.12.2", default-features = false, optional = true }
 crossbeam-utils = { workspace = true, optional = true }
-heapless = { version = "0.7.17", default-features = false, optional = true }
+heapless = { version = "0.9.4", default-features = false, optional = true }
 helios-hal = { workspace = true, optional = true }
-spin = { version = "0.9.8", default-features = false, features = ["mutex", "spin_mutex"], optional = true }
-triomphe = { version = "0.1.15", default-features = false, optional = true }
+spin = { version = "0.12.3", default-features = false, features = ["mutex", "spin_mutex"], optional = true }
+triomphe = { version = "0.1.17", default-features = false, optional = true }
 
 [dev-dependencies]
-futures = { version = "0.3.31", default-features = false, features = ["alloc"] }
-futures-lite = "2.6.1"
+futures = { version = "0.3.34", default-features = false, features = ["alloc"] }
+futures-lite = "2.7.0"
 
 [lints]
 workspace = true

@@ -798,13 +798,14 @@ fn draw_cell(
     background: Colour,
     bold: bool,
 ) {
-    let raster = font::glyph(character).raster();
+    let glyph = font::glyph(character);
+    let mut rows = glyph.rows();
     for y in 0..CELL_HEIGHT {
         let start = (top + y) * stride + left * 4;
         let Some(strip) = target.get_mut(start..start + CELL_WIDTH * 4) else {
             return;
         };
-        let coverage = raster.get(y).copied().unwrap_or(&[]);
+        let coverage = rows.next().unwrap_or(&[]);
         for (x, pixel) in strip.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let cur = coverage.get(x).copied().unwrap_or(0);
             let alpha = if bold && x > 0 {
@@ -1004,11 +1005,12 @@ mod tests {
 
         let mut expected = vec![0_u8; stride * CELL_HEIGHT];
         for (col, ch) in "echo hello".chars().enumerate() {
-            let raster = font::glyph(ch).raster();
+            let glyph = font::glyph(ch);
+            let mut rows = glyph.rows();
             for y in 0..CELL_HEIGHT {
                 let start = y * stride + col * CELL_WIDTH * 4;
                 let strip = &mut expected[start..start + CELL_WIDTH * 4];
-                let coverage = raster.get(y).copied().unwrap_or(&[]);
+                let coverage = rows.next().unwrap_or(&[]);
                 for (x, pixel) in strip.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let alpha = coverage.get(x).copied().unwrap_or(0);
                     blend(TERMINAL_BACKGROUND, TERMINAL_FOREGROUND, alpha).write(pixel);

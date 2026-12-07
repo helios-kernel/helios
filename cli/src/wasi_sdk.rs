@@ -385,7 +385,7 @@ fn sha256_file(path: &Path) -> Result<String, WasiSdkError> {
         }
         hasher.update(&buf[..read]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(crate::artifact_cache::encode_hex(&hasher.finalize()))
 }
 
 fn canonicalize(path: &Path) -> Result<PathBuf, WasiSdkError> {

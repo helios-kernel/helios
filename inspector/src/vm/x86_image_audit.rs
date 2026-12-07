@@ -128,7 +128,8 @@ pub(crate) fn audit(path: &Path) -> Result<usize, X86ImageAuditError> {
     for section in image.sections() {
         let executable = matches!(
             section.flags(),
-            SectionFlags::Elf { sh_flags } if sh_flags & u64::from(object::elf::SHF_EXECINSTR) != 0
+            SectionFlags::Elf { sh_flags, .. }
+                if sh_flags.contains(object::elf::SHF_EXECINSTR)
         );
         if !executable {
             continue;
