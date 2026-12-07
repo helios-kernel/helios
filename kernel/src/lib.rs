@@ -15,6 +15,8 @@ mod component;
 mod control_flow;
 mod device;
 mod display;
+#[cfg(feature = "linux")]
+mod drm;
 mod embedded;
 mod exec;
 mod gpu;
