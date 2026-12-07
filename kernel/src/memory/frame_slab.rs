@@ -47,13 +47,77 @@ use super::per_processor::{LocalSlice, NodeArenas, NodeMemory, PerProcessor};
 /// between the processors.
 const SLAB_RETAIN_DIVISOR: usize = 64;
 
+/// Maximum frames refilled from or spilled back to a node's buddy heap under a
+/// single buddy lock acquisition (matching Linux's per-CPU pageset batching).
+const SLAB_BATCH_FRAMES: usize = 32;
+
+/// Consecutive empty-slab misses before switching from single-frame buddy
+/// fallback to batched refill, avoiding over-caching on cold/tiny workloads.
+const REFILL_BURST_THRESHOLD: u8 = 4;
+
 struct FreeFrame {
     next: *mut FreeFrame,
 }
 
+/// An exclusively owned, intrusive singly-linked list of 4 KiB frames detached
+/// from or prepared for a [`FrameList`].
+pub(crate) struct DetachedFrameChain {
+    head: *mut FreeFrame,
+    tail: *mut FreeFrame,
+    len: usize,
+}
+
+impl DetachedFrameChain {
+    pub(crate) const fn empty() -> Self {
+        Self {
+            head: core::ptr::null_mut(),
+            tail: core::ptr::null_mut(),
+            len: 0,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Prepends an exclusively owned, page-aligned 4 KiB frame to the chain.
+    ///
+    /// # Safety
+    ///
+    /// `frame` must be an exclusively owned, live, page-aligned 4 KiB frame
+    /// that is not aliased elsewhere.
+    pub(crate) unsafe fn push(&mut self, frame: NonNull<u8>) {
+        let mut node = frame.cast::<FreeFrame>();
+        // SAFETY: caller guarantees `frame` is an exclusively owned 4 KiB frame.
+        unsafe { node.as_mut().next = self.head };
+        let ptr = node.as_ptr();
+        if self.tail.is_null() {
+            self.tail = ptr;
+        }
+        self.head = ptr;
+        self.len += 1;
+    }
+
+    /// Consumes the chain, handing each frame to `release`.
+    pub(crate) fn for_each(self, mut release: impl FnMut(NonNull<u8>)) {
+        let mut current = self.head;
+        while let Some(frame) = NonNull::new(current) {
+            // SAFETY: every node in `DetachedFrameChain` is exclusively owned
+            // and initialised with a `FreeFrame` header when pushed.
+            current = unsafe { frame.as_ref().next };
+            release(frame.cast());
+        }
+    }
+}
+
+struct FrameListState {
+    head: *mut FreeFrame,
+    consecutive_misses: u8,
+}
+
 /// One processor's cached frames of one node.
 struct FrameList {
-    head: IrqSafeMutex<*mut FreeFrame>,
+    state: IrqSafeMutex<FrameListState>,
     cached_frames: AtomicUsize,
 }
 
@@ -77,31 +141,102 @@ unsafe impl Sync for FrameList {}
 impl FrameList {
     const fn new() -> Self {
         Self {
-            head: IrqSafeMutex::new(core::ptr::null_mut()),
+            state: IrqSafeMutex::new(FrameListState {
+                head: core::ptr::null_mut(),
+                consecutive_misses: 0,
+            }),
             cached_frames: AtomicUsize::new(0),
         }
     }
 
+    #[cfg(test)]
     fn allocate(&self) -> Option<NonNull<u8>> {
         self.allocate_observed(|| {})
     }
 
+    #[cfg(test)]
     fn allocate_observed(&self, observe: impl FnOnce()) -> Option<NonNull<u8>> {
-        self.head.with(|head| {
-            let frame = NonNull::new(*head)?;
+        self.state.with(|state| {
+            let frame = NonNull::new(state.head)?;
             // SAFETY: every node in the freelist is an exclusively owned,
             // page-aligned frame initialised with a `FreeFrame` header when pushed.
             let next = unsafe { frame.as_ref().next };
             observe();
-            *head = next;
+            state.head = next;
             let cached = self.cached_frames.load(Ordering::Relaxed);
             self.cached_frames.store(cached - 1, Ordering::Release);
             Some(frame.cast())
         })
     }
 
+    /// Pops one cached frame or, on an empty list, returns the recommended
+    /// buddy refill batch size (`1` before [`REFILL_BURST_THRESHOLD`], or up to
+    /// [`SLAB_BATCH_FRAMES`] once a burst is detected).
+    fn allocate_or_refill_hint(&self, capacity: usize) -> Result<NonNull<u8>, usize> {
+        self.state.with(|state| {
+            if let Some(frame) = NonNull::new(state.head) {
+                // SAFETY: every node in the freelist is an exclusively owned,
+                // page-aligned frame initialised with a `FreeFrame` header.
+                let next = unsafe { frame.as_ref().next };
+                state.head = next;
+                let cached = self.cached_frames.load(Ordering::Relaxed);
+                self.cached_frames.store(cached - 1, Ordering::Release);
+                return Ok(frame.cast());
+            }
+            state.consecutive_misses = state.consecutive_misses.saturating_add(1);
+            if state.consecutive_misses >= REFILL_BURST_THRESHOLD {
+                Err(SLAB_BATCH_FRAMES.min(capacity / 2).max(1))
+            } else {
+                Err(1)
+            }
+        })
+    }
+
+    /// Splices as many frames from `chain` as fit within `capacity` onto this
+    /// list in one lock acquisition, returning any excess frames.
+    fn push_batch(&self, mut chain: DetachedFrameChain, capacity: usize) -> DetachedFrameChain {
+        if chain.is_empty() {
+            return chain;
+        }
+        self.state.with(|state| {
+            let cached = self.cached_frames.load(Ordering::Relaxed);
+            let room = capacity.saturating_sub(cached);
+            if room == 0 {
+                return chain;
+            }
+            if chain.len <= room {
+                // O(1) whole-chain splice.
+                let mut tail = NonNull::new(chain.tail).expect("non-empty chain has tail");
+                // SAFETY: `tail` is exclusively owned by `chain` and the list lock is held.
+                unsafe { tail.as_mut().next = state.head };
+                state.head = chain.head;
+                self.cached_frames
+                    .store(cached + chain.len, Ordering::Release);
+                return DetachedFrameChain::empty();
+            }
+            // Rare race: splice only `room` frames so `cached_frames <= capacity`.
+            let mut split_tail = NonNull::new(chain.head).expect("non-empty chain has head");
+            for _ in 1..room {
+                // SAFETY: `room < chain.len`, so every step stays inside `chain`.
+                let next = unsafe { split_tail.as_ref().next };
+                split_tail = NonNull::new(next).expect("chain length matches nodes");
+            }
+            // SAFETY: `split_tail` is owned by `chain` and `room < chain.len`.
+            let remainder_head = unsafe { split_tail.as_ref().next };
+            // SAFETY: `split_tail` is owned by `chain` and the list lock is held.
+            unsafe { split_tail.as_mut().next = state.head };
+            state.head = chain.head;
+            self.cached_frames.store(cached + room, Ordering::Release);
+            chain.head = remainder_head;
+            chain.len -= room;
+            chain
+        })
+    }
+
+    #[cfg(test)]
     fn deallocate(&self, frame: NonNull<u8>, capacity: usize) -> bool {
-        self.head.with(|head| {
+        self.state.with(|state| {
+            state.consecutive_misses = 0;
             let cached = self.cached_frames.load(Ordering::Relaxed);
             if cached >= capacity {
                 return false;
@@ -109,17 +244,70 @@ impl FrameList {
             let mut frame = frame.cast::<FreeFrame>();
             // SAFETY: `frame` is a caller-owned, page-aligned 4 KiB frame not
             // aliased elsewhere, and the list lock is held.
-            unsafe { frame.as_mut().next = *head };
-            *head = frame.as_ptr();
+            unsafe { frame.as_mut().next = state.head };
+            state.head = frame.as_ptr();
             self.cached_frames.store(cached + 1, Ordering::Release);
             true
         })
     }
 
+    /// Caches `frame` on this list, or — when the list is already at
+    /// `capacity` — pushes `frame` and detaches a batch of up to
+    /// [`SLAB_BATCH_FRAMES`] frames for bulk return to the buddy heap.
+    fn deallocate_or_spill_batch(
+        &self,
+        frame: NonNull<u8>,
+        capacity: usize,
+    ) -> Option<DetachedFrameChain> {
+        self.state.with(|state| {
+            state.consecutive_misses = 0;
+            let cached = self.cached_frames.load(Ordering::Relaxed);
+            if cached < capacity {
+                let mut frame = frame.cast::<FreeFrame>();
+                // SAFETY: `frame` is a caller-owned, page-aligned 4 KiB frame
+                // not aliased elsewhere, and the list lock is held.
+                unsafe { frame.as_mut().next = state.head };
+                state.head = frame.as_ptr();
+                self.cached_frames.store(cached + 1, Ordering::Release);
+                return None;
+            }
+            if capacity <= 1 {
+                let mut chain = DetachedFrameChain::empty();
+                // SAFETY: `frame` is caller-owned and page-aligned.
+                unsafe { chain.push(frame) };
+                return Some(chain);
+            }
+            let mut frame = frame.cast::<FreeFrame>();
+            // SAFETY: `frame` is caller-owned, page-aligned, and list lock is held.
+            unsafe { frame.as_mut().next = state.head };
+            let head = frame.as_ptr();
+            let total = cached + 1;
+            let spill = SLAB_BATCH_FRAMES.min(capacity / 2).max(1).min(total);
+            let mut tail = NonNull::new(head).expect("newly pushed frame is non-null");
+            for _ in 1..spill {
+                // SAFETY: `spill <= total`, so every node in the walk is live.
+                let next = unsafe { tail.as_ref().next };
+                tail = NonNull::new(next).expect("cached_frames matches freelist length");
+            }
+            // SAFETY: `tail` is a live node owned by this list.
+            let remaining = unsafe { tail.as_ref().next };
+            // SAFETY: `tail` is now the end of the detached chain.
+            unsafe { tail.as_mut().next = core::ptr::null_mut() };
+            state.head = remaining;
+            self.cached_frames.store(total - spill, Ordering::Release);
+            Some(DetachedFrameChain {
+                head,
+                tail: tail.as_ptr(),
+                len: spill,
+            })
+        })
+    }
+
     fn drain(&self, mut release: impl FnMut(NonNull<u8>)) {
-        let mut head = self.head.with(|head| {
+        let mut head = self.state.with(|state| {
+            state.consecutive_misses = 0;
             self.cached_frames.store(0, Ordering::Release);
-            core::mem::replace(head, core::ptr::null_mut())
+            core::mem::replace(&mut state.head, core::ptr::null_mut())
         });
         while let Some(frame) = NonNull::new(head) {
             // SAFETY: the detached list chain is owned exclusively by this
@@ -152,13 +340,40 @@ impl FrameSlabCache {
     }
 
     /// Pops `processor`'s cached frame of `node`.
+    #[cfg(test)]
     pub(crate) fn allocate_on(&self, processor: ProcessorId, node: NodeId) -> Option<NonNull<u8>> {
         self.list(processor, node).allocate()
+    }
+
+    /// Pops `processor`'s cached frame of `node`, or returns the buddy refill
+    /// batch size when the list is empty.
+    pub(crate) fn allocate_or_refill_hint_on(
+        &self,
+        processor: ProcessorId,
+        node: NodeId,
+        node_total_frames: usize,
+    ) -> Result<NonNull<u8>, usize> {
+        self.list(processor, node)
+            .allocate_or_refill_hint(self.list_capacity_frames(node_total_frames))
+    }
+
+    /// Splices a freshly refilled chain onto `processor`'s list for `node`,
+    /// returning any excess that would exceed the list's retain share.
+    pub(crate) fn push_batch_on(
+        &self,
+        processor: ProcessorId,
+        node: NodeId,
+        chain: DetachedFrameChain,
+        node_total_frames: usize,
+    ) -> DetachedFrameChain {
+        self.list(processor, node)
+            .push_batch(chain, self.list_capacity_frames(node_total_frames))
     }
 
     /// Caches `frame`, which lies on `node`, on `processor`'s list for
     /// that node, unless the list already holds its share of the node's
     /// `node_total_frames`. Answers whether the frame was taken.
+    #[cfg(test)]
     pub(crate) fn deallocate_on(
         &self,
         processor: ProcessorId,
@@ -168,6 +383,19 @@ impl FrameSlabCache {
     ) -> bool {
         self.list(processor, node)
             .deallocate(frame, self.list_capacity_frames(node_total_frames))
+    }
+
+    /// Caches `frame` on `processor`'s list for `node`, or detaches a bulk
+    /// batch for return to the buddy heap when the list is full.
+    pub(crate) fn deallocate_or_spill_batch_on(
+        &self,
+        processor: ProcessorId,
+        node: NodeId,
+        frame: NonNull<u8>,
+        node_total_frames: usize,
+    ) -> Option<DetachedFrameChain> {
+        self.list(processor, node)
+            .deallocate_or_spill_batch(frame, self.list_capacity_frames(node_total_frames))
     }
 
     /// Empties every processor's list for `node` into `release`.
@@ -472,5 +700,115 @@ mod tests {
         let cache = cache(4, 2);
         assert_eq!(cache.list_capacity_frames(64 * 1024), 256);
         assert_eq!(cache.list_capacity_frames(64), 1);
+    }
+
+    #[test]
+    fn burst_misses_trigger_batch_refill_hint_and_push_batch_respects_capacity() {
+        let cache = cache(1, 1);
+        // Capacity = 16 frames (`16 * 64 = 1024` node frames), so batch = `min(32, 16 / 2) = 8`.
+        let total_frames = 16 * SLAB_RETAIN_DIVISOR;
+
+        for _ in 1..REFILL_BURST_THRESHOLD {
+            assert_eq!(
+                cache.allocate_or_refill_hint_on(p(0), NODE_0, total_frames),
+                Err(1),
+                "cold misses below burst threshold stay single-frame"
+            );
+        }
+        assert_eq!(
+            cache.allocate_or_refill_hint_on(p(0), NODE_0, total_frames),
+            Err(8),
+            "sustained misses switch to batch refill bounded by capacity/2"
+        );
+
+        let mut backing = Box::new([
+            AlignedFrames([0; PhysFrame::SIZE * 2]),
+            AlignedFrames([0; PhysFrame::SIZE * 2]),
+            AlignedFrames([0; PhysFrame::SIZE * 2]),
+            AlignedFrames([0; PhysFrame::SIZE * 2]),
+            AlignedFrames([0; PhysFrame::SIZE * 2]),
+            AlignedFrames([0; PhysFrame::SIZE * 2]),
+            AlignedFrames([0; PhysFrame::SIZE * 2]),
+            AlignedFrames([0; PhysFrame::SIZE * 2]),
+            AlignedFrames([0; PhysFrame::SIZE * 2]),
+        ]);
+        let base = backing.as_mut_ptr().cast::<u8>();
+        let mut chain = DetachedFrameChain::empty();
+        for index in 0..18 {
+            // SAFETY: `backing` holds 18 aligned 4 KiB frames (`9 * 2`).
+            let ptr = unsafe { base.add(index * PhysFrame::SIZE) };
+            // SAFETY: each frame is uniquely owned inside `backing`.
+            unsafe { chain.push(NonNull::new(ptr).expect("backing frame")) };
+        }
+
+        let overflow = cache.push_batch_on(p(0), NODE_0, chain, total_frames);
+        assert_eq!(cache.cached_bytes(NODE_0), 16 * PhysFrame::SIZE);
+        let mut overflow_count = 0;
+        overflow.for_each(|_| overflow_count += 1);
+        assert_eq!(overflow_count, 2);
+
+        // Draining all 16 frames keeps the burst counter hot so the next miss
+        // immediately asks for a batch refill without waiting 3 single misses.
+        for _ in 0..16 {
+            assert!(
+                cache
+                    .allocate_or_refill_hint_on(p(0), NODE_0, total_frames)
+                    .is_ok()
+            );
+        }
+        assert_eq!(
+            cache.allocate_or_refill_hint_on(p(0), NODE_0, total_frames),
+            Err(8)
+        );
+    }
+
+    #[test]
+    fn overflow_free_spills_batch_leaving_headroom_for_subsequent_frees() {
+        let cache = cache(1, 1);
+        // Capacity = 8 frames (`8 * 64 = 512`), spill batch = `min(32, 8 / 2) = 4`.
+        let total_frames = 8 * SLAB_RETAIN_DIVISOR;
+        let mut backing = Box::new([
+            AlignedFrames([0; PhysFrame::SIZE * 2]),
+            AlignedFrames([0; PhysFrame::SIZE * 2]),
+            AlignedFrames([0; PhysFrame::SIZE * 2]),
+            AlignedFrames([0; PhysFrame::SIZE * 2]),
+            AlignedFrames([0; PhysFrame::SIZE * 2]),
+            AlignedFrames([0; PhysFrame::SIZE * 2]),
+        ]);
+        let base = backing.as_mut_ptr().cast::<u8>();
+        let frame_at = |index: usize| {
+            // SAFETY: `backing` holds 12 aligned 4 KiB frames (`6 * 2`).
+            let ptr = unsafe { base.add(index * PhysFrame::SIZE) };
+            NonNull::new(ptr).expect("backing frame")
+        };
+
+        for index in 0..8 {
+            assert!(
+                cache
+                    .deallocate_or_spill_batch_on(p(0), NODE_0, frame_at(index), total_frames)
+                    .is_none()
+            );
+        }
+        assert_eq!(cache.cached_bytes(NODE_0), 8 * PhysFrame::SIZE);
+
+        // The 9th free overflows: pushes frame 8 and spills 4 frames back to
+        // the buddy heap, leaving 5 cached frames (3 slots of headroom).
+        let spilled = cache
+            .deallocate_or_spill_batch_on(p(0), NODE_0, frame_at(8), total_frames)
+            .expect("full slab must spill a batch");
+        let mut spilled_count = 0;
+        spilled.for_each(|_| spilled_count += 1);
+        assert_eq!(spilled_count, 4);
+        assert_eq!(cache.cached_bytes(NODE_0), 5 * PhysFrame::SIZE);
+
+        // The next 3 frees land directly in the slab without spilling.
+        for index in 9..12 {
+            assert!(
+                cache
+                    .deallocate_or_spill_batch_on(p(0), NODE_0, frame_at(index), total_frames)
+                    .is_none()
+            );
+        }
+        assert_eq!(cache.cached_bytes(NODE_0), 8 * PhysFrame::SIZE);
     }
 }

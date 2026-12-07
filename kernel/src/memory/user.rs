@@ -62,7 +62,7 @@ use helios_hal::pmm::{
 use crate::exec::{ProgressMark, ProgressSignal};
 use crate::io::{ChunkSource, LentChunk};
 use crate::memory::frame_pool::FramePool;
-use crate::memory::frame_slab::FrameSlabCache;
+use crate::memory::frame_slab::{DetachedFrameChain, FrameSlabCache};
 use crate::memory::irq_safe::IrqSafeMutex;
 use crate::memory::locality::{Locality, NodeRun};
 use crate::memory::per_processor::{NodeArenas, NodeMemory, PerProcessor};
@@ -723,7 +723,8 @@ impl UserMemoryPool {
     }
 
     /// `layout` from `node` alone: `processor`'s cached frame of `node`
-    /// for a single frame, then `node`'s buddy.
+    /// for a single frame, then `node`'s buddy (refilling the frame slab in
+    /// bulk on sustained single-frame bursts).
     fn allocate_on_node(
         &self,
         processor: ProcessorId,
@@ -731,12 +732,76 @@ impl UserMemoryPool {
         layout: Layout,
     ) -> Option<NonNull<u8>> {
         let pool = self.node_pool(node)?;
-        if is_single_frame_layout(layout)
-            && let Some(ptr) = self.frame_slab.allocate_on(processor, node)
-        {
-            return Some(ptr);
+        if is_single_frame_layout(layout) {
+            let total_frames = pool.total_bytes.load(Ordering::Acquire) / PhysFrame::SIZE;
+            return match self
+                .frame_slab
+                .allocate_or_refill_hint_on(processor, node, total_frames)
+            {
+                Ok(ptr) => Some(ptr),
+                Err(batch) if batch <= 1 => self.allocate_block(node, pool, PhysFrame::SIZE),
+                Err(batch) => {
+                    self.allocate_single_frame_batch(processor, node, pool, total_frames, batch)
+                }
+            };
         }
         self.allocate_block(node, pool, buddy_allocation_size(layout))
+    }
+
+    /// Allocates up to `batch` single 4 KiB frames under one buddy lock,
+    /// returns the first frame directly, and splices the rest onto
+    /// `processor`'s slab list for `node`.
+    fn allocate_single_frame_batch(
+        &self,
+        processor: ProcessorId,
+        node: NodeId,
+        pool: &NodePool,
+        total_frames: usize,
+        batch: usize,
+    ) -> Option<NonNull<u8>> {
+        let (first, extras) = pool.heap.with(|heap| {
+            let first = heap
+                .allocate(PhysFrame::SIZE)
+                .or_else(|_| {
+                    self.frame_slab.drain(node, |ptr| {
+                        // SAFETY: every cached frame on `node`'s frame slab was
+                        // allocated as a single `PhysFrame::SIZE` block from
+                        // `node`'s buddy and is now exclusively owned by the drain.
+                        unsafe {
+                            heap.deallocate(ptr, PhysFrame::SIZE);
+                        }
+                    });
+                    heap.allocate(PhysFrame::SIZE)
+                })
+                .ok()?;
+            let mut extras = DetachedFrameChain::empty();
+            for _ in 1..batch {
+                let Ok(frame) = heap.allocate(PhysFrame::SIZE) else {
+                    break;
+                };
+                // SAFETY: `frame` was freshly allocated as a 4 KiB block from
+                // `heap` and is exclusively owned here.
+                unsafe { extras.push(frame) };
+            }
+            Some((first, extras))
+        })?;
+        if !extras.is_empty() {
+            let overflow = self
+                .frame_slab
+                .push_batch_on(processor, node, extras, total_frames);
+            if !overflow.is_empty() {
+                pool.heap.with(|heap| {
+                    overflow.for_each(|ptr| {
+                        // SAFETY: `ptr` was allocated as a single `PhysFrame::SIZE`
+                        // block from `node`'s buddy above and was not cached.
+                        unsafe {
+                            heap.deallocate(ptr, PhysFrame::SIZE);
+                        }
+                    });
+                });
+            }
+        }
+        Some(first)
     }
 
     /// A `size`-byte block of `node`'s buddy, draining every processor's
@@ -992,13 +1057,23 @@ impl UserMemoryPool {
         let pool = self.owning_pool(node);
         if is_single_frame_layout(layout) {
             let total_frames = pool.total_bytes.load(Ordering::Acquire) / PhysFrame::SIZE;
-            if self
-                .frame_slab
-                .deallocate_on(processor, node, ptr, total_frames)
+            if let Some(spilled) =
+                self.frame_slab
+                    .deallocate_or_spill_batch_on(processor, node, ptr, total_frames)
             {
-                self.note_returned();
-                return;
+                pool.heap.with(|heap| {
+                    spilled.for_each(|frame| {
+                        // SAFETY: every frame in `spilled` was originally
+                        // allocated as a single `PhysFrame::SIZE` block from
+                        // `node`'s buddy pool and is exclusively owned here.
+                        unsafe {
+                            heap.deallocate(frame, PhysFrame::SIZE);
+                        }
+                    });
+                });
             }
+            self.note_returned();
+            return;
         }
         pool.heap.with(|heap| {
             // SAFETY: `ptr` is an exclusively owned `buddy_allocation_size(layout)`-byte
