@@ -18,7 +18,7 @@ use crate::{
 use crate::{MachineGeneration, MachineGenerationHandle, RootEntropy, RootEntropyHandle};
 use crate::{MountGrant, MountSharing};
 use crossbeam_utils::CachePadded;
-use helios_hal::cpu::{HardwarePerfCounterDelta, Timebase};
+use helios_hal::cpu::{Cpu, HardwarePerfCounterDelta, Timebase};
 use helios_hal::fs::FileSystemRights;
 use helios_hal::rtc::{RealTimeClock, UnixSeconds};
 use spin::{Mutex, Once};
@@ -71,6 +71,7 @@ struct RuntimeStateInner<
 > {
     boot_ticks: u64,
     timebase: Timebase,
+    boot_timeline: crate::BootTimeline,
     processor_count: u32,
     instance_registry: InstanceRegistry,
     program_service: Mutex<Option<ProgramService>>,
@@ -444,6 +445,7 @@ where
             inner: Arc::new(RuntimeStateInner {
                 boot_ticks,
                 timebase,
+                boot_timeline: crate::BootTimeline::new(),
                 processor_count: processor_count as u32,
                 instance_registry: InstanceRegistry::new(),
                 program_service: Mutex::new(None),
@@ -858,6 +860,25 @@ where
 
     pub fn uptime_nanos(&self, current_ticks: u64) -> u64 {
         self.uptime_clock().nanos_at(current_ticks)
+    }
+
+    /// The fixed-capacity boot-phase timeline owned by this runtime state.
+    pub fn boot_timeline(&self) -> &crate::BootTimeline {
+        &self.inner.boot_timeline
+    }
+
+    /// Records the monotonic uptime of a bring-up phase at `ticks` (in the
+    /// same tick frame as [`Self::uptime_nanos`]).
+    pub fn record_boot_phase_at(&self, phase: crate::BootPhase, ticks: u64) {
+        self.inner
+            .boot_timeline
+            .record_ns(phase, self.uptime_nanos(ticks));
+    }
+
+    /// Records the monotonic uptime of a bring-up phase at the executing
+    /// processor's current tick counter.
+    pub fn record_boot_phase<CpuImpl: Cpu>(&self, phase: crate::BootPhase, cpu: &CpuImpl) {
+        self.record_boot_phase_at(phase, cpu.now().ticks());
     }
 
     /// The kernel's uptime clock, for a subsystem that reads uptime
@@ -1720,6 +1741,10 @@ where
         container
             .proc_registry()
             .set_cpu_count(self.online_processor_count().max(1) as u32);
+        let has_gpu_3d = self
+            .gpu3d_service()
+            .is_some_and(|service| service.renders());
+        container.set_gpu_3d_available(has_gpu_3d);
         let mut list = self.inner.containers.lock();
         list.retain(|weak| weak.strong_count() > 0);
         list.push(alloc::sync::Arc::downgrade(container));
@@ -1785,6 +1810,11 @@ where
                 .machine_generation
                 .get()
                 .map_or(0, |generation| generation.current().get()),
+            machine_reactions_generation: self
+                .inner
+                .machine_generation
+                .get()
+                .map_or(0, |generation| generation.reactions_handled().get()),
             configured_processors: self.inner.processor_count,
             online_processors: u32::try_from(self.online_processor_count())
                 .unwrap_or_else(|_| panic!("the online processor count does not fit a u32")),
@@ -1860,6 +1890,10 @@ where
 
     fn uptime_nanos(&self, current_ticks: u64) -> u64 {
         RuntimeState::uptime_nanos(self, current_ticks)
+    }
+
+    fn uptime_clock(&self) -> crate::UptimeClock {
+        RuntimeState::uptime_clock(self)
     }
 
     fn wall_clock_offset_nanos(&self) -> i128 {

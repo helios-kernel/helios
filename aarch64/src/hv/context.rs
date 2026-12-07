@@ -41,6 +41,7 @@ impl GuestRegisters for Registers {
             RegisterId::X86Gpr(_)
             | RegisterId::X86Rip
             | RegisterId::X86Rflags
+            | RegisterId::X86Cs
             | RegisterId::X86Control(_)
             | RegisterId::X86Msr(_) => Err(HvError::InvalidRegister),
         }
@@ -58,6 +59,7 @@ impl GuestRegisters for Registers {
             RegisterId::X86Gpr(_)
             | RegisterId::X86Rip
             | RegisterId::X86Rflags
+            | RegisterId::X86Cs
             | RegisterId::X86Control(_)
             | RegisterId::X86Msr(_) => return Err(HvError::InvalidRegister),
         };

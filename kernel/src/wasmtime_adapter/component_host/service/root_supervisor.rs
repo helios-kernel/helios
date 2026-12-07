@@ -31,6 +31,7 @@ use core::time::Duration;
 
 use bytes::Bytes;
 use helios_hal::cpu::Cpu;
+use sha2::{Digest, Sha256};
 use spin::Mutex;
 use wasmtime::StoreContextMut;
 use wasmtime::component::{
@@ -426,6 +427,9 @@ pub(super) struct CompilerProviderRegistration {
     pub(super) name: String,
     pub(super) path: String,
     pub(super) payload: Bytes,
+    /// SHA-256 digest of `payload`, identifying this compiler plugin binary
+    /// across boots for persistent `cwasm` cache keying.
+    pub(super) identity: [u8; 32],
     pub(super) oom_policy: OomPolicy,
     pub(super) parent_instance_id: Option<InstanceId>,
     pub(super) control: Arc<ProviderControl>,
@@ -1691,11 +1695,13 @@ where
             .next_provider_generation
             .fetch_add(1, Ordering::AcqRel);
         let control = ProviderControl::new();
+        let identity: [u8; 32] = Sha256::digest(&payload).into();
         let registration = CompilerProviderRegistration {
             generation,
             name,
             path,
             payload,
+            identity,
             oom_policy,
             parent_instance_id,
             control: control.clone(),

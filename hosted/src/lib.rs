@@ -1,6 +1,8 @@
 mod compaction_tests;
 mod config;
 mod console;
+#[cfg(test)]
+mod cow_tests;
 mod cpu;
 mod device;
 #[cfg(test)]

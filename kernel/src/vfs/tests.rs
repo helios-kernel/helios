@@ -787,3 +787,106 @@ fn request_mount_future_stays_well_within_fiber_host_reserve() {
         "request_mount future grew to {bytes} bytes, risking fiber-stack host-reserve overflow"
     );
 }
+
+#[test]
+fn sync_read_into_copies_directly_for_memory_boot_and_root_fs() {
+    use helios_hal::fs::{FilledWrite as _, PreparedWrite as _};
+
+    let namespace = namespace();
+    let mem = memory(&namespace);
+    let payer = crate::StoragePayer::for_test();
+    let payload = "中文 日本語 한국어 direct-read-payload".as_bytes();
+
+    // 1. RootFs reading from lower BootFs ("/bin/tool" = b"tool").
+    let resolved_boot = namespace.resolve("/bin/tool").expect("resolve boot tool");
+    assert!(resolved_boot.fs().supports_sync_read_into());
+    let mut dst = [0xAAu8; 8];
+    assert_eq!(
+        resolved_boot
+            .fs()
+            .try_read_into_sync(resolved_boot.path(), 0, &mut dst),
+        Some(Ok(4))
+    );
+    assert_eq!(&dst[..4], b"tool");
+    assert_eq!(
+        resolved_boot
+            .fs()
+            .try_read_into_sync(resolved_boot.path(), 2, &mut dst[..2]),
+        Some(Ok(2))
+    );
+    assert_eq!(&dst[..2], b"ol");
+    assert_eq!(
+        resolved_boot
+            .fs()
+            .try_read_into_sync(resolved_boot.path(), 4, &mut dst),
+        Some(Ok(0))
+    );
+
+    // 2. RootFs upper MemoryFs file (including offset + directory error + whiteout).
+    let upper_path = FsPath::new("upper.txt").expect("valid path");
+    block_on(async {
+        let root_resolved = namespace.resolve("/").expect("root");
+        root_resolved
+            .fs()
+            .open(upper_path, OpenFlags::CREATE, 0, &payer)
+            .await
+            .expect("create upper file");
+        let write = root_resolved
+            .fs()
+            .prepare_write(upper_path, WritePosition::At(0), payload.len(), 0, &payer)
+            .await
+            .expect("prepare write");
+        write
+            .fill(|off, chunk| chunk.copy_from_slice(&payload[off..off + chunk.len()]))
+            .submit()
+            .await
+            .expect("submit write");
+    });
+    let resolved_upper = namespace.resolve("/upper.txt").expect("resolve upper");
+    let mut out = alloc::vec![0x55u8; payload.len() + 4];
+    assert_eq!(
+        resolved_upper
+            .fs()
+            .try_read_into_sync(resolved_upper.path(), 0, &mut out),
+        Some(Ok(payload.len()))
+    );
+    assert_eq!(&out[..payload.len()], payload);
+    assert_eq!(
+        resolved_upper
+            .fs()
+            .try_read_into_sync(FsPath::new("bin").expect("dir"), 0, &mut out),
+        Some(Err(FsError::IsDirectory))
+    );
+    assert_eq!(
+        resolved_upper.fs().try_read_into_sync(
+            FsPath::new("missing").expect("missing"),
+            0,
+            &mut out
+        ),
+        Some(Err(FsError::NoEntry))
+    );
+
+    // 3. Standalone MemoryFs mount with sparse hole zeroing.
+    assert!(mem.supports_sync_read_into());
+    let sparse_path = FsPath::new("sparse").expect("valid path");
+    block_on(async {
+        mem.open(sparse_path, OpenFlags::CREATE, 0, &payer)
+            .await
+            .expect("create sparse");
+        let write = mem
+            .prepare_write(sparse_path, WritePosition::At(4), 4, 0, &payer)
+            .await
+            .expect("prepare sparse write");
+        write
+            .fill(|_, chunk| chunk.copy_from_slice(b"tail"))
+            .submit()
+            .await
+            .expect("submit sparse");
+    });
+    let mut sparse_out = [0xFFu8; 8];
+    assert_eq!(
+        mem.try_read_into_sync(sparse_path, 0, &mut sparse_out),
+        Some(Ok(8))
+    );
+    assert_eq!(&sparse_out, b"\0\0\0\0tail");
+}

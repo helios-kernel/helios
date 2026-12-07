@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::future::Future;
 use core::pin::Pin;
+use core::ptr::NonNull;
 use core::task::{Context, Poll, Waker};
 use std::sync::Mutex;
 
@@ -30,21 +31,33 @@ const PAGE: usize = PhysFrame::SIZE;
 
 /// What the fake address space holds for one page.
 enum FakePage {
-    Present(Vec<u8>),
+    Present(Box<[u8; PAGE]>),
     Swapped(SwapToken),
 }
 
 #[derive(Default)]
 struct FakeSpace {
     pages: BTreeMap<usize, FakePage>,
-    /// How many of the next `swap_in_page` calls refuse, leaving the entry
-    /// as it was, the way the real address spaces do.
+    /// How many of the next `swap_in_page` or `put_back_page` calls refuse,
+    /// leaving the entry as it was, the way the real address spaces do.
     reinstatements_to_refuse: u32,
     orphans: Vec<SwapToken>,
+    /// Recorded contiguous shootdown runs `(start, pages)` issued by `detach_pages`.
+    shootdowns: Vec<(usize, usize)>,
+    /// Count of successful `put_back_page` calls (zero-allocation frame remap).
+    put_backs: usize,
+    /// Count of `swap_in_page` calls (fresh-frame allocation).
+    swap_ins: usize,
     /// The instance every page belongs to, and the registry that knows
     /// whether it is on a processor: a detach checks it at the moment it
     /// happens.
     owner: Option<(InstanceRegistry, InstanceId)>,
+}
+
+fn box_page(bytes: &[u8]) -> Box<[u8; PAGE]> {
+    let mut page = Box::new([0_u8; PAGE]);
+    page.copy_from_slice(bytes);
+    page
 }
 
 std::thread_local! {
@@ -60,30 +73,102 @@ fn set_clock(nanos: u64) {
     CLOCK_NANOS.with(|clock| clock.set(nanos));
 }
 
-static TEST_HOOKS: SwapVmHooks = SwapVmHooks {
-    swap_out_page: |addr, token, out| {
+pub(super) static TEST_HOOKS: SwapVmHooks = SwapVmHooks {
+    detach_pages: |requests, out| {
         with_space(|space| {
-            if let Some((registry, id)) = &space.owner {
-                assert!(
-                    registry.idle_instances(u64::MAX, 0).contains(id),
-                    "page {:#x} detached while its instance is on a processor",
-                    addr.raw()
-                );
+            let mut run_start = 0_usize;
+            let mut run_pages = 0_usize;
+            for &(addr, token) in requests {
+                if let Some((registry, id)) = &space.owner {
+                    assert!(
+                        registry.idle_instances(u64::MAX, 0).contains(id),
+                        "page {:#x} detached while its instance is on a processor",
+                        addr.raw()
+                    );
+                }
+                let Some(slot) = space.pages.get_mut(&addr.raw()) else {
+                    out.push(Err(AddressSpaceError::NotCommitted));
+                    continue;
+                };
+                if !matches!(slot, FakePage::Present(_)) {
+                    out.push(Err(AddressSpaceError::NotCommitted));
+                    continue;
+                }
+                let FakePage::Present(frame_box) =
+                    core::mem::replace(slot, FakePage::Swapped(token))
+                else {
+                    unreachable!("checked Present above");
+                };
+                let frame = NonNull::new(Box::into_raw(frame_box).cast::<u8>())
+                    .expect("boxed page is non-null");
+                let contiguous =
+                    run_pages != 0 && run_start.checked_add(run_pages * PAGE) == Some(addr.raw());
+                if run_pages != 0 && !contiguous {
+                    space.shootdowns.push((run_start, run_pages));
+                    run_pages = 0;
+                }
+                if run_pages == 0 {
+                    run_start = addr.raw();
+                }
+                run_pages += 1;
+                // SAFETY: `frame` came from `Box::into_raw` of a `[u8; PAGE]`
+                // exclusively owned by this `DetachedPage` until put back or freed.
+                out.push(Ok(unsafe {
+                    DetachedPage::new(addr, token, PageFlags::READ | PageFlags::WRITE, frame)
+                }));
             }
-            let page = space
-                .pages
-                .get_mut(&addr.raw())
-                .ok_or(AddressSpaceError::NotCommitted)?;
-            let FakePage::Present(bytes) = page else {
-                return Err(AddressSpaceError::NotCommitted);
+            if run_pages != 0 {
+                space.shootdowns.push((run_start, run_pages));
+            }
+        });
+    },
+    put_back_page: |detached| {
+        with_space(|space| {
+            if space.reinstatements_to_refuse > 0 {
+                space.reinstatements_to_refuse -= 1;
+                return Err(PutBackError {
+                    page: detached,
+                    error: AddressSpaceError::OutOfFrames,
+                });
+            }
+            let addr = detached.addr();
+            let expected = detached.token();
+            let Some(slot) = space.pages.get_mut(&addr.raw()) else {
+                return Err(PutBackError {
+                    page: detached,
+                    error: AddressSpaceError::NotSwapped,
+                });
             };
-            out.copy_from_slice(bytes);
-            *page = FakePage::Swapped(token);
-            Ok(PageFlags::READ | PageFlags::WRITE)
+            let FakePage::Swapped(token) = *slot else {
+                return Err(PutBackError {
+                    page: detached,
+                    error: AddressSpaceError::NotSwapped,
+                });
+            };
+            if token != expected {
+                return Err(PutBackError {
+                    page: detached,
+                    error: AddressSpaceError::NotSwapped,
+                });
+            }
+            let ptr = detached.into_frame().as_ptr().cast::<[u8; PAGE]>();
+            // SAFETY: `ptr` was produced by `Box::into_raw` in `detach_pages`
+            // and is exclusively owned by `detached`.
+            let frame_box = unsafe { Box::from_raw(ptr) };
+            *slot = FakePage::Present(frame_box);
+            space.put_backs += 1;
+            Ok(())
         })
     },
-    swap_in_page: |addr, bytes| {
+    free_detached_page: |detached| {
+        let ptr = detached.into_frame().as_ptr().cast::<[u8; PAGE]>();
+        // SAFETY: `ptr` was produced by `Box::into_raw` in `detach_pages`
+        // and is exclusively owned by `detached`.
+        drop(unsafe { Box::from_raw(ptr) });
+    },
+    swap_in_page: |addr, expected, context, fill| {
         with_space(|space| {
+            space.swap_ins += 1;
             if space.reinstatements_to_refuse > 0 {
                 space.reinstatements_to_refuse -= 1;
                 return Err(AddressSpaceError::OutOfFrames);
@@ -95,8 +180,13 @@ static TEST_HOOKS: SwapVmHooks = SwapVmHooks {
             let FakePage::Swapped(token) = *page else {
                 return Err(AddressSpaceError::NotSwapped);
             };
-            *page = FakePage::Present(bytes.to_vec());
-            Ok(token)
+            if token != expected {
+                return Err(AddressSpaceError::SwapTokenChanged);
+            }
+            let mut buf = Box::new([0_u8; PAGE]);
+            fill(context, &mut buf[..]);
+            *page = FakePage::Present(buf);
+            Ok(())
         })
     },
     swapped_token: |addr| {
@@ -152,6 +242,8 @@ struct FlakyState {
     extents: BTreeMap<u64, Vec<u8>>,
     reads_to_fail: u32,
     writes_to_refuse: u32,
+    /// When set, succeed on this many writes before refusing writes.
+    writes_before_refuse: u32,
     /// Every token passed to `release`, in call order.
     released: Vec<u64>,
     /// A store whose turn begins once this many more writes have landed:
@@ -177,6 +269,12 @@ impl FlakyBackend {
 
     fn refuse_writes(&self, count: u32) {
         self.state.lock().unwrap().writes_to_refuse = count;
+    }
+
+    fn refuse_writes_after(&self, successes: u32, count: u32) {
+        let mut state = self.state.lock().unwrap();
+        state.writes_before_refuse = successes;
+        state.writes_to_refuse = count;
     }
 
     fn begin_turn_after_writes(&self, writes: u32, turns: &'static StoreTurns) {
@@ -223,7 +321,9 @@ impl SwapBackend for FlakyBackend {
         page: Self::Buffer,
     ) -> BufResult<Self::Token, Self::Buffer, Self::Error> {
         let mut state = self.state.lock().unwrap();
-        if state.writes_to_refuse > 0 {
+        if state.writes_before_refuse > 0 {
+            state.writes_before_refuse -= 1;
+        } else if state.writes_to_refuse > 0 {
             state.writes_to_refuse -= 1;
             return Err(BufError::returned(Injected, page));
         }
@@ -281,31 +381,47 @@ fn block_on<F: Future>(future: F) -> F::Output {
 
 impl Harness {
     fn new() -> Self {
+        let _turn = super::test_pool::serialise();
+        drop(_turn);
         with_space(|space| *space = FakeSpace::default());
         set_clock(0);
         let backend = FlakyBackend::default();
         let handle = SwapHandle::new(
-            "test",
-            0,
             SwapClock {
                 timebase: Timebase::new(1_000_000_000),
                 now_ticks: TEST_HOOKS.now_ticks,
             },
+            &TEST_HOOKS,
+            1,
         );
+        // Disable the compressed store in `service_tests` so incompressible
+        // disk-path tests exercise `FlakyBackend` deterministically.
+        handle
+            .set_policy(SwapPolicy {
+                store_limit_percent: 0,
+                ..SwapPolicy::default()
+            })
+            .expect("valid policy");
         let registry = InstanceRegistry::new();
         let instance = registry.register("evicted", 0);
         with_space(|space| space.owner = Some((registry.clone(), instance.id())));
-        let service = SwapService {
-            backend: backend.clone(),
-            handle: handle.clone(),
-            hooks: &TEST_HOOKS,
+        let attachments = Arc::new(ConcurrentQueue::bounded(1));
+        let mut service = SwapService::new(
+            handle.clone(),
+            &TEST_HOOKS,
             registry,
-            native_spaces: NativeSpaceRegistry::new(),
-            cpu: TestCpu::with_entropy(0),
-            map: SwapMap::new(),
-            page: Some(vec![0_u8; PAGE].into_boxed_slice()),
-            report: SwapReport::default(),
-        };
+            NativeSpaceRegistry::new(),
+            TestCpu::with_entropy(0),
+            UptimeClock::new(0, Timebase::new(1_000_000_000)),
+            attachments,
+        );
+        let full_page_buffer = backend.buffer(PAGE).expect("test staging buffer");
+        service.attach(DiskAttachment {
+            backend: backend.clone(),
+            full_page_buffer,
+            name: "test",
+            capacity_bytes: 0,
+        });
         Self {
             service,
             handle,
@@ -316,7 +432,7 @@ impl Harness {
 
     fn evict_instance(&mut self, budget: usize) -> usize {
         let id = self.instance.id();
-        block_on(self.service.evict_owner(id, budget, EvictionAge::Any))
+        block_on(self.service.evict_owner(id, budget))
     }
 
     fn is_resident(&self, addr: VirtAddr) -> bool {
@@ -330,14 +446,31 @@ impl Harness {
         with_space(|space| {
             space
                 .pages
-                .insert(addr.raw(), FakePage::Present(pattern(seed)));
+                .insert(addr.raw(), FakePage::Present(box_page(&pattern(seed))));
         });
         addr
     }
 
+    /// Raw pointer of the resident frame backing `addr`, so tests can prove
+    /// put-back remapped the exact same allocation.
+    fn frame_ptr(&self, addr: VirtAddr) -> *const u8 {
+        with_space(|space| match &space.pages[&addr.raw()] {
+            FakePage::Present(bytes) => bytes.as_ptr(),
+            FakePage::Swapped(_) => panic!("page {:#x} is not resident", addr.raw()),
+        })
+    }
+
     fn evict(&mut self, addr: VirtAddr) -> Result<(), ()> {
         let id = self.instance.id();
-        block_on(self.service.swap_out(id, addr))
+        match block_on(self.service.swap_out(id, addr)) {
+            Ok(Placed::Out) => Ok(()),
+            Ok(Placed::Kept) | Err(()) => Err(()),
+        }
+    }
+
+    fn evict_to_disk(&mut self, addr: VirtAddr) -> Result<(), ()> {
+        let id = self.instance.id();
+        block_on(self.service.swap_out_to_disk_for_test(id, addr))
     }
 
     /// The index the page-table entry carries, if the page is swapped.
@@ -347,7 +480,7 @@ impl Harness {
 
     fn contents(&self, addr: VirtAddr) -> Vec<u8> {
         with_space(|space| match &space.pages[&addr.raw()] {
-            FakePage::Present(bytes) => bytes.clone(),
+            FakePage::Present(bytes) => bytes.as_slice().to_vec(),
             FakePage::Swapped(_) => panic!("page {:#x} is not resident", addr.raw()),
         })
     }
@@ -358,7 +491,10 @@ impl Harness {
 
     fn fault(&mut self, addr: VirtAddr) -> Result<(), SwapFaultError> {
         let handle = self.handle.clone();
-        let mut fault = issue(&handle, addr);
+        let mut fault = Box::pin(handle.fault_in(addr));
+        if let Some(result) = poll(&mut fault) {
+            return result;
+        }
         self.serve();
         poll(&mut fault).expect("the service settled the fault")
     }
@@ -369,9 +505,17 @@ impl Harness {
     }
 }
 
+/// Incompressible per-page pattern so disk-failure tests exercise raw disk
+/// transfers without passing the LZ4 compressibility gate.
 fn pattern(seed: u8) -> Vec<u8> {
+    let mut state = (u64::from(seed) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     (0..PAGE)
-        .map(|index| seed.wrapping_add((index % 251) as u8))
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
         .collect()
 }
 
@@ -437,7 +581,7 @@ fn a_failed_reinstatement_sends_the_page_back_under_the_same_index() {
     let index = harness.index_of(addr).expect("swapped");
 
     with_space(|space| space.reinstatements_to_refuse = 1);
-    assert_eq!(harness.fault(addr), Err(SwapFaultError::AddressSpace));
+    assert_eq!(harness.fault(addr), Err(SwapFaultError::OutOfFrames));
     assert_eq!(
         harness.index_of(addr),
         Some(index),
@@ -463,7 +607,7 @@ fn a_page_that_cannot_go_back_to_the_backend_is_lost_and_its_index_stays_reserve
 
     with_space(|space| space.reinstatements_to_refuse = 1);
     harness.backend.refuse_writes(1);
-    assert_eq!(harness.fault(lost), Err(SwapFaultError::AddressSpace));
+    assert_eq!(harness.fault(lost), Err(SwapFaultError::OutOfFrames));
     assert_eq!(harness.index_of(lost), Some(index));
     assert_eq!(harness.backend.extents(), Vec::<Vec<u8>>::new());
 
@@ -502,37 +646,26 @@ fn a_refused_write_puts_the_page_back() {
 }
 
 #[test]
-fn a_refused_write_with_a_failed_put_back_loses_the_page_loudly() {
+fn a_refused_write_with_a_failed_put_back_parks_the_page_in_the_spare_frame() {
     let mut harness = Harness::new();
     let addr = harness.resident(1, 0x80);
-    // The backend refuses the write and the retry of it, and the address
-    // space refuses the put-back.
-    harness.backend.refuse_writes(2);
+    // The backend refuses the write and the address space refuses the put-back:
+    // the store's pre-allocated spare frame parks the raw page so it is never lost.
+    harness.backend.refuse_writes(1);
     with_space(|space| space.reinstatements_to_refuse = 1);
     assert_eq!(harness.evict(addr), Err(()));
     let index = harness
         .index_of(addr)
-        .expect("the entry still names an index");
+        .expect("the entry still names the parked slot");
+    assert_eq!(harness.handle.stats().store.parked_pages, 1);
 
-    assert_eq!(harness.fault(addr), Err(SwapFaultError::PageLost));
-    let other = harness.resident(2, 0x90);
-    harness.evict(other).expect("evict other");
-    assert_ne!(harness.index_of(other), Some(index));
+    // Faulting on a parked page resolves in place on the faulting processor!
+    let mut fault = Box::pin(harness.handle.fault_in(addr));
+    assert_eq!(poll(&mut fault), Some(Ok(())));
+    assert_eq!(harness.contents(addr), pattern(0x80));
+    assert_eq!(harness.handle.stats().store.parked_pages, 0);
+    assert_eq!(harness.handle.stats().faults.parked.count, 1);
     harness.teardown(index);
-}
-
-#[test]
-fn a_failed_put_back_that_the_backend_then_accepts_leaves_the_page_swapped_out() {
-    let mut harness = Harness::new();
-    let addr = harness.resident(1, 0xa0);
-    harness.backend.refuse_writes(1);
-    with_space(|space| space.reinstatements_to_refuse = 1);
-    harness
-        .evict(addr)
-        .expect("the retry of the write lands, so the page is out");
-    assert!(harness.index_of(addr).is_some());
-    harness.fault(addr).expect("fault");
-    assert_eq!(harness.contents(addr), pattern(0xa0));
 }
 
 #[test]
@@ -581,7 +714,7 @@ fn two_faults_on_one_page_both_succeed() {
         "the page is present, so the instruction retries"
     );
     assert_eq!(harness.contents(addr), pattern(0xb0));
-    assert_eq!(harness.handle.stats().pages_in, 1);
+    assert_eq!(harness.handle.stats().pages_in(), 1);
 }
 
 /// An instance that begins a turn while the pass is waiting on the
@@ -589,11 +722,84 @@ fn two_faults_on_one_page_both_succeed() {
 /// memory while it runs, and the pass takes the rest once it is off
 /// again.
 #[test]
+fn eviction_pass_issues_one_shootdown_per_run_of_adjacent_pages() {
+    let mut harness = Harness::new();
+    let run_a: Vec<VirtAddr> = (1..=3).map(|n| harness.resident(n, n as u8)).collect();
+    let run_b: Vec<VirtAddr> = (7..=8).map(|n| harness.resident(n, n as u8)).collect();
+
+    assert_eq!(harness.evict_instance(5 * PAGE), 5 * PAGE);
+    let shootdowns = with_space(|space| core::mem::take(&mut space.shootdowns));
+    assert_eq!(
+        shootdowns,
+        [(run_a[0].raw(), 3), (run_b[0].raw(), 2)],
+        "an eviction pass issues one shootdown per run of adjacent pages"
+    );
+    for (idx, &addr) in run_a.iter().chain(&run_b).enumerate() {
+        assert!(!harness.is_resident(addr));
+        harness.fault(addr).expect("fault back");
+        let seed = if idx < 3 { idx + 1 } else { idx + 4 };
+        assert_eq!(harness.contents(addr), pattern(seed as u8));
+    }
+}
+
+#[test]
+fn refused_write_mid_batch_puts_back_same_frames_without_allocating() {
+    let mut harness = Harness::new();
+    let pages: Vec<VirtAddr> = (1..=4)
+        .map(|n| harness.resident(n, 0x10 + n as u8))
+        .collect();
+    let original_ptrs: Vec<*const u8> = pages.iter().map(|&p| harness.frame_ptr(p)).collect();
+
+    // First write succeeds, second write fails: pages[1..4] must all be put back
+    // via put_back_page using their exact still-allocated frames, with zero swap_in_page calls.
+    harness.backend.refuse_writes_after(1, 1);
+    assert_eq!(harness.evict_instance(pages.len() * PAGE), PAGE);
+
+    let (shootdowns, put_backs, swap_ins) = with_space(|space| {
+        (
+            core::mem::take(&mut space.shootdowns),
+            space.put_backs,
+            space.swap_ins,
+        )
+    });
+    assert_eq!(
+        shootdowns,
+        [(pages[0].raw(), 4)],
+        "one shootdown for the entire contiguous batch"
+    );
+    assert_eq!(
+        put_backs, 3,
+        "the refused page and the unwritten tail go back via put_back_page"
+    );
+    assert_eq!(
+        swap_ins, 0,
+        "put-back never falls back to allocating swap_in_page"
+    );
+
+    assert!(!harness.is_resident(pages[0]));
+    for idx in 1..pages.len() {
+        assert!(harness.is_resident(pages[idx]));
+        assert_eq!(
+            harness.frame_ptr(pages[idx]),
+            original_ptrs[idx],
+            "put-back must remap the exact same frame without allocating"
+        );
+        assert_eq!(
+            harness.contents(pages[idx]),
+            pattern(0x10 + (idx + 1) as u8)
+        );
+    }
+    harness.fault(pages[0]).expect("fault page 0");
+    assert_eq!(harness.contents(pages[0]), pattern(0x11));
+}
+
+#[test]
 fn an_instance_that_starts_running_mid_pass_keeps_its_pages() {
     let mut harness = Harness::new();
     let pages: Vec<VirtAddr> = (1..=4)
         .map(|number| harness.resident(number, number as u8))
         .collect();
+    let original_ptrs: Vec<*const u8> = pages.iter().map(|&p| harness.frame_ptr(p)).collect();
     let activity = InstanceActivity::new(harness.instance.clone(), 0);
     let turns: &'static StoreTurns = Box::leak(Box::new(activity.turns()));
     harness.backend.begin_turn_after_writes(1, turns);
@@ -604,13 +810,19 @@ fn an_instance_that_starts_running_mid_pass_keeps_its_pages() {
         "the page whose write was in flight is out, and nothing after it"
     );
     assert!(!harness.is_resident(pages[0]));
-    for &addr in &pages[1..] {
+    for (idx, &addr) in pages.iter().enumerate().skip(1) {
         assert!(
             harness.is_resident(addr),
             "page {:#x} left memory while its instance ran",
             addr.raw()
         );
+        assert_eq!(
+            harness.frame_ptr(addr),
+            original_ptrs[idx],
+            "returning unwritten pages remaps their exact same frames"
+        );
     }
+    assert_eq!(with_space(|space| space.swap_ins), 0);
 
     harness.backend.end_turn(2);
     assert_eq!(harness.evict_instance(pages.len() * PAGE), 3 * PAGE);
@@ -637,9 +849,10 @@ fn fault_latency_counts_the_time_a_request_spent_queued() {
     assert_eq!(poll(&mut fault), Some(Ok(())));
 
     let stats = harness.handle.stats();
-    assert_eq!(stats.faults_served, 1);
+    assert_eq!(stats.faults_served(), 1);
     assert_eq!(
-        stats.mean_fault_latency_nanos, 50_000,
+        stats.mean_fault_latency_nanos(),
+        50_000,
         "latency runs from the request to its completion, queue included"
     );
 }
@@ -730,7 +943,7 @@ fn a_page_taken_again_before_the_access_runs_is_brought_back_again() {
     harness.serve();
     assert_eq!(poll(&mut call), Some(Ok(())));
     assert_eq!(harness.contents(page)[0], 0x31);
-    assert_eq!(harness.handle.stats().pages_in, 2);
+    assert_eq!(harness.handle.stats().pages_in(), 2);
 }
 
 /// A page that cannot be read back fails the access, which never runs:
@@ -848,7 +1061,7 @@ impl GuestSwap {
             with_space(|space| {
                 space
                     .pages
-                    .insert(addr.raw(), FakePage::Present(vec![0; PAGE]));
+                    .insert(addr.raw(), FakePage::Present(Box::new([0; PAGE])));
             });
         }
         memory
@@ -900,11 +1113,11 @@ impl GuestSwap {
     pub(crate) fn evict(&mut self, page: usize) {
         let addr = self.page_addr(page);
         let range = page * PAGE..(page + 1) * PAGE;
-        let bytes = self.bytes()[range.clone()].to_vec();
+        let bytes = box_page(&self.bytes()[range.clone()]);
         with_space(|space| {
             space.pages.insert(addr.raw(), FakePage::Present(bytes));
         });
-        self.harness.evict(addr).expect("the page goes out");
+        self.harness.evict_to_disk(addr).expect("the page goes out");
         self.bytes_mut()[range].fill(Self::POISON);
         self.out[page] = true;
     }
@@ -935,7 +1148,7 @@ impl GuestSwap {
             }
             let addr = self.page_addr(page);
             let bytes = with_space(|space| match &space.pages[&addr.raw()] {
-                FakePage::Present(bytes) => bytes.clone(),
+                FakePage::Present(bytes) => bytes.as_slice().to_vec(),
                 FakePage::Swapped(_) => unreachable!("a page with no swap token is present"),
             });
             self.bytes_mut()[page * PAGE..(page + 1) * PAGE].copy_from_slice(&bytes);
@@ -1180,60 +1393,53 @@ mod native_swap_tests {
         }
     }
 
-    fn ensure_pool() {
-        const POOL_BYTES: usize = 4 * 1024 * 1024;
-        if crate::memory::installed_user_memory_pool().is_some() {
-            return;
-        }
-        let layout = alloc::alloc::Layout::from_size_align(POOL_BYTES, PAGE).expect("pool layout");
-        // SAFETY: nonzero size, leaked for the lifetime of the test process pool.
-        let base = unsafe { alloc::alloc::alloc_zeroed(layout) } as usize;
-        assert!(base != 0);
-        crate::memory::install_user_memory_pool(crate::memory::UserMemoryPool::single_node(
-            1,
-            &[(base, base + POOL_BYTES)],
-        ));
-    }
-
     struct NativeHarness {
         service: SwapService<FlakyBackend, NativeTestCpu>,
         handle: SwapHandle,
         backend: FlakyBackend,
         native_spaces: NativeSpaceRegistry<NativeSpace<ModelTables>>,
+        _pool_guard: std::sync::MutexGuard<'static, ()>,
     }
 
     impl NativeHarness {
         fn new() -> Self {
-            ensure_pool();
+            let pool_guard = super::super::test_pool::serialise();
             with_space(|space| *space = FakeSpace::default());
             set_clock(0);
             let backend = FlakyBackend::default();
             let handle = SwapHandle::new(
-                "native-test",
-                64 * PAGE as u64,
                 SwapClock {
                     timebase: Timebase::new(1_000_000_000),
                     now_ticks: TEST_HOOKS.now_ticks,
                 },
+                &TEST_HOOKS,
+                1,
             );
             let native_spaces = NativeSpaceRegistry::new();
             native_spaces.attach_swap_handle(handle.clone());
-            let service = SwapService {
+            let attachments = Arc::new(ConcurrentQueue::bounded(1));
+            let mut service = SwapService::new(
+                handle.clone(),
+                &TEST_HOOKS,
+                InstanceRegistry::new(),
+                native_spaces.clone(),
+                NativeTestCpu,
+                UptimeClock::new(0, Timebase::new(1_000_000_000)),
+                attachments,
+            );
+            let full_page_buffer = backend.buffer(PAGE).expect("native staging buffer");
+            service.attach(DiskAttachment {
                 backend: backend.clone(),
-                handle: handle.clone(),
-                hooks: &TEST_HOOKS,
-                registry: InstanceRegistry::new(),
-                native_spaces: native_spaces.clone(),
-                cpu: NativeTestCpu,
-                map: SwapMap::new(),
-                page: Some(vec![0_u8; PAGE].into_boxed_slice()),
-                report: SwapReport::default(),
-            };
+                full_page_buffer,
+                name: "native-test",
+                capacity_bytes: 64 * PAGE as u64,
+            });
             Self {
                 service,
                 handle,
                 backend,
                 native_spaces,
+                _pool_guard: pool_guard,
             }
         }
 
@@ -1301,7 +1507,13 @@ mod native_swap_tests {
         set_clock(now);
         reg_active.record_activity(now);
 
-        // Yellow pass evicts `reg_idle`'s 2 pages and leaves `reg_active` untouched.
+        // Yellow pass 1 ages `reg_idle`'s hot pages to cold; Yellow pass 2 evicts
+        // both cold pages into the compressed store and leaves `reg_active` untouched.
+        let _age = block_on(harness.service.evict_idle_pass(
+            now,
+            IDLE_SWAP_AFTER.as_nanos() as u64,
+            SWAP_BATCH_BYTES,
+        ));
         let moved = block_on(harness.service.evict_idle_pass(
             now,
             IDLE_SWAP_AFTER.as_nanos() as u64,
@@ -1311,10 +1523,10 @@ mod native_swap_tests {
         assert_eq!(space_idle.swapped_bytes(), 2 * PAGE as u64);
         assert_eq!(space_active.swapped_bytes(), 0);
         let stats = harness.handle.stats();
-        assert_eq!(stats.pages_out, 2);
-        assert_eq!(stats.used_bytes, 2 * PAGE as u64);
+        assert_eq!(stats.pages_out(), 2);
+        assert_eq!(stats.store.pages, 2);
 
-        // Async fault-in restores page 0x10_000 byte-exact.
+        // Async fault-in restores page 0x10_000 byte-exact from the compressed store.
         harness
             .fault_native(reg_idle.space_id(), VirtAddr::new(0x10_000))
             .unwrap();
@@ -1324,8 +1536,9 @@ mod native_swap_tests {
             .unwrap();
         assert_eq!(readback, payload_a);
         assert_eq!(space_idle.swapped_bytes(), PAGE as u64);
-        assert_eq!(harness.handle.stats().pages_in, 1);
-        assert_eq!(harness.handle.stats().used_bytes, PAGE as u64);
+        assert_eq!(harness.handle.stats().pages_in(), 1);
+        assert_eq!(harness.handle.stats().faults.store.count, 1);
+        assert_eq!(harness.handle.stats().store.pages, 1);
 
         // Red pass 1 on `reg_active`: both pages start Hot -> clears ACCESSED, evicts 0.
         let red1 = block_on(harness.service.evict_cold_pass(now, SWAP_BATCH_BYTES));
@@ -1369,65 +1582,149 @@ mod native_swap_tests {
             harness.backend.extents().is_empty(),
             "all swap extents must be released on unmap and space teardown"
         );
-        assert_eq!(harness.handle.stats().used_bytes, 0);
+        let final_stats = harness.handle.stats();
+        assert_eq!(final_stats.store.pages, 0);
+        assert_eq!(final_stats.zero.pages, 0);
+        assert_eq!(final_stats.disk.map_or(0, |d| d.stored_bytes), 0);
     }
 
     #[test]
     fn native_swap_handles_backend_refusal_and_concurrent_unmap_during_fault_in() {
         let mut harness = NativeHarness::new();
+        harness
+            .handle
+            .set_policy(SwapPolicy {
+                store_limit_percent: 0,
+                ..SwapPolicy::default()
+            })
+            .expect("disable store for disk-refusal test");
         let rw = PageFlags::READ | PageFlags::WRITE;
         let tables = ModelTables::new();
         let space = Arc::new(NativeSpace::new(tables.clone(), PAGE as u64, 0x1_0000_0000));
         space
             .map(VirtRange::new(VirtAddr::new(0x10_000), 2 * PAGE), &[], rw)
             .unwrap();
-        space
-            .write(VirtAddr::new(0x10_000), b"rollback-ok")
-            .unwrap();
-        space
-            .write(VirtAddr::new(0x11_000), b"unmap-race!")
-            .unwrap();
+        let noise_a = pattern(0x55);
+        let noise_b = pattern(0x66);
+        space.write(VirtAddr::new(0x10_000), &noise_a).unwrap();
+        space.write(VirtAddr::new(0x11_000), &noise_b).unwrap();
         let reg = harness
             .native_spaces
             .register(Arc::clone(&space), MemoryOwner::new(201), 0);
 
+        // Age pages hot -> cold first.
+        let _ = block_on(harness.service.evict_native_space(reg.space_id(), 2 * PAGE));
+
         // Backend refuses write -> SwapService puts the page back into NativeSpace cleanly.
         harness.backend.refuse_writes(1);
-        let moved = block_on(harness.service.evict_native_space(
-            reg.space_id(),
-            PAGE,
-            EvictionAge::Any,
-        ));
+        let moved = block_on(harness.service.evict_native_space(reg.space_id(), PAGE));
         assert_eq!(moved, 0);
         assert_eq!(space.swapped_bytes(), 0);
-        let mut check = [0u8; 11];
+        let mut check = vec![0u8; PAGE];
         space.read(VirtAddr::new(0x10_000), &mut check).unwrap();
-        assert_eq!(&check, b"rollback-ok");
+        assert_eq!(check, noise_a);
 
-        // Evict both pages successfully, then simulate reinstatement OOM failure ->
-        // rehomes back to backend and later succeeds.
-        let moved = block_on(harness.service.evict_native_space(
-            reg.space_id(),
-            2 * PAGE,
-            EvictionAge::Any,
-        ));
-        assert_eq!(moved, 2 * PAGE);
+        // Evict cold `0x11_000` while aging put-back `0x10_000` cold, then
+        // evict `0x10_000` on the following cold-only pass.
+        let moved1 = block_on(harness.service.evict_native_space(reg.space_id(), 2 * PAGE));
+        let moved2 = block_on(harness.service.evict_native_space(reg.space_id(), 2 * PAGE));
+        assert_eq!(moved1 + moved2, 2 * PAGE);
         tables.fail_next_install.store(1, Ordering::Release);
         assert_eq!(
             harness.fault_native(reg.space_id(), VirtAddr::new(0x10_000)),
-            Err(SwapFaultError::AddressSpace)
+            Err(SwapFaultError::OutOfFrames)
         );
         assert!(space.swapped_token(VirtAddr::new(0x10_000)).is_some());
         harness
             .fault_native(reg.space_id(), VirtAddr::new(0x10_000))
             .unwrap();
         space.read(VirtAddr::new(0x10_000), &mut check).unwrap();
-        assert_eq!(&check, b"rollback-ok");
+        assert_eq!(check, noise_a);
 
         // Teardown releases remaining swapped page 0x11_000 cleanly.
         drop(reg);
         block_on(harness.service.release_orphaned_tokens());
         assert!(harness.backend.extents().is_empty());
-        assert_eq!(harness.handle.stats().used_bytes, 0);
+        assert_eq!(harness.handle.stats().disk.map_or(0, |d| d.stored_bytes), 0);
+    }
+
+    /// `SwapService` must compare instance idle duration using the shared
+    /// `UptimeClock` origin (`ticks - boot_ticks`), matching `GuestTurns`,
+    /// rather than raw monotonic ticks. With a non-zero `boot_ticks` (as on
+    /// AArch64 where firmware ticks run before `RuntimeState::new`), using raw
+    /// ticks shifts `now` ahead of `last_active_at` by `boot_ticks` and
+    /// evicts recently active instances prematurely.
+    #[test]
+    fn swap_policy_uses_uptime_clock_origin_when_boot_ticks_is_nonzero() {
+        let _pool_guard = super::super::test_pool::serialise();
+        let boot_ticks = 7_000_000_000_u64;
+        let uptime_clock = UptimeClock::new(boot_ticks, Timebase::new(1_000_000_000));
+        let cpu = crate::test_support::ManualClockCpu::new();
+        let backend = FlakyBackend::default();
+        let handle = SwapHandle::new(
+            SwapClock {
+                timebase: Timebase::new(1_000_000_000),
+                now_ticks: TEST_HOOKS.now_ticks,
+            },
+            &TEST_HOOKS,
+            1,
+        );
+        handle
+            .set_policy(SwapPolicy {
+                store_limit_percent: 0,
+                ..SwapPolicy::default()
+            })
+            .expect("valid policy");
+        let registry = InstanceRegistry::new();
+        let instance = registry.register("recent", 1_000_000_000);
+        with_space(|space| {
+            *space = FakeSpace::default();
+            space.owner = Some((registry.clone(), instance.id()));
+        });
+        let addr = VirtAddr::new(PAGE);
+        with_space(|space| {
+            space
+                .pages
+                .insert(addr.raw(), FakePage::Present(Box::new([0x5a; PAGE])));
+        });
+        let attachments = Arc::new(ConcurrentQueue::bounded(1));
+        let mut service = SwapService::new(
+            handle,
+            &TEST_HOOKS,
+            registry,
+            NativeSpaceRegistry::new(),
+            cpu.clone(),
+            uptime_clock,
+            attachments,
+        );
+        let full_page_buffer = backend.buffer(PAGE).expect("test staging buffer");
+        service.attach(DiskAttachment {
+            backend,
+            full_page_buffer,
+            name: "uptime-origin-test",
+            capacity_bytes: 64 * PAGE as u64,
+        });
+
+        // Raw ticks = 12 s (> IDLE_SWAP_AFTER + 1 s), but uptime = 5 s
+        // (only 4 s since `started_at = 1 s`): must not be considered idle.
+        cpu.advance(boot_ticks + 5_000_000_000);
+        let now = service.uptime_clock.now_nanos(&service.cpu);
+        assert_eq!(now, 5_000_000_000);
+        let idle_after = IDLE_SWAP_AFTER.as_nanos() as u64;
+        assert_eq!(
+            block_on(service.evict_idle_pass(now, idle_after, SWAP_BATCH_BYTES)),
+            0,
+            "recently active instance must not evict when only raw ticks exceed IDLE_SWAP_AFTER"
+        );
+
+        // Advance uptime to 11 s (= 10 s after `started_at = 1 s`): now eligible.
+        cpu.advance(6_000_000_000);
+        let now = service.uptime_clock.now_nanos(&service.cpu);
+        assert_eq!(now, 11_000_000_000);
+        assert_eq!(
+            block_on(service.evict_idle_pass(now, idle_after, SWAP_BATCH_BYTES)),
+            PAGE,
+            "instance must evict once uptime reaches started_at + IDLE_SWAP_AFTER"
+        );
     }
 }

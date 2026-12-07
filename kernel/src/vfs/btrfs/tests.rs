@@ -1017,7 +1017,7 @@ impl helios_btrfs::BlockSource for Bytes {
 /// A node created through the filesystem contract, which carries no creator
 /// identity, takes its owner and group from its parent directory, and its
 /// mode from the parent's with the execute bits cleared for a regular file
-/// (lexoliu/helios#1037).
+/// (helios-kernel/helios#1037).
 #[test]
 fn a_node_created_without_an_identity_inherits_from_its_parent() {
     let time = Timestamp::from_secs(1_700_000_000);
