@@ -11,6 +11,7 @@ use crate::artifact_cache::CacheStats;
 use crate::components::ComponentBuildError;
 use crate::prebuilt_artifact::{ArtifactFetchError, ArtifactStageError};
 use crate::wasi_sdk::WasiSdkError;
+use crate::wasi_tools::WasiToolsError;
 use crate::{
     BootProgramError, BootfsError, CliError, LimineError, PrebuildError, ProfileFetchError,
     WasmBuildError, WasmProgramsError,
@@ -193,7 +194,27 @@ pub(crate) fn hint_for_error(error: &CliError) -> Option<String> {
         return hint_for_profile_fetch(fetch);
     }
 
+    if let CliError::WasiTools(wasi_tools) = error {
+        return hint_for_wasi_tools(wasi_tools);
+    }
+
     None
+}
+
+fn hint_for_wasi_tools(error: &WasiToolsError) -> Option<String> {
+    match error {
+        WasiToolsError::UnsupportedWasmtimeHost { .. } => {
+            Some("pass a local wasmtime executable with `--wasmtime-bin <PATH>`".to_owned())
+        }
+        WasiToolsError::MissingTool { tool } => {
+            Some(format!("install `{tool}` and ensure it is on `PATH`"))
+        }
+        WasiToolsError::MissingSimd { .. } => Some(
+            "build QuickJS with wasm SIMD (`-msimd128`) or supply a SIMD-enabled module via `--quickjs-wasm`"
+                .to_owned(),
+        ),
+        _ => None,
+    }
 }
 
 fn hint_for_profile_fetch(error: &ProfileFetchError) -> Option<String> {
@@ -559,6 +580,33 @@ mod tests {
             hint_for_error(&fetch_curl)
                 .expect("curl hint")
                 .contains("curl")
+        );
+
+        let unsupported_wasmtime = CliError::WasiTools(WasiToolsError::UnsupportedWasmtimeHost {
+            os: "macos".to_owned(),
+            arch: "x86_64".to_owned(),
+        });
+        assert!(
+            hint_for_error(&unsupported_wasmtime)
+                .expect("wasmtime host hint")
+                .contains("--wasmtime-bin")
+        );
+
+        let missing_tool = CliError::WasiTools(WasiToolsError::MissingTool { tool: "zig" });
+        assert!(
+            hint_for_error(&missing_tool)
+                .expect("missing tool hint")
+                .contains("zig")
+        );
+
+        let missing_simd = CliError::WasiTools(WasiToolsError::MissingSimd {
+            artifact: "quickjs".to_owned(),
+            path: std::path::PathBuf::from("artifacts/wasix/quickjs/qjs.wasm"),
+        });
+        assert!(
+            hint_for_error(&missing_simd)
+                .expect("missing simd hint")
+                .contains("--quickjs-wasm")
         );
     }
 
