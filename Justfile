@@ -246,6 +246,7 @@ test-libraries-core:
         -p helios-api-macro \
         --features helios-btrfs/write,helios-venus/driver,helios-wit-rpc/inspector-rpc
     python3 "{{ repo_root }}/x86/tests/interrupt_state.py"
+    python3 "{{ repo_root }}/x86/tests/mem.py"
 
 test-libraries-user:
     #!/usr/bin/env bash
