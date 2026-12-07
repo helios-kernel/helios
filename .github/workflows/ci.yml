@@ -330,9 +330,10 @@ jobs:
              x86_64_shards: shards_for($arches[0]),
              aarch64_shards: shards_for($arches[1])}')"
           linux_suite_mode="$(jq -r .mode <<< "$linux_suite")"
-          cli_x64="$(jq -r --argjson lanes "${lanes}" --argjson wasm_profiles "${wasm_profiles}" '
+          cli_x64="$(jq -r --argjson lanes "${lanes}" --argjson wasm_profiles "${wasm_profiles}" --arg wasi_artifacts "${wasi_artifacts}" '
             . as $catalog
             | (($wasm_profiles | length) > 0)
+              or ($wasi_artifacts == "true")
               or any($lanes[]; (($catalog[.]["helios-cli"] // []) | index("x64")) != null)' .github/ci-lanes.json)"
           cli_arm64="$(jq -r --argjson lanes "${lanes}" '
             . as $catalog
@@ -468,18 +469,19 @@ jobs:
   # Stages the host-architecture-independent WASI/WASIX tooling artifacts
   # (`artifacts/wasi-tools`, `artifacts/python3-root`, `artifacts/wasix`)
   # once per run when any selected lane reads them. Consumers download the
-  # uploaded run artifact instead of running `tools/wasi-apps/build.sh` in
+  # uploaded run artifact instead of running `helios-cli wasi-tools build` in
   # parallel.
   wasi-artifacts:
     name: wasi-artifacts
-    needs: changes
-    if: needs.changes.outputs.wasi_artifacts == 'true'
+    needs: [changes, build-helios-cli-x64]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.build-helios-cli-x64.result == 'success' && needs.changes.outputs.wasi_artifacts == 'true' }}
     runs-on: ubuntu-24.04
     container:
       image: ghcr.io/helios-kernel/helios-ci:b2def4a62c879ab7cc3a7073beaa11e4f288e27b4b1e79ecf373c078099b1585
     timeout-minutes: 15
     permissions:
       contents: read
+      actions: read
       packages: write
     steps:
       - uses: actions/checkout@v4
@@ -490,18 +492,24 @@ jobs:
         uses: ./helios/.github/actions/ghcr-pull
         with:
           package: helios-wasi-artifacts
-          tag: v2-${{ hashFiles('helios/tools/wasi-apps/**', 'helios/tools/branch-hints/**', 'helios/api/**', 'helios/api-macro/**', 'helios/wit/**', 'helios/rust-toolchain.toml') }}
+          tag: v3-${{ hashFiles('helios/cli/src/wasi_tools.rs', 'helios/tools/wasi-apps/**', 'helios/tools/branch-hints/**', 'helios/api/**', 'helios/api-macro/**', 'helios/wit/**', 'helios/rust-toolchain.toml') }}
           root: helios/artifacts
+      - if: steps.artifact-cache.outputs.hit != 'true'
+        uses: ./helios/.github/actions/helios-cli
+        with:
+          profile: debug
+          download-only: "true"
       - name: Stage WASI tooling artifacts
         if: steps.artifact-cache.outputs.hit != 'true'
         working-directory: helios
-        run: tools/wasi-apps/build.sh
+        run: |
+          "${HELIOS_CLI_BIN}" wasi-tools build
       - name: Publish WASI tooling artifacts to GHCR
         if: steps.artifact-cache.outputs.hit != 'true'
         uses: ./helios/.github/actions/ghcr-push
         with:
           package: helios-wasi-artifacts
-          tag: v2-${{ hashFiles('helios/tools/wasi-apps/**', 'helios/tools/branch-hints/**', 'helios/api/**', 'helios/api-macro/**', 'helios/wit/**', 'helios/rust-toolchain.toml') }}
+          tag: v3-${{ hashFiles('helios/cli/src/wasi_tools.rs', 'helios/tools/wasi-apps/**', 'helios/tools/branch-hints/**', 'helios/api/**', 'helios/api-macro/**', 'helios/wit/**', 'helios/rust-toolchain.toml') }}
           root: helios/artifacts
           paths: wasi-tools python3-root wasix
       - uses: actions/upload-artifact@v4

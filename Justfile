@@ -631,6 +631,10 @@ warm-test-embedded-debugger:
     export HELIOS_BOOTFS="${out_dir}/helios-bootfs"
     cargo nextest run --no-run -p helios-hosted
 
+# Stage and verify the WASI/WASIX tooling artifacts under `artifacts/`.
+wasi-tools-build *args:
+    {{ cli }} wasi-tools build {{ args }}
+
 # Unit tests and lint of the benchmark-suite tooling (tools/bench); no benchmark runs.
 check-bench-tools:
     #!/usr/bin/env bash

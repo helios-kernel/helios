@@ -32,7 +32,7 @@ Shared, and therefore unable to explain a difference between the columns:
   explicit diagnostic reuse of peer connection state;
 - the harness: the benchmark script that orders and budgets the boots,
   and the workload manifest, read from the candidate checkout for both;
-- everything under `artifacts/` that `tools/wasi-apps/build.sh` stages
+- everything under `artifacts/` that `helios-cli wasi-tools build` stages
   (the CPython root, the WASI tools, the WASIX programs), linked into the
   baseline worktree entry by entry rather than copied;
 - the fetched kernel profile store (`target/profiles`, docs/pgo.md),
@@ -253,12 +253,14 @@ def link_missing(source: Path, target: Path) -> None:
     Entry by entry rather than the directory as a whole: the checkout
     tracks `artifacts/wasix/dash/dash.wasm` and its like from its own
     commit, and those are the baseline's own and stay. Everything else
-    under `artifacts/` is staged by `tools/wasi-apps/build.sh` from
+    under `artifacts/` is staged by `helios-cli wasi-tools build` from
     pinned downloads, is identical for both images, and is linked rather
     than copied so that a paired run costs one CPython root and not two.
     """
     if not source.is_dir():
-        raise SystemExit(f"{source} does not exist; run tools/wasi-apps/build.sh first")
+        raise SystemExit(
+            f"{source} does not exist; run `cargo run -p helios-cli -- wasi-tools build` first"
+        )
     target.mkdir(parents=True, exist_ok=True)
     for entry in sorted(source.iterdir()):
         link = target / entry.name
