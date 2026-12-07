@@ -15,7 +15,7 @@
 //! - `stream <total> <child> [args..]` pushes `total` bytes through the child
 //!   and drains them from its stdout concurrently.
 //!
-//! - `swap-cycle [--mib <n>] [--seed <n>] [--corrupt-page <index>] <procbench>`
+//! - `swap-cycle [--mib <n>] [--seed <n>] [--corrupt-page <index>] [--content <random|mixed>] [--phase-handshake] <procbench>`
 //!   has a child of this same program (the `swap-child` role, started by the
 //!   command itself) fill a patterned region and idle, evicts it by holding
 //!   the machine under a busy allocation until the child has nothing
@@ -44,7 +44,7 @@ const READ_CHUNK_BYTES: usize = 64 * 1024;
 #[derive(Debug, Error)]
 enum ProcbenchError {
     #[error(
-        "usage: procbench startup <n> <child> [args..] | spawn-wait <n> <child> [args..] | pingpong <rounds> <bytes> <child> [args..] | stream <total-bytes> <child> [args..] | swap-cycle [--mib <n>] [--seed <n>] [--corrupt-page <index>] <procbench>"
+        "usage: procbench startup <n> <child> [args..] | spawn-wait <n> <child> [args..] | pingpong <rounds> <bytes> <child> [args..] | stream <total-bytes> <child> [args..] | swap-cycle [--mib <n>] [--seed <n>] [--corrupt-page <index>] [--content <random|mixed>] [--phase-handshake] <procbench>"
     )]
     Usage,
     #[error("unknown subcommand `{0}`")]
@@ -131,6 +131,8 @@ enum ProcbenchError {
     },
     #[error("the parent closed the child's stdin without waking it")]
     NeverWoken,
+    #[error("the host closed stdin before acknowledging phase `{phase}`")]
+    PhaseHandshakeClosed { phase: &'static str },
 }
 
 #[derive(Clone)]
@@ -207,6 +209,7 @@ async fn main() -> Result<(), ProcbenchError> {
             swap_cycle::swap_cycle(options, ChildSpec::parse(args)?).await
         }
         "swap-child" => swap_cycle::swap_child(args).await,
+        "swap-hog" => swap_cycle::swap_hog().await,
         other => Err(ProcbenchError::UnknownCommand(other.to_owned())),
     }
 }

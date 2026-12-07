@@ -1,9 +1,11 @@
 import pytest
 
 from helios_bench.gate import (
+    COUNT,
     DURATION,
     FOOTPRINT,
     RATE,
+    RATIO,
     Column,
     Unit,
     UnpairedMetric,
@@ -470,3 +472,27 @@ def test_a_column_with_no_counts_is_not_underprofiled(paired_flat_report: Report
     assert result.pgo_uncovered == {"candidate": (478, 27615)}
     assert result.underprofiled == []
     assert not result.inconclusive
+
+
+def test_memory_swap_metric_units_and_diagnostic_counters(paired_flat_report: Report) -> None:
+    assert metric_unit("store_compression_ratio") == RATIO
+    assert metric_unit("pages_out_store_pages") == COUNT
+    assert metric_unit("faults_disk_count") == COUNT
+    assert metric_unit("frames_released_pages") == COUNT
+    assert metric_unit("host_rss_after_eviction_bytes") == FOOTPRINT
+    assert metric_unit("faults_store_mean_wait_ns") == DURATION
+    assert metric_unit("resume_ms") == DURATION
+
+    config = StatsConfig(**paired_flat_report.thresholds.model_dump(exclude={"iterations", "warmup_discard"}))
+    workload = paired_flat_report.workload("hostcall-loop")
+    workload.cells[Side.HELIOS_BASELINE].metrics["faults_disk_count"] = series_stats([16384.0] * 10, config)
+    workload.cells[Side.HELIOS].metrics["faults_disk_count"] = series_stats([20000.0] * 10, config)
+    workload.cells[Side.HELIOS_BASELINE].metrics["store_compression_ratio"] = series_stats([2.5] * 10, config)
+    workload.cells[Side.HELIOS].metrics["store_compression_ratio"] = series_stats([3.1] * 10, config)
+
+    result = evaluate_paired(paired_flat_report)
+    by_metric = {(r.workload, r.measurement): r for r in result.rows}
+    disk_row = by_metric["hostcall-loop", "faults_disk_count"]
+    assert disk_row.diagnostic and not disk_row.regression
+    ratio_row = by_metric["hostcall-loop", "store_compression_ratio"]
+    assert ratio_row.improvement and not ratio_row.regression

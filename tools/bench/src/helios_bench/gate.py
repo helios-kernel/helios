@@ -78,11 +78,32 @@ class Unit:
 
     direction: Direction
     drifts_with_the_host: bool
+    absolute_floor: float | None = None
+    floor_source_name: str | None = None
+    diagnostic: bool = False
 
 
 DURATION = Unit(Direction.LOWER_IS_BETTER, drifts_with_the_host=True)
 RATE = Unit(Direction.HIGHER_IS_BETTER, drifts_with_the_host=True)
-FOOTPRINT = Unit(Direction.LOWER_IS_BETTER, drifts_with_the_host=False)
+FOOTPRINT = Unit(
+    Direction.LOWER_IS_BETTER,
+    drifts_with_the_host=False,
+    absolute_floor=4096.0,
+    floor_source_name="page",
+)
+RATIO = Unit(
+    Direction.HIGHER_IS_BETTER,
+    drifts_with_the_host=False,
+    absolute_floor=0.01,
+    floor_source_name="ratio",
+)
+COUNT = Unit(
+    Direction.LOWER_IS_BETTER,
+    drifts_with_the_host=False,
+    absolute_floor=1.0,
+    floor_source_name="count",
+    diagnostic=True,
+)
 
 #: Unit suffix -> unit, longest suffix first so `_per_s` is read as a rate
 #: rather than as whatever shorter suffix it happens to end with.
@@ -98,6 +119,9 @@ METRIC_UNITS: tuple[tuple[str, Unit], ...] = (
     ("_per_op", DURATION),
     ("_per_s", RATE),
     ("_bytes", FOOTPRINT),
+    ("_ratio", RATIO),
+    ("_pages", COUNT),
+    ("_count", COUNT),
     ("_us", DURATION),
     ("_ms", DURATION),
     ("_ns", DURATION),
@@ -283,6 +307,8 @@ class FloorSource(StrEnum):
 
     CONTROL = "control"
     PAGE = "page"
+    RATIO = "ratio"
+    COUNT = "count"
     BOOT = "boot"
     BUILD = "build"
 
@@ -588,7 +614,7 @@ def compare_series(
     """
     unit = DURATION if measurement == ELAPSED else metric_unit(measurement)
     needed = None if measurement == ELAPSED else samples_needed(measurement)
-    diagnostic = needed is not None and (samples is None or samples < needed)
+    diagnostic = unit.diagnostic or (needed is not None and (samples is None or samples < needed))
     shift = relative_shift(before.median, after.median)
     disjoint = not intervals_overlap(before, after)
     if unit.drifts_with_the_host:
@@ -596,8 +622,10 @@ def compare_series(
         # what a duration or a rate of durations is exposed to.
         row_floor, source = floor, FloorSource.CONTROL
     else:
-        # A footprint is exposed to the page, not to the clock.
-        row_floor, source = float(PAGE_BYTES), FloorSource.PAGE
+        # Non-timing measurements (footprints, ratios, counts) carry their own
+        # absolute floor rather than the clock-drift control floor.
+        row_floor = unit.absolute_floor if unit.absolute_floor is not None else float(PAGE_BYTES)
+        source = FloorSource(unit.floor_source_name) if unit.floor_source_name else FloorSource.PAGE
     boot_drift = max((movement(unit, first, second) for first, second in evidence.boot_pairs), default=None)
     if boot_drift is not None and boot_drift > row_floor:
         row_floor, source = boot_drift, FloorSource.BOOT
@@ -648,7 +676,7 @@ def compare_series(
         within_build_drift=within_build_drift,
         rejected=rejected,
         diagnostic=diagnostic,
-        diagnostic_reason=diagnostic_reason(measurement, samples, needed) if diagnostic else None,
+        diagnostic_reason=(diagnostic_reason(measurement, samples, needed, unit) if diagnostic else None),
         rejection_reason=(
             f"warm coefficient of variation {dispersed:.3f} exceeds the run's bound {cv_bound:.3f}"
             if rejected
@@ -657,8 +685,12 @@ def compare_series(
     )
 
 
-def diagnostic_reason(measurement: str, samples: float | None, needed: float | None) -> str:
+def diagnostic_reason(
+    measurement: str, samples: float | None, needed: float | None, unit: Unit | None = None
+) -> str:
     """Why a row is reported rather than blocked on."""
+    if unit is not None and unit.diagnostic:
+        return "a counter recorded for tier attribution rather than as a pass/fail gate"
     if needed == float("inf"):
         return "an extremum of one iteration's samples, which no sample size makes attributable"
     if samples is None:

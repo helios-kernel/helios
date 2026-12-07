@@ -98,6 +98,7 @@ class WorkloadClass(StrEnum):
     NET = "net"
     FS = "fs"
     COMPUTE = "compute"
+    MEMORY = "memory"
 
 
 CLASS_LABELS = {
@@ -108,6 +109,7 @@ CLASS_LABELS = {
     WorkloadClass.NET: "Network",
     WorkloadClass.FS: "File I/O",
     WorkloadClass.COMPUTE: "Compute parity",
+    WorkloadClass.MEMORY: "Memory & swap",
 }
 
 

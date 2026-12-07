@@ -957,6 +957,58 @@
           ]
         }
       }
+    },
+    {
+      "name": "swap-cycle",
+      "class": "memory",
+      "headline": true,
+      "runner": "program",
+      "description": "Evict a 64 MiB idle child carrying mixed zero, text, and random pages under memory pressure; measures resume latency, per-tier swap counters, compression ratio, and host-side QEMU RSS.",
+      "vm_memory": "1G",
+      "sample_host_rss": true,
+      "program": "/bin/procbench",
+      "args": [
+        "swap-cycle",
+        "--mib",
+        "64",
+        "--content",
+        "mixed",
+        "--phase-handshake",
+        "/bin/procbench"
+      ],
+      "boot_programs": [
+        "procbench"
+      ],
+      "stdout_contains": [
+        "swap-cycle:16384"
+      ],
+      "stderr_empty": true,
+      "counterparts": {
+        "linux_native": {
+          "program": "{native_bin}/procbench",
+          "args": [
+            "swap-cycle",
+            "--mib",
+            "64",
+            "--content",
+            "mixed",
+            "{native_bin}/procbench",
+            "swap-child"
+          ]
+        },
+        "linux_wasmtime": {
+          "program": "{native_bin}/procbench",
+          "args": [
+            "swap-cycle",
+            "--mib",
+            "64",
+            "--content",
+            "mixed",
+            "{wasmtime_run}",
+            "{cwasm:artifacts/wasi-tools/swap-child.wasm}"
+          ]
+        }
+      }
     }
   ]
 }

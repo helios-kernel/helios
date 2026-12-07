@@ -85,7 +85,7 @@ from tcp_throughput_server import (
 
 # Workload classes in the order the report lists them; each names the design
 # claim its workloads isolate (see docs/benchmarks.md).
-WORKLOAD_CLASSES = ["startup", "hostcall", "ipc", "sched", "net", "fs", "compute"]
+WORKLOAD_CLASSES = ["startup", "hostcall", "ipc", "sched", "net", "fs", "compute", "memory"]
 
 HTTP_PAYLOAD_FILE = "payload.txt"
 HTTP_LARGE_PAYLOAD_FILE = "payload-64m.bin"
@@ -638,6 +638,7 @@ class HeliosUnit:
     key: str
     classes: list[str]
     names: list[str]
+    vm_memory: str | None = None
 
 
 class ProfileBootFailed(HeliosRunFailed):
@@ -717,13 +718,25 @@ def parse_unit_orders(values: list[str]) -> dict[str, str]:
 def helios_units(workloads: list[dict], paired: bool) -> list[HeliosUnit]:
     if paired:
         return [
-            HeliosUnit(key=workload["name"], classes=[workload["class"]], names=[workload["name"]])
+            HeliosUnit(
+                key=workload["name"],
+                classes=[workload["class"]],
+                names=[workload["name"]],
+                vm_memory=workload.get("vm_memory"),
+            )
             for workload in workloads
         ]
-    by_class: dict[str, list[str]] = {}
+    groups: dict[tuple[str, str | None], list[str]] = {}
     for workload in workloads:
-        by_class.setdefault(workload["class"], []).append(workload["name"])
-    return [HeliosUnit(key=name, classes=[name], names=names) for name, names in by_class.items()]
+        groups.setdefault((workload["class"], workload.get("vm_memory")), []).append(workload["name"])
+    class_counts: dict[str, int] = {}
+    for cls, _ in groups:
+        class_counts[cls] = class_counts.get(cls, 0) + 1
+    units: list[HeliosUnit] = []
+    for (cls, vm_memory), names in groups.items():
+        key = cls if class_counts[cls] == 1 else f"{cls}-{vm_memory or 'default'}"
+        units.append(HeliosUnit(key=key, classes=[cls], names=names, vm_memory=vm_memory))
+    return units
 
 
 def workload_bench_script() -> Path:
@@ -1110,6 +1123,7 @@ def run_helios(
         names: list[str],
         budget: int,
         profile_for: Path | None = None,
+        vm_memory: str | None = None,
     ) -> None:
         scope = nullcontext(shared_endpoints) if shared_endpoints is not None else host_services.serve()
         with scope as endpoints:
@@ -1131,6 +1145,7 @@ def run_helios(
                 keep_going=keep_going,
                 paired=paired,
                 profile_for=profile_for,
+                vm_memory=vm_memory,
             )
         record_sampled(image, boot)
 
@@ -1174,7 +1189,7 @@ def run_helios(
                     raise HeliosRunFailed(
                         "the Helios side's budget was spent before this boot could run"
                     )
-                run_boot(image, log, unit.classes, unit.names, budget)
+                run_boot(image, log, unit.classes, unit.names, budget, vm_memory=unit.vm_memory)
                 measured[image.name] += 1
             except HeliosRunFailed as error:
                 if not keep_going:
@@ -1259,7 +1274,15 @@ def run_helios(
                     raise HeliosRunFailed(
                         "the Helios side's budget was spent before this boot could run"
                     )
-                run_boot(image, profile_log, unit.classes, unit.names, budget, timed_log)
+                run_boot(
+                    image,
+                    profile_log,
+                    unit.classes,
+                    unit.names,
+                    budget,
+                    timed_log,
+                    vm_memory=unit.vm_memory,
+                )
                 profiled[image.name].append(unit.key)
             except HeliosRunFailed as error:
                 print(
@@ -1414,6 +1437,7 @@ def run_helios_once(
     keep_going: bool,
     paired: bool,
     profile_for: Path | None = None,
+    vm_memory: str | None = None,
 ) -> SampledBoot | None:
     """Boots `image` once for `names`; what its sampler captured, if it ran.
 
@@ -1432,6 +1456,8 @@ def run_helios_once(
         for variable in TIMED_BOOT_PROFILE_VARIABLES:
             env[variable] = ""
     env["HELIOS_WORKLOAD_BENCH_ARCH"] = arch
+    if vm_memory is not None:
+        env["HELIOS_WORKLOAD_BENCH_VM_MEMORY"] = vm_memory
     if accel:
         # The inspector requires the profile's native accelerator when
         # nobody names one, so the lane's choice is passed down rather

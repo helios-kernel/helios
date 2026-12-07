@@ -1,0 +1,15 @@
+[package]
+name = "helios-swap-child-wasi"
+version = "0.1.0"
+edition = "2024"
+description = "WASI child program for `swap-cycle`: fills a region with mixed pages, idles until woken, times per-page fault-in, and verifies byte-exact."
+
+[dependencies]
+helios-bench-metrics = { path = "../bench-metrics" }
+thiserror = "2.0.17"
+
+[[bin]]
+name = "helios_swap_child_wasi"
+path = "src/main.rs"
+
+[workspace]

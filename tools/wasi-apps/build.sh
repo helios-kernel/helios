@@ -388,6 +388,7 @@ build_wasi_tool hello helios_hello_wasi wasm32-wasip3 hello
 build_wasi_tool pipe-echo helios_pipe_echo_wasi wasm32-wasip3 pipe-echo
 build_wasi_tool hostcall-loop helios_hostcall_loop_wasi wasm32-wasip3 hostcall-loop
 build_wasi_tool tcp-latency helios_tcp_latency_wasi wasm32-wasip3 tcp-latency
+build_wasi_tool swap-child helios_swap_child_wasi wasm32-wasip3 swap-child
 
 echo "wasi artifacts written to: $out_dir and $python_root"
-ls -lh "$out_dir"/{curl,tcp-throughput,wasi-tcp-throughput,wasix-tcp-throughput,wasi-curl,hello,pipe-echo,hostcall-loop,tcp-latency}*.wasm
+ls -lh "$out_dir"/{curl,tcp-throughput,wasi-tcp-throughput,wasix-tcp-throughput,wasi-curl,hello,pipe-echo,hostcall-loop,tcp-latency,swap-child}*.wasm
