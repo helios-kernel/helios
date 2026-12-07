@@ -380,6 +380,7 @@ where
         identity: Some(object_identity(&opened.metadata)),
         mount: resolved.hold(),
         open: Some(opened.handle),
+        drm: crate::vfs::DrmAttachment::NONE,
     })
 }
 
@@ -2283,6 +2284,7 @@ pub(crate) fn preopen_descriptor(preopen: &crate::DirectoryPreopen) -> FsDescrip
         identity: None,
         mount: None,
         open: None,
+        drm: crate::vfs::DrmAttachment::NONE,
     }
 }
 
@@ -3388,6 +3390,7 @@ mod borrowed_request_tests {
             identity: None,
             mount: None,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         };
         let payer = crate::StoragePayer::for_test();
         let directory = String::from("中文-日本語-한국어");
@@ -3533,6 +3536,7 @@ mod borrowed_request_tests {
             identity: None,
             mount: None,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         };
         let payer = crate::StoragePayer::for_test();
         drop(
@@ -3607,6 +3611,7 @@ mod borrowed_request_tests {
                 identity: None,
                 mount: None,
                 open: None,
+                drm: crate::vfs::DrmAttachment::NONE,
             })
             .unwrap();
         let path = String::from("中文-日本語-한국어");
@@ -3689,6 +3694,7 @@ mod borrowed_request_tests {
                 identity: None,
                 mount: None,
                 open: None,
+                drm: crate::vfs::DrmAttachment::NONE,
             })
             .expect("push root descriptor");
 

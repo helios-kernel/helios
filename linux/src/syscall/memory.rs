@@ -804,7 +804,12 @@ async fn stage_file_into_vec<R: Resources, F: fs::Filesystem<R>>(
 /// from reserving stack slots for every VM future simultaneously inside
 /// `syscall::dispatch`.
 #[inline(never)]
-pub(super) fn mmap_boxed<'a, R: Resources, M: VirtualMemory, F: System + fs::Filesystem<R>>(
+pub(super) fn mmap_boxed<
+    'a,
+    R: Resources,
+    M: VirtualMemory,
+    F: System + fs::Filesystem<R> + Drm<R>,
+>(
     process: &'a Process<R>,
     abi: Abi,
     args: [u64; 6],
@@ -859,7 +864,7 @@ pub(super) fn madvise_boxed<'a, R: Resources, M: VirtualMemory, F: fs::Filesyste
 
 /// `mmap(addr, length, prot, flags, fd, offset)` for anonymous and file-backed
 /// private/shared mappings (mm/mmap.c `do_mmap`).
-pub(super) async fn mmap<R: Resources, M: VirtualMemory, O: System + fs::Filesystem<R>>(
+pub(super) async fn mmap<R: Resources, M: VirtualMemory, O: System + fs::Filesystem<R> + Drm<R>>(
     process: &Process<R>,
     abi: Abi,
     args: [u64; 6],
@@ -899,6 +904,7 @@ pub(super) async fn mmap<R: Resources, M: VirtualMemory, O: System + fs::Filesys
         memfd_write_hold: Option<helios_unix::MemfdWritableMapHold>,
     }
 
+    let mut device_backing: Option<DrmDeviceMap> = None;
     let file_backing: Option<FileBacking<R::File>> = if is_anon {
         None
     } else {
@@ -914,58 +920,71 @@ pub(super) async fn mmap<R: Resources, M: VirtualMemory, O: System + fs::Filesys
             FileDescriptor::Preopen { descriptor, .. } => descriptor.clone(),
             _ => return errno(ENODEV),
         };
-        let file_access = fs.file_access(&file);
-        if !file_access.readable() {
-            return errno(EACCES);
-        }
-        if is_shared && (prot & PROT_WRITE != 0) && !file_access.writable() {
-            return errno(EACCES);
-        }
-        let can_exec = fs.can_exec_file(&file);
-        if (prot & PROT_EXEC != 0) && !can_exec {
-            return errno(EPERM);
-        }
-        // Enforce `memfd_create(2)` write seals (`mm/shmem.c` `shmem_mmap`):
-        // - `MAP_SHARED | PROT_WRITE` fails with `EPERM` under `F_SEAL_WRITE`
-        //   or `F_SEAL_FUTURE_WRITE`.
-        // - `MAP_SHARED` without `PROT_WRITE` on a writable fd clears
-        //   `VM_MAYWRITE` (`may_write = false`) under `F_SEAL_WRITE` or
-        //   `F_SEAL_FUTURE_WRITE` so a later `mprotect(PROT_WRITE)` fails
-        //   with `EACCES`.
-        let mut may_write = file_access.writable();
-        let memfd_hold = fs.memfd_handle(&file).map(|h| h.acquire_hold());
-        let mut memfd_write_hold = None;
-        if is_shared && memfd_hold.is_some() && may_write {
-            match fs.memfd_acquire_writable_map(&file) {
-                Ok(Some(write_hold)) => memfd_write_hold = Some(write_hold),
-                Ok(None) => {}
-                Err(FsOpError::PermissionDenied) => {
-                    if prot & PROT_WRITE != 0 {
-                        return errno(EPERM);
-                    }
-                    may_write = false;
+        if let Some(prepared) = fs
+            .drm_prepare_mmap(&file, offset, length, access, is_shared)
+            .await
+        {
+            match prepared {
+                Ok(dev_map) => {
+                    device_backing = Some(dev_map);
+                    None
                 }
-                Err(error) => return fs::fs_errno(error),
+                Err(error) => return super::drm::drm_errno(error),
             }
+        } else {
+            let file_access = fs.file_access(&file);
+            if !file_access.readable() {
+                return errno(EACCES);
+            }
+            if is_shared && (prot & PROT_WRITE != 0) && !file_access.writable() {
+                return errno(EACCES);
+            }
+            let can_exec = fs.can_exec_file(&file);
+            if (prot & PROT_EXEC != 0) && !can_exec {
+                return errno(EPERM);
+            }
+            // Enforce `memfd_create(2)` write seals (`mm/shmem.c` `shmem_mmap`):
+            // - `MAP_SHARED | PROT_WRITE` fails with `EPERM` under `F_SEAL_WRITE`
+            //   or `F_SEAL_FUTURE_WRITE`.
+            // - `MAP_SHARED` without `PROT_WRITE` on a writable fd clears
+            //   `VM_MAYWRITE` (`may_write = false`) under `F_SEAL_WRITE` or
+            //   `F_SEAL_FUTURE_WRITE` so a later `mprotect(PROT_WRITE)` fails
+            //   with `EACCES`.
+            let mut may_write = file_access.writable();
+            let memfd_hold = fs.memfd_handle(&file).map(|h| h.acquire_hold());
+            let mut memfd_write_hold = None;
+            if is_shared && memfd_hold.is_some() && may_write {
+                match fs.memfd_acquire_writable_map(&file) {
+                    Ok(Some(write_hold)) => memfd_write_hold = Some(write_hold),
+                    Ok(None) => {}
+                    Err(FsOpError::PermissionDenied) => {
+                        if prot & PROT_WRITE != 0 {
+                            return errno(EPERM);
+                        }
+                        may_write = false;
+                    }
+                    Err(error) => return fs::fs_errno(error),
+                }
+            }
+            // Flush any dirty MAP_SHARED pages of this file first so the new mapping
+            // starts with up-to-date contents.
+            flush_file_shared_mappings(process, &file, memory, fs).await;
+            let stat = match fs.stat_file(&file).await {
+                Ok(stat) => stat,
+                Err(error) => return fs::fs_errno(error),
+            };
+            if stat.kind != NodeKind::File {
+                return errno(ENODEV);
+            }
+            Some(FileBacking {
+                file,
+                may_write,
+                may_exec: can_exec,
+                stat,
+                memfd_hold,
+                memfd_write_hold,
+            })
         }
-        // Flush any dirty MAP_SHARED pages of this file first so the new mapping
-        // starts with up-to-date contents.
-        flush_file_shared_mappings(process, &file, memory, fs).await;
-        let stat = match fs.stat_file(&file).await {
-            Ok(stat) => stat,
-            Err(error) => return fs::fs_errno(error),
-        };
-        if stat.kind != NodeKind::File {
-            return errno(ENODEV);
-        }
-        Some(FileBacking {
-            file,
-            may_write,
-            may_exec: can_exec,
-            stat,
-            memfd_hold,
-            memfd_write_hold,
-        })
     };
 
     let task = abi.task_size();
@@ -998,6 +1017,7 @@ pub(super) async fn mmap<R: Resources, M: VirtualMemory, O: System + fs::Filesys
     // `MAP_FIXED` operations and an error never unmaps another thread's range.
     enum StagedPlan<F> {
         PrivateAnon,
+        SharedDevice(DrmDeviceMap),
         SharedAnon {
             object_id: u64,
         },
@@ -1021,126 +1041,132 @@ pub(super) async fn mmap<R: Resources, M: VirtualMemory, O: System + fs::Filesys
         },
     }
 
-    let plan = match file_backing {
-        None if is_shared => StagedPlan::SharedAnon {
-            object_id: memory.create_shared_anonymous(),
-        },
-        None => StagedPlan::PrivateAnon,
-        Some(FileBacking {
-            file,
-            may_write,
-            may_exec,
-            stat,
-            memfd_hold,
-            memfd_write_hold,
-        }) if is_shared => {
-            let object_id = memory.acquire_shared_file(stat.dev, stat.ino);
-            let to_load = if offset < stat.size {
-                length.min(stat.size - offset)
-            } else {
-                0
-            };
-            if object_id != 0 {
-                // Memfd pages already live directly inside the `SharedPageObject`
-                // returned by `acquire_shared_file`; skip redundant staging so
-                // sparse memfds stay demand-paged without extra frame allocations.
-                let attach_len = if memfd_hold.is_some() {
-                    to_load
+    let plan = if let Some(dev_map) = device_backing {
+        StagedPlan::SharedDevice(dev_map)
+    } else {
+        match file_backing {
+            None if is_shared => StagedPlan::SharedAnon {
+                object_id: memory.create_shared_anonymous(),
+            },
+            None => StagedPlan::PrivateAnon,
+            Some(FileBacking {
+                file,
+                may_write,
+                may_exec,
+                stat,
+                memfd_hold,
+                memfd_write_hold,
+            }) if is_shared => {
+                let object_id = memory.acquire_shared_file(stat.dev, stat.ino);
+                let to_load = if offset < stat.size {
+                    length.min(stat.size - offset)
                 } else {
-                    match stage_file_into_shared_object(
-                        &file,
-                        offset,
-                        to_load,
+                    0
+                };
+                if object_id != 0 {
+                    // Memfd pages already live directly inside the `SharedPageObject`
+                    // returned by `acquire_shared_file`; skip redundant staging so
+                    // sparse memfds stay demand-paged without extra frame allocations.
+                    let attach_len = if memfd_hold.is_some() {
+                        to_load
+                    } else {
+                        match stage_file_into_shared_object(
+                            &file,
+                            offset,
+                            to_load,
+                            object_id,
+                            offset / PAGE,
+                            memory,
+                            fs,
+                        )
+                        .await
+                        {
+                            Ok(loaded) => loaded,
+                            Err(err) => {
+                                memory.release_shared_object(object_id);
+                                return err;
+                            }
+                        }
+                    };
+                    StagedPlan::SharedFile {
+                        file,
+                        may_write,
+                        may_exec,
                         object_id,
-                        offset / PAGE,
-                        memory,
-                        fs,
+                        attach_len,
+                        fallback_bytes: Vec::new(),
+                        memfd_hold,
+                        memfd_write_hold,
+                    }
+                } else {
+                    let fallback_bytes = match stage_file_into_vec(&file, offset, to_load, fs).await
+                    {
+                        Ok(bytes) => bytes,
+                        Err(err) => return err,
+                    };
+                    StagedPlan::SharedFile {
+                        file,
+                        may_write,
+                        may_exec,
+                        object_id: 0,
+                        attach_len: fallback_bytes.len() as u64,
+                        fallback_bytes,
+                        memfd_hold,
+                        memfd_write_hold,
+                    }
+                }
+            }
+            Some(FileBacking {
+                file,
+                may_exec,
+                stat,
+                memfd_hold,
+                ..
+            }) => {
+                let to_load = if offset < stat.size {
+                    length.min(stat.size - offset)
+                } else {
+                    0
+                };
+                let stage_id = if to_load > 0 {
+                    memory.create_shared_anonymous()
+                } else {
+                    0
+                };
+                if stage_id != 0 {
+                    let staged_len = match stage_file_into_shared_object(
+                        &file, offset, to_load, stage_id, 0, memory, fs,
                     )
                     .await
                     {
                         Ok(loaded) => loaded,
                         Err(err) => {
-                            memory.release_shared_object(object_id);
+                            memory.release_shared_object(stage_id);
                             return err;
                         }
+                    };
+                    StagedPlan::PrivateFile {
+                        file,
+                        may_exec,
+                        stage_id,
+                        staged_len,
+                        fallback_bytes: Vec::new(),
+                        memfd_hold,
                     }
-                };
-                StagedPlan::SharedFile {
-                    file,
-                    may_write,
-                    may_exec,
-                    object_id,
-                    attach_len,
-                    fallback_bytes: Vec::new(),
-                    memfd_hold,
-                    memfd_write_hold,
-                }
-            } else {
-                let fallback_bytes = match stage_file_into_vec(&file, offset, to_load, fs).await {
-                    Ok(bytes) => bytes,
-                    Err(err) => return err,
-                };
-                StagedPlan::SharedFile {
-                    file,
-                    may_write,
-                    may_exec,
-                    object_id: 0,
-                    attach_len: fallback_bytes.len() as u64,
-                    fallback_bytes,
-                    memfd_hold,
-                    memfd_write_hold,
-                }
-            }
-        }
-        Some(FileBacking {
-            file,
-            may_exec,
-            stat,
-            memfd_hold,
-            ..
-        }) => {
-            let to_load = if offset < stat.size {
-                length.min(stat.size - offset)
-            } else {
-                0
-            };
-            let stage_id = if to_load > 0 {
-                memory.create_shared_anonymous()
-            } else {
-                0
-            };
-            if stage_id != 0 {
-                let staged_len = match stage_file_into_shared_object(
-                    &file, offset, to_load, stage_id, 0, memory, fs,
-                )
-                .await
-                {
-                    Ok(loaded) => loaded,
-                    Err(err) => {
-                        memory.release_shared_object(stage_id);
-                        return err;
+                } else {
+                    let fallback_bytes = match stage_file_into_vec(&file, offset, to_load, fs).await
+                    {
+                        Ok(bytes) => bytes,
+                        Err(err) => return err,
+                    };
+                    StagedPlan::PrivateFile {
+                        file,
+                        may_exec,
+                        stage_id: 0,
+                        staged_len: fallback_bytes.len() as u64,
+                        fallback_bytes,
+                        memfd_hold,
                     }
-                };
-                StagedPlan::PrivateFile {
-                    file,
-                    may_exec,
-                    stage_id,
-                    staged_len,
-                    fallback_bytes: Vec::new(),
-                    memfd_hold,
-                }
-            } else {
-                let fallback_bytes = match stage_file_into_vec(&file, offset, to_load, fs).await {
-                    Ok(bytes) => bytes,
-                    Err(err) => return err,
-                };
-                StagedPlan::PrivateFile {
-                    file,
-                    may_exec,
-                    stage_id: 0,
-                    staged_len: fallback_bytes.len() as u64,
-                    fallback_bytes,
-                    memfd_hold,
                 }
             }
         }
@@ -1185,6 +1211,25 @@ pub(super) async fn mmap<R: Resources, M: VirtualMemory, O: System + fs::Filesys
                     memory.map_at(hint, length, access).map(|()| hint)
                 } else {
                     memory.map_anywhere(unfixed_hint, length, access)
+                };
+                match mapped {
+                    Ok(addr) => (addr, None),
+                    Err(error) => (map_errno(error), None),
+                }
+            }
+            StagedPlan::SharedDevice(dev_map) => {
+                let mapped = if is_fixed {
+                    memory
+                        .map_device_at(hint, length, access, dev_map.mapping, dev_map.offset)
+                        .map(|()| hint)
+                } else {
+                    memory.map_device_anywhere(
+                        unfixed_hint,
+                        length,
+                        access,
+                        dev_map.mapping,
+                        dev_map.offset,
+                    )
                 };
                 match mapped {
                     Ok(addr) => (addr, None),

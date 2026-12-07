@@ -538,11 +538,12 @@ Sv48 rather than falling back to a profile the compiled code does not match.
 
 Swap (#25) rides on the same reservations but needs a second piece from each
 backend: a not-present page-table encoding that carries a swap token, installed
-as a `SwapVmHooks` table. Both `aarch64` and `x86_64` install swap hooks and
-back swap on the `helios-data` scratch disk (`x86_64` uses an L1TF-safe
-inverted-PFN encoding with hardware `ACCESSED` ageing and an `XSAVE64`/`XRSTOR64`
-fault trampoline); `riscv64` still calls `disable_swap(SwapDisabled::NoSwapHooks)`
-until it gains its own encoding.
+as a `SwapVmHooks` table. All three bare-metal backends (`aarch64`, `x86_64`,
+and `riscv64`) install swap hooks and back swap on the `helios-data` scratch
+disk: `x86_64` uses an L1TF-safe inverted-PFN encoding with hardware `ACCESSED`
+ageing and an `XSAVE64`/`XRSTOR64` fault trampoline, while `riscv64` stores the
+token in the PPN field of an invalid Sv48 leaf marked by RSW bit 9 with `A`-bit
+ageing (Svadu/Svade) and a stack-trampoline fault resume.
 
 ## Fiber stacks
 

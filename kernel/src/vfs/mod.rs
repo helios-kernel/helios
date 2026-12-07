@@ -73,6 +73,7 @@ pub use memory::{
     MemoryFs, MemoryStorageBudget, MemoryStorageSetting, MemoryUnixMetadata, MemoryWrite,
     XattrSetMode,
 };
+pub(crate) use node::DrmAttachment;
 pub use node::{FsDescriptor, FsDescriptorFlags};
 #[cfg(feature = "linux")]
 pub use proc::{
