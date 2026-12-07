@@ -974,18 +974,15 @@ jobs:
           # under TCG and needs an emulation-sized bring-up budget.
           HELIOS_BOOT_SYNC_TIMEOUT_SECS: "3600"
         run: |
-          # Without this the step reports tee's status, not the
-          # command's, and a runner script that fails is invisible.
-          set -o pipefail
-          runtime="$GITHUB_WORKSPACE/smoke-runtime/boot"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch riscv64 --release --memory 2G \
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name riscv64-boot \
+            --runtime-dir "$GITHUB_WORKSPACE/smoke-runtime/boot" \
+            --expect-line ok \
+            -- \
+            vm --arch riscv64 --release --memory 2G \
             --accel tcg \
-            --runtime-dir "$runtime" --keep-runtime-dir \
             --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --no-compiler-plugin \
-            shell --shell /bin/dash -c 'echo ok' 2>&1 > boot-smoke.out | tee "$runtime/inspector.log"
-          cat boot-smoke.out
-          grep -Fqx ok boot-smoke.out
+            shell --shell /bin/dash -c 'echo ok'
       - name: Boot riscv64 guest behind virtio-iommu
         timeout-minutes: 10
         shell: bash
@@ -993,19 +990,18 @@ jobs:
         env:
           HELIOS_BOOT_SYNC_TIMEOUT_SECS: "3600"
         run: |
-          set -o pipefail
-          runtime="$GITHUB_WORKSPACE/smoke-runtime/iommu"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch riscv64 --release --memory 2G \
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name riscv64-iommu \
+            --runtime-dir "$GITHUB_WORKSPACE/smoke-runtime/iommu" \
+            --expect-line ok \
+            --expect-serial 'virtio-iommu online' \
+            --expect-serial 'virtio device confined to its own IOMMU domain' \
+            --forbid-serial 'virtio-iommu reported a translation fault' \
+            -- \
+            vm --arch riscv64 --release --memory 2G \
             --accel tcg --iommu \
-            --runtime-dir "$runtime" --keep-runtime-dir \
             --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --no-compiler-plugin \
-            shell --shell /bin/dash -c 'echo ok' 2>&1 > boot-iommu.out | tee "$runtime/inspector.log"
-          cat boot-iommu.out
-          grep -Fqx ok boot-iommu.out
-          grep -aF 'virtio-iommu online' "$runtime/debug-serial.log"
-          grep -aF 'virtio device confined to its own IOMMU domain' "$runtime/debug-serial.log"
-          ! grep -aF 'virtio-iommu reported a translation fault' "$runtime/debug-serial.log"
+            shell --shell /bin/dash -c 'echo ok'
       # Verified boot needs no TPM (#602): the payload the boot above
       # ran, with one byte of its signed body inverted, is refused on
       # its signature before anything in it is read.
@@ -1045,20 +1041,16 @@ jobs:
           # seeded clock from one that only counts uptime; the kernel's
           # own seed line stays in the trace history on this backend,
           # which does not mirror kernel logs to the serial.
-          runtime="$GITHUB_WORKSPACE/smoke-runtime/wall-clock"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch riscv64 --release --memory 2G \
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name riscv64-wall-clock \
+            --runtime-dir "$GITHUB_WORKSPACE/smoke-runtime/wall-clock" \
+            --wall-clock-tolerance-secs 60 \
+            -- \
+            vm --arch riscv64 --release --memory 2G \
             --accel tcg \
-            --runtime-dir "$runtime" --keep-runtime-dir \
             --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --boot-program date \
             --no-compiler-plugin \
-            shell --shell /bin/dash -c '/bin/date' > wall-clock-smoke.out 2>&1
-          cat wall-clock-smoke.out
-          guest_epoch="$(sed -n 's/^unix_seconds=\([0-9][0-9]*\).*$/\1/p' wall-clock-smoke.out | tail -n 1)"
-          host_epoch="$(date +%s)"
-          skew=$(( guest_epoch > host_epoch ? guest_epoch - host_epoch : host_epoch - guest_epoch ))
-          echo "guest ${guest_epoch}, host ${host_epoch}, skew ${skew}s"
-          test "${skew}" -le 60
+            shell --shell /bin/dash -c '/bin/date'
       - name: Run the coreutils applets through dash
         timeout-minutes: 5
         shell: bash
@@ -1066,26 +1058,23 @@ jobs:
         env:
           HELIOS_BOOT_SYNC_TIMEOUT_SECS: "3600"
         run: |
-          # Without this the step reports tee's status, not the
-          # command's, and a runner script that fails is invisible.
-          set -o pipefail
           # coreutils is one multicall WASIX module published under several
           # bootfs names, so every applet is launched by bare name and dash
           # resolves it through PATH. Issue #39 died here on riscv64.
           runtime="$GITHUB_WORKSPACE/smoke-runtime/coreutils"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch riscv64 --release --memory 2G \
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name riscv64-coreutils \
+            --runtime-dir "$runtime" \
+            --expect-line coreutils:ok \
+            --expect-line bin \
+            -- \
+            vm --arch riscv64 --release --memory 2G \
             --accel tcg \
-            --runtime-dir "$runtime" --keep-runtime-dir \
             --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
             --boot-program ls --boot-program mkdir --boot-program cat \
             --no-compiler-plugin \
             shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
-            -c 'mkdir /d; echo coreutils:ok > /d/f; cat /d/f; ls /' \
-            2>&1 > coreutils-smoke.out | tee "$runtime/inspector.log"
-          cat coreutils-smoke.out
-          grep -Fqx coreutils:ok coreutils-smoke.out
-          grep -Fqx bin coreutils-smoke.out
+            -c 'mkdir /d; echo coreutils:ok > /d/f; cat /d/f; ls /'
       - name: Mount EROFS and btrfs disks from init
         timeout-minutes: 5
         shell: bash
@@ -1100,22 +1089,18 @@ jobs:
         env:
           HELIOS_BOOT_SYNC_TIMEOUT_SECS: "3600"
         run: |
-          # Without this the step reports tee's status, not the
-          # command's, and a runner script that fails is invisible.
-          set -o pipefail
           # Same interpreter and one-liner as `helios-cli wasi-tools smoke`, so the
           # riscv64 lane covers the stdlib import path that issue #39 broke.
-          runtime="$GITHUB_WORKSPACE/smoke-runtime/cpython"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch riscv64 --release --memory 2G \
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name riscv64-cpython \
+            --runtime-dir "$GITHUB_WORKSPACE/smoke-runtime/cpython" \
+            --expect-line '{"ok":"a"}' \
+            -- \
+            vm --arch riscv64 --release --memory 2G \
             --accel tcg \
-            --runtime-dir "$runtime" --keep-runtime-dir \
             --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --boot-program python3 \
             --no-compiler-plugin \
-            shell --shell /bin/dash -c 'python3 -c "import json, pathlib; print(json.dumps({\"ok\": pathlib.PurePosixPath(\"/a\").name}, separators=(\",\",\":\")))"' \
-            2>&1 > cpython-smoke.out | tee "$runtime/inspector.log"
-          cat cpython-smoke.out
-          grep -Fqx '{"ok":"a"}' cpython-smoke.out
+            shell --shell /bin/dash -c 'python3 -c "import json, pathlib; print(json.dumps({\"ok\": pathlib.PurePosixPath(\"/a\").name}, separators=(\",\",\":\")))"'
       - name: Trap an out-of-bounds guest load
         timeout-minutes: 5
         shell: bash
@@ -1123,9 +1108,6 @@ jobs:
         env:
           HELIOS_BOOT_SYNC_TIMEOUT_SECS: "3600"
         run: |
-          # Without this the step reports tee's status, not the
-          # command's, and a runner script that fails is invisible.
-          set -o pipefail
           # A wasm32 guest cannot form an address outside the 4 GiB the
           # kernel reserves behind its linear memory, which is why Cranelift
           # emits no bounds check for its loads: an access past the pages the
@@ -1135,45 +1117,45 @@ jobs:
           # then makes the access; the shell printing afterwards is what says
           # the fault did not take the machine with it (#59).
           runtime="$GITHUB_WORKSPACE/smoke-runtime/oob-load"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch riscv64 --release --memory 2G \
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name riscv64-oob-load \
+            --runtime-dir "$runtime" \
+            --print-trace-log \
+            --expect-line oob-load:before-fault \
+            --expect-line guest-alive \
+            --forbid-stdout 'Kernel panic' \
+            -- \
+            vm --arch riscv64 --release --memory 2G \
             --accel tcg \
-            --runtime-dir "$runtime" --keep-runtime-dir \
             --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --boot-program oob-load \
             --no-compiler-plugin \
             shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
-            -c '/bin/oob-load; echo guest-alive' \
-            2>&1 > oob-load-smoke.out | tee "$runtime/inspector.log"
-          cat oob-load-smoke.out
-          cat "$runtime/guest-tracing.log"
-          grep -Fqx oob-load:before-fault oob-load-smoke.out
-          grep -Fqx guest-alive oob-load-smoke.out
-          ! grep -Fq 'Kernel panic' oob-load-smoke.out
+            -c '/bin/oob-load; echo guest-alive'
       - name: Exercise guest fiber-stack growth and overflow
         timeout-minutes: 5
         shell: bash
         working-directory: helios
         run: |
-          set -o pipefail
           runtime="$GITHUB_WORKSPACE/smoke-runtime/stack-test"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch riscv64 --release --memory 2G \
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name riscv64-stack-test \
+            --runtime-dir "$runtime" \
+            --print-trace-log \
+            --expect-line stack-test:host-call:ok \
+            --expect-line stack-test:large-frame:ok \
+            --expect-line stack-test:recurse:before \
+            --expect-line after-recurse \
+            --expect-line stack-test:large-frame-overflow:before \
+            --expect-line after-large-frame-overflow \
+            --forbid-stdout 'Kernel panic' \
+            --forbid-inspector 'Kernel panic' \
+            -- \
+            vm --arch riscv64 --release --memory 2G \
             --accel tcg \
-            --runtime-dir "$runtime" --keep-runtime-dir \
             --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --boot-program stack-test \
             --no-compiler-plugin \
             shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
-            -c '/bin/stack-test host-call && /bin/stack-test large-frame && (/bin/stack-test recurse; echo after-recurse) && (/bin/stack-test large-frame-overflow; echo after-large-frame-overflow)' \
-            2>&1 > stack-test-smoke.out | tee "$runtime/inspector.log"
-          cat stack-test-smoke.out
-          cat "$runtime/guest-tracing.log"
-          grep -Fqx stack-test:host-call:ok stack-test-smoke.out
-          grep -Fqx stack-test:large-frame:ok stack-test-smoke.out
-          grep -Fqx stack-test:recurse:before stack-test-smoke.out
-          grep -Fqx after-recurse stack-test-smoke.out
-          grep -Fqx stack-test:large-frame-overflow:before stack-test-smoke.out
-          grep -Fqx after-large-frame-overflow stack-test-smoke.out
-          ! grep -Fq 'Kernel panic' stack-test-smoke.out "$runtime/inspector.log"
+            -c '/bin/stack-test host-call && /bin/stack-test large-frame && (/bin/stack-test recurse; echo after-recurse) && (/bin/stack-test large-frame-overflow; echo after-large-frame-overflow)'
       - uses: ./helios/.github/actions/vhost-vsock
       - name: Boot riscv64 guest with the inspector RPC on vsock
         timeout-minutes: 5
@@ -1182,13 +1164,15 @@ jobs:
         env:
           HELIOS_BOOT_SYNC_TIMEOUT_SECS: "3600"
         run: |
-          ./target/release/helios vm --arch riscv64 --release --memory 2G \
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name riscv64-vsock \
+            --expect-line ok \
+            -- \
+            vm --arch riscv64 --release --memory 2G \
             --accel tcg \
             --rpc-transport vsock \
             --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --no-compiler-plugin \
-            shell --shell /bin/dash -c 'echo ok' > vsock-smoke.out
-          cat vsock-smoke.out
-          grep -Fqx ok vsock-smoke.out
+            shell --shell /bin/dash -c 'echo ok'
       - name: Boot riscv64 guest on two NUMA nodes
         timeout-minutes: 5
         shell: bash
@@ -1199,23 +1183,22 @@ jobs:
           # Every other boot describes one node, so nothing else reads
           # `numa-node-id` or the distance map from a real device tree
           # (#516). The kernel prints the layout it placed memory and
-          # processors by; the log carries colour escapes, hence `-a`.
+          # processors by; the log carries colour escapes, hence lossy text.
           # The RPC rides vsock here because the boot UART carries the
           # kernel log only when the debugger does not need the line.
-          set -o pipefail
-          runtime="$GITHUB_WORKSPACE/smoke-runtime/numa"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch riscv64 --release --memory 2G \
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name riscv64-numa \
+            --runtime-dir "$GITHUB_WORKSPACE/smoke-runtime/numa" \
+            --expect-line ok \
+            --expect-serial 'NUMA topology nodes=2 distances=10,20;20,10' \
+            --expect-serial-line 'NUMA node node=0&&processors=0-1' \
+            --expect-serial-line 'NUMA node node=1&&processors=2-3' \
+            -- \
+            vm --arch riscv64 --release --memory 2G \
             --accel tcg --smp 4 --numa-nodes 2 --numa-distance 20 \
             --rpc-transport vsock \
-            --runtime-dir "$runtime" --keep-runtime-dir \
             --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --no-compiler-plugin \
-            shell --shell /bin/dash -c 'echo ok' 2>&1 > boot-numa.out | tee "$runtime/inspector.log"
-          cat boot-numa.out
-          grep -Fqx ok boot-numa.out
-          grep -aF 'NUMA topology nodes=2 distances=10,20;20,10' "$runtime/debug-serial.log"
-          grep -aF 'NUMA node node=0' "$runtime/debug-serial.log" | grep -aF 'processors=0-1'
-          grep -aF 'NUMA node node=1' "$runtime/debug-serial.log" | grep -aF 'processors=2-3'
+            shell --shell /bin/dash -c 'echo ok'
       - name: Fetch HTTP and verify TLS certificates with curl
         timeout-minutes: 5
         working-directory: helios
@@ -1499,34 +1482,30 @@ jobs:
           HELIOS_LIMINE_BIN: ${{ github.workspace }}/limine/limine
           HELIOS_BOOT_SYNC_TIMEOUT_SECS: "3600"
         run: |
-          # Without this the step reports tee's status, not the
-          # command's, and a runner script that fails is invisible.
-          set -o pipefail
-          runtime="$GITHUB_WORKSPACE/smoke-runtime/device-tree"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch aarch64 --release --memory 2G \
-            --accel tcg \
-            --runtime-dir "$runtime" --keep-runtime-dir \
-            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --no-compiler-plugin \
-            shell --shell /bin/dash -c 'echo ok' 2>&1 > boot-dt.out | tee "$runtime/inspector.log"
-          cat boot-dt.out
-          grep -Fqx ok boot-dt.out
-          grep -F 'platform described by device-tree' "$runtime/inspector.log"
           # Every processor installed the machine's key and enabled
           # return-address signing and BTI before the kernel ran anything else.
-          grep -F 'control-flow integrity enabled on every processor' "$runtime/inspector.log"
-          grep -F 'bti=true' "$runtime/inspector.log"
           # Under TCG the inspector enables QEMU's allocation-tag storage by
           # default, so every processor enables synchronous tag checking and
           # passes its bring-up self-check.
-          grep -F 'memory tagging enabled on every processor' "$runtime/inspector.log"
           # The `virt` board's PL061 GPIO controller is hardware the
           # kernel has no driver for, so discovery offers it to a
           # user-mode one. This asserts the whole path from the device
           # tree to a published grant, which is the only thing that
           # proves the walk still sees a real device rather than
           # nothing.
-          grep -F 'device grant published device=pl061@9030000' "$runtime/inspector.log"
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name aarch64-device-tree \
+            --runtime-dir "$GITHUB_WORKSPACE/smoke-runtime/device-tree" \
+            --expect-line ok \
+            --expect-inspector 'platform described by device-tree' \
+            --expect-inspector 'control-flow integrity enabled on every processor' \
+            --expect-inspector 'bti=true' \
+            --expect-inspector 'memory tagging enabled on every processor' \
+            --expect-inspector 'device grant published device=pl061@9030000' \
+            -- vm --arch aarch64 --release --memory 2G \
+              --accel tcg \
+              --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --no-compiler-plugin \
+              shell --shell /bin/dash -c 'echo ok'
       - name: Boot aarch64 guest on two NUMA nodes from the device tree
         shell: bash
         working-directory: helios
@@ -1538,20 +1517,18 @@ jobs:
           # Every other boot describes one node, so nothing else reads
           # `numa-node-id` or the distance map from a real device tree
           # (#516). The kernel prints the layout it placed memory and
-          # processors by; the log carries colour escapes, hence `-a`.
-          set -o pipefail
-          runtime="$GITHUB_WORKSPACE/smoke-runtime/numa"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch aarch64 --release --memory 2G \
-            --accel tcg --smp 4 --numa-nodes 2 --numa-distance 20 \
-            --runtime-dir "$runtime" --keep-runtime-dir \
-            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --no-compiler-plugin \
-            shell --shell /bin/dash -c 'echo ok' 2>&1 > boot-numa.out | tee "$runtime/inspector.log"
-          cat boot-numa.out
-          grep -Fqx ok boot-numa.out
-          grep -aF 'NUMA topology nodes=2 distances=10,20;20,10' "$runtime/debug-serial.log"
-          grep -aF 'NUMA node node=0' "$runtime/debug-serial.log" | grep -aF 'processors=0-1'
-          grep -aF 'NUMA node node=1' "$runtime/debug-serial.log" | grep -aF 'processors=2-3'
+          # processors by.
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name aarch64-numa-dt \
+            --runtime-dir "$GITHUB_WORKSPACE/smoke-runtime/numa" \
+            --expect-line ok \
+            --expect-serial 'NUMA topology nodes=2 distances=10,20;20,10' \
+            --expect-serial-line 'NUMA node node=0&&processors=0-1' \
+            --expect-serial-line 'NUMA node node=1&&processors=2-3' \
+            -- vm --arch aarch64 --release --memory 2G \
+              --accel tcg --smp 4 --numa-nodes 2 --numa-distance 20 \
+              --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --no-compiler-plugin \
+              shell --shell /bin/dash -c 'echo ok'
       - name: Boot aarch64 guest on two NUMA nodes from ACPI
         shell: bash
         working-directory: helios
@@ -1563,20 +1540,18 @@ jobs:
           # The same machine as the boot above, described by the SRAT, the
           # SLIT and the MADT's GICC entries instead of `numa-node-id` and
           # the distance map (#516).
-          set -o pipefail
-          runtime="$GITHUB_WORKSPACE/smoke-runtime/acpi-numa"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch aarch64 --release --memory 2G --acpi \
-            --accel tcg --smp 4 --numa-nodes 2 --numa-distance 20 \
-            --runtime-dir "$runtime" --keep-runtime-dir \
-            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --no-compiler-plugin \
-            shell --shell /bin/dash -c 'echo ok' 2>&1 > boot-acpi-numa.out | tee "$runtime/inspector.log"
-          cat boot-acpi-numa.out
-          grep -Fqx ok boot-acpi-numa.out
-          grep -F 'platform described by acpi' "$runtime/inspector.log"
-          grep -aF 'NUMA topology nodes=2 distances=10,20;20,10' "$runtime/debug-serial.log"
-          grep -aF 'NUMA node node=0' "$runtime/debug-serial.log" | grep -aF 'processors=0-1'
-          grep -aF 'NUMA node node=1' "$runtime/debug-serial.log" | grep -aF 'processors=2-3'
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name aarch64-numa-acpi \
+            --runtime-dir "$GITHUB_WORKSPACE/smoke-runtime/acpi-numa" \
+            --expect-line ok \
+            --expect-inspector 'platform described by acpi' \
+            --expect-serial 'NUMA topology nodes=2 distances=10,20;20,10' \
+            --expect-serial-line 'NUMA node node=0&&processors=0-1' \
+            --expect-serial-line 'NUMA node node=1&&processors=2-3' \
+            -- vm --arch aarch64 --release --memory 2G --acpi \
+              --accel tcg --smp 4 --numa-nodes 2 --numa-distance 20 \
+              --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --no-compiler-plugin \
+              shell --shell /bin/dash -c 'echo ok'
       # The same guest under the same accelerator as the device-tree
       # boot above, described the other way. ACPI carries no counterpart
       # to `/chosen/rng-seed`, so this boot's seed comes from the CPU's
@@ -1591,28 +1566,24 @@ jobs:
           HELIOS_LIMINE_BIN: ${{ github.workspace }}/limine/limine
           HELIOS_BOOT_SYNC_TIMEOUT_SECS: "3600"
         run: |
-          # Without this the step reports tee's status, not the
-          # command's, and a runner script that fails is invisible.
-          set -o pipefail
-          runtime="$GITHUB_WORKSPACE/smoke-runtime/acpi"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch aarch64 --release --memory 2G --acpi \
-            --accel tcg \
-            --runtime-dir "$runtime" --keep-runtime-dir \
-            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --no-compiler-plugin \
-            shell --shell /bin/dash -c 'echo ok' 2>&1 > boot-acpi.out | tee "$runtime/inspector.log"
-          cat boot-acpi.out
-          grep -Fqx ok boot-acpi.out
-          grep -F 'platform described by acpi' "$runtime/inspector.log"
-          grep -F 'control-flow integrity enabled on every processor' "$runtime/inspector.log"
-          grep -F 'bti=true' "$runtime/inspector.log"
-          grep -F 'memory tagging enabled on every processor' "$runtime/inspector.log"
           # The ACPI walk looks for virtio transports by hardware id and
           # names nothing else, so an ACPI-described machine publishes
           # no grants. Asserting the absence keeps that a stated fact
           # rather than something that quietly starts or stops being
           # true.
-          ! grep -qF 'device grant published' "$runtime/inspector.log"
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name aarch64-acpi \
+            --runtime-dir "$GITHUB_WORKSPACE/smoke-runtime/acpi" \
+            --expect-line ok \
+            --expect-inspector 'platform described by acpi' \
+            --expect-inspector 'control-flow integrity enabled on every processor' \
+            --expect-inspector 'bti=true' \
+            --expect-inspector 'memory tagging enabled on every processor' \
+            --forbid-inspector 'device grant published' \
+            -- vm --arch aarch64 --release --memory 2G --acpi \
+              --accel tcg \
+              --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --no-compiler-plugin \
+              shell --shell /bin/dash -c 'echo ok'
       - name: Boot aarch64 guest behind virtio-iommu (device-tree)
         timeout-minutes: 10
         shell: bash
@@ -1622,20 +1593,18 @@ jobs:
           HELIOS_LIMINE_BIN: ${{ github.workspace }}/limine/limine
           HELIOS_BOOT_SYNC_TIMEOUT_SECS: "3600"
         run: |
-          set -o pipefail
-          runtime="$GITHUB_WORKSPACE/smoke-runtime/iommu-dt"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch aarch64 --release --memory 2G \
-            --accel tcg --iommu \
-            --runtime-dir "$runtime" --keep-runtime-dir \
-            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --no-compiler-plugin \
-            shell --shell /bin/dash -c 'echo ok' 2>&1 > boot-iommu-dt.out | tee "$runtime/inspector.log"
-          cat boot-iommu-dt.out
-          grep -Fqx ok boot-iommu-dt.out
-          grep -F 'platform described by device-tree' "$runtime/inspector.log"
-          grep -aF 'virtio-iommu online' "$runtime/debug-serial.log"
-          grep -aF 'virtio device confined to its own IOMMU domain' "$runtime/debug-serial.log"
-          ! grep -aF 'virtio-iommu reported a translation fault' "$runtime/debug-serial.log"
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name aarch64-iommu-dt \
+            --runtime-dir "$GITHUB_WORKSPACE/smoke-runtime/iommu-dt" \
+            --expect-line ok \
+            --expect-inspector 'platform described by device-tree' \
+            --expect-serial 'virtio-iommu online' \
+            --expect-serial 'virtio device confined to its own IOMMU domain' \
+            --forbid-serial 'virtio-iommu reported a translation fault' \
+            -- vm --arch aarch64 --release --memory 2G \
+              --accel tcg --iommu \
+              --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --no-compiler-plugin \
+              shell --shell /bin/dash -c 'echo ok'
       - name: Boot aarch64 guest behind virtio-iommu (ACPI)
         timeout-minutes: 10
         shell: bash
@@ -1645,20 +1614,18 @@ jobs:
           HELIOS_LIMINE_BIN: ${{ github.workspace }}/limine/limine
           HELIOS_BOOT_SYNC_TIMEOUT_SECS: "3600"
         run: |
-          set -o pipefail
-          runtime="$GITHUB_WORKSPACE/smoke-runtime/iommu-acpi"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch aarch64 --release --memory 2G --acpi \
-            --accel tcg --iommu \
-            --runtime-dir "$runtime" --keep-runtime-dir \
-            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --no-compiler-plugin \
-            shell --shell /bin/dash -c 'echo ok' 2>&1 > boot-iommu-acpi.out | tee "$runtime/inspector.log"
-          cat boot-iommu-acpi.out
-          grep -Fqx ok boot-iommu-acpi.out
-          grep -F 'platform described by acpi' "$runtime/inspector.log"
-          grep -aF 'virtio-iommu online' "$runtime/debug-serial.log"
-          grep -aF 'virtio device confined to its own IOMMU domain' "$runtime/debug-serial.log"
-          ! grep -aF 'virtio-iommu reported a translation fault' "$runtime/debug-serial.log"
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name aarch64-iommu-acpi \
+            --runtime-dir "$GITHUB_WORKSPACE/smoke-runtime/iommu-acpi" \
+            --expect-line ok \
+            --expect-inspector 'platform described by acpi' \
+            --expect-serial 'virtio-iommu online' \
+            --expect-serial 'virtio device confined to its own IOMMU domain' \
+            --forbid-serial 'virtio-iommu reported a translation fault' \
+            -- vm --arch aarch64 --release --memory 2G --acpi \
+              --accel tcg --iommu \
+              --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --no-compiler-plugin \
+              shell --shell /bin/dash -c 'echo ok'
       # On a machine without FEAT_MTE2 (`--mte off`, matching HVF or pre-v8.5
       # hardware), the backend leaves memory tagging disabled and reports it.
       - name: Boot aarch64 guest without memory tagging
@@ -1670,17 +1637,15 @@ jobs:
           HELIOS_LIMINE_BIN: ${{ github.workspace }}/limine/limine
           HELIOS_BOOT_SYNC_TIMEOUT_SECS: "3600"
         run: |
-          set -o pipefail
-          runtime="$GITHUB_WORKSPACE/smoke-runtime/mte-off"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch aarch64 --release --memory 2G \
-            --accel tcg --mte off \
-            --runtime-dir "$runtime" --keep-runtime-dir \
-            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --no-compiler-plugin \
-            shell --shell /bin/dash -c 'echo ok' 2>&1 > boot-mte-off.out | tee "$runtime/inspector.log"
-          cat boot-mte-off.out
-          grep -Fqx ok boot-mte-off.out
-          grep -F 'memory tagging not enabled by this backend' "$runtime/inspector.log"
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name aarch64-mte-off \
+            --runtime-dir "$GITHUB_WORKSPACE/smoke-runtime/mte-off" \
+            --expect-line ok \
+            --expect-inspector 'memory tagging not enabled by this backend' \
+            -- vm --arch aarch64 --release --memory 2G \
+              --accel tcg --mte off \
+              --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --no-compiler-plugin \
+              shell --shell /bin/dash -c 'echo ok'
       - name: Run static Linux programs through dash
         timeout-minutes: 10
         shell: bash
@@ -1773,9 +1738,6 @@ jobs:
           HELIOS_LIMINE_BIN: ${{ github.workspace }}/limine/limine
           HELIOS_BOOT_SYNC_TIMEOUT_SECS: "3600"
         run: |
-          # Without this the step reports tee's status, not the
-          # command's, and a runner script that fails is invisible.
-          set -o pipefail
           # A wasm32 guest cannot form an address outside the 4 GiB the
           # kernel reserves behind its linear memory, which is why Cranelift
           # emits no bounds check for its loads: an access past the pages the
@@ -1785,45 +1747,43 @@ jobs:
           # then makes the access; the shell printing afterwards is what says
           # the fault did not take the machine with it (#59).
           runtime="$GITHUB_WORKSPACE/smoke-runtime/oob-load"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch aarch64 --release --memory 2G \
-            --accel tcg \
-            --runtime-dir "$runtime" --keep-runtime-dir \
-            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --boot-program oob-load \
-            --no-compiler-plugin \
-            shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
-            -c '/bin/oob-load; echo guest-alive' \
-            2>&1 > oob-load-smoke.out | tee "$runtime/inspector.log"
-          cat oob-load-smoke.out
-          cat "$runtime/guest-tracing.log"
-          grep -Fqx oob-load:before-fault oob-load-smoke.out
-          grep -Fqx guest-alive oob-load-smoke.out
-          ! grep -Fq 'Kernel panic' oob-load-smoke.out
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name aarch64-oob-load \
+            --runtime-dir "$runtime" \
+            --print-trace-log \
+            --expect-line oob-load:before-fault \
+            --expect-line guest-alive \
+            --forbid-stdout 'Kernel panic' \
+            -- vm --arch aarch64 --release --memory 2G \
+              --accel tcg \
+              --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --boot-program oob-load \
+              --no-compiler-plugin \
+              shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
+              -c '/bin/oob-load; echo guest-alive'
       - name: Exercise guest fiber-stack growth and overflow
         timeout-minutes: 5
         shell: bash
         working-directory: helios
         run: |
-          set -o pipefail
           runtime="$GITHUB_WORKSPACE/smoke-runtime/stack-test"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch aarch64 --release --memory 2G \
-            --accel tcg \
-            --runtime-dir "$runtime" --keep-runtime-dir \
-            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --boot-program stack-test \
-            --no-compiler-plugin \
-            shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
-            -c '/bin/stack-test host-call && /bin/stack-test large-frame && (/bin/stack-test recurse; echo after-recurse) && (/bin/stack-test large-frame-overflow; echo after-large-frame-overflow)' \
-            2>&1 > stack-test-smoke.out | tee "$runtime/inspector.log"
-          cat stack-test-smoke.out
-          cat "$runtime/guest-tracing.log"
-          grep -Fqx stack-test:host-call:ok stack-test-smoke.out
-          grep -Fqx stack-test:large-frame:ok stack-test-smoke.out
-          grep -Fqx stack-test:recurse:before stack-test-smoke.out
-          grep -Fqx after-recurse stack-test-smoke.out
-          grep -Fqx stack-test:large-frame-overflow:before stack-test-smoke.out
-          grep -Fqx after-large-frame-overflow stack-test-smoke.out
-          ! grep -Fq 'Kernel panic' stack-test-smoke.out "$runtime/inspector.log"
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name aarch64-stack-test \
+            --runtime-dir "$runtime" \
+            --print-trace-log \
+            --expect-line stack-test:host-call:ok \
+            --expect-line stack-test:large-frame:ok \
+            --expect-line stack-test:recurse:before \
+            --expect-line after-recurse \
+            --expect-line stack-test:large-frame-overflow:before \
+            --expect-line after-large-frame-overflow \
+            --forbid-stdout 'Kernel panic' \
+            --forbid-inspector 'Kernel panic' \
+            -- vm --arch aarch64 --release --memory 2G \
+              --accel tcg \
+              --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --boot-program stack-test \
+              --no-compiler-plugin \
+              shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
+              -c '/bin/stack-test host-call && /bin/stack-test large-frame && (/bin/stack-test recurse; echo after-recurse) && (/bin/stack-test large-frame-overflow; echo after-large-frame-overflow)'
       - uses: ./helios/.github/actions/swtpm
       # Measured boot (#602): the kernel's signing seed is sealed in the
       # TPM to the boot chain. The ACPI description is the boot whose
@@ -2499,51 +2459,46 @@ jobs:
           # Two `--disk` images ride on it too: every disk with a serial
           # other than the scratch disk's is a mount source, and
           # `helios-data` stays the scratch disk beside them (#510).
-          truncate -s 64M "$runtime/src-a.img" "$runtime/src-b.img"
-          ./target/release/helios vm --arch x86-64 --release --memory 2G \
-            --accel kvm \
-            --runtime-dir "$runtime" --keep-runtime-dir \
-            --qemu-arg -device --qemu-arg virtio-keyboard-pci \
-            --qemu-arg -device --qemu-arg virtio-mouse-pci \
-            --qemu-arg -device --qemu-arg virtio-tablet-pci \
-            --disk "$runtime/src-a.img,serial=src-a" \
-            --disk "$runtime/src-b.img,serial=src-b,readonly" \
-            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --no-compiler-plugin \
-            shell --shell /bin/dash -c 'echo ok' 2>&1 > boot-smoke.out | tee "$runtime/inspector.log"
-          cat boot-smoke.out
-          grep -Fqx ok boot-smoke.out
-          # The kernel writes its boot lines to the one UART the guest
-          # has, and `debug-serial.log` is the host's raw copy of it.
-          grep -F 'virtio-input online' "$runtime/debug-serial.log"
-          test "$(grep -cF 'virtio-input online' "$runtime/debug-serial.log")" -eq 3
-          # The log carries the console's colour escapes, so these read
-          # it as text (`-a`) to print the matching line.
-          grep -aF 'mount source online serial="src-a"' "$runtime/debug-serial.log" | grep -aF 'read_only=false'
-          grep -aF 'mount source online serial="src-b"' "$runtime/debug-serial.log" | grep -aF 'read_only=true'
-          grep -aF 'block device identified as the kernel scratch disk serial="helios-data"' "$runtime/debug-serial.log"
           # The inspector attaches `vmgenid` on the x86 profile, so the
           # guest has to have found its generation ID window (#572).
-          grep -aF 'vmgenid online' "$runtime/debug-serial.log"
+          truncate -s 64M "$runtime/src-a.img" "$runtime/src-b.img"
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name x86-64-boot \
+            --runtime-dir "$runtime" \
+            --expect-line ok \
+            --expect-serial 'virtio-input online' \
+            --expect-serial-count 'virtio-input online=3' \
+            --expect-serial-line 'mount source online serial="src-a"&&read_only=false' \
+            --expect-serial-line 'mount source online serial="src-b"&&read_only=true' \
+            --expect-serial 'block device identified as the kernel scratch disk serial="helios-data"' \
+            --expect-serial 'vmgenid online' \
+            -- vm --arch x86-64 --release --memory 2G \
+              --accel kvm \
+              --qemu-arg -device --qemu-arg virtio-keyboard-pci \
+              --qemu-arg -device --qemu-arg virtio-mouse-pci \
+              --qemu-arg -device --qemu-arg virtio-tablet-pci \
+              --disk "$runtime/src-a.img,serial=src-a" \
+              --disk "$runtime/src-b.img,serial=src-b,readonly" \
+              --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --no-compiler-plugin \
+              shell --shell /bin/dash -c 'echo ok'
       - name: Boot x86-64 guest behind virtio-iommu
         timeout-minutes: 10
         shell: bash
         working-directory: helios
         run: |
-          set -o pipefail
-          runtime="$GITHUB_WORKSPACE/smoke-runtime/iommu"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch x86-64 --release --memory 2G \
-            --accel kvm --iommu --desktop --audiodev none \
-            --runtime-dir "$runtime" --keep-runtime-dir \
-            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --no-compiler-plugin \
-            shell --shell /bin/dash -c 'echo ok' 2>&1 > boot-iommu.out | tee "$runtime/inspector.log"
-          cat boot-iommu.out
-          grep -Fqx ok boot-iommu.out
-          grep -aF 'virtio-iommu online' "$runtime/debug-serial.log"
-          grep -aF 'virtio device confined to its own IOMMU domain' "$runtime/debug-serial.log"
-          grep -aF 'virtio-input online' "$runtime/debug-serial.log"
-          test "$(grep -cF 'virtio-input online' "$runtime/debug-serial.log")" -eq 3
-          ! grep -aF 'virtio-iommu reported a translation fault' "$runtime/debug-serial.log"
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name x86-64-iommu \
+            --runtime-dir "$GITHUB_WORKSPACE/smoke-runtime/iommu" \
+            --expect-line ok \
+            --expect-serial 'virtio-iommu online' \
+            --expect-serial 'virtio device confined to its own IOMMU domain' \
+            --expect-serial 'virtio-input online' \
+            --expect-serial-count 'virtio-input online=3' \
+            --forbid-serial 'virtio-iommu reported a translation fault' \
+            -- vm --arch x86-64 --release --memory 2G \
+              --accel kvm --iommu --desktop --audiodev none \
+              --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --no-compiler-plugin \
+              shell --shell /bin/dash -c 'echo ok'
       - name: Boot x86-64 guest on two NUMA nodes
         timeout-minutes: 5
         shell: bash
@@ -2554,20 +2509,18 @@ jobs:
           # 4,sockets=2,cores=2` gives processors 0-3 APIC ids 0-3 in MADT
           # order, and `-numa node,cpus=` puts 0-1 on node 0 and 2-3 on
           # node 1. The kernel prints the layout it placed memory and
-          # processors by; the log carries colour escapes, hence `-a`.
-          set -o pipefail
-          runtime="$GITHUB_WORKSPACE/smoke-runtime/numa"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch x86-64 --release --memory 2G \
-            --accel kvm --smp 4 --numa-nodes 2 --numa-distance 20 \
-            --runtime-dir "$runtime" --keep-runtime-dir \
-            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --no-compiler-plugin \
-            shell --shell /bin/dash -c 'echo ok' 2>&1 > boot-numa.out | tee "$runtime/inspector.log"
-          cat boot-numa.out
-          grep -Fqx ok boot-numa.out
-          grep -aF 'NUMA topology nodes=2 distances=10,20;20,10' "$runtime/debug-serial.log"
-          grep -aF 'NUMA node node=0' "$runtime/debug-serial.log" | grep -aF 'processors=0-1'
-          grep -aF 'NUMA node node=1' "$runtime/debug-serial.log" | grep -aF 'processors=2-3'
+          # processors by.
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name x86-64-numa \
+            --runtime-dir "$GITHUB_WORKSPACE/smoke-runtime/numa" \
+            --expect-line ok \
+            --expect-serial 'NUMA topology nodes=2 distances=10,20;20,10' \
+            --expect-serial-line 'NUMA node node=0&&processors=0-1' \
+            --expect-serial-line 'NUMA node node=1&&processors=2-3' \
+            -- vm --arch x86-64 --release --memory 2G \
+              --accel kvm --smp 4 --numa-nodes 2 --numa-distance 20 \
+              --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --no-compiler-plugin \
+              shell --shell /bin/dash -c 'echo ok'
       - uses: ./helios/.github/actions/swtpm
       # The kernel's signing seed is sealed in the TPM to the measured
       # boot chain (#602). Two boots of one payload on one TPM state
@@ -3119,22 +3072,18 @@ jobs:
           # user pool could serve, so this remains the step that proves the
           # pool answers a plugin-sized request.
           runtime="$GITHUB_WORKSPACE/smoke-runtime/compiler"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch x86-64 --release --memory 2G \
-            --accel kvm \
-            --runtime-dir "$runtime" --keep-runtime-dir \
-            shell --trace-log "$runtime/guest-tracing.log" -c 'echo compiler:ok' \
-            2>&1 > compiler-smoke.out | tee "$runtime/inspector.log"
-          cat compiler-smoke.out
-          grep -Fqx compiler:ok compiler-smoke.out
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name x86-64-compiler \
+            --runtime-dir "$runtime" \
+            --expect-line compiler:ok \
+            -- vm --arch x86-64 --release --memory 2G \
+              --accel kvm \
+              shell --trace-log "$runtime/guest-tracing.log" -c 'echo compiler:ok'
       - name: Trap an out-of-bounds guest load
         timeout-minutes: 5
         shell: bash
         working-directory: helios
         run: |
-          # Without this the step reports tee's status, not the
-          # command's, and a runner script that fails is invisible.
-          set -o pipefail
           # A wasm32 guest cannot form an address outside the 4 GiB the
           # kernel reserves behind its linear memory, which is why Cranelift
           # emits no bounds check for its loads: an access past the pages the
@@ -3144,87 +3093,75 @@ jobs:
           # then makes the access; the shell printing afterwards is what says
           # the fault did not take the machine with it (#59).
           runtime="$GITHUB_WORKSPACE/smoke-runtime/oob-load"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch x86-64 --release --memory 2G \
-            --accel kvm \
-            --runtime-dir "$runtime" --keep-runtime-dir \
-            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --boot-program oob-load \
-            --no-compiler-plugin \
-            shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
-            -c '/bin/oob-load; echo guest-alive' \
-            2>&1 > oob-load-smoke.out | tee "$runtime/inspector.log"
-          cat oob-load-smoke.out
-          cat "$runtime/guest-tracing.log"
-          grep -Fqx oob-load:before-fault oob-load-smoke.out
-          grep -Fqx guest-alive oob-load-smoke.out
-          ! grep -Fq 'Kernel panic' oob-load-smoke.out
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name x86-64-oob-load \
+            --runtime-dir "$runtime" \
+            --print-trace-log \
+            --expect-line oob-load:before-fault \
+            --expect-line guest-alive \
+            --forbid-stdout 'Kernel panic' \
+            -- vm --arch x86-64 --release --memory 2G \
+              --accel kvm \
+              --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --boot-program oob-load \
+              --no-compiler-plugin \
+              shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
+              -c '/bin/oob-load; echo guest-alive'
       - name: Exercise guest fiber-stack growth and overflow
         timeout-minutes: 5
         shell: bash
         working-directory: helios
         run: |
-          set -o pipefail
           runtime="$GITHUB_WORKSPACE/smoke-runtime/stack-test"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch x86-64 --release --memory 2G \
-            --accel kvm \
-            --runtime-dir "$runtime" --keep-runtime-dir \
-            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --boot-program stack-test \
-            --no-compiler-plugin \
-            shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
-            -c '/bin/stack-test host-call && /bin/stack-test large-frame && (/bin/stack-test recurse; echo after-recurse) && (/bin/stack-test large-frame-overflow; echo after-large-frame-overflow)' \
-            2>&1 > stack-test-smoke.out | tee "$runtime/inspector.log"
-          cat stack-test-smoke.out
-          cat "$runtime/guest-tracing.log"
-          grep -Fqx stack-test:host-call:ok stack-test-smoke.out
-          grep -Fqx stack-test:large-frame:ok stack-test-smoke.out
-          grep -Fqx stack-test:recurse:before stack-test-smoke.out
-          grep -Fqx after-recurse stack-test-smoke.out
-          grep -Fqx stack-test:large-frame-overflow:before stack-test-smoke.out
-          grep -Fqx after-large-frame-overflow stack-test-smoke.out
-          ! grep -Fq 'Kernel panic' stack-test-smoke.out "$runtime/inspector.log"
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name x86-64-stack-test \
+            --runtime-dir "$runtime" \
+            --print-trace-log \
+            --expect-line stack-test:host-call:ok \
+            --expect-line stack-test:large-frame:ok \
+            --expect-line stack-test:recurse:before \
+            --expect-line after-recurse \
+            --expect-line stack-test:large-frame-overflow:before \
+            --expect-line after-large-frame-overflow \
+            --forbid-stdout 'Kernel panic' \
+            --forbid-inspector 'Kernel panic' \
+            -- vm --arch x86-64 --release --memory 2G \
+              --accel kvm \
+              --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --boot-program stack-test \
+              --no-compiler-plugin \
+              shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
+              -c '/bin/stack-test host-call && /bin/stack-test large-frame && (/bin/stack-test recurse; echo after-recurse) && (/bin/stack-test large-frame-overflow; echo after-large-frame-overflow)'
       - name: Boot with online-capable processors that are not present
         timeout-minutes: 5
         shell: bash
         working-directory: helios
         run: |
-          set -o pipefail
           # `-smp 2,maxcpus=4`: the MADT lists two enabled processors and
           # two that are only online-capable. Boot builds a slot for all
           # four and starts the two that are present (#493).
           runtime="$GITHUB_WORKSPACE/smoke-runtime/maxcpus"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch x86-64 --release --memory 2G \
-            --accel kvm --smp 2 --max-processors 4 \
-            --runtime-dir "$runtime" --keep-runtime-dir \
-            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
-            --no-compiler-plugin \
-            shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
-            -c 'echo guest-alive' \
-            2>&1 > maxcpus-smoke.out | tee "$runtime/inspector.log"
-          cat maxcpus-smoke.out
-          cat "$runtime/guest-tracing.log"
-          grep -Fqx guest-alive maxcpus-smoke.out
-          if grep -Fq 'Kernel panic' maxcpus-smoke.out "$runtime/inspector.log"; then
-            echo "the guest panicked" >&2
-            exit 1
-          fi
-          boot_log="$(cat "$runtime/inspector.log" "$runtime/guest-tracing.log")"
-          grep -Fq 'Processor topology possible=4' <<<"$boot_log"
-          grep -Fq 'Processor online processor=0' <<<"$boot_log"
-          grep -Fq 'Processor online processor=1' <<<"$boot_log"
-          if grep -Eq 'Processor online processor=[23]\b' <<<"$boot_log"; then
-            echo "a processor that is not present came online" >&2
-            exit 1
-          fi
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name x86-64-maxcpus \
+            --runtime-dir "$runtime" \
+            --print-trace-log \
+            --expect-line guest-alive \
+            --forbid-stdout 'Kernel panic' \
+            --forbid-inspector 'Kernel panic' \
+            --expect-boot-log 'Processor topology possible=4' \
+            --expect-boot-log 'Processor online processor=0' \
+            --expect-boot-log 'Processor online processor=1' \
+            --forbid-boot-log 'Processor online processor=2' \
+            --forbid-boot-log 'Processor online processor=3' \
+            -- vm --arch x86-64 --release --memory 2G \
+              --accel kvm --smp 2 --max-processors 4 \
+              --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+              --no-compiler-plugin \
+              shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
+              -c 'echo guest-alive'
       - name: Refuse a guest-written cwasm whose signature does not verify
         timeout-minutes: 5
         shell: bash
         working-directory: helios
         run: |
-          # Without this the step reports tee's status, not the
-          # command's, and a runner script that fails is invisible.
-          set -o pipefail
           # Only bytes that came from the boot payload load without a
           # signature check; a cwasm a guest writes must verify against
           # the kernel's trusted roots (#483). The build root signs the
@@ -3236,77 +3173,68 @@ jobs:
           # program's marker line prints exactly once. A missing file is
           # refused too, so the writes must report success.
           runtime="$GITHUB_WORKSPACE/smoke-runtime/unsigned-cwasm"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch x86-64 --release --memory 2G \
-            --accel kvm \
-            --runtime-dir "$runtime" --keep-runtime-dir \
-            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --boot-program python3 \
-            --boot-program wasix-atomic-wait-timeout --no-compiler-plugin \
-            shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
-            -c 'python3 -c "import pathlib; b = pathlib.Path(\"/bin/wasix-atomic-wait-timeout\").read_bytes(); pathlib.Path(\"/copy\").write_bytes(b); f = bytearray(b); f[-13] ^= 1; pathlib.Path(\"/forged\").write_bytes(bytes(f))" && echo cwasm:written; /bin/wasix-atomic-wait-timeout && echo original:ran; /copy && echo copy:ran || echo copy:refused; /forged && echo forged:ran || echo forged:refused' \
-            2>&1 > unsigned-cwasm-smoke.out | tee "$runtime/inspector.log"
-          cat unsigned-cwasm-smoke.out
-          grep -Fqx cwasm:written unsigned-cwasm-smoke.out
-          grep -Fqx original:ran unsigned-cwasm-smoke.out
-          grep -Fqx copy:refused unsigned-cwasm-smoke.out
-          test "$(grep -cF copy:ran unsigned-cwasm-smoke.out)" -eq 0
-          grep -Fqx forged:refused unsigned-cwasm-smoke.out
-          test "$(grep -cF forged:ran unsigned-cwasm-smoke.out)" -eq 0
-          test "$(grep -cFx atomic-wait-timeout:ok unsigned-cwasm-smoke.out)" -eq 1
-          ! grep -Fq 'Kernel panic' unsigned-cwasm-smoke.out
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name x86-64-unsigned-cwasm \
+            --runtime-dir "$runtime" \
+            --expect-line cwasm:written \
+            --expect-line original:ran \
+            --expect-line copy:refused \
+            --forbid-stdout copy:ran \
+            --expect-line forged:refused \
+            --forbid-stdout forged:ran \
+            --expect-line-count 'atomic-wait-timeout:ok=1' \
+            --forbid-stdout 'Kernel panic' \
+            -- vm --arch x86-64 --release --memory 2G \
+              --accel kvm \
+              --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --boot-program python3 \
+              --boot-program wasix-atomic-wait-timeout --no-compiler-plugin \
+              shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
+              -c 'python3 -c "import pathlib; b = pathlib.Path(\"/bin/wasix-atomic-wait-timeout\").read_bytes(); pathlib.Path(\"/copy\").write_bytes(b); f = bytearray(b); f[-13] ^= 1; pathlib.Path(\"/forged\").write_bytes(bytes(f))" && echo cwasm:written; /bin/wasix-atomic-wait-timeout && echo original:ran; /copy && echo copy:ran || echo copy:refused; /forged && echo forged:ran || echo forged:refused'
       - name: Time out a memory.atomic.wait nobody notifies
         # A wait that is never cut short hangs here, not in a later step.
         timeout-minutes: 5
         shell: bash
         working-directory: helios
         run: |
-          # Without this the step reports tee's status, not the
-          # command's, and a runner script that fails is invisible.
-          set -o pipefail
           # A timed wait on bare metal used to re-park for its whole
           # timeout after every wake and never return TimedOut (#455).
           # The guest waits 20 ms with no notifier and prints its marker
           # only for result 2 after at least that long; a regression hangs
           # and the lane's timeout names it.
           runtime="$GITHUB_WORKSPACE/smoke-runtime/atomic-wait-timeout"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch x86-64 --release --memory 2G \
-            --accel kvm \
-            --runtime-dir "$runtime" --keep-runtime-dir \
-            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
-            --boot-program wasix-atomic-wait-timeout --no-compiler-plugin \
-            shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
-            -c '/bin/wasix-atomic-wait-timeout' \
-            2>&1 > atomic-wait-timeout-smoke.out | tee "$runtime/inspector.log"
-          cat atomic-wait-timeout-smoke.out
-          grep -Fqx atomic-wait-timeout:ok atomic-wait-timeout-smoke.out
-          ! grep -Fq 'Kernel panic' atomic-wait-timeout-smoke.out
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name x86-64-atomic-wait-timeout \
+            --runtime-dir "$runtime" \
+            --expect-line atomic-wait-timeout:ok \
+            --forbid-stdout 'Kernel panic' \
+            -- vm --arch x86-64 --release --memory 2G \
+              --accel kvm \
+              --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+              --boot-program wasix-atomic-wait-timeout --no-compiler-plugin \
+              shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
+              -c '/bin/wasix-atomic-wait-timeout'
       - name: Kill a thread parked in memory.atomic.wait
         # A wait that is never cut short hangs here, not in a later step.
         timeout-minutes: 5
         shell: bash
         working-directory: helios
         run: |
-          # Without this the step reports tee's status, not the
-          # command's, and a runner script that fails is invisible.
-          set -o pipefail
           # A thread parked forever in memory.atomic.wait32 used to panic
           # the kernel when a kill or signal dropped its call (#445). The
           # parent signals it and prints its marker only after thread_join
           # returns, which needs the parked fiber to have unwound.
           runtime="$GITHUB_WORKSPACE/smoke-runtime/atomic-wait-kill"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch x86-64 --release --memory 2G \
-            --accel kvm \
-            --runtime-dir "$runtime" --keep-runtime-dir \
-            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
-            --boot-program wasix-atomic-wait-kill --no-compiler-plugin \
-            shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
-            -c '/bin/wasix-atomic-wait-kill' \
-            2>&1 > "$runtime/guest.log" | tee "$runtime/inspector.log"
-          cat "$runtime/guest.log"
-          grep -Fqx atomic-wait-kill:ok "$runtime/guest.log"
-          ! grep -Fq 'Kernel panic' "$runtime/guest.log"
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name x86-64-atomic-wait-kill \
+            --runtime-dir "$runtime" \
+            --expect-line atomic-wait-kill:ok \
+            --forbid-stdout 'Kernel panic' \
+            -- vm --arch x86-64 --release --memory 2G \
+              --accel kvm \
+              --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+              --boot-program wasix-atomic-wait-kill --no-compiler-plugin \
+              shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
+              -c '/bin/wasix-atomic-wait-kill'
       - name: End a process whose threads are still running
         # A process that leaves its threads running hangs here, not in a
         # later step.
@@ -3314,9 +3242,6 @@ jobs:
         shell: bash
         working-directory: helios
         run: |
-          # Without this the step reports tee's status, not the
-          # command's, and a runner script that fails is invisible.
-          set -o pipefail
           # A WASIX process whose main returned left its threads running,
           # and each kept a clone of the session's stdout open, so the
           # shell reading it never returned (#462). Main returns with one
@@ -3324,19 +3249,18 @@ jobs:
           # in pure wasm; the process must end with main's status, and
           # the shell's echo after it proves its output closed.
           runtime="$GITHUB_WORKSPACE/smoke-runtime/orphan-threads"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch x86-64 --release --memory 2G \
-            --accel kvm \
-            --runtime-dir "$runtime" --keep-runtime-dir \
-            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
-            --boot-program wasix-orphan-threads --no-compiler-plugin \
-            shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
-            -c '/bin/wasix-orphan-threads; echo orphan-threads:exit=$?' \
-            2>&1 > "$runtime/guest.log" | tee "$runtime/inspector.log"
-          cat "$runtime/guest.log"
-          grep -Fqx orphan-threads:ok "$runtime/guest.log"
-          grep -Fqx orphan-threads:exit=0 "$runtime/guest.log"
-          ! grep -Fq 'Kernel panic' "$runtime/guest.log"
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name x86-64-orphan-threads \
+            --runtime-dir "$runtime" \
+            --expect-line orphan-threads:ok \
+            --expect-line orphan-threads:exit=0 \
+            --forbid-stdout 'Kernel panic' \
+            -- vm --arch x86-64 --release --memory 2G \
+              --accel kvm \
+              --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+              --boot-program wasix-orphan-threads --no-compiler-plugin \
+              shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
+              -c '/bin/wasix-orphan-threads; echo orphan-threads:exit=$?'
       - name: End a process from proc_exit on a spawned thread
         # A thread's proc_exit that ends only that thread leaves main
         # parked and hangs here, not in a later step.
@@ -3344,29 +3268,25 @@ jobs:
         shell: bash
         working-directory: helios
         run: |
-          # Without this the step reports tee's status, not the
-          # command's, and a runner script that fails is invisible.
-          set -o pipefail
           # POSIX exit ends the whole process from any thread (#469).
           # Main parks forever in memory.atomic.wait32 and a spawned
           # thread calls proc_exit(7): the process must end with 7, and
           # the shell's echo after it proves its output closed.
           runtime="$GITHUB_WORKSPACE/smoke-runtime/thread-proc-exit"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch x86-64 --release --memory 2G \
-            --accel kvm \
-            --runtime-dir "$runtime" --keep-runtime-dir \
-            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
-            --boot-program wasix-thread-proc-exit --no-compiler-plugin \
-            shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
-            -c '/bin/wasix-thread-proc-exit; echo thread-proc-exit:exit=$?' \
-            2>&1 > "$runtime/guest.log" | tee "$runtime/inspector.log"
-          cat "$runtime/guest.log"
-          grep -Fqx thread-proc-exit:spawned "$runtime/guest.log"
-          grep -Fqx thread-proc-exit:parking "$runtime/guest.log"
-          grep -Fqx thread-proc-exit:exiting "$runtime/guest.log"
-          grep -Fqx thread-proc-exit:exit=7 "$runtime/guest.log"
-          ! grep -Fq 'Kernel panic' "$runtime/guest.log"
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name x86-64-thread-proc-exit \
+            --runtime-dir "$runtime" \
+            --expect-line thread-proc-exit:spawned \
+            --expect-line thread-proc-exit:parking \
+            --expect-line thread-proc-exit:exiting \
+            --expect-line thread-proc-exit:exit=7 \
+            --forbid-stdout 'Kernel panic' \
+            -- vm --arch x86-64 --release --memory 2G \
+              --accel kvm \
+              --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+              --boot-program wasix-thread-proc-exit --no-compiler-plugin \
+              shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
+              -c '/bin/wasix-thread-proc-exit; echo thread-proc-exit:exit=$?'
       - name: Replace a process from proc_exec on a spawned thread
         # An exec on a thread that is dropped leaves main parked and
         # hangs here, not in a later step.
@@ -3374,9 +3294,6 @@ jobs:
         shell: bash
         working-directory: helios
         run: |
-          # Without this the step reports tee's status, not the
-          # command's, and a runner script that fails is invisible.
-          set -o pipefail
           # POSIX execve replaces the whole process from any thread
           # (#470). Main parks forever in memory.atomic.wait32 and a
           # spawned thread execs /bin/dash -c 'echo thread-exec:replaced':
@@ -3384,22 +3301,21 @@ jobs:
           # process and exit 0, and the shell's echo after it proves the
           # output closed.
           runtime="$GITHUB_WORKSPACE/smoke-runtime/thread-exec"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch x86-64 --release --memory 2G \
-            --accel kvm \
-            --runtime-dir "$runtime" --keep-runtime-dir \
-            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
-            --boot-program wasix-thread-exec --no-compiler-plugin \
-            shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
-            -c '/bin/wasix-thread-exec; echo thread-exec:exit=$?' \
-            2>&1 > "$runtime/guest.log" | tee "$runtime/inspector.log"
-          cat "$runtime/guest.log"
-          grep -Fqx thread-exec:spawned "$runtime/guest.log"
-          grep -Fqx thread-exec:parking "$runtime/guest.log"
-          grep -Fqx thread-exec:exec "$runtime/guest.log"
-          grep -Fqx thread-exec:replaced "$runtime/guest.log"
-          grep -Fqx thread-exec:exit=0 "$runtime/guest.log"
-          ! grep -Fq 'Kernel panic' "$runtime/guest.log"
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name x86-64-thread-exec \
+            --runtime-dir "$runtime" \
+            --expect-line thread-exec:spawned \
+            --expect-line thread-exec:parking \
+            --expect-line thread-exec:exec \
+            --expect-line thread-exec:replaced \
+            --expect-line thread-exec:exit=0 \
+            --forbid-stdout 'Kernel panic' \
+            -- vm --arch x86-64 --release --memory 2G \
+              --accel kvm \
+              --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+              --boot-program wasix-thread-exec --no-compiler-plugin \
+              shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
+              -c '/bin/wasix-thread-exec; echo thread-exec:exit=$?'
       - name: End a process from a trap on a spawned thread
         # A trap that ends only its thread leaves main parked and hangs
         # here, not in a later step.
@@ -3799,20 +3715,18 @@ jobs:
         shell: bash
         working-directory: helios
         run: |
-          set -o pipefail
           runtime="$GITHUB_WORKSPACE/smoke-runtime/swap-cycle"
-          mkdir -p "$runtime"
-          ./target/release/helios vm --arch x86-64 --release --memory 2G \
-            --accel kvm \
-            --runtime-dir "$runtime" --keep-runtime-dir \
-            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
-            --boot-program procbench --no-compiler-plugin \
-            shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
-            -c '/bin/procbench swap-cycle --mib 64 /bin/procbench' \
-            2>&1 > swap-cycle.out | tee "$runtime/inspector.log"
-          cat swap-cycle.out
-          grep -Fqx swap-cycle:16384 swap-cycle.out
-          ! grep -Fq 'Kernel panic' "$runtime/debug-serial.log"
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name x86-64-swap-cycle \
+            --runtime-dir "$runtime" \
+            --expect-line swap-cycle:16384 \
+            --forbid-serial 'Kernel panic' \
+            -- vm --arch x86-64 --release --memory 2G \
+              --accel kvm \
+              --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+              --boot-program procbench --no-compiler-plugin \
+              shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
+              -c '/bin/procbench swap-cycle --mib 64 /bin/procbench'
       # The host keeps its own copy of the debug serial, written by the
       # QEMU chardev before the inspector frames a byte of it. A stage
       # marker broken in that copy was lost inside QEMU's transmit
@@ -4314,34 +4228,31 @@ jobs:
         shell: bash
         working-directory: helios
         run: |
-          # Without this the step reports tee's status, not the
-          # command's, and a runner script that fails is invisible.
-          set -o pipefail
-          runtime="$GITHUB_WORKSPACE/smoke-runtime/venus"
-          mkdir -p "$runtime"
           # `--renderer` makes the desktop's GPU `virtio-gpu-gl` with
           # Venus and blobs and backs the guest's RAM with a shared memfd;
           # `egl-headless` is the GL context it renders through.
-          ./target/debug/helios vm --arch x86-64 --memory 2G \
-            --accel kvm \
-            --runtime-dir "$runtime" --keep-runtime-dir \
-            --renderer virtio-gpu-gl --renderer-hostmem 256M \
-            --display egl-headless \
-            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
-            --boot-program gpu-test --no-compiler-plugin \
-            shell --shell /bin/dash -c 'gpu-test --expect-renderer && echo gpu-ok' \
-            2>&1 > venus-smoke.out | tee "$runtime/inspector.log"
-          cat venus-smoke.out
-          grep -Fqx gpu-ok venus-smoke.out
-          # What the device negotiated, on the kernel's boot line.
-          grep -aFq '3d=virgl blob=on context-init=on' "$runtime/debug-serial.log"
-          # Each step the program reports: the context's fence, both
+          # Asserts what the device negotiated on the kernel's boot line
+          # and each step the program reports: the context's fence, both
           # blobs written and read back, and the second instance.
-          for line in 'gpu-test:opened' 'gpu-test:fence ring=0' \
-              'gpu-test:host-blob ok' 'gpu-test:guest-blob ok' \
-              'gpu-test:instances=2' 'gpu-test:venus ring-reply ok'; do
-            grep -Fq "$line" venus-smoke.out
-          done
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name x86-64-venus-gpu-test \
+            --inspector ./target/debug/helios \
+            --runtime-dir "$GITHUB_WORKSPACE/smoke-runtime/venus" \
+            --expect-line gpu-ok \
+            --expect-serial '3d=virgl blob=on context-init=on' \
+            --expect-stdout 'gpu-test:opened' \
+            --expect-stdout 'gpu-test:fence ring=0' \
+            --expect-stdout 'gpu-test:host-blob ok' \
+            --expect-stdout 'gpu-test:guest-blob ok' \
+            --expect-stdout 'gpu-test:instances=2' \
+            --expect-stdout 'gpu-test:venus ring-reply ok' \
+            -- vm --arch x86-64 --memory 2G \
+              --accel kvm \
+              --renderer virtio-gpu-gl --renderer-hostmem 256M \
+              --display egl-headless \
+              --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+              --boot-program gpu-test --no-compiler-plugin \
+              shell --shell /bin/dash -c 'gpu-test --expect-renderer && echo gpu-ok'
       # The whole WebGPU path: the provider plugged into `pride-flag`
       # draws over Venus, the canvas presents to the compositor, and the
       # capture is what the scanout shows.
@@ -4425,23 +4336,21 @@ jobs:
           runtime="$GITHUB_WORKSPACE/smoke-runtime/linux-vulkan"
           mkdir -p "$runtime"
           bash linux/tests/stage-vulkan-rootfs.sh "$runtime/bootfs"
-          if ! ./target/debug/helios vm --arch x86-64 --memory 2G \
-            --accel kvm --kernel-feature linux \
-            --runtime-dir "$runtime" --keep-runtime-dir \
-            --bootfs-root "$runtime/bootfs" \
-            --renderer virtio-gpu-gl --renderer-hostmem 256M \
-            --display egl-headless \
-            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
-            --no-compiler-plugin \
-            shell --shell /bin/dash -c 'LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.json MESA_SHADER_CACHE_DISABLE=true /linux/vulkan-compute 2>&1' \
-            2>&1 > linux-vulkan-smoke.out | tee "$runtime/inspector.log"; then
-            cat linux-vulkan-smoke.out || true
-            exit 1
-          fi
-          cat linux-vulkan-smoke.out
-          grep -Fq 'vulkan-compute:device=' linux-vulkan-smoke.out
-          grep -Fqx 'vulkan-compute:mapped-input' linux-vulkan-smoke.out
-          grep -Fqx 'vulkan-compute:ok' linux-vulkan-smoke.out
+          "$HELIOS_CLI_BIN" boot-smoke \
+            --name x86-64-venus-linux-vulkan \
+            --inspector ./target/debug/helios \
+            --runtime-dir "$runtime" \
+            --expect-stdout 'vulkan-compute:device=' \
+            --expect-line 'vulkan-compute:mapped-input' \
+            --expect-line 'vulkan-compute:ok' \
+            -- vm --arch x86-64 --memory 2G \
+              --accel kvm --kernel-feature linux \
+              --bootfs-root "$runtime/bootfs" \
+              --renderer virtio-gpu-gl --renderer-hostmem 256M \
+              --display egl-headless \
+              --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+              --no-compiler-plugin \
+              shell --shell /bin/dash -c 'LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.json MESA_SHADER_CACHE_DISABLE=true /linux/vulkan-compute 2>&1'
       - name: Print the QEMU crash backtrace
         if: failure()
         shell: bash
@@ -4477,8 +4386,7 @@ jobs:
           name: smoke-x86-64-venus-runtime
           path: |
             smoke-runtime/*/*.log
-            helios/venus-smoke.out
-            helios/linux-vulkan-smoke.out
+            smoke-runtime/*/shell.out
           if-no-files-found: warn
           retention-days: 7
       - name: Prune the precompiled cwasm cache

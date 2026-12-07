@@ -9,6 +9,7 @@ use console::Style;
 
 use crate::artifact_cache::CacheStats;
 use crate::bench::BenchError;
+use crate::ci_smoke::BootSmokeError;
 use crate::components::ComponentBuildError;
 use crate::prebuilt_artifact::{ArtifactFetchError, ArtifactStageError};
 use crate::wasi_sdk::WasiSdkError;
@@ -200,6 +201,10 @@ pub(crate) fn hint_for_error(error: &CliError) -> Option<String> {
         return hint_for_bench(bench);
     }
 
+    if let CliError::BootSmoke(smoke) = error {
+        return hint_for_boot_smoke(smoke);
+    }
+
     if let CliError::WasiTools(wasi_tools) = error {
         return hint_for_wasi_tools(wasi_tools);
     }
@@ -221,6 +226,18 @@ fn hint_for_bench(error: &BenchError) -> Option<String> {
         }
         BenchError::InspectorMissing { .. } => Some(
             "run `helios-cli bench workload --build-only` first or omit `--no-build`".to_owned(),
+        ),
+        _ => None,
+    }
+}
+
+fn hint_for_boot_smoke(error: &BootSmokeError) -> Option<String> {
+    match error {
+        BootSmokeError::InspectorSpawn { program, .. } => Some(format!(
+            "ensure `{program}` is built (or pass `--inspector <PATH>`)"
+        )),
+        BootSmokeError::MissingRuntimeDir { .. } => Some(
+            "pass `--runtime-dir <DIR>` so debug-serial and trace logs are retained".to_owned(),
         ),
         _ => None,
     }
@@ -255,7 +272,6 @@ fn hint_for_wasi_tools_smoke(error: &WasiToolsSmokeError) -> Option<String> {
         _ => None,
     }
 }
-
 fn hint_for_profile_fetch(error: &ProfileFetchError) -> Option<String> {
     match error {
         ProfileFetchError::Token { variable } => Some(format!(
@@ -634,6 +650,16 @@ mod tests {
             hint_for_error(&missing_zig)
                 .expect("missing tool hint")
                 .contains("zig")
+        );
+
+        let missing_rt = CliError::BootSmoke(BootSmokeError::MissingRuntimeDir {
+            name: "iommu".to_owned(),
+            requirement: "debug-serial.log assertions",
+        });
+        assert!(
+            hint_for_error(&missing_rt)
+                .expect("missing runtime-dir hint")
+                .contains("--runtime-dir")
         );
 
         let unsupported_wasmtime = CliError::WasiTools(WasiToolsError::UnsupportedWasmtimeHost {

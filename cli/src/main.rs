@@ -50,6 +50,7 @@ use wit_component::ComponentEncoder;
 mod artifact_cache;
 mod bench;
 mod boot_kernel;
+mod ci_smoke;
 mod components;
 mod diagnostics;
 mod kernel_image;
@@ -75,6 +76,8 @@ enum CliError {
     ArtifactStage(#[from] prebuilt_artifact::ArtifactStageError),
     #[error("{0}")]
     Bench(#[from] bench::BenchError),
+    #[error("{0}")]
+    BootSmoke(#[from] ci_smoke::BootSmokeError),
     #[error("{0}")]
     ComponentBuild(#[from] components::ComponentBuildError),
     #[error("{0}")]
@@ -832,6 +835,9 @@ enum Commands {
     ArtifactStage(prebuilt_artifact::ArtifactStageCommand),
     /// Run Helios workload/AOT benchmarks and build Linux-native benchmark counterparts.
     Bench(bench::BenchCommand),
+    /// Boot a guest via `helios-inspector` and assert on stdout, inspector log,
+    /// debug serial, and wall-clock outputs.
+    BootSmoke(Box<ci_smoke::BootSmokeCommand>),
     /// Parse and statically validate a `component.toml` directory tree and emit
     /// static native Rust routing tables and supervisor definitions.
     ComponentCodegen(components::ComponentCodegenCommand),
@@ -1408,6 +1414,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
             )?)
         }
         Commands::Bench(command) => Ok(bench::run(command, cli.workspace_root.as_deref())?),
+        Commands::BootSmoke(command) => Ok(ci_smoke::run(&command)?),
         Commands::ComponentCodegen(command) => Ok(components::run_component_codegen(
             &command,
             cli.workspace_root.as_deref(),
