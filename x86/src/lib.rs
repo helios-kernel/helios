@@ -974,6 +974,14 @@ where
                 (*address, dma)
             })
             .collect();
+    let (swap_handle, swap_disk) = helios_kernel::install_swap::<_, block::SwapBackend>(
+        kernel.spawner(),
+        kernel.timer(),
+        cpu.clone(),
+        debug_state.instance_registry(),
+        kernel.native_spaces(),
+    );
+    debug_state.install_swap(swap_handle);
     for block in block::install(
         cpu,
         kernel,
@@ -982,6 +990,7 @@ where
         destination_apic_id,
         debug_state,
         root_entropy,
+        swap_disk,
     ) {
         hibernate_devices.blocks.push(block.device.device().clone());
         routes.add_block(block.vector, block.device);
