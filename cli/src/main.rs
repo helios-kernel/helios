@@ -57,6 +57,7 @@ mod splash;
 mod venus_fetch;
 mod wasi_sdk;
 mod wasi_tools;
+mod wasi_tools_smoke;
 
 /// Why a `helios-cli` invocation did not do what it was asked.
 ///
@@ -85,6 +86,8 @@ enum CliError {
     VenusProtocolFetch(#[from] venus_fetch::VenusFetchError),
     #[error("{0}")]
     WasiTools(#[from] wasi_tools::WasiToolsError),
+    #[error("{0}")]
+    WasiToolsSmoke(#[from] wasi_tools_smoke::WasiToolsSmokeError),
     #[error("{0}")]
     WasmBuild(#[from] WasmProgramsError),
     #[error("{0}")]
@@ -842,7 +845,7 @@ enum Commands {
     KernelPrebuild(KernelPrebuildCommand),
     LimineUefiImage(LimineUefiImageCommand),
     ProfileFetch(ProfileFetchCommand),
-    /// Stage and verify WASI/WASIX tooling artifacts under `artifacts/`.
+    /// Stage, verify, and smoke-test WASI/WASIX tooling artifacts.
     WasiTools(wasi_tools::WasiToolsCommand),
     /// Build the architecture-independent guest wasm once: the compiler
     /// plugin and every program under `programs/`. `kernel-prebuild
@@ -1425,7 +1428,14 @@ fn run(cli: Cli) -> Result<(), CliError> {
         Commands::LimineUefiImage(command) => Ok(run_limine_uefi_image(command)?),
         Commands::WasiTools(command) => {
             let workspace_root = WorkspaceRoot::resolve(cli.workspace_root.as_deref())?;
-            Ok(wasi_tools::run(command, &workspace_root)?)
+            match command.command {
+                wasi_tools::WasiToolsSubcommand::Build(args) => {
+                    Ok(wasi_tools::run_build(&args, &workspace_root)?)
+                }
+                wasi_tools::WasiToolsSubcommand::Smoke(args) => {
+                    Ok(wasi_tools_smoke::run_smoke_suite(&args, &workspace_root)?)
+                }
+            }
         }
         Commands::WasmBuild(command) => Ok(run_wasm_build(
             &command,

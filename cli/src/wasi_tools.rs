@@ -339,7 +339,10 @@ pub(crate) struct WasiToolsCommand {
 pub(crate) enum WasiToolsSubcommand {
     /// Stage CPython, WASIX shells/coreutils, QuickJS (with wasm SIMD),
     /// WASIX conformance modules, and Rust WASI tools under `artifacts/`.
-    Build(WasiToolsBuildArgs),
+    Build(Box<WasiToolsBuildArgs>),
+    /// Assemble WASIX conformance fixtures, validate shell WASIX imports,
+    /// and boot the local WASI/WASIX smoke matrix through `helios-inspector`.
+    Smoke(crate::wasi_tools_smoke::WasiToolsSmokeArgs),
 }
 
 /// Options for `helios-cli wasi-tools build`.
@@ -512,18 +515,8 @@ pub(crate) enum WasiToolsError {
     },
 }
 
-/// Entry point for `helios-cli wasi-tools`.
-pub(crate) fn run(
-    command: WasiToolsCommand,
-    workspace_root: &WorkspaceRoot,
-) -> Result<(), WasiToolsError> {
-    match command.command {
-        WasiToolsSubcommand::Build(args) => run_build(&args, workspace_root),
-    }
-}
-
 /// Runs the full WASI/WASIX staging pipeline.
-fn run_build(
+pub(crate) fn run_build(
     args: &WasiToolsBuildArgs,
     workspace_root: &WorkspaceRoot,
 ) -> Result<(), WasiToolsError> {
@@ -1781,7 +1774,7 @@ mod tests {
         match cli.command {
             Commands::WasiTools(WasiToolsCommand {
                 command: WasiToolsSubcommand::Build(args),
-            }) => Ok(args),
+            }) => Ok(*args),
             _ => panic!("expected wasi-tools build subcommand"),
         }
     }

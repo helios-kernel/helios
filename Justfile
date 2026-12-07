@@ -638,6 +638,9 @@ warm-test-embedded-debugger:
 wasi-tools-build *args:
     {{ cli }} wasi-tools build {{ args }}
 
+# Run the local WASI/WASIX smoke suite through `helios-inspector`.
+wasi-tools-smoke *args:
+    {{ cli }} wasi-tools smoke {{ args }}
 # Unit tests and lint of the benchmark-suite tooling (tools/bench); no benchmark runs.
 check-bench-tools:
     #!/usr/bin/env bash
