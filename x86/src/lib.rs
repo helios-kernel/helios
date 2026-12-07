@@ -1758,6 +1758,7 @@ impl Cpu for X86Cpu {
                 )
             });
 
+        DEBUG_CONSOLE.stop_async_drain_and_flush(&DebugSerial);
         x86_64::instructions::interrupts::disable();
         // SAFETY: `pm1a_cnt_port` is the ACPI FADT PM1a_CNT_BLK I/O port
         // validated during ACPI bring-up; writing `(SLP_TYPa << 10) | SLP_EN`
@@ -1800,6 +1801,7 @@ impl Cpu for X86Cpu {
                 )
             });
 
+        DEBUG_CONSOLE.stop_async_drain_and_flush(&DebugSerial);
         x86_64::instructions::interrupts::disable();
         match action {
             smp::X86ResetAction::SystemIo { port, value } => {

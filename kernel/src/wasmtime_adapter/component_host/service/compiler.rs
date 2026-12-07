@@ -954,7 +954,7 @@ where
         }
     }
     if profile {
-        store.context.write_serial.emit_fmt(format_args!(
+        store.context.write_serial.emit_fmt_sync(format_args!(
             "aot-write us={} bytes={}\n",
             monotonic_nanos(&store.context.cpu).saturating_sub(write_started_ns) / 1_000,
             total_len,
@@ -1020,7 +1020,7 @@ where
         });
     }
     if !diagnostic.is_empty() {
-        store.context.write_serial.emit(&diagnostic);
+        store.context.write_serial.emit_sync(&diagnostic);
     }
     phases.diagnostic_done_ns = if profile {
         monotonic_nanos(&store.context.cpu)

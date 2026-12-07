@@ -92,7 +92,7 @@ fn gated_target_enabled(target: &str) -> bool {
 /// `DEBUG`/`TRACE` callsite can answer `never()`: [`enabled`] returns
 /// false for all of them, and the callsite-local interest cache then
 /// costs one atomic load per event and no subscriber call.
-fn any_diagnostic_gate_open() -> bool {
+pub(crate) fn any_diagnostic_gate_open() -> bool {
     DIAGNOSTIC_TARGETS
         .iter()
         .any(|entry| entry.enabled.load(Ordering::Relaxed))

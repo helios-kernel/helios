@@ -1431,6 +1431,9 @@ where
         ),
         &poller,
     );
+    if has_debug_serial {
+        write_serial.flush();
+    }
     // As Linux syncs and unmounts before it powers off: what the writable
     // mounts hold reaches their devices before the machine goes down.
     kernel.run_local_future_with_poller(
@@ -1587,6 +1590,99 @@ where
     kernel.run_with_steps_and_poller(&steps, &poller)
 }
 
+/// Per-processor lifecycle step for background debug-console UART draining.
+///
+/// Only non-bootstrap processors spawn a local drain worker so synchronous UART
+/// I/O never stalls bootstrap-pinned device pumps (such as vsock). On processor
+/// offline the local task is cancelled and unregistered so CPU hotplug never
+/// hits `OfflineRefusal::PinnedTasks`, and if the last AP goes offline any
+/// remaining queued segments are flushed synchronously.
+struct DebugConsoleDrainStep {
+    write_serial: crate::DebugSerialWriter,
+    enabled: bool,
+    worker: core::cell::RefCell<Option<crate::exec::LocalJoinHandle<()>>>,
+}
+
+impl DebugConsoleDrainStep {
+    fn start<KernelCpu, WatchdogImpl, MeasuredBootImpl>(
+        kernel: &crate::Kernel<KernelCpu, WatchdogImpl, MeasuredBootImpl>,
+        write_serial: crate::DebugSerialWriter,
+    ) -> Self
+    where
+        KernelCpu: Cpu + Clone,
+        WatchdogImpl: Watchdog + Clone,
+        MeasuredBootImpl: MeasuredBoot,
+    {
+        let topology = kernel.topology();
+        let enabled = kernel.devices().has_debug_serial
+            && helios_hal::cpu::current_processor() != topology.bootstrap_processor;
+        let step = Self {
+            write_serial,
+            enabled,
+            worker: core::cell::RefCell::new(None),
+        };
+        if enabled {
+            step.spawn_worker(kernel);
+        }
+        step
+    }
+
+    fn spawn_worker<KernelCpu, WatchdogImpl, MeasuredBootImpl>(
+        &self,
+        kernel: &crate::Kernel<KernelCpu, WatchdogImpl, MeasuredBootImpl>,
+    ) where
+        KernelCpu: Cpu + Clone,
+        WatchdogImpl: Watchdog + Clone,
+        MeasuredBootImpl: MeasuredBoot,
+    {
+        self.write_serial.register_async_drain_worker();
+        let write_serial = self.write_serial;
+        let handle = kernel.spawn_local(async move {
+            write_serial.drive_async_drain_worker().await;
+        });
+        let previous = self.worker.replace(Some(handle));
+        assert!(
+            previous.is_none(),
+            "processor {} started its debug console drain worker twice",
+            helios_hal::cpu::current_processor().id()
+        );
+    }
+}
+
+impl crate::exec::ProcessorStep for DebugConsoleDrainStep {
+    fn online<KernelCpu, WatchdogImpl, MeasuredBootImpl>(
+        &self,
+        kernel: &crate::Kernel<KernelCpu, WatchdogImpl, MeasuredBootImpl>,
+    ) where
+        KernelCpu: Cpu + Clone,
+        WatchdogImpl: Watchdog + Clone,
+        MeasuredBootImpl: MeasuredBoot,
+    {
+        if self.enabled {
+            self.spawn_worker(kernel);
+        }
+    }
+
+    fn offline<KernelCpu, WatchdogImpl, MeasuredBootImpl>(
+        &self,
+        _kernel: &crate::Kernel<KernelCpu, WatchdogImpl, MeasuredBootImpl>,
+        _successor: helios_hal::cpu::ProcessorId,
+    ) -> Result<(), crate::exec::OfflineRefusal>
+    where
+        KernelCpu: Cpu + Clone,
+        WatchdogImpl: Watchdog + Clone,
+        MeasuredBootImpl: MeasuredBoot,
+    {
+        if self.enabled {
+            // Dropping the local handle cancels the task; `ExecutorStep::offline`
+            // drops the future next and releases `drain_worker_busy`.
+            drop(self.worker.take());
+            self.write_serial.unregister_async_drain_worker();
+        }
+        Ok(())
+    }
+}
+
 pub fn run_component_host_processor_forever<
     CpuImpl,
     Net,
@@ -1616,7 +1712,8 @@ where
     // offline.
     let network = NetworkStep::start(&kernel, &debug_state);
     let http_client = PerProcessorHttpStep::start(&cpu, &kernel, &debug_state);
-    let steps = (network, http_client);
+    let debug_console = DebugConsoleDrainStep::start(&kernel, write_serial);
+    let steps = (network, (http_client, debug_console));
     let topology = kernel.topology();
     // Every backend's bootstrap processor reaches here only after starting
     // its secondaries, and a backend enables its mechanisms on a processor
@@ -3841,7 +3938,7 @@ fn emit_compiler_phase_report(
     thread_reports: &CompilerThreadReports,
     output_bytes: usize,
 ) {
-    write_serial.emit_fmt(format_args!(
+    write_serial.emit_fmt_sync(format_args!(
         "aot-phases processor={} plugin_cached={} slot_us={} plugin_us={} instantiate_us={} input_us={} compile_us={} diagnostic_us={} output_copy_us={} join_us={} sign_us={} output_bytes={}\n",
         phases.processor,
         phases.plugin_cached,
@@ -3857,7 +3954,7 @@ fn emit_compiler_phase_report(
         output_bytes,
     ));
     for report in thread_reports {
-        write_serial.emit_fmt(format_args!(
+        write_serial.emit_fmt_sync(format_args!(
             "aot-thread id={} processor={} queued_us={} instantiate_us={} run_us={} start_after_compile_begin_us={} finish_after_compile_end_us={}\n",
             report.thread_id,
             report.processor,

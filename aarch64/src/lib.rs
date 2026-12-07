@@ -1750,6 +1750,9 @@ impl Cpu for Aarch64Cpu {
                  (checked device tree /psci node method and ACPI FADT ARM_BOOT_ARCH PSCI_COMPLIANT)"
             )
         });
+        if DEBUG_SERIAL_BASE.load(Ordering::Acquire) != 0 {
+            DEBUG_CONSOLE.stop_async_drain_and_flush(&active_debug_serial());
+        }
         mask_irq();
         psci.system_off()
     }
@@ -1761,6 +1764,9 @@ impl Cpu for Aarch64Cpu {
                  (checked device tree /psci node method and ACPI FADT ARM_BOOT_ARCH PSCI_COMPLIANT)"
             )
         });
+        if DEBUG_SERIAL_BASE.load(Ordering::Acquire) != 0 {
+            DEBUG_CONSOLE.stop_async_drain_and_flush(&active_debug_serial());
+        }
         mask_irq();
         psci.system_reset()
     }
