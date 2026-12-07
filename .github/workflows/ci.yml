@@ -4152,7 +4152,7 @@ jobs:
           runtime="$GITHUB_WORKSPACE/smoke-runtime/linux-vulkan"
           mkdir -p "$runtime"
           bash linux/tests/stage-vulkan-rootfs.sh "$runtime/bootfs"
-          ./target/debug/helios vm --arch x86-64 --memory 2G \
+          if ! ./target/debug/helios vm --arch x86-64 --memory 2G \
             --accel kvm --kernel-feature linux \
             --runtime-dir "$runtime" --keep-runtime-dir \
             --bootfs-root "$runtime/bootfs" \
@@ -4160,8 +4160,11 @@ jobs:
             --display egl-headless \
             --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
             --no-compiler-plugin \
-            shell --shell /bin/dash -c 'LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.json MESA_SHADER_CACHE_DISABLE=true /linux/vulkan-compute' \
-            2>&1 > linux-vulkan-smoke.out | tee "$runtime/inspector.log"
+            shell --shell /bin/dash -c 'LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.json MESA_SHADER_CACHE_DISABLE=true /linux/vulkan-compute 2>&1' \
+            2>&1 > linux-vulkan-smoke.out | tee "$runtime/inspector.log"; then
+            cat linux-vulkan-smoke.out || true
+            exit 1
+          fi
           cat linux-vulkan-smoke.out
           grep -Fq 'vulkan-compute:device=' linux-vulkan-smoke.out
           grep -Fqx 'vulkan-compute:mapped-input' linux-vulkan-smoke.out

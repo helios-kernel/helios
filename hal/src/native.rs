@@ -115,7 +115,8 @@
 //! - User mode cannot read kernel memory through a speculative load the
 //!   privilege check refuses only at retirement: the processor declares
 //!   itself unaffected by rogue data cache load, x86
-//!   `IA32_ARCH_CAPABILITIES.RDCL_NO` and AArch64 `ID_AA64PFR0_EL1.CSV3`.
+//!   `IA32_ARCH_CAPABILITIES.RDCL_NO` (or AMD's `AuthenticAMD` architectural
+//!   immunity) and AArch64 `ID_AA64PFR0_EL1.CSV3`.
 //!   No processor that lacks it runs user code, because the kernel's half
 //!   stays mapped and no page-table isolation separates it.
 
