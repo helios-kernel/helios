@@ -4863,14 +4863,15 @@ jobs:
     steps: *linux-syscalls-inspector-steps
 
   # Build the signed guest image once per architecture. Starts in parallel with
-  # `wasm-debug` and `linux-syscalls-inspector-*`: compiles the bare-metal
-  # kernel ELF first (which depends only on the trusted-root public key and, on
-  # x86-64, the fetched PGO profile), then waits for `wasm-debug` and the
-  # release inspector right before assembling and staging the bootfs image.
+  # `build-helios-cli-*`, `wasm-debug`, and `linux-syscalls-inspector-*`:
+  # compiles the bare-metal kernel ELF first (which depends only on the
+  # trusted-root public key and, on x86-64, the fetched PGO profile), then waits
+  # for `helios-cli`, `wasm-debug`, and the release inspector right before
+  # assembling and staging the bootfs image.
   linux-syscalls-image-x86-64:
     name: linux-syscalls-image (${{ matrix.vm_arch }})
-    needs: [changes, build-helios-cli-x64, kernel-profile]
-    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.build-helios-cli-x64.result == 'success' && (needs.kernel-profile.result == 'success' || needs.kernel-profile.result == 'skipped') }}
+    needs: [changes, kernel-profile]
+    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && (needs.kernel-profile.result == 'success' || needs.kernel-profile.result == 'skipped') }}
     runs-on: ubuntu-24.04
     container: *linux-syscalls-container
     timeout-minutes: 15
@@ -4884,6 +4885,7 @@ jobs:
             vm_arch: x86-64
             target: x86_64-unknown-none
             profile_dir: profile-use
+            cli_job: helios-cli (debug X64)
     steps: &linux-syscalls-image-steps
       - uses: actions/checkout@v4
         with:
@@ -4956,35 +4958,49 @@ jobs:
           tar -xzf "$RUNNER_TEMP/limine-binary.tar.gz" --strip-components=1 \
             -C "$GITHUB_WORKSPACE/limine"
           make -C "$GITHUB_WORKSPACE/limine"
-      - if: matrix.arch == 'x86_64'
-        uses: ./helios/.github/actions/helios-cli
-        with:
-          profile: debug
-          download-only: "true"
-      # An x86-64 release kernel is built against the kernel profile, as
-      # in smoke-x86-64: the default branch's, or this run's when the
-      # change moves the profile's format.
+      # An x86-64 release kernel is built against the kernel profile, as in
+      # smoke-x86-64: the default branch's, or this run's when the change moves
+      # the profile's format. Fetched via `gh api` directly so `x86-64` does
+      # not wait for `build-helios-cli-x64` before compiling the kernel.
       - name: Fetch the kernel profile
-        if: matrix.arch == 'x86_64' && needs.changes.outputs.profile_format != 'true'
+        if: matrix.arch == 'x86_64'
         shell: bash
         working-directory: helios
         env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: >-
-          "$HELIOS_CLI_BIN" profile-fetch
-      - name: Fetch this run's kernel profile
-        if: matrix.arch == 'x86_64' && needs.changes.outputs.profile_format == 'true'
-        shell: bash
-        working-directory: helios
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: >-
-          "$HELIOS_CLI_BIN" profile-fetch --run "${{ github.run_id }}"
-      # Compile the bare-metal kernel ELF while `wasm-debug`,
-      # `linux-syscalls-inspector-*`, and (on aarch64) `build-helios-cli-arm64`
-      # finish in parallel. Uses the exact flags, profile, and trusted-root
-      # public key `helios vm ... build` passes so that step reuses the
-      # compiled kernel with zero relink.
+          GH_TOKEN: ${{ github.token }}
+          PROFILE_FORMAT: ${{ needs.changes.outputs.profile_format }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          meta="$(
+            gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=helios-kernel-profdata&per_page=30" \
+              | jq -ce --arg repo "${GITHUB_REPOSITORY}" --arg branch "${DEFAULT_BRANCH}" \
+                  --arg run_id "${RUN_ID}" --arg fmt "${PROFILE_FORMAT}" '
+                [.artifacts[]
+                 | select((.expired | not)
+                   and (if $fmt == "true" then .workflow_run.id == ($run_id | tonumber)
+                        else .workflow_run.head_branch == $branch end))][0]
+                | select(. != null)
+                | {id, record: {source: "collection", repository: $repo,
+                                run_id: .workflow_run.id,
+                                head_branch: .workflow_run.head_branch,
+                                head_sha: .workflow_run.head_sha}}'
+          )"
+          artifact_id="$(jq -r '.id' <<< "${meta}")"
+          run_id="$(jq -r '.record.run_id' <<< "${meta}")"
+          tmp="$(mktemp -d "${RUNNER_TEMP}/profdata.XXXXXX")"
+          trap 'rm -rf "${tmp}"' EXIT
+          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" > "${tmp}/profdata.zip"
+          unzip -q "${tmp}/profdata.zip" -d "${tmp}/unzipped"
+          dest="target/profiles/run-${run_id}"
+          mkdir -p "${dest}"
+          mv "${tmp}/unzipped/helios-kernel.profdata" "${dest}/helios-kernel.profdata"
+          jq '.record' <<< "${meta}" > target/profiles/fetched.json
+      # Compile the bare-metal kernel ELF while `build-helios-cli-*`,
+      # `wasm-debug`, and `linux-syscalls-inspector-*` finish in parallel. Uses
+      # the exact flags, profile, and trusted-root public key `helios vm ...
+      # build` passes so that step reuses the compiled kernel with zero relink.
       - name: Compile the Linux kernel
         shell: bash
         working-directory: helios
@@ -4997,7 +5013,6 @@ jobs:
           out_dir="${PWD}/target/kernel-prebuild/${TARGET}/${PROFILE_DIR}"
           just kernel-keys "${out_dir}"
           pub_key="${out_dir}/helios-root-public.key"
-          image="${PWD}/target/${TARGET}/${PROFILE_DIR}/helios-kernel"
           cargo_args=(build --profile "${PROFILE_DIR}")
           if [[ "${ARCH}" == "aarch64" ]]; then
             cargo_args+=(-Zbuild-std=core,alloc)
@@ -5006,45 +5021,22 @@ jobs:
             --features linux
             --config "target.\"${TARGET}\".rustflags=[\"-C\", \"debuginfo=limited\", \"-C\", \"strip=none\"]"
           )
-          extra_fields=()
           if [[ "${ARCH}" == "x86_64" ]]; then
             profile_key="$(jq -r 'if .source == "collection" then "run-\(.run_id)" else .tag end' target/profiles/fetched.json)"
             profile_path="$(realpath "target/profiles/${profile_key}/helios-kernel.profdata")"
-            profile_digest="$(sha256sum "${profile_path}" | cut -c1-16)"
             cargo_args+=(
               --config "target.\"${TARGET}\".rustflags=[\"-C\", \"profile-use=${profile_path}\", \"-C\", \"llvm-args=-pgo-warn-missing-function\", \"-C\", \"llvm-args=-disable-vp=true\"]"
             )
-            extra_fields+=("--field=profile=${profile_digest}")
           fi
           cargo_args+=(--target "${TARGET}" --bin helios-kernel)
-          if [[ -n "${HELIOS_CLI_BIN:-}" ]]; then
-            restore_args=(
-              kernel-image-restore
-              --public-key "${pub_key}"
-              --image "${image}"
-              --field=cargo
-            )
-            for arg in "${cargo_args[@]}"; do
-              restore_args+=("--field=${arg}")
-            done
-            if (( ${#extra_fields[@]} > 0 )); then
-              restore_args+=("${extra_fields[@]}")
-            fi
-            if [[ "$("$HELIOS_CLI_BIN" "${restore_args[@]}")" == "hit" ]]; then
-              echo "Restored Linux kernel from artifact cache; skipping pre-compile"
-              exit 0
-            fi
-          fi
           HELIOS_KERNEL_ROOT_PUBLIC_KEY="${pub_key}" cargo "${cargo_args[@]}"
-      - name: Wait for helios-cli (aarch64)
-        if: matrix.arch == 'aarch64'
+      - name: Wait for helios-cli
         uses: ./helios/.github/actions/wait-run-artifact
         with:
           artifact: helios-cli-debug-${{ runner.os }}-${{ runner.arch }}
-          job: helios-cli (debug ARM64)
+          job: ${{ matrix.cli_job }}
           path: ${{ runner.temp }}/helios-cli-debug
-      - name: Export helios-cli path (aarch64)
-        if: matrix.arch == 'aarch64'
+      - name: Export helios-cli path
         shell: bash
         run: |
           set -euo pipefail
@@ -5137,6 +5129,7 @@ jobs:
             vm_arch: aarch64
             target: aarch64-unknown-none
             profile_dir: kernel-release
+            cli_job: helios-cli (debug ARM64)
     steps: *linux-syscalls-image-steps
 
   linux-syscalls-x86-64:
