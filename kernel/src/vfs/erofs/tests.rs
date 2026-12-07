@@ -273,6 +273,10 @@ fn assert_refusals(fs: &ErofsFs<MemoryDisk>) {
         block_on(docs.read(DirCookie::new(7), 8)),
         Err(FsError::Invalid)
     );
+    assert_eq!(
+        block_on(docs.read(DirCookie::new(2 << 16), 8)),
+        Err(FsError::Invalid)
+    );
 }
 
 /// The byte offset of the first `needle` at or after `from`.
@@ -459,8 +463,8 @@ fn a_device_fault_after_mount_reaches_the_reader_as_the_device_error() {
     let disk = MemoryDisk::holding(SERIAL, &built(Compression::None), false);
     let fs = mount_on(&disk).expect("the image mounts");
     let reader = fs.reader();
-    let big_inode = block_on(reader.lookup("/big.bin")).unwrap().unwrap();
-    let many = block_on(reader.lookup("/many")).unwrap().unwrap();
+    let big_inode = block_on(fs.inode(path("big.bin"))).unwrap();
+    let many = block_on(fs.inode(path("many"))).unwrap();
     let file = reader.open_inode_file(big_inode).unwrap();
 
     // Neither the file's data nor the directory's entries were read
@@ -474,7 +478,8 @@ fn a_device_fault_after_mount_reaches_the_reader_as_the_device_error() {
         ),
         Ok(read) => panic!("a file read on a faulted disk returned {read} bytes"),
     }
-    match block_on(reader.read_dir_inode(many)) {
+    let mut dir = reader.read_dir_inode(many).unwrap();
+    match block_on(dir.next_entry()) {
         Err(error) => assert!(
             is_device_fault(&error),
             "a directory listing reports the device fault, not {error}"
