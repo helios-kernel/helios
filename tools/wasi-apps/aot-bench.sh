@@ -18,7 +18,7 @@ fi
 
 if [[ ! -f "${input}" ]]; then
     printf 'AOT bench input does not exist: %s\n' "${input}" >&2
-    printf 'Run tools/wasi-apps/build.sh to stage WASI artifacts first.\n' >&2
+    printf 'Run `cargo run -p helios-cli -- wasi-tools build` to stage WASI artifacts first.\n' >&2
     exit 1
 fi
 

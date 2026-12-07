@@ -10,8 +10,9 @@ use acpi::aml::AmlError;
 use acpi::sdt::madt::Madt;
 use acpi::{AcpiTables, Handle, Handler, PciAddress, RawPhysicalMapping};
 use helios_firmware::{
-    AcpiNuma, FirmwareMmioRegion, FirmwareNumaError, GiccUidKey, LocalApicKey, MadtGicError,
-    MadtGicRedistributorAffinity, ProcessorIdentities, SratProcessorKey, parse_madt_gic,
+    AcpiNuma, FirmwareMmioRegion, FirmwareNumaError, GICC_ENABLED, GICC_ONLINE_CAPABLE, GiccUidKey,
+    LocalApicKey, MadtGicError, MadtGicRedistributorAffinity, PossibleGiccProcessor,
+    ProcessorIdentities, SratProcessorKey, parse_madt_gic, possible_gicc_processors,
 };
 use helios_hal::cpu::ProcessorId;
 use helios_hal::numa::{MAX_NODES, MemoryAffinity, NodeDistance, NodeId, NumaTopology, SingleNode};
@@ -989,5 +990,50 @@ fn madt_gic_rejects_missing_distributor_or_redistributor_or_zero_length() {
     assert_eq!(
         parse_madt_gic(tables.find_table::<Madt>().unwrap().get()),
         Err(MadtGicError::EmptyRedistributorRange { base: 0x080a_0000 })
+    );
+}
+
+#[test]
+fn possible_gicc_processors_includes_enabled_and_online_capable_and_skips_unusable() {
+    let mut online_capable = madt_gicc(1, 0x8000_0000_0000_0100);
+    online_capable[12..16].copy_from_slice(&GICC_ONLINE_CAPABLE.to_le_bytes());
+
+    let mut unusable = madt_gicc(2, 0x0200);
+    unusable[12..16].copy_from_slice(&0_u32.to_le_bytes());
+
+    let mut enabled_with_upper_bits = madt_gicc(3, 0x8000_0001_0000_0300);
+    enabled_with_upper_bits[12..16].copy_from_slice(&GICC_ENABLED.to_le_bytes());
+
+    let firmware = Firmware::new(vec![madt(&[
+        madt_gicd(0x0800_0000),
+        madt_gicr(0x080a_0000, 0x0008_0000),
+        madt_gicc(0, 0x0000),
+        online_capable,
+        unusable,
+        enabled_with_upper_bits,
+    ])]);
+    let tables = firmware.open();
+    let madt = tables.find_table::<Madt>().expect("MADT present");
+    let found: Vec<_> = possible_gicc_processors(madt.get()).collect();
+
+    assert_eq!(
+        found,
+        vec![
+            PossibleGiccProcessor {
+                mpidr: 0x0000,
+                processor_uid: 0,
+                present: true,
+            },
+            PossibleGiccProcessor {
+                mpidr: 0x0100,
+                processor_uid: 1,
+                present: false,
+            },
+            PossibleGiccProcessor {
+                mpidr: 0x0000_0001_0000_0300,
+                processor_uid: 3,
+                present: true,
+            },
+        ]
     );
 }

@@ -5,7 +5,9 @@ from __future__ import annotations
 import statistics
 
 from helios_bench.report import (
+    HELIOS_SIDES,
     Cell,
+    Clock,
     Comparison,
     Control,
     ControlSide,
@@ -237,6 +239,120 @@ def build_control(
     )
 
 
+#: Synthetic row summarizing every cold Helios VM boot the suite performed (#569).
+BOOT_TO_READY_WORKLOAD = "boot-to-ready"
+BOOT_TO_READY_UNCOMPARED_REASON = (
+    "VM boot timing measures Helios bring-up across every suite boot; the Linux guest is "
+    "booted once up front rather than per workload unit."
+)
+#: Kernel boot-phase nanosecond fields emitted by `[helios_kernel::boot::phases]`,
+#: in chronological bring-up order.
+KERNEL_BOOT_PHASE_NAMES = (
+    "allocator_primed",
+    "logger_up",
+    "root_entropy_seeded",
+    "devices_installed",
+    "engine_built",
+    "program_service_ready",
+    "secondaries_online",
+    "init_spawned",
+)
+#: Order of per-phase millisecond metrics reported on a `boot-to-ready` cell.
+BOOT_PHASE_METRIC_ORDER = (
+    "first_kernel_byte_ms",
+    "first_byte_to_rpc_ready_ms",
+    *(f"{name}_ms" for name in KERNEL_BOOT_PHASE_NAMES),
+)
+
+
+def boot_timing_to_iteration(index: int, timing: dict, round_number: int = 1) -> Iteration:
+    """Turns one `run.boot_timing` record into a `boot-to-ready` iteration."""
+    rpc_ready_ms = float(timing["rpc_ready_ms"])
+    metrics: dict[str, float] = {}
+    first_kernel_byte = timing.get("first_kernel_byte_ms")
+    if first_kernel_byte is not None:
+        first_ms = float(first_kernel_byte)
+        metrics["first_kernel_byte_ms"] = first_ms
+        metrics["first_byte_to_rpc_ready_ms"] = max(0.0, rpc_ready_ms - first_ms)
+    kernel_phases = timing.get("kernel_phases")
+    if isinstance(kernel_phases, dict):
+        for phase in KERNEL_BOOT_PHASE_NAMES:
+            raw_ns = kernel_phases.get(f"{phase}_ns")
+            if raw_ns is not None:
+                metrics[f"{phase}_ms"] = float(raw_ns) / 1_000_000.0
+    return Iteration(
+        round=round_number,
+        index=index,
+        elapsed_ms=rpc_ready_ms,
+        clock=Clock.HOST_BOOT,
+        host_elapsed_ms=rpc_ready_ms,
+        cold=index == 1,
+        metrics=metrics,
+    )
+
+
+def build_boot_cell(side: Side, timings: list[dict], thresholds: Thresholds) -> Cell:
+    """Aggregates every cold VM boot of `side` into one `boot-to-ready` cell.
+
+    Every boot is a fresh cold QEMU process, so no boot is discarded as a
+    warmup: `warm` and `metrics` summarize all recorded boots, while `cold`
+    retains the first boot to keep `Cell`'s schema uniform.
+    """
+    if not timings:
+        raise ValueError(f"{side} boot-to-ready cell requires at least one boot timing")
+    config = stats_config(thresholds)
+    ordered = [boot_timing_to_iteration(index, timing) for index, timing in enumerate(timings, 1)]
+    values = [it.elapsed_ms for it in ordered]
+    warm = series_stats(values, config)
+    cold = series_stats(values[:1], config)
+    reasons = []
+    if warm.cv > thresholds.cv_bound:
+        reasons.append(f"warm CV {warm.cv:.3f} exceeds bound {thresholds.cv_bound:.3f}")
+    metrics = {}
+    for name in BOOT_PHASE_METRIC_ORDER:
+        samples = [it.metrics[name] for it in ordered if name in it.metrics]
+        if samples:
+            metrics[name] = series_stats(samples, config)
+    return Cell(
+        side=side,
+        iterations=ordered,
+        clock=Clock.HOST_BOOT,
+        cold=cold,
+        warm=warm,
+        rejected=bool(reasons),
+        rejection_reason="; ".join(reasons) if reasons else None,
+        metrics=metrics,
+        round_medians=[],
+    )
+
+
+def build_boot_to_ready(sides: dict[Side, RawSide], thresholds: Thresholds) -> WorkloadResult | None:
+    """Builds the `boot-to-ready` row when any Helios side recorded boot timings."""
+    cells: dict[Side, Cell] = {}
+    for side, raw in sides.items():
+        if side in HELIOS_SIDES and raw.boot_timings:
+            cells[side] = build_boot_cell(side, raw.boot_timings, thresholds)
+    if not cells:
+        return None
+    return WorkloadResult(
+        name=BOOT_TO_READY_WORKLOAD,
+        workload_class=WorkloadClass.STARTUP,
+        headline=False,
+        description=(
+            "Cold Helios VM boot from QEMU spawn to first answered inspector RPC, "
+            "split by host and kernel bring-up phases."
+        ),
+        throughput_bytes=None,
+        cells=cells,
+        uncompared={
+            Side.LINUX_WASMTIME: BOOT_TO_READY_UNCOMPARED_REASON,
+            Side.LINUX_NATIVE: BOOT_TO_READY_UNCOMPARED_REASON,
+        },
+        comparisons=[],
+        parity_bug=False,
+    )
+
+
 def assemble_report(
     workloads: list[dict],
     sides: dict[Side, RawSide],
@@ -277,6 +393,9 @@ def assemble_report(
             if raw_cell is not None and raw_cell.failure is None:
                 result.first_pass[side] = build_cell(side, raw_cell.iterations, thresholds)
         results.append(result)
+    boot_row = build_boot_to_ready(sides, thresholds)
+    if boot_row is not None:
+        results.append(boot_row)
     return Report(
         run=run,
         hardware=hardware,

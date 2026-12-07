@@ -282,7 +282,10 @@ fn cow_validation_protect_relocate_swap_substitute_and_remap() {
     assert_eq!(page_buf[17], 0xc3);
     assert_eq!(page_buf[0], 0x5a);
     space.free_detached_page(page);
-    assert_eq!(space.swap_in_page(slot.start, &page_buf), Ok(token));
+    assert_eq!(
+        space.swap_in_page(slot.start, token, |dst| dst.copy_from_slice(&page_buf)),
+        Ok(())
+    );
     assert_eq!(read_byte(slot.start, 17), 0xc3);
 
     // Substitute over unbroken CoW pages (host-page aligned span covering page 1
@@ -472,6 +475,100 @@ fn cow_signal_handler_chains_non_writable_faults_to_previous_handler() {
     space
         .release(cow_ro_slot)
         .expect("release read-only CoW slot");
+    space.release_cow_image(image).expect("release image");
+    assert_eq!(space.retained_cow_image_count(), 0);
+}
+
+#[test]
+fn cow_write_fault_does_not_depend_on_small_sigaltstack() {
+    configure_user_memory_owner_processors(crate::test_pool::single_node_pool(1));
+    let space = HostedAddressSpace::new();
+    let owner = MemoryOwner::new(44);
+    let _scope = enter_user_memory_owner(ProcessorId::new(0), owner);
+
+    let data = vec![0x3cu8; PAGE];
+    let image = space.create_cow_image(&data).expect("create_cow_image");
+    let slot = space.reserve(PAGE).expect("reserve slot");
+    space.map_cow_image(slot, image, RW).expect("map CoW image");
+
+    // Trigger a hardware CoW write fault on a thread whose `sigaltstack` is
+    // sized to `MINSIGSTKSZ` above a `PROT_NONE` guard page: if `SA_ONSTACK`
+    // were set, unoptimized debug frames (and large XSAVE states like AVX-512)
+    // would overflow that altstack into the guard page and abort with SIGSEGV.
+    let target = slot.start;
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                #[cfg(target_os = "linux")]
+                let alt_guard = {
+                    let host_page = crate::vmm::host_mapping_granule() as usize;
+                    // SAFETY: `getauxval` is always safe to call.
+                    let dynamic_min = unsafe { libc::getauxval(libc::AT_MINSIGSTKSZ) } as usize;
+                    let alt_size = libc::MINSIGSTKSZ.max(dynamic_min);
+                    let alloc_len = host_page + ((alt_size + host_page - 1) & !(host_page - 1));
+                    // SAFETY: anonymous private mapping owned exclusively by this test thread.
+                    let base = unsafe {
+                        libc::mmap(
+                            core::ptr::null_mut(),
+                            alloc_len,
+                            libc::PROT_READ | libc::PROT_WRITE,
+                            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                            -1,
+                            0,
+                        )
+                    };
+                    assert_ne!(base, libc::MAP_FAILED);
+                    // SAFETY: first host page of the fresh mapping above.
+                    let guard_rc = unsafe { libc::mprotect(base, host_page, libc::PROT_NONE) };
+                    assert_eq!(guard_rc, 0);
+                    // SAFETY: `base + host_page` lies within the `alloc_len`-byte mapping.
+                    let stack_base = unsafe { (base as *mut u8).add(host_page) };
+                    let new_stack = libc::stack_t {
+                        ss_sp: stack_base.cast(),
+                        ss_flags: 0,
+                        ss_size: alt_size,
+                    };
+                    // SAFETY: zero-initializing plain C `stack_t`.
+                    let mut old_stack: libc::stack_t = unsafe { core::mem::zeroed() };
+                    // SAFETY: installing a valid alternate stack and saving the previous one.
+                    let install_rc = unsafe { libc::sigaltstack(&new_stack, &mut old_stack) };
+                    assert_eq!(install_rc, 0);
+                    (base, alloc_len, old_stack)
+                };
+
+                write_byte(target, 0, 0xd5);
+                assert_eq!(read_byte(target, 0), 0xd5);
+
+                #[cfg(target_os = "linux")]
+                {
+                    let (base, alloc_len, old_stack) = alt_guard;
+                    // SAFETY: restoring the thread's original altstack before unmapping ours.
+                    let restore_rc =
+                        unsafe { libc::sigaltstack(&old_stack, core::ptr::null_mut()) };
+                    assert_eq!(restore_rc, 0);
+                    // SAFETY: `base..base + alloc_len` is no longer active as an altstack.
+                    let unmap_rc = unsafe { libc::munmap(base, alloc_len) };
+                    assert_eq!(unmap_rc, 0);
+                }
+            })
+            .join()
+            .expect("worker thread resolved CoW write fault");
+    });
+
+    // SAFETY: zero-initializing a plain C `sigaction` struct.
+    let mut current: libc::sigaction = unsafe { core::mem::zeroed() };
+    // SAFETY: querying the installed `SIGSEGV` action into valid writable storage.
+    let rc = unsafe { libc::sigaction(libc::SIGSEGV, core::ptr::null(), &mut current) };
+    assert_eq!(rc, 0);
+    assert_eq!(
+        current.sa_flags & libc::SA_ONSTACK,
+        0,
+        "CoW signal handler must run on the thread's normal stack rather than libstd's small sigaltstack"
+    );
+
+    assert_eq!(read_byte(slot.start, 0), 0xd5);
+    assert_eq!(space.owned_resident_bytes(44), PAGE as u64);
+    space.release(slot).expect("release slot");
     space.release_cow_image(image).expect("release image");
     assert_eq!(space.retained_cow_image_count(), 0);
 }

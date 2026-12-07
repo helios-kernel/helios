@@ -520,7 +520,7 @@ fn find_hint(err: &InspectorError) -> Option<String> {
             if label == "prebuilding kernel bootfs" {
                 return Some(
                     "if external WASI/WASIX boot artifacts under `artifacts/` are missing, run \
-                     `./tools/wasi-apps/build.sh` first"
+                     `cargo run -p helios-cli -- wasi-tools build` first"
                         .to_owned(),
                 );
             }

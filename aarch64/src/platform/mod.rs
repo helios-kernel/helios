@@ -31,7 +31,8 @@ use core::ptr::NonNull;
 use arm_gic::{IntId, Trigger};
 pub(crate) use helios_firmware::MPIDR_AFFINITY_MASK;
 use helios_firmware::{
-    DeviceTreeNuma, FirmwareIommuError, FirmwareNumaError, ProcessorIdentities, VirtioIommuTopology,
+    DeviceTreeNuma, FirmwareIommuError, FirmwareNumaError, PossibleGiccProcessor,
+    ProcessorIdentities, VirtioIommuTopology,
 };
 use helios_hal::numa::NumaTopology;
 use r_efi::efi::SystemTable;
@@ -43,7 +44,7 @@ mod acpi;
 mod dt;
 mod efi;
 
-pub(crate) use acpi::AcpiError;
+pub(crate) use acpi::{AcpiError, AcpiNamespace, AcpiRuntime, NotifyingAcpiHandler, spi_from_gsiv};
 use efi::{FirmwareTreeError, FirmwareTreeLocator};
 
 /// Slots the `virt` board and Arm server platforms expose for
@@ -65,7 +66,7 @@ const MAX_GRANTABLE_DEVICES: usize = 8;
 /// A machine that describes more is refused rather than described
 /// partially: a processor whose redistributor the kernel cannot name
 /// is one it cannot take an interrupt on.
-const MAX_PROCESSORS: usize = helios_firmware::MAX_GIC_PROCESSORS;
+pub(crate) const MAX_PROCESSORS: usize = helios_firmware::MAX_GIC_PROCESSORS;
 
 /// Redistributor discovery ranges the description can hold.
 const MAX_REDISTRIBUTOR_REGIONS: usize = helios_firmware::MAX_GIC_REDISTRIBUTOR_REGIONS;
@@ -304,14 +305,14 @@ pub(crate) struct Slots<T, const N: usize> {
 }
 
 impl<T: Copy, const N: usize> Slots<T, N> {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             entries: [None; N],
             len: 0,
         }
     }
 
-    fn push(&mut self, entry: T, what: &str) {
+    pub(crate) fn push(&mut self, entry: T, what: &str) {
         assert!(
             self.len < N,
             "AArch64 platform describes more than {N} {what}, which this backend cannot address"
@@ -322,6 +323,10 @@ impl<T: Copy, const N: usize> Slots<T, N> {
 
     pub(crate) fn len(&self) -> usize {
         self.len
+    }
+
+    pub(crate) fn get(&self, index: usize) -> Option<T> {
+        self.entries.get(index).copied().flatten()
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = T> + '_ {
@@ -486,18 +491,36 @@ impl PlatformTables {
         }
     }
 
-    /// Everything else the backend needs to bring devices up.
+    /// Every usable (enabled or online-capable) processor described by the
+    /// ACPI MADT GICC table, or `None` on a device-tree boot.
     ///
-    /// Runs after the kernel heap exists: the ACPI path has to
-    /// interpret AML to find the virtio transports, and an AML
-    /// interpreter allocates.
+    /// Allocation-free, so it runs before the kernel heap exists to size the
+    /// possible processor set.
+    pub(crate) fn acpi_possible_processors(
+        &self,
+    ) -> Result<Option<Slots<PossibleGiccProcessor, MAX_PROCESSORS>>, PlatformError> {
+        match self {
+            Self::DeviceTree(_) => Ok(None),
+            Self::Acpi(tables) => Ok(Some(acpi::possible_processors(tables)?)),
+        }
+    }
+
+    /// Everything else the backend needs to bring devices up, plus the
+    /// retained AML runtime on an ACPI boot for Generic Event Device hotplug.
+    ///
+    /// Runs after the kernel heap and VMM exist: the ACPI path has to
+    /// interpret AML to find the virtio transports, and an AML interpreter
+    /// allocates.
     pub(crate) fn describe(
         &self,
         console: ConsoleDescription,
-    ) -> Result<PlatformDescription, PlatformError> {
+    ) -> Result<(PlatformDescription, Option<AcpiRuntime>), PlatformError> {
         match self {
-            Self::DeviceTree(tables) => dt::describe(&tables.handed, console),
-            Self::Acpi(tables) => Ok(acpi::describe(tables, console)?),
+            Self::DeviceTree(tables) => Ok((dt::describe(&tables.handed, console)?, None)),
+            Self::Acpi(tables) => {
+                let (description, runtime) = acpi::describe(tables, console)?;
+                Ok((description, Some(runtime)))
+            }
         }
     }
 }

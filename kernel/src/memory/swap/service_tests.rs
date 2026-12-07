@@ -73,7 +73,7 @@ fn set_clock(nanos: u64) {
     CLOCK_NANOS.with(|clock| clock.set(nanos));
 }
 
-static TEST_HOOKS: SwapVmHooks = SwapVmHooks {
+pub(super) static TEST_HOOKS: SwapVmHooks = SwapVmHooks {
     detach_pages: |requests, out| {
         with_space(|space| {
             let mut run_start = 0_usize;
@@ -166,7 +166,7 @@ static TEST_HOOKS: SwapVmHooks = SwapVmHooks {
         // and is exclusively owned by `detached`.
         drop(unsafe { Box::from_raw(ptr) });
     },
-    swap_in_page: |addr, bytes| {
+    swap_in_page: |addr, expected, context, fill| {
         with_space(|space| {
             space.swap_ins += 1;
             if space.reinstatements_to_refuse > 0 {
@@ -180,8 +180,13 @@ static TEST_HOOKS: SwapVmHooks = SwapVmHooks {
             let FakePage::Swapped(token) = *page else {
                 return Err(AddressSpaceError::NotSwapped);
             };
-            *page = FakePage::Present(box_page(bytes));
-            Ok(token)
+            if token != expected {
+                return Err(AddressSpaceError::SwapTokenChanged);
+            }
+            let mut buf = Box::new([0_u8; PAGE]);
+            fill(context, &mut buf[..]);
+            *page = FakePage::Present(buf);
+            Ok(())
         })
     },
     swapped_token: |addr| {
@@ -376,31 +381,47 @@ fn block_on<F: Future>(future: F) -> F::Output {
 
 impl Harness {
     fn new() -> Self {
+        let _turn = super::test_pool::serialise();
+        drop(_turn);
         with_space(|space| *space = FakeSpace::default());
         set_clock(0);
         let backend = FlakyBackend::default();
         let handle = SwapHandle::new(
-            "test",
-            0,
             SwapClock {
                 timebase: Timebase::new(1_000_000_000),
                 now_ticks: TEST_HOOKS.now_ticks,
             },
+            &TEST_HOOKS,
+            1,
         );
+        // Disable the compressed store in `service_tests` so incompressible
+        // disk-path tests exercise `FlakyBackend` deterministically.
+        handle
+            .set_policy(SwapPolicy {
+                store_limit_percent: 0,
+                ..SwapPolicy::default()
+            })
+            .expect("valid policy");
         let registry = InstanceRegistry::new();
         let instance = registry.register("evicted", 0);
         with_space(|space| space.owner = Some((registry.clone(), instance.id())));
-        let service = SwapService {
-            backend: backend.clone(),
-            handle: handle.clone(),
-            hooks: &TEST_HOOKS,
+        let attachments = Arc::new(ConcurrentQueue::bounded(1));
+        let mut service = SwapService::new(
+            handle.clone(),
+            &TEST_HOOKS,
             registry,
-            native_spaces: NativeSpaceRegistry::new(),
-            cpu: TestCpu::with_entropy(0),
-            map: SwapMap::new(),
-            page: Some(vec![0_u8; PAGE].into_boxed_slice()),
-            report: SwapReport::default(),
-        };
+            NativeSpaceRegistry::new(),
+            TestCpu::with_entropy(0),
+            UptimeClock::new(0, Timebase::new(1_000_000_000)),
+            attachments,
+        );
+        let full_page_buffer = backend.buffer(PAGE).expect("test staging buffer");
+        service.attach(DiskAttachment {
+            backend: backend.clone(),
+            full_page_buffer,
+            name: "test",
+            capacity_bytes: 0,
+        });
         Self {
             service,
             handle,
@@ -411,7 +432,7 @@ impl Harness {
 
     fn evict_instance(&mut self, budget: usize) -> usize {
         let id = self.instance.id();
-        block_on(self.service.evict_owner(id, budget, EvictionAge::Any))
+        block_on(self.service.evict_owner(id, budget))
     }
 
     fn is_resident(&self, addr: VirtAddr) -> bool {
@@ -441,7 +462,15 @@ impl Harness {
 
     fn evict(&mut self, addr: VirtAddr) -> Result<(), ()> {
         let id = self.instance.id();
-        block_on(self.service.swap_out(id, addr))
+        match block_on(self.service.swap_out(id, addr)) {
+            Ok(Placed::Out) => Ok(()),
+            Ok(Placed::Kept) | Err(()) => Err(()),
+        }
+    }
+
+    fn evict_to_disk(&mut self, addr: VirtAddr) -> Result<(), ()> {
+        let id = self.instance.id();
+        block_on(self.service.swap_out_to_disk_for_test(id, addr))
     }
 
     /// The index the page-table entry carries, if the page is swapped.
@@ -462,7 +491,10 @@ impl Harness {
 
     fn fault(&mut self, addr: VirtAddr) -> Result<(), SwapFaultError> {
         let handle = self.handle.clone();
-        let mut fault = issue(&handle, addr);
+        let mut fault = Box::pin(handle.fault_in(addr));
+        if let Some(result) = poll(&mut fault) {
+            return result;
+        }
         self.serve();
         poll(&mut fault).expect("the service settled the fault")
     }
@@ -473,9 +505,17 @@ impl Harness {
     }
 }
 
+/// Incompressible per-page pattern so disk-failure tests exercise raw disk
+/// transfers without passing the LZ4 compressibility gate.
 fn pattern(seed: u8) -> Vec<u8> {
+    let mut state = (u64::from(seed) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     (0..PAGE)
-        .map(|index| seed.wrapping_add((index % 251) as u8))
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
         .collect()
 }
 
@@ -541,7 +581,7 @@ fn a_failed_reinstatement_sends_the_page_back_under_the_same_index() {
     let index = harness.index_of(addr).expect("swapped");
 
     with_space(|space| space.reinstatements_to_refuse = 1);
-    assert_eq!(harness.fault(addr), Err(SwapFaultError::AddressSpace));
+    assert_eq!(harness.fault(addr), Err(SwapFaultError::OutOfFrames));
     assert_eq!(
         harness.index_of(addr),
         Some(index),
@@ -567,7 +607,7 @@ fn a_page_that_cannot_go_back_to_the_backend_is_lost_and_its_index_stays_reserve
 
     with_space(|space| space.reinstatements_to_refuse = 1);
     harness.backend.refuse_writes(1);
-    assert_eq!(harness.fault(lost), Err(SwapFaultError::AddressSpace));
+    assert_eq!(harness.fault(lost), Err(SwapFaultError::OutOfFrames));
     assert_eq!(harness.index_of(lost), Some(index));
     assert_eq!(harness.backend.extents(), Vec::<Vec<u8>>::new());
 
@@ -606,37 +646,26 @@ fn a_refused_write_puts_the_page_back() {
 }
 
 #[test]
-fn a_refused_write_with_a_failed_put_back_loses_the_page_loudly() {
+fn a_refused_write_with_a_failed_put_back_parks_the_page_in_the_spare_frame() {
     let mut harness = Harness::new();
     let addr = harness.resident(1, 0x80);
-    // The backend refuses the write and the retry of it, and the address
-    // space refuses the put-back.
-    harness.backend.refuse_writes(2);
+    // The backend refuses the write and the address space refuses the put-back:
+    // the store's pre-allocated spare frame parks the raw page so it is never lost.
+    harness.backend.refuse_writes(1);
     with_space(|space| space.reinstatements_to_refuse = 1);
     assert_eq!(harness.evict(addr), Err(()));
     let index = harness
         .index_of(addr)
-        .expect("the entry still names an index");
+        .expect("the entry still names the parked slot");
+    assert_eq!(harness.handle.stats().store.parked_pages, 1);
 
-    assert_eq!(harness.fault(addr), Err(SwapFaultError::PageLost));
-    let other = harness.resident(2, 0x90);
-    harness.evict(other).expect("evict other");
-    assert_ne!(harness.index_of(other), Some(index));
+    // Faulting on a parked page resolves in place on the faulting processor!
+    let mut fault = Box::pin(harness.handle.fault_in(addr));
+    assert_eq!(poll(&mut fault), Some(Ok(())));
+    assert_eq!(harness.contents(addr), pattern(0x80));
+    assert_eq!(harness.handle.stats().store.parked_pages, 0);
+    assert_eq!(harness.handle.stats().faults.parked.count, 1);
     harness.teardown(index);
-}
-
-#[test]
-fn a_failed_put_back_that_the_backend_then_accepts_leaves_the_page_swapped_out() {
-    let mut harness = Harness::new();
-    let addr = harness.resident(1, 0xa0);
-    harness.backend.refuse_writes(1);
-    with_space(|space| space.reinstatements_to_refuse = 1);
-    harness
-        .evict(addr)
-        .expect("the retry of the write lands, so the page is out");
-    assert!(harness.index_of(addr).is_some());
-    harness.fault(addr).expect("fault");
-    assert_eq!(harness.contents(addr), pattern(0xa0));
 }
 
 #[test]
@@ -685,7 +714,7 @@ fn two_faults_on_one_page_both_succeed() {
         "the page is present, so the instruction retries"
     );
     assert_eq!(harness.contents(addr), pattern(0xb0));
-    assert_eq!(harness.handle.stats().pages_in, 1);
+    assert_eq!(harness.handle.stats().pages_in(), 1);
 }
 
 /// An instance that begins a turn while the pass is waiting on the
@@ -820,9 +849,10 @@ fn fault_latency_counts_the_time_a_request_spent_queued() {
     assert_eq!(poll(&mut fault), Some(Ok(())));
 
     let stats = harness.handle.stats();
-    assert_eq!(stats.faults_served, 1);
+    assert_eq!(stats.faults_served(), 1);
     assert_eq!(
-        stats.mean_fault_latency_nanos, 50_000,
+        stats.mean_fault_latency_nanos(),
+        50_000,
         "latency runs from the request to its completion, queue included"
     );
 }
@@ -913,7 +943,7 @@ fn a_page_taken_again_before_the_access_runs_is_brought_back_again() {
     harness.serve();
     assert_eq!(poll(&mut call), Some(Ok(())));
     assert_eq!(harness.contents(page)[0], 0x31);
-    assert_eq!(harness.handle.stats().pages_in, 2);
+    assert_eq!(harness.handle.stats().pages_in(), 2);
 }
 
 /// A page that cannot be read back fails the access, which never runs:
@@ -1087,7 +1117,7 @@ impl GuestSwap {
         with_space(|space| {
             space.pages.insert(addr.raw(), FakePage::Present(bytes));
         });
-        self.harness.evict(addr).expect("the page goes out");
+        self.harness.evict_to_disk(addr).expect("the page goes out");
         self.bytes_mut()[range].fill(Self::POISON);
         self.out[page] = true;
     }
@@ -1363,60 +1393,53 @@ mod native_swap_tests {
         }
     }
 
-    fn ensure_pool() {
-        const POOL_BYTES: usize = 4 * 1024 * 1024;
-        if crate::memory::installed_user_memory_pool().is_some() {
-            return;
-        }
-        let layout = alloc::alloc::Layout::from_size_align(POOL_BYTES, PAGE).expect("pool layout");
-        // SAFETY: nonzero size, leaked for the lifetime of the test process pool.
-        let base = unsafe { alloc::alloc::alloc_zeroed(layout) } as usize;
-        assert!(base != 0);
-        crate::memory::install_user_memory_pool(crate::memory::UserMemoryPool::single_node(
-            1,
-            &[(base, base + POOL_BYTES)],
-        ));
-    }
-
     struct NativeHarness {
         service: SwapService<FlakyBackend, NativeTestCpu>,
         handle: SwapHandle,
         backend: FlakyBackend,
         native_spaces: NativeSpaceRegistry<NativeSpace<ModelTables>>,
+        _pool_guard: std::sync::MutexGuard<'static, ()>,
     }
 
     impl NativeHarness {
         fn new() -> Self {
-            ensure_pool();
+            let pool_guard = super::super::test_pool::serialise();
             with_space(|space| *space = FakeSpace::default());
             set_clock(0);
             let backend = FlakyBackend::default();
             let handle = SwapHandle::new(
-                "native-test",
-                64 * PAGE as u64,
                 SwapClock {
                     timebase: Timebase::new(1_000_000_000),
                     now_ticks: TEST_HOOKS.now_ticks,
                 },
+                &TEST_HOOKS,
+                1,
             );
             let native_spaces = NativeSpaceRegistry::new();
             native_spaces.attach_swap_handle(handle.clone());
-            let service = SwapService {
+            let attachments = Arc::new(ConcurrentQueue::bounded(1));
+            let mut service = SwapService::new(
+                handle.clone(),
+                &TEST_HOOKS,
+                InstanceRegistry::new(),
+                native_spaces.clone(),
+                NativeTestCpu,
+                UptimeClock::new(0, Timebase::new(1_000_000_000)),
+                attachments,
+            );
+            let full_page_buffer = backend.buffer(PAGE).expect("native staging buffer");
+            service.attach(DiskAttachment {
                 backend: backend.clone(),
-                handle: handle.clone(),
-                hooks: &TEST_HOOKS,
-                registry: InstanceRegistry::new(),
-                native_spaces: native_spaces.clone(),
-                cpu: NativeTestCpu,
-                map: SwapMap::new(),
-                page: Some(vec![0_u8; PAGE].into_boxed_slice()),
-                report: SwapReport::default(),
-            };
+                full_page_buffer,
+                name: "native-test",
+                capacity_bytes: 64 * PAGE as u64,
+            });
             Self {
                 service,
                 handle,
                 backend,
                 native_spaces,
+                _pool_guard: pool_guard,
             }
         }
 
@@ -1484,7 +1507,13 @@ mod native_swap_tests {
         set_clock(now);
         reg_active.record_activity(now);
 
-        // Yellow pass evicts `reg_idle`'s 2 pages and leaves `reg_active` untouched.
+        // Yellow pass 1 ages `reg_idle`'s hot pages to cold; Yellow pass 2 evicts
+        // both cold pages into the compressed store and leaves `reg_active` untouched.
+        let _age = block_on(harness.service.evict_idle_pass(
+            now,
+            IDLE_SWAP_AFTER.as_nanos() as u64,
+            SWAP_BATCH_BYTES,
+        ));
         let moved = block_on(harness.service.evict_idle_pass(
             now,
             IDLE_SWAP_AFTER.as_nanos() as u64,
@@ -1494,10 +1523,10 @@ mod native_swap_tests {
         assert_eq!(space_idle.swapped_bytes(), 2 * PAGE as u64);
         assert_eq!(space_active.swapped_bytes(), 0);
         let stats = harness.handle.stats();
-        assert_eq!(stats.pages_out, 2);
-        assert_eq!(stats.used_bytes, 2 * PAGE as u64);
+        assert_eq!(stats.pages_out(), 2);
+        assert_eq!(stats.store.pages, 2);
 
-        // Async fault-in restores page 0x10_000 byte-exact.
+        // Async fault-in restores page 0x10_000 byte-exact from the compressed store.
         harness
             .fault_native(reg_idle.space_id(), VirtAddr::new(0x10_000))
             .unwrap();
@@ -1507,8 +1536,9 @@ mod native_swap_tests {
             .unwrap();
         assert_eq!(readback, payload_a);
         assert_eq!(space_idle.swapped_bytes(), PAGE as u64);
-        assert_eq!(harness.handle.stats().pages_in, 1);
-        assert_eq!(harness.handle.stats().used_bytes, PAGE as u64);
+        assert_eq!(harness.handle.stats().pages_in(), 1);
+        assert_eq!(harness.handle.stats().faults.store.count, 1);
+        assert_eq!(harness.handle.stats().store.pages, 1);
 
         // Red pass 1 on `reg_active`: both pages start Hot -> clears ACCESSED, evicts 0.
         let red1 = block_on(harness.service.evict_cold_pass(now, SWAP_BATCH_BYTES));
@@ -1552,65 +1582,149 @@ mod native_swap_tests {
             harness.backend.extents().is_empty(),
             "all swap extents must be released on unmap and space teardown"
         );
-        assert_eq!(harness.handle.stats().used_bytes, 0);
+        let final_stats = harness.handle.stats();
+        assert_eq!(final_stats.store.pages, 0);
+        assert_eq!(final_stats.zero.pages, 0);
+        assert_eq!(final_stats.disk.map_or(0, |d| d.stored_bytes), 0);
     }
 
     #[test]
     fn native_swap_handles_backend_refusal_and_concurrent_unmap_during_fault_in() {
         let mut harness = NativeHarness::new();
+        harness
+            .handle
+            .set_policy(SwapPolicy {
+                store_limit_percent: 0,
+                ..SwapPolicy::default()
+            })
+            .expect("disable store for disk-refusal test");
         let rw = PageFlags::READ | PageFlags::WRITE;
         let tables = ModelTables::new();
         let space = Arc::new(NativeSpace::new(tables.clone(), PAGE as u64, 0x1_0000_0000));
         space
             .map(VirtRange::new(VirtAddr::new(0x10_000), 2 * PAGE), &[], rw)
             .unwrap();
-        space
-            .write(VirtAddr::new(0x10_000), b"rollback-ok")
-            .unwrap();
-        space
-            .write(VirtAddr::new(0x11_000), b"unmap-race!")
-            .unwrap();
+        let noise_a = pattern(0x55);
+        let noise_b = pattern(0x66);
+        space.write(VirtAddr::new(0x10_000), &noise_a).unwrap();
+        space.write(VirtAddr::new(0x11_000), &noise_b).unwrap();
         let reg = harness
             .native_spaces
             .register(Arc::clone(&space), MemoryOwner::new(201), 0);
 
+        // Age pages hot -> cold first.
+        let _ = block_on(harness.service.evict_native_space(reg.space_id(), 2 * PAGE));
+
         // Backend refuses write -> SwapService puts the page back into NativeSpace cleanly.
         harness.backend.refuse_writes(1);
-        let moved = block_on(harness.service.evict_native_space(
-            reg.space_id(),
-            PAGE,
-            EvictionAge::Any,
-        ));
+        let moved = block_on(harness.service.evict_native_space(reg.space_id(), PAGE));
         assert_eq!(moved, 0);
         assert_eq!(space.swapped_bytes(), 0);
-        let mut check = [0u8; 11];
+        let mut check = vec![0u8; PAGE];
         space.read(VirtAddr::new(0x10_000), &mut check).unwrap();
-        assert_eq!(&check, b"rollback-ok");
+        assert_eq!(check, noise_a);
 
-        // Evict both pages successfully, then simulate reinstatement OOM failure ->
-        // rehomes back to backend and later succeeds.
-        let moved = block_on(harness.service.evict_native_space(
-            reg.space_id(),
-            2 * PAGE,
-            EvictionAge::Any,
-        ));
-        assert_eq!(moved, 2 * PAGE);
+        // Evict cold `0x11_000` while aging put-back `0x10_000` cold, then
+        // evict `0x10_000` on the following cold-only pass.
+        let moved1 = block_on(harness.service.evict_native_space(reg.space_id(), 2 * PAGE));
+        let moved2 = block_on(harness.service.evict_native_space(reg.space_id(), 2 * PAGE));
+        assert_eq!(moved1 + moved2, 2 * PAGE);
         tables.fail_next_install.store(1, Ordering::Release);
         assert_eq!(
             harness.fault_native(reg.space_id(), VirtAddr::new(0x10_000)),
-            Err(SwapFaultError::AddressSpace)
+            Err(SwapFaultError::OutOfFrames)
         );
         assert!(space.swapped_token(VirtAddr::new(0x10_000)).is_some());
         harness
             .fault_native(reg.space_id(), VirtAddr::new(0x10_000))
             .unwrap();
         space.read(VirtAddr::new(0x10_000), &mut check).unwrap();
-        assert_eq!(&check, b"rollback-ok");
+        assert_eq!(check, noise_a);
 
         // Teardown releases remaining swapped page 0x11_000 cleanly.
         drop(reg);
         block_on(harness.service.release_orphaned_tokens());
         assert!(harness.backend.extents().is_empty());
-        assert_eq!(harness.handle.stats().used_bytes, 0);
+        assert_eq!(harness.handle.stats().disk.map_or(0, |d| d.stored_bytes), 0);
+    }
+
+    /// `SwapService` must compare instance idle duration using the shared
+    /// `UptimeClock` origin (`ticks - boot_ticks`), matching `GuestTurns`,
+    /// rather than raw monotonic ticks. With a non-zero `boot_ticks` (as on
+    /// AArch64 where firmware ticks run before `RuntimeState::new`), using raw
+    /// ticks shifts `now` ahead of `last_active_at` by `boot_ticks` and
+    /// evicts recently active instances prematurely.
+    #[test]
+    fn swap_policy_uses_uptime_clock_origin_when_boot_ticks_is_nonzero() {
+        let _pool_guard = super::super::test_pool::serialise();
+        let boot_ticks = 7_000_000_000_u64;
+        let uptime_clock = UptimeClock::new(boot_ticks, Timebase::new(1_000_000_000));
+        let cpu = crate::test_support::ManualClockCpu::new();
+        let backend = FlakyBackend::default();
+        let handle = SwapHandle::new(
+            SwapClock {
+                timebase: Timebase::new(1_000_000_000),
+                now_ticks: TEST_HOOKS.now_ticks,
+            },
+            &TEST_HOOKS,
+            1,
+        );
+        handle
+            .set_policy(SwapPolicy {
+                store_limit_percent: 0,
+                ..SwapPolicy::default()
+            })
+            .expect("valid policy");
+        let registry = InstanceRegistry::new();
+        let instance = registry.register("recent", 1_000_000_000);
+        with_space(|space| {
+            *space = FakeSpace::default();
+            space.owner = Some((registry.clone(), instance.id()));
+        });
+        let addr = VirtAddr::new(PAGE);
+        with_space(|space| {
+            space
+                .pages
+                .insert(addr.raw(), FakePage::Present(Box::new([0x5a; PAGE])));
+        });
+        let attachments = Arc::new(ConcurrentQueue::bounded(1));
+        let mut service = SwapService::new(
+            handle,
+            &TEST_HOOKS,
+            registry,
+            NativeSpaceRegistry::new(),
+            cpu.clone(),
+            uptime_clock,
+            attachments,
+        );
+        let full_page_buffer = backend.buffer(PAGE).expect("test staging buffer");
+        service.attach(DiskAttachment {
+            backend,
+            full_page_buffer,
+            name: "uptime-origin-test",
+            capacity_bytes: 64 * PAGE as u64,
+        });
+
+        // Raw ticks = 12 s (> IDLE_SWAP_AFTER + 1 s), but uptime = 5 s
+        // (only 4 s since `started_at = 1 s`): must not be considered idle.
+        cpu.advance(boot_ticks + 5_000_000_000);
+        let now = service.uptime_clock.now_nanos(&service.cpu);
+        assert_eq!(now, 5_000_000_000);
+        let idle_after = IDLE_SWAP_AFTER.as_nanos() as u64;
+        assert_eq!(
+            block_on(service.evict_idle_pass(now, idle_after, SWAP_BATCH_BYTES)),
+            0,
+            "recently active instance must not evict when only raw ticks exceed IDLE_SWAP_AFTER"
+        );
+
+        // Advance uptime to 11 s (= 10 s after `started_at = 1 s`): now eligible.
+        cpu.advance(6_000_000_000);
+        let now = service.uptime_clock.now_nanos(&service.cpu);
+        assert_eq!(now, 11_000_000_000);
+        assert_eq!(
+            block_on(service.evict_idle_pass(now, idle_after, SWAP_BATCH_BYTES)),
+            PAGE,
+            "instance must evict once uptime reaches started_at + IDLE_SWAP_AFTER"
+        );
     }
 }

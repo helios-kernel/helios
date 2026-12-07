@@ -193,7 +193,11 @@ jobs:
               - 'virtio/src/gpu.rs'
               - 'virtio/src/gpu/**'
               - 'kernel/src/gpu/**'
+              - 'kernel/src/drm.rs'
               - 'kernel/src/display/**'
+              - 'linux/src/syscall/drm.rs'
+              - 'linux/tests/vulkan-compute.c'
+              - 'linux/tests/stage-vulkan-rootfs.sh'
               - 'kernel/src/wasmtime_adapter/component_host/service/gpu.rs'
               - 'kernel/src/wasmtime_adapter/component_host/service/display.rs'
               - 'x86/src/memory_type.rs'
@@ -290,6 +294,7 @@ jobs:
             | map(select(.value.command and (.key as $name | $lanes | index($name))))
             | map({name: .key, command: .value.command,
                    "rust-cache": (.value["rust-cache"] // false),
+                   "rust-cache-workspaces": (.value["rust-cache-workspaces"] // "helios"),
                    "helios-cli": (((.value["helios-cli"] // []) | index("x64")) != null),
                    "guest-wasm": (.value["guest-wasm"] // ""),
                    "warm": (.value.warm // "")})' .github/ci-lanes.json)"
@@ -330,9 +335,10 @@ jobs:
              x86_64_shards: shards_for($arches[0]),
              aarch64_shards: shards_for($arches[1])}')"
           linux_suite_mode="$(jq -r .mode <<< "$linux_suite")"
-          cli_x64="$(jq -r --argjson lanes "${lanes}" --argjson wasm_profiles "${wasm_profiles}" '
+          cli_x64="$(jq -r --argjson lanes "${lanes}" --argjson wasm_profiles "${wasm_profiles}" --arg wasi_artifacts "${wasi_artifacts}" '
             . as $catalog
             | (($wasm_profiles | length) > 0)
+              or ($wasi_artifacts == "true")
               or any($lanes[]; (($catalog[.]["helios-cli"] // []) | index("x64")) != null)' .github/ci-lanes.json)"
           cli_arm64="$(jq -r --argjson lanes "${lanes}" '
             . as $catalog
@@ -423,7 +429,7 @@ jobs:
       - if: steps.cache.outputs.hit != 'true'
         uses: dtolnay/rust-toolchain@stable
       - if: steps.cache.outputs.hit != 'true'
-        uses: water-rs/stow@main
+        uses: water-rs/stow@v0.22.6
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Override workspace `[profile.release] panic = "abort"` back to `unwind`
@@ -468,18 +474,19 @@ jobs:
   # Stages the host-architecture-independent WASI/WASIX tooling artifacts
   # (`artifacts/wasi-tools`, `artifacts/python3-root`, `artifacts/wasix`)
   # once per run when any selected lane reads them. Consumers download the
-  # uploaded run artifact instead of running `tools/wasi-apps/build.sh` in
+  # uploaded run artifact instead of running `helios-cli wasi-tools build` in
   # parallel.
   wasi-artifacts:
     name: wasi-artifacts
-    needs: changes
-    if: needs.changes.outputs.wasi_artifacts == 'true'
+    needs: [changes, build-helios-cli-x64]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.build-helios-cli-x64.result == 'success' && needs.changes.outputs.wasi_artifacts == 'true' }}
     runs-on: ubuntu-24.04
     container:
       image: ghcr.io/helios-kernel/helios-ci:b2def4a62c879ab7cc3a7073beaa11e4f288e27b4b1e79ecf373c078099b1585
     timeout-minutes: 15
     permissions:
       contents: read
+      actions: read
       packages: write
     steps:
       - uses: actions/checkout@v4
@@ -490,18 +497,24 @@ jobs:
         uses: ./helios/.github/actions/ghcr-pull
         with:
           package: helios-wasi-artifacts
-          tag: v2-${{ hashFiles('helios/tools/wasi-apps/**', 'helios/tools/branch-hints/**', 'helios/api/**', 'helios/api-macro/**', 'helios/wit/**', 'helios/rust-toolchain.toml') }}
+          tag: v3-${{ hashFiles('helios/cli/src/wasi_tools.rs', 'helios/tools/wasi-apps/**', 'helios/tools/branch-hints/**', 'helios/api/**', 'helios/api-macro/**', 'helios/wit/**', 'helios/rust-toolchain.toml') }}
           root: helios/artifacts
+      - if: steps.artifact-cache.outputs.hit != 'true'
+        uses: ./helios/.github/actions/helios-cli
+        with:
+          profile: debug
+          download-only: "true"
       - name: Stage WASI tooling artifacts
         if: steps.artifact-cache.outputs.hit != 'true'
         working-directory: helios
-        run: tools/wasi-apps/build.sh
+        run: |
+          "${HELIOS_CLI_BIN}" wasi-tools build
       - name: Publish WASI tooling artifacts to GHCR
         if: steps.artifact-cache.outputs.hit != 'true'
         uses: ./helios/.github/actions/ghcr-push
         with:
           package: helios-wasi-artifacts
-          tag: v2-${{ hashFiles('helios/tools/wasi-apps/**', 'helios/tools/branch-hints/**', 'helios/api/**', 'helios/api-macro/**', 'helios/wit/**', 'helios/rust-toolchain.toml') }}
+          tag: v3-${{ hashFiles('helios/cli/src/wasi_tools.rs', 'helios/tools/wasi-apps/**', 'helios/tools/branch-hints/**', 'helios/api/**', 'helios/api-macro/**', 'helios/wit/**', 'helios/rust-toolchain.toml') }}
           root: helios/artifacts
           paths: wasi-tools python3-root wasix
       - uses: actions/upload-artifact@v4
@@ -562,6 +575,18 @@ jobs:
         with:
           name: helios-wasm-cache-${{ runner.os }}-${{ runner.arch }}-${{ matrix.profile }}
           path: ${{ github.workspace }}/wasm-cache
+          branch: ${{ github.event.repository.default_branch }}
+      - name: Restore shared Cargo git cache
+        uses: ./helios/.github/actions/artifact-restore
+        with:
+          name: helios-cargo-git-${{ hashFiles('helios/Cargo.lock') }}
+          path: /usr/local/cargo/git
+          branch: ${{ github.event.repository.default_branch }}
+      - name: Restore shared Cargo registry cache
+        uses: ./helios/.github/actions/artifact-restore
+        with:
+          name: helios-cargo-registry-${{ hashFiles('helios/Cargo.lock') }}
+          path: /usr/local/cargo/registry
           branch: ${{ github.event.repository.default_branch }}
       # The guest programs build in the profile the matrix names; the tool
       # that drives them is downloaded directly from `build-helios-cli-x64`.
@@ -678,19 +703,26 @@ jobs:
           name: helios-cargo-registry-${{ hashFiles('helios/Cargo.lock') }}
           path: /usr/local/cargo/registry
           branch: ${{ github.event.repository.default_branch }}
+      # Point `rust-cache`'s own `CARGO_HOME` at an empty directory while
+      # forwarding the real `/usr/local/cargo` to `cargo`/`rustc`/`rustup` via
+      # `cmd-format`. That keeps the shared ~783 MiB Cargo git and registry
+      # caches (restored once above) out of every per-lane `v0-rust-*` cache
+      # without deleting `/usr/local/cargo` before `rust-cache`'s post step
+      # runs `cargo metadata` (which otherwise re-cloned Wasmtime and uploaded
+      # it inside every lane, overflowing GitHub's 10 GiB cache cap).
       - uses: Swatinem/rust-cache@v2
         if: matrix.rust-cache
+        env:
+          CARGO_HOME: /tmp/rust-cache-empty-cargo-home
         with:
-          workspaces: helios
+          workspaces: ${{ matrix.rust-cache-workspaces }}
+          cmd-format: env CARGO_HOME=/usr/local/cargo {0}
           key: ${{ matrix.name }}
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: ${{ matrix.name }}
         working-directory: helios
         run: ${{ matrix.command }}
-      - name: Strip shared Cargo dirs before per-lane rust-cache save
-        if: matrix.rust-cache && github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: rm -rf /usr/local/cargo/git /usr/local/cargo/registry
 
   checks:
     name: ${{ matrix.name }}
@@ -757,8 +789,11 @@ jobs:
           branch: ${{ github.event.repository.default_branch }}
       - uses: Swatinem/rust-cache@v2
         if: matrix.rust-cache
+        env:
+          CARGO_HOME: /tmp/rust-cache-empty-cargo-home
         with:
-          workspaces: helios
+          workspaces: ${{ matrix.rust-cache-workspaces }}
+          cmd-format: env CARGO_HOME=/usr/local/cargo {0}
           key: ${{ matrix.name }}
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -799,9 +834,6 @@ jobs:
           name: helios-cargo-registry-${{ hashFiles('helios/Cargo.lock') }}
           path: /usr/local/cargo/registry
           retention-days: 14
-      - name: Strip shared Cargo dirs before per-lane rust-cache save
-        if: matrix.rust-cache && github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: rm -rf /usr/local/cargo/git /usr/local/cargo/registry
 
   # The lanes that read the guest wasm start beside `wasm-debug` after
   # `build-helios-cli-x64`: their setup and test compilation need no guest
@@ -1257,6 +1289,27 @@ jobs:
             echo 'unexpected resume on riscv64 device-tree boot'
             exit 1
           fi
+      - name: Swap out an idle guest and fault every page back byte-exact
+        timeout-minutes: 10
+        shell: bash
+        working-directory: helios
+        env:
+          HELIOS_BOOT_SYNC_TIMEOUT_SECS: "3600"
+        run: |
+          set -o pipefail
+          runtime="$GITHUB_WORKSPACE/smoke-runtime/swap-cycle"
+          mkdir -p "$runtime"
+          ./target/release/helios vm --arch riscv64 --release --memory 2G \
+            --accel tcg \
+            --runtime-dir "$runtime" --keep-runtime-dir \
+            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+            --boot-program procbench --no-compiler-plugin \
+            shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
+            -c '/bin/procbench swap-cycle --mib 64 /bin/procbench' \
+            2>&1 > swap-cycle.out | tee "$runtime/inspector.log"
+          cat swap-cycle.out
+          grep -Fqx swap-cycle:16384 swap-cycle.out
+          ! grep -Fq 'Kernel panic' "$runtime/debug-serial.log"
       - name: Upload the inspector runtime directories
         if: failure()
         uses: actions/upload-artifact@v4
@@ -2076,6 +2129,30 @@ jobs:
             echo 'unexpected resume on aarch64 device-tree boot'
             exit 1
           fi
+      - name: Swap out an idle guest and fault every page back byte-exact
+        timeout-minutes: 10
+        shell: bash
+        working-directory: helios
+        env:
+          HELIOS_LIMINE_SHARE: ${{ github.workspace }}/limine
+          HELIOS_LIMINE_BIN: ${{ github.workspace }}/limine/limine
+          HELIOS_BOOT_SYNC_TIMEOUT_SECS: "3600"
+        run: |
+          set -o pipefail
+          runtime="$GITHUB_WORKSPACE/smoke-runtime/swap-cycle"
+          mkdir -p "$runtime"
+          ./target/release/helios vm --arch aarch64 --release --memory 2G \
+            --accel tcg \
+            --runtime-dir "$runtime" --keep-runtime-dir \
+            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+            --boot-program procbench --no-compiler-plugin \
+            shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
+            -c '/bin/procbench swap-cycle --mib 64 /bin/procbench && ! /bin/procbench swap-cycle --mib 4 --corrupt-page 17 /bin/procbench' \
+            2>&1 > swap-cycle.out | tee "$runtime/inspector.log"
+          cat swap-cycle.out
+          grep -Fqx swap-cycle:16384 swap-cycle.out
+          grep -Fq 'page 17 differs at offset 0:' "$runtime/inspector.log"
+          ! grep -Fq 'Kernel panic' "$runtime/debug-serial.log"
       - name: Upload the inspector runtime directories
         if: failure()
         uses: actions/upload-artifact@v4
@@ -2704,6 +2781,167 @@ jobs:
             echo 'unexpected resume from changed payload'
             exit 1
           fi
+      # End-to-end QEMU snapshot and double restore on x86-64 KVM (#574):
+      # verify pre-flight refusals, snapshot a live guest with an active 9p
+      # host share and in-memory state, sleep past the 5s clock tolerance,
+      # restore twice independently, verify state continuity, vmgenid advance,
+      # distinct wasi:random outputs, wall clock resync, live host share, and
+      # checkout kernel/bootfs mismatch refusal before starting QEMU.
+      - name: Snapshot and restore x86-64 guest
+        timeout-minutes: 10
+        shell: bash
+        working-directory: helios
+        run: |
+          set -euo pipefail
+          base="$GITHUB_WORKSPACE/smoke-runtime/snapshot-x86-64"
+          snap_dir="$base/snapshot"
+          share_dir="$base/host-share"
+          src_rt="$base/source-runtime"
+          rt1="$base/restore-1"
+          rt2="$base/restore-2"
+          mismatch_rt="$base/mismatch"
+          rm -rf "$base"
+          mkdir -p "$share_dir" "$src_rt" "$rt1" "$rt2" "$mismatch_rt"
+          printf 'before-snapshot-host-marker\n' > "$share_dir/before.txt"
+
+          # Pre-flight refusals before anything builds or boots: architectures
+          # with no vmgenid, unmigratable 3D GPU renderers, and virtio-snd on a
+          # QEMU that marks it unmigratable.
+          if ./target/release/helios vm --arch aarch64 --accel tcg --no-build \
+              snapshot "$base/refuse-aarch64" 2> "$base/refuse-aarch64.err"; then
+            echo 'expected snapshot to refuse aarch64 (no vmgenid)'
+            exit 1
+          fi
+          grep -Fq 'VM generation ID' "$base/refuse-aarch64.err"
+
+          if ./target/release/helios vm --arch riscv64 --accel tcg --no-build \
+              snapshot "$base/refuse-riscv64" 2> "$base/refuse-riscv64.err"; then
+            echo 'expected snapshot to refuse riscv64 (no vmgenid)'
+            exit 1
+          fi
+          grep -Fq 'VM generation ID' "$base/refuse-riscv64.err"
+
+          if ./target/release/helios vm --arch x86-64 --accel kvm --no-build \
+              --renderer virtio-gpu-gl snapshot "$base/refuse-virgl" 2> "$base/refuse-virgl.err"; then
+            echo 'expected snapshot to refuse virtio-gpu-gl (virgl)'
+            exit 1
+          fi
+          grep -Fq 'virgl' "$base/refuse-virgl.err"
+
+          if ./target/release/helios vm --arch x86-64 --accel kvm --no-build \
+              --renderer virtio-gpu-rutabaga snapshot "$base/refuse-rutabaga" 2> "$base/refuse-rutabaga.err"; then
+            echo 'expected snapshot to refuse virtio-gpu-rutabaga (rutabaga)'
+            exit 1
+          fi
+          grep -Fq 'rutabaga' "$base/refuse-rutabaga.err"
+
+          if ./target/release/helios vm --arch x86-64 --accel kvm --no-build \
+              --audiodev "wav:$base/refuse.wav" snapshot "$base/refuse-snd" 2> "$base/refuse-snd.err"; then
+            echo 'expected snapshot to refuse virtio-snd on QEMU 8.2'
+            exit 1
+          fi
+          grep -Fq 'virtio-snd' "$base/refuse-snd.err"
+
+          # Boot 1: attach the 9p host share by reading /host/before.txt, write
+          # in-memory guest state and capture pre-snapshot entropy, then take
+          # the snapshot (which runs helios:system/snapshot.prepare to release
+          # the 9p share before QEMU migrates to <dir>/state).
+          # shellcheck disable=SC2016
+          ./target/release/helios vm --arch x86-64 --release --memory 2G \
+            --accel kvm \
+            --shared-dir "$share_dir" \
+            --runtime-dir "$src_rt" --keep-runtime-dir \
+            --boot-program nu --boot-program date \
+            --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+            --no-compiler-plugin \
+            snapshot "$snap_dir" --before-shell /bin/nu \
+            -c 'let before_host = (open --raw /host/before.txt | str trim); "snapshot-ram-sentinel" | save -f /snapshot-state.txt; print $"before_host=($before_host)"; print $"e0=(random uuid)"' \
+            > "$src_rt/snapshot.stdout" 2> "$src_rt/inspector.snapshot.log"
+          cat "$src_rt/snapshot.stdout"
+          grep -Fqx 'before_host=before-snapshot-host-marker' "$src_rt/snapshot.stdout"
+          e0="$(sed -n 's/^e0=//p' "$src_rt/snapshot.stdout" | tr -d '\r' | head -n 1)"
+          test -n "$e0"
+          test -s "$snap_dir/state"
+          test -s "$snap_dir/data.img"
+          test -s "$snap_dir/edk2-x86-64-vars.fd"
+          test -s "$snap_dir/snapshot-vm.json"
+
+          # Add a post-snapshot file on the host share and advance wall clock
+          # beyond the 5 s tolerance so a stale guest clock would fail.
+          printf 'after-snapshot-host-marker\n' > "$share_dir/after.txt"
+          sleep 6
+
+          # Restore copy 1 and copy 2 independently from the same snapshot dir.
+          # shellcheck disable=SC2016
+          restore_script='let gen = (fleet inspect /kernel/machine/generation | first | get value); let state = (fleet exec /bin/nu -- -c "open --raw /snapshot-state.txt | str trim" | first | get stdout | str trim); let host_before = (fleet exec /bin/nu -- -c "open --raw /host/before.txt | str trim" | first | get stdout | str trim); let host_after = (fleet exec /bin/nu -- -c "open --raw /host/after.txt | str trim" | first | get stdout | str trim); let wall = (fleet exec /bin/date | first | get stdout | str trim); let rnd = (fleet exec /bin/nu -- -c "random uuid" | first | get stdout | str trim); print $"generation=($gen)"; print $"state=($state)"; print $"host_before=($host_before)"; print $"host_after=($host_after)"; print $"wall=($wall)"; print $"rnd=($rnd)"'
+
+          ./target/release/helios vm --restore "$snap_dir" \
+            --runtime-dir "$rt1" --keep-runtime-dir \
+            nu -c "$restore_script" \
+            > "$rt1/restore.out" 2> "$rt1/inspector.restore.log"
+          host_after_1="$(date +%s)"
+          cat "$rt1/restore.out"
+
+          ./target/release/helios vm --restore "$snap_dir" \
+            --runtime-dir "$rt2" --keep-runtime-dir \
+            nu -c "$restore_script" \
+            > "$rt2/restore.out" 2> "$rt2/inspector.restore.log"
+          host_after_2="$(date +%s)"
+          cat "$rt2/restore.out"
+
+          gen1="$(sed -n 's/^generation=//p' "$rt1/restore.out" | tr -d '\r')"
+          gen2="$(sed -n 's/^generation=//p' "$rt2/restore.out" | tr -d '\r')"
+          state1="$(sed -n 's/^state=//p' "$rt1/restore.out" | tr -d '\r')"
+          state2="$(sed -n 's/^state=//p' "$rt2/restore.out" | tr -d '\r')"
+          hb1="$(sed -n 's/^host_before=//p' "$rt1/restore.out" | tr -d '\r')"
+          hb2="$(sed -n 's/^host_before=//p' "$rt2/restore.out" | tr -d '\r')"
+          ha1="$(sed -n 's/^host_after=//p' "$rt1/restore.out" | tr -d '\r')"
+          ha2="$(sed -n 's/^host_after=//p' "$rt2/restore.out" | tr -d '\r')"
+          ts1="$(sed -n 's/^wall=unix_seconds=//p' "$rt1/restore.out" | tr -d '\r')"
+          ts2="$(sed -n 's/^wall=unix_seconds=//p' "$rt2/restore.out" | tr -d '\r')"
+          rnd1="$(sed -n 's/^rnd=//p' "$rt1/restore.out" | tr -d '\r')"
+          rnd2="$(sed -n 's/^rnd=//p' "$rt2/restore.out" | tr -d '\r')"
+
+          test "$state1" = "snapshot-ram-sentinel"
+          test "$state2" = "snapshot-ram-sentinel"
+          test "$gen1" -ge 1
+          test "$gen2" -ge 1
+          test -n "$rnd1"
+          test -n "$rnd2"
+          test "$rnd1" != "$rnd2"
+          test "$rnd1" != "$e0"
+          test "$rnd2" != "$e0"
+          diff1=$((ts1 - host_after_1))
+          diff2=$((ts2 - host_after_2))
+          test "$diff1" -ge -5 -a "$diff1" -le 5
+          test "$diff2" -ge -5 -a "$diff2" -le 5
+          test "$hb1" = "before-snapshot-host-marker"
+          test "$hb2" = "before-snapshot-host-marker"
+          test "$ha1" = "after-snapshot-host-marker"
+          test "$ha2" = "after-snapshot-host-marker"
+
+          # Verify --restore refuses mismatched kernel or bootfs before starting QEMU.
+          printf 'mismatched-kernel\n' > "$mismatch_rt/other-kernel"
+          printf 'mismatched-bootfs\n' > "$mismatch_rt/other-bootfs"
+          if ./target/release/helios vm --restore "$snap_dir" \
+              --kernel "$mismatch_rt/other-kernel" \
+              --runtime-dir "$mismatch_rt/kernel-rt" \
+              nu -c 'print should-not-run' 2> "$mismatch_rt/kernel.err"; then
+            echo 'expected --restore to refuse mismatched kernel'
+            exit 1
+          fi
+          grep -Fq 'differs from the snapshot manifest' "$mismatch_rt/kernel.err"
+          test ! -e "$mismatch_rt/kernel-rt/qemu.log"
+
+          if ./target/release/helios vm --restore "$snap_dir" \
+              --bootfs "$mismatch_rt/other-bootfs" \
+              --runtime-dir "$mismatch_rt/bootfs-rt" \
+              nu -c 'print should-not-run' 2> "$mismatch_rt/bootfs.err"; then
+            echo 'expected --restore to refuse mismatched bootfs'
+            exit 1
+          fi
+          grep -Fq 'differs from the snapshot manifest' "$mismatch_rt/bootfs.err"
+          test ! -e "$mismatch_rt/bootfs-rt/qemu.log"
       - name: Run the coreutils applets through dash
         timeout-minutes: 5
         shell: bash
@@ -4136,44 +4374,6 @@ jobs:
             grep -Fq "$line" "$runtime/inspector.log"
           done
           file "$captures/pride-flag.png" | grep -Fq 'PNG image data'
-      - name: Print the QEMU crash backtrace
-        if: failure()
-        shell: bash
-        run: |
-          shopt -s nullglob
-          # The kernel logs each segfault with the faulting library and
-          # offset, and udmabuf logs the allocations it refuses.
-          echo "::group::kernel log"
-          sudo dmesg | tail -n 100
-          grep -H . /sys/module/udmabuf/parameters/* || true
-          echo "::endgroup::"
-          # %e is the faulting thread's name (llvmpipe-0, say), not the
-          # binary's, so every core here is QEMU's.
-          for core in "$RUNNER_TEMP"/core.*; do
-            ls -la "$core"
-            echo "::group::backtrace of $core"
-            gdb -batch -ex 'info sharedlibrary' -ex 'thread apply all bt' \
-              "$(command -v qemu-system-x86_64)" "$core"
-            echo "::endgroup::"
-          done
-      - name: Upload the pride flag capture
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: pride-flag-scanout
-          path: pride-flag-scanout/*.png
-          if-no-files-found: warn
-          retention-days: 14
-      - name: Upload the inspector runtime directory
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: smoke-x86-64-venus-runtime
-          path: |
-            smoke-runtime/*/*.log
-            helios/venus-smoke.out
-          if-no-files-found: warn
-          retention-days: 7
       - name: Stage prebuilt debug kernel and image artifacts
         id: stage-prebuilt
         if: >-
@@ -4213,6 +4413,74 @@ jobs:
           path: ${{ runner.temp }}/stage-image-x86-64-debug
           if-no-files-found: error
           retention-days: 14
+      # An unmodified Linux Vulkan program linked against Mesa's libvulkan_virtio.so
+      # enumerates the Venus physical device over /dev/dri/renderD128 and /sys,
+      # maps HOST_VISIBLE memory, runs a compute dispatch, and verifies readback.
+      - name: Run Linux Vulkan compute through Mesa Venus
+        timeout-minutes: 20
+        shell: bash
+        working-directory: helios
+        run: |
+          set -euo pipefail
+          runtime="$GITHUB_WORKSPACE/smoke-runtime/linux-vulkan"
+          mkdir -p "$runtime"
+          bash linux/tests/stage-vulkan-rootfs.sh "$runtime/bootfs"
+          if ! ./target/debug/helios vm --arch x86-64 --memory 2G \
+            --accel kvm --kernel-feature linux \
+            --runtime-dir "$runtime" --keep-runtime-dir \
+            --bootfs-root "$runtime/bootfs" \
+            --renderer virtio-gpu-gl --renderer-hostmem 256M \
+            --display egl-headless \
+            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+            --no-compiler-plugin \
+            shell --shell /bin/dash -c 'LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.json MESA_SHADER_CACHE_DISABLE=true /linux/vulkan-compute 2>&1' \
+            2>&1 > linux-vulkan-smoke.out | tee "$runtime/inspector.log"; then
+            cat linux-vulkan-smoke.out || true
+            exit 1
+          fi
+          cat linux-vulkan-smoke.out
+          grep -Fq 'vulkan-compute:device=' linux-vulkan-smoke.out
+          grep -Fqx 'vulkan-compute:mapped-input' linux-vulkan-smoke.out
+          grep -Fqx 'vulkan-compute:ok' linux-vulkan-smoke.out
+      - name: Print the QEMU crash backtrace
+        if: failure()
+        shell: bash
+        run: |
+          shopt -s nullglob
+          # The kernel logs each segfault with the faulting library and
+          # offset, and udmabuf logs the allocations it refuses.
+          echo "::group::kernel log"
+          sudo dmesg | tail -n 100
+          grep -H . /sys/module/udmabuf/parameters/* || true
+          echo "::endgroup::"
+          # %e is the faulting thread's name (llvmpipe-0, say), not the
+          # binary's, so every core here is QEMU's.
+          for core in "$RUNNER_TEMP"/core.*; do
+            ls -la "$core"
+            echo "::group::backtrace of $core"
+            gdb -batch -ex 'info sharedlibrary' -ex 'thread apply all bt' \
+              "$(command -v qemu-system-x86_64)" "$core"
+            echo "::endgroup::"
+          done
+      - name: Upload the pride flag capture
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pride-flag-scanout
+          path: pride-flag-scanout/*.png
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Upload the inspector runtime directory
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-x86-64-venus-runtime
+          path: |
+            smoke-runtime/*/*.log
+            helios/venus-smoke.out
+            helios/linux-vulkan-smoke.out
+          if-no-files-found: warn
+          retention-days: 7
       - name: Prune the precompiled cwasm cache
         if: always()
         uses: ./helios/.github/actions/prune-artifact-cache
@@ -4514,7 +4782,7 @@ jobs:
           set -euo pipefail
           input_hash="$(
             git ls-files --cached --others --exclude-standard -z -- \
-              api api-macro artifact component-manager hal inspector inspector-protocol \
+              artifact btrfs hal inspector inspector-protocol \
               inspector-shell nu-shell oci ops profdata wit-rpc wit-rpc-macro \
               workspace-root wit Cargo.toml Cargo.lock rust-toolchain.toml .cargo/config.toml \
               | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}'
@@ -4527,6 +4795,40 @@ jobs:
           name: helios-inspector-v2-release-${{ runner.os }}-${{ runner.arch }}-${{ steps.inspector-meta.outputs.input_hash }}
           path: ${{ runner.temp }}/helios-inspector-release
           branch: ${{ github.event.repository.default_branch }}
+      - name: Make the pinned toolchain the only one rust-cache sees
+        if: steps.inspector-cache.outputs.hit != 'true'
+        shell: bash
+        working-directory: helios
+        run: |
+          rustup toolchain install
+          pinned="$(rustup show active-toolchain | cut -d' ' -f1)"
+          rustup default "$pinned"
+          (rustup toolchain list --quiet | grep -vxF "$pinned" || true) | xargs -r -n1 rustup toolchain uninstall
+          rustup toolchain list
+      - name: Restore shared Cargo git cache
+        if: steps.inspector-cache.outputs.hit != 'true'
+        uses: ./helios/.github/actions/artifact-restore
+        with:
+          name: helios-cargo-git-${{ hashFiles('helios/Cargo.lock') }}
+          path: /usr/local/cargo/git
+          branch: ${{ github.event.repository.default_branch }}
+      - name: Restore shared Cargo registry cache
+        if: steps.inspector-cache.outputs.hit != 'true'
+        uses: ./helios/.github/actions/artifact-restore
+        with:
+          name: helios-cargo-registry-${{ hashFiles('helios/Cargo.lock') }}
+          path: /usr/local/cargo/registry
+          branch: ${{ github.event.repository.default_branch }}
+      - uses: Swatinem/rust-cache@v2
+        if: steps.inspector-cache.outputs.hit != 'true'
+        env:
+          CARGO_HOME: /tmp/rust-cache-empty-cargo-home
+        with:
+          workspaces: helios
+          cmd-format: env CARGO_HOME=/usr/local/cargo {0}
+          key: linux-syscalls-inspector-${{ matrix.vm_arch }}
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build inspector
         if: steps.inspector-cache.outputs.hit != 'true'
         shell: bash
@@ -4564,11 +4866,14 @@ jobs:
         vm_arch: [aarch64]
     steps: *linux-syscalls-inspector-steps
 
-  # Build the signed guest image once per architecture. No shard compiles it.
+  # Build the signed guest image once per architecture. Wait for `wasm-debug`
+  # in `needs` so neither image runner sits idle polling for the 10-minute wasm
+  # build and exhausting its 15-minute job timeout; `linux-syscalls-inspector-*`
+  # still overlaps and is fetched via `wait-run-artifact`.
   linux-syscalls-image-x86-64:
     name: linux-syscalls-image (${{ matrix.vm_arch }})
-    needs: [changes, build-helios-cli-x64, linux-syscalls-inspector-x86-64, kernel-profile]
-    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.build-helios-cli-x64.result == 'success' && needs.linux-syscalls-inspector-x86-64.result == 'success' && (needs.kernel-profile.result == 'success' || needs.kernel-profile.result == 'skipped') }}
+    needs: [changes, build-helios-cli-x64, kernel-profile, wasm-debug]
+    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.build-helios-cli-x64.result == 'success' && needs.wasm-debug.result == 'success' && (needs.kernel-profile.result == 'success' || needs.kernel-profile.result == 'skipped') }}
     runs-on: ubuntu-24.04
     container: *linux-syscalls-container
     timeout-minutes: 15
@@ -4632,16 +4937,14 @@ jobs:
           path: /usr/local/cargo/registry
           branch: ${{ github.event.repository.default_branch }}
       - uses: Swatinem/rust-cache@v2
+        env:
+          CARGO_HOME: /tmp/rust-cache-empty-cargo-home
         with:
           workspaces: helios
+          cmd-format: env CARGO_HOME=/usr/local/cargo {0}
           key: linux-syscalls-image-${{ matrix.vm_arch }}
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Download the release inspector
-        uses: actions/download-artifact@v4
-        with:
-          name: helios-inspector-${{ matrix.vm_arch }}-release
-          path: helios/target/release
       - name: Stage Limine bootloader share
         shell: bash
         run: |
@@ -4683,15 +4986,20 @@ jobs:
         with:
           profile: debug
           path: helios/target/wasm-programs/debug
+      - name: Download the release inspector
+        uses: ./helios/.github/actions/wait-run-artifact
+        with:
+          artifact: helios-inspector-${{ matrix.vm_arch }}-release
+          job: linux-syscalls-inspector (${{ matrix.vm_arch }})
+          path: prebuilt-inspector
       - name: Build the Linux guest image
         shell: bash
         working-directory: helios
-        env:
-          HELIOS_INSPECTOR_BIN: ${{ github.workspace }}/helios/target/release/helios
         run: |
           set -euo pipefail
-          chmod +x target/release/helios
-          ./target/release/helios vm --arch "${{ matrix.vm_arch }}" --release \
+          inspector="${GITHUB_WORKSPACE}/prebuilt-inspector/helios"
+          chmod +x "${inspector}"
+          HELIOS_INSPECTOR_BIN="${inspector}" "${inspector}" vm --arch "${{ matrix.vm_arch }}" --release \
             --guest-programs-profile debug \
             --kernel-feature linux --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --no-compiler-plugin build
       - name: Stage prebuilt kernel and image artifacts
@@ -4742,14 +5050,11 @@ jobs:
           name: helios-cwasm-cache-linux-syscalls-${{ runner.os }}-${{ runner.arch }}
           path: ${{ env.HELIOS_ARTIFACT_CACHE }}
           retention-days: 14
-      - name: Strip shared Cargo dirs before per-lane rust-cache save
-        if: github.ref == 'refs/heads/main'
-        run: rm -rf /usr/local/cargo/git /usr/local/cargo/registry
 
   linux-syscalls-image-aarch64:
     name: linux-syscalls-image (${{ matrix.vm_arch }})
-    needs: [changes, build-helios-cli-arm64, linux-syscalls-inspector-aarch64]
-    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.build-helios-cli-arm64.result == 'success' && needs.linux-syscalls-inspector-aarch64.result == 'success' }}
+    needs: [changes, build-helios-cli-arm64, wasm-debug]
+    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.build-helios-cli-arm64.result == 'success' && needs.wasm-debug.result == 'success' }}
     runs-on: ubuntu-24.04-arm
     container: *linux-syscalls-container
     timeout-minutes: 15
@@ -4767,8 +5072,8 @@ jobs:
 
   linux-syscalls-x86-64:
     name: linux-syscalls (${{ matrix.arch }} ${{ matrix.shard }}/${{ matrix.shards }})
-    needs: [changes, linux-syscalls-build-x86-64, linux-syscalls-image-x86-64]
-    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.linux-syscalls-build-x86-64.result == 'success' && needs.linux-syscalls-image-x86-64.result == 'success' }}
+    needs: [changes, linux-syscalls-build-x86-64, linux-syscalls-inspector-x86-64, linux-syscalls-image-x86-64]
+    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.linux-syscalls-build-x86-64.result == 'success' && needs.linux-syscalls-inspector-x86-64.result == 'success' && needs.linux-syscalls-image-x86-64.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ needs.changes.outputs.linux_suite_mode == 'full' && 60 || 15 }}
     permissions:
@@ -4910,8 +5215,8 @@ jobs:
 
   linux-syscalls-aarch64:
     name: linux-syscalls (${{ matrix.arch }} ${{ matrix.shard }}/${{ matrix.shards }})
-    needs: [changes, linux-syscalls-build-aarch64, linux-syscalls-image-aarch64]
-    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.linux-syscalls-build-aarch64.result == 'success' && needs.linux-syscalls-image-aarch64.result == 'success' }}
+    needs: [changes, linux-syscalls-build-aarch64, linux-syscalls-inspector-aarch64, linux-syscalls-image-aarch64]
+    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.linux-syscalls-build-aarch64.result == 'success' && needs.linux-syscalls-inspector-aarch64.result == 'success' && needs.linux-syscalls-image-aarch64.result == 'success' }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: ${{ needs.changes.outputs.linux_suite_mode == 'full' && 60 || 15 }}
     permissions:

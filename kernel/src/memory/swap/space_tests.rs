@@ -8,13 +8,11 @@
 //! the frame, the rollback of a refused reinstatement, the orphan queue
 //! and the ageing walk.
 
-use alloc::alloc::{Layout, alloc_zeroed};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, Once};
 
 use helios_hal::cpu::ProcessorId;
 use helios_hal::pmm::PhysFrame;
@@ -22,10 +20,10 @@ use helios_hal::vmm::{
     AddressSpaceError, DetachedPage, PageAge, PageFlags, SwapToken, VirtAddr, VirtRange,
 };
 
+use super::test_pool::{allocated_bytes, serialise};
 use super::{AGE_BATCH_PAGES, SwapLeafFormat, SwapSpace};
 use crate::memory::{
-    MemoryOwner, ReservationTracker, UserMemoryPool, allocate_user_frame_zeroed_on,
-    deallocate_user_frame_on, install_user_memory_pool, user_heap_stats,
+    MemoryOwner, ReservationTracker, allocate_user_frame_zeroed_on, deallocate_user_frame_on,
 };
 
 const PAGE: usize = PhysFrame::SIZE;
@@ -33,7 +31,6 @@ const PAGE: usize = PhysFrame::SIZE;
 /// virtual address, only the frames its leaves name.
 const BASE: usize = 0x4000_0000;
 const MODEL_PAGES: usize = 512;
-const POOL_BYTES: usize = 4 * 1024 * 1024;
 const OWNER: MemoryOwner = MemoryOwner::new(1);
 const RW: PageFlags = PageFlags::READ.union(PageFlags::WRITE);
 
@@ -53,28 +50,6 @@ fn page_addr(page: usize) -> VirtAddr {
 
 fn swap_word(token: SwapToken) -> u64 {
     SWAP_MARKER | (u64::from(token.raw()) << SWAP_TOKEN_SHIFT)
-}
-
-/// The tests share one process-global pool when run as threads, and read
-/// its accounting, so they take turns.
-fn serialise() -> MutexGuard<'static, ()> {
-    static TURN: Mutex<()> = Mutex::new(());
-    static POOL: Once = Once::new();
-    let guard = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    POOL.call_once(|| {
-        let layout = Layout::from_size_align(POOL_BYTES, PAGE).expect("pool layout");
-        // Leaked on purpose: the pool is a `&'static` for the life of the
-        // test process.
-        // SAFETY: the layout has a non-zero size.
-        let base = unsafe { alloc_zeroed(layout) } as usize;
-        assert!(base != 0, "pool backing");
-        install_user_memory_pool(UserMemoryPool::single_node(1, &[(base, base + POOL_BYTES)]));
-    });
-    guard
-}
-
-fn allocated_bytes() -> usize {
-    user_heap_stats().allocated_bytes
 }
 
 struct ModelFormat {
@@ -430,11 +405,18 @@ fn a_page_comes_back_with_its_bytes_flags_and_token() {
         swap_out_one(&space, &mut tracker, &format, page_addr(0), token(9)).expect("swap out");
     let after_out = allocated_bytes();
 
-    let returned = space
-        .swap_in_page(&mut tracker, &format, page_addr(0), &out)
+    space
+        .swap_in_page(
+            &format,
+            || &mut tracker,
+            page_addr(0),
+            token(9),
+            |dst| {
+                dst.copy_from_slice(&out);
+            },
+        )
         .expect("swap in");
 
-    assert_eq!(returned, token(9));
     assert_eq!(allocated_bytes(), after_out + PAGE, "one frame allocated");
     assert_eq!(read_page(format.frame_of(0)), out);
     assert_eq!(format.attached_flags.get(), Some(RW));
@@ -458,7 +440,15 @@ fn a_refused_reinstatement_leaves_the_page_swapped_and_returns_the_frame() {
         .set(Some(AddressSpaceError::OutOfFrames));
 
     assert_eq!(
-        space.swap_in_page(&mut tracker, &format, page_addr(0), &out),
+        space.swap_in_page(
+            &format,
+            || &mut tracker,
+            page_addr(0),
+            token(5),
+            |dst| {
+                dst.copy_from_slice(&out);
+            }
+        ),
         Err(AddressSpaceError::OutOfFrames)
     );
 
@@ -477,7 +467,15 @@ fn a_refused_reinstatement_leaves_the_page_swapped_and_returns_the_frame() {
 
     // And the rollback is complete enough that the retry succeeds.
     space
-        .swap_in_page(&mut tracker, &format, page_addr(0), &out)
+        .swap_in_page(
+            &format,
+            || &mut tracker,
+            page_addr(0),
+            token(5),
+            |dst| {
+                dst.copy_from_slice(&out);
+            },
+        )
         .expect("retry");
     assert_eq!(read_page(format.frame_of(0)), out);
 }
@@ -493,13 +491,55 @@ fn swapping_in_a_page_the_tracker_does_not_hold_swapped_is_refused() {
     let held = allocated_bytes();
 
     assert_eq!(
-        space.swap_in_page(&mut tracker, &format, page_addr(0), &vec![0_u8; PAGE]),
+        space.swap_in_page(
+            &format,
+            || &mut tracker,
+            page_addr(0),
+            token(1),
+            |dst| {
+                dst.fill(0);
+            }
+        ),
         Err(AddressSpaceError::NotSwapped)
     );
     assert_eq!(
         allocated_bytes(),
         held,
-        "no frame is taken for a refused page"
+        "no frame is kept for a refused page"
+    );
+}
+
+#[test]
+fn swap_in_fills_before_taking_lock_and_refuses_stale_token() {
+    let _turn = serialise();
+    let (mut tracker, _) = reservation();
+    let format = ModelFormat::new();
+    let space = SwapSpace::new();
+    commit(&mut tracker, 0, 1);
+    format.map_frame(0, 0x55);
+    let _ = swap_out_one(&space, &mut tracker, &format, page_addr(0), token(12)).expect("swap out");
+    let after_out = allocated_bytes();
+
+    let order = RefCell::new(Vec::new());
+    let result = space.swap_in_page(
+        &format,
+        || {
+            order.borrow_mut().push("lock");
+            &mut tracker
+        },
+        page_addr(0),
+        token(99),
+        |dst| {
+            order.borrow_mut().push("fill");
+            dst.fill(0xAA);
+        },
+    );
+    assert_eq!(result, Err(AddressSpaceError::SwapTokenChanged));
+    assert_eq!(*order.borrow(), ["fill", "lock"]);
+    assert_eq!(allocated_bytes(), after_out);
+    assert_eq!(
+        tracker.swap_entry(page_addr(0)).map(|e| e.token),
+        Some(token(12))
     );
 }
 
@@ -517,7 +557,15 @@ fn a_leaf_that_disagrees_with_the_tracker_is_an_invariant_violation() {
     // The leaf now names another token than the tracker's entry.
     format.set_leaf(0, swap_word(token(6)));
 
-    let _ = space.swap_in_page(&mut tracker, &format, page_addr(0), &out);
+    let _ = space.swap_in_page(
+        &format,
+        || &mut tracker,
+        page_addr(0),
+        token(5),
+        |dst| {
+            dst.copy_from_slice(&out);
+        },
+    );
 }
 
 fn swapped_out_pages(
@@ -803,7 +851,15 @@ fn substituting_a_swapped_page_queues_its_token_and_keeps_the_new_leaf() {
     );
     assert_eq!(drained(&space), [token(1), token(2)]);
     assert_eq!(
-        space.swap_in_page(&mut tracker, &format, page_addr(0), &[0_u8; PAGE]),
+        space.swap_in_page(
+            &format,
+            || &mut tracker,
+            page_addr(0),
+            token(1),
+            |dst| {
+                dst.fill(0);
+            }
+        ),
         Err(AddressSpaceError::NotSwapped),
         "a substituted page has nothing to swap back in"
     );

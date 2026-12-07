@@ -761,6 +761,13 @@ pub enum ComponentOutputStreamKind {
 pub trait ComponentRuntimeState: Clone + Send + 'static {
     fn uptime_nanos(&self, current_ticks: u64) -> u64;
 
+    /// The machine's immutable uptime clock (boot tick and platform timebase),
+    /// cached by [`crate::KernelClock`] to avoid dereferencing runtime state
+    /// on every monotonic clock read.
+    fn uptime_clock(&self) -> crate::UptimeClock {
+        crate::UptimeClock::new(0, helios_hal::cpu::Timebase::new(1_000_000_000))
+    }
+
     /// Nanoseconds between the monotonic clock and wall time, as the
     /// platform's real-time clock set them at boot.
     ///

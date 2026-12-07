@@ -148,6 +148,25 @@ impl RpcClient {
         })
     }
 
+    pub(crate) fn with_console(
+        read: RpcReader,
+        write: RpcWriter,
+        console: crate::ready::ConsoleEcho,
+        console_sink: helios_inspector_protocol::wire::ConsoleLineSink,
+    ) -> io::Result<Self> {
+        let (client, driver) = crate::frame_reader::FrameReader::start_with_console(
+            read,
+            write,
+            console,
+            console_sink,
+        )?;
+        Ok(Self {
+            client,
+            driver: std::sync::Arc::new(driver),
+            server_machine_public_key: None,
+        })
+    }
+
     /// Attaches the guest's `MachineIdentity` Ed25519 public key observed
     /// during `client_handshake`.
     pub(crate) const fn with_server_public_key(mut self, key: Option<[u8; 32]>) -> Self {
@@ -156,7 +175,9 @@ impl RpcClient {
     }
 
     /// Runs the unified Ed25519 + `postcard` authentication handshake over
-    /// `(read, write)` and starts the WIT-RPC frame driver once accepted.
+    /// `(read, write)` and starts the WIT-RPC frame driver once accepted,
+    /// forwarding any interleaved guest serial output seen during the
+    /// handshake onto the same remote-serial console sink.
     pub(crate) async fn connect_authenticated(
         mut read: RpcReader,
         mut write: RpcWriter,
@@ -164,7 +185,8 @@ impl RpcClient {
         identity: &helios_inspector_protocol::auth::ClientIdentity,
         expected_machine_public_key: Option<[u8; 32]>,
     ) -> Result<Self, AuthConnectError> {
-        let (hello, _, _) = helios_inspector_protocol::auth::client_handshake(
+        let (console, console_sink) = crate::ready::ConsoleEcho::remote_serial();
+        let (hello, _, _) = helios_inspector_protocol::auth::client_handshake_with_console(
             &mut read,
             &mut write,
             transport,
@@ -172,9 +194,11 @@ impl RpcClient {
             expected_machine_public_key,
             None,
             None,
+            Some(&console_sink),
         )
         .await?;
-        Ok(Self::new(read, write)?.with_server_public_key(Some(hello.machine_public_key)))
+        Ok(Self::with_console(read, write, console, console_sink)?
+            .with_server_public_key(Some(hello.machine_public_key)))
     }
 
     /// Returns the authenticated guest's `MachineIdentity` Ed25519 public key

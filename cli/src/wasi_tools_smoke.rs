@@ -11,7 +11,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use askama::Template;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, ValueEnum};
 use helios_workspace_root::WorkspaceRoot;
 use sha2::{Digest, Sha256};
 use wasmparser::{Parser as WasmParser, Payload, Validator};
@@ -580,20 +580,6 @@ impl SmokeArch {
     }
 }
 
-/// Top-level `helios-cli wasi-tools` subcommand container.
-#[derive(Parser)]
-pub(crate) struct WasiToolsCommand {
-    #[command(subcommand)]
-    pub(crate) command: WasiToolsSubcommand,
-}
-
-#[derive(Subcommand)]
-pub(crate) enum WasiToolsSubcommand {
-    /// Assemble WASIX conformance fixtures, validate shell WASIX imports,
-    /// and boot the local WASI/WASIX smoke matrix through `helios-inspector`.
-    Smoke(WasiToolsSmokeArgs),
-}
-
 /// Options for `helios-cli wasi-tools smoke`.
 #[derive(Debug, Parser)]
 pub(crate) struct WasiToolsSmokeArgs {
@@ -717,17 +703,7 @@ pub(crate) enum WasiToolsSmokeError {
     },
 }
 
-/// Entry point for `helios-cli wasi-tools`.
-pub(crate) fn run(
-    command: WasiToolsCommand,
-    workspace_root: &WorkspaceRoot,
-) -> Result<(), WasiToolsSmokeError> {
-    match command.command {
-        WasiToolsSubcommand::Smoke(args) => run_smoke_suite(&args, workspace_root),
-    }
-}
-
-fn run_smoke_suite(
+pub(crate) fn run_smoke_suite(
     args: &WasiToolsSmokeArgs,
     workspace_root: &WorkspaceRoot,
 ) -> Result<(), WasiToolsSmokeError> {
@@ -1133,6 +1109,7 @@ fn combine_output(stdout: &[u8], stderr: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wasi_tools::{WasiToolsCommand, WasiToolsSubcommand};
     use crate::{Cli, Commands};
 
     fn parse_smoke_args(argv: &[&str]) -> Result<WasiToolsSmokeArgs, clap::Error> {

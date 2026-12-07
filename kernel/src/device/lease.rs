@@ -256,11 +256,7 @@ impl GrantLease {
             // end of memory; dropping it gives it back.
             return Err(GrantError::Unreachable);
         }
-        let device_address = budget
-            .capability
-            .translation
-            .device_range(physical.start, physical.bytes)
-            .map_err(|_| GrantError::Unreachable)?;
+        let device_address = super::platform::map_device_dma(&self.device.grant, physical)?;
         views.show_buffer(memory, at, &buffer, Some(self.views))?;
         let descriptor = DmaBuffer {
             bytes: physical.bytes,

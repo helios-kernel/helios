@@ -17,7 +17,7 @@ use helios_hal::vmm::{
     VirtRange,
 };
 
-use super::{CommittedPageVisitor, OrphanedTokenVisitor, SwapVmHooks};
+use super::{CommittedPageVisitor, OrphanedTokenVisitor, PageFill, SwapVmHooks};
 
 /// An address space a backend installed at boot and the kernel can reach
 /// without holding a value of it.
@@ -78,9 +78,11 @@ fn free_detached_page<S: InstalledAddressSpace>(page: DetachedPage) {
 
 fn swap_in_page<S: InstalledAddressSpace>(
     addr: VirtAddr,
-    bytes: &[u8],
-) -> Result<SwapToken, AddressSpaceError> {
-    S::installed().swap_in_page(addr, bytes)
+    expected: SwapToken,
+    context: *mut (),
+    fill: PageFill,
+) -> Result<(), AddressSpaceError> {
+    S::installed().swap_in_page(addr, expected, |page| fill(context, page))
 }
 
 fn swapped_token<S: InstalledAddressSpace>(addr: VirtAddr) -> Option<SwapToken> {

@@ -188,6 +188,7 @@ impl Stdio for TestPlatform {
 
 impl Filesystem<NoBacking> for TestPlatform {}
 impl Tty for TestPlatform {}
+impl helios_linux::syscall::Drm<NoBacking> for TestPlatform {}
 
 impl Clock for TestPlatform {
     fn now_nanos(&self) -> u64 {

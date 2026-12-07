@@ -1,0 +1,14 @@
+description = "Isolated user-mode Intel HD Audio PCI driver plugin"
+name = "hda-driver-plugin"
+runner = "wasm"
+provider = "audio"
+program = "/bin/hda-driver"
+optional = true
+startup = "eager"
+restart = "always"
+restart_backoff = "250ms"
+oom_tier = "plugin"
+device_match = "pci:class=040300,vendor=8086"
+
+[capabilities]
+allow_all_named_devices = true

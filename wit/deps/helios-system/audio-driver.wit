@@ -1,0 +1,70 @@
+package helios:system@0.1.0;
+
+/// Device-class contract exported by an isolated user-mode audio driver plugin
+/// (such as Intel HD Audio).
+///
+/// The kernel binds one plugin instance behind `helios_hal::audio::PlaybackDevice`
+/// via a persistent `ProviderSlot`, so `helios:system/audio` serves applications
+/// identically whether the machine's sound hardware is in-kernel `virtio-snd` or
+/// a user-mode PCI driver plugin.
+interface audio-driver {
+  use audio.{error, format, stream-info};
+
+  /// Stream parameters negotiated for one playback session.
+  record pcm-params {
+    /// Sample rate, channel count, and linear sample layout.
+    format: format,
+    /// Total cyclic device buffer size, in bytes.
+    buffer-bytes: u32,
+    /// Bytes per hardware period (divides `buffer-bytes`).
+    period-bytes: u32,
+  }
+
+  /// Completion status returned once the device finishes consuming a period.
+  record xfer-status {
+    /// Unplayed bytes remaining in the device's buffer when the period finished.
+    latency-bytes: u32,
+  }
+
+  /// Unsolicited hardware events emitted by the driver.
+  variant event {
+    /// One playback period elapsed on the named stream id.
+    period-elapsed(u32),
+    /// The named stream id ran out of submitted periods and played a gap.
+    underrun(u32),
+  }
+
+  /// Stateful handle owned by the kernel's audio provider task.
+  resource driver {
+    constructor();
+
+    /// Claim the named hardware device via `helios:system/device`, bring up
+    /// the controller and codec, and return every playback stream it offers.
+    open: async func(device-name: string) -> result<list<stream-info>, error>;
+
+    /// Configure the stream's format, buffer size, and period size.
+    set-params: async func(stream-id: u32, params: pcm-params) -> result<_, error>;
+
+    /// Allocate or reset controller/codec stream resources for the configured
+    /// parameters.
+    prepare: async func(stream-id: u32) -> result<_, error>;
+
+    /// Start the stream clock and DMA engine.
+    start: async func(stream-id: u32) -> result<_, error>;
+
+    /// Stop the stream clock while keeping prepared resources intact.
+    stop: async func(stream-id: u32) -> result<_, error>;
+
+    /// Tear down the stream and complete any still-pending `write` calls before
+    /// returning.
+    release: async func(stream-id: u32) -> result<_, error>;
+
+    /// Submit one period (`period-bytes` long) to the stream and resolve once
+    /// the hardware has finished reading it (or once `release` tears down the
+    /// stream).
+    write: async func(stream-id: u32, samples: list<u8>) -> result<xfer-status, error>;
+
+    /// Await the next unsolicited hardware event from the controller.
+    next-event: async func() -> result<event, error>;
+  }
+}

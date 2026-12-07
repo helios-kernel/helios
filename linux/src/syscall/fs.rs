@@ -3470,7 +3470,7 @@ pub(super) async fn writev_common<
     SyscallOutcome::Return(done)
 }
 
-pub(super) async fn lseek<R: Resources, F: Filesystem<R>>(
+pub(super) async fn lseek<R: Resources, F: Filesystem<R> + Drm<R>>(
     process: &Process<R>,
     args: [u64; 6],
     fs: &F,
@@ -3490,6 +3490,9 @@ pub(super) async fn lseek<R: Resources, F: Filesystem<R>>(
     let Some(open) = entry_file::<R>(&entry) else {
         return errno(ESPIPE);
     };
+    if let Some(result) = super::drm::lseek(open.node(), offset, whence, fs) {
+        return result;
+    }
     let mut pos = open.lock_position().await;
     let next: i64 = match whence {
         // SEEK_SET

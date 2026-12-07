@@ -14,5 +14,6 @@ process = ["spawn", "exec", "fork", "join", "signal"]
 link = ["source", "target-directory", "symlink-create", "symlink-read"]
 mount = ["mount", "unmount"]
 devices = ["display", "input"]
+allow_all_named_devices = true
 inspect_read = "machine"
 trace_read = "machine"

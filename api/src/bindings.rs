@@ -5,12 +5,13 @@ use crate::wit_bindgen;
     any(
         feature = "http-handler",
         feature = "compositor",
+        feature = "audio-driver",
         feature = "webgpu",
         feature = "webgpu-provider"
     )
 ))]
 compile_error!(
-    "`hv` is part of the `init` and `root-supervisor` worlds; `http-handler`, `compositor`, `webgpu` and `webgpu-provider` do not import it"
+    "`hv` is part of the `init` and `root-supervisor` worlds; `http-handler`, `compositor`, `audio-driver`, `webgpu` and `webgpu-provider` do not import it"
 );
 
 #[cfg(all(
@@ -18,12 +19,13 @@ compile_error!(
     any(
         feature = "http-handler",
         feature = "compositor",
+        feature = "audio-driver",
         feature = "webgpu",
         feature = "webgpu-provider"
     )
 ))]
 compile_error!(
-    "`btrfs` is part of the `init` and `root-supervisor` worlds; `http-handler`, `compositor`, `webgpu` and `webgpu-provider` do not import it"
+    "`btrfs` is part of the `init` and `root-supervisor` worlds; `http-handler`, `compositor`, `audio-driver`, `webgpu` and `webgpu-provider` do not import it"
 );
 
 #[cfg(all(
@@ -31,12 +33,13 @@ compile_error!(
     any(
         feature = "http-handler",
         feature = "compositor",
+        feature = "audio-driver",
         feature = "webgpu",
         feature = "webgpu-provider"
     )
 ))]
 compile_error!(
-    "`mounts` is part of the `init` and `root-supervisor` worlds; `http-handler`, `compositor`, `webgpu` and `webgpu-provider` do not import it"
+    "`mounts` is part of the `init` and `root-supervisor` worlds; `http-handler`, `compositor`, `audio-driver`, `webgpu` and `webgpu-provider` do not import it"
 );
 
 #[cfg(all(
@@ -44,29 +47,34 @@ compile_error!(
     any(
         feature = "http-handler",
         feature = "compositor",
+        feature = "audio-driver",
         feature = "webgpu",
         feature = "webgpu-provider"
     )
 ))]
 compile_error!(
-    "`processors` is part of the `init` and `root-supervisor` worlds; `http-handler`, `compositor`, `webgpu` and `webgpu-provider` do not import it"
+    "`processors` is part of the `init` and `root-supervisor` worlds; `http-handler`, `compositor`, `audio-driver`, `webgpu` and `webgpu-provider` do not import it"
 );
 
 #[cfg(all(
     feature = "ipc",
     any(
         feature = "http-handler",
+        feature = "audio-driver",
         feature = "webgpu",
         feature = "webgpu-provider"
     )
 ))]
 compile_error!(
-    "`ipc` is part of the `init`, `root-supervisor` and `compositor` worlds; `http-handler`, `webgpu` and `webgpu-provider` do not import it"
+    "`ipc` is part of the `init`, `root-supervisor` and `compositor` worlds; `http-handler`, `audio-driver`, `webgpu` and `webgpu-provider` do not import it"
 );
 
-#[cfg(all(feature = "programs", feature = "compositor"))]
+#[cfg(all(
+    feature = "programs",
+    any(feature = "compositor", feature = "audio-driver")
+))]
 compile_error!(
-    "`programs` is not imported by the `compositor` world; route terminal sessions over `ipc`"
+    "`programs` is not imported by the `compositor` or `audio-driver` worlds; route terminal sessions over `ipc`"
 );
 
 #[cfg(all(
@@ -74,12 +82,13 @@ compile_error!(
     any(
         feature = "http-handler",
         feature = "compositor",
+        feature = "audio-driver",
         feature = "webgpu",
         feature = "webgpu-provider"
     )
 ))]
 compile_error!(
-    "`machine-identity` is part of the `init` and `root-supervisor` worlds; `http-handler`, `compositor`, `webgpu` and `webgpu-provider` do not import it"
+    "`machine-identity` is part of the `init` and `root-supervisor` worlds; `http-handler`, `compositor`, `audio-driver`, `webgpu` and `webgpu-provider` do not import it"
 );
 
 #[cfg(all(
@@ -87,15 +96,26 @@ compile_error!(
     any(
         feature = "http-handler",
         feature = "compositor",
+        feature = "audio-driver",
         feature = "webgpu",
         feature = "webgpu-provider"
     )
 ))]
 compile_error!(
-    "`snapshot` is part of the `init` and `root-supervisor` worlds; `http-handler`, `compositor`, `webgpu` and `webgpu-provider` do not import it"
+    "`snapshot` is part of the `init` and `root-supervisor` worlds; `http-handler`, `compositor`, `audio-driver`, `webgpu` and `webgpu-provider` do not import it"
 );
 
 #[cfg(any(
+    all(
+        feature = "audio-driver",
+        any(
+            feature = "root-supervisor",
+            feature = "http-handler",
+            feature = "compositor",
+            feature = "webgpu",
+            feature = "webgpu-provider"
+        )
+    ),
     all(
         feature = "webgpu-provider",
         any(
@@ -118,8 +138,17 @@ compile_error!(
     all(feature = "http-handler", feature = "compositor"),
 ))]
 compile_error!(
-    "a component implements exactly one world: `root-supervisor` selects `root-supervisor`, `http-handler` selects `http-handler`, `compositor` selects `compositor`, `webgpu` selects `webgpu` and `webgpu-provider` selects `webgpu-provider`, so enable at most one"
+    "a component implements exactly one world: `root-supervisor`, `http-handler`, `compositor`, `audio-driver`, `webgpu`, or `webgpu-provider`, so enable at most one"
 );
+
+#[cfg(feature = "audio-driver")]
+crate::wit_bindgen::generate!({
+    path: "../wit",
+    world: "audio-driver",
+    generate_all,
+    default_bindings_module: "bindings",
+    pub_export_macro: true,
+});
 
 #[cfg(feature = "compositor")]
 crate::wit_bindgen::generate!({
@@ -143,6 +172,7 @@ crate::wit_bindgen::generate!({
     feature = "root-supervisor",
     not(feature = "http-handler"),
     not(feature = "compositor"),
+    not(feature = "audio-driver"),
     not(feature = "webgpu"),
     not(feature = "webgpu-provider")
 ))]
@@ -158,6 +188,7 @@ crate::wit_bindgen::generate!({
     not(feature = "root-supervisor"),
     not(feature = "http-handler"),
     not(feature = "compositor"),
+    not(feature = "audio-driver"),
     not(feature = "webgpu"),
     not(feature = "webgpu-provider")
 ))]
