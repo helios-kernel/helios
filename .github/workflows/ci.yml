@@ -406,7 +406,9 @@ jobs:
                 cli \
                 artifact \
                 compiler-support \
+                component-manager \
                 hal \
+                inspector-protocol \
                 profdata \
                 venus-gen \
                 workspace-root \
@@ -426,6 +428,7 @@ jobs:
         with:
           name: helios-cli-stable-v2-release-${{ runner.os }}-${{ runner.arch }}-${{ steps.meta.outputs.input_hash }}
           path: ${{ steps.meta.outputs.dir }}
+          branch: ${{ github.event.repository.default_branch }}
       - if: steps.cache.outputs.hit != 'true'
         uses: dtolnay/rust-toolchain@stable
       - if: steps.cache.outputs.hit != 'true'
@@ -447,7 +450,7 @@ jobs:
           stow build --silent-compatible-upgrades -- --release -p helios-cli
           mkdir -p "${DIR}"
           cp "target/release/helios-cli" "${DIR}/helios-cli"
-      - if: steps.cache.outputs.hit != 'true'
+      - if: steps.cache.outputs.hit != 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         uses: ./helios/.github/actions/artifact-save
         with:
           name: helios-cli-stable-v2-release-${{ runner.os }}-${{ runner.arch }}-${{ steps.meta.outputs.input_hash }}
@@ -579,13 +582,13 @@ jobs:
       - name: Restore shared Cargo git cache
         uses: ./helios/.github/actions/artifact-restore
         with:
-          name: helios-cargo-git-${{ hashFiles('helios/Cargo.lock') }}
+          name: helios-cargo-git-shared
           path: /usr/local/cargo/git
           branch: ${{ github.event.repository.default_branch }}
       - name: Restore shared Cargo registry cache
         uses: ./helios/.github/actions/artifact-restore
         with:
-          name: helios-cargo-registry-${{ hashFiles('helios/Cargo.lock') }}
+          name: helios-cargo-registry-shared
           path: /usr/local/cargo/registry
           branch: ${{ github.event.repository.default_branch }}
       # The guest programs build in the profile the matrix names; the tool
@@ -664,8 +667,10 @@ jobs:
     needs: changes
     if: needs.changes.outputs.checks_no_cli != '[]'
     runs-on: ubuntu-24.04
+    # `test-libraries` runs `just test-btrfs-mkfs` which uses `sudo mount -o loop`.
     container:
       image: ghcr.io/helios-kernel/helios-ci:b2def4a62c879ab7cc3a7073beaa11e4f288e27b4b1e79ecf373c078099b1585
+      options: --privileged
     timeout-minutes: 15
     permissions:
       contents: read
@@ -692,7 +697,7 @@ jobs:
         if: matrix.rust-cache
         uses: ./helios/.github/actions/artifact-restore
         with:
-          name: helios-cargo-git-${{ hashFiles('helios/Cargo.lock') }}
+          name: helios-cargo-git-shared
           path: /usr/local/cargo/git
           branch: ${{ github.event.repository.default_branch }}
       - name: Restore shared Cargo registry cache
@@ -700,7 +705,7 @@ jobs:
         if: matrix.rust-cache
         uses: ./helios/.github/actions/artifact-restore
         with:
-          name: helios-cargo-registry-${{ hashFiles('helios/Cargo.lock') }}
+          name: helios-cargo-registry-shared
           path: /usr/local/cargo/registry
           branch: ${{ github.event.repository.default_branch }}
       # Point `rust-cache`'s own `CARGO_HOME` at an empty directory while
@@ -710,6 +715,9 @@ jobs:
       # without deleting `/usr/local/cargo` before `rust-cache`'s post step
       # runs `cargo metadata` (which otherwise re-cloned Wasmtime and uploaded
       # it inside every lane, overflowing GitHub's 10 GiB cache cap).
+      # `shared-key` keeps the existing `<lane>-checks` cache slots across
+      # `checks-no-cli` and `checks` so lanes moved off `build-helios-cli-x64`
+      # hit their warm `main` Rust caches immediately.
       - uses: Swatinem/rust-cache@v2
         if: matrix.rust-cache
         env:
@@ -717,12 +725,49 @@ jobs:
         with:
           workspaces: ${{ matrix.rust-cache-workspaces }}
           cmd-format: env CARGO_HOME=/usr/local/cargo {0}
-          key: ${{ matrix.name }}
+          shared-key: ${{ matrix.name }}-checks
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: ${{ matrix.name }}
         working-directory: helios
         run: ${{ matrix.command }}
+      - name: Check whether shared Cargo caches need updating
+        id: cargo-cache-save
+        if: matrix.rust-cache && matrix.name == 'check-host' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        working-directory: helios
+        env:
+          GIT_HIT: ${{ steps.cargo-git-cache.outputs.hit }}
+          REG_HIT: ${{ steps.cargo-registry-cache.outputs.hit }}
+        run: |
+          set -euo pipefail
+          lock_hash="$(sha256sum Cargo.lock | awk '{print $1}')"
+          git_marker="/usr/local/cargo/git/.helios-lock-hash"
+          reg_marker="/usr/local/cargo/registry/.helios-lock-hash"
+          if [[ "${GIT_HIT}" != "true" ]] || [[ "$(cat "${git_marker}" 2>/dev/null || true)" != "${lock_hash}" ]]; then
+            mkdir -p /usr/local/cargo/git
+            printf '%s\n' "${lock_hash}" > "${git_marker}"
+            echo "save_git=true" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ "${REG_HIT}" != "true" ]] || [[ "$(cat "${reg_marker}" 2>/dev/null || true)" != "${lock_hash}" ]]; then
+            mkdir -p /usr/local/cargo/registry
+            printf '%s\n' "${lock_hash}" > "${reg_marker}"
+            echo "save_registry=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save shared Cargo git cache
+        if: steps.cargo-cache-save.outputs.save_git == 'true'
+        uses: ./helios/.github/actions/artifact-save
+        with:
+          name: helios-cargo-git-shared
+          path: /usr/local/cargo/git
+          retention-days: 14
+      - name: Save shared Cargo registry cache
+        if: steps.cargo-cache-save.outputs.save_registry == 'true'
+        uses: ./helios/.github/actions/artifact-save
+        with:
+          name: helios-cargo-registry-shared
+          path: /usr/local/cargo/registry
+          retention-days: 14
 
   checks:
     name: ${{ matrix.name }}
@@ -747,7 +792,7 @@ jobs:
         # gates back to back locally; CI splits them so a lint failure
         # names the surface it came from.
         include: ${{ fromJSON(needs.changes.outputs.checks) }}
-    steps: &check-steps
+    steps:
       - uses: actions/checkout@v4
         with:
           path: helios
@@ -776,7 +821,7 @@ jobs:
         if: matrix.rust-cache
         uses: ./helios/.github/actions/artifact-restore
         with:
-          name: helios-cargo-git-${{ hashFiles('helios/Cargo.lock') }}
+          name: helios-cargo-git-shared
           path: /usr/local/cargo/git
           branch: ${{ github.event.repository.default_branch }}
       - name: Restore shared Cargo registry cache
@@ -784,7 +829,76 @@ jobs:
         if: matrix.rust-cache
         uses: ./helios/.github/actions/artifact-restore
         with:
-          name: helios-cargo-registry-${{ hashFiles('helios/Cargo.lock') }}
+          name: helios-cargo-registry-shared
+          path: /usr/local/cargo/registry
+          branch: ${{ github.event.repository.default_branch }}
+      - uses: Swatinem/rust-cache@v2
+        if: matrix.rust-cache
+        env:
+          CARGO_HOME: /tmp/rust-cache-empty-cargo-home
+        with:
+          workspaces: ${{ matrix.rust-cache-workspaces }}
+          cmd-format: env CARGO_HOME=/usr/local/cargo {0}
+          shared-key: ${{ matrix.name }}-checks
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      # Download the prebuilt `helios-cli` artifact directly without compiling.
+      - uses: ./helios/.github/actions/helios-cli
+        if: matrix.helios-cli
+        with:
+          profile: debug
+          download-only: "true"
+      - name: ${{ matrix.name }}
+        working-directory: helios
+        run: ${{ matrix.command }}
+
+  # The lanes that read the guest wasm start right after `changes`, in parallel
+  # with both `build-helios-cli-x64` and `wasm-debug`: their setup and test
+  # compilation (`matrix.warm`) need neither `helios-cli` nor guest wasm, so
+  # they compile while both build and only wait for those artifacts right
+  # before running their tests. A failed producer fails the wait step at once.
+  tests:
+    name: ${{ matrix.name }}
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.tests != '[]' }}
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/helios-kernel/helios-ci:b2def4a62c879ab7cc3a7073beaa11e4f288e27b4b1e79ecf373c078099b1585
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.changes.outputs.tests) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: helios
+      - name: Make the pinned toolchain the only one rust-cache sees
+        if: matrix.rust-cache
+        working-directory: helios
+        run: |
+          rustup toolchain install
+          pinned="$(rustup show active-toolchain | cut -d' ' -f1)"
+          rustup default "$pinned"
+          rustup toolchain list --quiet | grep -vxF "$pinned" | xargs -r -n1 rustup toolchain uninstall
+          rustup toolchain list
+      - name: Restore shared Cargo git cache
+        id: cargo-git-cache
+        if: matrix.rust-cache
+        uses: ./helios/.github/actions/artifact-restore
+        with:
+          name: helios-cargo-git-shared
+          path: /usr/local/cargo/git
+          branch: ${{ github.event.repository.default_branch }}
+      - name: Restore shared Cargo registry cache
+        id: cargo-registry-cache
+        if: matrix.rust-cache
+        uses: ./helios/.github/actions/artifact-restore
+        with:
+          name: helios-cargo-registry-shared
           path: /usr/local/cargo/registry
           branch: ${{ github.event.repository.default_branch }}
       - uses: Swatinem/rust-cache@v2
@@ -797,19 +911,28 @@ jobs:
           key: ${{ matrix.name }}
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      # Download the prebuilt `helios-cli` artifact directly without compiling.
-      - uses: ./helios/.github/actions/helios-cli
-        if: matrix.helios-cli
-        with:
-          profile: debug
-          download-only: "true"
-      # What the lane's tests are compiled from reads no guest wasm, so they
-      # compile while the guest wasm is still building and the lane's own
-      # command, which compiles nothing then, starts when it lands.
+      # What the lane's tests are compiled from reads neither `helios-cli` nor
+      # guest wasm, so they compile while both producers build and the lane's
+      # own command, which compiles nothing then, starts when they land.
       - name: Compile the tests of ${{ matrix.name }}
         if: matrix.warm != ''
         working-directory: helios
         run: ${{ matrix.warm }}
+      - name: Wait for helios-cli
+        if: matrix.helios-cli
+        uses: ./helios/.github/actions/wait-run-artifact
+        with:
+          artifact: helios-cli-debug-${{ runner.os }}-${{ runner.arch }}
+          job: helios-cli (debug X64)
+          path: ${{ runner.temp }}/helios-cli-debug
+      - name: Export helios-cli path
+        if: matrix.helios-cli
+        shell: bash
+        run: |
+          set -euo pipefail
+          cli="${RUNNER_TEMP}/helios-cli-debug/helios-cli"
+          chmod +x "${cli}"
+          echo "HELIOS_CLI_BIN=${cli}" >> "$GITHUB_ENV"
       - uses: ./helios/.github/actions/prebuilt-wasm
         if: matrix.guest-wasm != ''
         with:
@@ -820,41 +943,6 @@ jobs:
         env:
           HELIOS_PREBUILT_WASM: ${{ matrix.guest-wasm != '' && format('{0}/helios/target/wasm-programs', github.workspace) || '' }}
         run: ${{ matrix.command }}
-      - name: Save shared Cargo git cache
-        if: matrix.rust-cache && matrix.name == 'check-host' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-git-cache.outputs.hit != 'true'
-        uses: ./helios/.github/actions/artifact-save
-        with:
-          name: helios-cargo-git-${{ hashFiles('helios/Cargo.lock') }}
-          path: /usr/local/cargo/git
-          retention-days: 14
-      - name: Save shared Cargo registry cache
-        if: matrix.rust-cache && matrix.name == 'check-host' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-registry-cache.outputs.hit != 'true'
-        uses: ./helios/.github/actions/artifact-save
-        with:
-          name: helios-cargo-registry-${{ hashFiles('helios/Cargo.lock') }}
-          path: /usr/local/cargo/registry
-          retention-days: 14
-
-  # The lanes that read the guest wasm start beside `wasm-debug` after
-  # `build-helios-cli-x64`: their setup and test compilation need no guest
-  # wasm, so they run beside the guest build and the `prebuilt-wasm` step
-  # waits for the artifact. A `wasm-debug` that fails fails that step at once.
-  tests:
-    name: ${{ matrix.name }}
-    needs: [changes, build-helios-cli-x64]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.build-helios-cli-x64.result == 'success' && needs.changes.outputs.tests != '[]' }}
-    runs-on: ubuntu-24.04
-    container:
-      image: ghcr.io/helios-kernel/helios-ci:b2def4a62c879ab7cc3a7073beaa11e4f288e27b4b1e79ecf373c078099b1585
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      actions: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.changes.outputs.tests) }}
-    steps: *check-steps
 
   # Every smoke step that boots a guest carries a bound of its own, so a
   # guest that hangs fails that step and the lane uploads its runtime
@@ -4717,14 +4805,14 @@ jobs:
         if: steps.inspector-cache.outputs.hit != 'true'
         uses: ./helios/.github/actions/artifact-restore
         with:
-          name: helios-cargo-git-${{ hashFiles('helios/Cargo.lock') }}
+          name: helios-cargo-git-shared
           path: /usr/local/cargo/git
           branch: ${{ github.event.repository.default_branch }}
       - name: Restore shared Cargo registry cache
         if: steps.inspector-cache.outputs.hit != 'true'
         uses: ./helios/.github/actions/artifact-restore
         with:
-          name: helios-cargo-registry-${{ hashFiles('helios/Cargo.lock') }}
+          name: helios-cargo-registry-shared
           path: /usr/local/cargo/registry
           branch: ${{ github.event.repository.default_branch }}
       - uses: Swatinem/rust-cache@v2
@@ -4774,14 +4862,15 @@ jobs:
         vm_arch: [aarch64]
     steps: *linux-syscalls-inspector-steps
 
-  # Build the signed guest image once per architecture. Wait for `wasm-debug`
-  # in `needs` so neither image runner sits idle polling for the 10-minute wasm
-  # build and exhausting its 15-minute job timeout; `linux-syscalls-inspector-*`
-  # still overlaps and is fetched via `wait-run-artifact`.
+  # Build the signed guest image once per architecture. Starts in parallel with
+  # `wasm-debug` and `linux-syscalls-inspector-*`: compiles the bare-metal
+  # kernel ELF first (which depends only on the trusted-root public key and, on
+  # x86-64, the fetched PGO profile), then waits for `wasm-debug` and the
+  # release inspector right before assembling and staging the bootfs image.
   linux-syscalls-image-x86-64:
     name: linux-syscalls-image (${{ matrix.vm_arch }})
-    needs: [changes, build-helios-cli-x64, kernel-profile, wasm-debug]
-    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.build-helios-cli-x64.result == 'success' && needs.wasm-debug.result == 'success' && (needs.kernel-profile.result == 'success' || needs.kernel-profile.result == 'skipped') }}
+    needs: [changes, build-helios-cli-x64, kernel-profile]
+    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.build-helios-cli-x64.result == 'success' && (needs.kernel-profile.result == 'success' || needs.kernel-profile.result == 'skipped') }}
     runs-on: ubuntu-24.04
     container: *linux-syscalls-container
     timeout-minutes: 15
@@ -4834,14 +4923,14 @@ jobs:
         id: cargo-git-cache
         uses: ./helios/.github/actions/artifact-restore
         with:
-          name: helios-cargo-git-${{ hashFiles('helios/Cargo.lock') }}
+          name: helios-cargo-git-shared
           path: /usr/local/cargo/git
           branch: ${{ github.event.repository.default_branch }}
       - name: Restore shared Cargo registry cache
         id: cargo-registry-cache
         uses: ./helios/.github/actions/artifact-restore
         with:
-          name: helios-cargo-registry-${{ hashFiles('helios/Cargo.lock') }}
+          name: helios-cargo-registry-shared
           path: /usr/local/cargo/registry
           branch: ${{ github.event.repository.default_branch }}
       - uses: Swatinem/rust-cache@v2
@@ -4890,6 +4979,63 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: >-
           "$HELIOS_CLI_BIN" profile-fetch --run "${{ github.run_id }}"
+      # Compile the bare-metal kernel ELF while `wasm-debug` and
+      # `linux-syscalls-inspector-*` finish in parallel. Uses the exact flags,
+      # profile, and trusted-root public key `helios vm ... build` passes so
+      # that step reuses the compiled kernel with zero relink.
+      - name: Compile the Linux kernel
+        shell: bash
+        working-directory: helios
+        env:
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
+          PROFILE_DIR: ${{ matrix.profile_dir }}
+        run: |
+          set -euo pipefail
+          out_dir="${PWD}/target/kernel-prebuild/${TARGET}/${PROFILE_DIR}"
+          just kernel-keys "${out_dir}"
+          pub_key="${out_dir}/helios-root-public.key"
+          image="${PWD}/target/${TARGET}/${PROFILE_DIR}/helios-kernel"
+          cargo_args=(build --profile "${PROFILE_DIR}")
+          if [[ "${ARCH}" == "aarch64" ]]; then
+            cargo_args+=(-Zbuild-std=core,alloc)
+          fi
+          cargo_args+=(
+            --features linux
+            --config "target.\"${TARGET}\".rustflags=[\"-C\", \"debuginfo=limited\", \"-C\", \"strip=none\"]"
+          )
+          extra_fields=()
+          if [[ "${ARCH}" == "x86_64" ]]; then
+            profile_key="$(python3 -c '
+          import json
+          rec = json.load(open("target/profiles/fetched.json", encoding="utf-8"))
+          print(f"run-{rec[\"run_id\"]}" if rec["source"] == "collection" else rec["tag"])
+          ')"
+            profile_path="$(realpath "target/profiles/${profile_key}/helios-kernel.profdata")"
+            profile_digest="$(sha256sum "${profile_path}" | cut -c1-16)"
+            cargo_args+=(
+              --config "target.\"${TARGET}\".rustflags=[\"-C\", \"profile-use=${profile_path}\", \"-C\", \"llvm-args=-pgo-warn-missing-function\", \"-C\", \"llvm-args=-disable-vp=true\"]"
+            )
+            extra_fields+=("--field=profile=${profile_digest}")
+          fi
+          cargo_args+=(--target "${TARGET}" --bin helios-kernel)
+          restore_args=(
+            kernel-image-restore
+            --public-key "${pub_key}"
+            --image "${image}"
+            --field=cargo
+          )
+          for arg in "${cargo_args[@]}"; do
+            restore_args+=("--field=${arg}")
+          done
+          if (( ${#extra_fields[@]} > 0 )); then
+            restore_args+=("${extra_fields[@]}")
+          fi
+          if [[ "$("$HELIOS_CLI_BIN" "${restore_args[@]}")" == "hit" ]]; then
+            echo "Restored Linux kernel from artifact cache; skipping pre-compile"
+            exit 0
+          fi
+          HELIOS_KERNEL_ROOT_PUBLIC_KEY="${pub_key}" cargo "${cargo_args[@]}"
       - uses: ./helios/.github/actions/prebuilt-wasm
         with:
           profile: debug
@@ -4961,8 +5107,8 @@ jobs:
 
   linux-syscalls-image-aarch64:
     name: linux-syscalls-image (${{ matrix.vm_arch }})
-    needs: [changes, build-helios-cli-arm64, wasm-debug]
-    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.build-helios-cli-arm64.result == 'success' && needs.wasm-debug.result == 'success' }}
+    needs: [changes, build-helios-cli-arm64]
+    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.build-helios-cli-arm64.result == 'success' }}
     runs-on: ubuntu-24.04-arm
     container: *linux-syscalls-container
     timeout-minutes: 15
@@ -4980,8 +5126,8 @@ jobs:
 
   linux-syscalls-x86-64:
     name: linux-syscalls (${{ matrix.arch }} ${{ matrix.shard }}/${{ matrix.shards }})
-    needs: [changes, linux-syscalls-build-x86-64, linux-syscalls-inspector-x86-64, linux-syscalls-image-x86-64]
-    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.linux-syscalls-build-x86-64.result == 'success' && needs.linux-syscalls-inspector-x86-64.result == 'success' && needs.linux-syscalls-image-x86-64.result == 'success' }}
+    needs: [changes, linux-syscalls-build-x86-64, kernel-profile]
+    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.linux-syscalls-build-x86-64.result == 'success' && (needs.kernel-profile.result == 'success' || needs.kernel-profile.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ needs.changes.outputs.linux_suite_mode == 'full' && 60 || 15 }}
     permissions:
@@ -5030,18 +5176,6 @@ jobs:
             --bin-dir "$SUITE/bin" --cases "$SUITE/cases.txt" \
             --shard "${{ matrix.shard }}/${{ matrix.shards }}" --timeout 60 \
             --results "$RESULTS/native-${{ matrix.arch }}-${{ matrix.shard }}.jsonl"
-      - name: Download the prebuilt Linux image
-        if: steps.cases.outputs.count != '0'
-        uses: actions/download-artifact@v4
-        with:
-          name: helios-image-${{ matrix.vm_arch }}-release-linux
-          path: ${{ env.PREBUILT_IMAGE }}
-      - name: Download the release inspector
-        if: steps.cases.outputs.count != '0'
-        uses: actions/download-artifact@v4
-        with:
-          name: helios-inspector-${{ matrix.vm_arch }}-release
-          path: ${{ env.INSPECTOR_DIR }}
       - name: Install host dependencies (x86_64)
         if: steps.cases.outputs.count != '0' && matrix.arch == 'x86_64'
         uses: ./helios/.github/actions/install-apt-packages
@@ -5064,6 +5198,20 @@ jobs:
       - name: Record QEMU version (aarch64)
         if: steps.cases.outputs.count != '0' && matrix.arch == 'aarch64'
         run: qemu-system-aarch64 --version
+      - name: Download the release inspector
+        if: steps.cases.outputs.count != '0'
+        uses: ./helios/.github/actions/wait-run-artifact
+        with:
+          artifact: helios-inspector-${{ matrix.vm_arch }}-release
+          job: linux-syscalls-inspector (${{ matrix.vm_arch }})
+          path: ${{ env.INSPECTOR_DIR }}
+      - name: Download the prebuilt Linux image
+        if: steps.cases.outputs.count != '0'
+        uses: ./helios/.github/actions/wait-run-artifact
+        with:
+          artifact: helios-image-${{ matrix.vm_arch }}-release-linux
+          job: linux-syscalls-image (${{ matrix.vm_arch }})
+          path: ${{ env.PREBUILT_IMAGE }}
       # Each case runs as its own guest process under the bound below,
       # and a case that takes the guest down costs that case and a boot.
       # The binaries reach the guest through the read-only host share at
@@ -5123,8 +5271,8 @@ jobs:
 
   linux-syscalls-aarch64:
     name: linux-syscalls (${{ matrix.arch }} ${{ matrix.shard }}/${{ matrix.shards }})
-    needs: [changes, linux-syscalls-build-aarch64, linux-syscalls-inspector-aarch64, linux-syscalls-image-aarch64]
-    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.linux-syscalls-build-aarch64.result == 'success' && needs.linux-syscalls-inspector-aarch64.result == 'success' && needs.linux-syscalls-image-aarch64.result == 'success' }}
+    needs: [changes, linux-syscalls-build-aarch64]
+    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.linux-syscalls-build-aarch64.result == 'success' }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: ${{ needs.changes.outputs.linux_suite_mode == 'full' && 60 || 15 }}
     permissions:
