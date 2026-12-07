@@ -151,6 +151,9 @@ struct RuntimeStateInner<
     /// as discovery published them. Empty on a machine whose backend
     /// found nothing outside the hardware it drives itself.
     device_grants: DeviceGrantRegistry,
+    /// User-mode block drivers registered by the root supervisor, mapped
+    /// by granted device name and looked up by serial on mount.
+    plugin_audio: crate::PluginAudioSlot,
     /// The machine's display, once the backend brought the device up
     /// and the kernel took ownership of it. Empty on a machine with no
     /// display device, where a claim is refused rather than trapping.
@@ -470,6 +473,7 @@ where
                 block_discovery_ready: Notify::new(),
                 block_service: Once::new(),
                 device_grants: DeviceGrantRegistry::new(),
+                plugin_audio: crate::PluginAudioSlot::new(),
                 iommu_report: Once::new(),
                 guest_isa,
                 balloon: Once::new(),
@@ -1523,6 +1527,11 @@ where
         }
     }
 
+    /// Persistent provider slot for a user-mode audio driver plugin.
+    pub fn plugin_audio(&self) -> &crate::PluginAudioSlot {
+        &self.inner.plugin_audio
+    }
+
     /// The storage a mount request builds its source from.
     pub fn attached_storage(&self) -> AttachedStorage<StorageImpl> {
         AttachedStorage {
@@ -1801,6 +1810,11 @@ where
                 .machine_generation
                 .get()
                 .map_or(0, |generation| generation.current().get()),
+            machine_reactions_generation: self
+                .inner
+                .machine_generation
+                .get()
+                .map_or(0, |generation| generation.reactions_handled().get()),
             configured_processors: self.inner.processor_count,
             online_processors: u32::try_from(self.online_processor_count())
                 .unwrap_or_else(|_| panic!("the online processor count does not fit a u32")),

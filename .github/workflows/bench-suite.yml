@@ -95,6 +95,8 @@ jobs:
               - '.github/**'
               - 'tools/bench/**'
               - 'tools/wasi-apps/**'
+              - 'cli/src/bench.rs'
+              - 'cli/src/wasi_tools.rs'
               - 'README.md'
               - 'docs/benchmarks.md'
               - 'docs/benchmarks/**'
@@ -117,6 +119,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      actions: read
       packages: write
     outputs:
       # Advisory unless this is a dedicated-runner event; `runs-on` below
@@ -219,6 +222,9 @@ jobs:
             columns="$(jq -c -n --argjson candidate "$candidate" '[$candidate]')"
           fi
           echo "profile_columns=$columns" >> "$GITHUB_OUTPUT"
+      - uses: ./helios/.github/actions/helios-cli
+        with:
+          profile: release
       - name: Lint and test tools/bench
         working-directory: helios/tools/bench
         run: |
@@ -244,7 +250,8 @@ jobs:
           tool: cargo-zigbuild
       - name: Build the native counterparts
         working-directory: helios
-        run: tools/bench/native/build.sh x86_64
+        run: |
+          "${HELIOS_CLI_BIN}" bench native --arch x86_64
 
   # A paired run holds each column to a profile collected from the commit
   # the column carries (#384), and collects every column in one job on one

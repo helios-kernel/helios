@@ -127,7 +127,7 @@ use spin::Once;
 use thiserror::Error;
 
 use crate::exec::Spawner;
-use crate::exec::{NotifyWaiter, PressureLevel, monotonic_nanos, yield_now};
+use crate::exec::{NotifyWaiter, PressureLevel, UptimeClock, yield_now};
 use crate::instance::{InstanceId, InstanceRegistry, OffProcessor};
 use crate::{Notify, Timer};
 
@@ -1153,6 +1153,7 @@ pub fn install_swap<CpuImpl, Backend>(
     spawner: Spawner<CpuImpl>,
     timer: Timer<CpuImpl>,
     cpu: CpuImpl,
+    uptime_clock: UptimeClock,
     registry: InstanceRegistry,
     native_spaces: NativeSpaceRegistry<<CpuImpl::Native as NativeExecution>::Space>,
 ) -> (SwapHandle, SwapDiskPort<Backend>)
@@ -1183,6 +1184,7 @@ where
         registry,
         native_spaces,
         cpu,
+        uptime_clock,
         attachments.clone(),
     );
     spawner.spawn_local_detached(async move {
@@ -1436,6 +1438,9 @@ struct SwapService<Backend: SwapBackend, CpuImpl: Cpu> {
     registry: InstanceRegistry,
     native_spaces: NativeSpaceRegistry<<CpuImpl::Native as NativeExecution>::Space>,
     cpu: CpuImpl,
+    /// The kernel's shared uptime origin, matching the clock
+    /// [`InstanceRegistry`] and [`NativeSpaceRegistry`] timestamp activity on.
+    uptime_clock: UptimeClock,
     /// The owner's half of slot allocation. The words are in
     /// [`SwapShared::slots`].
     slots: SlotAllocator,
@@ -1495,6 +1500,7 @@ where
         registry: InstanceRegistry,
         native_spaces: NativeSpaceRegistry<<CpuImpl::Native as NativeExecution>::Space>,
         cpu: CpuImpl,
+        uptime_clock: UptimeClock,
         attachments: Arc<ConcurrentQueue<DiskAttachment<Backend>>>,
     ) -> Self {
         Self {
@@ -1505,6 +1511,7 @@ where
             registry,
             native_spaces,
             cpu,
+            uptime_clock,
             slots: SlotAllocator::new(),
             store: Store::new(),
             deferred: Vec::new(),
@@ -1618,7 +1625,7 @@ where
     /// Emits at most one line per [`SWAP_REPORT_INTERVAL`] describing
     /// what moved since the last one.
     fn report_activity(&mut self) {
-        let now = monotonic_nanos(&self.cpu);
+        let now = self.uptime_clock.now_nanos(&self.cpu);
         if now.saturating_sub(self.report.at_nanos) < SWAP_REPORT_INTERVAL.as_nanos() as u64 {
             return;
         }
@@ -2199,7 +2206,7 @@ where
             return;
         }
 
-        let now = monotonic_nanos(&self.cpu);
+        let now = self.uptime_clock.now_nanos(&self.cpu);
         let idle_after = u64::try_from(self.handle.shared.policy.load().idle_after.as_nanos())
             .expect("a published policy holds an idle delay that fits the nanosecond clock");
         let moved = self
@@ -3249,7 +3256,7 @@ pub(crate) mod native_test_harness {
 
     use super::{
         DiskAttachment, InstanceRegistry, NativeSpaceRegistry, PhysFrame, SwapClock, SwapHandle,
-        SwapService, SwapStats, SwapVmHooks,
+        SwapService, SwapStats, SwapVmHooks, UptimeClock,
     };
 
     const PAGE: usize = PhysFrame::SIZE;
@@ -3517,6 +3524,7 @@ pub(crate) mod native_test_harness {
                 InstanceRegistry::new(),
                 registry.clone(),
                 HarnessCpu(PhantomData),
+                UptimeClock::new(0, Timebase::new(1_000_000_000)),
                 attachments,
             );
             let full_page_buffer = backend.buffer(PAGE).expect("in-memory buffer");

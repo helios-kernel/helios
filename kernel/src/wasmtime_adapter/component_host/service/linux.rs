@@ -1581,7 +1581,7 @@ where
 
     fn record_activity(&self) {
         self.swap_registration
-            .record_activity(crate::exec::monotonic_nanos(&self.cpu));
+            .record_activity(self.runtime_state.uptime_nanos(self.cpu.now().ticks()));
     }
 
     fn swap_pair(&self) -> Option<(crate::SwapHandle, u64)> {
@@ -6420,11 +6420,15 @@ where
         let child_swap_registration = if spawned.share_vm {
             self.shared.swap_registration.clone()
         } else {
-            Arc::new(self.shared.exec_runtime.native_spaces.register(
-                child_space.clone(),
-                crate::MemoryOwner::new(child_instance.id().raw()),
-                crate::exec::monotonic_nanos(&self.shared.cpu),
-            ))
+            Arc::new(
+                self.shared.exec_runtime.native_spaces.register(
+                    child_space.clone(),
+                    crate::MemoryOwner::new(child_instance.id().raw()),
+                    self.shared
+                        .runtime_state
+                        .uptime_nanos(self.shared.cpu.now().ticks()),
+                ),
+            )
         };
         let child_signal_state = WasixSignalState::new();
         let child_shared = Arc::new(LinuxShared {
@@ -8005,7 +8009,7 @@ where
                         Arc::new(shared.exec_runtime.native_spaces.register(
                             mapped.space.clone(),
                             crate::MemoryOwner::new(shared.launched_instance.id().raw()),
-                            crate::exec::monotonic_nanos(&shared.cpu),
+                            shared.runtime_state.uptime_nanos(shared.cpu.now().ticks()),
                         ));
                     let next_shared = Arc::new(LinuxShared {
                         cpu: shared.cpu.clone(),
@@ -8492,7 +8496,7 @@ where
     let swap_registration = Arc::new(exec_runtime.native_spaces.register(
         mapped.space.clone(),
         crate::MemoryOwner::new(instance_id.raw()),
-        crate::exec::monotonic_nanos(&cpu),
+        exec_context.runtime_state.uptime_nanos(cpu.now().ticks()),
     ));
     let shared = Arc::new(LinuxShared {
         cpu: cpu.clone(),

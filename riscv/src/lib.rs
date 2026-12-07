@@ -1389,6 +1389,7 @@ extern "C" fn riscv_kernel_main() -> ! {
         kernel.spawner(),
         kernel.timer(),
         cpu.clone(),
+        debug_state.uptime_clock(),
         debug_state.instance_registry(),
         kernel.native_spaces(),
     );

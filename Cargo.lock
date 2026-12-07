@@ -3200,6 +3200,7 @@ dependencies = [
  "wac-graph",
  "walkdir",
  "wasmparser 0.263.0",
+ "wat",
  "wit-component",
  "zip 8.6.0",
 ]
@@ -3374,6 +3375,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "helios-hda-driver"
+version = "0.1.0"
+dependencies = [
+ "helios-api",
+]
+
+[[package]]
 name = "helios-hosted"
 version = "0.1.0"
 dependencies = [
@@ -3483,6 +3491,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serialport",
+ "sha2 0.10.9",
  "shell-words",
  "tempfile",
  "thiserror 2.0.21",

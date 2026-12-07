@@ -732,12 +732,15 @@ fn power_off_limine_secondaries(cpu: &Aarch64Cpu, psci: crate::lifecycle::Psci) 
     let conduit = psci.conduit() as u64;
     for id in 1..cpu.processor_count() {
         let slot = cpu.state.processor_slot(ProcessorId::new(id as u16));
-        slot.mp_info
-            .bootstrap(limine_secondary_power_off_entry, conduit);
+        if let Some(mp_info) = slot.mp_info {
+            mp_info.bootstrap(limine_secondary_power_off_entry, conduit);
+        }
     }
     for id in 1..cpu.processor_count() {
         let slot = cpu.state.processor_slot(ProcessorId::new(id as u16));
-        psci.wait_affinity_off(slot.mp_info.mpidr, cpu.timebase());
+        if slot.mp_info.is_some() {
+            psci.wait_affinity_off(slot.mpidr, cpu.timebase());
+        }
     }
 }
 

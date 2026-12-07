@@ -412,6 +412,7 @@ impl Harness {
             registry,
             NativeSpaceRegistry::new(),
             TestCpu::with_entropy(0),
+            UptimeClock::new(0, Timebase::new(1_000_000_000)),
             attachments,
         );
         let full_page_buffer = backend.buffer(PAGE).expect("test staging buffer");
@@ -1423,6 +1424,7 @@ mod native_swap_tests {
                 InstanceRegistry::new(),
                 native_spaces.clone(),
                 NativeTestCpu,
+                UptimeClock::new(0, Timebase::new(1_000_000_000)),
                 attachments,
             );
             let full_page_buffer = backend.buffer(PAGE).expect("native staging buffer");
@@ -1644,5 +1646,85 @@ mod native_swap_tests {
         block_on(harness.service.release_orphaned_tokens());
         assert!(harness.backend.extents().is_empty());
         assert_eq!(harness.handle.stats().disk.map_or(0, |d| d.stored_bytes), 0);
+    }
+
+    /// `SwapService` must compare instance idle duration using the shared
+    /// `UptimeClock` origin (`ticks - boot_ticks`), matching `GuestTurns`,
+    /// rather than raw monotonic ticks. With a non-zero `boot_ticks` (as on
+    /// AArch64 where firmware ticks run before `RuntimeState::new`), using raw
+    /// ticks shifts `now` ahead of `last_active_at` by `boot_ticks` and
+    /// evicts recently active instances prematurely.
+    #[test]
+    fn swap_policy_uses_uptime_clock_origin_when_boot_ticks_is_nonzero() {
+        let _pool_guard = super::super::test_pool::serialise();
+        let boot_ticks = 7_000_000_000_u64;
+        let uptime_clock = UptimeClock::new(boot_ticks, Timebase::new(1_000_000_000));
+        let cpu = crate::test_support::ManualClockCpu::new();
+        let backend = FlakyBackend::default();
+        let handle = SwapHandle::new(
+            SwapClock {
+                timebase: Timebase::new(1_000_000_000),
+                now_ticks: TEST_HOOKS.now_ticks,
+            },
+            &TEST_HOOKS,
+            1,
+        );
+        handle
+            .set_policy(SwapPolicy {
+                store_limit_percent: 0,
+                ..SwapPolicy::default()
+            })
+            .expect("valid policy");
+        let registry = InstanceRegistry::new();
+        let instance = registry.register("recent", 1_000_000_000);
+        with_space(|space| {
+            *space = FakeSpace::default();
+            space.owner = Some((registry.clone(), instance.id()));
+        });
+        let addr = VirtAddr::new(PAGE);
+        with_space(|space| {
+            space
+                .pages
+                .insert(addr.raw(), FakePage::Present(Box::new([0x5a; PAGE])));
+        });
+        let attachments = Arc::new(ConcurrentQueue::bounded(1));
+        let mut service = SwapService::new(
+            handle,
+            &TEST_HOOKS,
+            registry,
+            NativeSpaceRegistry::new(),
+            cpu.clone(),
+            uptime_clock,
+            attachments,
+        );
+        let full_page_buffer = backend.buffer(PAGE).expect("test staging buffer");
+        service.attach(DiskAttachment {
+            backend,
+            full_page_buffer,
+            name: "uptime-origin-test",
+            capacity_bytes: 64 * PAGE as u64,
+        });
+
+        // Raw ticks = 12 s (> IDLE_SWAP_AFTER + 1 s), but uptime = 5 s
+        // (only 4 s since `started_at = 1 s`): must not be considered idle.
+        cpu.advance(boot_ticks + 5_000_000_000);
+        let now = service.uptime_clock.now_nanos(&service.cpu);
+        assert_eq!(now, 5_000_000_000);
+        let idle_after = IDLE_SWAP_AFTER.as_nanos() as u64;
+        assert_eq!(
+            block_on(service.evict_idle_pass(now, idle_after, SWAP_BATCH_BYTES)),
+            0,
+            "recently active instance must not evict when only raw ticks exceed IDLE_SWAP_AFTER"
+        );
+
+        // Advance uptime to 11 s (= 10 s after `started_at = 1 s`): now eligible.
+        cpu.advance(6_000_000_000);
+        let now = service.uptime_clock.now_nanos(&service.cpu);
+        assert_eq!(now, 11_000_000_000);
+        assert_eq!(
+            block_on(service.evict_idle_pass(now, idle_after, SWAP_BATCH_BYTES)),
+            PAGE,
+            "instance must evict once uptime reaches started_at + IDLE_SWAP_AFTER"
+        );
     }
 }

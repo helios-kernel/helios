@@ -42,7 +42,8 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use arm_sysregs::el1::accessors::{
-    read_id_aa64isar1_el1, read_id_aa64isar2_el1, write_apiakeyhi_el1, write_apiakeylo_el1,
+    read_apiakeyhi_el1, read_apiakeylo_el1, read_id_aa64isar1_el1, read_id_aa64isar2_el1,
+    write_apiakeyhi_el1, write_apiakeylo_el1,
 };
 use arm_sysregs::el1::registers::{
     ApiakeyhiEl1, ApiakeyloEl1, IdAa64isar1El1, IdAa64isar2El1, SctlrEl1,
@@ -259,6 +260,18 @@ pub(crate) unsafe fn install_bootstrap_key(shared: &SharedInstructionKey, root: 
     shared.publish(&key);
     // SAFETY: the caller guarantees `EnIA` is clear.
     unsafe { key.install() };
+    key.zeroize();
+}
+
+/// Temporarily republishes the calling processor's live `APIAKey` into
+/// `shared` so a hot-added processor starting via PSCI `CPU_ON` can load the
+/// machine's key before `shared.wipe()` zeroes the RAM copy again.
+pub(crate) fn publish_current_key(shared: &SharedInstructionKey) {
+    let mut key = InstructionKey {
+        lo: read_apiakeylo_el1().bits(),
+        hi: read_apiakeyhi_el1().bits(),
+    };
+    shared.publish(&key);
     key.zeroize();
 }
 

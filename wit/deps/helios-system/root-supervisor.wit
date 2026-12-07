@@ -40,6 +40,7 @@ interface root-supervisor {
   /// One hardware device published by kernel discovery for user-mode drivers.
   record device-grant-info {
     name: string,
+    hardware-id: string,
     regions: u32,
     interrupt-count: u32,
     dma-budget-bytes: u64,
@@ -175,6 +176,14 @@ interface root-supervisor {
 
   /// Install or atomically replace the AOT `compiler` session provider.
   install-compiler-provider: async func(request: provider-request) -> result<provider-handle, supervisor-error>;
+
+  /// Install or atomically replace a user-mode audio driver provider bound to
+  /// one discovered device grant (`device-name`), backing `helios:system/audio`
+  /// when no in-kernel audio device (`virtio-snd`) is present.
+  install-audio-provider: async func(
+    device-name: string,
+    request: provider-request,
+  ) -> result<provider-handle, supervisor-error>;
 
   /// Signal that root bring-up has completed: flushes writable mounts and
   /// emits the boot-readiness stage marker on the debug serial transport.

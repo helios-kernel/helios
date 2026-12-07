@@ -18,7 +18,7 @@ bare_metal_packages := "helios-aarch64 helios-riscv helios-x86"
 # `helios-api` WIT worlds and cannot share a feature-unified cargo invocation.
 # Excluded from `clippy-host`, linted one by one in `clippy-programs`, and
 # tested one by one in `test-libraries`.
-guest_program_packages := "helios-audio-test helios-compositor helios-console-session helios-cpu helios-date helios-display-test helios-gpu-test helios-http-client helios-init helios-input-test helios-inspector-host helios-inspector-tls helios-inspector-worker helios-nu-shell helios-oob-load helios-perf helios-ping helios-pride-flag helios-procbench helios-sched-tasks helios-stack-test helios-surface-test helios-sysctl helios-vmm-program helios-webgpu-provider"
+guest_program_packages := "helios-audio-test helios-compositor helios-console-session helios-cpu helios-date helios-display-test helios-gpu-test helios-hda-driver helios-http-client helios-init helios-input-test helios-inspector-host helios-inspector-tls helios-inspector-worker helios-nu-shell helios-oob-load helios-perf helios-ping helios-pride-flag helios-procbench helios-sched-tasks helios-stack-test helios-surface-test helios-sysctl helios-vmm-program helios-webgpu-provider"
 
 # The packages whose tests `test-kernel` runs (all targets, including
 # integration tests such as `hal_layering`), and the host tools (plus
@@ -633,6 +633,26 @@ warm-test-embedded-debugger:
     export HELIOS_KERNEL_ROOT_PUBLIC_KEY="${out_dir}/helios-root-public.key"
     export HELIOS_BOOTFS="${out_dir}/helios-bootfs"
     cargo nextest run --no-run -p helios-hosted
+
+# Stage and verify the WASI/WASIX tooling artifacts under `artifacts/`.
+wasi-tools-build *args:
+    {{ cli }} wasi-tools build {{ args }}
+
+# Run the local WASI/WASIX smoke suite through `helios-inspector`.
+wasi-tools-smoke *args:
+    {{ cli }} wasi-tools smoke {{ args }}
+
+# Run the Helios WASI workload benchmark suite.
+bench-workload *args:
+    {{ cli }} bench workload {{ args }}
+
+# Run the in-kernel compiler AOT benchmark.
+bench-aot *args:
+    {{ cli }} bench aot {{ args }}
+
+# Cross-build Linux-native benchmark counterparts for a guest architecture.
+bench-native *args:
+    {{ cli }} bench native {{ args }}
 
 # Unit tests and lint of the benchmark-suite tooling (tools/bench); no benchmark runs.
 check-bench-tools:

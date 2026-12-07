@@ -15,9 +15,10 @@ accounting, the same supervisor and restart cost as the compiler and
 `http-client` plugins — and the kernel keeps the ability to take the
 device back.
 
-This page states the contract. Phase 1 of #5 built the kernel side and
-the hosted machine's device; the driver-class interfaces that route a
-plugin's block, net or serial export back into the kernel are phase 2.
+This page states the contract. Phase 1 of #5 built the kernel side, the
+hosted machine's device, and AArch64/RISC-V/x86-64 discovery; phase 2 added
+the `helios:system/block-driver` provider routing (`PluginBlockDevice`) and
+the experimental user-mode NVMe PCI block driver plugin (`programs/nvme-driver`).
 
 ## What a driver needs, and how each part is served
 
@@ -313,8 +314,17 @@ to its line count is a driver that has stopped servicing its hardware.
 
 Phase 1 landed the `hal` capability types, `kernel/src/device/`, the
 `helios:system/device@0.1.0` contract and its host implementation, the
-hosted machine's device and tests, aarch64 device-tree discovery, and
-the inspector listing.
+hosted machine's device and tests, AArch64 and RISC-V device-tree discovery,
+x86-64 PCI MSI-X / MSI discovery and bus-master quiescing, and the inspector
+listing.
+
+Phase 2 landed `helios:system/audio-driver@0.1.0`, `PluginPlaybackDevice` and
+`PluginAudioSlot` (serving the same `PlaybackDevice` and `AudioService`
+contracts as in-kernel `virtio-snd` over a persistent `ProviderSlot` when no
+in-kernel sound device is present, with seamless restart handoff),
+`install-audio-provider` in `helios:system/root-supervisor`, `device_match`
+hardware activation in `component-manager`, and the experimental user-mode
+Intel HD Audio PCI driver plugin (`programs/hda-driver`).
 
 Placing a mapping inside a component instance's linear memory needs the
 base address of that instance's core memory. The runtime exposed this
@@ -333,19 +343,27 @@ already true of the address it names. On aarch64 the same region takes
 MAIR index 7, Device-nGnRnE, because there the page table is what
 decides.
 
-### What is open
+### x86-64 PCI discovery
 
-**x86-64 publishes no grants.** PCI is a different enumeration, not a
-port of the device-tree walk: sizing a memory BAR means writing all
-ones to it and reading back with the function's memory-space decode
-turned off, and masking a granted line means reaching that function's
-own MSI-X vector-control bit rather than a controller the kernel owns.
-Both deserve their own design and their own review rather than a
-tail-end of this one. It is recorded on #5.
+`x86/src/device.rs` walks segment 0 once during bring-up alongside virtio
+enumeration and publishes every non-virtio, non-chipset PCI endpoint that
+exposes an MSI-X or MSI capability and at least one frame-aligned memory BAR:
 
-What x86-64 does install is the memory half: a display frame buffer is
-pinned and shown in an instance's memory on this backend exactly as on
-the other two, and `substitute_device` shows a device region (a virtio-gpu
-host blob in the host-visible aperture) with the memory type its attributes
-call for (`x86/src/memory_type.rs`), although no grant names a region
-here.
+* **MSI-X table isolation.** Any BAR containing the function's MSI-X table or
+  PBA is skipped (when dedicated) or clipped down to the frame boundary below
+  the table/PBA offset, so a user-mode driver never gains direct MMIO write
+  access to host interrupt routing entries.
+* **Masked-on-publish MSI-X and MSI.** Vectors are allocated from the dedicated
+  `DEVICE_INTERRUPT_VECTORS` range (`0x50..=0x5f`), preferring MSI-X when
+  present and falling back to single-vector PCI MSI (such as Intel HDA
+  `ich9-intel-hda` / `intel-hda`). Endpoints start masked/disabled with legacy
+  `INTx` disabled, and `DeviceInterruptHooks` toggles either the MSI-X entry's
+  Vector Control register or the PCI MSI mask/enable control on interrupt and
+  unmask.
+* **Bus-master and IOMMU lifecycle.** Granted PCI endpoints start with
+  `BUS_MASTER_ENABLE` cleared. Claiming a grant invokes
+  `DeviceDmaHooks::activate` to enable `MEMORY_ENABLE | BUS_MASTER_ENABLE`;
+  dropping or killing the owner invokes `DeviceDmaHooks::quiesce`, which
+  clears `BUS_MASTER_ENABLE` (flushed by a PCI config read-back) and unmaps
+  any dynamic `virtio-iommu` mappings before pinned DMA frames return to the
+  user pool.

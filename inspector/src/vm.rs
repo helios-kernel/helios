@@ -62,6 +62,7 @@ mod qemu;
 mod qmp;
 mod raw_profile;
 mod root_secret_scan;
+mod snapshot;
 mod tpm;
 mod vcpu_state;
 mod vnc;
@@ -84,6 +85,11 @@ use prebuilt::{
 use qemu::QemuOptions;
 use qmp::{QmpClient, QmpError, SizeError};
 use raw_profile::{ProfileCommand, RawProfileCollectError};
+use snapshot::{
+    MIGRATION_TIMEOUT, ResolvedRestore, SNAPSHOT_DATA_DISK_FILE, SNAPSHOT_EXTRA_DISKS_DIR,
+    SNAPSHOT_HIBERNATE_DISK_FILE, SNAPSHOT_MANIFEST_VERSION, SNAPSHOT_STATE_FILE, SNAPSHOT_TPM_DIR,
+    SnapshotDiskEntry, SnapshotVmManifest,
+};
 use tpm::{Swtpm, SwtpmError, VmTpm, VmTpmBackend, VmTpmError, VmTpmProfile};
 pub(crate) use vcpu_state::VcpuStateCapture;
 use vcpu_state::VcpuStateError;
@@ -233,6 +239,57 @@ pub(crate) enum VmConfigError {
     },
     #[error("unsupported hibernate VM manifest version {version} in {path}")]
     UnsupportedHibernateManifestVersion { path: String, version: u32 },
+    #[error(
+        "cannot snapshot {arch}: its QEMU machine provides no VM generation ID device \
+         (only x86-64 carries vmgenid)"
+    )]
+    SnapshotNoGenerationId { arch: &'static str },
+    #[error("cannot snapshot with {device}: {reason}")]
+    SnapshotUnmigratableDevice {
+        device: &'static str,
+        reason: String,
+    },
+    #[error("failed to read snapshot VM manifest {path}: {source}")]
+    ReadSnapshotManifest {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("failed to decode snapshot VM manifest {path}: {source}")]
+    DecodeSnapshotManifest {
+        path: String,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("unsupported snapshot VM manifest version {version} in {path}")]
+    UnsupportedSnapshotManifestVersion { path: String, version: u32 },
+    #[error("snapshot directory is missing required {kind}: {path}")]
+    MissingSnapshotArtifact { kind: &'static str, path: String },
+    #[error(
+        "cannot restore snapshot: checkout {kind} {path} could not be read before starting QEMU: \
+         {source}"
+    )]
+    RestoreCheckoutArtifactMissing {
+        kind: &'static str,
+        path: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error(
+        "cannot restore snapshot: checkout {kind} {path} differs from the snapshot manifest \
+         (expected sha256 {expected}, found {actual}); refusing before starting QEMU"
+    )]
+    RestoreArtifactMismatch {
+        kind: &'static str,
+        path: String,
+        expected: String,
+        actual: String,
+    },
+    #[error(
+        "cannot restore snapshot with --shared-dir: the snapshot was taken without a host share \
+         device and QEMU migration cannot add PCI devices"
+    )]
+    RestoreHostShareTopologyMismatch,
     #[error("{0}")]
     DiskSpec(#[from] DiskSpecError),
     #[error("--disk image {path} cannot be opened: {source}")]
@@ -499,6 +556,38 @@ pub(crate) enum VmRuntimeError {
         #[source]
         source: io::Error,
     },
+    #[error("failed to create snapshot directory {path}: {source}")]
+    CreateSnapshotDir {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("failed to canonicalize snapshot directory {path}: {source}")]
+    CanonicalizeSnapshotDir {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("failed to copy snapshot {kind} from {from} to {to}: {source}")]
+    CopySnapshotArtifact {
+        kind: &'static str,
+        from: String,
+        to: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("failed to encode snapshot VM manifest {path}: {source}")]
+    EncodeSnapshotManifest {
+        path: String,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("failed to write snapshot VM manifest {path}: {source}")]
+    WriteSnapshotManifest {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
     #[error("failed to rotate previous boot log {from} to {to}: {source}")]
     RotateResumeLog {
         from: String,
@@ -736,6 +825,65 @@ pub(crate) enum VmSessionError {
     },
     #[error("guest panicked while hibernating (check debug-serial.log)")]
     HibernateGuestPanicked,
+    #[error("failed to run pre-snapshot guest command: {source}")]
+    SnapshotBeforeShell {
+        #[source]
+        source: crate::programs::ProgramError,
+    },
+    #[error("pre-snapshot guest command exited with status {exit_code}")]
+    SnapshotBeforeShellExited { exit_code: u32 },
+    #[error("failed to write pre-snapshot command output: {source}")]
+    SnapshotBeforeShellOutput {
+        #[source]
+        source: io::Error,
+    },
+    #[error("failed to read guest generation before snapshot: {source}")]
+    SnapshotReadGeneration {
+        #[source]
+        source: SystemError,
+    },
+    #[error("failed to invoke helios:system/snapshot.prepare RPC: {source}")]
+    SnapshotPrepareRpc {
+        #[source]
+        source: helios_wit_rpc::RpcError,
+    },
+    #[error("guest refused snapshot preparation: {error}")]
+    SnapshotRefused { error: String },
+    #[error("failed to query guest VM generation ID support: {source}")]
+    SnapshotHasGenerationIdRpc {
+        #[source]
+        source: helios_wit_rpc::RpcError,
+    },
+    #[error(
+        "cannot snapshot guest: guest reports no VM generation ID (vmgenid is not active in the \
+         guest)"
+    )]
+    SnapshotGuestMissingGenerationId,
+    #[error("failed to hash {kind} {path} for snapshot manifest: {source}")]
+    SnapshotHashArtifact {
+        kind: &'static str,
+        path: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error(
+        "timed out after {seconds}s waiting for restored guest generation and restore reactions \
+         to advance past {previous} (observed generation={observed_generation}, \
+         reactions_generation={observed_reactions})"
+    )]
+    RestoreGenerationTimedOut {
+        previous: u64,
+        observed_generation: u64,
+        observed_reactions: u64,
+        seconds: u64,
+    },
+    #[error("failed to query restored guest generation via inspect RPC: {source}")]
+    RestoreReadinessFailed {
+        #[source]
+        source: SystemError,
+    },
+    #[error("snapshot restore requires the serial RPC transport (vhost-vsock is unmigratable)")]
+    RestoreUnsupportedTransport,
 }
 
 /// One profiling RPC around a bench run, named by the step it was for.
@@ -2216,8 +2364,18 @@ pub(crate) struct VmCommand {
     /// Loads `hibernate-vm.json` from `DIR`, reuses `data.img`, `hibernate.img`,
     /// firmware NVRAM, and TPM state in place, verifies the guest resumes rather
     /// than cold-booting, and then runs the requested session command.
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", conflicts_with = "restore")]
     resume: Option<PathBuf>,
+
+    /// Restore a previously snapshotted guest from its snapshot directory.
+    ///
+    /// Validates `snapshot-vm.json` against this checkout's kernel and bootfs
+    /// before starting QEMU, copies the snapshot's data disk and firmware
+    /// variables into an isolated runtime directory, starts QEMU with
+    /// `-incoming defer`, loads `<DIR>/state` over QMP, continues the guest,
+    /// and runs the requested session command.
+    #[arg(long, value_name = "DIR", conflicts_with = "resume")]
+    restore: Option<PathBuf>,
 
     /// Attach a raw disk image the guest can mount, found by its serial:
     /// `<image>,serial=<name>[,readonly]`. Repeat for more disks.
@@ -2497,6 +2655,9 @@ enum VmSessionCommand {
     WorkloadBench(WorkloadBenchCommand),
     /// Trigger a guest hibernate and wait for QEMU to power off cleanly.
     Hibernate(HibernateCommand),
+    /// Prepare the guest, stop QEMU, migrate state to `<DIR>/state`, and copy
+    /// disk, firmware variables, and manifest into `<DIR>`.
+    Snapshot(SnapshotCommand),
     /// Move the guest's memory balloon and watch the guest follow.
     Balloon(BalloonCommand),
     /// Write the guest's current scanout to a PNG.
@@ -2582,6 +2743,29 @@ pub(crate) struct HibernateCommand {
     /// the `hibernate` RPC.
     #[arg(long, default_value_t = DEFAULT_HIBERNATE_POWER_OFF_TIMEOUT_SECS)]
     power_off_timeout_seconds: u64,
+}
+
+/// Snapshots a running guest into a directory (`<dir>/state`, copied disks and
+/// firmware variables, and `snapshot-vm.json`) so `vm --restore <dir>` can boot
+/// independent copies from it.
+#[derive(Debug, Clone, ClapArgs)]
+pub(crate) struct SnapshotCommand {
+    /// Directory to write `<dir>/state`, copied disks/firmware variables, and
+    /// `snapshot-vm.json` into.
+    dir: PathBuf,
+
+    /// Guest shell binary used to run `--before-command` prior to snapshotting.
+    #[arg(
+        long = "before-shell",
+        value_name = "PATH",
+        default_value = "/bin/dash"
+    )]
+    before_shell: String,
+
+    /// Optional command run inside the guest via `--before-shell -c`
+    /// immediately before preparing and taking the snapshot.
+    #[arg(short = 'c', long = "before-command", value_name = "COMMAND")]
+    before_command: Option<String>,
 }
 
 /// Drives the QMP `balloon` command against the running guest.
@@ -2835,6 +3019,8 @@ struct ResolvedVmCommand {
     qemu_bin: PathBuf,
     kernel: PathBuf,
     bootfs: PathBuf,
+    explicit_kernel: bool,
+    explicit_bootfs: bool,
     /// Prebuilt Limine UEFI disk image from `--prebuilt image`, reused directly
     /// (copied into `runtime_dir`) so Limine does not need to be invoked.
     uefi_image: Option<PathBuf>,
@@ -2860,6 +3046,8 @@ struct ResolvedVmCommand {
     hibernate_disk_bytes: Option<u64>,
     /// Whether this boot is resuming an earlier hibernated VM (`--resume`).
     resume: bool,
+    /// Snapshot directory and validated artifacts when restoring via `--restore`.
+    restore: Option<ResolvedRestore>,
     /// `--disk` images, their paths canonical, in attach order.
     disks: Vec<VmDiskSpec>,
     gdb: Option<String>,
@@ -2902,6 +3090,7 @@ struct ResolvedVmCommand {
 enum ResolvedVmSessionCommand {
     Session(SessionCommand),
     Hibernate(HibernateCommand),
+    Snapshot(SnapshotCommand),
     AotBench(AotBenchCommand),
     WorkloadBench(WorkloadBenchCommand),
     Balloon(BalloonCommand),
@@ -2923,6 +3112,7 @@ impl ResolvedVmSessionCommand {
             Self::Balloon(_) => Some("balloon"),
             Self::Screendump(_) => Some("screendump"),
             Self::Input(_) => Some("input"),
+            Self::Snapshot(_) => Some("snapshot"),
             Self::Session(_)
             | Self::Hibernate(_)
             | Self::AotBench(_)
@@ -3032,6 +3222,11 @@ pub(crate) fn run(
     }
     let command = resolve(command)?;
     ensure_qemu_command(&command)?;
+    if matches!(command.command, Some(ResolvedVmSessionCommand::Snapshot(_)))
+        && command.audiodev.options().is_some()
+    {
+        snapshot::ensure_virtio_snd_migratable(&command.qemu_bin, command.profile.sound)?;
+    }
     if !command.no_build {
         build_vm(&command.build)?;
     }
@@ -3673,6 +3868,8 @@ fn resolve_resume(
         qemu_bin: manifest.qemu_bin,
         kernel: manifest.kernel,
         bootfs: manifest.bootfs,
+        explicit_kernel: true,
+        explicit_bootfs: true,
         uefi_image: manifest.uefi_image,
         socket: command.socket,
         serial_stdio: command.serial_stdio,
@@ -3692,6 +3889,7 @@ fn resolve_resume(
         data_disk_bytes: manifest.data_disk_bytes,
         hibernate_disk_bytes: manifest.hibernate_disk_bytes,
         resume: true,
+        restore: None,
         disks: manifest.disks,
         gdb: command.gdb,
         gdb_wait: command.gdb_wait,
@@ -3727,9 +3925,237 @@ fn resolve_resume(
     })
 }
 
+fn resolve_restore(
+    restore_dir: PathBuf,
+    mut command: VmCommand,
+) -> Result<ResolvedVmCommand, VmConfigError> {
+    let manifest = snapshot::read_manifest(&restore_dir)?;
+    let profile = manifest.arch.profile();
+    snapshot::validate_snapshot_preflight(
+        profile,
+        manifest.renderer.as_ref(),
+        manifest.rpc_transport,
+    )?;
+
+    let require_file = |kind: &'static str, path: PathBuf| -> Result<PathBuf, VmConfigError> {
+        if !path.is_file() {
+            return Err(VmConfigError::MissingSnapshotArtifact {
+                kind,
+                path: path.display().to_string(),
+            });
+        }
+        Ok(fs::canonicalize(&path).unwrap_or(path))
+    };
+
+    let state_path = require_file("migration state", restore_dir.join(SNAPSHOT_STATE_FILE))?;
+    let data_disk_source = require_file("data disk", restore_dir.join(&manifest.data_disk_file))?;
+    let edk2_vars_source = manifest
+        .edk2_vars_file
+        .as_ref()
+        .map(|name| require_file("firmware variable store", restore_dir.join(name)))
+        .transpose()?;
+    let hibernate_disk_source = manifest
+        .hibernate_disk_file
+        .as_ref()
+        .map(|name| require_file("hibernate disk", restore_dir.join(name)))
+        .transpose()?;
+    let tpm_state_source = manifest
+        .tpm_state_dir
+        .as_ref()
+        .map(|name| {
+            let path = restore_dir.join(name);
+            if !path.is_dir() {
+                return Err(VmConfigError::MissingSnapshotArtifact {
+                    kind: "TPM state directory",
+                    path: path.display().to_string(),
+                });
+            }
+            Ok(fs::canonicalize(&path).unwrap_or(path))
+        })
+        .transpose()?;
+
+    let mut disks = Vec::with_capacity(manifest.disks.len());
+    let mut writable_disk_sources = Vec::new();
+    for (index, entry) in manifest.disks.iter().enumerate() {
+        if let Some(snapshot_file) = &entry.snapshot_file {
+            let source = require_file("extra disk snapshot", restore_dir.join(snapshot_file))?;
+            writable_disk_sources.push((index, source));
+        }
+        disks.push(VmDiskSpec {
+            image: entry.source.clone(),
+            serial: entry.serial.clone(),
+            readonly: entry.readonly,
+        });
+    }
+
+    let session_command: Option<ResolvedVmSessionCommand> = command.command.take().map(Into::into);
+    let build = KernelBuildSpec {
+        profile,
+        kind: manifest.build_kind,
+        profile_use: None,
+        kernel_features: manifest.kernel_features.clone(),
+        boot_programs: Vec::new(),
+        guest_programs_profile: None,
+        prebuilt_wasm: None,
+        skip_kernel_build: true,
+        no_compiler_plugin: false,
+        root_secret_key: None,
+        bootfs_root: None,
+        init_wasm: None,
+        components: None,
+        accounts_policy: None,
+        no_host_accounts: false,
+        console_shell: false,
+    };
+
+    let explicit_kernel = command.kernel.is_some() || manifest.explicit_kernel;
+    let explicit_bootfs = command.bootfs.is_some() || manifest.explicit_bootfs;
+    let checkout_kernel = match command.kernel.take() {
+        Some(path) => path,
+        None if manifest.explicit_kernel => manifest.kernel.clone(),
+        None => match &manifest.profile_use_digest {
+            Some(digest) => repo_root()?
+                .join("target")
+                .join(NAMED_PROFILE_KERNELS)
+                .join(digest)
+                .join(profile.cargo_target)
+                .join(manifest.build_kind.directory())
+                .join(profile.kernel_artifact_name),
+            None => build.kernel_path()?,
+        },
+    };
+    let checkout_bootfs = match command.bootfs.take() {
+        Some(path) => path,
+        None if manifest.explicit_bootfs => manifest.bootfs.clone(),
+        None => bootfs_path(&build)?,
+    };
+
+    // Refuse before starting QEMU whenever this checkout's kernel or bootfs
+    // differs from the manifest recorded when the snapshot was taken.
+    snapshot::verify_checkout_artifact("kernel", &checkout_kernel, &manifest.kernel_sha256)?;
+    snapshot::verify_checkout_artifact("bootfs", &checkout_bootfs, &manifest.bootfs_sha256)?;
+
+    let numa = NumaMachine::resolve(
+        manifest.numa_nodes,
+        manifest.numa_distance,
+        manifest.smp,
+        manifest.max_processors,
+        &manifest.memory,
+    )?;
+    let guest_ram = ResolvedGuestRam::resolve(manifest.guest_ram)?;
+    let tpm = VmTpm::resolve(manifest.tpm, None, profile.tpm, arch_label(manifest.arch))?;
+    let shared_dir = match command.shared_dir.take() {
+        Some(override_dir) => {
+            if manifest.shared_dir.is_none() {
+                return Err(VmConfigError::RestoreHostShareTopologyMismatch);
+            }
+            Some(override_dir)
+        }
+        None => manifest.shared_dir,
+    };
+    if let Some(ref dir) = shared_dir
+        && !dir.is_dir()
+    {
+        return Err(VmConfigError::SharedDirMissing {
+            path: dir.display().to_string(),
+        });
+    }
+    let effective_profile = profile.for_iommu(manifest.iommu);
+    let network = VmNetwork::resolve(command.network, manifest.network);
+    let qemu_net = effective_profile
+        .network
+        .map(|device| {
+            network.render(
+                device,
+                manifest.virtio_devices,
+                manifest.smp,
+                HostPlatform::current(),
+            )
+        })
+        .transpose()?;
+    if command.gdb_wait && command.gdb.is_none() {
+        return Err(VmConfigError::GdbWaitWithoutGdb);
+    }
+    if command.serial_stdio && matches!(command.monitor.as_deref(), Some("stdio")) {
+        return Err(VmConfigError::SerialStdioWithMonitorStdio);
+    }
+
+    Ok(ResolvedVmCommand {
+        profile,
+        build,
+        qemu_bin: command.qemu_bin.unwrap_or(manifest.qemu_bin),
+        kernel: checkout_kernel,
+        bootfs: checkout_bootfs,
+        explicit_kernel,
+        explicit_bootfs,
+        uefi_image: manifest.uefi_image,
+        socket: command.socket,
+        serial_stdio: command.serial_stdio,
+        serial_pty: command.serial_pty,
+        no_build: true,
+        smp: manifest.smp,
+        max_processors: manifest.max_processors,
+        memory: manifest.memory,
+        numa,
+        guest_ram,
+        bios: manifest.bios,
+        baud: manifest.baud,
+        cpu: manifest.cpu,
+        accel: manifest.accel,
+        shared_dir,
+        shared_dir_access: manifest.shared_dir_access,
+        data_disk_bytes: manifest.data_disk_bytes,
+        hibernate_disk_bytes: manifest.hibernate_disk_bytes,
+        resume: false,
+        restore: Some(ResolvedRestore {
+            state_path,
+            data_disk_source,
+            edk2_vars_source,
+            hibernate_disk_source,
+            tpm_state_source,
+            writable_disk_sources,
+            pre_snapshot_generation: manifest.generation,
+            machine_public_key: manifest.machine_public_key,
+        }),
+        disks,
+        gdb: command.gdb,
+        gdb_wait: command.gdb_wait,
+        monitor: command.monitor,
+        qmp: command.qmp,
+        qemu_log: command.qemu_log,
+        debug_serial_log: command.debug_serial_log,
+        qemu_trace: command.qemu_trace,
+        qemu_trace_log: command.qemu_trace_log,
+        qemu_arg: manifest.qemu_arg,
+        enable_targets: command.enable_targets,
+        kill_after_lines: command.kill_after_lines,
+        runtime_dir: command.runtime_dir,
+        keep_runtime_dir: command.keep_runtime_dir,
+        acpi: manifest.acpi,
+        iommu: manifest.iommu,
+        mte: manifest.mte,
+        desktop: manifest.desktop,
+        gui: manifest.gui,
+        display: manifest.display,
+        renderer: manifest.renderer,
+        audiodev: manifest.audiodev,
+        tpm,
+        virtio_devices: manifest.virtio_devices,
+        rpc_transport: manifest.rpc_transport,
+        vsock_cid: manifest.vsock_cid,
+        network,
+        qemu_net,
+        needs_qmp: true,
+        command: session_command,
+    })
+}
+
 fn resolve(mut command: VmCommand) -> Result<ResolvedVmCommand, VmConfigError> {
     if let Some(resume_dir) = command.resume.take() {
         return resolve_resume(resume_dir, command);
+    }
+    if let Some(restore_dir) = command.restore.take() {
+        return resolve_restore(restore_dir, command);
     }
     let file = load_config_file(command.config.as_deref())?;
     let session_command: Option<ResolvedVmSessionCommand> = command.command.take().map(Into::into);
@@ -3746,6 +4172,13 @@ fn resolve(mut command: VmCommand) -> Result<ResolvedVmCommand, VmConfigError> {
     let mut uefi_image = None;
     let explicit_kernel = command.kernel.or(file.kernel);
     let explicit_bootfs = command.bootfs.or(file.bootfs);
+    let has_explicit_kernel = explicit_kernel.is_some()
+        || matches!(
+            command.prebuilt,
+            Some(VmPrebuiltMode::Image | VmPrebuiltMode::Kernel)
+        );
+    let has_explicit_bootfs =
+        explicit_bootfs.is_some() || matches!(command.prebuilt, Some(VmPrebuiltMode::Image));
     let explicit_release = command.release || file.release.unwrap_or(false);
     let explicit_debug = debug || command.kernel_debug || file.kernel_debug.unwrap_or(false);
 
@@ -4004,6 +4437,10 @@ fn resolve(mut command: VmCommand) -> Result<ResolvedVmCommand, VmConfigError> {
         },
     };
 
+    if matches!(session_command, Some(ResolvedVmSessionCommand::Snapshot(_))) {
+        snapshot::validate_snapshot_preflight(profile, renderer.as_ref(), rpc_transport)?;
+    }
+
     let effective_profile = profile.for_iommu(iommu);
     let network = VmNetwork::resolve(command.network, file.network);
     let qemu_net = effective_profile
@@ -4017,6 +4454,8 @@ fn resolve(mut command: VmCommand) -> Result<ResolvedVmCommand, VmConfigError> {
         qemu_bin,
         kernel,
         bootfs,
+        explicit_kernel: has_explicit_kernel,
+        explicit_bootfs: has_explicit_bootfs,
         uefi_image,
         socket: command.socket,
         serial_stdio: command.serial_stdio,
@@ -4036,6 +4475,7 @@ fn resolve(mut command: VmCommand) -> Result<ResolvedVmCommand, VmConfigError> {
         data_disk_bytes,
         hibernate_disk_bytes,
         resume: false,
+        restore: None,
         disks,
         gdb,
         gdb_wait,
@@ -4783,111 +5223,129 @@ fn connect_and_run(
         runtime.debug_serial_log.clone(),
         command.kernel.clone(),
     );
-    let client_identity = resolve_vm_client_identity(command, ops)?;
-    let boot_expectation = if command.resume {
-        BootExpectation::Resume
+    let client_identity = if command.restore.is_some() {
+        None
     } else {
-        BootExpectation::ColdBoot
+        Some(resolve_vm_client_identity(command, ops)?)
     };
     let qemu_spawned_at = runtime.qemu_spawned_at;
-    let (client, target_uri, boot_observation, rpc_ready_at) = match runtime.take_transport()? {
-        VmTransport::SerialSocket(socket_path) => {
-            let socket = socket_path
-                .to_str()
-                .ok_or_else(|| VmSessionError::SocketPathNotUtf8 {
-                    path: socket_path.display().to_string(),
-                })?;
-            let uri = format!("serial://{socket}?baud={}", command.baud);
-            let (client, observation, rpc_ready_at) = connect_client_with_observation(
-                socket,
-                command.baud,
-                Some(boot_expectation),
-                Some(&client_identity),
-            )
-            .map_err(|source| VmSessionError::Connect { over: "", source })?;
-            (client, Some(uri), observation, rpc_ready_at)
-        }
-        VmTransport::SerialIo(io) => {
-            let identity = client_identity.clone();
-            let (client, observation, rpc_ready_at) = crate::runtime::block_on(async move {
-                crate::ready::connect_after_boot_with_observation(
-                    io,
-                    Some(&identity),
-                    boot_expectation,
+    let (client, target_uri, boot_observation, rpc_ready_at) = if let Some(restore) =
+        &command.restore
+    {
+        let qmp_socket = qmp_socket
+            .as_deref()
+            .ok_or(VmSessionError::NeedsQmp { action: "restore" })?;
+        let (client, target_uri) = connect_restored_guest(command, runtime, restore, qmp_socket)?;
+        (client, target_uri, None, Instant::now())
+    } else {
+        let client_identity = client_identity
+            .as_ref()
+            .expect("cold boot and hibernate resume always resolve a client identity");
+        let boot_expectation = if command.resume {
+            BootExpectation::Resume
+        } else {
+            BootExpectation::ColdBoot
+        };
+        match runtime.take_transport()? {
+            VmTransport::SerialSocket(socket_path) => {
+                let socket =
+                    socket_path
+                        .to_str()
+                        .ok_or_else(|| VmSessionError::SocketPathNotUtf8 {
+                            path: socket_path.display().to_string(),
+                        })?;
+                let uri = format!("serial://{socket}?baud={}", command.baud);
+                let (client, observation, rpc_ready_at) = connect_client_with_observation(
+                    socket,
+                    command.baud,
+                    Some(boot_expectation),
+                    Some(client_identity),
                 )
-                .await
-                .map_err(|error| VmSessionError::Connect {
-                    over: " over QEMU stdio serial",
-                    source: ConnectError::from(error),
-                })
-            })?;
-            (client, None, Some(observation), rpc_ready_at)
-        }
-        VmTransport::VsockAfterSerial {
-            serial_socket,
-            guest_cid,
-        } => {
-            let socket =
-                serial_socket
-                    .to_str()
-                    .ok_or_else(|| VmSessionError::SocketPathNotUtf8 {
-                        path: serial_socket.display().to_string(),
-                    })?;
-            let baud = command.baud;
-            let uri = format!(
-                "vsock://{guest_cid}:{}",
-                helios_inspector_protocol::VSOCK_RPC_PORT
-            );
-            let identity = client_identity.clone();
-            let (client, observation, rpc_ready_at) = crate::runtime::block_on(async move {
-                let io = crate::serial::open(socket, baud)
+                .map_err(|source| VmSessionError::Connect { over: "", source })?;
+                (client, Some(uri), observation, rpc_ready_at)
+            }
+            VmTransport::SerialIo(io) => {
+                let identity = client_identity.clone();
+                let (client, observation, rpc_ready_at) = crate::runtime::block_on(async move {
+                    crate::ready::connect_after_boot_with_observation(
+                        io,
+                        Some(&identity),
+                        boot_expectation,
+                    )
                     .await
-                    .map_err(ConnectError::from)?;
-                let (read, _write) = io.into_split();
-                let (read, observation) =
-                    crate::ready::wait_for_boot_with_observation(read, boot_expectation)
+                    .map_err(|error| VmSessionError::Connect {
+                        over: " over QEMU stdio serial",
+                        source: ConnectError::from(error),
+                    })
+                })?;
+                (client, None, Some(observation), rpc_ready_at)
+            }
+            VmTransport::VsockAfterSerial {
+                serial_socket,
+                guest_cid,
+            } => {
+                let socket =
+                    serial_socket
+                        .to_str()
+                        .ok_or_else(|| VmSessionError::SocketPathNotUtf8 {
+                            path: serial_socket.display().to_string(),
+                        })?;
+                let baud = command.baud;
+                let uri = format!(
+                    "vsock://{guest_cid}:{}",
+                    helios_inspector_protocol::VSOCK_RPC_PORT
+                );
+                let identity = client_identity.clone();
+                let (client, observation, rpc_ready_at) = crate::runtime::block_on(async move {
+                    let io = crate::serial::open(socket, baud)
                         .await
                         .map_err(ConnectError::from)?;
-                // The console echo starts before the RPC connection, not
-                // after it: nothing else reads the serial socket once the
-                // RPC has moved off it, and a socket QEMU cannot write
-                // into stops the guest console — but more importantly a
-                // connection that never comes up is exactly when the
-                // guest's own account of why is worth having.
-                crate::ready::echo_serial_console(read);
-                let (vsock_read, vsock_write) =
-                    crate::vsock::connect(guest_cid, helios_inspector_protocol::VSOCK_RPC_PORT)
-                        .await?;
-                let mut client = RpcClient::connect_authenticated(
-                    vsock_read,
-                    vsock_write,
-                    helios_inspector_protocol::auth::TransportKind::Vsock,
-                    &identity,
-                    None,
-                )
-                .await
-                .map_err(|err| match err {
-                    crate::serial::AuthConnectError::Auth(source) => {
-                        ConnectError::Boot(crate::ready::BootError::Auth { source })
-                    }
-                    crate::serial::AuthConnectError::Driver(source) => {
-                        ConnectError::Driver { source }
-                    }
-                })?;
-                crate::ready::wait_until_ready(&mut client)
+                    let (read, _write) = io.into_split();
+                    let (read, observation) =
+                        crate::ready::wait_for_boot_with_observation(read, boot_expectation)
+                            .await
+                            .map_err(ConnectError::from)?;
+                    // The console echo starts before the RPC connection, not
+                    // after it: nothing else reads the serial socket once the
+                    // RPC has moved off it, and a socket QEMU cannot write
+                    // into stops the guest console — but more importantly a
+                    // connection that never comes up is exactly when the
+                    // guest's own account of why is worth having.
+                    crate::ready::echo_serial_console(read);
+                    let (vsock_read, vsock_write) =
+                        crate::vsock::connect(guest_cid, helios_inspector_protocol::VSOCK_RPC_PORT)
+                            .await?;
+                    let mut client = RpcClient::connect_authenticated(
+                        vsock_read,
+                        vsock_write,
+                        helios_inspector_protocol::auth::TransportKind::Vsock,
+                        &identity,
+                        None,
+                    )
                     .await
-                    .map_err(ConnectError::from)?;
-                let rpc_ready_at = Instant::now();
-                Ok::<_, VsockSessionError>((client, observation, rpc_ready_at))
-            })
-            .map_err(|error| match error {
-                VsockSessionError::Vsock { source } => VmSessionError::ConnectVsock { source },
-                VsockSessionError::Connect { source } => VmSessionError::Connect {
-                    over: " over vsock",
-                    source,
-                },
-            })?;
-            (client, Some(uri), Some(observation), rpc_ready_at)
+                    .map_err(|err| match err {
+                        crate::serial::AuthConnectError::Auth(source) => {
+                            ConnectError::Boot(crate::ready::BootError::Auth { source })
+                        }
+                        crate::serial::AuthConnectError::Driver(source) => {
+                            ConnectError::Driver { source }
+                        }
+                    })?;
+                    crate::ready::wait_until_ready(&mut client)
+                        .await
+                        .map_err(ConnectError::from)?;
+                    let rpc_ready_at = Instant::now();
+                    Ok::<_, VsockSessionError>((client, observation, rpc_ready_at))
+                })
+                .map_err(|error| match error {
+                    VsockSessionError::Vsock { source } => VmSessionError::ConnectVsock { source },
+                    VsockSessionError::Connect { source } => VmSessionError::Connect {
+                        over: " over vsock",
+                        source,
+                    },
+                })?;
+                (client, Some(uri), Some(observation), rpc_ready_at)
+            }
         }
     };
     let boot_timing = boot_observation.map(|observation| {
@@ -4909,6 +5367,10 @@ fn connect_and_run(
     match command.command.clone() {
         Some(ResolvedVmSessionCommand::Hibernate(hibernate)) => {
             run_hibernate(client, hibernate, runtime)
+        }
+        Some(ResolvedVmSessionCommand::Snapshot(snapshot_cmd)) => {
+            let socket = qmp_socket.ok_or(VmSessionError::NeedsQmp { action: "snapshot" })?;
+            run_snapshot(client, snapshot_cmd, command, runtime, &socket)
         }
         Some(ResolvedVmSessionCommand::AotBench(aot_command)) => {
             run_aot_bench(client, aot_command, vcpus, command.kernel.clone())
@@ -5090,6 +5552,398 @@ fn run_hibernate(
     })?;
 
     runtime.wait_for_clean_exit(power_off_timeout, rpc_detail.as_deref().unwrap_or(""))
+}
+
+const RESTORE_READY_TIMEOUT: Duration = Duration::from_secs(20);
+const RESTORE_READY_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Opens the serial transport before driving QMP incoming migration (`-incoming defer`),
+/// loads `<dir>/state`, continues the guest, and waits for its VM generation ID and
+/// restore reactions to advance past `restore.pre_snapshot_generation`.
+fn connect_restored_guest(
+    command: &ResolvedVmCommand,
+    runtime: &mut VmRuntime,
+    restore: &ResolvedRestore,
+    qmp_socket: &Path,
+) -> Result<(RpcClient, Option<String>), VmSessionError> {
+    // Connect the debug serial socket BEFORE speaking QMP: QEMU's `-chardev
+    // socket,...,server=on,wait=on` blocks QEMU initialization until a host
+    // peer connects, and holding the socket open across `cont` guarantees no
+    // post-restore guest bytes are dropped.
+    let (io, target_uri) = match runtime.take_transport()? {
+        VmTransport::SerialSocket(socket_path) => {
+            let socket = socket_path
+                .to_str()
+                .ok_or_else(|| VmSessionError::SocketPathNotUtf8 {
+                    path: socket_path.display().to_string(),
+                })?;
+            let uri = format!("serial://{socket}?baud={}", command.baud);
+            let io = crate::runtime::block_on(crate::serial::open(socket, command.baud)).map_err(
+                |source| VmSessionError::Connect {
+                    over: "",
+                    source: ConnectError::from(source),
+                },
+            )?;
+            (io, Some(uri))
+        }
+        VmTransport::SerialIo(io) => (io, None),
+        VmTransport::VsockAfterSerial { .. } => {
+            return Err(VmSessionError::RestoreUnsupportedTransport);
+        }
+    };
+
+    let state_uri = snapshot::file_migration_uri(&restore.state_path)?;
+    let mut qmp = QmpClient::connect(qmp_socket)?;
+    qmp.migrate_incoming(&state_uri)?;
+    qmp.wait_for_migration("incoming", MIGRATION_TIMEOUT)?;
+    qmp.cont()?;
+    drop(qmp);
+
+    // Inside the restored guest, the pre-snapshot `inspector-worker` is already
+    // past the authentication handshake and actively framing WIT-RPC on the
+    // debug serial port, so attach `RpcClient` directly and wait for the guest
+    // to observe the new `vmgenid` and complete its restore reactions.
+    let (read, write) = io.into_split();
+    let mut client = RpcClient::new(read, write)
+        .map_err(|source| VmSessionError::Connect {
+            over: "",
+            source: ConnectError::Driver { source },
+        })?
+        .with_server_public_key(restore.machine_public_key);
+    crate::runtime::block_on(wait_until_restored(
+        &mut client,
+        restore.pre_snapshot_generation,
+    ))?;
+    Ok((client, target_uri))
+}
+
+/// Polls `/kernel/machine/*` over RPC until both the observed generation and
+/// completed restore reactions (wall clock re-read, host share reset, DHCP
+/// lease revalidation) have advanced past `previous_generation`.
+async fn wait_until_restored(
+    client: &mut RpcClient,
+    previous_generation: u64,
+) -> Result<(), VmSessionError> {
+    let deadline = Instant::now() + RESTORE_READY_TIMEOUT;
+    let mut observed_generation = previous_generation;
+    let mut observed_reactions = previous_generation;
+    loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|duration| !duration.is_zero());
+        let Some(remaining) = remaining else {
+            return Err(VmSessionError::RestoreGenerationTimedOut {
+                previous: previous_generation,
+                observed_generation,
+                observed_reactions,
+                seconds: RESTORE_READY_TIMEOUT.as_secs(),
+            });
+        };
+        let snapshot = crate::runtime::timeout(
+            remaining,
+            system::fetch_inspect(client, &["/kernel/machine"], 16),
+        )
+        .await
+        .ok_or(VmSessionError::RestoreGenerationTimedOut {
+            previous: previous_generation,
+            observed_generation,
+            observed_reactions,
+            seconds: RESTORE_READY_TIMEOUT.as_secs(),
+        })?
+        .map_err(|source| VmSessionError::RestoreReadinessFailed { source })?;
+
+        for entry in snapshot.entries {
+            if let helios_wit_rpc::inspector::helios::system::inspect::Value::Unsigned64(value) =
+                entry.value
+            {
+                match entry.path.as_str() {
+                    "/kernel/machine/generation" => observed_generation = value,
+                    "/kernel/machine/reactions-generation" => observed_reactions = value,
+                    _ => {}
+                }
+            }
+        }
+        if observed_generation > previous_generation && observed_reactions > previous_generation {
+            return Ok(());
+        }
+        async_io::Timer::after(RESTORE_READY_POLL_INTERVAL).await;
+    }
+}
+
+/// Runs the optional `--before-command`, prepares the guest (`helios:system/snapshot.prepare`),
+/// verifies the guest reports a VM generation ID, stops and migrates QEMU via QMP
+/// `migrate file:<dir>/state`, copies the data disk and firmware variables into `<dir>`,
+/// and writes `<dir>/snapshot-vm.json`.
+fn run_snapshot(
+    client: RpcClient,
+    snapshot_cmd: SnapshotCommand,
+    command: &ResolvedVmCommand,
+    runtime: &mut VmRuntime,
+    qmp_socket: &Path,
+) -> Result<(), VmSessionError> {
+    use std::io::Write as _;
+
+    let machine_public_key = client.server_public_key();
+    let (hold, pre_generation) = crate::runtime::block_on(async {
+        if let Some(script) = &snapshot_cmd.before_command {
+            let result = crate::programs::exec(
+                &client,
+                &snapshot_cmd.before_shell,
+                &["-c".to_owned(), script.clone()],
+            )
+            .await
+            .map_err(|source| VmSessionError::SnapshotBeforeShell { source })?;
+            {
+                let mut stdout = io::stdout().lock();
+                stdout
+                    .write_all(&result.output.stdout)
+                    .map_err(|source| VmSessionError::SnapshotBeforeShellOutput { source })?;
+                stdout
+                    .flush()
+                    .map_err(|source| VmSessionError::SnapshotBeforeShellOutput { source })?;
+            }
+            {
+                let mut stderr = io::stderr().lock();
+                stderr
+                    .write_all(&result.output.stderr)
+                    .map_err(|source| VmSessionError::SnapshotBeforeShellOutput { source })?;
+                stderr
+                    .flush()
+                    .map_err(|source| VmSessionError::SnapshotBeforeShellOutput { source })?;
+            }
+            if result.exit_code != 0 {
+                return Err(VmSessionError::SnapshotBeforeShellExited {
+                    exit_code: result.exit_code,
+                });
+            }
+        }
+
+        let machine_entries = system::fetch_inspect(&client, &["/kernel/machine/generation"], 16)
+            .await
+            .map_err(|source| VmSessionError::SnapshotReadGeneration { source })?;
+        let pre_generation = machine_entries
+            .entries
+            .into_iter()
+            .find_map(|entry| {
+                (entry.path == "/kernel/machine/generation")
+                    .then_some(entry.value)
+                    .and_then(|value| match value {
+                        helios_wit_rpc::inspector::helios::system::inspect::Value::Unsigned64(
+                            v,
+                        ) => Some(v),
+                        _ => None,
+                    })
+            })
+            .unwrap_or(0);
+
+        let snapshot_client = system_snapshot::RpcClient::new(client.peer());
+        let hold = snapshot_client
+            .prepare()
+            .await
+            .map_err(|source| VmSessionError::SnapshotPrepareRpc { source })?
+            .map_err(|error| VmSessionError::SnapshotRefused {
+                error: format!("{error:?}"),
+            })?;
+        let has_generation_id = hold
+            .has_generation_id()
+            .await
+            .map_err(|source| VmSessionError::SnapshotHasGenerationIdRpc { source })?;
+        snapshot::check_guest_has_generation_id(has_generation_id)?;
+        Ok::<_, VmSessionError>((hold, pre_generation))
+    })?;
+
+    fs::create_dir_all(&snapshot_cmd.dir).map_err(|source| VmRuntimeError::CreateSnapshotDir {
+        path: snapshot_cmd.dir.display().to_string(),
+        source,
+    })?;
+    let abs_dir = fs::canonicalize(&snapshot_cmd.dir).map_err(|source| {
+        VmRuntimeError::CanonicalizeSnapshotDir {
+            path: snapshot_cmd.dir.display().to_string(),
+            source,
+        }
+    })?;
+    let state_path = abs_dir.join(SNAPSHOT_STATE_FILE);
+    let state_uri = snapshot::file_migration_uri(&state_path)?;
+
+    // Keep `hold` and `client` alive across QMP `stop` and `migrate` so the
+    // guest's 9p host share stays released (lifting QEMU's 9p migration
+    // blocker) inside the migrated state.
+    let mut qmp = QmpClient::connect(qmp_socket)?;
+    qmp.stop()?;
+    qmp.migrate(&state_uri)?;
+    qmp.wait_for_migration("outgoing", MIGRATION_TIMEOUT)?;
+    qmp.quit()?;
+    drop(qmp);
+
+    // Stop QEMU and swtpm cleanly so all disk images, firmware variables, and
+    // TPM state are completely flushed and closed before copying them.
+    drop(hold);
+    drop(client);
+    runtime.shutdown();
+
+    let runtime_dir = runtime.runtime_dir_path();
+    let src_data_disk = runtime_dir.join("data.img");
+    let dst_data_disk = abs_dir.join(SNAPSHOT_DATA_DISK_FILE);
+    fs::copy(&src_data_disk, &dst_data_disk).map_err(|source| {
+        VmRuntimeError::CopySnapshotArtifact {
+            kind: "data disk",
+            from: src_data_disk.display().to_string(),
+            to: dst_data_disk.display().to_string(),
+            source,
+        }
+    })?;
+
+    let edk2_vars_file = if command.bios.is_none()
+        && command.profile.boot_artifact == VmBootArtifactKind::LimineUefiDiskImage
+    {
+        let filename = format!("edk2-{}-vars.fd", arch_label(command.profile.arch));
+        let src_vars = runtime_dir.join(&filename);
+        let dst_vars = abs_dir.join(&filename);
+        fs::copy(&src_vars, &dst_vars).map_err(|source| VmRuntimeError::CopySnapshotArtifact {
+            kind: "firmware variable store",
+            from: src_vars.display().to_string(),
+            to: dst_vars.display().to_string(),
+            source,
+        })?;
+        Some(filename)
+    } else {
+        None
+    };
+
+    let hibernate_disk_file = if command.hibernate_disk_bytes.is_some() {
+        let src_hib = runtime_dir.join(HIBERNATE_DISK_FILE);
+        let dst_hib = abs_dir.join(SNAPSHOT_HIBERNATE_DISK_FILE);
+        fs::copy(&src_hib, &dst_hib).map_err(|source| VmRuntimeError::CopySnapshotArtifact {
+            kind: "hibernate disk",
+            from: src_hib.display().to_string(),
+            to: dst_hib.display().to_string(),
+            source,
+        })?;
+        Some(SNAPSHOT_HIBERNATE_DISK_FILE.to_owned())
+    } else {
+        None
+    };
+
+    let mut disk_entries = Vec::with_capacity(command.disks.len());
+    for (index, disk) in command.disks.iter().enumerate() {
+        let snapshot_file = if disk.readonly {
+            None
+        } else {
+            let disks_dir = abs_dir.join(SNAPSHOT_EXTRA_DISKS_DIR);
+            fs::create_dir_all(&disks_dir).map_err(|source| VmRuntimeError::CreateSnapshotDir {
+                path: disks_dir.display().to_string(),
+                source,
+            })?;
+            let rel = format!("{SNAPSHOT_EXTRA_DISKS_DIR}/disk{index}.img");
+            let dst = abs_dir.join(&rel);
+            fs::copy(&disk.image, &dst).map_err(|source| VmRuntimeError::CopySnapshotArtifact {
+                kind: "extra disk",
+                from: disk.image.display().to_string(),
+                to: dst.display().to_string(),
+                source,
+            })?;
+            Some(rel)
+        };
+        disk_entries.push(SnapshotDiskEntry {
+            serial: disk.serial.clone(),
+            readonly: disk.readonly,
+            source: disk.image.clone(),
+            snapshot_file,
+        });
+    }
+
+    let (tpm, tpm_state_dir) = match &command.tpm {
+        Some(tpm) => {
+            let src_tpm = tpm.state_dir(runtime_dir);
+            let dst_tpm = abs_dir.join(SNAPSHOT_TPM_DIR);
+            snapshot::copy_dir_recursive(&src_tpm, &dst_tpm).map_err(|source| {
+                VmRuntimeError::CopySnapshotArtifact {
+                    kind: "TPM state directory",
+                    from: src_tpm.display().to_string(),
+                    to: dst_tpm.display().to_string(),
+                    source,
+                }
+            })?;
+            (Some(tpm.backend()), Some(SNAPSHOT_TPM_DIR.to_owned()))
+        }
+        None => (None, None),
+    };
+
+    let canonical_or = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let kernel_sha256 = snapshot::sha256_file(&command.kernel).map_err(|source| {
+        VmSessionError::SnapshotHashArtifact {
+            kind: "kernel",
+            path: command.kernel.display().to_string(),
+            source,
+        }
+    })?;
+    let bootfs_sha256 = snapshot::sha256_file(&command.bootfs).map_err(|source| {
+        VmSessionError::SnapshotHashArtifact {
+            kind: "bootfs",
+            path: command.bootfs.display().to_string(),
+            source,
+        }
+    })?;
+    let guest_ram = match command.guest_ram {
+        ResolvedGuestRam::Lazy => VmGuestRam::Lazy,
+        ResolvedGuestRam::Prealloc { .. } => VmGuestRam::Prealloc,
+    };
+    let profile_use_digest = match &command.build.profile_use {
+        Some(KernelProfileUse::Named { digest, .. }) => Some(digest.as_str().to_owned()),
+        Some(KernelProfileUse::Fetched(_)) | None => None,
+    };
+    let manifest = SnapshotVmManifest {
+        version: SNAPSHOT_MANIFEST_VERSION,
+        arch: command.profile.arch,
+        build_kind: command.build.kind,
+        kernel_features: command.build.kernel_features.clone(),
+        profile_use_digest,
+        explicit_kernel: command.explicit_kernel,
+        explicit_bootfs: command.explicit_bootfs,
+        qemu_bin: command.qemu_bin.clone(),
+        kernel: canonical_or(&command.kernel),
+        kernel_sha256,
+        bootfs: canonical_or(&command.bootfs),
+        bootfs_sha256,
+        uefi_image: command.uefi_image.as_deref().map(canonical_or),
+        data_disk_file: SNAPSHOT_DATA_DISK_FILE.to_owned(),
+        edk2_vars_file,
+        hibernate_disk_file,
+        smp: command.smp,
+        max_processors: command.max_processors,
+        memory: command.memory.clone(),
+        numa_nodes: command.numa.as_ref().map(NumaMachine::nodes),
+        numa_distance: command.numa.as_ref().and_then(NumaMachine::distance),
+        guest_ram,
+        bios: command.bios.clone(),
+        baud: command.baud,
+        cpu: command.cpu.clone(),
+        accel: command.accel.clone(),
+        shared_dir: command.shared_dir.as_deref().map(canonical_or),
+        shared_dir_access: command.shared_dir_access,
+        data_disk_bytes: command.data_disk_bytes,
+        hibernate_disk_bytes: command.hibernate_disk_bytes,
+        disks: disk_entries,
+        qemu_arg: command.qemu_arg.clone(),
+        acpi: command.acpi,
+        iommu: command.iommu,
+        mte: command.mte,
+        desktop: command.desktop,
+        gui: command.gui,
+        display: command.display,
+        renderer: command.renderer.clone(),
+        audiodev: command.audiodev.clone(),
+        tpm,
+        tpm_state_dir,
+        virtio_devices: command.virtio_devices,
+        rpc_transport: command.rpc_transport,
+        vsock_cid: command.vsock_cid,
+        network: command.network.to_file(),
+        generation: pre_generation,
+        machine_public_key,
+    };
+    snapshot::write_manifest(&abs_dir, &manifest)?;
+    Ok(())
 }
 
 /// Moves the guest's balloon through the targets the caller named,
@@ -7504,6 +8358,7 @@ impl VmRuntime {
         let artifact = prepare_boot_artifact(command, Some(runtime_dir.path()))?;
         let data_disk = prepare_data_disk(command, runtime_dir.path())?;
         let hibernate_disk = prepare_hibernate_disk(command, runtime_dir.path())?;
+        let extra_disks = prepare_extra_disks(command, runtime_dir.path())?;
         if matches!(
             command.command,
             Some(ResolvedVmSessionCommand::Hibernate(_))
@@ -7516,10 +8371,24 @@ impl VmRuntime {
             .tpm
             .as_ref()
             .map(|tpm| {
+                if let Some(restore) = &command.restore
+                    && let Some(src_tpm) = &restore.tpm_state_source
+                {
+                    let dst_tpm = tpm.state_dir(runtime_dir.path());
+                    snapshot::copy_dir_recursive(src_tpm, &dst_tpm).map_err(|source| {
+                        VmRuntimeError::CopySnapshotArtifact {
+                            kind: "TPM state directory",
+                            from: src_tpm.display().to_string(),
+                            to: dst_tpm.display().to_string(),
+                            source,
+                        }
+                    })?;
+                }
                 tpm.start(
                     runtime_dir.path(),
                     &socket_dir.path().join(tpm::SOCKET_NAME),
                 )
+                .map_err(VmRuntimeError::from)
             })
             .transpose()?;
 
@@ -7592,9 +8461,12 @@ impl VmRuntime {
         }
         if let Some(gdb) = &command.gdb {
             qemu.arg("-gdb").arg(gdb);
-            if command.gdb_wait {
+            if command.gdb_wait && command.restore.is_none() {
                 qemu.arg("-S");
             }
+        }
+        if command.restore.is_some() {
+            qemu.arg("-incoming").arg("defer");
         }
         if !command.qemu_trace.is_empty() {
             let trace_log = command
@@ -7638,12 +8510,13 @@ impl VmRuntime {
             qemu.arg("-global").arg("virtio-mmio.force-legacy=false");
         }
         configure_firmware(&mut qemu, command, runtime_dir.path())?;
-        configure_machine_devices(
+        configure_machine_devices_with_disks(
             &mut qemu,
             command,
             &artifact,
             &data_disk,
             hibernate_disk.as_deref(),
+            &extra_disks,
         );
         if let (Some(tpm), Some(swtpm)) = (&command.tpm, &swtpm) {
             tpm.apply(&mut qemu, qemu_option_path(swtpm.socket())?);
@@ -8117,6 +8990,17 @@ fn prepare_data_disk(
     runtime_dir: &Path,
 ) -> Result<PathBuf, VmRuntimeError> {
     let image = runtime_dir.join("data.img");
+    if let Some(restore) = &command.restore {
+        fs::copy(&restore.data_disk_source, &image).map_err(|source| {
+            VmRuntimeError::CopySnapshotArtifact {
+                kind: "data disk",
+                from: restore.data_disk_source.display().to_string(),
+                to: image.display().to_string(),
+                source,
+            }
+        })?;
+        return Ok(image);
+    }
     if command.resume {
         if !image.is_file() {
             return Err(VmRuntimeError::MissingResumeDisk {
@@ -8137,6 +9021,32 @@ fn prepare_data_disk(
     Ok(image)
 }
 
+/// Copies any writable `--disk` snapshots into this restore's own runtime
+/// directory so repeated `--restore` sessions stay isolated from one another.
+fn prepare_extra_disks(
+    command: &ResolvedVmCommand,
+    runtime_dir: &Path,
+) -> Result<Vec<VmDiskSpec>, VmRuntimeError> {
+    let mut disks = command.disks.clone();
+    if let Some(restore) = &command.restore {
+        for (index, source_path) in &restore.writable_disk_sources {
+            if let Some(disk) = disks.get_mut(*index) {
+                let isolated = runtime_dir.join(format!("disk{index}.img"));
+                fs::copy(source_path, &isolated).map_err(|source| {
+                    VmRuntimeError::CopySnapshotArtifact {
+                        kind: "extra disk",
+                        from: source_path.display().to_string(),
+                        to: isolated.display().to_string(),
+                        source,
+                    }
+                })?;
+                disk.image = isolated;
+            }
+        }
+    }
+    Ok(disks)
+}
+
 /// Creates the dedicated hibernate disk image (`hibernate.img`, serial
 /// `helios-hibernate`) when `--hibernate-disk-size` is configured, or reuses
 /// the existing image in place on `--resume`.
@@ -8148,6 +9058,17 @@ fn prepare_hibernate_disk(
         return Ok(None);
     };
     let image = runtime_dir.join(HIBERNATE_DISK_FILE);
+    if let Some(restore) = &command.restore
+        && let Some(src) = &restore.hibernate_disk_source
+    {
+        fs::copy(src, &image).map_err(|source| VmRuntimeError::CopySnapshotArtifact {
+            kind: "hibernate disk",
+            from: src.display().to_string(),
+            to: image.display().to_string(),
+            source,
+        })?;
+        return Ok(Some(image));
+    }
     if command.resume {
         if !image.is_file() {
             return Err(VmRuntimeError::MissingResumeDisk {
@@ -8210,7 +9131,16 @@ fn configure_firmware(
     if command.profile.boot_artifact == VmBootArtifactKind::LimineUefiDiskImage {
         let code = discover_qemu_edk2_code(command.profile.arch, &command.qemu_bin)?;
         let vars = runtime_dir.join(format!("edk2-{}-vars.fd", arch_label(command.profile.arch)));
-        if !(command.resume && vars.is_file()) {
+        if let Some(restore) = &command.restore
+            && let Some(src_vars) = &restore.edk2_vars_source
+        {
+            fs::copy(src_vars, &vars).map_err(|source| VmRuntimeError::CopySnapshotArtifact {
+                kind: "firmware variable store",
+                from: src_vars.display().to_string(),
+                to: vars.display().to_string(),
+                source,
+            })?;
+        } else if !(command.resume && vars.is_file()) {
             let vars_template = discover_qemu_edk2_vars(command.profile.arch, &code)?;
             fs::copy(&vars_template, &vars).map_err(|source| VmRuntimeError::Edk2VarsCopy {
                 vars: vars.display().to_string(),
@@ -8593,12 +9523,31 @@ fn guest_ram_backend(command: &ResolvedVmCommand) -> Option<QemuOptions> {
 
 /// Attaches the IOMMU (when enabled) followed by all virtio and platform
 /// devices for `command`.
+#[cfg(test)]
 fn configure_machine_devices(
     qemu: &mut Command,
     command: &ResolvedVmCommand,
     artifact: &Path,
     data_disk: &Path,
     hibernate_disk: Option<&Path>,
+) {
+    configure_machine_devices_with_disks(
+        qemu,
+        command,
+        artifact,
+        data_disk,
+        hibernate_disk,
+        &command.disks,
+    );
+}
+
+fn configure_machine_devices_with_disks(
+    qemu: &mut Command,
+    command: &ResolvedVmCommand,
+    artifact: &Path,
+    data_disk: &Path,
+    hibernate_disk: Option<&Path>,
+    disks: &[VmDiskSpec],
 ) {
     let effective = command.profile.for_iommu(command.iommu);
     // The unit has to be realised before the functions it protects:
@@ -8623,12 +9572,7 @@ fn configure_machine_devices(
             command.virtio_devices,
         );
     }
-    configure_disks(
-        qemu,
-        effective.data_disk,
-        &command.disks,
-        command.virtio_devices,
-    );
+    configure_disks(qemu, effective.data_disk, disks, command.virtio_devices);
     if let Some(host_share) = effective.host_share
         && let Some(shared_dir) = &command.shared_dir
     {
@@ -8906,6 +9850,7 @@ impl From<VmSessionCommand> for ResolvedVmSessionCommand {
                 Self::Session(SessionCommand::Instances(command))
             }
             VmSessionCommand::Hibernate(command) => Self::Hibernate(command),
+            VmSessionCommand::Snapshot(command) => Self::Snapshot(command),
             VmSessionCommand::AotBench(command) => Self::AotBench(command),
             VmSessionCommand::WorkloadBench(command) => Self::WorkloadBench(command),
             VmSessionCommand::Balloon(command) => Self::Balloon(command),
@@ -10838,6 +11783,7 @@ mod tests {
             data_disk_size: None,
             hibernate_disk_size: None,
             resume: None,
+            restore: None,
             disks: Vec::new(),
             gdb: None,
             gdb_wait: false,
@@ -10925,6 +11871,7 @@ mod tests {
             data_disk_size: None,
             hibernate_disk_size: None,
             resume: None,
+            restore: None,
             disks: Vec::new(),
             gdb: None,
             gdb_wait: false,
@@ -12009,6 +12956,7 @@ mod tests {
             data_disk_size: None,
             hibernate_disk_size: None,
             resume: None,
+            restore: None,
             disks: Vec::new(),
             gdb: None,
             gdb_wait: false,
@@ -12266,6 +13214,8 @@ mod tests {
             bootfs: kernel_prebuild_dir(&build)
                 .expect("workspace root must resolve")
                 .join("helios-bootfs"),
+            explicit_kernel: false,
+            explicit_bootfs: false,
             uefi_image: None,
             socket: None,
             serial_stdio: false,
@@ -12288,6 +13238,7 @@ mod tests {
             data_disk_bytes: DEFAULT_DATA_DISK_BYTES,
             hibernate_disk_bytes: None,
             resume: false,
+            restore: None,
             disks: Vec::new(),
             gdb: None,
             gdb_wait: false,
@@ -12498,6 +13449,8 @@ mod tests {
             bootfs: kernel_prebuild_dir(&build)
                 .expect("workspace root must resolve")
                 .join("helios-bootfs"),
+            explicit_kernel: false,
+            explicit_bootfs: false,
             uefi_image: None,
             socket: None,
             serial_stdio: false,
@@ -12520,6 +13473,7 @@ mod tests {
             data_disk_bytes: DEFAULT_DATA_DISK_BYTES,
             hibernate_disk_bytes: None,
             resume: false,
+            restore: None,
             disks: Vec::new(),
             gdb: None,
             gdb_wait: false,
@@ -13250,6 +14204,267 @@ mod tests {
             fs::read(&hib_path).expect("read hibernate.img"),
             b"existing-hibernate-image-bytes"
         );
+    }
+
+    #[test]
+    fn snapshot_cli_parses_snapshot_subcommand_and_restore_flag() {
+        use clap::Parser as _;
+
+        let snap = crate::Args::try_parse_from([
+            "helios",
+            "vm",
+            "--arch",
+            "x86-64",
+            "--accel",
+            "tcg",
+            "snapshot",
+            "/tmp/my-snap",
+            "--before-shell",
+            "/bin/nu",
+            "-c",
+            "print ready",
+        ])
+        .expect("snapshot CLI parses");
+        match snap.command {
+            Some(crate::Command::Vm(vm)) => match vm.command {
+                Some(VmSessionCommand::Snapshot(cmd)) => {
+                    assert_eq!(cmd.dir, PathBuf::from("/tmp/my-snap"));
+                    assert_eq!(cmd.before_shell, "/bin/nu");
+                    assert_eq!(cmd.before_command.as_deref(), Some("print ready"));
+                }
+                other => panic!("expected Snapshot subcommand, got {other:?}"),
+            },
+            other => panic!("expected Vm command, got {other:?}"),
+        }
+
+        let restore = crate::Args::try_parse_from([
+            "helios",
+            "vm",
+            "--restore",
+            "/tmp/my-snap",
+            "shell",
+            "-c",
+            "echo restored",
+        ])
+        .expect("--restore CLI parses");
+        match restore.command {
+            Some(crate::Command::Vm(vm)) => {
+                assert_eq!(vm.restore, Some(PathBuf::from("/tmp/my-snap")));
+                assert!(matches!(vm.command, Some(VmSessionCommand::Shell(_))));
+            }
+            other => panic!("expected Vm command, got {other:?}"),
+        }
+
+        // --restore and --resume are mutually exclusive.
+        crate::Args::try_parse_from(["helios", "vm", "--restore", "/tmp/a", "--resume", "/tmp/b"])
+            .expect_err("--restore and --resume must conflict");
+    }
+
+    #[test]
+    fn snapshot_resolve_refuses_non_x86_and_unmigratable_devices() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let config = tempdir.path().join("missing-vm.json");
+        let snap_cmd = || {
+            Some(VmSessionCommand::Snapshot(SnapshotCommand {
+                dir: tempdir.path().join("snap"),
+                before_shell: "/bin/dash".to_owned(),
+                before_command: None,
+            }))
+        };
+
+        for (arch, expected) in [(VmArch::Aarch64, "aarch64"), (VmArch::Riscv64, "riscv64")] {
+            let err = resolve(VmCommand {
+                arch,
+                config: Some(config.clone()),
+                command: snap_cmd(),
+                ..minimal_command()
+            })
+            .expect_err("snapshot must refuse arch without vmgenid");
+            assert!(
+                matches!(err, VmConfigError::SnapshotNoGenerationId { arch } if arch == expected),
+                "unexpected error for {expected}: {err}"
+            );
+        }
+
+        for (renderer, expected) in [
+            (VmGpuRenderer::Gl, "virgl"),
+            (VmGpuRenderer::Rutabaga, "rutabaga"),
+        ] {
+            let err = resolve(VmCommand {
+                arch: VmArch::X86_64,
+                renderer: Some(renderer),
+                config: Some(config.clone()),
+                command: snap_cmd(),
+                ..minimal_command()
+            })
+            .expect_err("snapshot must refuse 3D renderer");
+            assert!(
+                matches!(err, VmConfigError::SnapshotUnmigratableDevice { device, .. } if device.contains(expected)),
+                "unexpected error for {expected}: {err}"
+            );
+        }
+
+        let ok = resolve(VmCommand {
+            arch: VmArch::X86_64,
+            config: Some(config),
+            command: snap_cmd(),
+            ..minimal_command()
+        })
+        .expect("x86-64 snapshot resolves");
+        assert!(ok.needs_qmp);
+        assert!(ok.restore.is_none());
+    }
+
+    #[test]
+    fn snapshot_manifest_restore_validates_hashes_and_isolates_repeated_restores() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let snap_dir = tempdir.path().join("snap");
+        let share_dir = tempdir.path().join("share");
+        let kernel_path = tempdir.path().join("helios-kernel");
+        let bootfs_path = tempdir.path().join("helios-bootfs");
+        fs::create_dir_all(&snap_dir).unwrap();
+        fs::create_dir_all(&share_dir).unwrap();
+        fs::write(&kernel_path, b"kernel-image-bytes").unwrap();
+        fs::write(&bootfs_path, b"bootfs-payload-bytes").unwrap();
+        fs::write(snap_dir.join(SNAPSHOT_STATE_FILE), b"qemu-migration-stream").unwrap();
+        fs::write(
+            snap_dir.join(SNAPSHOT_DATA_DISK_FILE),
+            b"snapshot-data-bytes",
+        )
+        .unwrap();
+        fs::write(snap_dir.join("edk2-x86-64-vars.fd"), b"snapshot-ovmf-vars").unwrap();
+
+        let kernel_sha256 = snapshot::sha256_file(&kernel_path).unwrap();
+        let bootfs_sha256 = snapshot::sha256_file(&bootfs_path).unwrap();
+        let manifest = SnapshotVmManifest {
+            version: SNAPSHOT_MANIFEST_VERSION,
+            arch: VmArch::X86_64,
+            build_kind: KernelBuildProfile::Debug,
+            kernel_features: Vec::new(),
+            profile_use_digest: None,
+            explicit_kernel: true,
+            explicit_bootfs: true,
+            qemu_bin: PathBuf::from("qemu-system-x86_64"),
+            kernel: kernel_path.clone(),
+            kernel_sha256,
+            bootfs: bootfs_path.clone(),
+            bootfs_sha256,
+            uefi_image: None,
+            data_disk_file: SNAPSHOT_DATA_DISK_FILE.to_owned(),
+            edk2_vars_file: Some("edk2-x86-64-vars.fd".to_owned()),
+            hibernate_disk_file: None,
+            smp: 2,
+            max_processors: None,
+            memory: "2G".to_owned(),
+            numa_nodes: None,
+            numa_distance: None,
+            guest_ram: VmGuestRam::Lazy,
+            bios: None,
+            baud: DEFAULT_BAUD,
+            cpu: Some("max".to_owned()),
+            accel: Some("tcg".to_owned()),
+            shared_dir: Some(share_dir.clone()),
+            shared_dir_access: HostShareAccess::ReadOnly,
+            data_disk_bytes: DEFAULT_DATA_DISK_BYTES,
+            hibernate_disk_bytes: None,
+            disks: Vec::new(),
+            qemu_arg: Vec::new(),
+            acpi: false,
+            iommu: false,
+            mte: false,
+            desktop: false,
+            gui: false,
+            display: VmDisplayBackend::None,
+            renderer: None,
+            audiodev: VmAudioDev::default(),
+            tpm: None,
+            tpm_state_dir: None,
+            virtio_devices: VirtioDeviceProfile::default(),
+            rpc_transport: VmRpcTransport::Serial,
+            vsock_cid: crate::vsock::default_guest_cid(),
+            network: VmNetworkFile::default(),
+            generation: 0,
+            machine_public_key: Some([0x77; 32]),
+        };
+        snapshot::write_manifest(&snap_dir, &manifest).expect("write snapshot manifest");
+
+        // Restore resolves cleanly when kernel and bootfs match.
+        let restored = resolve(VmCommand {
+            restore: Some(snap_dir.clone()),
+            ..minimal_command()
+        })
+        .expect("matching snapshot resolves for restore");
+        assert!(restored.no_build);
+        assert!(restored.needs_qmp);
+        assert_eq!(restored.profile.arch, VmArch::X86_64);
+        assert_eq!(restored.smp, 2);
+        assert_eq!(restored.memory, "2G");
+        assert_eq!(restored.shared_dir, Some(share_dir));
+        let restore_info = restored.restore.as_ref().expect("restore metadata set");
+        assert_eq!(restore_info.pre_snapshot_generation, 0);
+        assert_eq!(restore_info.machine_public_key, Some([0x77; 32]));
+
+        // Two restores copy data.img into separate runtime dirs without mutating the snapshot.
+        let rt1 = tempdir.path().join("rt1");
+        let rt2 = tempdir.path().join("rt2");
+        fs::create_dir_all(&rt1).unwrap();
+        fs::create_dir_all(&rt2).unwrap();
+        let d1 = prepare_data_disk(&restored, &rt1).expect("copy data.img for restore 1");
+        let d2 = prepare_data_disk(&restored, &rt2).expect("copy data.img for restore 2");
+        assert_eq!(fs::read(&d1).unwrap(), b"snapshot-data-bytes");
+        assert_eq!(fs::read(&d2).unwrap(), b"snapshot-data-bytes");
+        fs::write(&d1, b"mutated-in-copy-1").unwrap();
+        assert_eq!(
+            fs::read(snap_dir.join(SNAPSHOT_DATA_DISK_FILE)).unwrap(),
+            b"snapshot-data-bytes",
+            "mutating restore copy 1 must not alter the snapshot directory"
+        );
+        assert_eq!(
+            fs::read(&d2).unwrap(),
+            b"snapshot-data-bytes",
+            "restore copy 2 must stay isolated from copy 1"
+        );
+
+        // Changing kernel bytes causes --restore to refuse before starting QEMU.
+        fs::write(&kernel_path, b"different-kernel-image").unwrap();
+        let err = resolve(VmCommand {
+            restore: Some(snap_dir.clone()),
+            ..minimal_command()
+        })
+        .expect_err("changed kernel must be refused before starting QEMU");
+        assert!(matches!(
+            err,
+            VmConfigError::RestoreArtifactMismatch { kind: "kernel", .. }
+        ));
+
+        // Restore original kernel, then change bootfs bytes -> refused before starting QEMU.
+        fs::write(&kernel_path, b"kernel-image-bytes").unwrap();
+        fs::write(&bootfs_path, b"different-bootfs-payload").unwrap();
+        let err = resolve(VmCommand {
+            restore: Some(snap_dir.clone()),
+            ..minimal_command()
+        })
+        .expect_err("changed bootfs must be refused before starting QEMU");
+        assert!(matches!(
+            err,
+            VmConfigError::RestoreArtifactMismatch { kind: "bootfs", .. }
+        ));
+
+        // Restore bootfs, remove state file -> refused before starting QEMU.
+        fs::write(&bootfs_path, b"bootfs-payload-bytes").unwrap();
+        fs::remove_file(snap_dir.join(SNAPSHOT_STATE_FILE)).unwrap();
+        let err = resolve(VmCommand {
+            restore: Some(snap_dir),
+            ..minimal_command()
+        })
+        .expect_err("missing state file must be refused");
+        assert!(matches!(
+            err,
+            VmConfigError::MissingSnapshotArtifact {
+                kind: "migration state",
+                ..
+            }
+        ));
     }
 
     #[test]

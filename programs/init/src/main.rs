@@ -50,7 +50,7 @@ use helios_api::vsock::VsockListener;
 use helios_component_manager::{
     AuthorityScopeSpec, BoundSocket, CapabilityCeiling, ChildProcess, ClockRights, ComponentNode,
     ComponentStateRecord, ContainerMountSharingSpec, DEFAULT_OCI_STORE_PATH, DeviceClasses,
-    EnvVarSpec, EscalationAction, ExitOutcome, FatalEscalation, FsRights,
+    DiscoveredDevice, EnvVarSpec, EscalationAction, ExitOutcome, FatalEscalation, FsRights,
     HardwareInventorySnapshot, IpAddrSpec, IpcChannelEnd, LifecycleKind, LinkRights, MachineRights,
     MountRights, MountSharingSpec, MountSourceSpec, MountSpec, NameCeiling, NetRights,
     OciRunnerSpec, OomTier, ProcessRights, ProviderEndpoint, ProviderOutcome, ProviderSlot,
@@ -459,6 +459,12 @@ impl SupervisorRuntime for HeliosRuntime {
             ProviderSlot::Compiler => root_supervisor::install_compiler_provider(request).await,
             ProviderSlot::HttpClient => root_supervisor::install_http_provider(request).await,
             ProviderSlot::Surface => root_supervisor::install_surface_provider(request).await,
+            ProviderSlot::Audio => {
+                let device_name = select_audio_device(node)?;
+                let mut audio_request = request;
+                audio_request.named_devices = vec![device_name.clone()];
+                root_supervisor::install_audio_provider(device_name, audio_request).await
+            }
         }
         .map_err(|error| RuntimeError::Other {
             detail: format!("installing {} provider: {error}", slot.as_str()),
@@ -958,6 +964,31 @@ fn build_managed_spawn_request(
     })
 }
 
+fn select_audio_device(node: &ComponentNode) -> Result<String, RuntimeError> {
+    let inv = root_supervisor::hardware_inventory().map_err(|error| RuntimeError::Other {
+        detail: format!("reading hardware inventory for audio driver: {error}"),
+    })?;
+    if let Some(prefix) = node.requires.device_match.as_deref()
+        && let Some(found) = inv
+            .devices
+            .iter()
+            .find(|dev| dev.hardware_id.starts_with(prefix))
+    {
+        return Ok(found.name.clone());
+    }
+    if let NameCeiling::Set(names) = &node.capabilities.named_devices
+        && let Some(first) = names.first()
+    {
+        return Ok(first.to_string());
+    }
+    Err(RuntimeError::Other {
+        detail: format!(
+            "audio provider `{}` matched no discovered hardware device",
+            node.moniker
+        ),
+    })
+}
+
 fn map_hardware_inventory(inv: &HardwareInventory) -> HardwareInventorySnapshot {
     HardwareInventorySnapshot {
         display: inv.display,
@@ -967,6 +998,14 @@ fn map_hardware_inventory(inv: &HardwareInventory) -> HardwareInventorySnapshot 
         hv: inv.hv,
         native: inv.native,
         vsock: inv.vsock,
+        devices: inv
+            .devices
+            .iter()
+            .map(|dev| DiscoveredDevice {
+                name: dev.name.clone(),
+                hardware_id: dev.hardware_id.clone(),
+            })
+            .collect(),
     }
 }
 
@@ -1300,6 +1339,7 @@ mod tests {
         let discovered = vec![
             DeviceGrantInfo {
                 name: "pci:00:02.0".to_owned(),
+                hardware_id: "pci:class=010802,vendor=1b36,device=0010".to_owned(),
                 regions: 1,
                 interrupt_count: 1,
                 dma_budget_bytes: 4096,
@@ -1308,6 +1348,7 @@ mod tests {
             },
             DeviceGrantInfo {
                 name: "pci:00:03.0".to_owned(),
+                hardware_id: "pci:class=020000,vendor=8086,device=10d3".to_owned(),
                 regions: 2,
                 interrupt_count: 2,
                 dma_budget_bytes: 8192,

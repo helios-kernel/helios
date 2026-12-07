@@ -141,13 +141,22 @@ const MAX_INFLATED_RUNS: usize = 512;
 /// progress the host can see without a storm.
 const ACTUAL_PUBLISH_RUNS: usize = 64;
 
-/// The share of the pool the balloon leaves free.
+/// The share of the pool the balloon leaves free when inflating.
 ///
 /// This is [`PressureLevel::Red`](crate::PressureLevel)'s boundary: the
 /// point below which the runtime starts killing instances to make room.
 /// A balloon that inflated past it would be manufacturing the pressure
 /// the OOM killer then acts on.
 const PRESSURE_FLOOR_DIVISOR: usize = 4;
+
+/// The share of the pool free-page reporting and hinting leave free.
+///
+/// This is [`PressureLevel::Yellow`](crate::PressureLevel)'s boundary
+/// (50 % free): a reporting pass holds every run it names out of the
+/// pool until the device returns them, so crossing below half free
+/// would manufacture Yellow pressure and trigger spurious idle swap-out
+/// on an otherwise Green machine.
+const REPORT_FLOOR_DIVISOR: usize = 2;
 
 /// Every node's bit in a per-node word such as
 /// `BalloonShared::reports_forgotten`.
@@ -751,30 +760,30 @@ impl<Pool: PhysFrameAllocator, Device: MemoryBalloon + Clone> BalloonService<Poo
             );
             return;
         }
-        // A hint covers the machine, so every node is walked, each under
-        // the same per-pass bound.
+        // A hint covers the machine, so every node is walked, each bounded
+        // by its reporting headroom above Yellow pressure.
         let mut named = 0usize;
         for node in node_ids(self.pool) {
+            let runs = (report_node_budget(self.pool.stats(node)) / MIN_REPORT_RUN_FRAMES)
+                .min(REPORT_RUNS_PER_PASS);
+            if runs == 0 {
+                continue;
+            }
             let device = self.device.clone();
             named += self
                 .pool
-                .free_runs(
-                    node,
-                    MIN_REPORT_RUN_FRAMES,
-                    REPORT_RUNS_PER_PASS,
-                    move |run| {
-                        let device = device.clone();
-                        async move {
-                            // SAFETY: `free_runs` holds `run` reserved exclusively
-                            // for the duration of this async visit.
-                            let bytes = unsafe { range_bytes(run) };
-                            let mut ranges = [bytes];
-                            if let Err(error) = device.hint_free_pages(&mut ranges).await {
-                                tracing::warn!(?error, "memory balloon free-page hint failed");
-                            }
+                .free_runs(node, MIN_REPORT_RUN_FRAMES, runs, move |run| {
+                    let device = device.clone();
+                    async move {
+                        // SAFETY: `free_runs` holds `run` reserved exclusively
+                        // for the duration of this async visit.
+                        let bytes = unsafe { range_bytes(run) };
+                        let mut ranges = [bytes];
+                        if let Err(error) = device.hint_free_pages(&mut ranges).await {
+                            tracing::warn!(?error, "memory balloon free-page hint failed");
                         }
-                    },
-                )
+                    }
+                })
                 .await;
         }
         if let Err(error) = self.device.end_free_page_hint().await {
@@ -845,9 +854,9 @@ where
         } else {
             stats.free_frames().saturating_sub(stats.reported_frames)
         };
-        // A pass holds every run it names, so it may only reach for the
-        // memory that sits above the floor the runtime defends.
-        let spare = node_budget(stats);
+        // A pass holds every run it names out of the pool until the device
+        // returns them, so it may only reach for memory above Yellow pressure.
+        let spare = report_node_budget(stats);
         let runs = (unreported.min(spare) / MIN_REPORT_RUN_FRAMES).min(REPORT_RUNS_PER_PASS);
 
         let mut named = 0usize;
@@ -944,13 +953,21 @@ fn node_ids<Pool: PhysFrameAllocator>(pool: &Pool) -> impl Iterator<Item = NodeI
     (0..pool.node_count()).map(NodeId::new)
 }
 
-/// How many frames of a node the balloon or a free-page pass may take
-/// without pushing the node into the pressure band the OOM killer acts
-/// on.
+/// How many frames of a node the balloon may inflate without pushing
+/// the node into the Red pressure band the OOM killer acts on.
 fn node_budget(stats: FrameAllocStats) -> usize {
     stats
         .free_frames()
         .saturating_sub(stats.total_frames / PRESSURE_FLOOR_DIVISOR)
+}
+
+/// How many frames of a node a free-page reporting or hinting pass may
+/// temporarily hold out of the pool without pushing the node below the
+/// Yellow pressure boundary (50 % free).
+fn report_node_budget(stats: FrameAllocStats) -> usize {
+    stats
+        .free_frames()
+        .saturating_sub(stats.total_frames.div_ceil(REPORT_FLOOR_DIVISOR))
 }
 
 /// Every node's statistics added up.
@@ -996,7 +1013,8 @@ mod tests {
     use super::{
         BalloonHandle, BalloonService, BalloonStats, INFLATE_RUN_FRAMES, MIN_REPORT_RUN_FRAMES,
         MemoryBalloon, MemoryStat, MemoryStatTag, NodeId, PRESSURE_FLOOR_DIVISOR, PhysFrame,
-        PhysFrameAllocator, node_budget, publish_stats_forever, report_free_memory_once,
+        PhysFrameAllocator, REPORT_FLOOR_DIVISOR, node_budget, publish_stats_forever,
+        report_free_memory_once, report_node_budget,
     };
     use crate::machine::{MachineGeneration, MachineGenerationHandle, ResetDevice};
     use crate::memory::user::UserMemoryPool;
@@ -1427,15 +1445,14 @@ mod tests {
         let (mut service, handle) = service_on(pool, device.clone(), generation.clone());
         let free_before = free_frames(pool);
 
-        let target = 2 * INFLATE_RUN_FRAMES;
+        // Inflate more than half the pool (allowed down to Red's 25 % floor)
+        // so that after the reset returns those runs marked reported,
+        // `unreported < report_node_budget` and the post-reset pass proves
+        // `reports_forgotten` overrides the reported bitmap.
+        let target = 20 * INFLATE_RUN_FRAMES;
         device.set_target_pages(u32::try_from(target).expect("target fits"));
         block_on(service.adjust());
         assert_eq!(service.held_frames(), target);
-        assert!(
-            block_on(report_free_memory_once(pool, &device, &handle)) > 0,
-            "an idle pool has free memory to report"
-        );
-        assert!(handle.stats().reported_bytes > 0);
 
         device.reset();
         generation.record_device_reset(ResetDevice::MemoryBalloon);
@@ -1596,9 +1613,9 @@ mod tests {
             );
         }
 
-        // Node 1 at its floor: a pass can name nothing on it.
+        // Node 1 at its reporting floor: a pass can name nothing on it.
         let mut held = Vec::new();
-        while node_budget(PhysFrameAllocator::stats(pool, node_1)) >= MIN_REPORT_RUN_FRAMES {
+        while report_node_budget(PhysFrameAllocator::stats(pool, node_1)) >= MIN_REPORT_RUN_FRAMES {
             held.push(
                 PhysFrameAllocator::allocate(pool, node_1, 64, false).expect("node 1 has frames"),
             );
@@ -1736,5 +1753,59 @@ mod tests {
         assert_eq!(first, 0, "user allocation zeroes deflated frames");
         assert_eq!(size, INFLATE_RUN_FRAMES * PhysFrame::SIZE);
         pool.deallocate_bytes_on(helios_hal::cpu::ProcessorId::new(0), ptr, layout);
+    }
+
+    /// Free-page reporting holds every named run out of the pool until the
+    /// pass finishes; it must stay above the 50 % Yellow boundary so a slow
+    /// (polled) balloon device never manufactures Yellow pressure or triggers
+    /// spurious swap-outs on a Green machine.
+    #[test]
+    fn free_page_reporting_never_pushes_node_into_yellow_pressure() {
+        let pool = pool(32 * 1024 * 1024);
+        let device = FakeBalloon::new(false);
+        let handle = BalloonHandle::new();
+
+        let before = PhysFrameAllocator::stats(pool, NodeId::FIRST);
+        let expected_max =
+            (report_node_budget(before) / MIN_REPORT_RUN_FRAMES) * MIN_REPORT_RUN_FRAMES;
+        let named = block_on(report_free_memory_once(pool, &device, &handle));
+        assert!(named > 0, "a Green pool reports free runs above 50 %");
+        assert!(
+            named <= expected_max,
+            "reporting named {named} frames, exceeding Yellow headroom {expected_max}"
+        );
+        let min_free_during_pass = before.free_frames().saturating_sub(named);
+        assert!(
+            min_free_during_pass >= before.total_frames.div_ceil(REPORT_FLOOR_DIVISOR),
+            "holding {named} reported frames left {min_free_during_pass} of {} free (< 50 %)",
+            before.total_frames
+        );
+
+        // Drain the pool into Yellow (< 50 % free, still above 25 % Red):
+        // reporting must stop immediately while inflation still has headroom.
+        let mut held = Vec::new();
+        while PhysFrameAllocator::stats(pool, NodeId::FIRST).free_frames() * REPORT_FLOOR_DIVISOR
+            >= before.total_frames
+        {
+            held.push(
+                PhysFrameAllocator::allocate(pool, NodeId::FIRST, 128, false)
+                    .expect("pool has frames above Red"),
+            );
+        }
+        assert!(
+            node_budget(PhysFrameAllocator::stats(pool, NodeId::FIRST)) >= MIN_REPORT_RUN_FRAMES,
+            "inflation still has headroom above the Red floor"
+        );
+        assert_eq!(
+            block_on(report_free_memory_once(pool, &device, &handle)),
+            0,
+            "free-page reporting must not hold runs once the node is in Yellow pressure"
+        );
+
+        for range in held {
+            // SAFETY: every range in `held` was allocated from `pool` above,
+            // never mapped or referenced, and is released once here.
+            unsafe { PhysFrameAllocator::deallocate(pool, range) };
+        }
     }
 }

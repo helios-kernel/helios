@@ -68,7 +68,7 @@ INSTRUCTION_SAMPLING_RECORD = "instruction-sampling.json"
 PROFILE_BOOT_DIR = "profile-boot"
 PROFILE_BOOT_RECORD = "profile-boot.json"
 # What the inspector turns into guest profiling for a whole boot
-# (`workload-bench.sh` maps each to a `workload-bench` option). Every one
+# (`helios-cli bench workload` maps each to a `workload-bench` option). Every one
 # is withheld from a timed boot.
 TIMED_BOOT_PROFILE_VARIABLES = (
     "HELIOS_WORKLOAD_BENCH_KERNEL_PROFILE_OUTPUT",
@@ -157,7 +157,7 @@ def terminate_process_group(pid: int) -> None:
 
 
 class HeliosRunFailed(RuntimeError):
-    """One `workload-bench.sh` invocation did not finish its workloads.
+    """One `helios-cli bench workload` invocation did not finish its workloads.
 
     A guest that dies costs the invocation it was serving and nothing
     else: the suite boots one VM per workload class, so the caller
@@ -583,7 +583,7 @@ class HeliosImage:
     row against (#479).
 
     An image is a guest plus the tooling its own commit compiles. One
-    harness times both images — this checkout's `workload-bench.sh`, its
+    harness times both images — this checkout's `helios-cli bench workload`, its
     workload manifest, its budgets — and timing two guests with two
     harnesses would compare the harnesses as much as the kernels. But the
     `helios-inspector` and `helios-cli` a side builds and boots with are
@@ -726,9 +726,12 @@ def helios_units(workloads: list[dict], paired: bool) -> list[HeliosUnit]:
     return [HeliosUnit(key=name, classes=[name], names=names) for name, names in by_class.items()]
 
 
-def workload_bench_script() -> Path:
+def workload_bench_command() -> list[str]:
     """The one harness, this checkout's, whatever image it is timing."""
-    return repo_root() / "tools" / "wasi-apps" / "workload-bench.sh"
+    cli = helios_cli_bin()
+    if cli.is_file() and os.access(cli, os.X_OK):
+        return [str(cli), "bench", "workload"]
+    return ["cargo", "run", "--release", "-p", "helios-cli", "--", "bench", "workload"]
 
 
 def inspector_bin() -> Path:
@@ -1365,7 +1368,7 @@ def build_helios(
     env.update(harness_environment(image, paired))
     try:
         run_isolated(
-            [str(workload_bench_script())],
+            workload_bench_command(),
             env=env,
             timeout_seconds=timeout_seconds,
             cwd=repo_root(),
@@ -1383,7 +1386,7 @@ RUNTIME_DIR_IMAGE_SUFFIXES = (".img", ".fd", ".qcow2", ".iso")
 def prune_runtime_dir_images(runtime_dir: Path) -> None:
     """Drop per-boot VM disk and firmware images once the guest has exited.
 
-    `workload-bench.sh` passes `--keep-runtime-dir` so bring-up logs and
+    `helios-cli bench workload` passes `--keep-runtime-dir` so bring-up logs and
     packet captures survive on disk for CI upload (`bench-runtime/**/*.log`
     and `bench-runtime/**/*.pcap`). Leaving `kernel.uefi.img` and `data.img`
     behind across 160+ boots in a paired suite (and its noise retry) fills a
@@ -1463,7 +1466,7 @@ def run_helios_once(
     boot_runtime_dir: Path | None = None
     runtime_dir = env.get("HELIOS_WORKLOAD_BENCH_RUNTIME_DIR")
     if runtime_dir:
-        # One runtime directory per boot. `workload-bench.sh` already puts
+        # One runtime directory per boot. `helios-cli bench workload` already puts
         # each invocation under `$(basename "${log%.jsonl}")`, so the driver
         # scopes by image name (a paired run boots the same unit under more
         # than one image) and puts profile boots under `profile-boot/` so
@@ -1497,7 +1500,7 @@ def run_helios_once(
     stderr_lines: list[str] | None = [] if sampling else None
     try:
         run_isolated(
-            [str(workload_bench_script())],
+            workload_bench_command(),
             env=env,
             timeout_seconds=timeout_seconds,
             cwd=repo_root(),
@@ -2664,7 +2667,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--native-bin-dir",
         type=Path,
         default=None,
-        help="Linux binaries from tools/bench/native/build.sh; defaults to artifacts/bench-native/<guest-arch>.",
+        help="Linux binaries from `helios-cli bench native`; defaults to artifacts/bench-native/<guest-arch>.",
     )
     parser.add_argument(
         "--compiler-plugin-wasm",
@@ -2927,10 +2930,9 @@ def main() -> None:
         if args.skip_helios:
             raise SystemExit("--helios-baseline-root has nothing to pair with under --skip-helios")
         args.helios_baseline_root = args.helios_baseline_root.resolve()
-        if not (args.helios_baseline_root / "tools/wasi-apps/workload-bench.sh").is_file():
+        if not (args.helios_baseline_root / "Cargo.toml").is_file():
             raise SystemExit(
-                f"{args.helios_baseline_root} is not a Helios checkout: it has no "
-                "tools/wasi-apps/workload-bench.sh"
+                f"{args.helios_baseline_root} is not a Helios checkout: it has no Cargo.toml"
             )
     if args.helios_baseline_profile_use is not None:
         if args.skip_helios:

@@ -479,3 +479,20 @@ pub mod compositor {
         });
     }
 }
+
+/// Bindings for the export a user-mode audio driver plugin answers on.
+///
+/// Generated from `audio-driver-host` for the same reason `compositor-host`
+/// is separate from `compositor`.
+pub mod audio_driver {
+    pub mod bindings {
+        use wasmtime;
+
+        wasmtime::component::bindgen!({
+            path: "../wit",
+            world: "audio-driver-host",
+            exports: { default: async | store },
+            require_store_data_send: true,
+        });
+    }
+}

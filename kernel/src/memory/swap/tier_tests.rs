@@ -17,7 +17,7 @@ use core::task::{Context, Poll, Waker};
 use std::sync::Mutex;
 
 use concurrent_queue::ConcurrentQueue;
-use helios_hal::cpu::current_processor;
+use helios_hal::cpu::{Timebase, current_processor};
 use helios_hal::dma::{BufError, BufResult};
 use helios_hal::pmm::PhysFrame;
 use helios_hal::vmm::{
@@ -28,7 +28,7 @@ use helios_hal::vmm::{
 use super::test_pool::{allocated_bytes, serialise};
 use super::{
     InstanceRegistry, NativeSpaceRegistry, Placed, SwapClock, SwapDiskPort, SwapFaultError,
-    SwapHandle, SwapPolicy, SwapPolicyError, SwapService, SwapVmHooks,
+    SwapHandle, SwapPolicy, SwapPolicyError, SwapService, SwapVmHooks, UptimeClock,
 };
 use crate::RegisteredInstance;
 use crate::memory::{
@@ -344,6 +344,7 @@ impl TierHarness {
             registry,
             NativeSpaceRegistry::new(),
             TestCpu::with_entropy(0),
+            UptimeClock::new(0, Timebase::new(1_000_000_000)),
             attachments,
         );
         Self {

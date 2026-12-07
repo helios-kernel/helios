@@ -52,7 +52,8 @@ use network_step::{NetworkIdlePoller, NetworkStep};
 mod root_supervisor;
 pub use root_supervisor::ProviderHandle;
 use root_supervisor::{
-    CompilerProviderRegistration, HttpProviderRegistration, SurfaceProviderRegistration,
+    AudioProviderRegistration, CompilerProviderRegistration, HttpProviderRegistration,
+    SurfaceProviderRegistration,
 };
 pub(super) use root_supervisor::{add_root_supervisor_to_linker, root_supervisor_authority};
 mod preview1;
@@ -489,6 +490,12 @@ where
     surface_install_lock: helios_sync::RawMutex,
     /// Active singleton `surface` (compositor) provider installed by the root supervisor.
     surface_provider: Arc<Mutex<Option<SurfaceProviderRegistration>>>,
+    /// Serialises concurrent `install_audio_provider` calls across async
+    /// teardown and store instantiation so overlapping installs cannot race
+    /// on exclusive hardware device grants.
+    audio_install_lock: helios_sync::RawMutex,
+    /// Active singleton user-mode audio driver provider registration.
+    audio_provider: Arc<Mutex<Option<AudioProviderRegistration>>>,
     /// Active per-processor `wasi:http/client` provider installed by the root supervisor.
     http_provider: Mutex<Option<HttpProviderHandle<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     /// Active AOT `compiler` provider installed by the root supervisor.
@@ -1323,6 +1330,8 @@ where
             next_provider_generation: core::sync::atomic::AtomicU64::new(1),
             surface_install_lock: helios_sync::RawMutex::new(),
             surface_provider: Arc::new(Mutex::new(None)),
+            audio_install_lock: helios_sync::RawMutex::new(),
+            audio_provider: Arc::new(Mutex::new(None)),
             http_provider: Mutex::new(None),
             compiler_registration: Arc::new(Mutex::new(None)),
             cwasm_signing_key,

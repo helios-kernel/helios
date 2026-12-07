@@ -366,8 +366,10 @@ def test_helios_cli_producer_covers_every_selected_consumer_and_consumers_only_d
         selected = select_lanes(ci_jobs, tmp_path, changed, draft=draft, heavy=heavy)
         lanes = set(json.loads(selected["lanes"]))
         wasm_profiles = json.loads(selected["wasm_profiles"])
-        expected_x64 = bool(wasm_profiles) or any(
-            "x64" in catalog[lane].get("helios-cli", []) for lane in lanes
+        expected_x64 = (
+            bool(wasm_profiles)
+            or (selected["wasi_artifacts"] == "true")
+            or any("x64" in catalog[lane].get("helios-cli", []) for lane in lanes)
         )
         expected_arm64 = any("arm64" in catalog[lane].get("helios-cli", []) for lane in lanes)
         assert (selected["cli_x64"] == "true") == expected_x64, (changed, draft, heavy)
@@ -447,16 +449,18 @@ def test_wasi_artifacts_produced_once_and_decoupled_from_root_cargo(ci_jobs):
         step for step in producer["steps"] if step.get("name") == "Restore WASI tooling artifacts"
     )
     tag = cache_step["with"]["tag"]
+    assert "helios/cli/src/wasi_tools.rs" in tag
     assert "Cargo.toml" not in tag
     assert "Cargo.lock" not in tag
     assert "docs/wasmtime.md" not in tag
     assert ".cargo/config.toml" not in tag
 
     for name, job in ci_jobs.items():
-        if name == "wasi-artifacts":
-            continue
         for step in job.get("steps", []):
-            assert "tools/wasi-apps/build.sh" not in step.get("run", ""), name
+            run = step.get("run", "")
+            assert "tools/wasi-apps/build.sh" not in run, name
+            if name != "wasi-artifacts":
+                assert "wasi-tools build" not in run, name
 
 
 def test_container_job_bash_steps_declare_shell_bash(ci_jobs):

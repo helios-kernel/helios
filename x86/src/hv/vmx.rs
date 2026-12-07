@@ -166,6 +166,7 @@ pub(super) mod field {
     pub(in crate::hv) const VM_INSTRUCTION_ERROR: u64 = 0x4400;
     pub(in crate::hv) const VM_EXIT_REASON: u64 = 0x4402;
     pub(in crate::hv) const IDT_VECTORING_INFO_FIELD: u64 = 0x4408;
+    pub(in crate::hv) const IDT_VECTORING_ERROR_CODE: u64 = 0x440a;
     pub(in crate::hv) const VM_EXIT_INSTRUCTION_LEN: u64 = 0x440c;
     pub(in crate::hv) const VM_EXIT_INSTRUCTION_INFO: u64 = 0x440e;
     // 32-bit guest-state
