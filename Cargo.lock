@@ -4126,6 +4126,7 @@ dependencies = [
  "pci_types",
  "spin 0.9.9",
  "tracing",
+ "triomphe",
  "x86",
  "x86_64",
 ]
