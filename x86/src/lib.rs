@@ -1689,7 +1689,7 @@ impl Cpu for X86Cpu {
         };
         let mut slot = BspSuspendSlot::new(on_captured);
         #[cfg(feature = "hv")]
-        hv::teardown_current_processor();
+        let _vmx_quiesced = hv::teardown_current_processor();
         // SAFETY: `&raw mut raw` is a valid, aligned `X86_64SnapshotContext`
         // matching the offsets pinned for `helios_x86_capture_and_suspend`,
         // and `&raw mut slot` stays live on this frame across the callback.

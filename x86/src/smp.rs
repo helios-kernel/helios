@@ -861,7 +861,7 @@ pub(crate) fn stop_current_processor() {
     leave_shootdown_targets();
     x86_64::instructions::interrupts::disable();
     #[cfg(feature = "hv")]
-    crate::hv::teardown_current_processor();
+    let _vmx_quiesced = crate::hv::teardown_current_processor();
     compiler_fence(Ordering::SeqCst);
     // SAFETY: the context saved here is popped by `resume_current_rust` on
     // this same processor, on this same stack, which nothing else touches
