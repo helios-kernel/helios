@@ -276,6 +276,7 @@ mod gpu;
 mod hand_over;
 mod hibernate;
 mod host_fs;
+mod hotplug;
 #[cfg(feature = "hv")]
 pub mod hv;
 mod input;
@@ -459,6 +460,9 @@ struct ProcessorRuntime {
     /// Device interrupt routes, installed on the bootstrap processor
     /// only: every device SPI is routed to it.
     device_interrupts: Once<DeviceInterruptRoutes>,
+    /// ACPI Generic Event Device interrupt latch, installed on the bootstrap
+    /// processor when the DSDT publishes an `ACPI0013` device.
+    ged_events: Once<&'static hotplug::GedEvents>,
     /// The record of this processor's trap hand-over self-check.
     hand_over_probe: hand_over::HandOverProbe,
     /// The record of this processor's MTE synchronous tag-check self-check.
@@ -486,6 +490,7 @@ impl ProcessorRuntime {
             timer: Once::new(),
             program_service: Once::new(),
             device_interrupts: Once::new(),
+            ged_events: Once::new(),
             hand_over_probe: hand_over::HandOverProbe::new(),
             tag_check_probe: tagging::TagCheckProbe::new(),
             timer_interrupt: gic::host_timer_interrupt(),
@@ -515,8 +520,14 @@ impl ExceptionStack {
     }
 }
 
-struct Aarch64ProcessorSlot {
-    mp_info: &'static MpInfo,
+pub(crate) struct Aarch64ProcessorSlot {
+    /// Affinity bits of this processor's `MPIDR_EL1` (`mpidr & MPIDR_AFFINITY_MASK`).
+    pub(crate) mpidr: u64,
+    /// ACPI Processor UID from the MADT GICC entry, when booted via ACPI.
+    acpi_uid: Option<u32>,
+    /// Limine MP mailbox for processors present at boot; `None` for
+    /// online-capable processors hot-added at runtime through PSCI `CPU_ON`.
+    pub(crate) mp_info: Option<&'static MpInfo>,
     runtime: ProcessorRuntime,
     /// Whether the processor is in service, and what it resumes from.
     power: lifecycle::ProcessorPower,
@@ -525,7 +536,7 @@ struct Aarch64ProcessorSlot {
     mte_seed: AtomicU16,
 }
 
-struct Aarch64PlatformState {
+pub(crate) struct Aarch64PlatformState {
     processors: PerProcessor<Aarch64ProcessorSlot>,
     /// The PSCI service that stops and restarts processors, when the
     /// platform describes one.
@@ -571,12 +582,15 @@ fn probe_isa_answers() -> ProbeAnswers {
 }
 
 impl Aarch64PlatformState {
-    /// Every processor's slot, each in memory of its processor's node.
+    /// Every possible processor's slot, each in memory of its processor's node.
     ///
     /// A slot outlives every stop and restart of its processor: its node
     /// is the one the NUMA description gave it, and its power state and
-    /// resume context are found again when it comes back.
-    fn from_limine_mp(
+    /// resume context are found again when it comes back. Possible-but-not-
+    /// present processors (from MADT `Online Capable` GICC entries) get slots
+    /// here and stay offline until hot-added.
+    fn from_possible(
+        possible: &PossibleProcessors,
         timebase: Timebase,
         physical_memory_offset: usize,
         pool: &'static UserMemoryPool,
@@ -585,16 +599,16 @@ impl Aarch64PlatformState {
     ) -> &'static Self {
         assert_eq!(
             pool.locality().processor_count(),
-            limine_processors().count(),
-            "the NUMA locality and Limine's MP response disagree on the processor count"
+            possible.len(),
+            "the NUMA locality and firmware processor table disagree on the processor count"
         );
         let executor_group = helios_kernel::ExecutorGroup::new(pool);
         let processors = PerProcessor::new(pool, |processor, _| {
-            let index = usize::from(processor.id());
+            let entry = possible.get(processor);
             Aarch64ProcessorSlot {
-                mp_info: limine_processors()
-                    .nth(index)
-                    .unwrap_or_else(|| panic!("Limine's MP response has no processor {index}")),
+                mpidr: entry.mpidr,
+                acpi_uid: entry.acpi_uid,
+                mp_info: entry.mp_info,
                 runtime: ProcessorRuntime::new(processor.id()),
                 power: lifecycle::ProcessorPower::new(),
                 mte_seed: AtomicU16::new(1),
@@ -648,10 +662,19 @@ impl Aarch64PlatformState {
         self.gic.call_once(|| gic)
     }
 
-    fn gic(&self) -> &gic::Gic {
+    pub(crate) fn gic(&'static self) -> &'static gic::Gic {
         self.gic
             .get()
             .unwrap_or_else(|| panic!("AArch64 processor ran before the interrupt controller"))
+    }
+
+    pub(crate) fn install_ged_events(&'static self, events: &'static hotplug::GedEvents) {
+        let runtime = self.bootstrap_runtime();
+        assert!(
+            runtime.ged_events.get().is_none(),
+            "AArch64 GED events were installed more than once"
+        );
+        runtime.ged_events.call_once(|| events);
     }
 
     /// The PSCI service a processor is stopped and restarted through.
@@ -665,17 +688,17 @@ impl Aarch64PlatformState {
     }
 
     /// The PSCI service when the platform describes one.
-    fn psci_optional(&self) -> Option<lifecycle::Psci> {
+    pub(crate) fn psci_optional(&self) -> Option<lifecycle::Psci> {
         self.psci
     }
 
     fn bootstrap_mpidr(&self) -> u64 {
-        self.processors.get(ProcessorId::new(0)).mp_info.mpidr
+        self.processors.get(ProcessorId::new(0)).mpidr
     }
 
-    /// The MPIDR of every processor Limine started, bootstrap first.
+    /// The MPIDR of every possible processor, bootstrap first.
     fn processor_mpidrs(&self) -> impl Iterator<Item = u64> + Clone + '_ {
-        self.processors.iter().map(|(_, slot)| slot.mp_info.mpidr)
+        self.processors.iter().map(|(_, slot)| slot.mpidr)
     }
 
     fn bootstrap_runtime(&'static self) -> &'static ProcessorRuntime {
@@ -686,17 +709,50 @@ impl Aarch64PlatformState {
         self.processors.len()
     }
 
-    fn processor_slot(&self, processor: ProcessorId) -> &Aarch64ProcessorSlot {
+    pub(crate) fn processor_slot(&self, processor: ProcessorId) -> &Aarch64ProcessorSlot {
         self.processors
             .try_get(processor)
             .unwrap_or_else(|| panic!("AArch64 processor {} is out of range", processor.id()))
     }
 
+    fn present_at_boot(&self, processor: ProcessorId) -> bool {
+        self.processor_slot(processor).mp_info.is_some()
+    }
+
+    pub(crate) fn processor_with_mpidr(&self, mpidr: u64) -> Option<ProcessorId> {
+        let affinity = mpidr & platform::MPIDR_AFFINITY_MASK;
+        self.processors
+            .iter()
+            .find(|(_, slot)| slot.mpidr == affinity)
+            .map(|(processor, _)| processor)
+    }
+
+    pub(crate) fn processor_with_acpi_uid(&self, uid: u32) -> Option<ProcessorId> {
+        self.processors
+            .iter()
+            .find(|(_, slot)| slot.acpi_uid == Some(uid))
+            .map(|(processor, _)| processor)
+    }
+
+    /// Whether `processor` executes nothing: it never started, or it has
+    /// entered `STOPPING` and firmware reports it powered off via PSCI
+    /// `AFFINITY_INFO`.
+    pub(crate) fn has_stopped(&self, processor: ProcessorId) -> bool {
+        let slot = self.processor_slot(processor);
+        !slot.runtime.started.load(Ordering::Acquire)
+            || slot.power.is_stopped(self.psci(), slot.mpidr)
+    }
+
+    pub(crate) fn stop_reach_ticks(&self) -> u64 {
+        self.timebase.frequency() * lifecycle::OFF_DEADLINE_SECONDS
+    }
+
     fn processor_slot_by_mpidr(&self, mpidr: u64) -> &Aarch64ProcessorSlot {
+        let affinity = mpidr & platform::MPIDR_AFFINITY_MASK;
         self.processors
             .iter()
             .map(|(_, slot)| slot)
-            .find(|slot| slot.mp_info.mpidr == mpidr)
+            .find(|slot| slot.mpidr == affinity)
             .unwrap_or_else(|| panic!("AArch64 processor MPIDR {mpidr:#x} is unknown"))
     }
 
@@ -711,38 +767,175 @@ impl Aarch64PlatformState {
             "AArch64 processor {} was started more than once",
             processor.id()
         );
-        slot.mp_info
-            .bootstrap(aarch64_secondary_entry, self as *const _ as u64);
+        let hot_added = match slot.mp_info {
+            Some(mp_info) => {
+                mp_info.bootstrap(aarch64_secondary_entry, self as *const _ as u64);
+                false
+            }
+            None => {
+                let stack_top = allocate_secondary_stack();
+                let boot_exception_stack_top =
+                    &raw const __helios_aarch64_boot_exception_stack_top as usize;
+                // Temporarily publish the machine's live instruction key for
+                // the hot-added processor and wipe the RAM copy as soon as
+                // `started` confirms it has installed it.
+                cfi::publish_current_key(&self.instruction_key);
+                slot.power.cold_start(lifecycle::ColdStartParams {
+                    psci: self.psci(),
+                    mpidr: slot.mpidr,
+                    stack_top,
+                    boot_exception_stack_top,
+                    state_ptr: self as *const _ as u64,
+                    entry: aarch64_hotplug_secondary_entry as *const () as usize as u64,
+                    mte_active: self.memory_tagging.checking.is_some(),
+                });
+                true
+            }
+        };
         let deadline = read_counter()
-            .checked_add(self.timebase.frequency() / 2)
+            .checked_add(self.timebase.frequency())
             .unwrap_or_else(|| panic!("AArch64 secondary startup deadline overflow"));
         while !slot.runtime.started.load(Ordering::Acquire) {
             assert!(
                 read_counter() <= deadline,
                 "AArch64 processor {} MPIDR {:#x} did not reach Rust startup",
                 processor.id(),
-                slot.mp_info.mpidr
+                slot.mpidr
             );
             core::hint::spin_loop();
+        }
+        if hot_added {
+            self.instruction_key.wipe();
         }
     }
 }
 
-fn aarch64_processor_count() -> usize {
-    let response = MP_REQUEST
-        .response()
-        .unwrap_or_else(|| panic!("Limine did not provide an AArch64 MP response"));
-    let processor_count = response.cpus().len();
-    assert!(
-        processor_count != 0,
-        "Limine AArch64 MP response did not describe any CPU"
-    );
-    processor_count
+/// Allocates a 16-byte aligned kernel stack for a hot-added processor that
+/// Limine did not boot, returning its top address.
+fn allocate_secondary_stack() -> usize {
+    let layout = alloc::alloc::Layout::from_size_align(KERNEL_STACK_BYTES, 16)
+        .expect("AArch64 secondary kernel stack layout is valid");
+    // SAFETY: `KERNEL_STACK_BYTES` is non-zero and 16-byte aligned.
+    let base = unsafe { alloc::alloc::alloc_zeroed(layout) };
+    if base.is_null() {
+        alloc::alloc::handle_alloc_error(layout);
+    }
+    base as usize + KERNEL_STACK_BYTES
+}
+
+/// One possible processor discovered before the heap exists.
+#[derive(Clone, Copy)]
+struct PossibleProcessor {
+    mpidr: u64,
+    acpi_uid: Option<u32>,
+    mp_info: Option<&'static MpInfo>,
+}
+
+/// Fixed-capacity list of possible processors built before the heap exists,
+/// bootstrap processor at index 0.
+struct PossibleProcessors {
+    entries: platform::Slots<PossibleProcessor, { platform::MAX_PROCESSORS }>,
+}
+
+impl PossibleProcessors {
+    fn discover(tables: &platform::PlatformTables) -> Self {
+        let response = MP_REQUEST
+            .response()
+            .unwrap_or_else(|| panic!("Limine did not provide an AArch64 MP response"));
+        let limine_cpus = response.cpus();
+        assert!(
+            !limine_cpus.is_empty(),
+            "Limine AArch64 MP response did not describe any CPU"
+        );
+        let bsp_mpidr = response.bsp_mpidr & platform::MPIDR_AFFINITY_MASK;
+        let find_limine = |mpidr: u64| {
+            limine_cpus
+                .iter()
+                .copied()
+                .find(|cpu| cpu.mpidr & platform::MPIDR_AFFINITY_MASK == mpidr)
+        };
+        let mut entries = platform::Slots::new();
+
+        match tables
+            .acpi_possible_processors()
+            .unwrap_or_else(|error| panic!("AArch64 MADT processor discovery failed: {error}"))
+        {
+            Some(madt_processors) => {
+                let bootstrap = madt_processors
+                    .iter()
+                    .find(|entry| entry.mpidr == bsp_mpidr)
+                    .unwrap_or_else(|| {
+                        panic!("MADT GICC table omitted bootstrap processor MPIDR {bsp_mpidr:#x}")
+                    });
+                assert!(
+                    bootstrap.present,
+                    "MADT lists bootstrap processor MPIDR {bsp_mpidr:#x} as not enabled"
+                );
+                let bsp_mp_info = find_limine(bsp_mpidr).unwrap_or_else(|| {
+                    panic!("Limine AArch64 MP response omitted bootstrap MPIDR {bsp_mpidr:#x}")
+                });
+                entries.push(
+                    PossibleProcessor {
+                        mpidr: bootstrap.mpidr,
+                        acpi_uid: Some(bootstrap.processor_uid),
+                        mp_info: Some(bsp_mp_info),
+                    },
+                    "possible processors",
+                );
+                for entry in madt_processors.iter() {
+                    if entry.mpidr == bsp_mpidr {
+                        continue;
+                    }
+                    let mp_info = find_limine(entry.mpidr);
+                    if entry.present {
+                        assert!(
+                            mp_info.is_some(),
+                            "MADT enabled processor MPIDR {:#x} (UID {}) was omitted from \
+                             Limine's MP response",
+                            entry.mpidr,
+                            entry.processor_uid
+                        );
+                    }
+                    entries.push(
+                        PossibleProcessor {
+                            mpidr: entry.mpidr,
+                            acpi_uid: Some(entry.processor_uid),
+                            mp_info: entry.present.then(|| mp_info.expect("checked above")),
+                        },
+                        "possible processors",
+                    );
+                }
+            }
+            None => {
+                for cpu in limine_processors() {
+                    entries.push(
+                        PossibleProcessor {
+                            mpidr: cpu.mpidr & platform::MPIDR_AFFINITY_MASK,
+                            acpi_uid: None,
+                            mp_info: Some(cpu),
+                        },
+                        "possible processors",
+                    );
+                }
+            }
+        }
+        Self { entries }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn get(&self, processor: ProcessorId) -> PossibleProcessor {
+        let index = usize::from(processor.id());
+        self.entries
+            .get(index)
+            .unwrap_or_else(|| panic!("AArch64 possible processor {index} is out of range"))
+    }
 }
 
 /// The processors Limine started, in [`ProcessorId`] order: the bootstrap
-/// processor first, then the rest in the order Limine lists them. Read
-/// straight from the MP response, so it answers before the heap exists.
+/// processor first, then the rest in the order Limine lists them.
 fn limine_processors() -> impl Iterator<Item = &'static MpInfo> {
     let response = MP_REQUEST
         .response()
@@ -767,25 +960,18 @@ fn limine_processors() -> impl Iterator<Item = &'static MpInfo> {
     )
 }
 
-/// Each processor's firmware identity: the affinity bits of its
-/// `MPIDR_EL1`, which is what a device tree cpu node's `reg` holds
-/// (`Documentation/devicetree/bindings/arm/cpus.yaml`). Answered from the
-/// MP response in [`limine_processors`] order, the order the processor
-/// table is later built in, because the description is read before the
-/// heap the table lives in exists.
-struct LimineProcessorIdentities;
+/// Each possible processor's firmware identity: the affinity bits of its
+/// `MPIDR_EL1`, answered in [`PossibleProcessors`] order before the heap
+/// exists so NUMA and per-processor pools size to the possible set.
+struct PossibleProcessorIdentities<'a>(&'a PossibleProcessors);
 
-impl ProcessorIdentities for LimineProcessorIdentities {
+impl ProcessorIdentities for PossibleProcessorIdentities<'_> {
     fn processor_count(&self) -> usize {
-        aarch64_processor_count()
+        self.0.len()
     }
 
     fn hardware_id(&self, processor: ProcessorId) -> u64 {
-        let index = usize::from(processor.id());
-        let entry = limine_processors().nth(index).unwrap_or_else(|| {
-            panic!("AArch64 processor {index} is beyond the Limine MP response")
-        });
-        entry.mpidr & platform::MPIDR_AFFINITY_MASK
+        self.0.get(processor).mpidr
     }
 }
 
@@ -912,9 +1098,10 @@ extern "C" fn aarch64_kernel_main() -> ! {
     let debug_serial = DebugSerial::map(console, physical_memory_offset, &handoff);
     debug_serial.init();
     DEBUG_SERIAL_BASE.store(debug_serial.base, Ordering::Release);
+    let possible_processors = PossibleProcessors::discover(&tables);
     let pool = tables
         .with_numa(
-            LimineProcessorIdentities,
+            PossibleProcessorIdentities(&possible_processors),
             PrimeBootstrapAllocator {
                 handoff: &handoff,
                 physical_memory_offset,
@@ -923,12 +1110,15 @@ extern "C" fn aarch64_kernel_main() -> ! {
         .unwrap_or_else(|error| panic!("AArch64 NUMA discovery failed: {error}"));
     let allocator_primed_ticks = read_counter();
     let payload = helios_kernel::BootPayload::from_boot_modules(&handoff.modules);
+    // Install the user/device VMM before evaluating AML so any `SystemMemory`
+    // operation region can be mapped on demand through `vmm::ensure_acpi_memory`.
+    vmm::install_user_address_space(physical_memory_offset);
     // The rest of the description needs the heap: the ACPI path has to
-    // interpret AML to reach a device's `_CRS`.
-    let platform = tables
+    // interpret AML to reach a device's `_CRS`, and retains the namespace for
+    // runtime Generic Event Device evaluation.
+    let (platform, acpi_runtime) = tables
         .describe(console)
         .unwrap_or_else(|error| panic!("AArch64 platform description failed: {error}"));
-    vmm::install_user_address_space(physical_memory_offset);
     // Enable memory tagging before `Aarch64PlatformState` / `Cpu` reach the
     // kernel, before any virtio device allocates rings, and before
     // `cfi::enable_instruction_key_a` sets `EnIA` (because `TBI1` changes the
@@ -937,7 +1127,8 @@ extern "C" fn aarch64_kernel_main() -> ! {
     // `install_memory_attributes` and `install_user_address_space`, with
     // `EnIA` still clear and no secondary started.
     let memory_tagging = unsafe { tagging::init_bootstrap(physical_memory_offset, &handoff) };
-    let platform_state = Aarch64PlatformState::from_limine_mp(
+    let platform_state = Aarch64PlatformState::from_possible(
+        &possible_processors,
         timebase(),
         physical_memory_offset,
         pool,
@@ -1301,6 +1492,10 @@ extern "C" fn aarch64_kernel_main() -> ! {
         enable_spi(block.interrupt, block.trigger);
         routes.add_block(block.interrupt, block.device);
     }
+    // Route any ACPI Generic Event Device SPI(s) while IRQs are still masked,
+    // after installing the bootstrap processor's GED latch.
+    let processor_hotplug =
+        acpi_runtime.and_then(|acpi| hotplug::install(&cpu, acpi, &mut enable_spi));
     kernel.spawn_detached(helios_kernel::maintain_dma_arenas(
         dma_arenas,
         kernel.timer(),
@@ -1362,6 +1557,9 @@ extern "C" fn aarch64_kernel_main() -> ! {
     // and device routes are published, and every device SPI is routed
     // here, so an arriving interrupt now finds a handler.
     unsafe { unmask_irq() };
+    if let Some(firmware) = processor_hotplug {
+        kernel.spawn_processor_hotplug(firmware);
+    }
     hand_over::verify_trap_hand_over(platform_state.bootstrap_mpidr());
     tagging::verify_on_current_processor(platform_state.bootstrap_mpidr());
     #[cfg(feature = "native-users")]
@@ -1371,7 +1569,11 @@ extern "C" fn aarch64_kernel_main() -> ! {
         cpu.processor_count(),
         cpu.bootstrap_processor(),
     ) {
-        cpu.start_processor(processor);
+        // A possible processor not enabled at boot stays offline until
+        // firmware hot-adds it and `ProcessorControl::online` starts it.
+        if platform_state.present_at_boot(processor) {
+            cpu.start_processor(processor);
+        }
     }
     // Each secondary read the key before it set `started`, and
     // `start_processor` returned only after that, so nothing reads it again.
@@ -1404,6 +1606,12 @@ extern "C" fn aarch64_kernel_main() -> ! {
 #[derive(Clone, Copy)]
 pub struct Aarch64Cpu {
     state: &'static Aarch64PlatformState,
+}
+
+impl Aarch64Cpu {
+    pub(crate) fn platform_state(&self) -> &'static Aarch64PlatformState {
+        self.state
+    }
 }
 
 /// The processor identity `hal` publishes as a linkage contract.
@@ -1552,7 +1760,7 @@ impl Cpu for Aarch64Cpu {
         let slot = self.state.processor_slot(runtime.logical_id());
         slot.power.stop(
             self.state.psci(),
-            slot.mp_info.mpidr,
+            slot.mpidr,
             self.state.gic(),
             &runtime.wake_pending,
             self.state.user_isolation,
@@ -1562,13 +1770,13 @@ impl Cpu for Aarch64Cpu {
     fn restart_processor(&self, processor: ProcessorId) {
         let slot = self.state.processor_slot(processor);
         slot.power
-            .restart(self.state.psci(), slot.mp_info.mpidr, self.state.timebase);
+            .restart(self.state.psci(), slot.mpidr, self.state.timebase);
     }
 
     fn wait_processor_stopped(&self, processor: ProcessorId) {
         let slot = self.state.processor_slot(processor);
         slot.power
-            .wait_stopped(self.state.psci(), slot.mp_info.mpidr, self.state.timebase);
+            .wait_stopped(self.state.psci(), slot.mpidr, self.state.timebase);
     }
 
     fn restore_bsp_post_resume_state(&self) {
@@ -1594,7 +1802,7 @@ impl Cpu for Aarch64Cpu {
         // interrupts, so a target that is on its way into `wfi` either
         // sees this store or takes the pending SGI.
         slot.runtime.wake_pending.store(true, Ordering::Release);
-        gic::send_wake(slot.mp_info.mpidr);
+        gic::send_wake(slot.mpidr);
     }
 
     fn now(&self) -> Instant {
@@ -1957,18 +2165,41 @@ unsafe extern "C" fn aarch64_secondary_entry(mp_info: &MpInfo) -> ! {
     )
 }
 
+/// Entry point a hot-added secondary enters after `__helios_aarch64_cpu_resume`
+/// establishes the kernel translation regime and restores `x19 = state_ptr`,
+/// `x20 = mpidr`, and `sp = stack_top`.
+#[unsafe(naked)]
+unsafe extern "C" fn aarch64_hotplug_secondary_entry() -> ! {
+    core::arch::naked_asm!(
+        "hint #34",
+        "mov x0, x19",
+        "mov x1, x20",
+        "mov x29, xzr",
+        "b {main}",
+        main = sym aarch64_secondary_main_inner,
+    )
+}
+
 unsafe extern "C" fn aarch64_secondary_main(mp_info: &MpInfo) -> ! {
-    prepare_current_processor();
     let state = mp_info.extra_argument() as *const Aarch64PlatformState;
+    // SAFETY: `start_processor` passed `&'static Aarch64PlatformState` in
+    // `mp_info.extra_argument()` and this CPU's hardware MPIDR in `mp_info.mpidr`.
+    unsafe { aarch64_secondary_main_inner(state, mp_info.mpidr) }
+}
+
+unsafe extern "C" fn aarch64_secondary_main_inner(
+    state: *const Aarch64PlatformState,
+    mpidr: u64,
+) -> ! {
+    prepare_current_processor();
     assert!(
         !state.is_null(),
         "AArch64 secondary processor started without a platform state pointer"
     );
-    // SAFETY: `start_processor` passed `self as *const _ as u64` as the
-    // extra argument for the `&'static Aarch64PlatformState` that outlives
-    // every secondary processor.
+    // SAFETY: `start_processor` passed `self as *const _ as u64` for the
+    // `&'static Aarch64PlatformState` that outlives every secondary processor.
     let state = unsafe { &*state };
-    let slot = state.processor_slot_by_mpidr(mp_info.mpidr);
+    let slot = state.processor_slot_by_mpidr(mpidr);
     // Seed `tpidr_el1` with this secondary's logical id before anything can
     // allocate or ask `helios_current_processor`, and before `started` is
     // published by `activate_processor_runtime`.
@@ -1986,9 +2217,8 @@ unsafe extern "C" fn aarch64_secondary_main(mp_info: &MpInfo) -> ! {
     let isa_answers = probe_isa_answers();
     assert_eq!(
         isa_answers, state.isa_answers,
-        "AArch64 processor with MPIDR {:#x} answers the ISA level features differently from the \
-         bootstrap processor; Helios requires every processor to offer the same features",
-        mp_info.mpidr
+        "AArch64 processor with MPIDR {mpidr:#x} answers the ISA level features differently from \
+         the bootstrap processor; Helios requires every processor to offer the same features",
     );
     // Enable memory tagging before `cfi::enable_instruction_key_a` so `TBI1`
     // is already set before any return address on this processor is signed.
@@ -1998,7 +2228,7 @@ unsafe extern "C" fn aarch64_secondary_main(mp_info: &MpInfo) -> ! {
         tagging::enable_on_secondary(
             state.memory_tagging,
             slot.mte_seed.load(Ordering::Acquire),
-            mp_info.mpidr,
+            mpidr,
         );
     }
     // Everything this processor ran up to here has returned, and the one
@@ -2009,14 +2239,10 @@ unsafe extern "C" fn aarch64_secondary_main(mp_info: &MpInfo) -> ! {
     // SAFETY: `SCTLR_EL1.EnIA` is clear on this processor and the bootstrap
     // processor published the shared key before it started this one.
     unsafe {
-        cfi::install_secondary_key(
-            state.control_flow_integrity,
-            &state.instruction_key,
-            mp_info.mpidr,
-        );
+        cfi::install_secondary_key(state.control_flow_integrity, &state.instruction_key, mpidr);
     }
     // SAFETY: `SCTLR_EL1.EnIA` is clear, the instruction key is installed
-    // above, and `aarch64_secondary_main` is `-> !`.
+    // above, and `aarch64_secondary_main_inner` is `-> !`.
     unsafe {
         cfi::enable_instruction_key_a(state.control_flow_integrity.branch_targets_identified);
     }
@@ -2024,7 +2250,7 @@ unsafe extern "C" fn aarch64_secondary_main(mp_info: &MpInfo) -> ! {
     #[cfg(feature = "native-users")]
     native::enable_user_cache_maintenance();
     activate_processor_runtime(&slot.runtime);
-    state.gic().attach_current_processor(mp_info.mpidr);
+    state.gic().attach_current_processor(mpidr);
 
     let cpu = Aarch64Cpu { state };
     let debug_state = state.debug_state();
@@ -2053,8 +2279,8 @@ unsafe extern "C" fn aarch64_secondary_main(mp_info: &MpInfo) -> ! {
     // timer is published; device interrupts are routed to the
     // bootstrap processor, so only private interrupts arrive here.
     unsafe { unmask_irq() };
-    hand_over::verify_trap_hand_over(mp_info.mpidr);
-    tagging::verify_on_current_processor(mp_info.mpidr);
+    hand_over::verify_trap_hand_over(mpidr);
+    tagging::verify_on_current_processor(mpidr);
     #[cfg(feature = "native-users")]
     native::verify_user_isolation(state.user_isolation);
     #[cfg(helios_hv_self_test)]
@@ -2451,11 +2677,17 @@ fn handle_pending_interrupts() -> bool {
                 })
                 .handle_interrupt();
         } else {
-            let routes = runtime.device_interrupts.get().unwrap_or_else(|| {
-                panic!("AArch64 device interrupt {intid:?} fired before routes were installed")
-            });
+            let mut handled = runtime
+                .ged_events
+                .get()
+                .is_some_and(|ged| ged.on_interrupt(intid));
+            if let Some(routes) = runtime.device_interrupts.get() {
+                handled |= routes.route(intid);
+            } else if !handled {
+                panic!("AArch64 device interrupt {intid:?} fired before routes were installed");
+            }
             assert!(
-                routes.route(intid),
+                handled,
                 "AArch64 device interrupt {intid:?} has no registered handler"
             );
         }

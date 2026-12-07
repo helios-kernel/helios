@@ -2240,6 +2240,50 @@ pub(crate) fn map_device_mmio(physical_base: usize, size: usize) -> usize {
     user_as().map_device_mmio(physical_base, size)
 }
 
+/// Ensures `physical_base..physical_base + size` is accessible in the
+/// higher-half direct map for an ACPI AML `SystemMemory` operation region,
+/// returning its virtual base address.
+///
+/// Regions already mapped in the direct map (RAM, ACPI NVS, or previously
+/// mapped device blocks) return immediately without taking the VMM lock;
+/// unmapped MMIO regions are mapped as Device-nGnRnE 2 MiB blocks first.
+pub(crate) fn ensure_acpi_memory(
+    physical_base: usize,
+    size: usize,
+    physical_memory_offset: usize,
+) -> usize {
+    assert!(size != 0, "AArch64 ACPI memory access has zero size");
+    let virt = physical_base
+        .checked_add(physical_memory_offset)
+        .unwrap_or_else(|| panic!("AArch64 ACPI physical mapping overflow at {physical_base:#x}"));
+    let last_virt = virt
+        .checked_add(size - 1)
+        .unwrap_or_else(|| panic!("AArch64 ACPI virtual range overflow at {virt:#x}+{size:#x}"));
+    if is_el1_readable(virt) && (virt / PAGE == last_virt / PAGE || is_el1_readable(last_virt)) {
+        return virt;
+    }
+    map_device_mmio(physical_base, size)
+}
+
+/// Checks via the hardware stage-1 EL1 address-translation instruction
+/// whether `virtual_address` currently resolves to a valid mapping.
+fn is_el1_readable(virtual_address: usize) -> bool {
+    let par: u64;
+    // SAFETY: `at s1e1r` performs a read-only translation probe and reports
+    // success (`PAR_EL1.F == 0`) or fault (`PAR_EL1.F == 1`) without trapping.
+    unsafe {
+        asm!(
+            "at s1e1r, {address}",
+            "isb",
+            "mrs {par}, par_el1",
+            address = in(reg) virtual_address,
+            par = out(reg) par,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    par & 1 == 0
+}
+
 /// Initialise the boot-time user address space and register its
 /// runtime custom-virtual-memory hooks. Must be called once on the
 /// bootstrap hart, before any runtime engine is constructed. The
