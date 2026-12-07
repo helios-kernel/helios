@@ -747,6 +747,7 @@ fn proc_exec_with_unreadable_environment_fails_with_efault_and_caller_keeps_runn
             identity: None,
             mount: None,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         };
         let payer = crate::StoragePayer::for_test();
         let created = wasi_fs::open_at(
@@ -2514,6 +2515,16 @@ mod linux_tests {
                         [0x42; helios_hal::measured_boot::SealedSecret::LEN],
                     ),
                 ),
+                cwasm_cache: PersistentCwasmCache::new(crate::Namespace::new(
+                    crate::MountTable::new(
+                        crate::BootFs::new(
+                            crate::EmbeddedBootFs::new(&[], &[]),
+                            crate::vfs::BOOT_DEVICE,
+                        ),
+                        1,
+                    ),
+                )),
+                compile_invocations: core::sync::atomic::AtomicU64::new(0),
                 guest_isa: GuestIsa::for_build_target(cpu.native_feature_probe()),
                 compiler_plugin: Mutex::new(None),
                 compile_slot: SharedMemorySessionSlot::new(),

@@ -283,7 +283,7 @@ fn tty_errno(error: TtyError) -> u64 {
     })
 }
 
-pub(super) async fn ioctl<R: Resources, M: UserMemory, T: Tty>(
+pub(super) async fn ioctl<R: Resources, M: UserMemory, T: Tty + Drm<R>>(
     process: &Process<R>,
     args: [u64; 6],
     memory: &mut M,
@@ -362,6 +362,13 @@ pub(super) async fn ioctl<R: Resources, M: UserMemory, T: Tty>(
             };
         }
         return errno(ENOTTY);
+    }
+
+    if let FileDescriptor::File(open) = &entry.descriptor
+        && let Some(result) =
+            super::drm::ioctl(process, open.node(), request, arg, memory, tty).await
+    {
+        return result;
     }
 
     if let FileDescriptor::PtyMaster(master) = &entry.descriptor {

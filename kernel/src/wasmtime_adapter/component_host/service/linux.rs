@@ -30,7 +30,7 @@
 
 use super::*;
 use crate::{
-    ComponentFsNodeKind, DiagnosticsControlCap, Ipv4Cidr as KernelIpv4Cidr,
+    ComponentFsNodeKind, DiagnosticsControlCap, GpuOpenCap, Ipv4Cidr as KernelIpv4Cidr,
     Ipv4Route as KernelIpv4Route, LinkSourceCap, MulticastCap, NetworkAdminCap,
     NetworkControlError, NetworkPortId, PrivilegedBindCap, SetWallClockCap, SymlinkCreateCap,
     SymlinkReadCap, TcpCap, TerminalAuthorityRights, TerminalInputCap, TerminalOutputCap,
@@ -41,21 +41,24 @@ use core::ops::ControlFlow;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use helios_hal::fs::{FileSystem, FsError, Landed, NodeKind, RenameMode, WritePosition};
 use helios_hal::native::{
-    FaultKind, NativeError, NativeExecution, NativeUnavailable, RegionKind, Stop, UserContext,
-    UserFault, UserSpace,
+    FaultKind, NativeError, NativeExecution, NativeUnavailable, RegionKind, SharedDeviceMapping,
+    Stop, UserContext, UserFault, UserSpace,
 };
 use helios_hal::pmm::PhysFrame;
 use helios_hal::vmm::{PageFlags, VirtAddr, VirtRange};
 use helios_linux::abi::{self, Abi};
 use helios_linux::elf::{self, Image};
 use helios_linux::syscall::{
-    self, AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW, AccessCheck, Call, Denied, Descriptors, DirListEntry,
-    EpollData, ExecError, ExecSpec, Exit, FileAccess, FileStat, Filesystem, LinkOptions, MapError,
-    MemoryFault, MemoryTotals, OpenOutcome, OpenRequest, Process, ProcessSignals, READY_ERR,
-    READY_HUP, READY_IN, READY_OUT, Region, Resource, Resources, SignalDelivery, SpawnError,
-    SpawnedProcess, SpawnedThread, Start, StdinTryRead, Stdio, Stream, SyscallOutcome,
-    SyscallRestart, System, Termios, TermiosAction, Thread, TimeUpdate, Tty, TtyError, TtyStream,
-    UserMemory, VirtualMemory, Winsize, WriteError,
+    self, AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW, AccessCheck, Call,
+    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE, Denied, Descriptors, DirListEntry, Drm,
+    DrmBlobCreateRequest, DrmBlobCreateResponse, DrmContextInitParam, DrmDeviceMap, DrmError,
+    DrmExecbufferRequest, DrmFdKind, DrmPollState, DrmResourceInfo, DrmSyncFileInfo,
+    DrmVersionInfo, EpollData, ExecError, ExecSpec, Exit, FileAccess, FileStat, Filesystem,
+    LinkOptions, MapError, MemoryFault, MemoryTotals, OpenOutcome, OpenRequest, Process,
+    ProcessSignals, READY_ERR, READY_HUP, READY_IN, READY_OUT, Region, Resource, Resources,
+    SignalDelivery, SpawnError, SpawnedProcess, SpawnedThread, Start, StdinTryRead, Stdio, Stream,
+    SyscallOutcome, SyscallRestart, System, Termios, TermiosAction, Thread, TimeUpdate, Tty,
+    TtyError, TtyStream, UserMemory, VirtualMemory, Winsize, WriteError,
 };
 use helios_sync::{TryRead, TryWrite};
 
@@ -270,6 +273,7 @@ struct LinuxGrants {
     network_admin: Option<NetworkAdminCap>,
     trace_read: Option<TraceReadCap>,
     diagnostics_control: Option<DiagnosticsControlCap>,
+    gpu_open: Option<GpuOpenCap>,
 }
 
 impl LinuxGrants {
@@ -289,6 +293,7 @@ impl LinuxGrants {
             network_admin: authority.derive_network_admin_cap().ok(),
             trace_read: authority.derive_trace_read_cap().ok(),
             diagnostics_control: authority.derive_diagnostics_control_cap().ok(),
+            gpu_open: authority.derive_gpu_open_cap().ok(),
         }
     }
 }
@@ -973,6 +978,39 @@ impl<Space: UserSpace> VirtualMemory for LinuxMemory<'_, Space> {
             .map_err(map_error)
     }
 
+    fn map_device_at(
+        &mut self,
+        address: u64,
+        length: u64,
+        access: PageFlags,
+        mapping: Arc<SharedDeviceMapping>,
+        offset: u64,
+    ) -> Result<(), MapError> {
+        self.space
+            .map_device_at(page_range(address, length), access, mapping, offset)
+            .map_err(map_error)
+    }
+
+    fn map_device_anywhere(
+        &mut self,
+        hint: u64,
+        length: u64,
+        access: PageFlags,
+        mapping: Arc<SharedDeviceMapping>,
+        offset: u64,
+    ) -> Result<u64, MapError> {
+        self.space
+            .map_device_anywhere(
+                VirtAddr::new(hint as usize),
+                length as usize,
+                access,
+                mapping,
+                offset,
+            )
+            .map(|range| range.start.raw() as u64)
+            .map_err(map_error)
+    }
+
     fn unmap(&mut self, address: u64, length: u64) {
         let swapped_before = self.space.swapped_bytes();
         self.space
@@ -1037,7 +1075,10 @@ impl<Space: UserSpace> VirtualMemory for LinuxMemory<'_, Space> {
                     self.fault_in_range(address, bytes.len())
                         .await
                         .map_err(|err| match err {
-                            Some(crate::SwapFaultError::AddressSpace) => MapError::OutOfMemory,
+                            Some(
+                                crate::SwapFaultError::AddressSpace
+                                | crate::SwapFaultError::OutOfFrames,
+                            ) => MapError::OutOfMemory,
                             _ => MapError::Address,
                         })?;
                 }
@@ -2313,6 +2354,7 @@ fn synthetic_etc_open<StorageImpl: crate::Storage>(
         identity: None,
         mount: None,
         open: None,
+        drm: crate::vfs::DrmAttachment::NONE,
     })
 }
 
@@ -2650,6 +2692,7 @@ where
                     identity: Some(crate::vfs::object_identity(&info.metadata)),
                     mount: mount_hold,
                     open: None,
+                    drm: crate::vfs::DrmAttachment::NONE,
                 };
                 Ok(Some(OpenOutcome::Descriptor(
                     helios_unix::FileDescriptor::File(helios_unix::OpenFile::new(desc)),
@@ -2743,6 +2786,7 @@ where
                         identity: Some(id),
                         mount: None,
                         open: None,
+                        drm: crate::vfs::DrmAttachment::NONE,
                     };
                     Ok(Some(OpenOutcome::Descriptor(
                         helios_unix::FileDescriptor::File(helios_unix::OpenFile::with_memfd_hold(
@@ -2753,6 +2797,39 @@ where
                 } else {
                     Err(syscall::FsOpError::PermissionDenied)
                 }
+            }
+            Ok(crate::ContainerOpenOutcome::DrmRenderNode {
+                dev,
+                ino,
+                uid,
+                gid,
+                mode,
+            }) => {
+                let Some(gpu_cap) = self.shared.grants.gpu_open else {
+                    return Err(syscall::FsOpError::Fs(FsError::NotPermitted));
+                };
+                let Some(service) = self.shared.runtime_state.gpu3d_service() else {
+                    return Err(syscall::FsOpError::NoDevice);
+                };
+                let session = service
+                    .open(gpu_cap)
+                    .map_err(|_| syscall::FsOpError::NoDevice)?;
+                let node = crate::drm::DrmRenderNode::new(session, dev, ino, uid, gid, mode);
+                let mut flags = FsDescriptorFlags::empty();
+                if request.read {
+                    flags |= FsDescriptorFlags::READ;
+                }
+                if request.write {
+                    flags |= FsDescriptorFlags::WRITE;
+                }
+                let desc = drm_fs_descriptor(
+                    "/dev/dri/renderD128",
+                    crate::drm::DrmFd::RenderNode(node),
+                    flags,
+                );
+                Ok(Some(OpenOutcome::Descriptor(
+                    helios_unix::FileDescriptor::File(helios_unix::OpenFile::new(desc)),
+                )))
             }
             Err(syscall::FsOpError::Fs(FsError::NoEntry)) => {
                 let servers = self
@@ -2830,6 +2907,13 @@ where
         &self,
         file: &FsDescriptor,
     ) -> Result<syscall::FsStat, syscall::FsOpError> {
+        if let Some(drm) = file.drm.as_ref() {
+            let magic = match drm {
+                crate::drm::DrmFd::RenderNode(_) => syscall::TMPFS_MAGIC,
+                _ => syscall::ANON_INODE_FS_MAGIC,
+            };
+            return Ok(syscall::FsStat::synthetic_virtual(magic));
+        }
         if let Some(id) = file.identity
             && self.shared.container.memfds().owns_identity(id)
         {
@@ -2934,6 +3018,7 @@ where
             identity: Some(crate::vfs::object_identity(&info.metadata)),
             mount: mount_hold,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         })
     }
 
@@ -2970,6 +3055,9 @@ where
     }
 
     async fn stat_file(&self, file: &FsDescriptor) -> Result<FileStat, syscall::FsOpError> {
+        if let Some(drm) = file.drm.as_ref() {
+            return Ok(drm.stat());
+        }
         if let Some(id) = file.identity
             && self.shared.container.memfds().owns_identity(id)
         {
@@ -3053,6 +3141,9 @@ where
         offset: u64,
         max_bytes: usize,
     ) -> Result<Bytes, syscall::FsOpError> {
+        if file.drm.as_ref().is_some() {
+            return Err(FsError::Invalid.into());
+        }
         if let Some(id) = file.identity
             && self.shared.container.memfds().owns_identity(id)
         {
@@ -3122,6 +3213,9 @@ where
         bytes: &[u8],
         creds: &syscall::Credentials,
     ) -> Result<Landed, syscall::FsOpError> {
+        if file.drm.as_ref().is_some() {
+            return Err(FsError::Invalid.into());
+        }
         let now = self.shared.clock.lock().system_time_nanos();
         if let Some(id) = file.identity
             && self.shared.container.memfds().owns_identity(id)
@@ -3734,6 +3828,7 @@ where
             identity: Some(id),
             mount: None,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         };
         Ok((desc, handle))
     }
@@ -3770,6 +3865,7 @@ where
             identity: Some(reopened_id),
             mount: None,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         };
         Ok(Some((desc, handle)))
     }
@@ -3990,6 +4086,486 @@ where
             .timer
             .sleep_for(Duration::from_nanos(remaining))
             .await;
+    }
+}
+
+fn drm_fs_descriptor(path: &str, drm: crate::drm::DrmFd, flags: FsDescriptorFlags) -> FsDescriptor {
+    FsDescriptor {
+        path: String::from(path),
+        kind: ComponentFsNodeKind::File,
+        flags,
+        identity: None,
+        mount: None,
+        open: None,
+        drm: crate::vfs::DrmAttachment::some(drm),
+    }
+}
+
+impl<CpuImpl, Net, StorageImpl, VsockImpl, Space: UserSpace> Drm<LinuxResources<Net, VsockImpl>>
+    for LinuxThreadPlatform<CpuImpl, Net, StorageImpl, VsockImpl, Space>
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
+{
+    fn drm_fd_kind(&self, file: &FsDescriptor) -> Option<DrmFdKind> {
+        file.drm.as_ref().map(crate::drm::DrmFd::kind)
+    }
+
+    fn drm_poll_state(&self, file: &FsDescriptor) -> Option<DrmPollState> {
+        file.drm.as_ref().map(crate::drm::DrmFd::poll_state)
+    }
+
+    async fn drm_prepare_mmap(
+        &self,
+        file: &FsDescriptor,
+        offset: u64,
+        length: u64,
+        access: PageFlags,
+        is_shared: bool,
+    ) -> Option<Result<DrmDeviceMap, DrmError>> {
+        let drm = file.drm.as_ref()?.clone();
+        Some(match drm {
+            crate::drm::DrmFd::RenderNode(node) => {
+                node.prepare_mmap(offset, length, access, is_shared).await
+            }
+            crate::drm::DrmFd::DmaBuf(buf) => {
+                buf.prepare_mmap(offset, length, access, is_shared).await
+            }
+            crate::drm::DrmFd::SyncFile(_) | crate::drm::DrmFd::SyncObj(_) => {
+                Err(DrmError::Invalid)
+            }
+        })
+    }
+
+    fn drm_version(&self, file: &FsDescriptor) -> Result<DrmVersionInfo, DrmError> {
+        let node = file
+            .drm
+            .as_ref()
+            .ok_or(DrmError::NotTty)?
+            .as_render_node()?;
+        Ok(node.version())
+    }
+
+    fn drm_get_cap(&self, file: &FsDescriptor, capability: u64) -> Result<u64, DrmError> {
+        let node = file
+            .drm
+            .as_ref()
+            .ok_or(DrmError::NotTty)?
+            .as_render_node()?;
+        node.get_cap(capability)
+    }
+
+    async fn drm_virtgpu_getparam(&self, file: &FsDescriptor, param: u64) -> Result<u32, DrmError> {
+        let node = file
+            .drm
+            .as_ref()
+            .ok_or(DrmError::NotTty)?
+            .as_render_node()?
+            .clone();
+        node.getparam(param).await
+    }
+
+    async fn drm_virtgpu_get_caps(
+        &self,
+        file: &FsDescriptor,
+        cap_set_id: u32,
+        cap_set_ver: u32,
+        max_size: usize,
+    ) -> Result<Vec<u8>, DrmError> {
+        let node = file
+            .drm
+            .as_ref()
+            .ok_or(DrmError::NotTty)?
+            .as_render_node()?
+            .clone();
+        node.get_caps(cap_set_id, cap_set_ver, max_size).await
+    }
+
+    async fn drm_virtgpu_context_init(
+        &self,
+        file: &FsDescriptor,
+        params: Vec<DrmContextInitParam>,
+    ) -> Result<(), DrmError> {
+        let node = file
+            .drm
+            .as_ref()
+            .ok_or(DrmError::NotTty)?
+            .as_render_node()?
+            .clone();
+        node.context_init(params).await
+    }
+
+    async fn drm_virtgpu_create_blob(
+        &self,
+        file: &FsDescriptor,
+        request: DrmBlobCreateRequest,
+    ) -> Result<DrmBlobCreateResponse, DrmError> {
+        let node = file
+            .drm
+            .as_ref()
+            .ok_or(DrmError::NotTty)?
+            .as_render_node()?
+            .clone();
+        node.create_blob(request).await
+    }
+
+    fn drm_virtgpu_resource_info(
+        &self,
+        file: &FsDescriptor,
+        bo_handle: u32,
+    ) -> Result<DrmResourceInfo, DrmError> {
+        let node = file
+            .drm
+            .as_ref()
+            .ok_or(DrmError::NotTty)?
+            .as_render_node()?;
+        node.resource_info(bo_handle)
+    }
+
+    fn drm_gem_close(&self, file: &FsDescriptor, handle: u32) -> Result<(), DrmError> {
+        let node = file
+            .drm
+            .as_ref()
+            .ok_or(DrmError::NotTty)?
+            .as_render_node()?;
+        node.gem_close(handle)
+    }
+
+    fn drm_virtgpu_map(&self, file: &FsDescriptor, handle: u32) -> Result<u64, DrmError> {
+        let node = file
+            .drm
+            .as_ref()
+            .ok_or(DrmError::NotTty)?
+            .as_render_node()?;
+        node.map_offset(handle)
+    }
+
+    async fn drm_virtgpu_wait(
+        &self,
+        file: &FsDescriptor,
+        handle: u32,
+        flags: u32,
+    ) -> Result<(), DrmError> {
+        let node = file
+            .drm
+            .as_ref()
+            .ok_or(DrmError::NotTty)?
+            .as_render_node()?
+            .clone();
+        node.wait_bo(handle, flags).await
+    }
+
+    async fn drm_virtgpu_execbuffer(
+        &self,
+        file: &FsDescriptor,
+        request: DrmExecbufferRequest<FsDescriptor>,
+    ) -> Result<Option<FsDescriptor>, DrmError> {
+        let node = file
+            .drm
+            .as_ref()
+            .ok_or(DrmError::NotTty)?
+            .as_render_node()?
+            .clone();
+        let in_fence = match request.in_fence_file {
+            Some(in_file) => Some(
+                in_file
+                    .drm
+                    .as_ref()
+                    .ok_or(DrmError::Invalid)?
+                    .as_sync_file()?
+                    .clone(),
+            ),
+            None => None,
+        };
+        let out_fence = node
+            .execbuffer(
+                request.flags,
+                request.ring_idx,
+                request.command,
+                request.bo_handles,
+                request.in_syncobjs,
+                request.out_syncobjs,
+                in_fence,
+                request.want_out_fence,
+            )
+            .await?;
+        Ok(out_fence.map(|sync_file| {
+            drm_fs_descriptor(
+                "anon_inode:sync_file",
+                crate::drm::DrmFd::SyncFile(sync_file),
+                FsDescriptorFlags::READ,
+            )
+        }))
+    }
+
+    fn drm_prime_handle_to_fd(
+        &self,
+        file: &FsDescriptor,
+        handle: u32,
+        flags: u32,
+    ) -> Result<FsDescriptor, DrmError> {
+        let node = file
+            .drm
+            .as_ref()
+            .ok_or(DrmError::NotTty)?
+            .as_render_node()?;
+        let dmabuf = node.prime_handle_to_fd(handle)?;
+        let mut desc_flags = FsDescriptorFlags::READ;
+        if (flags & syscall::DRM_RDWR) != 0 {
+            desc_flags |= FsDescriptorFlags::WRITE;
+        }
+        Ok(drm_fs_descriptor(
+            "anon_inode:dmabuf",
+            crate::drm::DrmFd::DmaBuf(dmabuf),
+            desc_flags,
+        ))
+    }
+
+    async fn drm_prime_fd_to_handle(
+        &self,
+        file: &FsDescriptor,
+        dmabuf_file: &FsDescriptor,
+    ) -> Result<u32, DrmError> {
+        let node = file
+            .drm
+            .as_ref()
+            .ok_or(DrmError::NotTty)?
+            .as_render_node()?
+            .clone();
+        let dmabuf = dmabuf_file
+            .drm
+            .as_ref()
+            .ok_or(DrmError::Invalid)?
+            .as_dmabuf()?
+            .clone();
+        node.prime_fd_to_handle(&dmabuf).await
+    }
+
+    fn drm_syncobj_create(&self, file: &FsDescriptor, flags: u32) -> Result<u32, DrmError> {
+        let node = file
+            .drm
+            .as_ref()
+            .ok_or(DrmError::NotTty)?
+            .as_render_node()?;
+        node.syncobj_create(flags)
+    }
+
+    fn drm_syncobj_destroy(&self, file: &FsDescriptor, handle: u32) -> Result<(), DrmError> {
+        let node = file
+            .drm
+            .as_ref()
+            .ok_or(DrmError::NotTty)?
+            .as_render_node()?;
+        node.syncobj_destroy(handle)
+    }
+
+    fn drm_syncobj_handle_to_fd(
+        &self,
+        file: &FsDescriptor,
+        handle: u32,
+        flags: u32,
+    ) -> Result<FsDescriptor, DrmError> {
+        let node = file
+            .drm
+            .as_ref()
+            .ok_or(DrmError::NotTty)?
+            .as_render_node()?;
+        let exported = node.syncobj_handle_to_fd(handle, flags)?;
+        let path = match exported {
+            crate::drm::DrmFd::SyncFile(_) => "anon_inode:sync_file",
+            _ => "anon_inode:syncobj",
+        };
+        Ok(drm_fs_descriptor(path, exported, FsDescriptorFlags::READ))
+    }
+
+    fn drm_syncobj_fd_to_handle(
+        &self,
+        file: &FsDescriptor,
+        handle: u32,
+        flags: u32,
+        source: &FsDescriptor,
+    ) -> Result<u32, DrmError> {
+        let node = file
+            .drm
+            .as_ref()
+            .ok_or(DrmError::NotTty)?
+            .as_render_node()?;
+        let src = source.drm.as_ref().ok_or(DrmError::Invalid)?;
+        node.syncobj_fd_to_handle(handle, flags, src)
+    }
+
+    fn drm_syncobj_reset(&self, file: &FsDescriptor, handles: &[u32]) -> Result<(), DrmError> {
+        let node = file
+            .drm
+            .as_ref()
+            .ok_or(DrmError::NotTty)?
+            .as_render_node()?;
+        node.syncobj_reset(handles)
+    }
+
+    fn drm_syncobj_signal(&self, file: &FsDescriptor, handles: &[u32]) -> Result<(), DrmError> {
+        let node = file
+            .drm
+            .as_ref()
+            .ok_or(DrmError::NotTty)?
+            .as_render_node()?;
+        node.syncobj_signal(handles)
+    }
+
+    fn drm_syncobj_timeline_signal(
+        &self,
+        file: &FsDescriptor,
+        handles: &[u32],
+        points: &[u64],
+    ) -> Result<(), DrmError> {
+        let node = file
+            .drm
+            .as_ref()
+            .ok_or(DrmError::NotTty)?
+            .as_render_node()?;
+        node.syncobj_timeline_signal(handles, points)
+    }
+
+    fn drm_syncobj_query(
+        &self,
+        file: &FsDescriptor,
+        handles: &[u32],
+        flags: u32,
+    ) -> Result<Vec<u64>, DrmError> {
+        let node = file
+            .drm
+            .as_ref()
+            .ok_or(DrmError::NotTty)?
+            .as_render_node()?;
+        node.syncobj_query(handles, flags)
+    }
+
+    fn drm_syncobj_transfer(
+        &self,
+        file: &FsDescriptor,
+        src_handle: u32,
+        dst_handle: u32,
+        src_point: u64,
+        dst_point: u64,
+        flags: u32,
+    ) -> Result<(), DrmError> {
+        let node = file
+            .drm
+            .as_ref()
+            .ok_or(DrmError::NotTty)?
+            .as_render_node()?;
+        node.syncobj_transfer(src_handle, dst_handle, src_point, dst_point, flags)
+    }
+
+    async fn drm_syncobj_timeline_wait(
+        &self,
+        file: &FsDescriptor,
+        handles: &[u32],
+        points: &[u64],
+        timeout_nsec: i64,
+        flags: u32,
+    ) -> Result<u32, DrmError> {
+        let node = file
+            .drm
+            .as_ref()
+            .ok_or(DrmError::NotTty)?
+            .as_render_node()?
+            .clone();
+        let syncobjs = node.syncobj_get_many(handles)?;
+        let now = <Self as syscall::Clock>::now_nanos(self);
+        let wait_nanos = if timeout_nsec <= 0 {
+            0
+        } else {
+            (timeout_nsec as u64).saturating_sub(now)
+        };
+        let deadline_fut = core::pin::pin!(async {
+            if wait_nanos != 0 {
+                self.shared
+                    .timer
+                    .sleep_for(Duration::from_nanos(wait_nanos))
+                    .await;
+            }
+        });
+        let mut kill_wait = self.shared.launched_instance.arm_kill_wait();
+        let signal_fut = core::pin::pin!(core::future::poll_fn(|cx| {
+            self.shared
+                .launched_instance
+                .poll_kill_wait(cx, &mut kill_wait)
+        }));
+        crate::drm::wait_syncobjs(&syncobjs, points, flags, deadline_fut, signal_fut, || false)
+            .await
+    }
+
+    fn drm_syncobj_eventfd(
+        &self,
+        file: &FsDescriptor,
+        handle: u32,
+        point: u64,
+        flags: u32,
+        eventfd: helios_unix::EventFd,
+    ) -> Result<(), DrmError> {
+        if (flags & !DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) != 0 {
+            return Err(DrmError::Invalid);
+        }
+        let node = file
+            .drm
+            .as_ref()
+            .ok_or(DrmError::NotTty)?
+            .as_render_node()?;
+        let obj = node.syncobj_get(handle)?;
+        let wait_available = (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) != 0;
+        if let Some(fence) = obj.find_fence(point)
+            && (wait_available || fence.is_signaled())
+        {
+            let _ = eventfd.write(1);
+            return Ok(());
+        }
+        self.shared
+            .spawner
+            .try_spawn_detached(obj.wait_and_signal_eventfd(point, wait_available, eventfd))
+            .map_err(|_| DrmError::OutOfMemory)?;
+        Ok(())
+    }
+
+    fn dmabuf_export_sync_file(
+        &self,
+        file: &FsDescriptor,
+        _flags: u32,
+    ) -> Result<FsDescriptor, DrmError> {
+        let dmabuf = file.drm.as_ref().ok_or(DrmError::NotTty)?.as_dmabuf()?;
+        let sync_file = dmabuf.export_sync_file();
+        Ok(drm_fs_descriptor(
+            "anon_inode:sync_file",
+            crate::drm::DrmFd::SyncFile(sync_file),
+            FsDescriptorFlags::READ,
+        ))
+    }
+
+    fn sync_file_info(&self, file: &FsDescriptor) -> Result<DrmSyncFileInfo, DrmError> {
+        let sync_file = file.drm.as_ref().ok_or(DrmError::NotTty)?.as_sync_file()?;
+        Ok(sync_file.file_info())
+    }
+
+    fn sync_file_merge(
+        &self,
+        file: &FsDescriptor,
+        other: &FsDescriptor,
+        name: [u8; 32],
+    ) -> Result<FsDescriptor, DrmError> {
+        let left = file.drm.as_ref().ok_or(DrmError::NotTty)?.as_sync_file()?;
+        let right = other
+            .drm
+            .as_ref()
+            .ok_or(DrmError::Invalid)?
+            .as_sync_file()?;
+        let merged = left.merge(right, name);
+        Ok(drm_fs_descriptor(
+            "anon_inode:sync_file",
+            crate::drm::DrmFd::SyncFile(merged),
+            FsDescriptorFlags::READ,
+        ))
     }
 }
 
@@ -6844,7 +7420,10 @@ where
                                         "resolving swapped page fault at {address:?}: {error}"
                                     ),
                                 },
-                                Err(crate::SwapFaultError::AddressSpace) => {
+                                Err(
+                                    crate::SwapFaultError::AddressSpace
+                                    | crate::SwapFaultError::OutOfFrames,
+                                ) => {
                                     shared.record_fatal(native_error(NativeError::OutOfMemory));
                                     process.terminate_group(helios_unix::ChildTermination::Killed);
                                     break;
@@ -6852,7 +7431,6 @@ where
                                 Err(
                                     crate::SwapFaultError::Backend
                                     | crate::SwapFaultError::NotConfigured
-                                    | crate::SwapFaultError::UnknownToken
                                     | crate::SwapFaultError::PageLost,
                                 ) => {
                                     if handle_bus_fault(
@@ -8156,6 +8734,7 @@ mod tests {
 
     impl Filesystem<syscall::NoBacking> for DummyOutput {}
     impl Tty for DummyOutput {}
+    impl Drm<syscall::NoBacking> for DummyOutput {}
 
     #[test]
     fn linux_mmap_brk_and_mremap_commit_only_touched_pages() {
@@ -8825,6 +9404,7 @@ mod tests {
             }
         }
         impl Tty for TestHost {}
+        impl Drm<TestRes> for TestHost {}
         impl Filesystem<TestRes> for TestHost {
             fn file_access(&self, file: &TestFile) -> FileAccess {
                 file.access
@@ -9403,6 +9983,7 @@ mod tests {
             }
         }
         impl Tty for SharedTestHost {}
+        impl Drm<SharedTestRes> for SharedTestHost {}
         impl Filesystem<SharedTestRes> for SharedTestHost {
             fn file_access(&self, file: &SharedTestFile) -> FileAccess {
                 file.access
@@ -9816,8 +10397,15 @@ mod tests {
                     .swapped_token(VirtAddr::new((base + page) as usize))
                     .is_some()
             );
-            assert_eq!(harness.live_extents(), 4);
-            assert_eq!(harness.stats().pages_out, 4);
+            assert_eq!(harness.stats().pages_out(), 4);
+            let stats = harness.stats();
+            assert_eq!(
+                stats.zero.pages
+                    + stats.store.pages
+                    + stats.store.parked_pages
+                    + stats.disk.map_or(0, |d| d.pages),
+                4
+            );
 
             // 3. Push the CJK payload into the pipe, waking the parked `read` syscall.
             assert!(matches!(
@@ -9902,7 +10490,10 @@ mod tests {
         assert_eq!(space.swapped_bytes(), 0);
         harness.release_orphans();
         assert_eq!(harness.live_extents(), 0);
-        assert_eq!(harness.stats().used_bytes, 0);
+        let after_discard = harness.stats();
+        assert_eq!(after_discard.zero.pages, 0);
+        assert_eq!(after_discard.store.pages, 0);
+        assert_eq!(after_discard.disk.map_or(0, |d| d.stored_bytes), 0);
 
         drop(reg);
         harness.release_orphans();
@@ -10087,6 +10678,9 @@ mod tests {
         drop(parent_reg);
         harness.release_orphans();
         assert_eq!(harness.live_extents(), 0);
-        assert_eq!(harness.stats().used_bytes, 0);
+        let after_discard = harness.stats();
+        assert_eq!(after_discard.zero.pages, 0);
+        assert_eq!(after_discard.store.pages, 0);
+        assert_eq!(after_discard.disk.map_or(0, |d| d.stored_bytes), 0);
     }
 }

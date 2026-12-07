@@ -54,16 +54,18 @@ use helios_hal::device::{DeviceRegion, DeviceRegionAttributes, DmaPlacement};
 use helios_hal::iommu::PhysicalRange;
 use helios_hal::pmm::PhysFrame;
 use helios_hal::vmm::{
-    AddressSpace, AddressSpaceError, CowImageId, PageFlags, Translation, VirtAddr, VirtRange,
+    AddressSpace, AddressSpaceError, CowImageId, DetachedPage, PageAge, PageFlags, PutBackError,
+    SwapToken, Translation, VirtAddr, VirtRange,
 };
 use helios_kernel::runtime_memory::{self, RuntimeMemoryHooks};
 use helios_kernel::{
     AllocationTagHooks, CowImageTable, FiberStackVmHooks, InstalledAddressSpace, MemoryOwner,
-    ReservationLookup, ReservationTracker, ResidencyVmHooks, VaCursor, WriteFaultAction,
-    allocate_user_frame_uninit_on, allocate_user_frame_uninit_on_node,
-    allocate_user_frame_zeroed_on, allocate_user_run_zeroed_on, current_user_memory_owner,
-    deallocate_user_frame_on, deallocate_user_run_on, install_fiber_stack_hooks,
-    install_residency_hooks, ranges_outside, residency_vm_hooks, user_frame_node, validate_range,
+    ReservationLookup, ReservationTracker, ResidencyVmHooks, SwapLeafFormat, SwapSpace,
+    SwapVmHooks, VaCursor, WriteFaultAction, allocate_user_frame_uninit_on,
+    allocate_user_frame_uninit_on_node, allocate_user_frame_zeroed_on, allocate_user_run_zeroed_on,
+    current_user_memory_owner, deallocate_user_frame_on, deallocate_user_run_on,
+    install_fiber_stack_hooks, install_residency_hooks, ranges_outside, residency_vm_hooks,
+    swap_vm_hooks, user_frame_node, validate_range,
 };
 use spin::{Mutex, Once};
 
@@ -89,9 +91,39 @@ const PTE_DIRTY: u64 = 1 << 7;
 /// Privileged Spec, marking a valid read-only copy-on-write leaf backed by a
 /// shared image frame in `cow_images`.
 const PTE_COW: u64 = 1 << 8;
+/// RSW bit 1 (bit 9) reserved for supervisor software by the RISC-V
+/// Privileged Spec, marking an invalid leaf (`PTE_VALID == 0`) as a swap entry.
+///
+/// With V clear the hardware ignores every other bit of the entry, so the
+/// whole word is the kernel's. Keeping `PTE_SWAP` on RSW bit 1 makes it
+/// disjoint from `PTE_COW` (bit 8). An all-zero entry stays "reserved, never
+/// committed": a token is never zero, so no token encodes to zero. This
+/// backend writes no other non-zero invalid leaf.
+const PTE_SWAP: u64 = 1 << 9;
 const PTE_PPN_SHIFT: u32 = 10;
 const PTE_FLAGS_MASK: u64 = (1 << PTE_PPN_SHIFT) - 1;
 const PTE_LEAF_MASK: u64 = PTE_READ | PTE_WRITE | PTE_EXECUTE;
+
+/// Encodes `token` into an invalid Sv48 leaf: `PTE_SWAP` set with V clear and
+/// the 32-bit token in the PPN field (bits 10..42). No inversion: the L1TF
+/// hazard that makes x86 invert the field is an Intel microarchitecture
+/// behaviour.
+const fn swap_entry(token: SwapToken) -> u64 {
+    PTE_SWAP | ((token.raw() as u64) << PTE_PPN_SHIFT)
+}
+
+/// Decodes the swap token an entry carries, or `None` for a valid leaf, an
+/// empty entry, or anything else that is not a valid swap entry.
+const fn swap_entry_token(entry: u64) -> Option<SwapToken> {
+    if entry & (PTE_VALID | PTE_SWAP) != PTE_SWAP {
+        return None;
+    }
+    let token = entry >> PTE_PPN_SHIFT;
+    if token > u32::MAX as u64 {
+        return None;
+    }
+    SwapToken::new(token as u32)
+}
 
 const SATP_MODE_SHIFT: u32 = 60;
 const SATP_MODE_MASK: u64 = 0xf << SATP_MODE_SHIFT;
@@ -498,6 +530,14 @@ pub struct RiscvUserAddressSpace {
     root_phys: usize,
     va_cursor: VaCursor,
     state: Mutex<AddressSpaceState>,
+    /// Everything about swapping a page that is not this backend's leaf
+    /// encoding or TLB work: the order of a swap-out, the frame, the
+    /// bookkeeping rollback, the orphan queue and the ageing walk. This
+    /// backend supplies the leaf through [`SwapLeafFormat`].
+    ///
+    /// Lock order is `state` then the space's own `orphans`; the drain
+    /// takes only `orphans`.
+    swap: SwapSpace,
 }
 
 #[derive(Clone, Copy)]
@@ -508,13 +548,104 @@ struct RelocationPage {
     new_phys: usize,
 }
 
+/// The access a page fault was raised for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FaultAccess {
+    Load,
+    Store,
+    Fetch,
+}
+
+impl FaultAccess {
+    /// The permission bit a leaf must grant for this access to be allowed.
+    const fn permission(self) -> u64 {
+        match self {
+            Self::Load => PTE_READ,
+            Self::Store => PTE_WRITE,
+            Self::Fetch => PTE_EXECUTE,
+        }
+    }
+
+    /// The flags a hart that does not update them in hardware (Svade)
+    /// faults on until software sets them: accessed for every access,
+    /// dirty for a store.
+    const fn tracked_flags(self) -> u64 {
+        match self {
+            Self::Store => PTE_ACCESSED | PTE_DIRTY,
+            Self::Load | Self::Fetch => PTE_ACCESSED,
+        }
+    }
+}
+
 impl RiscvUserAddressSpace {
     fn new(root_phys: usize) -> Self {
         Self {
             root_phys,
             va_cursor: VaCursor::new(USER_VA_BASE, USER_VA_END),
             state: Mutex::new(AddressSpaceState::new()),
+            swap: SwapSpace::new(),
         }
+    }
+
+    /// Resolves a page fault the hardware raised on a leaf that is valid
+    /// and grants the access: reports whether the instruction can simply
+    /// run again.
+    ///
+    /// Two causes look alike from the trap. A hart without hardware
+    /// accessed/dirty updates (Svade) faults on a leaf whose A bit (or D
+    /// bit, for a store) is clear, which the ageing pass arms by clearing
+    /// A; setting it here is what makes the next scan read the page as
+    /// hot. And a hart may have cached the leaf while it was invalid (a
+    /// swap entry that [`SwapLeafFormat::attach`] has since made valid
+    /// from another hart): a local fence drops that translation. Both end
+    /// the same way, a full local `sfence.vma` and a retry, so one step
+    /// covers them.
+    ///
+    /// Returns `false` when the address is outside the user window, has no
+    /// valid leaf, or the leaf does not grant the access: the fault then
+    /// belongs to the CoW handler, the swap or stack classifier, or the
+    /// runtime.
+    ///
+    /// Runs in trap context with no lock, so it races every writer of the
+    /// leaf: swap-out turning it into a swap entry, `protect`, `decommit`.
+    /// The flags are set with a compare-exchange against the entry that
+    /// was read, and an entry that changed is judged again rather than
+    /// written over: a plain store of the old value with the bit set would
+    /// resurrect a mapping to a frame already returned to the pool.
+    pub(crate) fn resolve_spurious_fault(&self, addr: VirtAddr, access: FaultAccess) -> bool {
+        let virt = addr.page_floor().raw();
+        if !(USER_VA_BASE..USER_VA_END).contains(&virt) {
+            return false;
+        }
+        let Some(entry_ptr) = self.leaf_entry(virt) else {
+            return false;
+        };
+        // SAFETY: `leaf_entry` walked live tables, which are never freed
+        // while the address space lives, to an aligned entry.
+        let leaf = unsafe { AtomicU64::from_ptr(entry_ptr) };
+        let wanted = access.tracked_flags();
+        let mut entry = leaf.load(Ordering::Acquire);
+        loop {
+            if entry & PTE_VALID == 0 || entry & access.permission() == 0 {
+                return false;
+            }
+            if entry & wanted == wanted {
+                break;
+            }
+            match leaf.compare_exchange(entry, entry | wanted, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(changed) => entry = changed,
+            }
+        }
+        // A full local fence, not one scoped to the address: `sfence.vma`
+        // with an address operand orders and invalidates only leaf entries
+        // for that address, and this hart may instead have cached an
+        // invalid non-leaf entry, from before `ensure_intermediate` built
+        // the table under a later commit. Only the full fence clears it,
+        // and a spurious fault is rare enough to pay for it.
+        fence_local_all();
+        true
     }
 
     fn free_cow_batches(&self, batches: Vec<Box<[PhysFrame]>>) {
@@ -762,7 +893,17 @@ impl RiscvUserAddressSpace {
         Ok(entry)
     }
 
-    fn protect_4k_no_flush(&self, virt: usize, flags: u64) -> Result<u64, AddressSpaceError> {
+    /// Updates a leaf's protection bits without flushing the TLB.
+    ///
+    /// A swapped-out page carries no resident frame: its flags live in the
+    /// reservation tracker's swap entry, which `record_protect` updates so
+    /// swap-in reinstates it with the new permissions. The swap leaf stays
+    /// intact and `Ok(None)` is returned (#593).
+    fn protect_4k_no_flush(
+        &self,
+        virt: usize,
+        flags: u64,
+    ) -> Result<Option<u64>, AddressSpaceError> {
         let entry_ptr = self
             .leaf_entry(virt)
             .ok_or(AddressSpaceError::NotCommitted)?;
@@ -770,7 +911,11 @@ impl RiscvUserAddressSpace {
         // the reservation lock.
         let old_entry = unsafe { load_pte(entry_ptr) };
         if old_entry & PTE_VALID == 0 {
-            return Err(AddressSpaceError::NotCommitted);
+            return if swap_entry_token(old_entry).is_some() {
+                Ok(None)
+            } else {
+                Err(AddressSpaceError::NotCommitted)
+            };
         }
         let ppn = old_entry >> PTE_PPN_SHIFT;
         let flags = if old_entry & PTE_COW != 0 {
@@ -786,7 +931,7 @@ impl RiscvUserAddressSpace {
                 (ppn << PTE_PPN_SHIFT) | flags | PTE_VALID | PTE_ACCESSED | PTE_DIRTY,
             );
         }
-        Ok(old_entry)
+        Ok(Some(old_entry))
     }
 
     fn replace_4k_no_flush(&self, virt: usize, new_entry: u64) -> Result<u64, AddressSpaceError> {
@@ -936,8 +1081,11 @@ impl RiscvUserAddressSpace {
         }
     }
 
-    fn rollback_partial_protect(&self, start: usize, old_entries: &[u64]) {
+    fn rollback_partial_protect(&self, start: usize, old_entries: &[Option<u64>]) {
         for (page, entry) in old_entries.iter().copied().enumerate().rev() {
+            let Some(entry) = entry else {
+                continue;
+            };
             let virt = start + page * PAGE_SIZE;
             self.replace_4k_no_flush(virt, entry)
                 .unwrap_or_else(|error| {
@@ -998,6 +1146,8 @@ impl RiscvUserAddressSpace {
     fn decommit_committed_subranges(&self, range: VirtRange) -> Result<(), AddressSpaceError> {
         validate_range(range)?;
         let mut state = self.state.lock();
+        self.swap
+            .discard(self, state.reservations.take_swap_entries_in(range));
         let removal = state.reservations.take_committed_intersections(range)?;
         // A substitution inside the range is dropped without freeing the
         // run's frames, as a withdraw would.
@@ -1022,6 +1172,27 @@ impl RiscvUserAddressSpace {
             // SAFETY: the pointer came from a walk of live tables, and
             // the caller holds the reservation lock.
             if unsafe { load_pte(leaf) } & PTE_VALID == 0 {
+                return Err(AddressSpaceError::NotCommitted);
+            }
+            leaves.push(leaf);
+        }
+        Ok(leaves)
+    }
+
+    /// The leaf pointer of every page of `virt`, when every one of them
+    /// is valid or a swap entry: a page the swap policy evicted has no
+    /// frame, and substitution takes it like a resident one. Nothing is
+    /// changed.
+    fn substitutable_leaf_ptrs(&self, virt: VirtRange) -> Result<Vec<*mut u64>, AddressSpaceError> {
+        let mut leaves = Vec::with_capacity(virt.byte_len / PAGE_SIZE);
+        for offset in (0..virt.byte_len).step_by(PAGE_SIZE) {
+            let leaf = self
+                .leaf_entry(virt.start.raw() + offset)
+                .ok_or(AddressSpaceError::NotCommitted)?;
+            // SAFETY: the pointer came from a walk of live tables, and
+            // the caller holds the reservation lock.
+            let entry = unsafe { load_pte(leaf) };
+            if entry & PTE_VALID == 0 && swap_entry_token(entry).is_none() {
                 return Err(AddressSpaceError::NotCommitted);
             }
             leaves.push(leaf);
@@ -1065,16 +1236,17 @@ impl RiscvUserAddressSpace {
         Ok(())
     }
 
-    /// Rewrite the leaves of the committed (this backend never swaps),
-    /// unsubstituted `virt` to
-    /// `physical` with `pte_flags`, give the pool frames they had back,
-    /// and mark the range substituted.
+    /// Rewrite the leaves of the committed or swapped-out, unsubstituted
+    /// `virt` to `physical` with `pte_flags`, give the pool frames they
+    /// had back, release the swap tokens of the pages that were swapped
+    /// out, and mark the range substituted.
     ///
     /// The reservation lock is held from the check, across every leaf
     /// rewrite and the shootdown, to the bookkeeping. Each leaf goes from
-    /// one valid entry to another in one store, so a hart racing the call
-    /// reads the old page or the new one, and the old frames are freed
-    /// only after the range fence has returned on every hart.
+    /// one valid entry (or a swap entry) to another in one store, so a hart
+    /// racing the call reads the old page or the new one, and the old
+    /// frames are freed only after the range fence has returned on every
+    /// hart.
     fn substitute_leaves(
         &self,
         virt: VirtRange,
@@ -1083,19 +1255,21 @@ impl RiscvUserAddressSpace {
     ) -> Result<(), AddressSpaceError> {
         let mut state = self.state.lock();
         state.reservations.check_substitutable(virt)?;
-        let leaves = self.present_leaf_ptrs(virt)?;
+        let leaves = self.substitutable_leaf_ptrs(virt)?;
         let mut replaced = Vec::with_capacity(leaves.len());
         for (index, leaf) in leaves.into_iter().enumerate() {
             let ppn = ((physical + index * PAGE_SIZE) as u64) >> PAGE_SHIFT;
-            // SAFETY: `leaf` came from `present_leaf_ptrs` and the caller
+            // SAFETY: `leaf` came from `substitutable_leaf_ptrs` and the caller
             // holds the reservation lock.
             let old_entry = unsafe { load_pte(leaf) };
-            if old_entry & PTE_COW == 0 {
+            // A swapped-out page's leaf holds no frame, and a CoW leaf's frame
+            // belongs to `cow_images`.
+            if old_entry & PTE_VALID != 0 && old_entry & PTE_COW == 0 {
                 replaced.push(old_entry);
             }
-            // SAFETY: `leaf` came from `present_leaf_ptrs`, the reservation
-            // lock is held, and release ordering replaces one valid leaf with
-            // another.
+            // SAFETY: `leaf` came from `substitutable_leaf_ptrs`, the
+            // reservation lock is held, and release ordering replaces the old
+            // leaf with the substituted entry.
             unsafe {
                 store_pte(
                     leaf,
@@ -1107,10 +1281,10 @@ impl RiscvUserAddressSpace {
         for entry in replaced {
             self.dealloc_user_phys(entry_phys(entry));
         }
-        // This backend never swaps, so every page was committed and no
-        // swap extent is orphaned.
         let substituted = state.reservations.record_substitute(virt)?;
-        debug_assert!(substituted.swapped.is_empty());
+        // The swapped-out pages' leaves are already the substitution's,
+        // which `discard` leaves alone; it only queues their tokens.
+        self.swap.discard(self, substituted.swapped);
         let retired = state
             .cow_images
             .release_mapped_pages(&substituted.cow_pages);
@@ -1146,6 +1320,11 @@ impl RiscvUserAddressSpace {
     ) -> Result<(), AddressSpaceError> {
         let pte_flags = page_flags_to_pte(flags)?;
         state.precheck_commit(virt)?;
+        // Committing over a swapped-out page throws its contents away:
+        // the runtime asked for fresh anonymous memory here. Clearing the
+        // leaf is what `map_4k_no_flush` needs to see, and the extent
+        // behind the token still has to be given back.
+        self.swap.discard(self, state.take_swap_entries_in(virt));
 
         let mut mapped_pages = 0;
         for offset in (0..virt.byte_len).step_by(PAGE_SIZE) {
@@ -1166,14 +1345,12 @@ impl RiscvUserAddressSpace {
         }
         flush_tlb_pages(virt.start.raw(), mapped_pages);
 
-        // This backend has no swap, so committing over the range can
-        // never orphan a swap extent; the assertion keeps that true if
-        // swap reaches this architecture (#25). The region is the
-        // instance's whose turn this hart is in: the OOM killer ranks an
-        // instance by what it holds of the pool.
+        // Attributed to whoever the hart is committing for: the swap
+        // policy's ageing pass and the OOM killer both walk an owner's
+        // committed regions.
         let owner = current_user_memory_owner(crate::current_hart_id());
-        let orphaned = state.record_commit(virt, flags, owner)?;
-        debug_assert!(orphaned.is_empty());
+        self.swap
+            .discard(self, state.record_commit(virt, flags, owner)?);
         Ok(())
     }
 
@@ -1185,7 +1362,7 @@ impl RiscvUserAddressSpace {
     ) -> Result<(), AddressSpaceError> {
         let pte_flags = page_flags_to_pte(flags)?;
         state.ensure_committed(virt)?;
-        let mut old_entries = Vec::new();
+        let mut old_entries: Vec<Option<u64>> = Vec::new();
         for offset in (0..virt.byte_len).step_by(PAGE_SIZE) {
             match self.protect_4k_no_flush(virt.start.raw() + offset, pte_flags) {
                 Ok(entry) => old_entries.push(entry),
@@ -1198,6 +1375,158 @@ impl RiscvUserAddressSpace {
         flush_tlb_pages(virt.start.raw(), old_entries.len());
         state.record_protect(virt, flags)?;
         Ok(())
+    }
+}
+
+/// The Sv48 leaf encoding swap works through.
+///
+/// A swap entry is an invalid leaf (V clear, so the hardware ignores every
+/// other bit) with [`PTE_SWAP`] set and the token in the PPN field.
+///
+/// # Ageing
+///
+/// The A bit is the ageing source. A hart with Svadu sets it atomically
+/// in the walk; a hart with Svade faults on a leaf whose A is clear, and
+/// [`RiscvUserAddressSpace::resolve_spurious_fault`] sets it with a
+/// compare-exchange. [`Self::test_and_clear_accessed`] clears it with an
+/// atomic AND and [`Self::accessed_cleared`] flushes this hart's TLB once
+/// per batch.
+impl SwapLeafFormat for RiscvUserAddressSpace {
+    fn swapped_token(&self, addr: VirtAddr) -> Option<SwapToken> {
+        let virt = addr.page_floor().raw();
+        // Checked before any walk: the kernel's identity map is one
+        // root-level leaf, which `leaf_entry` refuses to walk through.
+        if !(USER_VA_BASE..USER_VA_END).contains(&virt) {
+            return None;
+        }
+        let entry_ptr = self.leaf_entry(virt)?;
+        // SAFETY: `leaf_entry` walked live tables to an aligned entry.
+        let entry = unsafe { load_pte(entry_ptr) };
+        swap_entry_token(entry)
+    }
+
+    fn detach(
+        &self,
+        _tracker: &ReservationTracker,
+        addr: VirtAddr,
+        token: SwapToken,
+    ) -> Result<NonNull<u8>, AddressSpaceError> {
+        let entry_ptr = self
+            .leaf_entry(addr.raw())
+            .ok_or(AddressSpaceError::NotCommitted)?;
+        // SAFETY: `leaf_entry` walked live tables, and the caller holds
+        // the reservation lock, which serialises every software write to
+        // the leaf. Hardware may still set A and D concurrently; the leaf
+        // is replaced outright, so nothing it did survives.
+        let old_entry = unsafe { load_pte(entry_ptr) };
+        if old_entry & PTE_VALID == 0 {
+            return Err(AddressSpaceError::NotCommitted);
+        }
+        if old_entry & PTE_COW != 0 {
+            return Err(AddressSpaceError::Substituted);
+        }
+        // SAFETY: as above. `SwapSpace` calls `detached` once per contiguous
+        // run, executing local `sfence.vma` and the remote SBI range fence
+        // before any detached frame is read or freed.
+        unsafe {
+            store_pte(entry_ptr, swap_entry(token));
+        }
+        Ok(NonNull::new(phys_to_virt(entry_phys(old_entry)) as *mut u8)
+            .unwrap_or_else(|| panic!("RISC-V swap-out found a null HHDM pointer for a frame")))
+    }
+
+    fn detached(&self, start: VirtAddr, pages: usize) {
+        flush_tlb_pages(start.raw(), pages);
+    }
+
+    fn attach(
+        &self,
+        _tracker: &ReservationTracker,
+        addr: VirtAddr,
+        expected: SwapToken,
+        frame: NonNull<u8>,
+        flags: PageFlags,
+    ) -> Result<(), AddressSpaceError> {
+        let pte_flags = page_flags_to_pte(flags)?;
+        let entry_ptr = self
+            .leaf_entry(addr.raw())
+            .ok_or(AddressSpaceError::NotSwapped)?;
+        // SAFETY: `leaf_entry` walked live tables, and the leaf is written
+        // only under the reservation lock the caller holds.
+        let current = unsafe { load_pte(entry_ptr) };
+        if swap_entry_token(current) != Some(expected) {
+            return Err(AddressSpaceError::NotSwapped);
+        }
+        let phys = hhdm_virt_to_phys(frame.as_ptr() as usize);
+        let ppn = (phys as u64) >> PAGE_SHIFT;
+        // The caller filled the frame with data stores, and RISC-V orders
+        // those before an instruction fetch only through `fence.i` on the
+        // fetching hart. An instance owns the memory its code occupies for
+        // its whole turn, host calls included, so an executable page can
+        // have been evicted; fence every hart's instruction stream before
+        // the leaf exposes the page to any of them (#802).
+        if flags.contains(PageFlags::EXECUTE) {
+            crate::fence_instruction_streams();
+        }
+        // SAFETY: as above. The release orders the frame's contents,
+        // filled by the caller, before the leaf that exposes them.
+        unsafe {
+            store_pte(
+                entry_ptr,
+                (ppn << PTE_PPN_SHIFT) | pte_flags | PTE_VALID | PTE_ACCESSED | PTE_DIRTY,
+            );
+        }
+        // No remote fence: any hart may hold a stale invalid entry for
+        // this page, speculative walks included, but a hart that does
+        // faults on it, and `resolve_spurious_fault` fences that hart,
+        // whichever it is. The fence here covers this hart.
+        fence_local_page(addr.raw());
+        Ok(())
+    }
+
+    fn clear_swapped(&self, addr: VirtAddr) {
+        let Some(entry_ptr) = self.leaf_entry(addr.raw()) else {
+            return;
+        };
+        // SAFETY: as in `attach`.
+        let entry = unsafe { load_pte(entry_ptr) };
+        if swap_entry_token(entry).is_none() {
+            return;
+        }
+        // SAFETY: as above.
+        unsafe {
+            store_pte(entry_ptr, 0);
+        }
+    }
+
+    fn test_and_clear_accessed(&self, addr: VirtAddr) -> Option<PageAge> {
+        let entry_ptr = self.leaf_entry(addr.raw())?;
+        // SAFETY: as in `attach`.
+        let entry = unsafe { load_pte(entry_ptr) };
+        if entry & PTE_VALID == 0 || entry & PTE_COW != 0 {
+            return None;
+        }
+        // The leaf is valid and only this lock's holder makes one invalid,
+        // so clearing the bit by an atomic AND cannot touch a swap
+        // entry's token bits; it can race hardware updates and the fault
+        // entry's compare-exchange, which the AND does not lose.
+        // SAFETY: as above; the entry is aligned.
+        let atomic = unsafe { AtomicU64::from_ptr(entry_ptr) };
+        let previous = atomic.fetch_and(!PTE_ACCESSED, Ordering::AcqRel);
+        Some(if previous & PTE_ACCESSED != 0 {
+            PageAge::Hot
+        } else {
+            PageAge::Cold
+        })
+    }
+
+    fn accessed_cleared(&self, _start: VirtAddr, _pages: usize) {
+        // Clearing A narrows no permission, so no shootdown is due, but
+        // every address-space mutation invalidates the local TLB: a stale
+        // entry with A set would keep the hart from setting it again, and
+        // the next scan would read a touched page as cold. One full fence
+        // per batch, which is why the caller batches.
+        fence_local_all();
     }
 }
 
@@ -1220,10 +1549,9 @@ impl AddressSpace for RiscvUserAddressSpace {
         let mut state = self.state.lock();
         let released = state.reservations.release(virt)?;
         let cow_pages = released.cow_pages();
-        // This backend has no swap, so a released reservation never holds
-        // a swap token; the assertion keeps that true if swap ever reaches
-        // this architecture (#25).
-        debug_assert!(released.swapped.is_empty());
+        // First, so a committed region that fails to unmap below cannot
+        // strand the swapped pages' tokens: their leaves are separate.
+        self.swap.discard(self, released.swapped);
         for region in &released.committed {
             if region.substituted {
                 self.drop_substituted_leaves(region.range);
@@ -1248,11 +1576,23 @@ impl AddressSpace for RiscvUserAddressSpace {
         validate_range(virt)?;
         let mut state = self.state.lock();
         let removed = state.reservations.record_decommit(virt)?;
-        debug_assert!(removed.swapped.is_empty());
+        // The unmap pass skips every page that has no pool frame to give
+        // back: a substituted part, whose frames are not the pool's, and a
+        // swapped page, whose leaf `discard` clears. An invalid leaf
+        // anywhere else is still refused.
+        let mut frameless = removed.substituted.clone();
+        frameless.extend(
+            removed
+                .swapped
+                .iter()
+                .map(|entry| VirtRange::new(entry.addr, PAGE_SIZE)),
+        );
+        frameless.sort_by_key(|part| part.start.raw());
+        self.swap.discard(self, removed.swapped);
         // A substitution inside the range is dropped without freeing the
         // run's frames, as a withdraw would.
         self.drop_substituted_parts(&removed.substituted);
-        self.decommit_mapped_outside(virt, &removed.substituted)?;
+        self.decommit_mapped_outside(virt, &frameless)?;
         let retired = state.cow_images.release_mapped_pages(&removed.cow_pages);
         drop(state);
         self.free_cow_batches(retired);
@@ -1430,10 +1770,12 @@ impl AddressSpace for RiscvUserAddressSpace {
         // this region: its pages are not resident until something faults
         // on them, and ageing one would offer the policy the very stack
         // its fault handler is standing on.
-        let orphaned = state
-            .reservations
-            .record_commit(virt, flags, MemoryOwner::NONE)?;
-        debug_assert!(orphaned.is_empty());
+        self.swap.discard(
+            self,
+            state
+                .reservations
+                .record_commit(virt, flags, MemoryOwner::NONE)?,
+        );
         Ok(())
     }
 
@@ -1474,15 +1816,7 @@ impl AddressSpace for RiscvUserAddressSpace {
         // the invalid entry on the hart that walked it — which is this
         // one, the one that just faulted. No other hart has looked at
         // this page, because no other hart runs this fiber.
-        // SAFETY: `sfence.vma` with a virtual address operand is a
-        // supervisor-legal local fence.
-        unsafe {
-            core::arch::asm!(
-                "sfence.vma {addr}, zero",
-                addr = in(reg) virt,
-                options(nostack, preserves_flags),
-            );
-        }
+        fence_local_page(virt);
         Ok(())
     }
 
@@ -1500,8 +1834,10 @@ impl AddressSpace for RiscvUserAddressSpace {
         debug_assert!(
             removed.swapped.is_empty()
                 && removed.substituted.is_empty()
-                && removed.cow_pages.is_empty()
+                && removed.cow_pages.is_empty(),
+            "a demand-commit region is never offered to the swap policy, substituted, or cow-mapped"
         );
+        self.swap.discard(self, removed.swapped);
         self.unmap_demand_pages(mapped);
         Ok(())
     }
@@ -1553,7 +1889,70 @@ impl AddressSpace for RiscvUserAddressSpace {
         Ok(())
     }
 
-    /// Every committed page is resident: this backend has no swap.
+    fn detach_pages(
+        &self,
+        requests: &[(VirtAddr, SwapToken)],
+        out: &mut Vec<Result<DetachedPage, AddressSpaceError>>,
+    ) {
+        self.swap
+            .detach_pages(&mut self.state.lock().reservations, self, requests, out);
+    }
+
+    fn put_back_page(&self, page: DetachedPage) -> Result<(), PutBackError> {
+        self.swap
+            .put_back_page(&mut self.state.lock().reservations, self, page)
+    }
+
+    fn free_detached_page(&self, page: DetachedPage) {
+        self.swap.free_detached_page(page);
+    }
+
+    fn swap_in_page<Fill>(
+        &self,
+        addr: VirtAddr,
+        expected: SwapToken,
+        fill: Fill,
+    ) -> Result<(), AddressSpaceError>
+    where
+        Fill: FnOnce(&mut [u8]),
+    {
+        struct ReservationsGuard<'a>(spin::MutexGuard<'a, AddressSpaceState>);
+
+        impl core::ops::Deref for ReservationsGuard<'_> {
+            type Target = ReservationTracker;
+
+            fn deref(&self) -> &Self::Target {
+                &self.0.reservations
+            }
+        }
+
+        impl core::ops::DerefMut for ReservationsGuard<'_> {
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                &mut self.0.reservations
+            }
+        }
+
+        self.swap.swap_in_page(
+            self,
+            || ReservationsGuard(self.state.lock()),
+            addr,
+            expected,
+            fill,
+        )
+    }
+
+    fn swapped_token(&self, addr: VirtAddr) -> Option<SwapToken> {
+        SwapLeafFormat::swapped_token(self, addr)
+    }
+
+    fn scan_committed_pages<Visit>(&self, owner: u64, visit: Visit) -> usize
+    where
+        Visit: FnMut(VirtAddr, PageFlags, PageAge) -> bool,
+    {
+        self.swap
+            .scan_committed_pages(&self.state.lock().reservations, self, owner, visit)
+    }
+
     fn owned_resident_bytes(&self, owner: u64) -> u64 {
         self.state
             .lock()
@@ -1569,6 +1968,13 @@ impl AddressSpace for RiscvUserAddressSpace {
             .lock()
             .reservations
             .visit_owned_resident_bytes(|owner, bytes| visit(owner.raw(), bytes));
+    }
+
+    fn drain_orphaned_swap_tokens<Visit>(&self, visit: Visit) -> usize
+    where
+        Visit: FnMut(SwapToken),
+    {
+        self.swap.drain_orphaned_swap_tokens(visit)
     }
 
     fn create_cow_image(&self, data: &[u8]) -> Result<CowImageId, AddressSpaceError> {
@@ -1672,7 +2078,7 @@ impl AddressSpace for RiscvUserAddressSpace {
         let replaced = state
             .reservations
             .record_cow_map(virt, flags, owner, image)?;
-        debug_assert!(replaced.swapped.is_empty());
+        self.swap.discard(self, replaced.swapped);
         let retired = state
             .cow_images
             .release_mapped_pages(&replaced.displaced_cow_pages);
@@ -1732,6 +2138,9 @@ impl AddressSpace for RiscvUserAddressSpace {
         }
         let pte_flags = page_flags_to_pte(region.flags)?;
         let ppn = (dst_phys as u64) >> PAGE_SHIFT;
+        if region.flags.contains(PageFlags::EXECUTE) {
+            crate::fence_instruction_streams();
+        }
         // SAFETY: `leaf` is a live leaf PTE, `state` is held, and release
         // ordering publishes the copied bytes before making the page writable.
         unsafe {
@@ -1771,6 +2180,37 @@ impl InstalledAddressSpace for RiscvUserAddressSpace {
 /// The kernel's view of how much of the user pool each instance holds.
 static RISCV_RESIDENCY_HOOKS: ResidencyVmHooks = residency_vm_hooks::<RiscvUserAddressSpace>();
 
+/// The kernel's view of this backend's swap surface. Its clock is the
+/// `time` CSR, the counter `RiscvCpu::now` reads.
+static RISCV_SWAP_HOOKS: SwapVmHooks =
+    swap_vm_hooks::<RiscvUserAddressSpace>(riscv::register::time::read64);
+
+/// Drops every translation this hart has cached, leaf and non-leaf.
+fn fence_local_all() {
+    // SAFETY: `sfence.vma` with both operands zero is a supervisor-legal
+    // local fence.
+    unsafe {
+        core::arch::asm!("sfence.vma zero, zero", options(nostack, preserves_flags));
+    }
+}
+
+/// Drops this hart's cached translation of the page at `virt`.
+///
+/// A hart may cache a leaf while it is invalid, so a leaf that becomes
+/// valid needs this on every hart that could have looked at it; the
+/// callers say which hart that is.
+fn fence_local_page(virt: usize) {
+    // SAFETY: `sfence.vma` with a virtual address operand is a
+    // supervisor-legal local fence.
+    unsafe {
+        core::arch::asm!(
+            "sfence.vma {addr}, zero",
+            addr = in(reg) virt,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
 /// Invalidate `pages` translations starting at `start` on this hart and
 /// on every other hart in the system.
 ///
@@ -1807,8 +2247,11 @@ fn page_flags_to_pte(flags: PageFlags) -> Result<u64, AddressSpaceError> {
     if flags.contains(PageFlags::READ) {
         pte |= PTE_READ;
     }
+    // Write without read is a reserved Sv48 leaf encoding (every access
+    // through it faults, and the spurious-fault retry would loop on it), so
+    // write implies read, as aarch64's read-write access permission does.
     if flags.contains(PageFlags::WRITE) {
-        pte |= PTE_WRITE;
+        pte |= PTE_READ | PTE_WRITE;
     }
     if flags.contains(PageFlags::EXECUTE) {
         pte |= PTE_EXECUTE;
@@ -1837,12 +2280,49 @@ const _: () = {
     assert!(USER_VA_END - USER_VA_BASE >= 2 * 1000 * (4 * GIB + 32 * (1 << 20)));
 };
 
+/// The swap entry's encoding, proved at compile time: this crate has no
+/// host test target, so `check-target` is what evaluates these.
+const _: () = {
+    assert!(PTE_SWAP & PTE_COW == 0);
+    let (Some(one), Some(largest)) = (SwapToken::new(1), SwapToken::new(u32::MAX)) else {
+        panic!("1 and u32::MAX are valid swap tokens");
+    };
+    // Round trips, at both ends of the token range.
+    match swap_entry_token(swap_entry(one)) {
+        Some(token) => assert!(token.raw() == 1),
+        None => panic!("token 1 does not survive the swap entry encoding"),
+    }
+    match swap_entry_token(swap_entry(largest)) {
+        Some(token) => assert!(token.raw() == u32::MAX),
+        None => panic!("the largest token does not survive the swap entry encoding"),
+    }
+    // V is clear, the marker is set, and the only other bits are the PPN
+    // field's 32 token bits: flag bits 1..=8 and everything from bit 42 up
+    // stay zero.
+    assert!(swap_entry(one) & PTE_VALID == 0);
+    assert!(swap_entry(largest) & ((1 << PTE_PPN_SHIFT) - 1) == PTE_SWAP);
+    assert!(swap_entry(largest) >> (PTE_PPN_SHIFT + SwapToken::BITS) == 0);
+    // What is not a swap entry decodes to nothing: an empty entry, a
+    // valid leaf (with or without the marker bit), a CoW bit alone, and a
+    // marker with no token behind it.
+    assert!(swap_entry_token(0).is_none());
+    assert!(swap_entry_token(swap_entry(one) | PTE_VALID).is_none());
+    assert!(
+        swap_entry_token(PTE_VALID | PTE_READ | PTE_WRITE | PTE_ACCESSED | PTE_DIRTY).is_none()
+    );
+    assert!(swap_entry_token(PTE_COW | (1 << PTE_PPN_SHIFT)).is_none());
+    assert!(swap_entry_token(PTE_SWAP).is_none());
+    // A token never decodes from bits above the 32 the encoding writes.
+    assert!(swap_entry_token(PTE_SWAP | (1 << (PTE_PPN_SHIFT + SwapToken::BITS))).is_none());
+};
+
 /// Register the boot-time `RiscvUserAddressSpace` as the active
 /// runtime custom-virtual-memory backend. Must be called once on
 /// the bootstrap hart, after `install_kernel_paging`, before any
 /// runtime engine is constructed.
 pub fn install_runtime_memory_hooks() {
     runtime_memory::install_hooks(&RISCV_VMM_HOOKS);
+    helios_kernel::install_swap_hooks(&RISCV_SWAP_HOOKS);
     install_residency_hooks(&RISCV_RESIDENCY_HOOKS);
     install_fiber_stack_hooks(&RISCV_FIBER_STACK_HOOKS);
 }

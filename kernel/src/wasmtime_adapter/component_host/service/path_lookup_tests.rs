@@ -71,6 +71,7 @@ fn dir_descriptor(path: &str) -> FsDescriptor {
         identity: None,
         mount: None,
         open: None,
+        drm: crate::vfs::DrmAttachment::NONE,
     }
 }
 
@@ -82,6 +83,7 @@ fn file_descriptor(path: &str) -> FsDescriptor {
         identity: None,
         mount: None,
         open: None,
+        drm: crate::vfs::DrmAttachment::NONE,
     }
 }
 
