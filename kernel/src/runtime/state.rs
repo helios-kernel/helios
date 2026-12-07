@@ -1711,6 +1711,10 @@ where
         container
             .proc_registry()
             .set_cpu_count(self.online_processor_count().max(1) as u32);
+        let has_gpu_3d = self
+            .gpu3d_service()
+            .is_some_and(|service| service.renders());
+        container.set_gpu_3d_available(has_gpu_3d);
         let mut list = self.inner.containers.lock();
         list.retain(|weak| weak.strong_count() > 0);
         list.push(alloc::sync::Arc::downgrade(container));

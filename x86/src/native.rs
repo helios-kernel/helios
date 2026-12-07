@@ -15,6 +15,7 @@ use core::arch::{asm, global_asm};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use helios_hal::device::MemoryKind;
 use helios_hal::hv::RegisterId;
 use helios_hal::native::{
     ExtendedState, FaultKind, InstructionSet, NativeError, NativeExecution, Protection, Stop,
@@ -125,7 +126,13 @@ unsafe impl Send for X86Tables {}
 pub type X86Space = NativeSpace<X86Tables>;
 
 fn page_table_flags(flags: PageFlags) -> PageTableFlags {
-    let mut table = PageTableFlags::PRESENT | PageTableFlags::ACCESSED;
+    page_table_flags_with_kind(flags, MemoryKind::Normal)
+}
+
+fn page_table_flags_with_kind(flags: PageFlags, kind: MemoryKind) -> PageTableFlags {
+    let mut table = PageTableFlags::PRESENT
+        | PageTableFlags::ACCESSED
+        | helios_x86_vmm::memory_type::memory_type_flags(kind);
     if !flags.is_empty() {
         table |= PageTableFlags::USER_ACCESSIBLE;
     }
@@ -177,6 +184,16 @@ impl X86Tables {
 // the upper half is copied from the kernel root and never user-accessible.
 unsafe impl UserTranslation for X86Tables {
     fn install(&mut self, base: u64, physical: u64, flags: PageFlags) -> Result<(), NativeError> {
+        self.install_device(base, physical, flags, MemoryKind::Normal)
+    }
+
+    fn install_device(
+        &mut self,
+        base: u64,
+        physical: u64,
+        flags: PageFlags,
+        kind: MemoryKind,
+    ) -> Result<(), NativeError> {
         let frame = PhysFrame::<Size4KiB>::from_start_address(PhysAddr::new(physical))
             .expect("the user allocator returns page-aligned frames");
         let page = Page::<Size4KiB>::from_start_address(X86VirtAddr::new(base))
@@ -197,7 +214,7 @@ unsafe impl UserTranslation for X86Tables {
             mapper.map_to_with_table_flags(
                 page,
                 frame,
-                page_table_flags(flags),
+                page_table_flags_with_kind(flags, kind),
                 parents,
                 &mut self.tables,
             )
@@ -225,11 +242,18 @@ unsafe impl UserTranslation for X86Tables {
     }
 
     fn protect(&mut self, base: u64, flags: PageFlags) {
+        self.protect_device(base, flags, MemoryKind::Normal);
+    }
+
+    fn protect_device(&mut self, base: u64, flags: PageFlags, kind: MemoryKind) {
         let page = Page::<Size4KiB>::from_start_address(X86VirtAddr::new(base))
             .expect("an installed page is page aligned");
         // SAFETY: the page maps a frame of this space; only its access
         // changes, and the caller invalidates a narrowing.
-        let updated = unsafe { self.mapper().update_flags(page, page_table_flags(flags)) };
+        let updated = unsafe {
+            self.mapper()
+                .update_flags(page, page_table_flags_with_kind(flags, kind))
+        };
         match updated {
             Ok(flush) => flush.ignore(),
             Err(error) => panic!("changing the access of user page {base:#x}: {error:?}"),

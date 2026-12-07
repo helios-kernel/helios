@@ -293,6 +293,7 @@ fn seed_workspace_dirs(ns: &Namespace<UnsupportedStorage>) {
             identity: None,
             mount: None,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         };
         let payer = crate::StoragePayer::for_test();
         let grant = p1_grant(&root_dir).expect("root grant");
@@ -308,6 +309,7 @@ fn seed_workspace_dirs(ns: &Namespace<UnsupportedStorage>) {
             identity: None,
             mount: None,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         };
         let ws_grant = p1_grant(&workspace_dir).expect("workspace grant");
         wasi_fs::create_directory_at(ns, ws_grant, "sub", 0, &payer)
