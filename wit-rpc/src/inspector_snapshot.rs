@@ -80,6 +80,25 @@ pub struct MemoryBalloon {
     pub target_bytes: u64,
     pub actual_bytes: u64,
     pub reported_bytes: u64,
+    pub reported_bytes_total: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwapDisk {
+    pub backend: String,
+    pub capacity_bytes: u64,
+    pub stored_bytes: u64,
+    pub pages: u64,
+    pub pages_out_raw: u64,
+    pub pages_out_compressed: u64,
+    pub written_back: u64,
+    pub pages_lost: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwapFaultSource {
+    pub count: u64,
+    pub mean_wait_nanos: MonoNanos,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,6 +110,25 @@ pub struct Swap {
     pub pages_in: u64,
     pub faults_served: u64,
     pub mean_fault_latency: MonoNanos,
+    pub frames_released: u64,
+    pub zero_pages: u64,
+    pub zero_pages_out: u64,
+    pub store_limit_bytes: u64,
+    pub store_frames: u64,
+    pub store_pages: u64,
+    pub store_payload_bytes: u64,
+    pub store_parked_pages: u64,
+    pub store_pages_out: u64,
+    pub store_rejected_incompressible: u64,
+    pub store_rejected_full: u64,
+    pub store_put_back: u64,
+    pub store_compacted_frames: u64,
+    pub disk: Option<SwapDisk>,
+    pub faults_zero: SwapFaultSource,
+    pub faults_store: SwapFaultSource,
+    pub faults_parked: SwapFaultSource,
+    pub faults_disk: SwapFaultSource,
+    pub faults_contended_waits: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -373,16 +411,65 @@ impl KernelSnapshot {
             target_bytes,
             actual_bytes: u64_at("/kernel/balloon/actual-bytes").unwrap_or(0),
             reported_bytes: u64_at("/kernel/balloon/reported-bytes").unwrap_or(0),
+            reported_bytes_total: u64_at("/kernel/balloon/reported-bytes-total").unwrap_or(0),
         });
 
-        let swap = text_at("/kernel/swap/backend").map(|backend| Swap {
-            backend: backend.to_owned(),
-            capacity_bytes: u64_at("/kernel/swap/capacity-bytes").unwrap_or(0),
-            used_bytes: u64_at("/kernel/swap/used-bytes").unwrap_or(0),
-            pages_out: u64_at("/kernel/swap/pages-out").unwrap_or(0),
-            pages_in: u64_at("/kernel/swap/pages-in").unwrap_or(0),
-            faults_served: u64_at("/kernel/swap/faults-served").unwrap_or(0),
-            mean_fault_latency: u64_at("/kernel/swap/mean-fault-latency-nanos").unwrap_or(0),
+        let swap = text_at("/kernel/swap/backend").map(|backend| {
+            let disk = text_at("/kernel/swap/disk/backend").map(|disk_backend| SwapDisk {
+                backend: disk_backend.to_owned(),
+                capacity_bytes: u64_at("/kernel/swap/disk/capacity-bytes").unwrap_or(0),
+                stored_bytes: u64_at("/kernel/swap/disk/stored-bytes").unwrap_or(0),
+                pages: u64_at("/kernel/swap/disk/pages").unwrap_or(0),
+                pages_out_raw: u64_at("/kernel/swap/disk/pages-out-raw").unwrap_or(0),
+                pages_out_compressed: u64_at("/kernel/swap/disk/pages-out-compressed").unwrap_or(0),
+                written_back: u64_at("/kernel/swap/disk/written-back").unwrap_or(0),
+                pages_lost: u64_at("/kernel/swap/disk/pages-lost").unwrap_or(0),
+            });
+            Swap {
+                backend: backend.to_owned(),
+                capacity_bytes: u64_at("/kernel/swap/capacity-bytes").unwrap_or(0),
+                used_bytes: u64_at("/kernel/swap/used-bytes").unwrap_or(0),
+                pages_out: u64_at("/kernel/swap/pages-out").unwrap_or(0),
+                pages_in: u64_at("/kernel/swap/pages-in").unwrap_or(0),
+                faults_served: u64_at("/kernel/swap/faults-served").unwrap_or(0),
+                mean_fault_latency: u64_at("/kernel/swap/mean-fault-latency-nanos").unwrap_or(0),
+                frames_released: u64_at("/kernel/swap/frames-released").unwrap_or(0),
+                zero_pages: u64_at("/kernel/swap/zero/pages").unwrap_or(0),
+                zero_pages_out: u64_at("/kernel/swap/zero/pages-out").unwrap_or(0),
+                store_limit_bytes: u64_at("/kernel/swap/store/limit-bytes").unwrap_or(0),
+                store_frames: u64_at("/kernel/swap/store/frames").unwrap_or(0),
+                store_pages: u64_at("/kernel/swap/store/pages").unwrap_or(0),
+                store_payload_bytes: u64_at("/kernel/swap/store/payload-bytes").unwrap_or(0),
+                store_parked_pages: u64_at("/kernel/swap/store/parked-pages").unwrap_or(0),
+                store_pages_out: u64_at("/kernel/swap/store/pages-out").unwrap_or(0),
+                store_rejected_incompressible: u64_at("/kernel/swap/store/rejected-incompressible")
+                    .unwrap_or(0),
+                store_rejected_full: u64_at("/kernel/swap/store/rejected-full").unwrap_or(0),
+                store_put_back: u64_at("/kernel/swap/store/put-back").unwrap_or(0),
+                store_compacted_frames: u64_at("/kernel/swap/store/compacted-frames").unwrap_or(0),
+                disk,
+                faults_zero: SwapFaultSource {
+                    count: u64_at("/kernel/swap/faults/zero/count").unwrap_or(0),
+                    mean_wait_nanos: u64_at("/kernel/swap/faults/zero/mean-wait-nanos")
+                        .unwrap_or(0),
+                },
+                faults_store: SwapFaultSource {
+                    count: u64_at("/kernel/swap/faults/store/count").unwrap_or(0),
+                    mean_wait_nanos: u64_at("/kernel/swap/faults/store/mean-wait-nanos")
+                        .unwrap_or(0),
+                },
+                faults_parked: SwapFaultSource {
+                    count: u64_at("/kernel/swap/faults/parked/count").unwrap_or(0),
+                    mean_wait_nanos: u64_at("/kernel/swap/faults/parked/mean-wait-nanos")
+                        .unwrap_or(0),
+                },
+                faults_disk: SwapFaultSource {
+                    count: u64_at("/kernel/swap/faults/disk/count").unwrap_or(0),
+                    mean_wait_nanos: u64_at("/kernel/swap/faults/disk/mean-wait-nanos")
+                        .unwrap_or(0),
+                },
+                faults_contended_waits: u64_at("/kernel/swap/faults/contended-waits").unwrap_or(0),
+            }
         });
 
         let host_share =

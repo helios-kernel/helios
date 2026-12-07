@@ -299,6 +299,11 @@ impl ProcessorLifecycles {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn mark_online_for_test(&self, processor: ProcessorId) {
+        self.cell(processor).publish(LifecycleState::Online);
+    }
+
     /// Takes the lock that serialises transitions. An offline or online
     /// holds it from its request to the target's settled state, and a
     /// freeze holds it from before it sets `hold` until its thaw is done.

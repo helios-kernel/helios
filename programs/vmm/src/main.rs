@@ -13,9 +13,9 @@ enum CliError {
 }
 
 #[derive(Parser)]
-#[command(about = "Boot an ARM64 Linux virtual machine through helios:hv")]
+#[command(about = "Boot a Linux virtual machine (ARM64 Image or x86-64 bzImage) through helios:hv")]
 struct Cli {
-    /// Path to the ARM64 Linux `Image` file.
+    /// Path to the Linux kernel image (ARM64 `Image` or x86-64 `bzImage`).
     #[arg(long)]
     kernel: String,
     /// Optional path to an initramfs archive.

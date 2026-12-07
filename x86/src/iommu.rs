@@ -156,8 +156,12 @@ pub(crate) fn install(
     Arc::new(device)
 }
 
-type X86IommuDomain = IommuChunkDomain<Arc<X86VirtioIommuDevice>>;
-type ConfinedEntry = (PciAddress, Option<X86IommuDomain>);
+pub(crate) type X86IommuDomain = IommuChunkDomain<Arc<X86VirtioIommuDevice>>;
+type ConfinedEntry = (
+    PciAddress,
+    helios_hal::iommu::EndpointId,
+    Option<X86IommuDomain>,
+);
 
 /// The devices one translation unit confines, and each device's dynamic
 /// IOMMU chunk domain.
@@ -173,16 +177,28 @@ impl Confinement {
         &mut self,
         address: PciAddress,
     ) -> IommuChunkDomain<Arc<X86VirtioIommuDevice>> {
-        self.entries
-            .iter_mut()
-            .flatten()
-            .find_map(|(confined, domain)| (*confined == address).then(|| domain.take()))
-            .flatten()
+        self.take_domain_with_endpoint(address)
+            .map(|(domain, _)| domain)
             .unwrap_or_else(|| {
                 panic!(
                     "PCI function {address} was never given an IOMMU domain or was claimed twice"
                 )
             })
+    }
+
+    /// Takes ownership of the dynamic IOMMU domain and endpoint identifier
+    /// built for `address`, if `address` was confined.
+    pub(crate) fn take_domain_with_endpoint(
+        &mut self,
+        address: PciAddress,
+    ) -> Option<(X86IommuDomain, helios_hal::iommu::EndpointId)> {
+        self.entries
+            .iter_mut()
+            .flatten()
+            .find_map(|(confined, endpoint, domain)| {
+                (*confined == address).then(|| domain.take().map(|domain| (domain, *endpoint)))
+            })
+            .flatten()
     }
 
     /// The unit itself, for the task that collects its fault reports.
@@ -258,7 +274,7 @@ pub(crate) fn confine_devices(
         let domain = domains
             .confine(endpoint)
             .unwrap_or_else(|error| panic!("failed to confine {address}: {error}"));
-        entries[slot] = Some((*address, Some(domain)));
+        entries[slot] = Some((*address, endpoint, Some(domain)));
     }
 
     Confinement {

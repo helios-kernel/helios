@@ -28,8 +28,9 @@ pub use devicetree::{DeviceTreeMemory, DeviceTreeNuma};
 pub use error::{FirmwareNumaError, NodeName};
 #[cfg(feature = "acpi")]
 pub use gic::{
-    FirmwareMmioRegion, MAX_GIC_PROCESSORS, MAX_GIC_REDISTRIBUTOR_REGIONS, MadtGicDescription,
-    MadtGicError, MadtGicRedistributorAffinity, parse_madt_gic,
+    FirmwareMmioRegion, GICC_ENABLED, GICC_ONLINE_CAPABLE, MAX_GIC_PROCESSORS,
+    MAX_GIC_REDISTRIBUTOR_REGIONS, MadtGicDescription, MadtGicError, MadtGicRedistributorAffinity,
+    PossibleGiccProcessor, parse_madt_gic, possible_gicc_processors,
 };
 #[cfg(feature = "devicetree")]
 pub use hart::{

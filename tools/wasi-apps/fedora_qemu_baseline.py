@@ -207,8 +207,8 @@ def quickjs_native_policy(repo_root: Path) -> dict:
         raise SystemExit(
             "QuickJS benchmark requires a SIMD-capable Helios wasm artifact; "
             f"{relative_wasm} contains no wasm SIMD instructions. Rebuild WASI "
-            "artifacts with tools/wasi-apps/build.sh or provide a SIMD "
-            "QUICKJS_WASM."
+            "artifacts with `cargo run -p helios-cli -- wasi-tools build` or provide a SIMD "
+            "`--quickjs-wasm`."
         )
     return {
         "id": f"quickjs-{QUICKJS_VERSION}-native-simd-o3",

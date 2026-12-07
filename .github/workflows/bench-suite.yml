@@ -96,6 +96,7 @@ jobs:
               - 'tools/bench/**'
               - 'tools/wasi-apps/**'
               - 'cli/src/bench.rs'
+              - 'cli/src/wasi_tools.rs'
               - 'README.md'
               - 'docs/benchmarks.md'
               - 'docs/benchmarks/**'

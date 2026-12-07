@@ -288,7 +288,12 @@ impl Registers {
                 self.fs = Segment::flat_data();
                 self.gs = Segment::flat_data();
             } else {
-                self.cs = Segment::real_code();
+                let cs_sel = self.cs.selector;
+                self.cs = Segment {
+                    selector: cs_sel,
+                    base: u64::from(cs_sel) << 4,
+                    ..Segment::real_code()
+                };
                 self.ds = Segment::real_data();
                 self.es = Segment::real_data();
                 self.ss = Segment::real_data();
@@ -326,6 +331,7 @@ impl GuestRegisters for Registers {
                 .ok_or(HvError::InvalidRegister),
             RegisterId::X86Rip => Ok(self.rip),
             RegisterId::X86Rflags => Ok(self.rflags),
+            RegisterId::X86Cs => Ok(u64::from(self.cs.selector)),
             RegisterId::X86Control(0) => Ok(self.cr0),
             RegisterId::X86Control(2) => Ok(self.cr2),
             RegisterId::X86Control(3) => Ok(self.cr3),
@@ -365,6 +371,13 @@ impl GuestRegisters for Registers {
             }
             RegisterId::X86Rip => self.rip = value,
             RegisterId::X86Rflags => self.rflags = value,
+            RegisterId::X86Cs => {
+                let sel = u16::try_from(value).map_err(|_| HvError::InvalidRegister)?;
+                self.cs.selector = sel;
+                if self.cr0 & CR0_PE == 0 {
+                    self.cs.base = u64::from(sel) << 4;
+                }
+            }
             RegisterId::X86Control(0) => self.cr0 = value,
             RegisterId::X86Control(2) => self.cr2 = value,
             RegisterId::X86Control(3) => self.cr3 = value,

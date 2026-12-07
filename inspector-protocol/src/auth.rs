@@ -2478,6 +2478,106 @@ where
     R: AsyncRead + Unpin,
     T: for<'de> Deserialize<'de>,
 {
+    #[cfg(feature = "host")]
+    {
+        read_auth_message_with_console(reader, None).await
+    }
+    #[cfg(not(feature = "host"))]
+    {
+        read_auth_message_inner(reader).await
+    }
+}
+
+/// Reads one `postcard`-encoded auth message framed with [`AUTH_FRAME_MAGIC`]
+/// while forwarding any interleaved guest serial console lines before the
+/// magic to `console_sink` and checking them for guest panics.
+#[cfg(feature = "host")]
+pub async fn read_auth_message_with_console<R, T>(
+    reader: &mut R,
+    console_sink: Option<&crate::wire::ConsoleLineSink>,
+) -> Result<T, AuthError>
+where
+    R: AsyncRead + Unpin,
+    T: for<'de> Deserialize<'de>,
+{
+    let mut matched = 0usize;
+    let mut skipped = 0usize;
+    let mut stray = Vec::new();
+    let mut console = crate::wire::GuestConsole::default();
+    let echo = console_sink.is_some();
+    loop {
+        let mut byte = [0u8; 1];
+        let n = std::future::poll_fn(|cx| Pin::new(&mut *reader).poll_read(cx, &mut byte))
+            .await
+            .map_err(|source| AuthError::Io {
+                operation: "sync auth frame magic",
+                source,
+            })?;
+        if n == 0 {
+            if matched != 0 {
+                stray.extend_from_slice(&AUTH_FRAME_MAGIC[..matched]);
+            }
+            crate::wire::flush_stray_bytes(&mut stray, &mut console, echo, console_sink).map_err(
+                |source| AuthError::Io {
+                    operation: "sync auth frame magic",
+                    source,
+                },
+            )?;
+            return Err(AuthError::UnexpectedEof);
+        }
+        if byte[0] == AUTH_FRAME_MAGIC[matched] {
+            matched += 1;
+            if matched == AUTH_FRAME_MAGIC.len() {
+                crate::wire::flush_stray_bytes(&mut stray, &mut console, echo, console_sink)
+                    .map_err(|source| AuthError::Io {
+                        operation: "sync auth frame magic",
+                        source,
+                    })?;
+                break;
+            }
+        } else {
+            if matched != 0 {
+                stray.extend_from_slice(&AUTH_FRAME_MAGIC[..matched]);
+                skipped += matched;
+            }
+            if byte[0] == AUTH_FRAME_MAGIC[0] {
+                matched = 1;
+            } else {
+                stray.push(byte[0]);
+                skipped += 1;
+                matched = 0;
+            }
+            crate::wire::flush_stray_bytes_on_newline(&mut stray, &mut console, echo, console_sink)
+                .map_err(|source| AuthError::Io {
+                    operation: "sync auth frame magic",
+                    source,
+                })?;
+            if stray.len() > crate::wire::MAX_CONSOLE_LINE_BYTES {
+                return Err(AuthError::Malformed {
+                    detail: format!(
+                        "interleaved console line exceeds max {} bytes waiting for auth frame",
+                        crate::wire::MAX_CONSOLE_LINE_BYTES
+                    ),
+                });
+            }
+            if skipped > MAX_SERIAL_PREAMBLE_BYTES {
+                return Err(AuthError::Malformed {
+                    detail: "exceeded maximum skipped preamble bytes waiting for auth frame"
+                        .to_owned(),
+                });
+            }
+        }
+    }
+
+    read_auth_payload(reader).await
+}
+
+#[cfg(not(feature = "host"))]
+async fn read_auth_message_inner<R, T>(reader: &mut R) -> Result<T, AuthError>
+where
+    R: AsyncRead + Unpin,
+    T: for<'de> Deserialize<'de>,
+{
     let mut matched = 0usize;
     let mut skipped = 0usize;
     loop {
@@ -2497,17 +2597,30 @@ where
                 break;
             }
         } else {
-            skipped += matched + 1;
+            skipped += matched;
+            if byte[0] == AUTH_FRAME_MAGIC[0] {
+                matched = 1;
+            } else {
+                skipped += 1;
+                matched = 0;
+            }
             if skipped > MAX_SERIAL_PREAMBLE_BYTES {
                 return Err(AuthError::Malformed {
                     detail: "exceeded maximum skipped preamble bytes waiting for auth frame"
                         .to_owned(),
                 });
             }
-            matched = usize::from(byte[0] == AUTH_FRAME_MAGIC[0]);
         }
     }
 
+    read_auth_payload(reader).await
+}
+
+async fn read_auth_payload<R, T>(reader: &mut R) -> Result<T, AuthError>
+where
+    R: AsyncRead + Unpin,
+    T: for<'de> Deserialize<'de>,
+{
     let mut len_bytes = [0u8; 4];
     read_exact(reader, &mut len_bytes).await?;
     let len = u32::from_le_bytes(len_bytes) as usize;
@@ -2539,6 +2652,77 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    #[cfg(feature = "host")]
+    {
+        client_handshake_with_console(
+            read,
+            write,
+            transport,
+            identity,
+            expected_node_key,
+            channel_binding,
+            tls_spki_sha256,
+            None,
+        )
+        .await
+    }
+    #[cfg(not(feature = "host"))]
+    {
+        write_auth_message(
+            write,
+            &ClientHello {
+                protocol_version: AUTH_PROTOCOL_VERSION,
+            },
+        )
+        .await?;
+
+        let hello: ServerHello = read_auth_message(read).await?;
+        verify_server_hello(
+            &hello,
+            transport,
+            expected_node_key,
+            channel_binding,
+            tls_spki_sha256,
+        )?;
+
+        let client_nonce = random_32()?;
+        let client_auth = identity.build_client_auth(&hello, channel_binding, client_nonce)?;
+        write_auth_message(write, &client_auth).await?;
+
+        let result: ServerAuthResult = read_auth_message(read).await?;
+        match result {
+            ServerAuthResult::Accepted {
+                granted,
+                session_id,
+            } => Ok((hello, granted, session_id)),
+            ServerAuthResult::Rejected { code, detail } => {
+                Err(AuthError::Rejected { code, detail })
+            }
+        }
+    }
+}
+
+/// Runs the client side of the unified inspector authentication handshake while
+/// forwarding any interleaved guest serial console lines to `console_sink`.
+#[cfg(feature = "host")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "handshake takes explicit transport, identity, pinning, TLS binding, and console sink inputs"
+)]
+pub async fn client_handshake_with_console<R, W>(
+    read: &mut R,
+    write: &mut W,
+    transport: TransportKind,
+    identity: &ClientIdentity,
+    expected_node_key: Option<[u8; 32]>,
+    channel_binding: Option<[u8; 32]>,
+    tls_spki_sha256: Option<[u8; 32]>,
+    console_sink: Option<&crate::wire::ConsoleLineSink>,
+) -> Result<(ServerHello, SessionGrants, u64), AuthError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     write_auth_message(
         write,
         &ClientHello {
@@ -2547,7 +2731,7 @@ where
     )
     .await?;
 
-    let hello: ServerHello = read_auth_message(read).await?;
+    let hello: ServerHello = read_auth_message_with_console(read, console_sink).await?;
     verify_server_hello(
         &hello,
         transport,
@@ -2560,7 +2744,7 @@ where
     let client_auth = identity.build_client_auth(&hello, channel_binding, client_nonce)?;
     write_auth_message(write, &client_auth).await?;
 
-    let result: ServerAuthResult = read_auth_message(read).await?;
+    let result: ServerAuthResult = read_auth_message_with_console(read, console_sink).await?;
     match result {
         ServerAuthResult::Accepted {
             granted,
@@ -3620,5 +3804,182 @@ mod tests {
                 assert_eq!(granted, p256_grants);
             }
         });
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn client_handshake_forwards_interleaved_serial_lines_to_console_sink() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        rt.block_on(async {
+            use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+
+            let machine = SigningKey::from_bytes(&[0x31; 32]);
+            let machine_pub = machine.verifying_key().to_bytes();
+            let client = SigningKey::from_bytes(&[0x32; 32]);
+            let client_pub = client.verifying_key().to_bytes();
+            let grants = SessionGrants::full_worker_ceiling();
+            let policy = AuthPolicy::single_static_key("ops", client_pub);
+
+            let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+            let (client_r, client_w) = tokio::io::split(client_io);
+            let (server_r, server_w) = tokio::io::split(server_io);
+            let mut client_r = client_r.compat();
+            let mut client_w = client_w.compat_write();
+            let mut server_r = server_r.compat();
+            let mut server_w = server_w.compat_write();
+
+            let machine_seed = machine.to_bytes();
+            let server_policy = policy.clone();
+            let server_grants = grants.clone();
+
+            let server_task = tokio::spawn(async move {
+                let client_hello: ClientHello = read_auth_message(&mut server_r).await?;
+                assert_eq!(client_hello.protocol_version, AUTH_PROTOCOL_VERSION);
+
+                // Guest serial output written before ServerHello.
+                write_all(
+                    &mut server_w,
+                    b"INFO [helios_kernel::display] an instance took ownership of the display\n",
+                )
+                .await?;
+
+                let server_nonce = random_32()?;
+                let challenge = compute_handshake_challenge(
+                    AUTH_PROTOCOL_VERSION,
+                    TransportKind::Serial,
+                    server_nonce,
+                    1_700_002_000,
+                    None,
+                    None,
+                );
+                let hello = ServerHello {
+                    protocol_version: AUTH_PROTOCOL_VERSION,
+                    transport: TransportKind::Serial,
+                    machine_public_key: machine_pub,
+                    server_nonce,
+                    server_unix_time: 1_700_002_000,
+                    tls_binding_required: false,
+                    machine_signature: sign_machine_identity_seed(
+                        &machine_seed,
+                        MACHINE_IDENTITY_HANDSHAKE_DOMAIN,
+                        &challenge,
+                    ),
+                };
+                write_auth_message(&mut server_w, &hello).await?;
+
+                // Guest compositor lines interleaved between ServerHello and ServerAuthResult.
+                write_all(
+                    &mut server_w,
+                    b"compositor:online scanout=0 width=1280 height=800\n\
+                      compositor:terminal columns=173 rows=45 cell-width=7 cell-height=16 origin=34,34\n",
+                )
+                .await?;
+                flush(&mut server_w).await?;
+
+                let client_auth: ClientAuth = read_auth_message(&mut server_r).await?;
+                let verified = verify_client_auth(
+                    &server_policy,
+                    &server_grants,
+                    &hello,
+                    None,
+                    &client_auth,
+                    1_700_002_000,
+                )?;
+                write_auth_message(
+                    &mut server_w,
+                    &ServerAuthResult::Accepted {
+                        granted: verified.granted,
+                        session_id: 77,
+                    },
+                )
+                .await?;
+                Ok::<_, AuthError>(())
+            });
+
+            let (tx, rx) = async_channel::unbounded();
+            let sink = crate::wire::ConsoleLineSink::new(tx);
+            let identity = ClientIdentity::from_static_seed(client.to_bytes());
+            let (_hello, granted, session_id) = client_handshake_with_console(
+                &mut client_r,
+                &mut client_w,
+                TransportKind::Serial,
+                &identity,
+                Some(machine_pub),
+                None,
+                None,
+                Some(&sink),
+            )
+            .await
+            .expect("serial handshake with interleaved console lines must succeed");
+            server_task
+                .await
+                .expect("join server task")
+                .expect("server handshake succeeds");
+            assert_eq!(session_id, 77);
+            assert_eq!(granted, grants);
+
+            let mut received = Vec::new();
+            while let Ok(line) = rx.try_recv() {
+                received.push(line);
+            }
+            assert_eq!(
+                received,
+                vec![
+                    "INFO [helios_kernel::display] an instance took ownership of the display\\n",
+                    "compositor:online scanout=0 width=1280 height=800\\n",
+                    "compositor:terminal columns=173 rows=45 cell-width=7 cell-height=16 origin=34,34\\n",
+                ]
+            );
+        });
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn read_auth_message_detects_guest_panic_and_preserves_partial_magic_byte() {
+        let panic_stream = b"panicked at kernel/src/init.rs:10:5:\nKernel panic: boom\n".to_vec();
+        let (tx, rx) = async_channel::unbounded();
+        let sink = crate::wire::ConsoleLineSink::new(tx);
+        let err = futures_lite::future::block_on(read_auth_message_with_console::<_, ClientHello>(
+            &mut panic_stream.as_slice(),
+            Some(&sink),
+        ))
+        .expect_err("guest panic during auth sync must fail fast");
+        assert!(
+            err.to_string().contains("Kernel panic: boom"),
+            "unexpected error: {err}"
+        );
+        let mut lines = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            lines.push(line);
+        }
+        assert_eq!(
+            lines,
+            vec![
+                "panicked at kernel/src/init.rs:10:5:\\n",
+                "Kernel panic: boom\\n",
+            ]
+        );
+
+        let mut encoded = vec![b'x', AUTH_FRAME_MAGIC[0]];
+        futures_lite::future::block_on(write_auth_message(
+            &mut encoded,
+            &ClientHello {
+                protocol_version: AUTH_PROTOCOL_VERSION,
+            },
+        ))
+        .expect("encode ClientHello");
+        let (tx2, rx2) = async_channel::unbounded();
+        let sink2 = crate::wire::ConsoleLineSink::new(tx2);
+        let decoded: ClientHello = futures_lite::future::block_on(read_auth_message_with_console(
+            &mut encoded.as_slice(),
+            Some(&sink2),
+        ))
+        .expect("decode ClientHello after repeated magic prefix byte");
+        assert_eq!(decoded.protocol_version, AUTH_PROTOCOL_VERSION);
+        assert_eq!(rx2.try_recv().expect("stray prefix flushed"), "x\\xff");
+        assert!(rx2.try_recv().is_err());
     }
 }

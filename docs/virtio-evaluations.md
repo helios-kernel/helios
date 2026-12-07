@@ -310,7 +310,7 @@ without DAX unless a forked QEMU is used.
 The issue's premise is that virtio-fs with DAX would avoid "`msize`-bounded
 9p round trips" for the CPython stdlib, cwasm caches and bootfs programs.
 Measured against the staged tree (`artifacts/python3-root`, CPython
-3.14.4 WASI as `tools/wasi-apps/build.sh` produces it):
+3.14.4 WASI as `helios-cli wasi-tools build` produces it):
 
 | Metric | Value |
 | --- | --- |

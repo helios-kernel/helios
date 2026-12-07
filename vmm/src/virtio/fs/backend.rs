@@ -373,14 +373,18 @@ pub struct WasiFsBackend {
 impl WasiFsBackend {
     pub async fn open_root(host_path: &str, read_only: bool) -> Result<Self> {
         let components = normalize_host_path(host_path)?;
-        let (mut dir, _) = preopens::get_directories()
-            .into_iter()
-            .find(|(_, name)| name == "/")
-            .ok_or(Error::MissingRoot)?;
+        let canonical = format!("/{}", components.join("/"));
+        let (mut dir, relative) =
+            crate::file::resolve_preopen(preopens::get_directories(), &canonical)?;
         let flags = directory_open_flags(read_only);
-        for seg in components {
+        for seg in relative.split('/').filter(|seg| !seg.is_empty()) {
             dir = dir
-                .open_at(PathFlags::SYMLINK_FOLLOW, seg, OpenFlags::DIRECTORY, flags)
+                .open_at(
+                    PathFlags::SYMLINK_FOLLOW,
+                    seg.to_owned(),
+                    OpenFlags::DIRECTORY,
+                    flags,
+                )
                 .await?;
         }
         Ok(Self {

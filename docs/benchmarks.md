@@ -352,6 +352,50 @@ phases" runs exactly this under KVM, so a PR's x86-64 launch-phase split
 is read from that step's `debug-serial.log` artifact rather than
 reproduced locally.
 
+## Reading a boot's phases
+
+Every cold Helios VM boot records where bring-up time went from both sides
+of the virtualization boundary. Inside the kernel, a fixed-capacity
+`BootTimeline` owned by `RuntimeState` stamps the kernel's monotonic uptime
+in nanoseconds at each bring-up boundary and emits one `INFO` event under
+the target `helios_kernel::boot::phases` once both secondary processor
+bring-up (`secondaries_online_ns`) and root supervisor instantiation
+(`init_spawned_ns`) have finished. Because the event emits once at the end
+of kernel bring-up, its serial write never lands inside an earlier boundary.
+
+| field | bring-up boundary |
+| --- | --- |
+| `allocator_primed_ns` | `prime_bootstrap_allocator` partitioned boot memory into the kernel heap and user memory pool |
+| `logger_up_ns` | `log::init_logger` installed the kernel console subscriber |
+| `root_entropy_seeded_ns` | the root cryptographic DRBG was seeded and installed on `RuntimeState` |
+| `devices_installed_ns` | platform devices, interrupt routes, and hibernate/generation hooks were installed on the bootstrap processor |
+| `engine_built_ns` | the shared Wasmtime `Engine` was constructed |
+| `program_service_ready_ns` | `UserProgramService` was constructed and published on `RuntimeState` |
+| `secondaries_online_ns` | the bootstrap processor finished starting every secondary processor present at boot |
+| `init_spawned_ns` | the root supervisor component (`init`) was deserialized and instantiated and is entering `wasi:cli/run` |
+
+On the host, the inspector wraps each `helios vm` boot against a monotonic
+clock started right before QEMU spawns:
+
+| field | host-side boundary |
+| --- | --- |
+| `first_kernel_byte_ms` | milliseconds from QEMU spawn until the first kernel console byte arrived on the debug serial link (firmware, bootloader, and early kernel before the logger writes) |
+| `rpc_ready_ms` | milliseconds from QEMU spawn until the inspector's initial `/kernel/clock` readiness RPC returned |
+
+The inspector echoes a single `helios-inspector: boot timing ...` summary
+line on stderr and attaches the combined host timings and parsed
+`kernel_phases` to `workload-bench`'s `run` JSONL record (`boot_timing`).
+
+On `bench-suite.yml`, every timed boot the lane already performs (the
+before/after control boots and every workload unit) carries its
+`boot_timing` record, and report assembly aggregates them into the
+`boot-to-ready` row under `Instance start-up` in `report.json` and
+`tables.md`. The row's primary value is `rpc_ready_ms` (median and 95%
+bootstrap CI across all boots, with no warmup discarded), and its secondary
+metrics report per-phase medians in milliseconds (`first_kernel_byte_ms`,
+`first_byte_to_rpc_ready_ms`, and each of the eight kernel boundaries
+converted to `*_ms`).
+
 ## Reports and where the numbers come from
 
 One `report.json` per lane per run (schema in
@@ -796,7 +840,7 @@ boot.
 | Host | CPU, load, thermal state, QEMU release, accelerator, vCPUs, memory, network backend and its host servers | — |
 | Harness | `helios-cli bench workload`, the workload manifest, the run's iteration count and budgets | — |
 | Tooling | — | `helios-inspector` and `helios-cli`, built from each side's own commit under its own `target/release` |
-| Guest inputs | everything `tools/wasi-apps/build.sh` stages under `artifacts/`, linked into the baseline worktree entry by entry | — |
+| Guest inputs | everything `helios-cli wasi-tools build` stages under `artifacts/`, linked into the baseline worktree entry by entry | — |
 | Guest | — | the kernel image, the bootfs it carries, the compiler plugin, the guest programs the prebuild signs, and the Wasmtime fork its commit pins, at one absolute path per revision (#359, #486) |
 
 Two checkouts that turn out to be one build are refused before the first
@@ -821,7 +865,7 @@ between them: the host and its CPU model, load and thermal state; the
 QEMU release, the accelerator, the vCPUs and the memory; the network
 backend and the host HTTP, TCP and echo servers on it; the workload
 manifest, read from the candidate checkout for both; everything under
-`artifacts/` that `tools/wasi-apps/build.sh` stages, linked into the
+`artifacts/` that `helios-cli wasi-tools build` stages, linked into the
 baseline worktree entry by entry rather than copied. What differs is the
 kernel image, the bootfs it carries (the compiler plugin included), the
 `helios-inspector`/`helios-cli` that build and boot it and the Wasmtime

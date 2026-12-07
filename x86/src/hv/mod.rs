@@ -250,41 +250,45 @@ impl Hardware {
 
     /// Tears down VMX on the executing processor (`VMCLEAR` any loaded VMCS,
     /// `VMXOFF`, clear `CR4.VMXE`, and acknowledge any waiters) before
-    /// `stop_current` halts or hibernate suspends.
+    /// `stop_current` halts, hibernate suspends, or early-boot hibernate
+    /// restore enters its trampoline.
     fn teardown_local(&self) {
         let cpu = current_processor();
         let idx = usize::from(cpu.id());
         let slot = &self.per_cpu[idx];
-        if !slot.vmx_on.load(Ordering::Relaxed) {
-            return;
-        }
-        let current_vmcs = slot.loaded_vmcs.swap(0, Ordering::AcqRel);
-        if current_vmcs != 0 {
-            // SAFETY: this processor is in VMX root operation with interrupts
-            // masked and `current_vmcs` was its loaded VMCS.
-            unsafe {
-                let _ = vmclear(current_vmcs);
+        with_local_interrupts_masked(|| {
+            if !slot.vmx_on.load(Ordering::Relaxed) {
+                return;
             }
-            slot.load_epoch.fetch_add(1, Ordering::AcqRel);
-        }
-        // SAFETY: all local VMCSes were cleared above; `vmxoff` leaves VMX
-        // root operation cleanly before `cli; hlt` or hibernate suspend.
-        unsafe {
-            let _ = vmxoff();
-        }
-        slot.vmx_on.store(false, Ordering::SeqCst);
-        let cr4 = read_cr4() & !CR4_VMXE;
-        // SAFETY: VMX root operation ended via `vmxoff`, so clearing `CR4.VMXE`
-        // is valid and restores non-VMX CR4 state.
-        unsafe {
-            write_cr4(cr4);
-        }
-        // Wake any concurrent remote `VMCLEAR` or `INVEPT` waiters targeting
-        // this departing processor.
-        let seq = self.invept.seq.load(Ordering::SeqCst);
-        self.invept.acked[idx].fetch_max(seq, Ordering::Release);
-        self.invept.progress.notify_all();
-        slot.clear_ack.fetch_add(1, Ordering::Release);
+            let current_vmcs = slot.loaded_vmcs.swap(0, Ordering::AcqRel);
+            if current_vmcs != 0 {
+                // SAFETY: this processor is in VMX root operation with interrupts
+                // masked and `current_vmcs` was its loaded VMCS.
+                unsafe { vmclear(current_vmcs) }.unwrap_or_else(|status| {
+                    panic!("VMCLEAR failed during VMX teardown (status={status})")
+                });
+                slot.load_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            // SAFETY: all local VMCSes were cleared above; `vmxoff` leaves VMX
+            // root operation cleanly before `cli; hlt`, hibernate suspend, or
+            // hibernate restore trampoline handoff.
+            unsafe { vmxoff() }.unwrap_or_else(|status| {
+                panic!("VMXOFF failed during VMX teardown (status={status})")
+            });
+            slot.vmx_on.store(false, Ordering::SeqCst);
+            let cr4 = read_cr4() & !CR4_VMXE;
+            // SAFETY: VMX root operation ended via `vmxoff`, so clearing `CR4.VMXE`
+            // is valid and restores non-VMX CR4 state.
+            unsafe {
+                write_cr4(cr4);
+            }
+            // Wake any concurrent remote `VMCLEAR` or `INVEPT` waiters targeting
+            // this departing processor.
+            let seq = self.invept.seq.load(Ordering::SeqCst);
+            self.invept.acked[idx].fetch_max(seq, Ordering::Release);
+            self.invept.progress.notify_all();
+            slot.clear_ack.fetch_add(1, Ordering::Release);
+        });
     }
 
     fn enable_local(&self) {
@@ -415,12 +419,18 @@ impl Hypervisor {
     }
 }
 
-/// Called from `smp::stop_current_processor` and hibernate suspend with local
-/// interrupts masked.
-pub(crate) fn teardown_current_processor() {
+/// Zero-sized witness that the executing processor has left VMX root operation
+/// (`VMXOFF`) with no active VMCS and `CR4.VMXE` cleared.
+#[must_use]
+pub(crate) struct VmxQuiesced(());
+
+/// Called from `smp::stop_current_processor`, hibernate suspend, and early-boot
+/// hibernate restore handoff.
+pub(crate) fn teardown_current_processor() -> VmxQuiesced {
     if let Some(hardware) = smp::current_runtime().hv_hardware() {
         hardware.teardown_local();
     }
+    VmxQuiesced(())
 }
 
 /// Called from `HV_IPI_INTERRUPT_VECTOR` handler with local interrupts masked.
@@ -755,6 +765,7 @@ unsafe impl Stage2Space for Space {
             id,
             last_cpu: None,
             launched_epoch: 0,
+            vpid_dirty: true,
             prepared: None,
             completion: None,
             failed: false,
@@ -850,6 +861,8 @@ pub struct Vcpu {
     /// detect whether `VMRESUME` can be used or remote `VMCLEAR` is required.
     last_cpu: Option<ProcessorId>,
     launched_epoch: u64,
+    /// Set on vCPU creation and reset so the next entry flushes VPID TLB state.
+    vpid_dirty: bool,
     prepared: Option<(ProcessorId, Duration)>,
     completion: Option<Completion>,
     failed: bool,
@@ -888,6 +901,14 @@ impl Vcpu {
             && self.launched_epoch == current_epoch
             && current_epoch != 0
         {
+            if self.vpid_dirty {
+                // SAFETY: this processor is in VMX root operation with interrupts
+                // masked and `self.space.lease.id` is a valid non-zero VPID.
+                unsafe {
+                    invvpid_single(&hw.features, self.space.lease.id);
+                }
+                self.vpid_dirty = false;
+            }
             return Ok(true);
         }
         if current_loaded != 0 && current_loaded != vmcs_phys {
@@ -917,6 +938,15 @@ impl Vcpu {
             let _ = epoch;
             self.write_static_vmcs_fields()?;
         }
+        // Flush this space's VPID whenever the loaded VMCS changes (vCPU
+        // migration or multiple vCPUs sharing a host processor) so stale guest
+        // Stage-1 / PCID / global TLB translations are never reused.
+        // SAFETY: this processor is in VMX root operation with interrupts
+        // masked and `self.space.lease.id` is a valid non-zero VPID.
+        unsafe {
+            invvpid_single(&hw.features, self.space.lease.id);
+        }
+        self.vpid_dirty = false;
         Ok(false)
     }
 
@@ -1228,13 +1258,30 @@ impl Vcpu {
         if hw.features.switch_pat {
             r.pat = vmr(field::GUEST_IA32_PAT)?;
         }
+        // Preserve guest-loaded segment descriptors across future `set_regs` calls.
+        r.explicit_segments = true;
         self.interruptibility = vmr(field::GUEST_INTERRUPTIBILITY_INFO)? as u32;
         self.pending_dbg_exceptions = vmr(field::GUEST_PENDING_DBG_EXCEPTIONS)?;
 
-        // Preserve any external interrupt whose delivery collided with this VM exit.
+        // Preserve any external interrupt or hardware exception whose delivery
+        // collided with this VM exit (Intel SDM Vol. 3C §28.2.4).
         let idt_vec = vmr(field::IDT_VECTORING_INFO_FIELD)? as u32;
-        if idt_vec & (1 << 31) != 0 && ((idt_vec >> 8) & 7) == 0 && self.pending_irq.is_none() {
-            self.pending_irq = Some((idt_vec & 0xff) as u8);
+        if idt_vec & (1 << 31) != 0 {
+            let vector = (idt_vec & 0xff) as u8;
+            match (idt_vec >> 8) & 7 {
+                0 if self.pending_irq.is_none() => {
+                    self.pending_irq = Some(vector);
+                }
+                3 if self.pending_exception.is_none() => {
+                    let error_code = if idt_vec & (1 << 11) != 0 {
+                        Some(vmr(field::IDT_VECTORING_ERROR_CODE)? as u32)
+                    } else {
+                        None
+                    };
+                    self.pending_exception = Some(PendingException { vector, error_code });
+                }
+                _ => {}
+            }
         }
 
         Ok(RawExit {
@@ -1386,6 +1433,7 @@ impl Vcpu {
         let raw_exit = self.read_guest_vmcs_fields()?;
         let mut ctx = ExitDecodeContext {
             vcpu_id: self.id,
+            tsc_hz: hw.timebase.duration_to_ticks(Duration::from_secs(1)),
             features: &hw.features,
             host_xcr0: hw.host_xcr0,
             space: &self.space,
@@ -1451,7 +1499,9 @@ unsafe impl GuestVcpu for Vcpu {
     }
 
     async fn wait_for_interrupt(&mut self) -> Result<(), HvError> {
-        if self.pending_irq.is_some() && self.can_deliver_pending_irq() {
+        if (self.pending_irq.is_some() && self.can_deliver_pending_irq())
+            || (self.irq_window && self.can_inject_irq())
+        {
             return Ok(());
         }
         core::future::pending().await
@@ -1490,6 +1540,7 @@ unsafe impl GuestVcpu for Vcpu {
         self.pending_irq = None;
         self.pending_exception = None;
         self.irq_window = false;
+        self.vpid_dirty = true;
         self.prepared = None;
         self.completion = None;
         self.failed = false;

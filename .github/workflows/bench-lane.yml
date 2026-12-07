@@ -155,18 +155,18 @@ jobs:
         uses: ./helios/.github/actions/ghcr-pull
         with:
           package: helios-wasi-artifacts
-          tag: v2-${{ hashFiles('helios/tools/wasi-apps/**', 'helios/tools/branch-hints/**', 'helios/api/**', 'helios/api-macro/**', 'helios/wit/**', 'helios/rust-toolchain.toml') }}
+          tag: v3-${{ hashFiles('helios/cli/src/wasi_tools.rs', 'helios/tools/wasi-apps/**', 'helios/tools/branch-hints/**', 'helios/api/**', 'helios/api-macro/**', 'helios/wit/**', 'helios/rust-toolchain.toml') }}
           root: helios/artifacts
       - name: Stage WASI tooling artifacts
         if: steps.artifact-cache.outputs.hit != 'true'
         working-directory: helios
-        run: tools/wasi-apps/build.sh
+        run: cargo run --release -p helios-cli -- wasi-tools build
       - name: Publish WASI tooling artifacts to GHCR
         if: steps.artifact-cache.outputs.hit != 'true'
         uses: ./helios/.github/actions/ghcr-push
         with:
           package: helios-wasi-artifacts
-          tag: v2-${{ hashFiles('helios/tools/wasi-apps/**', 'helios/tools/branch-hints/**', 'helios/api/**', 'helios/api-macro/**', 'helios/wit/**', 'helios/rust-toolchain.toml') }}
+          tag: v3-${{ hashFiles('helios/cli/src/wasi_tools.rs', 'helios/tools/wasi-apps/**', 'helios/tools/branch-hints/**', 'helios/api/**', 'helios/api-macro/**', 'helios/wit/**', 'helios/rust-toolchain.toml') }}
           root: helios/artifacts
           paths: wasi-tools python3-root wasix
       - name: Install inferno flamegraph renderer

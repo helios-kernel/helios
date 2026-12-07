@@ -590,10 +590,29 @@ pub(crate) fn connect_client_with_expectation(
     boot_expectation: Option<ready::BootExpectation>,
     identity: Option<&helios_inspector_protocol::auth::ClientIdentity>,
 ) -> Result<serial::RpcClient, ConnectError> {
+    let (client, _, _) = connect_client_with_observation(device, baud, boot_expectation, identity)?;
+    Ok(client)
+}
+
+pub(crate) fn connect_client_with_observation(
+    device: &str,
+    baud: u32,
+    boot_expectation: Option<ready::BootExpectation>,
+    identity: Option<&helios_inspector_protocol::auth::ClientIdentity>,
+) -> Result<
+    (
+        serial::RpcClient,
+        Option<ready::BootConsoleObservation>,
+        std::time::Instant,
+    ),
+    ConnectError,
+> {
     runtime::block_on(async move {
         let io = serial::open(device, baud).await?;
         if let Some(expectation) = boot_expectation {
-            Ok(ready::connect_after_boot_with_expectation(io, identity, expectation).await?)
+            let (client, observation, rpc_ready_at) =
+                ready::connect_after_boot_with_observation(io, identity, expectation).await?;
+            Ok((client, Some(observation), rpc_ready_at))
         } else {
             let (read, write) = io.into_split();
             let mut client = match identity {
@@ -614,7 +633,7 @@ pub(crate) fn connect_client_with_expectation(
                 None => serial::RpcClient::new(read, write)?,
             };
             ready::wait_until_ready(&mut client).await?;
-            Ok(client)
+            Ok((client, None, std::time::Instant::now()))
         }
     })
 }

@@ -12,7 +12,7 @@ The loop this script drives is described in docs/pgo.md section (b):
    counters to stdout at exit, which is the channel the inspector already
    brings back;
 4. `helios-branch-hints record` sums the runs into the profile
-   `tools/wasi-apps/build.sh` writes back into the rebuilt artifact.
+   `helios-cli wasi-tools build` writes back into the rebuilt artifact.
 
 The workload command lines are read from workloads.json rather than
 repeated here, so a profile is recorded from the same work the benchmark

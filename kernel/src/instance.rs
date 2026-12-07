@@ -1457,14 +1457,21 @@ impl StoragePayer {
         &self.share
     }
 
-    /// A payer that belongs to no registry entry, for tests of code that
-    /// takes one and does not read it.
-    #[cfg(test)]
-    pub(crate) fn for_test() -> Self {
+    /// A payer for kernel-owned persistent filesystem maintenance (such as
+    /// storing or scrubbing compiled `cwasm` cache entries on btrfs) that is
+    /// not charged to any user instance's memory-storage share.
+    pub(crate) fn kernel() -> Self {
         Self {
             share: Arc::new(StorageShare::default()),
             requester: InstanceId::from_raw(0),
         }
+    }
+
+    /// A payer that belongs to no registry entry, for tests of code that
+    /// takes one and does not read it.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self::kernel()
     }
 }
 

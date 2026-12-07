@@ -55,12 +55,28 @@ const PROCESSOR_DEVICE_HID: &str = "ACPI0007";
 /// The `_EJ0` argument that ejects (ACPI 6.5 §6.3.3).
 const EJECT: u64 = 1;
 
+/// `_STA` bit 0: device is present (ACPI 6.5 §6.3.7, Table 6.17).
+const STA_PRESENT: u64 = 1 << 0;
+/// `_STA` bit 3: device is functioning properly (ACPI 6.5 §6.3.7, Table 6.17).
+const STA_FUNCTIONING: u64 = 1 << 3;
+
+/// Affinity fields of `MPIDR_EL1` carried in MADT GICC entries: Aff0..Aff2 in
+/// bits 0..24 and Aff3 in bits 32..40 (ACPI 6.5 §5.2.12.14).
+const MPIDR_AFFINITY_MASK: u64 = 0x0000_00ff_00ff_ffff;
+
 /// A processor's identity as its MADT interrupt-controller structure
-/// gives it, decoded from the structures in its `_MAT`.
+/// gives it, decoded from the structures in its `_MAT` (or, where an
+/// architecture allows, from its `_UID` when `_MAT` is absent).
 pub trait InterruptControllerEntry: Copy + fmt::Debug {
     /// Decodes `structure` (type byte, length byte and body), or `None`
     /// when it is not a processor structure of this architecture.
     fn decode(structure: &[u8]) -> Option<Self>;
+
+    /// Builds a processor identity from the processor object's `_UID` when
+    /// firmware omits `_MAT`, or `None` when this architecture requires `_MAT`.
+    fn from_uid(_uid: u32) -> Option<Self> {
+        None
+    }
 }
 
 /// An x86 processor's local APIC id, from a Processor Local APIC
@@ -85,18 +101,65 @@ impl InterruptControllerEntry for LocalApicId {
     }
 }
 
+/// An AArch64 processor's identity from either its `_MAT` GIC CPU Interface
+/// structure (MADT type 11, ACPI 6.5 §5.2.12.14) or its `_UID` (ACPI 6.5 §8.4),
+/// which VMMs such as Cloud Hypervisor publish without `_MAT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GiccProcessorId {
+    /// Decoded from a `_MAT` GICC structure: the masked `MPIDR` affinity bits
+    /// and the ACPI Processor UID.
+    Madt { mpidr: u64, uid: u32 },
+    /// Evaluated from the processor object's `_UID` when no `_MAT` is present.
+    Uid(u32),
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(acpi::sdt::madt::GiccEntry, processor_uid) == 8);
+    assert!(core::mem::offset_of!(acpi::sdt::madt::GiccEntry, mpidr) == 68);
+};
+
+impl InterruptControllerEntry for GiccProcessorId {
+    fn decode(structure: &[u8]) -> Option<Self> {
+        // ACPI 6.5 §5.2.12.14: GICC type is 0x0b; length is 76 in ACPI 5.0,
+        // 80 in ACPI 5.1–6.2, and 82 in ACPI 6.3+.
+        const GICC: u8 = 0x0b;
+        const GICC_MIN_LEN: usize = 76;
+        if structure.len() < GICC_MIN_LEN
+            || structure[0] != GICC
+            || usize::from(structure[1]) < GICC_MIN_LEN
+        {
+            return None;
+        }
+        let uid = u32::from_le_bytes(structure[8..12].try_into().ok()?);
+        let mpidr = u64::from_le_bytes(structure[68..76].try_into().ok()?) & MPIDR_AFFINITY_MASK;
+        Some(Self::Madt { mpidr, uid })
+    }
+
+    fn from_uid(uid: u32) -> Option<Self> {
+        Some(Self::Uid(uid))
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ProcessorError {
     #[error("evaluating {path} failed: {error:?}")]
     Aml { path: AmlName, error: AmlError },
     #[error("{path} has no _MAT, which says which MADT processor it is")]
     MissingMat { path: AmlName },
+    #[error("{path} has neither _MAT nor _UID, so it cannot be mapped to a MADT processor")]
+    MissingIdentity { path: AmlName },
     #[error("{path}._MAT is a {typ:?}, not a buffer of MADT structures")]
     MatNotBuffer { path: AmlName, typ: ObjectType },
     #[error("{path}._MAT {mat:02x?} holds no processor structure this architecture defines")]
     MatWithoutProcessor { path: AmlName, mat: Vec<u8> },
+    #[error("{path}._UID is a {typ:?}, not an integer processor UID")]
+    UidNotInteger { path: AmlName, typ: ObjectType },
+    #[error("{path}._UID value {value:#x} does not fit a 32-bit ACPI processor UID")]
+    UidOutOfRange { path: AmlName, value: u64 },
+    #[error("{path}._STA is a {typ:?}, not an integer")]
+    StaNotInteger { path: AmlName, typ: ObjectType },
     #[error(
-        "firmware notified {path}, whose _MAT names {entry}, but no processor of the possible \
+        "firmware notified {path}, whose identity is {entry}, but no processor of the possible \
          set the MADT described at boot has that identity"
     )]
     NoSlot { path: AmlName, entry: String },
@@ -156,6 +219,9 @@ impl<Entry: InterruptControllerEntry> ProcessorObjects<Entry> {
                     continue;
                 }
             };
+            if action == HotplugAction::Insert && !processor_is_present(interpreter, &object)? {
+                continue;
+            }
             if action == HotplugAction::Eject && !has_object(interpreter, &object, "_EJ0")? {
                 tracing::warn!(%object, "eject requested of a processor with no _EJ0");
                 ost(interpreter, &object, value, OST_EJECT_NOT_SUPPORTED)?;
@@ -284,27 +350,90 @@ fn is_processor<H: Handler>(
     }
 }
 
-/// The identity `object`'s `_MAT` gives.
+/// Evaluates `object`'s `_STA` (when present) to decide whether a Device/Bus
+/// Check names a present, functioning processor (ACPI 6.5 §6.3.7).
+fn processor_is_present<H: Handler>(
+    interpreter: &Interpreter<H>,
+    object: &AmlName,
+) -> Result<bool, ProcessorError> {
+    let path = child_path(object, "_STA")?;
+    let Some(status) = interpreter
+        .evaluate_if_present(path.clone(), Vec::new())
+        .map_err(|error| ProcessorError::Aml { path, error })?
+    else {
+        // ACPI 6.5 §6.3.7: an omitted `_STA` means present, enabled, and functioning.
+        return Ok(true);
+    };
+    let Object::Integer(sta) = *status else {
+        return Err(ProcessorError::StaNotInteger {
+            path: object.clone(),
+            typ: status.typ(),
+        });
+    };
+    if sta & STA_PRESENT == 0 {
+        tracing::debug!(%object, sta, "processor check ignored: _STA reports not present");
+        return Ok(false);
+    }
+    if sta & STA_FUNCTIONING == 0 {
+        tracing::warn!(%object, sta, "processor check ignored: _STA reports not functioning");
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// The identity `object`'s `_MAT` (or, where supported, `_UID`) gives.
 fn processor_entry<Entry: InterruptControllerEntry, H: Handler>(
     interpreter: &Interpreter<H>,
     object: &AmlName,
 ) -> Result<Entry, ProcessorError> {
-    let path = child_path(object, "_MAT")?;
-    let mat = interpreter
-        .evaluate_if_present(path.clone(), Vec::new())
-        .map_err(|error| ProcessorError::Aml { path, error })?
-        .ok_or_else(|| ProcessorError::MissingMat {
+    let mat_path = child_path(object, "_MAT")?;
+    if let Some(mat) = interpreter
+        .evaluate_if_present(mat_path.clone(), Vec::new())
+        .map_err(|error| ProcessorError::Aml {
+            path: mat_path,
+            error,
+        })?
+    {
+        let Object::Buffer(bytes) = &*mat else {
+            return Err(ProcessorError::MatNotBuffer {
+                path: object.clone(),
+                typ: mat.typ(),
+            });
+        };
+        return decode_mat(bytes).ok_or_else(|| ProcessorError::MatWithoutProcessor {
+            path: object.clone(),
+            mat: bytes.clone(),
+        });
+    }
+
+    if Entry::from_uid(0).is_none() {
+        return Err(ProcessorError::MissingMat {
+            path: object.clone(),
+        });
+    }
+
+    let uid_path = child_path(object, "_UID")?;
+    let uid_obj = interpreter
+        .evaluate_if_present(uid_path.clone(), Vec::new())
+        .map_err(|error| ProcessorError::Aml {
+            path: uid_path,
+            error,
+        })?
+        .ok_or_else(|| ProcessorError::MissingIdentity {
             path: object.clone(),
         })?;
-    let Object::Buffer(bytes) = &*mat else {
-        return Err(ProcessorError::MatNotBuffer {
+    let Object::Integer(raw) = *uid_obj else {
+        return Err(ProcessorError::UidNotInteger {
             path: object.clone(),
-            typ: mat.typ(),
+            typ: uid_obj.typ(),
         });
     };
-    decode_mat(bytes).ok_or_else(|| ProcessorError::MatWithoutProcessor {
+    let uid = u32::try_from(raw).map_err(|_| ProcessorError::UidOutOfRange {
         path: object.clone(),
-        mat: bytes.clone(),
+        value: raw,
+    })?;
+    Entry::from_uid(uid).ok_or_else(|| ProcessorError::MissingIdentity {
+        path: object.clone(),
     })
 }
 

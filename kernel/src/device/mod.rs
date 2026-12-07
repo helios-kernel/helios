@@ -44,6 +44,7 @@
 //! with it. Backends contribute discovery and the two hook tables in
 //! [`platform`], and no driver logic at all.
 
+mod audio;
 mod grant;
 mod handle;
 mod interrupt;
@@ -51,6 +52,10 @@ mod lease;
 mod owner;
 mod platform;
 mod registry;
+
+pub use audio::{
+    AUDIO_DRIVER_QUEUE_DEPTH, AudioDriverRequest, PluginAudioSlot, PluginPlaybackDevice,
+};
 
 pub use grant::{
     DEFAULT_DMA_BUDGET_BYTES, DeviceGrant, DeviceName, DmaBudget, GrantError, GrantInterrupt,

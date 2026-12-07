@@ -353,8 +353,15 @@ fn l1tf_safe_swap_leaf_encoding_and_round_trip() {
 
     for (addr, tok, buf) in saved {
         memory.take_shootdowns();
-        let restored = space.swap_in_page(addr, &buf).expect("swap in");
-        assert_eq!(restored, tok);
+        let stale = token(tok.raw().wrapping_add(100));
+        assert_eq!(
+            space.swap_in_page(addr, stale, |dst| dst.fill(0xEE)),
+            Err(AddressSpaceError::SwapTokenChanged),
+            "stale token must be refused without consuming the swap entry"
+        );
+        space
+            .swap_in_page(addr, tok, |dst| dst.copy_from_slice(&buf))
+            .expect("swap in");
         assert!(
             memory.take_shootdowns().is_empty(),
             "not-present to present needs no remote shootdown"
@@ -516,7 +523,10 @@ fn commit_decommit_release_substitute_and_protect_handle_swapped_pages() {
         "protecting a swap leaf touches no present PTE and needs no shootdown"
     );
     // Swapping page 2 back in reinstates it with the flags `ensure_accessible_subranges` set.
-    assert_eq!(space.swap_in_page(page2.start, &scratch), Ok(token(3)));
+    assert_eq!(
+        space.swap_in_page(page2.start, token(3), |dst| dst.copy_from_slice(&scratch)),
+        Ok(())
+    );
     let raw2 = memory.raw_leaf(page2.start.raw()).expect("page 2");
     assert_eq!(raw2 & PageTableFlags::WRITABLE.bits(), 0);
     assert_eq!(raw2 & PageTableFlags::NO_EXECUTE.bits(), 0);
@@ -537,7 +547,11 @@ fn commit_decommit_release_substitute_and_protect_handle_swapped_pages() {
         .expect("substitute mixed present+swapped");
     assert_eq!(drain_sorted(&space), [token(4)]);
     assert_eq!(
-        space.swap_in_page(VirtAddr::new(range.start.raw() + 3 * PAGE), &scratch),
+        space.swap_in_page(
+            VirtAddr::new(range.start.raw() + 3 * PAGE),
+            token(4),
+            |dst| dst.copy_from_slice(&scratch)
+        ),
         Err(AddressSpaceError::NotSwapped)
     );
 
@@ -593,8 +607,8 @@ fn protect_and_decommit_span_swapped_pages_and_preserve_bytes_and_flags() {
     assert_eq!(memory.take_shootdowns(), [(page0.raw(), 3 * PAGE)]);
 
     assert_eq!(
-        space.swap_in_page(middle, &swapped_bytes),
-        Ok(token(71)),
+        space.swap_in_page(middle, token(71), |dst| dst.copy_from_slice(&swapped_bytes)),
+        Ok(()),
         "swap-in restores the page after protect"
     );
     assert_eq!(read_committed_page(&space, middle), swapped_bytes);

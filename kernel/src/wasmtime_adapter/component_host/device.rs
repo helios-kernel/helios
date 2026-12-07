@@ -209,6 +209,12 @@ where
         Ok(self.table.get(&handle)?.device().as_str().to_string())
     }
 
+    fn hardware_id(&mut self, handle: Resource<GrantHandle>) -> wasmtime::Result<String> {
+        let device = *self.table.get(&handle)?.device();
+        let lease = self.device.lease_for_mut(&device).map_err(stale(&device))?;
+        Ok(lease.grant().hardware_id().as_str().to_string())
+    }
+
     fn regions(
         &mut self,
         handle: Resource<GrantHandle>,

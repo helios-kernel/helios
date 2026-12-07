@@ -1,14 +1,17 @@
 use std::io;
 use std::pin::Pin;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_io::AsyncRead;
 use futures_lite::io::{AsyncReadExt, Cursor};
-use helios_inspector_protocol::auth::{AuthError, ClientIdentity, TransportKind, client_handshake};
+use helios_inspector_protocol::auth::{
+    AuthError, ClientIdentity, TransportKind, client_handshake_with_console,
+};
 use helios_inspector_protocol::wire::ConsoleLineSink;
 use helios_wit_rpc::RpcError;
 use helios_wit_rpc::inspector::helios::system::inspect;
+use serde::{Deserialize, Serialize};
 
 use crate::runtime;
 use crate::serial::{RpcClient, RpcReader, SerialIo};
@@ -95,6 +98,165 @@ const PANIC_TRAILER_QUIET_PERIOD: Duration = Duration::from_secs(2);
 const DEBUGGER_RUN_STAGE: &str = "run:begin";
 const DEBUGGER_RESUME_STAGE: &str = "resume:ok";
 const RESUMED_LOG_SUBSTRING: &str = "resumed from hibernate image";
+const BOOT_PHASES_MARKER: &str = "[helios_kernel::boot::phases]";
+const KERNEL_LOG_MARKER: &str = "[helios_kernel";
+
+/// Kernel bring-up phase timestamps parsed from the single
+/// `[helios_kernel::boot::phases]` console event, in nanoseconds of kernel
+/// monotonic uptime.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct KernelBootPhases {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) phase_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) allocator_primed_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) logger_up_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) root_entropy_seeded_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) devices_installed_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) engine_built_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) program_service_ready_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) secondaries_online_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) init_spawned_ns: Option<u64>,
+}
+
+/// Host-side observations collected while draining the guest console until
+/// the debugger's `[KDBG run:begin]` stage marker arrives.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct BootConsoleObservation {
+    /// Host monotonic instant when the first kernel byte arrived on the debug
+    /// serial console.
+    pub(crate) first_kernel_byte_at: Option<Instant>,
+    /// Parsed `[helios_kernel::boot::phases]` line, if observed before
+    /// `[KDBG run:begin]`.
+    pub(crate) kernel_phases: Option<KernelBootPhases>,
+}
+
+/// Combined host-side and kernel-side timing for one VM boot.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct BootTiming {
+    /// Milliseconds from QEMU spawn to the first kernel byte on the console.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) first_kernel_byte_ms: Option<f64>,
+    /// Milliseconds from QEMU spawn until the inspector's readiness RPC
+    /// returned.
+    pub(crate) rpc_ready_ms: f64,
+    /// Kernel monotonic uptime of each bring-up boundary in nanoseconds, when
+    /// the kernel emitted `[helios_kernel::boot::phases]` before RPC handover.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) kernel_phases: Option<KernelBootPhases>,
+}
+
+impl BootTiming {
+    pub(crate) fn from_instants(
+        qemu_spawned_at: Instant,
+        observation: BootConsoleObservation,
+        rpc_ready_at: Instant,
+    ) -> Self {
+        let first_kernel_byte_ms = observation
+            .first_kernel_byte_at
+            .map(|at| at.saturating_duration_since(qemu_spawned_at).as_secs_f64() * 1_000.0);
+        let rpc_ready_ms = rpc_ready_at
+            .saturating_duration_since(qemu_spawned_at)
+            .as_secs_f64()
+            * 1_000.0;
+        Self {
+            first_kernel_byte_ms,
+            rpc_ready_ms,
+            kernel_phases: observation.kernel_phases,
+        }
+    }
+
+    pub(crate) fn format_line(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut line = String::from("boot timing");
+        if let Some(first_ms) = self.first_kernel_byte_ms {
+            let _ = write!(line, " first_kernel_byte_ms={first_ms:.2}");
+        }
+        let _ = write!(line, " rpc_ready_ms={:.2}", self.rpc_ready_ms);
+        if let Some(phases) = &self.kernel_phases {
+            let fields = [
+                ("allocator_primed_ns", phases.allocator_primed_ns),
+                ("logger_up_ns", phases.logger_up_ns),
+                ("root_entropy_seeded_ns", phases.root_entropy_seeded_ns),
+                ("devices_installed_ns", phases.devices_installed_ns),
+                ("engine_built_ns", phases.engine_built_ns),
+                ("program_service_ready_ns", phases.program_service_ready_ns),
+                ("secondaries_online_ns", phases.secondaries_online_ns),
+                ("init_spawned_ns", phases.init_spawned_ns),
+            ];
+            for (name, value) in fields {
+                if let Some(ns) = value {
+                    let _ = write!(line, " {name}={ns}");
+                }
+            }
+        }
+        line
+    }
+}
+
+/// Parses a kernel `[helios_kernel::boot::phases]` log line into structured
+/// phase timestamps. Returns `None` for any line that does not carry that
+/// target or contains no recognizable phase fields.
+pub(crate) fn parse_kernel_boot_phases(line: &str) -> Option<KernelBootPhases> {
+    let (_, rest) = line.split_once(BOOT_PHASES_MARKER)?;
+    let mut phases = KernelBootPhases::default();
+    let mut parsed_any = false;
+    for token in rest.split_ascii_whitespace() {
+        let Some((key, raw_value)) = token.split_once('=') else {
+            continue;
+        };
+        let Ok(value) = raw_value.parse::<u64>() else {
+            continue;
+        };
+        match key {
+            "phase_count" => {
+                phases.phase_count = Some(value);
+            }
+            "allocator_primed_ns" => {
+                phases.allocator_primed_ns = Some(value);
+                parsed_any = true;
+            }
+            "logger_up_ns" => {
+                phases.logger_up_ns = Some(value);
+                parsed_any = true;
+            }
+            "root_entropy_seeded_ns" => {
+                phases.root_entropy_seeded_ns = Some(value);
+                parsed_any = true;
+            }
+            "devices_installed_ns" => {
+                phases.devices_installed_ns = Some(value);
+                parsed_any = true;
+            }
+            "engine_built_ns" => {
+                phases.engine_built_ns = Some(value);
+                parsed_any = true;
+            }
+            "program_service_ready_ns" => {
+                phases.program_service_ready_ns = Some(value);
+                parsed_any = true;
+            }
+            "secondaries_online_ns" => {
+                phases.secondaries_online_ns = Some(value);
+                parsed_any = true;
+            }
+            "init_spawned_ns" => {
+                phases.init_spawned_ns = Some(value);
+                parsed_any = true;
+            }
+            _ => {}
+        }
+    }
+    parsed_any.then_some(phases)
+}
 /// Bytes one serial line may gather before it is rendered anyway.
 ///
 /// A guest that stops emitting newlines — a corrupted stream, a binary
@@ -141,16 +303,27 @@ fn parse_boot_sync_timeout(raw: Option<std::ffi::OsString>) -> Result<Duration, 
     Ok(Duration::from_secs(seconds))
 }
 
+#[cfg(test)]
 pub(crate) async fn connect_after_boot_with_expectation(
     io: SerialIo,
     identity: Option<&ClientIdentity>,
     expectation: BootExpectation,
 ) -> Result<RpcClient, BootError> {
+    let (client, _, _) = connect_after_boot_with_observation(io, identity, expectation).await?;
+    Ok(client)
+}
+
+pub(crate) async fn connect_after_boot_with_observation(
+    io: SerialIo,
+    identity: Option<&ClientIdentity>,
+    expectation: BootExpectation,
+) -> Result<(RpcClient, BootConsoleObservation, Instant), BootError> {
     let (read, mut write) = io.into_split();
-    let mut read = wait_for_boot_with_expectation(read, expectation).await?;
+    let (mut read, observation) = wait_for_boot_with_observation(read, expectation).await?;
+    let (console, console_sink) = ConsoleEcho::remote_serial();
     let mut server_public_key = None;
     if let Some(identity) = identity {
-        let (hello, _, _) = client_handshake(
+        let (hello, _, _) = client_handshake_with_console(
             &mut read,
             &mut write,
             TransportKind::Serial,
@@ -158,13 +331,16 @@ pub(crate) async fn connect_after_boot_with_expectation(
             None,
             None,
             None,
+            Some(&console_sink),
         )
         .await?;
         server_public_key = Some(hello.machine_public_key);
     }
-    let mut client = RpcClient::new(read, write)?.with_server_public_key(server_public_key);
+    let mut client = RpcClient::with_console(read, write, console, console_sink)?
+        .with_server_public_key(server_public_key);
     wait_until_ready(&mut client).await?;
-    Ok(client)
+    let rpc_ready_at = Instant::now();
+    Ok((client, observation, rpc_ready_at))
 }
 
 /// Waits on the guest's serial line until the embedded debugger reports
@@ -187,24 +363,35 @@ pub(crate) async fn wait_for_boot(read: RpcReader) -> Result<RpcReader, BootErro
     wait_for_boot_with_expectation(read, BootExpectation::ColdBoot).await
 }
 
+#[cfg(test)]
 pub(crate) async fn wait_for_boot_with_expectation(
     read: RpcReader,
     expectation: BootExpectation,
 ) -> Result<RpcReader, BootError> {
+    let (read, _) = wait_for_boot_with_observation(read, expectation).await?;
+    Ok(read)
+}
+
+pub(crate) async fn wait_for_boot_with_observation(
+    read: RpcReader,
+    expectation: BootExpectation,
+) -> Result<(RpcReader, BootConsoleObservation), BootError> {
     let timeout = boot_sync_timeout()?;
     let echo = ConsoleEcho::new();
     let mut lines = SerialLines::new(read);
-    runtime::timeout(
+    let observation = runtime::timeout(
         timeout,
         wait_for_debugger_stage(&mut lines, &echo, expectation),
     )
     .await
     .ok_or(BootError::MarkersTimedOut)??;
     let (read, unframed) = lines.into_transport();
-    if unframed.is_empty() {
-        return Ok(read);
-    }
-    Ok(Box::new(Cursor::new(unframed).chain(read)))
+    let transport = if unframed.is_empty() {
+        read
+    } else {
+        Box::new(Cursor::new(unframed).chain(read))
+    };
+    Ok((transport, observation))
 }
 
 /// Keeps draining the guest's serial line for the rest of the session,
@@ -266,6 +453,12 @@ struct SerialLines<R> {
     filled: usize,
     taken: usize,
     line: Vec<u8>,
+    /// Host instant of the very first non-empty read on this transport.
+    first_byte_at: Option<Instant>,
+    /// Host instant when the current buffered chunk arrived.
+    chunk_received_at: Option<Instant>,
+    /// Host instant when the first byte of `line` arrived.
+    line_first_byte_at: Option<Instant>,
 }
 
 impl<R: AsyncRead + Unpin> SerialLines<R> {
@@ -276,7 +469,18 @@ impl<R: AsyncRead + Unpin> SerialLines<R> {
             filled: 0,
             taken: 0,
             line: Vec::new(),
+            first_byte_at: None,
+            chunk_received_at: None,
+            line_first_byte_at: None,
         }
+    }
+
+    fn first_byte_at(&self) -> Option<Instant> {
+        self.first_byte_at
+    }
+
+    fn line_first_byte_at(&self) -> Option<Instant> {
+        self.line_first_byte_at
     }
 
     /// The line [`Self::advance`] last framed.
@@ -307,6 +511,9 @@ impl<R: AsyncRead + Unpin> SerialLines<R> {
                 b'\n' => return true,
                 b'\r' => {}
                 other => {
+                    if self.line.is_empty() {
+                        self.line_first_byte_at = self.chunk_received_at;
+                    }
                     self.line.push(other);
                     if self.line.len() >= MAX_GUEST_LINE_BYTES {
                         return true;
@@ -329,6 +536,11 @@ impl<R: AsyncRead + Unpin> SerialLines<R> {
         let count =
             std::future::poll_fn(|cx| Pin::new(&mut *read).poll_read(cx, chunk.as_mut_slice()))
                 .await?;
+        if count > 0 {
+            let now = Instant::now();
+            self.first_byte_at.get_or_insert(now);
+            self.chunk_received_at = Some(now);
+        }
         self.filled = count;
         self.taken = 0;
         Ok(count)
@@ -338,6 +550,7 @@ impl<R: AsyncRead + Unpin> SerialLines<R> {
     /// whenever it has to read. `false` is end of stream.
     async fn advance(&mut self) -> io::Result<bool> {
         self.line.clear();
+        self.line_first_byte_at = None;
         loop {
             if self.frame_buffered() {
                 return Ok(true);
@@ -353,8 +566,9 @@ async fn wait_for_debugger_stage(
     lines: &mut SerialLines<RpcReader>,
     echo: &ConsoleEcho,
     expectation: BootExpectation,
-) -> Result<(), BootError> {
+) -> Result<BootConsoleObservation, BootError> {
     let mut saw_resumed_log = false;
+    let mut observation = BootConsoleObservation::default();
     loop {
         let framed = lines
             .advance()
@@ -365,11 +579,17 @@ async fn wait_for_debugger_stage(
         }
 
         if let Some(stage) = parse_stage_marker(lines.line())? {
+            if observation.first_kernel_byte_at.is_none() {
+                observation.first_kernel_byte_at = lines.line_first_byte_at();
+            }
             echo.stage(stage);
             match expectation {
                 BootExpectation::ColdBoot => {
                     if stage == DEBUGGER_RUN_STAGE {
-                        return Ok(());
+                        if observation.first_kernel_byte_at.is_none() {
+                            observation.first_kernel_byte_at = lines.first_byte_at();
+                        }
+                        return Ok(observation);
                     }
                 }
                 BootExpectation::Resume => {
@@ -380,11 +600,20 @@ async fn wait_for_debugger_stage(
                         if !saw_resumed_log {
                             return Err(BootError::MissingResumeLog);
                         }
-                        return Ok(());
+                        if observation.first_kernel_byte_at.is_none() {
+                            observation.first_kernel_byte_at = lines.first_byte_at();
+                        }
+                        return Ok(observation);
                     }
                 }
             }
         } else if let Some(text) = printable_guest_line(lines.line()) {
+            if observation.first_kernel_byte_at.is_none() && text.contains(KERNEL_LOG_MARKER) {
+                observation.first_kernel_byte_at = lines.line_first_byte_at();
+            }
+            if let Some(phases) = parse_kernel_boot_phases(&text) {
+                observation.kernel_phases = Some(phases);
+            }
             if text.contains(RESUMED_LOG_SUBSTRING) {
                 saw_resumed_log = true;
             }
@@ -994,5 +1223,85 @@ mod tests {
             );
             assert!(err.to_string().contains(BOOT_SYNC_TIMEOUT_ENV));
         }
+    }
+
+    #[test]
+    fn parses_kernel_boot_phases_line_with_ansi_and_all_fields() {
+        let line = "\x1b[1;32mINFO \x1b[0m [helios_kernel::boot::phases] \
+            phase_count=8 \
+            allocator_primed_ns=1200000 \
+            logger_up_ns=5400000 \
+            root_entropy_seeded_ns=11200000 \
+            devices_installed_ns=48900000 \
+            engine_built_ns=62100000 \
+            program_service_ready_ns=64300000 \
+            secondaries_online_ns=68500000 \
+            init_spawned_ns=182400000 ";
+        let parsed = parse_kernel_boot_phases(line).expect("boot phases line must parse");
+        assert_eq!(
+            parsed,
+            KernelBootPhases {
+                phase_count: Some(8),
+                allocator_primed_ns: Some(1_200_000),
+                logger_up_ns: Some(5_400_000),
+                root_entropy_seeded_ns: Some(11_200_000),
+                devices_installed_ns: Some(48_900_000),
+                engine_built_ns: Some(62_100_000),
+                program_service_ready_ns: Some(64_300_000),
+                secondaries_online_ns: Some(68_500_000),
+                init_spawned_ns: Some(182_400_000),
+            }
+        );
+    }
+
+    #[test]
+    fn parses_partial_kernel_boot_phases_and_ignores_unrelated_lines() {
+        assert_eq!(
+            parse_kernel_boot_phases("INFO  [helios_kernel] Kernel initialized"),
+            None
+        );
+        let partial = "INFO  [helios_kernel::boot::phases] phase_count=2 \
+            secondaries_online_ns=9000 init_spawned_ns=12000 bogus=abc";
+        let parsed = parse_kernel_boot_phases(partial).expect("partial boot phases must parse");
+        assert_eq!(parsed.phase_count, Some(2));
+        assert_eq!(parsed.allocator_primed_ns, None);
+        assert_eq!(parsed.secondaries_online_ns, Some(9_000));
+        assert_eq!(parsed.init_spawned_ns, Some(12_000));
+    }
+
+    #[test]
+    fn wait_for_boot_with_observation_captures_kernel_phases_and_first_kernel_byte() {
+        let stream = b"OpenSBI v1.3\n\
+            \x1b[1;32mINFO \x1b[0m [helios_kernel] Kernel initialized on bootstrap processor=0\n\
+            \x1b[1;32mINFO \x1b[0m [helios_kernel::boot::phases] phase_count=8 \
+            allocator_primed_ns=100 logger_up_ns=200 root_entropy_seeded_ns=300 \
+            devices_installed_ns=400 engine_built_ns=500 program_service_ready_ns=600 \
+            secondaries_online_ns=700 init_spawned_ns=800\n\
+            [KDBG boot]\n\
+            [KDBG run:begin]\n";
+        let spawned_at = Instant::now();
+        let transport: RpcReader = Box::new(ChunkedTransport::new(stream, &[13, 37, 29, 64], 0));
+        let (_, observation) = runtime::block_on(wait_for_boot_with_observation(
+            transport,
+            BootExpectation::ColdBoot,
+        ))
+        .expect("boot observation must succeed");
+        assert!(
+            observation.first_kernel_byte_at.is_some(),
+            "first kernel byte timestamp must be captured"
+        );
+        let phases = observation
+            .kernel_phases
+            .as_ref()
+            .expect("kernel phases must be parsed");
+        assert_eq!(phases.allocator_primed_ns, Some(100));
+        assert_eq!(phases.init_spawned_ns, Some(800));
+        let timing = BootTiming::from_instants(spawned_at, observation, Instant::now());
+        assert!(timing.first_kernel_byte_ms.is_some());
+        assert!(timing.rpc_ready_ms >= 0.0);
+        let formatted = timing.format_line();
+        assert!(formatted.contains("first_kernel_byte_ms="), "{formatted}");
+        assert!(formatted.contains("rpc_ready_ms="), "{formatted}");
+        assert!(formatted.contains("init_spawned_ns=800"), "{formatted}");
     }
 }
