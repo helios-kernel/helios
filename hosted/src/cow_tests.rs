@@ -255,11 +255,12 @@ fn cow_validation_protect_relocate_swap_substitute_and_remap() {
     assert_eq!(space.owned_resident_bytes(42), 0);
 
     // Unbroken CoW page refuses swap-out; broken CoW page swaps out and back in.
-    let mut page_buf = vec![0u8; PAGE];
     let token = SwapToken::new(7).expect("non-zero token");
+    let mut detached = Vec::new();
+    space.detach_pages(&[(slot.start, token)], &mut detached);
     assert_eq!(
-        space.swap_out_page(slot.start, token, &mut page_buf),
-        Err(AddressSpaceError::Substituted)
+        detached.pop().unwrap().unwrap_err(),
+        AddressSpaceError::Substituted
     );
     assert_eq!(space.resolve_cow_fault(slot.start), Ok(true));
     assert_eq!(space.owned_resident_bytes(42), PAGE as u64);
@@ -274,12 +275,13 @@ fn cow_validation_protect_relocate_swap_substitute_and_remap() {
         WriteFaultAction::CopyOnWrite
     );
 
-    assert_eq!(
-        space.swap_out_page(slot.start, token, &mut page_buf),
-        Ok(RW)
-    );
+    space.detach_pages(&[(slot.start, token)], &mut detached);
+    let page = detached.pop().unwrap().expect("detach broken CoW page");
+    assert_eq!(page.flags(), RW);
+    let page_buf = page.bytes().to_vec();
     assert_eq!(page_buf[17], 0xc3);
     assert_eq!(page_buf[0], 0x5a);
+    space.free_detached_page(page);
     assert_eq!(space.swap_in_page(slot.start, &page_buf), Ok(token));
     assert_eq!(read_byte(slot.start, 17), 0xc3);
 

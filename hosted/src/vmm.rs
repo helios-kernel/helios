@@ -37,8 +37,8 @@ use helios_hal::device::{DeviceRegion, DmaPlacement};
 use helios_hal::iommu::PhysicalRange;
 use helios_hal::pmm::PhysFrame;
 use helios_hal::vmm::{
-    AddressSpace, AddressSpaceError, CowImageId, PageAge, PageFlags, SwapToken, Translation,
-    VirtAddr, VirtRange,
+    AddressSpace, AddressSpaceError, CowImageId, DetachedPage, PageAge, PageFlags, PutBackError,
+    SwapToken, Translation, VirtAddr, VirtRange,
 };
 use helios_hal::{align_down, align_up};
 use helios_kernel::{
@@ -1233,19 +1233,27 @@ impl AddressSpace for HostedAddressSpace {
         }
     }
 
-    fn swap_out_page(
+    fn detach_pages(
         &self,
-        addr: VirtAddr,
-        token: SwapToken,
-        out: &mut [u8],
-    ) -> Result<PageFlags, AddressSpaceError> {
-        self.inner.swap.swap_out_page(
+        requests: &[(VirtAddr, SwapToken)],
+        out: &mut Vec<Result<DetachedPage, AddressSpaceError>>,
+    ) {
+        self.inner.swap.detach_pages(
             &mut self.inner.state.lock().reservations,
             self,
-            addr,
-            token,
+            requests,
             out,
-        )
+        );
+    }
+
+    fn put_back_page(&self, page: DetachedPage) -> Result<(), PutBackError> {
+        self.inner
+            .swap
+            .put_back_page(&mut self.inner.state.lock().reservations, self, page)
+    }
+
+    fn free_detached_page(&self, page: DetachedPage) {
+        self.inner.swap.free_detached_page(page);
     }
 
     fn swap_in_page(&self, addr: VirtAddr, bytes: &[u8]) -> Result<SwapToken, AddressSpaceError> {
@@ -1530,6 +1538,8 @@ impl SwapLeafFormat for HostedAddressSpace {
             }
         }
     }
+
+    fn detached(&self, _start: VirtAddr, _pages: usize) {}
 
     /// Copies the frame into the page and returns the frame to the pool:
     /// the host's page is the leaf and keeps its own backing.
@@ -2044,12 +2054,17 @@ mod tests {
             .map(|raw| SwapToken::new(raw).unwrap())
             .collect();
         fill(view.start.raw() as *mut u8, 0xc3, view.byte_len);
-        let mut page = vec![0_u8; PAGE_SIZE];
-        for (index, token) in tokens.iter().enumerate() {
+        let page = vec![0_u8; PAGE_SIZE];
+        let requests: Vec<(VirtAddr, SwapToken)> = tokens
+            .iter()
+            .enumerate()
+            .map(|(index, token)| (VirtAddr::new(range.start.raw() + index * PAGE_SIZE), *token))
+            .collect();
+        let mut outcomes = Vec::new();
+        address_space.detach_pages(&requests, &mut outcomes);
+        for (index, (outcome, token)) in outcomes.into_iter().zip(tokens.iter()).enumerate() {
+            address_space.free_detached_page(outcome.unwrap());
             let addr = VirtAddr::new(range.start.raw() + index * PAGE_SIZE);
-            address_space
-                .swap_out_page(addr, *token, &mut page)
-                .unwrap();
             assert_eq!(
                 AddressSpace::swapped_token(&address_space, addr),
                 Some(*token)
