@@ -7,7 +7,7 @@ autobins = false
 
 [dependencies]
 helios-api = { path = "../../api", default-features = false, features = ["channel", "input", "task"] }
-thiserror = { version = "2.0.20", default-features = false }
+thiserror = { version = "2.0.21", default-features = false }
 
 [lib]
 name = "helios_input_test"

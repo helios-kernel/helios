@@ -73,7 +73,7 @@ fn strip(path: &Path, original: &[u8]) -> Result<Vec<u8>, BootKernelError> {
     })?;
     for section in builder.sections.iter_mut() {
         if section.name.starts_with(b".debug_") {
-            if section.sh_flags & u64::from(SHF_ALLOC) != 0 {
+            if section.sh_flags.contains(SHF_ALLOC) {
                 return Err(BootKernelError::AllocatedDebugSection {
                     path: display(),
                     section: section.name.to_string(),
@@ -139,7 +139,10 @@ fn allocated_sections<'data>(
     image
         .sections()
         .filter(|section| {
-            section.elf_section_header().sh_flags(image.endian()) & u64::from(SHF_ALLOC) != 0
+            section
+                .elf_section_header()
+                .sh_flags(image.endian())
+                .contains(SHF_ALLOC)
         })
         .map(|section| {
             Ok(AllocatedSection {
@@ -179,7 +182,7 @@ mod tests {
         let text = builder.sections.add();
         text.name = b".text"[..].into();
         text.sh_type = SHT_PROGBITS;
-        text.sh_flags = u64::from(SHF_ALLOC | SHF_EXECINSTR);
+        text.sh_flags = SHF_ALLOC | SHF_EXECINSTR;
         text.sh_addralign = 16;
         text.data = SectionData::Data(vec![0xc3; 0x40].into());
         text.sh_size = 0x40;

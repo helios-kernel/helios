@@ -8,8 +8,8 @@ autobins = false
 [dependencies]
 async-channel = { version = "2.5.0", default-features = false }
 futures-io = { version = "0.3.34", default-features = false, features = ["std"] }
-futures-lite = { version = "2.6.1", default-features = false, features = ["std"] }
-futures-util = { version = "0.3.31", default-features = false, features = ["std", "async-await"] }
+futures-lite = { version = "2.7.0", default-features = false, features = ["std"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std", "async-await"] }
 helios-api = { path = "../../api", default-features = false, features = ["btrfs", "fs", "inspect", "instances", "ipc", "mounts", "net", "processors", "profiling", "programs", "serial", "snapshot", "tracing", "vsock"] }
 helios-wit-rpc = { workspace = true, default-features = false, features = ["inspector-rpc"] }
 

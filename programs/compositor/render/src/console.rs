@@ -305,13 +305,14 @@ impl LogConsole {
 fn draw_hint_text(target: &mut [u8], stride_bytes: usize, top: usize, columns: usize, text: &str) {
     for (col, ch) in text.chars().take(columns).enumerate() {
         let left = col * CELL_WIDTH;
-        let raster = font::glyph(ch).raster();
+        let glyph = font::glyph(ch);
+        let mut rows = glyph.rows();
         for y in 0..CELL_HEIGHT {
             let start = (top + y) * stride_bytes + left * BYTES_PER_PIXEL;
             let Some(strip) = target.get_mut(start..start + CELL_WIDTH * BYTES_PER_PIXEL) else {
                 return;
             };
-            let coverage = raster.get(y).copied().unwrap_or(&[]);
+            let coverage = rows.next().unwrap_or(&[]);
             for (x, pixel) in strip.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let alpha = coverage.get(x).copied().unwrap_or(0);
                 blend(CONSOLE_HINT_BACKGROUND, CONSOLE_HINT_FOREGROUND, alpha).write(pixel);

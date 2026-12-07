@@ -7,8 +7,8 @@ autobins = false
 
 [dependencies]
 futures-io = { version = "0.3.34", default-features = false, features = ["std"] }
-futures-lite = { version = "2.6.1", default-features = false, features = ["std"] }
-futures-util = { version = "0.3.31", default-features = false, features = ["std", "async-await", "io"] }
+futures-lite = { version = "2.7.0", default-features = false, features = ["std"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std", "async-await", "io"] }
 helios-api = { path = "../../api", default-features = false, features = ["ipc", "net", "programs"] }
 helios-inspector-protocol = { path = "../../inspector-protocol", default-features = false, features = ["tls"] }
 

@@ -15,10 +15,10 @@ native-users = []
 aarch64-paging = { version = "0.12.3", optional = true, default-features = false, features = ["alloc"] }
 acpi = { workspace = true, features = ["aml"] }
 helios-acpi.workspace = true
-arm-gic = "0.9.1"
+arm-gic = "0.11.0"
 # The ID, key and control registers return-address signing programs. `arm-gic`
 # pins its sysreg subcrates to exactly 0.4.0, so this stays at that version.
-arm-sysregs = { version = "0.4.0", default-features = false, features = ["el1"] }
+arm-sysregs = { version = "0.5.2", default-features = false, features = ["el1"] }
 critical-section = { version = "1.2.0", features = ["restore-state-usize"] }
 crossbeam-utils = { workspace = true, optional = true }
 fdt = { version = "0.1.5", default-features = false }
@@ -32,14 +32,14 @@ limine = "0.6.5"
 pci_types = { version = "0.10.1", default-features = false }
 # The UEFI system and configuration table layouts and the device-tree table
 # GUID, through which the firmware's own device tree is found.
-r-efi = { version = "7.1.0", default-features = false }
+r-efi = { version = "7.2.0", default-features = false }
 smccc = "0.2.3"
 spin = "0.12.3"
-thiserror = { version = "2.0.20", default-features = false }
-triomphe = { version = "0.1.16", default-features = false }
+thiserror = { version = "2.0.21", default-features = false }
+triomphe = { version = "0.1.17", default-features = false }
 tracing.workspace = true
 # Wipes the instruction key's stack copy with volatile writes.
-zeroize = { version = "1.9.0", default-features = false }
+zeroize = { version = "1.9.2", default-features = false }
 
 [lints]
 workspace = true

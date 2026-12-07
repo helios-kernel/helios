@@ -6,15 +6,15 @@ publish = false
 
 [dependencies]
 async-channel = { version = "2.5.0", default-features = false }
-futures-lite = { version = "2.6.1", default-features = false, features = ["alloc"] }
+futures-lite = { version = "2.7.0", default-features = false, features = ["alloc"] }
 helios-api = { path = "../api", default-features = false, features = ["hv", "io", "task"] }
 thiserror = { version = "2.0.21", default-features = false }
 tracing = { workspace = true }
 vm-fdt = { version = "0.3.0", default-features = false, features = ["std"] }
-zerocopy = { version = "0.8.57", default-features = false, features = ["derive"] }
+zerocopy = { version = "0.8.66", default-features = false, features = ["derive"] }
 
 [dev-dependencies]
-futures-lite = { version = "2.6.1", default-features = false, features = ["std"] }
+futures-lite = { version = "2.7.0", default-features = false, features = ["std"] }
 helios-oci = { workspace = true }
 tempfile = { workspace = true }
 

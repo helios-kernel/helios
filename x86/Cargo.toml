@@ -16,7 +16,7 @@ native-users = []
 acpi = { workspace = true, features = ["aml"] }
 helios-acpi.workspace = true
 helios-artifact.workspace = true
-bitflags = "2.11.0"
+bitflags = "2.13.2"
 critical-section = { version = "1.2.0", features = ["restore-state-usize"] }
 crossbeam-utils.workspace = true
 helios-firmware = { workspace = true, features = ["acpi"] }
@@ -30,12 +30,12 @@ helios-x86-vmm.workspace = true
 # so it must not contain libm's CPUID-dispatched FMA/FMA4 paths.
 libm = { version = "0.2.16", default-features = false, features = ["force-soft-floats"] }
 tracing.workspace = true
-triomphe = { version = "0.1.16", optional = true, default-features = false }
-limine = "0.5.0"
+triomphe = { version = "0.1.17", optional = true, default-features = false }
+limine = "0.6.5"
 pci_types = "0.10.1"
-spin = { version = "0.9.8", default-features = false, features = ["once", "mutex", "spin_mutex"] }
+spin = { version = "0.12.3", default-features = false, features = ["once", "mutex", "spin_mutex"] }
 x86 = "0.52.0"
-x86_64 = { version = "0.15.3", default-features = false, features = ["instructions"] }
+x86_64 = { version = "0.15.5", default-features = false, features = ["instructions"] }
 
 [lints]
 workspace = true

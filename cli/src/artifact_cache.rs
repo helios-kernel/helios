@@ -223,7 +223,11 @@ impl KeyBuilder {
 
     pub fn finish(self) -> Key {
         Key {
-            file_name: format!("{}-{:x}", self.kind.prefix(), self.digest.finalize()),
+            file_name: format!(
+                "{}-{}",
+                self.kind.prefix(),
+                encode_hex(&self.digest.finalize())
+            ),
         }
     }
 }
@@ -829,7 +833,7 @@ pub fn lock_closure_digest(lock: &str, root: &str) -> Result<String, CacheError>
         // Ends the dependency list, which no dependency string equals.
         field(b"");
     }
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(encode_hex(&digest.finalize()))
 }
 
 /// The lockfile packages a dependency string names: `name`, `name
@@ -1063,9 +1067,20 @@ fn parse_dep_info(path: &Path, text: &str) -> Result<Vec<String>, CacheError> {
     }
 }
 
+/// Encodes raw digest bytes as lowercase hexadecimal.
+pub(crate) fn encode_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
 /// Lowercase hex SHA-256 of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    encode_hex(&Sha256::digest(bytes))
 }
 
 /// Precompiles through a cache of `cwasm` entries.

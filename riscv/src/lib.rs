@@ -45,7 +45,10 @@ mod debug_state {
     }
 }
 
-use ns16550a::{Break, DLAB, ParityBit, ParitySelect, StickParity, StopBits, Uart, WordLength};
+use ns16550a::{
+    Break, DLAB, LineControlConfig, ParityBit, ParitySelect, StickParity, StopBits, Uart,
+    WordLength,
+};
 
 /// 16550 interrupt-enable register; this port arms only the
 /// received-data condition.
@@ -1891,15 +1894,15 @@ fn publish_debug_transport(discovered: Option<DebugTransport>) -> bool {
             // left: an IER write behind an open latch would corrupt the
             // divisor and never arm the line. Firmware already picked
             // the divisor; it is not touched.
-            Uart::new(transport.uart_base).set_lcr(
-                WordLength::EIGHT,
-                StopBits::ONE,
-                ParityBit::DISABLE,
-                ParitySelect::EVEN,
-                StickParity::DISABLE,
-                Break::DISABLE,
-                DLAB::CLEAR,
-            );
+            Uart::new(transport.uart_base).set_lcr(LineControlConfig {
+                word_length: WordLength::EIGHT,
+                stop_bits: StopBits::ONE,
+                parity_bit: ParityBit::DISABLE,
+                parity_select: ParitySelect::EVEN,
+                stick_parity: StickParity::DISABLE,
+                break_: Break::DISABLE,
+                dlab: DLAB::CLEAR,
+            });
             transport
         });
     }

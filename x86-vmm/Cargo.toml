@@ -9,10 +9,10 @@ crossbeam-utils.workspace = true
 helios-hal.workspace = true
 # The backend that links this crate selects the kernel's runtime feature.
 helios-kernel.workspace = true
-spin = { version = "0.9.8", default-features = false, features = ["mutex", "spin_mutex"] }
+spin = { version = "0.12.3", default-features = false, features = ["mutex", "spin_mutex"] }
 # Only the page-table structures: every instruction the address space
 # needs (`INVLPG`, the shootdown IPI, `CR3`) is the machine's.
-x86_64 = { version = "0.15.3", default-features = false }
+x86_64 = { version = "0.15.5", default-features = false }
 
 [dev-dependencies]
 critical-section = { version = "1.2.0", features = ["std"] }

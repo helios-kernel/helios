@@ -23,7 +23,7 @@ dynamic-components = [
 [dependencies]
 async-channel = { version = "2.5.0", default-features = false }
 futures-io = { version = "0.3.34", default-features = false, features = ["std"], optional = true }
-futures-lite = { version = "2.6.1", default-features = false, features = ["std"], optional = true }
+futures-lite = { version = "2.7.0", default-features = false, features = ["std"], optional = true }
 helios-api = { path = "../../api", default-features = false, features = [
     "inspect-publish",
     "ipc",

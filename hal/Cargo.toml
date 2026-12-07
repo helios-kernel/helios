@@ -5,13 +5,13 @@ edition.workspace = true
 publish = false
 
 [dependencies]
-arrayvec = { version = "0.7.6", default-features = false }
-bitflags = "2.11.0"
-bytes = { version = "1.12.1", default-features = false }
+arrayvec = { version = "0.7.9", default-features = false }
+bitflags = "2.13.2"
+bytes = { version = "1.12.2", default-features = false }
 fdt = { version = "0.1.5", default-features = false }
-thiserror = { version = "2.0.20", default-features = false }
-triomphe = { version = "0.1.16", default-features = false }
-zeroize = { version = "1.9.1", default-features = false }
+thiserror = { version = "2.0.21", default-features = false }
+triomphe = { version = "0.1.17", default-features = false }
+zeroize = { version = "1.9.2", default-features = false }
 
 [lints]
 workspace = true
