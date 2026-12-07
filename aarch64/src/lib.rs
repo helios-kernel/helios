@@ -1285,6 +1285,7 @@ extern "C" fn aarch64_kernel_main() -> ! {
         kernel.spawner(),
         kernel.timer(),
         cpu,
+        debug_state.uptime_clock(),
         debug_state.instance_registry(),
         kernel.native_spaces(),
     );

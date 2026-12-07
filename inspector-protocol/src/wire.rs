@@ -255,7 +255,12 @@ where
                 if matched != 0 {
                     stray.extend_from_slice(&FRAME_MAGIC[..matched]);
                 }
-                stray.push(byte[0]);
+                if byte[0] == FRAME_MAGIC[0] {
+                    matched = 1;
+                } else {
+                    stray.push(byte[0]);
+                    matched = 0;
+                }
                 flush_stray_bytes_on_newline(
                     &mut stray,
                     &mut console,
@@ -269,7 +274,10 @@ where
                     .into());
                 }
             }
-            matched = usize::from(byte[0] == FRAME_MAGIC[0]);
+            #[cfg(not(feature = "host"))]
+            {
+                matched = usize::from(byte[0] == FRAME_MAGIC[0]);
+            }
         }
     }
 }
@@ -281,7 +289,7 @@ where
 /// exists here and nowhere else.
 #[cfg(feature = "host")]
 #[derive(Default)]
-struct GuestConsole {
+pub(crate) struct GuestConsole {
     recent: std::collections::VecDeque<String>,
 }
 
@@ -344,7 +352,7 @@ fn format_stray_bytes(stray: &[u8]) -> String {
 }
 
 #[cfg(feature = "host")]
-fn flush_stray_bytes_on_newline(
+pub(crate) fn flush_stray_bytes_on_newline(
     stray: &mut Vec<u8>,
     console: &mut GuestConsole,
     echo: bool,
@@ -360,7 +368,7 @@ fn flush_stray_bytes_on_newline(
 }
 
 #[cfg(feature = "host")]
-fn flush_stray_bytes(
+pub(crate) fn flush_stray_bytes(
     stray: &mut Vec<u8>,
     console: &mut GuestConsole,
     echo: bool,

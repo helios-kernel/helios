@@ -250,41 +250,45 @@ impl Hardware {
 
     /// Tears down VMX on the executing processor (`VMCLEAR` any loaded VMCS,
     /// `VMXOFF`, clear `CR4.VMXE`, and acknowledge any waiters) before
-    /// `stop_current` halts or hibernate suspends.
+    /// `stop_current` halts, hibernate suspends, or early-boot hibernate
+    /// restore enters its trampoline.
     fn teardown_local(&self) {
         let cpu = current_processor();
         let idx = usize::from(cpu.id());
         let slot = &self.per_cpu[idx];
-        if !slot.vmx_on.load(Ordering::Relaxed) {
-            return;
-        }
-        let current_vmcs = slot.loaded_vmcs.swap(0, Ordering::AcqRel);
-        if current_vmcs != 0 {
-            // SAFETY: this processor is in VMX root operation with interrupts
-            // masked and `current_vmcs` was its loaded VMCS.
-            unsafe {
-                let _ = vmclear(current_vmcs);
+        with_local_interrupts_masked(|| {
+            if !slot.vmx_on.load(Ordering::Relaxed) {
+                return;
             }
-            slot.load_epoch.fetch_add(1, Ordering::AcqRel);
-        }
-        // SAFETY: all local VMCSes were cleared above; `vmxoff` leaves VMX
-        // root operation cleanly before `cli; hlt` or hibernate suspend.
-        unsafe {
-            let _ = vmxoff();
-        }
-        slot.vmx_on.store(false, Ordering::SeqCst);
-        let cr4 = read_cr4() & !CR4_VMXE;
-        // SAFETY: VMX root operation ended via `vmxoff`, so clearing `CR4.VMXE`
-        // is valid and restores non-VMX CR4 state.
-        unsafe {
-            write_cr4(cr4);
-        }
-        // Wake any concurrent remote `VMCLEAR` or `INVEPT` waiters targeting
-        // this departing processor.
-        let seq = self.invept.seq.load(Ordering::SeqCst);
-        self.invept.acked[idx].fetch_max(seq, Ordering::Release);
-        self.invept.progress.notify_all();
-        slot.clear_ack.fetch_add(1, Ordering::Release);
+            let current_vmcs = slot.loaded_vmcs.swap(0, Ordering::AcqRel);
+            if current_vmcs != 0 {
+                // SAFETY: this processor is in VMX root operation with interrupts
+                // masked and `current_vmcs` was its loaded VMCS.
+                unsafe { vmclear(current_vmcs) }.unwrap_or_else(|status| {
+                    panic!("VMCLEAR failed during VMX teardown (status={status})")
+                });
+                slot.load_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            // SAFETY: all local VMCSes were cleared above; `vmxoff` leaves VMX
+            // root operation cleanly before `cli; hlt`, hibernate suspend, or
+            // hibernate restore trampoline handoff.
+            unsafe { vmxoff() }.unwrap_or_else(|status| {
+                panic!("VMXOFF failed during VMX teardown (status={status})")
+            });
+            slot.vmx_on.store(false, Ordering::SeqCst);
+            let cr4 = read_cr4() & !CR4_VMXE;
+            // SAFETY: VMX root operation ended via `vmxoff`, so clearing `CR4.VMXE`
+            // is valid and restores non-VMX CR4 state.
+            unsafe {
+                write_cr4(cr4);
+            }
+            // Wake any concurrent remote `VMCLEAR` or `INVEPT` waiters targeting
+            // this departing processor.
+            let seq = self.invept.seq.load(Ordering::SeqCst);
+            self.invept.acked[idx].fetch_max(seq, Ordering::Release);
+            self.invept.progress.notify_all();
+            slot.clear_ack.fetch_add(1, Ordering::Release);
+        });
     }
 
     fn enable_local(&self) {
@@ -415,12 +419,18 @@ impl Hypervisor {
     }
 }
 
-/// Called from `smp::stop_current_processor` and hibernate suspend with local
-/// interrupts masked.
-pub(crate) fn teardown_current_processor() {
+/// Zero-sized witness that the executing processor has left VMX root operation
+/// (`VMXOFF`) with no active VMCS and `CR4.VMXE` cleared.
+#[must_use]
+pub(crate) struct VmxQuiesced(());
+
+/// Called from `smp::stop_current_processor`, hibernate suspend, and early-boot
+/// hibernate restore handoff.
+pub(crate) fn teardown_current_processor() -> VmxQuiesced {
     if let Some(hardware) = smp::current_runtime().hv_hardware() {
         hardware.teardown_local();
     }
+    VmxQuiesced(())
 }
 
 /// Called from `HV_IPI_INTERRUPT_VECTOR` handler with local interrupts masked.
