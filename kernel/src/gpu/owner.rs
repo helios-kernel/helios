@@ -41,8 +41,8 @@ use core::task::Poll;
 use futures::future::{Either, poll_fn, select};
 use helios_hal::cpu::Cpu;
 use helios_hal::display::{
-    BlobId, BlobMemory, BlobRequest, CapsetId, CapsetList, CommandStream, ContextId, ContextName,
-    FenceId, Gpu3d, Gpu3dCapabilities, Gpu3dError, RingCount, RingIndex, Submission,
+    BlobId, BlobMemory, BlobRequest, BlobUsage, CapsetId, CapsetList, CommandStream, ContextId,
+    ContextName, FenceId, Gpu3d, Gpu3dCapabilities, Gpu3dError, RingCount, RingIndex, Submission,
 };
 use helios_hal::pmm::PhysFrameRange;
 use helios_hal::watchdog::Watchdog;
@@ -106,7 +106,7 @@ where
 }
 
 /// The shared state and the two inboxes one engine's tasks are built around.
-pub(super) fn gpu3d_channels(
+pub(crate) fn gpu3d_channels(
     capabilities: Gpu3dCapabilities,
 ) -> (
     Arc<Gpu3dShared>,
@@ -198,7 +198,7 @@ impl Held {
 }
 
 /// Serves everything that changes what the renderer holds.
-pub(super) async fn serve_control<Device>(
+pub(crate) async fn serve_control<Device>(
     device: &Device,
     shared: &Arc<Gpu3dShared>,
     inbox: &ProviderReceiver<ControlMessage>,
@@ -551,7 +551,13 @@ async fn attach<Device: Gpu3d>(
     blob: BlobId,
     attach: bool,
 ) -> Result<(), Gpu3dServiceError> {
-    if !held.holds_context(session, context) || held.blob_index(session, blob).is_none() {
+    let blob_live = held.blob_index(session, blob).is_some()
+        || held.blobs.iter().any(|record| {
+            record.id == blob
+                && !record.shared.is_dropped()
+                && record.shared.usage().contains(BlobUsage::SHAREABLE)
+        });
+    if !held.holds_context(session, context) || !blob_live {
         return Err(Gpu3dServiceError::InvalidBlob);
     }
     let outcome = if attach {
@@ -683,7 +689,7 @@ enum SubmitEvent<Done> {
     Closed,
 }
 
-pub(super) async fn serve_submit<Device, CpuImpl>(
+pub(crate) async fn serve_submit<Device, CpuImpl>(
     device: &Device,
     inbox: &ProviderReceiver<SubmitMessage>,
     cpu: &CpuImpl,

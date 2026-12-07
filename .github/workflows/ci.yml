@@ -193,7 +193,11 @@ jobs:
               - 'virtio/src/gpu.rs'
               - 'virtio/src/gpu/**'
               - 'kernel/src/gpu/**'
+              - 'kernel/src/drm.rs'
               - 'kernel/src/display/**'
+              - 'linux/src/syscall/drm.rs'
+              - 'linux/tests/vulkan-compute.c'
+              - 'linux/tests/stage-vulkan-rootfs.sh'
               - 'kernel/src/wasmtime_adapter/component_host/service/gpu.rs'
               - 'kernel/src/wasmtime_adapter/component_host/service/display.rs'
               - 'x86/src/memory_type.rs'
@@ -4136,44 +4140,6 @@ jobs:
             grep -Fq "$line" "$runtime/inspector.log"
           done
           file "$captures/pride-flag.png" | grep -Fq 'PNG image data'
-      - name: Print the QEMU crash backtrace
-        if: failure()
-        shell: bash
-        run: |
-          shopt -s nullglob
-          # The kernel logs each segfault with the faulting library and
-          # offset, and udmabuf logs the allocations it refuses.
-          echo "::group::kernel log"
-          sudo dmesg | tail -n 100
-          grep -H . /sys/module/udmabuf/parameters/* || true
-          echo "::endgroup::"
-          # %e is the faulting thread's name (llvmpipe-0, say), not the
-          # binary's, so every core here is QEMU's.
-          for core in "$RUNNER_TEMP"/core.*; do
-            ls -la "$core"
-            echo "::group::backtrace of $core"
-            gdb -batch -ex 'info sharedlibrary' -ex 'thread apply all bt' \
-              "$(command -v qemu-system-x86_64)" "$core"
-            echo "::endgroup::"
-          done
-      - name: Upload the pride flag capture
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: pride-flag-scanout
-          path: pride-flag-scanout/*.png
-          if-no-files-found: warn
-          retention-days: 14
-      - name: Upload the inspector runtime directory
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: smoke-x86-64-venus-runtime
-          path: |
-            smoke-runtime/*/*.log
-            helios/venus-smoke.out
-          if-no-files-found: warn
-          retention-days: 7
       - name: Stage prebuilt debug kernel and image artifacts
         id: stage-prebuilt
         if: >-
@@ -4213,6 +4179,74 @@ jobs:
           path: ${{ runner.temp }}/stage-image-x86-64-debug
           if-no-files-found: error
           retention-days: 14
+      # An unmodified Linux Vulkan program linked against Mesa's libvulkan_virtio.so
+      # enumerates the Venus physical device over /dev/dri/renderD128 and /sys,
+      # maps HOST_VISIBLE memory, runs a compute dispatch, and verifies readback.
+      - name: Run Linux Vulkan compute through Mesa Venus
+        timeout-minutes: 20
+        shell: bash
+        working-directory: helios
+        run: |
+          set -euo pipefail
+          runtime="$GITHUB_WORKSPACE/smoke-runtime/linux-vulkan"
+          mkdir -p "$runtime"
+          bash linux/tests/stage-vulkan-rootfs.sh "$runtime/bootfs"
+          if ! ./target/debug/helios vm --arch x86-64 --memory 2G \
+            --accel kvm --kernel-feature linux \
+            --runtime-dir "$runtime" --keep-runtime-dir \
+            --bootfs-root "$runtime/bootfs" \
+            --renderer virtio-gpu-gl --renderer-hostmem 256M \
+            --display egl-headless \
+            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+            --no-compiler-plugin \
+            shell --shell /bin/dash -c 'LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.json MESA_SHADER_CACHE_DISABLE=true /linux/vulkan-compute 2>&1' \
+            2>&1 > linux-vulkan-smoke.out | tee "$runtime/inspector.log"; then
+            cat linux-vulkan-smoke.out || true
+            exit 1
+          fi
+          cat linux-vulkan-smoke.out
+          grep -Fq 'vulkan-compute:device=' linux-vulkan-smoke.out
+          grep -Fqx 'vulkan-compute:mapped-input' linux-vulkan-smoke.out
+          grep -Fqx 'vulkan-compute:ok' linux-vulkan-smoke.out
+      - name: Print the QEMU crash backtrace
+        if: failure()
+        shell: bash
+        run: |
+          shopt -s nullglob
+          # The kernel logs each segfault with the faulting library and
+          # offset, and udmabuf logs the allocations it refuses.
+          echo "::group::kernel log"
+          sudo dmesg | tail -n 100
+          grep -H . /sys/module/udmabuf/parameters/* || true
+          echo "::endgroup::"
+          # %e is the faulting thread's name (llvmpipe-0, say), not the
+          # binary's, so every core here is QEMU's.
+          for core in "$RUNNER_TEMP"/core.*; do
+            ls -la "$core"
+            echo "::group::backtrace of $core"
+            gdb -batch -ex 'info sharedlibrary' -ex 'thread apply all bt' \
+              "$(command -v qemu-system-x86_64)" "$core"
+            echo "::endgroup::"
+          done
+      - name: Upload the pride flag capture
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pride-flag-scanout
+          path: pride-flag-scanout/*.png
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Upload the inspector runtime directory
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-x86-64-venus-runtime
+          path: |
+            smoke-runtime/*/*.log
+            helios/venus-smoke.out
+            helios/linux-vulkan-smoke.out
+          if-no-files-found: warn
+          retention-days: 7
       - name: Prune the precompiled cwasm cache
         if: always()
         uses: ./helios/.github/actions/prune-artifact-cache
