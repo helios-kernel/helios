@@ -239,6 +239,10 @@ pub struct MachineGeneration {
     window: Option<GenerationIdWindow>,
     words: CachePadded<GenerationWords>,
     resets: CachePadded<DeviceResetWords>,
+    /// Highest generation for which the single bootstrap-processor reactions
+    /// task has completed its restore steps (wall clock, host share, lease).
+    /// Written only by that task; read lock-free by telemetry observers.
+    reactions_handled: CachePadded<AtomicU64>,
     advance_lock: IrqSafeMutex<LatestAdvance>,
     reactions: Notify,
     entropy_wake: Notify,
@@ -265,6 +269,7 @@ impl MachineGeneration {
                 host_share: AtomicU64::new(0),
                 memory_balloon: AtomicU64::new(0),
             }),
+            reactions_handled: CachePadded::new(AtomicU64::new(0)),
             advance_lock: IrqSafeMutex::new(LatestAdvance {
                 cause: [0; 16],
                 image_restored_unhandled: false,
@@ -284,6 +289,18 @@ impl MachineGeneration {
     /// window.
     pub fn current(&self) -> Generation {
         Generation(self.words.counter.load(Ordering::Acquire))
+    }
+
+    /// The highest generation whose restore reactions (wall clock, host
+    /// share, lease revalidation) have finished running.
+    pub fn reactions_handled(&self) -> Generation {
+        Generation(self.reactions_handled.load(Ordering::Acquire))
+    }
+
+    /// Records that the reactions task has finished handling `generation`.
+    pub(crate) fn mark_reactions_handled(&self, generation: Generation) {
+        self.reactions_handled
+            .store(generation.get(), Ordering::Release);
     }
 
     /// Compares the window with the identifier last seen, advances if the
