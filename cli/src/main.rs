@@ -2995,12 +2995,13 @@ fn read_program_manifest(
             path: manifest_path.display().to_string(),
             source,
         })?;
-    let manifest = manifest
-        .parse::<Value>()
-        .map_err(|source| BootProgramError::ParseManifest {
-            path: manifest_path.display().to_string(),
-            source: Box::new(source),
-        })?;
+    let manifest =
+        manifest
+            .parse::<toml::Table>()
+            .map_err(|source| BootProgramError::ParseManifest {
+                path: manifest_path.display().to_string(),
+                source: Box::new(source),
+            })?;
     let artifact_stem = manifest
         .get("lib")
         .and_then(|lib| lib.get("name"))
@@ -4261,6 +4262,14 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    #[test]
+    fn read_program_manifest_parses_workspace_program_manifest() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../programs/audio-test/Cargo.toml");
+        let manifest = read_program_manifest("audio-test", &path).unwrap();
+        assert_eq!(manifest.command, "audio-test");
+        assert_eq!(manifest.artifact_name, "helios_audio_test.wasm");
+    }
 
     #[test]
     fn gpu_test_requests_protocol_inputs_and_ordinary_programs_do_not() {
