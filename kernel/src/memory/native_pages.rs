@@ -33,7 +33,10 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence};
 
 use crossbeam_utils::CachePadded;
-use helios_hal::native::{Mapping, NativeError, RegionKind, SharedFrame, UserSpace};
+use helios_hal::device::MemoryKind;
+use helios_hal::native::{
+    Mapping, NativeError, RegionKind, SharedDeviceMapping, SharedFrame, UserSpace,
+};
 use helios_hal::pmm::PhysFrame;
 use helios_hal::vmm::{PageFlags, SwapToken, VirtAddr, VirtRange};
 use spin::Mutex;
@@ -73,6 +76,18 @@ pub unsafe trait UserTranslation: Send + 'static {
     /// translation of it and no invalidation is needed.
     fn install(&mut self, base: u64, physical: u64, flags: PageFlags) -> Result<(), NativeError>;
 
+    /// Maps page `base`, which is not mapped, to device physical page
+    /// `physical` with `flags` and hardware memory kind `kind`.
+    fn install_device(
+        &mut self,
+        base: u64,
+        physical: u64,
+        flags: PageFlags,
+        _kind: MemoryKind,
+    ) -> Result<(), NativeError> {
+        self.install(base, physical, flags)
+    }
+
     /// Removes the translation of present page `base`. Processors may still
     /// hold it: the caller runs [`Self::invalidate`] over the page, when a
     /// slice may hold it, before the frame is freed, mapped elsewhere alone,
@@ -82,6 +97,12 @@ pub unsafe trait UserTranslation: Send + 'static {
     /// Replaces the access of present page `base` with `flags`, keeping its
     /// frame. A narrowing is invalidated by the caller as `uninstall` is.
     fn protect(&mut self, base: u64, flags: PageFlags);
+
+    /// Replaces the access of present device page `base` with `flags`,
+    /// preserving its hardware memory kind `kind`.
+    fn protect_device(&mut self, base: u64, flags: PageFlags, _kind: MemoryKind) {
+        self.protect(base, flags);
+    }
 
     /// Invalidates every translation of `[first, last)` on this processor
     /// and every other, and returns once each has acknowledged: the
@@ -533,12 +554,22 @@ impl WeakSharedPageObject {
 ///   and `remap`.
 /// - [`Self::Swapped`]: private page evicted to the swap backend under a
 ///   [`SwapToken`]; its hardware PTE is unmapped until faulted back in.
+/// - [`Self::Device`]: shared device-memory page (host-visible GPU aperture or
+///   pinned DMA buffer); mapped with its [`MemoryKind`], shared across
+///   `clone_cow`, excluded from user-RAM residency/swap, and released after
+///   unmap + TLB shootdown.
 #[derive(Debug)]
 enum FrameRef {
     Unique(NonNull<u8>),
     Cow(Arc<SharedFrame>),
     SharedWritable(Arc<SharedFrame>),
     Swapped(SwapToken),
+    Device {
+        physical: u64,
+        kind: MemoryKind,
+        alias: Option<NonNull<u8>>,
+        mapping: Arc<SharedDeviceMapping>,
+    },
 }
 
 impl FrameRef {
@@ -546,6 +577,7 @@ impl FrameRef {
         match self {
             Self::Unique(ptr) => Some(*ptr),
             Self::Cow(shared) | Self::SharedWritable(shared) => Some(shared.as_ptr()),
+            Self::Device { alias, .. } => *alias,
             Self::Swapped(_) => None,
         }
     }
@@ -558,10 +590,28 @@ impl FrameRef {
         matches!(self, Self::Swapped(_))
     }
 
+    fn is_device(&self) -> bool {
+        matches!(self, Self::Device { .. })
+    }
+
+    fn is_counted_resident(&self) -> bool {
+        matches!(
+            self,
+            Self::Unique(_) | Self::Cow(_) | Self::SharedWritable(_)
+        )
+    }
+
+    fn device_kind(&self) -> Option<MemoryKind> {
+        match self {
+            Self::Device { kind, .. } => Some(*kind),
+            _ => None,
+        }
+    }
+
     fn swapped_token(&self) -> Option<SwapToken> {
         match self {
             Self::Swapped(token) => Some(*token),
-            Self::Unique(_) | Self::Cow(_) | Self::SharedWritable(_) => None,
+            Self::Unique(_) | Self::Cow(_) | Self::SharedWritable(_) | Self::Device { .. } => None,
         }
     }
 
@@ -581,6 +631,20 @@ impl FrameRef {
             }
             Self::Cow(shared) => (Self::Cow(Arc::clone(shared)), false),
             Self::SharedWritable(shared) => (Self::SharedWritable(Arc::clone(shared)), false),
+            Self::Device {
+                physical,
+                kind,
+                alias,
+                mapping,
+            } => (
+                Self::Device {
+                    physical: *physical,
+                    kind: *kind,
+                    alias: *alias,
+                    mapping: Arc::clone(mapping),
+                },
+                false,
+            ),
             Self::Swapped(_) => {
                 panic!("clone_cow must pre-fault all swapped pages before sharing frames")
             }
@@ -591,6 +655,7 @@ impl FrameRef {
         match self {
             Self::Unique(ptr) => deallocate_user_frame_on(processor, ptr),
             Self::Cow(shared) | Self::SharedWritable(shared) => drop(shared),
+            Self::Device { mapping, .. } => drop(mapping),
             Self::Swapped(_) => {
                 panic!("swapped tokens must be queued onto orphan_tokens rather than released")
             }
@@ -1005,9 +1070,7 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
         }
         let frame = match state.pages.frames.get(&first) {
             Some(FrameRef::Swapped(_)) => return Err(NativeError::Swapped),
-            Some(frame_ref) => frame_ref
-                .resident_ptr()
-                .expect("non-swapped FrameRef carries a resident pointer"),
+            Some(frame_ref) => frame_ref.resident_ptr().ok_or(NativeError::NotMapped)?,
             None => return Ok(0),
         };
         let offset = (address - first) as usize;
@@ -1039,7 +1102,7 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
             .pages
             .get(first)
             .and_then(|page| page.frame)
-            .expect("atomic store commits a discarded page first");
+            .ok_or(NativeError::NotMapped)?;
         let offset = (address - first) as usize;
         // SAFETY: `offset < PAGE`, so the offset stays within `first`'s 4 KiB frame.
         let ptr = unsafe { frame.as_ptr().add(offset) }.cast::<AtomicU32>();
@@ -1078,7 +1141,7 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
             .pages
             .get(first)
             .and_then(|page| page.frame)
-            .expect("atomic compare-exchange commits a discarded page first");
+            .ok_or(NativeError::NotMapped)?;
         let offset = (address - first) as usize;
         // SAFETY: `offset < PAGE`, so the offset stays within `first`'s 4 KiB frame.
         let ptr = unsafe { frame.as_ptr().add(offset) }.cast::<AtomicU32>();
@@ -1118,19 +1181,31 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
         }
         let SpaceState { pages, tables } = &mut *state;
         let mut narrowed = Removed::new();
-        pages.protect_range_with_sharing(first, last, flags, |base, frame, old_flags, is_cow| {
-            let old_hw = hardware_flags(old_flags, is_cow);
-            let new_hw = hardware_flags(flags, is_cow);
-            if old_hw != new_hw {
-                if new_hw.contains(PageFlags::EXECUTE) && !old_hw.contains(PageFlags::EXECUTE) {
-                    tables.sync_executable_frame(frame);
+        pages.protect_range_with_sharing(
+            first,
+            last,
+            flags,
+            |base, ptr, old_flags, is_cow, device_kind| {
+                let old_hw = hardware_flags(old_flags, is_cow);
+                let new_hw = hardware_flags(flags, is_cow);
+                if old_hw != new_hw {
+                    if let Some(kind) = device_kind {
+                        tables.protect_device(base, new_hw, kind);
+                    } else {
+                        if let Some(frame) = ptr
+                            && new_hw.contains(PageFlags::EXECUTE)
+                            && !old_hw.contains(PageFlags::EXECUTE)
+                        {
+                            tables.sync_executable_frame(frame);
+                        }
+                        tables.protect(base, new_hw);
+                    }
+                    if !new_hw.contains(old_hw) {
+                        narrowed.touch(base);
+                    }
                 }
-                tables.protect(base, new_hw);
-                if !new_hw.contains(old_hw) {
-                    narrowed.touch(base);
-                }
-            }
-        });
+            },
+        );
         self.complete(&state.tables, narrowed);
         Ok(())
     }
@@ -1173,6 +1248,9 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
             .pages
             .uniform_with_kind(from_first, from_last)
             .ok_or(NativeError::NotMapped)?;
+        if kind == RegionKind::Device {
+            return Err(NativeError::Address);
+        }
         // Each moved resident frame is reachable at both addresses until the
         // source goes, so a slice racing the move reaches one frame, never two.
         // Swapped-out pages carry no hardware PTE and move in `NativePages`
@@ -1220,7 +1298,9 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
         match state.pages.frames.get(&base) {
             None => match region.kind {
                 RegionKind::PrivateAnonymous => state.commit(base, region.flags, region.kind),
-                RegionKind::PrivateFile | RegionKind::Shared => Err(NativeError::BackingFault),
+                RegionKind::PrivateFile | RegionKind::Shared | RegionKind::Device => {
+                    Err(NativeError::BackingFault)
+                }
             },
             Some(FrameRef::Swapped(_)) => Err(NativeError::Swapped),
             Some(FrameRef::Cow(_)) if access.contains(PageFlags::WRITE) => {
@@ -1240,6 +1320,11 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
                 // (`AF` on AArch64, `ACCESSED` on x86-64) for access-flag
                 // faults and stale-TLB retries.
                 state.tables.protect(base, region.flags);
+                Ok(())
+            }
+            Some(FrameRef::Device { kind, .. }) => {
+                let kind = *kind;
+                state.tables.protect_device(base, region.flags, kind);
                 Ok(())
             }
         }
@@ -1294,14 +1379,22 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
                 .frames
                 .get_mut(&base)
                 .expect("key came from pages.frames");
-            let physical = tables.physical(
-                frame_ref
-                    .resident_ptr()
-                    .expect("clone_cow checked swapped_pages == 0"),
-            );
-            let is_shared_writable = matches!(frame_ref, FrameRef::SharedWritable(_));
-            let child_hw_flags = hardware_flags(flags, !is_shared_writable);
-            if let Err(error) = child_tables.install(base, physical, child_hw_flags) {
+            let installed = match frame_ref {
+                FrameRef::Device { physical, kind, .. } => {
+                    child_tables.install_device(base, *physical, flags, *kind)
+                }
+                _ => {
+                    let physical = tables.physical(
+                        frame_ref
+                            .resident_ptr()
+                            .expect("clone_cow checked swapped_pages == 0"),
+                    );
+                    let is_shared_writable = matches!(frame_ref, FrameRef::SharedWritable(_));
+                    let child_hw_flags = hardware_flags(flags, !is_shared_writable);
+                    child_tables.install(base, physical, child_hw_flags)
+                }
+            };
+            if let Err(error) = installed {
                 // Shoot down any parent pages already narrowed before dropping
                 // `child_pages` (which decrements its `Arc<SharedFrame>` refs).
                 self.complete(tables, narrowed);
@@ -1310,7 +1403,7 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
             let (child_ref, narrowed_parent) = frame_ref.clone_for_fork();
             child_pages.insert_frame_ref(base, child_ref);
             if narrowed_parent && flags.contains(PageFlags::WRITE) {
-                tables.protect(base, child_hw_flags);
+                tables.protect(base, hardware_flags(flags, true));
                 narrowed.touch(base);
             }
         }
@@ -1390,6 +1483,9 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
         }
         let mut state = self.shared.state.lock();
         let (_, region) = state.pages.region_at(base).ok_or(NativeError::NotMapped)?;
+        if region.kind == RegionKind::Device {
+            return Err(NativeError::Overlap);
+        }
         let flags = region.flags;
         if let Some(existing) = state.pages.frames.get(&base)
             && existing.resident_ptr() == Some(frame.as_ptr())
@@ -1464,6 +1560,120 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
             .pages
             .insert_frame_ref(base, FrameRef::Unique(frame.into_raw()));
         Ok(())
+    }
+
+    fn map_device_at(
+        &self,
+        range: VirtRange,
+        flags: PageFlags,
+        mapping: Arc<SharedDeviceMapping>,
+        offset: u64,
+    ) -> Result<(), NativeError> {
+        let (first, last) = page_span(range)?;
+        let len = last - first;
+        let region = mapping.region();
+        if !offset.is_multiple_of(PAGE)
+            || !region.is_frame_aligned()
+            || offset
+                .checked_add(len)
+                .is_none_or(|end| end > region.physical.bytes)
+        {
+            return Err(NativeError::Address);
+        }
+        let mut state = self.shared.state.lock();
+        state.pages.span(first, len)?;
+        if state.pages.overlaps(first, last) {
+            return Err(NativeError::Overlap);
+        }
+        let kind = region.attributes.kind;
+        let alias_base = mapping.kernel_alias();
+        let hw_flags = flags - PageFlags::EXECUTE;
+        for (page_index, base) in (first..last).step_by(PAGE as usize).enumerate() {
+            let delta = offset + (page_index as u64) * PAGE;
+            let physical = region.physical.start + delta;
+            if let Err(error) = state.tables.install_device(base, physical, hw_flags, kind) {
+                let failed = state.fail(first, base, error);
+                self.complete(&state.tables, failed.removed);
+                return Err(failed.error);
+            }
+            let alias = alias_base.map(|ptr| {
+                // SAFETY: `SharedDeviceMapping::new` guarantees `[ptr, ptr +
+                // region.physical.bytes)` is valid and `delta + PAGE <= region.physical.bytes`.
+                unsafe { ptr.add(delta as usize) }
+            });
+            state
+                .pages
+                .insert_region_with_kind(base, base + PAGE, hw_flags, RegionKind::Device);
+            state.pages.insert_frame_ref(
+                base,
+                FrameRef::Device {
+                    physical,
+                    kind,
+                    alias,
+                    mapping: Arc::clone(&mapping),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn map_device_anywhere(
+        &self,
+        hint: VirtAddr,
+        byte_len: usize,
+        flags: PageFlags,
+        mapping: Arc<SharedDeviceMapping>,
+        offset: u64,
+    ) -> Result<VirtRange, NativeError> {
+        if byte_len == 0 || !(byte_len as u64).is_multiple_of(PAGE) {
+            return Err(NativeError::Address);
+        }
+        let len = byte_len as u64;
+        let region = mapping.region();
+        if !offset.is_multiple_of(PAGE)
+            || !region.is_frame_aligned()
+            || offset
+                .checked_add(len)
+                .is_none_or(|end| end > region.physical.bytes)
+        {
+            return Err(NativeError::Address);
+        }
+        let mut state = self.shared.state.lock();
+        let first = state
+            .pages
+            .free_range(hint.raw() as u64, len)
+            .ok_or(NativeError::OutOfMemory)?;
+        let last = first + len;
+        let kind = region.attributes.kind;
+        let alias_base = mapping.kernel_alias();
+        let hw_flags = flags - PageFlags::EXECUTE;
+        for (page_index, base) in (first..last).step_by(PAGE as usize).enumerate() {
+            let delta = offset + (page_index as u64) * PAGE;
+            let physical = region.physical.start + delta;
+            if let Err(error) = state.tables.install_device(base, physical, hw_flags, kind) {
+                let failed = state.fail(first, base, error);
+                self.complete(&state.tables, failed.removed);
+                return Err(failed.error);
+            }
+            let alias = alias_base.map(|ptr| {
+                // SAFETY: `SharedDeviceMapping::new` guarantees `[ptr, ptr +
+                // region.physical.bytes)` is valid and `delta + PAGE <= region.physical.bytes`.
+                unsafe { ptr.add(delta as usize) }
+            });
+            state
+                .pages
+                .insert_region_with_kind(base, base + PAGE, hw_flags, RegionKind::Device);
+            state.pages.insert_frame_ref(
+                base,
+                FrameRef::Device {
+                    physical,
+                    kind,
+                    alias,
+                    mapping: Arc::clone(&mapping),
+                },
+            );
+        }
+        Ok(VirtRange::new(VirtAddr::new(first as usize), byte_len))
     }
 
     fn swapped_token(&self, base: VirtAddr) -> Option<SwapToken> {
@@ -1941,11 +2151,12 @@ impl NativePages {
 
     fn insert_frame_ref(&mut self, base: u64, frame: FrameRef) {
         let is_swapped = frame.is_swapped();
+        let is_counted = frame.is_counted_resident();
         let previous = self.frames.insert(base, frame);
         assert!(previous.is_none(), "user page {base:#x} framed twice");
         if is_swapped {
             self.swapped_pages += 1;
-        } else {
+        } else if is_counted {
             self.resident_pages += 1;
         }
     }
@@ -1954,7 +2165,7 @@ impl NativePages {
         let removed = self.frames.remove(&base)?;
         if removed.is_swapped() {
             self.swapped_pages -= 1;
-        } else {
+        } else if removed.is_counted_resident() {
             self.resident_pages -= 1;
         }
         Some(removed)
@@ -1962,17 +2173,18 @@ impl NativePages {
 
     fn replace_frame_ref(&mut self, base: u64, frame: FrameRef) -> Option<FrameRef> {
         let new_swapped = frame.is_swapped();
+        let new_counted = frame.is_counted_resident();
         let previous = self.frames.insert(base, frame);
         if let Some(ref prev) = previous {
             if prev.is_swapped() {
                 self.swapped_pages -= 1;
-            } else {
+            } else if prev.is_counted_resident() {
                 self.resident_pages -= 1;
             }
         }
         if new_swapped {
             self.swapped_pages += 1;
-        } else {
+        } else if new_counted {
             self.resident_pages += 1;
         }
         previous
@@ -2023,7 +2235,7 @@ impl NativePages {
         for (_, frame) in &removed {
             if frame.is_swapped() {
                 self.swapped_pages -= 1;
-            } else {
+            } else if frame.is_counted_resident() {
                 self.resident_pages -= 1;
             }
         }
@@ -2040,7 +2252,7 @@ impl NativePages {
         flags: PageFlags,
         mut on_committed: impl FnMut(u64, PageFlags),
     ) {
-        self.protect_range_with_sharing(first, last, flags, |base, _, old_flags, _| {
+        self.protect_range_with_sharing(first, last, flags, |base, _, old_flags, _, _| {
             on_committed(base, old_flags);
         });
     }
@@ -2050,7 +2262,7 @@ impl NativePages {
         first: u64,
         last: u64,
         flags: PageFlags,
-        mut on_committed: impl FnMut(u64, NonNull<u8>, PageFlags, bool),
+        mut on_committed: impl FnMut(u64, Option<NonNull<u8>>, PageFlags, bool, Option<MemoryKind>),
     ) {
         if first >= last {
             return;
@@ -2065,15 +2277,26 @@ impl NativePages {
         for (start, region) in &keys {
             if region.flags != flags {
                 for (&base, frame) in self.frames.range(*start..region.end) {
-                    if let Some(ptr) = frame.resident_ptr() {
-                        on_committed(base, ptr, region.flags, frame.is_cow());
+                    if !frame.is_swapped() {
+                        on_committed(
+                            base,
+                            frame.resident_ptr(),
+                            region.flags,
+                            frame.is_cow(),
+                            frame.device_kind(),
+                        );
                     }
                 }
             }
             self.regions.remove(start);
         }
         for (start, region) in keys {
-            self.insert_region_with_kind(start, region.end, flags, region.kind);
+            let next_flags = if region.kind == RegionKind::Device {
+                flags - PageFlags::EXECUTE
+            } else {
+                flags
+            };
+            self.insert_region_with_kind(start, region.end, next_flags, region.kind);
         }
     }
 
@@ -2091,7 +2314,18 @@ impl NativePages {
         if first >= last {
             return Vec::new();
         }
-        self.drain_frames_in_range(first, last)
+        let keys: Vec<u64> = self
+            .frames
+            .range(first..last)
+            .filter_map(|(&base, frame)| (!frame.is_device()).then_some(base))
+            .collect();
+        let mut removed = Vec::with_capacity(keys.len());
+        for base in keys {
+            if let Some(frame) = self.remove_frame_ref(base) {
+                removed.push((base, frame));
+            }
+        }
+        removed
     }
 
     pub fn committed_in(&self, first: u64, last: u64) -> Vec<(u64, NonNull<u8>)> {
@@ -2217,6 +2451,13 @@ impl NativePages {
         let (first, last) = self.span(address, length as u64)?;
         if self.first_swapped_in_span(first, last).is_some() {
             return Err(NativeError::Swapped);
+        }
+        if self
+            .frames
+            .range(first..last)
+            .any(|(_, frame)| frame.is_device() && frame.resident_ptr().is_none())
+        {
+            return Err(NativeError::NotMapped);
         }
         let end_addr = address + length as u64;
         let mut done = 0usize;
@@ -3397,5 +3638,155 @@ mod tests {
         drop(shared_obj);
         drop(space);
         assert_eq!(crate::memory::user_heap_stats().allocated_bytes, baseline);
+    }
+
+    #[test]
+    fn device_mapping_protect_fork_and_shootdown_before_lease_drop() {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        use helios_hal::device::{DeviceRegion, DeviceRegionAttributes};
+        use helios_hal::iommu::PhysicalRange;
+        use helios_hal::native::SharedDeviceMapping;
+
+        struct DeviceLog {
+            installed: Mutex<Vec<(u64, u64, PageFlags, MemoryKind)>>,
+            protected: Mutex<Vec<(u64, PageFlags, MemoryKind)>>,
+            invalidated: Mutex<Vec<(u64, u64, bool)>>,
+            lease_dropped: alloc::sync::Arc<AtomicBool>,
+        }
+
+        // SAFETY: test model records device page-table ops and checks that
+        // `lease_dropped` is still false while `invalidate` runs.
+        unsafe impl UserTranslation for alloc::sync::Arc<DeviceLog> {
+            fn install(&mut self, _: u64, _: u64, _: PageFlags) -> Result<(), NativeError> {
+                Ok(())
+            }
+            fn install_device(
+                &mut self,
+                base: u64,
+                physical: u64,
+                flags: PageFlags,
+                kind: MemoryKind,
+            ) -> Result<(), NativeError> {
+                self.installed.lock().push((base, physical, flags, kind));
+                Ok(())
+            }
+            fn uninstall(&mut self, _: u64) {}
+            fn protect(&mut self, _: u64, _: PageFlags) {}
+            fn protect_device(&mut self, base: u64, flags: PageFlags, kind: MemoryKind) {
+                self.protected.lock().push((base, flags, kind));
+            }
+            fn invalidate(&self, first: u64, last: u64) {
+                self.invalidated.lock().push((
+                    first,
+                    last,
+                    self.lease_dropped.load(Ordering::Acquire),
+                ));
+            }
+            fn physical(&self, frame: NonNull<u8>) -> u64 {
+                frame.as_ptr() as u64
+            }
+            fn new_empty(&self) -> Result<Self, NativeError> {
+                Ok(alloc::sync::Arc::new(DeviceLog {
+                    installed: Mutex::new(Vec::new()),
+                    protected: Mutex::new(Vec::new()),
+                    invalidated: Mutex::new(Vec::new()),
+                    lease_dropped: self.lease_dropped.clone(),
+                }))
+            }
+        }
+
+        struct DropFlag(alloc::sync::Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        fn drop_flag(ptr: NonNull<()>) {
+            // SAFETY: allocated by `Box::into_raw(Box::new(DropFlag(..)))`.
+            unsafe {
+                drop(alloc::boxed::Box::from_raw(ptr.cast::<DropFlag>().as_ptr()));
+            }
+        }
+
+        let lease_dropped = alloc::sync::Arc::new(AtomicBool::new(false));
+        let log = alloc::sync::Arc::new(DeviceLog {
+            installed: Mutex::new(Vec::new()),
+            protected: Mutex::new(Vec::new()),
+            invalidated: Mutex::new(Vec::new()),
+            lease_dropped: lease_dropped.clone(),
+        });
+        let space = NativeSpace::new(log.clone(), PAGE, 1 << 47);
+        let rw = PageFlags::READ | PageFlags::WRITE;
+        let range = |start: usize, pages: usize| {
+            VirtRange::new(VirtAddr::new(start), pages * PAGE as usize)
+        };
+
+        let region = DeviceRegion {
+            physical: PhysicalRange {
+                start: 0x4000_0000,
+                bytes: 2 * PAGE,
+            },
+            attributes: DeviceRegionAttributes::WRITE_COMBINING_MEMORY,
+        };
+        let ptr = NonNull::new(
+            alloc::boxed::Box::into_raw(alloc::boxed::Box::new(DropFlag(lease_dropped.clone())))
+                .cast::<()>(),
+        )
+        .unwrap();
+        // SAFETY: synthetic host test region with `DropFlag` destructor.
+        let mapping = alloc::sync::Arc::new(unsafe {
+            SharedDeviceMapping::new(region, None, ptr, drop_flag)
+        });
+
+        let slice = space.begin_slice();
+        space
+            .map_device_at(range(0x50000, 2), rw, mapping.clone(), 0)
+            .unwrap();
+        assert_eq!(space.resident_bytes(), 0);
+        assert_eq!(
+            *log.installed.lock(),
+            vec![
+                (0x50000, 0x4000_0000, rw, MemoryKind::WriteCombining),
+                (0x51000, 0x4000_1000, rw, MemoryKind::WriteCombining),
+            ]
+        );
+
+        // `protect` preserves `MemoryKind::WriteCombining` via `protect_device`.
+        space.protect(range(0x50000, 1), PageFlags::READ).unwrap();
+        assert_eq!(
+            *log.protected.lock(),
+            vec![(0x50000, PageFlags::READ, MemoryKind::WriteCombining)]
+        );
+        space.protect(range(0x50000, 1), rw).unwrap();
+
+        // `discard` leaves device frames intact; `remap` refuses device regions.
+        space.discard(range(0x50000, 2)).unwrap();
+        assert_eq!(
+            space.remap(range(0x50000, 2), range(0x60000, 2)),
+            Err(NativeError::Address)
+        );
+        // Unaliased device MMIO is rejected by `runs`/`read`.
+        let mut buf = [0u8; 4];
+        assert_eq!(
+            space.read(VirtAddr::new(0x50000), &mut buf),
+            Err(NativeError::NotMapped)
+        );
+
+        // `clone_cow` keeps device mappings shared writable in the child.
+        let child = space.clone_cow().unwrap();
+        drop(mapping);
+        assert!(!lease_dropped.load(Ordering::Acquire));
+
+        // Dropping child keeps lease alive while parent still maps it.
+        drop(child);
+        assert!(!lease_dropped.load(Ordering::Acquire));
+
+        // Unmapping parent shoots down TLB *before* dropping the lease!
+        log.invalidated.lock().clear();
+        space.unmap(range(0x50000, 2)).unwrap();
+        assert!(lease_dropped.load(Ordering::Acquire));
+        assert_eq!(*log.invalidated.lock(), vec![(0x50000, 0x52000, false)]);
+        drop(slice);
+        drop(space);
     }
 }

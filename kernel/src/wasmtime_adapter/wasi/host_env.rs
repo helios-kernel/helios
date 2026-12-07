@@ -59,15 +59,23 @@ where
         accessor: &Accessor<U, Self>,
         when: wasi::clocks::monotonic_clock::Mark,
     ) -> Result<()> {
-        let (timer, cpu, runtime_state) = accessor.with(|mut access| {
+        let pending = accessor.with(|mut access| {
             let store = access.get();
-            (
+            if store.now_nanos() >= when {
+                return None;
+            }
+            Some((
                 store.timer(),
                 store.cpu.clone(),
                 store.runtime_state.clone(),
-            )
+            ))
         });
-        crate::wait_until_runtime_deadline(timer, cpu, runtime_state, when).await;
+        if let Some((timer, cpu, runtime_state)) = pending {
+            crate::exec::box_outlined(|| {
+                crate::wait_until_runtime_deadline(timer, cpu, runtime_state, when)
+            })
+            .await;
+        }
         Ok(())
     }
 
@@ -75,9 +83,24 @@ where
         accessor: &Accessor<U, Self>,
         duration: wasi::clocks::types::Duration,
     ) -> Result<()> {
-        let deadline =
-            accessor.with(|mut access| access.get().now_nanos().saturating_add(duration));
-        Self::wait_until(accessor, deadline).await
+        if duration == 0 {
+            return Ok(());
+        }
+        let (deadline, timer, cpu, runtime_state) = accessor.with(|mut access| {
+            let store = access.get();
+            let deadline = store.now_nanos().saturating_add(duration);
+            (
+                deadline,
+                store.timer(),
+                store.cpu.clone(),
+                store.runtime_state.clone(),
+            )
+        });
+        crate::exec::box_outlined(|| {
+            crate::wait_until_runtime_deadline(timer, cpu, runtime_state, deadline)
+        })
+        .await;
+        Ok(())
     }
 }
 

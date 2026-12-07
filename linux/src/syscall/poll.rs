@@ -42,6 +42,7 @@ pub(super) enum Wait {
     FifoReadWrite(FifoReadWrite, NotifyWaiter),
     PtyMaster(PtyMaster, NotifyWaiter),
     PtySlave(PtySlave, NotifyWaiter),
+    Notify(Arc<Notify>, NotifyWaiter),
 }
 
 impl Wait {
@@ -97,11 +98,12 @@ impl Wait {
             Self::FifoReadWrite(rw, wait) => rw.poll_changed(cx, wait),
             Self::PtyMaster(master, wait) => master.poll_changed(cx, wait),
             Self::PtySlave(slave, wait) => slave.poll_changed(cx, wait),
+            Self::Notify(notify, wait) => notify.poll_notified(cx, wait),
         }
     }
 }
 
-pub(super) fn ready_mask<R: Resources, O: Stdio>(
+pub(super) fn ready_mask<R: Resources, O: Stdio + Drm<R>>(
     process: &Process<R>,
     entry: &Entry<R>,
     table: &Descriptors<R>,
@@ -263,7 +265,16 @@ pub(super) fn ready_mask<R: Resources, O: Stdio>(
                 mask
             }
         },
-        FileDescriptor::File(_) | FileDescriptor::Preopen { .. } | FileDescriptor::NullDevice => {
+        FileDescriptor::File(open) => {
+            if let Some(state) = stdio.drm_poll_state(open.node()) {
+                state.ready_mask
+            } else if for_epoll {
+                0
+            } else {
+                POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM
+            }
+        }
+        FileDescriptor::Preopen { .. } | FileDescriptor::NullDevice => {
             if for_epoll {
                 0
             } else {
@@ -281,7 +292,7 @@ pub(super) struct WaitSet {
     pub(super) repoll: bool,
 }
 
-pub(super) fn arm_entry_wait<R: Resources, O: Stdio>(
+pub(super) fn arm_entry_wait<R: Resources, O: Stdio + Drm<R>>(
     process: &Process<R>,
     entry: &Entry<R>,
     events: u32,
@@ -341,6 +352,14 @@ pub(super) fn arm_entry_wait<R: Resources, O: Stdio>(
                 wait_set.repoll = true;
             }
         }
+        FileDescriptor::File(open) => {
+            if let Some(state) = stdio.drm_poll_state(open.node()) {
+                for notify in state.notifies {
+                    let waiter = notify.waiter();
+                    wait_set.waits.push(Wait::Notify(notify, waiter));
+                }
+            }
+        }
         _ => {
             if let Some(wait) = Wait::arm::<R>(entry, events, edge_triggered) {
                 wait_set.waits.push(wait);
@@ -349,7 +368,7 @@ pub(super) fn arm_entry_wait<R: Resources, O: Stdio>(
     }
 }
 
-pub(super) fn arm_epoll_waits<R: Resources, O: Stdio>(
+pub(super) fn arm_epoll_waits<R: Resources, O: Stdio + Drm<R>>(
     process: &Process<R>,
     epoll: &Epoll<R::Data>,
     table: &Descriptors<R>,
@@ -459,7 +478,7 @@ const NETWORK_REPOLL_NANOS: u64 = 1_000_000;
 pub(super) async fn poll<
     R: Resources,
     M: UserMemory,
-    O: Stdio + Clock + socket::Network<R::Network>,
+    O: Stdio + Clock + socket::Network<R::Network> + Drm<R>,
 >(
     process: &Process<R>,
     args: [u64; 6],
@@ -475,7 +494,7 @@ pub(super) async fn poll<
 pub(super) async fn ppoll<
     R: Resources,
     M: UserMemory,
-    O: Stdio + Clock + socket::Network<R::Network>,
+    O: Stdio + Clock + socket::Network<R::Network> + Drm<R>,
 >(
     process: &Process<R>,
     args: [u64; 6],
@@ -496,7 +515,7 @@ pub(super) async fn ppoll<
 async fn poll_common<
     R: Resources,
     M: UserMemory,
-    O: Stdio + Clock + socket::Network<R::Network>,
+    O: Stdio + Clock + socket::Network<R::Network> + Drm<R>,
 >(
     process: &Process<R>,
     fds_ptr: u64,
@@ -566,12 +585,26 @@ async fn poll_common<
                     pending_sockets.push((idx, entry.clone(), wanted));
                     continue;
                 }
+                // Arm DRM/sync_file waiters before probing readiness so a
+                // fence completion between the probe and park cannot be lost.
+                let armed_before = matches!(entry.descriptor, FileDescriptor::File(_));
+                if armed_before {
+                    arm_entry_wait::<R, O>(
+                        process,
+                        entry,
+                        wanted,
+                        false,
+                        &table,
+                        io,
+                        &mut wait_set,
+                    );
+                }
                 let mask = ready_mask::<R, O>(process, entry, &table, io, false);
                 let rev = mask & (wanted | POLLERR | POLLHUP);
                 revents[idx] = rev as u16;
                 if rev != 0 {
                     ready_count += 1;
-                } else {
+                } else if !armed_before {
                     arm_entry_wait::<R, O>(
                         process,
                         entry,
@@ -654,7 +687,7 @@ fn set_bit(bits: &mut [u8], fd: usize) {
 pub(super) async fn select<
     R: Resources,
     M: UserMemory,
-    O: Stdio + Clock + socket::Network<R::Network>,
+    O: Stdio + Clock + socket::Network<R::Network> + Drm<R>,
 >(
     process: &Process<R>,
     args: [u64; 6],
@@ -716,7 +749,7 @@ pub(super) async fn select<
 pub(super) async fn pselect6<
     R: Resources,
     M: UserMemory,
-    O: Stdio + Clock + socket::Network<R::Network>,
+    O: Stdio + Clock + socket::Network<R::Network> + Drm<R>,
 >(
     process: &Process<R>,
     args: [u64; 6],
@@ -768,7 +801,7 @@ struct SelectFdSets {
 async fn select_common<
     R: Resources,
     M: UserMemory,
-    O: Stdio + Clock + socket::Network<R::Network>,
+    O: Stdio + Clock + socket::Network<R::Network> + Drm<R>,
 >(
     process: &Process<R>,
     sets: SelectFdSets,
@@ -872,6 +905,18 @@ async fn select_common<
                     pending_sockets.push((fd, entry.clone(), want_r, want_w, want_x, events));
                     continue;
                 }
+                let armed_before = matches!(entry.descriptor, FileDescriptor::File(_));
+                if armed_before {
+                    arm_entry_wait::<R, O>(
+                        process,
+                        entry,
+                        events,
+                        false,
+                        &table,
+                        io,
+                        &mut wait_set,
+                    );
+                }
                 let mask = ready_mask::<R, O>(process, entry, &table, io, false);
                 let mut hit = false;
                 if want_r && (mask & SELECT_IN_SET) != 0 {
@@ -889,7 +934,7 @@ async fn select_common<
                     ready_bits += 1;
                     hit = true;
                 }
-                if !hit {
+                if !hit && !armed_before {
                     arm_entry_wait::<R, O>(
                         process,
                         entry,

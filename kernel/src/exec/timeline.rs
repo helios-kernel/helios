@@ -117,6 +117,17 @@ impl SharedTimeline {
         }
     }
 
+    /// Broadcast notifier raised whenever this timeline advances, fails, or
+    /// its last producer drops.
+    pub fn notify(&self) -> alloc::sync::Arc<super::Notify> {
+        self.shared.progress.notify()
+    }
+
+    /// True once no producer remains capable of advancing this timeline further.
+    pub fn is_closed(&self) -> bool {
+        self.shared.producers.load(Ordering::Acquire) == 0
+    }
+
     fn poll_wait(
         &self,
         value: u64,
@@ -170,6 +181,16 @@ impl Timeline for SharedTimeline {
 pub struct TimelinePoint {
     timeline: SharedTimeline,
     value: u64,
+}
+
+impl TimelinePoint {
+    pub fn timeline(&self) -> &SharedTimeline {
+        &self.timeline
+    }
+
+    pub const fn value(&self) -> u64 {
+        self.value
+    }
 }
 
 /// Wait concurrently for all or any points. A producer failure aborts the

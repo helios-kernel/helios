@@ -25,10 +25,14 @@
 
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use bytes::Bytes;
 use core::convert::Infallible;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use helios_sync::{ByteReader, ByteWriter, RawMutex, TryRead, byte_channel};
+use helios_sync::{
+    BYTE_CHANNEL_CAPACITY_BYTES, ByteReader, ByteWriter, ClosedPeer, RawMutex, TryRead, TryWrite,
+    TryWriteSlice, byte_channel,
+};
 use spin::Mutex;
 use thiserror::Error;
 
@@ -461,6 +465,19 @@ pub enum PairRecvError {
     WouldBlock,
 }
 
+/// Error returned by [`Socket::send_pair`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairSendError {
+    /// The socket is not a socket pair.
+    NotPair,
+    /// Non-blocking send found insufficient buffer space and did not block.
+    WouldBlock,
+    /// The peer end of the pair was closed.
+    Closed,
+    /// A single datagram exceeded the pair's maximum message capacity.
+    MessageTooLarge,
+}
+
 enum SocketBody<Net: SocketNetwork> {
     Tcp(Mutex<TcpSocket<Net>>),
     Udp(Mutex<UdpSocket<Net>>),
@@ -469,6 +486,10 @@ enum SocketBody<Net: SocketNetwork> {
         writer: ByteWriter,
         carry: Mutex<Bytes>,
         recv_lock: RawMutex,
+        /// Preserves per-send message lengths for `SocketKind::Datagram` pairs;
+        /// `None` for byte-stream (`SocketKind::Stream`) pairs.
+        read_datagram_lens: Option<Arc<Mutex<VecDeque<usize>>>>,
+        write_datagram_lens: Option<Arc<Mutex<VecDeque<usize>>>>,
         options: Mutex<SocketOptions>,
     },
     Netlink(Mutex<NetlinkSocket>),
@@ -716,7 +737,11 @@ impl<Net: SocketNetwork> Socket<Net> {
     pub fn pair(kind: SocketKind) -> (Self, Self) {
         let (left_writer, right_reader) = byte_channel();
         let (right_writer, left_reader) = byte_channel();
-        let end = |reader, writer| {
+        let left_to_right_lens =
+            matches!(kind, SocketKind::Datagram).then(|| Arc::new(Mutex::new(VecDeque::new())));
+        let right_to_left_lens =
+            matches!(kind, SocketKind::Datagram).then(|| Arc::new(Mutex::new(VecDeque::new())));
+        let end = |reader, writer, read_datagram_lens, write_datagram_lens| {
             Self(SharedSocket::new(
                 kind,
                 None,
@@ -725,13 +750,25 @@ impl<Net: SocketNetwork> Socket<Net> {
                     writer,
                     carry: Mutex::new(Bytes::new()),
                     recv_lock: RawMutex::new(),
+                    read_datagram_lens,
+                    write_datagram_lens,
                     options: Mutex::new(SocketOptions::for_network::<Net>()),
                 },
             ))
         };
         (
-            end(left_reader, left_writer),
-            end(right_reader, right_writer),
+            end(
+                left_reader,
+                left_writer,
+                right_to_left_lens.clone(),
+                left_to_right_lens.clone(),
+            ),
+            end(
+                right_reader,
+                right_writer,
+                left_to_right_lens,
+                right_to_left_lens,
+            ),
         )
     }
 
@@ -1060,6 +1097,69 @@ impl<Net: SocketNetwork> Socket<Net> {
         }
     }
 
+    /// Sends bytes to the peer end of a socket pair, preserving per-send
+    /// message boundaries on `SocketKind::Datagram` pairs.
+    pub async fn send_pair(
+        &self,
+        data: Vec<u8>,
+        nonblocking: bool,
+    ) -> Result<usize, PairSendError> {
+        let SocketBody::Pair {
+            writer,
+            write_datagram_lens,
+            ..
+        } = &self.0.body
+        else {
+            return Err(PairSendError::NotPair);
+        };
+        let len = data.len();
+        if len == 0 {
+            return if writer.is_reader_closed() {
+                Err(PairSendError::Closed)
+            } else {
+                Ok(0)
+            };
+        }
+
+        let Some(lens) = write_datagram_lens else {
+            if nonblocking {
+                return match writer.try_write_slice(&data) {
+                    TryWriteSlice::Written(n) => Ok(n),
+                    TryWriteSlice::Full => Err(PairSendError::WouldBlock),
+                    TryWriteSlice::Closed => Err(PairSendError::Closed),
+                };
+            }
+            return match writer.write_slice(&data).await {
+                Ok(()) => Ok(len),
+                Err(ClosedPeer) => Err(PairSendError::Closed),
+            };
+        };
+
+        if len > BYTE_CHANNEL_CAPACITY_BYTES {
+            return Err(PairSendError::MessageTooLarge);
+        }
+        let mut bytes = Bytes::from(data);
+        loop {
+            let mut wait = writer.wait_state();
+            let retry = {
+                let mut lens_guard = lens.lock();
+                match writer.try_write(bytes) {
+                    TryWrite::Written => {
+                        lens_guard.push_back(len);
+                        return Ok(len);
+                    }
+                    TryWrite::Closed => return Err(PairSendError::Closed),
+                    TryWrite::Full(returned) => returned,
+                }
+            };
+            if nonblocking {
+                return Err(PairSendError::WouldBlock);
+            }
+            bytes = retry;
+            core::future::poll_fn(|cx| writer.poll_changed(cx, &mut wait)).await;
+        }
+    }
+
     /// Receives up to `max_bytes` from a socket pair, consuming or peeking
     /// shared `carry` leftovers across all duplicate descriptors.
     pub async fn recv_pair(
@@ -1072,6 +1172,7 @@ impl<Net: SocketNetwork> Socket<Net> {
             reader,
             carry,
             recv_lock,
+            read_datagram_lens,
             ..
         } = &self.0.body
         else {
@@ -1094,6 +1195,28 @@ impl<Net: SocketNetwork> Socket<Net> {
             let mut carry_guard = carry.lock();
             if !carry_guard.is_empty() {
                 return Ok(take_or_peek_carry(&mut carry_guard, max_bytes, peek));
+            }
+        }
+
+        if let Some(lens) = read_datagram_lens {
+            loop {
+                let mut wait = reader.wait_state();
+                if let Some(msg_len) = lens.lock().pop_front() {
+                    let bytes = match reader.try_read_limit(msg_len) {
+                        TryRead::Ready(bytes) => bytes,
+                        TryRead::Eof | TryRead::Pending => Bytes::new(),
+                    };
+                    let mut carry_guard = carry.lock();
+                    *carry_guard = bytes;
+                    return Ok(take_or_peek_carry(&mut carry_guard, max_bytes, peek));
+                }
+                if reader.is_writer_closed() || reader.is_reader_closed() {
+                    return Ok(Bytes::new());
+                }
+                if nonblocking {
+                    return Err(PairRecvError::WouldBlock);
+                }
+                core::future::poll_fn(|cx| reader.poll_changed(cx, &mut wait)).await;
             }
         }
 
@@ -1583,5 +1706,32 @@ mod tests {
         assert_eq!(right_dup.pair_read_probe().unwrap().1, 4);
         let second = futures_lite::future::block_on(right_dup.recv_pair(10, true, false)).unwrap();
         assert_eq!(&second[..], b"cdef");
+    }
+
+    #[test]
+    fn datagram_pair_preserves_message_boundaries_and_large_datagrams() {
+        let (left, right) = Socket::<NoNetwork>::pair(SocketKind::Datagram);
+        let first_msg = b"first-dgram".to_vec();
+        let second_msg = alloc::vec![0x5Au8; 96 * 1024];
+
+        assert_eq!(
+            futures_lite::future::block_on(left.send_pair(first_msg.clone(), true)),
+            Ok(first_msg.len())
+        );
+        assert_eq!(
+            futures_lite::future::block_on(left.send_pair(second_msg.clone(), true)),
+            Ok(second_msg.len())
+        );
+
+        let peeked = futures_lite::future::block_on(right.recv_pair(64, true, true)).unwrap();
+        assert_eq!(peeked.as_ref(), first_msg.as_slice());
+
+        let got_first = futures_lite::future::block_on(right.recv_pair(64, true, false)).unwrap();
+        assert_eq!(got_first.as_ref(), first_msg.as_slice());
+
+        let got_second =
+            futures_lite::future::block_on(right.recv_pair(128 * 1024, true, false)).unwrap();
+        assert_eq!(got_second.len(), second_msg.len());
+        assert_eq!(got_second.as_ref(), second_msg.as_slice());
     }
 }

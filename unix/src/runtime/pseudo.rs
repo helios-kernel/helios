@@ -11,6 +11,12 @@ pub const CHAR_MAJOR_MEM: u32 = 1;
 pub const CHAR_MAJOR_TTY: u32 = 5;
 /// First character device major number for UNIX98 PTY slaves (`/dev/pts/*`).
 pub const CHAR_MAJOR_UNIX98_PTY_SLAVE: u32 = 136;
+/// Character device major number for Direct Rendering Manager (`DRM_MAJOR`,
+/// Linux `include/drm/drm_drv.h` and `Documentation/admin-guide/devices.txt`).
+pub const CHAR_MAJOR_DRM: u32 = 226;
+/// First character device minor number for DRM render nodes
+/// (`/dev/dri/renderD128`, Linux `drivers/gpu/drm/drm_drv.c`).
+pub const CHAR_MINOR_DRM_RENDER_BASE: u32 = 128;
 
 /// Encodes `(major, minor)` using Linux `new_encode_dev` (`include/linux/kdev_t.h`).
 pub const fn encode_dev(major: u32, minor: u32) -> u64 {
