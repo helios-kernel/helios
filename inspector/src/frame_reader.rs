@@ -3,6 +3,7 @@ use std::thread::JoinHandle;
 
 use futures_io::{AsyncRead, AsyncWrite};
 use futures_lite::future;
+use helios_inspector_protocol::wire::ConsoleLineSink;
 use helios_wit_rpc::{Endpoint, PeerHandle};
 
 use crate::ready::ConsoleEcho;
@@ -24,8 +25,24 @@ impl FrameReader {
         R: AsyncRead + Send + Unpin + 'static,
         W: AsyncWrite + Send + Unpin + 'static,
     {
-        let (stop, stopped) = async_channel::bounded::<()>(1);
         let (console, console_sink) = ConsoleEcho::remote_serial();
+        Self::start_with_console(read, write, console, console_sink)
+    }
+
+    /// Starts the WIT-RPC frame reader taking ownership of an already-opened
+    /// remote-serial console sink so lines forwarded during the preceding auth
+    /// handshake and lines seen between RPC frames render in order on one sink.
+    pub(crate) fn start_with_console<R, W>(
+        read: R,
+        write: W,
+        console: ConsoleEcho,
+        console_sink: ConsoleLineSink,
+    ) -> io::Result<(PeerHandle, Self)>
+    where
+        R: AsyncRead + Send + Unpin + 'static,
+        W: AsyncWrite + Send + Unpin + 'static,
+    {
+        let (stop, stopped) = async_channel::bounded::<()>(1);
         let endpoint = Endpoint::new(read, write, ());
         let handle = endpoint.handle();
         handle.set_remote_serial_sink(console_sink);

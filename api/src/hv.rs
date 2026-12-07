@@ -814,6 +814,7 @@ pub struct X86Regs {
     gprs: [Option<u64>; 16],
     rip: Option<u64>,
     rflags: Option<u64>,
+    cs: Option<u16>,
     controls: BTreeMap<u8, u64>,
     msrs: BTreeMap<u32, u64>,
 }
@@ -821,6 +822,34 @@ pub struct X86Regs {
 impl X86Regs {
     /// Architectural x86 RFLAGS reserved bit 1 (always set).
     pub const RFLAGS_FIXED: u64 = 1 << 1;
+
+    /// Standard x86-64 Linux 64-bit boot protocol entry state (`CR0.PE | CR0.PG`,
+    /// `CR4.PAE`, `IA32_EFER.LME | LMA`, `RSI = boot_params`, `RIP = entry`).
+    pub fn linux_boot_64(
+        entry: GuestPhysAddr,
+        boot_params: GuestPhysAddr,
+        cr3: GuestPhysAddr,
+        rsp: GuestPhysAddr,
+    ) -> Self {
+        Self::new()
+            .rip(entry.raw())
+            .rsp(rsp.raw())
+            .rsi(boot_params.raw())
+            .rflags(Self::RFLAGS_FIXED)
+            .cr0(0x8000_0033)
+            .cr3(cr3.raw())
+            .cr4(1 << 5)
+            .msr(0xc000_0080, (1 << 8) | (1 << 10))
+    }
+
+    /// Standard Intel SDM Vol. 3A §10.4.3 SIPI real-mode AP startup state
+    /// (`CS = vector << 8`, `CS.base = vector << 12`, `RIP = 0`).
+    pub fn sipi(vector: u8) -> Self {
+        Self::new()
+            .rip(0)
+            .rflags(Self::RFLAGS_FIXED)
+            .cs(u16::from(vector) << 8)
+    }
 
     pub fn new() -> Self {
         Self::default()
@@ -905,6 +934,11 @@ impl X86Regs {
         self
     }
 
+    pub fn cs(mut self, selector: u16) -> Self {
+        self.cs = Some(selector);
+        self
+    }
+
     pub fn control(mut self, index: u8, value: u64) -> Self {
         self.controls.insert(index, value);
         self
@@ -947,6 +981,10 @@ impl X86Regs {
         self.rflags
     }
 
+    pub fn get_cs(&self) -> Option<u16> {
+        self.cs
+    }
+
     pub fn get_control(&self, index: u8) -> Option<u64> {
         self.controls.get(&index).copied()
     }
@@ -978,6 +1016,12 @@ impl X86Regs {
                 value,
             });
         }
+        if let Some(selector) = self.cs {
+            values.push(RegisterValue {
+                id: RegisterId::X86Cs,
+                value: u64::from(selector),
+            });
+        }
         for (&index, &value) in &self.controls {
             values.push(RegisterValue {
                 id: RegisterId::X86Control(index),
@@ -1004,6 +1048,11 @@ impl X86Regs {
                 }
                 RegisterId::X86Rip => regs.rip = Some(entry.value),
                 RegisterId::X86Rflags => regs.rflags = Some(entry.value),
+                RegisterId::X86Cs => {
+                    let selector = u16::try_from(entry.value)
+                        .map_err(|_| Error::UnexpectedRegister(RegisterId::X86Cs))?;
+                    regs.cs = Some(selector);
+                }
                 RegisterId::X86Control(index) => {
                     regs.controls.insert(index, entry.value);
                 }
@@ -1902,6 +1951,7 @@ mod tests {
         let x86 = X86Regs::new()
             .rip(0x1000_0000)
             .rflags(X86Regs::RFLAGS_FIXED)
+            .cs(0x9900)
             .rsi(0x7000)
             .rsp(0x9000)
             .r15(0x1234)
@@ -1911,10 +1961,23 @@ mod tests {
         let x86_batch = x86.to_register_values();
         let x86_parsed = X86Regs::from_register_values(&x86_batch).unwrap();
         assert_eq!(x86_parsed, x86);
+        assert_eq!(x86_parsed.get_cs(), Some(0x9900));
         assert_eq!(x86_parsed.get_gpr(X86Gpr::Rsi), Some(0x7000));
         assert_eq!(x86_parsed.get_gpr(X86Gpr::R15), Some(0x1234));
         assert_eq!(x86_parsed.get_control(3), Some(0x2000));
         assert_eq!(x86_parsed.get_msr(0xc000_0080), Some(0x500));
+        let sipi = X86Regs::sipi(0x08);
+        assert_eq!(sipi.get_cs(), Some(0x0800));
+        assert_eq!(sipi.get_rip(), Some(0));
+        let boot64 = X86Regs::linux_boot_64(
+            GuestPhysAddr::new(0x0020_0200),
+            GuestPhysAddr::new(0x7000),
+            GuestPhysAddr::new(0x9000),
+            GuestPhysAddr::new(0x1_f000),
+        );
+        assert_eq!(boot64.get_rip(), Some(0x0020_0200));
+        assert_eq!(boot64.get_gpr(X86Gpr::Rsi), Some(0x7000));
+        assert_eq!(boot64.get_control(3), Some(0x9000));
         assert!(matches!(
             X86Regs::from_register_values(&[RegisterValue {
                 id: RegisterId::X86Gpr(16),

@@ -35,6 +35,7 @@
 use alloc::alloc::{Layout, alloc_zeroed, handle_alloc_error};
 use alloc::boxed::Box;
 use arm_sysregs::el1::accessors::{read_apiakeyhi_el1, read_apiakeylo_el1};
+use arm_sysregs::el1::registers::SctlrEl1;
 use core::arch::{asm, global_asm, naked_asm};
 use core::cell::UnsafeCell;
 use core::mem::{offset_of, size_of};
@@ -56,10 +57,26 @@ const TABLE_ENTRIES: usize = 512;
 /// to Aff2 in the low word, Aff3 in bits 32..40, everything else zero.
 const PSCI_TARGET_MASK: u64 = 0x0000_00ff_00ff_ffff;
 
-/// How long a restarter waits for a stopping processor to finish
-/// `CPU_OFF`, in seconds. The window is a few instructions long, so
-/// expiry means `CPU_OFF` failed on the other side.
-const OFF_DEADLINE_SECONDS: u64 = 1;
+/// How long a restarter or eject path waits for a stopping processor to finish
+/// `CPU_OFF`, in seconds. The window is a few instructions long, so expiry
+/// means `CPU_OFF` failed on the other side.
+pub(crate) const OFF_DEADLINE_SECONDS: u64 = 1;
+
+/// Per-processor `SCTLR_EL1` bits cleared before cold-starting a hot-added
+/// processor so its secondary bring-up verifies and enables PAC, BTI, and MTE
+/// itself (Arm ARM D19.2 `SCTLR_EL1`).
+const COLD_START_SCTLR_CLEAR: u64 = SctlrEl1::ENIA.bits()
+    | SctlrEl1::ENIB.bits()
+    | SctlrEl1::ENDA.bits()
+    | SctlrEl1::ENDB.bits()
+    | (1 << 36) // BT1
+    | (0b11 << 40) // TCF
+    | (1 << 43); // ATA
+
+/// Per-processor `TCR_EL1` MTE bits (`TBI1` bit 38, `TCMA1` bit 58) cleared
+/// before cold-starting a hot-added processor so `tagging::enable_on_secondary`
+/// enables them cleanly.
+const COLD_START_TCR_CLEAR: u64 = (1 << 38) | (1 << 58);
 
 /// A stage 1 block descriptor for the identity map: valid block, global,
 /// inner shareable, access flag set, read-only at EL1 and not writable
@@ -298,6 +315,18 @@ impl Psci {
     }
 }
 
+/// Parameters for cold-starting a hot-added processor via PSCI `CPU_ON`.
+#[derive(Clone, Copy)]
+pub(crate) struct ColdStartParams {
+    pub(crate) psci: Psci,
+    pub(crate) mpidr: u64,
+    pub(crate) stack_top: usize,
+    pub(crate) boot_exception_stack_top: usize,
+    pub(crate) state_ptr: u64,
+    pub(crate) entry: u64,
+    pub(crate) mte_active: bool,
+}
+
 /// One processor's power state and the context it resumes from.
 pub(crate) struct ProcessorPower {
     state: AtomicU8,
@@ -457,6 +486,51 @@ impl ProcessorPower {
         }
         psci.wait_affinity_off(mpidr, timebase);
     }
+
+    /// Non-blocking check for the async hotplug eject path: whether this
+    /// processor has entered `STOPPING` and firmware reports it powered off
+    /// through `PSCI AFFINITY_INFO`.
+    pub(crate) fn is_stopped(&self, psci: Psci, mpidr: u64) -> bool {
+        if self.state.load(Ordering::Acquire) != STOPPING {
+            return false;
+        }
+        let target = mpidr & PSCI_TARGET_MASK;
+        let state = psci
+            .affinity_info(target)
+            .unwrap_or_else(|error| panic!("PSCI AFFINITY_INFO for {mpidr:#x} failed: {error}"));
+        state == AffinityState::Off
+    }
+
+    /// Starts a hot-added processor that Limine did not boot via PSCI `CPU_ON`,
+    /// reusing [`__helios_aarch64_cpu_resume`] to establish the kernel
+    /// translation regime before entering `params.entry` with
+    /// `x19 = params.state_ptr`, `x20 = params.mpidr`, and
+    /// `sp = params.stack_top`.
+    pub(crate) fn cold_start(&self, params: ColdStartParams) {
+        assert_eq!(
+            self.state.load(Ordering::Acquire),
+            RUNNING,
+            "AArch64 processor {:#x} cold-started while its power state was not initial",
+            params.mpidr
+        );
+        let context = self.context.get();
+        // SAFETY: the target processor has never started, so this caller is
+        // the sole writer of `self.context` until `psci.cpu_on` launches it.
+        let (entry_physical, self_physical) =
+            unsafe { prepare_cold_start_context(context, params) };
+        // SAFETY: `context` was fully written above and is mapped.
+        unsafe { clean_context_to_poc(context) };
+        let target = params.mpidr & PSCI_TARGET_MASK;
+        params
+            .psci
+            .cpu_on(target, entry_physical, self_physical)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "PSCI CPU_ON for hot-added processor {:#x} failed: {error}",
+                    params.mpidr
+                )
+            });
+    }
 }
 
 macro_rules! read_system_register {
@@ -575,14 +649,53 @@ unsafe fn prepare_context(context: *mut ResumeContext, psci: Psci) {
     context.entry_physical = entry_physical;
 }
 
-/// Cleans the context to the point of coherency, where the entry code
-/// reads it with the MMU and caches off, then powers the processor down.
-/// Returns only when the firmware refuses, with its status.
+/// Populates `context` on the calling processor to cold-start a hot-added
+/// processor from reset into `params.entry` with `x19 = params.state_ptr`,
+/// `x20 = params.mpidr`, `sp = params.stack_top`, and per-processor
+/// PAC/BTI/MTE enables cleared so the secondary runs its normal verification
+/// and enablement path.
 ///
 /// # Safety
 ///
-/// `context` is the calling processor's prepared context.
-unsafe extern "C" fn power_off(context: *const ResumeContext) -> u64 {
+/// The caller must be the exclusive writer of `context` (target processor is
+/// powered off and has not started).
+unsafe fn prepare_cold_start_context(
+    context: *mut ResumeContext,
+    params: ColdStartParams,
+) -> (u64, u64) {
+    // SAFETY: caller guarantees exclusive access to `context`.
+    unsafe { prepare_context(context, params.psci) };
+    // SAFETY: caller guarantees exclusive access to `context`.
+    let context = unsafe { &mut *context };
+    context.callee_saved.fill(0);
+    context.callee_saved[0] = params.state_ptr; // x19
+    context.callee_saved[1] = params.mpidr; // x20
+    context.callee_saved[11] = params.entry; // x30 (LR)
+    context.sp = params.stack_top as u64;
+    context.fp_callee_saved.fill(0);
+    context.tcr &= !COLD_START_TCR_CLEAR;
+    context.idmap_tcr = (context.tcr & !IDMAP_TCR_TTBR0_MASK) | IDMAP_TCR_TTBR0;
+    context.sctlr &= !COLD_START_SCTLR_CLEAR;
+    context.tpidr = 0;
+    context.sp_el0 = params.boot_exception_stack_top as u64;
+    context.apia_lo = 0;
+    context.apia_hi = 0;
+    // Keep `mte_enabled` matching the host so `resume.S` sets `HCR_EL2.ATA`
+    // before dropping from EL2 to EL1 when MTE is active, while leaving
+    // `GCR_EL1`/`RGSR_EL1` zeroed until `tagging::enable_on_secondary` seeds them.
+    context.mte_enabled = u64::from(params.mte_active);
+    context.gcr = 0;
+    context.rgsr = 0;
+    (context.entry_physical, context.self_physical)
+}
+
+/// Cleans `context` to the point of coherency so a processor entering
+/// `__helios_aarch64_cpu_resume` with MMU and caches off reads every word.
+///
+/// # Safety
+///
+/// `context` must point to a mapped `ResumeContext`.
+unsafe fn clean_context_to_poc(context: *const ResumeContext) {
     let line = crate::cache_line_bytes();
     let start = context as usize;
     let end = start + size_of::<ResumeContext>();
@@ -594,10 +707,22 @@ unsafe extern "C" fn power_off(context: *const ResumeContext) -> u64 {
         }
         address += line;
     }
-    // SAFETY: orders the cleans before the power-down.
+    // SAFETY: orders the cleans before `CPU_OFF` or `CPU_ON`.
     unsafe {
         asm!("dsb sy", options(nostack, preserves_flags));
     }
+}
+
+/// Cleans the context to the point of coherency, where the entry code
+/// reads it with the MMU and caches off, then powers the processor down.
+/// Returns only when the firmware refuses, with its status.
+///
+/// # Safety
+///
+/// `context` is the calling processor's prepared context.
+unsafe extern "C" fn power_off(context: *const ResumeContext) -> u64 {
+    // SAFETY: `context` is the calling processor's mapped context.
+    unsafe { clean_context_to_poc(context) };
     // SAFETY: `context` is valid for reads.
     let conduit = unsafe { (*context).conduit };
     let result = if conduit == PsciConduit::Hvc as u64 {

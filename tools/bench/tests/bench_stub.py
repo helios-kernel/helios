@@ -1,8 +1,8 @@
-"""A stand-in for `workload-bench.sh`, and the checkouts that carry it.
+"""A stand-in for `helios-cli bench workload`, and the checkouts that carry it.
 
-The Helios side of the driver is a scheduler around one shell script:
+The Helios side of the driver is a scheduler around one bench harness:
 which guests it boots, in what order, under what budget, and what it does
-when one never answers. That is what these tests are about, so the script
+when one never answers. That is what these tests are about, so the harness
 is replaced by one that answers instantly, or never, on demand — and no
 test in this directory boots a guest.
 """
@@ -14,10 +14,10 @@ from pathlib import Path
 
 WEDGED = "net"
 
-# Stands in for `workload-bench.sh`: writes a summary line per workload
+# Stands in for `helios-cli bench workload`: writes a summary line per workload
 # and exits, unless it is serving the class that wedges, in which case it
 # never returns and leaves a child behind to prove the whole process
-# group is torn down rather than just the script.
+# group is torn down rather than just the harness.
 FAKE_BENCH = """#!/bin/sh
 set -eu
 if [ -n "${HELIOS_WORKLOAD_BENCH_BUILD_ONLY:-}" ]; then
@@ -35,15 +35,23 @@ if [ -n "${HELIOS_WORKLOAD_BENCH_BUILD_ONLY:-}" ]; then
     # HELIOS_TEST_SAMPLER_ABSENT names it: a checkout that predates the
     # sampler.
     for tool in "${HELIOS_INSPECTOR_BIN:-}" "${HELIOS_CLI_BIN:-}"; do
-        if [ -n "$tool" ] && [ "$tool" != "${HELIOS_TEST_TOOLS_ABSENT:-}" ]; then
-            mkdir -p "$(dirname "$tool")"
-            if [ "$tool" = "${HELIOS_TEST_SAMPLER_ABSENT:-}" ]; then
-                printf '#!/bin/sh\necho "      --kernel-profile-output <PATH>"\n' > "$tool"
-            else
-                printf '#!/bin/sh\necho "      --instruction-profile-output <PATH>"\n' > "$tool"
-            fi
-            chmod +x "$tool"
+        if [ -z "$tool" ]; then
+            continue
         fi
+        if [ "$tool" = "${HELIOS_TEST_TOOLS_ABSENT:-}" ]; then
+            rm -f "$tool"
+            continue
+        fi
+        if [ "$tool" = "$0" ]; then
+            continue
+        fi
+        mkdir -p "$(dirname "$tool")"
+        if [ "$tool" = "${HELIOS_TEST_SAMPLER_ABSENT:-}" ]; then
+            printf '#!/bin/sh\necho "      --kernel-profile-output <PATH>"\n' > "$tool"
+        else
+            printf '#!/bin/sh\necho "      --instruction-profile-output <PATH>"\n' > "$tool"
+        fi
+        chmod +x "$tool"
     done
     exit 0
 fi
@@ -146,11 +154,13 @@ WORKLOADS = [
 
 
 def fake_checkout(root: Path) -> Path:
-    """A checkout whose `workload-bench.sh` we control."""
-    script = root / "tools/wasi-apps/workload-bench.sh"
-    script.parent.mkdir(parents=True)
-    script.write_text(FAKE_BENCH, encoding="utf-8")
-    script.chmod(0o755)
+    """A checkout whose `helios-cli` bench harness we control."""
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+    cli = root / "target/release/helios-cli"
+    cli.parent.mkdir(parents=True, exist_ok=True)
+    cli.write_text(FAKE_BENCH, encoding="utf-8")
+    cli.chmod(0o755)
     return root
 
 

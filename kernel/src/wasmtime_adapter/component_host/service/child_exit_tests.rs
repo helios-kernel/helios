@@ -2508,6 +2508,8 @@ mod linux_tests {
                 next_provider_generation: core::sync::atomic::AtomicU64::new(1),
                 surface_install_lock: helios_sync::RawMutex::new(),
                 surface_provider: Arc::new(Mutex::new(None)),
+                audio_install_lock: helios_sync::RawMutex::new(),
+                audio_provider: Arc::new(Mutex::new(None)),
                 http_provider: Mutex::new(None),
                 compiler_registration: Arc::new(Mutex::new(None)),
                 cwasm_signing_key: crate::signing_key::CwasmSigningKey::from_seed(
@@ -2515,6 +2517,16 @@ mod linux_tests {
                         [0x42; helios_hal::measured_boot::SealedSecret::LEN],
                     ),
                 ),
+                cwasm_cache: PersistentCwasmCache::new(crate::Namespace::new(
+                    crate::MountTable::new(
+                        crate::BootFs::new(
+                            crate::EmbeddedBootFs::new(&[], &[]),
+                            crate::vfs::BOOT_DEVICE,
+                        ),
+                        1,
+                    ),
+                )),
+                compile_invocations: core::sync::atomic::AtomicU64::new(0),
                 guest_isa: GuestIsa::for_build_target(cpu.native_feature_probe()),
                 compiler_plugin: Mutex::new(None),
                 compile_slot: SharedMemorySessionSlot::new(),

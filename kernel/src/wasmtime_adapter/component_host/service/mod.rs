@@ -40,6 +40,9 @@ pub(crate) use compiler::AotDestination;
 #[cfg(test)]
 pub(super) use compiler::map_aot_fs_error;
 use compiler::*;
+mod cwasm_cache;
+use cwasm_cache::{CwasmCacheKey, PersistentCwasmCache};
+pub use cwasm_cache::{CwasmCacheScrubReport, CwasmCacheStats, PERSISTENT_CWASM_CACHE_DIR};
 mod exec;
 use exec::*;
 mod component_plugin;
@@ -49,7 +52,8 @@ use network_step::{NetworkIdlePoller, NetworkStep};
 mod root_supervisor;
 pub use root_supervisor::ProviderHandle;
 use root_supervisor::{
-    CompilerProviderRegistration, HttpProviderRegistration, SurfaceProviderRegistration,
+    AudioProviderRegistration, CompilerProviderRegistration, HttpProviderRegistration,
+    SurfaceProviderRegistration,
 };
 pub(super) use root_supervisor::{add_root_supervisor_to_linker, root_supervisor_authority};
 mod preview1;
@@ -486,6 +490,12 @@ where
     surface_install_lock: helios_sync::RawMutex,
     /// Active singleton `surface` (compositor) provider installed by the root supervisor.
     surface_provider: Arc<Mutex<Option<SurfaceProviderRegistration>>>,
+    /// Serialises concurrent `install_audio_provider` calls across async
+    /// teardown and store instantiation so overlapping installs cannot race
+    /// on exclusive hardware device grants.
+    audio_install_lock: helios_sync::RawMutex,
+    /// Active singleton user-mode audio driver provider registration.
+    audio_provider: Arc<Mutex<Option<AudioProviderRegistration>>>,
     /// Active per-processor `wasi:http/client` provider installed by the root supervisor.
     http_provider: Mutex<Option<HttpProviderHandle<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     /// Active AOT `compiler` provider installed by the root supervisor.
@@ -494,6 +504,12 @@ where
     /// key a written `cwasm` verifies against. Settled at bring-up,
     /// before this service exists, and never replaced.
     cwasm_signing_key: crate::CwasmSigningKey,
+    /// Persistent on-disk cache of kernel-signed plugin-compiled `cwasm`
+    /// artifacts backed by a writable btrfs mount covering
+    /// [`PERSISTENT_CWASM_CACHE_DIR`].
+    cwasm_cache: PersistentCwasmCache<StorageImpl>,
+    /// Number of times this boot has invoked the compiler plugin.
+    compile_invocations: core::sync::atomic::AtomicU64,
     /// The level the in-kernel compiler emits, selected once at install.
     guest_isa: GuestIsa,
     /// Lazily-built compiler kernel-plugin runtime. The plugin's
@@ -1250,6 +1266,9 @@ where
     MeasuredBootImpl: MeasuredBoot,
 {
     debug_state.install_executor_group(kernel.executor_group());
+    if let Some(logger_up_ticks) = kernel.logger_up_ticks() {
+        debug_state.record_boot_phase_at(crate::BootPhase::LoggerUp, logger_up_ticks);
+    }
     if let Some(service) = debug_state.program_service() {
         // The service and its key exist already; a device still held
         // here would never be measured into or read.
@@ -1294,6 +1313,7 @@ where
     let runtime = crate::wasmtime_adapter::WasmtimeComponentRuntime::new(cpu.clone());
     let engine = <crate::wasmtime_adapter::WasmtimeComponentRuntime<CpuImpl> as crate::ComponentRuntimeFactory<CpuImpl, HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>, StorageImpl>>::create_engine(&runtime)
         .unwrap_or_else(|error| panic!("failed to create launched-program engine: {error:#}"));
+    debug_state.record_boot_phase(crate::BootPhase::EngineBuilt, cpu);
     let preview1_core_linker = preview1_program_linker(engine.raw())
         .unwrap_or_else(|error| panic!("failed to create preview1 program linker: {error:#}"));
     let service = UserProgramService {
@@ -1310,9 +1330,13 @@ where
             next_provider_generation: core::sync::atomic::AtomicU64::new(1),
             surface_install_lock: helios_sync::RawMutex::new(),
             surface_provider: Arc::new(Mutex::new(None)),
+            audio_install_lock: helios_sync::RawMutex::new(),
+            audio_provider: Arc::new(Mutex::new(None)),
             http_provider: Mutex::new(None),
             compiler_registration: Arc::new(Mutex::new(None)),
             cwasm_signing_key,
+            cwasm_cache: PersistentCwasmCache::new(debug_state.root_namespace().clone()),
+            compile_invocations: core::sync::atomic::AtomicU64::new(0),
             guest_isa,
             compiler_plugin: Mutex::new(None),
             compile_slot: SharedMemorySessionSlot::new(),
@@ -1332,7 +1356,20 @@ where
         }),
     };
     debug_state.install_program_service(service.clone());
+    if service.inner.cwasm_cache.has_persistent_mount() {
+        service.inner.cwasm_cache.mark_reconcile_pending();
+        let cache_service = service.clone();
+        let now = debug_state.wall_clock_nanos(cpu.now().ticks());
+        kernel.spawn_detached(async move {
+            cache_service
+                .inner
+                .cwasm_cache
+                .finish_startup_reconcile(&cache_service.inner.cwasm_signing_key, now)
+                .await;
+        });
+    }
     spawn_instruction_sample_drain(kernel, &service, debug_state);
+    debug_state.record_boot_phase(crate::BootPhase::ProgramServiceReady, cpu);
     service
 }
 
@@ -1623,6 +1660,7 @@ where
     // before `start_processor` returns for it, so the line follows every
     // processor's enable.
     if helios_hal::cpu::current_processor() == topology.bootstrap_processor {
+        debug_state.record_boot_phase(crate::BootPhase::SecondariesOnline, &cpu);
         crate::control_flow::ReturnAddressCoverage::of(&cpu, env!("HELIOS_BUILD_TARGET"))
             .log(topology.configured_processors);
         crate::memory_tagging::log(&cpu);
@@ -2919,22 +2957,8 @@ where
                 let _profile = artifact_profile::classify_raw_wasm(&wasm)
                     .map_err(map_artifact_profile_error)?;
                 let hint = hint.unwrap_or(AotCompileHint::Performance);
-                let (output, _) = self
-                    .compile_raw_component(
-                        compile,
-                        exec_context,
-                        &wasm,
-                        hint,
-                        false,
-                        CompileOutputSink::ReturnPayload,
-                    )
-                    .await?;
-                match output {
-                    CompileOutput::Payload(payload) => Bytes::from(payload),
-                    CompileOutput::WrittenBytes(_) => {
-                        unreachable!("ReturnPayload returns Payload")
-                    }
-                }
+                self.resolve_raw_wasm_payload(compile, exec_context, &wasm, hint, write_serial)
+                    .await?
             }
         };
         timeline.record(&self.inner.clock_cpu, LaunchPhase::ArtifactTrust);
@@ -3149,6 +3173,153 @@ where
         Ok(WasmtimeCompiledComponent { component })
     }
 
+    /// Attaches `namespace` as the namespace providing
+    /// [`PERSISTENT_CWASM_CACHE_DIR`] and immediately scrubs any stored `cwasm`
+    /// entry the current compiler-signing key cannot verify.
+    pub async fn attach_and_reconcile_cwasm_cache(
+        &self,
+        namespace: crate::Namespace<StorageImpl>,
+        now: u64,
+    ) -> CwasmCacheScrubReport {
+        self.inner
+            .cwasm_cache
+            .attach_and_reconcile(namespace, &self.inner.cwasm_signing_key, now)
+            .await
+    }
+
+    /// Scrubs [`PERSISTENT_CWASM_CACHE_DIR`] in the currently attached
+    /// namespace against this boot's compiler-signing key.
+    pub async fn reconcile_cwasm_cache(&self, now: u64) -> CwasmCacheScrubReport {
+        self.inner
+            .cwasm_cache
+            .reconcile(&self.inner.cwasm_signing_key, now)
+            .await
+    }
+
+    /// Releases `unmounted` from the persistent `cwasm` cache if it was the
+    /// active namespace, falling back to `fallback` (the root namespace).
+    pub fn detach_cwasm_cache(
+        &self,
+        unmounted: &crate::Namespace<StorageImpl>,
+        fallback: crate::Namespace<StorageImpl>,
+    ) {
+        self.inner
+            .cwasm_cache
+            .detach_if_namespace(unmounted, fallback);
+    }
+
+    /// Returns cumulative counters for the persistent `cwasm` cache.
+    pub fn cwasm_cache_stats(&self) -> CwasmCacheStats {
+        self.inner.cwasm_cache.stats()
+    }
+
+    /// Returns how many times this boot has invoked the compiler plugin.
+    pub fn compile_invocations(&self) -> u64 {
+        self.inner
+            .compile_invocations
+            .load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn guest_isa(&self) -> GuestIsa {
+        self.inner.guest_isa
+    }
+
+    #[cfg(test)]
+    pub(super) fn cwasm_signing_key_fingerprint(&self) -> helios_artifact::bootfs::Fingerprint {
+        self.inner.cwasm_signing_key.fingerprint()
+    }
+
+    #[cfg(test)]
+    pub(super) async fn lookup_cached_cwasm(&self, key: &CwasmCacheKey, now: u64) -> Option<Bytes> {
+        self.inner
+            .cwasm_cache
+            .lookup_verified(key, &self.inner.cwasm_signing_key, now)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn store_cached_cwasm(
+        &self,
+        key: &CwasmCacheKey,
+        payload: &[u8],
+        now: u64,
+    ) -> bool {
+        self.inner
+            .cwasm_cache
+            .store_signed(key, payload, &self.inner.cwasm_signing_key, now)
+            .await
+    }
+
+    /// Resolves a raw WebAssembly program to a trusted precompiled payload:
+    /// checks the persistent `cwasm` cache first (verifying `Written`
+    /// provenance and signature against this boot's key), and on a miss
+    /// compiles via the compiler plugin and persists the signed output.
+    pub(super) async fn resolve_raw_wasm_payload(
+        &self,
+        compile: &CompileAuthority,
+        exec_context: &ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
+        wasm: &Bytes,
+        hint: AotCompileHint,
+        write_serial: crate::DebugSerialWriter,
+    ) -> Result<Bytes, ProgramExecError> {
+        let limit = exec_context
+            .runtime_state
+            .settings()
+            .get::<crate::CompilerMaxInputBytesSetting>();
+        check_compiler_input_limit(wasm.len() as u64, limit)?;
+        let registration = self
+            .compiler_provider_registration()
+            .ok_or(ProgramExecError {
+                kind: ProgramExecErrorKind::Unavailable,
+                detail: ProgramExecErrorDetail::CompilerUnavailable,
+            })?;
+        let key = CwasmCacheKey::compute(
+            wasm,
+            &registration.identity,
+            self.inner.guest_isa.compile_target(),
+            hint,
+        );
+        let now = exec_context
+            .runtime_state
+            .wall_clock_nanos(exec_context.cpu.now().ticks());
+        if let Some(cached) = self
+            .inner
+            .cwasm_cache
+            .lookup_verified(&key, &self.inner.cwasm_signing_key, now)
+            .await
+        {
+            super::emit_program_stage_marker(write_serial, "program:cwasm-cache-hit");
+            return Ok(cached);
+        }
+        let (output, _) = self
+            .compile_raw_component_with_registration(
+                compile,
+                exec_context,
+                registration,
+                wasm,
+                hint,
+                false,
+                CompileOutputSink::ReturnPayload,
+            )
+            .await?;
+        let payload = match output {
+            CompileOutput::Payload(payload) => Bytes::from(payload),
+            CompileOutput::WrittenBytes(_) => {
+                unreachable!("ReturnPayload returns Payload")
+            }
+        };
+        let store_now = exec_context
+            .runtime_state
+            .wall_clock_nanos(exec_context.cpu.now().ticks());
+        let _ = self
+            .inner
+            .cwasm_cache
+            .store_signed(&key, &payload, &self.inner.cwasm_signing_key, store_now)
+            .await;
+        Ok(payload)
+    }
+
     async fn compile_raw_component(
         &self,
         compile: &CompileAuthority,
@@ -3158,12 +3329,47 @@ where
         profile: bool,
         sink: CompileOutputSink<StorageImpl>,
     ) -> Result<(CompileOutput, u32), ProgramExecError> {
-        let _ = compile;
         let limit = exec_context
             .runtime_state
             .settings()
             .get::<crate::CompilerMaxInputBytesSetting>();
         check_compiler_input_limit(wasm.len() as u64, limit)?;
+        let registration = self
+            .compiler_provider_registration()
+            .ok_or(ProgramExecError {
+                kind: ProgramExecErrorKind::Unavailable,
+                detail: ProgramExecErrorDetail::CompilerUnavailable,
+            })?;
+        self.compile_raw_component_with_registration(
+            compile,
+            exec_context,
+            registration,
+            wasm,
+            hint,
+            profile,
+            sink,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper carries the resolved compiler registration alongside the compile request parameters"
+    )]
+    async fn compile_raw_component_with_registration(
+        &self,
+        compile: &CompileAuthority,
+        exec_context: &ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
+        registration: CompilerProviderRegistration,
+        wasm: &Bytes,
+        hint: AotCompileHint,
+        profile: bool,
+        sink: CompileOutputSink<StorageImpl>,
+    ) -> Result<(CompileOutput, u32), ProgramExecError> {
+        let _ = compile;
+        self.inner
+            .compile_invocations
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let phases = CompilerPhaseTimestamps {
             processor: if profile {
                 helios_hal::cpu::current_processor().id()
@@ -3177,12 +3383,6 @@ where
             },
             ..CompilerPhaseTimestamps::default()
         };
-        let registration = self
-            .compiler_provider_registration()
-            .ok_or(ProgramExecError {
-                kind: ProgramExecErrorKind::Unavailable,
-                detail: ProgramExecErrorDetail::CompilerUnavailable,
-            })?;
         let job = CompileJob {
             compiler_generation: registration.generation,
             compiler_name: registration.name,

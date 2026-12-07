@@ -48,6 +48,7 @@ use wasmparser::Parser as WasmParser;
 use wit_component::ComponentEncoder;
 
 mod artifact_cache;
+mod bench;
 mod boot_kernel;
 mod ci_smoke;
 mod components;
@@ -57,6 +58,8 @@ mod prebuilt_artifact;
 mod splash;
 mod venus_fetch;
 mod wasi_sdk;
+mod wasi_tools;
+mod wasi_tools_smoke;
 
 /// Why a `helios-cli` invocation did not do what it was asked.
 ///
@@ -72,6 +75,8 @@ enum CliError {
     #[error("{0}")]
     ArtifactStage(#[from] prebuilt_artifact::ArtifactStageError),
     #[error("{0}")]
+    Bench(#[from] bench::BenchError),
+    #[error("{0}")]
     BootSmoke(#[from] ci_smoke::BootSmokeError),
     #[error("{0}")]
     ComponentBuild(#[from] components::ComponentBuildError),
@@ -85,6 +90,10 @@ enum CliError {
     ProfileFetch(#[from] ProfileFetchError),
     #[error("{0}")]
     VenusProtocolFetch(#[from] venus_fetch::VenusFetchError),
+    #[error("{0}")]
+    WasiTools(#[from] wasi_tools::WasiToolsError),
+    #[error("{0}")]
+    WasiToolsSmoke(#[from] wasi_tools_smoke::WasiToolsSmokeError),
     #[error("{0}")]
     WasmBuild(#[from] WasmProgramsError),
     #[error("{0}")]
@@ -824,6 +833,8 @@ enum Commands {
     /// Stage a `kernel` or full bootable `image` artifact directory with its
     /// typed `manifest.json`.
     ArtifactStage(prebuilt_artifact::ArtifactStageCommand),
+    /// Run Helios workload/AOT benchmarks and build Linux-native benchmark counterparts.
+    Bench(bench::BenchCommand),
     /// Boot a guest via `helios-inspector` and assert on stdout, inspector log,
     /// debug serial, and wall-clock outputs.
     BootSmoke(Box<ci_smoke::BootSmokeCommand>),
@@ -845,6 +856,8 @@ enum Commands {
     KernelPrebuild(KernelPrebuildCommand),
     LimineUefiImage(LimineUefiImageCommand),
     ProfileFetch(ProfileFetchCommand),
+    /// Stage, verify, and smoke-test WASI/WASIX tooling artifacts.
+    WasiTools(wasi_tools::WasiToolsCommand),
     /// Build the architecture-independent guest wasm once: the compiler
     /// plugin and every program under `programs/`. `kernel-prebuild
     /// --prebuilt-wasm` then precompiles it for a target without
@@ -1400,6 +1413,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 root.as_ref().map(WorkspaceRoot::path),
             )?)
         }
+        Commands::Bench(command) => Ok(bench::run(command, cli.workspace_root.as_deref())?),
         Commands::BootSmoke(command) => Ok(ci_smoke::run(&command)?),
         Commands::ComponentCodegen(command) => Ok(components::run_component_codegen(
             &command,
@@ -1425,6 +1439,17 @@ fn run(cli: Cli) -> Result<(), CliError> {
             Ok(run_kernel_prebuild(command, cli.workspace_root.as_deref())?)
         }
         Commands::LimineUefiImage(command) => Ok(run_limine_uefi_image(command)?),
+        Commands::WasiTools(command) => {
+            let workspace_root = WorkspaceRoot::resolve(cli.workspace_root.as_deref())?;
+            match command.command {
+                wasi_tools::WasiToolsSubcommand::Build(args) => {
+                    Ok(wasi_tools::run_build(&args, &workspace_root)?)
+                }
+                wasi_tools::WasiToolsSubcommand::Smoke(args) => {
+                    Ok(wasi_tools_smoke::run_smoke_suite(&args, &workspace_root)?)
+                }
+            }
+        }
         Commands::WasmBuild(command) => Ok(run_wasm_build(
             &command,
             &WorkspaceRoot::resolve(cli.workspace_root.as_deref())?,
@@ -4105,7 +4130,7 @@ pub(crate) fn github_redirect(url: &str) -> Result<String, ProfileFetchError> {
 /// One HTTPS GET through curl.
 ///
 /// curl is the HTTP client this repository already downloads its pinned
-/// artifacts with (`tools/wasi-apps/build.sh`). The status is asked for
+/// artifacts with (`wasi-tools build`). The status is asked for
 /// explicitly rather than through `--fail`, because a 404 on a release is
 /// the answer that has something to say and `--fail` throws the body away.
 /// The redirect curl did not follow is written after the body as well, on

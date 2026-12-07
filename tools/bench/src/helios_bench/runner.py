@@ -72,7 +72,6 @@ from helios_bench.wasi_apps import fedora_baseline, gap_bench, workload_runner
 from helios_bench.workloads import load_workloads, select_workloads
 
 GAP_BENCH = WASI_APPS_ROOT / "linux-gap-bench.py"
-NATIVE_BUILD = REPO_ROOT / "tools" / "bench" / "native" / "build.sh"
 NATIVE_ARTIFACTS = REPO_ROOT / "artifacts" / "bench-native"
 BOOT_ARTIFACTS = WASI_APPS_ROOT / "boot-artifacts.toml"
 CARGO_TARGETS = {"aarch64": "aarch64-unknown-none", "x86-64": "x86_64-unknown-none"}
@@ -80,7 +79,7 @@ CARGO_TARGETS = {"aarch64": "aarch64-unknown-none", "x86-64": "x86_64-unknown-no
 # beside the `compiler_plugin.cwasm` it precompiles from it.
 COMPILER_PLUGIN_WASM = "compiler_plugin.wasm"
 # The host that runs that module under Wasmtime on Linux, one of the native
-# counterparts `tools/bench/native/build.sh` builds.
+# counterparts `helios-cli bench native` builds.
 COMPILER_HOST = "helios-compiler-host"
 HELIOS_OUT = "helios"
 HELIOS_BASELINE_OUT = "helios-baseline"
@@ -124,6 +123,17 @@ SIDE_OUT = {
     Side.LINUX_NATIVE: LINUX_OUT,
     Side.LINUX_WASMTIME: LINUX_OUT,
 }
+
+
+def native_build_command(guest_arch: str) -> list[str]:
+    """Command that builds Linux-native benchmark counterparts for `guest_arch`."""
+    cli = os.environ.get("HELIOS_CLI_BIN")
+    if cli and Path(cli).is_file() and os.access(cli, os.X_OK):
+        return [cli, "bench", "native", "--arch", guest_arch]
+    release_cli = REPO_ROOT / "target" / "release" / "helios-cli"
+    if release_cli.is_file() and os.access(release_cli, os.X_OK):
+        return [str(release_cli), "bench", "native", "--arch", guest_arch]
+    return ["cargo", "run", "--release", "-p", "helios-cli", "--", "bench", "native", "--arch", guest_arch]
 
 
 class UnitOrder(StrEnum):
@@ -611,7 +621,7 @@ def plan(options: RunOptions, manifest: Manifest, workloads: list[dict]) -> list
         commands.append(
             PlannedCommand(
                 description=f"build the native counterparts for {lane.guest_arch}",
-                argv=[str(NATIVE_BUILD), lane.guest_arch],
+                argv=native_build_command(lane.guest_arch),
                 env={},
                 cwd=REPO_ROOT,
             )
@@ -1230,7 +1240,8 @@ def read_side_rounds(options: RunOptions, side: Side, thresholds: Thresholds) ->
             if failures
             else RawCell(iterations=[it for raw in per_round for it in raw.cells[name].iterations])
         )
-    return RawSide(run=per_round[0].run, cells=cells)
+    boot_timings = [timing for raw in per_round for timing in raw.boot_timings]
+    return RawSide(run=per_round[0].run, cells=cells, boot_timings=boot_timings)
 
 
 def read_sides(options: RunOptions, thresholds: Thresholds) -> dict[Side, RawSide]:
@@ -1268,6 +1279,21 @@ def read_controls(options: RunOptions, thresholds: Thresholds) -> dict[Side, tup
         if before is not None and after is not None:
             controls[side] = (before, after)
     return controls
+
+
+def collect_control_boot_timings(
+    sides: dict[Side, RawSide],
+    controls: dict[Side, tuple[RawSide, RawSide]],
+) -> None:
+    """Attaches `before` and `after` control-boot timings onto each Helios side
+    so `boot-to-ready` summarizes every timed boot the pass performed (#569)."""
+    for side, (before, after) in controls.items():
+        if side in HELIOS_SIDES and side in sides:
+            sides[side].boot_timings = [
+                *before.boot_timings,
+                *sides[side].boot_timings,
+                *after.boot_timings,
+            ]
 
 
 def dispersed_headline_workloads(
@@ -1562,6 +1588,7 @@ def retry(
                     f"recorded no `{report.control.workload}` cell"
                 )
     control = build_control(report.control.workload, controls, thresholds)
+    collect_control_boot_timings(second_sides, controls)
     for side, raw in first_sides.items():
         second_sides.setdefault(side, raw)
     record = RetriedForNoise(
@@ -1653,9 +1680,9 @@ def run_suite(options: RunOptions, manifest: Manifest, dry_run: bool = False) ->
     orders = boot_orders(options, workloads)
     sides = read_sides(options, thresholds)
     retaken = retake(options, thresholds.iterations, workloads, sides, thresholds, orders)
-    control = build_control(
-        workload_manifest["control_workload"], read_controls(options, thresholds), thresholds
-    )
+    controls = read_controls(options, thresholds)
+    collect_control_boot_timings(sides, controls)
+    control = build_control(workload_manifest["control_workload"], controls, thresholds)
     run_id, run_url, attempt = github_run()
 
     profiles = kernel_profiles(options)

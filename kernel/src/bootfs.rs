@@ -384,6 +384,26 @@ impl DirStream for BootDir {
     }
 }
 
+impl BootFs {
+    /// Synchronously copies up to `dst.len()` bytes from `offset` directly
+    /// into `dst` without allocating.
+    pub(crate) fn read_into_sync(
+        &self,
+        path: FsPath<'_>,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> FsResult<usize> {
+        let contents = self.file_contents(path)?.as_slice();
+        let offset = usize::try_from(offset).map_err(|_| FsError::Overflow)?;
+        if offset >= contents.len() || dst.is_empty() {
+            return Ok(0);
+        }
+        let count = dst.len().min(contents.len() - offset);
+        dst[..count].copy_from_slice(&contents[offset..offset + count]);
+        Ok(count)
+    }
+}
+
 impl FileSystem for BootFs {
     type Payer = crate::StoragePayer;
     crate::vfs::delegate_path_handles!();
@@ -431,6 +451,19 @@ impl FileSystem for BootFs {
         }
         let end = offset.saturating_add(max_bytes).min(contents.len());
         Ok(Bytes::from_static(&contents[offset..end]))
+    }
+
+    fn supports_sync_read_into(&self) -> bool {
+        true
+    }
+
+    fn try_read_into_sync(
+        &self,
+        path: FsPath<'_>,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> Option<FsResult<usize>> {
+        Some(self.read_into_sync(path, offset, dst))
     }
 
     async fn prepare_write(

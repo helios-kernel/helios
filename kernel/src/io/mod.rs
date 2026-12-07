@@ -23,12 +23,12 @@ pub use block::{
     BlockCache, BlockCacheError, BlockCacheLimits, BlockInstallError, BlockMut, BlockPages,
     BlockRef, BlockRouteError, BlockSelfCheckError, BlockService, BlockStats, CACHE_BLOCK_BYTES,
     CacheLayoutError, CachedDisk, CachedDiskStats, DiskRefusal, DiskRole, HIBERNATE_DISK_SERIAL,
-    SCRATCH_DISK_SERIAL, ScratchDisk, ScratchDiskStats, admit_block_devices, install_block_devices,
-    install_scratch_swap,
+    SCRATCH_DISK_SERIAL, ScratchDisk, ScratchDiskStats, admit_block_devices, attach_scratch_swap,
+    install_block_devices,
 };
 pub use child::{
-    ByteReadWait, ByteReader, ByteWriteWait, ByteWriter, ClosedPeer, TryRead, TryWrite,
-    byte_channel,
+    BYTE_CHANNEL_CAPACITY_BYTES, ByteReadWait, ByteReader, ByteWriteWait, ByteWriter, ClosedPeer,
+    TryRead, TryReadInto, TryWrite, TryWriteSlice, byte_channel,
 };
 pub use console::RecordingConsole;
 pub use debug_serial::{

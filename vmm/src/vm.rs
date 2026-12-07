@@ -557,6 +557,9 @@ impl MicroVm {
 
     /// Boots and runs the virtual machine with caller-supplied console, network,
     /// and vsock backends (zero `dyn` dispatch).
+    ///
+    /// Automatically dispatches between ARM64 Linux `Image` and x86-64 Linux
+    /// `bzImage` based on the kernel header magic.
     pub async fn run_with_backends<S, N, V>(
         &self,
         mut console_sink: S,
@@ -568,6 +571,30 @@ impl MicroVm {
         N: NetBackend,
         V: VsockBackend,
     {
+        let kernel_file = WasiFile::open(&self.config.kernel, false).await?;
+        let probe_len = kernel_file.size().min(0x300) as usize;
+        let header_bytes = kernel_file.read_range(0, probe_len).await?;
+        if crate::x86::boot::BzImageHeader::matches_magic(&header_bytes) {
+            let cmdline = if self.config.cmdline == DEFAULT_INITRAMFS_CMDLINE {
+                crate::x86::DEFAULT_INITRAMFS_CMDLINE
+            } else if self.config.cmdline == DEFAULT_ROOTFS_CMDLINE {
+                crate::x86::DEFAULT_ROOTFS_CMDLINE
+            } else {
+                self.config.cmdline.as_str()
+            };
+            return crate::x86::run_vm(
+                &self.config,
+                cmdline,
+                &kernel_file,
+                &header_bytes,
+                console_sink,
+                net_backend,
+                vsock_backend,
+            )
+            .await;
+        }
+        drop(kernel_file);
+
         let vm = Vm::create(self.config.memory_bytes)?;
         let memory = vm.allocate_memory(
             RAM_BASE,

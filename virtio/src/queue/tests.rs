@@ -1374,3 +1374,44 @@ fn packed_suppress_interrupts_disables_and_rearms_driver_event() {
     assert!(queue.enable_interrupts_and_check_used());
     assert_eq!(queue.pop_used().expect("ring intact"), Some(t1));
 }
+
+#[test]
+fn packed_used_ring_view_tracks_idle_and_completion_lock_free() {
+    let transport = transport();
+    let mut queue = VirtQueue::new(
+        &transport,
+        0,
+        8,
+        1,
+        features(VirtioFeatures::RING_PACKED | VirtioFeatures::RING_EVENT_IDX),
+    )
+    .expect("packed queue should initialize");
+    let view = queue.used_ring_view();
+
+    // Before suppression, `poll_idle` forces the caller onto the locked path.
+    // SAFETY: `queue` is alive for the duration of this test.
+    assert!(!unsafe { view.poll_idle(queue.used_cursor_bits()) });
+
+    queue.suppress_interrupts();
+    // SAFETY: `queue` is alive for the duration of this test.
+    assert!(unsafe { view.poll_idle(queue.used_cursor_bits()) });
+
+    let buf = [7_u8; 8];
+    let (pos0, wrap0) = packed(&queue).avail_position();
+    let t0 = queue
+        .submit(&transport, &[&buf], &mut [])
+        .expect("packed submission should succeed");
+    // Still idle before device marks the descriptor used.
+    // SAFETY: `queue` is alive for the duration of this test.
+    assert!(unsafe { view.poll_idle(queue.used_cursor_bits()) });
+
+    packed(&queue).device_complete(pos0, wrap0, t0, 0);
+    // Completion observed lock-free immediately.
+    // SAFETY: `queue` is alive for the duration of this test.
+    assert!(!unsafe { view.poll_idle(queue.used_cursor_bits()) });
+
+    assert_eq!(queue.pop_used().expect("ring intact"), Some(t0));
+    // Once popped and cursor synced, ring reports idle again.
+    // SAFETY: `queue` is alive for the duration of this test.
+    assert!(unsafe { view.poll_idle(queue.used_cursor_bits()) });
+}

@@ -54,6 +54,50 @@ pub enum MadtGicError {
     TooManyProcessors { max: usize },
 }
 
+/// GICC flags bit 0: processor is enabled and ready at boot (ACPI 6.5 Table 5.38).
+pub const GICC_ENABLED: u32 = 1 << 0;
+
+/// GICC flags bit 3: processor is disabled at boot but can be brought online
+/// at runtime (ACPI 6.5 Table 5.38, introduced in ACPI 6.3).
+pub const GICC_ONLINE_CAPABLE: u32 = 1 << 3;
+
+/// One possible AArch64 processor described by a MADT GICC entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PossibleGiccProcessor {
+    /// Affinity fields of `MPIDR_EL1` (`mpidr & MPIDR_AFFINITY_MASK`).
+    pub mpidr: u64,
+    /// ACPI Processor UID paired with this processor in the MADT and SRAT.
+    pub processor_uid: u32,
+    /// Whether the GICC `Enabled` flag was set at boot. When `false`, the
+    /// entry's `Online Capable` flag was set and firmware may hot-add it later.
+    pub present: bool,
+}
+
+/// Iterates every usable (enabled or online-capable) GICC processor in `madt`
+/// in table order, without allocating.
+///
+/// A GICC entry with `Enabled` set is present at boot; one with `Enabled`
+/// clear and `Online Capable` set (ACPI 6.5 §5.2.12.14, Table 5.38) is
+/// possible and may be hot-added at runtime. Entries with neither flag set
+/// are unusable and skipped.
+pub fn possible_gicc_processors(
+    madt: Pin<&Madt>,
+) -> impl Iterator<Item = PossibleGiccProcessor> + '_ {
+    madt.entries().filter_map(|entry| {
+        let MadtEntry::Gicc(gicc) = entry else {
+            return None;
+        };
+        let flags = gicc.flags;
+        let present = flags & GICC_ENABLED != 0;
+        let online_capable = flags & GICC_ONLINE_CAPABLE != 0;
+        (present || online_capable).then_some(PossibleGiccProcessor {
+            mpidr: gicc.mpidr & crate::MPIDR_AFFINITY_MASK,
+            processor_uid: gicc.processor_uid,
+            present,
+        })
+    })
+}
+
 /// Extracts the GICv3 distributor, all `GicRedistributor` discovery ranges,
 /// and all `Gicc` processor entries from `madt`.
 pub fn parse_madt_gic(madt: Pin<&Madt>) -> Result<MadtGicDescription, MadtGicError> {

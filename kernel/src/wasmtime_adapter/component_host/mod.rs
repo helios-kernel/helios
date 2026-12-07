@@ -5,11 +5,13 @@ use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
+use alloc::task::Wake;
 use alloc::vec::Vec;
 use core::fmt::Write;
 use core::num::NonZeroU64;
 use core::pin::Pin;
-use core::task::{Context, Poll};
+use core::sync::atomic::{AtomicBool, Ordering};
+use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 
 use crate::wasmtime_adapter::wasi::net::ipv6_address_groups;
@@ -99,11 +101,11 @@ pub(crate) use views::{caller_memory, guest_memory, view_trap};
 pub use helios_unix::{ChildTermination, SignalTermination};
 pub use service::{
     BlobHandle, ChildExit, ChildHandle, ClientImageSurfaceHandle, ClientSurfaceHandle,
-    CommandBufferHandle, ContainerHandle, ContextHandle, DisplayHandle, GpuHandle,
-    InputDeviceHandle, PlaybackHandle, ProviderHandle, SurfaceHandle, UserProgramService,
-    install_component_host_program_service, install_program_service,
-    run_component_host_processor_forever, run_program_workers_forever, run_root_component_forever,
-    run_root_component_once,
+    CommandBufferHandle, ContainerHandle, ContextHandle, CwasmCacheScrubReport, CwasmCacheStats,
+    DisplayHandle, GpuHandle, InputDeviceHandle, PERSISTENT_CWASM_CACHE_DIR, PlaybackHandle,
+    ProviderHandle, SurfaceHandle, UserProgramService, install_component_host_program_service,
+    install_program_service, run_component_host_processor_forever, run_program_workers_forever,
+    run_root_component_forever, run_root_component_once,
 };
 pub(crate) use service::{
     Preview1SignalExit, ProgramArgv, ProgramExecContext, ProgramSource, WasixSignalState,
@@ -146,6 +148,29 @@ pub(super) struct ComponentPhase {
     pub(super) started_at: u64,
 }
 
+/// Tracks whether the wrapped phase future itself was woken, so timer
+/// wakeups from [`ComponentPhaseHeartbeat`]'s periodic sleep do not
+/// spuriously re-poll a suspended guest future and bump its idle clock.
+struct HeartbeatInnerWaker {
+    woken: AtomicBool,
+    parent: crate::memory::IrqSafeMutex<Waker>,
+}
+
+impl Wake for HeartbeatInnerWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        // Release pairs with `ComponentPhaseHeartbeat::poll`'s `AcqRel` swap
+        // so state published before waking the inner future is visible when
+        // the poll runs it.
+        self.woken.store(true, Ordering::Release);
+        let waker = self.parent.with(|waker| waker.clone());
+        waker.wake();
+    }
+}
+
 /// Drives a phase future while emitting a periodic heartbeat whenever
 /// the phase runs past [`COMPONENT_PHASE_HEARTBEAT_INTERVAL_NANOS`].
 ///
@@ -158,6 +183,10 @@ pub(super) struct ComponentPhase {
 /// - nothing is pushed onto the global ready queue, so launching a
 ///   local program does not wake idle processors or drive cross-CPU
 ///   idle polling (#906);
+/// - the inner future receives a wake-tracking waker, so heartbeat timer
+///   expirations record watchdog progress and re-arm the sleep without
+///   re-polling a suspended inner future (which would enter a guest turn
+///   and reset `last_active_at` every 5 s, preventing idle swap);
 /// - dropping this future on any exit path — completion, early `?`, a
 ///   condemned instance, or a dropped fiber — drops its intrusive
 ///   [`crate::Sleep`] in place and unlinks it from the timer wheel
@@ -175,7 +204,9 @@ where
     write_serial: crate::DebugSerialWriter,
     phase: ComponentPhase,
     sleep: Option<crate::Sleep<CpuImpl>>,
-    registered_waker: Option<core::task::Waker>,
+    inner_state: Option<Arc<HeartbeatInnerWaker>>,
+    inner_waker: Option<Waker>,
+    registered_waker: Option<Waker>,
 }
 
 impl<CpuImpl, Fut> ComponentPhaseHeartbeat<'_, CpuImpl, Fut>
@@ -241,10 +272,37 @@ where
         // replaced through `Pin::set` (which drops any prior `Sleep` in
         // place before writing the next).
         let this = unsafe { self.get_unchecked_mut() };
-        // SAFETY: `this.future` is structurally pinned with `Self` and never moved out.
-        let future = unsafe { Pin::new_unchecked(&mut this.future) };
-        if let Poll::Ready(output) = future.poll(cx) {
-            return Poll::Ready(output);
+        let waker_changed = !this
+            .registered_waker
+            .as_ref()
+            .is_some_and(|waker| waker.will_wake(cx.waker()));
+        let inner_state = match this.inner_state.as_ref() {
+            Some(state) => {
+                if waker_changed {
+                    state.parent.with(|waker| waker.clone_from(cx.waker()));
+                }
+                state
+            }
+            None => {
+                let state = Arc::new(HeartbeatInnerWaker {
+                    woken: AtomicBool::new(true),
+                    parent: crate::memory::IrqSafeMutex::new(cx.waker().clone()),
+                });
+                this.inner_waker = Some(Waker::from(Arc::clone(&state)));
+                this.inner_state.insert(state)
+            }
+        };
+        if inner_state.woken.swap(false, Ordering::AcqRel) {
+            let inner_waker = this
+                .inner_waker
+                .as_ref()
+                .expect("heartbeat inner waker was initialised alongside inner_state");
+            let mut inner_cx = Context::from_waker(inner_waker);
+            // SAFETY: `this.future` is structurally pinned with `Self` and never moved out.
+            let future = unsafe { Pin::new_unchecked(&mut this.future) };
+            if let Poll::Ready(output) = future.poll(&mut inner_cx) {
+                return Poll::Ready(output);
+            }
         }
         // Fast path: once the heartbeat sleep is armed and registered with this
         // task's waker, stay off the clock and `AtomicWaker` until the timer
@@ -252,15 +310,13 @@ where
         // a different task waker. Re-polling `Sleep` on every cooperative yield
         // adds a clock read plus `AtomicWaker` RMWs to tight yield loops like
         // `sched-tasks`.
-        // SAFETY: `this.sleep` is structurally pinned with `Self` and only read here.
-        if let Some(current) = unsafe { Pin::new_unchecked(&this.sleep) }.as_pin_ref()
-            && !current.is_fired()
-            && this
-                .registered_waker
-                .as_ref()
-                .is_some_and(|waker| waker.will_wake(cx.waker()))
-        {
-            return Poll::Pending;
+        if !waker_changed {
+            // SAFETY: `this.sleep` is structurally pinned with `Self` and only read here.
+            if let Some(current) = unsafe { Pin::new_unchecked(&this.sleep) }.as_pin_ref()
+                && !current.is_fired()
+            {
+                return Poll::Pending;
+            }
         }
         // SAFETY: `this` was projected from `Pin<&mut Self>` and never moved.
         unsafe { Pin::new_unchecked(this) }.poll_heartbeat_slow(cx);
@@ -288,6 +344,8 @@ where
         write_serial,
         phase,
         sleep: None,
+        inner_state: None,
+        inner_waker: None,
         registered_waker: None,
     }
 }
@@ -3987,6 +4045,7 @@ where
     .await
     .map_err(RootComponentError::InstantiateComponent)?;
     write_serial.emit_stage_marker("instantiate:ok");
+    debug_state.record_boot_phase(crate::BootPhase::InitSpawned, &instantiate_cpu);
 
     tracing::info!(
         component = component_name,
@@ -6510,17 +6569,21 @@ mod tests {
         let timer = executor.timer(cpu.clone());
         let progress = ProgressCounter::new();
         let finished = Arc::new(AtomicBool::new(false));
+        let inner_waker: Arc<spin::Mutex<Option<core::task::Waker>>> =
+            Arc::new(spin::Mutex::new(None));
 
         let task_cpu = cpu.clone();
         let task_timer = timer.clone();
         let task_progress = progress.clone();
         let task_finished = finished.clone();
+        let task_waker = inner_waker.clone();
         let handle = spawner
             .try_spawn_local(async move {
-                let wait_until_done = poll_fn(|_| {
+                let wait_until_done = poll_fn(|cx| {
                     if task_finished.load(Ordering::Acquire) {
                         Poll::Ready(42_u32)
                     } else {
+                        *task_waker.lock() = Some(cx.waker().clone());
                         Poll::Pending
                     }
                 });
@@ -6571,11 +6634,120 @@ mod tests {
         }
 
         finished.store(true, Ordering::Release);
-        cpu.advance(COMPONENT_PHASE_HEARTBEAT_INTERVAL_NANOS);
+        if let Some(waker) = inner_waker.lock().take() {
+            waker.wake();
+        }
         let stats = executor.run_until_stalled_with_stats(&timer);
         assert_eq!(stats.global_runnable_count(), 0);
         assert_eq!(timer.registered_sleeps(), 0);
         assert_eq!(futures_lite::future::block_on(handle), 42);
+    }
+
+    /// Heartbeat timer expirations must not re-poll a suspended inner future:
+    /// an idle guest wrapped in `GuestTurns::drive` stays off-processor across
+    /// multiple 5 s heartbeats so `InstanceRegistry::idle_instances` sees it
+    /// become eligible for swap after `IDLE_SWAP_AFTER`.
+    #[test]
+    fn heartbeat_expirations_do_not_repoll_suspended_guest_or_reset_idle_clock() {
+        use core::sync::atomic::AtomicUsize;
+        use helios_hal::cpu::Cpu as _;
+
+        let cpu = ManualClockCpu::new();
+        let group = crate::ExecutorGroup::new(crate::test_support::single_node_pool(1));
+        let executor = Executor::new(group, ProgressCounter::new(), ProcessorId::new(0));
+        let registry = crate::InstanceRegistry::new();
+        let instance = registry.register("idle-guest", 0);
+        let activity = crate::InstanceActivity::new(instance.clone(), 0);
+        let runtime_state = crate::test_support::TestRuntimeState::default();
+        let turns = crate::component::GuestTurns::new(
+            activity.turns(),
+            cpu.clone(),
+            runtime_state,
+            crate::component::SocketRetirementQueue::default(),
+        );
+        let spawner = executor
+            .spawner(cpu.clone())
+            .instance_spawner(TaskFunding::Instance, &instance);
+        let timer = executor.timer(cpu.clone());
+        let progress = ProgressCounter::new();
+        let inner_polls = Arc::new(AtomicUsize::new(0));
+        let ready = Arc::new(AtomicBool::new(false));
+        let stored_waker: Arc<spin::Mutex<Option<core::task::Waker>>> =
+            Arc::new(spin::Mutex::new(None));
+
+        let task_cpu = cpu.clone();
+        let task_timer = timer.clone();
+        let task_progress = progress.clone();
+        let task_polls = inner_polls.clone();
+        let task_ready = ready.clone();
+        let task_waker = stored_waker.clone();
+        let handle = spawner
+            .try_spawn_local(async move {
+                let guest_call = poll_fn(|cx| {
+                    task_polls.fetch_add(1, Ordering::AcqRel);
+                    if task_ready.load(Ordering::Acquire) {
+                        Poll::Ready(Ok::<u32, crate::InstanceKilled>(7))
+                    } else {
+                        *task_waker.lock() = Some(cx.waker().clone());
+                        Poll::Pending
+                    }
+                });
+                with_component_phase_heartbeat(
+                    turns.drive(guest_call),
+                    &task_cpu,
+                    &task_timer,
+                    &task_progress,
+                    CAPTURE_SERIAL,
+                    ComponentPhase {
+                        name: "test:idle-guest",
+                        started_at: 0,
+                    },
+                )
+                .await
+            })
+            .expect("spawn idle guest task");
+
+        // Initial poll runs the guest turn once and suspends at t = 0.
+        let _ = executor.run_until_stalled_with_stats(&timer);
+        assert_eq!(inner_polls.load(Ordering::Acquire), 1);
+        assert_eq!(progress.snapshot(), 0);
+
+        // Advance past two 5 s heartbeats (= 10 s = IDLE_SWAP_AFTER).
+        cpu.advance(COMPONENT_PHASE_HEARTBEAT_INTERVAL_NANOS);
+        let _ = executor.run_until_stalled_with_stats(&timer);
+        assert_eq!(progress.snapshot(), 1);
+        assert_eq!(
+            inner_polls.load(Ordering::Acquire),
+            1,
+            "first heartbeat timer must not re-poll the suspended guest"
+        );
+
+        cpu.advance(COMPONENT_PHASE_HEARTBEAT_INTERVAL_NANOS);
+        let _ = executor.run_until_stalled_with_stats(&timer);
+        assert_eq!(progress.snapshot(), 2);
+        assert_eq!(
+            inner_polls.load(Ordering::Acquire),
+            1,
+            "second heartbeat timer must not re-poll the suspended guest"
+        );
+
+        let idle_after = crate::IDLE_SWAP_AFTER.as_nanos() as u64;
+        assert_eq!(
+            registry.idle_instances(cpu.now().ticks(), idle_after),
+            alloc::vec![instance.id()],
+            "suspended guest must be eligible for idle swap after IDLE_SWAP_AFTER despite heartbeats"
+        );
+
+        // Waking the guest's own waker still completes the call promptly.
+        ready.store(true, Ordering::Release);
+        stored_waker
+            .lock()
+            .take()
+            .expect("guest registered its waker")
+            .wake();
+        let _ = executor.run_until_stalled_with_stats(&timer);
+        assert_eq!(inner_polls.load(Ordering::Acquire), 2);
+        assert_eq!(futures_lite::future::block_on(handle), Ok(7));
     }
 
     /// Tight cooperative yield loops stay on the heartbeat's fast path without

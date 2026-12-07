@@ -166,6 +166,7 @@ pub enum GrantError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceGrant {
     name: DeviceName,
+    hardware_id: DeviceName,
     regions: ArrayVec<DeviceRegion, MAX_GRANT_REGIONS>,
     interrupts: ArrayVec<GrantInterrupt, MAX_GRANT_INTERRUPTS>,
     dma: DmaBudget,
@@ -177,11 +178,20 @@ impl DeviceGrant {
     pub fn new(name: DeviceName, dma: DmaBudget) -> Self {
         Self {
             name,
+            hardware_id: DeviceName(ArrayString::new()),
             regions: ArrayVec::new(),
             interrupts: ArrayVec::new(),
             dma,
             confinement: None,
         }
+    }
+
+    /// Record the hardware classification discovery read for this device
+    /// (for example `pci:class=010802,vendor=1b36,device=0010` or
+    /// `dt:arm,pl061`).
+    pub fn with_hardware_id(mut self, hardware_id: DeviceName) -> Self {
+        self.hardware_id = hardware_id;
+        self
     }
 
     /// Build a direct-DMA register-window grant for a firmware-described
@@ -249,6 +259,10 @@ impl DeviceGrant {
 
     pub fn name(&self) -> &DeviceName {
         &self.name
+    }
+
+    pub fn hardware_id(&self) -> &DeviceName {
+        &self.hardware_id
     }
 
     pub fn regions(&self) -> &[DeviceRegion] {

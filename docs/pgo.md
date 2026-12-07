@@ -631,8 +631,8 @@ of the `cwasm` compatibility check.
 # 1. count what a real run does, on Helios, one boot per workload
 tools/wasi-apps/collect-branch-profiles.py --arch x86-64 --accel kvm
 
-# 2. rebuild; build.sh writes the recorded hints back in
-tools/wasi-apps/build.sh
+# 2. rebuild; `helios-cli wasi-tools build` writes the recorded hints back in
+cargo run -p helios-cli -- wasi-tools build
 ```
 
 **Instrument.** `helios-branch-hints instrument` rewrites a module so every
@@ -666,7 +666,7 @@ branch profile would need a second export and a second instrumented build.
 `helios-branch-hints record` sums one or more captured runs against the
 site map into a profile under `tools/wasi-apps/branch-profiles/`. A
 profile has to be committed for a rebuilt artifact to keep its hints — CI
-rebuilds the artifacts from `build.sh` on a cache miss and `artifacts/` is
+rebuilds the artifacts with `helios-cli wasi-tools build` on a cache miss and `artifacts/` is
 not in the repository — and **none is committed today**, for the reason
 under "What it is worth" below. Sites executed fewer than
 `MIN_OBSERVATIONS` times are dropped when a profile is written: they can
@@ -675,7 +675,7 @@ magnitude larger for no decision.
 
 **Hint.** `helios-branch-hints hint` writes the section into the original,
 uninstrumented module, immediately before the code section, and
-`tools/wasi-apps/build.sh` calls it for every staged artifact a profile
+`helios-cli wasi-tools build` calls it for every staged artifact a profile
 exists for, naming the artifact and the profile in the build log. Two
 constants decide what gets a hint, both in `tools/branch-hints/src/lib.rs`
 with their reasoning:
@@ -731,7 +731,7 @@ moved the machine, not the layout: on this lane the effect of the hints is
 smaller than what separates two runs of the same code.
 
 So the tooling is what lands. The artifacts ship **unhinted**: no profile
-is committed, `build.sh` finds none, and every artifact is byte for byte
+is committed, `helios-cli wasi-tools build` finds none, and every artifact is byte for byte
 what it was. Re-recording one is a single command, and what would make the
 question answerable is a lane that can resolve a few percent — the
 dedicated runner of docs/benchmarks.md — rather than a different producer.
@@ -750,7 +750,7 @@ does not.
   Implemented; described above.
 - #71: branch-hint feedback for the compiler plugin: instrumenting the
   suite's wasm inputs, writing `metadata.code.branch_hint`, and re-hinting
-  in `build.sh`. The producer is implemented and described above; the
+  in `helios-cli wasi-tools build`. The producer is implemented and described above; the
   artifacts ship unhinted, because the effect is below what the lane can
   resolve.
 - #211: `-C profile-use` for the kernel, the `profile-use` build kind and

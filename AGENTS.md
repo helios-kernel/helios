@@ -512,7 +512,7 @@ does.
   interfaces use 0.3 wherever it covers the need. Preview 1 and WASIX
   are supported for programs built against them; Preview 2 is not a
   supported ABI.
-- `tools/wasi-apps/build.sh` is the single entry point that stages the WASI
+- `helios-cli wasi-tools build` is the single entry point that stages the WASI
   shared-fs tooling: it downloads the official CPython WASI build into
   `artifacts/python3-root/` (`python3.wasm` plus the standard library) and
   builds the Rust `curl-wasi` into `artifacts/wasi-tools/`.
@@ -696,5 +696,5 @@ them from colliding:
   the `artifacts/wasix/*` entries through symlinks into the main checkout.
   Those are read-only from the worktree: an agent that needs a different
   artifact replaces the link with its own copy or directory and never runs
-  `tools/wasi-apps/build.sh` or any other staging step through the link,
+  `helios-cli wasi-tools build` or any other staging step through the link,
   because that rewrites another session's inputs while it is using them.

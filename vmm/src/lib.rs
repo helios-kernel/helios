@@ -14,6 +14,7 @@ pub mod hv_backend;
 pub mod uart;
 pub mod virtio;
 pub mod vm;
+pub mod x86;
 
 pub use error::{Error, Result};
 pub use virtio::fs::{ROOTFS_TAG, VirtioFsShareConfig};

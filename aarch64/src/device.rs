@@ -77,6 +77,8 @@ fn quiesce_dma(_grant: &DeviceGrant, _buffers: &[DmaBuffer]) -> bool {
 
 static INTERRUPT_HOOKS: DeviceInterruptHooks = DeviceInterruptHooks { mask, unmask };
 static DMA_HOOKS: DeviceDmaHooks = DeviceDmaHooks {
+    activate: DeviceDmaHooks::noop_activate,
+    map: DeviceDmaHooks::direct_map,
     quiesce: quiesce_dma,
 };
 

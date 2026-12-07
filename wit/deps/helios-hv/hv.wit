@@ -56,6 +56,7 @@ interface virtualization {
     x86-gpr(u8),
     x86-rip,
     x86-rflags,
+    x86-cs,
     x86-control(u8),
     x86-msr(u32),
   }

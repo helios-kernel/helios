@@ -67,7 +67,7 @@ use thiserror::Error;
 use crate::buffer::BufferError;
 
 pub use instance::AudioOwnership;
-pub use owner::install_audio_device;
+pub use owner::{install_audio_device, install_audio_device_with_spawner};
 pub use service::{
     AudioClaim, AudioSender, AudioService, AudioStreamSnapshot, FEEDBACK_QUEUE_DEPTH, Feedback,
     FeedbackBurst, FeedbackReader, PERIOD_MICROS, PERIODS_IN_FLIGHT, PeriodCursor, PeriodRing,

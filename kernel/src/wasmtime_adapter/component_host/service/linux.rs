@@ -1075,7 +1075,10 @@ impl<Space: UserSpace> VirtualMemory for LinuxMemory<'_, Space> {
                     self.fault_in_range(address, bytes.len())
                         .await
                         .map_err(|err| match err {
-                            Some(crate::SwapFaultError::AddressSpace) => MapError::OutOfMemory,
+                            Some(
+                                crate::SwapFaultError::AddressSpace
+                                | crate::SwapFaultError::OutOfFrames,
+                            ) => MapError::OutOfMemory,
                             _ => MapError::Address,
                         })?;
                 }
@@ -1578,7 +1581,7 @@ where
 
     fn record_activity(&self) {
         self.swap_registration
-            .record_activity(crate::exec::monotonic_nanos(&self.cpu));
+            .record_activity(self.runtime_state.uptime_nanos(self.cpu.now().ticks()));
     }
 
     fn swap_pair(&self) -> Option<(crate::SwapHandle, u64)> {
@@ -6417,11 +6420,15 @@ where
         let child_swap_registration = if spawned.share_vm {
             self.shared.swap_registration.clone()
         } else {
-            Arc::new(self.shared.exec_runtime.native_spaces.register(
-                child_space.clone(),
-                crate::MemoryOwner::new(child_instance.id().raw()),
-                crate::exec::monotonic_nanos(&self.shared.cpu),
-            ))
+            Arc::new(
+                self.shared.exec_runtime.native_spaces.register(
+                    child_space.clone(),
+                    crate::MemoryOwner::new(child_instance.id().raw()),
+                    self.shared
+                        .runtime_state
+                        .uptime_nanos(self.shared.cpu.now().ticks()),
+                ),
+            )
         };
         let child_signal_state = WasixSignalState::new();
         let child_shared = Arc::new(LinuxShared {
@@ -7417,7 +7424,10 @@ where
                                         "resolving swapped page fault at {address:?}: {error}"
                                     ),
                                 },
-                                Err(crate::SwapFaultError::AddressSpace) => {
+                                Err(
+                                    crate::SwapFaultError::AddressSpace
+                                    | crate::SwapFaultError::OutOfFrames,
+                                ) => {
                                     shared.record_fatal(native_error(NativeError::OutOfMemory));
                                     process.terminate_group(helios_unix::ChildTermination::Killed);
                                     break;
@@ -7425,7 +7435,6 @@ where
                                 Err(
                                     crate::SwapFaultError::Backend
                                     | crate::SwapFaultError::NotConfigured
-                                    | crate::SwapFaultError::UnknownToken
                                     | crate::SwapFaultError::PageLost,
                                 ) => {
                                     if handle_bus_fault(
@@ -8000,7 +8009,7 @@ where
                         Arc::new(shared.exec_runtime.native_spaces.register(
                             mapped.space.clone(),
                             crate::MemoryOwner::new(shared.launched_instance.id().raw()),
-                            crate::exec::monotonic_nanos(&shared.cpu),
+                            shared.runtime_state.uptime_nanos(shared.cpu.now().ticks()),
                         ));
                     let next_shared = Arc::new(LinuxShared {
                         cpu: shared.cpu.clone(),
@@ -8487,7 +8496,7 @@ where
     let swap_registration = Arc::new(exec_runtime.native_spaces.register(
         mapped.space.clone(),
         crate::MemoryOwner::new(instance_id.raw()),
-        crate::exec::monotonic_nanos(&cpu),
+        exec_context.runtime_state.uptime_nanos(cpu.now().ticks()),
     ));
     let shared = Arc::new(LinuxShared {
         cpu: cpu.clone(),
@@ -10392,8 +10401,15 @@ mod tests {
                     .swapped_token(VirtAddr::new((base + page) as usize))
                     .is_some()
             );
-            assert_eq!(harness.live_extents(), 4);
-            assert_eq!(harness.stats().pages_out, 4);
+            assert_eq!(harness.stats().pages_out(), 4);
+            let stats = harness.stats();
+            assert_eq!(
+                stats.zero.pages
+                    + stats.store.pages
+                    + stats.store.parked_pages
+                    + stats.disk.map_or(0, |d| d.pages),
+                4
+            );
 
             // 3. Push the CJK payload into the pipe, waking the parked `read` syscall.
             assert!(matches!(
@@ -10478,7 +10494,10 @@ mod tests {
         assert_eq!(space.swapped_bytes(), 0);
         harness.release_orphans();
         assert_eq!(harness.live_extents(), 0);
-        assert_eq!(harness.stats().used_bytes, 0);
+        let after_discard = harness.stats();
+        assert_eq!(after_discard.zero.pages, 0);
+        assert_eq!(after_discard.store.pages, 0);
+        assert_eq!(after_discard.disk.map_or(0, |d| d.stored_bytes), 0);
 
         drop(reg);
         harness.release_orphans();
@@ -10663,6 +10682,9 @@ mod tests {
         drop(parent_reg);
         harness.release_orphans();
         assert_eq!(harness.live_extents(), 0);
-        assert_eq!(harness.stats().used_bytes, 0);
+        let after_discard = harness.stats();
+        assert_eq!(after_discard.zero.pages, 0);
+        assert_eq!(after_discard.store.pages, 0);
+        assert_eq!(after_discard.disk.map_or(0, |d| d.stored_bytes), 0);
     }
 }

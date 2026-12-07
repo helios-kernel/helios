@@ -31,6 +31,7 @@ use core::time::Duration;
 
 use bytes::Bytes;
 use helios_hal::cpu::Cpu;
+use sha2::{Digest, Sha256};
 use spin::Mutex;
 use wasmtime::StoreContextMut;
 use wasmtime::component::{
@@ -44,6 +45,9 @@ use crate::buffer::Span;
 use crate::surface::{
     SURFACE_REQUEST_QUEUE_DEPTH, SurfaceCreate, SurfaceId, SurfaceRequest, SurfaceService,
     SurfaceServiceError,
+};
+use crate::wasmtime_adapter::bindings::audio_driver::bindings::{
+    AudioDriverHost, exports as audio_exports, helios::system::audio as audio_driver_wit_audio,
 };
 use crate::wasmtime_adapter::bindings::compositor::bindings::{CompositorHost, exports};
 use crate::wasmtime_adapter::bindings::root_supervisor::bindings::helios::system::root_supervisor as rs_wit;
@@ -216,6 +220,7 @@ pub(crate) enum ProviderSlotKind {
     Surface { generation: u64 },
     Http { generation: u64 },
     Compiler { generation: u64 },
+    Audio { generation: u64 },
 }
 
 /// Non-generic teardown anchor embedded inside [`ProviderHandle`] so dropping
@@ -238,6 +243,14 @@ enum ProviderTeardown {
     Compiler {
         generation: u64,
         registration: Arc<Mutex<Option<CompilerProviderRegistration>>>,
+    },
+    Audio {
+        generation: u64,
+        sender: ProviderSender<crate::AudioDriverRequest>,
+        slot: crate::ProviderSlot<crate::AudioDriverRequest>,
+        registration: Arc<Mutex<Option<AudioProviderRegistration>>>,
+        instance_registry: crate::InstanceRegistry,
+        interrupts: Arc<crate::wasmtime_adapter::preemption::GuestInterrupts>,
     },
 }
 
@@ -334,8 +347,49 @@ impl Drop for ProviderHandle {
                     prev.control.mark_done();
                 }
             }
+            ProviderTeardown::Audio {
+                generation,
+                sender,
+                slot,
+                registration,
+                instance_registry,
+                interrupts,
+            } => {
+                let removed = {
+                    let mut guard = registration.lock();
+                    if guard
+                        .as_ref()
+                        .is_some_and(|reg| reg.generation == *generation)
+                    {
+                        guard.take()
+                    } else {
+                        None
+                    }
+                };
+                slot.uninstall_if_same(sender);
+                if let Some(prev) = removed
+                    && let Some(id) = prev.control.instance_id()
+                {
+                    let residency = crate::wasmtime_adapter::store::user_residency();
+                    instance_registry.request_kill(
+                        id,
+                        crate::KillReason::SupervisorRestart,
+                        0,
+                        &residency,
+                    );
+                    interrupts.interrupt_instance(id);
+                }
+            }
         }
     }
+}
+
+/// Active singleton user-mode audio driver provider registration owned by
+/// [`UserProgramService`].
+pub(super) struct AudioProviderRegistration {
+    pub(super) generation: u64,
+    pub(super) sender: ProviderSender<crate::AudioDriverRequest>,
+    pub(super) control: Arc<ProviderControl>,
 }
 
 /// Active singleton `surface` (compositor) provider registration owned by
@@ -373,6 +427,9 @@ pub(super) struct CompilerProviderRegistration {
     pub(super) name: String,
     pub(super) path: String,
     pub(super) payload: Bytes,
+    /// SHA-256 digest of `payload`, identifying this compiler plugin binary
+    /// across boots for persistent `cwasm` cache keying.
+    pub(super) identity: [u8; 32],
     pub(super) oom_policy: OomPolicy,
     pub(super) parent_instance_id: Option<InstanceId>,
     pub(super) control: Arc<ProviderControl>,
@@ -483,6 +540,7 @@ where
         .into_iter()
         .map(|device| rs_wit::DeviceGrantInfo {
             name: device.name.as_str().to_owned(),
+            hardware_id: device.hardware_id.as_str().to_owned(),
             regions: device.regions,
             interrupt_count: device.interrupt_count,
             dma_budget_bytes: device.dma_budget_bytes,
@@ -670,6 +728,9 @@ fn stop_provider_in_store<CpuImpl, Net, StorageImpl, VsockImpl>(
         }
         ProviderSlotKind::Compiler { generation } => {
             service.stop_compiler_provider(generation);
+        }
+        ProviderSlotKind::Audio { generation } => {
+            service.stop_audio_provider(&data.runtime_state, generation);
         }
     }
 }
@@ -1205,6 +1266,66 @@ where
         Ok(Ok(resource))
     }
 
+    async fn install_audio_provider(
+        accessor: &Accessor<U, Self>,
+        device_name: String,
+        mut request: rs_wit::ProviderRequest,
+    ) -> wasmtime::Result<Result<Resource<ProviderHandle>, rs_wit::SupervisorError>> {
+        let Ok(target_device) = DeviceName::new(&device_name) else {
+            return Ok(Err(supervisor_error(
+                rs_wit::SupervisorErrorKind::InvalidArgument,
+                format!("device name `{device_name}` exceeds maximum length"),
+            )));
+        };
+        if !request
+            .named_devices
+            .iter()
+            .any(|name| name == target_device.as_str())
+        {
+            request.named_devices.push(device_name.clone());
+        }
+        let prepared = match crate::exec::box_outlined(|| {
+            prepare_component_provider(accessor, request, false)
+        })
+        .await?
+        {
+            Ok(prepared) => prepared,
+            Err(error) => return Ok(Err(error)),
+        };
+        let spawner = prepared.context.spawner();
+        let install = spawner.try_spawn_on(
+            helios_hal::cpu::current_processor(),
+            crate::exec::box_outlined(|| async move {
+                prepared
+                    .service
+                    .install_audio_provider(
+                        prepared.context,
+                        target_device,
+                        prepared.name,
+                        prepared.path,
+                        prepared.authority,
+                        prepared.oom_policy,
+                        prepared.provider_instance,
+                        prepared.ipc_grants,
+                        prepared.precompiled,
+                    )
+                    .await
+            }),
+        );
+        let Ok(install) = install else {
+            return Ok(Err(supervisor_error(
+                rs_wit::SupervisorErrorKind::Unavailable,
+                "audio provider installation processor is offline",
+            )));
+        };
+        let handle = match install.await {
+            Ok(handle) => handle,
+            Err(error) => return Ok(Err(error)),
+        };
+        let resource = accessor.with(|mut access| access.get().table.push(handle))?;
+        Ok(Ok(resource))
+    }
+
     async fn signal_ready(
         accessor: &Accessor<U, Self>,
     ) -> wasmtime::Result<Result<(), rs_wit::SupervisorError>> {
@@ -1574,11 +1695,13 @@ where
             .next_provider_generation
             .fetch_add(1, Ordering::AcqRel);
         let control = ProviderControl::new();
+        let identity: [u8; 32] = Sha256::digest(&payload).into();
         let registration = CompilerProviderRegistration {
             generation,
             name,
             path,
             payload,
+            identity,
             oom_policy,
             parent_instance_id,
             control: control.clone(),
@@ -1959,6 +2082,535 @@ where
             }
         }
     }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "audio provider installation hands off prepared provider metadata, target device, authority, pre-registered instance, IPC grants, and compiled component"
+    )]
+    pub(super) async fn install_audio_provider(
+        &self,
+        exec_context: ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
+        device_name: DeviceName,
+        name: String,
+        path: String,
+        authority: ProcessAuthority,
+        oom_policy: OomPolicy,
+        provider_instance: crate::RegisteredInstance,
+        ipc_grants: crate::IpcEndpointGrants,
+        precompiled: PreparedComponent<CpuImpl, Net, StorageImpl, VsockImpl>,
+    ) -> Result<ProviderHandle, rs_wit::SupervisorError> {
+        if precompiled
+            .component()
+            .component_type()
+            .get_export(self.inner.engine.raw(), "helios:system/audio-driver@0.1.0")
+            .is_none()
+        {
+            return Err(supervisor_error(
+                rs_wit::SupervisorErrorKind::InvalidBinary,
+                format!("component `{path}` does not export helios:system/audio-driver@0.1.0"),
+            ));
+        }
+
+        let _install_guard = self.inner.audio_install_lock.lock().await;
+        // Leave in-kernel `virtio-snd` untouched and preferred whenever present.
+        if exec_context.runtime_state.audio_service().is_some()
+            && !exec_context.runtime_state.plugin_audio().is_installed()
+        {
+            return Err(supervisor_error(
+                rs_wit::SupervisorErrorKind::Unavailable,
+                "an in-kernel audio device is already active; leaving it untouched",
+            ));
+        }
+
+        let audio_slot = exec_context.runtime_state.plugin_audio().slot().clone();
+
+        // Displace any existing audio driver plugin and wait for its store to
+        // drop (releasing the exclusive GrantLease, unmapping MMIO, masking
+        // interrupts, and quiescing DMA) before launching the replacement.
+        let displaced = self.inner.audio_provider.lock().take();
+        if let Some(prev) = displaced {
+            prev.control.request_stop();
+            prev.control.record_exit(ProviderExitReason::Replaced);
+            audio_slot.uninstall_if_same(&prev.sender);
+            if let Some(id) = prev.control.instance_id() {
+                let residency = crate::wasmtime_adapter::store::user_residency();
+                let now = exec_context
+                    .runtime_state
+                    .uptime_nanos(exec_context.cpu.now().ticks());
+                exec_context.instance_registry.request_kill(
+                    id,
+                    crate::KillReason::SupervisorRestart,
+                    now,
+                    &residency,
+                );
+                self.interrupt_instance(id);
+            }
+            prev.control.wait_done().await;
+        }
+
+        let generation = self
+            .inner
+            .next_provider_generation
+            .fetch_add(1, Ordering::AcqRel);
+        let control = ProviderControl::new();
+        let (sender, receiver) = provider_channel(crate::AUDIO_DRIVER_QUEUE_DEPTH);
+        let started_at = exec_context
+            .runtime_state
+            .uptime_nanos(exec_context.cpu.now().ticks());
+
+        let (mut store, interrupts, instance_id) = open_provider_store(
+            self,
+            &exec_context,
+            ProviderStoreSpec {
+                instance_name: &name,
+                bootfs_path: &path,
+                authority,
+                oom_policy,
+                started_at,
+                registered_instance: Some(provider_instance),
+                ipc_grants,
+            },
+        );
+        let turns = store.data().guest_turns();
+        let wasm_instance = interrupts
+            .drive(turns.drive(precompiled.instantiate_async(&mut store)))
+            .await
+            .map_err(map_program_runtime_error)
+            .map_err(map_exec_error)?;
+        let host = AudioDriverHost::new(&mut store, &wasm_instance)
+            .map_err(map_program_runtime_error)
+            .map_err(map_exec_error)?;
+        let guest = host.helios_system_audio_driver().clone();
+        control.set_instance_id(instance_id);
+
+        let (open_tx, open_rx) = futures::channel::oneshot::channel();
+        let (device_tx, device_rx) = futures::channel::oneshot::channel();
+        let spawner = exec_context.spawner();
+        let service = self.clone();
+        let run_control = control.clone();
+        let run_slot = audio_slot.clone();
+        let run_sender = sender.clone();
+        spawner.spawn_local_detached(async move {
+            let outcome = run_audio_provider_instance(
+                store,
+                interrupts,
+                guest,
+                device_name,
+                open_tx,
+                device_rx,
+                receiver,
+            )
+            .await;
+            run_slot.uninstall_if_same(&run_sender);
+            {
+                let mut guard = service.inner.audio_provider.lock();
+                if guard
+                    .as_ref()
+                    .is_some_and(|reg| reg.generation == generation)
+                {
+                    guard.take();
+                }
+            }
+            if !run_control.is_stop_requested() {
+                match outcome {
+                    Ok(()) => run_control.record_exit(ProviderExitReason::Exited),
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "helios_kernel::supervisor",
+                            device = %device_name,
+                            ?error,
+                            "user-mode audio driver faulted"
+                        );
+                        run_control.record_exit(ProviderExitReason::Faulted(format!("{error:?}")))
+                    }
+                }
+            }
+            run_control.mark_done();
+        });
+
+        let streams = match open_rx.await {
+            Ok(Ok(streams)) => streams,
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    target: "helios_kernel::supervisor",
+                    device = %device_name,
+                    detail = %error.detail,
+                    "user-mode audio driver open failed"
+                );
+                control.request_stop();
+                sender.close();
+                return Err(error);
+            }
+            Err(_) => {
+                tracing::warn!(
+                    target: "helios_kernel::supervisor",
+                    device = %device_name,
+                    "user-mode audio driver exited before completing open"
+                );
+                control.request_stop();
+                sender.close();
+                return Err(supervisor_error(
+                    rs_wit::SupervisorErrorKind::Internal,
+                    format!("audio driver for `{device_name}` exited before completing open"),
+                ));
+            }
+        };
+
+        let stream_count = streams.len();
+        let (plugin_device, first_install) = exec_context
+            .runtime_state
+            .plugin_audio()
+            .register(device_name, streams);
+        audio_slot.replace(sender.clone());
+        let _ = device_tx.send(plugin_device.clone());
+        if first_install {
+            let audio_service = crate::install_audio_device_with_spawner(
+                &exec_context.spawner(),
+                &exec_context.timer,
+                plugin_device,
+            );
+            exec_context
+                .runtime_state
+                .install_audio_service(audio_service);
+        }
+
+        *self.inner.audio_provider.lock() = Some(AudioProviderRegistration {
+            generation,
+            sender: sender.clone(),
+            control: control.clone(),
+        });
+
+        tracing::info!(
+            target: "helios_kernel::supervisor",
+            instance = instance_id.raw(),
+            device = %device_name,
+            streams = stream_count,
+            restarted = !first_install,
+            "user-mode audio driver online"
+        );
+
+        Ok(ProviderHandle::new(
+            ProviderSlotKind::Audio { generation },
+            control,
+            ProviderTeardown::Audio {
+                generation,
+                sender,
+                slot: audio_slot,
+                registration: self.inner.audio_provider.clone(),
+                instance_registry: exec_context.instance_registry.clone(),
+                interrupts: self.inner.engine.interrupts().clone(),
+            },
+        ))
+    }
+
+    pub(super) fn stop_audio_provider(
+        &self,
+        runtime_state: &HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
+        generation: u64,
+    ) {
+        let removed = {
+            let mut guard = self.inner.audio_provider.lock();
+            if guard
+                .as_ref()
+                .is_some_and(|reg| reg.generation == generation)
+            {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(prev) = removed {
+            prev.control.request_stop();
+            prev.control.record_exit(ProviderExitReason::Stopped);
+            runtime_state
+                .plugin_audio()
+                .slot()
+                .uninstall_if_same(&prev.sender);
+            if let Some(id) = prev.control.instance_id() {
+                let residency = crate::wasmtime_adapter::store::user_residency();
+                let now = runtime_state.uptime_nanos(self.inner.clock_cpu.now().ticks());
+                runtime_state.instance_registry().request_kill(
+                    id,
+                    crate::KillReason::SupervisorRestart,
+                    now,
+                    &residency,
+                );
+                self.interrupt_instance(id);
+            }
+        }
+    }
+}
+
+fn from_guest_audio_error(
+    error: audio_driver_wit_audio::Error,
+    stream: helios_hal::audio::StreamId,
+) -> helios_hal::audio::AudioError {
+    use audio_driver_wit_audio::Error as GuestError;
+    use helios_hal::audio::AudioError;
+    use helios_hal::io::IoError;
+    match error {
+        GuestError::NoSuchStream => AudioError::UnknownStream(stream),
+        GuestError::NotPlayback => AudioError::NotPlayback(stream),
+        GuestError::UnsupportedFormat => AudioError::InvalidParams(stream),
+        GuestError::Unavailable
+        | GuestError::AlreadyClaimed
+        | GuestError::NotClaimed
+        | GuestError::AlreadyNegotiated
+        | GuestError::NotNegotiated
+        | GuestError::OutOfMemory
+        | GuestError::DeviceFault => AudioError::Transport(IoError::DeviceFault),
+    }
+}
+
+const fn to_guest_sample_format(
+    format: helios_hal::audio::SampleFormat,
+) -> audio_driver_wit_audio::SampleFormat {
+    use audio_driver_wit_audio::SampleFormat as GuestFmt;
+    use helios_hal::audio::SampleFormat;
+    match format {
+        SampleFormat::S8 => GuestFmt::Signed8,
+        SampleFormat::U8 => GuestFmt::Unsigned8,
+        SampleFormat::S16 => GuestFmt::Signed16,
+        SampleFormat::U16 => GuestFmt::Unsigned16,
+        SampleFormat::S32 => GuestFmt::Signed32,
+        SampleFormat::U32 => GuestFmt::Unsigned32,
+        SampleFormat::Float => GuestFmt::Float32,
+        SampleFormat::Float64 => GuestFmt::Float64,
+    }
+}
+
+const fn from_guest_sample_format(
+    format: audio_driver_wit_audio::SampleFormat,
+) -> helios_hal::audio::SampleFormat {
+    use audio_driver_wit_audio::SampleFormat as GuestFmt;
+    use helios_hal::audio::SampleFormat;
+    match format {
+        GuestFmt::Signed8 => SampleFormat::S8,
+        GuestFmt::Unsigned8 => SampleFormat::U8,
+        GuestFmt::Signed16 => SampleFormat::S16,
+        GuestFmt::Unsigned16 => SampleFormat::U16,
+        GuestFmt::Signed32 => SampleFormat::S32,
+        GuestFmt::Unsigned32 => SampleFormat::U32,
+        GuestFmt::Float32 => SampleFormat::Float,
+        GuestFmt::Float64 => SampleFormat::Float64,
+    }
+}
+
+fn from_guest_audio_streams(
+    raw: Vec<audio_driver_wit_audio::StreamInfo>,
+) -> Result<helios_hal::audio::StreamList, rs_wit::SupervisorError> {
+    use helios_hal::audio::{
+        MAX_STREAMS, SampleFormats, SampleRate, SampleRates, StreamDirection, StreamId, StreamInfo,
+        StreamList,
+    };
+
+    if raw.is_empty() || raw.len() > MAX_STREAMS {
+        return Err(supervisor_error(
+            rs_wit::SupervisorErrorKind::InvalidArgument,
+            format!(
+                "audio driver reported {} streams (expected 1..={MAX_STREAMS})",
+                raw.len()
+            ),
+        ));
+    }
+    let mut streams = StreamList::new();
+    for entry in raw {
+        let mut formats = SampleFormats::new();
+        for fmt in entry.formats {
+            formats.insert(from_guest_sample_format(fmt));
+        }
+        let mut rates = SampleRates::new();
+        for hz in entry.rates {
+            if let Some(rate) = SampleRate::ALL.into_iter().find(|r| r.hz() == hz) {
+                rates.insert(rate);
+            }
+        }
+        if formats.is_empty()
+            || rates.is_empty()
+            || entry.channels_min == 0
+            || entry.channels_min > entry.channels_max
+        {
+            return Err(supervisor_error(
+                rs_wit::SupervisorErrorKind::InvalidArgument,
+                format!(
+                    "audio driver stream {} reported empty or invalid capabilities",
+                    entry.id
+                ),
+            ));
+        }
+        streams.push(StreamInfo {
+            id: StreamId::new(entry.id),
+            direction: StreamDirection::Playback,
+            formats,
+            rates,
+            channels_min: entry.channels_min,
+            channels_max: entry.channels_max,
+        });
+    }
+    Ok(streams)
+}
+
+/// Drives one instantiated `world audio-driver` store from `open` through
+/// concurrent PCM write and control dispatch until the driver faults or its
+/// provider channel closes.
+async fn run_audio_provider_instance<CpuImpl, Net, StorageImpl, VsockImpl>(
+    mut store: wasmtime::Store<StoreData<CpuImpl, Net, StorageImpl, VsockImpl>>,
+    interrupts: StoreInterrupts<CpuImpl>,
+    guest: audio_exports::helios::system::audio_driver::Guest,
+    device_name: DeviceName,
+    open_tx: futures::channel::oneshot::Sender<
+        Result<helios_hal::audio::StreamList, rs_wit::SupervisorError>,
+    >,
+    device_rx: futures::channel::oneshot::Receiver<crate::PluginPlaybackDevice>,
+    receiver: ProviderReceiver<crate::AudioDriverRequest>,
+) -> Result<(), ProgramExecError>
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
+{
+    let turns = store.data().guest_turns();
+    interrupts
+        .drive(turns.drive(store.run_concurrent(async move |accessor| {
+            let driver = guest.driver().call_constructor(accessor).await?;
+            let opened = guest
+                .driver()
+                .call_open(accessor, driver, device_name.as_str().to_owned())
+                .await?;
+            let streams = match opened {
+                Ok(raw) => match from_guest_audio_streams(raw) {
+                    Ok(parsed) => parsed,
+                    Err(error) => {
+                        let _ = open_tx.send(Err(error));
+                        return Ok(());
+                    }
+                },
+                Err(error) => {
+                    let _ = open_tx.send(Err(supervisor_error(
+                        rs_wit::SupervisorErrorKind::Io,
+                        format!("audio driver open(`{device_name}`) failed: {error:?}"),
+                    )));
+                    return Ok(());
+                }
+            };
+            if open_tx.send(Ok(streams)).is_err() {
+                return Ok(());
+            }
+            let Ok(plugin_device) = device_rx.await else {
+                return Ok(());
+            };
+
+            let event_guest = guest.clone();
+            let event_device = plugin_device.clone();
+            accessor.spawn(async move |accessor| {
+                loop {
+                    match event_guest.driver().call_next_event(accessor, driver).await {
+                        Ok(Ok(
+                            audio_exports::helios::system::audio_driver::Event::PeriodElapsed(id),
+                        )) => {
+                            event_device.push_event(helios_hal::audio::AudioEvent::PeriodElapsed(
+                                helios_hal::audio::StreamId::new(id),
+                            ));
+                        }
+                        Ok(Ok(audio_exports::helios::system::audio_driver::Event::Underrun(
+                            id,
+                        ))) => {
+                            event_device.push_event(helios_hal::audio::AudioEvent::Underrun(
+                                helios_hal::audio::StreamId::new(id),
+                            ));
+                        }
+                        Ok(Err(_)) | Err(_) => return Ok(()),
+                    }
+                }
+            })?;
+
+            while let Some(request) = receiver.recv().await {
+                match request {
+                    crate::AudioDriverRequest::SetParams {
+                        stream,
+                        params,
+                        reply,
+                    } => {
+                        let wit_params = audio_exports::helios::system::audio_driver::PcmParams {
+                            format: audio_driver_wit_audio::Format {
+                                rate: params.rate.hz(),
+                                channels: params.channels,
+                                sample_format: to_guest_sample_format(params.format),
+                            },
+                            buffer_bytes: params.buffer_bytes,
+                            period_bytes: params.period_bytes,
+                        };
+                        let outcome = guest
+                            .driver()
+                            .call_set_params(accessor, driver, stream.index(), wit_params)
+                            .await?
+                            .map_err(|err| from_guest_audio_error(err, stream));
+                        let _ = reply.send(outcome);
+                    }
+                    crate::AudioDriverRequest::Prepare { stream, reply } => {
+                        let outcome = guest
+                            .driver()
+                            .call_prepare(accessor, driver, stream.index())
+                            .await?
+                            .map_err(|err| from_guest_audio_error(err, stream));
+                        let _ = reply.send(outcome);
+                    }
+                    crate::AudioDriverRequest::Start { stream, reply } => {
+                        let outcome = guest
+                            .driver()
+                            .call_start(accessor, driver, stream.index())
+                            .await?
+                            .map_err(|err| from_guest_audio_error(err, stream));
+                        let _ = reply.send(outcome);
+                    }
+                    crate::AudioDriverRequest::Stop { stream, reply } => {
+                        let outcome = guest
+                            .driver()
+                            .call_stop(accessor, driver, stream.index())
+                            .await?
+                            .map_err(|err| from_guest_audio_error(err, stream));
+                        let _ = reply.send(outcome);
+                    }
+                    crate::AudioDriverRequest::Release { stream, reply } => {
+                        let outcome = guest
+                            .driver()
+                            .call_release(accessor, driver, stream.index())
+                            .await?
+                            .map_err(|err| from_guest_audio_error(err, stream));
+                        let _ = reply.send(outcome);
+                    }
+                    crate::AudioDriverRequest::Write {
+                        stream,
+                        period,
+                        reply,
+                    } => {
+                        let write_guest = guest.clone();
+                        accessor.spawn(async move |accessor| {
+                            let outcome = match write_guest
+                                .driver()
+                                .call_write(accessor, driver, stream.index(), period)
+                                .await
+                            {
+                                Ok(Ok(status)) => Ok(helios_hal::audio::XferStatus {
+                                    latency_bytes: status.latency_bytes,
+                                }),
+                                Ok(Err(err)) => Err(from_guest_audio_error(err, stream)),
+                                Err(_) => Err(helios_hal::audio::AudioError::Transport(
+                                    helios_hal::io::IoError::DeviceFault,
+                                )),
+                            };
+                            let _ = reply.send(outcome);
+                            Ok(())
+                        })?;
+                    }
+                }
+            }
+            Ok::<(), wasmtime::Error>(())
+        })))
+        .await
+        .and_then(|result| result)
+        .map_err(map_program_runtime_error)
 }
 
 /// Drives one instantiated `world compositor` store until `desktop.run`

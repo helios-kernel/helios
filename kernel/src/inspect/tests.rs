@@ -64,12 +64,15 @@ impl MockGuestMemory {
 fn kernel_tree_publishes_machine_generation() {
     let mut snapshot = minimal_kernel_snapshot();
     snapshot.machine_generation = 42;
-    let filters = PrefixSet::from_prefixes(["/kernel/machine/generation"]).unwrap();
+    snapshot.machine_reactions_generation = 41;
+    let filters = PrefixSet::from_prefixes(["/kernel/machine"]).unwrap();
     let mut entries = Vec::new();
     emit_kernel_entries(&snapshot, &filters, &mut entries);
-    assert_eq!(entries.len(), 1);
+    assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].path, "/kernel/machine/generation");
     assert_eq!(entries[0].value, InspectValue::Unsigned64(42));
+    assert_eq!(entries[1].path, "/kernel/machine/reactions-generation");
+    assert_eq!(entries[1].value, InspectValue::Unsigned64(41));
 }
 
 #[test]
@@ -884,6 +887,7 @@ fn minimal_kernel_snapshot() -> KernelTelemetrySnapshot {
         uptime: 1234,
         wall_clock: 5678,
         machine_generation: 1,
+        machine_reactions_generation: 1,
         configured_processors: 2,
         online_processors: 2,
         processor_busy_permille: Vec::new(),
