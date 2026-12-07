@@ -346,7 +346,8 @@ pub use vsock::{
 #[cfg(feature = "wasmtime-runtime")]
 pub use wasmtime_adapter::component_host::{
     ChildExit, ChildHandle, ChildTermination, ComponentBindingSet, ComponentHostProcessorRole,
-    ContainerHandle, HostRuntimeState, ProviderHandle, RootComponentError, SignalTermination,
+    ContainerHandle, CwasmCacheScrubReport, CwasmCacheStats, HostRuntimeState,
+    PERSISTENT_CWASM_CACHE_DIR, ProviderHandle, RootComponentError, SignalTermination,
     UserProgramService, component_host_processor_role, component_host_processors_to_start,
     component_host_system_processor, component_host_worker_count,
     install_component_host_program_service, install_program_service,
