@@ -143,6 +143,7 @@ pub fn install_scratch_swap<CpuImpl, Device, Backend, Error, Make>(
     spawner: Spawner<CpuImpl>,
     timer: Timer<CpuImpl>,
     cpu: CpuImpl,
+    uptime_clock: crate::UptimeClock,
     backend_name: &'static str,
     make: Make,
 ) -> Option<SwapHandle>
@@ -175,6 +176,7 @@ where
         spawner,
         timer,
         cpu,
+        uptime_clock,
         registry,
         native_spaces,
         backend,

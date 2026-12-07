@@ -397,6 +397,7 @@ impl Harness {
             registry,
             native_spaces: NativeSpaceRegistry::new(),
             cpu: TestCpu::with_entropy(0),
+            uptime_clock: UptimeClock::new(0, Timebase::new(1_000_000_000)),
             map: SwapMap::new(),
             page: Some(vec![0_u8; PAGE].into_boxed_slice()),
             report: SwapReport::default(),
@@ -1408,6 +1409,7 @@ mod native_swap_tests {
                 registry: InstanceRegistry::new(),
                 native_spaces: native_spaces.clone(),
                 cpu: NativeTestCpu,
+                uptime_clock: UptimeClock::new(0, Timebase::new(1_000_000_000)),
                 map: SwapMap::new(),
                 page: Some(vec![0_u8; PAGE].into_boxed_slice()),
                 report: SwapReport::default(),
@@ -1612,5 +1614,73 @@ mod native_swap_tests {
         block_on(harness.service.release_orphaned_tokens());
         assert!(harness.backend.extents().is_empty());
         assert_eq!(harness.handle.stats().used_bytes, 0);
+    }
+
+    /// `SwapService` must compare instance idle duration using the shared
+    /// `UptimeClock` origin (`ticks - boot_ticks`), matching `GuestTurns`,
+    /// rather than raw monotonic ticks. With a non-zero `boot_ticks` (as on
+    /// AArch64 where firmware ticks run before `RuntimeState::new`), using raw
+    /// ticks shifts `now` ahead of `last_active_at` by `boot_ticks` and
+    /// evicts recently active instances prematurely.
+    #[test]
+    fn swap_policy_uses_uptime_clock_origin_when_boot_ticks_is_nonzero() {
+        let boot_ticks = 7_000_000_000_u64;
+        let uptime_clock = UptimeClock::new(boot_ticks, Timebase::new(1_000_000_000));
+        let cpu = crate::test_support::ManualClockCpu::new();
+        let backend = FlakyBackend::default();
+        let handle = SwapHandle::new(
+            "uptime-origin-test",
+            0,
+            SwapClock {
+                timebase: Timebase::new(1_000_000_000),
+                now_ticks: TEST_HOOKS.now_ticks,
+            },
+        );
+        let registry = InstanceRegistry::new();
+        let instance = registry.register("recent", 1_000_000_000);
+        with_space(|space| {
+            *space = FakeSpace::default();
+            space.owner = Some((registry.clone(), instance.id()));
+        });
+        let addr = VirtAddr::new(PAGE);
+        with_space(|space| {
+            space
+                .pages
+                .insert(addr.raw(), FakePage::Present(Box::new([0x5a; PAGE])));
+        });
+        let mut service = SwapService {
+            backend: backend.clone(),
+            handle,
+            hooks: &TEST_HOOKS,
+            registry: registry.clone(),
+            native_spaces: NativeSpaceRegistry::new(),
+            cpu: cpu.clone(),
+            uptime_clock,
+            map: SwapMap::new(),
+            page: Some(vec![0_u8; PAGE].into_boxed_slice()),
+            report: SwapReport::default(),
+        };
+
+        // Raw ticks = 12 s (> IDLE_SWAP_AFTER + 1 s), but uptime = 5 s
+        // (only 4 s since `started_at = 1 s`): must not be considered idle.
+        cpu.advance(boot_ticks + 5_000_000_000);
+        let now = service.uptime_clock.now_nanos(&service.cpu);
+        assert_eq!(now, 5_000_000_000);
+        let idle_after = IDLE_SWAP_AFTER.as_nanos() as u64;
+        assert_eq!(
+            block_on(service.evict_idle_pass(now, idle_after, SWAP_BATCH_BYTES)),
+            0,
+            "recently active instance must not evict when only raw ticks exceed IDLE_SWAP_AFTER"
+        );
+
+        // Advance uptime to 11 s (= 10 s after `started_at = 1 s`): now eligible.
+        cpu.advance(6_000_000_000);
+        let now = service.uptime_clock.now_nanos(&service.cpu);
+        assert_eq!(now, 11_000_000_000);
+        assert_eq!(
+            block_on(service.evict_idle_pass(now, idle_after, SWAP_BATCH_BYTES)),
+            PAGE,
+            "instance must evict once uptime reaches started_at + IDLE_SWAP_AFTER"
+        );
     }
 }

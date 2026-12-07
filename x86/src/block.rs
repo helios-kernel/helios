@@ -132,6 +132,7 @@ where
                 spawner,
                 timer,
                 swap_cpu,
+                state.uptime_clock(),
                 "virtio-blk",
                 helios_virtio::VirtioBlockSwapBackend::new,
             ) {

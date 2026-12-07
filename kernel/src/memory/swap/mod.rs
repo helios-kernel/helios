@@ -118,7 +118,7 @@ use spin::Once;
 use thiserror::Error;
 
 use crate::exec::Spawner;
-use crate::exec::{NotifyWaiter, PressureLevel, monotonic_nanos};
+use crate::exec::{NotifyWaiter, PressureLevel, UptimeClock};
 use crate::instance::{InstanceId, InstanceRegistry, OffProcessor};
 use crate::{Notify, Timer};
 
@@ -698,6 +698,7 @@ pub fn install_swap<CpuImpl, Backend>(
     spawner: Spawner<CpuImpl>,
     timer: Timer<CpuImpl>,
     cpu: CpuImpl,
+    uptime_clock: UptimeClock,
     registry: InstanceRegistry,
     native_spaces: NativeSpaceRegistry<<CpuImpl::Native as NativeExecution>::Space>,
     backend: Backend,
@@ -735,6 +736,7 @@ where
         registry,
         native_spaces,
         cpu,
+        uptime_clock,
         map: SwapMap::new(),
         page: Some(page),
         report: SwapReport::default(),
@@ -879,6 +881,9 @@ struct SwapService<Backend: SwapBackend, CpuImpl: Cpu> {
     registry: InstanceRegistry,
     native_spaces: NativeSpaceRegistry<<CpuImpl::Native as NativeExecution>::Space>,
     cpu: CpuImpl,
+    /// The kernel's shared uptime origin, matching the clock
+    /// [`InstanceRegistry`] and [`NativeSpaceRegistry`] timestamp activity on.
+    uptime_clock: UptimeClock,
     map: SwapMap<Backend::Token>,
     /// The one staging buffer every transfer goes through. Owning it
     /// here is what keeps the fault path allocation-free. The backend
@@ -989,7 +994,7 @@ where
     /// Emits at most one line per [`SWAP_REPORT_INTERVAL`] describing
     /// what moved since the last one.
     fn report_activity(&mut self) {
-        let now = monotonic_nanos(&self.cpu);
+        let now = self.uptime_clock.now_nanos(&self.cpu);
         if now.saturating_sub(self.report.at_nanos) < SWAP_REPORT_INTERVAL.as_nanos() as u64 {
             return;
         }
@@ -1261,7 +1266,7 @@ where
             return;
         }
 
-        let now = monotonic_nanos(&self.cpu);
+        let now = self.uptime_clock.now_nanos(&self.cpu);
         let idle_after = IDLE_SWAP_AFTER.as_nanos() as u64;
         let moved = self
             .evict_idle_pass(now, idle_after, SWAP_BATCH_BYTES)
@@ -2065,7 +2070,7 @@ pub(crate) mod native_test_harness {
 
     use super::{
         InstanceRegistry, NativeSpaceRegistry, PhysFrame, SwapClock, SwapHandle, SwapMap,
-        SwapReport, SwapService, SwapStats, SwapVmHooks,
+        SwapReport, SwapService, SwapStats, SwapVmHooks, UptimeClock,
     };
 
     const PAGE: usize = PhysFrame::SIZE;
@@ -2329,6 +2334,7 @@ pub(crate) mod native_test_harness {
                 registry: InstanceRegistry::new(),
                 native_spaces: registry.clone(),
                 cpu: HarnessCpu(PhantomData),
+                uptime_clock: UptimeClock::new(0, Timebase::new(1_000_000_000)),
                 map: SwapMap::new(),
                 page: Some(vec![0_u8; PAGE].into_boxed_slice()),
                 report: SwapReport::default(),
