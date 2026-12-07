@@ -833,7 +833,7 @@ def test_release_classify_distinguishes_regular_merges_from_release_prs(
         env=os.environ
         | {
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
-            "GITHUB_REPOSITORY": "lexoliu/helios",
+            "GITHUB_REPOSITORY": "helios-kernel/helios",
             "HEAD_SHA": "a" * 40,
             "GITHUB_OUTPUT": str(output),
         },

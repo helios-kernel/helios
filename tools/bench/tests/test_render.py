@@ -32,7 +32,7 @@ def test_tables_list_every_class_and_flag_parity_bugs(
 
 def test_readme_section_names_the_run_and_only_headline_rows(baseline_report: Report) -> None:
     text = render_readme_section([baseline_report], "1001")
-    assert "CI run [1001](https://github.com/lexoliu/helios/actions/runs/1001)" in text
+    assert "CI run [1001](https://github.com/helios-kernel/helios/actions/runs/1001)" in text
     assert "`hostcall-loop`" in text
     assert "`fs-smallfiles`" not in text
     assert "advisory mode" not in text

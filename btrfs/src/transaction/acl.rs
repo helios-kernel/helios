@@ -17,7 +17,7 @@
 //!
 //! `posix_acl_update_mode` also clears S_ISGID when the caller is neither in
 //! the file's group nor holds `CAP_FSETID`. The storage layer has no caller;
-//! that clearing is the caller's (lexoliu/helios#1084).
+//! that clearing is the caller's (helios-kernel/helios#1084).
 
 use alloc::vec::Vec;
 
