@@ -11,15 +11,17 @@ use super::Space;
 use super::registers::Registers;
 use super::vmx::{
     CR0_CD, CR0_NW, CR0_PE, CR0_PG, CR4_OSXSAVE, CR4_PAE, CR4_VMXE, EFER_LMA, EFER_LME, EFER_NXE,
-    EFER_SCE, IA32_EFER, RFLAGS_DF, VmxFeatures,
+    EFER_SCE, IA32_EFER, IA32_PAT, RFLAGS_DF, VmxFeatures,
 };
 
 // --- Intel SDM Vol. 3C, Appendix C basic VM-exit reasons ---
+pub(super) const EXIT_REASON_EXCEPTION_NMI: u32 = 0;
 pub(super) const EXIT_REASON_EXTERNAL_INTERRUPT: u32 = 1;
 pub(super) const EXIT_REASON_TRIPLE_FAULT: u32 = 2;
 pub(super) const EXIT_REASON_INTERRUPT_WINDOW: u32 = 7;
 pub(super) const EXIT_REASON_CPUID: u32 = 10;
 pub(super) const EXIT_REASON_HLT: u32 = 12;
+pub(super) const EXIT_REASON_INVD: u32 = 13;
 pub(super) const EXIT_REASON_VMCALL: u32 = 18;
 pub(super) const EXIT_REASON_VMCLEAR: u32 = 19;
 pub(super) const EXIT_REASON_VMXON: u32 = 27;
@@ -174,6 +176,7 @@ impl Completion {
 /// Context passed into [`decode_exit`] from `Vcpu::enter`.
 pub(super) struct ExitDecodeContext<'a> {
     pub(super) vcpu_id: u32,
+    pub(super) tsc_hz: u64,
     pub(super) features: &'a VmxFeatures,
     pub(super) host_xcr0: u64,
     pub(super) space: &'a Space,
@@ -196,9 +199,9 @@ pub(super) fn decode_exit(
     }
     let basic = raw.reason & 0xffff;
     match basic {
-        EXIT_REASON_EXTERNAL_INTERRUPT | EXIT_REASON_PREEMPTION_TIMER => {
-            Ok((VmExit::Preempted, None))
-        }
+        EXIT_REASON_EXCEPTION_NMI
+        | EXIT_REASON_EXTERNAL_INTERRUPT
+        | EXIT_REASON_PREEMPTION_TIMER => Ok((VmExit::Preempted, None)),
         EXIT_REASON_TRIPLE_FAULT => Ok((VmExit::Shutdown, None)),
         EXIT_REASON_INTERRUPT_WINDOW => Ok((VmExit::IrqWindow, None)),
         EXIT_REASON_HLT => {
@@ -208,6 +211,14 @@ pub(super) fn decode_exit(
                 u64::from(raw.instruction_len),
             );
             Ok((VmExit::Halt, None))
+        }
+        EXIT_REASON_INVD => {
+            advance_rip(
+                ctx.regs,
+                ctx.interruptibility,
+                u64::from(raw.instruction_len),
+            );
+            Ok((VmExit::Preempted, None))
         }
         EXIT_REASON_VMCALL => {
             let number = ctx.regs.gpr[0];
@@ -352,6 +363,12 @@ fn decode_msr_read(
         advance_rip(ctx.regs, ctx.interruptibility, instr_len);
         return Ok((VmExit::Preempted, None));
     }
+    if msr == IA32_PAT {
+        ctx.regs.gpr[0] = ctx.regs.pat & 0xffff_ffff;
+        ctx.regs.gpr[2] = ctx.regs.pat >> 32;
+        advance_rip(ctx.regs, ctx.interruptibility, instr_len);
+        return Ok((VmExit::Preempted, None));
+    }
     Ok((
         VmExit::Msr {
             register: msr,
@@ -383,6 +400,17 @@ fn decode_msr_write(
             next |= EFER_LMA;
         }
         ctx.regs.efer = next;
+        advance_rip(ctx.regs, ctx.interruptibility, instr_len);
+        return Ok((VmExit::Preempted, None));
+    }
+    if msr == IA32_PAT {
+        // Validate each 8-bit PAT memory type (0,1,4,5,6,7 are architectural).
+        let valid = (0..8).all(|i| matches!((value >> (i * 8)) & 0xff, 0 | 1 | 4 | 5 | 6 | 7));
+        if !valid {
+            *ctx.pending_exception = Some(PendingException::gp(0));
+            return Ok((VmExit::Preempted, None));
+        }
+        ctx.regs.pat = value;
         advance_rip(ctx.regs, ctx.interruptibility, instr_len);
         return Ok((VmExit::Preempted, None));
     }
@@ -462,27 +490,97 @@ fn emulate_cpuid(ctx: &mut ExitDecodeContext<'_>) {
         return;
     }
 
+    // Suppress PMU (0x0a) and extended topology (0x0b, 0x1f) so the guest uses
+    // the virtual initial APIC ID in leaf 1 EBX[31:24] instead of the host pCPU ID.
+    if matches!(leaf, 0x0000_000a | 0x0000_000b | 0x0000_001f) {
+        ctx.regs.gpr[0] = 0;
+        ctx.regs.gpr[3] = 0;
+        ctx.regs.gpr[1] = 0;
+        ctx.regs.gpr[2] = 0;
+        return;
+    }
+
+    // Advertise the host-calibrated TSC frequency via CPUID 0x15 / 0x16.
+    if leaf == 0x0000_0015 && ctx.tsc_hz >= 1_000_000 {
+        // Crystal clock 1 MHz -> crystal_khz = 1_000; 1_000 * (tsc_hz / 10_000)
+        // fits in u32 up to 42 GHz, and tsc_hz = ecx * ebx / eax = 1_000_000 * ebx / 100.
+        let tsc_10khz = u32::try_from(ctx.tsc_hz / 10_000).unwrap_or(u32::MAX);
+        ctx.regs.gpr[0] = 100;
+        ctx.regs.gpr[3] = u64::from(tsc_10khz);
+        ctx.regs.gpr[1] = 1_000_000;
+        ctx.regs.gpr[2] = 0;
+        return;
+    }
+    if leaf == 0x0000_0016 && ctx.tsc_hz >= 1_000_000 {
+        let tsc_mhz = u32::try_from(ctx.tsc_hz / 1_000_000).unwrap_or(u32::MAX);
+        ctx.regs.gpr[0] = u64::from(tsc_mhz);
+        ctx.regs.gpr[3] = u64::from(tsc_mhz);
+        ctx.regs.gpr[1] = 100;
+        ctx.regs.gpr[2] = 0;
+        return;
+    }
+
+    let host_max_basic = __cpuid(0).eax;
+    if leaf <= 0x16 && leaf > host_max_basic {
+        ctx.regs.gpr[0] = 0;
+        ctx.regs.gpr[3] = 0;
+        ctx.regs.gpr[1] = 0;
+        ctx.regs.gpr[2] = 0;
+        return;
+    }
+
     let mut res = __cpuid_count(leaf, subleaf);
     match leaf {
+        0x0000_0000 => {
+            if ctx.tsc_hz >= 1_000_000 {
+                res.eax = res.eax.max(0x16);
+            }
+        }
         0x0000_0001 => {
             // Virtual initial APIC ID in EBX[31:24].
             res.ebx = (res.ebx & 0x00ff_ffff) | ((ctx.vcpu_id & 0xff) << 24);
-            // Hide VMX (5), SMX (6), X2APIC (21), TSC-Deadline (24); advertise
-            // hypervisor presence (31) and reflect guest CR4.OSXSAVE (27).
-            res.ecx &= !((1 << 5) | (1 << 6) | (1 << 21) | (1 << 24) | (1 << 27));
+            // Hide DTES64(2), MONITOR/MWAIT(3), DS-CPL(4), VMX(5), SMX(6),
+            // EST(7), TM2(8), SDBG(11), xTPR(14), PDCM(15), DCA(18),
+            // X2APIC(21), TSC-Deadline(24); advertise hypervisor(31) and
+            // reflect guest CR4.OSXSAVE(27).
+            res.ecx &= !((1 << 2)
+                | (1 << 3)
+                | (1 << 4)
+                | (1 << 5)
+                | (1 << 6)
+                | (1 << 7)
+                | (1 << 8)
+                | (1 << 11)
+                | (1 << 14)
+                | (1 << 15)
+                | (1 << 18)
+                | (1 << 21)
+                | (1 << 24)
+                | (1 << 27));
             res.ecx |= 1 << 31;
             if ctx.regs.cr4 & CR4_OSXSAVE != 0 {
                 res.ecx |= 1 << 27;
             }
+            // Hide MCE(7), MTRR(12), MCA(14), DS(21), ACPI(22), HTT(28), TM(29), PBE(31).
+            res.edx &= !((1 << 7)
+                | (1 << 12)
+                | (1 << 14)
+                | (1 << 21)
+                | (1 << 22)
+                | (1 << 28)
+                | (1 << 29)
+                | (1 << 31));
         }
         0x0000_0007 if subleaf == 0 => {
-            // Hide SGX (2), MPX (14), and INVPCID (10) if disabled in VMCS.
-            res.ebx &= !((1 << 2) | (1 << 14));
+            // Hide SGX(2), MPX(14), Intel PT(25), and INVPCID(10) if disabled.
+            res.ebx &= !((1 << 2) | (1 << 14) | (1 << 25));
             if !ctx.features.enable_invpcid {
                 res.ebx &= !(1 << 10);
             }
-            // Hide PKU (3), OSPKE (4), and 5-level paging LA57 (16).
-            res.ecx &= !((1 << 3) | (1 << 4) | (1 << 16));
+            // Hide PKU(3), OSPKE(4), CET_SS(7), and 5-level paging LA57(16).
+            res.ecx &= !((1 << 3) | (1 << 4) | (1 << 7) | (1 << 16));
+            // Hide CET_IBT(20), ARCH_CAPABILITIES(29), CORE_CAPABILITIES(30).
+            res.edx &= !((1 << 20) | (1 << 29) | (1 << 30));
         }
         0x0000_000d if subleaf == 0 => {
             res.eax = ctx.host_xcr0 as u32;
@@ -497,6 +595,8 @@ fn emulate_cpuid(ctx: &mut ExitDecodeContext<'_>) {
             res.edx = 0;
         }
         0x8000_0001 => {
+            // Clear FFXSR(25), and RDTSCP(27) if disabled.
+            res.edx &= !(1 << 25);
             if !ctx.features.enable_rdtscp {
                 res.edx &= !(1 << 27);
             }
