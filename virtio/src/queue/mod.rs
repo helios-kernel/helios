@@ -537,6 +537,93 @@ impl<B: DmaBuffer> RingCore<B> {
     }
 }
 
+/// Read-only lock-free view of a virtqueue's device-written used ring.
+///
+/// Paired with an atomic cursor snapshot from [`VirtQueue::used_cursor_bits`],
+/// this lets an idle-polling processor check whether interrupts are already
+/// suppressed and no new completion has arrived without acquiring the ring's
+/// spin mutex.
+#[derive(Clone, Copy)]
+pub struct UsedRingView {
+    kind: UsedRingViewKind,
+}
+
+#[derive(Clone, Copy)]
+enum UsedRingViewKind {
+    Split {
+        used_idx: *const u16,
+    },
+    Packed {
+        descriptors: *const packed::PackedDescriptor,
+        size: u16,
+    },
+}
+
+// SAFETY: `UsedRingView` only carries read-only pointers into a resident DMA
+// ring buffer; callers uphold the lifetime precondition on `poll_idle`.
+unsafe impl Send for UsedRingView {}
+// SAFETY: `UsedRingView` performs only read-only volatile loads against
+// device-written DMA memory.
+unsafe impl Sync for UsedRingView {}
+
+impl UsedRingView {
+    const fn split(used_idx: *const u16) -> Self {
+        Self {
+            kind: UsedRingViewKind::Split { used_idx },
+        }
+    }
+
+    const fn packed(descriptors: *const packed::PackedDescriptor, size: u16) -> Self {
+        Self {
+            kind: UsedRingViewKind::Packed { descriptors, size },
+        }
+    }
+
+    /// Returns `true` only when `cursor_bits` indicates interrupts are already
+    /// suppressed AND the device-written used ring shows no completion beyond
+    /// the driver cursor encoded in `cursor_bits`.
+    ///
+    /// # Safety
+    ///
+    /// The [`VirtQueue`] this view was created from must still be alive so its
+    /// resident DMA ring buffer remains valid.
+    #[inline]
+    pub unsafe fn poll_idle(&self, cursor_bits: u32) -> bool {
+        match self.kind {
+            UsedRingViewKind::Split { used_idx } => {
+                if (cursor_bits >> 16) == 0 {
+                    return false;
+                }
+                let expected = (cursor_bits & 0xffff) as u16;
+                // SAFETY: caller guarantees the owning `VirtQueue` is alive,
+                // and `used_idx` points to the 2-byte-aligned `used.idx` slot.
+                let device_used = unsafe { used_idx.read_volatile() };
+                device_used == expected
+            }
+            UsedRingViewKind::Packed { descriptors, size } => {
+                if (cursor_bits >> 17) == 0 {
+                    return false;
+                }
+                let used_wrap = ((cursor_bits >> 16) & 1) != 0;
+                let next_used = (cursor_bits & 0xffff) as u16;
+                if next_used >= size {
+                    return false;
+                }
+                // SAFETY: caller guarantees the owning `VirtQueue` is alive and
+                // `next_used < size`, so `desc` points inside the resident ring.
+                let desc = unsafe { descriptors.add(usize::from(next_used)) };
+                // SAFETY: `desc` points to a valid `PackedDescriptor` inside the
+                // resident ring; `flags` is 2-byte aligned at offset 14.
+                let flags_ptr = unsafe { core::ptr::addr_of!((*desc).flags) };
+                // SAFETY: `flags_ptr` points to the device-written `flags` field
+                // inside the resident descriptor ring.
+                let flags = unsafe { flags_ptr.read_volatile() };
+                !packed::is_used(flags, used_wrap)
+            }
+        }
+    }
+}
+
 /// Operations both ring layouts implement.
 trait RingOps<T: VirtioTransport>: Sized {
     fn new(
@@ -567,6 +654,10 @@ trait RingOps<T: VirtioTransport>: Sized {
     /// Read-only, so an interrupt handler can ask it about a queue it
     /// holds only briefly, without draining anything.
     fn has_pending_used(&self) -> bool;
+
+    fn used_ring_view(&self) -> UsedRingView;
+
+    fn used_cursor_bits(&self) -> u32;
 
     /// Suppresses device completion interrupts while the owning processor
     /// is actively running or idle-polling, and stops republishing
@@ -636,6 +727,20 @@ impl<T: VirtioTransport> Ring<T> {
         match self {
             Self::Split(ring) => ring.has_pending_used(),
             Self::Packed(ring) => ring.has_pending_used(),
+        }
+    }
+
+    fn used_ring_view(&self) -> UsedRingView {
+        match self {
+            Self::Split(ring) => ring.used_ring_view(),
+            Self::Packed(ring) => ring.used_ring_view(),
+        }
+    }
+
+    fn used_cursor_bits(&self) -> u32 {
+        match self {
+            Self::Split(ring) => ring.used_cursor_bits(),
+            Self::Packed(ring) => ring.used_cursor_bits(),
         }
     }
 
@@ -1059,6 +1164,18 @@ impl<T: VirtioTransport> VirtQueue<T> {
     /// without draining a ring that belongs to another CPU.
     pub fn has_pending_used(&self) -> bool {
         self.ring.has_pending_used()
+    }
+
+    /// Returns a lock-free read-only view of this queue's device-written used
+    /// area, valid for the lifetime of `self`.
+    pub fn used_ring_view(&self) -> UsedRingView {
+        self.ring.used_ring_view()
+    }
+
+    /// Encodes this queue's current driver-side used cursor and interrupt
+    /// suppression state for pairing with [`UsedRingView::poll_idle`].
+    pub fn used_cursor_bits(&self) -> u32 {
+        self.ring.used_cursor_bits()
     }
 
     /// Suppresses device completion interrupts while the owning processor

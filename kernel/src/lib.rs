@@ -15,6 +15,8 @@ mod component;
 mod control_flow;
 mod device;
 mod display;
+#[cfg(feature = "linux")]
+mod drm;
 mod embedded;
 mod exec;
 mod gpu;
@@ -183,22 +185,23 @@ pub use instance::{
     StoragePayer, StorageShare, StoreTurns, UserMemoryCharge, allow_instance_resource_growth,
 };
 pub use io::{
-    ArenaBuffer, ArenaStats, BlockCache, BlockCacheError, BlockCacheLimits, BlockInstallError,
-    BlockMut, BlockPages, BlockRef, BlockRouteError, BlockSelfCheckError, BlockService, BlockStats,
-    ByteReadWait, ByteReader, ByteWriteWait, ByteWriter, CACHE_BLOCK_BYTES, CacheLayoutError,
-    CachedDisk, CachedDiskStats, ChunkClass, ChunkDomain, ChunkGrowth, ChunkSource, ClosedPeer,
-    DMA_ARENA_RETAINED_CHUNKS, DMA_ARENA_RETIRE_INTERVAL, DebugConsole, DebugSerialAccess,
-    DebugSerialInterrupt, DebugSerialWriter, DeviceChunkDomain, DeviceForeignMapping,
-    DirectChunkDomain, DiskRefusal, DiskRole, DmaArena, DmaArenas, Elastic,
-    ExternalInterruptHandler, ExternalInterruptRoutes, Fixed, GrowthDemand, HIBERNATE_DISK_SERIAL,
-    IommuChunkDomain, IommuDomains, IommuEndpointStats, IommuForeignMapping, IommuReport,
-    IommuStats, LentChunk, MAX_BLOCK_DEVICES, MAX_DEVICE_INTERRUPTS, MAX_INPUT_DEVICES,
-    MAX_IOMMU_ENDPOINTS, MAX_NETWORK_INTERRUPTS, PanicSerial, PollKey, PollRegistration,
-    PollRegistry, PollRegistryError, PollSourceKind, RecordingConsole, SCRATCH_DISK_SERIAL,
-    ScratchDisk, ScratchDiskStats, SerialReader, SharedDmaArena, TryRead, TryWrite,
-    admit_block_devices, attach_panic_framebuffer, byte_channel, detach_panic_framebuffer,
-    emit_panic_report, install_block_devices, install_scratch_swap, maintain_dma_arenas,
-    read_debug_serial, read_serial, try_read_serial, wake_queue_owners,
+    ArenaBuffer, ArenaStats, BYTE_CHANNEL_CAPACITY_BYTES, BlockCache, BlockCacheError,
+    BlockCacheLimits, BlockInstallError, BlockMut, BlockPages, BlockRef, BlockRouteError,
+    BlockSelfCheckError, BlockService, BlockStats, ByteReadWait, ByteReader, ByteWriteWait,
+    ByteWriter, CACHE_BLOCK_BYTES, CacheLayoutError, CachedDisk, CachedDiskStats, ChunkClass,
+    ChunkDomain, ChunkGrowth, ChunkSource, ClosedPeer, DMA_ARENA_RETAINED_CHUNKS,
+    DMA_ARENA_RETIRE_INTERVAL, DebugConsole, DebugSerialAccess, DebugSerialInterrupt,
+    DebugSerialWriter, DeviceChunkDomain, DeviceForeignMapping, DirectChunkDomain, DiskRefusal,
+    DiskRole, DmaArena, DmaArenas, Elastic, ExternalInterruptHandler, ExternalInterruptRoutes,
+    Fixed, GrowthDemand, HIBERNATE_DISK_SERIAL, IommuChunkDomain, IommuDomains, IommuEndpointStats,
+    IommuForeignMapping, IommuReport, IommuStats, LentChunk, MAX_BLOCK_DEVICES,
+    MAX_DEVICE_INTERRUPTS, MAX_INPUT_DEVICES, MAX_IOMMU_ENDPOINTS, MAX_NETWORK_INTERRUPTS,
+    PanicSerial, PollKey, PollRegistration, PollRegistry, PollRegistryError, PollSourceKind,
+    RecordingConsole, SCRATCH_DISK_SERIAL, ScratchDisk, ScratchDiskStats, SerialReader,
+    SharedDmaArena, TryRead, TryReadInto, TryWrite, TryWriteSlice, admit_block_devices,
+    attach_panic_framebuffer, byte_channel, detach_panic_framebuffer, emit_panic_report,
+    install_block_devices, install_scratch_swap, maintain_dma_arenas, read_debug_serial,
+    read_serial, try_read_serial, wake_queue_owners,
 };
 pub use ipc::{
     IPC_MAX_CHUNK_BYTES, IpcEndpoint, IpcEndpointGrants, IpcError, IpcGrantError,
@@ -346,7 +349,8 @@ pub use vsock::{
 #[cfg(feature = "wasmtime-runtime")]
 pub use wasmtime_adapter::component_host::{
     ChildExit, ChildHandle, ChildTermination, ComponentBindingSet, ComponentHostProcessorRole,
-    ContainerHandle, HostRuntimeState, ProviderHandle, RootComponentError, SignalTermination,
+    ContainerHandle, CwasmCacheScrubReport, CwasmCacheStats, HostRuntimeState,
+    PERSISTENT_CWASM_CACHE_DIR, ProviderHandle, RootComponentError, SignalTermination,
     UserProgramService, component_host_processor_role, component_host_processors_to_start,
     component_host_system_processor, component_host_worker_count,
     install_component_host_program_service, install_program_service,

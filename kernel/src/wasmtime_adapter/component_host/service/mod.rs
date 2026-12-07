@@ -40,6 +40,9 @@ pub(crate) use compiler::AotDestination;
 #[cfg(test)]
 pub(super) use compiler::map_aot_fs_error;
 use compiler::*;
+mod cwasm_cache;
+use cwasm_cache::{CwasmCacheKey, PersistentCwasmCache};
+pub use cwasm_cache::{CwasmCacheScrubReport, CwasmCacheStats, PERSISTENT_CWASM_CACHE_DIR};
 mod exec;
 use exec::*;
 mod component_plugin;
@@ -494,6 +497,12 @@ where
     /// key a written `cwasm` verifies against. Settled at bring-up,
     /// before this service exists, and never replaced.
     cwasm_signing_key: crate::CwasmSigningKey,
+    /// Persistent on-disk cache of kernel-signed plugin-compiled `cwasm`
+    /// artifacts backed by a writable btrfs mount covering
+    /// [`PERSISTENT_CWASM_CACHE_DIR`].
+    cwasm_cache: PersistentCwasmCache<StorageImpl>,
+    /// Number of times this boot has invoked the compiler plugin.
+    compile_invocations: core::sync::atomic::AtomicU64,
     /// The level the in-kernel compiler emits, selected once at install.
     guest_isa: GuestIsa,
     /// Lazily-built compiler kernel-plugin runtime. The plugin's
@@ -1313,6 +1322,8 @@ where
             http_provider: Mutex::new(None),
             compiler_registration: Arc::new(Mutex::new(None)),
             cwasm_signing_key,
+            cwasm_cache: PersistentCwasmCache::new(debug_state.root_namespace().clone()),
+            compile_invocations: core::sync::atomic::AtomicU64::new(0),
             guest_isa,
             compiler_plugin: Mutex::new(None),
             compile_slot: SharedMemorySessionSlot::new(),
@@ -1332,6 +1343,18 @@ where
         }),
     };
     debug_state.install_program_service(service.clone());
+    if service.inner.cwasm_cache.has_persistent_mount() {
+        service.inner.cwasm_cache.mark_reconcile_pending();
+        let cache_service = service.clone();
+        let now = debug_state.wall_clock_nanos(cpu.now().ticks());
+        kernel.spawn_detached(async move {
+            cache_service
+                .inner
+                .cwasm_cache
+                .finish_startup_reconcile(&cache_service.inner.cwasm_signing_key, now)
+                .await;
+        });
+    }
     spawn_instruction_sample_drain(kernel, &service, debug_state);
     service
 }
@@ -2919,22 +2942,8 @@ where
                 let _profile = artifact_profile::classify_raw_wasm(&wasm)
                     .map_err(map_artifact_profile_error)?;
                 let hint = hint.unwrap_or(AotCompileHint::Performance);
-                let (output, _) = self
-                    .compile_raw_component(
-                        compile,
-                        exec_context,
-                        &wasm,
-                        hint,
-                        false,
-                        CompileOutputSink::ReturnPayload,
-                    )
-                    .await?;
-                match output {
-                    CompileOutput::Payload(payload) => Bytes::from(payload),
-                    CompileOutput::WrittenBytes(_) => {
-                        unreachable!("ReturnPayload returns Payload")
-                    }
-                }
+                self.resolve_raw_wasm_payload(compile, exec_context, &wasm, hint, write_serial)
+                    .await?
             }
         };
         timeline.record(&self.inner.clock_cpu, LaunchPhase::ArtifactTrust);
@@ -3149,6 +3158,153 @@ where
         Ok(WasmtimeCompiledComponent { component })
     }
 
+    /// Attaches `namespace` as the namespace providing
+    /// [`PERSISTENT_CWASM_CACHE_DIR`] and immediately scrubs any stored `cwasm`
+    /// entry the current compiler-signing key cannot verify.
+    pub async fn attach_and_reconcile_cwasm_cache(
+        &self,
+        namespace: crate::Namespace<StorageImpl>,
+        now: u64,
+    ) -> CwasmCacheScrubReport {
+        self.inner
+            .cwasm_cache
+            .attach_and_reconcile(namespace, &self.inner.cwasm_signing_key, now)
+            .await
+    }
+
+    /// Scrubs [`PERSISTENT_CWASM_CACHE_DIR`] in the currently attached
+    /// namespace against this boot's compiler-signing key.
+    pub async fn reconcile_cwasm_cache(&self, now: u64) -> CwasmCacheScrubReport {
+        self.inner
+            .cwasm_cache
+            .reconcile(&self.inner.cwasm_signing_key, now)
+            .await
+    }
+
+    /// Releases `unmounted` from the persistent `cwasm` cache if it was the
+    /// active namespace, falling back to `fallback` (the root namespace).
+    pub fn detach_cwasm_cache(
+        &self,
+        unmounted: &crate::Namespace<StorageImpl>,
+        fallback: crate::Namespace<StorageImpl>,
+    ) {
+        self.inner
+            .cwasm_cache
+            .detach_if_namespace(unmounted, fallback);
+    }
+
+    /// Returns cumulative counters for the persistent `cwasm` cache.
+    pub fn cwasm_cache_stats(&self) -> CwasmCacheStats {
+        self.inner.cwasm_cache.stats()
+    }
+
+    /// Returns how many times this boot has invoked the compiler plugin.
+    pub fn compile_invocations(&self) -> u64 {
+        self.inner
+            .compile_invocations
+            .load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn guest_isa(&self) -> GuestIsa {
+        self.inner.guest_isa
+    }
+
+    #[cfg(test)]
+    pub(super) fn cwasm_signing_key_fingerprint(&self) -> helios_artifact::bootfs::Fingerprint {
+        self.inner.cwasm_signing_key.fingerprint()
+    }
+
+    #[cfg(test)]
+    pub(super) async fn lookup_cached_cwasm(&self, key: &CwasmCacheKey, now: u64) -> Option<Bytes> {
+        self.inner
+            .cwasm_cache
+            .lookup_verified(key, &self.inner.cwasm_signing_key, now)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn store_cached_cwasm(
+        &self,
+        key: &CwasmCacheKey,
+        payload: &[u8],
+        now: u64,
+    ) -> bool {
+        self.inner
+            .cwasm_cache
+            .store_signed(key, payload, &self.inner.cwasm_signing_key, now)
+            .await
+    }
+
+    /// Resolves a raw WebAssembly program to a trusted precompiled payload:
+    /// checks the persistent `cwasm` cache first (verifying `Written`
+    /// provenance and signature against this boot's key), and on a miss
+    /// compiles via the compiler plugin and persists the signed output.
+    pub(super) async fn resolve_raw_wasm_payload(
+        &self,
+        compile: &CompileAuthority,
+        exec_context: &ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
+        wasm: &Bytes,
+        hint: AotCompileHint,
+        write_serial: crate::DebugSerialWriter,
+    ) -> Result<Bytes, ProgramExecError> {
+        let limit = exec_context
+            .runtime_state
+            .settings()
+            .get::<crate::CompilerMaxInputBytesSetting>();
+        check_compiler_input_limit(wasm.len() as u64, limit)?;
+        let registration = self
+            .compiler_provider_registration()
+            .ok_or(ProgramExecError {
+                kind: ProgramExecErrorKind::Unavailable,
+                detail: ProgramExecErrorDetail::CompilerUnavailable,
+            })?;
+        let key = CwasmCacheKey::compute(
+            wasm,
+            &registration.identity,
+            self.inner.guest_isa.compile_target(),
+            hint,
+        );
+        let now = exec_context
+            .runtime_state
+            .wall_clock_nanos(exec_context.cpu.now().ticks());
+        if let Some(cached) = self
+            .inner
+            .cwasm_cache
+            .lookup_verified(&key, &self.inner.cwasm_signing_key, now)
+            .await
+        {
+            super::emit_program_stage_marker(write_serial, "program:cwasm-cache-hit");
+            return Ok(cached);
+        }
+        let (output, _) = self
+            .compile_raw_component_with_registration(
+                compile,
+                exec_context,
+                registration,
+                wasm,
+                hint,
+                false,
+                CompileOutputSink::ReturnPayload,
+            )
+            .await?;
+        let payload = match output {
+            CompileOutput::Payload(payload) => Bytes::from(payload),
+            CompileOutput::WrittenBytes(_) => {
+                unreachable!("ReturnPayload returns Payload")
+            }
+        };
+        let store_now = exec_context
+            .runtime_state
+            .wall_clock_nanos(exec_context.cpu.now().ticks());
+        let _ = self
+            .inner
+            .cwasm_cache
+            .store_signed(&key, &payload, &self.inner.cwasm_signing_key, store_now)
+            .await;
+        Ok(payload)
+    }
+
     async fn compile_raw_component(
         &self,
         compile: &CompileAuthority,
@@ -3158,12 +3314,47 @@ where
         profile: bool,
         sink: CompileOutputSink<StorageImpl>,
     ) -> Result<(CompileOutput, u32), ProgramExecError> {
-        let _ = compile;
         let limit = exec_context
             .runtime_state
             .settings()
             .get::<crate::CompilerMaxInputBytesSetting>();
         check_compiler_input_limit(wasm.len() as u64, limit)?;
+        let registration = self
+            .compiler_provider_registration()
+            .ok_or(ProgramExecError {
+                kind: ProgramExecErrorKind::Unavailable,
+                detail: ProgramExecErrorDetail::CompilerUnavailable,
+            })?;
+        self.compile_raw_component_with_registration(
+            compile,
+            exec_context,
+            registration,
+            wasm,
+            hint,
+            profile,
+            sink,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper carries the resolved compiler registration alongside the compile request parameters"
+    )]
+    async fn compile_raw_component_with_registration(
+        &self,
+        compile: &CompileAuthority,
+        exec_context: &ProgramExecContext<CpuImpl, Net, StorageImpl, VsockImpl>,
+        registration: CompilerProviderRegistration,
+        wasm: &Bytes,
+        hint: AotCompileHint,
+        profile: bool,
+        sink: CompileOutputSink<StorageImpl>,
+    ) -> Result<(CompileOutput, u32), ProgramExecError> {
+        let _ = compile;
+        self.inner
+            .compile_invocations
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let phases = CompilerPhaseTimestamps {
             processor: if profile {
                 helios_hal::cpu::current_processor().id()
@@ -3177,12 +3368,6 @@ where
             },
             ..CompilerPhaseTimestamps::default()
         };
-        let registration = self
-            .compiler_provider_registration()
-            .ok_or(ProgramExecError {
-                kind: ProgramExecErrorKind::Unavailable,
-                detail: ProgramExecErrorDetail::CompilerUnavailable,
-            })?;
         let job = CompileJob {
             compiler_generation: registration.generation,
             compiler_name: registration.name,
@@ -4305,6 +4490,7 @@ mod tests {
             identity: None,
             mount: None,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         };
         let work = FsDescriptor {
             path: "/work".into(),
@@ -4313,6 +4499,7 @@ mod tests {
             identity: None,
             mount: None,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         };
 
         assert_eq!(
@@ -4362,6 +4549,7 @@ mod tests {
             identity: None,
             mount: None,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         }));
         let mut table: TestDescriptorTable = Preview1DescriptorTable::from_entries(vec![
             Some(Preview1DescriptorEntry::new(
@@ -4573,6 +4761,7 @@ mod tests {
                 identity: None,
                 mount: None,
                 open: None,
+                drm: crate::vfs::DrmAttachment::NONE,
             },
             7,
         );
@@ -4583,6 +4772,7 @@ mod tests {
             identity: None,
             mount: None,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         });
         let stderr_open = OpenFile::new(FsDescriptor {
             path: "/err".into(),
@@ -4591,6 +4781,7 @@ mod tests {
             identity: None,
             mount: None,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         });
 
         assert_eq!(table.close(0), p1::errno::SUCCESS);
@@ -4677,6 +4868,7 @@ mod tests {
                 identity: None,
                 mount: None,
                 open: None,
+                drm: crate::vfs::DrmAttachment::NONE,
             },
         };
         assert_eq!(
@@ -4711,6 +4903,7 @@ mod tests {
             identity: None,
             mount: None,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         }));
         assert_eq!(
             table.insert_entry_at(0, Preview1DescriptorEntry::new(opened_dir, false)),
@@ -4963,6 +5156,7 @@ mod tests {
             identity: None,
             mount: None,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         }));
         let mut table: TestDescriptorTable = Preview1DescriptorTable::from_entries(vec![
             Some(Preview1DescriptorEntry::new(
@@ -5001,6 +5195,7 @@ mod tests {
             identity: None,
             mount: None,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         }));
         let entry = Preview1DescriptorEntry::new(file, false);
         entry.set_fdflags(P1_FDFLAG_NONBLOCK);
@@ -5096,6 +5291,7 @@ mod tests {
                 identity: None,
                 mount: None,
                 open: None,
+                drm: crate::vfs::DrmAttachment::NONE,
             },
         };
 
@@ -5262,6 +5458,7 @@ mod tests {
             identity: None,
             mount: None,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         }));
         let retained = Preview1Descriptor::File(OpenFile::new(FsDescriptor {
             path: "/retained".into(),
@@ -5270,6 +5467,7 @@ mod tests {
             identity: None,
             mount: None,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         }));
         let table: TestDescriptorTable = Preview1DescriptorTable::from_entries(vec![
             Some(Preview1DescriptorEntry::new(
@@ -5307,6 +5505,7 @@ mod tests {
                             identity: None,
                             mount: None,
                             open: None,
+                            drm: crate::vfs::DrmAttachment::NONE,
                         },
                     },
                     false,
@@ -5337,6 +5536,7 @@ mod tests {
                 identity: None,
                 mount: None,
                 open: None,
+                drm: crate::vfs::DrmAttachment::NONE,
             },
         };
         let mut authority = ProcessAuthority::empty();
@@ -5381,6 +5581,7 @@ mod tests {
                             identity: None,
                             mount: None,
                             open: None,
+                            drm: crate::vfs::DrmAttachment::NONE,
                         },
                     },
                     false,
@@ -5396,6 +5597,7 @@ mod tests {
                     identity: None,
                     mount: None,
                     open: None,
+                    drm: crate::vfs::DrmAttachment::NONE,
                 },
             }),
         };
@@ -5421,6 +5623,7 @@ mod tests {
                             identity: None,
                             mount: None,
                             open: None,
+                            drm: crate::vfs::DrmAttachment::NONE,
                         },
                     },
                     false,

@@ -246,6 +246,7 @@ impl Thread<NoBacking> for MockHost {
 struct MockPlatform;
 impl helios_linux::syscall::Filesystem<NoBacking> for MockPlatform {}
 impl helios_linux::syscall::Tty for MockPlatform {}
+impl helios_linux::syscall::Drm<NoBacking> for MockPlatform {}
 impl helios_linux::syscall::Network<helios_unix::NoNetwork> for MockPlatform {
     fn to_ip(&self, address: core::convert::Infallible) -> helios_linux::syscall::IpAddr {
         match address {}
@@ -1288,6 +1289,7 @@ fn fork_cow_map_shared_untouched_child_does_not_clobber_post_fork_writes() {
         }
     }
     impl Tty for SharedFilePlatform {}
+    impl helios_linux::syscall::Drm<FileBacking> for SharedFilePlatform {}
     impl Filesystem<FileBacking> for SharedFilePlatform {
         fn file_access(&self, _: &u32) -> FileAccess {
             FileAccess::ReadWrite
@@ -1760,6 +1762,7 @@ fn dev_null_fallback_rejects_dotdot_traversal() {
         }
     }
     impl Tty for EmptyFsPlatform {}
+    impl helios_linux::syscall::Drm<NoBacking> for EmptyFsPlatform {}
     impl Filesystem<NoBacking> for EmptyFsPlatform {
         async fn open(
             &mut self,

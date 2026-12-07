@@ -731,6 +731,41 @@ pub trait FileSystem: Clone + Send + Sync + 'static {
         max_bytes: usize,
     ) -> impl Future<Output = FsResult<Bytes>> + Send + 'a;
 
+    /// Whether [`Self::try_read_into_sync`] and
+    /// [`Self::try_read_handle_into_sync`] always resolve synchronously without
+    /// falling back to [`Self::read_at`].
+    ///
+    /// Stream producers check this before borrowing a direct destination
+    /// slice so they only enter the zero-allocation path when the filesystem
+    /// can fill it synchronously.
+    fn supports_sync_read_into(&self) -> bool {
+        false
+    }
+
+    /// Synchronously copies up to `dst.len()` bytes from `offset` into `dst`
+    /// without heap-allocating an intermediate [`Bytes`] buffer.
+    ///
+    /// Returns `None` when the read requires asynchronous I/O and the caller
+    /// should fall back to [`Self::read_at`].
+    fn try_read_into_sync(
+        &self,
+        _path: FsPath<'_>,
+        _offset: u64,
+        _dst: &mut [u8],
+    ) -> Option<FsResult<usize>> {
+        None
+    }
+
+    /// Handle-addressed counterpart of [`Self::try_read_into_sync`].
+    fn try_read_handle_into_sync(
+        &self,
+        _handle: &Self::OpenHandle,
+        _offset: u64,
+        _dst: &mut [u8],
+    ) -> Option<FsResult<usize>> {
+        None
+    }
+
     /// The write [`Self::prepare_write`] stages.
     type Write: PreparedWrite + 'static;
 
