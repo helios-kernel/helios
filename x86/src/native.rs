@@ -125,10 +125,6 @@ unsafe impl Send for X86Tables {}
 /// A user address space.
 pub type X86Space = NativeSpace<X86Tables>;
 
-fn page_table_flags(flags: PageFlags) -> PageTableFlags {
-    page_table_flags_with_kind(flags, MemoryKind::Normal)
-}
-
 fn page_table_flags_with_kind(flags: PageFlags, kind: MemoryKind) -> PageTableFlags {
     let mut table = PageTableFlags::PRESENT
         | PageTableFlags::ACCESSED
