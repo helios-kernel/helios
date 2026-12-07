@@ -1776,6 +1776,11 @@ where
                 .machine_generation
                 .get()
                 .map_or(0, |generation| generation.current().get()),
+            machine_reactions_generation: self
+                .inner
+                .machine_generation
+                .get()
+                .map_or(0, |generation| generation.reactions_handled().get()),
             configured_processors: self.inner.processor_count,
             online_processors: u32::try_from(self.online_processor_count())
                 .unwrap_or_else(|_| panic!("the online processor count does not fit a u32")),

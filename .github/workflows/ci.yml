@@ -2704,6 +2704,167 @@ jobs:
             echo 'unexpected resume from changed payload'
             exit 1
           fi
+      # End-to-end QEMU snapshot and double restore on x86-64 KVM (#574):
+      # verify pre-flight refusals, snapshot a live guest with an active 9p
+      # host share and in-memory state, sleep past the 5s clock tolerance,
+      # restore twice independently, verify state continuity, vmgenid advance,
+      # distinct wasi:random outputs, wall clock resync, live host share, and
+      # checkout kernel/bootfs mismatch refusal before starting QEMU.
+      - name: Snapshot and restore x86-64 guest
+        timeout-minutes: 10
+        shell: bash
+        working-directory: helios
+        run: |
+          set -euo pipefail
+          base="$GITHUB_WORKSPACE/smoke-runtime/snapshot-x86-64"
+          snap_dir="$base/snapshot"
+          share_dir="$base/host-share"
+          src_rt="$base/source-runtime"
+          rt1="$base/restore-1"
+          rt2="$base/restore-2"
+          mismatch_rt="$base/mismatch"
+          rm -rf "$base"
+          mkdir -p "$share_dir" "$src_rt" "$rt1" "$rt2" "$mismatch_rt"
+          printf 'before-snapshot-host-marker\n' > "$share_dir/before.txt"
+
+          # Pre-flight refusals before anything builds or boots: architectures
+          # with no vmgenid, unmigratable 3D GPU renderers, and virtio-snd on a
+          # QEMU that marks it unmigratable.
+          if ./target/release/helios vm --arch aarch64 --accel tcg --no-build \
+              snapshot "$base/refuse-aarch64" 2> "$base/refuse-aarch64.err"; then
+            echo 'expected snapshot to refuse aarch64 (no vmgenid)'
+            exit 1
+          fi
+          grep -Fq 'VM generation ID' "$base/refuse-aarch64.err"
+
+          if ./target/release/helios vm --arch riscv64 --accel tcg --no-build \
+              snapshot "$base/refuse-riscv64" 2> "$base/refuse-riscv64.err"; then
+            echo 'expected snapshot to refuse riscv64 (no vmgenid)'
+            exit 1
+          fi
+          grep -Fq 'VM generation ID' "$base/refuse-riscv64.err"
+
+          if ./target/release/helios vm --arch x86-64 --accel kvm --no-build \
+              --renderer virtio-gpu-gl snapshot "$base/refuse-virgl" 2> "$base/refuse-virgl.err"; then
+            echo 'expected snapshot to refuse virtio-gpu-gl (virgl)'
+            exit 1
+          fi
+          grep -Fq 'virgl' "$base/refuse-virgl.err"
+
+          if ./target/release/helios vm --arch x86-64 --accel kvm --no-build \
+              --renderer virtio-gpu-rutabaga snapshot "$base/refuse-rutabaga" 2> "$base/refuse-rutabaga.err"; then
+            echo 'expected snapshot to refuse virtio-gpu-rutabaga (rutabaga)'
+            exit 1
+          fi
+          grep -Fq 'rutabaga' "$base/refuse-rutabaga.err"
+
+          if ./target/release/helios vm --arch x86-64 --accel kvm --no-build \
+              --audiodev "wav:$base/refuse.wav" snapshot "$base/refuse-snd" 2> "$base/refuse-snd.err"; then
+            echo 'expected snapshot to refuse virtio-snd on QEMU 8.2'
+            exit 1
+          fi
+          grep -Fq 'virtio-snd' "$base/refuse-snd.err"
+
+          # Boot 1: attach the 9p host share by reading /host/before.txt, write
+          # in-memory guest state and capture pre-snapshot entropy, then take
+          # the snapshot (which runs helios:system/snapshot.prepare to release
+          # the 9p share before QEMU migrates to <dir>/state).
+          # shellcheck disable=SC2016
+          ./target/release/helios vm --arch x86-64 --release --memory 2G \
+            --accel kvm \
+            --shared-dir "$share_dir" \
+            --runtime-dir "$src_rt" --keep-runtime-dir \
+            --boot-program nu --boot-program date \
+            --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+            --no-compiler-plugin \
+            snapshot "$snap_dir" --before-shell /bin/nu \
+            -c 'let before_host = (open --raw /host/before.txt | str trim); "snapshot-ram-sentinel" | save -f /snapshot-state.txt; print $"before_host=($before_host)"; print $"e0=(random uuid)"' \
+            > "$src_rt/snapshot.stdout" 2> "$src_rt/inspector.snapshot.log"
+          cat "$src_rt/snapshot.stdout"
+          grep -Fqx 'before_host=before-snapshot-host-marker' "$src_rt/snapshot.stdout"
+          e0="$(sed -n 's/^e0=//p' "$src_rt/snapshot.stdout" | tr -d '\r' | head -n 1)"
+          test -n "$e0"
+          test -s "$snap_dir/state"
+          test -s "$snap_dir/data.img"
+          test -s "$snap_dir/edk2-x86-64-vars.fd"
+          test -s "$snap_dir/snapshot-vm.json"
+
+          # Add a post-snapshot file on the host share and advance wall clock
+          # beyond the 5 s tolerance so a stale guest clock would fail.
+          printf 'after-snapshot-host-marker\n' > "$share_dir/after.txt"
+          sleep 6
+
+          # Restore copy 1 and copy 2 independently from the same snapshot dir.
+          # shellcheck disable=SC2016
+          restore_script='let gen = (fleet inspect /kernel/machine/generation | first | get value); let state = (fleet exec /bin/nu -- -c "open --raw /snapshot-state.txt | str trim" | first | get stdout | str trim); let host_before = (fleet exec /bin/nu -- -c "open --raw /host/before.txt | str trim" | first | get stdout | str trim); let host_after = (fleet exec /bin/nu -- -c "open --raw /host/after.txt | str trim" | first | get stdout | str trim); let wall = (fleet exec /bin/date | first | get stdout | str trim); let rnd = (fleet exec /bin/nu -- -c "random uuid" | first | get stdout | str trim); print $"generation=($gen)"; print $"state=($state)"; print $"host_before=($host_before)"; print $"host_after=($host_after)"; print $"wall=($wall)"; print $"rnd=($rnd)"'
+
+          ./target/release/helios vm --restore "$snap_dir" \
+            --runtime-dir "$rt1" --keep-runtime-dir \
+            nu -c "$restore_script" \
+            > "$rt1/restore.out" 2> "$rt1/inspector.restore.log"
+          host_after_1="$(date +%s)"
+          cat "$rt1/restore.out"
+
+          ./target/release/helios vm --restore "$snap_dir" \
+            --runtime-dir "$rt2" --keep-runtime-dir \
+            nu -c "$restore_script" \
+            > "$rt2/restore.out" 2> "$rt2/inspector.restore.log"
+          host_after_2="$(date +%s)"
+          cat "$rt2/restore.out"
+
+          gen1="$(sed -n 's/^generation=//p' "$rt1/restore.out" | tr -d '\r')"
+          gen2="$(sed -n 's/^generation=//p' "$rt2/restore.out" | tr -d '\r')"
+          state1="$(sed -n 's/^state=//p' "$rt1/restore.out" | tr -d '\r')"
+          state2="$(sed -n 's/^state=//p' "$rt2/restore.out" | tr -d '\r')"
+          hb1="$(sed -n 's/^host_before=//p' "$rt1/restore.out" | tr -d '\r')"
+          hb2="$(sed -n 's/^host_before=//p' "$rt2/restore.out" | tr -d '\r')"
+          ha1="$(sed -n 's/^host_after=//p' "$rt1/restore.out" | tr -d '\r')"
+          ha2="$(sed -n 's/^host_after=//p' "$rt2/restore.out" | tr -d '\r')"
+          ts1="$(sed -n 's/^wall=unix_seconds=//p' "$rt1/restore.out" | tr -d '\r')"
+          ts2="$(sed -n 's/^wall=unix_seconds=//p' "$rt2/restore.out" | tr -d '\r')"
+          rnd1="$(sed -n 's/^rnd=//p' "$rt1/restore.out" | tr -d '\r')"
+          rnd2="$(sed -n 's/^rnd=//p' "$rt2/restore.out" | tr -d '\r')"
+
+          test "$state1" = "snapshot-ram-sentinel"
+          test "$state2" = "snapshot-ram-sentinel"
+          test "$gen1" -ge 1
+          test "$gen2" -ge 1
+          test -n "$rnd1"
+          test -n "$rnd2"
+          test "$rnd1" != "$rnd2"
+          test "$rnd1" != "$e0"
+          test "$rnd2" != "$e0"
+          diff1=$((ts1 - host_after_1))
+          diff2=$((ts2 - host_after_2))
+          test "$diff1" -ge -5 -a "$diff1" -le 5
+          test "$diff2" -ge -5 -a "$diff2" -le 5
+          test "$hb1" = "before-snapshot-host-marker"
+          test "$hb2" = "before-snapshot-host-marker"
+          test "$ha1" = "after-snapshot-host-marker"
+          test "$ha2" = "after-snapshot-host-marker"
+
+          # Verify --restore refuses mismatched kernel or bootfs before starting QEMU.
+          printf 'mismatched-kernel\n' > "$mismatch_rt/other-kernel"
+          printf 'mismatched-bootfs\n' > "$mismatch_rt/other-bootfs"
+          if ./target/release/helios vm --restore "$snap_dir" \
+              --kernel "$mismatch_rt/other-kernel" \
+              --runtime-dir "$mismatch_rt/kernel-rt" \
+              nu -c 'print should-not-run' 2> "$mismatch_rt/kernel.err"; then
+            echo 'expected --restore to refuse mismatched kernel'
+            exit 1
+          fi
+          grep -Fq 'differs from the snapshot manifest' "$mismatch_rt/kernel.err"
+          test ! -e "$mismatch_rt/kernel-rt/qemu.log"
+
+          if ./target/release/helios vm --restore "$snap_dir" \
+              --bootfs "$mismatch_rt/other-bootfs" \
+              --runtime-dir "$mismatch_rt/bootfs-rt" \
+              nu -c 'print should-not-run' 2> "$mismatch_rt/bootfs.err"; then
+            echo 'expected --restore to refuse mismatched bootfs'
+            exit 1
+          fi
+          grep -Fq 'differs from the snapshot manifest' "$mismatch_rt/bootfs.err"
+          test ! -e "$mismatch_rt/bootfs-rt/qemu.log"
       - name: Run the coreutils applets through dash
         timeout-minutes: 5
         shell: bash
