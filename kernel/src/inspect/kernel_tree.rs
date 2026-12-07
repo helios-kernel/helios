@@ -19,6 +19,7 @@ pub struct KernelTelemetrySnapshot {
     pub uptime: u64,
     pub wall_clock: u64,
     pub machine_generation: u64,
+    pub machine_reactions_generation: u64,
     pub configured_processors: u32,
     pub online_processors: u32,
     pub processor_busy_permille: Vec<u16>,
@@ -103,6 +104,12 @@ pub fn emit_kernel_entries(
             out,
             String::from("/kernel/machine/generation"),
             InspectValue::Unsigned64(snapshot.machine_generation),
+        );
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/machine/reactions-generation"),
+            InspectValue::Unsigned64(snapshot.machine_reactions_generation),
         );
     }
 

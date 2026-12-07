@@ -84,6 +84,24 @@ pub(crate) enum QmpError {
         #[source]
         source: serde_json::Error,
     },
+    #[error("failed to decode a query-migrate response: {source}")]
+    DecodeMigration {
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("QEMU {direction} migration failed: {reason}")]
+    MigrationFailed {
+        direction: &'static str,
+        reason: String,
+    },
+    #[error(
+        "timed out after {seconds}s waiting for QEMU {direction} migration to complete (last status: {last_status})"
+    )]
+    MigrationTimedOut {
+        direction: &'static str,
+        seconds: u64,
+        last_status: String,
+    },
     #[error("the human monitor answered {command:?} with {value} instead of its text output")]
     DecodeHumanMonitor { command: String, value: Box<Value> },
 }
@@ -260,6 +278,20 @@ pub(crate) struct BalloonInfo {
     pub(crate) actual: u64,
 }
 
+/// What `query-migrate` reports.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct MigrationInfo {
+    #[serde(default)]
+    pub(crate) status: Option<String>,
+    #[serde(rename = "error-desc", default)]
+    pub(crate) error_desc: Option<String>,
+    #[serde(rename = "blocked-reasons", default)]
+    pub(crate) blocked_reasons: Vec<String>,
+}
+
+/// Poll interval while waiting for QEMU migration to reach a terminal state.
+const MIGRATION_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 impl QmpClient {
     /// Connects to `socket` and completes the capability handshake.
     pub(crate) fn connect(socket: &Path) -> Result<Self, QmpError> {
@@ -330,6 +362,87 @@ impl QmpClient {
     pub(crate) fn query_balloon(&mut self) -> Result<BalloonInfo, QmpError> {
         let value = self.execute("query-balloon", Value::Null)?;
         serde_json::from_value(value).map_err(|source| QmpError::DecodeBalloon { source })
+    }
+
+    /// Stops all guest vCPUs and flushes QEMU block backends.
+    pub(crate) fn stop(&mut self) -> Result<(), QmpError> {
+        self.execute("stop", Value::Null)?;
+        Ok(())
+    }
+
+    /// Resumes guest execution (for example after an incoming migration completes).
+    pub(crate) fn cont(&mut self) -> Result<(), QmpError> {
+        self.execute("cont", Value::Null)?;
+        Ok(())
+    }
+
+    /// Starts an outgoing migration to `uri` (e.g. `file:/abs/path/state`).
+    pub(crate) fn migrate(&mut self, uri: &str) -> Result<(), QmpError> {
+        self.execute("migrate", json!({ "uri": uri }))?;
+        Ok(())
+    }
+
+    /// Starts an incoming migration from `uri` on a QEMU started with `-incoming defer`.
+    pub(crate) fn migrate_incoming(&mut self, uri: &str) -> Result<(), QmpError> {
+        self.execute("migrate-incoming", json!({ "uri": uri }))?;
+        Ok(())
+    }
+
+    /// Queries the current QEMU migration status and any registered blockers.
+    pub(crate) fn query_migrate(&mut self) -> Result<MigrationInfo, QmpError> {
+        let value = self.execute("query-migrate", Value::Null)?;
+        serde_json::from_value(value).map_err(|source| QmpError::DecodeMigration { source })
+    }
+
+    /// Issues QMP `quit`, treating an immediate socket EOF as a delivered shutdown.
+    pub(crate) fn quit(&mut self) -> Result<(), QmpError> {
+        match self.execute("quit", Value::Null) {
+            Ok(_) | Err(QmpError::Closed) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Polls `query-migrate` until the migration reaches `completed`, fails, or times out.
+    pub(crate) fn wait_for_migration(
+        &mut self,
+        direction: &'static str,
+        timeout: Duration,
+    ) -> Result<(), QmpError> {
+        let deadline = Instant::now() + timeout;
+        let mut last_status: Option<String> = None;
+        loop {
+            let info = self.query_migrate()?;
+            match info.status.as_deref() {
+                Some("completed") => return Ok(()),
+                Some("failed") => {
+                    return Err(QmpError::MigrationFailed {
+                        direction,
+                        reason: info.error_desc.unwrap_or_else(|| {
+                            "QEMU reported migration status `failed`".to_owned()
+                        }),
+                    });
+                }
+                Some("cancelled") => {
+                    return Err(QmpError::MigrationFailed {
+                        direction,
+                        reason: "migration was cancelled".to_owned(),
+                    });
+                }
+                other => {
+                    if let Some(status) = other {
+                        last_status = Some(status.to_owned());
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(QmpError::MigrationTimedOut {
+                            direction,
+                            seconds: timeout.as_secs(),
+                            last_status: last_status.unwrap_or_else(|| "none".to_owned()),
+                        });
+                    }
+                    std::thread::sleep(MIGRATION_POLL_INTERVAL);
+                }
+            }
+        }
     }
 
     /// Runs one human monitor (HMP) command and returns its text output.
@@ -710,5 +823,92 @@ mod tests {
                 .expect("QMP quit succeeds");
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn migration_commands_drive_stop_migrate_poll_and_incoming_cont() {
+        use super::{QmpClient, QmpError};
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("qmp.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            peer.write_all(b"{\"QMP\":{\"version\":{},\"capabilities\":[]}}\n")
+                .unwrap();
+            let mut reader = BufReader::new(peer.try_clone().unwrap());
+            let mut query_count = 0_u32;
+
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].clone();
+                let reply = match req["execute"].as_str().unwrap() {
+                    "qmp_capabilities" | "stop" | "cont" => json!({ "return": {}, "id": id }),
+                    "migrate" => {
+                        assert_eq!(req["arguments"]["uri"], "file:/tmp/snap/state");
+                        json!({ "return": {}, "id": id })
+                    }
+                    "migrate-incoming" => {
+                        assert_eq!(req["arguments"]["uri"], "file:/tmp/snap/state");
+                        json!({ "return": {}, "id": id })
+                    }
+                    "query-migrate" => {
+                        query_count += 1;
+                        let body = match query_count {
+                            1 => json!({ "status": "active" }),
+                            2 => json!({ "status": "completed" }),
+                            3 => json!({
+                                "status": "failed",
+                                "error-desc": "virtio-snd is not migratable",
+                                "blocked-reasons": ["State blocked by non-migratable device 'virtio-sound'"]
+                            }),
+                            _ => json!({ "status": "completed" }),
+                        };
+                        json!({ "return": body, "id": id })
+                    }
+                    "quit" => {
+                        serde_json::to_writer(&mut peer, &json!({ "return": {}, "id": id }))
+                            .unwrap();
+                        peer.write_all(b"\n").unwrap();
+                        break;
+                    }
+                    other => panic!("unexpected QMP command: {other}"),
+                };
+                serde_json::to_writer(&mut peer, &reply).unwrap();
+                peer.write_all(b"\n").unwrap();
+            }
+        });
+
+        let mut client = QmpClient::connect(&socket_path).expect("connect QMP");
+        client.stop().expect("stop");
+        client.migrate("file:/tmp/snap/state").expect("migrate");
+        client
+            .wait_for_migration("outgoing", Duration::from_secs(2))
+            .expect("wait completed");
+        let failed = client
+            .wait_for_migration("outgoing", Duration::from_secs(2))
+            .expect_err("failed migration must error");
+        assert!(matches!(
+            failed,
+            QmpError::MigrationFailed { direction: "outgoing", ref reason }
+                if reason.contains("virtio-snd is not migratable")
+        ));
+        client
+            .migrate_incoming("file:/tmp/snap/state")
+            .expect("migrate-incoming");
+        client
+            .wait_for_migration("incoming", Duration::from_secs(2))
+            .expect("incoming completed");
+        client.cont().expect("cont");
+        client.quit().expect("quit");
+        server.join().unwrap();
     }
 }
