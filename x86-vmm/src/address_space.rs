@@ -25,8 +25,8 @@ use helios_hal::device::{DeviceRegion, DmaPlacement};
 use helios_hal::iommu::PhysicalRange;
 use helios_hal::pmm::PhysFrame;
 use helios_hal::vmm::{
-    AddressSpace, AddressSpaceError, CowImageId, PageAge, PageFlags, SwapToken, Translation,
-    VirtAddr, VirtRange,
+    AddressSpace, AddressSpaceError, CowImageId, DetachedPage, PageAge, PageFlags, PutBackError,
+    SwapToken, Translation, VirtAddr, VirtRange,
 };
 use helios_kernel::{
     CowImageTable, InstalledAddressSpace, MemoryOwner, ReservationLookup, ReservationTracker,
@@ -128,8 +128,8 @@ fn swap_entry_token(entry: u64) -> Option<SwapToken> {
 /// guards. A path that can build an intermediate table (`commit`,
 /// `prepare_demand_commit`, `ensure_accessible_subranges`), rewrite a
 /// leaf of a committed range (`protect`, `relocate`, `substitute_memory`,
-/// `substitute_device`, `restore`, `withdraw`, `swap_out_page`,
-/// `swap_in_page`, `scan_committed_pages`), or clear the leaves of a
+/// `substitute_device`, `restore`, `withdraw`, `detach_pages`,
+/// `put_back_page`, `swap_in_page`, `scan_committed_pages`), or clear the leaves of a
 /// range it takes out of the tracker (`decommit`, `release`,
 /// `end_demand_commit`, `decommit_committed_subranges`), takes `state`
 /// before its first check and holds it through its last table access and
@@ -968,12 +968,18 @@ impl<M: Machine> SwapLeafFormat for X86UserAddressSpace<M> {
         }
         let phys = (raw & ENTRY_ADDR_MASK) as usize;
         entry.store(swap_leaf_entry(token), Ordering::Release);
-        self.invalidate_everywhere(VirtRange::new(addr, PAGE));
         Ok(
             NonNull::new(self.machine.frame_pointer(phys)).unwrap_or_else(|| {
                 panic!("x86 swap-out found a null kernel pointer for physical frame {phys:#x}")
             }),
         )
+    }
+
+    fn detached(&self, start: VirtAddr, pages: usize) {
+        if pages == 0 {
+            return;
+        }
+        self.invalidate_everywhere(VirtRange::new(start, pages * PAGE));
     }
 
     fn attach(
@@ -1415,15 +1421,23 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
         Ok(())
     }
 
-    fn swap_out_page(
+    fn detach_pages(
         &self,
-        addr: VirtAddr,
-        token: SwapToken,
-        out: &mut [u8],
-    ) -> Result<PageFlags, AddressSpaceError> {
+        requests: &[(VirtAddr, SwapToken)],
+        out: &mut Vec<Result<DetachedPage, AddressSpaceError>>,
+    ) {
         self.assert_smp_safe();
         self.swap
-            .swap_out_page(&mut self.state.lock().reservations, self, addr, token, out)
+            .detach_pages(&mut self.state.lock().reservations, self, requests, out);
+    }
+
+    fn put_back_page(&self, page: DetachedPage) -> Result<(), PutBackError> {
+        self.swap
+            .put_back_page(&mut self.state.lock().reservations, self, page)
+    }
+
+    fn free_detached_page(&self, page: DetachedPage) {
+        self.swap.free_detached_page(page);
     }
 
     fn swap_in_page(&self, addr: VirtAddr, bytes: &[u8]) -> Result<SwapToken, AddressSpaceError> {

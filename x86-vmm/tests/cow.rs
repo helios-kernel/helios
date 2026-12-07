@@ -376,15 +376,19 @@ fn cow_respects_protect_swap_substitute_and_oom() {
     mem.fail_frame_alloc.store(false, Ordering::Release);
 
     // Unbroken CoW page refuses swap-out; broken CoW page swaps out cleanly.
-    let mut page_buf = vec![0u8; PAGE];
     let tok = SwapToken::new(1).unwrap();
+    let mut detached = Vec::new();
+    space.detach_pages(&[(slot.start, tok)], &mut detached);
     assert_eq!(
-        space.swap_out_page(slot.start, tok, &mut page_buf),
-        Err(AddressSpaceError::Substituted)
+        detached.pop().unwrap().unwrap_err(),
+        AddressSpaceError::Substituted
     );
     assert_eq!(space.resolve_cow_fault(slot.start), Ok(true));
-    assert_eq!(space.swap_out_page(slot.start, tok, &mut page_buf), Ok(RW));
-    assert_eq!(page_buf, vec![0x5au8; PAGE]);
+    space.detach_pages(&[(slot.start, tok)], &mut detached);
+    let page = detached.pop().unwrap().expect("detach broken CoW page");
+    assert_eq!(page.flags(), RW);
+    assert_eq!(page.bytes(), &[0x5au8; PAGE]);
+    space.free_detached_page(page);
 
     // Substitute over page 1 (still unbroken CoW): does not double-free shared
     // image frame and decrements CoW mapped count cleanly.
