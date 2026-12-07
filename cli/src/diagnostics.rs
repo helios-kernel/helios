@@ -8,6 +8,7 @@ use std::path::Path;
 use console::Style;
 
 use crate::artifact_cache::CacheStats;
+use crate::bench::BenchError;
 use crate::components::ComponentBuildError;
 use crate::prebuilt_artifact::{ArtifactFetchError, ArtifactStageError};
 use crate::wasi_sdk::WasiSdkError;
@@ -193,7 +194,27 @@ pub(crate) fn hint_for_error(error: &CliError) -> Option<String> {
         return hint_for_profile_fetch(fetch);
     }
 
+    if let CliError::Bench(bench) = error {
+        return hint_for_bench(bench);
+    }
+
     None
+}
+
+fn hint_for_bench(error: &BenchError) -> Option<String> {
+    match error {
+        BenchError::AotInputMissing { .. } => Some(
+            "stage the WASI artifacts first (or pass `--input <PATH>` to an existing wasm module)"
+                .to_owned(),
+        ),
+        BenchError::MissingTool { tool } => {
+            Some(format!("install `{tool}` and ensure it is on `PATH`"))
+        }
+        BenchError::InspectorMissing { .. } => Some(
+            "run `helios-cli bench workload --build-only` first or omit `--no-build`".to_owned(),
+        ),
+        _ => None,
+    }
 }
 
 fn hint_for_profile_fetch(error: &ProfileFetchError) -> Option<String> {
@@ -559,6 +580,22 @@ mod tests {
             hint_for_error(&fetch_curl)
                 .expect("curl hint")
                 .contains("curl")
+        );
+
+        let aot_missing = CliError::Bench(BenchError::AotInputMissing {
+            path: std::path::PathBuf::from("artifacts/wasi-tools/curl.wasm"),
+        });
+        assert!(
+            hint_for_error(&aot_missing)
+                .expect("aot input hint")
+                .contains("--input")
+        );
+
+        let missing_zig = CliError::Bench(BenchError::MissingTool { tool: "zig" });
+        assert!(
+            hint_for_error(&missing_zig)
+                .expect("missing tool hint")
+                .contains("zig")
         );
     }
 

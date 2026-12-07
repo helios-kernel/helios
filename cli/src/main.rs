@@ -48,6 +48,7 @@ use wasmparser::Parser as WasmParser;
 use wit_component::ComponentEncoder;
 
 mod artifact_cache;
+mod bench;
 mod boot_kernel;
 mod components;
 mod diagnostics;
@@ -70,6 +71,8 @@ enum CliError {
     ArtifactFetch(#[from] prebuilt_artifact::ArtifactFetchError),
     #[error("{0}")]
     ArtifactStage(#[from] prebuilt_artifact::ArtifactStageError),
+    #[error("{0}")]
+    Bench(#[from] bench::BenchError),
     #[error("{0}")]
     ComponentBuild(#[from] components::ComponentBuildError),
     #[error("{0}")]
@@ -821,6 +824,8 @@ enum Commands {
     /// Stage a `kernel` or full bootable `image` artifact directory with its
     /// typed `manifest.json`.
     ArtifactStage(prebuilt_artifact::ArtifactStageCommand),
+    /// Run Helios workload/AOT benchmarks and build Linux-native benchmark counterparts.
+    Bench(bench::BenchCommand),
     /// Parse and statically validate a `component.toml` directory tree and emit
     /// static native Rust routing tables and supervisor definitions.
     ComponentCodegen(components::ComponentCodegenCommand),
@@ -1394,6 +1399,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 root.as_ref().map(WorkspaceRoot::path),
             )?)
         }
+        Commands::Bench(command) => Ok(bench::run(command, cli.workspace_root.as_deref())?),
         Commands::ComponentCodegen(command) => Ok(components::run_component_codegen(
             &command,
             cli.workspace_root.as_deref(),

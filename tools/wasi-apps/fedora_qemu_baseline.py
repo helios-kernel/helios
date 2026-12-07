@@ -1335,7 +1335,7 @@ def run_fedora_qemu_linux(
         if native_bin_dir is None or not native_bin_dir.is_dir():
             raise SystemExit(
                 "the selected workloads need the native counterparts; build them with "
-                f"tools/bench/native/build.sh {guest_arch} and pass --native-bin-dir"
+                f"`cargo run -p helios-cli -- bench native --arch {guest_arch}` and pass --native-bin-dir"
             )
     compiler_plugin_wasm = resolve_optional_path(repo_root, compiler_plugin_wasm)
     if runner.needs_compiler_plugin(workloads):

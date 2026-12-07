@@ -72,7 +72,6 @@ from helios_bench.wasi_apps import fedora_baseline, gap_bench, workload_runner
 from helios_bench.workloads import load_workloads, select_workloads
 
 GAP_BENCH = WASI_APPS_ROOT / "linux-gap-bench.py"
-NATIVE_BUILD = REPO_ROOT / "tools" / "bench" / "native" / "build.sh"
 NATIVE_ARTIFACTS = REPO_ROOT / "artifacts" / "bench-native"
 BOOT_ARTIFACTS = WASI_APPS_ROOT / "boot-artifacts.toml"
 CARGO_TARGETS = {"aarch64": "aarch64-unknown-none", "x86-64": "x86_64-unknown-none"}
@@ -80,7 +79,7 @@ CARGO_TARGETS = {"aarch64": "aarch64-unknown-none", "x86-64": "x86_64-unknown-no
 # beside the `compiler_plugin.cwasm` it precompiles from it.
 COMPILER_PLUGIN_WASM = "compiler_plugin.wasm"
 # The host that runs that module under Wasmtime on Linux, one of the native
-# counterparts `tools/bench/native/build.sh` builds.
+# counterparts `helios-cli bench native` builds.
 COMPILER_HOST = "helios-compiler-host"
 HELIOS_OUT = "helios"
 HELIOS_BASELINE_OUT = "helios-baseline"
@@ -124,6 +123,17 @@ SIDE_OUT = {
     Side.LINUX_NATIVE: LINUX_OUT,
     Side.LINUX_WASMTIME: LINUX_OUT,
 }
+
+
+def native_build_command(guest_arch: str) -> list[str]:
+    """Command that builds Linux-native benchmark counterparts for `guest_arch`."""
+    cli = os.environ.get("HELIOS_CLI_BIN")
+    if cli and Path(cli).is_file() and os.access(cli, os.X_OK):
+        return [cli, "bench", "native", "--arch", guest_arch]
+    release_cli = REPO_ROOT / "target" / "release" / "helios-cli"
+    if release_cli.is_file() and os.access(release_cli, os.X_OK):
+        return [str(release_cli), "bench", "native", "--arch", guest_arch]
+    return ["cargo", "run", "--release", "-p", "helios-cli", "--", "bench", "native", "--arch", guest_arch]
 
 
 class UnitOrder(StrEnum):
@@ -611,7 +621,7 @@ def plan(options: RunOptions, manifest: Manifest, workloads: list[dict]) -> list
         commands.append(
             PlannedCommand(
                 description=f"build the native counterparts for {lane.guest_arch}",
-                argv=[str(NATIVE_BUILD), lane.guest_arch],
+                argv=native_build_command(lane.guest_arch),
                 env={},
                 cwd=REPO_ROOT,
             )

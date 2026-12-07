@@ -631,6 +631,18 @@ warm-test-embedded-debugger:
     export HELIOS_BOOTFS="${out_dir}/helios-bootfs"
     cargo nextest run --no-run -p helios-hosted
 
+# Run the Helios WASI workload benchmark suite.
+bench-workload *args:
+    {{ cli }} bench workload {{ args }}
+
+# Run the in-kernel compiler AOT benchmark.
+bench-aot *args:
+    {{ cli }} bench aot {{ args }}
+
+# Cross-build Linux-native benchmark counterparts for a guest architecture.
+bench-native *args:
+    {{ cli }} bench native {{ args }}
+
 # Unit tests and lint of the benchmark-suite tooling (tools/bench); no benchmark runs.
 check-bench-tools:
     #!/usr/bin/env bash

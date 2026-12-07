@@ -11,7 +11,7 @@ machine.
 The baseline checkout supplies a guest and the tooling that guest is
 built and booted by; the scheduling harness stays the candidate's. One
 harness times both images — this checkout's
-`tools/wasi-apps/workload-bench.sh`, its workload manifest, its budgets —
+`helios-cli bench workload`, its workload manifest, its budgets —
 and an image is selected by `HELIOS_WORKSPACE_ROOT`, the checkout the
 inspector resolves the guest against. But the `helios-inspector` and
 `helios-cli` a side runs are compiled from that side's own ref into its
