@@ -3747,14 +3747,14 @@ jobs:
       # The same profile `smoke-x86-64` fetches: a `--release` x86-64
       # kernel is built against it.
       - name: Fetch the kernel profile
-        if: needs.changes.outputs.profile_format != 'true'
+        if: needs.kernel-profile.result != 'success'
         working-directory: helios
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: >-
           "$HELIOS_CLI_BIN" profile-fetch
       - name: Fetch this run's kernel profile
-        if: needs.changes.outputs.profile_format == 'true'
+        if: needs.kernel-profile.result == 'success'
         working-directory: helios
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -3801,6 +3801,7 @@ jobs:
       # tap serves more than one queue pair, and the handoff of a
       # departing processor's pair needs more than one.
       - name: Provision the multi-queue tap network backend
+        id: net-setup
         working-directory: helios
         run: |
           sudo modprobe vhost_net
@@ -3827,7 +3828,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
       - name: Remove the tap network backend
-        if: always()
+        if: always() && steps.net-setup.outcome == 'success'
         working-directory: helios
         run: |
           ./target/release/helios vm net-teardown \
