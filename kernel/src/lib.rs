@@ -7,6 +7,7 @@ extern crate std;
 
 mod audio;
 pub mod audit;
+mod boot_phases;
 mod bootfs;
 mod bring_up;
 mod buffer;
@@ -80,6 +81,7 @@ pub use audio::{
     FEEDBACK_QUEUE_DEPTH, Feedback, FeedbackBurst, FeedbackReader, PERIOD_MICROS,
     PERIODS_IN_FLIGHT, PeriodRing, PeriodWriter, PlaybackFormat, install_audio_device,
 };
+pub use boot_phases::{BOOT_PHASES_TARGET, BootPhase, BootTimeline};
 pub use bootfs::{BootFs, BootfsBytes, EmbeddedBootDirectory, EmbeddedBootFile, EmbeddedBootFs};
 pub use bring_up::complete_device_future_at_bring_up;
 pub use buffer::{
@@ -1243,6 +1245,7 @@ pub struct Kernel<
     dma_model: DmaModel,
     devices: DeviceInventory,
     boot_memory: Option<helios_hal::boot::BootMemoryMetadata>,
+    logger_up_ticks: Option<u64>,
     native_spaces:
         NativeSpaceRegistry<<CpuImpl::Native as helios_hal::native::NativeExecution>::Space>,
 }
@@ -1279,6 +1282,13 @@ impl<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog + Clone, MeasuredBootImpl: Mea
 
     pub fn devices(&self) -> DeviceInventory {
         self.devices
+    }
+
+    /// Raw CPU tick counter sampled on the bootstrap processor immediately
+    /// after `log::init_logger` installed the kernel console subscriber.
+    /// `None` on secondary processors.
+    pub fn logger_up_ticks(&self) -> Option<u64> {
+        self.logger_up_ticks
     }
 
     pub fn boot_memory(&self) -> Option<&helios_hal::boot::BootMemoryMetadata> {
@@ -1727,7 +1737,7 @@ where
         cpu.timebase().frequency()
     );
 
-    if current_processor == topology.bootstrap_processor {
+    let logger_up_ticks = if current_processor == topology.bootstrap_processor {
         match BOOT_STATE.load(Ordering::Acquire) {
             BOOT_INITIALIZING => {
                 assert!(
@@ -1744,13 +1754,16 @@ where
                     primed_by.id(),
                     topology.bootstrap_processor.id()
                 );
-                finish_bootstrap(console, &cpu, topology, dma_model, devices)
+                Some(finish_bootstrap(
+                    console, &cpu, topology, dma_model, devices,
+                ))
             }
             state => panic!("bootstrap processor observed invalid boot state {state}"),
         }
     } else {
         wait_for_bootstrap(&cpu);
-    }
+        None
+    };
 
     let progress = if watchdog.is_enabled() {
         watchdog.progress()
@@ -1779,6 +1792,7 @@ where
         dma_model,
         devices,
         boot_memory,
+        logger_up_ticks,
         native_spaces: NativeSpaceRegistry::new(),
     };
     #[cfg(helios_watchdog_self_test)]
@@ -1946,11 +1960,13 @@ fn finish_bootstrap<Console, CpuImpl>(
     topology: ProcessorTopology,
     dma_model: DmaModel,
     devices: DeviceInventory,
-) where
+) -> u64
+where
     Console: core::fmt::Write + Send + 'static,
     CpuImpl: Cpu,
 {
     log::init_logger(console);
+    let logger_up_ticks = cpu.now().ticks();
     tracing::info!(
         "Kernel initialized on bootstrap processor={}",
         topology.bootstrap_processor.id()
@@ -2016,6 +2032,7 @@ fn finish_bootstrap<Console, CpuImpl>(
             }
         }
     }
+    logger_up_ticks
 }
 
 fn wait_for_bootstrap<CpuImpl: Cpu>(cpu: &CpuImpl) {
@@ -2581,6 +2598,7 @@ mod tests {
             dma_model: DmaModel::Translated,
             devices: DeviceInventory::new(),
             boot_memory: None,
+            logger_up_ticks: None,
             native_spaces: NativeSpaceRegistry::new(),
         };
 

@@ -589,6 +589,9 @@ enum JsonlRecord<'a> {
         /// The ISA level the guest kernel compiled guest code for during
         /// this run, read from the guest over the inspector RPC.
         guest_isa: GuestIsa,
+        /// Host-side and kernel-side bring-up timings for this VM boot.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        boot_timing: Option<&'a crate::ready::BootTiming>,
         manifest: String,
         iterations: u16,
         selected_workloads: Vec<String>,
@@ -683,6 +686,7 @@ pub(crate) async fn run_inner(
     client: &mut crate::serial::RpcClient,
     command: &WorkloadBenchCommand,
     provenance: &VmProvenance,
+    boot_timing: Option<&crate::ready::BootTiming>,
     vcpus: &VcpuStateCapture,
 ) -> Result<(), WorkloadBenchError> {
     if command.iterations == 0 {
@@ -713,6 +717,7 @@ pub(crate) async fn run_inner(
         host_cpu: host_cpu()?,
         vm: provenance,
         guest_isa: GuestIsa::from(&processors),
+        boot_timing,
         manifest: manifest_path.display().to_string(),
         iterations: command.iterations,
         selected_workloads,
@@ -2245,6 +2250,77 @@ mod tests {
             serde_json::to_value(&record).expect("the record must serialise");
         assert_eq!(encoded["elapsed_ms"], 90.5);
         assert!(encoded.get("launch_elapsed_ms").is_none(), "got {encoded}");
+    }
+
+    #[test]
+    fn run_record_serializes_boot_timing_when_present_and_omits_when_absent() {
+        let vm = VmProvenance {
+            arch: "x86-64",
+            release: true,
+            smp: 4,
+            memory: "6G".to_owned(),
+            guest_ram: crate::vm::ResolvedGuestRam::Lazy,
+            cpu: Some("host".to_owned()),
+            accel: vec!["kvm".to_owned()],
+            rpc_transport: crate::vm::VmRpcTransport::Vsock,
+        };
+        let timing = crate::ready::BootTiming {
+            first_kernel_byte_ms: Some(120.5),
+            rpc_ready_ms: 480.25,
+            kernel_phases: Some(crate::ready::KernelBootPhases {
+                phase_count: Some(8),
+                allocator_primed_ns: Some(1_000_000),
+                logger_up_ns: Some(2_000_000),
+                root_entropy_seeded_ns: Some(3_000_000),
+                devices_installed_ns: Some(4_000_000),
+                engine_built_ns: Some(5_000_000),
+                program_service_ready_ns: Some(6_000_000),
+                secondaries_online_ns: Some(7_000_000),
+                init_spawned_ns: Some(8_000_000),
+            }),
+        };
+        let with_timing = JsonlRecord::Run {
+            schema_version: 1,
+            git_sha: "abc123".to_owned(),
+            host_cpu: "Test CPU".to_owned(),
+            vm: &vm,
+            guest_isa: GuestIsa {
+                level: "x86-64-v4".to_owned(),
+                extras: Vec::new(),
+            },
+            boot_timing: Some(&timing),
+            manifest: "workloads.json".to_owned(),
+            iterations: 11,
+            selected_workloads: vec!["quickjs-loop".to_owned()],
+        };
+        let encoded = serde_json::to_value(&with_timing).expect("run record serializes");
+        assert_eq!(encoded["boot_timing"]["first_kernel_byte_ms"], 120.5);
+        assert_eq!(encoded["boot_timing"]["rpc_ready_ms"], 480.25);
+        assert_eq!(
+            encoded["boot_timing"]["kernel_phases"]["init_spawned_ns"],
+            8_000_000
+        );
+
+        let without_timing = JsonlRecord::Run {
+            schema_version: 1,
+            git_sha: "abc123".to_owned(),
+            host_cpu: "Test CPU".to_owned(),
+            vm: &vm,
+            guest_isa: GuestIsa {
+                level: "x86-64-v4".to_owned(),
+                extras: Vec::new(),
+            },
+            boot_timing: None,
+            manifest: "workloads.json".to_owned(),
+            iterations: 11,
+            selected_workloads: vec!["quickjs-loop".to_owned()],
+        };
+        let encoded_without =
+            serde_json::to_value(&without_timing).expect("run record without timing serializes");
+        assert!(
+            encoded_without.get("boot_timing").is_none(),
+            "got {encoded_without}"
+        );
     }
 
     /// The median of an even sample is the mean of the two middle values,

@@ -236,6 +236,7 @@ fn x86_kernel_main() -> ! {
     // identity at `fs:0`, and the bootstrap processor has no runtime to point
     // `IA32_FS_BASE` at until the heap and the ACPI tables exist.
     smp::install_bootstrap_anchor();
+    let tsc_base = read_tsc();
     // The one place COM1 is configured; see `serial_uart_init`.
     serial_uart_init();
     // Before anything can map device memory write-combined; every
@@ -291,10 +292,10 @@ fn x86_kernel_main() -> ! {
         ),
         &numa,
     );
+    let allocator_primed_ticks = read_tsc().saturating_sub(tsc_base);
     let wakeup_page_phys = reserved_wakeup_page.start as u64;
     let wakeup_page = (processor_count > 1).then_some(reserved_wakeup_page);
     let timebase = Timebase::new(detect_tsc_frequency_hz());
-    let tsc_base = read_tsc();
     let payload = helios_kernel::BootPayload::from_boot_modules(&handoff.modules);
     let debug_state = debug_state::RuntimeState::new(
         timebase,
@@ -302,6 +303,10 @@ fn x86_kernel_main() -> ! {
         0,
         payload,
         helios_kernel::GuestIsa::for_build_target(Some(detect_x86_native_feature)),
+    );
+    debug_state.record_boot_phase_at(
+        helios_kernel::BootPhase::AllocatorPrimed,
+        allocator_primed_ticks,
     );
     // Every processor's periodic timer samples the instruction it
     // interrupted while instruction sampling runs
@@ -555,6 +560,7 @@ fn x86_kernel_main() -> ! {
         machine_generation,
     );
     debug_state.install_root_entropy(root_entropy.clone());
+    debug_state.record_boot_phase(helios_kernel::BootPhase::RootEntropySeeded, &cpu);
     // Settle the TPM-sealed machine seed early so `HibernateAuthKey` is
     // available for the early-boot resume probe without settling TPM twice.
     helios_kernel::settle_boot_signing_keys(&kernel, &debug_state);
@@ -630,6 +636,7 @@ fn x86_kernel_main() -> ! {
     if let Some(firmware) = processor_hotplug {
         kernel.spawn_processor_hotplug(firmware);
     }
+    debug_state.record_boot_phase(helios_kernel::BootPhase::DevicesInstalled, &cpu);
     let program_service = helios_kernel::install_component_host_program_service(
         &kernel,
         &cpu,

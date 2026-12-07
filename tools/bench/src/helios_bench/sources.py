@@ -127,6 +127,7 @@ class RawCell:
 class RawSide:
     run: dict
     cells: dict[str, RawCell]
+    boot_timings: list[dict] = field(default_factory=list)
 
 
 def read_side_jsonl(
@@ -138,6 +139,7 @@ def read_side_jsonl(
 ) -> RawSide:
     run: dict = {}
     cells: dict[str, RawCell] = {}
+    boot_timings: list[dict] = []
     with path.open("r", encoding="utf-8") as handle:
         for line in handle:
             if not line.strip():
@@ -145,6 +147,9 @@ def read_side_jsonl(
             record = json.loads(line)
             if record["type"] == "run":
                 run = record
+                boot_timing = record.get("boot_timing")
+                if isinstance(boot_timing, dict):
+                    boot_timings.append(boot_timing)
             elif record["type"] == "iteration":
                 cell = cells.setdefault(record["workload"], RawCell())
                 cell.iterations.append(
@@ -155,7 +160,7 @@ def read_side_jsonl(
                 cell.failure = str(record["error"])
     if not run:
         raise SystemExit(f"{path}: no run record")
-    return RawSide(run=run, cells=cells)
+    return RawSide(run=run, cells=cells, boot_timings=boot_timings)
 
 
 def read_run_record(path: Path) -> dict:
