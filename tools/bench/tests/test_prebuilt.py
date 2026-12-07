@@ -37,7 +37,7 @@ def helios_argv(options: RunOptions) -> list[str]:
 def test_a_prebuilt_plan_builds_nothing_and_skips_the_driver_build(tmp_path) -> None:
     options = options_for(tmp_path, prebuilt=True)
     commands = plan(options, load_manifest(), load_workloads()["workloads"])
-    assert not any(str(runner.NATIVE_BUILD) in command.argv for command in commands)
+    assert not any(command.argv == runner.native_build_command("aarch64") for command in commands)
     assert not any("build" in command.description for command in commands)
     argv = helios_argv(options)
     assert "--helios-skip-build" in argv
@@ -49,7 +49,7 @@ def test_a_prebuilt_plan_builds_nothing_and_skips_the_driver_build(tmp_path) -> 
 def test_the_plan_without_the_flag_is_unchanged(tmp_path) -> None:
     options = options_for(tmp_path, prebuilt=False)
     commands = plan(options, load_manifest(), load_workloads()["workloads"])
-    assert commands[0].argv == [str(runner.NATIVE_BUILD), "aarch64"]
+    assert commands[0].argv == runner.native_build_command("aarch64")
     assert "--helios-skip-build" not in helios_argv(options)
     assert [c.argv[1] for c in commands[1:]] == [str(GAP_BENCH)] * 2
 

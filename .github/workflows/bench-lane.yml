@@ -189,10 +189,10 @@ jobs:
         run: cargo run --release -p helios-cli -- profile-fetch
       - name: Build the Helios guest and inspector
         working-directory: helios
-        env:
-          HELIOS_WORKLOAD_BENCH_ARCH: ${{ matrix.helios-arch }}
-          HELIOS_WORKLOAD_BENCH_BUILD_ONLY: "1"
-        run: tools/wasi-apps/workload-bench.sh
+        run: >-
+          cargo run --release -p helios-cli -- bench workload
+          --arch "${{ matrix.helios-arch }}"
+          --build-only
       - uses: astral-sh/setup-uv@v6
       - name: Export benchmark function symbols
         working-directory: helios/tools/bench

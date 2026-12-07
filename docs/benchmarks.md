@@ -819,7 +819,7 @@ switch in CI.
 The baseline checkout supplies a guest and the tooling that guest is
 built and booted by; the scheduling harness stays the candidate's. One
 harness times both images — the candidate's
-`tools/wasi-apps/workload-bench.sh`, its workload manifest, its iteration
+`helios-cli bench workload`, its workload manifest, its iteration
 counts and budgets — and an image is selected with
 `HELIOS_WORKSPACE_ROOT`, the checkout the inspector resolves the guest
 against — the kernel artifact, the prebuild manifest, the bootfs sources
@@ -838,7 +838,7 @@ boot.
 | | Shared by both columns | Per side |
 | --- | --- | --- |
 | Host | CPU, load, thermal state, QEMU release, accelerator, vCPUs, memory, network backend and its host servers | — |
-| Harness | `workload-bench.sh`, the workload manifest, the run's iteration count and budgets | — |
+| Harness | `helios-cli bench workload`, the workload manifest, the run's iteration count and budgets | — |
 | Tooling | — | `helios-inspector` and `helios-cli`, built from each side's own commit under its own `target/release` |
 | Guest inputs | everything `helios-cli wasi-tools build` stages under `artifacts/`, linked into the baseline worktree entry by entry | — |
 | Guest | — | the kernel image, the bootfs it carries, the compiler plugin, the guest programs the prebuild signs, and the Wasmtime fork its commit pins, at one absolute path per revision (#359, #486) |

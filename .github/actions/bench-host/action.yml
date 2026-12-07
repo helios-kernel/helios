@@ -72,7 +72,7 @@ runs:
     # the input; every caller checks out at `helios`.
     - uses: ./helios/.github/actions/vhost-vsock
     - uses: astral-sh/setup-uv@v6
-    # `tools/bench/native/build.sh`, which `helios-bench run` starts with
+    # `helios-cli bench native`, which `helios-bench run` starts with
     # whenever a Linux side is in the run, links `helios-compiler-host`
     # through `cargo zigbuild` and refuses to start without it.
     - uses: taiki-e/install-action@v2

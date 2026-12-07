@@ -24,6 +24,8 @@ def driver(tmp_path, monkeypatch):
     module = gap_bench()
     fake_checkout(tmp_path)
     monkeypatch.setattr(module, "repo_root", lambda: tmp_path)
+    monkeypatch.delenv("HELIOS_CLI_BIN", raising=False)
+    monkeypatch.delenv("HELIOS_INSPECTOR_BIN", raising=False)
     monkeypatch.setenv("HELIOS_TEST_WEDGE_PID_FILE", str(tmp_path / "wedge.pid"))
     monkeypatch.setenv("HELIOS_TEST_BUILD_LOG", str(tmp_path / "builds"))
     monkeypatch.setenv("HELIOS_TEST_BUILD_SECONDS", "0")

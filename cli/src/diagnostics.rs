@@ -8,6 +8,7 @@ use std::path::Path;
 use console::Style;
 
 use crate::artifact_cache::CacheStats;
+use crate::bench::BenchError;
 use crate::components::ComponentBuildError;
 use crate::prebuilt_artifact::{ArtifactFetchError, ArtifactStageError};
 use crate::wasi_sdk::WasiSdkError;
@@ -195,6 +196,10 @@ pub(crate) fn hint_for_error(error: &CliError) -> Option<String> {
         return hint_for_profile_fetch(fetch);
     }
 
+    if let CliError::Bench(bench) = error {
+        return hint_for_bench(bench);
+    }
+
     if let CliError::WasiTools(wasi_tools) = error {
         return hint_for_wasi_tools(wasi_tools);
     }
@@ -203,6 +208,22 @@ pub(crate) fn hint_for_error(error: &CliError) -> Option<String> {
         return hint_for_wasi_tools_smoke(smoke);
     }
     None
+}
+
+fn hint_for_bench(error: &BenchError) -> Option<String> {
+    match error {
+        BenchError::AotInputMissing { .. } => Some(
+            "run `cargo run -p helios-cli -- wasi-tools build` to stage WASI artifacts first (or pass `--input <PATH>` to an existing wasm module)"
+                .to_owned(),
+        ),
+        BenchError::MissingTool { tool } => {
+            Some(format!("install `{tool}` and ensure it is on `PATH`"))
+        }
+        BenchError::InspectorMissing { .. } => Some(
+            "run `helios-cli bench workload --build-only` first or omit `--no-build`".to_owned(),
+        ),
+        _ => None,
+    }
 }
 
 fn hint_for_wasi_tools(error: &WasiToolsError) -> Option<String> {
@@ -234,6 +255,7 @@ fn hint_for_wasi_tools_smoke(error: &WasiToolsSmokeError) -> Option<String> {
         _ => None,
     }
 }
+
 fn hint_for_profile_fetch(error: &ProfileFetchError) -> Option<String> {
     match error {
         ProfileFetchError::Token { variable } => Some(format!(
@@ -598,6 +620,22 @@ mod tests {
                 .expect("curl hint")
                 .contains("curl")
         );
+        let aot_missing = CliError::Bench(BenchError::AotInputMissing {
+            path: std::path::PathBuf::from("artifacts/wasi-tools/curl.wasm"),
+        });
+        assert!(
+            hint_for_error(&aot_missing)
+                .expect("aot input hint")
+                .contains("--input")
+        );
+
+        let missing_zig = CliError::Bench(BenchError::MissingTool { tool: "zig" });
+        assert!(
+            hint_for_error(&missing_zig)
+                .expect("missing tool hint")
+                .contains("zig")
+        );
+
         let unsupported_wasmtime = CliError::WasiTools(WasiToolsError::UnsupportedWasmtimeHost {
             os: "macos".to_owned(),
             arch: "x86_64".to_owned(),

@@ -292,26 +292,28 @@ stay covered) and a ping resolved through DNS, and `--arch` / `--cpu` /
 The compiler-plugin performance gate for the staged curl artifact is:
 
 ```bash
-tools/wasi-apps/aot-bench.sh
+cargo run -p helios-cli -- bench aot
 ```
 
-It runs the release AArch64/HVF `aot-bench` workload for
+It runs the release AArch64/HVF `aot-bench` workload (`just bench-aot`) for
 `artifacts/wasi-tools/curl.wasm`, writes the full log under
 `target/perf-baselines/`, and prints the median `elapsed_ms` across
-iterations 2..N. Set `HELIOS_AOT_BENCH_COMPILER_TIMING=1` to include the
-compiler pass breakdown when diagnosing a regression.
+iterations 2..N. Pass `--compiler-timing` (or set
+`HELIOS_AOT_BENCH_COMPILER_TIMING=1`) to include the compiler pass breakdown
+when diagnosing a regression.
 
 The real-software workload performance gate is:
 
 ```bash
-tools/wasi-apps/workload-bench.sh
+cargo run -p helios-cli -- bench workload
 ```
 
-It boots one release AArch64/HVF VM and measures repeated guest executions
-for process startup, stdio pipe throughput, filesystem-heavy shell work,
-CPython, QuickJS, and local TCP throughput. Logs are written under
-`target/perf-baselines/`. Set `HELIOS_WORKLOAD_BENCH_WORKLOADS` to a
-comma-separated workload list when narrowing a run.
+It boots one release AArch64/HVF VM (`just bench-workload`) and measures
+repeated guest executions for process startup, stdio pipe throughput,
+filesystem-heavy shell work, CPython, QuickJS, and local TCP throughput.
+Logs are written under `target/perf-baselines/`. Pass `--workload <name>`
+(or set `HELIOS_WORKLOAD_BENCH_WORKLOADS` to a comma-separated workload list)
+when narrowing a run.
 
 The Helios/Linux gap report has three timing lines: Helios, native Fedora
 under QEMU, and Wasmtime running the same wasm artifact inside that Fedora
