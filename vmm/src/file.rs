@@ -26,15 +26,41 @@ pub struct WasiFile {
     size: u64,
 }
 
+fn match_preopen_prefix<'a>(path: &'a str, mount: &str) -> Option<&'a str> {
+    let normalized_path = path.trim_start_matches('/');
+    let trimmed_mount = mount.trim_matches('/');
+    if trimmed_mount.is_empty() {
+        return Some(normalized_path);
+    }
+    let rest = normalized_path.strip_prefix(trimmed_mount)?;
+    if rest.is_empty() {
+        Some("")
+    } else {
+        rest.strip_prefix('/')
+    }
+}
+
+pub(crate) fn resolve_preopen(
+    preopens: Vec<(Descriptor, String)>,
+    path: &str,
+) -> Result<(Descriptor, &str)> {
+    preopens
+        .into_iter()
+        .filter_map(|(descriptor, mount)| {
+            let rel = match_preopen_prefix(path, &mount)?;
+            let specificity = mount.trim_matches('/').len();
+            Some((specificity, descriptor, rel))
+        })
+        .max_by_key(|(len, _, _)| *len)
+        .map(|(_, descriptor, rel)| (descriptor, rel))
+        .ok_or(Error::MissingRoot)
+}
+
 impl WasiFile {
-    /// Opens `path` relative to the `/` WASI preopen directory.
+    /// Opens `path` relative to the most-specific granted WASI preopen directory.
     pub async fn open(path: &str, writable: bool) -> Result<Self> {
-        let (root, _) = preopens::get_directories()
-            .into_iter()
-            .find(|(_, name)| name == "/")
-            .ok_or(Error::MissingRoot)?;
-        let relative = path.trim_start_matches('/');
-        let descriptor = root
+        let (base, relative) = resolve_preopen(preopens::get_directories(), path)?;
+        let descriptor = base
             .open_at(
                 PathFlags::SYMLINK_FOLLOW,
                 relative.to_owned(),
@@ -142,5 +168,33 @@ impl BlockBackend for WasiFile {
 
     async fn write(&self, offset: u64, bytes: Vec<u8>) -> Result<()> {
         self.write_range(offset, bytes).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::match_preopen_prefix;
+
+    #[test]
+    fn match_preopen_prefix_respects_path_boundaries_and_specificity() {
+        assert_eq!(
+            match_preopen_prefix("/host/disk.raw", "/"),
+            Some("host/disk.raw")
+        );
+        assert_eq!(
+            match_preopen_prefix("/host/disk.raw", "/host"),
+            Some("disk.raw")
+        );
+        assert_eq!(
+            match_preopen_prefix("/host/disk.raw", "/host/"),
+            Some("disk.raw")
+        );
+        assert_eq!(
+            match_preopen_prefix("host/disk.raw", "/host"),
+            Some("disk.raw")
+        );
+        assert_eq!(match_preopen_prefix("/host", "/host"), Some(""));
+        assert_eq!(match_preopen_prefix("/host2/disk.raw", "/host"), None);
+        assert_eq!(match_preopen_prefix("/host/sub/a", "/host/sub"), Some("a"));
     }
 }
