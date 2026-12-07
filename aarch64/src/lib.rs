@@ -1275,7 +1275,21 @@ extern "C" fn aarch64_kernel_main() -> ! {
         enable_spi(sound.interrupt, sound.trigger);
         routes.set_sound(sound.interrupt, sound.device);
     }
-    for block in block::install(&mut devices, &kernel, &debug_state, root_entropy.clone()) {
+    let (swap_handle, swap_disk) = helios_kernel::install_swap::<_, block::SwapBackend>(
+        kernel.spawner(),
+        kernel.timer(),
+        cpu,
+        debug_state.instance_registry(),
+        kernel.native_spaces(),
+    );
+    debug_state.install_swap(swap_handle);
+    for block in block::install(
+        &mut devices,
+        &kernel,
+        &debug_state,
+        root_entropy.clone(),
+        swap_disk,
+    ) {
         hibernate_devices.blocks.push(block.device.device().clone());
         enable_spi(block.interrupt, block.trigger);
         routes.add_block(block.interrupt, block.device);

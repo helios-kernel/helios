@@ -282,7 +282,10 @@ fn cow_validation_protect_relocate_swap_substitute_and_remap() {
     assert_eq!(page_buf[17], 0xc3);
     assert_eq!(page_buf[0], 0x5a);
     space.free_detached_page(page);
-    assert_eq!(space.swap_in_page(slot.start, &page_buf), Ok(token));
+    assert_eq!(
+        space.swap_in_page(slot.start, token, |dst| dst.copy_from_slice(&page_buf)),
+        Ok(())
+    );
     assert_eq!(read_byte(slot.start, 17), 0xc3);
 
     // Substitute over unbroken CoW pages (host-page aligned span covering page 1

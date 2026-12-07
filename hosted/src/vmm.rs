@@ -1262,10 +1262,38 @@ impl AddressSpace for HostedAddressSpace {
         self.inner.swap.free_detached_page(page);
     }
 
-    fn swap_in_page(&self, addr: VirtAddr, bytes: &[u8]) -> Result<SwapToken, AddressSpaceError> {
-        self.inner
-            .swap
-            .swap_in_page(&mut self.inner.state.lock().reservations, self, addr, bytes)
+    fn swap_in_page<Fill>(
+        &self,
+        addr: VirtAddr,
+        expected: SwapToken,
+        fill: Fill,
+    ) -> Result<(), AddressSpaceError>
+    where
+        Fill: FnOnce(&mut [u8]),
+    {
+        struct ReservationsGuard<'a>(OwnerTrackedGuard<'a, HostedVmmState>);
+
+        impl Deref for ReservationsGuard<'_> {
+            type Target = ReservationTracker;
+
+            fn deref(&self) -> &Self::Target {
+                &self.0.reservations
+            }
+        }
+
+        impl DerefMut for ReservationsGuard<'_> {
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                &mut self.0.reservations
+            }
+        }
+
+        self.inner.swap.swap_in_page(
+            self,
+            || ReservationsGuard(self.inner.state.lock()),
+            addr,
+            expected,
+            fill,
+        )
     }
 
     fn swapped_token(&self, addr: VirtAddr) -> Option<SwapToken> {
@@ -2087,11 +2115,11 @@ mod tests {
             all(view.start.raw() as *const u8, 0x5a, view.byte_len),
             "the swapped part shows the run like the rest"
         );
-        for index in 0..swapped_pages {
+        for (index, &token) in tokens.iter().enumerate() {
             let addr = VirtAddr::new(range.start.raw() + index * PAGE_SIZE);
             assert_eq!(AddressSpace::swapped_token(&address_space, addr), None);
             assert_eq!(
-                address_space.swap_in_page(addr, &page),
+                address_space.swap_in_page(addr, token, |dst| dst.copy_from_slice(&page)),
                 Err(AddressSpaceError::NotSwapped),
                 "a substituted page is no longer swapped"
             );

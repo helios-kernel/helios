@@ -32,6 +32,8 @@ use crate::pci::{PciHostController, VirtioFunctions, VirtioPciFunction};
 
 pub(crate) type RiscvVirtioBlockDevice =
     VirtioBlockResource<RiscvVirtioTransport, RiscvCpu, helios_kernel::BlockPages>;
+pub(crate) type SwapBackend =
+    helios_virtio::VirtioBlockSwapBackend<helios_kernel::ScratchDisk<RiscvVirtioBlockDevice>>;
 
 #[derive(Clone)]
 pub(crate) struct VirtioBlockDevice {
@@ -84,12 +86,12 @@ pub(crate) fn install<WatchdogImpl, MeasuredBootImpl>(
     kernel: &helios_kernel::Kernel<RiscvCpu, WatchdogImpl, MeasuredBootImpl>,
     debug_state: &RuntimeState,
     root: helios_kernel::RootEntropyHandle,
+    swap_disk: helios_kernel::SwapDiskPort<SwapBackend>,
 ) -> Vec<BlockInterrupt>
 where
     WatchdogImpl: helios_hal::watchdog::Watchdog + Clone,
     MeasuredBootImpl: helios_hal::measured_boot::MeasuredBoot,
 {
-    let swap_cpu = devices.cpu.clone();
     let discovered = discover_block_devices(
         devices.cpu,
         devices.fdt,
@@ -103,9 +105,6 @@ where
         .map(|interrupt| interrupt.device.inner.clone())
         .collect();
     let state = debug_state.clone();
-    let spawner = kernel.spawner();
-    let timer = kernel.timer();
-    let native_spaces = kernel.native_spaces();
     if !block_devices.is_empty() {
         debug_state.begin_block_discovery();
     }
@@ -122,18 +121,12 @@ where
                 state.install_hibernate_disk(hibernate);
             }
             state.finish_block_discovery();
-            if let Some(swap) = helios_kernel::install_scratch_swap(
-                state.instance_registry(),
-                native_spaces,
+            helios_kernel::attach_scratch_swap(
+                swap_disk,
                 scratch,
-                spawner,
-                timer,
-                swap_cpu,
                 "virtio-blk",
                 helios_virtio::VirtioBlockSwapBackend::new,
-            ) {
-                state.install_swap(swap);
-            }
+            );
         },
     );
     for interrupt in &discovered {

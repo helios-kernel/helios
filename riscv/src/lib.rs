@@ -1372,11 +1372,20 @@ extern "C" fn riscv_kernel_main() -> ! {
         hibernate_devices.sound = Some(sound.device.device().clone());
         domains.attach_sound(sound);
     }
+    let (swap_handle, swap_disk) = helios_kernel::install_swap::<_, block::SwapBackend>(
+        kernel.spawner(),
+        kernel.timer(),
+        cpu.clone(),
+        debug_state.instance_registry(),
+        kernel.native_spaces(),
+    );
+    debug_state.install_swap(swap_handle);
     for block in block::install(
         &mut platform_devices,
         &kernel,
         &debug_state,
         root_entropy.clone(),
+        swap_disk,
     ) {
         hibernate_devices.blocks.push(block.device.device().clone());
         domains.attach_block(block);

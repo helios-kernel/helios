@@ -131,10 +131,9 @@ fn a_swapped_page_comes_back_with_its_bytes_and_its_flags() {
     let restored = backend.buffer(PAGE).expect("staging buffer");
     let ((), restored) = block_on(backend.swap_in(stored, restored)).expect("backend swap in");
 
-    let recovered = address_space
-        .swap_in_page(range.start, &restored)
+    address_space
+        .swap_in_page(range.start, token(1), |dst| dst.copy_from_slice(&restored))
         .expect("swap in");
-    assert_eq!(recovered, token(1));
     check(range, 0x40);
     match address_space.translate(range.start) {
         Translation::Committed { flags, .. } => {
@@ -171,7 +170,10 @@ fn protecting_a_range_with_a_swapped_page_keeps_its_bytes_and_applies_the_flags(
     );
 
     let ((), restored) = block_on(backend.swap_in(stored, staged)).expect("backend swap in");
-    assert_eq!(address_space.swap_in_page(middle, &restored), Ok(token(51)));
+    assert_eq!(
+        address_space.swap_in_page(middle, token(51), |dst| dst.copy_from_slice(&restored)),
+        Ok(())
+    );
     check(range, 0x70);
     match address_space.translate(middle) {
         Translation::Committed { flags, .. } => assert_eq!(
@@ -194,7 +196,7 @@ fn a_swapped_page_is_still_writable_after_it_comes_back() {
 
     let (_, page) = swap_out_one(&address_space, range.start, token(2)).expect("swap out");
     address_space
-        .swap_in_page(range.start, &page)
+        .swap_in_page(range.start, token(2), |dst| dst.copy_from_slice(&page))
         .expect("swap in");
 
     fill(range, 0x99);
@@ -376,17 +378,19 @@ fn swapping_a_page_that_is_not_committed_is_refused() {
 }
 
 #[test]
-fn a_swap_in_buffer_of_the_wrong_size_is_refused() {
+fn a_swap_in_with_a_stale_token_is_refused_without_touching_the_entry() {
     machine();
     let address_space = HostedAddressSpace::new();
     let range = address_space.reserve(PAGE).expect("reserve");
     commit_owned(&address_space, range, MemoryOwner::new(6));
     let _ = swap_out_one(&address_space, range.start, token(61)).expect("swap out");
-    let short = vec![0_u8; 128];
+    let before = helios_kernel::user_heap_stats().allocated_bytes;
     assert_eq!(
-        address_space.swap_in_page(range.start, &short),
-        Err(AddressSpaceError::BadPageBuffer)
+        address_space.swap_in_page(range.start, token(62), |dst| dst.fill(0xAA)),
+        Err(AddressSpaceError::SwapTokenChanged)
     );
+    assert_eq!(address_space.swapped_token(range.start), Some(token(61)));
+    assert_eq!(helios_kernel::user_heap_stats().allocated_bytes, before);
     address_space.release(range).expect("release");
 }
 
@@ -405,7 +409,7 @@ fn a_swap_cycle_leaves_the_user_pool_as_it_found_it() {
 
     let (_, page) = swap_out_one(&address_space, range.start, token(71)).expect("swap out");
     address_space
-        .swap_in_page(range.start, &page)
+        .swap_in_page(range.start, token(71), |dst| dst.copy_from_slice(&page))
         .expect("swap in");
 
     assert_eq!(helios_kernel::user_heap_stats().allocated_bytes, before);
