@@ -172,18 +172,12 @@ impl ByteChannel {
         result
     }
 
-    fn notify_writable_after_read(&self, was_full: bool) {
-        if was_full || self.writable.has_waiters() {
-            self.writable.notify_all();
-        }
-    }
-
-    /// Pop up to [`BYTE_CHANNEL_READ_CHUNK_BYTES`] bytes and release parked
-    /// writers when the ring was full (or has parked writers).
+    /// Pop up to [`BYTE_CHANNEL_READ_CHUNK_BYTES`] bytes and advance the
+    /// writable signal so any parked writer re-checks free capacity.
     fn pop(&self) -> Option<Bytes> {
-        let (bytes, was_full) = self.queue.pop_limit(BYTE_CHANNEL_READ_CHUNK_BYTES);
+        let bytes = self.queue.pop_limit(BYTE_CHANNEL_READ_CHUNK_BYTES);
         if bytes.is_some() {
-            self.notify_writable_after_read(was_full);
+            self.writable.notify_all();
         }
         bytes
     }
@@ -306,29 +300,27 @@ impl ByteQueue {
         TryWriteSlice::Written(written)
     }
 
-    /// Reads up to `dst.len()` bytes directly into `dst`, reporting the count
-    /// copied and whether the ring was full beforehand.
-    fn read_into(&self, dst: &mut [u8]) -> (usize, bool) {
+    /// Reads up to `dst.len()` bytes directly into `dst`, returning the count
+    /// copied.
+    fn read_into(&self, dst: &mut [u8]) -> usize {
         let mut ring = self.ring.lock();
-        let was_full = ring.is_full();
         let read = ring.read_into(dst);
         if read > 0 {
             self.buffered.store(ring.len, Ordering::Release);
         }
-        (read, was_full)
+        read
     }
 
-    fn pop_limit(&self, limit: usize) -> (Option<Bytes>, bool) {
+    fn pop_limit(&self, limit: usize) -> Option<Bytes> {
         if self.buffered.load(Ordering::Acquire) == 0 || limit == 0 {
-            return (None, false);
+            return None;
         }
         let mut ring = self.ring.lock();
-        let was_full = ring.is_full();
         let bytes = ring.pop_bytes(limit);
         if bytes.is_some() {
             self.buffered.store(ring.len, Ordering::Release);
         }
-        (bytes, was_full)
+        bytes
     }
 
     /// Copies up to `limit` buffered bytes without consuming them (for `tee(2)`).
@@ -668,10 +660,6 @@ impl ByteSignal {
     /// Samples the generation a new wait is armed at.
     fn arm(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
-    }
-
-    fn has_waiters(&self) -> bool {
-        self.waiters.load(Ordering::Relaxed) != 0
     }
 
     /// Release every wait armed before this call and wake every parked
@@ -1300,9 +1288,9 @@ impl ByteReader {
                 TryReadInto::Pending
             };
         }
-        let (read, was_full) = self.channel.queue.read_into(dst);
+        let read = self.channel.queue.read_into(dst);
         if read > 0 {
-            self.channel.notify_writable_after_read(was_full);
+            self.channel.writable.notify_all();
             TryReadInto::Ready(read)
         } else if closed {
             TryReadInto::Eof
@@ -1376,9 +1364,9 @@ impl ByteReader {
         // Observe closure before reading from the ring: a final write that
         // precedes closure must be visible to this pop before it can report EOF.
         let closed = self.channel.is_closed();
-        let (bytes, was_full) = self.channel.queue.pop_limit(limit);
+        let bytes = self.channel.queue.pop_limit(limit);
         if bytes.is_some() {
-            self.channel.notify_writable_after_read(was_full);
+            self.channel.writable.notify_all();
         }
         match bytes {
             Some(bytes) => TryRead::Ready(bytes),
