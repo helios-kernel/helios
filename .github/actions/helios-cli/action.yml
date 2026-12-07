@@ -58,7 +58,9 @@ runs:
                 cli \
                 artifact \
                 compiler-support \
+                component-manager \
                 hal \
+                inspector-protocol \
                 profdata \
                 venus-gen \
                 workspace-root \
