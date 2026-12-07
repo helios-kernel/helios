@@ -1073,3 +1073,72 @@ fn put_back_failure_paths_return_the_detached_page_without_leaking() {
     deallocate_user_frame_on(ProcessorId::new(0), frame1);
     assert_eq!(allocated_bytes(), before);
 }
+
+#[test]
+fn has_swapped_pages_tracks_detach_put_back_swap_in_and_discard() {
+    let _turn = serialise();
+    let (mut tracker, _) = reservation();
+    let format = ModelFormat::new();
+    let space = SwapSpace::new();
+    let before = allocated_bytes();
+    assert!(!space.has_swapped_pages());
+
+    commit(&mut tracker, 0, 4);
+    let _f0 = format.map_frame(0, 0x11);
+    let f1 = format.map_frame(1, 0x22);
+    let _f2 = format.map_frame(2, 0x33);
+    // Page 3 is intentionally not mapped in `format` so `format.detach` fails.
+    assert!(
+        detach_one(&space, &mut tracker, &format, page_addr(3), token(99)).is_err(),
+        "unmapped page fails detach"
+    );
+    assert!(
+        !space.has_swapped_pages(),
+        "a failed detach must not leave swapped_pages non-zero"
+    );
+
+    let mut out = Vec::new();
+    space.detach_pages(
+        &mut tracker,
+        &format,
+        &[
+            (page_addr(0), token(1)),
+            (page_addr(1), token(2)),
+            (page_addr(2), token(3)),
+        ],
+        &mut out,
+    );
+    assert!(space.has_swapped_pages());
+    let mut iter = out.into_iter();
+    let d0 = iter.next().unwrap().expect("detach 0");
+    let d1 = iter.next().unwrap().expect("detach 1");
+    let d2 = iter.next().unwrap().expect("detach 2");
+
+    // 1. Re-attach page 1 via put_back_page.
+    space
+        .put_back_page(&mut tracker, &format, d1)
+        .expect("put back page 1");
+    assert!(space.has_swapped_pages());
+
+    // 2. Swap page 0 back in via swap_in_page.
+    space.free_detached_page(d0);
+    space
+        .swap_in_page(&mut tracker, &format, page_addr(0), &[0x11; PAGE])
+        .expect("swap in page 0");
+    assert!(space.has_swapped_pages());
+
+    // 3. Discard the last swapped page (page 2).
+    space.free_detached_page(d2);
+    space.discard(
+        &format,
+        tracker.take_swap_entries_in(VirtRange::new(page_addr(2), PAGE)),
+    );
+    assert!(
+        !space.has_swapped_pages(),
+        "count returns to zero once every swapped page is restored or discarded"
+    );
+
+    deallocate_user_frame_on(ProcessorId::new(0), format.frame_of(0));
+    deallocate_user_frame_on(ProcessorId::new(0), f1);
+    assert_eq!(allocated_bytes(), before);
+}

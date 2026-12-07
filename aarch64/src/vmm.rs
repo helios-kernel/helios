@@ -1722,7 +1722,14 @@ impl AddressSpace for Aarch64UserAddressSpace {
     }
 
     fn swapped_token(&self, addr: VirtAddr) -> Option<SwapToken> {
+        if !self.swap.has_swapped_pages() {
+            return None;
+        }
         SwapLeafFormat::swapped_token(self, addr)
+    }
+
+    fn has_swapped_pages(&self) -> bool {
+        self.swap.has_swapped_pages()
     }
 
     fn scan_committed_pages<Visit>(&self, owner: u64, visit: Visit) -> usize

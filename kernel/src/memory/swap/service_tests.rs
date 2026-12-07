@@ -48,6 +48,8 @@ struct FakeSpace {
     put_backs: usize,
     /// Count of `swap_in_page` calls (fresh-frame allocation).
     swap_ins: usize,
+    /// Count of `swapped_token` lookups.
+    token_lookups: usize,
     /// The instance every page belongs to, and the registry that knows
     /// whether it is on a processor: a detach checks it at the moment it
     /// happens.
@@ -185,9 +187,20 @@ static TEST_HOOKS: SwapVmHooks = SwapVmHooks {
         })
     },
     swapped_token: |addr| {
-        with_space(|space| match space.pages.get(&addr.page_floor().raw()) {
-            Some(FakePage::Swapped(token)) => Some(*token),
-            _ => None,
+        with_space(|space| {
+            space.token_lookups += 1;
+            match space.pages.get(&addr.page_floor().raw()) {
+                Some(FakePage::Swapped(token)) => Some(*token),
+                _ => None,
+            }
+        })
+    },
+    has_swapped_pages: || {
+        with_space(|space| {
+            space
+                .pages
+                .values()
+                .any(|page| matches!(page, FakePage::Swapped(_)))
         })
     },
     // Every resident page belongs to the one instance, and every one is
@@ -914,6 +927,39 @@ fn a_page_taken_again_before_the_access_runs_is_brought_back_again() {
     assert_eq!(poll(&mut call), Some(Ok(())));
     assert_eq!(harness.contents(page)[0], 0x31);
     assert_eq!(harness.handle.stats().pages_in, 2);
+}
+
+#[test]
+fn first_swapped_skips_page_walk_when_no_pages_are_swapped() {
+    let mut harness = Harness::new();
+    let head = harness.resident(1, 0x41);
+    let tail = harness.resident(2, 0x42);
+    let residency = residency(&harness.handle);
+    let range = VirtRange::new(head, 2 * PAGE);
+
+    with_space(|space| space.token_lookups = 0);
+    assert_eq!(residency.first_swapped(range), None);
+    assert_eq!(
+        with_space(|space| space.token_lookups),
+        0,
+        "residency check must not walk page tables when no pages are swapped out"
+    );
+
+    harness.evict(tail).expect("evict tail");
+    assert_eq!(residency.first_swapped(range), Some(tail));
+    assert!(
+        with_space(|space| space.token_lookups) > 0,
+        "residency check must walk page tables once a page is swapped out"
+    );
+
+    harness.fault(tail).expect("fault tail back in");
+    with_space(|space| space.token_lookups = 0);
+    assert_eq!(residency.first_swapped(range), None);
+    assert_eq!(
+        with_space(|space| space.token_lookups),
+        0,
+        "residency check returns to skipping page walks after all swapped pages come back"
+    );
 }
 
 /// A page that cannot be read back fails the access, which never runs:

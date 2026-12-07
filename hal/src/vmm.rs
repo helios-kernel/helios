@@ -851,6 +851,18 @@ pub trait AddressSpace: Send + Sync + 'static {
         None
     }
 
+    /// Whether any page in this address space currently holds a swap entry.
+    ///
+    /// Lock-free (`Ordering::Acquire` against the address space's swap-out
+    /// and reinstatement paths). Returning `false` guarantees that
+    /// [`Self::swapped_token`] is `None` for every address right now, so a
+    /// residency scan over a range can skip walking page tables altogether.
+    /// Defaults to `true` so implementations that do not track a live count
+    /// stay conservative and fall through to [`Self::swapped_token`].
+    fn has_swapped_pages(&self) -> bool {
+        true
+    }
+
     /// Visit every committed page this address space holds for `owner`,
     /// reporting how recently the hardware saw it and clearing the
     /// access flag so the next scan measures a fresh interval.

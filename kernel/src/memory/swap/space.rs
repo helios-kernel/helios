@@ -36,6 +36,9 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use core::ptr::{self, NonNull};
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use crossbeam_utils::CachePadded;
 
 use helios_hal::cpu::current_processor;
 use helios_hal::pmm::PhysFrame;
@@ -51,6 +54,16 @@ use crate::memory::{ReservationTracker, SwapEntry};
 /// What every backend's swap does that is not a page-table encoding.
 #[derive(Default)]
 pub struct SwapSpace {
+    /// Live count of pages currently holding a swap entry in this address
+    /// space.
+    ///
+    /// Written only under the address space's reservation lock by
+    /// [`Self::detach_pages`], [`Self::put_back_page`],
+    /// [`Self::swap_in_page`] and [`Self::discard`]; read lock-free on any
+    /// processor through [`Self::has_swapped_pages`]. Padded onto its own
+    /// cache line so read-mostly residency checks do not share a line with
+    /// [`Self::orphans`].
+    swapped_pages: CachePadded<AtomicUsize>,
     /// Tokens whose pages went away underneath them, waiting for the swap
     /// task to hand them back to the backend.
     ///
@@ -62,8 +75,19 @@ pub struct SwapSpace {
 impl SwapSpace {
     pub const fn new() -> Self {
         Self {
+            swapped_pages: CachePadded::new(AtomicUsize::new(0)),
             orphans: spin::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Whether any page in this address space currently holds a swap entry.
+    ///
+    /// Lock-free; pairs with the `AcqRel` increment before `format.detach`
+    /// and the `Release` decrements after `format.attach` /
+    /// `format.clear_swapped`.
+    #[inline]
+    pub fn has_swapped_pages(&self) -> bool {
+        self.swapped_pages.load(Ordering::Acquire) != 0
     }
 
     /// Detaches a batch of committed pages, issuing one shootdown per
@@ -103,10 +127,16 @@ impl SwapSpace {
                     continue;
                 }
             };
+            // Publish before replacing the leaf so a concurrent lock-free
+            // residency check never sees `has_swapped_pages() == false` once
+            // a swap entry exists in the page table.
+            self.swapped_pages.fetch_add(1, Ordering::AcqRel);
             let frame = match format.detach(tracker, addr, token) {
                 Ok(frame) => frame,
                 Err(error) => {
-                    // Nothing moved; put the bookkeeping back the way it was.
+                    // Nothing moved; put the count and bookkeeping back the
+                    // way they were.
+                    self.swapped_pages.fetch_sub(1, Ordering::Release);
                     restore_committed(tracker, addr);
                     out.push(Err(error));
                     continue;
@@ -180,6 +210,7 @@ impl SwapSpace {
         }
         match attach_frame(tracker, format, addr, entry, page.frame()) {
             Ok(()) => {
+                self.swapped_pages.fetch_sub(1, Ordering::Release);
                 // Ownership of the frame moved back into the page table (or,
                 // on `hosted`, `format.attach` copied it and returned it to
                 // the pool).
@@ -234,7 +265,10 @@ impl SwapSpace {
             ptr::copy_nonoverlapping(bytes.as_ptr(), frame.as_ptr(), PhysFrame::SIZE);
         }
         match attach_frame(tracker, format, addr, entry, frame) {
-            Ok(()) => Ok(entry.token),
+            Ok(()) => {
+                self.swapped_pages.fetch_sub(1, Ordering::Release);
+                Ok(entry.token)
+            }
             Err(error) => {
                 deallocate_user_frame_on(current_processor(), frame);
                 Err(error)
@@ -315,9 +349,11 @@ impl SwapSpace {
         if entries.is_empty() {
             return;
         }
+        let discarded = entries.len();
         for entry in &entries {
             format.clear_swapped(entry.addr);
         }
+        self.swapped_pages.fetch_sub(discarded, Ordering::Release);
         self.orphans
             .lock()
             .extend(entries.into_iter().map(|entry| entry.token));

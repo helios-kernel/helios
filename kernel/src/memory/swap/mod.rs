@@ -248,6 +248,10 @@ pub struct SwapVmHooks {
     /// The token the entry at this address carries. Lock-free; the
     /// fault entry calls it from trap context.
     pub swapped_token: fn(VirtAddr) -> Option<SwapToken>,
+    /// Whether any page in the address space currently holds a swap entry.
+    /// Lock-free; [`GuestResidency::first_swapped`] checks this first so
+    /// ranges are not walked page by page when nothing is swapped out.
+    pub has_swapped_pages: fn() -> bool,
     /// Visit an owner's committed pages with their age, clearing the
     /// access flag as it goes. `visit` returns `false` to stop.
     pub scan_committed_pages: fn(u64, *mut (), CommittedPageVisitor) -> usize,
@@ -591,8 +595,13 @@ impl GuestResidency {
     /// A copy that may stop part-way asks this of the span it is about to
     /// touch and copies only what lies before the page it names.
     pub fn first_swapped(&self, range: VirtRange) -> Option<VirtAddr> {
-        // Before the swap device comes up no page has been taken.
+        // Before the swap device comes up or while no page is swapped out,
+        // every committed page is resident and there are no page-table
+        // entries to walk.
         self.handle.get()?;
+        if !(self.hooks.has_swapped_pages)() {
+            return None;
+        }
         let end = range.end().raw();
         let mut page = range.start.page_floor().raw();
         while page < end {
@@ -2292,6 +2301,7 @@ pub(crate) mod native_test_harness {
         free_detached_page: |_| {},
         swap_in_page: |_, _| Err(AddressSpaceError::NotSwapped),
         swapped_token: |_| None,
+        has_swapped_pages: || false,
         scan_committed_pages: |_, _, _| 0,
         owned_resident_bytes: |_| 0,
         drain_orphaned_swap_tokens: |_, _| 0,

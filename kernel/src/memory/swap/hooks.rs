@@ -54,6 +54,7 @@ pub const fn swap_vm_hooks<S: InstalledAddressSpace>(now_ticks: fn() -> u64) -> 
         free_detached_page: free_detached_page::<S>,
         swap_in_page: swap_in_page::<S>,
         swapped_token: swapped_token::<S>,
+        has_swapped_pages: has_swapped_pages::<S>,
         scan_committed_pages: scan_committed_pages::<S>,
         owned_resident_bytes: owned_resident_bytes::<S>,
         drain_orphaned_swap_tokens: drain_orphaned_swap_tokens::<S>,
@@ -85,6 +86,10 @@ fn swap_in_page<S: InstalledAddressSpace>(
 
 fn swapped_token<S: InstalledAddressSpace>(addr: VirtAddr) -> Option<SwapToken> {
     S::installed().swapped_token(addr)
+}
+
+fn has_swapped_pages<S: InstalledAddressSpace>() -> bool {
+    S::installed().has_swapped_pages()
 }
 
 /// The visitor takes the caller's state as an opaque pointer and a plain
