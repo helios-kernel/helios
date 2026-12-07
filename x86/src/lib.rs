@@ -14,6 +14,8 @@ mod gpu;
 mod hibernate;
 mod host_fs;
 mod hotplug;
+#[cfg(feature = "hv")]
+mod hv;
 mod input;
 mod ioapic;
 mod iommu;
@@ -325,6 +327,13 @@ fn x86_kernel_main() -> ! {
     vmm::install_user_address_space(physical_memory_offset, cpu.processor_count());
     device::install_hooks();
     exceptions::verify_page_fault_returns();
+    #[cfg(feature = "hv")]
+    let hv_discovery = hv::Hypervisor::discover(cpu.platform_state());
+    #[cfg(feature = "hv")]
+    if let Ok(ref hypervisor) = hv_discovery {
+        cpu.platform_state().install_hypervisor(hypervisor.clone());
+        hypervisor.enable_on_current_processor();
+    }
     let pci = pci::PciRoot::new(physical_memory_offset);
     // The translation topology is read before any device is programmed:
     // whether a function is confined decides which addresses its driver
@@ -425,6 +434,11 @@ fn x86_kernel_main() -> ! {
         xss_supported = format_args!("{:#x}", supervisor_state.xss_mask),
         "x86 extended state enabled"
     );
+    #[cfg(feature = "hv")]
+    match hv_discovery {
+        Ok(hypervisor) => hypervisor.log_online(),
+        Err(reason) => tracing::info!(%reason, "x86 Intel VT-x hypervisor unavailable"),
+    }
     let debug_state = cpu.debug_state();
     // The root DRBG is seeded before any component can ask for random
     // bytes. x86 has no firmware seed to read — the boot protocol here
@@ -633,6 +647,8 @@ fn x86_kernel_main() -> ! {
             }
         }
     }
+    #[cfg(helios_hv_self_test)]
+    kernel.spawn_local_detached(hv::self_test::run(cpu.clone(), kernel.processor_control()));
     run_current_processor(cpu, kernel, debug_state)
 }
 
@@ -1439,6 +1455,9 @@ impl Drop for X86WakeOnlyMask {
 }
 
 impl Cpu for X86Cpu {
+    #[cfg(feature = "hv")]
+    type Hypervisor = hv::Hypervisor;
+    #[cfg(not(feature = "hv"))]
     type Hypervisor = core::convert::Infallible;
     #[cfg(feature = "native-users")]
     type Native = native::X86Native;
@@ -1448,6 +1467,10 @@ impl Cpu for X86Cpu {
     fn native(&self) -> Result<&Self::Native, helios_hal::native::NativeUnavailable> {
         self.state.user_isolation().require()?;
         Ok(&native::X86Native)
+    }
+    #[cfg(feature = "hv")]
+    fn hv(&self) -> Option<&Self::Hypervisor> {
+        self.state.hypervisor()
     }
     // The local APIC timer runs in periodic mode at the scheduler tick;
     // `set_deadline` only starts it.
@@ -1665,6 +1688,8 @@ impl Cpu for X86Cpu {
             ..X86_64SnapshotContext::default()
         };
         let mut slot = BspSuspendSlot::new(on_captured);
+        #[cfg(feature = "hv")]
+        hv::teardown_current_processor();
         // SAFETY: `&raw mut raw` is a valid, aligned `X86_64SnapshotContext`
         // matching the offsets pinned for `helios_x86_capture_and_suspend`,
         // and `&raw mut slot` stays live on this frame across the callback.
@@ -1676,6 +1701,10 @@ impl Cpu for X86Cpu {
             )
         };
         if result.status == 0 {
+            #[cfg(feature = "hv")]
+            if let Some(hypervisor) = self.state.hypervisor() {
+                hypervisor.enable_on_current_processor();
+            }
             Ok(SnapshotPoint::Captured(slot.take_output()))
         } else {
             let handoff_virt = (result.handoff_phys as usize)
@@ -1932,6 +1961,10 @@ extern "C" fn secondary_start_rust(
     smp::current_runtime().attach_local_apic();
     exceptions::install_for_current_processor();
     exceptions::verify_page_fault_returns();
+    #[cfg(feature = "hv")]
+    if let Some(hypervisor) = boot.platform().hypervisor() {
+        hypervisor.enable_on_current_processor();
+    }
     #[cfg(feature = "native-users")]
     native::verify_user_isolation(boot.user_isolation());
 
@@ -1950,6 +1983,13 @@ extern "C" fn secondary_start_rust(
         .program_service()
         .unwrap_or_else(|| panic!("x86 secondary started before program service installation"));
     smp::current_runtime().install_program_service(program_service);
+    #[cfg(helios_hv_self_test)]
+    if current_processor() == ProcessorId::new(1) {
+        let platform = boot.platform();
+        kernel.spawn_local_detached(async move {
+            platform.hv_test().serve().await;
+        });
+    }
     run_current_processor(cpu, kernel, debug_state)
 }
 

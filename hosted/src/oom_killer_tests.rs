@@ -792,16 +792,18 @@ fn the_address_space_s_account_condemns_the_resident_instance() {
     let large_range = commit(&large, LARGE_PAGES);
     let small_range = commit(&small, SMALL_PAGES);
 
-    let mut page = vec![0_u8; PAGE];
-    for index in 0..SWAPPED_PAGES {
-        let token = SwapToken::new(index as u32 + 1).expect("non-zero token");
-        address_space
-            .swap_out_page(
+    let requests: Vec<(VirtAddr, SwapToken)> = (0..SWAPPED_PAGES)
+        .map(|index| {
+            (
                 VirtAddr::new(large_range.start.raw() + index * PAGE),
-                token,
-                &mut page,
+                SwapToken::new(index as u32 + 1).expect("non-zero token"),
             )
-            .expect("swap out");
+        })
+        .collect();
+    let mut outcomes = Vec::new();
+    address_space.detach_pages(&requests, &mut outcomes);
+    for outcome in outcomes {
+        address_space.free_detached_page(outcome.expect("swap out"));
     }
 
     let residency = UserResidency::of_address_space(&address_space);
