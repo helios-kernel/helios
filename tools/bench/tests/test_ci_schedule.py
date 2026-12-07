@@ -526,17 +526,18 @@ def test_prebuilt_ci_artifacts_and_linux_syscalls_deduplication(ci_jobs):
     assert cfi_uploads["helios-image-aarch64-debug-cfi"] == 14
 
     # `linux-syscalls-image-*` builds once per arch in the prebuilt `helios-ci`
-    # container with `rust-cache` and a cached release inspector, starting beside
-    # `wasm-debug` and waiting in `prebuilt-wasm` right before building the guest
-    # image (`--guest-programs-profile debug`). Shards boot the prebuilt image
-    # directly with zero local Rust/Limine compilation.
+    # container with `rust-cache` and a cached release inspector, waiting for
+    # `wasm-debug` in `needs` (so image runners do not burn their 15-minute
+    # timeout polling for the debug wasm build) while still overlapping
+    # `linux-syscalls-inspector-*`. Shards boot the prebuilt image directly with
+    # zero local Rust/Limine compilation.
     for image_job_name, shard_job_name in (
         ("linux-syscalls-image-x86-64", "linux-syscalls-x86-64"),
         ("linux-syscalls-image-aarch64", "linux-syscalls-aarch64"),
     ):
         image_job = ci_jobs[image_job_name]
         assert "container" in image_job
-        assert "wasm-debug" not in image_job["needs"]
+        assert "wasm-debug" in image_job["needs"]
         assert "wasm-release" not in image_job["needs"]
         image_steps = image_job["steps"]
         assert any(step.get("uses", "").startswith("Swatinem/rust-cache") for step in image_steps)

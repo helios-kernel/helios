@@ -289,7 +289,13 @@ impl SavedSigAction {
         // SAFETY: zero-initializing plain C `sigaction` structs.
         let mut old_action: libc::sigaction = unsafe { core::mem::zeroed() };
         new_action.sa_sigaction = cow_signal_handler as *const () as usize;
-        new_action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+        // Run on the faulting thread's normal stack rather than `SA_ONSTACK`:
+        // Rust's libstd installs an 8 KiB (`SIGSTKSZ`) alternate signal stack
+        // per thread, which on x86-64 hosts with large XSAVE state (AVX-512)
+        // leaves < 5 KiB after the kernel `rt_sigframe` — too small for
+        // unoptimized debug frames inside `resolve_cow_fault_inner`, causing an
+        // altstack guard-page overflow while `SIGSEGV` is masked.
+        new_action.sa_flags = libc::SA_SIGINFO;
         // SAFETY: `sa_mask` is a valid `sigset_t` inside `new_action`.
         unsafe { libc::sigemptyset(&mut new_action.sa_mask) };
         // SAFETY: `cow_signal_handler` matches the `SA_SIGINFO` signature and
