@@ -99,6 +99,8 @@ struct RawComponentManifest {
     #[serde(default)]
     requires: Vec<RawHardwarePredicate>,
     #[serde(default)]
+    device_match: Option<String>,
+    #[serde(default)]
     after: Vec<String>,
     #[serde(default)]
     mounts: Vec<RawMount>,
@@ -155,6 +157,7 @@ enum RawProviderSlot {
     Compiler,
     HttpClient,
     Surface,
+    Audio,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -755,7 +758,12 @@ fn build_and_validate_topology(
             RawLifecycleKind::Service => LifecycleKind::Service,
             RawLifecycleKind::Oneshot => LifecycleKind::Oneshot,
         };
-        let requires = convert_hardware_predicates(&raw.requires);
+        let mut requires = convert_hardware_predicates(&raw.requires);
+        requires.device_match = raw
+            .device_match
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| Cow::Owned(s.to_owned()));
 
         let mut after_indices = Vec::with_capacity(raw.after.len());
         for dep in &raw.after {
@@ -951,6 +959,7 @@ fn convert_runner(moniker: &str, raw: &RawComponentManifest) -> Result<RunnerSpe
                 RawProviderSlot::Compiler => ProviderSlot::Compiler,
                 RawProviderSlot::HttpClient => ProviderSlot::HttpClient,
                 RawProviderSlot::Surface => ProviderSlot::Surface,
+                RawProviderSlot::Audio => ProviderSlot::Audio,
             });
             Ok(RunnerSpec::Wasm(WasmRunnerSpec {
                 program: Cow::Owned(program),

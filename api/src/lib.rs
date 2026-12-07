@@ -11,6 +11,8 @@
 
 #[cfg(feature = "audio")]
 pub mod audio;
+#[cfg(feature = "audio-driver")]
+pub mod audio_driver;
 pub mod bindings;
 #[cfg(feature = "btrfs")]
 pub mod btrfs;
@@ -18,6 +20,8 @@ pub mod btrfs;
 pub mod channel;
 #[cfg(feature = "compositor")]
 pub mod compositor;
+#[cfg(feature = "device")]
+pub mod device;
 #[cfg(feature = "display")]
 pub mod display;
 #[cfg(any(feature = "fs", feature = "io"))]
@@ -50,6 +54,7 @@ pub mod linux;
 #[cfg(feature = "machine-identity")]
 pub mod machine_identity;
 #[cfg(any(
+    feature = "device",
     feature = "display",
     feature = "gpu",
     feature = "inspect-publish",

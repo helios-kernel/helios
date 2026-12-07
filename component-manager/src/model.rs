@@ -595,6 +595,7 @@ pub enum ProviderSlot {
     Compiler,
     HttpClient,
     Surface,
+    Audio,
 }
 
 impl ProviderSlot {
@@ -604,7 +605,17 @@ impl ProviderSlot {
             Self::Compiler => "compiler",
             Self::HttpClient => "http-client",
             Self::Surface => "surface",
+            Self::Audio => "audio",
         }
+    }
+
+    /// Whether at most one component in a topology may claim this slot.
+    #[must_use]
+    pub const fn is_unique(self) -> bool {
+        matches!(
+            self,
+            Self::Compiler | Self::HttpClient | Self::Surface | Self::Audio
+        )
     }
 }
 
@@ -819,8 +830,15 @@ impl EscalationAction {
     }
 }
 
+/// One hardware device published by kernel discovery for user-mode drivers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiscoveredDevice {
+    pub name: String,
+    pub hardware_id: String,
+}
+
 /// Hardware-presence predicates guarding eager component activation.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HardwarePredicates {
     pub display: bool,
     pub input: bool,
@@ -829,6 +847,9 @@ pub struct HardwarePredicates {
     pub hv: bool,
     pub native: bool,
     pub vsock: bool,
+    /// Optional prefix matched against discovered device grant `hardware_id`
+    /// strings (for example `"pci:class=010802"` for NVMe controllers).
+    pub device_match: Option<Cow<'static, str>>,
 }
 
 impl HardwarePredicates {
@@ -840,10 +861,11 @@ impl HardwarePredicates {
         hv: false,
         native: false,
         vsock: false,
+        device_match: None,
     };
 
     #[must_use]
-    pub const fn is_empty(self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         !self.display
             && !self.input
             && !self.gpu
@@ -851,10 +873,18 @@ impl HardwarePredicates {
             && !self.hv
             && !self.native
             && !self.vsock
+            && self.device_match.is_none()
     }
 
     #[must_use]
-    pub const fn satisfied_by(self, inv: &HardwareInventorySnapshot) -> bool {
+    pub fn satisfied_by(&self, inv: &HardwareInventorySnapshot) -> bool {
+        let device_ok = match &self.device_match {
+            None => true,
+            Some(prefix) => inv
+                .devices
+                .iter()
+                .any(|dev| dev.hardware_id.starts_with(prefix.as_ref())),
+        };
         (!self.display || inv.display)
             && (!self.input || inv.input)
             && (!self.gpu || inv.gpu)
@@ -862,11 +892,12 @@ impl HardwarePredicates {
             && (!self.hv || inv.hv)
             && (!self.native || inv.native)
             && (!self.vsock || inv.vsock)
+            && device_ok
     }
 }
 
 /// Snapshot of platform hardware presence returned by `root-supervisor`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HardwareInventorySnapshot {
     pub display: bool,
     pub input: bool,
@@ -875,6 +906,7 @@ pub struct HardwareInventorySnapshot {
     pub hv: bool,
     pub native: bool,
     pub vsock: bool,
+    pub devices: Vec<DiscoveredDevice>,
 }
 
 /// Declarative mount source matching `helios:system/mounts.mount-source`.

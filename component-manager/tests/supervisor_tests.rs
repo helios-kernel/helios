@@ -331,7 +331,7 @@ impl MockRuntime {
     }
 
     fn push_hardware(&self, inv: HardwareInventorySnapshot) {
-        self.state.borrow_mut().hardware = inv;
+        self.state.borrow_mut().hardware = inv.clone();
         let tx = self.state.borrow().hw_tx.clone().unwrap();
         let _ = tx.try_send(inv);
     }
@@ -391,7 +391,7 @@ impl SupervisorRuntime for MockRuntime {
     }
 
     fn hardware_inventory(&self) -> Result<HardwareInventorySnapshot, RuntimeError> {
-        Ok(self.state.borrow().hardware)
+        Ok(self.state.borrow().hardware.clone())
     }
 
     fn subscribe_hardware(&self) -> Option<Receiver<HardwareInventorySnapshot>> {
@@ -484,7 +484,7 @@ impl SupervisorRuntime for MockRuntime {
         let mut st = self.state.borrow_mut();
         st.events_log
             .push(format!("provider:{}:{}", slot.as_str(), node.moniker));
-        let id = if slot == ProviderSlot::Surface {
+        let id = if matches!(slot, ProviderSlot::Surface | ProviderSlot::Audio) {
             let id = st.next_id;
             st.next_id += 1;
             Some(id)
@@ -2459,6 +2459,76 @@ fn surface_provider_ipc_bridges_survive_fault_and_restart_without_stranding_cons
         .expect("gen2 read follow-up")
         .expect("non-eof");
     assert_eq!(req3, b"after-late-close");
+
+    tasks.run_to_completion(sup.shutdown_all());
+}
+
+#[test]
+fn audio_provider_activates_on_matching_device() {
+    let mut root = base_node("/", None, RunnerSpec::Realm);
+    root.children_indices = Cow::Borrowed(&[1]);
+    root.capabilities = full_root_ceiling();
+    root.oom_tier = OomTier::Plugin;
+
+    let mut hda = base_node(
+        "/hda-driver",
+        Some(0),
+        RunnerSpec::Wasm(WasmRunnerSpec {
+            program: Cow::Borrowed("/bin/hda-driver"),
+            sharding: WasmSharding::Singleton,
+            provider: Some(ProviderSlot::Audio),
+            args: Cow::Borrowed(&[]),
+            env: Cow::Borrowed(&[]),
+            cwd: None,
+            optional: true,
+        }),
+    );
+    hda.startup = StartupPolicy::Eager;
+    hda.restart = RestartPolicy::Always;
+    hda.oom_tier = OomTier::Plugin;
+    hda.requires = HardwarePredicates {
+        device_match: Some(Cow::Borrowed("pci:class=040300,vendor=8086")),
+        ..HardwarePredicates::NONE
+    };
+    hda.capabilities.named_devices = NameCeiling::Any;
+
+    let rt = MockRuntime::new(HardwareInventorySnapshot::default());
+    let tasks = rt.tasks.clone();
+    let mut sup = Supervisor::new(
+        rt.clone(),
+        ComponentTopology {
+            nodes: Cow::Owned(vec![root, hda]),
+        },
+    )
+    .expect("audio provider topology validates");
+    tasks.run_to_completion(sup.boot()).expect("boot succeeds");
+
+    // Driver waits until a matching Intel HDA controller appears.
+    assert_eq!(
+        sup.status_of("/hda-driver"),
+        Some(ComponentStatus::Unstarted)
+    );
+
+    // Hot-plug an Intel ICH9 HD Audio controller: `/hda-driver` activates.
+    rt.push_hardware(HardwareInventorySnapshot {
+        devices: vec![helios_component_manager::DiscoveredDevice {
+            name: "pci:0000:00:1b.0".to_owned(),
+            hardware_id: "pci:class=040300,vendor=8086,device=293e".to_owned(),
+        }],
+        ..Default::default()
+    });
+    tasks.run_to_completion(sup.step_once()).unwrap();
+
+    assert_eq!(sup.status_of("/hda-driver"), Some(ComponentStatus::Running));
+    assert_eq!(
+        rt.state
+            .borrow()
+            .providers
+            .iter()
+            .filter(|p| p.slot == ProviderSlot::Audio)
+            .count(),
+        1
+    );
 
     tasks.run_to_completion(sup.shutdown_all());
 }

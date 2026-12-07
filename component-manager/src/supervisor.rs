@@ -1693,6 +1693,7 @@ impl<R: SupervisorRuntime> Supervisor<R> {
             }
             if let RunnerSpec::Wasm(wasm) = &node.runner
                 && let Some(slot) = wasm.provider
+                && slot.is_unique()
                 && let Some(&first) = active_providers.get(slot.as_str())
             {
                 return Err(ValidationError::DuplicateProviderSlot {

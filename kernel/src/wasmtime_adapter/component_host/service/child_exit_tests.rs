@@ -2507,6 +2507,8 @@ mod linux_tests {
                 next_provider_generation: core::sync::atomic::AtomicU64::new(1),
                 surface_install_lock: helios_sync::RawMutex::new(),
                 surface_provider: Arc::new(Mutex::new(None)),
+                audio_install_lock: helios_sync::RawMutex::new(),
+                audio_provider: Arc::new(Mutex::new(None)),
                 http_provider: Mutex::new(None),
                 compiler_registration: Arc::new(Mutex::new(None)),
                 cwasm_signing_key: crate::signing_key::CwasmSigningKey::from_seed(

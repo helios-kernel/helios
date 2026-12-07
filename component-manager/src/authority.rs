@@ -698,7 +698,9 @@ fn validate_node_runner<'a>(
                 });
             }
             if let Some(slot) = spec.provider {
-                if let Some(prev) = provider_slots.insert(slot.as_str(), node.moniker.as_ref()) {
+                if slot.is_unique()
+                    && let Some(prev) = provider_slots.insert(slot.as_str(), node.moniker.as_ref())
+                {
                     return Err(ValidationError::DuplicateProviderSlot {
                         slot: slot.as_str(),
                         first: prev.to_owned(),
@@ -738,6 +740,15 @@ fn validate_node_runner<'a>(
                             return Err(ValidationError::InvalidRunnerConfig {
                                 moniker: node.moniker.to_string(),
                                 detail: "surface provider must use `sharding = \"singleton\"`"
+                                    .to_owned(),
+                            });
+                        }
+                    }
+                    ProviderSlot::Audio => {
+                        if spec.sharding != WasmSharding::Singleton {
+                            return Err(ValidationError::InvalidRunnerConfig {
+                                moniker: node.moniker.to_string(),
+                                detail: "audio provider must use `sharding = \"singleton\"`"
                                     .to_owned(),
                             });
                         }
