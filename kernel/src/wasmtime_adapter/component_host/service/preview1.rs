@@ -2487,10 +2487,7 @@ where
             .unwrap_or_default(),
         Some(Preview1Descriptor::File(file)) => {
             let namespace = p1_namespace(caller);
-            match p1_read_open_file(&namespace, &file, capacity as usize).await {
-                Ok(bytes) => bytes,
-                Err(errno) => return Ok(errno),
-            }
+            return p1_read_file_into_iovs(&namespace, &file, &memory, &layout, None, nread).await;
         }
         _ => p1_read_descriptor(caller, fd, capacity).await?,
     };
@@ -3087,19 +3084,126 @@ where
         return Ok(p1::errno::BADF);
     };
     let namespace = p1_namespace(caller);
-    let bytes = match p1_pread_open_file(&namespace, &open, offset, layout.byte_len as usize).await
-    {
-        Ok(bytes) => bytes,
+    p1_read_file_into_iovs(
+        &namespace,
+        &open,
+        &memory,
+        &layout,
+        Some(offset),
+        GuestAddress::wasm32(nread),
+    )
+    .await
+}
+
+/// Copies bytes from `open` directly into the guest's scatter `layout` when
+/// the underlying mount supports synchronous direct reads (`MemoryFs`,
+/// `BootFs`, `RootFs`), avoiding intermediate kernel heap allocations and
+/// double copies. Falls back to `wasi_fs::read_resolved` for async mounts.
+async fn p1_read_file_into_iovs<StorageImpl: crate::Storage>(
+    namespace: &Namespace<StorageImpl>,
+    open: &OpenFile<FsDescriptor>,
+    memory: &Preview1AsyncMemory,
+    layout: &Preview1IovLayout,
+    at: Option<u64>,
+    nread: GuestAddress,
+) -> Result<i32, P1Stop> {
+    let grant = match p1_grant(open.node()) {
+        Ok(grant) => grant,
         Err(errno) => return Ok(errno),
     };
-    memory
-        .write_iovs_from_bytes(&layout.iovs, &bytes, GuestAddress::wasm32(nread))
-        .await?;
+    let resolved = match wasi_fs::resolve_read(namespace, grant) {
+        Ok(resolved) => resolved,
+        Err(code) => return Ok(p1_errno_from_fs(code)),
+    };
+    let mut position = match at {
+        Some(_) => None,
+        None => Some(open.lock_position().await),
+    };
+    let start_offset = match (&position, at) {
+        (Some(guard), None) => guard.get(),
+        (None, Some(offset)) => offset,
+        _ => unreachable!("either positioned or offset-advancing read"),
+    };
+
+    if layout.byte_len == 0 {
+        match wasi_fs::try_read_resolved_into_sync(&resolved, start_offset, &mut []) {
+            Some(Ok(_)) => {
+                memory.write_u32(nread, 0).await?;
+                return Ok(p1::errno::SUCCESS);
+            }
+            Some(Err(code)) => return Ok(p1_errno_from_fs(code)),
+            None => {
+                if let Err(code) = wasi_fs::read_resolved(&resolved, start_offset, 0).await {
+                    return Ok(p1_errno_from_fs(code));
+                }
+                memory.write_u32(nread, 0).await?;
+                return Ok(p1::errno::SUCCESS);
+            }
+        }
+    }
+
+    let mut written = 0u32;
+    let mut cursor = start_offset;
+    let mut fallback_async = false;
+    for &(ptr, len) in &layout.iovs {
+        if len == 0 {
+            continue;
+        }
+        let outcome = memory
+            .write(GuestAddress::wasm32(ptr), len as usize, |dst| {
+                wasi_fs::try_read_resolved_into_sync(&resolved, cursor, dst)
+            })
+            .await?;
+        match outcome {
+            Some(Ok(n)) => {
+                written += n as u32;
+                cursor = cursor.saturating_add(n as u64);
+                if n < len as usize {
+                    break;
+                }
+            }
+            Some(Err(code)) => {
+                if written > 0 {
+                    break;
+                }
+                return Ok(p1_errno_from_fs(code));
+            }
+            None => {
+                if written == 0 {
+                    fallback_async = true;
+                }
+                break;
+            }
+        }
+    }
+
+    if fallback_async {
+        let bytes =
+            match wasi_fs::read_resolved(&resolved, start_offset, layout.byte_len as usize).await {
+                Ok(bytes) => bytes,
+                Err(code) => return Ok(p1_errno_from_fs(code)),
+            };
+        if let Some(guard) = position.as_mut() {
+            guard.set(start_offset.saturating_add(bytes.len() as u64));
+        }
+        drop(position);
+        memory
+            .write_iovs_from_bytes(&layout.iovs, &bytes, nread)
+            .await?;
+        return Ok(p1::errno::SUCCESS);
+    }
+
+    if let Some(guard) = position.as_mut() {
+        guard.set(cursor);
+    }
+    drop(position);
+    memory.write_u32(nread, written).await?;
     Ok(p1::errno::SUCCESS)
 }
 
 /// Positioned read on `open` at `offset`: bypasses and preserves the open
 /// file description's position lock and offset.
+#[cfg(test)]
 async fn p1_pread_open_file<StorageImpl: crate::Storage>(
     namespace: &Namespace<StorageImpl>,
     open: &OpenFile<FsDescriptor>,

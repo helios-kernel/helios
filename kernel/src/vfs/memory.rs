@@ -2019,6 +2019,26 @@ impl MemoryFs {
             })
             .collect())
     }
+
+    /// Synchronously copies up to `dst.len()` bytes from `offset` of `path`
+    /// directly into `dst` without heap allocation or pre-zeroing.
+    pub(super) fn read_into_sync(
+        &self,
+        path: FsPath<'_>,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> FsResult<usize> {
+        let state = self.state.lock();
+        let (_, inode) = state.inode(path)?;
+        inode.kind.require_regular()?;
+        let InodeContents::File(file) = &inode.contents else {
+            unreachable!("every regular file carries PagedFile contents");
+        };
+        if offset >= file.pages.len() || dst.is_empty() {
+            return Ok(0);
+        }
+        Ok(file.pages.read(offset, dst))
+    }
 }
 
 impl FileSystem for MemoryFs {
@@ -2095,6 +2115,19 @@ impl FileSystem for MemoryFs {
         let copied = file.pages.read(offset, &mut out);
         out.truncate(copied);
         Ok(out.freeze())
+    }
+
+    fn supports_sync_read_into(&self) -> bool {
+        true
+    }
+
+    fn try_read_into_sync(
+        &self,
+        path: FsPath<'_>,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> Option<FsResult<usize>> {
+        Some(self.read_into_sync(path, offset, dst))
     }
 
     fn prepare_write<'a>(
