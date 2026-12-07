@@ -76,6 +76,9 @@ where
 {
     cpu: CpuImpl,
     runtime_state: RuntimeStateImpl,
+    /// Immutable boot tick and timebase cached inline so monotonic clock reads
+    /// avoid dereferencing `runtime_state`.
+    uptime: UptimeClock,
     /// Nanoseconds this store adds on top of the machine's wall clock.
     /// Zero unless a [`SetWallClockCap`] holder set the time. Wider than
     /// the machine offset because a program chooses the time it sets, and
@@ -93,15 +96,18 @@ where
     /// A machine whose kernel found no real-time clock carries a zero
     /// offset, and wall time there is uptime.
     pub fn new(cpu: CpuImpl, runtime_state: RuntimeStateImpl) -> Self {
+        let uptime = runtime_state.uptime_clock();
         Self {
             cpu,
             runtime_state,
+            uptime,
             local_adjust_nanos: 0,
         }
     }
 
+    #[inline]
     pub fn monotonic_nanos(&self) -> u64 {
-        self.runtime_state.uptime_nanos(self.cpu.now().ticks())
+        self.uptime.now_nanos(&self.cpu)
     }
 
     pub fn system_time_nanos(&self) -> u64 {
