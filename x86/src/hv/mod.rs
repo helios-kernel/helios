@@ -765,6 +765,7 @@ unsafe impl Stage2Space for Space {
             id,
             last_cpu: None,
             launched_epoch: 0,
+            vpid_dirty: true,
             prepared: None,
             completion: None,
             failed: false,
@@ -860,6 +861,8 @@ pub struct Vcpu {
     /// detect whether `VMRESUME` can be used or remote `VMCLEAR` is required.
     last_cpu: Option<ProcessorId>,
     launched_epoch: u64,
+    /// Set on vCPU creation and reset so the next entry flushes VPID TLB state.
+    vpid_dirty: bool,
     prepared: Option<(ProcessorId, Duration)>,
     completion: Option<Completion>,
     failed: bool,
@@ -898,6 +901,14 @@ impl Vcpu {
             && self.launched_epoch == current_epoch
             && current_epoch != 0
         {
+            if self.vpid_dirty {
+                // SAFETY: this processor is in VMX root operation with interrupts
+                // masked and `self.space.lease.id` is a valid non-zero VPID.
+                unsafe {
+                    invvpid_single(&hw.features, self.space.lease.id);
+                }
+                self.vpid_dirty = false;
+            }
             return Ok(true);
         }
         if current_loaded != 0 && current_loaded != vmcs_phys {
@@ -927,6 +938,15 @@ impl Vcpu {
             let _ = epoch;
             self.write_static_vmcs_fields()?;
         }
+        // Flush this space's VPID whenever the loaded VMCS changes (vCPU
+        // migration or multiple vCPUs sharing a host processor) so stale guest
+        // Stage-1 / PCID / global TLB translations are never reused.
+        // SAFETY: this processor is in VMX root operation with interrupts
+        // masked and `self.space.lease.id` is a valid non-zero VPID.
+        unsafe {
+            invvpid_single(&hw.features, self.space.lease.id);
+        }
+        self.vpid_dirty = false;
         Ok(false)
     }
 
@@ -1238,13 +1258,30 @@ impl Vcpu {
         if hw.features.switch_pat {
             r.pat = vmr(field::GUEST_IA32_PAT)?;
         }
+        // Preserve guest-loaded segment descriptors across future `set_regs` calls.
+        r.explicit_segments = true;
         self.interruptibility = vmr(field::GUEST_INTERRUPTIBILITY_INFO)? as u32;
         self.pending_dbg_exceptions = vmr(field::GUEST_PENDING_DBG_EXCEPTIONS)?;
 
-        // Preserve any external interrupt whose delivery collided with this VM exit.
+        // Preserve any external interrupt or hardware exception whose delivery
+        // collided with this VM exit (Intel SDM Vol. 3C §28.2.4).
         let idt_vec = vmr(field::IDT_VECTORING_INFO_FIELD)? as u32;
-        if idt_vec & (1 << 31) != 0 && ((idt_vec >> 8) & 7) == 0 && self.pending_irq.is_none() {
-            self.pending_irq = Some((idt_vec & 0xff) as u8);
+        if idt_vec & (1 << 31) != 0 {
+            let vector = (idt_vec & 0xff) as u8;
+            match (idt_vec >> 8) & 7 {
+                0 if self.pending_irq.is_none() => {
+                    self.pending_irq = Some(vector);
+                }
+                3 if self.pending_exception.is_none() => {
+                    let error_code = if idt_vec & (1 << 11) != 0 {
+                        Some(vmr(field::IDT_VECTORING_ERROR_CODE)? as u32)
+                    } else {
+                        None
+                    };
+                    self.pending_exception = Some(PendingException { vector, error_code });
+                }
+                _ => {}
+            }
         }
 
         Ok(RawExit {
@@ -1396,6 +1433,7 @@ impl Vcpu {
         let raw_exit = self.read_guest_vmcs_fields()?;
         let mut ctx = ExitDecodeContext {
             vcpu_id: self.id,
+            tsc_hz: hw.timebase.duration_to_ticks(Duration::from_secs(1)),
             features: &hw.features,
             host_xcr0: hw.host_xcr0,
             space: &self.space,
@@ -1461,7 +1499,9 @@ unsafe impl GuestVcpu for Vcpu {
     }
 
     async fn wait_for_interrupt(&mut self) -> Result<(), HvError> {
-        if self.pending_irq.is_some() && self.can_deliver_pending_irq() {
+        if (self.pending_irq.is_some() && self.can_deliver_pending_irq())
+            || (self.irq_window && self.can_inject_irq())
+        {
             return Ok(());
         }
         core::future::pending().await
@@ -1500,6 +1540,7 @@ unsafe impl GuestVcpu for Vcpu {
         self.pending_irq = None;
         self.pending_exception = None;
         self.irq_window = false;
+        self.vpid_dirty = true;
         self.prepared = None;
         self.completion = None;
         self.failed = false;
