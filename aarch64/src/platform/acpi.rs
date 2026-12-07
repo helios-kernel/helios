@@ -20,9 +20,12 @@
 //! implement. [`describe`] reports no RTC device; the bootloader can
 //! still hand the kernel a calendar sample from the firmware-owned RTC.
 //!
-//! Concurrency contract: everything here runs on the bootstrap
-//! processor during bring-up, before any secondary is started. The AML
-//! interpreter is built, used, and dropped inside [`describe`].
+//! Concurrency contract: table discovery and [`describe`] run on the
+//! bootstrap processor during bring-up, before any secondary is started.
+//! The AML interpreter and its [`NotifyRecorder`] are returned in
+//! [`AcpiRuntime`] and handed to the bootstrap-pinned processor hotplug
+//! task (`crate::hotplug`), so AML evaluation still has one thread of
+//! control on the bootstrap processor for the life of the machine.
 
 use acpi::address::AddressSpace;
 use acpi::aml::AmlError;
@@ -40,17 +43,18 @@ use alloc::vec::Vec;
 use arm_gic::Trigger;
 use core::str::FromStr;
 use helios_firmware::{
-    AcpiNuma, FirmwareIommuError, FirmwareNumaError, GiccUidKey, MadtGicError, ProcessorIdentities,
-    VIOT_SIGNATURE, VirtioIommuTopology, parse_madt_gic, parse_viot,
+    AcpiNuma, FirmwareIommuError, FirmwareNumaError, GiccUidKey, MadtGicError,
+    PossibleGiccProcessor, ProcessorIdentities, VIOT_SIGNATURE, VirtioIommuTopology,
+    parse_madt_gic, parse_viot, possible_gicc_processors,
 };
 use helios_hal::cpu::Timebase;
 use helios_tpm::{AcpiTpm2, AcpiTpm2Locality, InterfaceDescription};
 use thiserror::Error;
 
 use super::{
-    ConsoleDescription, GicDescription, MmioRegion, PciHostDescription, PciMemoryWindowDesc,
-    PlatformDescription, PlatformSource, PsciConduit, RedistributorAffinity, Slots, SpiInterrupt,
-    TpmDescription, VirtioMmioSlot,
+    ConsoleDescription, GicDescription, MAX_PROCESSORS, MmioRegion, PciHostDescription,
+    PciMemoryWindowDesc, PlatformDescription, PlatformSource, PsciConduit, RedistributorAffinity,
+    Slots, SpiInterrupt, TpmDescription, VirtioMmioSlot,
 };
 
 /// The first 32 INTIDs are software-generated and private peripheral
@@ -116,8 +120,21 @@ pub(crate) enum AcpiError {
     Viot(#[from] FirmwareIommuError),
 }
 
-/// The AML interpreter this backend builds.
-type Interpreter = helios_acpi::Interpreter<Aarch64AcpiHandler>;
+/// The handler this backend's AML interpreter runs through, queuing every
+/// AML `Notify` for the processor-hotplug task.
+pub(crate) type NotifyingAcpiHandler = helios_acpi::NotifyRecorder<Aarch64AcpiHandler>;
+
+/// The AML interpreter this backend builds and retains for runtime GED events.
+pub(crate) type AcpiNamespace = helios_acpi::Interpreter<NotifyingAcpiHandler>;
+
+/// The retained AML namespace and its notification recorder, handed from
+/// [`describe`] to the bootstrap-pinned processor-hotplug task.
+pub(crate) struct AcpiRuntime {
+    pub(crate) namespace: AcpiNamespace,
+    pub(crate) recorder: NotifyingAcpiHandler,
+}
+
+type Interpreter = AcpiNamespace;
 
 /// The ACPI tables Limine's RSDP led to.
 pub(crate) struct AcpiPlatformTables {
@@ -195,21 +212,38 @@ pub(super) fn console(tables: &AcpiPlatformTables) -> Result<ConsoleDescription,
     })
 }
 
-/// The GIC from the MADT and the devices from the DSDT.
+/// Every usable (enabled or online-capable) processor listed in the MADT
+/// GICC entries, in table order.
 ///
-/// Runs after the kernel heap exists. The AML interpreter allocates —
-/// it builds the whole ACPI namespace as owned objects — and there is
-/// no allocation-free way to reach a `_CRS`, because a `_CRS` may be a
-/// method whose result is computed at run time. The allocation is from
-/// the kernel pool, is bounded by the size of the firmware's own
-/// tables, and is released when the interpreter is dropped at the end
-/// of this function: nothing it builds outlives the description.
+/// Allocation-free, so this runs before the kernel has a heap to size the
+/// possible processor set for NUMA and per-processor structures.
+pub(super) fn possible_processors(
+    tables: &AcpiPlatformTables,
+) -> Result<Slots<PossibleGiccProcessor, MAX_PROCESSORS>, AcpiError> {
+    let madt = tables
+        .tables
+        .find_table::<Madt>()
+        .ok_or(AcpiError::MissingTable(Signature::MADT))?;
+    let mut found = Slots::new();
+    for entry in possible_gicc_processors(madt.get()) {
+        found.push(entry, "MADT GICC processors");
+    }
+    Ok(found)
+}
+
+/// The GIC from the MADT and the devices from the DSDT, returning the
+/// populated AML namespace and notification recorder for runtime GED
+/// evaluation.
+///
+/// Runs after the kernel heap and VMM direct-map helpers exist so AML
+/// `_CRS` / `SystemMemory` accesses can map any unmapped MMIO window.
 pub(super) fn describe(
     tables: &AcpiPlatformTables,
     console: ConsoleDescription,
-) -> Result<PlatformDescription, AcpiError> {
+) -> Result<(PlatformDescription, AcpiRuntime), AcpiError> {
     let gic = gic(tables)?;
-    let interpreter = load_namespace(tables)?;
+    let recorder = helios_acpi::NotifyRecorder::new(tables.handler.clone());
+    let interpreter = load_namespace(tables, &recorder)?;
     let mut virtio = Slots::new();
     let mut tpm_device = None;
     let mut pci_root_device = None;
@@ -230,33 +264,41 @@ pub(super) fn describe(
     let pci = pci_host(tables, &interpreter, pci_root_device.as_ref())?;
     let iommu = viot(tables)?;
     let tpm = tpm(tables, &interpreter, tpm_device.as_ref())?;
-    Ok(PlatformDescription {
-        source: PlatformSource::Acpi,
-        console,
-        gic,
-        psci: psci(tables)?,
-        // See the module comment: ACPI describes a calendar through the
-        // Time and Alarm Device, not through the PL031 the device-tree
-        // path finds.
-        rtc: None,
-        virtio,
-        pci,
-        iommu,
-        // The AML walk above looks for virtio transports specifically,
-        // by their hardware id. Naming every other device in the
-        // namespace, deciding which the kernel does not drive, and
-        // reading each one's interrupt out of its `_CRS` is a second
-        // enumeration, and this description says what it knows rather
-        // than guessing: an ACPI-described machine offers no grantable
-        // device yet.
-        grantable: Slots::new(),
-        tpm,
-        // ACPI has no counterpart to the device tree's
-        // `/chosen/rng-seed`, so an ACPI-described machine starts from
-        // the processor's own random source alone until the entropy
-        // device joins it.
-        boot_entropy_seed: None,
-    })
+    // Discard any notifications emitted while walking static boot resources.
+    let _ = recorder.take();
+    Ok((
+        PlatformDescription {
+            source: PlatformSource::Acpi,
+            console,
+            gic,
+            psci: psci(tables)?,
+            // See the module comment: ACPI describes a calendar through the
+            // Time and Alarm Device, not through the PL031 the device-tree
+            // path finds.
+            rtc: None,
+            virtio,
+            pci,
+            iommu,
+            // The AML walk above looks for virtio transports specifically,
+            // by their hardware id. Naming every other device in the
+            // namespace, deciding which the kernel does not drive, and
+            // reading each one's interrupt out of its `_CRS` is a second
+            // enumeration, and this description says what it knows rather
+            // than guessing: an ACPI-described machine offers no grantable
+            // device yet.
+            grantable: Slots::new(),
+            tpm,
+            // ACPI has no counterpart to the device tree's
+            // `/chosen/rng-seed`, so an ACPI-described machine starts from
+            // the processor's own random source alone until the entropy
+            // device joins it.
+            boot_entropy_seed: None,
+        },
+        AcpiRuntime {
+            namespace: interpreter,
+            recorder,
+        },
+    ))
 }
 
 /// Discovers the PCIe ECAM host bridge from `MCFG` together with the root
@@ -593,10 +635,12 @@ fn psci(tables: &AcpiPlatformTables) -> Result<Option<PsciConduit>, AcpiError> {
 /// PM1 blocks are absent and map to an empty system-IO address that the
 /// register block never touches. Constructing them is what the
 /// interpreter's `Store` opcode needs to exist; nothing here reads or
-/// writes them. The interpreter, its registers and every object it
-/// builds live and die on the bootstrap processor inside `describe`.
-fn load_namespace(tables: &AcpiPlatformTables) -> Result<Interpreter, AcpiError> {
-    helios_acpi::load_namespace(&tables.tables, &tables.handler).map_err(AcpiError::Namespace)
+/// writes them.
+fn load_namespace(
+    tables: &AcpiPlatformTables,
+    recorder: &NotifyingAcpiHandler,
+) -> Result<Interpreter, AcpiError> {
+    helios_acpi::load_namespace(&tables.tables, recorder).map_err(AcpiError::Namespace)
 }
 
 /// Every device object in the namespace that names a hardware ID,
@@ -724,7 +768,7 @@ fn child(device: &AmlName, segment: &str) -> Result<AmlName, AcpiError> {
         .map_err(AcpiError::Aml)
 }
 
-fn spi_from_gsiv(gsiv: u32) -> Result<u32, AcpiError> {
+pub(crate) fn spi_from_gsiv(gsiv: u32) -> Result<u32, AcpiError> {
     gsiv.checked_sub(FIRST_SPI_INTID)
         .ok_or(AcpiError::NotAnSpi(gsiv))
 }
@@ -770,51 +814,59 @@ impl Handler for Aarch64AcpiHandler {
     unsafe fn unmap_physical_region<T>(&self, _region: RawPhysicalMapping<T>) {}
 
     fn read_u8(&self, address: usize) -> u8 {
-        // SAFETY: the `acpi` AML interpreter guarantees `address` is a valid
-        // mapped `u8` location for this `Handler::read_u8` request.
-        unsafe { (address as *const u8).read_volatile() }
+        let virt = crate::vmm::ensure_acpi_memory(address, 1, self.physical_memory_offset);
+        // SAFETY: `ensure_acpi_memory` mapped the physical ACPI SystemMemory
+        // location into the direct map as readable memory or Device-nGnRnE.
+        unsafe { (virt as *const u8).read_volatile() }
     }
 
     fn read_u16(&self, address: usize) -> u16 {
-        // SAFETY: the `acpi` AML interpreter guarantees `address` is a valid
-        // aligned, mapped `u16` location for this `Handler::read_u16` request.
-        unsafe { (address as *const u16).read_volatile() }
+        let virt = crate::vmm::ensure_acpi_memory(address, 2, self.physical_memory_offset);
+        // SAFETY: `ensure_acpi_memory` mapped the physical ACPI SystemMemory
+        // location into the direct map as readable memory or Device-nGnRnE.
+        unsafe { (virt as *const u16).read_volatile() }
     }
 
     fn read_u32(&self, address: usize) -> u32 {
-        // SAFETY: the `acpi` AML interpreter guarantees `address` is a valid
-        // aligned, mapped `u32` location for this `Handler::read_u32` request.
-        unsafe { (address as *const u32).read_volatile() }
+        let virt = crate::vmm::ensure_acpi_memory(address, 4, self.physical_memory_offset);
+        // SAFETY: `ensure_acpi_memory` mapped the physical ACPI SystemMemory
+        // location into the direct map as readable memory or Device-nGnRnE.
+        unsafe { (virt as *const u32).read_volatile() }
     }
 
     fn read_u64(&self, address: usize) -> u64 {
-        // SAFETY: the `acpi` AML interpreter guarantees `address` is a valid
-        // aligned, mapped `u64` location for this `Handler::read_u64` request.
-        unsafe { (address as *const u64).read_volatile() }
+        let virt = crate::vmm::ensure_acpi_memory(address, 8, self.physical_memory_offset);
+        // SAFETY: `ensure_acpi_memory` mapped the physical ACPI SystemMemory
+        // location into the direct map as readable memory or Device-nGnRnE.
+        unsafe { (virt as *const u64).read_volatile() }
     }
 
     fn write_u8(&self, address: usize, value: u8) {
-        // SAFETY: the `acpi` AML interpreter guarantees `address` is a valid
-        // writable, mapped `u8` location for this `Handler::write_u8` request.
-        unsafe { (address as *mut u8).write_volatile(value) }
+        let virt = crate::vmm::ensure_acpi_memory(address, 1, self.physical_memory_offset);
+        // SAFETY: `ensure_acpi_memory` mapped the physical ACPI SystemMemory
+        // location into the direct map as writable memory or Device-nGnRnE.
+        unsafe { (virt as *mut u8).write_volatile(value) }
     }
 
     fn write_u16(&self, address: usize, value: u16) {
-        // SAFETY: the `acpi` AML interpreter guarantees `address` is a valid
-        // aligned, writable, mapped `u16` location for this `Handler::write_u16` request.
-        unsafe { (address as *mut u16).write_volatile(value) }
+        let virt = crate::vmm::ensure_acpi_memory(address, 2, self.physical_memory_offset);
+        // SAFETY: `ensure_acpi_memory` mapped the physical ACPI SystemMemory
+        // location into the direct map as writable memory or Device-nGnRnE.
+        unsafe { (virt as *mut u16).write_volatile(value) }
     }
 
     fn write_u32(&self, address: usize, value: u32) {
-        // SAFETY: the `acpi` AML interpreter guarantees `address` is a valid
-        // aligned, writable, mapped `u32` location for this `Handler::write_u32` request.
-        unsafe { (address as *mut u32).write_volatile(value) }
+        let virt = crate::vmm::ensure_acpi_memory(address, 4, self.physical_memory_offset);
+        // SAFETY: `ensure_acpi_memory` mapped the physical ACPI SystemMemory
+        // location into the direct map as writable memory or Device-nGnRnE.
+        unsafe { (virt as *mut u32).write_volatile(value) }
     }
 
     fn write_u64(&self, address: usize, value: u64) {
-        // SAFETY: the `acpi` AML interpreter guarantees `address` is a valid
-        // aligned, writable, mapped `u64` location for this `Handler::write_u64` request.
-        unsafe { (address as *mut u64).write_volatile(value) }
+        let virt = crate::vmm::ensure_acpi_memory(address, 8, self.physical_memory_offset);
+        // SAFETY: `ensure_acpi_memory` mapped the physical ACPI SystemMemory
+        // location into the direct map as writable memory or Device-nGnRnE.
+        unsafe { (virt as *mut u64).write_volatile(value) }
     }
 
     fn read_io_u8(&self, port: u16) -> u8 {
@@ -896,9 +948,10 @@ impl Handler for Aarch64AcpiHandler {
     ///
     /// A mutex exists to keep two threads of control out of the same
     /// AML region. The interpreter this backend builds has exactly one:
-    /// it is created, used and dropped inside [`describe`], which runs
-    /// on the bootstrap processor before any secondary is started and
-    /// never yields to the executor, which does not exist yet. With one
+    /// during bring-up it runs inside [`describe`] on the bootstrap
+    /// processor before any secondary starts, and afterwards it is owned
+    /// exclusively by the bootstrap-pinned processor-hotplug task, which
+    /// runs each AML evaluation synchronously without yielding. With one
     /// thread of control, every acquire succeeds immediately — including
     /// the recursive acquire AML is allowed to make — and every release
     /// has nothing to hand over. [`Self::acquire`] asserts the invariant
