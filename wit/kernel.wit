@@ -106,6 +106,24 @@ world device-host {
   import helios:system/device@0.1.0;
 }
 
+/// World implemented by a user-mode audio driver plugin: it claims one
+/// granted non-virtio audio controller through `helios:system/device` and
+/// exports `helios:system/audio-driver` for the kernel's audio provider slot.
+world audio-driver {
+  include wasi:cli/imports@0.3.0;
+  import helios:system/device@0.1.0;
+  import helios:system/inspect@0.1.0;
+  import helios:system/sync@0.1.0;
+  import helios:system/tracing@0.1.0;
+  export helios:system/audio-driver@0.1.0;
+}
+
+/// World the kernel generates the audio-driver plugin's *export* bindings
+/// from, matching `compositor-host`.
+world audio-driver-host {
+  export helios:system/audio-driver@0.1.0;
+}
+
 /// World the kernel generates its own `helios:system/display` bindings
 /// from.
 ///

@@ -80,6 +80,7 @@ pub use audio::{
     AudioClaim, AudioOwnership, AudioSender, AudioService, AudioServiceError, AudioStreamSnapshot,
     FEEDBACK_QUEUE_DEPTH, Feedback, FeedbackBurst, FeedbackReader, PERIOD_MICROS,
     PERIODS_IN_FLIGHT, PeriodRing, PeriodWriter, PlaybackFormat, install_audio_device,
+    install_audio_device_with_spawner,
 };
 pub use boot_phases::{BOOT_PHASES_TARGET, BootPhase, BootTimeline};
 pub use bootfs::{BootFs, BootfsBytes, EmbeddedBootDirectory, EmbeddedBootFile, EmbeddedBootFs};
@@ -115,13 +116,13 @@ pub use component::{
 };
 pub(crate) use component::{CacheLookup, ComponentCache};
 pub use device::{
-    DEFAULT_DMA_BUDGET_BYTES, DeviceDmaHooks, DeviceGrant, DeviceGrantRegistry,
-    DeviceInterruptHooks, DeviceInterruptRoute, DeviceName, DeviceOwnership, DeviceVmHooks,
-    DmaBudget, DmaBuffer, DmaBufferHandle, GrantError, GrantHandle, GrantInterrupt, GrantLease,
-    GrantStats, GrantedDeviceSnapshot, InterruptEvent, InterruptRelay, InterruptStats,
-    MAX_DEVICE_NAME, MAX_DMA_BUFFERS, MAX_GRANT_INTERRUPTS, MAX_GRANT_REGIONS, MAX_GRANTS,
-    PublishedDevice, install_device_dma_hooks, install_device_interrupt_hooks,
-    install_device_vm_hooks,
+    AUDIO_DRIVER_QUEUE_DEPTH, AudioDriverRequest, DEFAULT_DMA_BUDGET_BYTES, DeviceDmaHooks,
+    DeviceGrant, DeviceGrantRegistry, DeviceInterruptHooks, DeviceInterruptRoute, DeviceName,
+    DeviceOwnership, DeviceVmHooks, DmaBudget, DmaBuffer, DmaBufferHandle, GrantError, GrantHandle,
+    GrantInterrupt, GrantLease, GrantStats, GrantedDeviceSnapshot, InterruptEvent, InterruptRelay,
+    InterruptStats, MAX_DEVICE_NAME, MAX_DMA_BUFFERS, MAX_GRANT_INTERRUPTS, MAX_GRANT_REGIONS,
+    MAX_GRANTS, PluginAudioSlot, PluginPlaybackDevice, PublishedDevice, install_device_dma_hooks,
+    install_device_interrupt_hooks, install_device_vm_hooks,
 };
 pub use display::{
     DisplayClaim, DisplayOwnership, DisplaySender, DisplayService, DisplayServiceError, FrameToken,

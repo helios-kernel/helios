@@ -3374,6 +3374,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "helios-hda-driver"
+version = "0.1.0"
+dependencies = [
+ "helios-api",
+]
+
+[[package]]
 name = "helios-hosted"
 version = "0.1.0"
 dependencies = [

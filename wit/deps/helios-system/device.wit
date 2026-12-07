@@ -121,6 +121,10 @@ interface device {
     /// The platform's own path to the device.
     name: func() -> string;
 
+    /// Hardware classification reported by discovery (for example
+    /// `pci:class=010802,vendor=1b36,device=0010` or `dt:arm,pl061`).
+    hardware-id: func() -> string;
+
     /// Every physical range the device answers on.
     regions: func() -> list<region>;
 

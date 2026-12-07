@@ -210,6 +210,31 @@ helios_x86_interrupt_sci:
     push 0x3f
     jmp helios_x86_interrupt_common
 
+.macro HELIOS_X86_DEVICE_INTERRUPT index, vector
+.global helios_x86_interrupt_device_\index
+helios_x86_interrupt_device_\index:
+    push 0
+    push \vector
+    jmp helios_x86_interrupt_common
+.endm
+
+HELIOS_X86_DEVICE_INTERRUPT 0, 0x50
+HELIOS_X86_DEVICE_INTERRUPT 1, 0x51
+HELIOS_X86_DEVICE_INTERRUPT 2, 0x52
+HELIOS_X86_DEVICE_INTERRUPT 3, 0x53
+HELIOS_X86_DEVICE_INTERRUPT 4, 0x54
+HELIOS_X86_DEVICE_INTERRUPT 5, 0x55
+HELIOS_X86_DEVICE_INTERRUPT 6, 0x56
+HELIOS_X86_DEVICE_INTERRUPT 7, 0x57
+HELIOS_X86_DEVICE_INTERRUPT 8, 0x58
+HELIOS_X86_DEVICE_INTERRUPT 9, 0x59
+HELIOS_X86_DEVICE_INTERRUPT 10, 0x5a
+HELIOS_X86_DEVICE_INTERRUPT 11, 0x5b
+HELIOS_X86_DEVICE_INTERRUPT 12, 0x5c
+HELIOS_X86_DEVICE_INTERRUPT 13, 0x5d
+HELIOS_X86_DEVICE_INTERRUPT 14, 0x5e
+HELIOS_X86_DEVICE_INTERRUPT 15, 0x5f
+
 // Local-APIC spurious interrupt (Intel SDM Vol. 3A §10.9): the APIC does not
 // set an ISR bit for a spurious delivery, so the handler returns directly
 // without issuing an EOI.

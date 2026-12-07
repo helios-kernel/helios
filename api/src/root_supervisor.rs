@@ -79,6 +79,16 @@ pub async fn install_compiler_provider(
     Ok(ProviderHandle { inner })
 }
 
+/// Install or atomically replace a user-mode audio driver provider bound to
+/// one discovered device grant (`device_name`).
+pub async fn install_audio_provider(
+    device_name: String,
+    request: ProviderRequest,
+) -> Result<ProviderHandle, SupervisorError> {
+    let inner = raw::install_audio_provider(device_name, request).await?;
+    Ok(ProviderHandle { inner })
+}
+
 /// Flush writable mounts and emit the boot-readiness marker on debug serial.
 pub async fn signal_ready() -> Result<(), SupervisorError> {
     raw::signal_ready().await

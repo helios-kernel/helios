@@ -770,6 +770,14 @@ pub fn emit_kernel_entries(
                 format!("{base}/name"),
                 InspectValue::Text(String::from(device.name.as_str())),
             );
+            if !device.hardware_id.as_str().is_empty() {
+                push_if_admitted(
+                    prefixes,
+                    out,
+                    format!("{base}/hardware-id"),
+                    InspectValue::Text(String::from(device.hardware_id.as_str())),
+                );
+            }
             push_if_admitted(
                 prefixes,
                 out,
