@@ -253,6 +253,7 @@ impl System for Sink {
 }
 impl helios_linux::syscall::Filesystem<NoBacking> for Sink {}
 impl helios_linux::syscall::Tty for Sink {}
+impl helios_linux::syscall::Drm<NoBacking> for Sink {}
 impl Stdio for Sink {
     async fn write(&mut self, _: Stream, bytes: &[u8]) -> Result<usize, WriteError> {
         if let Some(error) = self.error {

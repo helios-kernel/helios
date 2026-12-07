@@ -27,8 +27,8 @@ pub use block::{
     install_scratch_swap,
 };
 pub use child::{
-    ByteReadWait, ByteReader, ByteWriteWait, ByteWriter, ClosedPeer, TryRead, TryWrite,
-    byte_channel,
+    BYTE_CHANNEL_CAPACITY_BYTES, ByteReadWait, ByteReader, ByteWriteWait, ByteWriter, ClosedPeer,
+    TryRead, TryReadInto, TryWrite, TryWriteSlice, byte_channel,
 };
 pub use console::RecordingConsole;
 pub use debug_serial::{

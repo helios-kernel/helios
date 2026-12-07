@@ -747,6 +747,7 @@ fn proc_exec_with_unreadable_environment_fails_with_efault_and_caller_keeps_runn
             identity: None,
             mount: None,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         };
         let payer = crate::StoragePayer::for_test();
         let created = wasi_fs::open_at(

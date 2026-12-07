@@ -13,9 +13,9 @@ use core::future::Future;
 use helios_hal::fs::WritePosition;
 use helios_unix::{
     OwnedIcmpSocket, OwnedPacketSocket, OwnedTcpListener, OwnedTcpStream, OwnedUdpSocket,
-    OwnedVsockStream, PairRecvError, Socket, SocketFamily, SocketFlag, SocketKind, SocketNetwork,
-    SocketOptionError, SocketSize, SocketTime, TcpSocket, TransportProtocol, UdpSocket,
-    VsockSocket,
+    OwnedVsockStream, PairRecvError, PairSendError, Socket, SocketFamily, SocketFlag, SocketKind,
+    SocketNetwork, SocketOptionError, SocketSize, SocketTime, TcpSocket, TransportProtocol,
+    UdpSocket, VsockSocket,
 };
 
 use super::icmp::{self, IPPROTO_ICMP, IPPROTO_ICMPV6, IcmpDatagram};
@@ -1829,29 +1829,16 @@ pub(crate) async fn socket_send<N: SocketNetwork, Net: Network<N>>(
         return icmp::send(sock, &data, dest, net).await;
     }
 
-    if let Some(writer) = sock.pair_writer() {
+    if sock.is_pair() {
         if dest.is_some() {
             return Err(EISCONN);
         }
-        let len = data.len();
-        if len == 0 {
-            return if writer.is_reader_closed() {
-                Err(EPIPE)
-            } else {
-                Ok(0)
-            };
-        }
-        let bytes = Bytes::from(data);
-        if nonblocking {
-            return match writer.try_write(bytes) {
-                helios_sync::TryWrite::Written => Ok(len),
-                helios_sync::TryWrite::Full(_) => Err(EAGAIN),
-                helios_sync::TryWrite::Closed => Err(EPIPE),
-            };
-        }
-        return match writer.write(bytes).await {
-            Ok(()) => Ok(len),
-            Err(helios_sync::ClosedPeer) => Err(EPIPE),
+        return match sock.send_pair(data, nonblocking).await {
+            Ok(sent) => Ok(sent),
+            Err(PairSendError::WouldBlock) => Err(EAGAIN),
+            Err(PairSendError::Closed) => Err(EPIPE),
+            Err(PairSendError::MessageTooLarge) => Err(EMSGSIZE),
+            Err(PairSendError::NotPair) => Err(ENOTSOCK),
         };
     }
 

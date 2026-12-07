@@ -788,7 +788,14 @@ impl<T: VirtioTransport> Gpu3d for VirtioGpuDevice<T> {
             });
         }
         let bytes = submission.commands.bytes();
-        if bytes == 0 || bytes > MAX_COMMAND_BYTES {
+        // A fenced empty inline submission emits a fence-only `SUBMIT_3D` on
+        // `submission.ring` (used by Mesa Venus on timeline rings when no
+        // inline command bytes precede the fence); empty DMA page ranges and
+        // unfenced empty submissions remain rejected.
+        let empty_invalid = bytes == 0
+            && (matches!(submission.commands, CommandStream::Pages(_))
+                || submission.fence.is_none());
+        if empty_invalid || bytes > MAX_COMMAND_BYTES {
             return Err(Gpu3dError::CommandBufferLength { bytes });
         }
         let request = encode_submit_3d(record.id, bytes, submission.ring, submission.fence);

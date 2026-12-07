@@ -38,9 +38,18 @@ const SWAP_TICK: Duration = Duration::from_millis(500);
 /// `kernel/src/memory/swap.rs`.
 const SWAP_BATCH_BYTES: u64 = 2 * 1024 * 1024;
 
-/// The deadline allows this many times the time the policy needs at one
-/// batch per tick.
-const DEADLINE_FACTOR: u32 = 4;
+/// The overall eviction deadline allows this many times the nominal
+/// single-batch-per-tick duration so aging passes, other idle instances,
+/// and emulated (TCG) guests have room to finish evicting.
+const DEADLINE_FACTOR: u32 = 10;
+
+/// Minimum overall eviction deadline for small regions (such as `--mib 4`),
+/// which still share the swap task with idle system instances.
+const MIN_EVICTION_DEADLINE: Duration = Duration::from_secs(60);
+
+/// Fail fast if neither `pages_out` nor the child's resident bytes improve
+/// for this long after eviction has started.
+const STALL_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Bytes the hog grows by when swap has not started moving pages.
 ///
@@ -60,6 +69,7 @@ const FILLED_PREFIX: &str = "filled=";
 const VERIFIED_PREFIX: &str = "verified=";
 
 /// The parent's options.
+#[derive(Debug)]
 pub(crate) struct Options {
     mib: u64,
     seed: u64,
@@ -122,6 +132,41 @@ fn fill_page(seed: u64, index: u64, page: &mut [u8]) {
     for word in page.as_chunks_mut::<{ size_of::<u64>() }>().0 {
         word.copy_from_slice(&generator.next().to_le_bytes());
     }
+}
+
+/// Fills every page in `region` with its per-page pattern and, when
+/// `corrupt_page` is set, flips the first byte of that page.
+fn fill_region(seed: u64, region: &mut [u8], corrupt_page: Option<u64>) {
+    let (pages, remainder) = region.as_chunks_mut::<PAGE_BYTES>();
+    debug_assert!(remainder.is_empty());
+    for (index, page) in pages.iter_mut().enumerate() {
+        fill_page(seed, index as u64, page);
+    }
+    if let Some(page) = corrupt_page {
+        // `Options::parse` bounds the index by the page count.
+        let index = usize::try_from(page).expect("page fits usize");
+        pages[index][0] ^= 0xFF;
+    }
+}
+
+/// Checks every page in `region` against its expected pattern, returning the
+/// first mismatching page and byte offset.
+fn verify_region(seed: u64, region: &[u8]) -> Result<(), ProcbenchError> {
+    let (pages, remainder) = region.as_chunks::<PAGE_BYTES>();
+    debug_assert!(remainder.is_empty());
+    let mut expected = [0u8; PAGE_BYTES];
+    for (index, page) in pages.iter().enumerate() {
+        fill_page(seed, index as u64, &mut expected);
+        if let Some(offset) = page.iter().zip(&expected).position(|(a, e)| a != e) {
+            return Err(ProcbenchError::PageMismatch {
+                page: index as u64,
+                offset,
+                expected: expected[offset],
+                actual: page[offset],
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The swap counters at one instant.
@@ -232,6 +277,38 @@ fn has_line(output: &[u8]) -> bool {
     output.contains(&b'\n')
 }
 
+/// Computes the overall eviction deadline for a child of `child_pages` pages.
+fn eviction_deadline(child_pages: u64) -> Duration {
+    let batches = (child_pages * PAGE_BYTES as u64).div_ceil(SWAP_BATCH_BYTES);
+    let expected_eviction = SWAP_TICK * u32::try_from(batches).expect("batch count fits u32");
+    (DEADLINE_FACTOR * expected_eviction).max(MIN_EVICTION_DEADLINE)
+}
+
+/// Whether the hog should allocate another step on a tick where `pages_out`
+/// did not advance.
+///
+/// Before eviction starts, the hog grows until the machine enters Yellow
+/// pressure (`free < 50 %`). Once eviction has started, an aging pass clears
+/// access bits without advancing `pages_out`; growing blindly on those ticks
+/// drives the machine into Red pressure and balloons the hog to 1 GiB+. Only
+/// grow again when free memory climbs back to 40 % or more (approaching the
+/// 50 % Green/Yellow boundary).
+fn should_grow_hog(
+    pages_out: u64,
+    previous_pages_out: u64,
+    eviction_started: bool,
+    available_bytes: u64,
+    total_bytes: u64,
+) -> bool {
+    if pages_out != previous_pages_out {
+        return false;
+    }
+    if !eviction_started || total_bytes == 0 {
+        return true;
+    }
+    available_bytes.saturating_mul(5) >= total_bytes.saturating_mul(2)
+}
+
 pub(crate) async fn swap_cycle(options: Options, child: ChildSpec) -> Result<(), ProcbenchError> {
     let child_pages = options.mib * PAGES_PER_MIB;
     let baseline = swap_counters()?;
@@ -263,15 +340,15 @@ pub(crate) async fn swap_cycle(options: Options, child: ChildSpec) -> Result<(),
         });
     }
 
-    // The deadline is four times what the policy needs to move the child's
-    // bytes at one batch per tick, counted from the first page that leaves
-    // memory. How long the hog takes to reach that point depends on the
-    // size of the machine, so that phase is bounded by the memory floor
-    // below and not by time.
-    let batches = (child_pages * PAGE_BYTES as u64).div_ceil(SWAP_BATCH_BYTES);
-    let expected_eviction = SWAP_TICK * u32::try_from(batches).expect("batch count fits u32");
-    let deadline = DEADLINE_FACTOR * expected_eviction;
+    // Counted from the first page that leaves memory, with a shorter stall
+    // deadline when neither `pages_out` nor the child's resident bytes move.
+    // How long the hog takes to reach Yellow pressure depends on the size of
+    // the machine, so that phase is bounded by the memory floor below and not
+    // by time.
+    let deadline = eviction_deadline(child_pages);
     let mut eviction_started: Option<Instant> = None;
+    let mut last_progress: Option<Instant> = None;
+    let mut lowest_resident = u64::MAX;
     task::sleep(IDLE_SWAP_AFTER).await;
 
     let mut hog = Hog {
@@ -301,22 +378,37 @@ pub(crate) async fn swap_cycle(options: Options, child: ChildSpec) -> Result<(),
                 baseline_pages_out: baseline.pages_out,
             });
         }
+        let now = Instant::now();
         if evicted != 0 && eviction_started.is_none() {
-            eviction_started = Some(Instant::now());
+            eviction_started = Some(now);
+            last_progress = Some(now);
         }
-        if let Some(started) = eviction_started
-            && started.elapsed() > deadline
-        {
-            return Err(ProcbenchError::SwapOutDeadline {
-                waited: started.elapsed(),
-                resident_bytes,
-                pages_out: sample.pages_out,
-                baseline_pages_out: baseline.pages_out,
-                child_pages,
-                hog_bytes: hog.chunks.len() * HOG_STEP_BYTES,
-            });
+        if sample.pages_out > previous || resident_bytes < lowest_resident {
+            lowest_resident = lowest_resident.min(resident_bytes);
+            if eviction_started.is_some() {
+                last_progress = Some(now);
+            }
         }
-        if sample.pages_out == previous {
+        if let Some(started) = eviction_started {
+            let stalled = last_progress.is_some_and(|progress| progress.elapsed() > STALL_DEADLINE);
+            if started.elapsed() > deadline || stalled {
+                return Err(ProcbenchError::SwapOutDeadline {
+                    waited: started.elapsed(),
+                    resident_bytes,
+                    pages_out: sample.pages_out,
+                    baseline_pages_out: baseline.pages_out,
+                    child_pages,
+                    hog_bytes: hog.chunks.len() * HOG_STEP_BYTES,
+                });
+            }
+        }
+        if should_grow_hog(
+            sample.pages_out,
+            previous,
+            eviction_started.is_some(),
+            sample.memory_available_bytes,
+            sample.memory_total_bytes,
+        ) {
             hog.grow()?;
         }
         previous = sample.pages_out;
@@ -374,18 +466,7 @@ pub(crate) async fn swap_child(args: impl Iterator<Item = String>) -> Result<(),
         .try_reserve_exact(bytes)
         .map_err(|_| ProcbenchError::HogAllocation { bytes })?;
     region.resize(bytes, 0);
-    for (index, page) in region
-        .as_chunks_mut::<PAGE_BYTES>()
-        .0
-        .iter_mut()
-        .enumerate()
-    {
-        fill_page(seed, index as u64, page);
-    }
-    if let Some(page) = corrupt_page {
-        // `Options::parse` bounds the index by the page count.
-        region[usize::try_from(page).expect("page fits usize") * PAGE_BYTES] ^= 0xFF;
-    }
+    fill_region(seed, &mut region, corrupt_page);
 
     // Blocking here is what leaves the child idle: nothing runs in it
     // until the parent writes to its stdin.
@@ -402,20 +483,151 @@ pub(crate) async fn swap_child(args: impl Iterator<Item = String>) -> Result<(),
         return Err(ProcbenchError::NeverWoken);
     }
 
-    let mut expected = [0u8; PAGE_BYTES];
-    for (index, page) in region.as_chunks::<PAGE_BYTES>().0.iter().enumerate() {
-        fill_page(seed, index as u64, &mut expected);
-        if let Some(offset) = page.iter().zip(&expected).position(|(a, e)| a != e) {
-            return Err(ProcbenchError::PageMismatch {
-                page: index as u64,
-                offset,
-                expected: expected[offset],
-                actual: page[offset],
-            });
-        }
-    }
+    verify_region(seed, &region)?;
     println!("{VERIFIED_PREFIX}{pages}");
     io::stdout()
         .flush()
         .map_err(|source| ProcbenchError::ChildIo { source })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fill_and_verify_round_trip() {
+        let mut region = vec![0u8; 8 * PAGE_BYTES];
+        fill_region(DEFAULT_SEED, &mut region, None);
+        verify_region(DEFAULT_SEED, &region).expect("uncorrupted region should verify");
+
+        let mismatch = verify_region(DEFAULT_SEED ^ 1, &region)
+            .expect_err("wrong seed should report page 0 mismatch");
+        assert!(
+            matches!(mismatch, ProcbenchError::PageMismatch { page: 0, .. }),
+            "expected page 0 mismatch, got {mismatch:?}"
+        );
+    }
+
+    #[test]
+    fn corrupt_page_reports_exact_page_and_byte() {
+        let mut region = vec![0u8; 16 * PAGE_BYTES];
+        fill_region(DEFAULT_SEED, &mut region, Some(7));
+
+        let err = verify_region(DEFAULT_SEED, &region)
+            .expect_err("corrupted page should fail verification");
+        match err {
+            ProcbenchError::PageMismatch {
+                page,
+                offset,
+                expected,
+                actual,
+            } => {
+                assert_eq!(page, 7);
+                assert_eq!(offset, 0);
+                assert_eq!(actual, expected ^ 0xFF);
+            }
+            other => panic!("expected PageMismatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn verify_reports_first_mismatching_page_and_offset() {
+        let mut region = vec![0u8; 8 * PAGE_BYTES];
+        fill_region(DEFAULT_SEED, &mut region, None);
+
+        // Corrupt a later page and two offsets in an earlier page; verify
+        // must report the lowest page index and lowest offset within it.
+        region[5 * PAGE_BYTES + 12] ^= 0x01;
+        region[2 * PAGE_BYTES + 4000] ^= 0x80;
+        let expected_byte = region[2 * PAGE_BYTES + 317];
+        region[2 * PAGE_BYTES + 317] ^= 0x5A;
+
+        let err = verify_region(DEFAULT_SEED, &region)
+            .expect_err("multi-page corruption should report first mismatch");
+        match err {
+            ProcbenchError::PageMismatch {
+                page,
+                offset,
+                expected,
+                actual,
+            } => {
+                assert_eq!(page, 2);
+                assert_eq!(offset, 317);
+                assert_eq!(expected, expected_byte);
+                assert_eq!(actual, expected_byte ^ 0x5A);
+            }
+            other => panic!("expected PageMismatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn options_parse_validates_corrupt_page_bounds() {
+        let mut args = [
+            "--mib",
+            "4",
+            "--seed",
+            "42",
+            "--corrupt-page",
+            "1023",
+            "/bin/procbench",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .peekable();
+        let options = Options::parse(&mut args).expect("valid options");
+        assert_eq!(options.mib, 4);
+        assert_eq!(options.seed, 42);
+        assert_eq!(options.corrupt_page, Some(1023));
+        assert_eq!(args.next().as_deref(), Some("/bin/procbench"));
+
+        let mut oob = ["--mib", "1", "--corrupt-page", "256", "/bin/procbench"]
+            .into_iter()
+            .map(str::to_owned)
+            .peekable();
+        let err = Options::parse(&mut oob).expect_err("page == pages must fail");
+        assert!(
+            matches!(
+                err,
+                ProcbenchError::CorruptPageOutOfRange {
+                    page: 256,
+                    pages: 256
+                }
+            ),
+            "expected CorruptPageOutOfRange, got {err:?}"
+        );
+
+        let mut zero_mib = ["--mib", "0", "/bin/procbench"]
+            .into_iter()
+            .map(str::to_owned)
+            .peekable();
+        let err = Options::parse(&mut zero_mib).expect_err("--mib 0 must fail");
+        assert!(
+            matches!(err, ProcbenchError::Usage),
+            "expected Usage, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn hog_stops_growing_inside_yellow_once_eviction_starts() {
+        let total = 2 * 1024 * 1024 * 1024;
+        // Before eviction starts, keep growing even at 35% free.
+        assert!(should_grow_hog(0, 0, false, total * 35 / 100, total));
+        // Once eviction has started, an aging tick at 35% free (Yellow) does
+        // not grow the hog into Red pressure.
+        assert!(!should_grow_hog(512, 512, true, total * 35 / 100, total));
+        // If eviction frees enough memory to climb back to 45% free, grow
+        // again so the machine stays in Yellow pressure.
+        assert!(should_grow_hog(512, 512, true, total * 45 / 100, total));
+        // Never grow on a tick that already advanced `pages_out`.
+        assert!(!should_grow_hog(1024, 512, true, total * 45 / 100, total));
+    }
+
+    #[test]
+    fn eviction_deadline_floors_small_regions_and_scales_large_ones() {
+        assert_eq!(eviction_deadline(4 * PAGES_PER_MIB), MIN_EVICTION_DEADLINE);
+        assert_eq!(
+            eviction_deadline(64 * PAGES_PER_MIB),
+            Duration::from_secs(160)
+        );
+    }
 }

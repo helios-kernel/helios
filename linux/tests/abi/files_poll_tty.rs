@@ -439,6 +439,8 @@ impl helios_linux::syscall::Network<NoNetwork> for MockHost {
     }
 }
 
+impl helios_linux::syscall::Drm<MemRes> for MockHost {}
+
 impl Filesystem<MemRes> for MockHost {
     fn file_access(&self, file: &MemFile) -> FileAccess {
         file.access

@@ -172,11 +172,6 @@ const SCAN_BUDGET_PAGES: usize = 4 * (SWAP_BATCH_BYTES / PhysFrame::SIZE);
 /// Why a platform runs without swap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum SwapDisabled {
-    #[error(
-        "backend installs no swap hooks, so a page has no not-present encoding to carry its \
-         swap token"
-    )]
-    NoSwapHooks,
     #[error("machine gave the kernel no scratch block device to swap to")]
     NoSwapDevice,
 }
