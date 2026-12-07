@@ -132,15 +132,9 @@ const MAX_STREAM_SEGMENT_BYTES: usize = 512;
 const HANDOFF_SEGMENTS: usize = 1024;
 
 /// Maximum queued segments before [`DebugConsole::emit`] falls back from
-/// background async draining to synchronous draining so a sustained burst
-/// never exhausts [`HANDOFF_SEGMENTS`] or drops a record.
+/// interrupt-driven async transmit to synchronous draining so a sustained
+/// burst never exhausts [`HANDOFF_SEGMENTS`] or drops a record.
 const HANDOFF_ASYNC_WATERMARK: usize = HANDOFF_SEGMENTS - 64;
-
-/// Maximum bytes written per idle background drain step. Matches one 16550A
-/// transmit FIFO burst so an idle AP servicing COM1 returns to its executor
-/// and local network pump between chunks rather than stalling for a full
-/// multi-hundred-byte record.
-const ASYNC_DRAIN_CHUNK_BYTES: usize = 16;
 
 /// Buffers the hand-off pool keeps for reuse.
 const HANDOFF_POOL_SLOTS: usize = 64;
@@ -207,15 +201,6 @@ pub struct DebugSerialWriter {
     input_waiter: fn() -> NotifyWaiter,
     poll_input: fn(&mut Context<'_>, &mut NotifyWaiter) -> Poll<()>,
     transmit_signal: fn() -> &'static Notify,
-    drain_signal: fn() -> &'static Notify,
-    try_drain_chunk_idle: fn() -> bool,
-    should_drain_idle: fn() -> bool,
-    kick_idle_drain_if_pending: fn(),
-    enqueue_generation: fn() -> usize,
-    is_async_drain_active: fn() -> bool,
-    should_defer_to_other_worker: fn(usize) -> bool,
-    register_async_drain_worker: fn(),
-    unregister_async_drain_worker: fn(),
     flush_sync: fn(),
 }
 
@@ -234,15 +219,6 @@ impl DebugSerialWriter {
             input_waiter: input_waiter::<Access>,
             poll_input: poll_input::<Access>,
             transmit_signal: transmit_signal::<Access>,
-            drain_signal: drain_signal::<Access>,
-            try_drain_chunk_idle: try_drain_chunk_idle::<Access>,
-            should_drain_idle: should_drain_idle::<Access>,
-            kick_idle_drain_if_pending: kick_idle_drain_if_pending::<Access>,
-            enqueue_generation: enqueue_generation::<Access>,
-            is_async_drain_active: is_async_drain_active::<Access>,
-            should_defer_to_other_worker: should_defer_to_other_worker::<Access>,
-            register_async_drain_worker: register_async_drain_worker::<Access>,
-            unregister_async_drain_worker: unregister_async_drain_worker::<Access>,
             flush_sync: flush_sync::<Access>,
         }
     }
@@ -271,79 +247,13 @@ impl DebugSerialWriter {
     }
 
     /// Hands one whole formatted kernel record to the console and drains
-    /// synchronously even while background async draining is active.
+    /// synchronously even while interrupt-driven async transmit is enabled.
     pub fn emit_fmt_sync(&self, arguments: fmt::Arguments<'_>) {
         (self.emit_arguments_sync)(arguments);
     }
 
-    /// Registers an online non-bootstrap processor as an async debug-console
-    /// drain worker.
-    pub fn register_async_drain_worker(&self) {
-        (self.register_async_drain_worker)();
-    }
-
-    /// Unregisters a departing non-bootstrap processor as an async
-    /// debug-console drain worker, synchronously flushing any queued records if
-    /// no other drain worker remains online.
-    pub fn unregister_async_drain_worker(&self) {
-        (self.unregister_async_drain_worker)();
-    }
-
-    /// Attempts to drain one bounded UART chunk (`ASYNC_DRAIN_CHUNK_BYTES`)
-    /// from the active or next queued hand-off segment when this processor is
-    /// otherwise idle. Never blocks on a busy port.
-    #[must_use]
-    pub fn try_drain_chunk_idle(&self) -> bool {
-        (self.try_drain_chunk_idle)()
-    }
-
-    /// Returns whether pending debug-console output is waiting and no
-    /// processor currently owns the UART port. Safe under `LocalInterruptsMasked`.
-    #[must_use]
-    pub fn should_drain_idle(&self) -> bool {
-        (self.should_drain_idle)()
-    }
-
-    /// Wakes another idle AP drain worker if pending debug-console output
-    /// remains after runnable tasks preempted an idle drain pass.
-    pub fn kick_idle_drain_if_pending(&self) {
-        (self.kick_idle_drain_if_pending)()
-    }
-
-    /// Wake-only local task on a non-bootstrap processor that wakes parked APs
-    /// out of halt when debug-console records arrive.
-    ///
-    /// Performs no UART I/O itself: actual chunked UART transmission runs only
-    /// on an idle AP in the executor's `progress == 0` path via
-    /// [`Self::try_drain_chunk_idle`], so background logging never preempts a
-    /// busy processor's runnable workload.
-    pub async fn drive_async_drain_wake_kicker(self, has_ready_work: impl Fn() -> bool) {
-        let mut forwarded_generation: Option<usize> = None;
-        loop {
-            // Arm before probing pending state so a wake-up between probe and
-            // park cannot be lost.
-            let drain_wait = (self.drain_signal)().notified();
-            if !(self.is_async_drain_active)() {
-                return;
-            }
-            if (self.should_drain_idle)() {
-                let this_processor = usize::from(helios_hal::cpu::current_processor().id());
-                let busy_or_emitter =
-                    has_ready_work() || (self.should_defer_to_other_worker)(this_processor);
-                if busy_or_emitter {
-                    let generation = (self.enqueue_generation)();
-                    if forwarded_generation != Some(generation) {
-                        forwarded_generation = Some(generation);
-                        (self.drain_signal)().notify_one_coalesced();
-                    }
-                }
-            }
-            drain_wait.await;
-        }
-    }
-
-    /// Synchronously disables background async draining and flushes every
-    /// queued segment.
+    /// Synchronously disables interrupt-driven async transmit and flushes
+    /// every in-flight and queued segment.
     pub fn flush(&self) {
         (self.flush_sync)();
     }
@@ -557,44 +467,8 @@ fn transmit_signal<Access: DebugSerialAccess>() -> &'static Notify {
     Access::console().transmit_signal()
 }
 
-fn drain_signal<Access: DebugSerialAccess>() -> &'static Notify {
-    Access::console().drain_signal()
-}
-
-fn try_drain_chunk_idle<Access: DebugSerialAccess>() -> bool {
-    Access::console().try_drain_chunk_idle(&Access::port())
-}
-
-fn should_drain_idle<Access: DebugSerialAccess>() -> bool {
-    Access::console().should_drain_idle()
-}
-
-fn kick_idle_drain_if_pending<Access: DebugSerialAccess>() {
-    Access::console().kick_idle_drain_if_pending();
-}
-
-fn enqueue_generation<Access: DebugSerialAccess>() -> usize {
-    Access::console().enqueue_generation()
-}
-
-fn is_async_drain_active<Access: DebugSerialAccess>() -> bool {
-    Access::console().is_async_drain_active()
-}
-
-fn should_defer_to_other_worker<Access: DebugSerialAccess>(processor: usize) -> bool {
-    Access::console().should_defer_to_other_worker(processor)
-}
-
-fn register_async_drain_worker<Access: DebugSerialAccess>() {
-    Access::console().register_async_drain_worker();
-}
-
-fn unregister_async_drain_worker<Access: DebugSerialAccess>() {
-    Access::console().unregister_async_drain_worker(&Access::port());
-}
-
 fn flush_sync<Access: DebugSerialAccess>() {
-    Access::console().stop_async_drain_and_flush(&Access::port());
+    Access::console().disable_async_tx_and_flush(&Access::port());
 }
 
 /// The piece of a guest byte stream the console takes as one segment.
@@ -617,30 +491,19 @@ fn stream_segment(bytes: &[u8]) -> &[u8] {
 /// right to write to it: no other code path calls `write_bytes` on the
 /// debug port.
 pub struct DebugConsole {
-    /// Set by the processor that owns the port right now.
+    /// Set by the processor or interrupt handler that owns the port right now.
     transmitting: AtomicBool,
-    /// Online non-bootstrap processors running a local background drain task.
-    /// When non-zero and [`Self::async_drain_stopped`] is false, [`Self::emit`]
-    /// hands records to a background worker instead of stalling the caller on
-    /// synchronous UART output.
-    async_drain_workers: AtomicUsize,
-    /// Set by [`Self::stop_async_drain_and_flush`] before shutdown or reboot so
-    /// all subsequent emits drain synchronously.
-    async_drain_stopped: AtomicBool,
+    /// Enabled by a backend once its UART transmit-empty interrupt is routed
+    /// to an online processor; cleared by [`Self::disable_async_tx_and_flush`].
+    async_tx_enabled: AtomicBool,
     /// Number of hand-off segments currently queued or partially transmitted in
     /// `Handoff::active_segment`. Incremented `SeqCst` before pushing to the
     /// queue and decremented `SeqCst` only after the segment's final byte has
     /// reached the port.
     pending_segments: AtomicUsize,
-    /// Monotonic counter incremented when a segment is queued or an interrupted
-    /// idle drainer hands remaining output to another AP, bounding wake-kicker
-    /// forwards to at most once per generation.
-    enqueue_generation: AtomicUsize,
-    /// Processor id that most recently enqueued an async record so a multi-AP
-    /// machine prefers draining on a different AP than the emitting workload.
-    last_emitter: AtomicUsize,
-    /// Built the first time a processor loses the race for the port; a
-    /// machine whose console is never contended never allocates it.
+    /// Built the first time a processor loses the race for the port or queues
+    /// a segment for interrupt-driven transmit; a machine whose console is
+    /// never contended and never enables async TX never allocates it.
     handoff: Once<Handoff>,
     /// Serialises hardware receive-interrupt mask updates (`IMSC` / `IER`)
     /// with `receive` broadcast generation sampling and signalling across
@@ -655,9 +518,6 @@ pub struct DebugConsole {
     /// on every transmit-role release, which is what wakes a writer
     /// whose `try_write` lost the race.
     transmit: Notify,
-    /// Raised whenever a record is handed over while [`Self::async_drain`]
-    /// is active so a parked AP wakes and drains it once idle.
-    drain_signal: Notify,
 }
 
 struct Handoff {
@@ -690,16 +550,12 @@ impl DebugConsole {
     pub const fn new() -> Self {
         Self {
             transmitting: AtomicBool::new(false),
-            async_drain_workers: AtomicUsize::new(0),
-            async_drain_stopped: AtomicBool::new(false),
+            async_tx_enabled: AtomicBool::new(false),
             pending_segments: AtomicUsize::new(0),
-            enqueue_generation: AtomicUsize::new(0),
-            last_emitter: AtomicUsize::new(usize::MAX),
             handoff: Once::new(),
             rx_irq_lock: crate::memory::IrqSafeMutex::new(()),
             receive: Notify::new(),
             transmit: Notify::new(),
-            drain_signal: Notify::new(),
         }
     }
 
@@ -765,84 +621,29 @@ impl DebugConsole {
         &self.transmit
     }
 
-    /// The signal raised when a record is queued for background async drain.
-    pub fn drain_signal(&self) -> &Notify {
-        &self.drain_signal
-    }
-
-    /// Returns whether background async draining is currently active.
+    /// Returns whether interrupt-driven async transmit is currently active.
     #[must_use]
-    pub fn is_async_drain_active(&self) -> bool {
-        !self.async_drain_stopped.load(Ordering::Acquire)
-            && self.async_drain_workers.load(Ordering::Acquire) > 0
+    pub fn is_async_tx_enabled(&self) -> bool {
+        self.async_tx_enabled.load(Ordering::Acquire)
     }
 
-    /// Returns whether `processor` is the most recent emitter and at least one
-    /// other background drain worker is online to take the UART work instead.
-    #[must_use]
-    pub fn should_defer_to_other_worker(&self, processor: usize) -> bool {
-        self.async_drain_workers.load(Ordering::Relaxed) > 1
-            && self.last_emitter.load(Ordering::Relaxed) == processor
-    }
-
-    /// Registers an online non-bootstrap processor's local drain worker.
-    pub fn register_async_drain_worker(&self) {
-        self.async_drain_workers.fetch_add(1, Ordering::SeqCst);
-        if self.should_drain_idle() {
-            self.drain_signal.notify_one_coalesced();
-        }
-    }
-
-    /// Unregisters a departing non-bootstrap processor's local drain worker.
-    ///
-    /// If this was the last online background drain worker, drains any
-    /// remaining queued records synchronously so nothing is stranded while the
-    /// machine runs single-core on the bootstrap processor.
-    pub fn unregister_async_drain_worker(&self, port: &impl ByteSerial) {
-        let previous = self.async_drain_workers.fetch_sub(1, Ordering::SeqCst);
-        debug_assert!(
-            previous > 0,
-            "debug console async drain worker count underflowed"
-        );
-        if previous <= 1 {
-            self.pump(port);
-        } else if self.should_drain_idle() {
-            self.enqueue_generation.fetch_add(1, Ordering::SeqCst);
-            self.drain_signal.notify_one_coalesced();
-        }
-    }
-
-    /// Returns whether pending debug-console output is waiting and no
-    /// processor currently owns the UART port.
-    #[must_use]
-    pub fn should_drain_idle(&self) -> bool {
-        self.is_async_drain_active()
-            && self.pending_segments.load(Ordering::SeqCst) != 0
+    /// Enables interrupt-driven async transmit once the backend has routed the
+    /// UART's interrupt line to an online processor capable of servicing it.
+    pub fn enable_async_tx(&self, port: &impl ByteSerial) {
+        self.async_tx_enabled.store(true, Ordering::SeqCst);
+        if self.pending_segments.load(Ordering::SeqCst) != 0
             && !self.transmitting.load(Ordering::SeqCst)
-    }
-
-    /// Returns the monotonic enqueue/handoff generation counter.
-    #[must_use]
-    pub fn enqueue_generation(&self) -> usize {
-        self.enqueue_generation.load(Ordering::Acquire)
-    }
-
-    /// Wakes another idle AP when runnable work preempted a draining AP while
-    /// pending debug-console output remains.
-    pub fn kick_idle_drain_if_pending(&self) {
-        if self.should_drain_idle() {
-            self.enqueue_generation.fetch_add(1, Ordering::SeqCst);
-            self.drain_signal.notify_one_coalesced();
+        {
+            port.enable_transmit_interrupt();
         }
     }
 
-    /// Disables background async draining and drains every queued and
-    /// in-flight segment synchronously before returning. Called before
-    /// shutdown, reboot, or hibernate so no record stays stranded in the
-    /// hand-off queue.
-    pub fn stop_async_drain_and_flush(&self, port: &impl ByteSerial) {
-        self.async_drain_stopped.store(true, Ordering::SeqCst);
-        self.drain_signal.notify_all();
+    /// Disables interrupt-driven async transmit, masks the UART's transmit
+    /// interrupt, and drains every in-flight and queued segment synchronously
+    /// before returning.
+    pub fn disable_async_tx_and_flush(&self, port: &impl ByteSerial) {
+        self.async_tx_enabled.store(false, Ordering::SeqCst);
+        port.disable_transmit_interrupt();
         loop {
             self.pump(port);
             if self.pending_segments.load(Ordering::SeqCst) == 0
@@ -854,62 +655,78 @@ impl DebugConsole {
         }
     }
 
-    /// Attempts to transmit at most [`ASYNC_DRAIN_CHUNK_BYTES`] from the
-    /// currently active or next queued hand-off segment without blocking on a
-    /// busy port.
+    /// Handles a shared UART receive/transmit interrupt in interrupt context.
     ///
-    /// Called only from an idle AP's `progress == 0` run loop. Returns `true`
-    /// if a chunk was transmitted so the run loop immediately checks for newly
-    /// arrived runnable tasks before draining another chunk.
-    #[must_use]
-    pub fn try_drain_chunk_idle(&self, port: &impl ByteSerial) -> bool {
-        if !self.is_async_drain_active() || self.pending_segments.load(Ordering::Acquire) == 0 {
-            return false;
+    /// Services receive data first so any pending receive condition is masked
+    /// before transmitting the next FIFO burst, then drains one non-blocking
+    /// transmit FIFO burst when [`Self::is_async_tx_enabled`] is set.
+    pub fn handle_interrupt(&self, port: &impl ByteSerial) {
+        if port.has_receive_data() {
+            self.handle_receive_interrupt(port);
+        }
+        if self.async_tx_enabled.load(Ordering::Acquire) {
+            self.handle_transmit_interrupt(port);
+        }
+    }
+
+    /// Drains one non-blocking hardware FIFO burst from the active or next
+    /// queued segment in interrupt context.
+    fn handle_transmit_interrupt(&self, port: &impl ByteSerial) {
+        if self.pending_segments.load(Ordering::SeqCst) == 0 {
+            port.disable_transmit_interrupt();
+            if self.pending_segments.load(Ordering::SeqCst) != 0
+                && self.async_tx_enabled.load(Ordering::SeqCst)
+                && !self.transmitting.load(Ordering::SeqCst)
+            {
+                port.enable_transmit_interrupt();
+            }
+            return;
         }
         if !self.take_port() {
-            return false;
+            // Another processor holds the port for synchronous output; its
+            // `release_port` re-arms the transmit interrupt if anything remains.
+            port.disable_transmit_interrupt();
+            return;
         }
-        let Some(handoff) = self.handoff.get() else {
-            self.release_port();
-            return false;
-        };
-        let mut active = handoff.active_segment.with(Option::take);
-        if active.is_none()
-            && let Ok(segment) = handoff.queue.pop()
+        if let Some(handoff) = self.handoff.get() {
+            let mut active = handoff.active_segment.with(Option::take);
+            if active.is_none()
+                && let Ok(segment) = handoff.queue.pop()
+            {
+                active = Some((segment, 0));
+            }
+            if let Some((segment, mut offset)) = active {
+                if offset < segment.len() {
+                    let written = port.try_write_bytes(&segment[offset..]);
+                    offset = offset.saturating_add(written);
+                }
+                if offset < segment.len() {
+                    handoff
+                        .active_segment
+                        .with(|slot| *slot = Some((segment, offset)));
+                } else {
+                    drop(segment);
+                    self.pending_segments.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+        }
+        if self.pending_segments.load(Ordering::SeqCst) == 0
+            || !self.async_tx_enabled.load(Ordering::SeqCst)
         {
-            active = Some((segment, 0));
+            port.disable_transmit_interrupt();
         }
-        let Some((segment, mut offset)) = active else {
-            self.release_port();
-            return false;
-        };
-        let end = segment
-            .len()
-            .min(offset.saturating_add(ASYNC_DRAIN_CHUNK_BYTES));
-        if offset < end {
-            port.write_bytes(&segment[offset..end]);
-            offset = end;
-        }
-        if offset < segment.len() {
-            handoff
-                .active_segment
-                .with(|slot| *slot = Some((segment, offset)));
-        } else {
-            drop(segment);
-            self.pending_segments.fetch_sub(1, Ordering::SeqCst);
-        }
-        self.release_port();
-        true
+        self.release_port(port);
     }
 
     /// Builds the interrupt handler a backend registers on the UART's
-    /// receive interrupt source through
-    /// [`ExternalInterruptRoutes::set_debug_serial`].
+    /// interrupt source through [`ExternalInterruptRoutes::set_debug_serial`].
     ///
     /// `Access` is the backend's own [`DebugSerialAccess`]: the handler
-    /// masks the port's receive interrupt through it and raises this
-    /// console's receive signal. It allocates nothing and takes no lock
-    /// beyond [`Self::rx_irq_lock`] and the ones [`Notify`] already holds.
+    /// services receive data (masking the receive interrupt and waking
+    /// `receive`) and, when async transmit is enabled, writes one non-blocking
+    /// FIFO burst. It allocates nothing and takes no lock beyond
+    /// [`Self::rx_irq_lock`], `Handoff::active_segment`, and the ones
+    /// [`Notify`] already holds.
     ///
     /// [`ExternalInterruptRoutes::set_debug_serial`]: super::interrupts::ExternalInterruptRoutes::set_debug_serial
     pub fn interrupt_handler<Access: DebugSerialAccess>(
@@ -920,27 +737,23 @@ impl DebugConsole {
 
     /// Hands one whole kernel record to the port without ever waiting.
     ///
-    /// When background SMP async draining is enabled, no diagnostic gate is
+    /// When interrupt-driven async transmit is enabled, no diagnostic gate is
     /// open, and the hand-off queue is below [`HANDOFF_ASYNC_WATERMARK`], this
-    /// enqueues the record and wakes the background drain task instead of
-    /// stalling the caller on synchronous UART I/O.
+    /// enqueues the record and arms the UART transmit-empty interrupt instead
+    /// of stalling the caller on synchronous UART I/O.
     pub fn emit(&self, port: &impl ByteSerial, record: &[u8]) {
-        if self.is_async_drain_active()
+        if self.async_tx_enabled.load(Ordering::Acquire)
             && !crate::log::any_diagnostic_gate_open()
             && self.pending_segments.load(Ordering::Relaxed) < HANDOFF_ASYNC_WATERMARK
         {
-            self.last_emitter.store(
-                usize::from(helios_hal::cpu::current_processor().id()),
-                Ordering::Relaxed,
-            );
             self.hand_over(record);
             if !self.transmitting.load(Ordering::SeqCst) {
-                self.drain_signal.notify_one_coalesced();
+                port.enable_transmit_interrupt();
             }
-            // Dekker check against `stop_async_drain_and_flush` or the last AP
-            // going offline concurrently with our push, so no segment can be
-            // stranded without a drain worker.
-            if !self.is_async_drain_active() {
+            // Dekker check against `disable_async_tx_and_flush` running
+            // concurrently with our push, so no segment can be stranded.
+            if !self.async_tx_enabled.load(Ordering::SeqCst) {
+                port.disable_transmit_interrupt();
                 self.pump(port);
             }
             return;
@@ -949,7 +762,7 @@ impl DebugConsole {
     }
 
     /// Hands one whole kernel record to the port and drains synchronously even
-    /// while background async draining is enabled.
+    /// while interrupt-driven async transmit is enabled.
     pub fn emit_sync(&self, port: &impl ByteSerial, record: &[u8]) {
         if self.take_port() {
             // Anything queued before this record goes first, so a
@@ -957,7 +770,7 @@ impl DebugConsole {
             self.drain(port);
             port.write_bytes(record);
             self.drain(port);
-            self.release_port();
+            self.release_port(port);
         } else {
             self.hand_over(record);
         }
@@ -974,7 +787,7 @@ impl DebugConsole {
         self.drain(port);
         port.write_bytes(segment);
         self.drain(port);
-        self.release_port();
+        self.release_port(port);
         self.pump(port);
         true
     }
@@ -995,10 +808,18 @@ impl DebugConsole {
             .is_ok()
     }
 
-    fn release_port(&self) {
+    fn release_port(&self, port: &impl ByteSerial) {
         self.transmitting.store(false, Ordering::SeqCst);
         // A writer parked on the transmit signal may take the port now.
         self.transmit.notify_all();
+        // Dekker pair with `emit`: if a segment arrived while `transmitting`
+        // was held (and `emit` therefore skipped `enable_transmit_interrupt`),
+        // re-arm the transmit interrupt now.
+        if self.async_tx_enabled.load(Ordering::SeqCst)
+            && self.pending_segments.load(Ordering::SeqCst) != 0
+        {
+            port.enable_transmit_interrupt();
+        }
     }
 
     fn hand_over(&self, record: &[u8]) {
@@ -1007,9 +828,7 @@ impl DebugConsole {
         buffer.extend_from_slice(record);
         self.pending_segments.fetch_add(1, Ordering::SeqCst);
         match handoff.queue.push(buffer) {
-            Ok(()) => {
-                self.enqueue_generation.fetch_add(1, Ordering::SeqCst);
-            }
+            Ok(()) => {}
             Err(PushError::Full(_)) => {
                 self.pending_segments.fetch_sub(1, Ordering::SeqCst);
                 panic!(
@@ -1040,13 +859,13 @@ impl DebugConsole {
                 return;
             }
             self.drain(port);
-            self.release_port();
+            self.release_port(port);
         }
     }
 
-    /// Finishes any segment partially written by [`Self::try_drain_chunk_idle`]
-    /// so no synchronous write ever interleaves mid-segment. The caller owns
-    /// the port.
+    /// Finishes any segment partially written by
+    /// [`Self::handle_transmit_interrupt`] so no synchronous write ever
+    /// interleaves mid-segment. The caller owns the port.
     fn finish_active_segment(&self, port: &impl ByteSerial) {
         let Some(handoff) = self.handoff.get() else {
             return;
@@ -1108,7 +927,7 @@ impl<Access: DebugSerialAccess> DebugSerialInterrupt<Access> {
 
 impl<Access: DebugSerialAccess> ExternalInterruptHandler for DebugSerialInterrupt<Access> {
     fn handle_interrupt(&self) {
-        self.console.handle_receive_interrupt(&Access::port());
+        self.console.handle_interrupt(&Access::port());
     }
 }
 
@@ -1602,101 +1421,16 @@ mod tests {
     }
 
     #[test]
-    fn async_drain_defers_emit_and_preserves_fifo_order_with_try_write_and_emit_sync() {
+    fn async_tx_irq_defers_emit_and_preserves_fifo_order_and_rx_mask() {
         #[derive(Default)]
-        struct RecordingPort {
-            segments: Mutex<Vec<Vec<u8>>>,
-        }
-
-        impl ByteSerial for RecordingPort {
-            fn try_read_byte(&self) -> Option<u8> {
-                None
-            }
-
-            fn write_bytes(&self, bytes: &[u8]) {
-                self.segments.lock().unwrap().push(bytes.to_vec());
-            }
-
-            fn enable_receive_interrupt(&self) {}
-
-            fn disable_receive_interrupt(&self) {}
-        }
-
-        let console = DebugConsole::new();
-        let port = RecordingPort::default();
-        console.register_async_drain_worker();
-
-        // In async mode, `emit` queues records without calling `write_bytes` synchronously.
-        console.emit(&port, b"audit-1\n");
-        console.emit(&port, b"audit-2\n");
-        assert!(port.segments.lock().unwrap().is_empty());
-        assert!(console.should_drain_idle());
-
-        // `try_drain_chunk_idle` transmits at most `ASYNC_DRAIN_CHUNK_BYTES` at a time in FIFO order.
-        assert!(console.try_drain_chunk_idle(&port));
-        assert_eq!(*port.segments.lock().unwrap(), vec![b"audit-1\n".to_vec()]);
-
-        // `try_write` drains any queued record before sending its own segment.
-        console.emit(&port, b"audit-3\n");
-        assert!(console.try_write(&port, b"rpc-frame"));
-        assert_eq!(
-            *port.segments.lock().unwrap(),
-            vec![
-                b"audit-1\n".to_vec(),
-                b"audit-2\n".to_vec(),
-                b"audit-3\n".to_vec(),
-                b"rpc-frame".to_vec(),
-            ]
-        );
-
-        // `emit_sync` drains queued records before its own segment and leaves the queue empty.
-        console.emit(&port, b"audit-4\n");
-        console.emit_sync(&port, b"marker\n");
-        assert!(!console.try_drain_chunk_idle(&port));
-        assert!(!console.should_drain_idle());
-        assert_eq!(
-            *port.segments.lock().unwrap(),
-            vec![
-                b"audit-1\n".to_vec(),
-                b"audit-2\n".to_vec(),
-                b"audit-3\n".to_vec(),
-                b"rpc-frame".to_vec(),
-                b"audit-4\n".to_vec(),
-                b"marker\n".to_vec(),
-            ]
-        );
-
-        // Unregistering the last worker flushes remaining queued records synchronously.
-        console.emit(&port, b"audit-5\n");
-        assert_eq!(port.segments.lock().unwrap().len(), 6);
-        console.unregister_async_drain_worker(&port);
-        assert!(!console.is_async_drain_active());
-        assert_eq!(
-            port.segments.lock().unwrap().last().map(Vec::as_slice),
-            Some(b"audit-5\n".as_slice())
-        );
-
-        // Re-registering a worker re-enables async mode; `stop_async_drain_and_flush` disables it permanently.
-        console.register_async_drain_worker();
-        assert!(console.is_async_drain_active());
-        console.emit(&port, b"audit-6\n");
-        assert_eq!(port.segments.lock().unwrap().len(), 7);
-        console.stop_async_drain_and_flush(&port);
-        assert!(!console.is_async_drain_active());
-        assert_eq!(
-            port.segments.lock().unwrap().last().map(Vec::as_slice),
-            Some(b"audit-6\n".as_slice())
-        );
-    }
-
-    #[test]
-    fn chunked_idle_drain_preserves_segment_indivisibility_across_sync_interleavings() {
-        #[derive(Default)]
-        struct StreamPort {
+        struct IrqUartPort {
             chunks: Mutex<Vec<Vec<u8>>>,
+            rx_ready: AtomicBool,
+            rx_irq_enabled: AtomicBool,
+            tx_irq_enabled: AtomicBool,
         }
 
-        impl ByteSerial for StreamPort {
+        impl ByteSerial for IrqUartPort {
             fn try_read_byte(&self) -> Option<u8> {
                 None
             }
@@ -1705,63 +1439,120 @@ mod tests {
                 self.chunks.lock().unwrap().push(bytes.to_vec());
             }
 
-            fn enable_receive_interrupt(&self) {}
+            fn try_write_bytes(&self, bytes: &[u8]) -> usize {
+                let n = bytes.len().min(16);
+                self.chunks.lock().unwrap().push(bytes[..n].to_vec());
+                n
+            }
 
-            fn disable_receive_interrupt(&self) {}
+            fn has_receive_data(&self) -> bool {
+                self.rx_ready.load(Ordering::Acquire)
+            }
+
+            fn enable_receive_interrupt(&self) {
+                self.rx_irq_enabled.store(true, Ordering::Release);
+            }
+
+            fn disable_receive_interrupt(&self) {
+                self.rx_irq_enabled.store(false, Ordering::Release);
+            }
+
+            fn enable_transmit_interrupt(&self) {
+                self.tx_irq_enabled.store(true, Ordering::Release);
+            }
+
+            fn disable_transmit_interrupt(&self) {
+                self.tx_irq_enabled.store(false, Ordering::Release);
+            }
         }
 
         let console = DebugConsole::new();
-        let port = StreamPort::default();
-        console.register_async_drain_worker();
+        let port = IrqUartPort::default();
+        port.enable_receive_interrupt();
+        console.enable_async_tx(&port);
+        assert!(console.is_async_tx_enabled());
+        assert!(!port.tx_irq_enabled.load(Ordering::Acquire));
 
-        let long_record = b"INFO [helios_kernel::audit] privileged spawn program=/bin/dash\n";
-        console.emit(&port, long_record);
-        assert!(console.should_drain_idle());
+        // In async TX mode, `emit` queues records and arms TX IRQ without writing synchronously.
+        console.emit(&port, b"audit-1\n");
+        console.emit(&port, b"audit-2\n");
+        assert!(port.chunks.lock().unwrap().is_empty());
+        assert!(port.tx_irq_enabled.load(Ordering::Acquire));
 
-        // Drain exactly one 16-byte chunk, leaving the tail of `long_record` active.
-        assert!(console.try_drain_chunk_idle(&port));
-        assert!(console.should_drain_idle());
+        // First TX IRQ transmits `audit-1\n`, leaves TX IRQ armed for `audit-2\n`, and keeps RX IRQ armed.
+        console.handle_interrupt(&port);
+        assert_eq!(*port.chunks.lock().unwrap(), vec![b"audit-1\n".to_vec()]);
+        assert!(port.tx_irq_enabled.load(Ordering::Acquire));
+        assert!(port.rx_irq_enabled.load(Ordering::Acquire));
+
+        // `try_write` drains remaining queued records before sending its own segment.
+        console.emit(&port, b"audit-3\n");
+        assert!(console.try_write(&port, b"rpc-frame"));
         assert_eq!(
             *port.chunks.lock().unwrap(),
-            vec![long_record[..super::ASYNC_DRAIN_CHUNK_BYTES].to_vec()]
+            vec![
+                b"audit-1\n".to_vec(),
+                b"audit-2\n".to_vec(),
+                b"audit-3\n".to_vec(),
+                b"rpc-frame".to_vec(),
+            ]
         );
 
-        // A synchronous `emit_sync` arriving mid-segment must finish `long_record`
-        // before transmitting its own segment so wire order and segment boundaries
-        // never interleave.
-        console.emit_sync(&port, b"[KDBG marker]\n");
-        assert!(!console.should_drain_idle());
-        assert!(!console.try_drain_chunk_idle(&port));
+        // `emit_sync` drains queued records before its own segment.
+        console.emit(&port, b"audit-4\n");
+        console.emit_sync(&port, b"marker\n");
+        // Next IRQ sees empty queue and masks TX IRQ cleanly.
+        console.handle_interrupt(&port);
+        assert!(!port.tx_irq_enabled.load(Ordering::Acquire));
+        assert!(port.rx_irq_enabled.load(Ordering::Acquire));
 
-        let wire: Vec<u8> = port
+        // RX data triggers receive mask without losing pending TX.
+        let long_record = b"INFO [helios_kernel::audit] privileged spawn program=/bin/dash\n";
+        console.emit(&port, long_record);
+        port.rx_ready.store(true, Ordering::Release);
+        console.handle_interrupt(&port);
+        assert!(!port.rx_irq_enabled.load(Ordering::Acquire));
+        assert!(port.tx_irq_enabled.load(Ordering::Acquire));
+        assert_eq!(
+            port.chunks.lock().unwrap().last().map(Vec::as_slice),
+            Some(&long_record[..16])
+        );
+
+        // Synchronous `emit_sync` mid-segment finishes `long_record` indivisibly before its own segment.
+        console.emit_sync(&port, b"[KDBG marker]\n");
+        let tail_wire: Vec<u8> = port
             .chunks
             .lock()
             .unwrap()
             .iter()
+            .skip(6)
             .flat_map(|chunk| chunk.iter().copied())
             .collect();
         let mut expected = long_record.to_vec();
         expected.extend_from_slice(b"[KDBG marker]\n");
-        assert_eq!(wire, expected);
+        assert_eq!(tail_wire, expected);
 
-        // Same invariant when `stop_async_drain_and_flush` interrupts a chunked segment.
+        // `disable_async_tx_and_flush` masks TX IRQ and flushes partial + queued segments synchronously.
         console.emit(&port, long_record);
-        assert!(console.try_drain_chunk_idle(&port));
-        console.stop_async_drain_and_flush(&port);
-        assert!(!console.should_drain_idle());
-        let wire_after: Vec<u8> = port
+        port.rx_ready.store(false, Ordering::Release);
+        console.handle_interrupt(&port);
+        console.disable_async_tx_and_flush(&port);
+        assert!(!console.is_async_tx_enabled());
+        assert!(!port.tx_irq_enabled.load(Ordering::Acquire));
+        let full_tail: Vec<u8> = port
             .chunks
             .lock()
             .unwrap()
             .iter()
+            .skip(6)
             .flat_map(|chunk| chunk.iter().copied())
             .collect();
         expected.extend_from_slice(long_record);
-        assert_eq!(wire_after, expected);
+        assert_eq!(full_tail, expected);
     }
 
     #[test]
-    fn async_drain_falls_back_to_sync_at_backpressure_watermark_without_dropping() {
+    fn async_tx_falls_back_to_sync_at_backpressure_watermark_without_dropping() {
         #[derive(Default)]
         struct CountingPort {
             segments: Mutex<Vec<Vec<u8>>>,
@@ -1783,13 +1574,13 @@ mod tests {
 
         let console = DebugConsole::new();
         let port = CountingPort::default();
-        console.register_async_drain_worker();
+        console.enable_async_tx(&port);
 
         let total = super::HANDOFF_SEGMENTS + 32;
         for index in 0..total {
             console.emit(&port, alloc::format!("seg-{index}\n").as_bytes());
         }
-        console.stop_async_drain_and_flush(&port);
+        console.disable_async_tx_and_flush(&port);
 
         let recorded = port.segments.lock().unwrap();
         assert_eq!(recorded.len(), total);

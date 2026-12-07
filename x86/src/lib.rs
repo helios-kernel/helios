@@ -110,10 +110,12 @@ const LSR_TX_EMPTY: u8 = 0x20;
 /// [`serial_uart_init`]. When `LSR_TX_EMPTY` (`THRE`) is set, all 16
 /// transmit FIFO slots are empty and can be filled without re-polling LSR.
 const UART_TX_FIFO_BYTES: usize = 16;
-/// Interrupt enable register: received-data-available is the only
-/// source this backend arms. Transmission is synchronous on the line
-/// status register, so no holding-register-empty interrupt is wanted.
+/// Interrupt enable register bits: received-data-available (`ERBFI`) and
+/// transmit-holding-register-empty (`ETBEI`). Both share `COM1_INTERRUPT_ENABLE`
+/// (`0x3f9`), so all updates are serialized through [`COM1_IER_SHADOW`].
 const IER_RECEIVED_DATA: u8 = 0x01;
+const IER_TX_EMPTY: u8 = 0x02;
+static COM1_IER_SHADOW: spin::Mutex<u8> = spin::Mutex::new(0);
 const PIT_COMMAND: u16 = 0x43;
 const PIT_CHANNEL2_DATA: u16 = 0x42;
 const PIT_SPEAKER_GATE: u16 = 0x61;
@@ -1617,7 +1619,7 @@ impl Cpu for X86Cpu {
     /// [`Cpu::restart_processor`] sends INIT/SIPI; the handshake and what
     /// is re-seeded on the way back are in `smp::stop_current_processor`.
     fn stop_current(&self) {
-        smp::stop_current_processor();
+        smp::stop_current_processor(&self.state);
     }
 
     /// May land at any point after the kernel published the stop: the
@@ -1779,7 +1781,7 @@ impl Cpu for X86Cpu {
                 )
             });
 
-        DEBUG_CONSOLE.stop_async_drain_and_flush(&DebugSerial);
+        DEBUG_CONSOLE.disable_async_tx_and_flush(&DebugSerial);
         x86_64::instructions::interrupts::disable();
         // SAFETY: `pm1a_cnt_port` is the ACPI FADT PM1a_CNT_BLK I/O port
         // validated during ACPI bring-up; writing `(SLP_TYPa << 10) | SLP_EN`
@@ -1822,7 +1824,7 @@ impl Cpu for X86Cpu {
                 )
             });
 
-        DEBUG_CONSOLE.stop_async_drain_and_flush(&DebugSerial);
+        DEBUG_CONSOLE.disable_async_tx_and_flush(&DebugSerial);
         x86_64::instructions::interrupts::disable();
         match action {
             smp::X86ResetAction::SystemIo { port, value } => {
@@ -2002,6 +2004,7 @@ extern "C" fn secondary_start_rust(
     smp::current_runtime().install_timer(kernel.timer());
     smp::join_shootdown_targets();
     x86_64::instructions::interrupts::enable();
+    boot.platform().update_com1_irq_routing();
     let program_service = debug_state
         .program_service()
         .unwrap_or_else(|| panic!("x86 secondary started before program service installation"));
@@ -2247,23 +2250,95 @@ impl ByteSerial for DebugSerial {
         }
     }
 
-    /// One port write each way. The divisor latch is closed after
-    /// `serial_uart_init`, so the interrupt-enable register is the one
-    /// at this offset; nothing else on the machine writes it.
-    fn enable_receive_interrupt(&self) {
-        // SAFETY: `COM1_INTERRUPT_ENABLE` (`0x3f9`) is the COM1 16550 IER port,
-        // DLAB is closed after `serial_uart_init`, and no other code writes it.
+    fn try_write_bytes(&self, bytes: &[u8]) -> usize {
+        if bytes.is_empty() || !serial_tx_ready() {
+            return 0;
+        }
+        let chunk_len = bytes.len().min(UART_TX_FIFO_BYTES);
+        // SAFETY: `serial_uart_init` enabled the 16-byte 16550A FIFO and
+        // cleared DLAB, `serial_tx_ready` observed `LSR_TX_EMPTY` so all 16
+        // TX FIFO slots are empty, and `chunk_len <= UART_TX_FIFO_BYTES`.
         unsafe {
-            PortWriteOnly::new(COM1_INTERRUPT_ENABLE).write(IER_RECEIVED_DATA);
+            serial_write_fifo_chunk(&bytes[..chunk_len]);
+        }
+        chunk_len
+    }
+
+    fn has_receive_data(&self) -> bool {
+        let mut status: PortReadOnly<u8> = PortReadOnly::new(COM1_LINE_STATUS);
+        // SAFETY: `COM1_LINE_STATUS` (`0x3fd`) is the standard COM1 16550 LSR port.
+        unsafe { status.read() & LSR_DATA_READY != 0 }
+    }
+
+    fn enable_receive_interrupt(&self) {
+        let _masked = LocalInterruptsMasked::new();
+        let mut ier = COM1_IER_SHADOW.lock();
+        *ier |= IER_RECEIVED_DATA;
+        // SAFETY: `COM1_INTERRUPT_ENABLE` (`0x3f9`) is the COM1 16550 IER port
+        // and DLAB is closed after `serial_uart_init`.
+        unsafe {
+            PortWriteOnly::new(COM1_INTERRUPT_ENABLE).write(*ier);
         }
     }
 
     fn disable_receive_interrupt(&self) {
-        // SAFETY: `COM1_INTERRUPT_ENABLE` (`0x3f9`) is the COM1 16550 IER port,
-        // DLAB is closed after `serial_uart_init`, and no other code writes it.
+        let _masked = LocalInterruptsMasked::new();
+        let mut ier = COM1_IER_SHADOW.lock();
+        *ier &= !IER_RECEIVED_DATA;
+        // SAFETY: `COM1_INTERRUPT_ENABLE` (`0x3f9`) is the COM1 16550 IER port
+        // and DLAB is closed after `serial_uart_init`.
         unsafe {
-            PortWriteOnly::new(COM1_INTERRUPT_ENABLE).write(0x00_u8);
+            PortWriteOnly::new(COM1_INTERRUPT_ENABLE).write(*ier);
         }
+    }
+
+    fn enable_transmit_interrupt(&self) {
+        let _masked = LocalInterruptsMasked::new();
+        let mut ier = COM1_IER_SHADOW.lock();
+        if *ier & IER_TX_EMPTY == 0 {
+            *ier |= IER_TX_EMPTY;
+            // SAFETY: `COM1_INTERRUPT_ENABLE` (`0x3f9`) is the COM1 16550 IER
+            // port and DLAB is closed after `serial_uart_init`. Setting ETBEI
+            // while THRE is set raises IRQ 4 immediately in hardware.
+            unsafe {
+                PortWriteOnly::new(COM1_INTERRUPT_ENABLE).write(*ier);
+            }
+        }
+    }
+
+    fn disable_transmit_interrupt(&self) {
+        let _masked = LocalInterruptsMasked::new();
+        let mut ier = COM1_IER_SHADOW.lock();
+        if *ier & IER_TX_EMPTY != 0 {
+            *ier &= !IER_TX_EMPTY;
+            // SAFETY: `COM1_INTERRUPT_ENABLE` (`0x3f9`) is the COM1 16550 IER
+            // port and DLAB is closed after `serial_uart_init`.
+            unsafe {
+                PortWriteOnly::new(COM1_INTERRUPT_ENABLE).write(*ier);
+            }
+        }
+    }
+}
+
+pub(crate) fn enable_debug_serial_async_tx() {
+    DEBUG_CONSOLE.enable_async_tx(&DebugSerial);
+}
+
+pub(crate) fn disable_debug_serial_async_tx() {
+    DEBUG_CONSOLE.disable_async_tx_and_flush(&DebugSerial);
+}
+
+pub(crate) fn mask_com1_transmit_interrupt() {
+    DebugSerial.disable_transmit_interrupt();
+}
+
+pub(crate) fn reset_com1_ier_shadow() {
+    let _masked = LocalInterruptsMasked::new();
+    let mut ier = COM1_IER_SHADOW.lock();
+    *ier = 0;
+    // SAFETY: `COM1_INTERRUPT_ENABLE` (`0x3f9`) is the COM1 16550 IER port.
+    unsafe {
+        PortWriteOnly::new(COM1_INTERRUPT_ENABLE).write(0x00_u8);
     }
 }
 

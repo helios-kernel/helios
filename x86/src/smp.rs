@@ -445,6 +445,9 @@ pub(crate) struct X86PlatformState {
     debug_state: debug_state::RuntimeState,
     watchdog: X86Watchdog,
     io_apics: IoApics,
+    /// Processor currently targeted by `ioapic::COM1`'s redirection entry.
+    /// Serialises retargeting across secondary bring-up, hotplug, and resume.
+    com1_irq_target: spin::Mutex<ProcessorId>,
     /// Platform-owned TLB-shootdown coordination state, shared by every
     /// processor through [`ProcessorRuntime::tlb_shootdown`].
     tlb_shootdown: TlbShootdown,
@@ -673,6 +676,7 @@ pub(crate) fn build_boot_context(
         debug_state,
         watchdog,
         io_apics,
+        com1_irq_target: spin::Mutex::new(ProcessorId::new(0)),
         tlb_shootdown,
         processors,
         wakeup_page,
@@ -844,7 +848,7 @@ unsafe extern "C" {
 /// Runs on the departing processor only, with interrupts enabled and no
 /// lock held. The handshake is described above; the shootdown set is the
 /// only state shared with other processors besides `stop_state`.
-pub(crate) fn stop_current_processor() {
+pub(crate) fn stop_current_processor(platform: &X86PlatformState) {
     assert!(
         x86_64::instructions::interrupts::are_enabled(),
         "x86 stop_current was entered with interrupts masked: leaving the shootdown set \
@@ -859,6 +863,7 @@ pub(crate) fn stop_current_processor() {
     );
     runtime.mask_local_timer();
     leave_shootdown_targets();
+    platform.update_com1_irq_routing();
     x86_64::instructions::interrupts::disable();
     #[cfg(feature = "hv")]
     crate::hv::teardown_current_processor();
@@ -870,6 +875,7 @@ pub(crate) fn stop_current_processor() {
         helios_x86_stop_current(runtime.saved_stack.as_ptr(), &*runtime.stop_state);
     }
     x86_64::instructions::interrupts::enable();
+    platform.update_com1_irq_routing();
 }
 
 /// Publishes the stop and halts, on the stack under the saved context.
@@ -1412,6 +1418,55 @@ impl X86PlatformState {
         &self.io_apics
     }
 
+    /// Steers COM1 ISA IRQ 4 (`DEBUG_SERIAL_INTERRUPT_VECTOR`) to the highest
+    /// online non-bootstrap processor and enables interrupt-driven UART TX, or
+    /// falls back to synchronous TX routed to the bootstrap processor when no
+    /// secondary processor is online.
+    pub(crate) fn update_com1_irq_routing(&self) {
+        let bsp = self.bootstrap_processor();
+        let bsp_bit = processor_bit(usize::from(bsp.id()));
+        let desired = {
+            let _masked = helios_hal::critical_section::LocalInterruptsMasked::new();
+            let mut target = self.com1_irq_target.lock();
+            let ap_mask = self.tlb_shootdown.online_mask() & !bsp_bit;
+            let desired = if ap_mask != 0 {
+                let highest_id = (u64::BITS - 1 - ap_mask.leading_zeros()) as u16;
+                ProcessorId::new(highest_id)
+            } else {
+                bsp
+            };
+            if desired != bsp && *target != desired {
+                // Mask ETBEI across the I/O APIC retarget so re-arming it below
+                // produces a fresh rising edge on the new target LAPIC.
+                crate::mask_com1_transmit_interrupt();
+                let apic_id = self.processor_slot(desired).apic_id;
+                self.io_apics.program_redirection(
+                    crate::ioapic::COM1,
+                    crate::exceptions::DEBUG_SERIAL_INTERRUPT_VECTOR,
+                    apic_id,
+                );
+                *target = desired;
+            }
+            desired
+        };
+        if desired == bsp {
+            crate::disable_debug_serial_async_tx();
+            let _masked = helios_hal::critical_section::LocalInterruptsMasked::new();
+            let mut target = self.com1_irq_target.lock();
+            if *target != bsp {
+                let apic_id = self.processor_slot(bsp).apic_id;
+                self.io_apics.program_redirection(
+                    crate::ioapic::COM1,
+                    crate::exceptions::DEBUG_SERIAL_INTERRUPT_VECTOR,
+                    apic_id,
+                );
+                *target = bsp;
+            }
+        } else {
+            crate::enable_debug_serial_async_tx();
+        }
+    }
+
     /// Publishes the SCI's latch to the bootstrap processor, the one the
     /// SCI's redirection entry delivers to. Runs once, before that entry
     /// is programmed.
@@ -1472,6 +1527,8 @@ impl X86PlatformState {
         if let Some(hv) = self.hypervisor() {
             hv.enable_on_current_processor();
         }
+        crate::reset_com1_ier_shadow();
+        *self.com1_irq_target.lock() = self.bootstrap_processor();
         self.io_apics().program_redirection(
             crate::ioapic::COM1,
             crate::exceptions::DEBUG_SERIAL_INTERRUPT_VECTOR,

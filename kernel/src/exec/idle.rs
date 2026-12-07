@@ -232,20 +232,6 @@ pub trait IdlePoller {
     /// Suppresses local device interrupts after waking from `park_current`
     /// for the upcoming active and idle-polling phase.
     fn leave_park(&self);
-
-    /// Runs one bounded unit of background idle work (such as a single
-    /// debug-console UART FIFO chunk) only after every runnable local, global,
-    /// and stolen task on this processor has stalled.
-    ///
-    /// Returns `true` when background work made progress and the run loop
-    /// should re-check runnable tasks before parking or running another unit.
-    fn run_idle_work(&self) -> bool {
-        false
-    }
-
-    /// Notifies background idle work when runnable tasks preempted an idle
-    /// drain pass so another idle processor can finish any remaining work.
-    fn on_busy_after_idle_work(&self) {}
 }
 
 /// An [`IdlePoller`] that watches no device.

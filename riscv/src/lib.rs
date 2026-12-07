@@ -794,9 +794,6 @@ impl Cpu for RiscvCpu {
     }
 
     fn shutdown(&self) -> ! {
-        if let Some(transport) = DEBUG_TRANSPORT.get() {
-            DEBUG_CONSOLE.stop_async_drain_and_flush(transport);
-        }
         mask_interrupts();
         let ret = sbi_rt::system_reset(sbi_rt::Shutdown, sbi_rt::NoReason);
         panic!(
@@ -806,9 +803,6 @@ impl Cpu for RiscvCpu {
     }
 
     fn reboot(&self) -> ! {
-        if let Some(transport) = DEBUG_TRANSPORT.get() {
-            DEBUG_CONSOLE.stop_async_drain_and_flush(transport);
-        }
         mask_interrupts();
         let ret = sbi_rt::system_reset(sbi_rt::ColdReboot, sbi_rt::NoReason);
         panic!(

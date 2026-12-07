@@ -1479,21 +1479,10 @@ impl<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog + Clone, MeasuredBootImpl: Mea
         steps: &Steps,
         poller: &Poller,
     ) -> ! {
-        let mut ran_idle_work = false;
         loop {
-            if self.run_until_stalled_with_steps(steps).progress_count() != 0 {
-                if ran_idle_work {
-                    ran_idle_work = false;
-                    poller.on_busy_after_idle_work();
-                }
-                continue;
+            if self.run_until_stalled_with_steps(steps).progress_count() == 0 {
+                self.park_until_work_with_poller(poller);
             }
-            if poller.run_idle_work() {
-                ran_idle_work = true;
-                continue;
-            }
-            ran_idle_work = false;
-            self.park_until_work_with_poller(poller);
         }
     }
 
@@ -1521,7 +1510,6 @@ impl<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog + Clone, MeasuredBootImpl: Mea
         let mut context = Context::from_waker(&waker);
         let mut task = core::pin::pin!(self.spawn_local(future));
 
-        let mut ran_idle_work = false;
         loop {
             // The root future is polled outside the ready queues, so it
             // has a scheduler boundary of its own.
@@ -1530,29 +1518,19 @@ impl<CpuImpl: Cpu + Clone, WatchdogImpl: Watchdog + Clone, MeasuredBootImpl: Mea
             match task.as_mut().poll(&mut context) {
                 Poll::Ready(output) => return output,
                 Poll::Pending => {
-                    if self.run_until_stalled() != 0 || parker.is_notified() {
-                        if ran_idle_work {
-                            ran_idle_work = false;
-                            poller.on_busy_after_idle_work();
-                        }
-                        continue;
+                    if self.run_until_stalled() == 0 {
+                        // The same idle policy as every other processor:
+                        // this loop is the bootstrap processor's run loop
+                        // for as long as the root future runs, and a
+                        // processor that halts without publishing
+                        // `Parked` is one whose cross-processor wakes
+                        // arrive on the next scheduler tick.
+                        self.executor.park_until_work_with_poller(
+                            &self.timer,
+                            || parker.is_notified(),
+                            poller,
+                        );
                     }
-                    if poller.run_idle_work() {
-                        ran_idle_work = true;
-                        continue;
-                    }
-                    ran_idle_work = false;
-                    // The same idle policy as every other processor:
-                    // this loop is the bootstrap processor's run loop
-                    // for as long as the root future runs, and a
-                    // processor that halts without publishing
-                    // `Parked` is one whose cross-processor wakes
-                    // arrive on the next scheduler tick.
-                    self.executor.park_until_work_with_poller(
-                        &self.timer,
-                        || parker.is_notified(),
-                        poller,
-                    );
                 }
             }
         }

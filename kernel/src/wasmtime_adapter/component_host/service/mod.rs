@@ -1438,13 +1438,7 @@ where
     let has_debug_serial = kernel.devices().has_debug_serial;
     let stack = system_component_profile_stack(component_name);
     let namespace = debug_state.root_namespace().clone();
-    let current = helios_hal::cpu::current_processor();
-    let drain_enabled = has_debug_serial && current != kernel.topology().bootstrap_processor;
-    let poller = DebugConsoleIdlePoller::new(
-        NetworkIdlePoller::new(debug_state.clone(), current),
-        write_serial,
-        drain_enabled,
-    );
+    let poller = NetworkIdlePoller::new(debug_state.clone(), helios_hal::cpu::current_processor());
     let result = kernel.run_local_future_with_poller(
         ProfiledSystemComponentFuture::new(
             run_root_component(
@@ -1465,9 +1459,6 @@ where
         ),
         &poller,
     );
-    if has_debug_serial {
-        write_serial.flush();
-    }
     // As Linux syncs and unmounts before it powers off: what the writable
     // mounts hold reaches their devices before the machine goes down.
     kernel.run_local_future_with_poller(
@@ -1624,151 +1615,6 @@ where
     kernel.run_with_steps_and_poller(&steps, &poller)
 }
 
-/// Wraps a processor's local device [`IdlePoller`] with non-preemptive
-/// background debug-console UART draining on non-bootstrap processors.
-struct DebugConsoleIdlePoller<Inner> {
-    inner: Inner,
-    write_serial: crate::DebugSerialWriter,
-    enabled: bool,
-}
-
-impl<Inner> DebugConsoleIdlePoller<Inner> {
-    fn new(inner: Inner, write_serial: crate::DebugSerialWriter, enabled: bool) -> Self {
-        Self {
-            inner,
-            write_serial,
-            enabled,
-        }
-    }
-}
-
-impl<Inner: crate::IdlePoller> crate::IdlePoller for DebugConsoleIdlePoller<Inner> {
-    fn poll(&self) -> bool {
-        self.inner.poll() || (self.enabled && self.write_serial.should_drain_idle())
-    }
-
-    fn prepare_park(&self) -> bool {
-        if self.enabled && self.write_serial.should_drain_idle() {
-            return true;
-        }
-        self.inner.prepare_park()
-    }
-
-    fn leave_park(&self) {
-        self.inner.leave_park();
-    }
-
-    fn run_idle_work(&self) -> bool {
-        self.enabled && self.write_serial.try_drain_chunk_idle()
-    }
-
-    fn on_busy_after_idle_work(&self) {
-        if self.enabled {
-            self.write_serial.kick_idle_drain_if_pending();
-        }
-    }
-}
-
-/// Per-processor lifecycle step for background debug-console UART draining.
-///
-/// Only non-bootstrap processors participate so synchronous UART I/O never
-/// stalls bootstrap-pinned device pumps (such as vsock). The local task only
-/// wakes parked APs out of halt; actual chunked UART transmission runs only on
-/// an idle AP in the executor's `progress == 0` path through
-/// [`DebugConsoleIdlePoller`]. On processor offline the local wake kicker is
-/// cancelled and unregistered so CPU hotplug never hits
-/// `OfflineRefusal::PinnedTasks`, and if the last AP goes offline any
-/// remaining queued segments are flushed synchronously.
-struct DebugConsoleDrainStep {
-    write_serial: crate::DebugSerialWriter,
-    enabled: bool,
-    worker: core::cell::RefCell<Option<crate::exec::LocalJoinHandle<()>>>,
-}
-
-impl DebugConsoleDrainStep {
-    fn start<KernelCpu, WatchdogImpl, MeasuredBootImpl>(
-        kernel: &crate::Kernel<KernelCpu, WatchdogImpl, MeasuredBootImpl>,
-        write_serial: crate::DebugSerialWriter,
-    ) -> Self
-    where
-        KernelCpu: Cpu + Clone,
-        WatchdogImpl: Watchdog + Clone,
-        MeasuredBootImpl: MeasuredBoot,
-    {
-        let topology = kernel.topology();
-        let enabled = kernel.devices().has_debug_serial
-            && helios_hal::cpu::current_processor() != topology.bootstrap_processor;
-        let step = Self {
-            write_serial,
-            enabled,
-            worker: core::cell::RefCell::new(None),
-        };
-        if enabled {
-            step.spawn_worker(kernel);
-        }
-        step
-    }
-
-    fn spawn_worker<KernelCpu, WatchdogImpl, MeasuredBootImpl>(
-        &self,
-        kernel: &crate::Kernel<KernelCpu, WatchdogImpl, MeasuredBootImpl>,
-    ) where
-        KernelCpu: Cpu + Clone,
-        WatchdogImpl: Watchdog + Clone,
-        MeasuredBootImpl: MeasuredBoot,
-    {
-        self.write_serial.register_async_drain_worker();
-        let write_serial = self.write_serial;
-        let group = kernel.executor_group();
-        let processor = helios_hal::cpu::current_processor();
-        let handle = kernel.spawn_local(async move {
-            write_serial
-                .drive_async_drain_wake_kicker(move || group.has_ready_work_for(processor))
-                .await;
-        });
-        let previous = self.worker.replace(Some(handle));
-        assert!(
-            previous.is_none(),
-            "processor {} started its debug console drain worker twice",
-            processor.id()
-        );
-    }
-}
-
-impl crate::exec::ProcessorStep for DebugConsoleDrainStep {
-    fn online<KernelCpu, WatchdogImpl, MeasuredBootImpl>(
-        &self,
-        kernel: &crate::Kernel<KernelCpu, WatchdogImpl, MeasuredBootImpl>,
-    ) where
-        KernelCpu: Cpu + Clone,
-        WatchdogImpl: Watchdog + Clone,
-        MeasuredBootImpl: MeasuredBoot,
-    {
-        if self.enabled {
-            self.spawn_worker(kernel);
-        }
-    }
-
-    fn offline<KernelCpu, WatchdogImpl, MeasuredBootImpl>(
-        &self,
-        _kernel: &crate::Kernel<KernelCpu, WatchdogImpl, MeasuredBootImpl>,
-        _successor: helios_hal::cpu::ProcessorId,
-    ) -> Result<(), crate::exec::OfflineRefusal>
-    where
-        KernelCpu: Cpu + Clone,
-        WatchdogImpl: Watchdog + Clone,
-        MeasuredBootImpl: MeasuredBoot,
-    {
-        if self.enabled {
-            // Dropping the local handle cancels the task; `ExecutorStep::offline`
-            // drops the future next and releases `drain_worker_busy`.
-            drop(self.worker.take());
-            self.write_serial.unregister_async_drain_worker();
-        }
-        Ok(())
-    }
-}
-
 pub fn run_component_host_processor_forever<
     CpuImpl,
     Net,
@@ -1798,8 +1644,7 @@ where
     // offline.
     let network = NetworkStep::start(&kernel, &debug_state);
     let http_client = PerProcessorHttpStep::start(&cpu, &kernel, &debug_state);
-    let debug_console = DebugConsoleDrainStep::start(&kernel, write_serial);
-    let steps = (network, (http_client, debug_console));
+    let steps = (network, http_client);
     let topology = kernel.topology();
     // Every backend's bootstrap processor reaches here only after starting
     // its secondaries, and a backend enables its mechanisms on a processor
@@ -1817,7 +1662,7 @@ where
         topology.bootstrap_processor,
     ) {
         ComponentHostProcessorRole::Kernel => {
-            run_kernel_processor_forever(cpu, kernel, debug_state, &steps, write_serial);
+            run_kernel_processor_forever(cpu, kernel, debug_state, &steps);
         }
         ComponentHostProcessorRole::SharedRuntime | ComponentHostProcessorRole::SystemComponent => {
             run_root_component_forever(
@@ -1885,7 +1730,6 @@ fn run_kernel_processor_forever<
     kernel: crate::Kernel<CpuImpl, WatchdogImpl, MeasuredBootImpl>,
     debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
     steps: &Steps,
-    write_serial: crate::DebugSerialWriter,
 ) -> !
 where
     CpuImpl: Cpu + Clone,
@@ -1896,19 +1740,10 @@ where
     MeasuredBootImpl: MeasuredBoot,
     Steps: crate::exec::ProcessorStep,
 {
-    use crate::IdlePoller as _;
-
     let processor_id = helios_hal::cpu::current_processor();
     let processor = processor_id.id();
     let stack = kernel_processor_profile_stack(processor);
-    let drain_enabled =
-        kernel.devices().has_debug_serial && processor_id != kernel.topology().bootstrap_processor;
-    let poller = DebugConsoleIdlePoller::new(
-        NetworkIdlePoller::new(debug_state.clone(), processor_id),
-        write_serial,
-        drain_enabled,
-    );
-    let mut ran_idle_work = false;
+    let poller = NetworkIdlePoller::new(debug_state.clone(), processor_id);
     loop {
         // Keep one call site to `run_until_stalled_with_steps` and outline the
         // profiling hooks as cold so PGO never splits or diverges inlining of
@@ -1925,18 +1760,8 @@ where
         }
 
         if progress != 0 {
-            if ran_idle_work {
-                ran_idle_work = false;
-                poller.on_busy_after_idle_work();
-            }
             continue;
         }
-
-        if poller.run_idle_work() {
-            ran_idle_work = true;
-            continue;
-        }
-        ran_idle_work = false;
 
         let outcome = kernel.park_until_work_with_poller(&poller);
         if debug_state.profiling_enabled() {

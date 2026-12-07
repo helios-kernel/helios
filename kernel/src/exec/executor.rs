@@ -1623,7 +1623,18 @@ impl Executor {
     /// lifecycle request's.
     #[inline]
     fn has_ready_work(&self) -> bool {
-        self.group.has_ready_work_for(self.owner_processor)
+        self.group
+            .queues(self.owner_processor)
+            .shared
+            .ready
+            .load(Ordering::SeqCst)
+            != 0
+            || self.group.any_node_ready()
+            || self
+                .group
+                .inner
+                .lifecycle
+                .departure_requested(self.owner_processor)
     }
 
     /// The executor's half of this processor going offline, run on it
@@ -2228,13 +2239,6 @@ impl ExecutorGroup {
 
     /// Whether at least one processor in this group is currently parked.
     /// `SeqCst`: the sender half of the idle handshake in `idle`'s module docs.
-    #[inline]
-    pub(crate) fn has_ready_work_for(&self, processor: ProcessorId) -> bool {
-        self.queues(processor).shared.ready.load(Ordering::SeqCst) != 0
-            || self.any_node_ready()
-            || self.inner.lifecycle.departure_requested(processor)
-    }
-
     #[inline]
     pub(crate) fn has_parked_processors(&self) -> bool {
         self.inner.parked_count.load(Ordering::SeqCst) != 0
