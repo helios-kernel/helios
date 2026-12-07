@@ -8,6 +8,7 @@ use std::path::Path;
 use console::Style;
 
 use crate::artifact_cache::CacheStats;
+use crate::ci_smoke::BootSmokeError;
 use crate::components::ComponentBuildError;
 use crate::prebuilt_artifact::{ArtifactFetchError, ArtifactStageError};
 use crate::wasi_sdk::WasiSdkError;
@@ -193,7 +194,23 @@ pub(crate) fn hint_for_error(error: &CliError) -> Option<String> {
         return hint_for_profile_fetch(fetch);
     }
 
+    if let CliError::BootSmoke(smoke) = error {
+        return hint_for_boot_smoke(smoke);
+    }
+
     None
+}
+
+fn hint_for_boot_smoke(error: &BootSmokeError) -> Option<String> {
+    match error {
+        BootSmokeError::InspectorSpawn { program, .. } => Some(format!(
+            "ensure `{program}` is built (or pass `--inspector <PATH>`)"
+        )),
+        BootSmokeError::MissingRuntimeDir { .. } => Some(
+            "pass `--runtime-dir <DIR>` so debug-serial and trace logs are retained".to_owned(),
+        ),
+        _ => None,
+    }
 }
 
 fn hint_for_profile_fetch(error: &ProfileFetchError) -> Option<String> {
@@ -559,6 +576,16 @@ mod tests {
             hint_for_error(&fetch_curl)
                 .expect("curl hint")
                 .contains("curl")
+        );
+
+        let missing_rt = CliError::BootSmoke(BootSmokeError::MissingRuntimeDir {
+            name: "iommu".to_owned(),
+            requirement: "debug-serial.log assertions",
+        });
+        assert!(
+            hint_for_error(&missing_rt)
+                .expect("missing runtime-dir hint")
+                .contains("--runtime-dir")
         );
     }
 

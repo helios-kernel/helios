@@ -49,6 +49,7 @@ use wit_component::ComponentEncoder;
 
 mod artifact_cache;
 mod boot_kernel;
+mod ci_smoke;
 mod components;
 mod diagnostics;
 mod kernel_image;
@@ -70,6 +71,8 @@ enum CliError {
     ArtifactFetch(#[from] prebuilt_artifact::ArtifactFetchError),
     #[error("{0}")]
     ArtifactStage(#[from] prebuilt_artifact::ArtifactStageError),
+    #[error("{0}")]
+    BootSmoke(#[from] ci_smoke::BootSmokeError),
     #[error("{0}")]
     ComponentBuild(#[from] components::ComponentBuildError),
     #[error("{0}")]
@@ -821,6 +824,9 @@ enum Commands {
     /// Stage a `kernel` or full bootable `image` artifact directory with its
     /// typed `manifest.json`.
     ArtifactStage(prebuilt_artifact::ArtifactStageCommand),
+    /// Boot a guest via `helios-inspector` and assert on stdout, inspector log,
+    /// debug serial, and wall-clock outputs.
+    BootSmoke(Box<ci_smoke::BootSmokeCommand>),
     /// Parse and statically validate a `component.toml` directory tree and emit
     /// static native Rust routing tables and supervisor definitions.
     ComponentCodegen(components::ComponentCodegenCommand),
@@ -1394,6 +1400,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 root.as_ref().map(WorkspaceRoot::path),
             )?)
         }
+        Commands::BootSmoke(command) => Ok(ci_smoke::run(&command)?),
         Commands::ComponentCodegen(command) => Ok(components::run_component_codegen(
             &command,
             cli.workspace_root.as_deref(),
