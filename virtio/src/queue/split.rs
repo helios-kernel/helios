@@ -134,6 +134,19 @@ impl<T: VirtioTransport> RingOps<T> for SplitRing<T> {
         self.read_used_idx() != self.last_used_idx
     }
 
+    fn used_ring_view(&self) -> super::UsedRingView {
+        let base = self.device_area.as_ptr().cast::<u16>();
+        // SAFETY: `device_area` is `4 + size * size_of::<UsedElem>() + 2`
+        // bytes and 4-byte aligned, so `u16` offset 1 (`used.idx`) is 2-byte
+        // aligned and inside the resident allocation for the ring's lifetime.
+        let used_idx = unsafe { base.add(1) };
+        super::UsedRingView::split(used_idx)
+    }
+
+    fn used_cursor_bits(&self) -> u32 {
+        (u32::from(self.interrupts_suppressed) << 16) | u32::from(self.last_used_idx)
+    }
+
     fn suppress_interrupts(&mut self) {
         self.interrupts_suppressed = true;
         if self.core.features.event_idx() {
