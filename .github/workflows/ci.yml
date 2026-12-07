@@ -294,6 +294,7 @@ jobs:
             | map(select(.value.command and (.key as $name | $lanes | index($name))))
             | map({name: .key, command: .value.command,
                    "rust-cache": (.value["rust-cache"] // false),
+                   "rust-cache-workspaces": (.value["rust-cache-workspaces"] // "helios"),
                    "helios-cli": (((.value["helios-cli"] // []) | index("x64")) != null),
                    "guest-wasm": (.value["guest-wasm"] // ""),
                    "warm": (.value.warm // "")})' .github/ci-lanes.json)"
@@ -567,6 +568,18 @@ jobs:
           name: helios-wasm-cache-${{ runner.os }}-${{ runner.arch }}-${{ matrix.profile }}
           path: ${{ github.workspace }}/wasm-cache
           branch: ${{ github.event.repository.default_branch }}
+      - name: Restore shared Cargo git cache
+        uses: ./helios/.github/actions/artifact-restore
+        with:
+          name: helios-cargo-git-${{ hashFiles('helios/Cargo.lock') }}
+          path: /usr/local/cargo/git
+          branch: ${{ github.event.repository.default_branch }}
+      - name: Restore shared Cargo registry cache
+        uses: ./helios/.github/actions/artifact-restore
+        with:
+          name: helios-cargo-registry-${{ hashFiles('helios/Cargo.lock') }}
+          path: /usr/local/cargo/registry
+          branch: ${{ github.event.repository.default_branch }}
       # The guest programs build in the profile the matrix names; the tool
       # that drives them is downloaded directly from `build-helios-cli-x64`.
       - uses: ./helios/.github/actions/helios-cli
@@ -682,19 +695,26 @@ jobs:
           name: helios-cargo-registry-${{ hashFiles('helios/Cargo.lock') }}
           path: /usr/local/cargo/registry
           branch: ${{ github.event.repository.default_branch }}
+      # Point `rust-cache`'s own `CARGO_HOME` at an empty directory while
+      # forwarding the real `/usr/local/cargo` to `cargo`/`rustc`/`rustup` via
+      # `cmd-format`. That keeps the shared ~783 MiB Cargo git and registry
+      # caches (restored once above) out of every per-lane `v0-rust-*` cache
+      # without deleting `/usr/local/cargo` before `rust-cache`'s post step
+      # runs `cargo metadata` (which otherwise re-cloned Wasmtime and uploaded
+      # it inside every lane, overflowing GitHub's 10 GiB cache cap).
       - uses: Swatinem/rust-cache@v2
         if: matrix.rust-cache
+        env:
+          CARGO_HOME: /tmp/rust-cache-empty-cargo-home
         with:
-          workspaces: helios
+          workspaces: ${{ matrix.rust-cache-workspaces }}
+          cmd-format: env CARGO_HOME=/usr/local/cargo {0}
           key: ${{ matrix.name }}
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: ${{ matrix.name }}
         working-directory: helios
         run: ${{ matrix.command }}
-      - name: Strip shared Cargo dirs before per-lane rust-cache save
-        if: matrix.rust-cache && github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: rm -rf /usr/local/cargo/git /usr/local/cargo/registry
 
   checks:
     name: ${{ matrix.name }}
@@ -761,8 +781,11 @@ jobs:
           branch: ${{ github.event.repository.default_branch }}
       - uses: Swatinem/rust-cache@v2
         if: matrix.rust-cache
+        env:
+          CARGO_HOME: /tmp/rust-cache-empty-cargo-home
         with:
-          workspaces: helios
+          workspaces: ${{ matrix.rust-cache-workspaces }}
+          cmd-format: env CARGO_HOME=/usr/local/cargo {0}
           key: ${{ matrix.name }}
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -803,9 +826,6 @@ jobs:
           name: helios-cargo-registry-${{ hashFiles('helios/Cargo.lock') }}
           path: /usr/local/cargo/registry
           retention-days: 14
-      - name: Strip shared Cargo dirs before per-lane rust-cache save
-        if: matrix.rust-cache && github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: rm -rf /usr/local/cargo/git /usr/local/cargo/registry
 
   # The lanes that read the guest wasm start beside `wasm-debug` after
   # `build-helios-cli-x64`: their setup and test compilation need no guest
@@ -4569,7 +4589,7 @@ jobs:
           set -euo pipefail
           input_hash="$(
             git ls-files --cached --others --exclude-standard -z -- \
-              api api-macro artifact component-manager hal inspector inspector-protocol \
+              artifact btrfs hal inspector inspector-protocol \
               inspector-shell nu-shell oci ops profdata wit-rpc wit-rpc-macro \
               workspace-root wit Cargo.toml Cargo.lock rust-toolchain.toml .cargo/config.toml \
               | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}'
@@ -4582,6 +4602,40 @@ jobs:
           name: helios-inspector-v2-release-${{ runner.os }}-${{ runner.arch }}-${{ steps.inspector-meta.outputs.input_hash }}
           path: ${{ runner.temp }}/helios-inspector-release
           branch: ${{ github.event.repository.default_branch }}
+      - name: Make the pinned toolchain the only one rust-cache sees
+        if: steps.inspector-cache.outputs.hit != 'true'
+        shell: bash
+        working-directory: helios
+        run: |
+          rustup toolchain install
+          pinned="$(rustup show active-toolchain | cut -d' ' -f1)"
+          rustup default "$pinned"
+          (rustup toolchain list --quiet | grep -vxF "$pinned" || true) | xargs -r -n1 rustup toolchain uninstall
+          rustup toolchain list
+      - name: Restore shared Cargo git cache
+        if: steps.inspector-cache.outputs.hit != 'true'
+        uses: ./helios/.github/actions/artifact-restore
+        with:
+          name: helios-cargo-git-${{ hashFiles('helios/Cargo.lock') }}
+          path: /usr/local/cargo/git
+          branch: ${{ github.event.repository.default_branch }}
+      - name: Restore shared Cargo registry cache
+        if: steps.inspector-cache.outputs.hit != 'true'
+        uses: ./helios/.github/actions/artifact-restore
+        with:
+          name: helios-cargo-registry-${{ hashFiles('helios/Cargo.lock') }}
+          path: /usr/local/cargo/registry
+          branch: ${{ github.event.repository.default_branch }}
+      - uses: Swatinem/rust-cache@v2
+        if: steps.inspector-cache.outputs.hit != 'true'
+        env:
+          CARGO_HOME: /tmp/rust-cache-empty-cargo-home
+        with:
+          workspaces: helios
+          cmd-format: env CARGO_HOME=/usr/local/cargo {0}
+          key: linux-syscalls-inspector-${{ matrix.vm_arch }}
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build inspector
         if: steps.inspector-cache.outputs.hit != 'true'
         shell: bash
@@ -4619,11 +4673,13 @@ jobs:
         vm_arch: [aarch64]
     steps: *linux-syscalls-inspector-steps
 
-  # Build the signed guest image once per architecture. No shard compiles it.
+  # Build the signed guest image once per architecture. Starts beside
+  # `linux-syscalls-inspector-*` and `wasm-debug` after `build-helios-cli-*`
+  # and waits for both run artifacts right before `Build the Linux guest image`.
   linux-syscalls-image-x86-64:
     name: linux-syscalls-image (${{ matrix.vm_arch }})
-    needs: [changes, build-helios-cli-x64, linux-syscalls-inspector-x86-64, kernel-profile]
-    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.build-helios-cli-x64.result == 'success' && needs.linux-syscalls-inspector-x86-64.result == 'success' && (needs.kernel-profile.result == 'success' || needs.kernel-profile.result == 'skipped') }}
+    needs: [changes, build-helios-cli-x64, kernel-profile]
+    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.build-helios-cli-x64.result == 'success' && (needs.kernel-profile.result == 'success' || needs.kernel-profile.result == 'skipped') }}
     runs-on: ubuntu-24.04
     container: *linux-syscalls-container
     timeout-minutes: 15
@@ -4687,16 +4743,14 @@ jobs:
           path: /usr/local/cargo/registry
           branch: ${{ github.event.repository.default_branch }}
       - uses: Swatinem/rust-cache@v2
+        env:
+          CARGO_HOME: /tmp/rust-cache-empty-cargo-home
         with:
           workspaces: helios
+          cmd-format: env CARGO_HOME=/usr/local/cargo {0}
           key: linux-syscalls-image-${{ matrix.vm_arch }}
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Download the release inspector
-        uses: actions/download-artifact@v4
-        with:
-          name: helios-inspector-${{ matrix.vm_arch }}-release
-          path: helios/target/release
       - name: Stage Limine bootloader share
         shell: bash
         run: |
@@ -4738,15 +4792,20 @@ jobs:
         with:
           profile: debug
           path: helios/target/wasm-programs/debug
+      - name: Download the release inspector
+        uses: ./helios/.github/actions/wait-run-artifact
+        with:
+          artifact: helios-inspector-${{ matrix.vm_arch }}-release
+          job: linux-syscalls-inspector (${{ matrix.vm_arch }})
+          path: prebuilt-inspector
       - name: Build the Linux guest image
         shell: bash
         working-directory: helios
-        env:
-          HELIOS_INSPECTOR_BIN: ${{ github.workspace }}/helios/target/release/helios
         run: |
           set -euo pipefail
-          chmod +x target/release/helios
-          ./target/release/helios vm --arch "${{ matrix.vm_arch }}" --release \
+          inspector="${GITHUB_WORKSPACE}/prebuilt-inspector/helios"
+          chmod +x "${inspector}"
+          HELIOS_INSPECTOR_BIN="${inspector}" "${inspector}" vm --arch "${{ matrix.vm_arch }}" --release \
             --guest-programs-profile debug \
             --kernel-feature linux --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --no-compiler-plugin build
       - name: Stage prebuilt kernel and image artifacts
@@ -4797,14 +4856,11 @@ jobs:
           name: helios-cwasm-cache-linux-syscalls-${{ runner.os }}-${{ runner.arch }}
           path: ${{ env.HELIOS_ARTIFACT_CACHE }}
           retention-days: 14
-      - name: Strip shared Cargo dirs before per-lane rust-cache save
-        if: github.ref == 'refs/heads/main'
-        run: rm -rf /usr/local/cargo/git /usr/local/cargo/registry
 
   linux-syscalls-image-aarch64:
     name: linux-syscalls-image (${{ matrix.vm_arch }})
-    needs: [changes, build-helios-cli-arm64, linux-syscalls-inspector-aarch64]
-    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.build-helios-cli-arm64.result == 'success' && needs.linux-syscalls-inspector-aarch64.result == 'success' }}
+    needs: [changes, build-helios-cli-arm64]
+    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.build-helios-cli-arm64.result == 'success' }}
     runs-on: ubuntu-24.04-arm
     container: *linux-syscalls-container
     timeout-minutes: 15
@@ -4822,8 +4878,8 @@ jobs:
 
   linux-syscalls-x86-64:
     name: linux-syscalls (${{ matrix.arch }} ${{ matrix.shard }}/${{ matrix.shards }})
-    needs: [changes, linux-syscalls-build-x86-64, linux-syscalls-image-x86-64]
-    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.linux-syscalls-build-x86-64.result == 'success' && needs.linux-syscalls-image-x86-64.result == 'success' }}
+    needs: [changes, linux-syscalls-build-x86-64, linux-syscalls-inspector-x86-64, linux-syscalls-image-x86-64]
+    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.linux-syscalls-build-x86-64.result == 'success' && needs.linux-syscalls-inspector-x86-64.result == 'success' && needs.linux-syscalls-image-x86-64.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ needs.changes.outputs.linux_suite_mode == 'full' && 60 || 15 }}
     permissions:
@@ -4965,8 +5021,8 @@ jobs:
 
   linux-syscalls-aarch64:
     name: linux-syscalls (${{ matrix.arch }} ${{ matrix.shard }}/${{ matrix.shards }})
-    needs: [changes, linux-syscalls-build-aarch64, linux-syscalls-image-aarch64]
-    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.linux-syscalls-build-aarch64.result == 'success' && needs.linux-syscalls-image-aarch64.result == 'success' }}
+    needs: [changes, linux-syscalls-build-aarch64, linux-syscalls-inspector-aarch64, linux-syscalls-image-aarch64]
+    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.linux-syscalls-build-aarch64.result == 'success' && needs.linux-syscalls-inspector-aarch64.result == 'success' && needs.linux-syscalls-image-aarch64.result == 'success' }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: ${{ needs.changes.outputs.linux_suite_mode == 'full' && 60 || 15 }}
     permissions:

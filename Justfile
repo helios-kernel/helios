@@ -453,7 +453,7 @@ test-host-tools-compiler:
     HELIOS_COMPILER_PLUGIN_WASM="$plugin" cargo nextest run {{ host_tool_compiler_packages }}
 
 test-ops-py:
-    uv sync --locked --directory "{{ repo_root }}/ops-py" --extra dev
+    CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-{{ repo_root }}/ops-py/target}" uv sync --locked --directory "{{ repo_root }}/ops-py" --extra dev
     uv run --directory "{{ repo_root }}/ops-py" --extra dev --no-sync ruff check
     uv run --directory "{{ repo_root }}/ops-py" --extra dev --no-sync pytest
 
@@ -581,18 +581,20 @@ check-host:
     out_dir="{{ repo_root }}/target/kernel-prebuild/${target}/{{ default_profile }}"
     {{ cli }} kernel-keys --out-dir "${out_dir}"
     export HELIOS_KERNEL_ROOT_PUBLIC_KEY="${out_dir}/helios-root-public.key"
-    cargo check -p helios-kernel
-    cargo check -p helios
-    cargo check -p helios-component-manager
+    cargo check \
+        -p helios-kernel \
+        -p helios \
+        -p helios-component-manager \
+        -p helios-hosted \
+        -p helios-oci \
+        -p helios-ops \
+        -p helios-inspector-shell \
+        -p helios-inspector \
+        -p helios-nu \
+        -p helios-wit-rpc \
+        -p helios-compositor-render \
+        -p helios-desktop-text-check
     cargo check -p helios-component-manager --features dynamic-components
-    cargo check -p helios-hosted
-    cargo check -p helios-oci
-    cargo check -p helios-ops
-    cargo check -p helios-inspector-shell
-    cargo check -p helios-inspector
-    cargo check -p helios-nu
-    cargo check -p helios-wit-rpc
-    cargo check -p helios-compositor-render -p helios-desktop-text-check
     cargo check --manifest-path ops-py/Cargo.toml --all-targets --features extension-module
 
 # Run hosted embedded-debugger smoke test.
