@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use futures_io::AsyncRead;
 use futures_lite::io::{AsyncReadExt, Cursor};
-use helios_inspector_protocol::auth::{AuthError, ClientIdentity, TransportKind, client_handshake};
+use helios_inspector_protocol::auth::{
+    AuthError, ClientIdentity, TransportKind, client_handshake_with_console,
+};
 use helios_inspector_protocol::wire::ConsoleLineSink;
 use helios_wit_rpc::RpcError;
 use helios_wit_rpc::inspector::helios::system::inspect;
@@ -148,9 +150,10 @@ pub(crate) async fn connect_after_boot_with_expectation(
 ) -> Result<RpcClient, BootError> {
     let (read, mut write) = io.into_split();
     let mut read = wait_for_boot_with_expectation(read, expectation).await?;
+    let (console, console_sink) = ConsoleEcho::remote_serial();
     let mut server_public_key = None;
     if let Some(identity) = identity {
-        let (hello, _, _) = client_handshake(
+        let (hello, _, _) = client_handshake_with_console(
             &mut read,
             &mut write,
             TransportKind::Serial,
@@ -158,11 +161,13 @@ pub(crate) async fn connect_after_boot_with_expectation(
             None,
             None,
             None,
+            Some(&console_sink),
         )
         .await?;
         server_public_key = Some(hello.machine_public_key);
     }
-    let mut client = RpcClient::new(read, write)?.with_server_public_key(server_public_key);
+    let mut client = RpcClient::with_console(read, write, console, console_sink)?
+        .with_server_public_key(server_public_key);
     wait_until_ready(&mut client).await?;
     Ok(client)
 }
