@@ -18,7 +18,9 @@
 extern crate alloc;
 
 mod address_space;
+pub mod ept;
 pub mod memory_type;
+pub mod mmio;
 pub mod shootdown;
 
 use core::alloc::Layout;

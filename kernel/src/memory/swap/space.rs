@@ -1,8 +1,9 @@
 //! The address-space half of swap, written once for every backend.
 //!
-//! A backend's address space forwards its `swap_out_page`, `swap_in_page`,
-//! `scan_committed_pages` and `drain_orphaned_swap_tokens` here and
-//! supplies the page-table encoding through [`SwapLeafFormat`].
+//! A backend's address space forwards its `detach_pages`, `put_back_page`,
+//! `free_detached_page`, `swap_in_page`, `scan_committed_pages` and
+//! `drain_orphaned_swap_tokens` here and supplies the page-table encoding
+//! through [`SwapLeafFormat`].
 //!
 //! # Concurrency contract
 //!
@@ -16,9 +17,11 @@
 //! reservation lock first: reservation lock then `orphans`, reservation
 //! lock then the pool.
 //!
-//! [`SwapSpace::drain_orphaned_swap_tokens`] takes only `orphans`. Nothing here
-//! blocks, awaits or fans out to another processor beyond what a
-//! [`SwapLeafFormat::detach`] does for the shootdown it owes.
+//! [`SwapSpace::drain_orphaned_swap_tokens`] takes only `orphans`.
+//! [`SwapSpace::free_detached_page`] takes only the user pool's lock.
+//! Nothing here blocks, awaits or fans out to another processor beyond
+//! what [`SwapLeafFormat::detached`] and [`SwapLeafFormat::accessed_cleared`]
+//! do for the shootdowns they owe.
 //!
 //! # Order of a swap-out
 //!
@@ -32,11 +35,13 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use core::ptr;
+use core::ptr::{self, NonNull};
 
 use helios_hal::cpu::current_processor;
 use helios_hal::pmm::PhysFrame;
-use helios_hal::vmm::{AddressSpaceError, PageAge, PageFlags, SwapToken, VirtAddr};
+use helios_hal::vmm::{
+    AddressSpaceError, DetachedPage, PageAge, PageFlags, PutBackError, SwapToken, VirtAddr,
+};
 
 use super::leaf::{AGE_BATCH_PAGES, SwapLeafFormat};
 use crate::memory::owner::MemoryOwner;
@@ -61,44 +66,133 @@ impl SwapSpace {
         }
     }
 
-    /// Detaches the committed page at `addr` and copies it into `out`.
+    /// Detaches a batch of committed pages, issuing one shootdown per
+    /// contiguous run of detached pages and leaving each detached page's
+    /// frame allocated in [`DetachedPage`].
     ///
-    /// The tracker records the page as swapped, the format replaces the
-    /// leaf and completes the shootdown, and only then are the bytes read
-    /// from the frame, which is freed last. A failed detach leaves the
-    /// tracker as it was and frees nothing.
-    pub fn swap_out_page<F: SwapLeafFormat>(
+    /// For each `(addr, token)` in `requests`, the tracker records the
+    /// page as swapped and `format.detach` replaces its leaf. A page that
+    /// cannot be detached leaves its tracker bookkeeping and leaf
+    /// untouched, records its error in `out`, and does not stop the rest
+    /// of the batch. Every contiguous run of actually-detached pages is
+    /// shot down via [`SwapLeafFormat::detached`] before this method
+    /// returns, so every returned [`DetachedPage`] is safe to read
+    /// immediately and owns its frame until freed
+    /// ([`Self::free_detached_page`]) or remapped back
+    /// ([`Self::put_back_page`]).
+    pub fn detach_pages<F: SwapLeafFormat>(
         &self,
         tracker: &mut ReservationTracker,
         format: &F,
-        addr: VirtAddr,
-        token: SwapToken,
-        out: &mut [u8],
-    ) -> Result<PageFlags, AddressSpaceError> {
-        if out.len() != PhysFrame::SIZE {
-            return Err(AddressSpaceError::BadPageBuffer);
-        }
-        if !addr.is_page_aligned() {
-            return Err(AddressSpaceError::Misaligned);
-        }
-        let flags = tracker.record_swap_out(addr, token)?;
-        let frame = match format.detach(tracker, addr, token) {
-            Ok(frame) => frame,
-            Err(error) => {
-                // Nothing moved; put the bookkeeping back the way it was.
-                restore_committed(tracker, addr);
-                return Err(error);
+        requests: &[(VirtAddr, SwapToken)],
+        out: &mut Vec<Result<DetachedPage, AddressSpaceError>>,
+    ) {
+        out.reserve(requests.len());
+        let mut run_start = VirtAddr::new(0);
+        let mut run_pages = 0_usize;
+
+        for &(addr, token) in requests {
+            if !addr.is_page_aligned() {
+                out.push(Err(AddressSpaceError::Misaligned));
+                continue;
             }
-        };
-        // SAFETY: `frame` is one whole frame this address space allocated,
-        // and `detach` returned only after every processor dropped its
-        // translation, so nothing writes it any more. `out` is exactly one
-        // page long (checked above) and cannot overlap a pool frame.
-        unsafe {
-            ptr::copy_nonoverlapping(frame.as_ptr(), out.as_mut_ptr(), PhysFrame::SIZE);
+            let flags = match tracker.record_swap_out(addr, token) {
+                Ok(flags) => flags,
+                Err(error) => {
+                    out.push(Err(error));
+                    continue;
+                }
+            };
+            let frame = match format.detach(tracker, addr, token) {
+                Ok(frame) => frame,
+                Err(error) => {
+                    // Nothing moved; put the bookkeeping back the way it was.
+                    restore_committed(tracker, addr);
+                    out.push(Err(error));
+                    continue;
+                }
+            };
+
+            let contiguous = run_pages != 0
+                && run_start.raw().checked_add(run_pages * PhysFrame::SIZE) == Some(addr.raw());
+            if run_pages != 0 && !contiguous {
+                format.detached(run_start, run_pages);
+                run_pages = 0;
+            }
+            if run_pages == 0 {
+                run_start = addr;
+            }
+            run_pages += 1;
+
+            // SAFETY: `frame` is one whole frame this address space allocated
+            // and `out` is borrowed exclusively until this method returns, by
+            // which point `format.detached` has completed the shootdown for
+            // every detached run so no processor can write to `frame`.
+            out.push(Ok(unsafe { DetachedPage::new(addr, token, flags, frame) }));
         }
-        deallocate_user_frame_on(current_processor(), frame);
-        Ok(flags)
+
+        if run_pages != 0 {
+            format.detached(run_start, run_pages);
+        }
+    }
+
+    /// Puts a detached page back by remapping its still-allocated frame,
+    /// allocating no new frame and issuing no remote shootdown.
+    ///
+    /// On `Ok(())`, the address space owns the frame again and the page
+    /// carries the flags currently recorded in `tracker` (reflecting any
+    /// `protect` that ran while the page was detached). On `Err`, the
+    /// caller retains ownership of the [`DetachedPage`] inside
+    /// [`PutBackError`]; [`AddressSpaceError::NotSwapped`] means the page
+    /// was unmapped, decommitted, committed over, or substituted while
+    /// detached.
+    ///
+    /// # Panics
+    ///
+    /// If the tracker holds the page swapped out under `page.token()` and
+    /// `format` says its leaf does not carry that token: the two are
+    /// written under one lock, so they cannot disagree.
+    pub fn put_back_page<F: SwapLeafFormat>(
+        &self,
+        tracker: &mut ReservationTracker,
+        format: &F,
+        page: DetachedPage,
+    ) -> Result<(), PutBackError> {
+        let addr = page.addr();
+        let token = page.token();
+        if !addr.is_page_aligned() {
+            return Err(PutBackError {
+                page,
+                error: AddressSpaceError::Misaligned,
+            });
+        }
+        let Some(entry) = tracker.swap_entry(addr) else {
+            return Err(PutBackError {
+                page,
+                error: AddressSpaceError::NotSwapped,
+            });
+        };
+        if entry.token != token {
+            return Err(PutBackError {
+                page,
+                error: AddressSpaceError::NotSwapped,
+            });
+        }
+        match attach_frame(tracker, format, addr, entry, page.frame()) {
+            Ok(()) => {
+                // Ownership of the frame moved back into the page table (or,
+                // on `hosted`, `format.attach` copied it and returned it to
+                // the pool).
+                let _ = page.into_frame();
+                Ok(())
+            }
+            Err(error) => Err(PutBackError { page, error }),
+        }
+    }
+
+    /// Returns a detached page's still-allocated frame to the user pool.
+    pub fn free_detached_page(&self, page: DetachedPage) {
+        deallocate_user_frame_on(current_processor(), page.into_frame());
     }
 
     /// Puts a swapped-out page back from `bytes`: fills a fresh frame
@@ -139,24 +233,10 @@ impl SwapSpace {
         unsafe {
             ptr::copy_nonoverlapping(bytes.as_ptr(), frame.as_ptr(), PhysFrame::SIZE);
         }
-        // The page counts as committed from here, which is what a format
-        // that derives hardware state from the bookkeeping needs to see.
-        let taken = tracker
-            .take_swap_entry(addr)
-            .expect("a swap entry the tracker just returned is still there under the same lock");
-        debug_assert_eq!(taken, entry);
-        match format.attach(tracker, addr, entry.token, frame, entry.flags) {
+        match attach_frame(tracker, format, addr, entry, frame) {
             Ok(()) => Ok(entry.token),
-            Err(AddressSpaceError::NotSwapped) => panic!(
-                "swap bookkeeping and the page table disagree at {:#x}: the tracker holds a swap \
-                 entry for token {}, the leaf carries {:?}",
-                addr.raw(),
-                entry.token.raw(),
-                format.swapped_token(addr).map(SwapToken::raw),
-            ),
             Err(error) => {
                 deallocate_user_frame_on(current_processor(), frame);
-                restore_swapped(tracker, addr, entry);
                 Err(error)
             }
         }
@@ -255,6 +335,38 @@ impl SwapSpace {
             visit(token);
         }
         count
+    }
+}
+
+/// Moves `addr` from swapped back to committed in `tracker` and installs
+/// `frame` via `format.attach`. On a non-`NotSwapped` error, restores the
+/// swap entry in `tracker` and leaves ownership of `frame` with the caller.
+fn attach_frame<F: SwapLeafFormat>(
+    tracker: &mut ReservationTracker,
+    format: &F,
+    addr: VirtAddr,
+    entry: SwapEntry,
+    frame: NonNull<u8>,
+) -> Result<(), AddressSpaceError> {
+    // The page counts as committed from here, which is what a format that
+    // derives hardware state from the bookkeeping needs to see.
+    let taken = tracker
+        .take_swap_entry(addr)
+        .expect("a swap entry the tracker just returned is still there under the same lock");
+    debug_assert_eq!(taken, entry);
+    match format.attach(tracker, addr, entry.token, frame, entry.flags) {
+        Ok(()) => Ok(()),
+        Err(AddressSpaceError::NotSwapped) => panic!(
+            "swap bookkeeping and the page table disagree at {:#x}: the tracker holds a swap \
+             entry for token {}, the leaf carries {:?}",
+            addr.raw(),
+            entry.token.raw(),
+            format.swapped_token(addr).map(SwapToken::raw),
+        ),
+        Err(error) => {
+            restore_swapped(tracker, addr, entry);
+            Err(error)
+        }
     }
 }
 

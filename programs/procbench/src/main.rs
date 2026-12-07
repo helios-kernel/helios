@@ -419,33 +419,36 @@ async fn pingpong(rounds: u64, bytes: u64, child: ChildSpec) -> Result<(), Procb
 
     let mut samples =
         LatencySamples::with_capacity(usize::try_from(rounds).expect("rounds fit usize"));
-    let mut pending = Vec::with_capacity(message_len);
+    let mut message = vec![0u8; message_len];
+    let mut write_buf = Vec::with_capacity(message_len);
+    let mut reply = Vec::with_capacity(message_len);
     for round in 0..rounds {
-        let message: Vec<u8> = (0..message_len)
-            .map(|index| (round as usize + index) as u8)
-            .collect();
+        for (index, byte) in message.iter_mut().enumerate() {
+            *byte = (round as usize + index) as u8;
+        }
+        write_buf.clear();
+        write_buf.extend_from_slice(&message);
+        reply.clear();
         let started = Instant::now();
-        let unwritten = writer.write_all(message.clone()).await;
-        if !unwritten.is_empty() {
+        write_buf = writer.write_all(write_buf).await;
+        if !write_buf.is_empty() {
             return Err(ProcbenchError::StdinClosed {
                 written: round * bytes,
                 total: rounds * bytes,
             });
         }
-        pending.clear();
-        while pending.len() < message_len {
-            let (result, chunk) = stdout
-                .read(Vec::with_capacity(message_len - pending.len()))
-                .await;
-            pending.extend_from_slice(&chunk);
-            if chunk.is_empty() && helios_api::stream_closed(result) {
+        while reply.len() < message_len {
+            let prev = reply.len();
+            let (result, buf) = stdout.read(reply).await;
+            reply = buf;
+            if reply.len() == prev && helios_api::stream_closed(result) {
                 return Err(ProcbenchError::NoOutput {
                     path: child.path.clone(),
                 });
             }
         }
         samples.record(started.elapsed());
-        if pending != message {
+        if reply != message {
             return Err(ProcbenchError::CorruptEcho { round });
         }
     }
@@ -467,6 +470,7 @@ async fn stream(total: u64, child: ChildSpec) -> Result<(), ProcbenchError> {
     let started = Instant::now();
     let (tx, rx) = channel::bounded(1);
     task::spawn(async move {
+        let mut chunk = Vec::with_capacity(STREAM_CHUNK_BYTES);
         let mut written = 0u64;
         let outcome = loop {
             if written >= total {
@@ -474,11 +478,12 @@ async fn stream(total: u64, child: ChildSpec) -> Result<(), ProcbenchError> {
             }
             let len = usize::try_from((total - written).min(STREAM_CHUNK_BYTES as u64))
                 .expect("chunk fits usize");
-            let chunk: Vec<u8> = (0..len)
-                .map(|index| (written as usize + index) as u8)
-                .collect();
-            let unwritten = writer.write_all(chunk).await;
-            if !unwritten.is_empty() {
+            chunk.resize(len, 0);
+            for (index, byte) in chunk.iter_mut().enumerate() {
+                *byte = (written as usize + index) as u8;
+            }
+            chunk = writer.write_all(chunk).await;
+            if !chunk.is_empty() {
                 break Err(ProcbenchError::StdinClosed { written, total });
             }
             written += len as u64;
@@ -488,11 +493,14 @@ async fn stream(total: u64, child: ChildSpec) -> Result<(), ProcbenchError> {
         let _ = tx.send(outcome).await;
     });
 
+    let mut read_buf = Vec::with_capacity(READ_CHUNK_BYTES);
     let mut echoed = 0u64;
     loop {
-        let (result, chunk) = stdout.read(Vec::with_capacity(READ_CHUNK_BYTES)).await;
-        echoed += chunk.len() as u64;
-        if chunk.is_empty() && helios_api::stream_closed(result) {
+        read_buf.clear();
+        let (result, buf) = stdout.read(read_buf).await;
+        read_buf = buf;
+        echoed += read_buf.len() as u64;
+        if read_buf.is_empty() && helios_api::stream_closed(result) {
             break;
         }
     }

@@ -32,10 +32,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh label create "dependencies" --description "Dependency updates" --color "0075ca" 2>/dev/null || true
+          existing=$(gh issue list --label "dependencies" --state open --limit 100 --json number,title --jq 'map(select(.title == "Outdated dependencies")) | .[0].number' 2>/dev/null || true)
 
           if [ ! -s outdated.txt ]; then
             echo "No outdated dependencies"
-            existing=$(gh issue list --label "dependencies" --state open --json number --jq '.[0].number' 2>/dev/null || true)
             if [ -n "$existing" ] && [ "$existing" != "null" ]; then
               gh issue close "$existing" -c "All dependencies are up to date."
             fi
@@ -53,8 +53,6 @@ jobs:
           _Last checked: $(date -u +%Y-%m-%dT%H:%M:%SZ) · updated weekly_
           BODY
           )
-
-          existing=$(gh issue list --label "dependencies" --state open --json number --jq '.[0].number' 2>/dev/null || true)
 
           if [ -n "$existing" ] && [ "$existing" != "null" ]; then
             gh issue edit "$existing" --body "$body"

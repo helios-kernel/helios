@@ -149,7 +149,7 @@ the same Wasmtime revision. The suite, its pins and its statistics are
 described in [docs/benchmarks.md](docs/benchmarks.md).
 
 <!-- helios-bench:begin run=33959252438 -->
-Numbers below are from CI run [33959252438](https://github.com/lexoliu/helios/actions/runs/33959252438) on GitHub's shared runners in advisory mode: they show the shape of the comparison, not a publishable result, until the dedicated runners described in [docs/benchmarks.md](docs/benchmarks.md) exist.
+Numbers below are from CI run [33959252438](https://github.com/helios-kernel/helios/actions/runs/33959252438) on GitHub's shared runners in advisory mode: they show the shape of the comparison, not a publishable result, until the dedicated runners described in [docs/benchmarks.md](docs/benchmarks.md) exist.
 Each cell is the median warm wall time in milliseconds with its 95% bootstrap interval; the "vs" columns divide the other side's median by Helios's, so above 1x Helios is faster. Same QEMU, accelerator, vCPUs, memory and virtio devices on every side; Linux + Wasmtime runs the same wasm precompiled by the same Wasmtime revision Helios vendors. Methodology, pins and the full tables: [docs/benchmarks.md](docs/benchmarks.md).
 
 **x86-64-kvm** — AMD EPYC 7763 64-Core Processor, kvm, noise floor +15.1%
