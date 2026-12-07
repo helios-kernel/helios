@@ -101,11 +101,11 @@ pub(crate) use views::{caller_memory, guest_memory, view_trap};
 pub use helios_unix::{ChildTermination, SignalTermination};
 pub use service::{
     BlobHandle, ChildExit, ChildHandle, ClientImageSurfaceHandle, ClientSurfaceHandle,
-    CommandBufferHandle, ContainerHandle, ContextHandle, DisplayHandle, GpuHandle,
-    InputDeviceHandle, PlaybackHandle, ProviderHandle, SurfaceHandle, UserProgramService,
-    install_component_host_program_service, install_program_service,
-    run_component_host_processor_forever, run_program_workers_forever, run_root_component_forever,
-    run_root_component_once,
+    CommandBufferHandle, ContainerHandle, ContextHandle, CwasmCacheScrubReport, CwasmCacheStats,
+    DisplayHandle, GpuHandle, InputDeviceHandle, PERSISTENT_CWASM_CACHE_DIR, PlaybackHandle,
+    ProviderHandle, SurfaceHandle, UserProgramService, install_component_host_program_service,
+    install_program_service, run_component_host_processor_forever, run_program_workers_forever,
+    run_root_component_forever, run_root_component_once,
 };
 pub(crate) use service::{
     Preview1SignalExit, ProgramArgv, ProgramExecContext, ProgramSource, WasixSignalState,

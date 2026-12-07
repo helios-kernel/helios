@@ -1907,9 +1907,38 @@ impl AddressSpace for RiscvUserAddressSpace {
         self.swap.free_detached_page(page);
     }
 
-    fn swap_in_page(&self, addr: VirtAddr, bytes: &[u8]) -> Result<SwapToken, AddressSpaceError> {
-        self.swap
-            .swap_in_page(&mut self.state.lock().reservations, self, addr, bytes)
+    fn swap_in_page<Fill>(
+        &self,
+        addr: VirtAddr,
+        expected: SwapToken,
+        fill: Fill,
+    ) -> Result<(), AddressSpaceError>
+    where
+        Fill: FnOnce(&mut [u8]),
+    {
+        struct ReservationsGuard<'a>(spin::MutexGuard<'a, AddressSpaceState>);
+
+        impl core::ops::Deref for ReservationsGuard<'_> {
+            type Target = ReservationTracker;
+
+            fn deref(&self) -> &Self::Target {
+                &self.0.reservations
+            }
+        }
+
+        impl core::ops::DerefMut for ReservationsGuard<'_> {
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                &mut self.0.reservations
+            }
+        }
+
+        self.swap.swap_in_page(
+            self,
+            || ReservationsGuard(self.state.lock()),
+            addr,
+            expected,
+            fill,
+        )
     }
 
     fn swapped_token(&self, addr: VirtAddr) -> Option<SwapToken> {

@@ -174,11 +174,17 @@ fn verify_region(seed: u64, region: &[u8]) -> Result<(), ProcbenchError> {
 struct Counters {
     pages_out: u64,
     pages_in: u64,
+    pages_out_zero: u64,
+    pages_out_store: u64,
+    pages_out_disk_raw: u64,
+    pages_out_disk_compressed: u64,
+    faults_zero: u64,
+    faults_store: u64,
+    faults_disk: u64,
 }
 
 struct SwapMemorySample {
-    pages_out: u64,
-    pages_in: u64,
+    counters: Counters,
     memory_total_bytes: u64,
     memory_available_bytes: u64,
 }
@@ -197,7 +203,7 @@ fn read_u64(entries: &[inspect::Entry], path: &str) -> Option<u64> {
 }
 
 fn swap_memory_sample() -> Result<SwapMemorySample, ProcbenchError> {
-    let snap = inspect::snapshot_prefixes(&["/kernel/swap", "/kernel/memory"], 64)
+    let snap = inspect::snapshot_prefixes(&["/kernel/swap", "/kernel/memory"], 256)
         .map_err(|_| ProcbenchError::SwapUnavailable)?;
     let pages_out =
         read_u64(&snap.entries, "/kernel/swap/pages-out").ok_or(ProcbenchError::SwapUnavailable)?;
@@ -207,19 +213,29 @@ fn swap_memory_sample() -> Result<SwapMemorySample, ProcbenchError> {
     let memory_available_bytes =
         read_u64(&snap.entries, "/kernel/memory/available-bytes").unwrap_or(0);
     Ok(SwapMemorySample {
-        pages_out,
-        pages_in,
+        counters: Counters {
+            pages_out,
+            pages_in,
+            pages_out_zero: read_u64(&snap.entries, "/kernel/swap/zero/pages-out").unwrap_or(0),
+            pages_out_store: read_u64(&snap.entries, "/kernel/swap/store/pages-out").unwrap_or(0),
+            pages_out_disk_raw: read_u64(&snap.entries, "/kernel/swap/disk/pages-out-raw")
+                .unwrap_or(0),
+            pages_out_disk_compressed: read_u64(
+                &snap.entries,
+                "/kernel/swap/disk/pages-out-compressed",
+            )
+            .unwrap_or(0),
+            faults_zero: read_u64(&snap.entries, "/kernel/swap/faults/zero/count").unwrap_or(0),
+            faults_store: read_u64(&snap.entries, "/kernel/swap/faults/store/count").unwrap_or(0),
+            faults_disk: read_u64(&snap.entries, "/kernel/swap/faults/disk/count").unwrap_or(0),
+        },
         memory_total_bytes,
         memory_available_bytes,
     })
 }
 
 fn swap_counters() -> Result<Counters, ProcbenchError> {
-    let sample = swap_memory_sample()?;
-    Ok(Counters {
-        pages_out: sample.pages_out,
-        pages_in: sample.pages_in,
-    })
+    Ok(swap_memory_sample()?.counters)
 }
 
 /// A buffer the parent holds and keeps touching, so it is never idle.
@@ -365,16 +381,16 @@ pub(crate) async fn swap_cycle(options: Options, child: ChildSpec) -> Result<(),
         if resident_bytes == 0 {
             break;
         }
-        let evicted = sample.pages_out.saturating_sub(baseline.pages_out);
+        let evicted = sample.counters.pages_out.saturating_sub(baseline.pages_out);
         // A fail-fast guard against driving the machine into the OOM band
         // when swap never starts; it is not an estimate of pressure.
-        if sample.pages_out == baseline.pages_out
+        if sample.counters.pages_out == baseline.pages_out
             && sample.memory_available_bytes.saturating_mul(8) < sample.memory_total_bytes
         {
             return Err(ProcbenchError::MemoryFloor {
                 available_bytes: sample.memory_available_bytes,
                 total_bytes: sample.memory_total_bytes,
-                pages_out: sample.pages_out,
+                pages_out: sample.counters.pages_out,
                 baseline_pages_out: baseline.pages_out,
             });
         }
@@ -383,7 +399,7 @@ pub(crate) async fn swap_cycle(options: Options, child: ChildSpec) -> Result<(),
             eviction_started = Some(now);
             last_progress = Some(now);
         }
-        if sample.pages_out > previous || resident_bytes < lowest_resident {
+        if sample.counters.pages_out > previous || resident_bytes < lowest_resident {
             lowest_resident = lowest_resident.min(resident_bytes);
             if eviction_started.is_some() {
                 last_progress = Some(now);
@@ -395,7 +411,7 @@ pub(crate) async fn swap_cycle(options: Options, child: ChildSpec) -> Result<(),
                 return Err(ProcbenchError::SwapOutDeadline {
                     waited: started.elapsed(),
                     resident_bytes,
-                    pages_out: sample.pages_out,
+                    pages_out: sample.counters.pages_out,
                     baseline_pages_out: baseline.pages_out,
                     child_pages,
                     hog_bytes: hog.chunks.len() * HOG_STEP_BYTES,
@@ -403,7 +419,7 @@ pub(crate) async fn swap_cycle(options: Options, child: ChildSpec) -> Result<(),
             }
         }
         if should_grow_hog(
-            sample.pages_out,
+            sample.counters.pages_out,
             previous,
             eviction_started.is_some(),
             sample.memory_available_bytes,
@@ -411,7 +427,7 @@ pub(crate) async fn swap_cycle(options: Options, child: ChildSpec) -> Result<(),
         ) {
             hog.grow()?;
         }
-        previous = sample.pages_out;
+        previous = sample.counters.pages_out;
         task::sleep(SWAP_TICK).await;
     }
 
@@ -444,7 +460,41 @@ pub(crate) async fn swap_cycle(options: Options, child: ChildSpec) -> Result<(),
         "pages_out",
         after.pages_out.saturating_sub(baseline.pages_out),
     );
+    report_metric(
+        "pages_out_zero",
+        after.pages_out_zero.saturating_sub(baseline.pages_out_zero),
+    );
+    report_metric(
+        "pages_out_store",
+        after
+            .pages_out_store
+            .saturating_sub(baseline.pages_out_store),
+    );
+    report_metric(
+        "pages_out_disk_raw",
+        after
+            .pages_out_disk_raw
+            .saturating_sub(baseline.pages_out_disk_raw),
+    );
+    report_metric(
+        "pages_out_disk_compressed",
+        after
+            .pages_out_disk_compressed
+            .saturating_sub(baseline.pages_out_disk_compressed),
+    );
     report_metric("pages_in", pages_in);
+    report_metric(
+        "faults_zero",
+        after.faults_zero.saturating_sub(baseline.faults_zero),
+    );
+    report_metric(
+        "faults_store",
+        after.faults_store.saturating_sub(baseline.faults_store),
+    );
+    report_metric(
+        "faults_disk",
+        after.faults_disk.saturating_sub(baseline.faults_disk),
+    );
     report_metric("hog_bytes", hog.chunks.len() * HOG_STEP_BYTES);
     Ok(())
 }

@@ -1075,7 +1075,10 @@ impl<Space: UserSpace> VirtualMemory for LinuxMemory<'_, Space> {
                     self.fault_in_range(address, bytes.len())
                         .await
                         .map_err(|err| match err {
-                            Some(crate::SwapFaultError::AddressSpace) => MapError::OutOfMemory,
+                            Some(
+                                crate::SwapFaultError::AddressSpace
+                                | crate::SwapFaultError::OutOfFrames,
+                            ) => MapError::OutOfMemory,
                             _ => MapError::Address,
                         })?;
                 }
@@ -7421,7 +7424,10 @@ where
                                         "resolving swapped page fault at {address:?}: {error}"
                                     ),
                                 },
-                                Err(crate::SwapFaultError::AddressSpace) => {
+                                Err(
+                                    crate::SwapFaultError::AddressSpace
+                                    | crate::SwapFaultError::OutOfFrames,
+                                ) => {
                                     shared.record_fatal(native_error(NativeError::OutOfMemory));
                                     process.terminate_group(helios_unix::ChildTermination::Killed);
                                     break;
@@ -7429,7 +7435,6 @@ where
                                 Err(
                                     crate::SwapFaultError::Backend
                                     | crate::SwapFaultError::NotConfigured
-                                    | crate::SwapFaultError::UnknownToken
                                     | crate::SwapFaultError::PageLost,
                                 ) => {
                                     if handle_bus_fault(
@@ -10396,8 +10401,15 @@ mod tests {
                     .swapped_token(VirtAddr::new((base + page) as usize))
                     .is_some()
             );
-            assert_eq!(harness.live_extents(), 4);
-            assert_eq!(harness.stats().pages_out, 4);
+            assert_eq!(harness.stats().pages_out(), 4);
+            let stats = harness.stats();
+            assert_eq!(
+                stats.zero.pages
+                    + stats.store.pages
+                    + stats.store.parked_pages
+                    + stats.disk.map_or(0, |d| d.pages),
+                4
+            );
 
             // 3. Push the CJK payload into the pipe, waking the parked `read` syscall.
             assert!(matches!(
@@ -10482,7 +10494,10 @@ mod tests {
         assert_eq!(space.swapped_bytes(), 0);
         harness.release_orphans();
         assert_eq!(harness.live_extents(), 0);
-        assert_eq!(harness.stats().used_bytes, 0);
+        let after_discard = harness.stats();
+        assert_eq!(after_discard.zero.pages, 0);
+        assert_eq!(after_discard.store.pages, 0);
+        assert_eq!(after_discard.disk.map_or(0, |d| d.stored_bytes), 0);
 
         drop(reg);
         harness.release_orphans();
@@ -10667,6 +10682,9 @@ mod tests {
         drop(parent_reg);
         harness.release_orphans();
         assert_eq!(harness.live_extents(), 0);
-        assert_eq!(harness.stats().used_bytes, 0);
+        let after_discard = harness.stats();
+        assert_eq!(after_discard.zero.pages, 0);
+        assert_eq!(after_discard.store.pages, 0);
+        assert_eq!(after_discard.disk.map_or(0, |d| d.stored_bytes), 0);
     }
 }

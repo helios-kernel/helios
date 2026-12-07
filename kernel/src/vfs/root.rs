@@ -100,6 +100,22 @@ pub trait OverlayLower: Clone + Send + Sync + 'static {
         max_bytes: usize,
     ) -> impl Future<Output = FsResult<Bytes>> + Send + 'a;
 
+    /// Whether [`Self::lower_try_read_into_sync`] always resolves synchronously.
+    fn lower_supports_sync_read_into(&self) -> bool {
+        false
+    }
+
+    /// Synchronously copies up to `dst.len()` bytes from `offset` into `dst`,
+    /// or returns `None` when the lower layer requires async I/O.
+    fn lower_try_read_into_sync(
+        &self,
+        _path: FsPath<'_>,
+        _offset: u64,
+        _dst: &mut [u8],
+    ) -> Option<FsResult<usize>> {
+        None
+    }
+
     fn lower_read_link<'a>(
         &'a self,
         path: FsPath<'a>,
@@ -170,6 +186,19 @@ impl OverlayLower for BootFs {
         max_bytes: usize,
     ) -> FsResult<Bytes> {
         <Self as FileSystem>::read_at(self, path, offset, max_bytes).await
+    }
+
+    fn lower_supports_sync_read_into(&self) -> bool {
+        true
+    }
+
+    fn lower_try_read_into_sync(
+        &self,
+        path: FsPath<'_>,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> Option<FsResult<usize>> {
+        <Self as FileSystem>::try_read_into_sync(self, path, offset, dst)
     }
 
     async fn lower_read_link<'a>(&'a self, path: FsPath<'a>) -> FsResult<String> {
@@ -845,6 +874,27 @@ impl<L: OverlayLower> FileSystem for RootFs<L> {
         match self.find(path).await?.layer {
             Layer::Upper => self.upper.read_at(path, offset, max_bytes).await,
             Layer::Lower => self.lower.lower_read_at(path, offset, max_bytes).await,
+        }
+    }
+
+    fn supports_sync_read_into(&self) -> bool {
+        self.lower.lower_supports_sync_read_into()
+    }
+
+    fn try_read_into_sync(
+        &self,
+        path: FsPath<'_>,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> Option<FsResult<usize>> {
+        let upper = match self.upper.view(path) {
+            Ok(upper) => upper,
+            Err(error) => return Some(Err(error)),
+        };
+        match upper.object {
+            Some(_) => Some(self.upper.read_into_sync(path, offset, dst)),
+            None if upper.beneath => self.lower.lower_try_read_into_sync(path, offset, dst),
+            None => Some(Err(FsError::NoEntry)),
         }
     }
 
