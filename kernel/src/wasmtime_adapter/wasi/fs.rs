@@ -680,6 +680,38 @@ where
     result.map_err(fs_error_code)
 }
 
+/// Resolves a granted regular file for positional or direct-slice reading.
+pub(crate) fn resolve_read<'a, StorageImpl>(
+    namespace: &'a Namespace<StorageImpl>,
+    file: Granted<'a, RegularFile, Read>,
+) -> FsOpResult<Resolved<'a, StorageImpl>>
+where
+    StorageImpl: crate::Storage,
+{
+    let descriptor = file.descriptor();
+    Ok(resolve(namespace, &descriptor.path)?.with_open(descriptor.open.as_ref()))
+}
+
+/// Synchronously copies up to `dst.len()` bytes from `offset` of `resolved`
+/// directly into `dst` without heap allocation, returning `None` when the
+/// underlying mount requires async I/O.
+pub(crate) fn try_read_resolved_into_sync<StorageImpl>(
+    resolved: &Resolved<'_, StorageImpl>,
+    offset: u64,
+    dst: &mut [u8],
+) -> Option<FsOpResult<usize>>
+where
+    StorageImpl: crate::Storage,
+{
+    let result = match resolved.open() {
+        Some(handle) => resolved.fs().try_read_handle_into_sync(handle, offset, dst),
+        None => resolved
+            .fs()
+            .try_read_into_sync(resolved.path(), offset, dst),
+    };
+    result.map(|outcome| outcome.map_err(fs_error_code))
+}
+
 /// One positional read through a held path, for a stream that must own
 /// its read across polls.
 pub(crate) async fn read_held<StorageImpl>(
@@ -1609,6 +1641,34 @@ where
             let capacity = destination.remaining(&mut store)?;
             if capacity == Some(0) {
                 return Poll::Ready(Ok(StreamResult::Completed));
+            }
+            if capacity.is_some() && this.held.resolved().fs().supports_sync_read_into() {
+                let mut direct = destination.as_direct(store, 0);
+                let buf = direct.remaining()?;
+                let limit = buf.len().min(*this.chunk_bytes);
+                let outcome = try_read_resolved_into_sync(
+                    &this.held.resolved(),
+                    *this.offset,
+                    &mut buf[..limit],
+                )
+                .expect("supports_sync_read_into promised synchronous read");
+                return match outcome {
+                    Ok(0) => {
+                        complete_file_transfer(this.result, Ok(()));
+                        Poll::Ready(Ok(StreamResult::Dropped))
+                    }
+                    Ok(read) => {
+                        direct.mark_written(read);
+                        *this.offset = this.offset.checked_add(read as u64).ok_or_else(|| {
+                            wasmtime::Error::new(WasiAdapterTrap::FileReadOffsetOverflow)
+                        })?;
+                        Poll::Ready(Ok(StreamResult::Completed))
+                    }
+                    Err(error) => {
+                        complete_file_transfer(this.result, Err(error));
+                        Poll::Ready(Ok(StreamResult::Dropped))
+                    }
+                };
             }
             let request = capacity.unwrap_or(*this.chunk_bytes).min(*this.chunk_bytes);
             let read = (*this.start)(this.held.clone(), *this.offset, request);
