@@ -2466,6 +2466,19 @@ where
     };
     let layout = p1_read_iovs_with_byte_len(&memory, iovs, iovs_len).await?;
     let capacity = layout.byte_len;
+    match caller.data().descriptors.get_cloned(fd) {
+        Some(Preview1Descriptor::PipeRead { reader, .. }) => {
+            p1_read_channel_into_iovs(&memory, &layout, &reader, nread).await?;
+            return Ok(p1::errno::SUCCESS);
+        }
+        Some(Preview1Descriptor::Stdin { carry }) if carry.is_empty() => {
+            if let crate::ComponentInputRoute::Child(stdin_rx) = caller.data().stdin_route() {
+                p1_read_channel_into_iovs(&memory, &layout, &stdin_rx, nread).await?;
+                return Ok(p1::errno::SUCCESS);
+            }
+        }
+        _ => {}
+    }
     let bytes = match caller.data().descriptors.get_cloned(fd) {
         Some(Preview1Descriptor::Stdin { .. }) => caller.data_mut().read_stdin(fd, capacity).await,
         Some(Preview1Descriptor::PipeRead { reader, .. }) => reader
@@ -2487,6 +2500,49 @@ where
         .write_iovs_from_bytes(&layout.iovs, &bytes, nread)
         .await?;
     Ok(p1::errno::SUCCESS)
+}
+
+/// Copies directly from `reader`'s ring buffer into the guest's scatter
+/// iovecs with zero kernel heap allocations.
+async fn p1_read_channel_into_iovs(
+    memory: &Preview1AsyncMemory,
+    layout: &Preview1IovLayout,
+    reader: &crate::ByteReader,
+    nread: GuestAddress,
+) -> Result<(), GuestAccessError> {
+    if layout.byte_len == 0 {
+        memory.write_u32(nread, 0).await?;
+        return Ok(());
+    }
+    loop {
+        if !reader.has_buffered_data() {
+            reader.readable().await;
+        }
+        let mut written = 0u32;
+        for &(ptr, len) in &layout.iovs {
+            if len == 0 {
+                continue;
+            }
+            let outcome = memory
+                .write(GuestAddress::wasm32(ptr), len as usize, |dst| {
+                    reader.try_read_into(dst)
+                })
+                .await?;
+            match outcome {
+                crate::TryReadInto::Ready(n) => {
+                    written += n as u32;
+                    if n < len as usize {
+                        break;
+                    }
+                }
+                crate::TryReadInto::Pending | crate::TryReadInto::Eof => break,
+            }
+        }
+        if written > 0 || reader.is_writer_closed() || reader.is_reader_closed() {
+            memory.write_u32(nread, written).await?;
+            return Ok(());
+        }
+    }
 }
 
 pub(super) fn p1_fd_prestat_get<CpuImpl, Net, StorageImpl, VsockImpl>(
@@ -5255,28 +5311,8 @@ where
         .collect()
 }
 
-/// Push one datagram into the peer half of a socketpair.
-///
-/// The pair is a bounded byte channel like every other child pipe, so a
-/// blocking socket waits for the peer to drain and a non-blocking one
-/// reports `EAGAIN` while keeping its bytes. Nothing is dropped.
-pub(super) async fn p1_send_to_socketpair(
-    writer: &crate::ByteWriter,
-    bytes: Vec<u8>,
-    fdflags: u16,
-) -> Result<(), i32> {
-    if p1_fdflags_nonblocking(fdflags) {
-        return match writer.try_write(bytes) {
-            crate::TryWrite::Written => Ok(()),
-            crate::TryWrite::Full(_) => Err(p1::errno::AGAIN),
-            crate::TryWrite::Closed => Err(p1::errno::IO),
-        };
-    }
-    writer.write(bytes).await.map_err(|_| p1::errno::IO)
-}
-
-/// A socketpair's writer half, which a gathered send takes one chunk at a
-/// time ([`p1_send_to_socketpair`]).
+/// A socketpair's writer half, which a gathered send copies directly from
+/// guest memory into the peer channel's ring buffer.
 pub(super) struct Preview1SocketpairStream<'a> {
     pub(super) writer: &'a crate::ByteWriter,
     pub(super) fdflags: u16,
@@ -5289,11 +5325,49 @@ impl Preview1ChunkedStream for Preview1SocketpairStream<'_> {
         gather: &mut Preview1Gather,
         len: usize,
     ) -> Result<Result<usize, i32>, GuestAccessError> {
-        let chunk = gather.next_chunk(memory).await?.unwrap_or_default();
-        debug_assert_eq!(chunk.len(), len, "a chunk is as long as the loop asked");
-        Ok(p1_send_to_socketpair(self.writer, chunk, self.fdflags)
-            .await
-            .map(|()| len))
+        if len == 0 {
+            return Ok(match self.writer.try_write_slice(&[]) {
+                crate::TryWriteSlice::Written(0) => Ok(0),
+                crate::TryWriteSlice::Written(n) => Ok(n),
+                crate::TryWriteSlice::Full => Err(p1::errno::AGAIN),
+                crate::TryWriteSlice::Closed => Err(p1::errno::IO),
+            });
+        }
+        let nonblocking = p1_fdflags_nonblocking(self.fdflags);
+        let mut written = 0usize;
+        while written < len {
+            let step = len - written;
+            gather.bring_in(memory, step).await?;
+            match self
+                .writer
+                .try_write_with(step, |dst| gather.fill_present(memory, dst))
+            {
+                crate::TryWriteSlice::Written(n) => {
+                    written += n;
+                    if nonblocking && n < step {
+                        break;
+                    }
+                }
+                crate::TryWriteSlice::Full => {
+                    if nonblocking {
+                        return Ok(if written > 0 {
+                            Ok(written)
+                        } else {
+                            Err(p1::errno::AGAIN)
+                        });
+                    }
+                    self.writer.writable().await;
+                }
+                crate::TryWriteSlice::Closed => {
+                    return Ok(if written > 0 {
+                        Ok(written)
+                    } else {
+                        Err(p1::errno::IO)
+                    });
+                }
+            }
+        }
+        Ok(Ok(written))
     }
 }
 
@@ -5424,12 +5498,12 @@ where
         }
     };
     if nonblocking {
-        match writer.try_write(Bytes::copy_from_slice(bytes)) {
-            crate::TryWrite::Written | crate::TryWrite::Closed => {}
-            crate::TryWrite::Full(_) => return Err(p1::errno::AGAIN),
+        match writer.try_write_slice(bytes) {
+            crate::TryWriteSlice::Written(_) | crate::TryWriteSlice::Closed => {}
+            crate::TryWriteSlice::Full => return Err(p1::errno::AGAIN),
         }
     } else {
-        let _: Result<(), crate::ClosedPeer> = writer.write(Bytes::copy_from_slice(bytes)).await;
+        let _: Result<(), crate::ClosedPeer> = writer.write_slice(bytes).await;
     }
     Ok(written)
 }
@@ -5474,6 +5548,25 @@ where
         .descriptors
         .fdflags(fd)
         .is_ok_and(p1_fdflags_nonblocking);
+    // Direct zero-allocation ring copy for pipes and child-routed stdio.
+    let direct_channel = match caller.data().descriptors.get_cloned(fd) {
+        Some(Preview1Descriptor::PipeWrite { writer, .. }) => Some((writer, false)),
+        Some(Preview1Descriptor::Stdout) => caller
+            .data()
+            .output_mode
+            .child_writer(crate::ComponentOutputStreamKind::Stdout)
+            .map(|writer| (writer, true)),
+        Some(Preview1Descriptor::Stderr) => caller
+            .data()
+            .output_mode
+            .child_writer(crate::ComponentOutputStreamKind::Stderr)
+            .map(|writer| (writer, true)),
+        _ => None,
+    };
+    if let Some((writer, ignore_closed)) = direct_channel {
+        return p1_write_channel_from_iovs(memory, layout, &writer, nonblocking, ignore_closed)
+            .await;
+    }
     let mut gather = Preview1Gather::new(memory, layout)?;
     let mut written = 0_u32;
     // An empty write still reaches the sink once.
@@ -5490,6 +5583,56 @@ where
         written += taken;
         if gather.remaining() == 0 || (taken as usize) < chunk.len() {
             break;
+        }
+    }
+    Ok(written)
+}
+
+/// Copies gathered guest iovecs directly into `writer`'s ring buffer without
+/// allocating an intermediate `Vec` or `Bytes` chunk.
+async fn p1_write_channel_from_iovs(
+    memory: &Preview1AsyncMemory,
+    layout: &Preview1IovLayout,
+    writer: &crate::ByteWriter,
+    nonblocking: bool,
+    ignore_closed: bool,
+) -> Result<u32, P1Stop> {
+    let mut gather = Preview1Gather::new(memory, layout)?;
+    if gather.remaining() == 0 {
+        if matches!(writer.try_write_slice(&[]), crate::TryWriteSlice::Closed) && !ignore_closed {
+            return Err(P1Stop::Errno(p1::errno::IO));
+        }
+        return Ok(0);
+    }
+    let mut written = 0_u32;
+    while gather.remaining() > 0 {
+        let step = gather.remaining().min(GUEST_IO_CHUNK_BYTES);
+        gather.bring_in(memory, step).await?;
+        match writer.try_write_with(step, |dst| gather.fill_present(memory, dst)) {
+            crate::TryWriteSlice::Written(n) => {
+                written += n as u32;
+                if nonblocking && n < step {
+                    break;
+                }
+            }
+            crate::TryWriteSlice::Full => {
+                if nonblocking {
+                    if written > 0 {
+                        break;
+                    }
+                    return Err(P1Stop::Errno(p1::errno::AGAIN));
+                }
+                writer.writable().await;
+            }
+            crate::TryWriteSlice::Closed => {
+                if ignore_closed {
+                    return Ok(layout.byte_len);
+                }
+                if written > 0 {
+                    break;
+                }
+                return Err(P1Stop::Errno(p1::errno::IO));
+            }
         }
     }
     Ok(written)
@@ -5530,17 +5673,15 @@ where
         }
         Some(Preview1Descriptor::PipeWrite { writer, .. }) => {
             if nonblocking {
-                match writer.try_write(Bytes::copy_from_slice(bytes)) {
-                    crate::TryWrite::Written => {}
-                    crate::TryWrite::Full(_) => return Err(p1::errno::AGAIN),
-                    crate::TryWrite::Closed => return Err(p1::errno::IO),
+                match writer.try_write_slice(bytes) {
+                    crate::TryWriteSlice::Written(n) => {
+                        return u32::try_from(n).map_err(|_| p1::errno::OVERFLOW);
+                    }
+                    crate::TryWriteSlice::Full => return Err(p1::errno::AGAIN),
+                    crate::TryWriteSlice::Closed => return Err(p1::errno::IO),
                 }
-            } else {
-                writer
-                    .write(Bytes::copy_from_slice(bytes))
-                    .await
-                    .map_err(|_| p1::errno::IO)?;
             }
+            writer.write_slice(bytes).await.map_err(|_| p1::errno::IO)?;
             u32::try_from(bytes.len()).map_err(|_| p1::errno::OVERFLOW)
         }
         Some(Preview1Descriptor::Event(event)) => {
