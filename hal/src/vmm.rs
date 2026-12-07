@@ -50,6 +50,7 @@
 //!
 //! `translate` is lock-free; the answer is a snapshot.
 
+use alloc::vec::Vec;
 use bitflags::bitflags;
 use core::future::Future;
 use core::num::{NonZeroU32, NonZeroU64};
@@ -267,6 +268,93 @@ impl SwapToken {
     pub const fn raw(self) -> u32 {
         self.0.get()
     }
+}
+
+/// A committed page detached from an [`AddressSpace`] for swap-out.
+///
+/// The page's leaf already holds [`Self::token`] and every processor has
+/// dropped its translation, so no store can reach the frame any more. The
+/// frame stays allocated until the caller either reads its bytes and hands
+/// it back to the address space's pool ([`AddressSpace::free_detached_page`])
+/// or remaps that same frame back without allocating a new one
+/// ([`AddressSpace::put_back_page`]).
+#[must_use = "a detached page holds an allocated frame; free it or put it back"]
+#[derive(Debug)]
+pub struct DetachedPage {
+    addr: VirtAddr,
+    token: SwapToken,
+    flags: PageFlags,
+    frame: NonNull<u8>,
+}
+
+// SAFETY: A `DetachedPage` exclusively owns a kernel-mapped `PhysFrame::SIZE`-byte
+// frame whose user translations have already been removed and shot down on every
+// processor. Moving ownership across processors is sound; freeing returns the
+// frame to its owning node from any processor.
+unsafe impl Send for DetachedPage {}
+
+impl DetachedPage {
+    /// Wraps a detached page's still-allocated frame.
+    ///
+    /// # Safety
+    ///
+    /// `frame` must point to an exclusively owned, readable, kernel-mapped
+    /// `PhysFrame::SIZE`-byte frame whose user translations have been removed
+    /// and shot down on every processor, and must remain valid until consumed
+    /// via [`Self::into_frame`] by the owning [`AddressSpace`].
+    pub const unsafe fn new(
+        addr: VirtAddr,
+        token: SwapToken,
+        flags: PageFlags,
+        frame: NonNull<u8>,
+    ) -> Self {
+        Self {
+            addr,
+            token,
+            flags,
+            frame,
+        }
+    }
+
+    pub const fn addr(&self) -> VirtAddr {
+        self.addr
+    }
+
+    pub const fn token(&self) -> SwapToken {
+        self.token
+    }
+
+    pub const fn flags(&self) -> PageFlags {
+        self.flags
+    }
+
+    /// The page's bytes, read directly from its still-allocated frame.
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: `Self::new` requires `self.frame` to point to an
+        // exclusively owned, readable `PhysFrame::SIZE`-byte frame valid for
+        // the lifetime of `self`.
+        unsafe { core::slice::from_raw_parts(self.frame.as_ptr(), PhysFrame::SIZE) }
+    }
+
+    /// The kernel alias of the still-allocated frame.
+    pub const fn frame(&self) -> NonNull<u8> {
+        self.frame
+    }
+
+    /// Consumes this handle and returns the kernel alias of its frame.
+    pub const fn into_frame(self) -> NonNull<u8> {
+        self.frame
+    }
+}
+
+/// Failure from [`AddressSpace::put_back_page`], returning ownership of the
+/// [`DetachedPage`] so the caller can recover its bytes or free its frame.
+#[derive(Debug, Error)]
+#[error("{error}")]
+pub struct PutBackError {
+    pub page: DetachedPage,
+    #[source]
+    pub error: AddressSpaceError,
 }
 
 /// How recently the hardware saw a committed page, as reported by
@@ -682,30 +770,57 @@ pub trait AddressSpace: Send + Sync + 'static {
         Err(AddressSpaceError::InvalidFlags)
     }
 
-    /// Detach the committed page at `addr` so its frame can be reused.
+    /// Detach a batch of committed pages so their frames can be swapped out.
     ///
-    /// The leaf entry becomes a not-present entry carrying `token`, the
-    /// local TLB is invalidated and every other processor that has run in
-    /// this space has acknowledged a shootdown (§3.5), and only then is
-    /// the page's frame read: its bytes are copied into `out` (exactly one
-    /// frame long, caller-owned so the address space never hands a raw
-    /// frame out) and the frame goes back to this address space's own
-    /// pool. Reading after the shootdown is what makes the copy complete:
-    /// a store from a processor that was still running in the space has
-    /// landed in the frame before the copy or faulted on the not-present
-    /// entry, and cannot land in a frame that has already been read. A
-    /// copy taken before the leaf is replaced loses such a store.
+    /// Each `(addr, token)` in `requests` has its leaf entry replaced by a
+    /// not-present entry carrying `token`, then the local TLB is invalidated
+    /// and every other processor that has run in this space acknowledges one
+    /// shootdown per contiguous run of actually-detached pages (§3.5). Each
+    /// detached page's frame remains allocated and is returned inside a
+    /// [`DetachedPage`] so the caller can read its bytes directly after the
+    /// shootdown and either free the frame ([`Self::free_detached_page`]) or
+    /// remap that exact frame back without allocating
+    /// ([`Self::put_back_page`]).
     ///
-    /// The flags the page had are returned; [`Self::swap_in_page`]
-    /// needs them to put the page back exactly as it was.
-    fn swap_out_page(
+    /// Reading after the shootdown is what makes every copy complete: a store
+    /// from a processor that was still running in the space has landed in the
+    /// frame before the copy or faulted on the not-present entry, and cannot
+    /// land in a frame that has already been read.
+    ///
+    /// One outcome is pushed onto `out` for each entry in `requests`, in
+    /// order. A page that cannot be detached leaves its bookkeeping and leaf
+    /// untouched, records its error in `out`, and does not stop the rest of
+    /// the batch; shootdown runs cover only the pages that were actually
+    /// detached.
+    fn detach_pages(
         &self,
-        _addr: VirtAddr,
-        _token: SwapToken,
-        _out: &mut [u8],
-    ) -> Result<PageFlags, AddressSpaceError> {
-        Err(AddressSpaceError::SwapUnsupported)
+        requests: &[(VirtAddr, SwapToken)],
+        out: &mut Vec<Result<DetachedPage, AddressSpaceError>>,
+    ) {
+        out.extend(
+            requests
+                .iter()
+                .map(|_| Err(AddressSpaceError::SwapUnsupported)),
+        );
     }
+
+    /// Put a detached page back by remapping its still-allocated frame,
+    /// allocating nothing and issuing no remote shootdown.
+    ///
+    /// The flags come from the address space's current record of the page
+    /// (reflecting any `protect` that ran while the page was detached). On
+    /// `Ok(())`, the address space owns the frame again. On `Err`, the caller
+    /// still owns the [`DetachedPage`] inside [`PutBackError`].
+    fn put_back_page(&self, page: DetachedPage) -> Result<(), PutBackError> {
+        Err(PutBackError {
+            page,
+            error: AddressSpaceError::SwapUnsupported,
+        })
+    }
+
+    /// Return a detached page's frame to this address space's own pool once
+    /// the caller has finished reading its bytes.
+    fn free_detached_page(&self, _page: DetachedPage) {}
 
     /// Put a swapped-out page back at `addr`.
     ///
