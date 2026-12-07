@@ -11,6 +11,7 @@ use crate::artifact_cache::CacheStats;
 use crate::components::ComponentBuildError;
 use crate::prebuilt_artifact::{ArtifactFetchError, ArtifactStageError};
 use crate::wasi_sdk::WasiSdkError;
+use crate::wasi_tools_smoke::WasiToolsSmokeError;
 use crate::{
     BootProgramError, BootfsError, CliError, LimineError, PrebuildError, ProfileFetchError,
     WasmBuildError, WasmProgramsError,
@@ -193,7 +194,25 @@ pub(crate) fn hint_for_error(error: &CliError) -> Option<String> {
         return hint_for_profile_fetch(fetch);
     }
 
+    if let CliError::WasiToolsSmoke(smoke) = error {
+        return hint_for_wasi_tools_smoke(smoke);
+    }
+
     None
+}
+
+fn hint_for_wasi_tools_smoke(error: &WasiToolsSmokeError) -> Option<String> {
+    match error {
+        WasiToolsSmokeError::ArtifactMissing { .. } => Some(
+            "stage the WASI/WASIX artifacts under `artifacts/` first before running `wasi-tools smoke`"
+                .to_owned(),
+        ),
+        WasiToolsSmokeError::WallClockSkew { .. } => Some(
+            "check host/guest RTC seeding or widen `--wall-clock-tolerance-secs` if the VM boot was unusually slow"
+                .to_owned(),
+        ),
+        _ => None,
+    }
 }
 
 fn hint_for_profile_fetch(error: &ProfileFetchError) -> Option<String> {
@@ -559,6 +578,29 @@ mod tests {
             hint_for_error(&fetch_curl)
                 .expect("curl hint")
                 .contains("curl")
+        );
+
+        let missing_artifact = CliError::WasiToolsSmoke(WasiToolsSmokeError::ArtifactMissing {
+            name: "dash".to_owned(),
+            path: std::path::PathBuf::from("artifacts/wasix/dash/dash.wasm"),
+        });
+        assert!(
+            hint_for_error(&missing_artifact)
+                .expect("missing artifact hint")
+                .contains("wasi-tools smoke")
+        );
+
+        let clock_skew = CliError::WasiToolsSmoke(WasiToolsSmokeError::WallClockSkew {
+            guest_epoch: 100,
+            host_epoch: 300,
+            skew_secs: 200,
+            tolerance_secs: 60,
+            output: String::new(),
+        });
+        assert!(
+            hint_for_error(&clock_skew)
+                .expect("clock skew hint")
+                .contains("--wall-clock-tolerance-secs")
         );
     }
 

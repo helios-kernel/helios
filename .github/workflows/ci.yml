@@ -1071,7 +1071,7 @@ jobs:
           # Without this the step reports tee's status, not the
           # command's, and a runner script that fails is invisible.
           set -o pipefail
-          # Same interpreter and one-liner as tools/wasi-apps/smoke.sh, so the
+          # Same interpreter and one-liner as `helios-cli wasi-tools smoke`, so the
           # riscv64 lane covers the stdlib import path that issue #39 broke.
           runtime="$GITHUB_WORKSPACE/smoke-runtime/cpython"
           mkdir -p "$runtime"

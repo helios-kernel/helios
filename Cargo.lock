@@ -3200,6 +3200,7 @@ dependencies = [
  "wac-graph",
  "walkdir",
  "wasmparser 0.263.0",
+ "wat",
  "wit-component",
  "zip 8.6.0",
 ]
