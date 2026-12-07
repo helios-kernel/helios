@@ -106,6 +106,10 @@ const COM1_MODEM_CONTROL: u16 = COM1_BASE + 4;
 const COM1_LINE_STATUS: u16 = COM1_BASE + 5;
 const LSR_DATA_READY: u8 = 0x01;
 const LSR_TX_EMPTY: u8 = 0x20;
+/// Standard NS16550A transmit FIFO depth, enabled by `FCR = 0xc7` in
+/// [`serial_uart_init`]. When `LSR_TX_EMPTY` (`THRE`) is set, all 16
+/// transmit FIFO slots are empty and can be filled without re-polling LSR.
+const UART_TX_FIFO_BYTES: usize = 16;
 /// Interrupt enable register: received-data-available is the only
 /// source this backend arms. Transmission is synchronous on the line
 /// status register, so no holding-register-empty interrupt is wanted.
@@ -2211,8 +2215,16 @@ impl ByteSerial for DebugSerial {
     }
 
     fn write_bytes(&self, bytes: &[u8]) {
-        for &byte in bytes {
-            serial_write_byte(byte);
+        for chunk in bytes.chunks(UART_TX_FIFO_BYTES) {
+            while !serial_tx_ready() {
+                core::hint::spin_loop();
+            }
+            // SAFETY: `serial_uart_init` enabled the 16-byte 16550A FIFO and
+            // cleared DLAB, `serial_tx_ready` observed `LSR_TX_EMPTY` so all
+            // 16 TX FIFO slots are empty, and `chunk.len() <= UART_TX_FIFO_BYTES`.
+            unsafe {
+                serial_write_fifo_chunk(chunk);
+            }
         }
     }
 
@@ -2236,16 +2248,34 @@ impl ByteSerial for DebugSerial {
     }
 }
 
-fn serial_write_byte(byte: u8) {
-    while !serial_tx_ready() {
-        core::hint::spin_loop();
-    }
-    // SAFETY: `COM1_DATA` (`0x3f8`) is the COM1 transmit holding register (DLAB
-    // is closed after `serial_uart_init`) and `serial_tx_ready` confirmed it
-    // is empty.
+/// Writes `chunk` (at most [`UART_TX_FIFO_BYTES`] bytes) to `COM1_DATA` with a
+/// single `rep outsb` string I/O instruction so a hypervisor services the whole
+/// 16550A FIFO burst in one VM exit instead of one exit per byte.
+///
+/// # Safety
+///
+/// - `serial_uart_init` has enabled the 16-byte 16550A FIFO and cleared DLAB.
+/// - `serial_tx_ready()` has just observed `LSR_TX_EMPTY`, so all 16 TX FIFO
+///   slots are empty.
+/// - `chunk.len() <= UART_TX_FIFO_BYTES`.
+unsafe fn serial_write_fifo_chunk(chunk: &[u8]) {
+    debug_assert!(chunk.len() <= UART_TX_FIFO_BYTES);
+    let mut ptr = chunk.as_ptr();
+    let mut count = chunk.len();
+    // SAFETY: Caller guarantees the 16550A TX FIFO accepts `count` bytes on
+    // `COM1_DATA`, `ptr..ptr + count` is readable for the duration of
+    // `rep outsb`, and `DF == 0` is invariant under the x86-64 ABI and all
+    // kernel entry stubs.
     unsafe {
-        PortWriteOnly::new(COM1_DATA).write(byte);
+        asm!(
+            "rep outsb",
+            in("dx") COM1_DATA,
+            inout("rsi") ptr,
+            inout("rcx") count,
+            options(nostack, readonly, preserves_flags),
+        );
     }
+    let _ = (ptr, count);
 }
 
 /// The port a panicking processor writes its report to.
