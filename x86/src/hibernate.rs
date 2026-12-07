@@ -643,7 +643,6 @@ pub(crate) async fn serve_hibernate_requests<WatchdogImpl>(
         };
         match outcome {
             Ok(HibernateOutcome::Resumed) => {
-                cpu.platform_state().update_com1_irq_routing();
                 if request.defer_resume_marker() {
                     debug_state.arm_deferred_resume_marker();
                 } else {

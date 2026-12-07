@@ -13,26 +13,6 @@ pub trait ByteSerial: Send + Sync {
 
     fn write_bytes(&self, bytes: &[u8]);
 
-    /// Attempts to write a non-empty prefix of `bytes` into the UART's
-    /// transmit FIFO without spinning on the line-status register, returning
-    /// the number of bytes accepted (`0` if the FIFO is not ready).
-    ///
-    /// Used by interrupt-driven transmit paths so an interrupt handler never
-    /// spins waiting for the line.
-    fn try_write_bytes(&self, bytes: &[u8]) -> usize {
-        self.write_bytes(bytes);
-        bytes.len()
-    }
-
-    /// Returns whether the UART's receive FIFO currently holds unread data.
-    ///
-    /// Shared RX/TX UART interrupt handlers consult this before masking the
-    /// receive interrupt and waking input waiters so a transmit-only interrupt
-    /// leaves receive interrupts armed.
-    fn has_receive_data(&self) -> bool {
-        true
-    }
-
     /// Lets the device raise its receive interrupt again.
     ///
     /// A consumer calls this as it arms its wait, before the drain that
@@ -48,14 +28,6 @@ pub trait ByteSerial: Send + Sync {
     /// the device until [`Self::try_read_byte`] takes them; only the
     /// line is quiet. Idempotent.
     fn disable_receive_interrupt(&self);
-
-    /// Arms the UART's transmit-holding-register-empty interrupt (`IER.ETBEI`
-    /// on a 16550A). Idempotent and safe from interrupt context.
-    fn enable_transmit_interrupt(&self) {}
-
-    /// Masks the UART's transmit-holding-register-empty interrupt. Idempotent
-    /// and safe from interrupt context.
-    fn disable_transmit_interrupt(&self) {}
 }
 
 /// Abstract duplex serial transport exposed by the platform.

@@ -663,6 +663,7 @@ pub(crate) async fn serve_hibernate_requests<WatchdogImpl>(
             cpu_for_storage.now().ticks() >= deadline
         });
         let program_service = debug_state.program_service();
+        debug_serial.flush();
         // SAFETY: `handle.boot_memory()` describes the running kernel's
         // immutable mapped `.text` and `.rodata` sections.
         let outcome = unsafe {

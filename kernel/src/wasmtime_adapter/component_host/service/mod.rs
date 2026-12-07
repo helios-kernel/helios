@@ -1459,6 +1459,9 @@ where
         ),
         &poller,
     );
+    if has_debug_serial {
+        write_serial.flush();
+    }
     // As Linux syncs and unmounts before it powers off: what the writable
     // mounts hold reaches their devices before the machine goes down.
     kernel.run_local_future_with_poller(
@@ -1615,6 +1618,73 @@ where
     kernel.run_with_steps_and_poller(&steps, &poller)
 }
 
+/// Per-processor lifecycle step that tracks online non-bootstrap processors
+/// backing the single global debug-console drain task.
+///
+/// The drain task itself runs on the shared global executor queue (spawned once
+/// on the bootstrap processor when `configured_processors > 1`), so it never
+/// pins a task to any processor (`OfflineRefusal::PinnedTasks` cannot occur),
+/// never preempts per-processor device pumps, and runs with interrupts enabled
+/// so TLB shootdown IPIs are serviced immediately.
+struct DebugConsoleAsyncStep {
+    write_serial: crate::DebugSerialWriter,
+    enabled: bool,
+}
+
+impl DebugConsoleAsyncStep {
+    fn start<KernelCpu, WatchdogImpl, MeasuredBootImpl>(
+        kernel: &crate::Kernel<KernelCpu, WatchdogImpl, MeasuredBootImpl>,
+        write_serial: crate::DebugSerialWriter,
+    ) -> Self
+    where
+        KernelCpu: Cpu + Clone,
+        WatchdogImpl: Watchdog + Clone,
+        MeasuredBootImpl: MeasuredBoot,
+    {
+        let topology = kernel.topology();
+        let enabled = kernel.devices().has_debug_serial
+            && helios_hal::cpu::current_processor() != topology.bootstrap_processor;
+        if enabled {
+            write_serial.register_async_drain_processor();
+        }
+        Self {
+            write_serial,
+            enabled,
+        }
+    }
+}
+
+impl crate::exec::ProcessorStep for DebugConsoleAsyncStep {
+    fn online<KernelCpu, WatchdogImpl, MeasuredBootImpl>(
+        &self,
+        _kernel: &crate::Kernel<KernelCpu, WatchdogImpl, MeasuredBootImpl>,
+    ) where
+        KernelCpu: Cpu + Clone,
+        WatchdogImpl: Watchdog + Clone,
+        MeasuredBootImpl: MeasuredBoot,
+    {
+        if self.enabled {
+            self.write_serial.register_async_drain_processor();
+        }
+    }
+
+    fn offline<KernelCpu, WatchdogImpl, MeasuredBootImpl>(
+        &self,
+        _kernel: &crate::Kernel<KernelCpu, WatchdogImpl, MeasuredBootImpl>,
+        _successor: helios_hal::cpu::ProcessorId,
+    ) -> Result<(), crate::exec::OfflineRefusal>
+    where
+        KernelCpu: Cpu + Clone,
+        WatchdogImpl: Watchdog + Clone,
+        MeasuredBootImpl: MeasuredBoot,
+    {
+        if self.enabled {
+            self.write_serial.unregister_async_drain_processor();
+        }
+        Ok(())
+    }
+}
+
 pub fn run_component_host_processor_forever<
     CpuImpl,
     Net,
@@ -1644,13 +1714,17 @@ where
     // offline.
     let network = NetworkStep::start(&kernel, &debug_state);
     let http_client = PerProcessorHttpStep::start(&cpu, &kernel, &debug_state);
-    let steps = (network, http_client);
+    let debug_console = DebugConsoleAsyncStep::start(&kernel, write_serial);
+    let steps = (network, (http_client, debug_console));
     let topology = kernel.topology();
     // Every backend's bootstrap processor reaches here only after starting
     // its secondaries, and a backend enables its mechanisms on a processor
     // before `start_processor` returns for it, so the line follows every
     // processor's enable.
     if helios_hal::cpu::current_processor() == topology.bootstrap_processor {
+        if kernel.devices().has_debug_serial && topology.configured_processors > 1 {
+            kernel.spawn_detached(write_serial.drive_async_drain_worker());
+        }
         debug_state.record_boot_phase(crate::BootPhase::SecondariesOnline, &cpu);
         crate::control_flow::ReturnAddressCoverage::of(&cpu, env!("HELIOS_BUILD_TARGET"))
             .log(topology.configured_processors);
