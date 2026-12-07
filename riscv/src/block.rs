@@ -32,6 +32,8 @@ use crate::pci::{PciHostController, VirtioFunctions, VirtioPciFunction};
 
 pub(crate) type RiscvVirtioBlockDevice =
     VirtioBlockResource<RiscvVirtioTransport, RiscvCpu, helios_kernel::BlockPages>;
+pub(crate) type SwapBackend =
+    helios_virtio::VirtioBlockSwapBackend<helios_kernel::ScratchDisk<RiscvVirtioBlockDevice>>;
 
 #[derive(Clone)]
 pub(crate) struct VirtioBlockDevice {
@@ -77,12 +79,14 @@ impl fmt::Display for BlockCandidate {
 }
 
 /// Brings up every block device on the PCI and platform buses and hands
-/// them to the kernel, which gives each the role its serial names.
+/// them to the kernel, which gives each the role its serial names and returns
+/// the scratch disk for swap.
 pub(crate) fn install<WatchdogImpl, MeasuredBootImpl>(
     devices: &mut crate::PlatformDevices<'_, '_>,
     kernel: &helios_kernel::Kernel<RiscvCpu, WatchdogImpl, MeasuredBootImpl>,
     debug_state: &RuntimeState,
     root: helios_kernel::RootEntropyHandle,
+    swap_disk: helios_kernel::SwapDiskPort<SwapBackend>,
 ) -> Vec<BlockInterrupt>
 where
     WatchdogImpl: helios_hal::watchdog::Watchdog + Clone,
@@ -96,19 +100,19 @@ where
         devices.arenas,
         devices.confinement.as_deref_mut(),
     );
-    let devices: Vec<_> = discovered
+    let block_devices: Vec<_> = discovered
         .iter()
         .map(|interrupt| interrupt.device.inner.clone())
         .collect();
     let state = debug_state.clone();
-    if !devices.is_empty() {
+    if !block_devices.is_empty() {
         debug_state.begin_block_discovery();
     }
     helios_kernel::install_block_devices(
         kernel,
         root,
-        devices,
-        move |service, _scratch, mount_sources, hibernate| {
+        block_devices,
+        move |service, scratch, mount_sources, hibernate| {
             state.install_block_service(service);
             if let Some(cache) = mount_sources {
                 state.install_mount_sources(cache);
@@ -117,6 +121,12 @@ where
                 state.install_hibernate_disk(hibernate);
             }
             state.finish_block_discovery();
+            helios_kernel::attach_scratch_swap(
+                swap_disk,
+                scratch,
+                "virtio-blk",
+                helios_virtio::VirtioBlockSwapBackend::new,
+            );
         },
     );
     for interrupt in &discovered {

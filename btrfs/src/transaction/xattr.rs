@@ -8,7 +8,7 @@
 //! writing through `btrfs_setxattr_trans`), and the two POSIX ACL names,
 //! which the VFS hands to `btrfs_set_acl` ([`super::acl`]). Whether a caller
 //! may write a namespace is the mount's and the caller's decision
-//! (lexoliu/helios#1037, lexoliu/helios#1084), never this layer's.
+//! (helios-kernel/helios#1037, helios-kernel/helios#1084), never this layer's.
 //!
 //! Limits and errors follow Linux's VFS entry points (`fs/xattr.c`:
 //! `setxattr_copy`, `xattr_permission`, `xattr_resolve_name`) and
@@ -79,7 +79,7 @@ fn check_name(name: &[u8]) -> Result<(), WriteError> {
 /// `xattr_resolve_name` (`fs/xattr.c` in torvalds/linux) against
 /// `btrfs_xattr_handlers` (`fs/btrfs/xattr.c`): a bare handler prefix is
 /// `EINVAL`, and any prefix outside `security.`, `trusted.` and `user.` (btrfs
-/// properties included, which lexoliu/helios#1041 does not cover) is
+/// properties included, which helios-kernel/helios#1041 does not cover) is
 /// `EOPNOTSUPP`.
 fn resolve_handler(name: &[u8]) -> Result<(), WriteError> {
     if STORED.contains(&name) || name == BTRFS {

@@ -101,6 +101,8 @@ pub const MAX_EXECUTE_BYTES: usize = 256;
 pub use image::GpuImage;
 pub use instance::Gpu3dOwnership;
 pub use owner::install_gpu3d_device;
+#[cfg(all(test, feature = "linux"))]
+pub(crate) use owner::{gpu3d_channels, serve_control, serve_submit};
 #[cfg(test)]
 pub(crate) use service::BlobShared;
 pub use service::{

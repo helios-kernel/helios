@@ -205,6 +205,8 @@ impl helios_linux::syscall::Network<NoNetwork> for RecordingHost {
         unreachable!()
     }
 }
+impl helios_linux::syscall::Drm<DummyRes> for RecordingHost {}
+
 impl Filesystem<DummyRes> for RecordingHost {
     fn file_access(&self, _: &()) -> FileAccess {
         FileAccess::ReadWrite

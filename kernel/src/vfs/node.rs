@@ -27,6 +27,31 @@ bitflags! {
     }
 }
 
+/// Optional Linux DRM / `dma-buf` / `sync_file` / `syncobj` object attached to
+/// an open descriptor. Zero-sized when the `linux` feature is disabled.
+#[derive(Clone, Default)]
+pub(crate) struct DrmAttachment {
+    #[cfg(feature = "linux")]
+    inner: Option<crate::drm::DrmFd>,
+}
+
+impl DrmAttachment {
+    pub(crate) const NONE: Self = Self {
+        #[cfg(feature = "linux")]
+        inner: None,
+    };
+
+    #[cfg(feature = "linux")]
+    pub(crate) const fn some(fd: crate::drm::DrmFd) -> Self {
+        Self { inner: Some(fd) }
+    }
+
+    #[cfg(feature = "linux")]
+    pub(crate) fn as_ref(&self) -> Option<&crate::drm::DrmFd> {
+        self.inner.as_ref()
+    }
+}
+
 /// An open filesystem node: the guest path it names, what it named when it
 /// was opened, and the rights it was opened with.
 #[derive(Clone)]
@@ -47,4 +72,10 @@ pub struct FsDescriptor {
     /// The underlying filesystem's open handle, retaining unlinked or unnamed
     /// inodes until the last descriptor and stream referencing them drop.
     pub(crate) open: Option<MountedOpenHandle>,
+    /// Optional Linux DRM / synchronization object owned by this descriptor.
+    #[cfg_attr(
+        not(feature = "linux"),
+        expect(dead_code, reason = "only read when the linux feature is enabled")
+    )]
+    pub(crate) drm: DrmAttachment,
 }

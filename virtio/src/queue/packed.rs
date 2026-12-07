@@ -211,6 +211,17 @@ impl<T: VirtioTransport> RingOps<T> for PackedRing<T> {
         is_used(self.read_descriptor_flags(self.next_used), self.used_wrap)
     }
 
+    fn used_ring_view(&self) -> super::UsedRingView {
+        let descriptors = self.descriptors.as_ptr().cast::<PackedDescriptor>();
+        super::UsedRingView::packed(descriptors, self.core.size)
+    }
+
+    fn used_cursor_bits(&self) -> u32 {
+        (u32::from(self.interrupts_suppressed) << 17)
+            | (u32::from(self.used_wrap) << 16)
+            | u32::from(self.next_used)
+    }
+
     fn suppress_interrupts(&mut self) {
         self.interrupts_suppressed = true;
         self.write_driver_event(0, EVENT_FLAG_DISABLE);
@@ -521,7 +532,7 @@ fn availability(wrap: bool) -> u16 {
     if wrap { DESC_F_AVAIL } else { DESC_F_USED }
 }
 
-fn is_used(flags: u16, used_wrap: bool) -> bool {
+pub(super) fn is_used(flags: u16, used_wrap: bool) -> bool {
     let avail = flags & DESC_F_AVAIL != 0;
     let used = flags & DESC_F_USED != 0;
     avail == used && used == used_wrap

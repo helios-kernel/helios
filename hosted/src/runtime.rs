@@ -589,6 +589,7 @@ fn spawn_processor_thread(
                 "hosted processor identity must be seeded before priming the allocator or allocating"
             );
             let console = HostedConsole::new();
+            let mut allocator_primed_ticks = None;
             if processor == machine.bootstrap_processor() {
                 // The host machine reports no NUMA description: one node
                 // holds every processor and all of the reserved heap.
@@ -596,6 +597,7 @@ fn spawn_processor_thread(
                     machine.bootstrap_memory_regions(),
                     &SingleNode::new(machine.processor_count()),
                 );
+                allocator_primed_ticks = Some(cpu.now().ticks());
                 machine.install_executor_group(helios_kernel::ExecutorGroup::new(pool));
             }
             let mut devices = DeviceInventory::new().with_debug_serial();
@@ -616,6 +618,10 @@ fn spawn_processor_thread(
             cpu.install_timer(kernel.timer());
             let debug_state = shared_debug_state(&machine, payload);
             if processor == machine.bootstrap_processor() {
+                if let Some(ticks) = allocator_primed_ticks {
+                    debug_state
+                        .record_boot_phase_at(helios_kernel::BootPhase::AllocatorPrimed, ticks);
+                }
                 init_serial();
 
                 // The hosted backend has no entropy device: the host OS
@@ -634,6 +640,7 @@ fn spawn_processor_thread(
                     None::<&helios_kernel::NoEntropyDevice>,
                     machine_generation,
                 ));
+                debug_state.record_boot_phase(helios_kernel::BootPhase::RootEntropySeeded, &cpu);
 
                 // The host's clock is this backend's calendar, and it is
                 // read once, here, before any component can ask what
@@ -649,6 +656,7 @@ fn spawn_processor_thread(
                 if let Some(root) = config.init_wasi_root() {
                     debug_state.install_host_fs_service(HostedFileSystem::new(root));
                 }
+                debug_state.record_boot_phase(helios_kernel::BootPhase::DevicesInstalled, &cpu);
 
                 // Install component host program service (same as riscv/x86).
                 if let Some(program_service) = helios_kernel::install_component_host_program_service(
@@ -703,7 +711,7 @@ fn shared_debug_state(
             helios_kernel::RuntimeState::new(
                 machine.timebase(),
                 machine.processor_count(),
-                machine.now_ticks(),
+                0,
                 payload,
                 helios_kernel::GuestIsa::for_build_target(Some(
                     crate::cpu::detect_host_native_feature,

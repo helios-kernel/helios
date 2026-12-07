@@ -265,7 +265,7 @@ dependencies = [
  "objc2-foundation",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
  "wl-clipboard-rs",
  "x11rb",
 ]
@@ -1289,7 +1289,7 @@ version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681"
 dependencies = [
- "unicode-width 0.2.2",
+ "unicode-width 0.1.14",
 ]
 
 [[package]]
@@ -2082,7 +2082,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2322,11 +2322,12 @@ dependencies = [
 [[package]]
 name = "erofs-rs"
 version = "0.3.0"
-source = "git+https://github.com/lexoliu/erofs-rs?branch=no-std-bare-metal#e9b6461051e080c531a567f7be70a3e4d2fd91d1"
+source = "git+https://github.com/lexoliu/erofs-rs?branch=helios#6ea93ab3ea8b3e223d3ab7c7e0a40c888925c78b"
 dependencies = [
  "binrw",
  "bitflags 2.13.1",
  "bytes",
+ "cfg_aliases",
  "crc32c",
  "lz4_flex",
  "memmap2",
@@ -2343,7 +2344,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3367,7 +3368,6 @@ dependencies = [
  "bitflags 2.13.1",
  "bytes",
  "fdt",
- "strength_reduce",
  "thiserror 2.0.21",
  "triomphe",
  "zeroize",
@@ -3483,6 +3483,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serialport",
+ "sha2 0.10.9",
  "shell-words",
  "tempfile",
  "thiserror 2.0.21",
@@ -3906,6 +3907,7 @@ name = "helios-sync"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "crossbeam-utils",
  "futures",
  "futures-lite",
  "heapless",
@@ -4126,6 +4128,7 @@ dependencies = [
  "pci_types",
  "spin 0.9.9",
  "tracing",
+ "triomphe",
  "x86",
  "x86_64",
 ]
@@ -5637,7 +5640,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 [[package]]
 name = "naga"
 version = "30.0.0"
-source = "git+https://github.com/lexoliu/wgpu?branch=feat%2Fhelios-wasi-vulkan#e6e588dd965cec2bb9121d854f913a8c3f2c3bab"
+source = "git+https://github.com/helios-kernel/wgpu?branch=feat%2Fhelios-wasi-vulkan#e6e588dd965cec2bb9121d854f913a8c3f2c3bab"
 dependencies = [
  "arrayvec",
  "bit-set 0.11.1",
@@ -5688,7 +5691,7 @@ dependencies = [
 [[package]]
 name = "naga-types"
 version = "30.0.0"
-source = "git+https://github.com/lexoliu/wgpu?branch=feat%2Fhelios-wasi-vulkan#e6e588dd965cec2bb9121d854f913a8c3f2c3bab"
+source = "git+https://github.com/helios-kernel/wgpu?branch=feat%2Fhelios-wasi-vulkan#e6e588dd965cec2bb9121d854f913a8c3f2c3bab"
 dependencies = [
  "hashbrown 0.17.1",
  "indexmap",
@@ -5821,7 +5824,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6576,7 +6579,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7776,7 +7779,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7832,7 +7835,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -8409,12 +8412,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
-name = "strength_reduce"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe895eb47f22e2ddd4dabc02bce419d2e643c8e3b585c78158b349195bc24d82"
-
-[[package]]
 name = "strip-ansi-escapes"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8626,7 +8623,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -8658,7 +8655,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -10114,7 +10111,7 @@ dependencies = [
 [[package]]
 name = "wgpu"
 version = "30.0.0"
-source = "git+https://github.com/lexoliu/wgpu?branch=feat%2Fhelios-wasi-vulkan#e6e588dd965cec2bb9121d854f913a8c3f2c3bab"
+source = "git+https://github.com/helios-kernel/wgpu?branch=feat%2Fhelios-wasi-vulkan#e6e588dd965cec2bb9121d854f913a8c3f2c3bab"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.1",
@@ -10141,7 +10138,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core"
 version = "30.0.0"
-source = "git+https://github.com/lexoliu/wgpu?branch=feat%2Fhelios-wasi-vulkan#e6e588dd965cec2bb9121d854f913a8c3f2c3bab"
+source = "git+https://github.com/helios-kernel/wgpu?branch=feat%2Fhelios-wasi-vulkan#e6e588dd965cec2bb9121d854f913a8c3f2c3bab"
 dependencies = [
  "arrayvec",
  "bit-set 0.11.1",
@@ -10174,7 +10171,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-linux-android-bsd"
 version = "30.0.0"
-source = "git+https://github.com/lexoliu/wgpu?branch=feat%2Fhelios-wasi-vulkan#e6e588dd965cec2bb9121d854f913a8c3f2c3bab"
+source = "git+https://github.com/helios-kernel/wgpu?branch=feat%2Fhelios-wasi-vulkan#e6e588dd965cec2bb9121d854f913a8c3f2c3bab"
 dependencies = [
  "wgpu-hal",
 ]
@@ -10182,7 +10179,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-wasm"
 version = "30.0.0"
-source = "git+https://github.com/lexoliu/wgpu?branch=feat%2Fhelios-wasi-vulkan#e6e588dd965cec2bb9121d854f913a8c3f2c3bab"
+source = "git+https://github.com/helios-kernel/wgpu?branch=feat%2Fhelios-wasi-vulkan#e6e588dd965cec2bb9121d854f913a8c3f2c3bab"
 dependencies = [
  "wgpu-hal",
 ]
@@ -10190,7 +10187,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-windows"
 version = "30.0.0"
-source = "git+https://github.com/lexoliu/wgpu?branch=feat%2Fhelios-wasi-vulkan#e6e588dd965cec2bb9121d854f913a8c3f2c3bab"
+source = "git+https://github.com/helios-kernel/wgpu?branch=feat%2Fhelios-wasi-vulkan#e6e588dd965cec2bb9121d854f913a8c3f2c3bab"
 dependencies = [
  "wgpu-hal",
 ]
@@ -10198,7 +10195,7 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "30.0.0"
-source = "git+https://github.com/lexoliu/wgpu?branch=feat%2Fhelios-wasi-vulkan#e6e588dd965cec2bb9121d854f913a8c3f2c3bab"
+source = "git+https://github.com/helios-kernel/wgpu?branch=feat%2Fhelios-wasi-vulkan#e6e588dd965cec2bb9121d854f913a8c3f2c3bab"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -10234,7 +10231,7 @@ dependencies = [
 [[package]]
 name = "wgpu-naga-bridge"
 version = "30.0.0"
-source = "git+https://github.com/lexoliu/wgpu?branch=feat%2Fhelios-wasi-vulkan#e6e588dd965cec2bb9121d854f913a8c3f2c3bab"
+source = "git+https://github.com/helios-kernel/wgpu?branch=feat%2Fhelios-wasi-vulkan#e6e588dd965cec2bb9121d854f913a8c3f2c3bab"
 dependencies = [
  "naga 30.0.0",
  "wgpu-types",
@@ -10243,7 +10240,7 @@ dependencies = [
 [[package]]
 name = "wgpu-types"
 version = "30.0.0"
-source = "git+https://github.com/lexoliu/wgpu?branch=feat%2Fhelios-wasi-vulkan#e6e588dd965cec2bb9121d854f913a8c3f2c3bab"
+source = "git+https://github.com/helios-kernel/wgpu?branch=feat%2Fhelios-wasi-vulkan#e6e588dd965cec2bb9121d854f913a8c3f2c3bab"
 dependencies = [
  "bitflags 2.13.1",
  "bytemuck",
@@ -10312,7 +10309,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -10576,7 +10573,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = [
  "cfg-if",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

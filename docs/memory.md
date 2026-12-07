@@ -177,7 +177,7 @@ guest's memory map and 422 on three times it.
 
 Memory is no longer what stops the density workload, and neither is the
 executor. On run
-[33969418797](https://github.com/lexoliu/helios/actions/runs/33969418797)
+[33969418797](https://github.com/helios-kernel/helios/actions/runs/33969418797)
 `instance-startup-100` reached instance 104 with no `ProgramOutOfMemory`
 and no OOM-killer line anywhere in the boot, and was refused by the
 executor's fixed 768 KiB instance task share instead (#159) — a constant

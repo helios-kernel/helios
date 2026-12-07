@@ -67,6 +67,7 @@ impl From<wire::RegisterId> for hal::RegisterId {
             wire::RegisterId::X86Gpr(index) => Self::X86Gpr(index),
             wire::RegisterId::X86Rip => Self::X86Rip,
             wire::RegisterId::X86Rflags => Self::X86Rflags,
+            wire::RegisterId::X86Cs => Self::X86Cs,
             wire::RegisterId::X86Control(index) => Self::X86Control(index),
             wire::RegisterId::X86Msr(index) => Self::X86Msr(index),
         }
