@@ -17,6 +17,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::convert::Infallible;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use helios_hal::fs::{
@@ -44,11 +45,16 @@ pub struct SysFs {
     proc: ProcRegistry,
     ptys: PtyRegistry,
     granted_devices: Arc<Vec<String>>,
+    drm_render_enabled: Arc<AtomicBool>,
 }
+
+const VIRTGPU_PCI_BUS: &str = "pci0000:00";
+const VIRTGPU_PCI_SLOT: &str = "0000:00:02.0";
 
 enum SysNode {
     Dir(Vec<(String, NodeKind, u64)>),
     File(Vec<u8>),
+    Symlink(String),
 }
 
 impl SysFs {
@@ -58,12 +64,33 @@ impl SysFs {
         ptys: PtyRegistry,
         granted_devices: Vec<String>,
     ) -> Self {
+        Self::with_drm_render(
+            device,
+            proc,
+            ptys,
+            granted_devices,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    pub fn with_drm_render(
+        device: DeviceId,
+        proc: ProcRegistry,
+        ptys: PtyRegistry,
+        granted_devices: Vec<String>,
+        drm_render_enabled: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             device,
             proc,
             ptys,
             granted_devices: Arc::new(granted_devices),
+            drm_render_enabled,
         }
+    }
+
+    fn has_drm_render(&self) -> bool {
+        self.drm_render_enabled.load(Ordering::Acquire)
     }
 
     fn cpu_range_text(&self) -> String {
@@ -106,7 +133,7 @@ impl SysFs {
                 )]));
             }
             "bus/pci/devices" => {
-                let entries = self
+                let mut entries: Vec<(String, NodeKind, u64)> = self
                     .granted_devices
                     .iter()
                     .map(|name| {
@@ -117,10 +144,19 @@ impl SysFs {
                         )
                     })
                     .collect();
+                if self.has_drm_render()
+                    && !entries.iter().any(|(name, _, _)| name == VIRTGPU_PCI_SLOT)
+                {
+                    entries.push((
+                        String::from(VIRTGPU_PCI_SLOT),
+                        NodeKind::Symlink,
+                        sys_ino(&format!("bus/pci/devices/{VIRTGPU_PCI_SLOT}")),
+                    ));
+                }
                 return Ok(SysNode::Dir(entries));
             }
             "class" => {
-                return Ok(SysNode::Dir(alloc::vec![
+                let mut entries = alloc::vec![
                     (
                         String::from("net"),
                         NodeKind::Directory,
@@ -131,7 +167,30 @@ impl SysFs {
                         NodeKind::Directory,
                         sys_ino("class/tty"),
                     ),
-                ]));
+                ];
+                if self.has_drm_render() {
+                    entries.insert(
+                        0,
+                        (
+                            String::from("drm"),
+                            NodeKind::Directory,
+                            sys_ino("class/drm"),
+                        ),
+                    );
+                }
+                return Ok(SysNode::Dir(entries));
+            }
+            "class/drm" if self.has_drm_render() => {
+                return Ok(SysNode::Dir(alloc::vec![(
+                    String::from("renderD128"),
+                    NodeKind::Symlink,
+                    sys_ino("class/drm/renderD128"),
+                )]));
+            }
+            "class/drm/renderD128" if self.has_drm_render() => {
+                return Ok(SysNode::Symlink(format!(
+                    "../../devices/{VIRTGPU_PCI_BUS}/{VIRTGPU_PCI_SLOT}/drm/renderD128"
+                )));
             }
             "class/net" => {
                 let net = self.proc.net_snapshot();
@@ -246,14 +305,167 @@ impl SysFs {
                     let ino = sys_ino(&format!("dev/char/{name}"));
                     entries.push((name, NodeKind::Directory, ino));
                 }
+                if self.has_drm_render() {
+                    entries.push((
+                        String::from("226:128"),
+                        NodeKind::Symlink,
+                        sys_ino("dev/char/226:128"),
+                    ));
+                }
                 return Ok(SysNode::Dir(entries));
             }
+            "dev/char/226:128" if self.has_drm_render() => {
+                return Ok(SysNode::Symlink(format!(
+                    "../../devices/{VIRTGPU_PCI_BUS}/{VIRTGPU_PCI_SLOT}/drm/renderD128"
+                )));
+            }
             "devices" => {
-                return Ok(SysNode::Dir(alloc::vec![(
+                let mut entries = alloc::vec![(
                     String::from("system"),
                     NodeKind::Directory,
                     sys_ino("devices/system"),
+                )];
+                if self.has_drm_render() {
+                    entries.insert(
+                        0,
+                        (
+                            String::from(VIRTGPU_PCI_BUS),
+                            NodeKind::Directory,
+                            sys_ino(&format!("devices/{VIRTGPU_PCI_BUS}")),
+                        ),
+                    );
+                }
+                return Ok(SysNode::Dir(entries));
+            }
+            "devices/pci0000:00" if self.has_drm_render() => {
+                return Ok(SysNode::Dir(alloc::vec![(
+                    String::from(VIRTGPU_PCI_SLOT),
+                    NodeKind::Directory,
+                    sys_ino(&format!("devices/{VIRTGPU_PCI_BUS}/{VIRTGPU_PCI_SLOT}")),
                 )]));
+            }
+            "devices/pci0000:00/0000:00:02.0" if self.has_drm_render() => {
+                let base = format!("devices/{VIRTGPU_PCI_BUS}/{VIRTGPU_PCI_SLOT}");
+                return Ok(SysNode::Dir(alloc::vec![
+                    (
+                        String::from("class"),
+                        NodeKind::File,
+                        sys_ino(&format!("{base}/class")),
+                    ),
+                    (
+                        String::from("device"),
+                        NodeKind::File,
+                        sys_ino(&format!("{base}/device")),
+                    ),
+                    (
+                        String::from("drm"),
+                        NodeKind::Directory,
+                        sys_ino(&format!("{base}/drm")),
+                    ),
+                    (
+                        String::from("revision"),
+                        NodeKind::File,
+                        sys_ino(&format!("{base}/revision")),
+                    ),
+                    (
+                        String::from("subsystem"),
+                        NodeKind::Symlink,
+                        sys_ino(&format!("{base}/subsystem")),
+                    ),
+                    (
+                        String::from("subsystem_device"),
+                        NodeKind::File,
+                        sys_ino(&format!("{base}/subsystem_device")),
+                    ),
+                    (
+                        String::from("subsystem_vendor"),
+                        NodeKind::File,
+                        sys_ino(&format!("{base}/subsystem_vendor")),
+                    ),
+                    (
+                        String::from("uevent"),
+                        NodeKind::File,
+                        sys_ino(&format!("{base}/uevent")),
+                    ),
+                    (
+                        String::from("vendor"),
+                        NodeKind::File,
+                        sys_ino(&format!("{base}/vendor")),
+                    ),
+                ]));
+            }
+            "devices/pci0000:00/0000:00:02.0/vendor" if self.has_drm_render() => {
+                return Ok(SysNode::File(b"0x1af4\n".to_vec()));
+            }
+            "devices/pci0000:00/0000:00:02.0/device" if self.has_drm_render() => {
+                return Ok(SysNode::File(b"0x1050\n".to_vec()));
+            }
+            "devices/pci0000:00/0000:00:02.0/subsystem_vendor" if self.has_drm_render() => {
+                return Ok(SysNode::File(b"0x1af4\n".to_vec()));
+            }
+            "devices/pci0000:00/0000:00:02.0/subsystem_device" if self.has_drm_render() => {
+                return Ok(SysNode::File(b"0x1100\n".to_vec()));
+            }
+            "devices/pci0000:00/0000:00:02.0/revision" if self.has_drm_render() => {
+                return Ok(SysNode::File(b"0x01\n".to_vec()));
+            }
+            "devices/pci0000:00/0000:00:02.0/class" if self.has_drm_render() => {
+                return Ok(SysNode::File(b"0x038000\n".to_vec()));
+            }
+            "devices/pci0000:00/0000:00:02.0/uevent" if self.has_drm_render() => {
+                return Ok(SysNode::File(
+                    b"DRIVER=virtio-pci\nPCI_CLASS=38000\nPCI_ID=1AF4:1050\nPCI_SUBSYS_ID=1AF4:1100\nPCI_SLOT_NAME=0000:00:02.0\n"
+                        .to_vec(),
+                ));
+            }
+            "devices/pci0000:00/0000:00:02.0/subsystem" if self.has_drm_render() => {
+                return Ok(SysNode::Symlink(String::from("../../../bus/pci")));
+            }
+            "devices/pci0000:00/0000:00:02.0/drm" if self.has_drm_render() => {
+                return Ok(SysNode::Dir(alloc::vec![(
+                    String::from("renderD128"),
+                    NodeKind::Directory,
+                    sys_ino("devices/pci0000:00/0000:00:02.0/drm/renderD128"),
+                )]));
+            }
+            "devices/pci0000:00/0000:00:02.0/drm/renderD128" if self.has_drm_render() => {
+                let base = "devices/pci0000:00/0000:00:02.0/drm/renderD128";
+                return Ok(SysNode::Dir(alloc::vec![
+                    (
+                        String::from("dev"),
+                        NodeKind::File,
+                        sys_ino(&format!("{base}/dev")),
+                    ),
+                    (
+                        String::from("device"),
+                        NodeKind::Symlink,
+                        sys_ino(&format!("{base}/device")),
+                    ),
+                    (
+                        String::from("subsystem"),
+                        NodeKind::Symlink,
+                        sys_ino(&format!("{base}/subsystem")),
+                    ),
+                    (
+                        String::from("uevent"),
+                        NodeKind::File,
+                        sys_ino(&format!("{base}/uevent")),
+                    ),
+                ]));
+            }
+            "devices/pci0000:00/0000:00:02.0/drm/renderD128/dev" if self.has_drm_render() => {
+                return Ok(SysNode::File(b"226:128\n".to_vec()));
+            }
+            "devices/pci0000:00/0000:00:02.0/drm/renderD128/uevent" if self.has_drm_render() => {
+                return Ok(SysNode::File(
+                    b"MAJOR=226\nMINOR=128\nDEVNAME=dri/renderD128\nDEVTYPE=drm_minor\n".to_vec(),
+                ));
+            }
+            "devices/pci0000:00/0000:00:02.0/drm/renderD128/device" if self.has_drm_render() => {
+                return Ok(SysNode::Symlink(format!("../../../{VIRTGPU_PCI_SLOT}")));
+            }
+            "devices/pci0000:00/0000:00:02.0/drm/renderD128/subsystem" if self.has_drm_render() => {
+                return Ok(SysNode::Symlink(String::from("../../../../../class/drm")));
             }
             "devices/system" => {
                 return Ok(SysNode::Dir(alloc::vec![(
@@ -489,6 +701,11 @@ impl SysFs {
 
         // `bus/pci/devices/<granted>`
         if let Some(rest) = s.strip_prefix("bus/pci/devices/") {
+            if self.has_drm_render() && rest == VIRTGPU_PCI_SLOT {
+                return Ok(SysNode::Symlink(format!(
+                    "../../../devices/{VIRTGPU_PCI_BUS}/{VIRTGPU_PCI_SLOT}"
+                )));
+            }
             let (dev_name, sub) = match rest.split_once('/') {
                 Some((a, b)) => (a, Some(b)),
                 None => (rest, None),
@@ -517,6 +734,7 @@ impl SysFs {
         let (kind, permissions) = match node {
             SysNode::Dir(_) => (NodeKind::Directory, 0o555),
             SysNode::File(_) => (NodeKind::File, 0o444),
+            SysNode::Symlink(_) => (NodeKind::Symlink, 0o777),
         };
         Ok(UnixNodeMetadata {
             kind,
@@ -533,6 +751,7 @@ impl SysFs {
         let (kind, size) = match node {
             SysNode::Dir(_) => (NodeKind::Directory, 0),
             SysNode::File(bytes) => (NodeKind::File, bytes.len() as u64),
+            SysNode::Symlink(target) => (NodeKind::Symlink, target.len() as u64),
         };
         let ino = if path.is_root() {
             1
@@ -620,6 +839,7 @@ impl FileSystem for SysFs {
                 Ok(Bytes::copy_from_slice(&bytes[start..end]))
             }
             SysNode::Dir(_) => Err(FsError::IsDirectory),
+            SysNode::Symlink(_) => Err(FsError::Invalid),
         }
     }
 
@@ -658,7 +878,7 @@ impl FileSystem for SysFs {
     async fn open_dir(&self, path: FsPath<'_>) -> FsResult<Self::Dir> {
         match self.resolve(path)? {
             SysNode::Dir(entries) => Ok(SysDir { entries }),
-            SysNode::File(_) => Err(FsError::NotDirectory),
+            SysNode::File(_) | SysNode::Symlink(_) => Err(FsError::NotDirectory),
         }
     }
 
@@ -715,8 +935,11 @@ impl FileSystem for SysFs {
         Err(FsError::ReadOnly)
     }
 
-    async fn read_link(&self, _path: FsPath<'_>) -> FsResult<String> {
-        Err(FsError::Invalid)
+    async fn read_link(&self, path: FsPath<'_>) -> FsResult<String> {
+        match self.resolve(path)? {
+            SysNode::Symlink(target) => Ok(target),
+            SysNode::Dir(_) | SysNode::File(_) => Err(FsError::Invalid),
+        }
     }
 
     async fn sync(&self, _path: FsPath<'_>) -> FsResult<()> {

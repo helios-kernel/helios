@@ -17,6 +17,7 @@ use helios_unix::{
     SocketNetwork,
 };
 
+mod drm;
 mod fs;
 mod fs_extra;
 mod futex;
@@ -37,6 +38,36 @@ mod tty;
 
 pub use crate::abi::{Abi, Operation};
 pub use crate::signal_frame::SignalFrameError;
+pub use drm::{
+    DMA_BUF_IOCTL_EXPORT_SYNC_FILE, DMA_BUF_IOCTL_SYNC, DMA_BUF_SYNC_END, DMA_BUF_SYNC_READ,
+    DMA_BUF_SYNC_RW, DMA_BUF_SYNC_WRITE, DRM_CAP_DUMB_BUFFER, DRM_CAP_PRIME, DRM_CAP_SYNCOBJ,
+    DRM_CAP_SYNCOBJ_TIMELINE, DRM_CAP_TIMESTAMP_MONOTONIC, DRM_CLOEXEC, DRM_IOCTL_GEM_CLOSE,
+    DRM_IOCTL_GET_CAP, DRM_IOCTL_PRIME_FD_TO_HANDLE, DRM_IOCTL_PRIME_HANDLE_TO_FD,
+    DRM_IOCTL_SYNCOBJ_CREATE, DRM_IOCTL_SYNCOBJ_DESTROY, DRM_IOCTL_SYNCOBJ_EVENTFD,
+    DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, DRM_IOCTL_SYNCOBJ_QUERY,
+    DRM_IOCTL_SYNCOBJ_RESET, DRM_IOCTL_SYNCOBJ_SIGNAL, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL,
+    DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, DRM_IOCTL_SYNCOBJ_TRANSFER, DRM_IOCTL_SYNCOBJ_WAIT,
+    DRM_IOCTL_VERSION, DRM_IOCTL_VIRTGPU_CONTEXT_INIT, DRM_IOCTL_VIRTGPU_EXECBUFFER,
+    DRM_IOCTL_VIRTGPU_GET_CAPS, DRM_IOCTL_VIRTGPU_GETPARAM, DRM_IOCTL_VIRTGPU_MAP,
+    DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, DRM_IOCTL_VIRTGPU_RESOURCE_INFO,
+    DRM_IOCTL_VIRTGPU_WAIT, DRM_PRIME_CAP_EXPORT, DRM_PRIME_CAP_IMPORT, DRM_RDWR,
+    DRM_SYNCOBJ_CREATE_SIGNALED, DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE,
+    DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE, DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED,
+    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
+    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, Drm, DrmBlobCreateRequest, DrmBlobCreateResponse,
+    DrmContextInitParam, DrmDeviceMap, DrmError, DrmExecbufferRequest, DrmExecbufferSyncobj,
+    DrmFdKind, DrmPollState, DrmResourceInfo, DrmSyncFenceInfo, DrmSyncFileInfo, DrmVersionInfo,
+    SYNC_IOC_FILE_INFO, SYNC_IOC_MERGE, VIRTGPU_BLOB_FLAG_USE_CROSS_DEVICE,
+    VIRTGPU_BLOB_FLAG_USE_MAPPABLE, VIRTGPU_BLOB_FLAG_USE_SHAREABLE, VIRTGPU_BLOB_MEM_GUEST,
+    VIRTGPU_BLOB_MEM_HOST3D, VIRTGPU_BLOB_MEM_HOST3D_GUEST, VIRTGPU_CONTEXT_PARAM_CAPSET_ID,
+    VIRTGPU_CONTEXT_PARAM_DEBUG_NAME, VIRTGPU_CONTEXT_PARAM_NUM_RINGS,
+    VIRTGPU_CONTEXT_PARAM_POLL_RINGS_MASK, VIRTGPU_EXECBUF_FENCE_FD_IN,
+    VIRTGPU_EXECBUF_FENCE_FD_OUT, VIRTGPU_EXECBUF_RING_IDX, VIRTGPU_EXECBUF_SYNCOBJ_RESET,
+    VIRTGPU_PARAM_3D_FEATURES, VIRTGPU_PARAM_BLOB_ALIGNMENT, VIRTGPU_PARAM_CAPSET_QUERY_FIX,
+    VIRTGPU_PARAM_CONTEXT_INIT, VIRTGPU_PARAM_CROSS_DEVICE, VIRTGPU_PARAM_EXPLICIT_DEBUG_NAME,
+    VIRTGPU_PARAM_HOST_VISIBLE, VIRTGPU_PARAM_RESOURCE_BLOB, VIRTGPU_PARAM_SUPPORTED_CAPSET_IDS,
+    VIRTGPU_WAIT_NOWAIT,
+};
 pub use fs::{
     ANON_INODE_FS_MAGIC, AccessCheck, BTRFS_SUPER_MAGIC, DirListEntry, EROFS_SUPER_MAGIC_V1,
     FileAccess, FileStat, Filesystem, FsOpError, FsStat, LinkOptions, OVERLAYFS_SUPER_MAGIC,
@@ -404,6 +435,32 @@ pub trait VirtualMemory: UserMemory {
         _attach_len: u64,
     ) -> Result<(), MapError> {
         Ok(())
+    }
+
+    /// Maps `[address, address + length)` directly onto a hardware device
+    /// region starting at `device_offset`.
+    fn map_device_at(
+        &mut self,
+        _address: u64,
+        _length: u64,
+        _access: PageFlags,
+        _mapping: Arc<helios_hal::native::SharedDeviceMapping>,
+        _device_offset: u64,
+    ) -> Result<(), MapError> {
+        Err(MapError::Address)
+    }
+
+    /// Maps `length` bytes of a hardware device region starting at
+    /// `device_offset` at the first free range at or above `hint`, else anywhere.
+    fn map_device_anywhere(
+        &mut self,
+        _hint: u64,
+        _length: u64,
+        _access: PageFlags,
+        _mapping: Arc<helios_hal::native::SharedDeviceMapping>,
+        _device_offset: u64,
+    ) -> Result<u64, MapError> {
+        Err(MapError::Address)
     }
 }
 
@@ -1276,7 +1333,7 @@ pub async fn dispatch<
     R: Resources,
     M: VirtualMemory,
     T: Thread<R>,
-    O: Stdio + Clock + System + Filesystem<R> + Tty + Network<R::Network>,
+    O: Stdio + Clock + System + Filesystem<R> + Tty + Network<R::Network> + Drm<R>,
 >(
     process: &mut Process<R>,
     call: Call,
@@ -1723,7 +1780,7 @@ async fn dispatch_signal_ipc<
     R: Resources,
     M: VirtualMemory,
     T: Thread<R>,
-    O: Stdio + Clock + System + Filesystem<R> + Tty + Network<R::Network>,
+    O: Stdio + Clock + System + Filesystem<R> + Tty + Network<R::Network> + Drm<R>,
 >(
     operation: Operation,
     process: &mut Process<R>,
@@ -1782,7 +1839,8 @@ async fn dispatch_signal_ipc<
             SyscallOutcome::Return(res)
         }
         Operation::EpollCtl => SyscallOutcome::Return(
-            io::epoll_ctl::<R, _>(abi, &process.shared.descriptors, arguments, memory).await,
+            io::epoll_ctl::<R, _, _>(abi, &process.shared.descriptors, arguments, memory, output)
+                .await,
         ),
         Operation::MemfdCreate => {
             SyscallOutcome::Return(shm::memfd_create(process, arguments, memory, output).await)
@@ -1810,7 +1868,7 @@ async fn dispatch_system_sched<
     R: Resources,
     M: VirtualMemory,
     T: Thread<R>,
-    O: Stdio + Clock + System + Filesystem<R> + Tty + Network<R::Network>,
+    O: Stdio + Clock + System + Filesystem<R> + Tty + Network<R::Network> + Drm<R>,
 >(
     operation: Operation,
     process: &mut Process<R>,
@@ -1911,7 +1969,7 @@ async fn dispatch_proc_mem<
     R: Resources,
     M: VirtualMemory,
     T: Thread<R>,
-    O: Stdio + Clock + System + Filesystem<R> + Tty + Network<R::Network>,
+    O: Stdio + Clock + System + Filesystem<R> + Tty + Network<R::Network> + Drm<R>,
 >(
     operation: Operation,
     process: &mut Process<R>,
@@ -1987,7 +2045,7 @@ async fn dispatch_proc_mem<
 async fn dispatch_wait_signal<
     R: Resources,
     M: VirtualMemory,
-    O: Stdio + Clock + System + Filesystem<R> + Tty + Network<R::Network>,
+    O: Stdio + Clock + System + Filesystem<R> + Tty + Network<R::Network> + Drm<R>,
 >(
     operation: Operation,
     process: &mut Process<R>,
@@ -2032,7 +2090,7 @@ async fn dispatch_wait_signal<
 async fn dispatch_fs_io<
     R: Resources,
     M: VirtualMemory,
-    O: Stdio + Clock + System + Filesystem<R> + Tty + Network<R::Network>,
+    O: Stdio + Clock + System + Filesystem<R> + Tty + Network<R::Network> + Drm<R>,
 >(
     operation: Operation,
     process: &mut Process<R>,
@@ -2136,7 +2194,7 @@ async fn dispatch_fs_io<
 async fn dispatch_fs_extra<
     R: Resources,
     M: VirtualMemory,
-    O: Stdio + Clock + System + Filesystem<R> + Tty + Network<R::Network>,
+    O: Stdio + Clock + System + Filesystem<R> + Tty + Network<R::Network> + Drm<R>,
 >(
     operation: Operation,
     process: &mut Process<R>,
@@ -2189,7 +2247,7 @@ async fn dispatch_fs_extra<
 async fn dispatch_fs_meta<
     R: Resources,
     M: VirtualMemory,
-    O: Stdio + Clock + System + Filesystem<R> + Tty + Network<R::Network>,
+    O: Stdio + Clock + System + Filesystem<R> + Tty + Network<R::Network> + Drm<R>,
 >(
     operation: Operation,
     process: &mut Process<R>,
@@ -2272,7 +2330,7 @@ async fn dispatch_fs_meta<
 async fn dispatch_fs_xattr_links<
     R: Resources,
     M: VirtualMemory,
-    O: Stdio + Clock + System + Filesystem<R> + Tty + Network<R::Network>,
+    O: Stdio + Clock + System + Filesystem<R> + Tty + Network<R::Network> + Drm<R>,
 >(
     operation: Operation,
     process: &mut Process<R>,
@@ -2364,7 +2422,7 @@ async fn dispatch_fs_xattr_links<
 async fn dispatch_socket<
     R: Resources,
     M: VirtualMemory,
-    O: Stdio + Clock + System + Filesystem<R> + Tty + Network<R::Network>,
+    O: Stdio + Clock + System + Filesystem<R> + Tty + Network<R::Network> + Drm<R>,
 >(
     operation: Operation,
     process: &mut Process<R>,

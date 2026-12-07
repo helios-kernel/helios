@@ -193,7 +193,11 @@ jobs:
               - 'virtio/src/gpu.rs'
               - 'virtio/src/gpu/**'
               - 'kernel/src/gpu/**'
+              - 'kernel/src/drm.rs'
               - 'kernel/src/display/**'
+              - 'linux/src/syscall/drm.rs'
+              - 'linux/tests/vulkan-compute.c'
+              - 'linux/tests/stage-vulkan-rootfs.sh'
               - 'kernel/src/wasmtime_adapter/component_host/service/gpu.rs'
               - 'kernel/src/wasmtime_adapter/component_host/service/display.rs'
               - 'x86/src/memory_type.rs'
@@ -1257,6 +1261,27 @@ jobs:
             echo 'unexpected resume on riscv64 device-tree boot'
             exit 1
           fi
+      - name: Swap out an idle guest and fault every page back byte-exact
+        timeout-minutes: 10
+        shell: bash
+        working-directory: helios
+        env:
+          HELIOS_BOOT_SYNC_TIMEOUT_SECS: "3600"
+        run: |
+          set -o pipefail
+          runtime="$GITHUB_WORKSPACE/smoke-runtime/swap-cycle"
+          mkdir -p "$runtime"
+          ./target/release/helios vm --arch riscv64 --release --memory 2G \
+            --accel tcg \
+            --runtime-dir "$runtime" --keep-runtime-dir \
+            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+            --boot-program procbench --no-compiler-plugin \
+            shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
+            -c '/bin/procbench swap-cycle --mib 64 /bin/procbench' \
+            2>&1 > swap-cycle.out | tee "$runtime/inspector.log"
+          cat swap-cycle.out
+          grep -Fqx swap-cycle:16384 swap-cycle.out
+          ! grep -Fq 'Kernel panic' "$runtime/debug-serial.log"
       - name: Upload the inspector runtime directories
         if: failure()
         uses: actions/upload-artifact@v4
@@ -2076,6 +2101,30 @@ jobs:
             echo 'unexpected resume on aarch64 device-tree boot'
             exit 1
           fi
+      - name: Swap out an idle guest and fault every page back byte-exact
+        timeout-minutes: 10
+        shell: bash
+        working-directory: helios
+        env:
+          HELIOS_LIMINE_SHARE: ${{ github.workspace }}/limine
+          HELIOS_LIMINE_BIN: ${{ github.workspace }}/limine/limine
+          HELIOS_BOOT_SYNC_TIMEOUT_SECS: "3600"
+        run: |
+          set -o pipefail
+          runtime="$GITHUB_WORKSPACE/smoke-runtime/swap-cycle"
+          mkdir -p "$runtime"
+          ./target/release/helios vm --arch aarch64 --release --memory 2G \
+            --accel tcg \
+            --runtime-dir "$runtime" --keep-runtime-dir \
+            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+            --boot-program procbench --no-compiler-plugin \
+            shell --shell /bin/dash --trace-log "$runtime/guest-tracing.log" \
+            -c '/bin/procbench swap-cycle --mib 64 /bin/procbench && ! /bin/procbench swap-cycle --mib 4 --corrupt-page 17 /bin/procbench' \
+            2>&1 > swap-cycle.out | tee "$runtime/inspector.log"
+          cat swap-cycle.out
+          grep -Fqx swap-cycle:16384 swap-cycle.out
+          grep -Fq 'page 17 differs at offset 0:' "$runtime/inspector.log"
+          ! grep -Fq 'Kernel panic' "$runtime/debug-serial.log"
       - name: Upload the inspector runtime directories
         if: failure()
         uses: actions/upload-artifact@v4
@@ -3710,6 +3759,7 @@ jobs:
           packages: >-
             libudev-dev just cmake ninja-build erofs-utils
             qemu-system-x86 ovmf swtpm socat
+            iproute2 nftables dnsmasq-base
       - name: Record QEMU and KVM availability
         run: |
           qemu-system-x86_64 --version
@@ -3746,14 +3796,14 @@ jobs:
       # The same profile `smoke-x86-64` fetches: a `--release` x86-64
       # kernel is built against it.
       - name: Fetch the kernel profile
-        if: needs.changes.outputs.profile_format != 'true'
+        if: needs.kernel-profile.result != 'success'
         working-directory: helios
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: >-
           "$HELIOS_CLI_BIN" profile-fetch
       - name: Fetch this run's kernel profile
-        if: needs.changes.outputs.profile_format == 'true'
+        if: needs.kernel-profile.result == 'success'
         working-directory: helios
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -3796,6 +3846,44 @@ jobs:
           path: smoke-runtime/cpu-hotplug
           if-no-files-found: ignore
           retention-days: 14
+      # The same multi-queue tap the benchmark lane provisions: only a
+      # tap serves more than one queue pair, and the handoff of a
+      # departing processor's pair needs more than one.
+      - name: Provision the multi-queue tap network backend
+        id: net-setup
+        working-directory: helios
+        run: |
+          sudo modprobe vhost_net
+          sudo chmod 0666 /dev/vhost-net
+          ./target/release/helios vm net-setup \
+            --net-backend tap \
+            --net-ifname helios0 \
+            --net-bridge helios-br0 \
+            --net-dhcp
+      - name: Survive a processor offline mid-transfer
+        timeout-minutes: 30
+        shell: bash
+        working-directory: helios
+        run: |
+          tools/cpu-lifecycle/network.sh ./target/release/helios \
+            "$GITHUB_WORKSPACE/smoke-runtime/cpu-lifecycle-network" \
+            --net-ifname helios0 --net-bridge helios-br0
+      - name: Upload the network inspector runtime directory
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-x86-64-cpu-lifecycle-network-runtime
+          path: smoke-runtime/cpu-lifecycle-network
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Remove the tap network backend
+        if: always() && steps.net-setup.outcome == 'success'
+        working-directory: helios
+        run: |
+          ./target/release/helios vm net-teardown \
+            --net-backend tap \
+            --net-ifname helios0 \
+            --net-bridge helios-br0
       # Upload the built x86-64 release kernel and image only when `smoke-x86-64`
       # is not part of the same run (avoids a duplicate artifact name when both
       # heavy lanes run together).
@@ -4097,44 +4185,6 @@ jobs:
             grep -Fq "$line" "$runtime/inspector.log"
           done
           file "$captures/pride-flag.png" | grep -Fq 'PNG image data'
-      - name: Print the QEMU crash backtrace
-        if: failure()
-        shell: bash
-        run: |
-          shopt -s nullglob
-          # The kernel logs each segfault with the faulting library and
-          # offset, and udmabuf logs the allocations it refuses.
-          echo "::group::kernel log"
-          sudo dmesg | tail -n 100
-          grep -H . /sys/module/udmabuf/parameters/* || true
-          echo "::endgroup::"
-          # %e is the faulting thread's name (llvmpipe-0, say), not the
-          # binary's, so every core here is QEMU's.
-          for core in "$RUNNER_TEMP"/core.*; do
-            ls -la "$core"
-            echo "::group::backtrace of $core"
-            gdb -batch -ex 'info sharedlibrary' -ex 'thread apply all bt' \
-              "$(command -v qemu-system-x86_64)" "$core"
-            echo "::endgroup::"
-          done
-      - name: Upload the pride flag capture
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: pride-flag-scanout
-          path: pride-flag-scanout/*.png
-          if-no-files-found: warn
-          retention-days: 14
-      - name: Upload the inspector runtime directory
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: smoke-x86-64-venus-runtime
-          path: |
-            smoke-runtime/*/*.log
-            helios/venus-smoke.out
-          if-no-files-found: warn
-          retention-days: 7
       - name: Stage prebuilt debug kernel and image artifacts
         id: stage-prebuilt
         if: >-
@@ -4174,6 +4224,74 @@ jobs:
           path: ${{ runner.temp }}/stage-image-x86-64-debug
           if-no-files-found: error
           retention-days: 14
+      # An unmodified Linux Vulkan program linked against Mesa's libvulkan_virtio.so
+      # enumerates the Venus physical device over /dev/dri/renderD128 and /sys,
+      # maps HOST_VISIBLE memory, runs a compute dispatch, and verifies readback.
+      - name: Run Linux Vulkan compute through Mesa Venus
+        timeout-minutes: 20
+        shell: bash
+        working-directory: helios
+        run: |
+          set -euo pipefail
+          runtime="$GITHUB_WORKSPACE/smoke-runtime/linux-vulkan"
+          mkdir -p "$runtime"
+          bash linux/tests/stage-vulkan-rootfs.sh "$runtime/bootfs"
+          if ! ./target/debug/helios vm --arch x86-64 --memory 2G \
+            --accel kvm --kernel-feature linux \
+            --runtime-dir "$runtime" --keep-runtime-dir \
+            --bootfs-root "$runtime/bootfs" \
+            --renderer virtio-gpu-gl --renderer-hostmem 256M \
+            --display egl-headless \
+            --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+            --no-compiler-plugin \
+            shell --shell /bin/dash -c 'LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.json MESA_SHADER_CACHE_DISABLE=true /linux/vulkan-compute 2>&1' \
+            2>&1 > linux-vulkan-smoke.out | tee "$runtime/inspector.log"; then
+            cat linux-vulkan-smoke.out || true
+            exit 1
+          fi
+          cat linux-vulkan-smoke.out
+          grep -Fq 'vulkan-compute:device=' linux-vulkan-smoke.out
+          grep -Fqx 'vulkan-compute:mapped-input' linux-vulkan-smoke.out
+          grep -Fqx 'vulkan-compute:ok' linux-vulkan-smoke.out
+      - name: Print the QEMU crash backtrace
+        if: failure()
+        shell: bash
+        run: |
+          shopt -s nullglob
+          # The kernel logs each segfault with the faulting library and
+          # offset, and udmabuf logs the allocations it refuses.
+          echo "::group::kernel log"
+          sudo dmesg | tail -n 100
+          grep -H . /sys/module/udmabuf/parameters/* || true
+          echo "::endgroup::"
+          # %e is the faulting thread's name (llvmpipe-0, say), not the
+          # binary's, so every core here is QEMU's.
+          for core in "$RUNNER_TEMP"/core.*; do
+            ls -la "$core"
+            echo "::group::backtrace of $core"
+            gdb -batch -ex 'info sharedlibrary' -ex 'thread apply all bt' \
+              "$(command -v qemu-system-x86_64)" "$core"
+            echo "::endgroup::"
+          done
+      - name: Upload the pride flag capture
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pride-flag-scanout
+          path: pride-flag-scanout/*.png
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Upload the inspector runtime directory
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-x86-64-venus-runtime
+          path: |
+            smoke-runtime/*/*.log
+            helios/venus-smoke.out
+            helios/linux-vulkan-smoke.out
+          if-no-files-found: warn
+          retention-days: 7
       - name: Prune the precompiled cwasm cache
         if: always()
         uses: ./helios/.github/actions/prune-artifact-cache

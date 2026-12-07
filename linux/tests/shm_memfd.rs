@@ -698,6 +698,7 @@ impl System for MockBacking {
 }
 
 impl Tty for MockBacking {}
+impl helios_linux::syscall::Drm<MockResources> for MockBacking {}
 
 impl Filesystem<MockResources> for MockBacking {
     fn file_access(&self, file: &MockFile) -> FileAccess {
