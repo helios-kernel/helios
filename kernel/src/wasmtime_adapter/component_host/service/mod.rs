@@ -1250,6 +1250,9 @@ where
     MeasuredBootImpl: MeasuredBoot,
 {
     debug_state.install_executor_group(kernel.executor_group());
+    if let Some(logger_up_ticks) = kernel.logger_up_ticks() {
+        debug_state.record_boot_phase_at(crate::BootPhase::LoggerUp, logger_up_ticks);
+    }
     if let Some(service) = debug_state.program_service() {
         // The service and its key exist already; a device still held
         // here would never be measured into or read.
@@ -1294,6 +1297,7 @@ where
     let runtime = crate::wasmtime_adapter::WasmtimeComponentRuntime::new(cpu.clone());
     let engine = <crate::wasmtime_adapter::WasmtimeComponentRuntime<CpuImpl> as crate::ComponentRuntimeFactory<CpuImpl, HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>, StorageImpl>>::create_engine(&runtime)
         .unwrap_or_else(|error| panic!("failed to create launched-program engine: {error:#}"));
+    debug_state.record_boot_phase(crate::BootPhase::EngineBuilt, cpu);
     let preview1_core_linker = preview1_program_linker(engine.raw())
         .unwrap_or_else(|error| panic!("failed to create preview1 program linker: {error:#}"));
     let service = UserProgramService {
@@ -1333,6 +1337,7 @@ where
     };
     debug_state.install_program_service(service.clone());
     spawn_instruction_sample_drain(kernel, &service, debug_state);
+    debug_state.record_boot_phase(crate::BootPhase::ProgramServiceReady, cpu);
     service
 }
 
@@ -1623,6 +1628,7 @@ where
     // before `start_processor` returns for it, so the line follows every
     // processor's enable.
     if helios_hal::cpu::current_processor() == topology.bootstrap_processor {
+        debug_state.record_boot_phase(crate::BootPhase::SecondariesOnline, &cpu);
         crate::control_flow::ReturnAddressCoverage::of(&cpu, env!("HELIOS_BUILD_TARGET"))
             .log(topology.configured_processors);
         crate::memory_tagging::log(&cpu);

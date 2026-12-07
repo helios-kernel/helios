@@ -1056,6 +1056,7 @@ fn register_limine_mp_infos(map: &RiscvHartMap) {
 
 #[unsafe(no_mangle)]
 extern "C" fn riscv_kernel_main() -> ! {
+    let boot_ticks = riscv::register::time::read64();
     assert!(
         BASE_REVISION.is_supported() || BASE_REVISION.actual_revision() == Some(6),
         "Limine bootloader does not support the required base protocol revision"
@@ -1159,16 +1160,21 @@ extern "C" fn riscv_kernel_main() -> ! {
         "RISC-V bootstrap hart identity must be seeded before priming the allocator"
     );
     let pool = helios_kernel::prime_bootstrap_allocator(memory_regions, &numa);
+    let allocator_primed_ticks = riscv::register::time::read64();
     let executor_group = helios_kernel::ExecutorGroup::new(pool);
 
     let payload = helios_kernel::BootPayload::from_boot_modules(&handoff.modules);
     let debug_state = debug_state::RuntimeState::new(
         timebase,
         hart_count,
-        riscv::register::time::read64(),
+        boot_ticks,
         payload,
         // The RISC-V `Cpu` answers no feature probe (`native_feature_probe`).
         helios_kernel::GuestIsa::for_build_target(None),
+    );
+    debug_state.record_boot_phase_at(
+        helios_kernel::BootPhase::AllocatorPrimed,
+        allocator_primed_ticks,
     );
     debug_state.install_executor_group(executor_group);
     let has_debug_transport = publish_debug_transport(DebugTransport::discover(&fdt));
@@ -1285,6 +1291,7 @@ extern "C" fn riscv_kernel_main() -> ! {
         generation,
     );
     debug_state.install_root_entropy(root_entropy.clone());
+    debug_state.record_boot_phase(helios_kernel::BootPhase::RootEntropySeeded, &cpu);
     helios_kernel::settle_boot_signing_keys(&kernel, &debug_state);
     let rtc = rtc::discover(&fdt);
     match &rtc {
@@ -1442,6 +1449,7 @@ extern "C" fn riscv_kernel_main() -> ! {
     if let Some(interrupts) = hart_runtime.external_interrupts {
         interrupts.open();
     }
+    debug_state.record_boot_phase(helios_kernel::BootPhase::DevicesInstalled, &cpu);
     let program_service = helios_kernel::install_component_host_program_service(
         &kernel,
         &cpu,

@@ -77,12 +77,16 @@ class Clock(StrEnum):
     #: `time.perf_counter_ns()` around `subprocess.run` inside the Linux
     #: guest (`linux_workload_runner.py`).
     GUEST_PROCESS = "guest-process"
+    #: The inspector's host-side `Instant` from QEMU spawn until the initial
+    #: readiness RPC answered (#569).
+    HOST_BOOT = "host-boot"
 
 
 CLOCK_LABELS = {
     Clock.HOST_ROUND_TRIP: "the host-side round trip of the inspector RPC",
     Clock.KERNEL_LAUNCH: "the kernel's launch duration from the `exec` reply",
     Clock.GUEST_PROCESS: "the in-guest time around the process",
+    Clock.HOST_BOOT: "the inspector's host-side clock from QEMU spawn to RPC ready",
 }
 
 

@@ -3987,6 +3987,7 @@ where
     .await
     .map_err(RootComponentError::InstantiateComponent)?;
     write_serial.emit_stage_marker("instantiate:ok");
+    debug_state.record_boot_phase(crate::BootPhase::InitSpawned, &instantiate_cpu);
 
     tracing::info!(
         component = component_name,
