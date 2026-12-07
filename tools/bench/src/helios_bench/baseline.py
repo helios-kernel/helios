@@ -258,9 +258,7 @@ def link_missing(source: Path, target: Path) -> None:
     than copied so that a paired run costs one CPython root and not two.
     """
     if not source.is_dir():
-        raise SystemExit(
-            f"{source} does not exist; run `cargo run -p helios-cli -- wasi-tools build` first"
-        )
+        raise SystemExit(f"{source} does not exist; run `cargo run -p helios-cli -- wasi-tools build` first")
     target.mkdir(parents=True, exist_ok=True)
     for entry in sorted(source.iterdir()):
         link = target / entry.name
