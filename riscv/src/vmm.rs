@@ -54,8 +54,8 @@ use helios_hal::device::{DeviceRegion, DeviceRegionAttributes, DmaPlacement};
 use helios_hal::iommu::PhysicalRange;
 use helios_hal::pmm::PhysFrame;
 use helios_hal::vmm::{
-    AddressSpace, AddressSpaceError, CowImageId, PageAge, PageFlags, SwapToken, Translation,
-    VirtAddr, VirtRange,
+    AddressSpace, AddressSpaceError, CowImageId, DetachedPage, PageAge, PageFlags, PutBackError,
+    SwapToken, Translation, VirtAddr, VirtRange,
 };
 use helios_kernel::runtime_memory::{self, RuntimeMemoryHooks};
 use helios_kernel::{
@@ -1425,18 +1425,18 @@ impl SwapLeafFormat for RiscvUserAddressSpace {
         if old_entry & PTE_COW != 0 {
             return Err(AddressSpaceError::Substituted);
         }
-        // SAFETY: as above.
+        // SAFETY: as above. `SwapSpace` calls `detached` once per contiguous
+        // run, executing local `sfence.vma` and the remote SBI range fence
+        // before any detached frame is read or freed.
         unsafe {
             store_pte(entry_ptr, swap_entry(token));
         }
-        // Local invalidate plus the SBI range fence, which returns once
-        // every hart has completed it: when this returns no hart
-        // translates the page any more, so a store from a hart that was
-        // running the instance either landed before the fence and the
-        // caller's copy sees it, or faults on the swap entry.
-        flush_tlb_pages(addr.raw(), 1);
         Ok(NonNull::new(phys_to_virt(entry_phys(old_entry)) as *mut u8)
             .unwrap_or_else(|| panic!("RISC-V swap-out found a null HHDM pointer for a frame")))
+    }
+
+    fn detached(&self, start: VirtAddr, pages: usize) {
+        flush_tlb_pages(start.raw(), pages);
     }
 
     fn attach(
@@ -1889,14 +1889,22 @@ impl AddressSpace for RiscvUserAddressSpace {
         Ok(())
     }
 
-    fn swap_out_page(
+    fn detach_pages(
         &self,
-        addr: VirtAddr,
-        token: SwapToken,
-        out: &mut [u8],
-    ) -> Result<PageFlags, AddressSpaceError> {
+        requests: &[(VirtAddr, SwapToken)],
+        out: &mut Vec<Result<DetachedPage, AddressSpaceError>>,
+    ) {
         self.swap
-            .swap_out_page(&mut self.state.lock().reservations, self, addr, token, out)
+            .detach_pages(&mut self.state.lock().reservations, self, requests, out);
+    }
+
+    fn put_back_page(&self, page: DetachedPage) -> Result<(), PutBackError> {
+        self.swap
+            .put_back_page(&mut self.state.lock().reservations, self, page)
+    }
+
+    fn free_detached_page(&self, page: DetachedPage) {
+        self.swap.free_detached_page(page);
     }
 
     fn swap_in_page(&self, addr: VirtAddr, bytes: &[u8]) -> Result<SwapToken, AddressSpaceError> {
