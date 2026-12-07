@@ -833,11 +833,12 @@ pub(super) fn epoll_create<R: Resources>(
     }
     insert::<R>(table, FileDescriptor::Epoll(Epoll::new()), flags)
 }
-pub(super) async fn epoll_ctl<R: Resources, M: UserMemory>(
+pub(super) async fn epoll_ctl<R: Resources, M: UserMemory, D: Drm<R>>(
     abi: Abi,
     descriptors: &spin::Mutex<Descriptors<R>>,
     args: [u64; 6],
     memory: &M,
+    drm: &D,
 ) -> u64 {
     let epfd = args[0] as u32 as i32;
     let op = args[1] as u32;
@@ -867,15 +868,13 @@ pub(super) async fn epoll_ctl<R: Resources, M: UserMemory>(
             if fd == epfd {
                 return errno(EINVAL);
             }
-            if matches!(
-                target.descriptor,
-                FileDescriptor::File(_)
-                    | FileDescriptor::Preopen { .. }
-                    | FileDescriptor::NullDevice
-            ) || matches!(
-                target.descriptor,
-                FileDescriptor::PseudoDevice(dev) if dev.kind.refuses_epoll()
-            ) {
+            let file_refuses_epoll = match &target.descriptor {
+                FileDescriptor::File(open) => drm.drm_poll_state(open.node()).is_none(),
+                FileDescriptor::Preopen { .. } | FileDescriptor::NullDevice => true,
+                FileDescriptor::PseudoDevice(dev) => dev.kind.refuses_epoll(),
+                _ => false,
+            };
+            if file_refuses_epoll {
                 return errno(EPERM);
             }
             if let FileDescriptor::Epoll(target) = &target.descriptor {
@@ -934,10 +933,13 @@ pub(super) async fn epoll_ctl<R: Resources, M: UserMemory>(
     }
     // Regular files, directories, and `/dev/{null,zero,full}` cannot be
     // monitored by epoll (`EPERM`), whereas pipes, FIFOs, sockets, PTYs,
-    // random devices, and standard streams can.
+    // random devices, standard streams, and DRM `sync_file`/`dma-buf` fds can.
     if matches!(
         target.descriptor,
-        FileDescriptor::File(_) | FileDescriptor::Preopen { .. } | FileDescriptor::NullDevice
+        FileDescriptor::Preopen { .. } | FileDescriptor::NullDevice
+    ) || matches!(
+        &target.descriptor,
+        FileDescriptor::File(open) if drm.drm_poll_state(open.node()).is_none()
     ) || matches!(
         target.descriptor,
         FileDescriptor::PseudoDevice(dev) if dev.kind.refuses_epoll()
@@ -1029,7 +1031,7 @@ fn valid_nesting<R: Resources>(
 pub(super) async fn epoll_wait<
     R: Resources,
     M: UserMemory,
-    O: Stdio + Clock + super::socket::Network<R::Network>,
+    O: Stdio + Clock + super::socket::Network<R::Network> + Drm<R>,
 >(
     abi: Abi,
     process: &Process<R>,
@@ -1242,6 +1244,7 @@ mod tests {
         }
     }
     struct TestIo;
+    impl super::drm::Drm<NoBacking> for TestIo {}
     impl super::Clock for TestIo {
         fn now_nanos(&self) -> u64 {
             0

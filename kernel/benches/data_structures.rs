@@ -285,6 +285,7 @@ fn byte_channel_write_try_read(bencher: Bencher, count: usize) {
     bencher.counter(ItemsCount::new(count)).bench_local(|| {
         let (writer, reader) = byte_channel();
         let payload = Bytes::from_static(b"helios-byte-channel");
+        let total = payload.len() * count;
         for _ in 0..count {
             assert_eq!(
                 writer.try_write(payload.clone()),
@@ -292,15 +293,7 @@ fn byte_channel_write_try_read(bencher: Bencher, count: usize) {
                 "reader is alive and the channel has room during the benchmark"
             );
         }
-        for _ in 0..count {
-            match reader.try_read() {
-                TryRead::Ready(bytes) => {
-                    black_box(bytes);
-                }
-                TryRead::Pending => panic!("byte channel benchmark lost queued bytes"),
-                TryRead::Eof => panic!("byte channel benchmark reached EOF before draining bytes"),
-            }
-        }
+        drain_byte_channel(reader, total);
     });
 }
 
@@ -311,12 +304,8 @@ fn byte_channel_create_drop(bencher: Bencher) {
     });
 }
 
-#[divan::bench(args = [1usize, 64, 256])]
+#[divan::bench(args = [1usize, 16, 64])]
 fn byte_channel_write_owned_vec_chunk(bencher: Bencher, count: usize) {
-    // Models WASI stdout/stderr after the stream consumer has already filled a
-    // Vec from guest memory. Passing ownership to `Bytes` avoids the old second
-    // channel copy: 256 x 4 KiB chunks measured 258 allocs / 1.057 MB instead
-    // of the copied path's 514 allocs / 2.105 MB on this host.
     bencher.counter(ItemsCount::new(count)).bench_local(|| {
         let (writer, reader) = byte_channel();
         for _ in 0..count {
@@ -327,33 +316,46 @@ fn byte_channel_write_owned_vec_chunk(bencher: Bencher, count: usize) {
                 "reader is alive and the channel has room during the benchmark"
             );
         }
-        drain_byte_channel(reader, count);
+        drain_byte_channel(reader, count * 4096);
     });
 }
 
-#[divan::bench(args = [1usize, 64, 256])]
-fn byte_channel_write_copied_vec_chunk(bencher: Bencher, count: usize) {
-    // Retained as the regression baseline for
-    // `ComponentStoreData::poll_write_output_bytes` callers that only have a
-    // borrowed slice and must create owned pipe data.
+#[divan::bench(args = [1usize, 16, 64])]
+fn byte_channel_write_slice_read_into(bencher: Bencher, count: usize) {
+    let payload = [7u8; 4096];
+    let mut scratch = [0u8; 4096];
     bencher.counter(ItemsCount::new(count)).bench_local(|| {
         let (writer, reader) = byte_channel();
         for _ in 0..count {
-            let bytes = alloc::vec![7; 4096];
             assert_eq!(
-                writer.try_write(Bytes::copy_from_slice(&bytes)),
-                TryWrite::Written,
+                writer.try_write_slice(&payload),
+                helios_kernel::TryWriteSlice::Written(payload.len()),
                 "reader is alive and the channel has room during the benchmark"
             );
         }
-        drain_byte_channel(reader, count);
+        let mut remaining = count * payload.len();
+        while remaining > 0 {
+            match reader.try_read_into(&mut scratch) {
+                helios_kernel::TryReadInto::Ready(n) => {
+                    remaining -= n;
+                    black_box(&scratch[..n]);
+                }
+                helios_kernel::TryReadInto::Pending => {
+                    panic!("byte channel benchmark lost queued bytes")
+                }
+                helios_kernel::TryReadInto::Eof => {
+                    panic!("byte channel benchmark reached EOF before draining bytes")
+                }
+            }
+        }
     });
 }
 
-fn drain_byte_channel(reader: helios_kernel::ByteReader, count: usize) {
-    for _ in 0..count {
+fn drain_byte_channel(reader: helios_kernel::ByteReader, mut remaining: usize) {
+    while remaining > 0 {
         match reader.try_read() {
             TryRead::Ready(bytes) => {
+                remaining -= bytes.len();
                 black_box(bytes);
             }
             TryRead::Pending => panic!("byte channel benchmark lost queued bytes"),

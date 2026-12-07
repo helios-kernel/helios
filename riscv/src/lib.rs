@@ -1062,6 +1062,7 @@ fn register_limine_mp_infos(map: &RiscvHartMap) {
 
 #[unsafe(no_mangle)]
 extern "C" fn riscv_kernel_main() -> ! {
+    let boot_ticks = riscv::register::time::read64();
     assert!(
         BASE_REVISION.is_supported() || BASE_REVISION.actual_revision() == Some(6),
         "Limine bootloader does not support the required base protocol revision"
@@ -1165,16 +1166,21 @@ extern "C" fn riscv_kernel_main() -> ! {
         "RISC-V bootstrap hart identity must be seeded before priming the allocator"
     );
     let pool = helios_kernel::prime_bootstrap_allocator(memory_regions, &numa);
+    let allocator_primed_ticks = riscv::register::time::read64();
     let executor_group = helios_kernel::ExecutorGroup::new(pool);
 
     let payload = helios_kernel::BootPayload::from_boot_modules(&handoff.modules);
     let debug_state = debug_state::RuntimeState::new(
         timebase,
         hart_count,
-        riscv::register::time::read64(),
+        boot_ticks,
         payload,
         // The RISC-V `Cpu` answers no feature probe (`native_feature_probe`).
         helios_kernel::GuestIsa::for_build_target(None),
+    );
+    debug_state.record_boot_phase_at(
+        helios_kernel::BootPhase::AllocatorPrimed,
+        allocator_primed_ticks,
     );
     debug_state.install_executor_group(executor_group);
     let has_debug_transport = publish_debug_transport(DebugTransport::discover(&fdt));
@@ -1291,6 +1297,7 @@ extern "C" fn riscv_kernel_main() -> ! {
         generation,
     );
     debug_state.install_root_entropy(root_entropy.clone());
+    debug_state.record_boot_phase(helios_kernel::BootPhase::RootEntropySeeded, &cpu);
     helios_kernel::settle_boot_signing_keys(&kernel, &debug_state);
     let rtc = rtc::discover(&fdt);
     match &rtc {
@@ -1378,11 +1385,20 @@ extern "C" fn riscv_kernel_main() -> ! {
         hibernate_devices.sound = Some(sound.device.device().clone());
         domains.attach_sound(sound);
     }
+    let (swap_handle, swap_disk) = helios_kernel::install_swap::<_, block::SwapBackend>(
+        kernel.spawner(),
+        kernel.timer(),
+        cpu.clone(),
+        debug_state.instance_registry(),
+        kernel.native_spaces(),
+    );
+    debug_state.install_swap(swap_handle);
     for block in block::install(
         &mut platform_devices,
         &kernel,
         &debug_state,
         root_entropy.clone(),
+        swap_disk,
     ) {
         hibernate_devices.blocks.push(block.device.device().clone());
         domains.attach_block(block);
@@ -1420,7 +1436,6 @@ extern "C" fn riscv_kernel_main() -> ! {
         domains.attach_device(line, route);
     }
     net::publish_interrupt_domains(domains);
-    helios_kernel::disable_swap(helios_kernel::SwapDisabled::NoSwapHooks);
 
     SECONDARY_BOOT_STATE.call_once(|| SecondaryBootState {
         cpu: cpu.clone(),
@@ -1448,6 +1463,7 @@ extern "C" fn riscv_kernel_main() -> ! {
     if let Some(interrupts) = hart_runtime.external_interrupts {
         interrupts.open();
     }
+    debug_state.record_boot_phase(helios_kernel::BootPhase::DevicesInstalled, &cpu);
     let program_service = helios_kernel::install_component_host_program_service(
         &kernel,
         &cpu,
@@ -1812,7 +1828,7 @@ fn hart_is_online(hart: ProcessorId) -> bool {
 /// executes it. The current hart fences itself, then `sbi_remote_fence_i`
 /// (SBI specification, chapter 8 "RFENCE Extension", function 0) has every
 /// hart the firmware runs execute `fence.i`.
-fn fence_instruction_streams() {
+pub(crate) fn fence_instruction_streams() {
     // SAFETY: `fence.i` synchronises this hart's instruction fetches with
     // stores to executable memory and touches no memory or stack operands.
     unsafe {
@@ -1972,29 +1988,67 @@ unsafe fn configure_interrupts() {
 /// instruction again. Every other path diverges: into the hand-over to
 /// the runtime's trap handler (`trap::hand_over_trap`), which leaves the
 /// trap stack for good, or into a panic.
-fn handle_exception(exception: Exception, tf: &TrapFrame) {
+fn handle_exception(exception: Exception, tf: &mut TrapFrame) {
     let stval = riscv::register::stval::read();
-    if trap_origin(tf) == TrapOrigin::Kernel && exception == Exception::StorePageFault {
-        match vmm::classify_write_fault(stval) {
-            helios_kernel::WriteFaultAction::StaleTlb => {
-                vmm::invalidate_local_page(stval);
+    let mut stack_fault = helios_kernel::StackFault::Elsewhere;
+    if let Some(addr) = kernel_exception_faulting_address(exception, stval) {
+        let addr = helios_hal::vmm::VirtAddr::new(addr);
+        let access = page_fault_access(exception);
+        if trap_origin(tf) == TrapOrigin::Kernel {
+            // A page fault on a leaf that is valid and grants the access is
+            // not a fault the guest or the swap policy can answer: either a
+            // hart without hardware accessed/dirty updates (Svade) is asking
+            // for the bit the ageing pass cleared, or it cached the leaf while
+            // it was invalid. Set the bit or fence the page and retry.
+            if let Some(access) = access
+                && vmm::user_address_space()
+                    .is_some_and(|space| space.resolve_spurious_fault(addr, access))
+            {
                 return;
             }
-            helios_kernel::WriteFaultAction::CopyOnWrite => {
-                if matches!(vmm::resolve_cow_fault(stval), Ok(true)) {
-                    return;
+            if exception == Exception::StorePageFault {
+                match vmm::classify_write_fault(stval) {
+                    helios_kernel::WriteFaultAction::StaleTlb => {
+                        vmm::invalidate_local_page(stval);
+                        return;
+                    }
+                    helios_kernel::WriteFaultAction::CopyOnWrite => {
+                        if matches!(vmm::resolve_cow_fault(stval), Ok(true)) {
+                            return;
+                        }
+                    }
+                    helios_kernel::WriteFaultAction::Unhandled => {}
                 }
             }
-            helios_kernel::WriteFaultAction::Unhandled => {}
+            match helios_kernel::classify_user_page_fault(addr) {
+                // A swapped-out page is ours to resolve, and resolving it
+                // means waiting for the swap device. Redirect the faulting
+                // context onto a kernel trampoline running on its own stack,
+                // which can block the fiber the way a host call does. Only an
+                // outermost frame can: a fault inside a trap handler has no
+                // fiber stack to block on, and falls through to the report
+                // below.
+                helios_kernel::UserPageFault::Swapped => {
+                    if let Some(access) = access
+                        && trap::is_outermost_frame(tf)
+                    {
+                        // SAFETY: `tf` is the outermost frame the entry built,
+                        // and the `sp` it recorded is the faulting context's
+                        // live precommitted stack.
+                        unsafe {
+                            trap::enter_swap_fault_trampoline(tf, addr.raw(), access);
+                        }
+                        return;
+                    }
+                }
+                // Everything else — guard pages included — still belongs to
+                // the runtime.
+                helios_kernel::UserPageFault::Unclaimed(fault) => stack_fault = fault,
+            }
+        } else {
+            stack_fault = helios_kernel::classify_stack_fault(addr);
         }
     }
-    // Fiber stacks commit ahead of the guest through the stack-reserve
-    // callback; a fault on an uncommitted page inside one fails fast here,
-    // and the guard page below one stays a stack-overflow fault.
-    let stack_fault = match kernel_exception_faulting_address(exception, stval) {
-        Some(addr) => helios_kernel::classify_stack_fault(helios_hal::vmm::VirtAddr::new(addr)),
-        None => helios_kernel::StackFault::Elsewhere,
-    };
     match trap_origin(tf) {
         TrapOrigin::Kernel => {
             let Some(cause) = kernel_exception_cause(exception) else {
@@ -2044,6 +2098,18 @@ fn kernel_exception_cause(exception: Exception) -> Option<KernelExceptionCause> 
         | Exception::LoadPageFault
         | Exception::StorePageFault => Some(KernelExceptionCause::DataFault),
         Exception::UserEnvCall | Exception::SupervisorEnvCall => None,
+    }
+}
+
+/// The access a page fault was raised for, `None` for every exception
+/// that is not one (an access fault, a misaligned access and the rest
+/// never have a leaf to fix up or a swap entry to read).
+fn page_fault_access(exception: Exception) -> Option<vmm::FaultAccess> {
+    match exception {
+        Exception::LoadPageFault => Some(vmm::FaultAccess::Load),
+        Exception::StorePageFault => Some(vmm::FaultAccess::Store),
+        Exception::InstructionPageFault => Some(vmm::FaultAccess::Fetch),
+        _ => None,
     }
 }
 

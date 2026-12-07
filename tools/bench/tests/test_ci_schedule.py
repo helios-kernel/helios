@@ -526,17 +526,18 @@ def test_prebuilt_ci_artifacts_and_linux_syscalls_deduplication(ci_jobs):
     assert cfi_uploads["helios-image-aarch64-debug-cfi"] == 14
 
     # `linux-syscalls-image-*` builds once per arch in the prebuilt `helios-ci`
-    # container with `rust-cache` and a cached release inspector, starting beside
-    # `wasm-debug` and waiting in `prebuilt-wasm` right before building the guest
-    # image (`--guest-programs-profile debug`). Shards boot the prebuilt image
-    # directly with zero local Rust/Limine compilation.
+    # container with `rust-cache` and a cached release inspector, waiting for
+    # `wasm-debug` in `needs` (so image runners do not burn their 15-minute
+    # timeout polling for the debug wasm build) while still overlapping
+    # `linux-syscalls-inspector-*`. Shards boot the prebuilt image directly with
+    # zero local Rust/Limine compilation.
     for image_job_name, shard_job_name in (
         ("linux-syscalls-image-x86-64", "linux-syscalls-x86-64"),
         ("linux-syscalls-image-aarch64", "linux-syscalls-aarch64"),
     ):
         image_job = ci_jobs[image_job_name]
         assert "container" in image_job
-        assert "wasm-debug" not in image_job["needs"]
+        assert "wasm-debug" in image_job["needs"]
         assert "wasm-release" not in image_job["needs"]
         image_steps = image_job["steps"]
         assert any(step.get("uses", "").startswith("Swatinem/rust-cache") for step in image_steps)
@@ -693,7 +694,7 @@ def test_ci_speedup_caches_cli_qemu_inspector_and_prunes_main_caches(ci_jobs):
         assert not any(step.get("uses", "").startswith("Swatinem/rust-cache") for step in steps), builder
         assert not any(step.get("uses", "").startswith("actions/cache") for step in steps), builder
         assert not any(step.get("with", {}).get("path") == "~/.stow" for step in steps), builder
-        stow_step = next(step for step in steps if step.get("uses") == "water-rs/stow@main")
+        stow_step = next(step for step in steps if step.get("uses") == "water-rs/stow@v0.22.6")
         assert stow_step["with"]["save-if"] == "${{ github.ref == 'refs/heads/main' }}", builder
         build_step = next(step for step in steps if "stow build" in step.get("run", ""))
         assert build_step["env"].get("CARGO_PROFILE_RELEASE_PANIC") == "unwind", builder
@@ -702,22 +703,57 @@ def test_ci_speedup_caches_cli_qemu_inspector_and_prunes_main_caches(ci_jobs):
         producer_name = f"linux-syscalls-inspector-{arch}"
         producer = ci_jobs[producer_name]
         image = ci_jobs[f"linux-syscalls-image-{arch}"]
+        shards = ci_jobs[f"linux-syscalls-{arch}"]
         assert producer["needs"] == "changes"
         assert producer["runs-on"] == image["runs-on"]
-        assert producer_name in image["needs"]
+        # `linux-syscalls-image-*` starts beside `linux-syscalls-inspector-*` and
+        # waits for the inspector artifact right before building the guest image.
+        assert producer_name not in image["needs"]
+        assert producer_name in shards["needs"]
         cache = next(step for step in producer["steps"] if step.get("id") == "inspector-cache")
         assert cache["uses"] == "./helios/.github/actions/artifact-restore"
+        assert any(
+            step.get("uses", "").startswith("Swatinem/rust-cache")
+            and step.get("if") == "steps.inspector-cache.outputs.hit != 'true'"
+            for step in producer["steps"]
+        ), producer_name
         upload = next(step for step in producer["steps"] if step.get("uses") == "actions/upload-artifact@v4")
-        for consumer in (image, ci_jobs[f"linux-syscalls-{arch}"]):
-            download = next(s for s in consumer["steps"] if s.get("name") == "Download the release inspector")
-            assert download["uses"] == "actions/download-artifact@v4"
-            assert download["with"]["name"] == upload["with"]["name"]
+        image_download_idx = next(
+            i for i, step in enumerate(image["steps"]) if step.get("name") == "Download the release inspector"
+        )
+        image_build_idx = next(
+            i for i, step in enumerate(image["steps"]) if step.get("name") == "Build the Linux guest image"
+        )
+        image_download = image["steps"][image_download_idx]
+        assert image_download["uses"] == "./helios/.github/actions/wait-run-artifact"
+        assert image_download["with"]["artifact"] == upload["with"]["name"]
+        assert image_download["with"]["job"] == producer["name"]
+        assert image_download_idx < image_build_idx
+
+        shard_download = next(s for s in shards["steps"] if s.get("name") == "Download the release inspector")
+        assert shard_download["uses"] == "actions/download-artifact@v4"
+        assert shard_download["with"]["name"] == upload["with"]["name"]
 
     for job_name, job in ci_jobs.items():
         for step in job.get("steps", []):
             uses = step.get("uses", "")
             assert not uses.startswith("actions/cache"), (job_name, uses)
             assert uses != "./helios/.github/actions/shared-cache", (job_name, uses)
+            assert "Strip shared Cargo dirs" not in step.get("name", ""), job_name
+            if uses.startswith("Swatinem/rust-cache"):
+                cargo_home = step.get("env", {}).get("CARGO_HOME")
+                cmd_format = step.get("with", {}).get("cmd-format")
+                assert cargo_home == "/tmp/rust-cache-empty-cargo-home", job_name
+                assert cmd_format == "env CARGO_HOME=/usr/local/cargo {0}", job_name
+
+    for wasm_job in ("wasm-debug", "wasm-release"):
+        restores = [
+            step["with"]["name"]
+            for step in ci_jobs[wasm_job]["steps"]
+            if step.get("uses") == "./helios/.github/actions/artifact-restore"
+        ]
+        assert any(name.startswith("helios-cargo-git-") for name in restores), wasm_job
+        assert any(name.startswith("helios-cargo-registry-") for name in restores), wasm_job
 
     build_arm_steps = ci_jobs["linux-syscalls-build-aarch64"]["steps"]
     assert any(
@@ -745,3 +781,94 @@ def test_ci_speedup_caches_cli_qemu_inspector_and_prunes_main_caches(ci_jobs):
     assert gate_steps[1]["name"] == "Prune superseded main caches"
     assert "refs/heads/main" in gate_steps[1]["if"]
     assert ci_jobs["gate"]["permissions"]["actions"] == "write"
+
+
+def test_wait_run_artifact_action_downloads_via_rest_and_fails_fast(tmp_path):
+    action_path = REPO_ROOT / ".github/actions/wait-run-artifact/action.yml"
+    action = yaml.load(action_path.read_text(), Loader=yaml.BaseLoader)
+    steps = action["runs"]["steps"]
+    assert all(step.get("uses") != "actions/download-artifact@v4" for step in steps)
+    script = steps[0]["run"]
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    sleep_shim = bin_dir / "sleep"
+    sleep_shim.write_text("#!/bin/sh\nexit 0\n")
+    sleep_shim.chmod(0o755)
+
+    state_file = tmp_path / "download_attempts"
+    gh_retry = bin_dir / "gh"
+    gh_retry.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, pathlib, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args[:2] == ['api', '--paginate']:\n"
+        "    endpoint = args[2]\n"
+        "    if '/artifacts' in endpoint:\n"
+        "        print('14894939175')\n"
+        "    elif '/jobs' in endpoint:\n"
+        "        print('completed success')\n"
+        "    sys.exit(0)\n"
+        "if args[:2] == ['run', 'download']:\n"
+        "    counter = pathlib.Path(os.environ['STATE_FILE'])\n"
+        "    attempt = int(counter.read_text()) + 1 if counter.exists() else 1\n"
+        "    counter.write_text(str(attempt))\n"
+        "    if attempt == 1:\n"
+        "        sys.stderr.write('artifact not ready yet\\n')\n"
+        "        sys.exit(1)\n"
+        "    dest = pathlib.Path(args[args.index('--dir') + 1])\n"
+        "    (dest / 'helios').write_bytes(b'elf')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(2)\n"
+    )
+    gh_retry.chmod(0o755)
+
+    dest = tmp_path / "prebuilt-inspector"
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "STATE_FILE": str(state_file),
+        "GITHUB_REPOSITORY": "helios-kernel/helios",
+        "GITHUB_RUN_ID": "47757025863",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "ARTIFACT_NAME": "helios-inspector-x86-64-release",
+        "PRODUCER_JOB": "linux-syscalls-inspector (x86-64)",
+        "DEST": str(dest),
+        "TIMEOUT_SECONDS": "60",
+    }
+    res = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    assert (dest / "helios").read_bytes() == b"elf"
+    assert int(state_file.read_text()) == 2
+
+    gh_fail = bin_dir / "gh"
+    gh_fail.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "args = sys.argv[1:]\n"
+        "if args[:2] == ['api', '--paginate'] and '/jobs' in args[2]:\n"
+        "    print('completed failure')\n"
+        "sys.exit(0)\n"
+    )
+    gh_fail.chmod(0o755)
+
+    res_fail = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+    assert res_fail.returncode != 0
+    assert "::error::" in res_fail.stdout
+    assert "concluded 'failure'" in res_fail.stdout
+
+
+def test_rust_cache_workspaces_cover_ops_py(ci_jobs, tmp_path):
+    selected = select_lanes(ci_jobs, tmp_path, ["host_tools"], draft=False, heavy=False)
+    by_name = {
+        entry["name"]: entry
+        for entry in (
+            json.loads(selected["checks_no_cli"])
+            + json.loads(selected["checks"])
+            + json.loads(selected["tests"])
+        )
+    }
+    assert by_name["test-ops-py"]["rust-cache-workspaces"] == "helios/ops-py"
+    assert by_name["check-host"]["rust-cache-workspaces"] == "helios\nhelios/ops-py"
+    assert by_name["lint-host"]["rust-cache-workspaces"] == "helios\nhelios/ops-py"
+    assert by_name["test-kernel"]["rust-cache-workspaces"] == "helios"

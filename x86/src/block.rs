@@ -27,6 +27,8 @@ use crate::pci::{PciRoot, VirtioFunctions};
 
 pub(crate) type X86VirtioBlockDevice =
     VirtioBlockResource<VirtioPciTransport<X86DmaPool>, X86Cpu, helios_kernel::BlockPages>;
+pub(crate) type SwapBackend =
+    helios_virtio::VirtioBlockSwapBackend<helios_kernel::ScratchDisk<X86VirtioBlockDevice>>;
 
 #[derive(Clone)]
 pub(crate) struct VirtioBlockDevice {
@@ -60,6 +62,10 @@ pub(crate) fn discover(virtio: &VirtioFunctions) -> Vec<PciAddress> {
 
 /// Brings up every block function and hands them to the kernel, which
 /// gives each the role its serial names.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "block::install receives explicit platform handles and the swap disk attachment port"
+)]
 pub(crate) fn install<WatchdogImpl, MeasuredBootImpl>(
     cpu: &X86Cpu,
     kernel: &helios_kernel::Kernel<X86Cpu, WatchdogImpl, MeasuredBootImpl>,
@@ -68,6 +74,7 @@ pub(crate) fn install<WatchdogImpl, MeasuredBootImpl>(
     destination_apic_id: u32,
     debug_state: &crate::debug_state::RuntimeState,
     root: RootEntropyHandle,
+    swap_disk: helios_kernel::SwapDiskPort<SwapBackend>,
 ) -> Vec<BlockInterrupt>
 where
     WatchdogImpl: helios_hal::watchdog::Watchdog + Clone,
@@ -105,10 +112,6 @@ where
         .map(|interrupt| interrupt.device.device.clone())
         .collect();
     let state = debug_state.clone();
-    let spawner = kernel.spawner();
-    let timer = kernel.timer();
-    let native_spaces = kernel.native_spaces();
-    let swap_cpu = cpu.clone();
     if !devices.is_empty() {
         debug_state.begin_block_discovery();
     }
@@ -125,18 +128,12 @@ where
                 state.install_hibernate_disk(hibernate);
             }
             state.finish_block_discovery();
-            if let Some(swap) = helios_kernel::install_scratch_swap(
-                state.instance_registry(),
-                native_spaces,
+            helios_kernel::attach_scratch_swap(
+                swap_disk,
                 scratch,
-                spawner,
-                timer,
-                swap_cpu,
                 "virtio-blk",
                 helios_virtio::VirtioBlockSwapBackend::new,
-            ) {
-                state.install_swap(swap);
-            }
+            );
         },
     );
     discovered

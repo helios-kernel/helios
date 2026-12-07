@@ -162,6 +162,8 @@ pub struct BalloonStats {
     pub actual_bytes: u64,
     /// Bytes named to the host as free in the last reporting pass.
     pub reported_bytes: u64,
+    /// Cumulative bytes named to the host as free across every reporting pass.
+    pub reported_bytes_total: u64,
 }
 
 /// A shared view of the balloon for observers and the OOM path.
@@ -174,6 +176,7 @@ struct BalloonShared {
     target_pages: AtomicU32,
     actual_pages: AtomicU32,
     reported_bytes: AtomicU64,
+    reported_bytes_total: AtomicU64,
     /// Set by the runtime's out-of-memory path.
     deflate_requested: AtomicBool,
     /// Set by the machine reactions task when the device was reset.
@@ -211,6 +214,7 @@ impl BalloonHandle {
                 target_pages: AtomicU32::new(0),
                 actual_pages: AtomicU32::new(0),
                 reported_bytes: AtomicU64::new(0),
+                reported_bytes_total: AtomicU64::new(0),
                 deflate_requested: AtomicBool::new(false),
                 resync_requested: AtomicBool::new(false),
                 reports_forgotten: AtomicU64::new(0),
@@ -267,6 +271,7 @@ impl BalloonHandle {
             target_bytes: pages_to_bytes(self.shared.target_pages.load(Ordering::Acquire)),
             actual_bytes: pages_to_bytes(self.shared.actual_pages.load(Ordering::Acquire)),
             reported_bytes: self.shared.reported_bytes.load(Ordering::Acquire),
+            reported_bytes_total: self.shared.reported_bytes_total.load(Ordering::Acquire),
         }
     }
 
@@ -530,6 +535,10 @@ impl<Pool: PhysFrameAllocator, Device: MemoryBalloon + Clone> BalloonService<Poo
         self.handle
             .shared
             .reported_bytes
+            .store(0, Ordering::Release);
+        self.handle
+            .shared
+            .reported_bytes_total
             .store(0, Ordering::Release);
         self.handle
             .shared
@@ -877,10 +886,15 @@ where
     if reported_frames == 0 {
         return 0;
     }
+    let named_bytes = (reported_frames * PhysFrame::SIZE) as u64;
     let bytes = (machine_stats(pool).reported_frames * PhysFrame::SIZE) as u64;
     handle.shared.reported_bytes.store(bytes, Ordering::Release);
+    handle
+        .shared
+        .reported_bytes_total
+        .fetch_add(named_bytes, Ordering::AcqRel);
     tracing::info!(
-        named_bytes = (reported_frames * PhysFrame::SIZE) as u64,
+        named_bytes,
         reported_bytes = bytes,
         "memory balloon reported free memory"
     );

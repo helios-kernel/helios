@@ -921,6 +921,7 @@ extern "C" fn aarch64_kernel_main() -> ! {
             },
         )
         .unwrap_or_else(|error| panic!("AArch64 NUMA discovery failed: {error}"));
+    let allocator_primed_ticks = read_counter();
     let payload = helios_kernel::BootPayload::from_boot_modules(&handoff.modules);
     // The rest of the description needs the heap: the ACPI path has to
     // interpret AML to reach a device's `_CRS`.
@@ -954,6 +955,10 @@ extern "C" fn aarch64_kernel_main() -> ! {
         boot_ticks,
         payload,
         helios_kernel::GuestIsa::for_build_target(cpu.native_feature_probe()),
+    );
+    debug_state.record_boot_phase_at(
+        helios_kernel::BootPhase::AllocatorPrimed,
+        allocator_primed_ticks,
     );
     debug_state.install_executor_group(platform_state.executor_group());
     platform_state.install_debug_state(debug_state.clone());
@@ -1103,6 +1108,7 @@ extern "C" fn aarch64_kernel_main() -> ! {
         machine_generation,
     );
     debug_state.install_root_entropy(root_entropy.clone());
+    debug_state.record_boot_phase(helios_kernel::BootPhase::RootEntropySeeded, &cpu);
     // Settle the TPM-sealed machine seed early so `HibernateAuthKey` is
     // available for the early-boot resume probe below without settling twice.
     helios_kernel::settle_boot_signing_keys(&kernel, &debug_state);
@@ -1275,7 +1281,21 @@ extern "C" fn aarch64_kernel_main() -> ! {
         enable_spi(sound.interrupt, sound.trigger);
         routes.set_sound(sound.interrupt, sound.device);
     }
-    for block in block::install(&mut devices, &kernel, &debug_state, root_entropy.clone()) {
+    let (swap_handle, swap_disk) = helios_kernel::install_swap::<_, block::SwapBackend>(
+        kernel.spawner(),
+        kernel.timer(),
+        cpu,
+        debug_state.instance_registry(),
+        kernel.native_spaces(),
+    );
+    debug_state.install_swap(swap_handle);
+    for block in block::install(
+        &mut devices,
+        &kernel,
+        &debug_state,
+        root_entropy.clone(),
+        swap_disk,
+    ) {
         hibernate_devices.blocks.push(block.device.device().clone());
         enable_spi(block.interrupt, block.trigger);
         routes.add_block(block.interrupt, block.device);
@@ -1327,6 +1347,7 @@ extern "C" fn aarch64_kernel_main() -> ! {
     let runtime = current_processor_runtime();
     runtime.install_device_interrupts(routes);
     runtime.install_timer(kernel.timer());
+    debug_state.record_boot_phase(helios_kernel::BootPhase::DevicesInstalled, &cpu);
     if let Some(program_service) = helios_kernel::install_component_host_program_service(
         &kernel,
         &cpu,

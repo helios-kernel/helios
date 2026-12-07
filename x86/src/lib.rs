@@ -106,6 +106,10 @@ const COM1_MODEM_CONTROL: u16 = COM1_BASE + 4;
 const COM1_LINE_STATUS: u16 = COM1_BASE + 5;
 const LSR_DATA_READY: u8 = 0x01;
 const LSR_TX_EMPTY: u8 = 0x20;
+/// Standard NS16550A transmit FIFO depth, enabled by `FCR = 0xc7` in
+/// [`serial_uart_init`]. When `LSR_TX_EMPTY` (`THRE`) is set, all 16
+/// transmit FIFO slots are empty and can be filled without re-polling LSR.
+const UART_TX_FIFO_BYTES: usize = 16;
 /// Interrupt enable register: received-data-available is the only
 /// source this backend arms. Transmission is synchronous on the line
 /// status register, so no holding-register-empty interrupt is wanted.
@@ -140,6 +144,7 @@ global_asm!(
     cr0_set = const CR0_SET.bits() as u32,
     cr0_clear = const !(CR0_CLEAR.bits() as u32),
 );
+global_asm!(include_str!("mem.S"));
 
 mod vmm;
 pub use vmm::X86UserAddressSpace;
@@ -231,6 +236,7 @@ fn x86_kernel_main() -> ! {
     // identity at `fs:0`, and the bootstrap processor has no runtime to point
     // `IA32_FS_BASE` at until the heap and the ACPI tables exist.
     smp::install_bootstrap_anchor();
+    let tsc_base = read_tsc();
     // The one place COM1 is configured; see `serial_uart_init`.
     serial_uart_init();
     // Before anything can map device memory write-combined; every
@@ -286,10 +292,10 @@ fn x86_kernel_main() -> ! {
         ),
         &numa,
     );
+    let allocator_primed_ticks = read_tsc().saturating_sub(tsc_base);
     let wakeup_page_phys = reserved_wakeup_page.start as u64;
     let wakeup_page = (processor_count > 1).then_some(reserved_wakeup_page);
     let timebase = Timebase::new(detect_tsc_frequency_hz());
-    let tsc_base = read_tsc();
     let payload = helios_kernel::BootPayload::from_boot_modules(&handoff.modules);
     let debug_state = debug_state::RuntimeState::new(
         timebase,
@@ -297,6 +303,10 @@ fn x86_kernel_main() -> ! {
         0,
         payload,
         helios_kernel::GuestIsa::for_build_target(Some(detect_x86_native_feature)),
+    );
+    debug_state.record_boot_phase_at(
+        helios_kernel::BootPhase::AllocatorPrimed,
+        allocator_primed_ticks,
     );
     // Every processor's periodic timer samples the instruction it
     // interrupted while instruction sampling runs
@@ -550,6 +560,7 @@ fn x86_kernel_main() -> ! {
         machine_generation,
     );
     debug_state.install_root_entropy(root_entropy.clone());
+    debug_state.record_boot_phase(helios_kernel::BootPhase::RootEntropySeeded, &cpu);
     // Settle the TPM-sealed machine seed early so `HibernateAuthKey` is
     // available for the early-boot resume probe without settling TPM twice.
     helios_kernel::settle_boot_signing_keys(&kernel, &debug_state);
@@ -625,6 +636,7 @@ fn x86_kernel_main() -> ! {
     if let Some(firmware) = processor_hotplug {
         kernel.spawn_processor_hotplug(firmware);
     }
+    debug_state.record_boot_phase(helios_kernel::BootPhase::DevicesInstalled, &cpu);
     let program_service = helios_kernel::install_component_host_program_service(
         &kernel,
         &cpu,
@@ -974,6 +986,14 @@ where
                 (*address, dma)
             })
             .collect();
+    let (swap_handle, swap_disk) = helios_kernel::install_swap::<_, block::SwapBackend>(
+        kernel.spawner(),
+        kernel.timer(),
+        cpu.clone(),
+        debug_state.instance_registry(),
+        kernel.native_spaces(),
+    );
+    debug_state.install_swap(swap_handle);
     for block in block::install(
         cpu,
         kernel,
@@ -982,6 +1002,7 @@ where
         destination_apic_id,
         debug_state,
         root_entropy,
+        swap_disk,
     ) {
         hibernate_devices.blocks.push(block.device.device().clone());
         routes.add_block(block.vector, block.device);
@@ -2213,8 +2234,16 @@ impl ByteSerial for DebugSerial {
     }
 
     fn write_bytes(&self, bytes: &[u8]) {
-        for &byte in bytes {
-            serial_write_byte(byte);
+        for chunk in bytes.chunks(UART_TX_FIFO_BYTES) {
+            while !serial_tx_ready() {
+                core::hint::spin_loop();
+            }
+            // SAFETY: `serial_uart_init` enabled the 16-byte 16550A FIFO and
+            // cleared DLAB, `serial_tx_ready` observed `LSR_TX_EMPTY` so all
+            // 16 TX FIFO slots are empty, and `chunk.len() <= UART_TX_FIFO_BYTES`.
+            unsafe {
+                serial_write_fifo_chunk(chunk);
+            }
         }
     }
 
@@ -2238,16 +2267,34 @@ impl ByteSerial for DebugSerial {
     }
 }
 
-fn serial_write_byte(byte: u8) {
-    while !serial_tx_ready() {
-        core::hint::spin_loop();
-    }
-    // SAFETY: `COM1_DATA` (`0x3f8`) is the COM1 transmit holding register (DLAB
-    // is closed after `serial_uart_init`) and `serial_tx_ready` confirmed it
-    // is empty.
+/// Writes `chunk` (at most [`UART_TX_FIFO_BYTES`] bytes) to `COM1_DATA` with a
+/// single `rep outsb` string I/O instruction so a hypervisor services the whole
+/// 16550A FIFO burst in one VM exit instead of one exit per byte.
+///
+/// # Safety
+///
+/// - `serial_uart_init` has enabled the 16-byte 16550A FIFO and cleared DLAB.
+/// - `serial_tx_ready()` has just observed `LSR_TX_EMPTY`, so all 16 TX FIFO
+///   slots are empty.
+/// - `chunk.len() <= UART_TX_FIFO_BYTES`.
+unsafe fn serial_write_fifo_chunk(chunk: &[u8]) {
+    debug_assert!(chunk.len() <= UART_TX_FIFO_BYTES);
+    let mut ptr = chunk.as_ptr();
+    let mut count = chunk.len();
+    // SAFETY: Caller guarantees the 16550A TX FIFO accepts `count` bytes on
+    // `COM1_DATA`, `ptr..ptr + count` is readable for the duration of
+    // `rep outsb`, and `DF == 0` is invariant under the x86-64 ABI and all
+    // kernel entry stubs.
     unsafe {
-        PortWriteOnly::new(COM1_DATA).write(byte);
+        asm!(
+            "rep outsb",
+            in("dx") COM1_DATA,
+            inout("rsi") ptr,
+            inout("rcx") count,
+            options(nostack, readonly, preserves_flags),
+        );
     }
+    let _ = (ptr, count);
 }
 
 /// The port a panicking processor writes its report to.
