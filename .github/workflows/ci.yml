@@ -4697,13 +4697,14 @@ jobs:
         vm_arch: [aarch64]
     steps: *linux-syscalls-inspector-steps
 
-  # Build the signed guest image once per architecture. Starts beside
-  # `linux-syscalls-inspector-*` and `wasm-debug` after `build-helios-cli-*`
-  # and waits for both run artifacts right before `Build the Linux guest image`.
+  # Build the signed guest image once per architecture. Wait for `wasm-debug`
+  # in `needs` so neither image runner sits idle polling for the 10-minute wasm
+  # build and exhausting its 15-minute job timeout; `linux-syscalls-inspector-*`
+  # still overlaps and is fetched via `wait-run-artifact`.
   linux-syscalls-image-x86-64:
     name: linux-syscalls-image (${{ matrix.vm_arch }})
-    needs: [changes, build-helios-cli-x64, kernel-profile]
-    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.build-helios-cli-x64.result == 'success' && (needs.kernel-profile.result == 'success' || needs.kernel-profile.result == 'skipped') }}
+    needs: [changes, build-helios-cli-x64, kernel-profile, wasm-debug]
+    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.build-helios-cli-x64.result == 'success' && needs.wasm-debug.result == 'success' && (needs.kernel-profile.result == 'success' || needs.kernel-profile.result == 'skipped') }}
     runs-on: ubuntu-24.04
     container: *linux-syscalls-container
     timeout-minutes: 15
@@ -4883,8 +4884,8 @@ jobs:
 
   linux-syscalls-image-aarch64:
     name: linux-syscalls-image (${{ matrix.vm_arch }})
-    needs: [changes, build-helios-cli-arm64]
-    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.build-helios-cli-arm64.result == 'success' }}
+    needs: [changes, build-helios-cli-arm64, wasm-debug]
+    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.build-helios-cli-arm64.result == 'success' && needs.wasm-debug.result == 'success' }}
     runs-on: ubuntu-24.04-arm
     container: *linux-syscalls-container
     timeout-minutes: 15
