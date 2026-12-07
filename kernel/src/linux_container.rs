@@ -41,6 +41,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use bytes::Bytes;
 use core::num::{NonZeroU32, NonZeroU64};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use helios_btrfs::DeviceNumber;
 use helios_btrfs::write::{Attributes as BtrfsAttributes, Special};
@@ -59,10 +60,10 @@ use helios_linux::syscall::{
     XattrSetMode as LinuxXattrSetMode, check_ipc_owner_or_admin, check_ipc_perms, permissions,
 };
 use helios_unix::{
-    CHAR_MAJOR_MEM, CHAR_MAJOR_TTY, CHAR_MAJOR_UNIX98_PTY_SLAVE, F_SEAL_EXEC, F_SEAL_FUTURE_WRITE,
-    F_SEAL_GROW, F_SEAL_SEAL, F_SEAL_SHRINK, F_SEAL_WRITE, FifoReadWrite, FifoReader, FifoWriter,
-    FutexTable, MemfdHandle, MemfdWritableMapHold, PseudoDevice, PseudoDeviceKind, PtyError,
-    PtyMaster, PtySlave,
+    CHAR_MAJOR_DRM, CHAR_MAJOR_MEM, CHAR_MAJOR_TTY, CHAR_MAJOR_UNIX98_PTY_SLAVE,
+    CHAR_MINOR_DRM_RENDER_BASE, F_SEAL_EXEC, F_SEAL_FUTURE_WRITE, F_SEAL_GROW, F_SEAL_SEAL,
+    F_SEAL_SHRINK, F_SEAL_WRITE, FifoReadWrite, FifoReader, FifoWriter, FutexTable, MemfdHandle,
+    MemfdWritableMapHold, PseudoDevice, PseudoDeviceKind, PtyError, PtyMaster, PtySlave,
 };
 
 const CHAR_MINOR_NULL: u32 = 3;
@@ -615,6 +616,14 @@ pub enum ContainerOpenOutcome {
         pid: u32,
         fd: i32,
         container_path: String,
+    },
+    /// DRM render node character device (`/dev/dri/renderD128`, `226:128`).
+    DrmRenderNode {
+        dev: u64,
+        ino: u64,
+        uid: u32,
+        gid: u32,
+        mode: u32,
     },
 }
 
@@ -1392,6 +1401,15 @@ impl<S: Storage> ContainerFilesystem<S> {
                                     Err(FsError::Io.into())
                                 }
                             }
+                        }
+                        (CHAR_MAJOR_DRM, CHAR_MINOR_DRM_RENDER_BASE) => {
+                            Ok(ContainerOpenOutcome::DrmRenderNode {
+                                dev,
+                                ino,
+                                uid,
+                                gid,
+                                mode,
+                            })
                         }
                         _ => Err(FsOpError::NoDevice),
                     };
@@ -3770,6 +3788,9 @@ pub struct LinuxContainer<S: Storage> {
     memfds: MemfdRegistry,
     sysv_shm: SysvShmRegistry,
     shared_files: SharedFileCache,
+    /// Shared with `DevFs` and `SysFs`: true once the kernel reports a 3D GPU
+    /// AND this container's `ProcessAuthority` permits `DeviceClassRights::GPU`.
+    drm_render_enabled: TriompheArc<AtomicBool>,
 }
 
 fn attach_default_pseudo_mounts<S: Storage>(
@@ -3778,10 +3799,15 @@ fn attach_default_pseudo_mounts<S: Storage>(
     authority: &ProcessAuthority,
     ptys: &PtyRegistry,
     proc_registry: &ProcRegistry,
+    drm_render_enabled: &TriompheArc<AtomicBool>,
 ) {
     let has_dev = mounts.iter().any(|m| m.target == "/dev");
     if !has_dev {
-        let dev_fs = DevFs::new(namespace.table().allocate_device(), ptys.clone());
+        let dev_fs = DevFs::with_drm_render(
+            namespace.table().allocate_device(),
+            ptys.clone(),
+            drm_render_enabled.clone(),
+        );
         let grant = MountGrant {
             rights: FileSystemRights::READ | FileSystemRights::WRITE,
             sharing: MountSharing::Private,
@@ -3837,11 +3863,12 @@ fn attach_default_pseudo_mounts<S: Storage>(
             .iter()
             .map(|name| name.as_str().to_owned())
             .collect();
-        let sys_fs = SysFs::new(
+        let sys_fs = SysFs::with_drm_render(
             namespace.table().allocate_device(),
             proc_registry.clone(),
             ptys.clone(),
             granted_devices,
+            drm_render_enabled.clone(),
         );
         let grant = MountGrant {
             rights: FileSystemRights::READ,
@@ -3972,12 +3999,14 @@ impl<S: Storage> LinuxContainer<S> {
         let ptys = PtyRegistry::new();
         let fifos = FifoRegistry::new();
         let proc_registry = ProcRegistry::new(uts.clone(), 1);
+        let drm_render_enabled = TriompheArc::new(AtomicBool::new(false));
         attach_default_pseudo_mounts(
             &mut mounts,
             caller_namespace,
             &authority,
             &ptys,
             &proc_registry,
+            &drm_render_enabled,
         );
 
         let memfds = MemfdRegistry::new(caller_namespace.table().allocate_device());
@@ -4001,6 +4030,7 @@ impl<S: Storage> LinuxContainer<S> {
             memfds,
             sysv_shm,
             shared_files,
+            drm_render_enabled,
         })
     }
 
@@ -4101,7 +4131,15 @@ impl<S: Storage> LinuxContainer<S> {
         let ptys = PtyRegistry::new();
         let fifos = FifoRegistry::new();
         let proc_registry = ProcRegistry::new(uts.clone(), 1);
-        attach_default_pseudo_mounts(&mut mounts, namespace, &authority, &ptys, &proc_registry);
+        let drm_render_enabled = TriompheArc::new(AtomicBool::new(false));
+        attach_default_pseudo_mounts(
+            &mut mounts,
+            namespace,
+            &authority,
+            &ptys,
+            &proc_registry,
+            &drm_render_enabled,
+        );
         let memfds = MemfdRegistry::new(namespace.table().allocate_device());
         let sysv_shm = SysvShmRegistry::new(proc_registry.clone());
         let shared_files = SharedFileCache::with_ipc(memfds.clone(), sysv_shm.clone());
@@ -4123,6 +4161,7 @@ impl<S: Storage> LinuxContainer<S> {
             memfds,
             sysv_shm,
             shared_files,
+            drm_render_enabled,
         }
     }
 
@@ -4204,7 +4243,15 @@ impl<S: Storage> LinuxContainer<S> {
         let ptys = PtyRegistry::new();
         let fifos = FifoRegistry::new();
         let proc_registry = ProcRegistry::new(uts.clone(), 1);
-        attach_default_pseudo_mounts(&mut mounts, namespace, &authority, &ptys, &proc_registry);
+        let drm_render_enabled = TriompheArc::new(AtomicBool::new(false));
+        attach_default_pseudo_mounts(
+            &mut mounts,
+            namespace,
+            &authority,
+            &ptys,
+            &proc_registry,
+            &drm_render_enabled,
+        );
         let memfds = MemfdRegistry::new(namespace.table().allocate_device());
         let sysv_shm = SysvShmRegistry::new(proc_registry.clone());
         let shared_files = SharedFileCache::with_ipc(memfds.clone(), sysv_shm.clone());
@@ -4226,7 +4273,18 @@ impl<S: Storage> LinuxContainer<S> {
             memfds,
             sysv_shm,
             shared_files,
+            drm_render_enabled,
         })
+    }
+
+    /// Publishes whether the machine has a 3D GPU available to this container.
+    ///
+    /// `/dev/dri/renderD128` and its `/sys` PCI/DRM topology appear only when
+    /// `available` is true AND this container's [`ProcessAuthority`] grants
+    /// `DeviceClassRights::GPU`.
+    pub fn set_gpu_3d_available(&self, available: bool) {
+        let enabled = available && self.authority.derive_gpu_open_cap().is_ok();
+        self.drm_render_enabled.store(enabled, Ordering::Release);
     }
 
     pub const fn id(&self) -> ContainerId {
@@ -6046,6 +6104,7 @@ mod private_btrfs_tests {
         }
     }
     impl Tty for ContainerHost<'_> {}
+    impl helios_linux::syscall::Drm<TestRes> for ContainerHost<'_> {}
     impl helios_linux::syscall::Network<NoNetwork> for ContainerHost<'_> {
         fn to_ip(&self, a: core::convert::Infallible) -> helios_linux::syscall::IpAddr {
             match a {}
@@ -9020,6 +9079,7 @@ mod private_btrfs_tests {
                 unreachable!()
             }
         }
+        impl helios_linux::syscall::Drm<MemBacking> for PseudoHost<'_> {}
         impl Filesystem<MemBacking> for PseudoHost<'_> {
             fn file_access(&self, file: &(String, NodeKind, FileAccess)) -> FileAccess {
                 file.2
@@ -9094,6 +9154,9 @@ mod private_btrfs_tests {
                         OpenOutcome::Descriptor(FileDescriptor::FifoReadWrite(rw))
                     }
                     ContainerOpenOutcome::ProcFd { fd, .. } => OpenOutcome::ReopenFd { fd },
+                    ContainerOpenOutcome::DrmRenderNode { .. } => {
+                        return Err(FsOpError::NoDevice);
+                    }
                 }))
             }
             async fn stat_path(

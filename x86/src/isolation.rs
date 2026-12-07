@@ -1,7 +1,8 @@
 //! The x86 half of `helios_hal::native`'s isolation contract: SMEP and
 //! SMAP keep ring 0 from fetching from and accessing user pages, and
-//! `IA32_ARCH_CAPABILITIES.RDCL_NO` declares the processor unaffected by
-//! rogue data cache load.
+//! either `IA32_ARCH_CAPABILITIES.RDCL_NO` or AMD's architectural immunity
+//! (`AuthenticAMD`) declares the processor unaffected by rogue data cache
+//! load (Meltdown, CVE-2017-5754).
 //!
 //! Every processor enables SMEP and SMAP when it has them, whether or not
 //! native execution is built, as Linux's `setup_smep` and `setup_smap`
@@ -17,6 +18,15 @@ use core::arch::x86_64::{__cpuid, __cpuid_count};
 use helios_hal::native::{NativeUnavailable, Protection};
 use x86::msr::rdmsr;
 use x86_64::registers::control::{Cr4, Cr4Flags};
+
+// CPUID leaf 00H vendor string "AuthenticAMD" (AMD64 APM vol. 3,
+// "CPUID Fn0000_0000"): AMD processors are architecturally unaffected by
+// rogue data cache load (Meltdown, CVE-2017-5754) and do not implement
+// Intel's IA32_ARCH_CAPABILITIES MSR (Linux arch/x86/kernel/cpu/common.c:
+// `X86_MATCH_VENDOR_FAM(AMD, X86_FAMILY_ANY, NO_MELTDOWN)`).
+const AMD_VENDOR_EBX: u32 = u32::from_le_bytes(*b"Auth");
+const AMD_VENDOR_EDX: u32 = u32::from_le_bytes(*b"enti");
+const AMD_VENDOR_ECX: u32 = u32::from_le_bytes(*b"cAMD");
 
 // CPUID leaf 07H, subleaf 0 (Intel SDM vol. 2A, "CPUID"): EBX[7] SMEP,
 // EBX[20] SMAP, EDX[29] the IA32_ARCH_CAPABILITIES MSR.
@@ -39,23 +49,26 @@ pub(crate) struct UserIsolation {
 impl UserIsolation {
     /// What the executing processor offers.
     fn probe() -> Self {
-        if __cpuid(0).eax < STRUCTURED_EXTENDED_FEATURES {
+        let basic = __cpuid(0);
+        if basic.eax < STRUCTURED_EXTENDED_FEATURES {
             return Self {
                 smep: false,
                 smap: false,
                 rdcl_no: false,
             };
         }
+        let is_amd = basic.ebx == AMD_VENDOR_EBX
+            && basic.edx == AMD_VENDOR_EDX
+            && basic.ecx == AMD_VENDOR_ECX;
         let leaf = __cpuid_count(STRUCTURED_EXTENDED_FEATURES, 0);
-        let rdcl_no = if leaf.edx & ARCH_CAPABILITIES != 0 {
-            // SAFETY: CPUID leaf 0x7 subleaf 0 EDX[29] declares
-            // `IA32_ARCH_CAPABILITIES` is present, and reading it has no side
-            // effect.
-            let caps = unsafe { rdmsr(IA32_ARCH_CAPABILITIES) };
-            caps & RDCL_NO != 0
-        } else {
-            false
-        };
+        let rdcl_no = is_amd
+            || (leaf.edx & ARCH_CAPABILITIES != 0 && {
+                // SAFETY: CPUID leaf 0x7 subleaf 0 EDX[29] declares
+                // `IA32_ARCH_CAPABILITIES` is present, and reading it has no
+                // side effect.
+                let caps = unsafe { rdmsr(IA32_ARCH_CAPABILITIES) };
+                caps & RDCL_NO != 0
+            });
         Self {
             smep: leaf.ebx & SMEP != 0,
             smap: leaf.ebx & SMAP != 0,

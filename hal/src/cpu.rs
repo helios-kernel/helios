@@ -2,8 +2,6 @@ use core::ptr::NonNull;
 use core::sync::atomic::AtomicU8;
 use core::time::Duration;
 
-use strength_reduce::StrengthReducedU64;
-
 use crate::entropy::{EntropyQuality, EntropyUnavailable};
 use crate::tagging::MemoryTagging;
 
@@ -50,30 +48,30 @@ impl Instant {
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 
 /// A platform timebase: the tick frequency of [`Cpu::now`] together with
-/// the precomputed reductions that convert between ticks and nanoseconds.
+/// a precomputed exact 128-bit ceiling reciprocal that converts ticks to
+/// nanoseconds without hardware or software division.
 ///
-/// The frequency is fixed for the life of the machine, so the divisor of
-/// every conversion is invariant. A backend builds its `Timebase` once at
-/// bring-up, where it learns the frequency, and every conversion after that
-/// divides by a precomputed exact reciprocal (a multiply-high) instead of
-/// a hardware or software division.
-///
-/// Every conversion is exact and saturates at `u64::MAX`. A naive
-/// `ticks * 1e9` product overflows a `u64` once the tick count passes
-/// `u64::MAX / 1e9` (about 1.845e10 ticks), which on a TSC timebase is
-/// a handful of seconds of uptime; a saturating product there pins every
-/// derived deadline (TCP pacing and retransmission timers, operation
-/// timeouts, guest clock reads) to a constant and parks the waiting tasks
-/// forever. The conversions therefore split the count at the divisor
-/// (`ticks = q * f + r`) and scale only the remainder, which stays below
-/// `f * 1e9`. That product fits a `u64` only up to
-/// [`Timebase::MAX_FREQUENCY`], which [`Timebase::new`] enforces.
+/// The frequency is fixed for the life of the machine, so `Timebase::new`
+/// computes `M = ceil(10^9 * 2^(128 - s) / frequency)` once at bring-up,
+/// choosing the smallest shift `s` in `0..=30` such that
+/// `10^9 < frequency << s` (`s == 0` for every frequency above 1 GHz).
+/// Because `M / 2^(128 - s) - 10^9 / frequency < 2^(-(128 - s))` and
+/// `(2^64 - 1) * (frequency - 1) < 2^(128 - s)` for every
+/// `1 <= frequency <= MAX_FREQUENCY`, `floor(ticks * M / 2^(128 - s))` equals
+/// `floor(ticks * 10^9 / frequency)` bit-for-bit across all `u64` tick values
+/// while saturating at `u64::MAX`.
 ///
 /// The value is immutable and `Copy`, so any processor reads it without
 /// synchronisation.
 #[derive(Clone, Copy, Debug)]
 pub struct Timebase {
-    frequency: StrengthReducedU64,
+    frequency: u64,
+    /// High 64 bits of `ceil(10^9 * 2^(128 - nanos_shift) / frequency)`.
+    nanos_mul_hi: u64,
+    /// Low 64 bits of `ceil(10^9 * 2^(128 - nanos_shift) / frequency)`.
+    nanos_mul_lo: u64,
+    /// Smallest `s` in `0..=30` such that `10^9 < frequency << s`.
+    nanos_shift: u8,
 }
 
 impl Timebase {
@@ -96,27 +94,53 @@ impl Timebase {
             "platform timer frequency {frequency} Hz exceeds the {} Hz an exact tick conversion supports",
             Self::MAX_FREQUENCY
         );
+        let freq = u128::from(frequency);
+        let nanos = u128::from(NANOS_PER_SECOND);
+        let mut nanos_shift = 0u8;
+        while nanos >= (freq << nanos_shift) {
+            nanos_shift += 1;
+        }
+        // Two-step 128-bit long division of `(nanos << (128 - nanos_shift))` by `freq`.
+        let num_hi = nanos << (64 - u32::from(nanos_shift));
+        let q_hi = num_hi / freq;
+        let r_hi = num_hi % freq;
+        let num_lo = r_hi << 64;
+        let q_lo = num_lo / freq;
+        let r_lo = num_lo % freq;
+        let (nanos_mul_lo, carry) = (q_lo as u64).overflowing_add(u64::from(r_lo != 0));
+        let nanos_mul_hi = (q_hi as u64)
+            .checked_add(u64::from(carry))
+            .expect("scaled reciprocal strictly below 2^128");
         Self {
-            frequency: StrengthReducedU64::new(frequency),
+            frequency,
+            nanos_mul_hi,
+            nanos_mul_lo,
+            nanos_shift,
         }
     }
 
     /// The number of timer ticks that elapse per second.
     #[inline]
     pub fn frequency(&self) -> u64 {
-        self.frequency.get()
+        self.frequency
     }
 
     /// Converts a tick count to nanoseconds, rounding down and saturating
     /// at `u64::MAX`.
     #[inline]
     pub fn ticks_to_nanos(&self, ticks: u64) -> u64 {
-        let (seconds, remainder) = StrengthReducedU64::div_rem(ticks, self.frequency);
-        // `remainder < frequency <= MAX_FREQUENCY`, so the product fits.
-        let subsecond = (remainder * NANOS_PER_SECOND) / self.frequency;
-        seconds
-            .saturating_mul(NANOS_PER_SECOND)
-            .saturating_add(subsecond)
+        let ticks = u128::from(ticks);
+        let lo = (ticks * u128::from(self.nanos_mul_lo)) >> 64;
+        let hi = ticks * u128::from(self.nanos_mul_hi) + lo;
+        if self.nanos_shift == 0 {
+            return (hi >> 64) as u64;
+        }
+        let scaled = hi >> (64 - u32::from(self.nanos_shift));
+        if scaled > u128::from(u64::MAX) {
+            u64::MAX
+        } else {
+            scaled as u64
+        }
     }
 
     /// Converts nanoseconds to ticks, rounding up and saturating at
