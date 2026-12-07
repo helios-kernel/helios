@@ -342,11 +342,14 @@ def test_helios_cli_producer_covers_every_selected_consumer_and_consumers_only_d
     assert "kernel-profile" not in ci_jobs["linux-syscalls-image-aarch64"]["needs"]
     assert "kernel-profile" not in ci_jobs["linux-syscalls-aarch64"]["needs"]
     for name, job in ci_jobs.items():
+        runner = job.get("runs-on", "")
         cli_steps = [
-            step for step in job.get("steps", []) if step.get("uses") == "./helios/.github/actions/helios-cli"
+            step
+            for step in job.get("steps", [])
+            if step.get("uses") == "./helios/.github/actions/helios-cli"
+            and not ("arm" in runner and step.get("if") == "matrix.arch == 'x86_64'")
         ]
         if cli_steps:
-            runner = job.get("runs-on", "")
             expected_builder = "build-helios-cli-arm64" if "arm" in runner else "build-helios-cli-x64"
             other_builder = (
                 "build-helios-cli-x64"
@@ -359,6 +362,10 @@ def test_helios_cli_producer_covers_every_selected_consumer_and_consumers_only_d
             for step in cli_steps:
                 assert step["with"].get("profile") == "debug", name
                 assert step["with"].get("download-only") == "true", name
+    # `linux-syscalls-image-aarch64` starts right after `changes` (overlapping
+    # `build-helios-cli-arm64`) and waits for `helios-cli` via `wait-run-artifact`
+    # after compiling the bare-metal kernel.
+    assert ci_jobs["linux-syscalls-image-aarch64"]["needs"] == "changes"
 
     catalog = json.loads((REPO_ROOT / ".github/ci-lanes.json").read_text())
     cases = [

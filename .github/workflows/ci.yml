@@ -4956,7 +4956,8 @@ jobs:
           tar -xzf "$RUNNER_TEMP/limine-binary.tar.gz" --strip-components=1 \
             -C "$GITHUB_WORKSPACE/limine"
           make -C "$GITHUB_WORKSPACE/limine"
-      - uses: ./helios/.github/actions/helios-cli
+      - if: matrix.arch == 'x86_64'
+        uses: ./helios/.github/actions/helios-cli
         with:
           profile: debug
           download-only: "true"
@@ -4979,10 +4980,11 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: >-
           "$HELIOS_CLI_BIN" profile-fetch --run "${{ github.run_id }}"
-      # Compile the bare-metal kernel ELF while `wasm-debug` and
-      # `linux-syscalls-inspector-*` finish in parallel. Uses the exact flags,
-      # profile, and trusted-root public key `helios vm ... build` passes so
-      # that step reuses the compiled kernel with zero relink.
+      # Compile the bare-metal kernel ELF while `wasm-debug`,
+      # `linux-syscalls-inspector-*`, and (on aarch64) `build-helios-cli-arm64`
+      # finish in parallel. Uses the exact flags, profile, and trusted-root
+      # public key `helios vm ... build` passes so that step reuses the
+      # compiled kernel with zero relink.
       - name: Compile the Linux kernel
         shell: bash
         working-directory: helios
@@ -5006,11 +5008,7 @@ jobs:
           )
           extra_fields=()
           if [[ "${ARCH}" == "x86_64" ]]; then
-            profile_key="$(python3 -c '
-          import json
-          rec = json.load(open("target/profiles/fetched.json", encoding="utf-8"))
-          print(f"run-{rec[\"run_id\"]}" if rec["source"] == "collection" else rec["tag"])
-          ')"
+            profile_key="$(jq -r 'if .source == "collection" then "run-\(.run_id)" else .tag end' target/profiles/fetched.json)"
             profile_path="$(realpath "target/profiles/${profile_key}/helios-kernel.profdata")"
             profile_digest="$(sha256sum "${profile_path}" | cut -c1-16)"
             cargo_args+=(
@@ -5019,23 +5017,40 @@ jobs:
             extra_fields+=("--field=profile=${profile_digest}")
           fi
           cargo_args+=(--target "${TARGET}" --bin helios-kernel)
-          restore_args=(
-            kernel-image-restore
-            --public-key "${pub_key}"
-            --image "${image}"
-            --field=cargo
-          )
-          for arg in "${cargo_args[@]}"; do
-            restore_args+=("--field=${arg}")
-          done
-          if (( ${#extra_fields[@]} > 0 )); then
-            restore_args+=("${extra_fields[@]}")
-          fi
-          if [[ "$("$HELIOS_CLI_BIN" "${restore_args[@]}")" == "hit" ]]; then
-            echo "Restored Linux kernel from artifact cache; skipping pre-compile"
-            exit 0
+          if [[ -n "${HELIOS_CLI_BIN:-}" ]]; then
+            restore_args=(
+              kernel-image-restore
+              --public-key "${pub_key}"
+              --image "${image}"
+              --field=cargo
+            )
+            for arg in "${cargo_args[@]}"; do
+              restore_args+=("--field=${arg}")
+            done
+            if (( ${#extra_fields[@]} > 0 )); then
+              restore_args+=("${extra_fields[@]}")
+            fi
+            if [[ "$("$HELIOS_CLI_BIN" "${restore_args[@]}")" == "hit" ]]; then
+              echo "Restored Linux kernel from artifact cache; skipping pre-compile"
+              exit 0
+            fi
           fi
           HELIOS_KERNEL_ROOT_PUBLIC_KEY="${pub_key}" cargo "${cargo_args[@]}"
+      - name: Wait for helios-cli (aarch64)
+        if: matrix.arch == 'aarch64'
+        uses: ./helios/.github/actions/wait-run-artifact
+        with:
+          artifact: helios-cli-debug-${{ runner.os }}-${{ runner.arch }}
+          job: helios-cli (debug ARM64)
+          path: ${{ runner.temp }}/helios-cli-debug
+      - name: Export helios-cli path (aarch64)
+        if: matrix.arch == 'aarch64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cli="${RUNNER_TEMP}/helios-cli-debug/helios-cli"
+          chmod +x "${cli}"
+          echo "HELIOS_CLI_BIN=${cli}" >> "$GITHUB_ENV"
       - uses: ./helios/.github/actions/prebuilt-wasm
         with:
           profile: debug
@@ -5107,8 +5122,8 @@ jobs:
 
   linux-syscalls-image-aarch64:
     name: linux-syscalls-image (${{ matrix.vm_arch }})
-    needs: [changes, build-helios-cli-arm64]
-    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' && needs.build-helios-cli-arm64.result == 'success' }}
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.linux_suite_mode != 'none' }}
     runs-on: ubuntu-24.04-arm
     container: *linux-syscalls-container
     timeout-minutes: 15
