@@ -24,23 +24,27 @@
 //! so it does not violate AGENTS §4 even though the embedding kernel
 //! runs an async executor.
 
+use std::cell::UnsafeCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
+use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, Weak};
 
 use helios_hal::cpu::current_processor;
 use helios_hal::device::{DeviceRegion, DmaPlacement};
 use helios_hal::iommu::PhysicalRange;
 use helios_hal::pmm::PhysFrame;
 use helios_hal::vmm::{
-    AddressSpace, AddressSpaceError, PageAge, PageFlags, SwapToken, Translation, VirtAddr,
-    VirtRange,
+    AddressSpace, AddressSpaceError, CowImageId, PageAge, PageFlags, SwapToken, Translation,
+    VirtAddr, VirtRange,
 };
 use helios_hal::{align_down, align_up};
 use helios_kernel::{
-    CommittedRegion, MemoryOwner, ReservationLookup, ReservationTracker, SwapLeafFormat, SwapSpace,
-    allocate_user_frame_uninit_on, current_user_memory_owner, deallocate_user_frame_on,
-    validate_range,
+    CommittedRegion, CowImageTable, MemoryOwner, ReservationLookup, ReservationTracker,
+    SwapLeafFormat, SwapSpace, WriteFaultAction, allocate_user_frame_uninit_on,
+    current_user_memory_owner, deallocate_user_frame_on, validate_range,
 };
 
 const PAGE_SIZE: usize = PhysFrame::SIZE;
@@ -62,10 +66,397 @@ struct HostedRun {
     owner: MemoryOwner,
 }
 
-pub struct HostedAddressSpace {
-    reservations: Mutex<ReservationTracker>,
-    /// Runs taken and not yet freed. Lock order is `reservations` then
-    /// `runs`; nothing takes `runs` and then `reservations`.
+/// Non-zero token identifying the calling OS thread, safe to read from
+/// synchronous signal context.
+fn current_thread_token() -> usize {
+    // SAFETY: `pthread_self` takes no arguments and is async-signal-safe.
+    let self_id = unsafe { libc::pthread_self() } as usize;
+    self_id | 1
+}
+
+/// Mutex that records which OS thread holds it so the synchronous CoW
+/// signal handler can detect self-reentrancy and decline to deadlock if a
+/// genuine fault ever occurs while this lock is held.
+struct OwnerTrackedMutex<T> {
+    owner: AtomicUsize,
+    inner: Mutex<T>,
+}
+
+impl<T> OwnerTrackedMutex<T> {
+    fn new(value: T) -> Self {
+        Self {
+            owner: AtomicUsize::new(0),
+            inner: Mutex::new(value),
+        }
+    }
+
+    fn lock(&self) -> OwnerTrackedGuard<'_, T> {
+        let guard = self.inner.lock().unwrap();
+        self.owner.store(current_thread_token(), Ordering::Release);
+        OwnerTrackedGuard {
+            owner: &self.owner,
+            guard,
+        }
+    }
+
+    fn is_held_by_current_thread(&self) -> bool {
+        self.owner.load(Ordering::Acquire) == current_thread_token()
+    }
+}
+
+struct OwnerTrackedGuard<'a, T> {
+    owner: &'a AtomicUsize,
+    guard: MutexGuard<'a, T>,
+}
+
+impl<T> Deref for OwnerTrackedGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<T> DerefMut for OwnerTrackedGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for OwnerTrackedGuard<'_, T> {
+    fn drop(&mut self) {
+        self.owner.store(0, Ordering::Release);
+    }
+}
+
+/// Host backing for one reference-counted copy-on-write image.
+struct HostedCowImageBacking {
+    /// Canonical read-only host mapping of the image bytes (`mapped_bytes`
+    /// long). Each 4 KiB page `i` has "physical" address `base + i * PAGE_SIZE`
+    /// stored in [`CowImageTable`].
+    base: usize,
+    /// Bytes mapped in the canonical view (`align_up(data.len(), host_page)`).
+    mapped_bytes: usize,
+    /// Unlinked temporary file backing the image so host-page-aligned CoW
+    /// mappings share physical pages via `MAP_PRIVATE`.
+    descriptor: i32,
+}
+
+struct HostedVmmState {
+    reservations: ReservationTracker,
+    cow_images: CowImageTable,
+    /// Host backing keyed by `frames[0].phys_addr()` (the image's canonical
+    /// base address stored in `cow_images`).
+    cow_backing: BTreeMap<usize, HostedCowImageBacking>,
+    /// Unbroken CoW 4 KiB virtual pages mapped to their shared image frame
+    /// address (`backing.base + page_index * PAGE_SIZE`).
+    cow_pages: BTreeMap<VirtAddr, PhysFrame>,
+}
+
+impl HostedVmmState {
+    fn new() -> Self {
+        Self {
+            reservations: ReservationTracker::new(),
+            cow_images: CowImageTable::new(),
+            cow_backing: BTreeMap::new(),
+            cow_pages: BTreeMap::new(),
+        }
+    }
+
+    fn take_retired_cow_backings(
+        &mut self,
+        batches: Vec<Box<[PhysFrame]>>,
+    ) -> Vec<HostedCowImageBacking> {
+        let mut retired = Vec::with_capacity(batches.len());
+        for frames in batches {
+            let base = frames[0].phys_addr();
+            let backing = self
+                .cow_backing
+                .remove(&base)
+                .expect("every live CowImageTable entry has a HostedCowImageBacking");
+            retired.push(backing);
+        }
+        retired
+    }
+
+    fn remove_cow_pages_in(&mut self, virt: VirtRange) {
+        let start = virt.start;
+        let end = virt.end();
+        let keys: Vec<VirtAddr> = self
+            .cow_pages
+            .range(start..end)
+            .map(|(&addr, _)| addr)
+            .collect();
+        for key in keys {
+            self.cow_pages.remove(&key);
+        }
+    }
+}
+
+fn free_cow_backings(backings: Vec<HostedCowImageBacking>) {
+    for backing in backings {
+        // SAFETY: `backing.base` and `backing.mapped_bytes` belong exclusively
+        // to this retired image, whose handle and mappings are all gone.
+        unsafe { libc::munmap(backing.base as *mut _, backing.mapped_bytes) };
+        // SAFETY: `backing.descriptor` belongs exclusively to this retired
+        // image and cannot be closed twice.
+        unsafe { libc::close(backing.descriptor) };
+    }
+}
+
+/// Process-wide registry of [`HostedAddressSpace`] instances that have mapped
+/// at least one copy-on-write image, queried by the synchronous write-fault
+/// signal handler.
+///
+/// Lock order across the module is strictly:
+/// `COW_REGISTRY` -> `HostedAddressSpaceInner::state` ->
+/// `HostedAddressSpaceInner::cow_file_host_pages` (and `runs` is never acquired
+/// before `COW_REGISTRY` or `state`).
+struct CowRegistry {
+    spaces: OwnerTrackedMutex<Vec<Weak<HostedAddressSpaceInner>>>,
+}
+
+impl CowRegistry {
+    fn global() -> &'static Self {
+        static REGISTRY: OnceLock<CowRegistry> = OnceLock::new();
+        REGISTRY.get_or_init(|| Self {
+            spaces: OwnerTrackedMutex::new(Vec::new()),
+        })
+    }
+
+    fn register(&self, inner: &Arc<HostedAddressSpaceInner>) {
+        ensure_cow_signal_handler();
+        let mut spaces = self.spaces.lock();
+        spaces.retain(|entry| entry.strong_count() > 0);
+        if !spaces
+            .iter()
+            .any(|entry| entry.ptr_eq(&Arc::downgrade(inner)))
+        {
+            spaces.push(Arc::downgrade(inner));
+        }
+    }
+
+    fn unregister(&self, inner: &Arc<HostedAddressSpaceInner>) {
+        let target = Arc::downgrade(inner);
+        let mut spaces = self.spaces.lock();
+        spaces.retain(|entry| entry.strong_count() > 0 && !entry.ptr_eq(&target));
+    }
+
+    fn resolve_signal_fault(&self, addr: VirtAddr) -> bool {
+        if self.spaces.is_held_by_current_thread() {
+            return false;
+        }
+        let spaces = self.spaces.lock();
+        for weak in spaces.iter() {
+            let Some(inner) = weak.upgrade() else {
+                continue;
+            };
+            if inner.state.is_held_by_current_thread() {
+                continue;
+            }
+            if matches!(inner.resolve_cow_fault_inner(addr), Ok(true)) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+struct SavedSigAction {
+    installed: AtomicBool,
+    action: UnsafeCell<libc::sigaction>,
+}
+
+// SAFETY: `action` is written once before `installed` is published with
+// `Ordering::Release`, and only read after observing `installed` with
+// `Ordering::Acquire`.
+unsafe impl Sync for SavedSigAction {}
+
+impl SavedSigAction {
+    const fn new() -> Self {
+        // SAFETY: `libc::sigaction` is a plain C struct for which all-zero is
+        // valid before initialization.
+        let zeroed = unsafe { core::mem::zeroed() };
+        Self {
+            installed: AtomicBool::new(false),
+            action: UnsafeCell::new(zeroed),
+        }
+    }
+
+    fn install(&self, signal: libc::c_int) {
+        // SAFETY: zero-initializing plain C `sigaction` structs.
+        let mut new_action: libc::sigaction = unsafe { core::mem::zeroed() };
+        // SAFETY: zero-initializing plain C `sigaction` structs.
+        let mut old_action: libc::sigaction = unsafe { core::mem::zeroed() };
+        new_action.sa_sigaction = cow_signal_handler as *const () as usize;
+        new_action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+        // SAFETY: `sa_mask` is a valid `sigset_t` inside `new_action`.
+        unsafe { libc::sigemptyset(&mut new_action.sa_mask) };
+        // SAFETY: `cow_signal_handler` matches the `SA_SIGINFO` signature and
+        // `old_action` is valid writable storage for the previous handler.
+        let rc = unsafe { libc::sigaction(signal, &new_action, &mut old_action) };
+        assert_eq!(rc, 0, "sigaction failed for signal {signal}");
+        // SAFETY: called once inside `Once::call_once` before `installed` is
+        // published.
+        unsafe { *self.action.get() = old_action };
+        self.installed.store(true, Ordering::Release);
+    }
+
+    fn chain(&self, signal: libc::c_int, info: *mut libc::siginfo_t, ucontext: *mut libc::c_void) {
+        if !self.installed.load(Ordering::Acquire) {
+            return;
+        }
+        // SAFETY: `installed` Acquire synchronizes with the one-time Release
+        // store after writing `action`.
+        let previous = unsafe { *self.action.get() };
+        let handler = previous.sa_sigaction;
+        if handler == libc::SIG_IGN {
+            return;
+        }
+        if handler == libc::SIG_DFL || handler == 0 {
+            // Restore default action and return so the faulting instruction
+            // re-executes and delivers the original signal with its exact PC.
+            // SAFETY: `previous` is the valid `SIG_DFL` `sigaction` saved at
+            // installation time.
+            unsafe { libc::sigaction(signal, &previous, ptr::null_mut()) };
+            return;
+        }
+        if (previous.sa_flags & libc::SA_SIGINFO) != 0 {
+            // SAFETY: `previous.sa_flags` has `SA_SIGINFO`, so `sa_sigaction`
+            // holds a valid 3-argument POSIX signal handler pointer.
+            let func: unsafe extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
+                unsafe { core::mem::transmute(handler) };
+            // SAFETY: forwarding the exact signal arguments received from the OS.
+            unsafe { func(signal, info, ucontext) };
+        } else {
+            // SAFETY: `SA_SIGINFO` is clear and `handler` is neither `SIG_DFL`
+            // nor `SIG_IGN`, so it holds a valid 1-argument signal handler.
+            let func: unsafe extern "C" fn(libc::c_int) = unsafe { core::mem::transmute(handler) };
+            // SAFETY: forwarding the exact signal number received from the OS.
+            unsafe { func(signal) };
+        }
+    }
+}
+
+static PREV_SIGSEGV: SavedSigAction = SavedSigAction::new();
+#[cfg(target_os = "macos")]
+static PREV_SIGBUS: SavedSigAction = SavedSigAction::new();
+
+fn ensure_cow_signal_handler() {
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+        PREV_SIGSEGV.install(libc::SIGSEGV);
+        #[cfg(target_os = "macos")]
+        PREV_SIGBUS.install(libc::SIGBUS);
+    });
+}
+
+/// Linux UAPI `SEGV_ACCERR` (`include/uapi/asm-generic/siginfo.h`): invalid
+/// permissions for a mapped object (e.g. a store to a `PROT_READ` CoW page).
+#[cfg(target_os = "linux")]
+const SEGV_ACCERR: libc::c_int = 2;
+
+/// Extracts the faulting address when the host signal represents a synchronous
+/// data-write protection fault; returns `None` for reads, instruction fetches,
+/// or non-access faults so they chain directly to the previous handler.
+fn write_fault_address(
+    signal: libc::c_int,
+    info: *mut libc::siginfo_t,
+    ucontext: *mut libc::c_void,
+) -> Option<VirtAddr> {
+    if info.is_null() {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if signal != libc::SIGSEGV {
+            return None;
+        }
+        // SAFETY: `info` was checked non-null and was supplied by the OS
+        // signal delivery path.
+        let si_code = unsafe { (*info).si_code };
+        if si_code != SEGV_ACCERR {
+            return None;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if signal != libc::SIGBUS && signal != libc::SIGSEGV {
+            return None;
+        }
+    }
+    // SAFETY: `info` was checked non-null and was supplied by the OS.
+    let info_ref = unsafe { &*info };
+    // SAFETY: `si_addr` is valid to read on a `SIGSEGV`/`SIGBUS` `siginfo_t`.
+    let fault_addr = unsafe { info_ref.si_addr() } as usize;
+    if fault_addr == 0 {
+        return None;
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if !ucontext.is_null() {
+        // SAFETY: `ucontext` is a valid `libc::ucontext_t` supplied by the
+        // Linux kernel to an `SA_SIGINFO` handler.
+        let uc = unsafe { &*(ucontext as *const libc::ucontext_t) };
+        // Intel SDM Vol. 3A §4.7 page-fault error code: bit 1 = W/R (write),
+        // bit 4 = I/D (instruction fetch).
+        let err = uc.uc_mcontext.gregs[libc::REG_ERR as usize] as u64;
+        if (err & 0x2) == 0 || (err & 0x10) != 0 {
+            return None;
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if !ucontext.is_null() {
+        // SAFETY: `ucontext` is a valid `libc::ucontext_t` supplied by macOS.
+        let uc = unsafe { &*(ucontext as *const libc::ucontext_t) };
+        if !uc.uc_mcontext.is_null() {
+            // SAFETY: `uc_mcontext` was checked non-null.
+            let esr = unsafe { (*uc.uc_mcontext).__es.__esr };
+            let ec = (esr >> 26) & 0x3f;
+            let wnr = (esr >> 6) & 1;
+            if (ec != 0x24 && ec != 0x25) || wnr == 0 {
+                return None;
+            }
+        }
+    }
+
+    #[cfg(not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )))]
+    let _ = ucontext;
+
+    Some(VirtAddr::new(fault_addr))
+}
+
+unsafe extern "C" fn cow_signal_handler(
+    signal: libc::c_int,
+    info: *mut libc::siginfo_t,
+    ucontext: *mut libc::c_void,
+) {
+    if let Some(addr) = write_fault_address(signal, info, ucontext)
+        && CowRegistry::global().resolve_signal_fault(addr)
+    {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if signal == libc::SIGBUS {
+        PREV_SIGBUS.chain(signal, info, ucontext);
+        return;
+    }
+    PREV_SIGSEGV.chain(signal, info, ucontext);
+}
+
+struct HostedAddressSpaceInner {
+    state: OwnerTrackedMutex<HostedVmmState>,
+    /// Host-page-aligned virtual addresses whose current OS VMA is a
+    /// `MAP_PRIVATE` file mapping from a CoW image rather than anonymous
+    /// memory. Lock order: always acquired inside or after `state`, never
+    /// before it.
+    cow_file_host_pages: Mutex<BTreeSet<VirtAddr>>,
+    /// Runs taken and not yet freed. Lock order is `state` then `runs`;
+    /// nothing takes `runs` and then `state`.
     runs: Mutex<Vec<HostedRun>>,
     host_page: usize,
     /// The part of swapping a page that is not host protection: the
@@ -76,29 +467,85 @@ pub struct HostedAddressSpace {
     /// The processor commits are attributed to. The hosted backend runs
     /// the kernel on one processor, so there is one.
     processor: helios_hal::cpu::ProcessorId,
+    /// Whether this address space has been registered in [`CowRegistry`].
+    cow_registered: AtomicBool,
+}
+
+impl Drop for HostedAddressSpaceInner {
+    fn drop(&mut self) {
+        let state = self.state.inner.get_mut().unwrap();
+        let backings: Vec<HostedCowImageBacking> = core::mem::take(&mut state.cow_backing)
+            .into_values()
+            .collect();
+        free_cow_backings(backings);
+    }
+}
+
+pub struct HostedAddressSpace {
+    inner: Arc<HostedAddressSpaceInner>,
+}
+
+impl Drop for HostedAddressSpace {
+    fn drop(&mut self) {
+        if self.inner.cow_registered.load(Ordering::Acquire) {
+            CowRegistry::global().unregister(&self.inner);
+        }
+    }
 }
 
 impl HostedAddressSpace {
     pub fn new() -> Self {
         Self {
-            reservations: Mutex::new(ReservationTracker::new()),
-            runs: Mutex::new(Vec::new()),
-            host_page: host_page_size(),
-            swap: SwapSpace::new(),
-            processor: helios_hal::cpu::ProcessorId::new(0),
+            inner: Arc::new(HostedAddressSpaceInner {
+                state: OwnerTrackedMutex::new(HostedVmmState::new()),
+                cow_file_host_pages: Mutex::new(BTreeSet::new()),
+                runs: Mutex::new(Vec::new()),
+                host_page: host_page_size(),
+                swap: SwapSpace::new(),
+                processor: helios_hal::cpu::ProcessorId::new(0),
+                cow_registered: AtomicBool::new(false),
+            }),
         }
     }
 
-    /// Whether `virt` starts and ends on host pages: the unit a
-    /// substitution changes a mapping at.
-    fn require_host_aligned(&self, virt: VirtRange) -> Result<(), AddressSpaceError> {
-        if virt.start.raw().is_multiple_of(self.host_page)
-            && virt.byte_len.is_multiple_of(self.host_page)
-        {
-            Ok(())
-        } else {
-            Err(AddressSpaceError::Misaligned)
+    fn ensure_cow_registered(&self) {
+        if !self.inner.cow_registered.load(Ordering::Acquire) {
+            CowRegistry::global().register(&self.inner);
+            self.inner.cow_registered.store(true, Ordering::Release);
         }
+    }
+
+    /// Classifies a write fault on `addr` against the current reservation and
+    /// copy-on-write state, matching bare-metal `classify_write_fault`.
+    pub fn classify_write_fault(&self, addr: VirtAddr) -> WriteFaultAction {
+        let page_va = addr.page_floor();
+        let state = self.inner.state.lock();
+        match state.reservations.lookup(page_va) {
+            ReservationLookup::Committed(region) if !region.substituted => {
+                if region.cow_image.is_some() {
+                    if region.flags.contains(PageFlags::WRITE) {
+                        WriteFaultAction::CopyOnWrite
+                    } else {
+                        WriteFaultAction::Unhandled
+                    }
+                } else if region.flags.contains(PageFlags::WRITE) {
+                    WriteFaultAction::StaleTlb
+                } else {
+                    WriteFaultAction::Unhandled
+                }
+            }
+            _ => WriteFaultAction::Unhandled,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_cow_image_count(&self) -> usize {
+        self.inner.state.lock().cow_images.live_image_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_cow_image_count(&self) -> usize {
+        self.inner.state.lock().cow_images.retained_image_count()
     }
 
     /// Show `descriptor` at `offset` over `virt`, replacing the pages
@@ -119,31 +566,64 @@ impl HostedAddressSpace {
         refused: AddressSpaceError,
     ) -> Result<(), AddressSpaceError> {
         validate_range(virt)?;
-        self.require_host_aligned(virt)?;
-        let mut reservations = self.reservations.lock().unwrap();
-        reservations.check_substitutable(virt)?;
-        // SAFETY: `virt` is a committed or swapped-out range of a
-        // reservation this address space made, so the fixed mapping
-        // replaces pages that are ours to replace.
-        let mapped = unsafe {
-            libc::mmap(
-                virt.start.raw() as *mut _,
-                virt.byte_len,
-                page_flags_to_prot(flags),
-                libc::MAP_FIXED | libc::MAP_SHARED,
-                descriptor,
-                offset,
-            )
+        self.inner.require_host_aligned(virt)?;
+        let retired = {
+            let mut state = self.inner.state.lock();
+            state.reservations.check_substitutable(virt)?;
+            // SAFETY: `virt` is a committed or swapped-out range of a
+            // reservation this address space made, so the fixed mapping
+            // replaces pages that are ours to replace.
+            let mapped = unsafe {
+                libc::mmap(
+                    virt.start.raw() as *mut _,
+                    virt.byte_len,
+                    page_flags_to_prot(flags),
+                    libc::MAP_FIXED | libc::MAP_SHARED,
+                    descriptor,
+                    offset,
+                )
+            };
+            if mapped == libc::MAP_FAILED {
+                return Err(refused);
+            }
+            // A swapped-out page of the range was replaced with the rest, and
+            // its swap extent is no longer wanted; any displaced CoW pages drop
+            // their image references after the mapping was replaced.
+            let substituted = state.reservations.record_substitute(virt)?;
+            state.remove_cow_pages_in(virt);
+            self.inner.remove_cow_file_host_pages_in(virt);
+            self.inner.swap.discard(self, substituted.swapped);
+            let batches = state
+                .cow_images
+                .release_mapped_pages(&substituted.cow_pages);
+            state.take_retired_cow_backings(batches)
         };
-        if mapped == libc::MAP_FAILED {
-            return Err(refused);
-        }
-        // A swapped-out page of the range was replaced with the rest, and
-        // its swap extent is no longer wanted.
-        let substituted = reservations.record_substitute(virt)?;
-        debug_assert!(substituted.cow_pages.is_empty());
-        self.swap.discard(self, substituted.swapped);
+        free_cow_backings(retired);
         Ok(())
+    }
+}
+
+impl HostedAddressSpaceInner {
+    /// Whether `virt` starts and ends on host pages: the unit a
+    /// substitution changes a mapping at.
+    fn require_host_aligned(&self, virt: VirtRange) -> Result<(), AddressSpaceError> {
+        if virt.start.raw().is_multiple_of(self.host_page)
+            && virt.byte_len.is_multiple_of(self.host_page)
+        {
+            Ok(())
+        } else {
+            Err(AddressSpaceError::Misaligned)
+        }
+    }
+
+    fn remove_cow_file_host_pages_in(&self, virt: VirtRange) {
+        let start = VirtAddr::new(align_down(virt.start.raw(), self.host_page));
+        let end = VirtAddr::new(align_up(virt.end().raw(), self.host_page));
+        let mut pages = self.cow_file_host_pages.lock().unwrap();
+        let keys: Vec<VirtAddr> = pages.range(start..end).copied().collect();
+        for key in keys {
+            pages.remove(&key);
+        }
     }
 
     /// Give `virt` back to the host as anonymous `PROT_NONE` address
@@ -220,9 +700,9 @@ impl HostedAddressSpace {
 
     /// Re-applies hardware protection for every host page in the hull of
     /// `virt`, from the current bookkeeping: each host page gets the
-    /// union of the flags of the committed hal regions overlapping it,
-    /// or `PROT_NONE` when none remain (with `madvise` reclaim if
-    /// `reclaim` is set).
+    /// union of the effective flags of the committed hal regions overlapping
+    /// it (unbroken CoW regions never contribute `PageFlags::WRITE`), or
+    /// `PROT_NONE` when none remain (with reclaim if `reclaim` is set).
     fn apply_host_protection(
         &self,
         tracker: &ReservationTracker,
@@ -238,6 +718,19 @@ impl HostedAddressSpace {
             let regions = tracker.committed_intersections(page_range)?;
             if regions.is_empty() {
                 if reclaim {
+                    let was_cow_file = self
+                        .cow_file_host_pages
+                        .lock()
+                        .unwrap()
+                        .remove(&page_range.start);
+                    if was_cow_file {
+                        // A `MAP_PRIVATE` file-backed VMA cannot be zeroed by
+                        // `madvise(MADV_DONTNEED)` (which would revert it to
+                        // file bytes); replace it with anonymous `PROT_NONE`.
+                        self.drop_substituted(page_range)?;
+                        cursor += self.host_page;
+                        continue;
+                    }
                     // SAFETY: `cursor` is host-page aligned and `page_range`
                     // lies inside a live reservation of this address space
                     // with no remaining committed regions on this host page.
@@ -250,14 +743,64 @@ impl HostedAddressSpace {
                 }
                 set_protection(page_range, libc::PROT_NONE)?;
             } else {
-                let union = regions
-                    .iter()
-                    .fold(PageFlags::empty(), |acc, region| acc | region.flags);
+                let union = regions.iter().fold(PageFlags::empty(), |acc, region| {
+                    acc | effective_hw_flags(region)
+                });
                 set_protection(page_range, page_flags_to_prot(union))?;
             }
             cursor += self.host_page;
         }
         Ok(())
+    }
+
+    fn resolve_cow_fault_inner(&self, addr: VirtAddr) -> Result<bool, AddressSpaceError> {
+        let page_va = addr.page_floor();
+        let retired = {
+            let mut state = self.state.lock();
+            let region = match state.reservations.lookup(page_va) {
+                ReservationLookup::Committed(region)
+                    if !region.substituted && region.flags.contains(PageFlags::WRITE) =>
+                {
+                    region
+                }
+                _ => return Ok(false),
+            };
+            if region.cow_image.is_none() {
+                // Another thread already broke CoW on this page (or the page
+                // is already backed by private writable memory).
+                return Ok(true);
+            }
+            let page = VirtRange::new(page_va, PAGE_SIZE);
+            // Compute the post-break hardware protection for the enclosing host
+            // page and apply it before mutating bookkeeping so a failed
+            // `mprotect` leaves CoW state unchanged.
+            let hull = self.host_hull(&state.reservations, page)?;
+            let regions = state.reservations.committed_intersections(hull)?;
+            let union = regions.iter().fold(region.flags, |acc, existing| {
+                acc | effective_hw_flags(existing)
+            });
+            set_protection(hull, page_flags_to_prot(union))?;
+
+            let image = state.reservations.record_cow_break(page_va)?;
+            let removed_frame = state.cow_pages.remove(&page_va);
+            debug_assert!(removed_frame.is_some());
+            let batches = state.cow_images.release_mapped_pages(&[(image, 1)]);
+            state.take_retired_cow_backings(batches)
+        };
+        free_cow_backings(retired);
+        Ok(true)
+    }
+}
+
+/// Hardware flags a committed region contributes to its host page.
+///
+/// Unbroken copy-on-write regions never contribute [`PageFlags::WRITE`] so the
+/// first store traps and breaks the single 4 KiB page.
+fn effective_hw_flags(region: &CommittedRegion) -> PageFlags {
+    if region.cow_image.is_some() {
+        region.flags & !PageFlags::WRITE
+    } else {
+        region.flags
     }
 }
 
@@ -312,17 +855,26 @@ impl AddressSpace for HostedAddressSpace {
             return Err(AddressSpaceError::OutOfFrames);
         }
         let range = VirtRange::new(VirtAddr::new(ptr as usize), byte_len);
-        self.reservations.lock().unwrap().reserve(range);
+        self.inner.state.lock().reservations.reserve(range);
         Ok(range)
     }
 
     fn release(&self, virt: VirtRange) -> Result<(), AddressSpaceError> {
-        let released = self.reservations.lock().unwrap().release(virt)?;
-        self.swap.discard(self, released.swapped);
+        let retired = {
+            let mut state = self.inner.state.lock();
+            let released = state.reservations.release(virt)?;
+            let cow_pages = released.cow_pages();
+            state.remove_cow_pages_in(virt);
+            self.inner.remove_cow_file_host_pages_in(virt);
+            self.inner.swap.discard(self, released.swapped);
+            let batches = state.cow_images.release_mapped_pages(&cow_pages);
+            state.take_retired_cow_backings(batches)
+        };
         // SAFETY: `reservations.release(virt)` verified `virt` is an exact
         // live reservation owned by this address space and removed it so it
         // cannot be unmapped twice.
         let result = unsafe { libc::munmap(virt.start.raw() as *mut _, virt.byte_len) };
+        free_cow_backings(retired);
         if result != 0 {
             return Err(AddressSpaceError::NotReserved);
         }
@@ -332,15 +884,18 @@ impl AddressSpace for HostedAddressSpace {
     fn commit(&self, virt: VirtRange, flags: PageFlags) -> Result<(), AddressSpaceError> {
         refuse_tagged(flags)?;
         validate_range(virt)?;
-        let mut reservations = self.reservations.lock().unwrap();
-        reservations.precheck_commit(virt)?;
-        let owner = current_user_memory_owner(self.processor);
+        let mut state = self.inner.state.lock();
+        state.reservations.precheck_commit(virt)?;
+        let owner = current_user_memory_owner(self.inner.processor);
         // Committing over a swapped-out page throws its contents away;
         // the extent behind the token still has to be given back.
-        self.swap
-            .discard(self, reservations.record_commit(virt, flags, owner)?);
-        if let Err(error) = self.apply_host_protection(&reservations, virt, false) {
-            let _ = reservations.record_decommit(virt)?;
+        let orphaned = state.reservations.record_commit(virt, flags, owner)?;
+        self.inner.swap.discard(self, orphaned);
+        if let Err(error) = self
+            .inner
+            .apply_host_protection(&state.reservations, virt, false)
+        {
+            let _ = state.reservations.record_decommit(virt)?;
             return Err(error);
         }
         Ok(())
@@ -348,27 +903,38 @@ impl AddressSpace for HostedAddressSpace {
 
     fn decommit(&self, virt: VirtRange) -> Result<(), AddressSpaceError> {
         validate_range(virt)?;
-        let mut reservations = self.reservations.lock().unwrap();
-        reservations.ensure_committed(virt)?;
-        let removed = reservations.record_decommit(virt)?;
-        self.swap.discard(self, removed.swapped);
-        // A substitution inside the range is dropped, and what it showed
-        // is left alone, as a withdraw would.
-        for part in &removed.substituted {
-            self.drop_substituted(*part)?;
-        }
-        self.apply_host_protection(&reservations, virt, true)
+        let retired = {
+            let mut state = self.inner.state.lock();
+            state.reservations.ensure_committed(virt)?;
+            let removed = state.reservations.record_decommit(virt)?;
+            state.remove_cow_pages_in(virt);
+            self.inner.swap.discard(self, removed.swapped);
+            // A substitution inside the range is dropped, and what it showed
+            // is left alone, as a withdraw would.
+            for part in &removed.substituted {
+                self.inner.drop_substituted(*part)?;
+            }
+            self.inner
+                .apply_host_protection(&state.reservations, virt, true)?;
+            let batches = state.cow_images.release_mapped_pages(&removed.cow_pages);
+            state.take_retired_cow_backings(batches)
+        };
+        free_cow_backings(retired);
+        Ok(())
     }
 
     fn protect(&self, virt: VirtRange, flags: PageFlags) -> Result<(), AddressSpaceError> {
         refuse_tagged(flags)?;
         validate_range(virt)?;
-        let mut reservations = self.reservations.lock().unwrap();
-        reservations.ensure_committed(virt)?;
-        let previous = reservations.committed_intersections(virt)?;
-        reservations.record_protect(virt, flags)?;
-        if let Err(error) = self.apply_host_protection(&reservations, virt, false) {
-            restore_committed(&mut reservations, virt, &previous)?;
+        let mut state = self.inner.state.lock();
+        state.reservations.ensure_committed(virt)?;
+        let previous = state.reservations.committed_intersections(virt)?;
+        state.reservations.record_protect(virt, flags)?;
+        if let Err(error) = self
+            .inner
+            .apply_host_protection(&state.reservations, virt, false)
+        {
+            restore_committed(&mut state.reservations, virt, &previous)?;
             return Err(error);
         }
         Ok(())
@@ -376,61 +942,101 @@ impl AddressSpace for HostedAddressSpace {
 
     fn relocate(&self, virt: VirtRange) -> Result<(), AddressSpaceError> {
         validate_range(virt)?;
-        let reservations = self.reservations.lock().unwrap();
-        reservations.ensure_committed(virt)?;
+        let state = self.inner.state.lock();
+        state.reservations.ensure_committed(virt)?;
         // A substitution has no pool frames to round-trip.
-        reservations.ensure_unsubstituted(virt)?;
+        state.reservations.ensure_unsubstituted(virt)?;
         // Hosted has no concept of "physical frame allocation" — libc
-        // owns the page-level placement under our mmap. The only
-        // behaviour we can faithfully reproduce is to round-trip the
-        // bytes through a temporary buffer, keeping the virtual base
-        // stable. The reclaim below works on whole host pages, so every
-        // committed region in the host-page hull is snapshotted and
-        // restored, not just the requested range.
-        let hull = self.host_hull(&reservations, virt)?;
-        let snapshots: Vec<CommittedRegion> = reservations.committed_intersections(hull)?;
-        set_protection(hull, libc::PROT_READ | libc::PROT_WRITE)?;
-        let contents: Vec<Vec<u8>> = snapshots
-            .iter()
-            .map(|region| {
-                // SAFETY: `hull` was just made `PROT_READ | PROT_WRITE`,
-                // `region.range` is a committed unsubstituted region inside
-                // `hull`, and the reservations lock is held.
-                unsafe {
-                    core::slice::from_raw_parts(
-                        region.range.start.raw() as *const u8,
-                        region.range.byte_len,
-                    )
-                }
-                .to_vec()
-            })
-            .collect();
-        // SAFETY: `hull.start` is host-page aligned and `hull` lies within a
-        // live anonymous `mmap` reservation whose committed regions in `hull`
-        // were just snapshotted.
-        unsafe {
-            #[cfg(target_os = "linux")]
-            libc::madvise(
-                hull.start.raw() as *mut _,
-                hull.byte_len,
-                libc::MADV_DONTNEED,
-            );
-            #[cfg(target_os = "macos")]
-            libc::madvise(hull.start.raw() as *mut _, hull.byte_len, libc::MADV_FREE);
-        }
-        for (region, bytes) in snapshots.iter().zip(&contents) {
-            // SAFETY: `hull` is mapped read-write, `bytes` was cloned from
-            // `region.range` so its length equals `region.range.byte_len`, and
-            // the heap `Vec` cannot overlap the `mmap` reservation.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    region.range.start.raw() as *mut u8,
-                    region.range.byte_len,
-                );
+        // owns the page-level placement under our mmap. Round-trip every
+        // private host page in the hull through a temporary buffer, leaving
+        // host pages containing unbroken CoW regions in place just like the
+        // bare-metal backends do.
+        let reservation = state.reservations.reservation_range(virt)?;
+        let hull = self.inner.host_hull(&state.reservations, virt)?;
+        let mut cursor = hull.start.raw();
+        while cursor < hull.end().raw() {
+            let page_end = (cursor + self.inner.host_page).min(reservation.end().raw());
+            let page_range = VirtRange::new(VirtAddr::new(cursor), page_end - cursor);
+            let snapshots: Vec<CommittedRegion> =
+                state.reservations.committed_intersections(page_range)?;
+            if snapshots.is_empty() || snapshots.iter().any(|region| region.cow_image.is_some()) {
+                cursor += self.inner.host_page;
+                continue;
             }
+            set_protection(page_range, libc::PROT_READ | libc::PROT_WRITE)?;
+            let contents: Vec<Vec<u8>> = snapshots
+                .iter()
+                .map(|region| {
+                    // SAFETY: `page_range` was just made `PROT_READ | PROT_WRITE`,
+                    // `region.range` is a committed unsubstituted private region
+                    // inside `page_range`, and the state lock is held.
+                    unsafe {
+                        core::slice::from_raw_parts(
+                            region.range.start.raw() as *const u8,
+                            region.range.byte_len,
+                        )
+                    }
+                    .to_vec()
+                })
+                .collect();
+            let was_cow_file = self
+                .inner
+                .cow_file_host_pages
+                .lock()
+                .unwrap()
+                .remove(&page_range.start);
+            if was_cow_file {
+                // SAFETY: `page_range` is host-page aligned inside a live
+                // reservation owned by this address space.
+                let fresh = unsafe {
+                    libc::mmap(
+                        page_range.start.raw() as *mut _,
+                        page_range.byte_len,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_FIXED | libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    )
+                };
+                if fresh == libc::MAP_FAILED {
+                    return Err(AddressSpaceError::OutOfFrames);
+                }
+            } else {
+                // SAFETY: `page_range.start` is host-page aligned and lies
+                // inside a live anonymous `mmap` reservation whose committed
+                // regions in `page_range` were just snapshotted.
+                unsafe {
+                    #[cfg(target_os = "linux")]
+                    libc::madvise(
+                        page_range.start.raw() as *mut _,
+                        page_range.byte_len,
+                        libc::MADV_DONTNEED,
+                    );
+                    #[cfg(target_os = "macos")]
+                    libc::madvise(
+                        page_range.start.raw() as *mut _,
+                        page_range.byte_len,
+                        libc::MADV_FREE,
+                    );
+                }
+            }
+            for (region, bytes) in snapshots.iter().zip(&contents) {
+                // SAFETY: `page_range` is mapped read-write, `bytes` was cloned
+                // from `region.range` so its length equals `region.range.byte_len`,
+                // and the heap `Vec` cannot overlap the `mmap` reservation.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        region.range.start.raw() as *mut u8,
+                        region.range.byte_len,
+                    );
+                }
+            }
+            self.inner
+                .apply_host_protection(&state.reservations, page_range, false)?;
+            cursor += self.inner.host_page;
         }
-        self.apply_host_protection(&reservations, hull, false)
+        Ok(())
     }
 
     /// One shared, file-backed mapping the host places, charged to
@@ -456,9 +1062,10 @@ impl AddressSpace for HostedAddressSpace {
             .ok()
             .filter(|align| align.is_power_of_two() && *align >= PAGE_SIZE)
             .ok_or(AddressSpaceError::Misaligned)?;
-        let mapped_bytes = align_up(bytes, self.host_page);
+        let mapped_bytes = align_up(bytes, self.inner.host_page);
         let descriptor = shared_backing_file(mapped_bytes)?;
-        let Some(base) = map_shared_aligned(descriptor, mapped_bytes, align.max(self.host_page))
+        let Some(base) =
+            map_shared_aligned(descriptor, mapped_bytes, align.max(self.inner.host_page))
         else {
             // SAFETY: `descriptor` is the file this call just made.
             unsafe { libc::close(descriptor) };
@@ -472,8 +1079,8 @@ impl AddressSpace for HostedAddressSpace {
             unsafe { libc::close(descriptor) };
             return Err(AddressSpaceError::OutOfFrames);
         }
-        let owner = current_user_memory_owner(self.processor);
-        self.runs.lock().unwrap().push(HostedRun {
+        let owner = current_user_memory_owner(self.inner.processor);
+        self.inner.runs.lock().unwrap().push(HostedRun {
             base,
             bytes,
             mapped_bytes,
@@ -486,7 +1093,7 @@ impl AddressSpace for HostedAddressSpace {
     /// The host placed the pages, so the alignment is not owed back to
     /// it.
     fn free_run(&self, run: PhysicalRange, _align: u64) -> Result<(), AddressSpaceError> {
-        let mut runs = self.runs.lock().unwrap();
+        let mut runs = self.inner.runs.lock().unwrap();
         let index = runs
             .iter()
             .position(|held| held.base as u64 == run.start && held.bytes as u64 == run.bytes)
@@ -494,11 +1101,11 @@ impl AddressSpace for HostedAddressSpace {
         let held = runs.swap_remove(index);
         drop(runs);
         // SAFETY: `held.base` and `held.mapped_bytes` are the mapping owned by
-        // `held`, which was removed from `self.runs` so it cannot be unmapped
-        // twice.
+        // `held`, which was removed from `self.inner.runs` so it cannot be
+        // unmapped twice.
         unsafe { libc::munmap(held.base as *mut _, held.mapped_bytes) };
         // SAFETY: `held.descriptor` is the file owned by `held`, which was
-        // removed from `self.runs` so it cannot be closed twice.
+        // removed from `self.inner.runs` so it cannot be closed twice.
         unsafe { libc::close(held.descriptor) };
         Ok(())
     }
@@ -514,7 +1121,7 @@ impl AddressSpace for HostedAddressSpace {
             return Err(AddressSpaceError::Misaligned);
         }
         let (descriptor, offset) = {
-            let runs = self.runs.lock().unwrap();
+            let runs = self.inner.runs.lock().unwrap();
             let held = runs
                 .iter()
                 .find(|held| {
@@ -566,9 +1173,9 @@ impl AddressSpace for HostedAddressSpace {
     /// The reservation lock is held from the check to the bookkeeping.
     fn restore(&self, virt: VirtRange) -> Result<(), AddressSpaceError> {
         validate_range(virt)?;
-        self.require_host_aligned(virt)?;
-        let mut reservations = self.reservations.lock().unwrap();
-        let regions = reservations.substituted_regions(virt)?;
+        self.inner.require_host_aligned(virt)?;
+        let mut state = self.inner.state.lock();
+        let regions = state.reservations.substituted_regions(virt)?;
         let union = regions
             .iter()
             .fold(PageFlags::empty(), |acc, region| acc | region.flags);
@@ -586,27 +1193,41 @@ impl AddressSpace for HostedAddressSpace {
         if fresh == libc::MAP_FAILED {
             return Err(AddressSpaceError::OutOfFrames);
         }
-        reservations.record_restore(virt)?;
+        state.reservations.record_restore(virt)?;
         // The mapping carries the union of the flags; each host page is
         // brought to what the bookkeeping says.
-        self.apply_host_protection(&reservations, virt, false)
+        self.inner
+            .apply_host_protection(&state.reservations, virt, false)
     }
 
     fn withdraw(&self, virt: VirtRange) -> Result<(), AddressSpaceError> {
         validate_range(virt)?;
-        self.require_host_aligned(virt)?;
-        let mut reservations = self.reservations.lock().unwrap();
-        reservations.substituted_regions(virt)?;
-        self.drop_substituted(virt)?;
-        reservations.record_withdraw(virt)
+        self.inner.require_host_aligned(virt)?;
+        let mut state = self.inner.state.lock();
+        state.reservations.substituted_regions(virt)?;
+        self.inner.drop_substituted(virt)?;
+        state.reservations.record_withdraw(virt)
     }
 
     fn translate(&self, addr: VirtAddr) -> Translation {
-        match self.reservations.lock().unwrap().lookup(addr) {
-            ReservationLookup::Committed(region) => Translation::Committed {
-                frame: PhysFrame::from_phys_addr(addr.page_floor().raw()),
-                flags: region.flags,
-            },
+        let page_va = addr.page_floor();
+        let state = self.inner.state.lock();
+        match state.reservations.lookup(addr) {
+            ReservationLookup::Committed(region) => {
+                let frame = if region.cow_image.is_some() {
+                    state
+                        .cow_pages
+                        .get(&page_va)
+                        .copied()
+                        .unwrap_or_else(|| PhysFrame::from_phys_addr(page_va.raw()))
+                } else {
+                    PhysFrame::from_phys_addr(page_va.raw())
+                };
+                Translation::Committed {
+                    frame,
+                    flags: region.flags,
+                }
+            }
             ReservationLookup::Reserved => Translation::Reserved,
             ReservationLookup::Unreserved => Translation::Unmapped,
         }
@@ -618,8 +1239,8 @@ impl AddressSpace for HostedAddressSpace {
         token: SwapToken,
         out: &mut [u8],
     ) -> Result<PageFlags, AddressSpaceError> {
-        self.swap.swap_out_page(
-            &mut self.reservations.lock().unwrap(),
+        self.inner.swap.swap_out_page(
+            &mut self.inner.state.lock().reservations,
             self,
             addr,
             token,
@@ -628,8 +1249,9 @@ impl AddressSpace for HostedAddressSpace {
     }
 
     fn swap_in_page(&self, addr: VirtAddr, bytes: &[u8]) -> Result<SwapToken, AddressSpaceError> {
-        self.swap
-            .swap_in_page(&mut self.reservations.lock().unwrap(), self, addr, bytes)
+        self.inner
+            .swap
+            .swap_in_page(&mut self.inner.state.lock().reservations, self, addr, bytes)
     }
 
     fn swapped_token(&self, addr: VirtAddr) -> Option<SwapToken> {
@@ -640,18 +1262,24 @@ impl AddressSpace for HostedAddressSpace {
     where
         Visit: FnMut(VirtAddr, PageFlags, PageAge) -> bool,
     {
-        self.swap
-            .scan_committed_pages(&self.reservations.lock().unwrap(), self, owner, visit)
+        self.inner.swap.scan_committed_pages(
+            &self.inner.state.lock().reservations,
+            self,
+            owner,
+            visit,
+        )
     }
 
     fn owned_resident_bytes(&self, owner: u64) -> u64 {
         let owner = MemoryOwner::new(owner);
         let committed = self
-            .reservations
+            .inner
+            .state
             .lock()
-            .unwrap()
+            .reservations
             .owned_resident_bytes(owner);
         let pinned: u64 = self
+            .inner
             .runs
             .lock()
             .unwrap()
@@ -668,11 +1296,13 @@ impl AddressSpace for HostedAddressSpace {
     where
         Visit: FnMut(u64, u64),
     {
-        self.reservations
+        self.inner
+            .state
             .lock()
-            .unwrap()
+            .reservations
             .visit_owned_resident_bytes(|owner, bytes| visit(owner.raw(), bytes));
-        self.runs
+        self.inner
+            .runs
             .lock()
             .unwrap()
             .iter()
@@ -684,7 +1314,179 @@ impl AddressSpace for HostedAddressSpace {
     where
         Visit: FnMut(SwapToken),
     {
-        self.swap.drain_orphaned_swap_tokens(visit)
+        self.inner.swap.drain_orphaned_swap_tokens(visit)
+    }
+
+    fn create_cow_image(&self, data: &[u8]) -> Result<CowImageId, AddressSpaceError> {
+        if data.is_empty() {
+            return Err(AddressSpaceError::EmptyRange);
+        }
+        if !data.len().is_multiple_of(PAGE_SIZE) {
+            return Err(AddressSpaceError::Misaligned);
+        }
+        let mapped_bytes = align_up(data.len(), self.inner.host_page);
+        let descriptor = shared_backing_file(mapped_bytes)?;
+        // SAFETY: `descriptor` is a fresh unlinked file sized to `mapped_bytes`,
+        // and a null hint lets the host choose an unmapped address for the
+        // canonical image view.
+        let mapped = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                mapped_bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                descriptor,
+                0,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            // SAFETY: `descriptor` is the file this call just created.
+            unsafe { libc::close(descriptor) };
+            return Err(AddressSpaceError::OutOfFrames);
+        }
+        let base = mapped as usize;
+        // SAFETY: `base` is a fresh writable `mapped_bytes`-long mapping
+        // (`mapped_bytes >= data.len()`) disjoint from `data`.
+        unsafe {
+            ptr::copy_nonoverlapping(data.as_ptr(), base as *mut u8, data.len());
+        }
+        if set_protection(
+            VirtRange::new(VirtAddr::new(base), mapped_bytes),
+            libc::PROT_READ,
+        )
+        .is_err()
+        {
+            // SAFETY: `base` and `mapped_bytes` belong exclusively to this call.
+            unsafe { libc::munmap(base as *mut _, mapped_bytes) };
+            // SAFETY: `descriptor` belongs exclusively to this call.
+            unsafe { libc::close(descriptor) };
+            return Err(AddressSpaceError::OutOfFrames);
+        }
+        let page_count = data.len() / PAGE_SIZE;
+        let frames: Box<[PhysFrame]> = (0..page_count)
+            .map(|page| PhysFrame::from_phys_addr(base + page * PAGE_SIZE))
+            .collect();
+        let mut state = self.inner.state.lock();
+        let id = state.cow_images.insert(frames);
+        state.cow_backing.insert(
+            base,
+            HostedCowImageBacking {
+                base,
+                mapped_bytes,
+                descriptor,
+            },
+        );
+        Ok(id)
+    }
+
+    fn release_cow_image(&self, image: CowImageId) -> Result<(), AddressSpaceError> {
+        let retired = {
+            let mut state = self.inner.state.lock();
+            match state.cow_images.release_handle(image)? {
+                Some(batch) => state.take_retired_cow_backings(vec![batch]),
+                None => Vec::new(),
+            }
+        };
+        free_cow_backings(retired);
+        Ok(())
+    }
+
+    fn map_cow_image(
+        &self,
+        virt: VirtRange,
+        image: CowImageId,
+        flags: PageFlags,
+    ) -> Result<(), AddressSpaceError> {
+        refuse_tagged(flags)?;
+        validate_range(virt)?;
+        if !flags.contains(PageFlags::READ) {
+            return Err(AddressSpaceError::InvalidFlags);
+        }
+        self.ensure_cow_registered();
+        let retired = {
+            let mut state = self.inner.state.lock();
+            let (page_count, image_base, descriptor) = {
+                let frames = state.cow_images.frames_if_live(image)?;
+                if frames.len() * PAGE_SIZE != virt.byte_len {
+                    return Err(AddressSpaceError::CowImageLengthMismatch);
+                }
+                let base = frames[0].phys_addr();
+                let descriptor = state
+                    .cow_backing
+                    .get(&base)
+                    .expect("every live CowImageTable entry has a HostedCowImageBacking")
+                    .descriptor;
+                (frames.len(), base, descriptor)
+            };
+            state.reservations.precheck_cow_map(virt)?;
+
+            let host_aligned = self.inner.require_host_aligned(virt).is_ok();
+            if host_aligned {
+                let cow_prot = page_flags_to_prot(flags & !PageFlags::WRITE);
+                // SAFETY: `virt` is a host-page-aligned range inside a live
+                // reservation owned by this address space, and `descriptor`
+                // backs at least `virt.byte_len` bytes.
+                let mapped = unsafe {
+                    libc::mmap(
+                        virt.start.raw() as *mut _,
+                        virt.byte_len,
+                        cow_prot,
+                        libc::MAP_FIXED | libc::MAP_PRIVATE,
+                        descriptor,
+                        0,
+                    )
+                };
+                if mapped == libc::MAP_FAILED {
+                    return Err(AddressSpaceError::OutOfFrames);
+                }
+                let mut file_pages = self.inner.cow_file_host_pages.lock().unwrap();
+                for offset in (0..virt.byte_len).step_by(self.inner.host_page) {
+                    file_pages.insert(VirtAddr::new(virt.start.raw() + offset));
+                }
+            } else {
+                self.inner.open_for_transfer(&state.reservations, virt)?;
+                // SAFETY: `image_base` holds `virt.byte_len` readable bytes
+                // kept alive under `state`, `virt` was just made writable, and
+                // the canonical image mapping is disjoint from reservations.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        image_base as *const u8,
+                        virt.start.raw() as *mut u8,
+                        virt.byte_len,
+                    );
+                }
+            }
+
+            // Increment before releasing displaced pages so re-mapping an image
+            // onto itself never drops its mapped-page count to zero.
+            state.cow_images.add_mapped_pages(image, page_count);
+            let owner = current_user_memory_owner(self.inner.processor);
+            let replaced = state
+                .reservations
+                .record_cow_map(virt, flags, owner, image)?;
+            state.remove_cow_pages_in(virt);
+            for page in 0..page_count {
+                state.cow_pages.insert(
+                    VirtAddr::new(virt.start.raw() + page * PAGE_SIZE),
+                    PhysFrame::from_phys_addr(image_base + page * PAGE_SIZE),
+                );
+            }
+            if !host_aligned {
+                self.inner
+                    .apply_host_protection(&state.reservations, virt, false)?;
+            }
+            self.inner.swap.discard(self, replaced.swapped);
+            let batches = state
+                .cow_images
+                .release_mapped_pages(&replaced.displaced_cow_pages);
+            state.take_retired_cow_backings(batches)
+        };
+        free_cow_backings(retired);
+        Ok(())
+    }
+
+    fn resolve_cow_fault(&self, addr: VirtAddr) -> Result<bool, AddressSpaceError> {
+        self.inner.resolve_cow_fault_inner(addr)
     }
 }
 
@@ -693,17 +1495,15 @@ impl AddressSpace for HostedAddressSpace {
 /// There is no page table to hold a swap entry here: the reservation
 /// bookkeeping is the leaf, a swapped page is one the tracker holds as a
 /// swap entry, and its host page is `PROT_NONE` (and returned to the host
-/// with `madvise`) once no committed region shares it. The hosted kernel
-/// has no trap context and no other processor that translates through a
-/// page table, so there is nothing to shoot down and no fault to
-/// classify: `swapped_token` is a plain tracker lookup and takes the
-/// reservation lock, which is why it must not be called with that lock
-/// held.
+/// with `madvise`) once no committed region shares it. `swapped_token` is a
+/// plain tracker lookup and takes the state lock, which is why it must not be
+/// called with that lock held.
 impl SwapLeafFormat for HostedAddressSpace {
     fn swapped_token(&self, addr: VirtAddr) -> Option<SwapToken> {
-        self.reservations
+        self.inner
+            .state
             .lock()
-            .unwrap()
+            .reservations
             .swap_entry(addr.page_floor())
             .map(|entry| entry.token)
     }
@@ -719,7 +1519,10 @@ impl SwapLeafFormat for HostedAddressSpace {
     ) -> Result<NonNull<u8>, AddressSpaceError> {
         let frame = allocate_user_frame_uninit_on(current_processor())
             .map_err(|_| AddressSpaceError::OutOfFrames)?;
-        match self.copy_out(tracker, VirtRange::new(addr, PAGE_SIZE), frame) {
+        match self
+            .inner
+            .copy_out(tracker, VirtRange::new(addr, PAGE_SIZE), frame)
+        {
             Ok(()) => Ok(frame),
             Err(error) => {
                 deallocate_user_frame_on(current_processor(), frame);
@@ -739,7 +1542,7 @@ impl SwapLeafFormat for HostedAddressSpace {
         _flags: PageFlags,
     ) -> Result<(), AddressSpaceError> {
         let page = VirtRange::new(addr, PAGE_SIZE);
-        self.open_for_transfer(tracker, page)?;
+        self.inner.open_for_transfer(tracker, page)?;
         // SAFETY: the host pages covering `page` were just made writable,
         // only this 4 KiB of them is written, the frame is one whole
         // frame, and they cannot overlap.
@@ -748,7 +1551,7 @@ impl SwapLeafFormat for HostedAddressSpace {
         }
         // The tracker holds the page committed again, so the protection
         // it is given is the union with its host-page neighbours.
-        self.apply_host_protection(tracker, page, false)?;
+        self.inner.apply_host_protection(tracker, page, false)?;
         deallocate_user_frame_on(current_processor(), frame);
         Ok(())
     }
@@ -1141,7 +1944,7 @@ mod tests {
     /// A reservation of `host_pages` host pages, all committed
     /// read-write, and the number of bytes a host page is.
     fn committed(address_space: &HostedAddressSpace, host_pages: usize) -> (VirtRange, usize) {
-        let unit = address_space.host_page;
+        let unit = address_space.inner.host_page;
         let range = address_space.reserve(host_pages * unit).unwrap();
         address_space.commit(range, RW).unwrap();
         (range, unit)
@@ -1324,7 +2127,7 @@ mod tests {
     #[test]
     fn substituting_an_uncommitted_or_substituted_range_changes_nothing() {
         let address_space = HostedAddressSpace::new();
-        let unit = address_space.host_page;
+        let unit = address_space.inner.host_page;
         let range = address_space.reserve(4 * unit).unwrap();
         let committed_part = span(range, unit, 0, 2);
         address_space.commit(committed_part, RW).unwrap();
@@ -1481,10 +2284,10 @@ mod tests {
     #[test]
     fn a_run_starts_on_the_alignment_it_was_asked_for() {
         let address_space = HostedAddressSpace::new();
-        let align = 16 * address_space.host_page;
+        let align = 16 * address_space.inner.host_page;
         let run = address_space
             .allocate_run(
-                address_space.host_page,
+                address_space.inner.host_page,
                 DmaPlacement {
                     align: align as u64,
                     limit: u64::MAX,
@@ -1495,7 +2298,7 @@ mod tests {
         address_space.free_run(run, align as u64).unwrap();
         assert_eq!(
             address_space.allocate_run(
-                address_space.host_page,
+                address_space.inner.host_page,
                 DmaPlacement {
                     align: 1 << 20,
                     limit: 0
@@ -1512,7 +2315,7 @@ mod tests {
         configure_user_memory_owner_processors(crate::test_pool::single_node_pool(1));
         let address_space = HostedAddressSpace::new();
         let owner = MemoryOwner::new(9);
-        let _scope = enter_user_memory_owner(address_space.processor, owner);
+        let _scope = enter_user_memory_owner(address_space.inner.processor, owner);
         let (range, unit) = committed(&address_space, 2);
         assert_eq!(address_space.owned_resident_bytes(9), 2 * unit as u64);
         let run = address_space.allocate_run(unit, placement()).unwrap();
