@@ -188,6 +188,8 @@ macro_rules! impl_mount_bindings {
                                 store.timer(),
                             )
                         });
+                    let mut reconcile_cwasm_cache = false;
+                    let mount_now = write.now;
                     let outcome = match mount_source(request.source) {
                         Ok(source) => {
                             if matches!(
@@ -202,6 +204,13 @@ macro_rules! impl_mount_bindings {
                                 wit::MountSharing::Shared => MountSharing::Shared,
                             };
                             let point = request.path.as_str();
+                            reconcile_cwasm_cache = matches!(source, MountSource::Btrfs { .. })
+                                && !request.read_only
+                                && sharing == MountSharing::Shared
+                                && crate::within_directory(
+                                    point,
+                                    crate::PERSISTENT_CWASM_CACHE_DIR,
+                                );
                             crate::exec::box_outlined(|| {
                                 crate::request_mount(
                                     &authority,
@@ -229,6 +238,16 @@ macro_rules! impl_mount_bindings {
                             });
                         }
                     });
+                    if outcome.is_ok()
+                        && reconcile_cwasm_cache
+                        && let Some(program_service) = runtime_state.program_service()
+                    {
+                        crate::exec::box_outlined(|| {
+                            program_service
+                                .attach_and_reconcile_cwasm_cache(namespace.clone(), mount_now)
+                        })
+                        .await;
+                    }
                     Ok(outcome.map_err(|error| {
                         tracing::debug!(%error, path = %request.path, "mount refused");
                         mount_error(&error)
@@ -239,14 +258,24 @@ macro_rules! impl_mount_bindings {
                     accessor: &Accessor<U, Self>,
                     path: String,
                 ) -> wasmtime::Result<Result<(), wit::MountError>> {
-                    let (authority, namespace) = accessor.with(|mut access| {
+                    let (authority, namespace, runtime_state) = accessor.with(|mut access| {
                         let store = access.get();
                         (
                             store.process_authority().clone(),
                             store.filesystem().clone(),
+                            store.runtime_state.clone(),
                         )
                     });
                     let outcome = crate::request_unmount(&authority, &namespace, &path).await;
+                    if outcome.is_ok()
+                        && crate::within_directory(&path, crate::PERSISTENT_CWASM_CACHE_DIR)
+                        && let Some(program_service) = runtime_state.program_service()
+                    {
+                        program_service.detach_cwasm_cache(
+                            &namespace,
+                            runtime_state.root_namespace().clone(),
+                        );
+                    }
                     Ok(outcome.map_err(|error| {
                         tracing::debug!(%error, path = %path, "unmount refused");
                         mount_error(&error)
