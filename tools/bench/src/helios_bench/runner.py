@@ -1230,7 +1230,8 @@ def read_side_rounds(options: RunOptions, side: Side, thresholds: Thresholds) ->
             if failures
             else RawCell(iterations=[it for raw in per_round for it in raw.cells[name].iterations])
         )
-    return RawSide(run=per_round[0].run, cells=cells)
+    boot_timings = [timing for raw in per_round for timing in raw.boot_timings]
+    return RawSide(run=per_round[0].run, cells=cells, boot_timings=boot_timings)
 
 
 def read_sides(options: RunOptions, thresholds: Thresholds) -> dict[Side, RawSide]:
@@ -1268,6 +1269,21 @@ def read_controls(options: RunOptions, thresholds: Thresholds) -> dict[Side, tup
         if before is not None and after is not None:
             controls[side] = (before, after)
     return controls
+
+
+def collect_control_boot_timings(
+    sides: dict[Side, RawSide],
+    controls: dict[Side, tuple[RawSide, RawSide]],
+) -> None:
+    """Attaches `before` and `after` control-boot timings onto each Helios side
+    so `boot-to-ready` summarizes every timed boot the pass performed (#569)."""
+    for side, (before, after) in controls.items():
+        if side in HELIOS_SIDES and side in sides:
+            sides[side].boot_timings = [
+                *before.boot_timings,
+                *sides[side].boot_timings,
+                *after.boot_timings,
+            ]
 
 
 def dispersed_headline_workloads(
@@ -1562,6 +1578,7 @@ def retry(
                     f"recorded no `{report.control.workload}` cell"
                 )
     control = build_control(report.control.workload, controls, thresholds)
+    collect_control_boot_timings(second_sides, controls)
     for side, raw in first_sides.items():
         second_sides.setdefault(side, raw)
     record = RetriedForNoise(
@@ -1653,9 +1670,9 @@ def run_suite(options: RunOptions, manifest: Manifest, dry_run: bool = False) ->
     orders = boot_orders(options, workloads)
     sides = read_sides(options, thresholds)
     retaken = retake(options, thresholds.iterations, workloads, sides, thresholds, orders)
-    control = build_control(
-        workload_manifest["control_workload"], read_controls(options, thresholds), thresholds
-    )
+    controls = read_controls(options, thresholds)
+    collect_control_boot_timings(sides, controls)
+    control = build_control(workload_manifest["control_workload"], controls, thresholds)
     run_id, run_url, attempt = github_run()
 
     profiles = kernel_profiles(options)

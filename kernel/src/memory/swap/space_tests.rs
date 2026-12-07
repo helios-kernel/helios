@@ -8,22 +8,22 @@
 //! the frame, the rollback of a refused reinstatement, the orphan queue
 //! and the ageing walk.
 
-use alloc::alloc::{Layout, alloc_zeroed};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, Once};
 
 use helios_hal::cpu::ProcessorId;
 use helios_hal::pmm::PhysFrame;
-use helios_hal::vmm::{AddressSpaceError, PageAge, PageFlags, SwapToken, VirtAddr, VirtRange};
+use helios_hal::vmm::{
+    AddressSpaceError, DetachedPage, PageAge, PageFlags, SwapToken, VirtAddr, VirtRange,
+};
 
+use super::test_pool::{allocated_bytes, serialise};
 use super::{AGE_BATCH_PAGES, SwapLeafFormat, SwapSpace};
 use crate::memory::{
-    MemoryOwner, ReservationTracker, UserMemoryPool, allocate_user_frame_zeroed_on,
-    deallocate_user_frame_on, install_user_memory_pool, user_heap_stats,
+    MemoryOwner, ReservationTracker, allocate_user_frame_zeroed_on, deallocate_user_frame_on,
 };
 
 const PAGE: usize = PhysFrame::SIZE;
@@ -31,7 +31,6 @@ const PAGE: usize = PhysFrame::SIZE;
 /// virtual address, only the frames its leaves name.
 const BASE: usize = 0x4000_0000;
 const MODEL_PAGES: usize = 512;
-const POOL_BYTES: usize = 4 * 1024 * 1024;
 const OWNER: MemoryOwner = MemoryOwner::new(1);
 const RW: PageFlags = PageFlags::READ.union(PageFlags::WRITE);
 
@@ -53,39 +52,22 @@ fn swap_word(token: SwapToken) -> u64 {
     SWAP_MARKER | (u64::from(token.raw()) << SWAP_TOKEN_SHIFT)
 }
 
-/// The tests share one process-global pool when run as threads, and read
-/// its accounting, so they take turns.
-fn serialise() -> MutexGuard<'static, ()> {
-    static TURN: Mutex<()> = Mutex::new(());
-    static POOL: Once = Once::new();
-    let guard = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    POOL.call_once(|| {
-        let layout = Layout::from_size_align(POOL_BYTES, PAGE).expect("pool layout");
-        // Leaked on purpose: the pool is a `&'static` for the life of the
-        // test process.
-        // SAFETY: the layout has a non-zero size.
-        let base = unsafe { alloc_zeroed(layout) } as usize;
-        assert!(base != 0, "pool backing");
-        install_user_memory_pool(UserMemoryPool::single_node(1, &[(base, base + POOL_BYTES)]));
-    });
-    guard
-}
-
-fn allocated_bytes() -> usize {
-    user_heap_stats().allocated_bytes
-}
-
 struct ModelFormat {
     leaves: Vec<AtomicU64>,
-    /// Written into the first and last byte of the frame by `detach`
-    /// after it replaced the leaf and before it returns: a store from a
-    /// processor whose translation the shootdown retires last.
+    /// Written into the first and last byte of each frame in the detached
+    /// run by `detached` (the shootdown) after `detach` replaced the leaf
+    /// and before `detached` returns: a store from a processor whose
+    /// translation the shootdown retires last.
     late_store: Cell<Option<u8>>,
-    detach_failure: Cell<Option<AddressSpaceError>>,
+    /// Frames detached since the last `detached` call, indexed by page
+    /// number, so `detached` can apply `late_store` to them.
+    pending_frames: RefCell<Vec<(usize, NonNull<u8>)>>,
+    detach_failure: Cell<Option<(Option<VirtAddr>, AddressSpaceError)>>,
     attach_failure: Cell<Option<AddressSpaceError>>,
-    /// Pool bytes allocated at the moment `detach` returned.
+    /// Pool bytes allocated at the moment `detached` returned.
     allocated_at_detach: Cell<usize>,
     attached_flags: Cell<Option<PageFlags>>,
+    detached_runs: RefCell<Vec<(usize, usize)>>,
     cleared_runs: RefCell<Vec<(usize, usize)>>,
 }
 
@@ -94,10 +76,12 @@ impl ModelFormat {
         Self {
             leaves: (0..MODEL_PAGES).map(|_| AtomicU64::new(0)).collect(),
             late_store: Cell::new(None),
+            pending_frames: RefCell::new(Vec::new()),
             detach_failure: Cell::new(None),
             attach_failure: Cell::new(None),
             allocated_at_detach: Cell::new(0),
             attached_flags: Cell::new(None),
+            detached_runs: RefCell::new(Vec::new()),
             cleared_runs: RefCell::new(Vec::new()),
         }
     }
@@ -159,7 +143,10 @@ impl SwapLeafFormat for ModelFormat {
             Some(token),
             "detach runs after the tracker recorded the page as swapped"
         );
-        if let Some(error) = self.detach_failure.take() {
+        if let Some((target, error)) = self.detach_failure.get()
+            && target.is_none_or(|wanted| wanted == addr)
+        {
+            self.detach_failure.set(None);
             return Err(error);
         }
         let page = Self::index(addr);
@@ -168,16 +155,32 @@ impl SwapLeafFormat for ModelFormat {
         }
         let frame = self.frame_of(page);
         self.set_leaf(page, swap_word(token));
-        if let Some(byte) = self.late_store.take() {
-            // SAFETY: `frame` is still allocated and exclusively owned by this test.
-            unsafe { frame.as_ptr().write(byte) };
-            // SAFETY: `PAGE - 1 < PAGE`, so the offset stays within `frame`.
-            let tail = unsafe { frame.as_ptr().add(PAGE - 1) };
-            // SAFETY: `tail` points to the last byte of the live `frame`.
-            unsafe { tail.write(byte) };
-        }
-        self.allocated_at_detach.set(allocated_bytes());
+        self.pending_frames.borrow_mut().push((page, frame));
         Ok(frame)
+    }
+
+    fn detached(&self, start: VirtAddr, pages: usize) {
+        self.detached_runs.borrow_mut().push((start.raw(), pages));
+        let first = Self::index(start);
+        let end = first + pages;
+        let late_store = self.late_store.get();
+        let mut pending = self.pending_frames.borrow_mut();
+        pending.retain(|&(page, frame)| {
+            if (first..end).contains(&page) {
+                if let Some(byte) = late_store {
+                    // SAFETY: `frame` is still allocated and exclusively owned by this test.
+                    unsafe { frame.as_ptr().write(byte) };
+                    // SAFETY: `PAGE - 1 < PAGE`, so the offset stays within `frame`.
+                    let tail = unsafe { frame.as_ptr().add(PAGE - 1) };
+                    // SAFETY: `tail` points to the last byte of the live `frame`.
+                    unsafe { tail.write(byte) };
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.allocated_at_detach.set(allocated_bytes());
     }
 
     fn attach(
@@ -251,6 +254,33 @@ fn read_page(frame: NonNull<u8>) -> Vec<u8> {
     unsafe { core::slice::from_raw_parts(frame.as_ptr(), PAGE).to_vec() }
 }
 
+fn detach_one(
+    space: &SwapSpace,
+    tracker: &mut ReservationTracker,
+    format: &ModelFormat,
+    addr: VirtAddr,
+    tok: SwapToken,
+) -> Result<DetachedPage, AddressSpaceError> {
+    let mut out = Vec::new();
+    space.detach_pages(tracker, format, &[(addr, tok)], &mut out);
+    assert_eq!(out.len(), 1);
+    out.pop().unwrap()
+}
+
+fn swap_out_one(
+    space: &SwapSpace,
+    tracker: &mut ReservationTracker,
+    format: &ModelFormat,
+    addr: VirtAddr,
+    tok: SwapToken,
+) -> Result<(PageFlags, Vec<u8>), AddressSpaceError> {
+    let detached = detach_one(space, tracker, format, addr, tok)?;
+    let flags = detached.flags();
+    let bytes = detached.bytes().to_vec();
+    space.free_detached_page(detached);
+    Ok((flags, bytes))
+}
+
 #[test]
 fn the_page_is_read_after_the_leaf_is_replaced() {
     let _turn = serialise();
@@ -261,10 +291,8 @@ fn the_page_is_read_after_the_leaf_is_replaced() {
     format.map_frame(0, 0xAB);
     format.late_store.set(Some(0x5A));
 
-    let mut out = vec![0_u8; PAGE];
-    let flags = space
-        .swap_out_page(&mut tracker, &format, page_addr(0), token(7), &mut out)
-        .expect("swap out");
+    let (flags, out) =
+        swap_out_one(&space, &mut tracker, &format, page_addr(0), token(7)).expect("swap out");
 
     assert_eq!(flags, RW);
     assert_eq!(
@@ -278,6 +306,7 @@ fn the_page_is_read_after_the_leaf_is_replaced() {
         tracker.swap_entry(page_addr(0)).map(|entry| entry.token),
         Some(token(7))
     );
+    assert_eq!(*format.detached_runs.borrow(), [(page_addr(0).raw(), 1)]);
 }
 
 #[test]
@@ -291,16 +320,20 @@ fn swap_out_frees_exactly_the_frame_after_detach_returns() {
     format.map_frame(0, 1);
     assert_eq!(allocated_bytes(), before + PAGE);
 
-    let mut out = vec![0_u8; PAGE];
-    space
-        .swap_out_page(&mut tracker, &format, page_addr(0), token(1), &mut out)
-        .expect("swap out");
+    let detached =
+        detach_one(&space, &mut tracker, &format, page_addr(0), token(1)).expect("detach");
 
     assert_eq!(
         format.allocated_at_detach.get(),
         before + PAGE,
-        "the frame is still allocated when detach returns, so the copy can read it"
+        "the frame is still allocated when the shootdown completes, so the caller can read it"
     );
+    assert_eq!(
+        allocated_bytes(),
+        before + PAGE,
+        "the frame stays allocated until free_detached_page runs"
+    );
+    space.free_detached_page(detached);
     assert_eq!(
         allocated_bytes(),
         before,
@@ -319,15 +352,15 @@ fn a_failed_detach_frees_nothing_and_leaves_the_page_committed() {
     let held = allocated_bytes();
     format
         .detach_failure
-        .set(Some(AddressSpaceError::NotCommitted));
+        .set(Some((None, AddressSpaceError::NotCommitted)));
 
-    let mut out = vec![0_u8; PAGE];
     assert_eq!(
-        space.swap_out_page(&mut tracker, &format, page_addr(0), token(1), &mut out),
-        Err(AddressSpaceError::NotCommitted)
+        detach_one(&space, &mut tracker, &format, page_addr(0), token(1)).unwrap_err(),
+        AddressSpaceError::NotCommitted
     );
 
     assert_eq!(allocated_bytes(), held);
+    assert!(format.detached_runs.borrow().is_empty());
     assert!(tracker.swap_entry(page_addr(0)).is_none());
     assert_eq!(tracker.owned_resident_bytes(OWNER), PAGE as u64);
     assert!(
@@ -337,7 +370,7 @@ fn a_failed_detach_frees_nothing_and_leaves_the_page_committed() {
 }
 
 #[test]
-fn swap_out_checks_its_buffer_and_alignment_before_touching_anything() {
+fn detach_checks_alignment_before_touching_anything() {
     let _turn = serialise();
     let (mut tracker, _) = reservation();
     let format = ModelFormat::new();
@@ -345,22 +378,18 @@ fn swap_out_checks_its_buffer_and_alignment_before_touching_anything() {
     commit(&mut tracker, 0, 1);
     format.map_frame(0, 1);
 
-    let mut short = vec![0_u8; PAGE - 1];
     assert_eq!(
-        space.swap_out_page(&mut tracker, &format, page_addr(0), token(1), &mut short),
-        Err(AddressSpaceError::BadPageBuffer)
-    );
-    let mut out = vec![0_u8; PAGE];
-    assert_eq!(
-        space.swap_out_page(
+        detach_one(
+            &space,
             &mut tracker,
             &format,
             VirtAddr::new(page_addr(0).raw() + 8),
             token(1),
-            &mut out
-        ),
-        Err(AddressSpaceError::Misaligned)
+        )
+        .unwrap_err(),
+        AddressSpaceError::Misaligned
     );
+    assert!(format.detached_runs.borrow().is_empty());
     assert!(tracker.swap_entry(page_addr(0)).is_none());
 }
 
@@ -372,17 +401,22 @@ fn a_page_comes_back_with_its_bytes_flags_and_token() {
     let space = SwapSpace::new();
     commit(&mut tracker, 0, 1);
     format.map_frame(0, 0x33);
-    let mut out = vec![0_u8; PAGE];
-    space
-        .swap_out_page(&mut tracker, &format, page_addr(0), token(9), &mut out)
-        .expect("swap out");
+    let (_, out) =
+        swap_out_one(&space, &mut tracker, &format, page_addr(0), token(9)).expect("swap out");
     let after_out = allocated_bytes();
 
-    let returned = space
-        .swap_in_page(&mut tracker, &format, page_addr(0), &out)
+    space
+        .swap_in_page(
+            &format,
+            || &mut tracker,
+            page_addr(0),
+            token(9),
+            |dst| {
+                dst.copy_from_slice(&out);
+            },
+        )
         .expect("swap in");
 
-    assert_eq!(returned, token(9));
     assert_eq!(allocated_bytes(), after_out + PAGE, "one frame allocated");
     assert_eq!(read_page(format.frame_of(0)), out);
     assert_eq!(format.attached_flags.get(), Some(RW));
@@ -398,17 +432,23 @@ fn a_refused_reinstatement_leaves_the_page_swapped_and_returns_the_frame() {
     let space = SwapSpace::new();
     commit(&mut tracker, 0, 1);
     format.map_frame(0, 0x44);
-    let mut out = vec![0_u8; PAGE];
-    space
-        .swap_out_page(&mut tracker, &format, page_addr(0), token(5), &mut out)
-        .expect("swap out");
+    let (_, out) =
+        swap_out_one(&space, &mut tracker, &format, page_addr(0), token(5)).expect("swap out");
     let after_out = allocated_bytes();
     format
         .attach_failure
         .set(Some(AddressSpaceError::OutOfFrames));
 
     assert_eq!(
-        space.swap_in_page(&mut tracker, &format, page_addr(0), &out),
+        space.swap_in_page(
+            &format,
+            || &mut tracker,
+            page_addr(0),
+            token(5),
+            |dst| {
+                dst.copy_from_slice(&out);
+            }
+        ),
         Err(AddressSpaceError::OutOfFrames)
     );
 
@@ -427,7 +467,15 @@ fn a_refused_reinstatement_leaves_the_page_swapped_and_returns_the_frame() {
 
     // And the rollback is complete enough that the retry succeeds.
     space
-        .swap_in_page(&mut tracker, &format, page_addr(0), &out)
+        .swap_in_page(
+            &format,
+            || &mut tracker,
+            page_addr(0),
+            token(5),
+            |dst| {
+                dst.copy_from_slice(&out);
+            },
+        )
         .expect("retry");
     assert_eq!(read_page(format.frame_of(0)), out);
 }
@@ -443,13 +491,55 @@ fn swapping_in_a_page_the_tracker_does_not_hold_swapped_is_refused() {
     let held = allocated_bytes();
 
     assert_eq!(
-        space.swap_in_page(&mut tracker, &format, page_addr(0), &vec![0_u8; PAGE]),
+        space.swap_in_page(
+            &format,
+            || &mut tracker,
+            page_addr(0),
+            token(1),
+            |dst| {
+                dst.fill(0);
+            }
+        ),
         Err(AddressSpaceError::NotSwapped)
     );
     assert_eq!(
         allocated_bytes(),
         held,
-        "no frame is taken for a refused page"
+        "no frame is kept for a refused page"
+    );
+}
+
+#[test]
+fn swap_in_fills_before_taking_lock_and_refuses_stale_token() {
+    let _turn = serialise();
+    let (mut tracker, _) = reservation();
+    let format = ModelFormat::new();
+    let space = SwapSpace::new();
+    commit(&mut tracker, 0, 1);
+    format.map_frame(0, 0x55);
+    let _ = swap_out_one(&space, &mut tracker, &format, page_addr(0), token(12)).expect("swap out");
+    let after_out = allocated_bytes();
+
+    let order = RefCell::new(Vec::new());
+    let result = space.swap_in_page(
+        &format,
+        || {
+            order.borrow_mut().push("lock");
+            &mut tracker
+        },
+        page_addr(0),
+        token(99),
+        |dst| {
+            order.borrow_mut().push("fill");
+            dst.fill(0xAA);
+        },
+    );
+    assert_eq!(result, Err(AddressSpaceError::SwapTokenChanged));
+    assert_eq!(*order.borrow(), ["fill", "lock"]);
+    assert_eq!(allocated_bytes(), after_out);
+    assert_eq!(
+        tracker.swap_entry(page_addr(0)).map(|e| e.token),
+        Some(token(12))
     );
 }
 
@@ -462,14 +552,20 @@ fn a_leaf_that_disagrees_with_the_tracker_is_an_invariant_violation() {
     let space = SwapSpace::new();
     commit(&mut tracker, 0, 1);
     format.map_frame(0, 1);
-    let mut out = vec![0_u8; PAGE];
-    space
-        .swap_out_page(&mut tracker, &format, page_addr(0), token(5), &mut out)
-        .expect("swap out");
+    let (_, out) =
+        swap_out_one(&space, &mut tracker, &format, page_addr(0), token(5)).expect("swap out");
     // The leaf now names another token than the tracker's entry.
     format.set_leaf(0, swap_word(token(6)));
 
-    let _ = space.swap_in_page(&mut tracker, &format, page_addr(0), &out);
+    let _ = space.swap_in_page(
+        &format,
+        || &mut tracker,
+        page_addr(0),
+        token(5),
+        |dst| {
+            dst.copy_from_slice(&out);
+        },
+    );
 }
 
 fn swapped_out_pages(
@@ -478,18 +574,16 @@ fn swapped_out_pages(
     format: &ModelFormat,
     pages: usize,
 ) {
-    for page in 0..pages {
-        format.map_frame(page, page as u8);
-        let mut out = vec![0_u8; PAGE];
-        space
-            .swap_out_page(
-                tracker,
-                format,
-                page_addr(page),
-                token(page as u32 + 1),
-                &mut out,
-            )
-            .expect("swap out");
+    let requests: Vec<(VirtAddr, SwapToken)> = (0..pages)
+        .map(|page| {
+            format.map_frame(page, page as u8);
+            (page_addr(page), token(page as u32 + 1))
+        })
+        .collect();
+    let mut out = Vec::new();
+    space.detach_pages(tracker, format, &requests, &mut out);
+    for outcome in out {
+        space.free_detached_page(outcome.expect("detach"));
     }
 }
 
@@ -688,10 +782,9 @@ fn a_substituted_page_is_never_detached_or_freed() {
     let held = allocated_bytes();
     let leaf = format.leaf(0);
 
-    let mut out = vec![0_u8; PAGE];
     assert_eq!(
-        space.swap_out_page(&mut tracker, &format, page_addr(0), token(1), &mut out),
-        Err(AddressSpaceError::Substituted)
+        detach_one(&space, &mut tracker, &format, page_addr(0), token(1)).unwrap_err(),
+        AddressSpaceError::Substituted
     );
 
     assert_eq!(
@@ -701,7 +794,6 @@ fn a_substituted_page_is_never_detached_or_freed() {
     );
     assert_eq!(allocated_bytes(), held, "nothing was freed");
     assert!(tracker.swap_entry(page_addr(0)).is_none());
-    assert!(out.iter().all(|&byte| byte == 0), "nothing was copied out");
     deallocate_user_frame_on(ProcessorId::new(0), shown);
 }
 
@@ -759,8 +851,281 @@ fn substituting_a_swapped_page_queues_its_token_and_keeps_the_new_leaf() {
     );
     assert_eq!(drained(&space), [token(1), token(2)]);
     assert_eq!(
-        space.swap_in_page(&mut tracker, &format, page_addr(0), &[0_u8; PAGE]),
+        space.swap_in_page(
+            &format,
+            || &mut tracker,
+            page_addr(0),
+            token(1),
+            |dst| {
+                dst.fill(0);
+            }
+        ),
         Err(AddressSpaceError::NotSwapped),
         "a substituted page has nothing to swap back in"
     );
+}
+
+#[test]
+fn detach_batch_issues_one_shootdown_per_contiguous_run_and_keeps_frames_allocated() {
+    let _turn = serialise();
+    let (mut tracker, _) = reservation();
+    let format = ModelFormat::new();
+    let space = SwapSpace::new();
+    let before = allocated_bytes();
+    commit(&mut tracker, 0, 8);
+    let pages = [0, 1, 2, 5, 6];
+    for (idx, &page) in pages.iter().enumerate() {
+        format.map_frame(page, 0x20 + idx as u8);
+    }
+    format.late_store.set(Some(0xEE));
+    let requests: Vec<(VirtAddr, SwapToken)> = pages
+        .iter()
+        .enumerate()
+        .map(|(idx, &page)| (page_addr(page), token(idx as u32 + 1)))
+        .collect();
+
+    let mut out = Vec::new();
+    space.detach_pages(&mut tracker, &format, &requests, &mut out);
+
+    assert_eq!(out.len(), pages.len());
+    assert_eq!(
+        *format.detached_runs.borrow(),
+        [(page_addr(0).raw(), 3), (page_addr(5).raw(), 2)],
+        "one shootdown per contiguous run of detached pages"
+    );
+    assert_eq!(
+        allocated_bytes(),
+        before + pages.len() * PAGE,
+        "every detached frame stays allocated until freed"
+    );
+    for (idx, outcome) in out.into_iter().enumerate() {
+        let detached = outcome.expect("detached");
+        assert_eq!(detached.addr(), page_addr(pages[idx]));
+        assert_eq!(detached.token(), token(idx as u32 + 1));
+        assert_eq!(detached.flags(), RW);
+        let bytes = detached.bytes();
+        assert_eq!(
+            (bytes[0], bytes[PAGE - 1]),
+            (0xEE, 0xEE),
+            "late store before shootdown is visible on every detached page"
+        );
+        assert!(bytes[1..PAGE - 1].iter().all(|&b| b == 0x20 + idx as u8));
+        space.free_detached_page(detached);
+    }
+    assert_eq!(allocated_bytes(), before);
+}
+
+#[test]
+fn detach_batch_with_format_failure_in_the_middle_splits_runs_and_preserves_failed_page() {
+    let _turn = serialise();
+    let (mut tracker, _) = reservation();
+    let format = ModelFormat::new();
+    let space = SwapSpace::new();
+    let before = allocated_bytes();
+    commit(&mut tracker, 0, 5);
+    let mut frames = Vec::new();
+    for page in 0..5 {
+        frames.push(format.map_frame(page, 0x30 + page as u8));
+    }
+    format
+        .detach_failure
+        .set(Some((Some(page_addr(2)), AddressSpaceError::NotCommitted)));
+    let requests: Vec<(VirtAddr, SwapToken)> = (0..5)
+        .map(|page| (page_addr(page), token(page as u32 + 1)))
+        .collect();
+
+    let mut out = Vec::new();
+    space.detach_pages(&mut tracker, &format, &requests, &mut out);
+
+    assert_eq!(out.len(), 5);
+    assert_eq!(
+        *format.detached_runs.borrow(),
+        [(page_addr(0).raw(), 2), (page_addr(3).raw(), 2)],
+        "shootdowns cover only detached pages and never span the failed page in the middle"
+    );
+    assert_eq!(
+        allocated_bytes(),
+        before + 5 * PAGE,
+        "no frame is freed during detach_pages"
+    );
+
+    let mut iter = out.into_iter();
+    let d0 = iter.next().unwrap().expect("page 0 detached");
+    let d1 = iter.next().unwrap().expect("page 1 detached");
+    assert_eq!(
+        iter.next().unwrap().unwrap_err(),
+        AddressSpaceError::NotCommitted,
+        "middle page reports its format failure"
+    );
+    let d3 = iter.next().unwrap().expect("page 3 detached");
+    let d4 = iter.next().unwrap().expect("page 4 detached");
+
+    // Failed middle page stays committed with its original leaf and frame intact.
+    assert!(tracker.swap_entry(page_addr(2)).is_none());
+    assert_eq!(tracker.owned_resident_bytes(OWNER), PAGE as u64);
+    assert_eq!(format.frame_of(2), frames[2]);
+    assert_eq!(read_page(frames[2]), vec![0x32; PAGE]);
+
+    for (detached, expected_fill) in [(d0, 0x30), (d1, 0x31), (d3, 0x33), (d4, 0x34)] {
+        assert!(detached.bytes().iter().all(|&b| b == expected_fill));
+        space.free_detached_page(detached);
+    }
+    assert_eq!(
+        allocated_bytes(),
+        before + PAGE,
+        "only the untouched middle page's frame remains allocated"
+    );
+    deallocate_user_frame_on(ProcessorId::new(0), frames[2]);
+    assert_eq!(allocated_bytes(), before);
+}
+
+#[test]
+fn detach_batch_with_tracker_failure_in_the_middle_splits_runs_and_preserves_failed_page() {
+    let _turn = serialise();
+    let (mut tracker, _) = reservation();
+    let format = ModelFormat::new();
+    let space = SwapSpace::new();
+    let before = allocated_bytes();
+    commit(&mut tracker, 0, 5);
+    let mut frames = Vec::new();
+    for page in 0..5 {
+        frames.push(format.map_frame(page, 0x40 + page as u8));
+    }
+    tracker
+        .record_substitute(VirtRange::new(page_addr(2), PAGE))
+        .expect("substitute middle page");
+    let middle_leaf = format.leaf(2);
+    let requests: Vec<(VirtAddr, SwapToken)> = (0..5)
+        .map(|page| (page_addr(page), token(page as u32 + 1)))
+        .collect();
+
+    let mut out = Vec::new();
+    space.detach_pages(&mut tracker, &format, &requests, &mut out);
+
+    assert_eq!(
+        *format.detached_runs.borrow(),
+        [(page_addr(0).raw(), 2), (page_addr(3).raw(), 2)]
+    );
+    assert_eq!(format.leaf(2), middle_leaf);
+    assert!(tracker.swap_entry(page_addr(2)).is_none());
+    for (idx, outcome) in out.into_iter().enumerate() {
+        if idx == 2 {
+            assert_eq!(outcome.unwrap_err(), AddressSpaceError::Substituted);
+        } else {
+            let detached = outcome.expect("detached");
+            assert!(detached.bytes().iter().all(|&b| b == 0x40 + idx as u8));
+            space.free_detached_page(detached);
+        }
+    }
+    deallocate_user_frame_on(ProcessorId::new(0), frames[2]);
+    assert_eq!(allocated_bytes(), before);
+}
+
+#[test]
+fn put_back_remaps_the_same_frame_without_allocating_or_shooting_down() {
+    let _turn = serialise();
+    let (mut tracker, _) = reservation();
+    let format = ModelFormat::new();
+    let space = SwapSpace::new();
+    let before = allocated_bytes();
+    commit(&mut tracker, 0, 1);
+    let original_frame = format.map_frame(0, 0x77);
+
+    let detached =
+        detach_one(&space, &mut tracker, &format, page_addr(0), token(11)).expect("detach");
+    assert_eq!(detached.frame(), original_frame);
+    assert_eq!(allocated_bytes(), before + PAGE);
+
+    // A protect while detached updates the flags put_back_page installs.
+    tracker
+        .record_protect(VirtRange::new(page_addr(0), PAGE), PageFlags::READ)
+        .expect("protect while detached");
+    format.detached_runs.borrow_mut().clear();
+
+    space
+        .put_back_page(&mut tracker, &format, detached)
+        .expect("put back");
+
+    assert_eq!(
+        format.frame_of(0),
+        original_frame,
+        "put_back_page must remap the exact same frame"
+    );
+    assert_eq!(
+        allocated_bytes(),
+        before + PAGE,
+        "put_back_page must allocate nothing"
+    );
+    assert!(
+        format.detached_runs.borrow().is_empty(),
+        "put_back_page needs no shootdown"
+    );
+    assert_eq!(format.attached_flags.get(), Some(PageFlags::READ));
+    assert_eq!(read_page(original_frame), vec![0x77; PAGE]);
+    assert!(tracker.swap_entry(page_addr(0)).is_none());
+    assert_eq!(tracker.owned_resident_bytes(OWNER), PAGE as u64);
+
+    deallocate_user_frame_on(ProcessorId::new(0), original_frame);
+    assert_eq!(allocated_bytes(), before);
+}
+
+#[test]
+fn put_back_failure_paths_return_the_detached_page_without_leaking() {
+    let _turn = serialise();
+    let (mut tracker, _) = reservation();
+    let format = ModelFormat::new();
+    let space = SwapSpace::new();
+    let before = allocated_bytes();
+    commit(&mut tracker, 0, 2);
+    let frame0 = format.map_frame(0, 0x81);
+    let frame1 = format.map_frame(1, 0x82);
+
+    let mut out = Vec::new();
+    space.detach_pages(
+        &mut tracker,
+        &format,
+        &[(page_addr(0), token(1)), (page_addr(1), token(2))],
+        &mut out,
+    );
+    let mut iter = out.into_iter();
+    let d0 = iter.next().unwrap().expect("detach 0");
+    let d1 = iter.next().unwrap().expect("detach 1");
+
+    // 1. Page 0 is discarded while detached: put_back_page returns NotSwapped
+    //    and hands back the DetachedPage so the caller can free its frame.
+    space.discard(
+        &format,
+        tracker.take_swap_entries_in(VirtRange::new(page_addr(0), PAGE)),
+    );
+    let err0 = space
+        .put_back_page(&mut tracker, &format, d0)
+        .expect_err("discarded page is no longer swapped");
+    assert_eq!(err0.error, AddressSpaceError::NotSwapped);
+    assert_eq!(err0.page.frame(), frame0);
+    space.free_detached_page(err0.page);
+    assert_eq!(allocated_bytes(), before + PAGE);
+
+    // 2. Page 1 hits a transient format attach error: tracker restores the
+    //    swap entry, the frame stays owned by PutBackError::page, and a retry
+    //    succeeds with the exact same frame.
+    format
+        .attach_failure
+        .set(Some(AddressSpaceError::InvalidFlags));
+    let err1 = space
+        .put_back_page(&mut tracker, &format, d1)
+        .expect_err("transient format error");
+    assert_eq!(err1.error, AddressSpaceError::InvalidFlags);
+    assert_eq!(err1.page.frame(), frame1);
+    assert_eq!(
+        tracker.swap_entry(page_addr(1)).map(|e| e.token),
+        Some(token(2))
+    );
+    space
+        .put_back_page(&mut tracker, &format, err1.page)
+        .expect("retry put back");
+    assert_eq!(format.frame_of(1), frame1);
+    assert_eq!(read_page(frame1), vec![0x82; PAGE]);
+
+    deallocate_user_frame_on(ProcessorId::new(0), frame1);
+    assert_eq!(allocated_bytes(), before);
 }

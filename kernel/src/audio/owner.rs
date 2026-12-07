@@ -90,6 +90,21 @@ where
     MeasuredBootImpl: helios_hal::measured_boot::MeasuredBoot,
     Device: PlaybackDevice + Clone,
 {
+    install_audio_device_with_spawner(&kernel.spawner(), &kernel.timer(), device)
+}
+
+/// Brings a sound device under kernel ownership using an existing executor
+/// spawner and timer (shared by both boot-time `virtio-snd` bring-up and
+/// runtime user-mode audio driver plugins).
+pub fn install_audio_device_with_spawner<CpuImpl, Device>(
+    spawner: &crate::Spawner<CpuImpl>,
+    timer: &Timer<CpuImpl>,
+    device: Device,
+) -> AudioService
+where
+    CpuImpl: Cpu + Clone + Send + Sync + 'static,
+    Device: PlaybackDevice + Clone,
+{
     let mut playback = ArrayVec::new();
     let mut capture = ArrayVec::new();
     let mut inboxes = ArrayVec::<ProviderReceiver<PlaybackRequest>, MAX_STREAMS>::new();
@@ -106,14 +121,14 @@ where
 
     for (stream, inbox) in shared.playback.iter().cloned().zip(inboxes) {
         let device = device.clone();
-        let timer = kernel.timer();
-        kernel.spawn_local_detached(async move {
+        let timer = timer.clone();
+        spawner.spawn_local_detached(async move {
             serve_playback(&device, &stream, &inbox, &timer).await;
         });
     }
     {
         let shared = shared.clone();
-        kernel.spawn_local_detached(async move {
+        spawner.spawn_local_detached(async move {
             drain_audio_events(&device, &shared).await;
         });
     }

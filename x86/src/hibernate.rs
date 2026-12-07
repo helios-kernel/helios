@@ -39,6 +39,7 @@ use helios_kernel::{
     ProviderReceiver, ResetDevice, RootEntropy, UserMemoryPool,
 };
 use helios_virtio::{BootDmaDevices, DeviceType};
+use x86_64::registers::control::{Cr4, Cr4Flags};
 
 use crate::X86Cpu;
 use crate::balloon::X86VirtioBalloonDevice;
@@ -46,6 +47,8 @@ use crate::block::X86VirtioBlockDevice;
 use crate::entropy::X86VirtioRngDevice;
 use crate::gpu::X86VirtioGpuDevice;
 use crate::host_fs::HostFsTransportService;
+#[cfg(feature = "hv")]
+use crate::hv::VmxQuiesced;
 use crate::input::X86VirtioInputDevice;
 use crate::iommu::X86VirtioIommuDevice;
 use crate::net::X86VirtioNetDevice;
@@ -572,6 +575,12 @@ pub(crate) fn probe_and_resume_if_present<WatchdogImpl, MeasuredBootImpl>(
     // SAFETY: the image is loaded, all request queues drained and IRQs masked.
     // No tasks or secondaries run before the non-returning trampoline.
     unsafe { boot_dma.reset_for_handoff() };
+    // Leave VMX root operation and clear `CR4.VMXE` before entering the
+    // restore trampoline: the displaced-frame copy loop may overwrite Boot 2's
+    // VMXON page, and `helios_x86_restore_finish` loads Boot 1's saved
+    // `CR0`/`CR4` (with `CR4.VMXE = 0`), which raises `#GP` and triple-faults
+    // while VMX operation is active.
+    let vmx_quiesced = quiesce_vmx_for_handoff();
 
     tracing::info!(
         image_id = format_args!("{:032x}", u128::from_be_bytes(handoff.image_id)),
@@ -581,7 +590,13 @@ pub(crate) fn probe_and_resume_if_present<WatchdogImpl, MeasuredBootImpl>(
         "entering x86-64 hibernate restore trampoline"
     );
 
-    enter_restore_trampoline(&loaded, handoff, boot_memory, physical_memory_offset)
+    enter_restore_trampoline(
+        &loaded,
+        handoff,
+        boot_memory,
+        physical_memory_offset,
+        vmx_quiesced,
+    )
 }
 
 /// BSP-pinned detached task serving guest `helios:system/snapshot.hibernate`
@@ -694,17 +709,40 @@ fn required_trampoline_table_pages(max_phys: u64) -> usize {
     1 + 1 + gib_count + 8
 }
 
+#[cfg(not(feature = "hv"))]
+struct VmxQuiesced;
+
+#[cfg(feature = "hv")]
+fn quiesce_vmx_for_handoff() -> VmxQuiesced {
+    crate::hv::teardown_current_processor()
+}
+
+#[cfg(not(feature = "hv"))]
+fn quiesce_vmx_for_handoff() -> VmxQuiesced {
+    VmxQuiesced
+}
+
 fn enter_restore_trampoline(
     loaded: &LoadedHibernateImage,
     handoff: ResumeHandoff,
     boot_memory: &BootMemoryMetadata,
     physical_memory_offset: usize,
+    _vmx: VmxQuiesced,
 ) -> ! {
     let ctx = loaded
         .header
         .bsp_context
         .as_x86_64()
         .expect("verified hibernate header carries an x86-64 BSP context");
+    assert!(
+        !Cr4::read().contains(Cr4Flags::VIRTUAL_MACHINE_EXTENSIONS),
+        "x86 hibernate restore trampoline entered with CR4.VMXE still set"
+    );
+    assert!(
+        ctx.cr4 & Cr4Flags::VIRTUAL_MACHINE_EXTENSIONS.bits() == 0,
+        "x86 hibernate snapshot captured with CR4.VMXE still set (cr4={:#x})",
+        ctx.cr4
+    );
     let plan = &loaded.plan;
 
     // 1. Copy the `DisplacedFrameCopy` array into its contiguous safe pages.

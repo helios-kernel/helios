@@ -123,6 +123,7 @@ const PACKAGE_LAYERS: &[(&str, Layer)] = &[
     ("helios-inspector-tls", Layer::UserSpace),
     ("helios-inspector-worker", Layer::UserSpace),
     ("helios-nu-shell", Layer::UserSpace),
+    ("helios-hda-driver", Layer::UserSpace),
     ("helios-oob-load", Layer::UserSpace),
     ("helios-perf", Layer::UserSpace),
     ("helios-ping", Layer::UserSpace),

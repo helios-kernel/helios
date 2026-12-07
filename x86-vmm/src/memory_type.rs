@@ -35,7 +35,7 @@ pub const WRITE_COMBINING_ENTRY: u32 = 4;
 /// (write-back) for memory the processor may treat as RAM, `PWT | PCD`
 /// (uncacheable) for a register file, and `PAT` alone
 /// (write-combining) for memory whose stores may merge.
-const fn memory_type_flags(kind: MemoryKind) -> PageTableFlags {
+pub const fn memory_type_flags(kind: MemoryKind) -> PageTableFlags {
     match kind {
         MemoryKind::Normal => PageTableFlags::empty(),
         MemoryKind::Device => PageTableFlags::WRITE_THROUGH.union(PageTableFlags::NO_CACHE),

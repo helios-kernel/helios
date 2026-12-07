@@ -70,6 +70,7 @@ pub(crate) const TIMER_INTERRUPT_VECTOR: u8 = 0x20;
 /// installs at or below the mask.
 pub(crate) const WAKE_INTERRUPT_VECTOR: u8 = 0xe1;
 pub(crate) const TLB_SHOOTDOWN_INTERRUPT_VECTOR: u8 = 0xe2;
+pub(crate) const HV_IPI_INTERRUPT_VECTOR: u8 = 0xe3;
 /// The `CR8` value that passes only priority class 14 and above: `CR8`
 /// holds the task-priority class in bits 3:0, and a vector is delivered
 /// when its class is greater than it.
@@ -99,10 +100,12 @@ const fn held_by_wake_only_mask(vectors: &[u8]) -> bool {
 const _: () = {
     assert!((WAKE_INTERRUPT_VECTOR >> 4) as u64 > WAKE_ONLY_TASK_PRIORITY);
     assert!((TLB_SHOOTDOWN_INTERRUPT_VECTOR >> 4) as u64 > WAKE_ONLY_TASK_PRIORITY);
+    assert!((HV_IPI_INTERRUPT_VECTOR >> 4) as u64 > WAKE_ONLY_TASK_PRIORITY);
     assert!(SPURIOUS_INTERRUPT_VECTOR as u16 >= 0x20);
     assert!(SPURIOUS_INTERRUPT_VECTOR & 0x0f == 0x0f);
     assert!(SPURIOUS_INTERRUPT_VECTOR != WAKE_INTERRUPT_VECTOR);
     assert!(SPURIOUS_INTERRUPT_VECTOR != TLB_SHOOTDOWN_INTERRUPT_VECTOR);
+    assert!(SPURIOUS_INTERRUPT_VECTOR != HV_IPI_INTERRUPT_VECTOR);
     // Every other external vector the IDT installs below.
     assert!(held_by_wake_only_mask(&[
         TIMER_INTERRUPT_VECTOR,
@@ -119,6 +122,7 @@ const _: () = {
     assert!(held_by_wake_only_mask(&NETWORK_QUEUE_INTERRUPT_VECTORS));
     assert!(held_by_wake_only_mask(&INPUT_INTERRUPT_VECTORS));
     assert!(held_by_wake_only_mask(&BLOCK_INTERRUPT_VECTORS));
+    assert!(held_by_wake_only_mask(&DEVICE_INTERRUPT_VECTORS));
 };
 /// MSI-X vectors for the PCI devices the kernel drives. One vector per
 /// device keeps dispatch a direct lookup in [`DeviceInterruptRoutes`]
@@ -164,6 +168,12 @@ pub(crate) const SCI_INTERRUPT_VECTOR: u8 = 0x3f;
 /// message.
 pub(crate) const BLOCK_INTERRUPT_VECTORS: [u8; helios_kernel::MAX_BLOCK_DEVICES] =
     [0x33, 0x34, 0x35, 0x36];
+/// MSI-X vectors reserved for non-virtio PCI devices granted to user-mode
+/// drivers. One vector per granted interrupt source keeps masking and
+/// dispatch O(1) without sharing lines with kernel-driven devices.
+pub(crate) const DEVICE_INTERRUPT_VECTORS: [u8; helios_kernel::MAX_DEVICE_INTERRUPTS] = [
+    0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f,
+];
 
 /// Device interrupt routing table for this backend, keyed by IDT vector.
 ///
@@ -188,6 +198,7 @@ global_asm!(
     include_str!("exceptions.S"),
     wake_vector = const WAKE_INTERRUPT_VECTOR,
     tlb_shootdown_vector = const TLB_SHOOTDOWN_INTERRUPT_VECTOR,
+    hv_ipi_vector = const HV_IPI_INTERRUPT_VECTOR,
     rflags_offset = const EXCEPTION_FRAME_RFLAGS_OFFSET,
     rflags_if = const RFLAGS_INTERRUPT_FLAG,
     native_users = const cfg!(feature = "native-users") as u8,
@@ -223,6 +234,7 @@ unsafe extern "C" {
     fn helios_x86_interrupt_wake();
     fn helios_x86_interrupt_apic_error();
     fn helios_x86_interrupt_tlb_shootdown();
+    fn helios_x86_interrupt_hv_ipi();
     fn helios_x86_interrupt_network();
     fn helios_x86_interrupt_network_queue_0();
     fn helios_x86_interrupt_network_queue_1();
@@ -247,6 +259,22 @@ unsafe extern "C" {
     fn helios_x86_interrupt_block_3();
     fn helios_x86_interrupt_debug_serial();
     fn helios_x86_interrupt_sci();
+    fn helios_x86_interrupt_device_0();
+    fn helios_x86_interrupt_device_1();
+    fn helios_x86_interrupt_device_2();
+    fn helios_x86_interrupt_device_3();
+    fn helios_x86_interrupt_device_4();
+    fn helios_x86_interrupt_device_5();
+    fn helios_x86_interrupt_device_6();
+    fn helios_x86_interrupt_device_7();
+    fn helios_x86_interrupt_device_8();
+    fn helios_x86_interrupt_device_9();
+    fn helios_x86_interrupt_device_10();
+    fn helios_x86_interrupt_device_11();
+    fn helios_x86_interrupt_device_12();
+    fn helios_x86_interrupt_device_13();
+    fn helios_x86_interrupt_device_14();
+    fn helios_x86_interrupt_device_15();
     fn helios_x86_interrupt_spurious();
     fn helios_x86_swap_fault_entry();
     fn helios_x86_swap_fault_resume(frame: *mut ExceptionFrame, xsave_area: *const u8) -> !;
@@ -349,7 +377,7 @@ impl ProcessorIdt {
                 .simd_floating_point
                 .set_handler_addr(handler_address(helios_x86_exception_simd_floating_point));
         }
-        let fixed_interrupts: [(u8, unsafe extern "C" fn()); 13] = [
+        let fixed_interrupts: [(u8, unsafe extern "C" fn()); 14] = [
             (TIMER_INTERRUPT_VECTOR, helios_x86_interrupt_timer),
             (WAKE_INTERRUPT_VECTOR, helios_x86_interrupt_wake),
             (APIC_ERROR_INTERRUPT_VECTOR, helios_x86_interrupt_apic_error),
@@ -357,6 +385,7 @@ impl ProcessorIdt {
                 TLB_SHOOTDOWN_INTERRUPT_VECTOR,
                 helios_x86_interrupt_tlb_shootdown,
             ),
+            (HV_IPI_INTERRUPT_VECTOR, helios_x86_interrupt_hv_ipi),
             (NETWORK_INTERRUPT_VECTOR, helios_x86_interrupt_network),
             (HOST_FS_INTERRUPT_VECTOR, helios_x86_interrupt_host_fs),
             (ENTROPY_INTERRUPT_VECTOR, helios_x86_interrupt_entropy),
@@ -392,6 +421,24 @@ impl ProcessorIdt {
             helios_x86_interrupt_block_2,
             helios_x86_interrupt_block_3,
         ];
+        let device_stubs: [unsafe extern "C" fn(); helios_kernel::MAX_DEVICE_INTERRUPTS] = [
+            helios_x86_interrupt_device_0,
+            helios_x86_interrupt_device_1,
+            helios_x86_interrupt_device_2,
+            helios_x86_interrupt_device_3,
+            helios_x86_interrupt_device_4,
+            helios_x86_interrupt_device_5,
+            helios_x86_interrupt_device_6,
+            helios_x86_interrupt_device_7,
+            helios_x86_interrupt_device_8,
+            helios_x86_interrupt_device_9,
+            helios_x86_interrupt_device_10,
+            helios_x86_interrupt_device_11,
+            helios_x86_interrupt_device_12,
+            helios_x86_interrupt_device_13,
+            helios_x86_interrupt_device_14,
+            helios_x86_interrupt_device_15,
+        ];
         for (vector, stub) in fixed_interrupts
             .into_iter()
             .chain(
@@ -401,6 +448,7 @@ impl ProcessorIdt {
             )
             .chain(INPUT_INTERRUPT_VECTORS.into_iter().zip(input_stubs))
             .chain(BLOCK_INTERRUPT_VECTORS.into_iter().zip(block_stubs))
+            .chain(DEVICE_INTERRUPT_VECTORS.into_iter().zip(device_stubs))
         {
             // SAFETY: each `stub` is a valid interrupt entry stub in
             // `exceptions.S` and `INTERRUPT_IST_INDEX` refers to a valid,
@@ -542,6 +590,12 @@ impl ProcessorSegments {
     /// The stack every external interrupt on this processor is taken on.
     pub(crate) fn interrupt_stack(&self) -> Range<usize> {
         self.interrupt_stack.clone()
+    }
+
+    /// The virtual address of this processor's TSS, for VMCS `HOST_TR_BASE`.
+    #[cfg(feature = "hv")]
+    pub(crate) fn tss_base(&self) -> u64 {
+        self.tss.get() as usize as u64
     }
 
     /// Builds the TSS and GDT and makes them the processor's own.
@@ -1117,6 +1171,9 @@ pub(crate) extern "C" fn helios_x86_interrupt_dispatch(frame: &mut ExceptionFram
         Ok(TLB_SHOOTDOWN_INTERRUPT_VECTOR) => {
             smp::handle_tlb_shootdown_interrupt();
         }
+        Ok(HV_IPI_INTERRUPT_VECTOR) => {
+            smp::handle_hv_ipi_interrupt();
+        }
         Ok(SCI_INTERRUPT_VECTOR) => {
             smp::handle_sci_interrupt();
         }
@@ -1157,6 +1214,7 @@ fn is_device_interrupt(vector: u8) -> bool {
     ) || BLOCK_INTERRUPT_VECTORS.contains(&vector)
         || INPUT_INTERRUPT_VECTORS.contains(&vector)
         || NETWORK_QUEUE_INTERRUPT_VECTORS.contains(&vector)
+        || DEVICE_INTERRUPT_VECTORS.contains(&vector)
 }
 
 fn exception_from_frame(frame: &ExceptionFrame) -> Option<KernelException> {

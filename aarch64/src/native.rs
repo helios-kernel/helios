@@ -16,6 +16,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use arm_sysregs::el1::registers::SctlrEl1;
+use helios_hal::device::MemoryKind;
 use helios_hal::hv::RegisterId;
 use helios_hal::native::{
     Aarch64FpSimd, ExtendedState, FaultKind, InstructionSet, NativeError, NativeExecution, Stop,
@@ -239,8 +240,8 @@ impl Aarch64Tables {
 }
 
 /// The last-level descriptor of a user page mapping `physical` with EL0
-/// access `flags`.
-fn page_descriptor(physical: u64, flags: PageFlags) -> u64 {
+/// access `flags` and MAIR memory kind `kind`.
+fn page_descriptor_with_kind(physical: u64, flags: PageFlags, kind: MemoryKind) -> u64 {
     let access = if flags.contains(PageFlags::WRITE) {
         AP_EL0_RW
     } else if flags.is_empty() {
@@ -254,8 +255,26 @@ fn page_descriptor(physical: u64, flags: PageFlags) -> u64 {
     } else {
         UXN
     };
-    // MAIR index 0 is normal write-back memory (`crate::vmm`).
-    physical | PAGE_DESCRIPTOR | access | SH_INNER | AF | NOT_GLOBAL | PXN | execute
+    let attr_index = match kind {
+        MemoryKind::Normal => 0,
+        MemoryKind::Device => crate::PAGE_ATTR_DEVICE_INDEX,
+        MemoryKind::WriteCombining => crate::PAGE_ATTR_NORMAL_NC_INDEX,
+    };
+    physical
+        | PAGE_DESCRIPTOR
+        | (attr_index << crate::PAGE_ATTR_INDEX_SHIFT)
+        | access
+        | SH_INNER
+        | AF
+        | NOT_GLOBAL
+        | PXN
+        | execute
+}
+
+/// The last-level descriptor of a user page mapping `physical` with EL0
+/// access `flags`.
+fn page_descriptor(physical: u64, flags: PageFlags) -> u64 {
+    page_descriptor_with_kind(physical, flags, MemoryKind::Normal)
 }
 
 fn publish() {
@@ -359,6 +378,26 @@ unsafe impl UserTranslation for Aarch64Tables {
         Ok(())
     }
 
+    fn install_device(
+        &mut self,
+        base: u64,
+        physical: u64,
+        flags: PageFlags,
+        kind: MemoryKind,
+    ) -> Result<(), NativeError> {
+        let leaf = self.leaf(base)?;
+        // SAFETY: the leaf entry of a page that is not mapped.
+        unsafe {
+            leaf.write_volatile(page_descriptor_with_kind(
+                physical,
+                flags - PageFlags::EXECUTE,
+                kind,
+            ));
+        }
+        publish();
+        Ok(())
+    }
+
     fn uninstall(&mut self, base: u64) {
         let leaf = self.leaf(base).expect("an installed page has its tables");
         // SAFETY: as in `install`. The space's caller invalidates the page
@@ -381,6 +420,24 @@ unsafe impl UserTranslation for Aarch64Tables {
         // caller invalidates a narrowing.
         unsafe {
             leaf.write_volatile(page_descriptor(physical, flags));
+        }
+        publish();
+    }
+
+    fn protect_device(&mut self, base: u64, flags: PageFlags, kind: MemoryKind) {
+        let leaf = self.leaf(base).expect("an installed page has its tables");
+        // SAFETY: `leaf` is an aligned, mapped entry of this space under its
+        // lock.
+        let old = unsafe { leaf.read_volatile() };
+        let physical = old & ADDRESS;
+        // SAFETY: as in `install_device`. Only the access bits change; the
+        // caller invalidates a narrowing.
+        unsafe {
+            leaf.write_volatile(page_descriptor_with_kind(
+                physical,
+                flags - PageFlags::EXECUTE,
+                kind,
+            ));
         }
         publish();
     }

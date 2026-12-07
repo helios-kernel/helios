@@ -223,6 +223,7 @@ pub(crate) async fn react_forever<Steps: ReactionSteps>(
         }
         if advanced {
             steps.revalidate_lease().await;
+            generation.mark_reactions_handled(pending.generation);
         }
         if balloon_reset {
             steps.resynchronise_balloon().await;
@@ -329,6 +330,7 @@ mod tests {
         generation.advance(restored(1));
         assert_eq!(task.as_mut().poll(&mut context), Poll::Pending);
         assert_eq!(*log.borrow(), SESSION_LOST_PASS);
+        assert_eq!(generation.reactions_handled().get(), 1);
 
         // A poll with nothing new runs nothing.
         assert_eq!(task.as_mut().poll(&mut context), Poll::Pending);
@@ -340,6 +342,7 @@ mod tests {
         assert_eq!(task.as_mut().poll(&mut context), Poll::Pending);
         assert_eq!(log.borrow().len(), 6);
         assert_eq!(log.borrow()[3..], SERVER_KEPT_PASS);
+        assert_eq!(generation.reactions_handled().get(), 2);
     }
 
     #[test]

@@ -8,7 +8,7 @@ works today; path (b) is not, and its blocker is filed as an issue.
 
 Toolchain examined: `rustc 1.101.0-nightly (1c3a65069 2026-11-02)`,
 LLVM 23.1.5 (`rust-toolchain.toml`), vendored Wasmtime
-`lexoliu/wasmtime@b83d18c8558b6d32fb0c0727d1c6a32639842c49`.
+`helios-kernel/wasmtime@b83d18c8558b6d32fb0c0727d1c6a32639842c49`.
 
 ## (a) Profile-guided optimisation of the bare-metal kernel
 
@@ -699,9 +699,9 @@ The hints change block layout and nothing else, so the measurement is the
 compute-parity workloads on the `x86-64-kvm` bench lane (§3.6), hinted
 artifacts against unhinted ones. Two `bench-suite` dispatches on the same
 host CPU model, both advisory on the shared runner: unhinted
-[34005864567](https://github.com/lexoliu/helios/actions/runs/34005864567)
+[34005864567](https://github.com/helios-kernel/helios/actions/runs/34005864567)
 against hinted
-[34005865823](https://github.com/lexoliu/helios/actions/runs/34005865823),
+[34005865823](https://github.com/helios-kernel/helios/actions/runs/34005865823),
 AMD EPYC 7763, 4 vCPUs, KVM.
 
 The hinted side carried the profiles the loop recorded on Helios:

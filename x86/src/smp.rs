@@ -272,6 +272,9 @@ pub(crate) struct ProcessorRuntime {
     /// Platform-owned TLB-shootdown coordination state, published once in
     /// [`build_boot_context`] before any processor activates its runtime.
     tlb_shootdown: Once<&'static TlbShootdown>,
+    /// Shared Intel VT-x state published on BSP before any secondary starts.
+    #[cfg(feature = "hv")]
+    hv_hardware: Once<triomphe::Arc<crate::hv::Hardware>>,
     pub(crate) wasmtime_tls: WasmtimeTlsSlots,
     pub(crate) exception_idt: ProcessorIdt,
     /// The GDT and TSS this processor loads beside its IDT, and the
@@ -368,6 +371,11 @@ impl ProcessorRuntime {
             .expect("x86 TLB shootdown state was read before build_boot_context published it")
     }
 
+    #[cfg(feature = "hv")]
+    pub(crate) fn hv_hardware(&self) -> Option<&triomphe::Arc<crate::hv::Hardware>> {
+        self.hv_hardware.get()
+    }
+
     /// Takes the pending wake, if there is one.
     ///
     /// Called by `park_current` with interrupts masked, so a wake
@@ -456,6 +464,12 @@ pub(crate) struct X86PlatformState {
     /// Platform device inventory discovered on the bootstrap processor before
     /// any secondary processor starts.
     devices: Once<DeviceInventory>,
+    /// Intel VT-x hypervisor factory, populated on BSP when VMX+EPT+preemption
+    /// timer are available.
+    #[cfg(feature = "hv")]
+    hypervisor: Once<crate::hv::Hypervisor>,
+    #[cfg(helios_hv_self_test)]
+    hv_test: crate::hv::self_test::Remote,
     /// Shared executor group built once on the bootstrap processor and passed
     /// explicitly to every processor's kernel initialization.
     executor_group: helios_kernel::ExecutorGroup,
@@ -600,6 +614,8 @@ pub(crate) fn build_boot_context(
                 tsc_hz,
                 apic_mode,
                 tlb_shootdown: Once::new(),
+                #[cfg(feature = "hv")]
+                hv_hardware: Once::new(),
                 wasmtime_tls: WasmtimeTlsSlots::new(),
                 exception_idt: ProcessorIdt::new(),
                 segments: ProcessorSegments::new(
@@ -665,6 +681,10 @@ pub(crate) fn build_boot_context(
         acpi_s5: Once::new(),
         acpi_reset: Once::new(),
         devices: Once::new(),
+        #[cfg(feature = "hv")]
+        hypervisor: Once::new(),
+        #[cfg(helios_hv_self_test)]
+        hv_test: crate::hv::self_test::Remote::new(),
         executor_group,
     });
     if let Some(wakeup_page) = platform.wakeup_page.as_ref() {
@@ -840,6 +860,8 @@ pub(crate) fn stop_current_processor() {
     runtime.mask_local_timer();
     leave_shootdown_targets();
     x86_64::instructions::interrupts::disable();
+    #[cfg(feature = "hv")]
+    let _vmx_quiesced = crate::hv::teardown_current_processor();
     compiler_fence(Ordering::SeqCst);
     // SAFETY: the context saved here is popped by `resume_current_rust` on
     // this same processor, on this same stack, which nothing else touches
@@ -916,6 +938,10 @@ pub(crate) extern "C" fn resume_current_rust(
     runtime.reset_local_apic_state();
     runtime.attach_local_apic();
     crate::exceptions::install_for_current_processor();
+    #[cfg(feature = "hv")]
+    if let Some(hv) = boot.platform().hypervisor() {
+        hv.enable_on_current_processor();
+    }
     rejoin_shootdown_targets();
     let saved_stack = runtime.saved_stack.load(Ordering::Acquire);
     // SAFETY: `saved_stack` is where `helios_x86_stop_current` pushed this
@@ -1297,6 +1323,33 @@ impl X86PlatformState {
             .expect("x86 secondary started before bootstrap installed DeviceInventory")
     }
 
+    #[cfg(feature = "hv")]
+    pub(crate) fn install_hypervisor(&self, hypervisor: crate::hv::Hypervisor) {
+        let hardware = hypervisor.hardware();
+        for (_, slot) in self.processors.iter() {
+            slot.runtime.hv_hardware.call_once(|| hardware.clone());
+        }
+        self.hypervisor.call_once(|| hypervisor);
+    }
+
+    #[cfg(feature = "hv")]
+    pub(crate) fn hypervisor(&self) -> Option<&crate::hv::Hypervisor> {
+        self.hypervisor.get()
+    }
+
+    #[cfg(feature = "hv")]
+    pub(crate) fn processor_apic_ids(&self) -> Box<[u32]> {
+        self.processors
+            .iter()
+            .map(|(_, slot)| slot.apic_id)
+            .collect()
+    }
+
+    #[cfg(helios_hv_self_test)]
+    pub(crate) fn hv_test(&self) -> &crate::hv::self_test::Remote {
+        &self.hv_test
+    }
+
     pub(crate) fn watchdog(&self) -> X86Watchdog {
         self.watchdog.clone()
     }
@@ -1415,6 +1468,10 @@ impl X86PlatformState {
         runtime.reset_local_apic_state();
         runtime.attach_local_apic();
         crate::exceptions::install_for_current_processor();
+        #[cfg(feature = "hv")]
+        if let Some(hv) = self.hypervisor() {
+            hv.enable_on_current_processor();
+        }
         self.io_apics().program_redirection(
             crate::ioapic::COM1,
             crate::exceptions::DEBUG_SERIAL_INTERRUPT_VECTOR,
@@ -1759,6 +1816,12 @@ pub(crate) fn handle_tlb_shootdown_interrupt() {
     current_runtime().tlb_shootdown().handle_interrupt();
 }
 
+pub(crate) fn handle_hv_ipi_interrupt() {
+    #[cfg(feature = "hv")]
+    crate::hv::handle_ipi_on_current_processor();
+    local_apic_eoi();
+}
+
 /// Sends `icr` through the mapped xAPIC ICR registers (`XAPIC_ICR1`
 /// followed by `XAPIC_ICR0`, which triggers delivery) and waits for the
 /// delivery-status bit to clear (Intel SDM Vol. 3A §10.6.1).
@@ -1883,6 +1946,19 @@ pub(crate) fn send_wake_ipi(target_apic_id: u32) {
     );
     send_fixed_ipi(
         crate::exceptions::WAKE_INTERRUPT_VECTOR,
+        IpiDestination::Processor(target_apic_id),
+    );
+}
+
+#[cfg(feature = "hv")]
+pub(crate) fn send_hv_ipi(target_apic_id: u32) {
+    let runtime = current_runtime();
+    debug_assert!(
+        runtime.local_apic_attached.load(Ordering::Acquire),
+        "x86 HV IPI sent before this processor attached its local APIC"
+    );
+    send_fixed_ipi(
+        crate::exceptions::HV_IPI_INTERRUPT_VECTOR,
         IpiDestination::Processor(target_apic_id),
     );
 }

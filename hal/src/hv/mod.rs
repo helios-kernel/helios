@@ -201,6 +201,7 @@ pub enum RegisterId {
     X86Gpr(u8),
     X86Rip,
     X86Rflags,
+    X86Cs,
     X86Control(u8),
     X86Msr(u32),
 }

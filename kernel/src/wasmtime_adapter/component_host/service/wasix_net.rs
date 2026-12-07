@@ -5984,6 +5984,7 @@ mod tests {
             identity: None,
             mount: None,
             open: None,
+            drm: crate::vfs::DrmAttachment::NONE,
         };
         let payer = crate::StoragePayer::for_test();
         let file = wasi_fs::open_at(

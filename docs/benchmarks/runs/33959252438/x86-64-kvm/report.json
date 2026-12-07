@@ -2,7 +2,7 @@
   "schema_version": 1,
   "run": {
     "id": "33959252438",
-    "url": "https://github.com/lexoliu/helios/actions/runs/33959252438",
+    "url": "https://github.com/helios-kernel/helios/actions/runs/33959252438",
     "attempt": 1,
     "lane": "x86-64-kvm",
     "runner_label": "GitHub Actions 1000006547",

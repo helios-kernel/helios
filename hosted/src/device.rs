@@ -274,6 +274,8 @@ fn quiesce_dma(_grant: &DeviceGrant, _buffers: &[DmaBuffer]) -> bool {
 
 static INTERRUPT_HOOKS: DeviceInterruptHooks = DeviceInterruptHooks { mask, unmask };
 static DMA_HOOKS: DeviceDmaHooks = DeviceDmaHooks {
+    activate: DeviceDmaHooks::noop_activate,
+    map: DeviceDmaHooks::direct_map,
     quiesce: quiesce_dma,
 };
 
@@ -302,6 +304,7 @@ pub fn hosted_device_grants() -> Result<[DeviceGrant; 1], GrantError> {
             byte_budget: HOSTED_DMA_BUDGET_BYTES,
         },
     )
+    .with_hardware_id(DeviceName::new("hosted:device")?)
     .with_region(platform.memory.region(DeviceRegionAttributes::REGISTERS))?
     .with_interrupt(GrantInterrupt::new(HOSTED_DEVICE_INTERRUPT))?;
     Ok([grant])

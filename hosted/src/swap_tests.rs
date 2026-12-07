@@ -11,7 +11,8 @@ use std::sync::OnceLock;
 
 use helios_hal::cpu::ProcessorId;
 use helios_hal::vmm::{
-    AddressSpace, PageAge, PageFlags, SwapBackend, SwapToken, Translation, VirtAddr, VirtRange,
+    AddressSpace, AddressSpaceError, PageAge, PageFlags, SwapBackend, SwapToken, Translation,
+    VirtAddr, VirtRange,
 };
 use helios_kernel::{
     MemoryOwner, UserMemoryPool, configure_user_memory_owner_processors, enter_user_memory_owner,
@@ -91,6 +92,21 @@ fn commit_owned(address_space: &HostedAddressSpace, range: VirtRange, owner: Mem
         .expect("commit");
 }
 
+fn swap_out_one(
+    address_space: &HostedAddressSpace,
+    addr: VirtAddr,
+    tok: SwapToken,
+) -> Result<(PageFlags, Vec<u8>), AddressSpaceError> {
+    let mut out = Vec::new();
+    address_space.detach_pages(&[(addr, tok)], &mut out);
+    assert_eq!(out.len(), 1);
+    let detached = out.pop().unwrap()?;
+    let flags = detached.flags();
+    let bytes = detached.bytes().to_vec();
+    address_space.free_detached_page(detached);
+    Ok((flags, bytes))
+}
+
 #[test]
 fn a_swapped_page_comes_back_with_its_bytes_and_its_flags() {
     machine();
@@ -100,10 +116,7 @@ fn a_swapped_page_comes_back_with_its_bytes_and_its_flags() {
     commit_owned(&address_space, range, MemoryOwner::new(1));
     fill(range, 0x40);
 
-    let mut page = vec![0_u8; PAGE];
-    let flags = address_space
-        .swap_out_page(range.start, token(1), &mut page)
-        .expect("swap out");
+    let (flags, page) = swap_out_one(&address_space, range.start, token(1)).expect("swap out");
     assert_eq!(flags, PageFlags::READ | PageFlags::WRITE);
     assert_eq!(
         address_space.translate(range.start),
@@ -118,10 +131,9 @@ fn a_swapped_page_comes_back_with_its_bytes_and_its_flags() {
     let restored = backend.buffer(PAGE).expect("staging buffer");
     let ((), restored) = block_on(backend.swap_in(stored, restored)).expect("backend swap in");
 
-    let recovered = address_space
-        .swap_in_page(range.start, &restored)
+    address_space
+        .swap_in_page(range.start, token(1), |dst| dst.copy_from_slice(&restored))
         .expect("swap in");
-    assert_eq!(recovered, token(1));
     check(range, 0x40);
     match address_space.translate(range.start) {
         Translation::Committed { flags, .. } => {
@@ -142,10 +154,8 @@ fn protecting_a_range_with_a_swapped_page_keeps_its_bytes_and_applies_the_flags(
     fill(range, 0x70);
 
     let middle = VirtAddr::new(range.start.raw() + PAGE);
-    let mut page = vec![0_u8; PAGE];
-    address_space
-        .swap_out_page(middle, token(51), &mut page)
-        .expect("swap out the middle page");
+    let (_, page) =
+        swap_out_one(&address_space, middle, token(51)).expect("swap out the middle page");
     let mut staged = backend.buffer(PAGE).expect("staging buffer");
     staged.copy_from_slice(&page);
     let (stored, staged) = block_on(backend.swap_out(staged)).expect("backend swap out");
@@ -160,7 +170,10 @@ fn protecting_a_range_with_a_swapped_page_keeps_its_bytes_and_applies_the_flags(
     );
 
     let ((), restored) = block_on(backend.swap_in(stored, staged)).expect("backend swap in");
-    assert_eq!(address_space.swap_in_page(middle, &restored), Ok(token(51)));
+    assert_eq!(
+        address_space.swap_in_page(middle, token(51), |dst| dst.copy_from_slice(&restored)),
+        Ok(())
+    );
     check(range, 0x70);
     match address_space.translate(middle) {
         Translation::Committed { flags, .. } => assert_eq!(
@@ -181,12 +194,9 @@ fn a_swapped_page_is_still_writable_after_it_comes_back() {
     commit_owned(&address_space, range, MemoryOwner::new(2));
     fill(range, 0x11);
 
-    let mut page = vec![0_u8; PAGE];
+    let (_, page) = swap_out_one(&address_space, range.start, token(2)).expect("swap out");
     address_space
-        .swap_out_page(range.start, token(2), &mut page)
-        .expect("swap out");
-    address_space
-        .swap_in_page(range.start, &page)
+        .swap_in_page(range.start, token(2), |dst| dst.copy_from_slice(&page))
         .expect("swap in");
 
     fill(range, 0x99);
@@ -264,17 +274,13 @@ fn releasing_a_reservation_surrenders_the_tokens_it_still_held() {
     let range = address_space.reserve(2 * PAGE).expect("reserve");
     commit_owned(&address_space, range, MemoryOwner::new(3));
 
-    let mut page = vec![0_u8; PAGE];
-    address_space
-        .swap_out_page(range.start, token(21), &mut page)
-        .expect("first page out");
-    address_space
-        .swap_out_page(
-            VirtAddr::new(range.start.raw() + PAGE),
-            token(22),
-            &mut page,
-        )
-        .expect("second page out");
+    let _ = swap_out_one(&address_space, range.start, token(21)).expect("first page out");
+    let _ = swap_out_one(
+        &address_space,
+        VirtAddr::new(range.start.raw() + PAGE),
+        token(22),
+    )
+    .expect("second page out");
 
     address_space.release(range).expect("release");
 
@@ -300,10 +306,7 @@ fn decommitting_a_range_surrenders_the_tokens_inside_it() {
     let address_space = HostedAddressSpace::new();
     let range = address_space.reserve(2 * PAGE).expect("reserve");
     commit_owned(&address_space, range, MemoryOwner::new(4));
-    let mut page = vec![0_u8; PAGE];
-    address_space
-        .swap_out_page(range.start, token(31), &mut page)
-        .expect("page out");
+    let _ = swap_out_one(&address_space, range.start, token(31)).expect("page out");
 
     let live = VirtRange::new(VirtAddr::new(range.start.raw() + PAGE), PAGE);
     address_space
@@ -327,14 +330,12 @@ fn decommitting_a_range_with_a_swapped_page_in_the_middle_surrenders_its_token()
     let address_space = HostedAddressSpace::new();
     let range = address_space.reserve(3 * PAGE).expect("reserve");
     commit_owned(&address_space, range, MemoryOwner::new(7));
-    let mut page = vec![0_u8; PAGE];
-    address_space
-        .swap_out_page(
-            VirtAddr::new(range.start.raw() + PAGE),
-            token(61),
-            &mut page,
-        )
-        .expect("page out");
+    let _ = swap_out_one(
+        &address_space,
+        VirtAddr::new(range.start.raw() + PAGE),
+        token(61),
+    )
+    .expect("page out");
 
     address_space
         .decommit(range)
@@ -351,10 +352,7 @@ fn committing_over_a_swapped_page_surrenders_its_token() {
     let address_space = HostedAddressSpace::new();
     let range = address_space.reserve(PAGE).expect("reserve");
     commit_owned(&address_space, range, MemoryOwner::new(5));
-    let mut page = vec![0_u8; PAGE];
-    address_space
-        .swap_out_page(range.start, token(41), &mut page)
-        .expect("page out");
+    let _ = swap_out_one(&address_space, range.start, token(41)).expect("page out");
 
     commit_owned(&address_space, range, MemoryOwner::new(5));
     let mut orphaned = Vec::new();
@@ -372,28 +370,27 @@ fn swapping_a_page_that_is_not_committed_is_refused() {
     machine();
     let address_space = HostedAddressSpace::new();
     let range = address_space.reserve(PAGE).expect("reserve");
-    let mut page = vec![0_u8; PAGE];
     assert!(
-        address_space
-            .swap_out_page(range.start, token(51), &mut page)
-            .is_err(),
+        swap_out_one(&address_space, range.start, token(51)).is_err(),
         "a reserved-but-uncommitted page has nothing to write out"
     );
     address_space.release(range).expect("release");
 }
 
 #[test]
-fn a_page_buffer_of_the_wrong_size_is_refused() {
+fn a_swap_in_with_a_stale_token_is_refused_without_touching_the_entry() {
     machine();
     let address_space = HostedAddressSpace::new();
     let range = address_space.reserve(PAGE).expect("reserve");
     commit_owned(&address_space, range, MemoryOwner::new(6));
-    let mut short = vec![0_u8; 128];
-    assert!(
-        address_space
-            .swap_out_page(range.start, token(61), &mut short)
-            .is_err()
+    let _ = swap_out_one(&address_space, range.start, token(61)).expect("swap out");
+    let before = helios_kernel::user_heap_stats().allocated_bytes;
+    assert_eq!(
+        address_space.swap_in_page(range.start, token(62), |dst| dst.fill(0xAA)),
+        Err(AddressSpaceError::SwapTokenChanged)
     );
+    assert_eq!(address_space.swapped_token(range.start), Some(token(61)));
+    assert_eq!(helios_kernel::user_heap_stats().allocated_bytes, before);
     address_space.release(range).expect("release");
 }
 
@@ -410,15 +407,45 @@ fn a_swap_cycle_leaves_the_user_pool_as_it_found_it() {
     fill(range, 0x21);
     let before = helios_kernel::user_heap_stats().allocated_bytes;
 
-    let mut page = vec![0_u8; PAGE];
+    let (_, page) = swap_out_one(&address_space, range.start, token(71)).expect("swap out");
     address_space
-        .swap_out_page(range.start, token(71), &mut page)
-        .expect("swap out");
-    address_space
-        .swap_in_page(range.start, &page)
+        .swap_in_page(range.start, token(71), |dst| dst.copy_from_slice(&page))
         .expect("swap in");
 
     assert_eq!(helios_kernel::user_heap_stats().allocated_bytes, before);
     check(range, 0x21);
+    address_space.release(range).expect("release");
+}
+
+#[test]
+fn batch_detach_and_put_back_restores_pages_without_leaking_pool_frames() {
+    machine();
+    let address_space = HostedAddressSpace::new();
+    let range = address_space.reserve(3 * PAGE).expect("reserve");
+    commit_owned(&address_space, range, MemoryOwner::new(13));
+    fill(range, 0x55);
+    let before = helios_kernel::user_heap_stats().allocated_bytes;
+
+    let requests: Vec<(VirtAddr, SwapToken)> = (0..3)
+        .map(|i| {
+            (
+                VirtAddr::new(range.start.raw() + i * PAGE),
+                token(80 + i as u32),
+            )
+        })
+        .collect();
+    let mut outcomes = Vec::new();
+    address_space.detach_pages(&requests, &mut outcomes);
+    assert_eq!(
+        helios_kernel::user_heap_stats().allocated_bytes,
+        before + 3 * PAGE
+    );
+
+    for outcome in outcomes {
+        let detached = outcome.expect("detach");
+        address_space.put_back_page(detached).expect("put back");
+    }
+    assert_eq!(helios_kernel::user_heap_stats().allocated_bytes, before);
+    check(range, 0x55);
     address_space.release(range).expect("release");
 }

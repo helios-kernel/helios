@@ -1,5 +1,5 @@
 //! Inline file extents against the bounds `btrfs check` and Linux hold them
-//! to (lexoliu/helios#1086): every path that stores a file inline (write,
+//! to (helios-kernel/helios#1086): every path that stores a file inline (write,
 //! append, truncate and reflink), uncompressed and compressed, at and across
 //! each limit. The `#[ignore]`d test runs the same scenarios under
 //! `btrfs check`, which needs btrfs-progs.

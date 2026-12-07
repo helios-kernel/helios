@@ -10,11 +10,11 @@ mkdir -p /run
 mkfifo /run/console-ready
 exec 3<>/run/console-ready
 mdev -d
-modprobe virtio_mmio
+test -d /sys/bus/platform/drivers/virtio-mmio || modprobe virtio_mmio
 modprobe virtio_blk
 # Keep the deadline in this process: an orphan timeout watchdog can
 # interrupt init console writes with SIGCHLD after readiness completes.
-read -r -t 30 ready <&3
+test -c /dev/hvc0 || read -r -t 30 ready <&3
 exec 3>&-
 rm /run/console-ready
 hostname helios-vm

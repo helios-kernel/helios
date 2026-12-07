@@ -18,7 +18,7 @@ bare_metal_packages := "helios-aarch64 helios-riscv helios-x86"
 # `helios-api` WIT worlds and cannot share a feature-unified cargo invocation.
 # Excluded from `clippy-host`, linted one by one in `clippy-programs`, and
 # tested one by one in `test-libraries`.
-guest_program_packages := "helios-audio-test helios-compositor helios-console-session helios-cpu helios-date helios-display-test helios-gpu-test helios-http-client helios-init helios-input-test helios-inspector-host helios-inspector-tls helios-inspector-worker helios-nu-shell helios-oob-load helios-perf helios-ping helios-pride-flag helios-procbench helios-sched-tasks helios-stack-test helios-surface-test helios-sysctl helios-vmm-program helios-webgpu-provider"
+guest_program_packages := "helios-audio-test helios-compositor helios-console-session helios-cpu helios-date helios-display-test helios-gpu-test helios-hda-driver helios-http-client helios-init helios-input-test helios-inspector-host helios-inspector-tls helios-inspector-worker helios-nu-shell helios-oob-load helios-perf helios-ping helios-pride-flag helios-procbench helios-sched-tasks helios-stack-test helios-surface-test helios-sysctl helios-vmm-program helios-webgpu-provider"
 
 # The packages whose tests `test-kernel` runs (all targets, including
 # integration tests such as `hal_layering`), and the host tools (plus
@@ -246,6 +246,7 @@ test-libraries-core:
         -p helios-api-macro \
         --features helios-btrfs/write,helios-venus/driver,helios-wit-rpc/inspector-rpc
     python3 "{{ repo_root }}/x86/tests/interrupt_state.py"
+    python3 "{{ repo_root }}/x86/tests/mem.py"
 
 test-libraries-user:
     #!/usr/bin/env bash
@@ -453,7 +454,7 @@ test-host-tools-compiler:
     HELIOS_COMPILER_PLUGIN_WASM="$plugin" cargo nextest run {{ host_tool_compiler_packages }}
 
 test-ops-py:
-    uv sync --locked --directory "{{ repo_root }}/ops-py" --extra dev
+    CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-{{ repo_root }}/ops-py/target}" uv sync --locked --directory "{{ repo_root }}/ops-py" --extra dev
     uv run --directory "{{ repo_root }}/ops-py" --extra dev --no-sync ruff check
     uv run --directory "{{ repo_root }}/ops-py" --extra dev --no-sync pytest
 
@@ -581,18 +582,20 @@ check-host:
     out_dir="{{ repo_root }}/target/kernel-prebuild/${target}/{{ default_profile }}"
     {{ cli }} kernel-keys --out-dir "${out_dir}"
     export HELIOS_KERNEL_ROOT_PUBLIC_KEY="${out_dir}/helios-root-public.key"
-    cargo check -p helios-kernel
-    cargo check -p helios
-    cargo check -p helios-component-manager
+    cargo check \
+        -p helios-kernel \
+        -p helios \
+        -p helios-component-manager \
+        -p helios-hosted \
+        -p helios-oci \
+        -p helios-ops \
+        -p helios-inspector-shell \
+        -p helios-inspector \
+        -p helios-nu \
+        -p helios-wit-rpc \
+        -p helios-compositor-render \
+        -p helios-desktop-text-check
     cargo check -p helios-component-manager --features dynamic-components
-    cargo check -p helios-hosted
-    cargo check -p helios-oci
-    cargo check -p helios-ops
-    cargo check -p helios-inspector-shell
-    cargo check -p helios-inspector
-    cargo check -p helios-nu
-    cargo check -p helios-wit-rpc
-    cargo check -p helios-compositor-render -p helios-desktop-text-check
     cargo check --manifest-path ops-py/Cargo.toml --all-targets --features extension-module
 
 # Run hosted embedded-debugger smoke test.

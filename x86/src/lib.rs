@@ -14,6 +14,8 @@ mod gpu;
 mod hibernate;
 mod host_fs;
 mod hotplug;
+#[cfg(feature = "hv")]
+mod hv;
 mod input;
 mod ioapic;
 mod iommu;
@@ -104,6 +106,10 @@ const COM1_MODEM_CONTROL: u16 = COM1_BASE + 4;
 const COM1_LINE_STATUS: u16 = COM1_BASE + 5;
 const LSR_DATA_READY: u8 = 0x01;
 const LSR_TX_EMPTY: u8 = 0x20;
+/// Standard NS16550A transmit FIFO depth, enabled by `FCR = 0xc7` in
+/// [`serial_uart_init`]. When `LSR_TX_EMPTY` (`THRE`) is set, all 16
+/// transmit FIFO slots are empty and can be filled without re-polling LSR.
+const UART_TX_FIFO_BYTES: usize = 16;
 /// Interrupt enable register: received-data-available is the only
 /// source this backend arms. Transmission is synchronous on the line
 /// status register, so no holding-register-empty interrupt is wanted.
@@ -138,6 +144,7 @@ global_asm!(
     cr0_set = const CR0_SET.bits() as u32,
     cr0_clear = const !(CR0_CLEAR.bits() as u32),
 );
+global_asm!(include_str!("mem.S"));
 
 mod vmm;
 pub use vmm::X86UserAddressSpace;
@@ -229,6 +236,7 @@ fn x86_kernel_main() -> ! {
     // identity at `fs:0`, and the bootstrap processor has no runtime to point
     // `IA32_FS_BASE` at until the heap and the ACPI tables exist.
     smp::install_bootstrap_anchor();
+    let tsc_base = read_tsc();
     // The one place COM1 is configured; see `serial_uart_init`.
     serial_uart_init();
     // Before anything can map device memory write-combined; every
@@ -284,10 +292,10 @@ fn x86_kernel_main() -> ! {
         ),
         &numa,
     );
+    let allocator_primed_ticks = read_tsc().saturating_sub(tsc_base);
     let wakeup_page_phys = reserved_wakeup_page.start as u64;
     let wakeup_page = (processor_count > 1).then_some(reserved_wakeup_page);
     let timebase = Timebase::new(detect_tsc_frequency_hz());
-    let tsc_base = read_tsc();
     let payload = helios_kernel::BootPayload::from_boot_modules(&handoff.modules);
     let debug_state = debug_state::RuntimeState::new(
         timebase,
@@ -295,6 +303,10 @@ fn x86_kernel_main() -> ! {
         0,
         payload,
         helios_kernel::GuestIsa::for_build_target(Some(detect_x86_native_feature)),
+    );
+    debug_state.record_boot_phase_at(
+        helios_kernel::BootPhase::AllocatorPrimed,
+        allocator_primed_ticks,
     );
     // Every processor's periodic timer samples the instruction it
     // interrupted while instruction sampling runs
@@ -325,6 +337,13 @@ fn x86_kernel_main() -> ! {
     vmm::install_user_address_space(physical_memory_offset, cpu.processor_count());
     device::install_hooks();
     exceptions::verify_page_fault_returns();
+    #[cfg(feature = "hv")]
+    let hv_discovery = hv::Hypervisor::discover(cpu.platform_state());
+    #[cfg(feature = "hv")]
+    if let Ok(ref hypervisor) = hv_discovery {
+        cpu.platform_state().install_hypervisor(hypervisor.clone());
+        hypervisor.enable_on_current_processor();
+    }
     let pci = pci::PciRoot::new(physical_memory_offset);
     // The translation topology is read before any device is programmed:
     // whether a function is confined decides which addresses its driver
@@ -341,6 +360,7 @@ fn x86_kernel_main() -> ! {
     let input_functions = input::discover(&virtio);
     let sound_function = snd::discover(&virtio);
     let block_functions = block::discover(&virtio);
+    let grantable_functions = device::discover_grantable(&pci, virtio.all_functions());
     // The TPM is checked before the kernel exists, because whether the
     // kernel is handed one is part of the platform it is built from; the
     // outcome is reported once the logger is up.
@@ -425,6 +445,11 @@ fn x86_kernel_main() -> ! {
         xss_supported = format_args!("{:#x}", supervisor_state.xss_mask),
         "x86 extended state enabled"
     );
+    #[cfg(feature = "hv")]
+    match hv_discovery {
+        Ok(hypervisor) => hypervisor.log_online(),
+        Err(reason) => tracing::info!(%reason, "x86 Intel VT-x hypervisor unavailable"),
+    }
     let debug_state = cpu.debug_state();
     // The root DRBG is seeded before any component can ask for random
     // bytes. x86 has no firmware seed to read — the boot protocol here
@@ -536,6 +561,7 @@ fn x86_kernel_main() -> ! {
         machine_generation,
     );
     debug_state.install_root_entropy(root_entropy.clone());
+    debug_state.record_boot_phase(helios_kernel::BootPhase::RootEntropySeeded, &cpu);
     // Settle the TPM-sealed machine seed early so `HibernateAuthKey` is
     // available for the early-boot resume probe without settling TPM twice.
     helios_kernel::settle_boot_signing_keys(&kernel, &debug_state);
@@ -572,6 +598,7 @@ fn x86_kernel_main() -> ! {
             input_functions: &input_functions,
             sound_function,
             block_functions: &block_functions,
+            grantable_functions,
         },
         &debug_state,
         root_entropy.clone(),
@@ -611,6 +638,7 @@ fn x86_kernel_main() -> ! {
     if let Some(firmware) = processor_hotplug {
         kernel.spawn_processor_hotplug(firmware);
     }
+    debug_state.record_boot_phase(helios_kernel::BootPhase::DevicesInstalled, &cpu);
     let program_service = helios_kernel::install_component_host_program_service(
         &kernel,
         &cpu,
@@ -633,6 +661,8 @@ fn x86_kernel_main() -> ! {
             }
         }
     }
+    #[cfg(helios_hv_self_test)]
+    kernel.spawn_local_detached(hv::self_test::run(cpu.clone(), kernel.processor_control()));
     run_current_processor(cpu, kernel, debug_state)
 }
 
@@ -662,6 +692,7 @@ struct PciDeviceBringUp<'a> {
     input_functions: &'a [pci_types::PciAddress],
     sound_function: Option<pci_types::PciAddress>,
     block_functions: &'a [pci_types::PciAddress],
+    grantable_functions: alloc::vec::Vec<device::GrantablePciDevice>,
 }
 
 fn install_pci_devices<WatchdogImpl, MeasuredBootImpl>(
@@ -689,6 +720,7 @@ where
         input_functions,
         sound_function,
         block_functions,
+        grantable_functions,
     } = bring_up;
     let destination_apic_id = cpu.bootstrap_apic_id();
     let processors = cpu.processor_count();
@@ -698,7 +730,7 @@ where
     // Every virtio function the kernel is about to drive has to be in a
     // domain before it is programmed, so the whole set is confined in
     // one pass from the same discovered inventory.
-    let confined: alloc::vec::Vec<pci_types::PciAddress> = host_share_function
+    let mut confined: alloc::vec::Vec<pci_types::PciAddress> = host_share_function
         .into_iter()
         .chain(network_function)
         .chain(entropy_function)
@@ -709,6 +741,15 @@ where
         .chain(sound_function)
         .chain(block_functions.iter().copied())
         .collect();
+    if let Some(topology) = &iommu_topology {
+        for grantable in &grantable_functions {
+            if topology.endpoint_of(grantable.address).is_some()
+                && confined.len() < helios_kernel::MAX_IOMMU_ENDPOINTS
+            {
+                confined.push(grantable.address);
+            }
+        }
+    }
     let mut confinement = iommu_topology
         .map(|topology| iommu::confine_devices(pci, topology, physical_memory_offset, &confined));
     if let Some(confinement) = &confinement {
@@ -958,6 +999,15 @@ where
                 (*address, dma)
             })
             .collect();
+    let (swap_handle, swap_disk) = helios_kernel::install_swap::<_, block::SwapBackend>(
+        kernel.spawner(),
+        kernel.timer(),
+        cpu.clone(),
+        debug_state.uptime_clock(),
+        debug_state.instance_registry(),
+        kernel.native_spaces(),
+    );
+    debug_state.install_swap(swap_handle);
     for block in block::install(
         cpu,
         kernel,
@@ -966,9 +1016,19 @@ where
         destination_apic_id,
         debug_state,
         root_entropy,
+        swap_disk,
     ) {
         hibernate_devices.blocks.push(block.device.device().clone());
         routes.add_block(block.vector, block.device);
+    }
+    for (vector, route) in device::publish_grants(
+        pci,
+        grantable_functions,
+        confinement.as_mut(),
+        destination_apic_id,
+        debug_state.device_grants(),
+    ) {
+        routes.add_device(vector, route);
     }
     kernel.spawn_detached(helios_kernel::maintain_dma_arenas(
         dma_arenas,
@@ -1439,6 +1499,9 @@ impl Drop for X86WakeOnlyMask {
 }
 
 impl Cpu for X86Cpu {
+    #[cfg(feature = "hv")]
+    type Hypervisor = hv::Hypervisor;
+    #[cfg(not(feature = "hv"))]
     type Hypervisor = core::convert::Infallible;
     #[cfg(feature = "native-users")]
     type Native = native::X86Native;
@@ -1448,6 +1511,10 @@ impl Cpu for X86Cpu {
     fn native(&self) -> Result<&Self::Native, helios_hal::native::NativeUnavailable> {
         self.state.user_isolation().require()?;
         Ok(&native::X86Native)
+    }
+    #[cfg(feature = "hv")]
+    fn hv(&self) -> Option<&Self::Hypervisor> {
+        self.state.hypervisor()
     }
     // The local APIC timer runs in periodic mode at the scheduler tick;
     // `set_deadline` only starts it.
@@ -1665,6 +1732,8 @@ impl Cpu for X86Cpu {
             ..X86_64SnapshotContext::default()
         };
         let mut slot = BspSuspendSlot::new(on_captured);
+        #[cfg(feature = "hv")]
+        let _vmx_quiesced = hv::teardown_current_processor();
         // SAFETY: `&raw mut raw` is a valid, aligned `X86_64SnapshotContext`
         // matching the offsets pinned for `helios_x86_capture_and_suspend`,
         // and `&raw mut slot` stays live on this frame across the callback.
@@ -1676,6 +1745,10 @@ impl Cpu for X86Cpu {
             )
         };
         if result.status == 0 {
+            #[cfg(feature = "hv")]
+            if let Some(hypervisor) = self.state.hypervisor() {
+                hypervisor.enable_on_current_processor();
+            }
             Ok(SnapshotPoint::Captured(slot.take_output()))
         } else {
             let handoff_virt = (result.handoff_phys as usize)
@@ -1932,6 +2005,10 @@ extern "C" fn secondary_start_rust(
     smp::current_runtime().attach_local_apic();
     exceptions::install_for_current_processor();
     exceptions::verify_page_fault_returns();
+    #[cfg(feature = "hv")]
+    if let Some(hypervisor) = boot.platform().hypervisor() {
+        hypervisor.enable_on_current_processor();
+    }
     #[cfg(feature = "native-users")]
     native::verify_user_isolation(boot.user_isolation());
 
@@ -1950,6 +2027,13 @@ extern "C" fn secondary_start_rust(
         .program_service()
         .unwrap_or_else(|| panic!("x86 secondary started before program service installation"));
     smp::current_runtime().install_program_service(program_service);
+    #[cfg(helios_hv_self_test)]
+    if current_processor() == ProcessorId::new(1) {
+        let platform = boot.platform();
+        kernel.spawn_local_detached(async move {
+            platform.hv_test().serve().await;
+        });
+    }
     run_current_processor(cpu, kernel, debug_state)
 }
 
@@ -2171,8 +2255,16 @@ impl ByteSerial for DebugSerial {
     }
 
     fn write_bytes(&self, bytes: &[u8]) {
-        for &byte in bytes {
-            serial_write_byte(byte);
+        for chunk in bytes.chunks(UART_TX_FIFO_BYTES) {
+            while !serial_tx_ready() {
+                core::hint::spin_loop();
+            }
+            // SAFETY: `serial_uart_init` enabled the 16-byte 16550A FIFO and
+            // cleared DLAB, `serial_tx_ready` observed `LSR_TX_EMPTY` so all
+            // 16 TX FIFO slots are empty, and `chunk.len() <= UART_TX_FIFO_BYTES`.
+            unsafe {
+                serial_write_fifo_chunk(chunk);
+            }
         }
     }
 
@@ -2196,16 +2288,34 @@ impl ByteSerial for DebugSerial {
     }
 }
 
-fn serial_write_byte(byte: u8) {
-    while !serial_tx_ready() {
-        core::hint::spin_loop();
-    }
-    // SAFETY: `COM1_DATA` (`0x3f8`) is the COM1 transmit holding register (DLAB
-    // is closed after `serial_uart_init`) and `serial_tx_ready` confirmed it
-    // is empty.
+/// Writes `chunk` (at most [`UART_TX_FIFO_BYTES`] bytes) to `COM1_DATA` with a
+/// single `rep outsb` string I/O instruction so a hypervisor services the whole
+/// 16550A FIFO burst in one VM exit instead of one exit per byte.
+///
+/// # Safety
+///
+/// - `serial_uart_init` has enabled the 16-byte 16550A FIFO and cleared DLAB.
+/// - `serial_tx_ready()` has just observed `LSR_TX_EMPTY`, so all 16 TX FIFO
+///   slots are empty.
+/// - `chunk.len() <= UART_TX_FIFO_BYTES`.
+unsafe fn serial_write_fifo_chunk(chunk: &[u8]) {
+    debug_assert!(chunk.len() <= UART_TX_FIFO_BYTES);
+    let mut ptr = chunk.as_ptr();
+    let mut count = chunk.len();
+    // SAFETY: Caller guarantees the 16550A TX FIFO accepts `count` bytes on
+    // `COM1_DATA`, `ptr..ptr + count` is readable for the duration of
+    // `rep outsb`, and `DF == 0` is invariant under the x86-64 ABI and all
+    // kernel entry stubs.
     unsafe {
-        PortWriteOnly::new(COM1_DATA).write(byte);
+        asm!(
+            "rep outsb",
+            in("dx") COM1_DATA,
+            inout("rsi") ptr,
+            inout("rcx") count,
+            options(nostack, readonly, preserves_flags),
+        );
     }
+    let _ = (ptr, count);
 }
 
 /// The port a panicking processor writes its report to.
