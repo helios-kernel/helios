@@ -73,6 +73,7 @@ pub use memory::{
     MemoryFs, MemoryStorageBudget, MemoryStorageSetting, MemoryUnixMetadata, MemoryWrite,
     XattrSetMode,
 };
+pub(crate) use node::DrmAttachment;
 pub use node::{FsDescriptor, FsDescriptorFlags};
 #[cfg(feature = "linux")]
 pub use proc::{
@@ -163,6 +164,15 @@ macro_rules! delegate_path_handles {
             max_bytes: usize,
         ) -> helios_hal::fs::FsResult<bytes::Bytes> {
             self.read_at(handle.as_path(), offset, max_bytes).await
+        }
+
+        fn try_read_handle_into_sync(
+            &self,
+            handle: &Self::OpenHandle,
+            offset: u64,
+            dst: &mut [u8],
+        ) -> Option<helios_hal::fs::FsResult<usize>> {
+            self.try_read_into_sync(handle.as_path(), offset, dst)
         }
 
         async fn prepare_write_handle(
@@ -336,6 +346,37 @@ macro_rules! mount_kinds {
                         mount_future!(fs.read_handle_at(handle, offset, max_bytes) $(, $io)?).await
                     })+
                     _ => Err(FsError::CrossDevice),
+                }
+            }
+
+            fn supports_sync_read_into(&self) -> bool {
+                match self {
+                    $(Self::$kind(fs) => fs.supports_sync_read_into(),)+
+                }
+            }
+
+            fn try_read_into_sync(
+                &self,
+                path: FsPath<'_>,
+                offset: u64,
+                dst: &mut [u8],
+            ) -> Option<FsResult<usize>> {
+                match self {
+                    $(Self::$kind(fs) => fs.try_read_into_sync(path, offset, dst),)+
+                }
+            }
+
+            fn try_read_handle_into_sync(
+                &self,
+                handle: &MountedOpenHandle,
+                offset: u64,
+                dst: &mut [u8],
+            ) -> Option<FsResult<usize>> {
+                match (self, handle) {
+                    $((Self::$kind(fs), MountedOpenHandle::$kind(handle)) => {
+                        fs.try_read_handle_into_sync(handle, offset, dst)
+                    })+
+                    _ => Some(Err(FsError::CrossDevice)),
                 }
             }
 

@@ -3,6 +3,7 @@
     "command": "just check-host",
     "helios-cli": ["x64"],
     "rust-cache": true,
+    "rust-cache-workspaces": "helios\nhelios/ops-py",
     "surfaces": [
       "kernel",
       "unix",
@@ -47,6 +48,7 @@
     "command": "just clippy-host",
     "helios-cli": ["x64"],
     "rust-cache": true,
+    "rust-cache-workspaces": "helios\nhelios/ops-py",
     "surfaces": [
       "kernel",
       "unix",
@@ -188,6 +190,7 @@
   "test-ops-py": {
     "command": "just test-ops-py",
     "rust-cache": true,
+    "rust-cache-workspaces": "helios/ops-py",
     "surfaces": ["host_tools", "programs"]
   },
   "smoke-riscv64": {

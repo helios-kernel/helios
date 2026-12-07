@@ -44,7 +44,7 @@ use crate::workload_bench::{
     WorkloadSelectionError, guest_step_under_deadline,
 };
 use crate::{
-    ConnectError, InterruptError, SessionCommand, SessionError, connect_client_with_expectation,
+    ConnectError, InterruptError, SessionCommand, SessionError, connect_client_with_observation,
     run_connected,
 };
 
@@ -5228,11 +5228,15 @@ fn connect_and_run(
     } else {
         Some(resolve_vm_client_identity(command, ops)?)
     };
-    let (client, target_uri) = if let Some(restore) = &command.restore {
+    let qemu_spawned_at = runtime.qemu_spawned_at;
+    let (client, target_uri, boot_observation, rpc_ready_at) = if let Some(restore) =
+        &command.restore
+    {
         let qmp_socket = qmp_socket
             .as_deref()
             .ok_or(VmSessionError::NeedsQmp { action: "restore" })?;
-        connect_restored_guest(command, runtime, restore, qmp_socket)?
+        let (client, target_uri) = connect_restored_guest(command, runtime, restore, qmp_socket)?;
+        (client, target_uri, None, Instant::now())
     } else {
         let client_identity = client_identity
             .as_ref()
@@ -5251,19 +5255,19 @@ fn connect_and_run(
                             path: socket_path.display().to_string(),
                         })?;
                 let uri = format!("serial://{socket}?baud={}", command.baud);
-                let client = connect_client_with_expectation(
+                let (client, observation, rpc_ready_at) = connect_client_with_observation(
                     socket,
                     command.baud,
                     Some(boot_expectation),
                     Some(client_identity),
                 )
                 .map_err(|source| VmSessionError::Connect { over: "", source })?;
-                (client, Some(uri))
+                (client, Some(uri), observation, rpc_ready_at)
             }
             VmTransport::SerialIo(io) => {
                 let identity = client_identity.clone();
-                let client = crate::runtime::block_on(async move {
-                    crate::ready::connect_after_boot_with_expectation(
+                let (client, observation, rpc_ready_at) = crate::runtime::block_on(async move {
+                    crate::ready::connect_after_boot_with_observation(
                         io,
                         Some(&identity),
                         boot_expectation,
@@ -5274,7 +5278,7 @@ fn connect_and_run(
                         source: ConnectError::from(error),
                     })
                 })?;
-                (client, None)
+                (client, None, Some(observation), rpc_ready_at)
             }
             VmTransport::VsockAfterSerial {
                 serial_socket,
@@ -5292,14 +5296,15 @@ fn connect_and_run(
                     helios_inspector_protocol::VSOCK_RPC_PORT
                 );
                 let identity = client_identity.clone();
-                let client = crate::runtime::block_on(async move {
+                let (client, observation, rpc_ready_at) = crate::runtime::block_on(async move {
                     let io = crate::serial::open(socket, baud)
                         .await
                         .map_err(ConnectError::from)?;
                     let (read, _write) = io.into_split();
-                    let read = crate::ready::wait_for_boot_with_expectation(read, boot_expectation)
-                        .await
-                        .map_err(ConnectError::from)?;
+                    let (read, observation) =
+                        crate::ready::wait_for_boot_with_observation(read, boot_expectation)
+                            .await
+                            .map_err(ConnectError::from)?;
                     // The console echo starts before the RPC connection, not
                     // after it: nothing else reads the serial socket once the
                     // RPC has moved off it, and a socket QEMU cannot write
@@ -5329,7 +5334,8 @@ fn connect_and_run(
                     crate::ready::wait_until_ready(&mut client)
                         .await
                         .map_err(ConnectError::from)?;
-                    Ok::<_, VsockSessionError>(client)
+                    let rpc_ready_at = Instant::now();
+                    Ok::<_, VsockSessionError>((client, observation, rpc_ready_at))
                 })
                 .map_err(|error| match error {
                     VsockSessionError::Vsock { source } => VmSessionError::ConnectVsock { source },
@@ -5338,10 +5344,16 @@ fn connect_and_run(
                         source,
                     },
                 })?;
-                (client, Some(uri))
+                (client, Some(uri), Some(observation), rpc_ready_at)
             }
         }
     };
+    let boot_timing = boot_observation.map(|observation| {
+        let timing =
+            crate::ready::BootTiming::from_instants(qemu_spawned_at, observation, rpc_ready_at);
+        eprintln!("helios-inspector: {}", timing.format_line());
+        timing
+    });
     // Diagnostic targets open before the session action so its launches
     // are the ones that get traced; enabling is by name, so a target the
     // kernel does not gate refuses here rather than streaming nothing.
@@ -5376,6 +5388,7 @@ fn connect_and_run(
                 accel: command.accel.clone().into_iter().collect(),
                 rpc_transport: command.rpc_transport,
             },
+            boot_timing,
             vcpus,
             command.kernel.clone(),
         ),
@@ -6578,6 +6591,7 @@ fn run_workload_bench(
     mut client: RpcClient,
     command: WorkloadBenchCommand,
     provenance: VmProvenance,
+    boot_timing: Option<crate::ready::BootTiming>,
     vcpus: VcpuStateCapture,
     kernel: PathBuf,
 ) -> Result<(), VmSessionError> {
@@ -6644,8 +6658,14 @@ fn run_workload_bench(
             None
         };
 
-        if let Err(error) =
-            crate::workload_bench::run_inner(&mut client, &command, &provenance, &vcpus).await
+        if let Err(error) = crate::workload_bench::run_inner(
+            &mut client,
+            &command,
+            &provenance,
+            boot_timing.as_ref(),
+            &vcpus,
+        )
+        .await
         {
             drop(sampling_session);
             print_recent_guest_errors(&mut client, seconds, &vcpus).await;
@@ -7882,6 +7902,8 @@ struct VmRuntime {
     /// it, and QEMU is still bound to them until it exits.
     _socket_dir: VmSocketDir,
     qemu_log: PathBuf,
+    /// Host monotonic instant captured immediately before spawning QEMU.
+    qemu_spawned_at: Instant,
     child: VmChild,
     /// The TPM emulator, when the session asked for a TPM; ended after
     /// QEMU, which holds its control channel.
@@ -8500,6 +8522,7 @@ impl VmRuntime {
             tpm.apply(&mut qemu, qemu_option_path(swtpm.socket())?);
         }
 
+        let qemu_spawned_at = Instant::now();
         let mut child = VmChild::spawn(&mut qemu, &command.qemu_bin, qmp_socket.clone())?;
         let mut serial_pty_slave = None;
         let transport = if command.serial_stdio {
@@ -8536,6 +8559,7 @@ impl VmRuntime {
             vnc_socket,
             debug_serial_log,
             qemu_log,
+            qemu_spawned_at,
             runtime_dir,
             _socket_dir: socket_dir,
             child,

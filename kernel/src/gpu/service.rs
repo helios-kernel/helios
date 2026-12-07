@@ -159,6 +159,11 @@ impl BlobShared {
         self.size
     }
 
+    /// Usage flags established at creation (`MAPPABLE`, `SHAREABLE`, `CROSS_DEVICE`).
+    pub(crate) const fn usage(&self) -> BlobUsage {
+        self.usage
+    }
+
     /// Whether an image capability or scanout retains the blob.
     pub(crate) fn is_retained(&self) -> bool {
         self.holds.load(Ordering::Acquire) != 0
@@ -735,7 +740,7 @@ impl GpuContext {
         if self.session.has_ended() {
             return Err(Gpu3dServiceError::SessionEnded);
         }
-        if blob.session() != self.session() {
+        if blob.session() != self.session() && !blob.usage().contains(BlobUsage::SHAREABLE) {
             return Err(Gpu3dServiceError::InvalidBlob);
         }
         let (reply, answer) = oneshot::channel();
@@ -901,19 +906,19 @@ pub(super) struct SubmitRequest {
 }
 
 /// A request on the control queue and the session it was made under.
-pub(super) struct ControlMessage {
+pub(crate) struct ControlMessage {
     pub(super) session: Arc<SessionState>,
     pub(super) request: Gpu3dRequest,
 }
 
 /// A request on the submit queue and the session it was made under.
-pub(super) struct SubmitMessage {
+pub(crate) struct SubmitMessage {
     pub(super) session: Arc<SessionState>,
     pub(super) request: SubmitRequest,
 }
 
 /// What every session shares with the tasks that own the engine.
-pub(super) struct Gpu3dShared {
+pub(crate) struct Gpu3dShared {
     pub(super) control: ProviderSender<ControlMessage>,
     pub(super) submit: ProviderSender<SubmitMessage>,
     /// The control server's wake-up for pending releases.
@@ -966,7 +971,7 @@ pub struct Gpu3dService {
 }
 
 impl Gpu3dService {
-    pub(super) const fn from_shared(shared: Arc<Gpu3dShared>) -> Self {
+    pub(crate) const fn from_shared(shared: Arc<Gpu3dShared>) -> Self {
         Self { shared }
     }
 

@@ -673,19 +673,36 @@ fn swap_lines(sample: &inspect::KernelSnapshot) -> Vec<Line<'static>> {
         String::from("no faults yet")
     } else {
         format!(
-            "{} faults, {} mean",
+            "{} faults (zero {}, store {}, disk {}), {} mean",
             swap.faults_served,
+            swap.faults_zero.count,
+            swap.faults_store.count,
+            swap.faults_disk.count,
             format_duration_nanos(swap.mean_fault_latency)
         )
     };
+    let store_bytes = swap.store_frames.saturating_mul(4096);
+    let tier_summary = match &swap.disk {
+        Some(disk) => format!(
+            "zpool {} ({} pg) + zero {} pg + {} / {} on {}",
+            format_bytes(store_bytes),
+            swap.store_pages,
+            swap.zero_pages,
+            format_bytes(disk.stored_bytes),
+            format_bytes(disk.capacity_bytes),
+            disk.backend,
+        ),
+        None => format!(
+            "zpool {} / {} ({} pg) + zero {} pg (RAM only)",
+            format_bytes(store_bytes),
+            format_bytes(swap.store_limit_bytes),
+            swap.store_pages,
+            swap.zero_pages,
+        ),
+    };
     vec![Line::from(vec![
         Span::styled("swap     ", Style::default().fg(Color::Cyan)),
-        Span::raw(format!(
-            "{} of {} on {}, {latency}",
-            format_bytes(swap.used_bytes),
-            format_bytes(swap.capacity_bytes),
-            swap.backend
-        )),
+        Span::raw(format!("{tier_summary}, {latency}")),
     ])]
 }
 

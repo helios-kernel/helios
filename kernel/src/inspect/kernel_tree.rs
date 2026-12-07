@@ -356,52 +356,273 @@ pub fn emit_kernel_entries(
             String::from("/kernel/balloon/reported-bytes"),
             InspectValue::Unsigned64(balloon.reported_bytes),
         );
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/balloon/reported-bytes-total"),
+            InspectValue::Unsigned64(balloon.reported_bytes_total),
+        );
     }
 
     if let Some(swap) = &snapshot.swap
         && prefixes.may_match_subtree("/kernel/swap")
     {
+        let backend_name = swap.disk.map_or("ram", |disk| disk.backend);
         push_if_admitted(
             prefixes,
             out,
             String::from("/kernel/swap/backend"),
-            InspectValue::Text(String::from(swap.backend)),
+            InspectValue::Text(String::from(backend_name)),
         );
         push_if_admitted(
             prefixes,
             out,
             String::from("/kernel/swap/capacity-bytes"),
-            InspectValue::Unsigned64(swap.capacity_bytes),
+            InspectValue::Unsigned64(swap.total_capacity_bytes()),
         );
         push_if_admitted(
             prefixes,
             out,
             String::from("/kernel/swap/used-bytes"),
-            InspectValue::Unsigned64(swap.used_bytes),
+            InspectValue::Unsigned64(swap.total_used_bytes()),
         );
         push_if_admitted(
             prefixes,
             out,
             String::from("/kernel/swap/pages-out"),
-            InspectValue::Unsigned64(swap.pages_out),
+            InspectValue::Unsigned64(swap.pages_out()),
         );
         push_if_admitted(
             prefixes,
             out,
             String::from("/kernel/swap/pages-in"),
-            InspectValue::Unsigned64(swap.pages_in),
+            InspectValue::Unsigned64(swap.pages_in()),
         );
         push_if_admitted(
             prefixes,
             out,
             String::from("/kernel/swap/faults-served"),
-            InspectValue::Unsigned64(swap.faults_served),
+            InspectValue::Unsigned64(swap.faults_served()),
         );
         push_if_admitted(
             prefixes,
             out,
             String::from("/kernel/swap/mean-fault-latency-nanos"),
-            InspectValue::Unsigned64(swap.mean_fault_latency_nanos),
+            InspectValue::Unsigned64(swap.mean_fault_latency_nanos()),
+        );
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/swap/frames-released"),
+            InspectValue::Unsigned64(swap.frames_released),
+        );
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/swap/zero/pages"),
+            InspectValue::Unsigned64(swap.zero.pages),
+        );
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/swap/zero/pages-out"),
+            InspectValue::Unsigned64(swap.zero.pages_out),
+        );
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/swap/store/limit-bytes"),
+            InspectValue::Unsigned64(swap.store.limit_bytes),
+        );
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/swap/store/frames"),
+            InspectValue::Unsigned64(swap.store.frames),
+        );
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/swap/store/pages"),
+            InspectValue::Unsigned64(swap.store.pages),
+        );
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/swap/store/payload-bytes"),
+            InspectValue::Unsigned64(swap.store.payload_bytes),
+        );
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/swap/store/parked-pages"),
+            InspectValue::Unsigned64(swap.store.parked_pages),
+        );
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/swap/store/pages-out"),
+            InspectValue::Unsigned64(swap.store.pages_out),
+        );
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/swap/store/rejected-incompressible"),
+            InspectValue::Unsigned64(swap.store.rejected_incompressible),
+        );
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/swap/store/rejected-full"),
+            InspectValue::Unsigned64(swap.store.rejected_full),
+        );
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/swap/store/put-back"),
+            InspectValue::Unsigned64(swap.store.put_back),
+        );
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/swap/store/compacted-frames"),
+            InspectValue::Unsigned64(swap.store.compacted_frames),
+        );
+        if let Some(disk) = swap.disk {
+            push_if_admitted(
+                prefixes,
+                out,
+                String::from("/kernel/swap/disk/backend"),
+                InspectValue::Text(String::from(disk.backend)),
+            );
+            push_if_admitted(
+                prefixes,
+                out,
+                String::from("/kernel/swap/disk/capacity-bytes"),
+                InspectValue::Unsigned64(disk.capacity_bytes),
+            );
+            push_if_admitted(
+                prefixes,
+                out,
+                String::from("/kernel/swap/disk/stored-bytes"),
+                InspectValue::Unsigned64(disk.stored_bytes),
+            );
+            push_if_admitted(
+                prefixes,
+                out,
+                String::from("/kernel/swap/disk/pages"),
+                InspectValue::Unsigned64(disk.pages),
+            );
+            push_if_admitted(
+                prefixes,
+                out,
+                String::from("/kernel/swap/disk/pages-out-raw"),
+                InspectValue::Unsigned64(disk.pages_out_raw),
+            );
+            push_if_admitted(
+                prefixes,
+                out,
+                String::from("/kernel/swap/disk/pages-out-compressed"),
+                InspectValue::Unsigned64(disk.pages_out_compressed),
+            );
+            push_if_admitted(
+                prefixes,
+                out,
+                String::from("/kernel/swap/disk/written-back"),
+                InspectValue::Unsigned64(disk.written_back),
+            );
+            push_if_admitted(
+                prefixes,
+                out,
+                String::from("/kernel/swap/disk/pages-lost"),
+                InspectValue::Unsigned64(disk.pages_lost),
+            );
+        }
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/swap/faults/zero/count"),
+            InspectValue::Unsigned64(swap.faults.zero.count),
+        );
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/swap/faults/zero/mean-wait-nanos"),
+            InspectValue::Unsigned64(swap.faults.zero.mean_wait_nanos),
+        );
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/swap/faults/store/count"),
+            InspectValue::Unsigned64(swap.faults.store.count),
+        );
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/swap/faults/store/mean-wait-nanos"),
+            InspectValue::Unsigned64(swap.faults.store.mean_wait_nanos),
+        );
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/swap/faults/parked/count"),
+            InspectValue::Unsigned64(swap.faults.parked.count),
+        );
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/swap/faults/parked/mean-wait-nanos"),
+            InspectValue::Unsigned64(swap.faults.parked.mean_wait_nanos),
+        );
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/swap/faults/disk/count"),
+            InspectValue::Unsigned64(swap.faults.disk.count),
+        );
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/swap/faults/disk/mean-wait-nanos"),
+            InspectValue::Unsigned64(swap.faults.disk.mean_wait_nanos),
+        );
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/swap/faults/contended-waits"),
+            InspectValue::Unsigned64(swap.faults.contended_waits),
+        );
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/swap/policy/idle-after-nanos"),
+            InspectValue::Unsigned64(
+                u64::try_from(swap.policy.idle_after.as_nanos()).unwrap_or(u64::MAX),
+            ),
+        );
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/swap/policy/store-limit-percent"),
+            InspectValue::Unsigned64(u64::from(swap.policy.store_limit_percent)),
+        );
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/swap/policy/store-accept-percent"),
+            InspectValue::Unsigned64(u64::from(swap.policy.store_accept_percent)),
+        );
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/swap/policy/accept-granules"),
+            InspectValue::Unsigned64(u64::from(swap.policy.accept_granules)),
+        );
+        push_if_admitted(
+            prefixes,
+            out,
+            String::from("/kernel/swap/policy/writeback"),
+            InspectValue::Boolean(swap.policy.writeback),
         );
     }
 

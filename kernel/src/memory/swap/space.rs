@@ -35,7 +35,9 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use core::ptr::{self, NonNull};
+use core::ops::DerefMut;
+use core::ptr::NonNull;
+use core::slice;
 
 use helios_hal::cpu::current_processor;
 use helios_hal::pmm::PhysFrame;
@@ -195,46 +197,65 @@ impl SwapSpace {
         deallocate_user_frame_on(current_processor(), page.into_frame());
     }
 
-    /// Puts a swapped-out page back from `bytes`: fills a fresh frame
-    /// first and publishes the mapping second, so no processor sees a
-    /// half-restored page.
+    /// Puts a swapped-out page back, but only while its entry still
+    /// carries `expected`: allocates a fresh frame and has `fill` write
+    /// it with no lock held, then takes the reservation lock through
+    /// `lock`, checks the entry and publishes the mapping, so no
+    /// processor sees a half-restored page.
     ///
-    /// Returns the token the page carried. A refused reinstatement leaves
-    /// the page swapped out, in the tracker and in the leaf, and returns
-    /// the frame.
+    /// `lock` is the backend's own reservation lock. Passing it as a
+    /// closure is what lets this method decide, once for every backend,
+    /// that the fill runs before the lock is taken.
+    ///
+    /// A page with no swap entry returns
+    /// [`AddressSpaceError::NotSwapped`] and one whose entry carries
+    /// another token returns [`AddressSpaceError::SwapTokenChanged`]. A
+    /// refused reinstatement of any kind leaves the page swapped out, in
+    /// the tracker and in the leaf, and returns the frame.
     ///
     /// # Panics
     ///
-    /// If the tracker holds the page swapped out and the format says its
-    /// leaf does not carry that token: the two are written under one
-    /// lock, so they cannot disagree.
-    pub fn swap_in_page<F: SwapLeafFormat>(
+    /// If the tracker holds the page swapped out under `expected` and the
+    /// format says its leaf does not carry that token: the two are
+    /// written under one lock, so they cannot disagree.
+    pub fn swap_in_page<F, Lock, Guard, Fill>(
         &self,
-        tracker: &mut ReservationTracker,
         format: &F,
+        lock: Lock,
         addr: VirtAddr,
-        bytes: &[u8],
-    ) -> Result<SwapToken, AddressSpaceError> {
-        if bytes.len() != PhysFrame::SIZE {
-            return Err(AddressSpaceError::BadPageBuffer);
-        }
+        expected: SwapToken,
+        fill: Fill,
+    ) -> Result<(), AddressSpaceError>
+    where
+        F: SwapLeafFormat,
+        Lock: FnOnce() -> Guard,
+        Guard: DerefMut<Target = ReservationTracker>,
+        Fill: FnOnce(&mut [u8]),
+    {
         if !addr.is_page_aligned() {
             return Err(AddressSpaceError::Misaligned);
         }
-        let entry = tracker
-            .swap_entry(addr)
-            .ok_or(AddressSpaceError::NotSwapped)?;
-        // Not zeroed: the whole frame is overwritten below.
+        // Not zeroed: `fill` writes every byte of it.
         let frame = allocate_user_frame_uninit_on(current_processor())
             .map_err(|_| AddressSpaceError::OutOfFrames)?;
         // SAFETY: `frame` is one whole frame this call owns exclusively,
-        // `bytes` is exactly one page (checked above), and they cannot
-        // overlap.
-        unsafe {
-            ptr::copy_nonoverlapping(bytes.as_ptr(), frame.as_ptr(), PhysFrame::SIZE);
-        }
+        // and `fill` is bound to write every byte of it before anything
+        // reads it.
+        fill(unsafe { slice::from_raw_parts_mut(frame.as_ptr(), PhysFrame::SIZE) });
+        let mut guard = lock();
+        let tracker: &mut ReservationTracker = &mut guard;
+        let entry = match tracker.swap_entry(addr) {
+            Some(entry) if entry.token == expected => entry,
+            refused => {
+                deallocate_user_frame_on(current_processor(), frame);
+                return Err(match refused {
+                    Some(_) => AddressSpaceError::SwapTokenChanged,
+                    None => AddressSpaceError::NotSwapped,
+                });
+            }
+        };
         match attach_frame(tracker, format, addr, entry, frame) {
-            Ok(()) => Ok(entry.token),
+            Ok(()) => Ok(()),
             Err(error) => {
                 deallocate_user_frame_on(current_processor(), frame);
                 Err(error)
