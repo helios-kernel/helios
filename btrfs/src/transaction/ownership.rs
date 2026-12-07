@@ -1,7 +1,7 @@
 //! Changing an inode's permission bits and its owner, stored as Linux's
 //! btrfs stores them. The set-id and sticky bits are kept on every kind of
 //! inode: what they mean is decided by the mount a caller reaches the
-//! filesystem through, never by the storage (lexoliu/helios#1037).
+//! filesystem through, never by the storage (helios-kernel/helios#1037).
 
 use super::Transaction;
 use super::namespace::{check_flags, time};

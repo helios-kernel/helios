@@ -41,7 +41,7 @@ QUIET = {"name": "quickjs-loop", "class": "compute", "headline": True}
 SIDE_SHOW = {"name": "fs-smallfiles", "class": "fs", "headline": False}
 WORKLOADS = [HEADLINE, QUIET, SIDE_SHOW]
 
-BASELINE_FORK = WasmtimePin(repository="lexoliu/wasmtime", revision="2fb47b20" + "0" * 32)
+BASELINE_FORK = WasmtimePin(repository="helios-kernel/wasmtime", revision="2fb47b20" + "0" * 32)
 
 
 def tight(center: float, seed: int):
