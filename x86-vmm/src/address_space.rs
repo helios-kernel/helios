@@ -8,11 +8,12 @@
 //! Reservations are tracked in software in a [`ReservationTracker`];
 //! commit / decommit / protect / release / swap walk the machine's root
 //! table and mutate leaf entries through [`Machine::frame_pointer`].
-//! Every translation change is invalidated on the executing processor
-//! through [`Machine::invalidate_local`], and one that removes or narrows
-//! a translation or clears accessed flags is broadcast to every other
+//! Every change to a present translation is invalidated on the executing
+//! processor through [`Machine::invalidate_local`], and one that removes or
+//! narrows a translation or clears accessed flags is broadcast to every other
 //! processor through [`Machine::shootdown`] before an old frame goes back
-//! to its pool.
+//! to its pool. Transitions from not-present (`P=0`) to present (`P=1`) need
+//! no TLB invalidation on x86-64 (Intel SDM Vol. 3A §4.10.2.3 & §4.10.4.3).
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -342,19 +343,18 @@ impl<M: Machine> X86UserAddressSpace<M> {
         Ok(self.table_at((raw & ENTRY_ADDR_MASK) as usize))
     }
 
-    /// Builds any missing intermediate tables for `virt` and returns the
-    /// leaf slot pointer. Caller holds `state`.
-    fn ensure_leaf_entry(&self, virt: usize) -> Result<*mut AtomicU64, AddressSpaceError> {
+    /// Builds any missing intermediate tables for the 2 MiB block containing
+    /// `virt`, walking from `p4`, and returns the level-1 table pointer.
+    /// Caller holds `state`.
+    fn ensure_leaf_table_from_root(
+        &self,
+        p4: *mut PageTable,
+        virt: usize,
+    ) -> Result<*mut PageTable, AddressSpaceError> {
         let page = Page::<Size4KiB>::containing_address(X86VirtAddr::new(virt as u64));
-        let p4 = self.level_4_table();
         let p3 = self.ensure_table(p4, page.p4_index())?;
         let p2 = self.ensure_table(p3, page.p3_index())?;
-        let p1 = self.ensure_table(p2, page.p2_index())?;
-        let leaf_slot = usize::from(page.p1_index());
-        // SAFETY: `p1` is a live 4 KiB-aligned level-1 page table of 512
-        // 8-byte entries and `leaf_slot < 512`.
-        let leaf = unsafe { p1.cast::<AtomicU64>().add(leaf_slot) };
-        Ok(leaf)
+        self.ensure_table(p2, page.p2_index())
     }
 
     /// The level-1 page table covering `virt`, walked from `p4`, or `None`
@@ -436,43 +436,69 @@ impl<M: Machine> X86UserAddressSpace<M> {
         }
     }
 
+    /// Maps fresh frames into every page of `virt`, reading `CR3` once and
+    /// descending to each level-1 table once per 2 MiB block.
+    ///
+    /// Every leaf transitions from zero (not-present, `P=0`) to present
+    /// (`P=1`). Per Intel SDM Vol. 3A §4.10.2.3 & §4.10.4.3 and AMD APM
+    /// Vol. 2 §7.3.1, x86-64 processors never cache not-present entries in
+    /// TLBs or paging-structure caches, and TSO orders the `Release` PTE
+    /// store before any subsequent walk, so no `INVLPG` is needed.
     fn map_pages(&self, virt: VirtRange, flags: PageTableFlags) -> Result<(), AddressSpaceError> {
+        if virt.byte_len == 0 {
+            return Ok(());
+        }
         let flag_bits = flags.bits();
-        for offset in (0..virt.byte_len).step_by(PAGE) {
-            let virt_addr = virt.start.raw() + offset;
-            let mapped_pages = offset / PAGE;
-            let phys = match self.machine.allocate_frame() {
-                Ok(phys) => phys,
+        let p4 = self.level_4_table();
+        let start = virt.start.raw();
+        let end = start
+            .checked_add(virt.byte_len)
+            .unwrap_or_else(|| panic!("x86 user VA range {virt:?} overflows"));
+        let mut cursor = start;
+        let mut mapped_pages = 0usize;
+
+        while cursor < end {
+            let block_start = cursor & !(LEAF_TABLE_SPAN - 1);
+            let block_end = block_start.saturating_add(LEAF_TABLE_SPAN).min(end);
+            let leaf_table = match self.ensure_leaf_table_from_root(p4, cursor) {
+                Ok(table) => table,
                 Err(error) => {
-                    self.rollback_partial_commit(virt.start.raw(), mapped_pages);
+                    self.rollback_partial_commit(start, mapped_pages);
                     return Err(error);
                 }
             };
-            let phys_u64 = phys as u64;
-            if !phys.is_multiple_of(PAGE) || phys_u64 & !ENTRY_ADDR_MASK != 0 {
-                self.machine.free_frame(phys);
-                self.rollback_partial_commit(virt.start.raw(), mapped_pages);
-                return Err(AddressSpaceError::Misaligned);
-            }
-            let leaf_ptr = match self.ensure_leaf_entry(virt_addr) {
-                Ok(leaf) => leaf,
-                Err(error) => {
+            let first_slot = (cursor - block_start) / PAGE;
+            let page_count = (block_end - cursor) / PAGE;
+            for offset in 0..page_count {
+                let slot = first_slot + offset;
+                // SAFETY: `leaf_table` is a live 4 KiB-aligned level-1 page
+                // table of 512 8-byte entries and `slot < 512` because
+                // `block_end <= block_start + LEAF_TABLE_SPAN`.
+                let leaf_ptr = unsafe { leaf_table.cast::<AtomicU64>().add(slot) };
+                // SAFETY: `leaf_ptr` points to a live aligned leaf slot owned
+                // under `state`.
+                let leaf = unsafe { &*leaf_ptr };
+                if leaf.load(Ordering::Acquire) != 0 {
+                    self.rollback_partial_commit(start, mapped_pages);
+                    return Err(AddressSpaceError::Overlap);
+                }
+                let phys = match self.machine.allocate_frame() {
+                    Ok(phys) => phys,
+                    Err(error) => {
+                        self.rollback_partial_commit(start, mapped_pages);
+                        return Err(error);
+                    }
+                };
+                let phys_u64 = phys as u64;
+                if !phys.is_multiple_of(PAGE) || phys_u64 & !ENTRY_ADDR_MASK != 0 {
                     self.machine.free_frame(phys);
-                    self.rollback_partial_commit(virt.start.raw(), mapped_pages);
-                    return Err(error);
+                    self.rollback_partial_commit(start, mapped_pages);
+                    return Err(AddressSpaceError::Misaligned);
                 }
-            };
-            // SAFETY: `leaf_ptr` points to a live aligned leaf slot in a
-            // reserved, uncommitted range owned under `state`.
-            let leaf = unsafe { &*leaf_ptr };
-            if leaf.load(Ordering::Acquire) != 0 {
-                self.machine.free_frame(phys);
-                self.rollback_partial_commit(virt.start.raw(), mapped_pages);
-                return Err(AddressSpaceError::Overlap);
+                leaf.store(phys_u64 | flag_bits, Ordering::Release);
+                mapped_pages += 1;
             }
-            leaf.store(phys_u64 | flag_bits, Ordering::Release);
-            self.machine
-                .invalidate_local(VirtRange::new(VirtAddr::new(virt_addr), PAGE));
+            cursor = block_end;
         }
         Ok(())
     }
@@ -1008,9 +1034,8 @@ impl<M: Machine> SwapLeafFormat for X86UserAddressSpace<M> {
             return Err(AddressSpaceError::Misaligned);
         }
         entry.store(phys_u64 | pt_flags.bits(), Ordering::Release);
-        // Not-present to present needs no remote shootdown; invalidate
-        // locally in case this processor speculatively cached the entry.
-        self.machine.invalidate_local(VirtRange::new(addr, PAGE));
+        // The swap entry had `PRESENT == 0`, so no processor can hold a TLB
+        // translation for it (Intel SDM Vol. 3A §4.10.2.3 & §4.10.4.3).
         Ok(())
     }
 
@@ -1332,12 +1357,9 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
             return Err(AddressSpaceError::Overlap);
         }
         entry.store(phys_u64 | pt_flags.bits(), Ordering::Release);
-        // The page went from unmapped to mapped, so no processor can
-        // hold a translation for it and the local invalidate is the
-        // whole of the TLB work. A negative entry is not cached on any
-        // x86-64 implementation that matters, and the architecture
-        // requires this invalidate for the ones that speculate.
-        self.machine.invalidate_local(VirtRange::new(addr, PAGE));
+        // The leaf went from zero (`PRESENT == 0`) to present, so no
+        // processor can hold a TLB translation for it (Intel SDM Vol. 3A
+        // §4.10.2.3 & §4.10.4.3; AMD APM Vol. 2 §7.3.1).
         Ok(())
     }
 
@@ -1559,11 +1581,21 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
         };
         state.reservations.precheck_cow_map(virt)?;
 
-        // Ensure every leaf slot exists before writing any leaf so a
+        // Ensure every 2 MiB leaf table exists before writing any leaf so a
         // page-table allocation failure leaves existing mappings untouched.
-        let mut leaves = Vec::with_capacity(page_count);
-        for offset in (0..virt.byte_len).step_by(PAGE) {
-            leaves.push(self.ensure_leaf_entry(virt.start.raw() + offset)?);
+        let p4 = self.level_4_table();
+        let start = virt.start.raw();
+        let end = start
+            .checked_add(virt.byte_len)
+            .unwrap_or_else(|| panic!("x86 user VA range {virt:?} overflows"));
+        {
+            let mut cursor = start;
+            while cursor < end {
+                let block_start = cursor & !(LEAF_TABLE_SPAN - 1);
+                let block_end = block_start.saturating_add(LEAF_TABLE_SPAN).min(end);
+                self.ensure_leaf_table_from_root(p4, cursor)?;
+                cursor = block_end;
+            }
         }
 
         let frames = state
@@ -1572,26 +1604,44 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
             .expect("image stayed live under the reservation lock");
         let mut old_private = Vec::new();
         let mut had_present = false;
-        for (leaf, frame) in leaves.into_iter().zip(frames.iter().copied()) {
-            // SAFETY: `ensure_leaf_entry` returned a live 8-byte leaf slot
-            // and `state` is held.
-            let entry = unsafe { &*leaf };
-            let old = entry.load(Ordering::Acquire);
-            if old & PageTableFlags::PRESENT.bits() != 0 {
-                had_present = true;
-                if old & COW_BIT == 0 {
-                    old_private.push((old & ENTRY_ADDR_MASK) as usize);
+        let mut frame_index = 0usize;
+        let mut cursor = start;
+        while cursor < end {
+            let block_start = cursor & !(LEAF_TABLE_SPAN - 1);
+            let block_end = block_start.saturating_add(LEAF_TABLE_SPAN).min(end);
+            let leaf_table = self
+                .leaf_table_from_root(p4, cursor)
+                .expect("leaf table was just ensured");
+            let first_slot = (cursor - block_start) / PAGE;
+            let block_pages = (block_end - cursor) / PAGE;
+            for offset in 0..block_pages {
+                let slot = first_slot + offset;
+                // SAFETY: `leaf_table` is a live 4 KiB-aligned level-1 table
+                // of 512 8-byte entries and `slot < 512`.
+                let entry_ptr = unsafe { leaf_table.cast::<AtomicU64>().add(slot) };
+                // SAFETY: `entry_ptr` points to a live aligned leaf slot owned
+                // under `state`.
+                let entry = unsafe { &*entry_ptr };
+                let old = entry.load(Ordering::Acquire);
+                if old & PageTableFlags::PRESENT.bits() != 0 {
+                    had_present = true;
+                    if old & COW_BIT == 0 {
+                        old_private.push((old & ENTRY_ADDR_MASK) as usize);
+                    }
                 }
+                let frame = frames[frame_index];
+                frame_index += 1;
+                entry.store(
+                    ((frame.phys_addr() as u64) & ENTRY_ADDR_MASK) | cow_flag_bits,
+                    Ordering::Release,
+                );
             }
-            entry.store(
-                ((frame.phys_addr() as u64) & ENTRY_ADDR_MASK) | cow_flag_bits,
-                Ordering::Release,
-            );
+            cursor = block_end;
         }
+        // Only invalidate when replacing previously-present mappings: every
+        // other leaf went from `P=0` to `P=1` and cannot be TLB-cached.
         if had_present {
             self.invalidate_everywhere(virt);
-        } else {
-            self.machine.invalidate_local(virt);
         }
 
         // Increment before releasing displaced pages so re-mapping an image
