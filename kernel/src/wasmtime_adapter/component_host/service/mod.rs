@@ -52,7 +52,8 @@ use network_step::{NetworkIdlePoller, NetworkStep};
 mod root_supervisor;
 pub use root_supervisor::ProviderHandle;
 use root_supervisor::{
-    CompilerProviderRegistration, HttpProviderRegistration, SurfaceProviderRegistration,
+    AudioProviderRegistration, CompilerProviderRegistration, HttpProviderRegistration,
+    SurfaceProviderRegistration,
 };
 pub(super) use root_supervisor::{add_root_supervisor_to_linker, root_supervisor_authority};
 mod preview1;
@@ -489,6 +490,12 @@ where
     surface_install_lock: helios_sync::RawMutex,
     /// Active singleton `surface` (compositor) provider installed by the root supervisor.
     surface_provider: Arc<Mutex<Option<SurfaceProviderRegistration>>>,
+    /// Serialises concurrent `install_audio_provider` calls across async
+    /// teardown and store instantiation so overlapping installs cannot race
+    /// on exclusive hardware device grants.
+    audio_install_lock: helios_sync::RawMutex,
+    /// Active singleton user-mode audio driver provider registration.
+    audio_provider: Arc<Mutex<Option<AudioProviderRegistration>>>,
     /// Active per-processor `wasi:http/client` provider installed by the root supervisor.
     http_provider: Mutex<Option<HttpProviderHandle<CpuImpl, Net, StorageImpl, VsockImpl>>>,
     /// Active AOT `compiler` provider installed by the root supervisor.
@@ -1323,6 +1330,8 @@ where
             next_provider_generation: core::sync::atomic::AtomicU64::new(1),
             surface_install_lock: helios_sync::RawMutex::new(),
             surface_provider: Arc::new(Mutex::new(None)),
+            audio_install_lock: helios_sync::RawMutex::new(),
+            audio_provider: Arc::new(Mutex::new(None)),
             http_provider: Mutex::new(None),
             compiler_registration: Arc::new(Mutex::new(None)),
             cwasm_signing_key,
@@ -3113,10 +3122,16 @@ where
         };
 
         super::emit_program_stage_marker(write_serial, "program:deserialize-core-begin");
+        // Compiled code and metadata (including trap tables read from
+        // exception context) are cached and shared across instances; they must
+        // never be attributed to whichever guest triggered the cache miss.
+        //
         // SAFETY: `payload` comes from bootfs, a signature-verified `cwasm`, or the in-kernel
         // compiler plugin targeting this engine's configuration.
-        let module = unsafe { Module::deserialize(self.inner.engine.raw(), payload.as_ref()) }
-            .map_err(map_program_runtime_error)?;
+        let module = crate::with_unowned_user_memory(|| unsafe {
+            Module::deserialize(self.inner.engine.raw(), payload.as_ref())
+        })
+        .map_err(map_program_runtime_error)?;
         validate_preview1_program_module_imports(&module)?;
         super::emit_program_stage_marker(write_serial, "program:deserialize-core-end");
         timeline.record(&self.inner.clock_cpu, LaunchPhase::Deserialize);
@@ -3146,16 +3161,22 @@ where
         &self,
         payload: &[u8],
     ) -> Result<WasmtimeCompiledComponent, ProgramExecError> {
+        // Compiled code and metadata (including trap tables read from
+        // exception context) are cached and shared across instances; they must
+        // never be attributed to whichever guest triggered the cache miss.
+        //
         // SAFETY: `payload` comes from bootfs, a signature-verified `cwasm`, or the in-kernel
         // compiler plugin targeting this engine's configuration.
-        let component = unsafe { Component::deserialize(self.inner.engine.raw(), payload) }
-            .map_err(|error| {
-                tracing::error!(?error, "program component deserialization failed");
-                ProgramExecError {
-                    kind: ProgramExecErrorKind::InvalidBinary,
-                    detail: ProgramExecErrorDetail::RuntimeFailure(RuntimeMessage::of(&error)),
-                }
-            })?;
+        let component = crate::with_unowned_user_memory(|| unsafe {
+            Component::deserialize(self.inner.engine.raw(), payload)
+        })
+        .map_err(|error| {
+            tracing::error!(?error, "program component deserialization failed");
+            ProgramExecError {
+                kind: ProgramExecErrorKind::InvalidBinary,
+                detail: ProgramExecErrorDetail::RuntimeFailure(RuntimeMessage::of(&error)),
+            }
+        })?;
         let imports = WasiImportSet::from_component(self.inner.engine.raw(), &component);
         for import in imports.names() {
             artifact_profile::validate_component_import_name(import)
@@ -3914,11 +3935,18 @@ where
         );
 
         let engine = self.inner.engine.raw();
-        // SAFETY: `compiler_payload` is the precompiled compiler plugin read from bootfs.
-        let module = unsafe { Module::deserialize(engine, compiler_payload.as_ref()) }
-            .map_err(map_program_runtime_error)?;
+        // The cached compiler plugin's code and 512 MiB shared memory outlive
+        // the caller that triggered lazy initialization and are read directly
+        // by the kernel without pre-faulting, so neither may belong to that
+        // caller's `MemoryOwner`.
+        let (module, shared_memory) = crate::with_unowned_user_memory(|| {
+            // SAFETY: `compiler_payload` is the precompiled compiler plugin read from bootfs.
+            let module = unsafe { Module::deserialize(engine, compiler_payload.as_ref()) }
+                .map_err(map_program_runtime_error)?;
+            let shared_memory = compiler_shared_memory(engine, &module)?;
+            Ok::<_, ProgramExecError>((module, shared_memory))
+        })?;
         let code = self.inner.code_map.register_module(compiler_path, &module);
-        let shared_memory = compiler_shared_memory(engine, &module)?;
         let shared = Arc::new(SharedMemoryCoreShared::new(
             shared_memory.clone(),
             crate::EntropyPool::derive(exec_context.runtime_state.root_entropy(), 0),

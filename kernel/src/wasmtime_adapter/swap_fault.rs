@@ -40,6 +40,13 @@ use crate::memory::{
 /// the guest — returning to the faulting instruction would fault again
 /// forever.
 pub fn resolve_swap_fault_blocking(addr: VirtAddr) -> Result<(), SwapFaultError> {
+    resolve_swap_fault_blocking_at(addr, None)
+}
+
+fn resolve_swap_fault_blocking_at(
+    addr: VirtAddr,
+    interrupted: Option<KernelException>,
+) -> Result<(), SwapFaultError> {
     let Some(handle) = installed_swap_handle() else {
         return Err(SwapFaultError::NotConfigured);
     };
@@ -51,7 +58,13 @@ pub fn resolve_swap_fault_blocking(addr: VirtAddr) -> Result<(), SwapFaultError>
         Err(BlockOnCurrentFiberError::NoFiber) => {
             tracing::error!(
                 target: "helios_kernel::swap",
-                addr = addr.raw(),
+                addr = format_args!("{:#x}", addr.raw()),
+                pc = format_args!(
+                    "{:#x}",
+                    interrupted.map_or(0, |ex| ex.instruction_pointer)
+                ),
+                fp = format_args!("{:#x}", interrupted.map_or(0, |ex| ex.frame_pointer)),
+                cause = ?interrupted.map(|ex| ex.cause),
                 "user memory faulted outside a fiber: a kernel or runtime path touched guest \
                  memory without checking in the same poll that the page was present"
             );
@@ -60,7 +73,13 @@ pub fn resolve_swap_fault_blocking(addr: VirtAddr) -> Result<(), SwapFaultError>
         Err(BlockOnCurrentFiberError::Unavailable) => {
             tracing::error!(
                 target: "helios_kernel::swap",
-                addr = addr.raw(),
+                addr = format_args!("{:#x}", addr.raw()),
+                pc = format_args!(
+                    "{:#x}",
+                    interrupted.map_or(0, |ex| ex.instruction_pointer)
+                ),
+                fp = format_args!("{:#x}", interrupted.map_or(0, |ex| ex.frame_pointer)),
+                cause = ?interrupted.map(|ex| ex.cause),
                 "user memory faulted inside a host call that already holds the fiber: \
                  that path must reach guest memory through GuestResidency::with_present"
             );
@@ -128,19 +147,25 @@ pub fn run_swap_fault_trampoline<Resume>(
 where
     Resume: FnOnce() -> Infallible,
 {
-    let outcome = resolve_swap_fault_blocking(addr);
+    let outcome = resolve_swap_fault_blocking_at(addr, Some(interrupted));
     if outcome.is_ok() {
         match resume() {}
     }
     tracing::error!(
         target: "helios_kernel::swap",
-        addr = addr.raw(),
+        addr = format_args!("{:#x}", addr.raw()),
+        pc = format_args!("{:#x}", interrupted.instruction_pointer),
+        fp = format_args!("{:#x}", interrupted.frame_pointer),
+        cause = ?interrupted.cause,
         error = ?outcome.err(),
         "page fault on a swapped-out page could not be resolved"
     );
     let _ = dispatch_native_trap(interrupted);
     panic!(
-        "unresolvable swap fault at {:#x} that the runtime did not claim either",
-        addr.raw()
+        "unresolvable swap fault at {:#x} (pc={:#x} fp={:#x} cause={:?}) that the runtime did not claim either",
+        addr.raw(),
+        interrupted.instruction_pointer,
+        interrupted.frame_pointer,
+        interrupted.cause,
     )
 }

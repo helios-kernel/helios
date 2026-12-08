@@ -65,7 +65,7 @@ fn image() -> (tempfile::NamedTempFile, DiskWriter) {
             vec![1, 0, 0, 2, 0xff, 0, 0, 0, 0, 0, 0, 0],
         )
         .xattr("trusted.zone", "中日韓")
-        .xattr(ACL, vec![2, 0, 0, 0])
+        .xattr(ACL, fixture_acl())
         .xattr("user.existing", "old")
         .directory("/dir", Metadata::new(0o755, stamp))
         .symlink("/link", "file", Metadata::new(0o777, stamp))
@@ -295,7 +295,7 @@ fn set_get_list_and_remove_round_trip_through_the_reader() {
                 b"security.capability".to_vec(),
                 vec![1, 0, 0, 2, 0xff, 0, 0, 0, 0, 0, 0, 0],
             ),
-            (ACL.to_vec(), vec![2, 0, 0, 0]),
+            (ACL.to_vec(), fixture_acl()),
             (b"trusted.zone".to_vec(), "中日韓".as_bytes().to_vec()),
             (b"user.ascii".to_vec(), b"plain".to_vec()),
             (b"user.empty".to_vec(), Vec::new()),
@@ -560,6 +560,18 @@ fn acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
     bytes
 }
 
+/// `u::rw-,u:1000:r--,g::r--,m::r--,o::r--` — matches `/file`'s `0o644` mode
+/// while carrying a named entry so the ACL is stored as an extended attribute.
+fn fixture_acl() -> Vec<u8> {
+    acl(&[
+        (USER_OBJ, 6, NO_ID),
+        (USER, 4, 1000),
+        (GROUP_OBJ, 4, NO_ID),
+        (MASK, 4, NO_ID),
+        (OTHER, 4, NO_ID),
+    ])
+}
+
 /// `u::rwx,u:1000:rw-,g::r-x,g:1001:r--,m::rw-,o::r--`.
 fn named_acl() -> Vec<u8> {
     acl(&[
@@ -697,7 +709,7 @@ fn every_stored_namespace_is_written_and_reads_back() {
             .collect();
         expected.extend([
             (b"trusted.zone".to_vec(), "중일한".as_bytes().to_vec()),
-            (ACL.to_vec(), vec![2, 0, 0, 0]),
+            (ACL.to_vec(), fixture_acl()),
             (b"user.existing".to_vec(), b"old".to_vec()),
         ]);
         expected.sort();
@@ -1480,7 +1492,7 @@ fn an_owner_change_kills_the_file_capability_of_a_non_directory() {
         ));
         // The rest of the file's attributes stay.
         assert_eq!(value(&tx, &file, b"user.existing").await, b"old");
-        assert_eq!(value(&tx, &file, ACL).await, [2, 0, 0, 0]);
+        assert_eq!(value(&tx, &file, ACL).await, fixture_acl());
         assert_eq!(
             value(&tx, &directory, b"security.capability").await,
             [1; 12]

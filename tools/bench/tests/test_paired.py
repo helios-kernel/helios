@@ -68,6 +68,8 @@ def driver(tmp_path, monkeypatch):
     fake_checkout(tmp_path / "candidate")
     fake_checkout(tmp_path / "baseline")
     monkeypatch.setattr(module, "repo_root", lambda: tmp_path / "candidate")
+    monkeypatch.delenv("HELIOS_CLI_BIN", raising=False)
+    monkeypatch.delenv("HELIOS_INSPECTOR_BIN", raising=False)
     # The real one asks this checkout's inspector where the guest kernel
     # is; the stand-in writes one where the query would find it.
     monkeypatch.setattr(
@@ -793,7 +795,7 @@ def test_a_kernel_path_that_fails_is_a_failure_not_an_empty_count(tmp_path) -> N
     lane = load_manifest().lane("x86-64-kvm")
     checkout = fake_checkout(tmp_path / "candidate")
     inspector = checkout / "target" / "release" / "helios"
-    inspector.parent.mkdir(parents=True)
+    inspector.parent.mkdir(parents=True, exist_ok=True)
     inspector.write_text("#!/bin/sh\necho 'the profile is not in the store' >&2\nexit 3\n", encoding="utf-8")
     inspector.chmod(0o755)
     with pytest.raises(SystemExit, match="exited with status 3: the profile is not in the store"):

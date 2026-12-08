@@ -312,11 +312,18 @@ impl<'a> CoreModule<'a> {
     /// reorder or drop.
     pub fn code_fingerprint(&self) -> String {
         use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+
         let mut hasher = Sha256::new();
         if let Some(code) = self.section(CODE_SECTION) {
             hasher.update(&self.bytes[code.content.clone()]);
         }
-        format!("{:x}", hasher.finalize())
+        let digest = hasher.finalize();
+        let mut out = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        out
     }
 }
 

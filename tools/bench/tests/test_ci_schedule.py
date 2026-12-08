@@ -92,15 +92,20 @@ def test_selected_checks_keep_their_commands_and_only_payload_tests_wait(
     if changed == ["btrfs_src"] and not draft:
         assert "test-libraries" in lanes
     assert ci_jobs["checks-no-cli"]["needs"] == "changes"
+    assert ci_jobs["checks-no-cli"]["container"]["options"] == "--privileged"
     assert ci_jobs["checks"]["needs"] == ["changes", "build-helios-cli-x64"]
-    # The payload tests start beside `wasm-debug` after `build-helios-cli-x64`
-    # and wait for the guest wasm in a step, after their tests have compiled
-    # and before their command runs.
-    assert ci_jobs["tests"]["needs"] == ["changes", "build-helios-cli-x64"]
+    # Every non-payload command lane runs without waiting for `build-helios-cli-x64`.
+    assert checks == []
+    # The payload tests start right after `changes`, compile their tests while
+    # `build-helios-cli-x64` and `wasm-debug` build, and wait for those
+    # artifacts only right before running their command.
+    assert ci_jobs["tests"]["needs"] == "changes"
     steps = [step.get("uses", step.get("name", "")) for step in ci_jobs["tests"]["steps"]]
-    wait = steps.index("./helios/.github/actions/prebuilt-wasm")
-    assert steps.index("Compile the tests of ${{ matrix.name }}") < wait
-    assert steps.index("${{ matrix.name }}") > wait
+    warm_idx = steps.index("Compile the tests of ${{ matrix.name }}")
+    cli_wait = steps.index("./helios/.github/actions/wait-run-artifact")
+    wasm_wait = steps.index("./helios/.github/actions/prebuilt-wasm")
+    run_idx = steps.index("${{ matrix.name }}")
+    assert warm_idx < cli_wait < wasm_wait < run_idx
     for name in lanes:
         if name.startswith("smoke-"):
             assert f"wasm-{catalog[name]['guest-wasm']}" in ci_jobs[name]["needs"]
@@ -325,21 +330,23 @@ def test_helios_cli_producer_covers_every_selected_consumer_and_consumers_only_d
     assert ci_jobs["build-helios-cli-x64"]["runs-on"] == "ubuntu-24.04"
     assert ci_jobs["build-helios-cli-arm64"]["runs-on"] == "ubuntu-24.04-arm"
     assert "linux-syscalls-build-x86-64" in ci_jobs["linux-syscalls-x86-64"]["needs"]
-    assert "linux-syscalls-image-x86-64" in ci_jobs["linux-syscalls-x86-64"]["needs"]
+    assert "linux-syscalls-image-x86-64" not in ci_jobs["linux-syscalls-x86-64"]["needs"]
+    assert "linux-syscalls-inspector-x86-64" not in ci_jobs["linux-syscalls-x86-64"]["needs"]
     assert "linux-syscalls-build-aarch64" not in ci_jobs["linux-syscalls-x86-64"]["needs"]
     assert "linux-syscalls-image-aarch64" not in ci_jobs["linux-syscalls-x86-64"]["needs"]
     assert "linux-syscalls-build-aarch64" in ci_jobs["linux-syscalls-aarch64"]["needs"]
-    assert "linux-syscalls-image-aarch64" in ci_jobs["linux-syscalls-aarch64"]["needs"]
+    assert "linux-syscalls-image-aarch64" not in ci_jobs["linux-syscalls-aarch64"]["needs"]
+    assert "linux-syscalls-inspector-aarch64" not in ci_jobs["linux-syscalls-aarch64"]["needs"]
     assert "linux-syscalls-build-x86-64" not in ci_jobs["linux-syscalls-aarch64"]["needs"]
     assert "linux-syscalls-image-x86-64" not in ci_jobs["linux-syscalls-aarch64"]["needs"]
     assert "kernel-profile" not in ci_jobs["linux-syscalls-image-aarch64"]["needs"]
     assert "kernel-profile" not in ci_jobs["linux-syscalls-aarch64"]["needs"]
     for name, job in ci_jobs.items():
+        runner = job.get("runs-on", "")
         cli_steps = [
             step for step in job.get("steps", []) if step.get("uses") == "./helios/.github/actions/helios-cli"
         ]
         if cli_steps:
-            runner = job.get("runs-on", "")
             expected_builder = "build-helios-cli-arm64" if "arm" in runner else "build-helios-cli-x64"
             other_builder = (
                 "build-helios-cli-x64"
@@ -352,6 +359,11 @@ def test_helios_cli_producer_covers_every_selected_consumer_and_consumers_only_d
             for step in cli_steps:
                 assert step["with"].get("profile") == "debug", name
                 assert step["with"].get("download-only") == "true", name
+    # Both `linux-syscalls-image-*` jobs start right after `changes`
+    # (overlapping `build-helios-cli-*`) and wait for `helios-cli` via
+    # `wait-run-artifact` after compiling the bare-metal kernel.
+    assert ci_jobs["linux-syscalls-image-x86-64"]["needs"] == ["changes", "kernel-profile"]
+    assert ci_jobs["linux-syscalls-image-aarch64"]["needs"] == "changes"
 
     catalog = json.loads((REPO_ROOT / ".github/ci-lanes.json").read_text())
     cases = [
@@ -366,8 +378,10 @@ def test_helios_cli_producer_covers_every_selected_consumer_and_consumers_only_d
         selected = select_lanes(ci_jobs, tmp_path, changed, draft=draft, heavy=heavy)
         lanes = set(json.loads(selected["lanes"]))
         wasm_profiles = json.loads(selected["wasm_profiles"])
-        expected_x64 = bool(wasm_profiles) or any(
-            "x64" in catalog[lane].get("helios-cli", []) for lane in lanes
+        expected_x64 = (
+            bool(wasm_profiles)
+            or (selected["wasi_artifacts"] == "true")
+            or any("x64" in catalog[lane].get("helios-cli", []) for lane in lanes)
         )
         expected_arm64 = any("arm64" in catalog[lane].get("helios-cli", []) for lane in lanes)
         assert (selected["cli_x64"] == "true") == expected_x64, (changed, draft, heavy)
@@ -447,16 +461,18 @@ def test_wasi_artifacts_produced_once_and_decoupled_from_root_cargo(ci_jobs):
         step for step in producer["steps"] if step.get("name") == "Restore WASI tooling artifacts"
     )
     tag = cache_step["with"]["tag"]
+    assert "helios/cli/src/wasi_tools.rs" in tag
     assert "Cargo.toml" not in tag
     assert "Cargo.lock" not in tag
     assert "docs/wasmtime.md" not in tag
     assert ".cargo/config.toml" not in tag
 
     for name, job in ci_jobs.items():
-        if name == "wasi-artifacts":
-            continue
         for step in job.get("steps", []):
-            assert "tools/wasi-apps/build.sh" not in step.get("run", ""), name
+            run = step.get("run", "")
+            assert "tools/wasi-apps/build.sh" not in run, name
+            if name != "wasi-artifacts":
+                assert "wasi-tools build" not in run, name
 
 
 def test_container_job_bash_steps_declare_shell_bash(ci_jobs):
@@ -526,10 +542,12 @@ def test_prebuilt_ci_artifacts_and_linux_syscalls_deduplication(ci_jobs):
     assert cfi_uploads["helios-image-aarch64-debug-cfi"] == 14
 
     # `linux-syscalls-image-*` builds once per arch in the prebuilt `helios-ci`
-    # container with `rust-cache` and a cached release inspector, waiting for
-    # `wasm-debug` in `needs` (so image runners do not burn their 15-minute
-    # timeout polling for the debug wasm build) while still overlapping
-    # `linux-syscalls-inspector-*`. Shards boot the prebuilt image directly with
+    # container with `rust-cache`, starting in parallel with `wasm-debug` and
+    # `linux-syscalls-inspector-*`. It compiles the bare-metal kernel ELF first,
+    # then waits for `wasm-debug` and the release inspector right before
+    # assembling the signed guest image. Shards start right after
+    # `linux-syscalls-build-*`, run the native baseline and install QEMU while
+    # the image builds, then wait for the prebuilt image and inspector with
     # zero local Rust/Limine compilation.
     for image_job_name, shard_job_name in (
         ("linux-syscalls-image-x86-64", "linux-syscalls-x86-64"),
@@ -537,12 +555,15 @@ def test_prebuilt_ci_artifacts_and_linux_syscalls_deduplication(ci_jobs):
     ):
         image_job = ci_jobs[image_job_name]
         assert "container" in image_job
-        assert "wasm-debug" in image_job["needs"]
+        assert "wasm-debug" not in image_job["needs"]
         assert "wasm-release" not in image_job["needs"]
         image_steps = image_job["steps"]
         assert any(step.get("uses", "").startswith("Swatinem/rust-cache") for step in image_steps)
         assert not any(
             step.get("uses") == "./helios/.github/actions/install-apt-packages" for step in image_steps
+        )
+        compile_idx = next(
+            i for i, step in enumerate(image_steps) if step.get("name") == "Compile the Linux kernel"
         )
         wait_idx = next(
             i
@@ -552,20 +573,30 @@ def test_prebuilt_ci_artifacts_and_linux_syscalls_deduplication(ci_jobs):
         build_idx = next(
             i for i, step in enumerate(image_steps) if step.get("name") == "Build the Linux guest image"
         )
-        assert wait_idx < build_idx
+        assert compile_idx < wait_idx < build_idx
         assert "--guest-programs-profile debug" in image_steps[build_idx]["run"]
 
         shard_job = ci_jobs[shard_job_name]
-        assert image_job_name in shard_job["needs"]
+        assert image_job_name not in shard_job["needs"]
         for step in shard_job["steps"]:
             run = step.get("run", "")
             assert "cargo build" not in run, (shard_job_name, step.get("name"))
             assert "profile-fetch" not in run, (shard_job_name, step.get("name"))
             assert "limine-binary" not in run, (shard_job_name, step.get("name"))
-        helios_step = next(
-            step for step in shard_job["steps"] if step.get("name") == "Run the shard on Helios"
+        native_idx = next(
+            i for i, step in enumerate(shard_job["steps"]) if step.get("name") == "Run the shard natively"
         )
-        assert "--prebuilt image --prebuilt-dir" in helios_step["run"]
+        image_wait_idx = next(
+            i
+            for i, step in enumerate(shard_job["steps"])
+            if step.get("name") == "Download the prebuilt Linux image"
+        )
+        helios_idx = next(
+            i for i, step in enumerate(shard_job["steps"]) if step.get("name") == "Run the shard on Helios"
+        )
+        assert native_idx < image_wait_idx < helios_idx
+        assert shard_job["steps"][image_wait_idx]["uses"] == "./helios/.github/actions/wait-run-artifact"
+        assert "--prebuilt image --prebuilt-dir" in shard_job["steps"][helios_idx]["run"]
 
     report_downloads = [
         step["with"].get("name")
@@ -694,6 +725,15 @@ def test_ci_speedup_caches_cli_qemu_inspector_and_prunes_main_caches(ci_jobs):
         assert not any(step.get("uses", "").startswith("Swatinem/rust-cache") for step in steps), builder
         assert not any(step.get("uses", "").startswith("actions/cache") for step in steps), builder
         assert not any(step.get("with", {}).get("path") == "~/.stow" for step in steps), builder
+        meta_step = next(step for step in steps if step.get("id") == "meta")
+        assert "component-manager" in meta_step["run"], builder
+        assert "inspector-protocol" in meta_step["run"], builder
+        restore_step = next(step for step in steps if step.get("id") == "cache")
+        assert restore_step["with"].get("branch") == "${{ github.event.repository.default_branch }}", builder
+        save_step = next(
+            step for step in steps if step.get("uses") == "./helios/.github/actions/artifact-save"
+        )
+        assert "default_branch" in save_step["if"], builder
         stow_step = next(step for step in steps if step.get("uses") == "water-rs/stow@v0.22.6")
         assert stow_step["with"]["save-if"] == "${{ github.ref == 'refs/heads/main' }}", builder
         build_step = next(step for step in steps if "stow build" in step.get("run", ""))
@@ -706,10 +746,11 @@ def test_ci_speedup_caches_cli_qemu_inspector_and_prunes_main_caches(ci_jobs):
         shards = ci_jobs[f"linux-syscalls-{arch}"]
         assert producer["needs"] == "changes"
         assert producer["runs-on"] == image["runs-on"]
-        # `linux-syscalls-image-*` starts beside `linux-syscalls-inspector-*` and
-        # waits for the inspector artifact right before building the guest image.
+        # Both `linux-syscalls-image-*` and `linux-syscalls-*` overlap with
+        # `linux-syscalls-inspector-*` and fetch its artifact via
+        # `wait-run-artifact` right before they need it.
         assert producer_name not in image["needs"]
-        assert producer_name in shards["needs"]
+        assert producer_name not in shards["needs"]
         cache = next(step for step in producer["steps"] if step.get("id") == "inspector-cache")
         assert cache["uses"] == "./helios/.github/actions/artifact-restore"
         assert any(
@@ -718,6 +759,9 @@ def test_ci_speedup_caches_cli_qemu_inspector_and_prunes_main_caches(ci_jobs):
             for step in producer["steps"]
         ), producer_name
         upload = next(step for step in producer["steps"] if step.get("uses") == "actions/upload-artifact@v4")
+        image_compile_idx = next(
+            i for i, step in enumerate(image["steps"]) if step.get("name") == "Compile the Linux kernel"
+        )
         image_download_idx = next(
             i for i, step in enumerate(image["steps"]) if step.get("name") == "Download the release inspector"
         )
@@ -728,11 +772,12 @@ def test_ci_speedup_caches_cli_qemu_inspector_and_prunes_main_caches(ci_jobs):
         assert image_download["uses"] == "./helios/.github/actions/wait-run-artifact"
         assert image_download["with"]["artifact"] == upload["with"]["name"]
         assert image_download["with"]["job"] == producer["name"]
-        assert image_download_idx < image_build_idx
+        assert image_compile_idx < image_download_idx < image_build_idx
 
         shard_download = next(s for s in shards["steps"] if s.get("name") == "Download the release inspector")
-        assert shard_download["uses"] == "actions/download-artifact@v4"
-        assert shard_download["with"]["name"] == upload["with"]["name"]
+        assert shard_download["uses"] == "./helios/.github/actions/wait-run-artifact"
+        assert shard_download["with"]["artifact"] == upload["with"]["name"]
+        assert shard_download["with"]["job"] == producer["name"]
 
     for job_name, job in ci_jobs.items():
         for step in job.get("steps", []):
@@ -872,3 +917,66 @@ def test_rust_cache_workspaces_cover_ops_py(ci_jobs, tmp_path):
     assert by_name["check-host"]["rust-cache-workspaces"] == "helios\nhelios/ops-py"
     assert by_name["lint-host"]["rust-cache-workspaces"] == "helios\nhelios/ops-py"
     assert by_name["test-kernel"]["rust-cache-workspaces"] == "helios"
+    assert by_name["test-host-tools"]["helios-cli"] is False
+
+
+def test_shared_cargo_caches_survive_cargo_lock_edits(ci_jobs):
+    for job_name in (
+        "wasm-debug",
+        "wasm-release",
+        "checks-no-cli",
+        "checks",
+        "tests",
+        "linux-syscalls-inspector-x86-64",
+        "linux-syscalls-inspector-aarch64",
+        "linux-syscalls-image-x86-64",
+        "linux-syscalls-image-aarch64",
+    ):
+        restores = [
+            step["with"]["name"]
+            for step in ci_jobs[job_name]["steps"]
+            if step.get("uses") == "./helios/.github/actions/artifact-restore"
+        ]
+        assert "helios-cargo-git-shared" in restores, job_name
+        assert "helios-cargo-registry-shared" in restores, job_name
+
+    saves = [
+        step["with"]["name"]
+        for step in ci_jobs["checks-no-cli"]["steps"]
+        if step.get("uses") == "./helios/.github/actions/artifact-save"
+    ]
+    assert saves == ["helios-cargo-git-shared", "helios-cargo-registry-shared"]
+
+
+def test_programs_sharding_balances_heavy_crates_without_dropping_coverage():
+    justfile = (REPO_ROOT / "Justfile").read_text()
+    m = re.search(r'^guest_program_packages := "([^"]+)"', justfile, re.MULTILINE)
+    assert m is not None
+    progs = m.group(1).split()
+    shard_match = re.search(
+        r"test-programs-shard shard total:.*?python3 -c '\n(.*?)' \"\{\{ shard \}\}\"",
+        justfile,
+        re.DOTALL,
+    )
+    assert shard_match is not None
+    script = "\n".join(line.removeprefix("    ") for line in shard_match.group(1).splitlines())
+    meta = subprocess.check_output(
+        ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+        cwd=REPO_ROOT,
+        text=True,
+    )
+    shard1 = subprocess.check_output(
+        ["python3", "-c", script, "1", "2", *progs],
+        input=meta,
+        text=True,
+    ).splitlines()
+    shard2 = subprocess.check_output(
+        ["python3", "-c", script, "2", "2", *progs],
+        input=meta,
+        text=True,
+    ).splitlines()
+    assert set(shard1).isdisjoint(shard2)
+    # `helios-nu-shell` must not share a shard with `helios-http-client` or `helios-init`.
+    nu_shard = shard1 if "helios-nu-shell" in shard1 else shard2
+    assert "helios-http-client" not in nu_shard
+    assert "helios-init" not in nu_shard

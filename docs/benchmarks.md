@@ -822,7 +822,7 @@ switch in CI.
 The baseline checkout supplies a guest and the tooling that guest is
 built and booted by; the scheduling harness stays the candidate's. One
 harness times both images — the candidate's
-`tools/wasi-apps/workload-bench.sh`, its workload manifest, its iteration
+`helios-cli bench workload`, its workload manifest, its iteration
 counts and budgets — and an image is selected with
 `HELIOS_WORKSPACE_ROOT`, the checkout the inspector resolves the guest
 against — the kernel artifact, the prebuild manifest, the bootfs sources
@@ -841,9 +841,9 @@ boot.
 | | Shared by both columns | Per side |
 | --- | --- | --- |
 | Host | CPU, load, thermal state, QEMU release, accelerator, vCPUs, memory, network backend and its host servers | — |
-| Harness | `workload-bench.sh`, the workload manifest, the run's iteration count and budgets | — |
+| Harness | `helios-cli bench workload`, the workload manifest, the run's iteration count and budgets | — |
 | Tooling | — | `helios-inspector` and `helios-cli`, built from each side's own commit under its own `target/release` |
-| Guest inputs | everything `tools/wasi-apps/build.sh` stages under `artifacts/`, linked into the baseline worktree entry by entry | — |
+| Guest inputs | everything `helios-cli wasi-tools build` stages under `artifacts/`, linked into the baseline worktree entry by entry | — |
 | Guest | — | the kernel image, the bootfs it carries, the compiler plugin, the guest programs the prebuild signs, and the Wasmtime fork its commit pins, at one absolute path per revision (#359, #486) |
 
 Two checkouts that turn out to be one build are refused before the first
@@ -868,7 +868,7 @@ between them: the host and its CPU model, load and thermal state; the
 QEMU release, the accelerator, the vCPUs and the memory; the network
 backend and the host HTTP, TCP and echo servers on it; the workload
 manifest, read from the candidate checkout for both; everything under
-`artifacts/` that `tools/wasi-apps/build.sh` stages, linked into the
+`artifacts/` that `helios-cli wasi-tools build` stages, linked into the
 baseline worktree entry by entry rather than copied. What differs is the
 kernel image, the bootfs it carries (the compiler plugin included), the
 `helios-inspector`/`helios-cli` that build and boot it and the Wasmtime

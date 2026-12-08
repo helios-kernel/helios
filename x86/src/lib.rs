@@ -360,6 +360,7 @@ fn x86_kernel_main() -> ! {
     let input_functions = input::discover(&virtio);
     let sound_function = snd::discover(&virtio);
     let block_functions = block::discover(&virtio);
+    let grantable_functions = device::discover_grantable(&pci, virtio.all_functions());
     // The TPM is checked before the kernel exists, because whether the
     // kernel is handed one is part of the platform it is built from; the
     // outcome is reported once the logger is up.
@@ -597,6 +598,7 @@ fn x86_kernel_main() -> ! {
             input_functions: &input_functions,
             sound_function,
             block_functions: &block_functions,
+            grantable_functions,
         },
         &debug_state,
         root_entropy.clone(),
@@ -690,6 +692,7 @@ struct PciDeviceBringUp<'a> {
     input_functions: &'a [pci_types::PciAddress],
     sound_function: Option<pci_types::PciAddress>,
     block_functions: &'a [pci_types::PciAddress],
+    grantable_functions: alloc::vec::Vec<device::GrantablePciDevice>,
 }
 
 fn install_pci_devices<WatchdogImpl, MeasuredBootImpl>(
@@ -717,6 +720,7 @@ where
         input_functions,
         sound_function,
         block_functions,
+        grantable_functions,
     } = bring_up;
     let destination_apic_id = cpu.bootstrap_apic_id();
     let processors = cpu.processor_count();
@@ -726,7 +730,7 @@ where
     // Every virtio function the kernel is about to drive has to be in a
     // domain before it is programmed, so the whole set is confined in
     // one pass from the same discovered inventory.
-    let confined: alloc::vec::Vec<pci_types::PciAddress> = host_share_function
+    let mut confined: alloc::vec::Vec<pci_types::PciAddress> = host_share_function
         .into_iter()
         .chain(network_function)
         .chain(entropy_function)
@@ -737,6 +741,15 @@ where
         .chain(sound_function)
         .chain(block_functions.iter().copied())
         .collect();
+    if let Some(topology) = &iommu_topology {
+        for grantable in &grantable_functions {
+            if topology.endpoint_of(grantable.address).is_some()
+                && confined.len() < helios_kernel::MAX_IOMMU_ENDPOINTS
+            {
+                confined.push(grantable.address);
+            }
+        }
+    }
     let mut confinement = iommu_topology
         .map(|topology| iommu::confine_devices(pci, topology, physical_memory_offset, &confined));
     if let Some(confinement) = &confinement {
@@ -1007,6 +1020,15 @@ where
     ) {
         hibernate_devices.blocks.push(block.device.device().clone());
         routes.add_block(block.vector, block.device);
+    }
+    for (vector, route) in device::publish_grants(
+        pci,
+        grantable_functions,
+        confinement.as_mut(),
+        destination_apic_id,
+        debug_state.device_grants(),
+    ) {
+        routes.add_device(vector, route);
     }
     kernel.spawn_detached(helios_kernel::maintain_dma_arenas(
         dma_arenas,

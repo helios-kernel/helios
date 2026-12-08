@@ -153,7 +153,7 @@ impl KernelSymbols {
         let mut text = Vec::new();
         for segment in image.segments() {
             let executable = match segment.flags() {
-                SegmentFlags::Elf { p_flags } => p_flags & PF_X != 0,
+                SegmentFlags::Elf { p_flags, .. } => p_flags.contains(PF_X),
                 flags => {
                     return Err(KernelSymbolsError::NotElfSegment {
                         path: display(),

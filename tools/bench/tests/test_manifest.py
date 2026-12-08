@@ -95,8 +95,8 @@ def test_native_counterparts_exist_for_every_native_bin_reference() -> None:
     manifest = load_workloads()
     native_root = REPO_ROOT / "tools/bench/native"
     sources = {path.stem for path in native_root.glob("*.c")}
-    # The Rust tools `build.sh` builds alongside the C ones, by package.
-    sources.update(re.findall(r"cargo zigbuild .*-p (\S+)", (native_root / "build.sh").read_text()))
+    # The Rust tools `helios-cli bench native` builds alongside the C ones, by package.
+    sources.update(re.findall(r'package:\s*"([^"]+)"', (REPO_ROOT / "cli/src/bench.rs").read_text()))
     assert "helios-compiler-host" in sources
     for workload in manifest["workloads"]:
         for side in ("linux_native", "linux_wasmtime"):

@@ -43,6 +43,43 @@ const MSIX_VECTOR_CONTROL_MASKED: u32 = 1 << 0;
 /// needs.
 pub(crate) const MSIX_VIRTIO_ENTRY: u16 = 0;
 
+/// One assigned memory BAR of a PCI endpoint, sized during enumeration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PciMemoryBar {
+    pub(crate) slot: u8,
+    pub(crate) base: u64,
+    pub(crate) bytes: u64,
+    pub(crate) prefetchable: bool,
+}
+
+/// PCI capability ID for standard Message Signaled Interrupts (PCI 3.0 §6.8.1).
+const PCI_CAP_ID_MSI: u8 = 0x05;
+/// PCI status register bit indicating a Capabilities List is present.
+const PCI_STATUS_CAP_LIST: u16 = 1 << 4;
+/// PCI MSI Message Control bit definitions.
+const PCI_MSI_CTRL_ENABLE: u16 = 1 << 0;
+const PCI_MSI_CTRL_MME_MASK: u16 = 0b111 << 4;
+const PCI_MSI_CTRL_64BIT: u16 = 1 << 7;
+const PCI_MSI_CTRL_PVM: u16 = 1 << 8;
+
+/// Standard PCI MSI capability layout of an endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PciMsiLayout {
+    pub(crate) cap_offset: u8,
+    pub(crate) is_64bit: bool,
+    pub(crate) per_vector_mask: bool,
+}
+
+/// MSI-X table and PBA placement of a PCI endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PciMsixLayout {
+    pub(crate) table_size: u16,
+    pub(crate) table_bar: u8,
+    pub(crate) table_offset: u32,
+    pub(crate) pba_bar: u8,
+    pub(crate) pba_offset: u32,
+}
+
 /// One MSI-X message: the IDT vector it raises and the local APIC it is
 /// delivered to.
 ///
@@ -263,9 +300,10 @@ impl PciRoot {
     /// a walk of its own, so boot pays for the bus once however many
     /// classes the backend drives.
     pub(crate) fn virtio_functions(&self) -> VirtioFunctions {
-        let functions = self
-            .walk_functions()
-            .into_iter()
+        let all_functions = self.walk_functions();
+        let functions = all_functions
+            .iter()
+            .copied()
             .filter_map(|address| {
                 helios_virtio::virtio_pci_device_type(&self.access, address)
                     .map(|device_type| (address, device_type))
@@ -273,7 +311,218 @@ impl PciRoot {
             .collect();
         VirtioFunctions {
             root: *self,
+            all_functions,
             functions,
+        }
+    }
+
+    /// Reads the MSI-X capability layout of `address`, or `None` when the
+    /// function is not an endpoint or exposes no MSI-X capability.
+    pub(crate) fn msix_layout(&self, address: PciAddress) -> Option<PciMsixLayout> {
+        let header = PciHeader::new(address);
+        let endpoint = EndpointHeader::from_header(header, self.access)?;
+        endpoint
+            .capabilities(self.access)
+            .find_map(|capability| match capability {
+                PciCapability::MsiX(msix) => Some(PciMsixLayout {
+                    table_size: msix.table_size(),
+                    table_bar: msix.table_bar(),
+                    table_offset: msix.table_offset(),
+                    pba_bar: msix.pba_bar(),
+                    pba_offset: msix.pba_offset(),
+                }),
+                _ => None,
+            })
+    }
+
+    /// Probes and returns every assigned memory BAR of PCI endpoint `address`.
+    ///
+    /// Sizing a BAR drives all-ones probe values through it (PCI Local Bus
+    /// Specification §6.2.5.1), so memory and I/O decode are disabled for the
+    /// duration of the probe and restored afterwards.
+    pub(crate) fn memory_bars(&self, address: PciAddress) -> Vec<PciMemoryBar> {
+        let header = PciHeader::new(address);
+        let Some(mut endpoint) = EndpointHeader::from_header(header, self.access) else {
+            return Vec::new();
+        };
+        let saved_command = endpoint.header().command(self.access);
+        endpoint.update_command(self.access, |command| {
+            command & !(CommandRegister::MEMORY_ENABLE | CommandRegister::IO_ENABLE)
+        });
+        let mut bars = Vec::new();
+        let mut slot = 0u8;
+        while slot < 6 {
+            match endpoint.bar(slot, self.access) {
+                Some(Bar::Memory32 {
+                    address,
+                    size,
+                    prefetchable,
+                }) => {
+                    if address != 0 && size != 0 {
+                        bars.push(PciMemoryBar {
+                            slot,
+                            base: u64::from(address),
+                            bytes: u64::from(size),
+                            prefetchable,
+                        });
+                    }
+                    slot += 1;
+                }
+                Some(Bar::Memory64 {
+                    address,
+                    size,
+                    prefetchable,
+                }) => {
+                    if address != 0 && size != 0 {
+                        bars.push(PciMemoryBar {
+                            slot,
+                            base: address,
+                            bytes: size,
+                            prefetchable,
+                        });
+                    }
+                    slot += 2;
+                }
+                Some(Bar::Io { .. }) | None => {
+                    slot += 1;
+                }
+            }
+        }
+        endpoint.update_command(self.access, |_| saved_command);
+        bars
+    }
+
+    /// Enables or disables memory decode and bus mastering on PCI endpoint
+    /// `address`, flushing posted writes with a configuration read-back.
+    pub(crate) fn set_bus_master(&self, address: PciAddress, enabled: bool) {
+        let header = PciHeader::new(address);
+        let Some(mut endpoint) = EndpointHeader::from_header(header, self.access) else {
+            return;
+        };
+        endpoint.update_command(self.access, |command| {
+            if enabled {
+                command
+                    | CommandRegister::MEMORY_ENABLE
+                    | CommandRegister::BUS_MASTER_ENABLE
+                    | CommandRegister::INTERRUPT_DISABLE
+            } else {
+                (command & !CommandRegister::BUS_MASTER_ENABLE) | CommandRegister::INTERRUPT_DISABLE
+            }
+        });
+        // Configuration read-back guarantees the command write reached the
+        // PCI function before any DMA buffers are returned to the pool.
+        let _ = endpoint.header().command(self.access);
+    }
+
+    /// Locates the PCI MSI capability (`0x05`) of `address`, if present.
+    pub(crate) fn msi_layout(&self, address: PciAddress) -> Option<PciMsiLayout> {
+        let header = PciHeader::new(address);
+        let status = self.access.read_u16(address, 0x06);
+        if status & PCI_STATUS_CAP_LIST == 0 {
+            return None;
+        }
+        EndpointHeader::from_header(header, self.access)?;
+        let mut ptr = self.access.read_u8(address, 0x34) & !0b11;
+        // Guard against malformed capability loops (PCI config space holds at
+        // most 48 4-byte aligned capabilities in 0x40..0x100).
+        for _ in 0..48 {
+            if ptr < 0x40 {
+                break;
+            }
+            let cap_id = self.access.read_u8(address, u16::from(ptr));
+            let next = self.access.read_u8(address, u16::from(ptr) + 1) & !0b11;
+            if cap_id == PCI_CAP_ID_MSI {
+                let ctrl = self.access.read_u16(address, u16::from(ptr) + 2);
+                return Some(PciMsiLayout {
+                    cap_offset: ptr,
+                    is_64bit: (ctrl & PCI_MSI_CTRL_64BIT) != 0,
+                    per_vector_mask: (ctrl & PCI_MSI_CTRL_PVM) != 0,
+                });
+            }
+            ptr = next;
+        }
+        None
+    }
+
+    /// Programs a single-vector PCI MSI capability for `address` targeting
+    /// `message` and leaves it masked/disabled until [`Self::set_msi_masked`]
+    /// unmasks it.
+    pub(crate) fn bind_msi_vector_masked(
+        &self,
+        address: PciAddress,
+        layout: PciMsiLayout,
+        message: MsixMessage,
+    ) {
+        let cap = u16::from(layout.cap_offset);
+        // Disable MSI and legacy INTx before writing address/data registers.
+        let mut ctrl = self.access.read_u16(address, cap + 2);
+        ctrl &= !(PCI_MSI_CTRL_ENABLE | PCI_MSI_CTRL_MME_MASK);
+        self.access.write_u16(address, cap + 2, ctrl);
+
+        let message_address =
+            MSI_ADDRESS_BASE | (u64::from(message.destination_apic_id) << MSI_DESTINATION_SHIFT);
+        // SAFETY: `cap + 4` is 4-byte aligned within the validated PCI MSI capability.
+        unsafe {
+            self.access.write(address, cap + 4, message_address as u32);
+        }
+        if layout.is_64bit {
+            // SAFETY: `cap + 8` is 4-byte aligned upper address in a 64-bit MSI capability.
+            unsafe {
+                self.access
+                    .write(address, cap + 8, (message_address >> 32) as u32);
+            }
+            self.access
+                .write_u16(address, cap + 12, u16::from(message.vector));
+            if layout.per_vector_mask {
+                // SAFETY: `cap + 16` is the 32-bit Mask Bits register for 64-bit PVM MSI.
+                unsafe {
+                    self.access.write(address, cap + 16, 1);
+                }
+            }
+        } else {
+            self.access
+                .write_u16(address, cap + 8, u16::from(message.vector));
+            if layout.per_vector_mask {
+                // SAFETY: `cap + 12` is the 32-bit Mask Bits register for 32-bit PVM MSI.
+                unsafe {
+                    self.access.write(address, cap + 12, 1);
+                }
+            }
+        }
+        // Leave MSI disabled if no per-vector mask exists; when PVM is present,
+        // enable MSI with mask bit 0 set so pending edges are latched in hardware.
+        if layout.per_vector_mask {
+            self.access
+                .write_u16(address, cap + 2, ctrl | PCI_MSI_CTRL_ENABLE);
+        }
+        // Read back control word to flush posted config writes.
+        let _ = self.access.read_u16(address, cap + 2);
+    }
+
+    /// Masks or unmasks a bound single-vector PCI MSI endpoint.
+    ///
+    /// Safe from interrupt context: [`LegacyPciConfigAccess`] serialises the
+    /// `0xCF8`/`0xCFC` port pair under `critical_section::with`.
+    pub(crate) fn set_msi_masked(&self, address: PciAddress, layout: PciMsiLayout, masked: bool) {
+        let cap = u16::from(layout.cap_offset);
+        if layout.per_vector_mask {
+            let mask_offset = if layout.is_64bit { cap + 16 } else { cap + 12 };
+            let value = u32::from(masked);
+            // SAFETY: `mask_offset` is the 4-byte aligned MSI Mask Bits register.
+            unsafe {
+                self.access.write(address, mask_offset, value);
+            }
+            // SAFETY: read-back flushes the posted mask write.
+            let _ = unsafe { self.access.read(address, mask_offset) };
+        } else {
+            let ctrl = self.access.read_u16(address, cap + 2);
+            let next = if masked {
+                ctrl & !PCI_MSI_CTRL_ENABLE
+            } else {
+                (ctrl & !PCI_MSI_CTRL_MME_MASK) | PCI_MSI_CTRL_ENABLE
+            };
+            self.access.write_u16(address, cap + 2, next);
+            let _ = self.access.read_u16(address, cap + 2);
         }
     }
 
@@ -339,6 +588,26 @@ impl PciRoot {
         address: PciAddress,
         messages: &[MsixMessage],
     ) -> MsixTable {
+        self.bind_msix_vectors_with_mask(address, messages, false)
+    }
+
+    /// Like [`Self::bind_msix_vectors`], but leaves every programmed entry's
+    /// per-vector mask bit set so no message fires until the owning driver
+    /// explicitly unmasks it.
+    pub(crate) fn bind_msix_vectors_masked(
+        &self,
+        address: PciAddress,
+        messages: &[MsixMessage],
+    ) -> MsixTable {
+        self.bind_msix_vectors_with_mask(address, messages, true)
+    }
+
+    fn bind_msix_vectors_with_mask(
+        &self,
+        address: PciAddress,
+        messages: &[MsixMessage],
+        start_masked: bool,
+    ) -> MsixTable {
         let header = PciHeader::new(address);
         let mut endpoint = EndpointHeader::from_header(header, self.access)
             .unwrap_or_else(|| panic!("PCI function {address} is not an endpoint"));
@@ -386,7 +655,7 @@ impl PciRoot {
         };
 
         for (index, message) in messages.iter().enumerate() {
-            table.write_entry(index as u16, *message);
+            table.write_entry_with_mask(index as u16, *message, start_masked);
         }
 
         capability.set_function_mask(false, self.access);
@@ -458,7 +727,40 @@ impl MsixTable {
         unsafe { register.write_volatile(value) };
     }
 
+    /// Sets or clears the per-vector mask bit of `index`.
+    ///
+    /// Safe from interrupt context: performs a single aligned 32-bit volatile
+    /// store to the mapped MSI-X table entry's Vector Control register.
+    pub(crate) fn set_entry_masked(self, index: u16, masked: bool) {
+        assert!(
+            index < self.entries,
+            "MSI-X entry {index} is outside the {} entries this table programmed",
+            self.entries
+        );
+        // SAFETY: `index` is inside the window mapped for `entries`
+        // entries of `MSIX_ENTRY_BYTES` each.
+        let entry = unsafe {
+            self.base
+                .as_ptr()
+                .byte_add(usize::from(index) * MSIX_ENTRY_BYTES)
+        };
+        let value = if masked {
+            MSIX_VECTOR_CONTROL_MASKED
+        } else {
+            0
+        };
+        // SAFETY: `MSIX_ENTRY_VECTOR_CONTROL` is an aligned dword register in
+        // `entry`, serialized per source by `InterruptRelay`'s `IrqSafeMutex`.
+        unsafe {
+            Self::write_entry_dword(entry, MSIX_ENTRY_VECTOR_CONTROL, value);
+        }
+    }
+
     fn write_entry(self, index: u16, message: MsixMessage) {
+        self.write_entry_with_mask(index, message, false);
+    }
+
+    fn write_entry_with_mask(self, index: u16, message: MsixMessage, leave_masked: bool) {
         assert!(
             index < self.entries,
             "MSI-X entry {index} is outside the {} entries this table programmed",
@@ -497,10 +799,12 @@ impl MsixTable {
         unsafe {
             Self::write_entry_dword(entry, MSIX_ENTRY_DATA, u32::from(message.vector));
         }
-        // SAFETY: `MSIX_ENTRY_VECTOR_CONTROL` is an aligned dword register in
-        // `entry`, inside the mapped MSI-X table; unmasking last commits the entry.
-        unsafe {
-            Self::write_entry_dword(entry, MSIX_ENTRY_VECTOR_CONTROL, 0);
+        if !leave_masked {
+            // SAFETY: `MSIX_ENTRY_VECTOR_CONTROL` is an aligned dword register in
+            // `entry`, inside the mapped MSI-X table; unmasking last commits the entry.
+            unsafe {
+                Self::write_entry_dword(entry, MSIX_ENTRY_VECTOR_CONTROL, 0);
+            }
         }
     }
 }
@@ -509,10 +813,15 @@ impl MsixTable {
 /// in bus order, as one walk of the bus found them.
 pub(crate) struct VirtioFunctions {
     root: PciRoot,
+    all_functions: Vec<PciAddress>,
     functions: Vec<(PciAddress, DeviceType)>,
 }
 
 impl VirtioFunctions {
+    /// Every PCI function discovered in segment 0 during the boot bus walk.
+    pub(crate) fn all_functions(&self) -> &[PciAddress] {
+        &self.all_functions
+    }
     /// Locates the first modern virtio function of the requested type that
     /// exposes an MSI-X capability.
     pub(crate) fn find_virtio_function(&self, device_type: DeviceType) -> Option<PciAddress> {

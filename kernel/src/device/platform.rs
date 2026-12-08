@@ -26,7 +26,7 @@ use helios_hal::pmm::PhysFrame;
 use helios_hal::vmm::{AddressSpaceError, PageFlags, VirtAddr, VirtRange};
 use spin::Once;
 
-use super::grant::DeviceGrant;
+use super::grant::{DeviceGrant, GrantError};
 use super::lease::DmaBuffer;
 
 /// The address space's surface for buffers and the views of them.
@@ -169,12 +169,25 @@ pub struct DeviceInterruptHooks {
     pub unmask: fn(u32),
 }
 
-/// The platform's surface for stopping a granted device's bus mastering
-/// when its owner lets go or is killed.
+/// The platform's surface for enabling, translating, and stopping a granted
+/// device's bus mastering across claim and reclaim.
 ///
-/// Called from task context in [`GrantLease`](super::GrantLease)'s drop
-/// before any pinned DMA buffer returns to the pool.
+/// Called from task context in [`DeviceGrantRegistry::claim`](super::DeviceGrantRegistry::claim),
+/// [`GrantLease::dma_alloc`](super::GrantLease::dma_alloc), and
+/// [`GrantLease`](super::GrantLease)'s drop before any pinned DMA buffer
+/// returns to the pool.
 pub struct DeviceDmaHooks {
+    /// Prepare `grant` to issue DMA once an owner claims it (for example,
+    /// enabling PCI Memory Space and Bus Master Enable after a prior reclaim
+    /// quiesced the function).
+    pub activate: fn(&DeviceGrant),
+    /// Map a newly pinned physical run into `grant`'s bus address space and
+    /// return the address the device must issue to reach it.
+    ///
+    /// On a direct-DMA device this returns `physical.start`; on a device
+    /// confined behind a dynamic IOMMU domain this maps the run into that
+    /// domain and returns its I/O virtual address.
+    pub map: fn(&DeviceGrant, PhysicalRange) -> Result<u64, GrantError>,
     /// Stop `grant` from issuing DMA into `buffers` — by disabling bus
     /// mastering, resetting the function, or unmapping `buffers` from its
     /// IOMMU domain.
@@ -184,6 +197,22 @@ pub struct DeviceDmaHooks {
     /// `false` leaves those buffers quarantined on the published device
     /// until a later owner resets the hardware and releases them.
     pub quiesce: fn(&DeviceGrant, &[DmaBuffer]) -> bool,
+}
+
+impl DeviceDmaHooks {
+    /// Default DMA activation hook for platforms that require no bus-master
+    /// setup on claim.
+    pub fn noop_activate(_grant: &DeviceGrant) {}
+
+    /// Default DMA mapping hook using the grant's static [`DmaTranslation`].
+    pub fn direct_map(grant: &DeviceGrant, physical: PhysicalRange) -> Result<u64, GrantError> {
+        grant
+            .dma()
+            .capability
+            .translation
+            .device_range(physical.start, physical.bytes)
+            .map_err(|_| GrantError::Unreachable)
+    }
 }
 
 static VM_HOOKS: Once<&'static DeviceVmHooks> = Once::new();
@@ -222,6 +251,25 @@ pub fn install_device_dma_hooks(hooks: &'static DeviceDmaHooks) {
         core::ptr::eq(*installed, hooks),
         "device DMA hooks were installed more than once"
     );
+}
+
+/// Enable bus mastering for `grant` when an owner claims it.
+pub(crate) fn activate_device_dma(grant: &DeviceGrant) {
+    if let Some(hooks) = DMA_HOOKS.get() {
+        (hooks.activate)(grant);
+    }
+}
+
+/// Map `physical` into `grant`'s bus address space, returning the device
+/// address the hardware must issue to reach it.
+pub(crate) fn map_device_dma(
+    grant: &DeviceGrant,
+    physical: PhysicalRange,
+) -> Result<u64, GrantError> {
+    match DMA_HOOKS.get() {
+        Some(hooks) => (hooks.map)(grant, physical),
+        None => DeviceDmaHooks::direct_map(grant, physical),
+    }
 }
 
 /// Ask the platform to stop `grant`'s DMA into `buffers` before they are
@@ -488,7 +536,11 @@ pub(crate) mod test_hooks {
     }
 
     static INTERRUPTS: DeviceInterruptHooks = DeviceInterruptHooks { mask, unmask };
-    static DMA: DeviceDmaHooks = DeviceDmaHooks { quiesce };
+    static DMA: DeviceDmaHooks = DeviceDmaHooks {
+        activate: DeviceDmaHooks::noop_activate,
+        map: DeviceDmaHooks::direct_map,
+        quiesce,
+    };
 
     /// Install the recording tables, idempotently.
     pub fn install() {

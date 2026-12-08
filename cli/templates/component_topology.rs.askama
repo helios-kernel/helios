@@ -25,7 +25,7 @@ pub const GENERATED_TOPOLOGY: ComponentTopology = ComponentTopology {
             {%- when RunnerSpec::Realm %}RunnerSpec::Realm{%- when RunnerSpec::Wasm(w) %}RunnerSpec::Wasm(WasmRunnerSpec {
                 program: Cow::Borrowed({{ Self::str_lit(w.program.as_ref()) }}),
                 sharding: {% match w.sharding %}{% when WasmSharding::Singleton %}WasmSharding::Singleton{% when WasmSharding::PerProcessor %}WasmSharding::PerProcessor{% endmatch %},
-                provider: {% match w.provider %}{% when None %}None{% when Some(ProviderSlot::Compiler) %}Some(ProviderSlot::Compiler){% when Some(ProviderSlot::HttpClient) %}Some(ProviderSlot::HttpClient){% when Some(ProviderSlot::Surface) %}Some(ProviderSlot::Surface){% endmatch %},
+                provider: {% match w.provider %}{% when None %}None{% when Some(ProviderSlot::Compiler) %}Some(ProviderSlot::Compiler){% when Some(ProviderSlot::HttpClient) %}Some(ProviderSlot::HttpClient){% when Some(ProviderSlot::Surface) %}Some(ProviderSlot::Surface){% when Some(ProviderSlot::Audio) %}Some(ProviderSlot::Audio){% endmatch %},
                 args: Cow::Borrowed(&[{% for a in w.args.iter() %}{% if !loop.first %}, {% endif %}Cow::Borrowed({{ Self::str_lit(a.as_ref()) }}){% endfor %}]),
                 env: Cow::Borrowed(&[{% for e in w.env.iter() %}{% if !loop.first %}, {% endif %}EnvVarSpec { key: Cow::Borrowed({{ Self::str_lit(e.key.as_ref()) }}), value: Cow::Borrowed({{ Self::str_lit(e.value.as_ref()) }}) }{% endfor %}]),
                 cwd: {% match w.cwd %}{% when Some(c) %}Some(Cow::Borrowed({{ Self::str_lit(c.as_ref()) }})){% when None %}None{% endmatch %},
@@ -75,6 +75,7 @@ pub const GENERATED_TOPOLOGY: ComponentTopology = ComponentTopology {
                 hv: {{ node.requires.hv }},
                 native: {{ node.requires.native }},
                 vsock: {{ node.requires.vsock }},
+                device_match: {% match node.requires.device_match %}{% when Some(m) %}Some(Cow::Borrowed({{ Self::str_lit(m.as_ref()) }})){% when None %}None{% endmatch %},
             },
             after: Cow::Borrowed(&[{% for d in node.after.iter() %}{% if !loop.first %}, {% endif %}{{ d }}{% endfor %}]),
             mounts: Cow::Borrowed(&[{% for m in node.mounts.iter() %}

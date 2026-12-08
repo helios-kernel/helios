@@ -18,7 +18,7 @@ bare_metal_packages := "helios-aarch64 helios-riscv helios-x86"
 # `helios-api` WIT worlds and cannot share a feature-unified cargo invocation.
 # Excluded from `clippy-host`, linted one by one in `clippy-programs`, and
 # tested one by one in `test-libraries`.
-guest_program_packages := "helios-audio-test helios-compositor helios-console-session helios-cpu helios-date helios-display-test helios-gpu-test helios-http-client helios-init helios-input-test helios-inspector-host helios-inspector-tls helios-inspector-worker helios-nu-shell helios-oob-load helios-perf helios-ping helios-pride-flag helios-procbench helios-sched-tasks helios-stack-test helios-surface-test helios-sysctl helios-vmm-program helios-webgpu-provider"
+guest_program_packages := "helios-audio-test helios-compositor helios-console-session helios-cpu helios-date helios-display-test helios-gpu-test helios-hda-driver helios-http-client helios-init helios-input-test helios-inspector-host helios-inspector-tls helios-inspector-worker helios-nu-shell helios-oob-load helios-perf helios-ping helios-pride-flag helios-procbench helios-sched-tasks helios-stack-test helios-surface-test helios-sysctl helios-vmm-program helios-webgpu-provider"
 
 # The packages whose tests `test-kernel` runs (all targets, including
 # integration tests such as `hal_layering`), and the host tools (plus
@@ -45,7 +45,7 @@ check-target target package:
     #!/usr/bin/env bash
     set -euo pipefail
     out_dir="{{ repo_root }}/target/kernel-prebuild/{{ target }}/{{ default_profile }}"
-    {{ cli }} kernel-keys --out-dir "${out_dir}"
+    just kernel-keys "${out_dir}"
     export HELIOS_KERNEL_ROOT_PUBLIC_KEY="${out_dir}/helios-root-public.key"
     build_std="{{ if target == build_std_target { build_std_flag } else { "" } }}"
     # Unquoted on purpose: an empty value must expand to no argument.
@@ -90,12 +90,12 @@ clippy-host:
     # `clippy-programs`.
     target="$(rustc -vV | sed -n 's/^host: //p')"
     out_dir="{{ repo_root }}/target/kernel-prebuild/${target}/{{ default_profile }}"
-    {{ cli }} kernel-keys --out-dir "${out_dir}"
+    just kernel-keys "${out_dir}"
     export HELIOS_KERNEL_ROOT_PUBLIC_KEY="${out_dir}/helios-root-public.key"
     export HELIOS_KERNEL_ROOT_SECRET_KEY="${out_dir}/helios-root-secret.key"
     # `helios-venus` generates its protocol module from the pinned
     # venus-protocol inputs when it builds.
-    {{ cli }} venus-protocol-fetch
+    just venus-protocol-fetch
     cargo clippy -p helios-sync --all-targets --features runtime -- -D warnings
     cargo clippy -p helios-unix --all-targets --features runtime -- -D warnings
     cargo clippy -p helios-linux --all-targets --features runtime -- -D warnings
@@ -117,7 +117,7 @@ clippy-programs:
     # `helios-venus` generates its protocol module from the pinned
     # venus-protocol inputs when `helios-gpu-test` or `helios-webgpu-provider`
     # builds.
-    {{ cli }} venus-protocol-fetch
+    just venus-protocol-fetch
     # One program per invocation: they select mutually exclusive
     # `helios-api` worlds, and a single invocation covering several of
     # them would unify those features and fail to build.
@@ -130,7 +130,7 @@ clippy-programs:
 clippy-programs-shard shard total:
     #!/usr/bin/env bash
     set -euo pipefail
-    {{ cli }} venus-protocol-fetch
+    just venus-protocol-fetch
     read -ra packages <<< "{{ guest_program_packages }}"
     count="${#packages[@]}"
     start=$(( ({{ shard }} - 1) * count / {{ total }} ))
@@ -203,7 +203,7 @@ warm-test-kernel:
     set -euo pipefail
     target="$(rustc -vV | sed -n 's/^host: //p')"
     out_dir="{{ repo_root }}/target/kernel-prebuild/${target}/{{ default_profile }}"
-    {{ cli }} kernel-keys --out-dir "${out_dir}"
+    just kernel-keys "${out_dir}"
     export HELIOS_KERNEL_ROOT_PUBLIC_KEY="${out_dir}/helios-root-public.key"
     export HELIOS_KERNEL_ROOT_SECRET_KEY="${out_dir}/helios-root-secret.key"
     cargo nextest run --no-run {{ kernel_unit_packages }}
@@ -222,7 +222,7 @@ test-libraries-core:
     # the CLI fetches and hash-verifies; the parity test then compares the
     # generated encoders with the pinned Mesa generator's output. The ACPI
     # library runs QEMU's own CPU hotplug AML from pinned tables.
-    {{ cli }} venus-protocol-fetch
+    just venus-protocol-fetch
     just acpi-tables-fetch
     cargo nextest run -p helios-sync -p helios-unix -p helios-linux \
         --features helios-sync/runtime,helios-unix/runtime,helios-linux/runtime
@@ -251,7 +251,7 @@ test-libraries-core:
 test-libraries-user:
     #!/usr/bin/env bash
     set -euo pipefail
-    {{ cli }} venus-protocol-fetch
+    just venus-protocol-fetch
     cargo nextest run -p helios-webgpu --features runtime
     # Guest programs select mutually exclusive `helios-api` WIT worlds and
     # cannot share one feature-unified cargo invocation. Run every program in
@@ -298,7 +298,7 @@ test-libraries-user:
 test-programs:
     #!/usr/bin/env bash
     set -euo pipefail
-    {{ cli }} venus-protocol-fetch
+    just venus-protocol-fetch
     while IFS= read -r package; do
         cargo nextest run -p "${package}"
     done < <(cargo metadata --no-deps --format-version 1 | python3 -c '
@@ -359,18 +359,19 @@ test-programs:
 test-programs-shard shard total:
     #!/usr/bin/env bash
     set -euo pipefail
-    {{ cli }} venus-protocol-fetch
-    idx=0
+    just venus-protocol-fetch
     while IFS= read -r package; do
-        if (( idx % {{ total }} == {{ shard }} - 1 )); then
-            cargo nextest run -p "${package}"
-        fi
-        idx=$((idx + 1))
+        cargo nextest run -p "${package}"
     done < <(cargo metadata --no-deps --format-version 1 | python3 -c '
     import json, os, re, sys
+    shard = int(sys.argv[1])
+    total = int(sys.argv[2])
+    if not (1 <= shard <= total):
+        raise SystemExit(f"invalid shard {shard}/{total}")
     test_attr = re.compile(r"#\s*\[\s*(?:[a-zA-Z0-9_:]+::)?test\b")
     pkgs = {p["name"]: p for p in json.load(sys.stdin)["packages"]}
-    for name in sys.argv[1:]:
+    tested = []
+    for name in sys.argv[3:]:
         p = pkgs[name]
         has_test = any("test" in t["kind"] for t in p["targets"])
         if not has_test:
@@ -386,9 +387,25 @@ test-programs-shard shard total:
                     if has_test:
                         break
         if has_test:
-            print(name)
-    ' {{ guest_program_packages }})
-    if (( {{ shard }} == 1 )); then
+            tested.append(name)
+    # Measured compile weights (seconds on partial cache miss) so heavy crates
+    # such as `helios-nu-shell` and `helios-http-client` land on separate shards.
+    weights = {
+        "helios-nu-shell": 345,
+        "helios-http-client": 200,
+        "helios-init": 105,
+        "helios-inspector-host": 50,
+    }
+    loads = [0] * total
+    buckets = [[] for _ in range(total)]
+    for name in sorted(tested, key=lambda n: (-weights.get(n, 10), n)):
+        target_shard = min(range(total), key=lambda i: (loads[i], i))
+        buckets[target_shard].append(name)
+        loads[target_shard] += weights.get(name, 10)
+    for name in sorted(buckets[shard - 1]):
+        print(name)
+    ' "{{ shard }}" "{{ total }}" {{ guest_program_packages }})
+    if (( {{ shard }} == {{ total }} )); then
         while IFS= read -r manifest; do
             cargo nextest run \
                 --manifest-path "${manifest}" \
@@ -481,6 +498,114 @@ test-btrfs-mkfs:
 # each replay to Linux's. Needs btrfs-progs on PATH.
 test-btrfs-log-replay images:
     HELIOS_BTRFS_LOG_IMAGES="{{ images }}" cargo nextest run -p helios-btrfs --features write --test images --run-ignored ignored-only -E 'test(/^log_replay::/)'
+# Prepare the Ed25519 trusted-root keypair in `out_dir` without compiling
+# `helios-cli`. When `HELIOS_ROOT_SECRET_KEY` is set, reads that 32-byte seed
+# in place and writes only `helios-root-public.key`; otherwise creates a
+# mode-0600 `helios-root-secret.key` in `out_dir` if absent and derives its
+# public half. Existing matching `helios-root-public.key` is left untouched so
+# Cargo's `rerun-if-changed` mtime stays stable.
+kernel-keys out_dir:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    python3 - "{{ out_dir }}" <<'PY'
+    import os, stat, subprocess, sys
+
+    out_dir = sys.argv[1]
+    os.makedirs(out_dir, exist_ok=True)
+    pub_path = os.path.join(out_dir, "helios-root-public.key")
+    supplied = os.environ.get("HELIOS_ROOT_SECRET_KEY")
+
+    def read_seed(path):
+        st = os.stat(path)
+        mode = stat.S_IMODE(st.st_mode)
+        if mode & 0o077:
+            raise SystemExit(f"{path} is a secret key with mode {mode:03o}; it must be readable by its owner alone (600)")
+        with open(path, "rb") as fh:
+            data = fh.read()
+        if len(data) != 32:
+            raise SystemExit(f"{path} must hold a 32-byte Ed25519 secret key, got {len(data)}")
+        return data
+
+    if supplied:
+        if not os.path.isfile(supplied):
+            raise SystemExit(f"HELIOS_ROOT_SECRET_KEY {supplied} is not a file")
+        seed = read_seed(supplied)
+    else:
+        secret_path = os.path.join(out_dir, "helios-root-secret.key")
+        if os.path.isfile(secret_path):
+            seed = read_seed(secret_path)
+        else:
+            seed = os.urandom(32)
+            fd = os.open(secret_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(fd, seed)
+            finally:
+                os.close(fd)
+
+    # RFC 8410 Ed25519 PKCS#8 OneAsymmetricKey prefix (16 bytes) + 32-byte seed.
+    pkcs8 = bytes.fromhex("302e020100300506032b657004220420") + seed
+    spki = subprocess.check_output(
+        ["openssl", "pkey", "-inform", "DER", "-pubout", "-outform", "DER"],
+        input=pkcs8,
+    )
+    spki_prefix = bytes.fromhex("302a300506032b6570032100")
+    if len(spki) != 44 or spki[:12] != spki_prefix:
+        raise SystemExit(f"unexpected Ed25519 SPKI output from openssl ({len(spki)} bytes)")
+    pub = spki[12:]
+    if not (os.path.isfile(pub_path) and open(pub_path, "rb").read() == pub):
+        with open(pub_path, "wb") as fh:
+            fh.write(pub)
+    PY
+
+# Fetch the pinned venus-protocol inputs `venus/protocol-inputs.toml` names
+# into `target/venus-protocol` (or `$HELIOS_VENUS_PROTOCOL_DIR`) without
+# compiling `helios-cli`, verifying every file against its pinned SHA-256.
+venus-protocol-fetch:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    python3 - "{{ repo_root }}/venus/protocol-inputs.toml" "${HELIOS_VENUS_PROTOCOL_DIR:-{{ repo_root }}/target/venus-protocol}" <<'PY'
+    import concurrent.futures, hashlib, os, re, subprocess, sys
+
+    manifest_path, cache_dir = sys.argv[1], sys.argv[2]
+    entry_re = re.compile(
+        r'\{\s*path\s*=\s*"([^"]+)"\s*,\s*url\s*=\s*"([^"]+)"\s*,\s*sha256\s*=\s*"([0-9a-f]{64})"\s*\}'
+    )
+    entries = entry_re.findall(open(manifest_path, encoding="utf-8").read())
+    if not entries:
+        raise SystemExit(f"no pinned files found in {manifest_path}")
+
+    def sha256_file(path):
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    def ensure_file(item):
+        rel_path, url, expected = item
+        dest = os.path.join(cache_dir, rel_path)
+        if os.path.isfile(dest) and sha256_file(dest) == expected:
+            return
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        part = f"{dest}.part.{os.getpid()}"
+        try:
+            subprocess.run(
+                ["curl", "--fail", "--silent", "--show-error", "--location", "--retry", "3", "--output", part, url],
+                check=True,
+            )
+            actual = sha256_file(part)
+            if actual != expected:
+                raise SystemExit(f"{url} answered SHA-256 {actual}, expected {expected} for {rel_path}")
+            os.replace(part, dest)
+        finally:
+            if os.path.exists(part):
+                os.unlink(part)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        for _ in pool.map(ensure_file, entries):
+            pass
+    PY
+
 # Fetch the ACPI tables `acpi/tests/qemu-tables.sha256` pins — QEMU's own
 # expected tables for its q35 machine, from its `tests/data/acpi` at the
 # v9.2.0 commit — into `target/acpi-tables` (or `$HELIOS_ACPI_TABLES_DIR`).
@@ -514,7 +639,7 @@ clippy-target target package:
     #!/usr/bin/env bash
     set -euo pipefail
     out_dir="{{ repo_root }}/target/kernel-prebuild/{{ target }}/{{ default_profile }}"
-    {{ cli }} kernel-keys --out-dir "${out_dir}"
+    just kernel-keys "${out_dir}"
     export HELIOS_KERNEL_ROOT_PUBLIC_KEY="${out_dir}/helios-root-public.key"
     # Two invocations, for the same reason `check-target` uses explicit
     # features: cargo would otherwise unify helios-kernel's host defaults with
@@ -580,7 +705,7 @@ check-host:
         exit 1
     fi
     out_dir="{{ repo_root }}/target/kernel-prebuild/${target}/{{ default_profile }}"
-    {{ cli }} kernel-keys --out-dir "${out_dir}"
+    just kernel-keys "${out_dir}"
     export HELIOS_KERNEL_ROOT_PUBLIC_KEY="${out_dir}/helios-root-public.key"
     cargo check \
         -p helios-kernel \
@@ -629,10 +754,30 @@ warm-test-embedded-debugger:
     set -euo pipefail
     target="$(rustc -vV | sed -n 's/^host: //p')"
     out_dir="{{ repo_root }}/target/kernel-prebuild/${target}/{{ default_profile }}"
-    {{ cli }} kernel-keys --out-dir "${out_dir}"
+    just kernel-keys "${out_dir}"
     export HELIOS_KERNEL_ROOT_PUBLIC_KEY="${out_dir}/helios-root-public.key"
     export HELIOS_BOOTFS="${out_dir}/helios-bootfs"
     cargo nextest run --no-run -p helios-hosted
+
+# Stage and verify the WASI/WASIX tooling artifacts under `artifacts/`.
+wasi-tools-build *args:
+    {{ cli }} wasi-tools build {{ args }}
+
+# Run the local WASI/WASIX smoke suite through `helios-inspector`.
+wasi-tools-smoke *args:
+    {{ cli }} wasi-tools smoke {{ args }}
+
+# Run the Helios WASI workload benchmark suite.
+bench-workload *args:
+    {{ cli }} bench workload {{ args }}
+
+# Run the in-kernel compiler AOT benchmark.
+bench-aot *args:
+    {{ cli }} bench aot {{ args }}
+
+# Cross-build Linux-native benchmark counterparts for a guest architecture.
+bench-native *args:
+    {{ cli }} bench native {{ args }}
 
 # Unit tests and lint of the benchmark-suite tooling (tools/bench); no benchmark runs.
 check-bench-tools:

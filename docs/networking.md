@@ -168,8 +168,8 @@ on `vhost=on`. Capture runs are diagnostic only, not network performance
 evidence. Take the multi-queue vhost-net measurement separately; that is
 also why the CI performance lane takes no capture.
 
-`workload-bench.sh` adds `--net-pcap` whenever
-`HELIOS_WORKLOAD_BENCH_NET_PCAP` is set and a runtime directory was
+`helios-cli bench workload` adds `--net-pcap` whenever
+`--net-pcap` / `HELIOS_WORKLOAD_BENCH_NET_PCAP` is set and a runtime directory was
 asked for, and writes `net.pcap` into that directory — one per boot,
 because each workload class is its own VM and a shared path would let
 the second class overwrite the first's capture. The runtime directory

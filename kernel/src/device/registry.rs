@@ -29,7 +29,7 @@ use alloc::vec::Vec;
 use super::grant::{DeviceGrant, DeviceName, GrantError, GrantInterrupt};
 use super::interrupt::InterruptRelay;
 use super::lease::{GrantLease, PublishedDevice};
-use super::platform::device_hooks_installed;
+use super::platform::{activate_device_dma, device_hooks_installed};
 use crate::buffer::ViewGroup;
 use crate::io::ExternalInterruptHandler;
 use crate::process::DeviceGrantClaimCap;
@@ -145,6 +145,7 @@ impl DeviceGrantRegistry {
                 let interrupts = device.relay().stats();
                 GrantedDeviceSnapshot {
                     name: *device.grant.name(),
+                    hardware_id: *device.grant.hardware_id(),
                     region_bytes: device.grant.region_bytes(),
                     regions: device.grant.regions().len() as u32,
                     interrupt_count: device.grant.interrupts().len() as u32,
@@ -199,6 +200,7 @@ impl DeviceGrantRegistry {
             .claimed
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| GrantError::AlreadyClaimed)?;
+        activate_device_dma(&device.grant);
         tracing::info!(
             target: "helios_kernel::device",
             device = name,
@@ -262,6 +264,8 @@ impl ExternalInterruptHandler for DeviceInterruptRoute {
 pub struct GrantedDeviceSnapshot {
     /// The name discovery published, which is the firmware's own.
     pub name: DeviceName,
+    /// Hardware classification reported by discovery.
+    pub hardware_id: DeviceName,
     /// Register space the grant covers, across all its regions.
     pub region_bytes: u64,
     pub regions: u32,

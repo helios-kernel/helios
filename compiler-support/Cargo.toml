@@ -8,8 +8,8 @@ publish = false
 cranelift-codegen = { workspace = true, features = ["std", "timing"] }
 helios-artifact.workspace = true
 rayon = "1.12.0"
-thiserror = "2.0.20"
-wasmparser = { version = "0.263.0", default-features = false, features = ["std"] }
+thiserror = "2.0.21"
+wasmparser = { version = "0.264.0", default-features = false, features = ["std"] }
 wasmtime = { workspace = true, features = ["all-arch", "component-model", "component-model-async-compile", "cranelift", "gc-null", "parallel-compilation", "std", "threads"] }
 
 [dev-dependencies]

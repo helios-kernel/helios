@@ -7,9 +7,11 @@ publish = false
 [features]
 default = ["channel", "fs", "http", "inspect", "io", "net", "programs", "serial", "sync", "task", "tracing"]
 audio = ["dep:thiserror"]
+audio-driver = ["device", "task", "dep:thiserror"]
 btrfs = []
 channel = ["dep:async-channel"]
 compositor = ["surface"]
+device = ["dep:thiserror"]
 display = ["dep:thiserror"]
 gpu = ["sync", "dep:thiserror"]
 input = ["dep:helios-hal", "dep:thiserror"]
@@ -46,17 +48,17 @@ webgpu-provider = ["gpu", "surface", "sync", "task"]
 async-channel = { version = "2.5.0", optional = true }
 executor-core = { version = "0.7.2", default-features = false, features = ["async-task", "std"], optional = true }
 futures-io = { version = "0.3.34", optional = true }
-futures-lite = { version = "2.6.1", optional = true }
+futures-lite = { version = "2.7.0", optional = true }
 helios-api-macro = { path = "../api-macro" }
 helios-hal = { path = "../hal", optional = true }
 helios-oci = { workspace = true, optional = true }
 http-kit-io = { git = "https://github.com/zen-rs/http-kit", branch = "main", default-features = false, optional = true }
 thiserror = { version = "2.0.21", default-features = false, optional = true }
 wit-bindgen = { workspace = true, features = ["async", "async-spawn", "inter-task-wakeup", "macros", "realloc"] }
-zerocopy = { version = "0.8.57", default-features = false, features = ["derive"], optional = true }
+zerocopy = { version = "0.8.66", default-features = false, features = ["derive"], optional = true }
 
 [dev-dependencies]
-futures-lite = { version = "2.6.1", default-features = false, features = ["std"] }
+futures-lite = { version = "2.7.0", default-features = false, features = ["std"] }
 
 [target.'cfg(all(target_os = "wasi", not(target_env = "p1")))'.dependencies]
 zenwave = { workspace = true, features = ["wasi-backend"], optional = true }

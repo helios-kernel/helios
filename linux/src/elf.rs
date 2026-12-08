@@ -99,7 +99,7 @@ impl<'a> Image<'a> {
     pub fn parse(bytes: &'a [u8], abi: Abi, user_end: u64) -> Result<Self, Error> {
         let file = ElfFile64::parse(bytes)?;
         let endian = file.endian();
-        if file.elf_header().e_machine(endian) != abi.elf_machine() || !file.is_little_endian() {
+        if file.elf_header().e_machine(endian).0 != abi.elf_machine() || !file.is_little_endian() {
             return Err(Error::UnsupportedImage);
         }
         let kind = match file.elf_header().e_type(endian) {
@@ -156,7 +156,7 @@ impl<'a> Image<'a> {
                                     && address % align != header.p_offset(endian) % align)))
                         || !headers.iter().any(|load| {
                             load.p_type(endian) == PT_LOAD
-                                && load.p_flags(endian) & PF_R != 0
+                                && load.p_flags(endian).contains(PF_R)
                                 && address >= load.p_vaddr(endian)
                                 && (size == 0
                                     || load
@@ -194,8 +194,8 @@ impl<'a> Image<'a> {
             if (kind == ImageKind::Executable && address < PAGE)
                 || end > user_end
                 || data.len() as u64 > size
-                || flags & !(PF_R | PF_W | PF_X) != 0
-                || flags & PF_R == 0
+                || flags.without(PF_R | PF_W | PF_X).0 != 0
+                || !flags.contains(PF_R)
                 // PF_W | PF_X loads writable and executable: fs/binfmt_elf.c
                 // `load_elf_binary` maps each PT_LOAD through `elf_map` with
                 // `make_prot(p_flags)`, which turns PF_W and PF_X into
@@ -224,8 +224,8 @@ impl<'a> Image<'a> {
                     return Err(Error::Overlap);
                 }
             }
-            entry_valid |=
-                flags & PF_X != 0 && (address..address + data.len() as u64).contains(&file.entry());
+            entry_valid |= flags.contains(PF_X)
+                && (address..address + data.len() as u64).contains(&file.entry());
         }
         if !entry_valid {
             return Err(Error::InvalidEntry);
@@ -406,8 +406,8 @@ impl<'a> Image<'a> {
                     address,
                     memory_size,
                     bytes,
-                    writable: header.p_flags(endian) & PF_W != 0,
-                    executable: header.p_flags(endian) & PF_X != 0,
+                    writable: header.p_flags(endian).contains(PF_W),
+                    executable: header.p_flags(endian).contains(PF_X),
                 })
             })
     }

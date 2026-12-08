@@ -199,4 +199,30 @@ mod tests {
         );
         assert_eq!(firmware.ejected, [P1]);
     }
+
+    /// A repeated Device Check (`Insert`) on a processor that is already
+    /// online is idempotent: it completes without restarting the processor.
+    #[test]
+    fn repeated_insert_on_online_processor_completes_idempotently() {
+        test_processor_identity::set(P0);
+        let cpu = RecordingSmpCpu::new(0, 2);
+        let group = crate::ExecutorGroup::new(single_node_pool(2));
+        let executor = Executor::new(group, ProgressCounter::new(), P0);
+        group.bring_processor_online(P0);
+        group.bring_processor_online(P1);
+        group.lifecycle().mark_online_for_test(P0);
+        group.lifecycle().mark_online_for_test(P1);
+        let control = ProcessorControl::new(cpu, executor.group());
+        let mut firmware = RecordingFirmware::default();
+
+        let duplicate = HotplugRequest {
+            processor: P1,
+            action: HotplugAction::Insert,
+        };
+        assert_eq!(
+            run(answer(&control, &mut firmware, duplicate)),
+            HotplugOutcome::Completed
+        );
+        assert!(firmware.ejected.is_empty());
+    }
 }

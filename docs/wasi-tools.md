@@ -11,10 +11,10 @@ Helios WASIX conformance modules are boot filesystem artifacts recorded in
 From repository root:
 
 ```bash
-tools/wasi-apps/build.sh
+cargo run -p helios-cli -- wasi-tools build
 ```
 
-This script:
+This command (`just wasi-tools-build`):
 
 1. Downloads the official CPython 3.14.4 WASI build
    (`brettcannon/cpython-wasi-build`).
@@ -106,9 +106,9 @@ Artifacts produced:
 The CPython download requires network. To re-stage in an offline
 environment, place a pre-downloaded
 `python-${VERSION}-wasi_sdk-24.zip` somewhere and pass its path via
-`CPYTHON_WASI_ZIP=/path/to/zip tools/wasi-apps/build.sh`. The bytecode
-step downloads the pinned wasmtime CLI the same way; pass a local binary
-via `WASMTIME_BIN=/path/to/wasmtime` to skip that download.
+`cargo run -p helios-cli -- wasi-tools build --cpython-wasi-zip /path/to/zip`.
+The bytecode step downloads the pinned wasmtime CLI the same way; pass a local
+binary via `--wasmtime-bin /path/to/wasmtime` to skip that download.
 
 The shell and coreutils artifacts must be official Wasmer package payloads.
 QuickJS is built locally from the matching QuickJS-NG source archive so the
@@ -125,29 +125,29 @@ QuickJS-NG source with native SIMD enabled.
 In an offline environment, pass the raw modules:
 
 ```bash
-WASIX_DASH_WASM=/path/to/official/dash.wasm \
-WASIX_BASH_WASM=/path/to/official/bash.wasm \
-QUICKJS_WASM=/path/to/official/qjs.wasm \
-COREUTILS_WASM=/path/to/official/coreutils.wasm \
-tools/wasi-apps/build.sh
+cargo run -p helios-cli -- wasi-tools build \
+  --wasix-dash-wasm /path/to/official/dash.wasm \
+  --wasix-bash-wasm /path/to/official/bash.wasm \
+  --quickjs-wasm /path/to/official/qjs.wasm \
+  --coreutils-wasm /path/to/official/coreutils.wasm
 ```
 
-`QUICKJS_WASM` must already contain wasm SIMD instructions. To avoid a network
+`--quickjs-wasm` must already contain wasm SIMD instructions. To avoid a network
 fetch while still building QuickJS locally, pass the source archive:
 
 ```bash
-QUICKJS_SOURCE_ARCHIVE=/path/to/quickjs-ng-0.14.0.tar.gz \
-tools/wasi-apps/build.sh
+cargo run -p helios-cli -- wasi-tools build \
+  --quickjs-source-archive /path/to/quickjs-ng-0.14.0.tar.gz
 ```
 
 For the Wasmer-provided shell/coreutils artifacts, a pinned WEBc image can
 also be supplied:
 
 ```bash
-WASIX_DASH_WEBC=/path/to/dash.webc \
-WASIX_BASH_WEBC=/path/to/bash.webc \
-COREUTILS_WEBC=/path/to/coreutils.webc \
-tools/wasi-apps/build.sh
+cargo run -p helios-cli -- wasi-tools build \
+  --wasix-dash-webc /path/to/dash.webc \
+  --wasix-bash-webc /path/to/bash.webc \
+  --coreutils-webc /path/to/coreutils.webc
 ```
 
 `helios-cli kernel-prebuild` compiles declared boot artifacts into signed
@@ -273,45 +273,47 @@ ok
 The complete local smoke gate for the staged real artifacts is:
 
 ```bash
-tools/wasi-apps/smoke.sh
+cargo run -p helios-cli -- wasi-tools smoke
 ```
 
-It runs the AArch64/HVF VM path for standard dash, the wall clock the
-kernel seeded from the platform RTC, Bash plus coreutils
+It runs the AArch64/HVF VM path (`just wasi-tools-smoke`) for standard dash,
+the wall clock the kernel seeded from the platform RTC, Bash plus coreutils
 pipeline/redirection/script/cwd/env/exit-status behavior, QuickJS,
 CPython stdlib imports, the refusal of a guest-written cwasm whose
 signature does not verify (an unchanged copy of a bootfs cwasm still
 verifies and runs; only boot-payload bytes skip the check), and an ICMP
 echo against the slirp gateway. The `smoke-x86-64` CI lane runs the same
-cwasm refusal step under KVM. Set
-`HELIOS_WASI_SMOKE_RELEASE=1` when the smoke should rebuild and boot
-release artifacts. Set `HELIOS_WASI_SMOKE_CURL=1` to include the networked
-curl smoke (run twice, once by bootfs path and once by bare name, so both
-`argv[0]` shapes stay covered) and a ping resolved through DNS.
+cwasm refusal step under KVM. Pass `--release` when the smoke should rebuild
+and boot release artifacts, `--curl` to include the networked curl smoke (run
+twice, once by bootfs path and once by bare name, so both `argv[0]` shapes
+stay covered) and a ping resolved through DNS, and `--arch` / `--cpu` /
+`--smp` to override the guest configuration.
 
 The compiler-plugin performance gate for the staged curl artifact is:
 
 ```bash
-tools/wasi-apps/aot-bench.sh
+cargo run -p helios-cli -- bench aot
 ```
 
-It runs the release AArch64/HVF `aot-bench` workload for
+It runs the release AArch64/HVF `aot-bench` workload (`just bench-aot`) for
 `artifacts/wasi-tools/curl.wasm`, writes the full log under
 `target/perf-baselines/`, and prints the median `elapsed_ms` across
-iterations 2..N. Set `HELIOS_AOT_BENCH_COMPILER_TIMING=1` to include the
-compiler pass breakdown when diagnosing a regression.
+iterations 2..N. Pass `--compiler-timing` (or set
+`HELIOS_AOT_BENCH_COMPILER_TIMING=1`) to include the compiler pass breakdown
+when diagnosing a regression.
 
 The real-software workload performance gate is:
 
 ```bash
-tools/wasi-apps/workload-bench.sh
+cargo run -p helios-cli -- bench workload
 ```
 
-It boots one release AArch64/HVF VM and measures repeated guest executions
-for process startup, stdio pipe throughput, filesystem-heavy shell work,
-CPython, QuickJS, and local TCP throughput. Logs are written under
-`target/perf-baselines/`. Set `HELIOS_WORKLOAD_BENCH_WORKLOADS` to a
-comma-separated workload list when narrowing a run.
+It boots one release AArch64/HVF VM (`just bench-workload`) and measures
+repeated guest executions for process startup, stdio pipe throughput,
+filesystem-heavy shell work, CPython, QuickJS, and local TCP throughput.
+Logs are written under `target/perf-baselines/`. Pass `--workload <name>`
+(or set `HELIOS_WORKLOAD_BENCH_WORKLOADS` to a comma-separated workload list)
+when narrowing a run.
 
 The Helios/Linux gap report has three timing lines: Helios, native Fedora
 under QEMU, and Wasmtime running the same wasm artifact inside that Fedora
@@ -421,7 +423,7 @@ Expected output contains:
   as a WASI preview1 core module. In bootfs
   the stdlib is mounted under `usr/local/lib/python3.14/`, matching the
   upstream CPython build prefix. The tree is read-only in the guest, so
-  the bytecode `build.sh` compiles is the only bytecode CPython will
+  the bytecode `helios-cli wasi-tools build` compiles is the only bytecode CPython will
   ever have there: without it every run recompiles its import closure
   from source (#374).
 - `tools/wasi-apps/curl` uses `helios_api::http` (the re-exported `zenwave`
@@ -438,9 +440,9 @@ Expected output contains:
   surfaces as a TLS certificate error. CI supplies its own CA through bootfs
   and serves valid, expired, wrong-host and self-signed certificates on the
   runner with `tools/wasi-apps/tls-smoke.py`.
-- `tools/wasi-apps/extract-webc-wasm.pl` extracts the single raw wasm atom
-  from the pinned Wasmer WEBc images. The build script validates both WEBc
-  and raw wasm SHA-256 digests before staging.
+- `helios-cli wasi-tools build` extracts the single raw wasm atom from the
+  pinned Wasmer WEBc v3 images and validates both WEBc and raw wasm SHA-256
+  digests before staging.
 - `wasmer/coreutils` is a multi-call WASIX module. Helios records each
   exposed command as its own bootfs path while preserving one source
   artifact and one provenance record.
@@ -452,7 +454,7 @@ Expected output contains:
 
 ## Contract For Future Agents
 
-- Do not remove `tools/wasi-apps/build.sh` or rename output paths
+- Do not remove `helios-cli wasi-tools build` or rename output paths
   (`artifacts/python3-root/…`, `artifacts/wasix/dash/…`,
   `artifacts/wasix/thread-futex/…`, `artifacts/wasix/continuation/…`,
   `artifacts/wasix/atomic-wait-timeout/…`, `artifacts/wasix/atomic-wait-kill/…`, `artifacts/wasix/orphan-threads/…`, `artifacts/wasix/thread-proc-exit/…`, `artifacts/wasix/thread-exec/…`, `artifacts/wasix/thread-trap/…`, `artifacts/wasi-tools/…`) without updating this document and `README.md`.

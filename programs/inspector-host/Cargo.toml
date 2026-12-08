@@ -7,15 +7,15 @@ autobins = false
 
 [dependencies]
 futures-io = { version = "0.3.34", default-features = false, features = ["std"] }
-futures-lite = { version = "2.6.1", default-features = false, features = ["std"] }
-futures-util = { version = "0.3.31", default-features = false, features = ["std", "async-await"] }
+futures-lite = { version = "2.7.0", default-features = false, features = ["std"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std", "async-await"] }
 helios-api = { path = "../../api", default-features = false, features = ["channel", "fs", "inspect", "ipc", "machine-identity", "net", "programs", "serial", "task", "vsock"] }
 helios-component-manager = { workspace = true }
 helios-inspector-protocol = { path = "../../inspector-protocol", default-features = false, features = ["auth"] }
 helios-wit-rpc = { workspace = true, default-features = false, features = ["inspector-rpc"] }
 
 [build-dependencies]
-askama = "0.15.6"
+askama = "0.16.1"
 helios-component-manager = { path = "../../component-manager", default-features = false, features = ["manifest"] }
 
 [dev-dependencies]
