@@ -98,6 +98,11 @@ impl SwapSpace {
                 out.push(Err(AddressSpaceError::Misaligned));
                 continue;
             }
+            let was_demand_zero = matches!(
+                tracker.lookup(addr),
+                crate::memory::reservations::ReservationLookup::Committed(region)
+                    if region.demand_zero
+            );
             let flags = match tracker.record_swap_out(addr, token) {
                 Ok(flags) => flags,
                 Err(error) => {
@@ -109,7 +114,7 @@ impl SwapSpace {
                 Ok(frame) => frame,
                 Err(error) => {
                     // Nothing moved; put the bookkeeping back the way it was.
-                    restore_committed(tracker, addr);
+                    restore_committed(tracker, addr, was_demand_zero);
                     out.push(Err(error));
                     continue;
                 }
@@ -392,9 +397,9 @@ fn attach_frame<F: SwapLeafFormat>(
 }
 
 /// Undoes `record_swap_out` for a page whose detach failed.
-fn restore_committed(tracker: &mut ReservationTracker, addr: VirtAddr) {
+fn restore_committed(tracker: &mut ReservationTracker, addr: VirtAddr, was_demand_zero: bool) {
     tracker
-        .take_swap_entry(addr)
+        .undo_swap_out(addr, was_demand_zero)
         .expect("a swap entry recorded under this lock is still there");
 }
 

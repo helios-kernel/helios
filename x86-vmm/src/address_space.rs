@@ -83,6 +83,18 @@ const SWAP_TOKEN_SHIFT: u32 = 12;
 /// [`RETIRED`] (bit 9), [`SWAP_MARKER`] (bit 10), and `ENTRY_ADDR_MASK`.
 const COW_BIT: u64 = PageTableFlags::BIT_11.bits();
 
+/// Software marker identifying a not-present demand-zero leaf whose physical
+/// frame is allocated and zero-filled lock-free on first access.
+///
+/// Uses bit 52 (available to software in 4-level x86-64 PTEs per Intel SDM
+/// Vol. 3A Table 4-19), completely disjoint from `PRESENT`, `WRITABLE`,
+/// `NO_EXECUTE`, `ACCESSED`, `DIRTY`, [`RETIRED`], [`SWAP_MARKER`],
+/// [`COW_BIT`], and `ENTRY_ADDR_MASK`. Desired permission bits (`WRITABLE`,
+/// `NO_EXECUTE`, etc.) are stored alongside `DEMAND_ZERO_BIT` with `PRESENT`
+/// clear so hardware never caches a translation and the page-fault handler
+/// enforces permissions and materializes the frame with one atomic CAS.
+const DEMAND_ZERO_BIT: u64 = 1 << 52;
+
 /// Bits of a present leaf preserved across a permission-only `protect`:
 /// physical address, PAT/PCD/PWT memory type, and hardware accessed/dirty bits.
 const PROTECT_PRESERVED_MASK: u64 = ENTRY_ADDR_MASK
@@ -105,7 +117,24 @@ const _: () = {
     assert!(COW_BIT & RETIRED.bits() == 0);
     assert!(COW_BIT & SWAP_MARKER == 0);
     assert!(COW_BIT & ENTRY_ADDR_MASK == 0);
+    assert!(DEMAND_ZERO_BIT & PageTableFlags::PRESENT.bits() == 0);
+    assert!(DEMAND_ZERO_BIT & PageTableFlags::WRITABLE.bits() == 0);
+    assert!(DEMAND_ZERO_BIT & PageTableFlags::NO_EXECUTE.bits() == 0);
+    assert!(DEMAND_ZERO_BIT & PageTableFlags::ACCESSED.bits() == 0);
+    assert!(DEMAND_ZERO_BIT & PageTableFlags::DIRTY.bits() == 0);
+    assert!(DEMAND_ZERO_BIT & RETIRED.bits() == 0);
+    assert!(DEMAND_ZERO_BIT & SWAP_MARKER == 0);
+    assert!(DEMAND_ZERO_BIT & COW_BIT == 0);
+    assert!(DEMAND_ZERO_BIT & ENTRY_ADDR_MASK == 0);
 };
+
+const fn demand_zero_leaf(flags: PageTableFlags) -> u64 {
+    DEMAND_ZERO_BIT | (flags.bits() & !PageTableFlags::PRESENT.bits())
+}
+
+const fn is_demand_zero_leaf(entry: u64) -> bool {
+    entry & PageTableFlags::PRESENT.bits() == 0 && entry & DEMAND_ZERO_BIT != 0
+}
 
 const fn swap_leaf_entry(token: SwapToken) -> u64 {
     let inverted = (!(token.raw() as u64) << SWAP_TOKEN_SHIFT) & ENTRY_ADDR_MASK;
@@ -523,6 +552,157 @@ impl<M: Machine> X86UserAddressSpace<M> {
         Ok(())
     }
 
+    /// Populates every leaf in `virt` with a not-present demand-zero marker
+    /// carrying `flags` without allocating or zeroing physical frames.
+    ///
+    /// Rolls back every leaf written so far on `PageTableExhausted` or
+    /// `Overlap`.
+    fn map_demand_zero_pages(
+        &self,
+        virt: VirtRange,
+        flags: PageTableFlags,
+    ) -> Result<(), AddressSpaceError> {
+        let marker = demand_zero_leaf(flags);
+        let p4 = self.level_4_table();
+        let start = virt.start.raw();
+        let end = start
+            .checked_add(virt.byte_len)
+            .unwrap_or_else(|| panic!("x86 user VA range {virt:?} overflows"));
+        let mut cursor = start;
+        let mut marked_pages = 0usize;
+
+        while cursor < end {
+            let block_start = cursor & !(LEAF_TABLE_SPAN - 1);
+            let block_end = block_start.saturating_add(LEAF_TABLE_SPAN).min(end);
+            let leaf_table = match self.ensure_leaf_table_from_root(p4, cursor) {
+                Ok(table) => table,
+                Err(error) => {
+                    self.rollback_partial_demand_zero(start, marked_pages);
+                    return Err(error);
+                }
+            };
+            let first_slot = (cursor - block_start) / PAGE;
+            let page_count = (block_end - cursor) / PAGE;
+            for offset in 0..page_count {
+                let slot = first_slot + offset;
+                // SAFETY: `leaf_table` is a live 4 KiB-aligned level-1 table
+                // of 512 8-byte entries and `slot < 512`.
+                let leaf_ptr = unsafe { leaf_table.cast::<AtomicU64>().add(slot) };
+                // SAFETY: `leaf_ptr` points to a live aligned leaf slot owned
+                // under `state`.
+                let leaf = unsafe { &*leaf_ptr };
+                if leaf.load(Ordering::Acquire) != 0 {
+                    self.rollback_partial_demand_zero(start, marked_pages);
+                    return Err(AddressSpaceError::Overlap);
+                }
+                leaf.store(marker, Ordering::Release);
+                marked_pages += 1;
+            }
+            cursor = block_end;
+        }
+        Ok(())
+    }
+
+    fn rollback_partial_demand_zero(&self, start: usize, marked_pages: usize) {
+        if marked_pages == 0 {
+            return;
+        }
+        self.unmap_range(VirtRange::new(VirtAddr::new(start), marked_pages * PAGE));
+    }
+
+    /// Counts private, non-CoW present bytes inside `virt` by walking leaf
+    /// tables once per 2 MiB block.
+    fn count_present_private_bytes(&self, virt: VirtRange) -> u64 {
+        let mut pages = 0u64;
+        self.for_each_leaf_in_range(virt, |_virt_addr, entry| {
+            let raw = entry.load(Ordering::Acquire);
+            if raw & PageTableFlags::PRESENT.bits() != 0 && raw & COW_BIT == 0 {
+                pages += 1;
+            }
+        });
+        pages * PAGE as u64
+    }
+
+    /// Lock-free resolution of a not-present page fault on a demand-zero leaf.
+    ///
+    /// Returns `Ok(true)` when the page is now present (either materialized by
+    /// this call or concurrently resolved by another processor), `Ok(false)`
+    /// when `addr` is not a demand-zero leaf or the access violates its
+    /// recorded permissions, and `Err(OutOfFrames)` when the user memory pool
+    /// is exhausted.
+    ///
+    /// Runs without taking `state` and issues no TLB shootdown because the
+    /// leaf transitions from `PRESENT == 0` to `PRESENT == 1`.
+    pub fn resolve_demand_zero_fault(
+        &self,
+        addr: VirtAddr,
+        is_write: bool,
+        is_exec: bool,
+    ) -> Result<bool, AddressSpaceError> {
+        let page_va = addr.page_floor();
+        if !(USER_VA_BASE..USER_VA_END).contains(&page_va.raw()) {
+            return Ok(false);
+        }
+        let Some(leaf_ptr) = self.leaf_entry(page_va.raw()) else {
+            return Ok(false);
+        };
+        // SAFETY: `leaf_entry` walked live page tables that are never freed
+        // while the address space lives to an aligned 8-byte leaf slot.
+        let entry = unsafe { &*leaf_ptr };
+        let mut raw = entry.load(Ordering::Acquire);
+        if !is_demand_zero_leaf(raw) {
+            return Ok(false);
+        }
+        if (is_write && raw & PageTableFlags::WRITABLE.bits() == 0)
+            || (is_exec && raw & PageTableFlags::NO_EXECUTE.bits() != 0)
+        {
+            return Ok(false);
+        }
+
+        let phys = self.machine.allocate_frame()?;
+        let phys_u64 = phys as u64;
+        if !phys.is_multiple_of(PAGE) || phys_u64 & !ENTRY_ADDR_MASK != 0 {
+            self.machine.free_frame(phys);
+            return Err(AddressSpaceError::Misaligned);
+        }
+
+        loop {
+            let dirty_bit = if is_write {
+                PageTableFlags::DIRTY.bits()
+            } else {
+                0
+            };
+            let present_raw = (phys_u64 & ENTRY_ADDR_MASK)
+                | (raw & !DEMAND_ZERO_BIT)
+                | PageTableFlags::PRESENT.bits()
+                | PageTableFlags::ACCESSED.bits()
+                | dirty_bit;
+            match entry.compare_exchange(raw, present_raw, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Ok(true),
+                Err(observed) => {
+                    if is_demand_zero_leaf(observed) {
+                        if (is_write && observed & PageTableFlags::WRITABLE.bits() == 0)
+                            || (is_exec && observed & PageTableFlags::NO_EXECUTE.bits() != 0)
+                        {
+                            self.machine.free_frame(phys);
+                            return Ok(false);
+                        }
+                        raw = observed;
+                        continue;
+                    }
+                    self.machine.free_frame(phys);
+                    if observed & PageTableFlags::PRESENT.bits() != 0 {
+                        // Another processor resolved this fault first; flush
+                        // any stale local entry and retry the instruction.
+                        self.machine.invalidate_local(VirtRange::new(page_va, PAGE));
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
     /// Unmaps every mapped page of `virt`, shooting down only the tight span
     /// of retired leaves, and frees the frames on the far side of it.
     ///
@@ -541,29 +721,45 @@ impl<M: Machine> X86UserAddressSpace<M> {
         let mut first_retired: Option<usize> = None;
         let mut last_retired = 0usize;
         self.for_each_leaf_in_range(virt, |virt_addr, entry| {
-            let raw = entry.load(Ordering::Acquire);
-            if raw == 0 {
+            let mut raw = entry.load(Ordering::Acquire);
+            loop {
+                if raw == 0 {
+                    return;
+                }
+                if is_demand_zero_leaf(raw) {
+                    // Atomically clear untouched demand-zero markers without
+                    // freeing a frame or widening the shootdown span. If a
+                    // concurrent fault materialized the page in between, loop
+                    // and retire the present frame normally.
+                    match entry.compare_exchange_weak(raw, 0, Ordering::AcqRel, Ordering::Acquire) {
+                        Ok(_) => return,
+                        Err(observed) => {
+                            raw = observed;
+                            continue;
+                        }
+                    }
+                }
+                assert!(
+                    raw & PageTableFlags::PRESENT.bits() != 0,
+                    "x86 user page {virt_addr:#x} was not present during unmap (raw={raw:#x})"
+                );
+                if raw & COW_BIT != 0 {
+                    // Unbroken copy-on-write leaves point into a shared image
+                    // frame owned by `cow_images`, never a private user-pool
+                    // frame: clear the leaf directly while keeping it in the
+                    // shootdown span so the image frames cannot be freed while
+                    // another processor still translates them.
+                    entry.store(0, Ordering::Release);
+                } else {
+                    let retired_raw = (raw & !PageTableFlags::PRESENT.bits()) | RETIRED.bits();
+                    entry.store(retired_raw, Ordering::Release);
+                }
+                if first_retired.is_none() {
+                    first_retired = Some(virt_addr);
+                }
+                last_retired = virt_addr;
                 return;
             }
-            assert!(
-                raw & PageTableFlags::PRESENT.bits() != 0,
-                "x86 user page {virt_addr:#x} was not present during unmap (raw={raw:#x})"
-            );
-            if raw & COW_BIT != 0 {
-                // Unbroken copy-on-write leaves point into a shared image
-                // frame owned by `cow_images`, never a private user-pool
-                // frame: clear the leaf directly while keeping it in the
-                // shootdown span so the image frames cannot be freed while
-                // another processor still translates them.
-                entry.store(0, Ordering::Release);
-            } else {
-                let retired_raw = (raw & !PageTableFlags::PRESENT.bits()) | RETIRED.bits();
-                entry.store(retired_raw, Ordering::Release);
-            }
-            if first_retired.is_none() {
-                first_retired = Some(virt_addr);
-            }
-            last_retired = virt_addr;
         });
         let Some(first) = first_retired else {
             return;
@@ -593,11 +789,13 @@ impl<M: Machine> X86UserAddressSpace<M> {
         flags: PageTableFlags,
     ) -> Result<Option<VirtRange>, AddressSpaceError> {
         let new_perms = flags.bits();
+        let new_dz = demand_zero_leaf(flags);
         let mut old_perms = Vec::new();
+        let mut old_demand_zero = Vec::new();
         'pages: for offset in (0..virt.byte_len).step_by(PAGE) {
             let virt_addr = virt.start.raw() + offset;
             let Some(leaf_ptr) = self.leaf_entry(virt_addr) else {
-                self.rollback_partial_protect(&old_perms);
+                self.rollback_partial_protect(&old_perms, &old_demand_zero);
                 return Err(AddressSpaceError::NotCommitted);
             };
             // SAFETY: the pointer came from a completed walk of live tables,
@@ -609,7 +807,24 @@ impl<M: Machine> X86UserAddressSpace<M> {
                     if swap_entry_token(raw).is_some() {
                         continue 'pages;
                     }
-                    self.rollback_partial_protect(&old_perms);
+                    if is_demand_zero_leaf(raw) {
+                        match leaf.compare_exchange_weak(
+                            raw,
+                            new_dz,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => {
+                                old_demand_zero.push((virt_addr, leaf_ptr, raw));
+                                continue 'pages;
+                            }
+                            Err(observed) => {
+                                raw = observed;
+                                continue;
+                            }
+                        }
+                    }
+                    self.rollback_partial_protect(&old_perms, &old_demand_zero);
                     return Err(AddressSpaceError::NotCommitted);
                 }
                 // Preserve physical address, PAT/PCD/PWT memory type (for
@@ -649,7 +864,57 @@ impl<M: Machine> X86UserAddressSpace<M> {
     /// down the way the success path is: a stale narrower translation is
     /// a spurious fault on a page the tracker says is committed, and a
     /// stale wider one is a permission the caller withdrew.
-    fn rollback_partial_protect(&self, old_perms: &[(usize, *mut AtomicU64, u64)]) {
+    fn rollback_partial_protect(
+        &self,
+        old_perms: &[(usize, *mut AtomicU64, u64)],
+        old_demand_zero: &[(usize, *mut AtomicU64, u64)],
+    ) {
+        let mut shootdown_first: Option<usize> = None;
+        let mut shootdown_last = 0usize;
+        for &(virt_addr, leaf_ptr, old_dz_raw) in old_demand_zero.iter().rev() {
+            // SAFETY: `protect_pages` updated this demand-zero leaf under `state`.
+            let leaf = unsafe { &*leaf_ptr };
+            let mut raw = leaf.load(Ordering::Acquire);
+            loop {
+                if is_demand_zero_leaf(raw) {
+                    match leaf.compare_exchange_weak(
+                        raw,
+                        old_dz_raw,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(observed) => {
+                            raw = observed;
+                            continue;
+                        }
+                    }
+                }
+                if raw & PageTableFlags::PRESENT.bits() != 0 {
+                    let restored_perms =
+                        (old_dz_raw & !DEMAND_ZERO_BIT) | PageTableFlags::PRESENT.bits();
+                    let restored = (raw & PROTECT_PRESERVED_MASK) | restored_perms;
+                    match leaf.compare_exchange_weak(
+                        raw,
+                        restored,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            self.machine
+                                .invalidate_local(VirtRange::new(VirtAddr::new(virt_addr), PAGE));
+                            shootdown_first =
+                                Some(shootdown_first.map_or(virt_addr, |f| f.min(virt_addr)));
+                            shootdown_last = shootdown_last.max(virt_addr);
+                            break;
+                        }
+                        Err(observed) => raw = observed,
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
         for &(virt_addr, leaf_ptr, previous_perms) in old_perms.iter().rev() {
             // SAFETY: `protect_pages` updated this mapped leaf a moment ago
             // under the same `state`.
@@ -669,10 +934,14 @@ impl<M: Machine> X86UserAddressSpace<M> {
             }
             self.machine
                 .invalidate_local(VirtRange::new(VirtAddr::new(virt_addr), PAGE));
+            shootdown_first = Some(shootdown_first.map_or(virt_addr, |f| f.min(virt_addr)));
+            shootdown_last = shootdown_last.max(virt_addr);
         }
-        if let (Some(&(first, _, _)), Some(&(last, _, _))) = (old_perms.first(), old_perms.last()) {
-            self.machine
-                .shootdown(VirtRange::new(VirtAddr::new(first), last - first + PAGE));
+        if let Some(first) = shootdown_first {
+            self.machine.shootdown(VirtRange::new(
+                VirtAddr::new(first),
+                shootdown_last - first + PAGE,
+            ));
         }
     }
 
@@ -698,6 +967,9 @@ impl<M: Machine> X86UserAddressSpace<M> {
             // SAFETY: `leaf_entry` walked live tables and `state` is held.
             let raw = unsafe { &*leaf_ptr }.load(Ordering::Acquire);
             if raw & PageTableFlags::PRESENT.bits() == 0 {
+                if is_demand_zero_leaf(raw) {
+                    continue;
+                }
                 for page in pages {
                     self.machine.free_frame(page.new_phys);
                 }
@@ -790,7 +1062,10 @@ impl<M: Machine> X86UserAddressSpace<M> {
             // SAFETY: the pointer came from a completed walk of live
             // tables, and the caller holds `state`.
             let raw = unsafe { &*leaf }.load(Ordering::Acquire);
-            if raw & PageTableFlags::PRESENT.bits() == 0 && swap_entry_token(raw).is_none() {
+            if raw & PageTableFlags::PRESENT.bits() == 0
+                && swap_entry_token(raw).is_none()
+                && !is_demand_zero_leaf(raw)
+            {
                 return Err(AddressSpaceError::NotCommitted);
             }
             leaves.push(leaf);
@@ -824,15 +1099,14 @@ impl<M: Machine> X86UserAddressSpace<M> {
             // SAFETY: `substitutable_leaves` walked live tables for this
             // range, and `state` is held.
             let entry = unsafe { &*leaf };
-            let old = entry.load(Ordering::Acquire);
+            let new_phys = (phys + index * PAGE) as u64;
+            let old = entry.swap((new_phys & ENTRY_ADDR_MASK) | flag_bits, Ordering::AcqRel);
             if old & PageTableFlags::PRESENT.bits() != 0 {
                 had_present = true;
                 if old & COW_BIT == 0 {
                     replaced.push((old & ENTRY_ADDR_MASK) as usize);
                 }
             }
-            let new_phys = (phys + index * PAGE) as u64;
-            entry.store((new_phys & ENTRY_ADDR_MASK) | flag_bits, Ordering::Release);
         }
         if had_present {
             self.invalidate_everywhere(virt);
@@ -913,6 +1187,22 @@ impl<M: Machine> X86UserAddressSpace<M> {
         Ok(())
     }
 
+    fn commit_demand_zero_locked(
+        &self,
+        state: &mut ReservationTracker,
+        virt: VirtRange,
+        flags: PageFlags,
+    ) -> Result<(), AddressSpaceError> {
+        let pt_flags = page_flags_to_pt(flags)? | PageTableFlags::ACCESSED;
+        state.precheck_commit(virt)?;
+        self.swap.discard(self, state.take_swap_entries_in(virt));
+        self.map_demand_zero_pages(virt, pt_flags)?;
+        let owner = self.machine.current_owner();
+        self.swap
+            .discard(self, state.record_demand_zero_commit(virt, flags, owner)?);
+        Ok(())
+    }
+
     fn protect_locked(
         &self,
         state: &mut ReservationTracker,
@@ -968,6 +1258,27 @@ impl<M: Machine> X86UserAddressSpace<M> {
         }
         for subrange in plan.commit {
             self.commit_locked(&mut state.reservations, subrange, flags)?;
+        }
+        Ok(())
+    }
+
+    /// Give `range` `flags`, re-protecting already-committed parts and
+    /// populating uncommitted parts with demand-zero markers that fault in
+    /// private zeroed frames on first access.
+    pub fn ensure_demand_zero_subranges(
+        &self,
+        range: VirtRange,
+        flags: PageFlags,
+    ) -> Result<(), AddressSpaceError> {
+        self.assert_smp_safe();
+        validate_range(range)?;
+        let mut state = self.state.lock();
+        let plan = state.reservations.accessibility_plan(range)?;
+        for subrange in plan.protect {
+            self.protect_locked(&mut state.reservations, subrange, flags)?;
+        }
+        for subrange in plan.commit {
+            self.commit_demand_zero_locked(&mut state.reservations, subrange, flags)?;
         }
         Ok(())
     }
@@ -1529,7 +1840,9 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
         self.state
             .lock()
             .reservations
-            .owned_resident_bytes(MemoryOwner::new(owner))
+            .owned_resident_bytes_with(MemoryOwner::new(owner), |range| {
+                self.count_present_private_bytes(range)
+            })
     }
 
     fn visit_owned_resident_bytes<Visit>(&self, mut visit: Visit)
@@ -1539,7 +1852,10 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
         self.state
             .lock()
             .reservations
-            .visit_owned_resident_bytes(|owner, bytes| visit(owner.raw(), bytes));
+            .visit_owned_resident_bytes_with(
+                |range| self.count_present_private_bytes(range),
+                |owner, bytes| visit(owner.raw(), bytes),
+            );
     }
 
     fn drain_orphaned_swap_tokens<Visit>(&self, visit: Visit) -> usize
@@ -1667,19 +1983,18 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
                 // SAFETY: `entry_ptr` points to a live aligned leaf slot owned
                 // under `state`.
                 let entry = unsafe { &*entry_ptr };
-                let old = entry.load(Ordering::Acquire);
+                let frame = frames[frame_index];
+                frame_index += 1;
+                let old = entry.swap(
+                    ((frame.phys_addr() as u64) & ENTRY_ADDR_MASK) | cow_flag_bits,
+                    Ordering::AcqRel,
+                );
                 if old & PageTableFlags::PRESENT.bits() != 0 {
                     had_present = true;
                     if old & COW_BIT == 0 {
                         old_private.push((old & ENTRY_ADDR_MASK) as usize);
                     }
                 }
-                let frame = frames[frame_index];
-                frame_index += 1;
-                entry.store(
-                    ((frame.phys_addr() as u64) & ENTRY_ADDR_MASK) | cow_flag_bits,
-                    Ordering::Release,
-                );
             }
             cursor = block_end;
         }
@@ -1794,6 +2109,14 @@ impl<M: InstalledMachine> InstalledAddressSpace for X86UserAddressSpace<M> {
         flags: PageFlags,
     ) -> Result<(), AddressSpaceError> {
         X86UserAddressSpace::ensure_accessible_subranges(self, range, flags)
+    }
+
+    fn ensure_demand_zero_subranges(
+        &self,
+        range: VirtRange,
+        flags: PageFlags,
+    ) -> Result<(), AddressSpaceError> {
+        X86UserAddressSpace::ensure_demand_zero_subranges(self, range, flags)
     }
 }
 

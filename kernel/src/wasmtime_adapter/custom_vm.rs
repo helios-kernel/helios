@@ -328,7 +328,12 @@ extern "C" fn address_space_mmap_remap<S: InstalledAddressSpace>(
     }
     if prot_flags != 0 {
         let flags = prot_to_flags(prot_flags);
-        if let Err(error) = address_space.commit(range, flags) {
+        let result = if !flags.contains(PageFlags::EXECUTE) {
+            address_space.ensure_demand_zero_subranges(range, flags)
+        } else {
+            address_space.commit(range, flags)
+        };
+        if let Err(error) = result {
             tracing::error!(
                 addr = addr as usize,
                 size,
@@ -389,7 +394,12 @@ extern "C" fn address_space_mprotect<S: InstalledAddressSpace>(
         };
     }
     let flags = prot_to_flags(prot_flags);
-    match address_space.ensure_accessible_subranges(range, flags) {
+    let result = if !flags.contains(PageFlags::EXECUTE) {
+        address_space.ensure_demand_zero_subranges(range, flags)
+    } else {
+        address_space.ensure_accessible_subranges(range, flags)
+    };
+    match result {
         Ok(()) => 0,
         Err(error) => {
             tracing::error!(

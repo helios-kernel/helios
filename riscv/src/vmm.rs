@@ -97,12 +97,23 @@ const PTE_COW: u64 = 1 << 8;
 /// With V clear the hardware ignores every other bit of the entry, so the
 /// whole word is the kernel's. Keeping `PTE_SWAP` on RSW bit 1 makes it
 /// disjoint from `PTE_COW` (bit 8). An all-zero entry stays "reserved, never
-/// committed": a token is never zero, so no token encodes to zero. This
-/// backend writes no other non-zero invalid leaf.
+/// committed": a token is never zero, so no token encodes to zero.
 const PTE_SWAP: u64 = 1 << 9;
+/// Software bit 54 (above the 44-bit Sv48 PPN field [53:10]) marking an
+/// invalid (`PTE_VALID == 0`, `PTE_SWAP == 0`) demand-zero leaf whose zeroed
+/// frame is materialized lock-free on first access.
+const PTE_DEMAND_ZERO: u64 = 1 << 54;
 const PTE_PPN_SHIFT: u32 = 10;
 const PTE_FLAGS_MASK: u64 = (1 << PTE_PPN_SHIFT) - 1;
 const PTE_LEAF_MASK: u64 = PTE_READ | PTE_WRITE | PTE_EXECUTE;
+
+const fn demand_zero_entry(pte_flags: u64) -> u64 {
+    PTE_DEMAND_ZERO | (pte_flags & PTE_LEAF_MASK)
+}
+
+const fn is_demand_zero_entry(entry: u64) -> bool {
+    entry & (PTE_VALID | PTE_SWAP) == 0 && entry & PTE_DEMAND_ZERO != 0
+}
 
 /// Encodes `token` into an invalid Sv48 leaf: `PTE_SWAP` set with V clear and
 /// the 32-bit token in the PPN field (bits 10..42). No inversion: the L1TF
@@ -548,6 +559,19 @@ struct RelocationPage {
     new_phys: usize,
 }
 
+#[derive(Clone, Copy)]
+enum UnmapLeaf {
+    Present(u64),
+    DemandZero,
+}
+
+#[derive(Clone, Copy)]
+enum ProtectLeaf {
+    Swapped,
+    DemandZero(u64),
+    Present(u64),
+}
+
 /// The access a page fault was raised for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FaultAccess {
@@ -825,27 +849,23 @@ impl RiscvUserAddressSpace {
     /// Unmaps every page of `virt` a demand commit mapped, leaving the
     /// pages nothing ever faulted on alone.
     fn unmap_demand_pages(&self, virt: VirtRange) {
-        let mut batch_entries = [0u64; TLB_DECOMMIT_BATCH_PAGES];
+        let mut batch = [(0usize, 0u64); TLB_DECOMMIT_BATCH_PAGES];
         let mut batch_count = 0;
-        let mut batch_start = virt.start.raw();
         for offset in (0..virt.byte_len).step_by(PAGE_SIZE) {
             let page = virt.start.raw() + offset;
             let entry = match self.unmap_4k_no_flush(page) {
-                Ok(entry) => entry,
-                Err(_) => continue,
+                Ok(UnmapLeaf::Present(entry)) => entry,
+                Ok(UnmapLeaf::DemandZero) | Err(_) => continue,
             };
-            if batch_count == 0 {
-                batch_start = page;
-            }
-            batch_entries[batch_count] = entry;
+            batch[batch_count] = (page, entry);
             batch_count += 1;
             if batch_count == TLB_DECOMMIT_BATCH_PAGES {
-                self.flush_and_dealloc_entries(batch_start, &batch_entries[..batch_count]);
+                self.flush_and_dealloc_sparse(&batch[..batch_count]);
                 batch_count = 0;
             }
         }
         if batch_count != 0 {
-            self.flush_and_dealloc_entries(batch_start, &batch_entries[..batch_count]);
+            self.flush_and_dealloc_sparse(&batch[..batch_count]);
         }
     }
 
@@ -859,7 +879,7 @@ impl RiscvUserAddressSpace {
         // SAFETY: `entry_ptr` points to a live leaf PTE and the caller holds
         // the reservation lock.
         let entry = unsafe { load_pte(entry_ptr) };
-        if entry & PTE_VALID != 0 {
+        if entry & PTE_VALID != 0 || is_demand_zero_entry(entry) {
             return Err(AddressSpaceError::Overlap);
         }
         let ppn = (phys as u64) >> PAGE_SHIFT;
@@ -875,63 +895,217 @@ impl RiscvUserAddressSpace {
         Ok(())
     }
 
-    fn unmap_4k_no_flush(&self, virt: usize) -> Result<u64, AddressSpaceError> {
+    fn map_demand_zero_pages(
+        &self,
+        virt: VirtRange,
+        pte_flags: u64,
+    ) -> Result<(), AddressSpaceError> {
+        let marker = demand_zero_entry(pte_flags);
+        let start = virt.start.raw();
+        let end = start + virt.byte_len;
+        let mut cursor = start;
+        let mut marked_pages = 0usize;
+
+        while cursor < end {
+            let block_start = cursor & !(LEAF_TABLE_SPAN - 1);
+            let block_end = block_start.saturating_add(LEAF_TABLE_SPAN).min(end);
+            self.ensure_leaf_table(cursor);
+            let first_slot = (cursor - block_start) / PAGE_SIZE;
+            let page_count = (block_end - cursor) / PAGE_SIZE;
+            let leaf_base = self
+                .leaf_entry(block_start)
+                .expect("leaf table was just ensured");
+            for offset in 0..page_count {
+                // SAFETY: `leaf_base` is slot 0 of a live 512-entry level-0
+                // table and `first_slot + offset < PTE_COUNT`.
+                let entry_ptr = unsafe { leaf_base.add(first_slot + offset) };
+                // SAFETY: `entry_ptr` is an aligned leaf PTE under `state`.
+                let existing = unsafe { load_pte(entry_ptr) };
+                if existing != 0 {
+                    self.rollback_partial_demand_zero(start, marked_pages);
+                    return Err(AddressSpaceError::Overlap);
+                }
+                // SAFETY: as above.
+                unsafe { store_pte(entry_ptr, marker) };
+                marked_pages += 1;
+            }
+            cursor = block_end;
+        }
+        Ok(())
+    }
+
+    fn rollback_partial_demand_zero(&self, start: usize, marked_pages: usize) {
+        if marked_pages == 0 {
+            return;
+        }
+        self.unmap_demand_pages(VirtRange::new(
+            VirtAddr::new(start),
+            marked_pages * PAGE_SIZE,
+        ));
+    }
+
+    fn count_present_private_bytes(&self, virt: VirtRange) -> u64 {
+        let mut pages = 0u64;
+        for offset in (0..virt.byte_len).step_by(PAGE_SIZE) {
+            if let Some(entry_ptr) = self.leaf_entry(virt.start.raw() + offset) {
+                // SAFETY: `leaf_entry` walked live tables to an aligned entry.
+                let entry = unsafe { load_pte(entry_ptr) };
+                if entry & PTE_VALID != 0 && entry & PTE_COW == 0 {
+                    pages += 1;
+                }
+            }
+        }
+        pages * PAGE_SIZE as u64
+    }
+
+    /// Lock-free resolution of a page fault on a demand-zero leaf.
+    pub(crate) fn resolve_demand_zero_fault(
+        &self,
+        addr: VirtAddr,
+        access: FaultAccess,
+    ) -> Result<bool, AddressSpaceError> {
+        let page_va = addr.page_floor();
+        if !(USER_VA_BASE..USER_VA_END).contains(&page_va.raw()) {
+            return Ok(false);
+        }
+        let Some(entry_ptr) = self.leaf_entry(page_va.raw()) else {
+            return Ok(false);
+        };
+        // SAFETY: `leaf_entry` walked live tables that are never freed while
+        // the address space lives to an aligned entry.
+        let leaf = unsafe { AtomicU64::from_ptr(entry_ptr) };
+        let mut raw = leaf.load(Ordering::Acquire);
+        if !is_demand_zero_entry(raw) {
+            return Ok(false);
+        }
+        if raw & access.permission() == 0 {
+            return Ok(false);
+        }
+
+        let phys = self.alloc_user_frame()?;
+        let ppn = (phys as u64) >> PAGE_SHIFT;
+        let mut icache_fenced = false;
+        if raw & PTE_EXECUTE != 0 {
+            crate::fence_instruction_streams();
+            icache_fenced = true;
+        }
+
+        loop {
+            let perms = raw & PTE_LEAF_MASK;
+            let valid = (ppn << PTE_PPN_SHIFT) | perms | PTE_VALID | PTE_ACCESSED | PTE_DIRTY;
+            match leaf.compare_exchange(raw, valid, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    fence_local_page(page_va.raw());
+                    return Ok(true);
+                }
+                Err(observed) => {
+                    if is_demand_zero_entry(observed) {
+                        if observed & access.permission() == 0 {
+                            self.dealloc_user_phys(phys);
+                            return Ok(false);
+                        }
+                        if observed & PTE_EXECUTE != 0 && !icache_fenced {
+                            crate::fence_instruction_streams();
+                            icache_fenced = true;
+                        }
+                        raw = observed;
+                        continue;
+                    }
+                    self.dealloc_user_phys(phys);
+                    if observed & PTE_VALID != 0 {
+                        fence_local_page(page_va.raw());
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    fn unmap_4k_no_flush(&self, virt: usize) -> Result<UnmapLeaf, AddressSpaceError> {
         let entry_ptr = self
             .leaf_entry(virt)
             .ok_or(AddressSpaceError::NotCommitted)?;
         // SAFETY: `entry_ptr` points to a live leaf PTE and the caller holds
         // the reservation lock.
-        let entry = unsafe { load_pte(entry_ptr) };
-        if entry & PTE_VALID == 0 {
-            return Err(AddressSpaceError::NotCommitted);
+        let leaf = unsafe { AtomicU64::from_ptr(entry_ptr) };
+        let mut entry = leaf.load(Ordering::Acquire);
+        loop {
+            if is_demand_zero_entry(entry) {
+                match leaf.compare_exchange_weak(entry, 0, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => return Ok(UnmapLeaf::DemandZero),
+                    Err(observed) => {
+                        entry = observed;
+                        continue;
+                    }
+                }
+            }
+            if entry & PTE_VALID == 0 {
+                return Err(AddressSpaceError::NotCommitted);
+            }
+            let prev = leaf.swap(0, Ordering::AcqRel);
+            return Ok(UnmapLeaf::Present(prev));
         }
-        // SAFETY: `entry_ptr` points to a live leaf PTE and the reservation
-        // lock is held; the caller flushes the TLB before freeing the frame.
-        unsafe {
-            store_pte(entry_ptr, 0);
-        }
-        Ok(entry)
     }
 
     /// Updates a leaf's protection bits without flushing the TLB.
     ///
     /// A swapped-out page carries no resident frame: its flags live in the
     /// reservation tracker's swap entry, which `record_protect` updates so
-    /// swap-in reinstates it with the new permissions. The swap leaf stays
-    /// intact and `Ok(None)` is returned (#593).
+    /// swap-in reinstates it with the new permissions. Demand-zero leaves have
+    /// their stored permission bits updated atomically without flushing the TLB.
     fn protect_4k_no_flush(
         &self,
         virt: usize,
         flags: u64,
-    ) -> Result<Option<u64>, AddressSpaceError> {
+    ) -> Result<ProtectLeaf, AddressSpaceError> {
         let entry_ptr = self
             .leaf_entry(virt)
             .ok_or(AddressSpaceError::NotCommitted)?;
         // SAFETY: `entry_ptr` points to a live leaf PTE and the caller holds
         // the reservation lock.
-        let old_entry = unsafe { load_pte(entry_ptr) };
-        if old_entry & PTE_VALID == 0 {
-            return if swap_entry_token(old_entry).is_some() {
-                Ok(None)
+        let leaf = unsafe { AtomicU64::from_ptr(entry_ptr) };
+        let new_dz = demand_zero_entry(flags);
+        let mut old_entry = leaf.load(Ordering::Acquire);
+        loop {
+            if old_entry & PTE_VALID == 0 {
+                if swap_entry_token(old_entry).is_some() {
+                    return Ok(ProtectLeaf::Swapped);
+                }
+                if is_demand_zero_entry(old_entry) {
+                    match leaf.compare_exchange_weak(
+                        old_entry,
+                        new_dz,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return Ok(ProtectLeaf::DemandZero(old_entry)),
+                        Err(observed) => {
+                            old_entry = observed;
+                            continue;
+                        }
+                    }
+                }
+                return Err(AddressSpaceError::NotCommitted);
+            }
+            let ppn = old_entry >> PTE_PPN_SHIFT;
+            let effective_flags = if old_entry & PTE_COW != 0 {
+                (flags & !PTE_WRITE) | PTE_COW
             } else {
-                Err(AddressSpaceError::NotCommitted)
+                flags
             };
+            let updated =
+                (ppn << PTE_PPN_SHIFT) | effective_flags | PTE_VALID | PTE_ACCESSED | PTE_DIRTY;
+            match leaf.compare_exchange_weak(
+                old_entry,
+                updated,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(ProtectLeaf::Present(old_entry)),
+                Err(observed) => old_entry = observed,
+            }
         }
-        let ppn = old_entry >> PTE_PPN_SHIFT;
-        let flags = if old_entry & PTE_COW != 0 {
-            (flags & !PTE_WRITE) | PTE_COW
-        } else {
-            flags
-        };
-        // SAFETY: `entry_ptr` points to a live leaf PTE and the reservation
-        // lock is held.
-        unsafe {
-            store_pte(
-                entry_ptr,
-                (ppn << PTE_PPN_SHIFT) | flags | PTE_VALID | PTE_ACCESSED | PTE_DIRTY,
-            );
-        }
-        Ok(Some(old_entry))
     }
 
     fn replace_4k_no_flush(&self, virt: usize, new_entry: u64) -> Result<u64, AddressSpaceError> {
@@ -999,18 +1173,27 @@ impl RiscvUserAddressSpace {
         let mut pages: Vec<RelocationPage> = Vec::new();
         for offset in (0..virt.byte_len).step_by(PAGE_SIZE) {
             let virt_addr = virt.start.raw() + offset;
-            let (old_phys, old_entry) = match self.translate_4k(virt_addr) {
-                Some(translation) => translation,
-                None => {
-                    for page in pages {
-                        self.dealloc_user_phys(page.new_phys);
-                    }
-                    return Err(AddressSpaceError::NotCommitted);
+            let Some(entry_ptr) = self.leaf_entry(virt_addr) else {
+                for page in pages {
+                    self.dealloc_user_phys(page.new_phys);
                 }
+                return Err(AddressSpaceError::NotCommitted);
             };
+            // SAFETY: `leaf_entry` walked live tables under `state`.
+            let old_entry = unsafe { load_pte(entry_ptr) };
+            if is_demand_zero_entry(old_entry) {
+                continue;
+            }
+            if old_entry & PTE_VALID == 0 || old_entry & PTE_LEAF_MASK == 0 {
+                for page in pages {
+                    self.dealloc_user_phys(page.new_phys);
+                }
+                return Err(AddressSpaceError::NotCommitted);
+            }
             if old_entry & PTE_COW != 0 {
                 continue;
             }
+            let old_phys = entry_phys(old_entry);
             let new_phys = match self.alloc_relocation_frame(old_phys) {
                 Ok(phys) => phys,
                 Err(error) => {
@@ -1062,76 +1245,145 @@ impl RiscvUserAddressSpace {
     }
 
     fn rollback_partial_commit(&self, start: usize, mapped_pages: usize) {
-        let mut entries = [0u64; TLB_DECOMMIT_BATCH_PAGES];
+        let mut batch = [(0usize, 0u64); TLB_DECOMMIT_BATCH_PAGES];
+        let mut batch_count = 0;
         for page in 0..mapped_pages {
             let virt = start + page * PAGE_SIZE;
-            entries[page % TLB_DECOMMIT_BATCH_PAGES] =
-                self.unmap_4k_no_flush(virt).unwrap_or_else(|error| {
-                    panic!("RISC-V AddressSpace::commit rollback failed at {virt:#x}: {error}")
-                });
-            if (page + 1) % TLB_DECOMMIT_BATCH_PAGES == 0 {
-                let batch_start = start + (page + 1 - TLB_DECOMMIT_BATCH_PAGES) * PAGE_SIZE;
-                self.flush_and_dealloc_entries(batch_start, &entries);
-            }
-        }
-        let tail = mapped_pages % TLB_DECOMMIT_BATCH_PAGES;
-        if tail != 0 {
-            let batch_start = start + (mapped_pages - tail) * PAGE_SIZE;
-            self.flush_and_dealloc_entries(batch_start, &entries[..tail]);
-        }
-    }
-
-    fn rollback_partial_protect(&self, start: usize, old_entries: &[Option<u64>]) {
-        for (page, entry) in old_entries.iter().copied().enumerate().rev() {
-            let Some(entry) = entry else {
-                continue;
-            };
-            let virt = start + page * PAGE_SIZE;
-            self.replace_4k_no_flush(virt, entry)
-                .unwrap_or_else(|error| {
-                    panic!("RISC-V AddressSpace::protect rollback failed at {virt:#x}: {error}")
-                });
-        }
-        flush_tlb_pages(start, old_entries.len());
-    }
-
-    /// Unmap every page of `virt`, shooting the range down before its
-    /// frames go back to the user-memory pool.
-    fn decommit_mapped_range(&self, virt: VirtRange) -> Result<(), AddressSpaceError> {
-        let mut batch_entries = [0u64; TLB_DECOMMIT_BATCH_PAGES];
-        let mut batch_count = 0;
-        let mut batch_start = virt.start.raw();
-        for offset in (0..virt.byte_len).step_by(PAGE_SIZE) {
-            let page = virt.start.raw() + offset;
-            if batch_count == 0 {
-                batch_start = page;
-            }
-            batch_entries[batch_count] = match self.unmap_4k_no_flush(page) {
-                Ok(entry) => entry,
+            let entry = match self.unmap_4k_no_flush(virt) {
+                Ok(UnmapLeaf::Present(entry)) => entry,
+                Ok(UnmapLeaf::DemandZero) => continue,
                 Err(error) => {
-                    if batch_count != 0 {
-                        self.flush_and_dealloc_entries(batch_start, &batch_entries[..batch_count]);
-                    }
-                    return Err(error);
+                    panic!("RISC-V AddressSpace::commit rollback failed at {virt:#x}: {error}")
                 }
             };
+            batch[batch_count] = (virt, entry);
             batch_count += 1;
             if batch_count == TLB_DECOMMIT_BATCH_PAGES {
-                self.flush_and_dealloc_entries(batch_start, &batch_entries[..batch_count]);
+                self.flush_and_dealloc_sparse(&batch[..batch_count]);
                 batch_count = 0;
             }
         }
         if batch_count != 0 {
-            self.flush_and_dealloc_entries(batch_start, &batch_entries[..batch_count]);
+            self.flush_and_dealloc_sparse(&batch[..batch_count]);
+        }
+    }
+
+    fn rollback_partial_protect(&self, start: usize, old_entries: &[ProtectLeaf]) {
+        let mut first_present: Option<usize> = None;
+        let mut last_present = 0usize;
+        for (page, leaf_kind) in old_entries.iter().copied().enumerate().rev() {
+            let virt = start + page * PAGE_SIZE;
+            match leaf_kind {
+                ProtectLeaf::Swapped => continue,
+                ProtectLeaf::DemandZero(old_dz) => {
+                    let Some(entry_ptr) = self.leaf_entry(virt) else {
+                        continue;
+                    };
+                    // SAFETY: `leaf_entry` walked live tables under `state`.
+                    let leaf = unsafe { AtomicU64::from_ptr(entry_ptr) };
+                    let mut raw = leaf.load(Ordering::Acquire);
+                    loop {
+                        if is_demand_zero_entry(raw) {
+                            match leaf.compare_exchange_weak(
+                                raw,
+                                old_dz,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ) {
+                                Ok(_) => break,
+                                Err(observed) => {
+                                    raw = observed;
+                                    continue;
+                                }
+                            }
+                        }
+                        if raw & PTE_VALID != 0 {
+                            let ppn = raw >> PTE_PPN_SHIFT;
+                            let restored = (ppn << PTE_PPN_SHIFT)
+                                | (old_dz & PTE_LEAF_MASK)
+                                | PTE_VALID
+                                | PTE_ACCESSED
+                                | PTE_DIRTY;
+                            match leaf.compare_exchange_weak(
+                                raw,
+                                restored,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ) {
+                                Ok(_) => {
+                                    first_present =
+                                        Some(first_present.map_or(virt, |f| f.min(virt)));
+                                    last_present = last_present.max(virt);
+                                    break;
+                                }
+                                Err(observed) => raw = observed,
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                ProtectLeaf::Present(entry) => {
+                    self.replace_4k_no_flush(virt, entry)
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "RISC-V AddressSpace::protect rollback failed at {virt:#x}: {error}"
+                            )
+                        });
+                    first_present = Some(first_present.map_or(virt, |f| f.min(virt)));
+                    last_present = last_present.max(virt);
+                }
+            }
+        }
+        if let Some(first) = first_present {
+            flush_tlb_pages(first, (last_present - first) / PAGE_SIZE + 1);
+        }
+    }
+
+    /// Unmap every page of `virt`, shooting down only materialized present
+    /// pages before their frames go back to the user-memory pool.
+    fn decommit_mapped_range(&self, virt: VirtRange) -> Result<(), AddressSpaceError> {
+        let mut batch = [(0usize, 0u64); TLB_DECOMMIT_BATCH_PAGES];
+        let mut batch_count = 0;
+        for offset in (0..virt.byte_len).step_by(PAGE_SIZE) {
+            let page = virt.start.raw() + offset;
+            match self.unmap_4k_no_flush(page) {
+                Ok(UnmapLeaf::DemandZero) => continue,
+                Ok(UnmapLeaf::Present(entry)) => {
+                    batch[batch_count] = (page, entry);
+                    batch_count += 1;
+                    if batch_count == TLB_DECOMMIT_BATCH_PAGES {
+                        self.flush_and_dealloc_sparse(&batch[..batch_count]);
+                        batch_count = 0;
+                    }
+                }
+                Err(error) => {
+                    if batch_count != 0 {
+                        self.flush_and_dealloc_sparse(&batch[..batch_count]);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        if batch_count != 0 {
+            self.flush_and_dealloc_sparse(&batch[..batch_count]);
         }
         Ok(())
     }
 
-    fn flush_and_dealloc_entries(&self, start: usize, entries: &[u64]) {
-        flush_tlb_pages(start, entries.len());
-        for entry in entries {
-            if *entry & PTE_COW == 0 {
-                self.dealloc_user_phys(entry_phys(*entry));
+    fn flush_and_dealloc_sparse(&self, batch: &[(usize, u64)]) {
+        if batch.is_empty() {
+            return;
+        }
+        for &(page, _) in batch {
+            fence_local_page(page);
+        }
+        let first = batch[0].0;
+        let last = batch[batch.len() - 1].0;
+        crate::lifecycle::remote_sfence_vma(first, last - first + PAGE_SIZE);
+        for &(_, entry) in batch {
+            if entry & PTE_COW == 0 {
+                self.dealloc_user_phys(entry_phys(entry));
             }
         }
     }
@@ -1180,9 +1432,7 @@ impl RiscvUserAddressSpace {
     }
 
     /// The leaf pointer of every page of `virt`, when every one of them
-    /// is valid or a swap entry: a page the swap policy evicted has no
-    /// frame, and substitution takes it like a resident one. Nothing is
-    /// changed.
+    /// is valid, a swap entry, or a demand-zero marker. Nothing is changed.
     fn substitutable_leaf_ptrs(&self, virt: VirtRange) -> Result<Vec<*mut u64>, AddressSpaceError> {
         let mut leaves = Vec::with_capacity(virt.byte_len / PAGE_SIZE);
         for offset in (0..virt.byte_len).step_by(PAGE_SIZE) {
@@ -1192,7 +1442,10 @@ impl RiscvUserAddressSpace {
             // SAFETY: the pointer came from a walk of live tables, and
             // the caller holds the reservation lock.
             let entry = unsafe { load_pte(leaf) };
-            if entry & PTE_VALID == 0 && swap_entry_token(entry).is_none() {
+            if entry & PTE_VALID == 0
+                && swap_entry_token(entry).is_none()
+                && !is_demand_zero_entry(entry)
+            {
                 return Err(AddressSpaceError::NotCommitted);
             }
             leaves.push(leaf);
@@ -1208,7 +1461,10 @@ impl RiscvUserAddressSpace {
     fn drop_substituted_leaves(&self, virt: VirtRange) {
         let mut dropped = false;
         for offset in (0..virt.byte_len).step_by(PAGE_SIZE) {
-            dropped |= self.unmap_4k_no_flush(virt.start.raw() + offset).is_ok();
+            dropped |= matches!(
+                self.unmap_4k_no_flush(virt.start.raw() + offset),
+                Ok(UnmapLeaf::Present(_))
+            );
         }
         if dropped {
             flush_tlb_pages(virt.start.raw(), virt.byte_len / PAGE_SIZE);
@@ -1257,27 +1513,31 @@ impl RiscvUserAddressSpace {
         state.reservations.check_substitutable(virt)?;
         let leaves = self.substitutable_leaf_ptrs(virt)?;
         let mut replaced = Vec::with_capacity(leaves.len());
+        let mut had_valid = false;
         for (index, leaf) in leaves.into_iter().enumerate() {
             let ppn = ((physical + index * PAGE_SIZE) as u64) >> PAGE_SHIFT;
+            let new_entry =
+                (ppn << PTE_PPN_SHIFT) | pte_flags | PTE_VALID | PTE_ACCESSED | PTE_DIRTY;
             // SAFETY: `leaf` came from `substitutable_leaf_ptrs` and the caller
-            // holds the reservation lock.
-            let old_entry = unsafe { load_pte(leaf) };
-            // A swapped-out page's leaf holds no frame, and a CoW leaf's frame
-            // belongs to `cow_images`.
-            if old_entry & PTE_VALID != 0 && old_entry & PTE_COW == 0 {
-                replaced.push(old_entry);
-            }
-            // SAFETY: `leaf` came from `substitutable_leaf_ptrs`, the
-            // reservation lock is held, and release ordering replaces the old
-            // leaf with the substituted entry.
-            unsafe {
-                store_pte(
-                    leaf,
-                    (ppn << PTE_PPN_SHIFT) | pte_flags | PTE_VALID | PTE_ACCESSED | PTE_DIRTY,
-                );
+            // holds the reservation lock. Atomic swap prevents a racing
+            // demand-zero fault from slipping a frame into the slot.
+            let old_entry = unsafe { AtomicU64::from_ptr(leaf) }.swap(new_entry, Ordering::AcqRel);
+            // A swapped-out or untouched demand-zero page's leaf holds no
+            // frame, and a CoW leaf's frame belongs to `cow_images`.
+            if old_entry & PTE_VALID != 0 {
+                had_valid = true;
+                if old_entry & PTE_COW == 0 {
+                    replaced.push(old_entry);
+                }
             }
         }
-        flush_tlb_pages(virt.start.raw(), virt.byte_len / PAGE_SIZE);
+        if had_valid {
+            flush_tlb_pages(virt.start.raw(), virt.byte_len / PAGE_SIZE);
+        } else {
+            for offset in (0..virt.byte_len).step_by(PAGE_SIZE) {
+                fence_local_page(virt.start.raw() + offset);
+            }
+        }
         for entry in replaced {
             self.dealloc_user_phys(entry_phys(entry));
         }
@@ -1309,6 +1569,39 @@ impl RiscvUserAddressSpace {
         for subrange in plan.commit {
             self.commit_locked(&mut state.reservations, subrange, flags)?;
         }
+        Ok(())
+    }
+
+    fn ensure_demand_zero_subranges(
+        &self,
+        range: VirtRange,
+        flags: PageFlags,
+    ) -> Result<(), AddressSpaceError> {
+        validate_range(range)?;
+        let mut state = self.state.lock();
+        let plan = state.reservations.accessibility_plan(range)?;
+        for subrange in plan.protect {
+            self.protect_locked(&mut state.reservations, subrange, flags)?;
+        }
+        for subrange in plan.commit {
+            self.commit_demand_zero_locked(&mut state.reservations, subrange, flags)?;
+        }
+        Ok(())
+    }
+
+    fn commit_demand_zero_locked(
+        &self,
+        state: &mut ReservationTracker,
+        virt: VirtRange,
+        flags: PageFlags,
+    ) -> Result<(), AddressSpaceError> {
+        let pte_flags = page_flags_to_pte(flags)?;
+        state.precheck_commit(virt)?;
+        self.swap.discard(self, state.take_swap_entries_in(virt));
+        self.map_demand_zero_pages(virt, pte_flags)?;
+        let owner = current_user_memory_owner(crate::current_hart_id());
+        self.swap
+            .discard(self, state.record_demand_zero_commit(virt, flags, owner)?);
         Ok(())
     }
 
@@ -1362,17 +1655,30 @@ impl RiscvUserAddressSpace {
     ) -> Result<(), AddressSpaceError> {
         let pte_flags = page_flags_to_pte(flags)?;
         state.ensure_committed(virt)?;
-        let mut old_entries: Vec<Option<u64>> = Vec::new();
+        let mut first_present: Option<usize> = None;
+        let mut last_present = 0usize;
+        let mut old_entries: Vec<ProtectLeaf> = Vec::new();
         for offset in (0..virt.byte_len).step_by(PAGE_SIZE) {
-            match self.protect_4k_no_flush(virt.start.raw() + offset, pte_flags) {
-                Ok(entry) => old_entries.push(entry),
+            let page = virt.start.raw() + offset;
+            match self.protect_4k_no_flush(page, pte_flags) {
+                Ok(entry) => {
+                    if matches!(entry, ProtectLeaf::Present(_)) {
+                        if first_present.is_none() {
+                            first_present = Some(page);
+                        }
+                        last_present = page;
+                    }
+                    old_entries.push(entry);
+                }
                 Err(error) => {
                     self.rollback_partial_protect(virt.start.raw(), &old_entries);
                     return Err(error);
                 }
             }
         }
-        flush_tlb_pages(virt.start.raw(), old_entries.len());
+        if let Some(first) = first_present {
+            flush_tlb_pages(first, (last_present - first) / PAGE_SIZE + 1);
+        }
         state.record_protect(virt, flags)?;
         Ok(())
     }
@@ -1957,7 +2263,9 @@ impl AddressSpace for RiscvUserAddressSpace {
         self.state
             .lock()
             .reservations
-            .owned_resident_bytes(MemoryOwner::new(owner))
+            .owned_resident_bytes_with(MemoryOwner::new(owner), |range| {
+                self.count_present_private_bytes(range)
+            })
     }
 
     fn visit_owned_resident_bytes<Visit>(&self, mut visit: Visit)
@@ -1967,7 +2275,10 @@ impl AddressSpace for RiscvUserAddressSpace {
         self.state
             .lock()
             .reservations
-            .visit_owned_resident_bytes(|owner, bytes| visit(owner.raw(), bytes));
+            .visit_owned_resident_bytes_with(
+                |range| self.count_present_private_bytes(range),
+                |owner, bytes| visit(owner.raw(), bytes),
+            );
     }
 
     fn drain_orphaned_swap_tokens<Visit>(&self, visit: Visit) -> usize
@@ -2054,24 +2365,29 @@ impl AddressSpace for RiscvUserAddressSpace {
             .frames_if_live(image)
             .expect("image stayed live under the reservation lock");
         let mut old_private = Vec::new();
+        let mut had_valid = false;
         for (leaf, frame) in leaves.into_iter().zip(frames.iter().copied()) {
-            // SAFETY: `ensure_leaf_entry` returned a live leaf PTE and `state`
-            // is held.
-            let old = unsafe { load_pte(leaf) };
-            if old & PTE_VALID != 0 && old & PTE_COW == 0 {
-                old_private.push(entry_phys(old));
-            }
             let ppn = (frame.phys_addr() as u64) >> PAGE_SHIFT;
-            // SAFETY: as above; release ordering publishes the image frame
-            // bytes before installing the read-only CoW leaf.
-            unsafe {
-                store_pte(
-                    leaf,
-                    (ppn << PTE_PPN_SHIFT) | cow_pte_flags | PTE_VALID | PTE_ACCESSED | PTE_DIRTY,
-                );
+            let new_entry =
+                (ppn << PTE_PPN_SHIFT) | cow_pte_flags | PTE_VALID | PTE_ACCESSED | PTE_DIRTY;
+            // SAFETY: `ensure_leaf_entry` returned a live leaf PTE and `state`
+            // is held. Atomic swap prevents a racing demand-zero fault from
+            // slipping a frame into a slot being replaced by a CoW leaf.
+            let old = unsafe { AtomicU64::from_ptr(leaf) }.swap(new_entry, Ordering::AcqRel);
+            if old & PTE_VALID != 0 {
+                had_valid = true;
+                if old & PTE_COW == 0 {
+                    old_private.push(entry_phys(old));
+                }
             }
         }
-        flush_tlb_pages(virt.start.raw(), page_count);
+        if had_valid {
+            flush_tlb_pages(virt.start.raw(), page_count);
+        } else {
+            for offset in (0..virt.byte_len).step_by(PAGE_SIZE) {
+                fence_local_page(virt.start.raw() + offset);
+            }
+        }
 
         state.cow_images.add_mapped_pages(image, page_count);
         let owner = current_user_memory_owner(crate::current_hart_id());
@@ -2174,6 +2490,14 @@ impl InstalledAddressSpace for RiscvUserAddressSpace {
         flags: PageFlags,
     ) -> Result<(), AddressSpaceError> {
         RiscvUserAddressSpace::ensure_accessible_subranges(self, range, flags)
+    }
+
+    fn ensure_demand_zero_subranges(
+        &self,
+        range: VirtRange,
+        flags: PageFlags,
+    ) -> Result<(), AddressSpaceError> {
+        RiscvUserAddressSpace::ensure_demand_zero_subranges(self, range, flags)
     }
 }
 
@@ -2314,6 +2638,15 @@ const _: () = {
     assert!(swap_entry_token(PTE_SWAP).is_none());
     // A token never decodes from bits above the 32 the encoding writes.
     assert!(swap_entry_token(PTE_SWAP | (1 << (PTE_PPN_SHIFT + SwapToken::BITS))).is_none());
+    // Demand-zero markers stay disjoint from valid leaves and swap entries.
+    assert!(PTE_DEMAND_ZERO & PTE_FLAGS_MASK == 0);
+    assert!(PTE_DEMAND_ZERO & (((1u64 << 44) - 1) << PTE_PPN_SHIFT) == 0);
+    let dz = demand_zero_entry(PTE_READ | PTE_WRITE);
+    assert!(is_demand_zero_entry(dz));
+    assert!(dz & PTE_VALID == 0);
+    assert!(swap_entry_token(dz).is_none());
+    assert!(!is_demand_zero_entry(swap_entry(one)));
+    assert!(!is_demand_zero_entry(0));
 };
 
 /// Register the boot-time `RiscvUserAddressSpace` as the active

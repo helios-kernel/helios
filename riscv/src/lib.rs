@@ -2021,6 +2021,13 @@ fn handle_exception(exception: Exception, tf: &mut TrapFrame) {
             {
                 return;
             }
+            if let Some(access) = access
+                && vmm::user_address_space().is_some_and(|space| {
+                    matches!(space.resolve_demand_zero_fault(addr, access), Ok(true))
+                })
+            {
+                return;
+            }
             if exception == Exception::StorePageFault {
                 match vmm::classify_write_fault(stval) {
                     helios_kernel::WriteFaultAction::StaleTlb => {

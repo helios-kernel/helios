@@ -45,6 +45,11 @@ pub struct CommittedRegion {
     /// shared image identified by this handle rather than owning private
     /// user-pool frames.
     pub cow_image: Option<CowImageId>,
+    /// When `true`, leaves in `range` start as not-present demand-zero
+    /// markers and fault in private zeroed user frames lock-free on first
+    /// access. Residency queries count only hardware-present leaves rather
+    /// than assuming the entire range holds frames.
+    pub demand_zero: bool,
 }
 
 /// What [`ReservationTracker::record_decommit`] took out of the
@@ -158,9 +163,12 @@ struct Reservation {
 #[derive(Default)]
 struct OwnerRegions {
     /// Regions keyed by `(Reverse(byte_len), start)` — start addresses are
-    /// unique across disjoint reservations — storing the region's flags.
-    by_size: BTreeMap<(Reverse<usize>, VirtAddr), PageFlags>,
-    resident_bytes: u64,
+    /// unique across disjoint reservations — storing `(flags, demand_zero)`.
+    by_size: BTreeMap<(Reverse<usize>, VirtAddr), (PageFlags, bool)>,
+    /// Exact resident bytes across eager (`demand_zero == false`) regions.
+    eager_resident_bytes: u64,
+    /// Number of `demand_zero == true` regions in `by_size`.
+    demand_zero_regions: usize,
 }
 
 /// Result of looking up a single address in the tracker.
@@ -266,6 +274,27 @@ impl ReservationTracker {
         flags: PageFlags,
         owner: MemoryOwner,
     ) -> Result<Vec<SwapEntry>, AddressSpaceError> {
+        self.record_commit_inner(virt, flags, owner, false)
+    }
+
+    /// Records a demand-zero committed region whose hardware leaves carry a
+    /// not-present demand-zero marker until first touch.
+    pub fn record_demand_zero_commit(
+        &mut self,
+        virt: VirtRange,
+        flags: PageFlags,
+        owner: MemoryOwner,
+    ) -> Result<Vec<SwapEntry>, AddressSpaceError> {
+        self.record_commit_inner(virt, flags, owner, true)
+    }
+
+    fn record_commit_inner(
+        &mut self,
+        virt: VirtRange,
+        flags: PageFlags,
+        owner: MemoryOwner,
+        demand_zero: bool,
+    ) -> Result<Vec<SwapEntry>, AddressSpaceError> {
         let (reservation, owned) = self.find_mut_with_owned(virt)?;
         let orphaned = take_swapped_range(&mut reservation.swapped, virt);
         insert_committed_region(
@@ -277,6 +306,7 @@ impl ReservationTracker {
                 owner,
                 substituted: false,
                 cow_image: None,
+                demand_zero,
             },
         );
         Ok(orphaned)
@@ -400,6 +430,7 @@ impl ReservationTracker {
                 CommittedRegion {
                     substituted: true,
                     cow_image: None,
+                    demand_zero: false,
                     ..piece
                 },
             );
@@ -414,6 +445,7 @@ impl ReservationTracker {
                     owner: entry.owner,
                     substituted: true,
                     cow_image: None,
+                    demand_zero: false,
                 },
             );
         }
@@ -449,6 +481,7 @@ impl ReservationTracker {
                 owner,
                 substituted: false,
                 cow_image: Some(image),
+                demand_zero: false,
             },
         );
         Ok(CowMapReplaced {
@@ -484,6 +517,7 @@ impl ReservationTracker {
                 owner: region.owner,
                 substituted: false,
                 cow_image: None,
+                demand_zero: false,
             },
         );
         Ok(image)
@@ -518,6 +552,7 @@ impl ReservationTracker {
                 owned,
                 CommittedRegion {
                     substituted: false,
+                    demand_zero: false,
                     ..piece
                 },
             );
@@ -708,6 +743,24 @@ impl ReservationTracker {
     /// Moves the page at `addr` back out of the swapped set and into the
     /// committed set, returning the entry it had.
     pub fn take_swap_entry(&mut self, addr: VirtAddr) -> Result<SwapEntry, AddressSpaceError> {
+        self.take_swap_entry_with(addr, false)
+    }
+
+    /// Undoes a failed swap-out by returning the page at `addr` to the
+    /// committed set while preserving its original `demand_zero` state.
+    pub fn undo_swap_out(
+        &mut self,
+        addr: VirtAddr,
+        demand_zero: bool,
+    ) -> Result<SwapEntry, AddressSpaceError> {
+        self.take_swap_entry_with(addr, demand_zero)
+    }
+
+    fn take_swap_entry_with(
+        &mut self,
+        addr: VirtAddr,
+        demand_zero: bool,
+    ) -> Result<SwapEntry, AddressSpaceError> {
         let page = VirtRange::new(addr, PhysFrame::SIZE);
         let (reservation, owned) = self.find_mut_with_owned(page)?;
         let entry = reservation
@@ -723,6 +776,7 @@ impl ReservationTracker {
                 owner: entry.owner,
                 substituted: false,
                 cow_image: None,
+                demand_zero,
             },
         );
         Ok(entry)
@@ -735,24 +789,71 @@ impl ReservationTracker {
     }
 
     /// Bytes committed for `owner` across every reservation. Substituted,
-    /// unbroken copy-on-write, and unowned ([`MemoryOwner::NONE`]) regions
-    /// are not counted: their frames are not `owner`'s private resident
-    /// memory.
+    /// unbroken copy-on-write, unowned ([`MemoryOwner::NONE`]), and untouched
+    /// demand-zero regions are not counted: their frames are not `owner`'s
+    /// private resident memory.
     pub fn owned_resident_bytes(&self, owner: MemoryOwner) -> u64 {
-        self.owned
-            .get(&owner)
-            .map_or(0, |entry| entry.resident_bytes)
+        self.owned_resident_bytes_with(owner, |_| 0)
+    }
+
+    /// Like [`Self::owned_resident_bytes`], consulting `count_present_bytes`
+    /// for each `demand_zero` region belonging to `owner` so residency reflects
+    /// the exact private frames currently faulted into hardware page tables.
+    pub fn owned_resident_bytes_with<Count>(
+        &self,
+        owner: MemoryOwner,
+        mut count_present_bytes: Count,
+    ) -> u64
+    where
+        Count: FnMut(VirtRange) -> u64,
+    {
+        let Some(entry) = self.owned.get(&owner) else {
+            return 0;
+        };
+        let mut total = entry.eager_resident_bytes;
+        if entry.demand_zero_regions != 0 {
+            for (&(Reverse(byte_len), start), &(_flags, demand_zero)) in &entry.by_size {
+                if demand_zero {
+                    total += count_present_bytes(VirtRange::new(start, byte_len));
+                }
+            }
+        }
+        total
     }
 
     /// Every committed, unsubstituted, private region with a real owner,
     /// as `(owner, bytes)`: [`Self::owned_resident_bytes`] for every owner
     /// in one walk, the caller summing. Allocates nothing.
-    pub fn visit_owned_resident_bytes<Visit>(&self, mut visit: Visit)
+    pub fn visit_owned_resident_bytes<Visit>(&self, visit: Visit)
     where
         Visit: FnMut(MemoryOwner, u64),
     {
+        self.visit_owned_resident_bytes_with(|_| 0, visit);
+    }
+
+    /// Like [`Self::visit_owned_resident_bytes`], consulting
+    /// `count_present_bytes` for each `demand_zero` region so each owner's
+    /// reported total reflects only materialized private frames.
+    pub fn visit_owned_resident_bytes_with<Count, Visit>(
+        &self,
+        mut count_present_bytes: Count,
+        mut visit: Visit,
+    ) where
+        Count: FnMut(VirtRange) -> u64,
+        Visit: FnMut(MemoryOwner, u64),
+    {
         for (&owner, entry) in &self.owned {
-            visit(owner, entry.resident_bytes);
+            let mut total = entry.eager_resident_bytes;
+            if entry.demand_zero_regions != 0 {
+                for (&(Reverse(byte_len), start), &(_flags, demand_zero)) in &entry.by_size {
+                    if demand_zero {
+                        total += count_present_bytes(VirtRange::new(start, byte_len));
+                    }
+                }
+            }
+            if total != 0 {
+                visit(owner, total);
+            }
         }
     }
 
@@ -786,13 +887,14 @@ impl ReservationTracker {
         let Some(entry) = self.owned.get(&owner) else {
             return;
         };
-        for (&(Reverse(byte_len), start), &flags) in &entry.by_size {
+        for (&(Reverse(byte_len), start), &(flags, demand_zero)) in &entry.by_size {
             let region = CommittedRegion {
                 range: VirtRange::new(start, byte_len),
                 flags,
                 owner,
                 substituted: false,
                 cow_image: None,
+                demand_zero,
             };
             if !visit(region) {
                 return;
@@ -932,14 +1034,18 @@ fn index_owned_region(owned: &mut BTreeMap<MemoryOwner, OwnerRegions>, region: C
     let entry = owned.entry(region.owner).or_default();
     let previous = entry.by_size.insert(
         (Reverse(region.range.byte_len), region.range.start),
-        region.flags,
+        (region.flags, region.demand_zero),
     );
     debug_assert!(
         previous.is_none(),
         "duplicate owned region index entry at {:?}",
         region.range.start
     );
-    entry.resident_bytes += region.range.byte_len as u64;
+    if region.demand_zero {
+        entry.demand_zero_regions += 1;
+    } else {
+        entry.eager_resident_bytes += region.range.byte_len as u64;
+    }
 }
 
 fn unindex_owned_region(owned: &mut BTreeMap<MemoryOwner, OwnerRegions>, region: CommittedRegion) {
@@ -947,21 +1053,26 @@ fn unindex_owned_region(owned: &mut BTreeMap<MemoryOwner, OwnerRegions>, region:
         return;
     }
     let removed = if let Some(entry) = owned.get_mut(&region.owner) {
-        let flags = entry
+        let attrs = entry
             .by_size
             .remove(&(Reverse(region.range.byte_len), region.range.start));
         debug_assert_eq!(
-            flags,
-            Some(region.flags),
+            attrs,
+            Some((region.flags, region.demand_zero)),
             "owned region index mismatch at {:?}",
             region.range.start
         );
-        entry.resident_bytes -= region.range.byte_len as u64;
+        if region.demand_zero {
+            entry.demand_zero_regions -= 1;
+        } else {
+            entry.eager_resident_bytes -= region.range.byte_len as u64;
+        }
         if entry.by_size.is_empty() {
-            debug_assert_eq!(entry.resident_bytes, 0);
+            debug_assert_eq!(entry.eager_resident_bytes, 0);
+            debug_assert_eq!(entry.demand_zero_regions, 0);
             owned.remove(&region.owner);
         }
-        flags.is_some()
+        attrs.is_some()
     } else {
         false
     };
@@ -978,6 +1089,7 @@ fn can_coalesce(left: CommittedRegion, right: CommittedRegion) -> bool {
         && left.owner == right.owner
         && left.substituted == right.substituted
         && left.cow_image == right.cow_image
+        && left.demand_zero == right.demand_zero
 }
 
 /// Inserts a non-overlapping committed region, coalescing with its left
@@ -1565,6 +1677,7 @@ mod tests {
                     owner: owner(7),
                     substituted: true,
                     cow_image: None,
+                    demand_zero: false,
                 },
                 CommittedRegion {
                     range: range(0x1_2000, 1),
@@ -1572,6 +1685,7 @@ mod tests {
                     owner: owner(8),
                     substituted: true,
                     cow_image: None,
+                    demand_zero: false,
                 },
             ]
         );
@@ -1911,12 +2025,11 @@ mod tests {
         }
 
         fn assert_invariants(&self) {
+            type OwnerSizeIndex = BTreeMap<(Reverse<usize>, VirtAddr), (PageFlags, bool)>;
             let mut prev_res_end: Option<usize> = None;
-            let mut expected_owned: BTreeMap<
-                MemoryOwner,
-                BTreeMap<(Reverse<usize>, VirtAddr), PageFlags>,
-            > = BTreeMap::new();
-            let mut expected_bytes: BTreeMap<MemoryOwner, u64> = BTreeMap::new();
+            let mut expected_owned: BTreeMap<MemoryOwner, OwnerSizeIndex> = BTreeMap::new();
+            let mut expected_eager_bytes: BTreeMap<MemoryOwner, u64> = BTreeMap::new();
+            let mut expected_dz_regions: BTreeMap<MemoryOwner, usize> = BTreeMap::new();
 
             for (&res_key, reservation) in &self.reservations {
                 assert_eq!(res_key, reservation.range.start);
@@ -1949,11 +2062,15 @@ mod tests {
                     if is_indexed_owned(region) {
                         let prev = expected_owned.entry(region.owner).or_default().insert(
                             (Reverse(region.range.byte_len), region.range.start),
-                            region.flags,
+                            (region.flags, region.demand_zero),
                         );
                         assert!(prev.is_none());
-                        *expected_bytes.entry(region.owner).or_default() +=
-                            region.range.byte_len as u64;
+                        if region.demand_zero {
+                            *expected_dz_regions.entry(region.owner).or_default() += 1;
+                        } else {
+                            *expected_eager_bytes.entry(region.owner).or_default() +=
+                                region.range.byte_len as u64;
+                        }
                     }
                 }
 
@@ -1972,9 +2089,16 @@ mod tests {
             for (&owner, actual) in &self.owned {
                 assert!(!owner.is_none());
                 assert!(!actual.by_size.is_empty());
-                assert!(actual.resident_bytes > 0);
                 assert_eq!(actual.by_size, expected_owned[&owner]);
-                assert_eq!(actual.resident_bytes, expected_bytes[&owner]);
+                assert_eq!(
+                    actual.eager_resident_bytes,
+                    expected_eager_bytes.get(&owner).copied().unwrap_or(0)
+                );
+                assert_eq!(
+                    actual.demand_zero_regions,
+                    expected_dz_regions.get(&owner).copied().unwrap_or(0)
+                );
+                assert!(actual.eager_resident_bytes > 0 || actual.demand_zero_regions > 0);
             }
         }
     }
@@ -2382,6 +2506,76 @@ mod tests {
             ]
         );
         assert_eq!(tracker.swapped_pages(), 2);
+        tracker.assert_invariants();
+    }
+
+    #[test]
+    fn demand_zero_tracking_coalescing_and_residency_callbacks() {
+        const BASE: usize = 0x40_0000;
+        let mut tracker = tracker_with_reservation(BASE, 16);
+
+        // Adjacent eager and demand-zero regions must not coalesce.
+        tracker.record_commit(range(BASE, 4), RW, owner(7)).unwrap();
+        tracker
+            .record_demand_zero_commit(range(BASE + 4 * PAGE, 8), RW, owner(7))
+            .unwrap();
+        tracker
+            .record_demand_zero_commit(range(BASE + 12 * PAGE, 4), RW, owner(7))
+            .unwrap();
+        // The two adjacent demand-zero regions coalesce into one 12-page region.
+        assert_eq!(tracker.committed_count(BASE), 2);
+        tracker.assert_invariants();
+
+        // Residency callback is invoked ONLY for the demand-zero region.
+        let mut queried = Vec::new();
+        let bytes = tracker.owned_resident_bytes_with(owner(7), |r| {
+            queried.push(r);
+            2 * PAGE as u64
+        });
+        assert_eq!(queried, [range(BASE + 4 * PAGE, 12)]);
+        assert_eq!(bytes, 6 * PAGE as u64);
+
+        // `record_protect` preserves `demand_zero`.
+        tracker
+            .record_protect(range(BASE + 6 * PAGE, 4), PageFlags::READ)
+            .unwrap();
+        assert_eq!(tracker.committed_count(BASE), 4);
+        match tracker.lookup(VirtAddr::new(BASE + 7 * PAGE)) {
+            ReservationLookup::Committed(region) => {
+                assert!(region.demand_zero);
+                assert_eq!(region.flags, PageFlags::READ);
+            }
+            other => panic!("expected committed demand-zero region, got {other:?}"),
+        }
+        tracker.assert_invariants();
+
+        // `visit_owned_resident_bytes_with` reports exact eager + callback bytes.
+        let mut visited = Vec::new();
+        tracker.visit_owned_resident_bytes_with(
+            |r| {
+                if r.start == VirtAddr::new(BASE + 6 * PAGE) {
+                    PAGE as u64
+                } else {
+                    0
+                }
+            },
+            |o, b| visited.push((o, b)),
+        );
+        assert_eq!(visited, [(owner(7), 5 * PAGE as u64)]);
+
+        // `take_committed_intersections` removes the three demand-zero subranges cleanly.
+        let removal = tracker
+            .take_committed_intersections(range(BASE + 4 * PAGE, 12))
+            .unwrap();
+        assert_eq!(
+            removal.ranges,
+            [
+                range(BASE + 4 * PAGE, 2),
+                range(BASE + 6 * PAGE, 4),
+                range(BASE + 10 * PAGE, 6),
+            ]
+        );
+        assert_eq!(tracker.owned_resident_bytes(owner(7)), 4 * PAGE as u64);
         tracker.assert_invariants();
     }
 }

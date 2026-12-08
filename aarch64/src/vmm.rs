@@ -92,6 +92,10 @@ const AP_MASK: u64 = 0b11 << 6;
 /// Software-defined bit 55 marking a valid read-only copy-on-write leaf
 /// backed by a shared image frame in `cow_images`.
 const COW_BIT: u64 = 1 << 55;
+/// Software-defined bit 56 marking an invalid (`VALID == 0`, `SWAP_MARKER == 0`)
+/// demand-zero leaf whose zeroed frame is materialized lock-free on first
+/// access.
+const DEMAND_ZERO_BIT: u64 = 1 << 56;
 
 /// Layout of the descriptor that replaces a swapped-out page.
 ///
@@ -104,6 +108,14 @@ const COW_BIT: u64 = 1 << 55;
 const SWAP_MARKER: u64 = 1 << 1;
 const SWAP_TOKEN_SHIFT: u32 = 2;
 
+const fn demand_zero_descriptor(pte_flags: u64) -> u64 {
+    DEMAND_ZERO_BIT | (pte_flags & !PAGE_DESCRIPTOR)
+}
+
+const fn is_demand_zero_descriptor(entry: u64) -> bool {
+    entry & VALID == 0 && entry & SWAP_MARKER == 0 && entry & DEMAND_ZERO_BIT != 0
+}
+
 const fn swap_descriptor(token: SwapToken) -> u64 {
     SWAP_MARKER | ((token.raw() as u64) << SWAP_TOKEN_SHIFT)
 }
@@ -114,6 +126,24 @@ fn swap_descriptor_token(entry: u64) -> Option<SwapToken> {
     }
     SwapToken::new((entry >> SWAP_TOKEN_SHIFT) as u32)
 }
+
+const _: () = {
+    assert!(DEMAND_ZERO_BIT & PAGE_DESCRIPTOR == 0);
+    assert!(DEMAND_ZERO_BIT & SWAP_MARKER == 0);
+    assert!(DEMAND_ZERO_BIT & ATTR_INDEX_MASK == 0);
+    assert!(DEMAND_ZERO_BIT & AP_MASK == 0);
+    assert!(DEMAND_ZERO_BIT & SH_INNER == 0);
+    assert!(DEMAND_ZERO_BIT & AF == 0);
+    assert!(DEMAND_ZERO_BIT & PT_ADDR_MASK == 0);
+    assert!(DEMAND_ZERO_BIT & GP == 0);
+    assert!(DEMAND_ZERO_BIT & PXN == 0);
+    assert!(DEMAND_ZERO_BIT & UXN == 0);
+    assert!(DEMAND_ZERO_BIT & COW_BIT == 0);
+    let dz = demand_zero_descriptor(AP_KERNEL_RW | PXN | UXN);
+    assert!(is_demand_zero_descriptor(dz));
+    assert!(dz & VALID == 0);
+    assert!(dz & SWAP_MARKER == 0);
+};
 
 const USER_VA_BASE: usize = 0xFFFF_C000_0000_0000;
 const USER_VA_END: usize = 0xFFFF_E000_0000_0000;
@@ -159,6 +189,19 @@ struct RelocationPage {
     virt: usize,
     old_entry: u64,
     new_phys: usize,
+}
+
+#[derive(Clone, Copy)]
+enum UnmapLeaf {
+    Present(u64),
+    DemandZero,
+}
+
+#[derive(Clone, Copy)]
+enum ProtectLeaf {
+    Swapped,
+    DemandZero(u64),
+    Present(u64),
 }
 
 impl Aarch64UserAddressSpace {
@@ -391,27 +434,23 @@ impl Aarch64UserAddressSpace {
     /// Unmaps every page of `virt` a demand commit mapped, leaving the
     /// pages nothing ever faulted on alone.
     fn unmap_demand_pages(&self, virt: VirtRange) {
-        let mut batch_entries = [0u64; TLB_DECOMMIT_BATCH_PAGES];
+        let mut batch = [(0usize, 0u64); TLB_DECOMMIT_BATCH_PAGES];
         let mut batch_count = 0;
-        let mut batch_start = virt.start.raw();
         for offset in (0..virt.byte_len).step_by(PAGE) {
             let page = virt.start.raw() + offset;
             let entry = match self.unmap_4k_no_flush(page) {
-                Ok(entry) => entry,
-                Err(_) => continue,
+                Ok(UnmapLeaf::Present(entry)) => entry,
+                Ok(UnmapLeaf::DemandZero) | Err(_) => continue,
             };
-            if batch_count == 0 {
-                batch_start = page;
-            }
-            batch_entries[batch_count] = entry;
+            batch[batch_count] = (page, entry);
             batch_count += 1;
             if batch_count == TLB_DECOMMIT_BATCH_PAGES {
-                self.flush_and_dealloc_entries(batch_start, &batch_entries[..batch_count]);
+                self.flush_and_dealloc_sparse(&batch[..batch_count]);
                 batch_count = 0;
             }
         }
         if batch_count != 0 {
-            self.flush_and_dealloc_entries(batch_start, &batch_entries[..batch_count]);
+            self.flush_and_dealloc_sparse(&batch[..batch_count]);
         }
     }
 
@@ -594,47 +633,190 @@ impl Aarch64UserAddressSpace {
         let entry_ptr = unsafe { l3.add(l3_index) };
         // SAFETY: `entry_ptr` points to an aligned 64-bit descriptor in `l3`
         // and the caller holds `self.state`.
-        let entry = unsafe { entry_ptr.read_volatile() };
-        if entry & VALID != 0 {
+        let descriptor = unsafe { AtomicU64::from_ptr(entry_ptr) };
+        let entry = descriptor.load(Ordering::Acquire);
+        if entry & VALID != 0 || is_demand_zero_descriptor(entry) {
             return Err(AddressSpaceError::Overlap);
         }
-        let descriptor = (phys as u64) | flags | PAGE_DESCRIPTOR | AF | SH_INNER;
-        // SAFETY: `entry_ptr` is a previously invalid level-3 slot in `l3`,
-        // `descriptor` maps a zeroed user frame, and `self.state` is held.
-        unsafe {
-            entry_ptr.write_volatile(descriptor);
+        let new_descriptor = (phys as u64) | flags | PAGE_DESCRIPTOR | AF | SH_INNER;
+        descriptor.store(new_descriptor, Ordering::Release);
+        Ok(())
+    }
+
+    fn map_demand_zero_pages(
+        &self,
+        virt: VirtRange,
+        pte_flags: u64,
+    ) -> Result<(), AddressSpaceError> {
+        let marker = demand_zero_descriptor(pte_flags);
+        let l0 = self.root();
+        let start = virt.start.raw();
+        let end = start + virt.byte_len;
+        let mut cursor = start;
+        let mut marked_pages = 0usize;
+
+        while cursor < end {
+            let block_start = cursor & !(LEAF_TABLE_SPAN - 1);
+            let block_end = block_start.saturating_add(LEAF_TABLE_SPAN).min(end);
+            let l1 = self.ensure_table(l0, (cursor >> 39) & 0x1ff);
+            let l2 = self.ensure_table(l1, (cursor >> 30) & 0x1ff);
+            let l3 = self.ensure_table(l2, (cursor >> 21) & 0x1ff);
+            let first_slot = (cursor - block_start) / PAGE;
+            let page_count = (block_end - cursor) / PAGE;
+            for offset in 0..page_count {
+                // SAFETY: `l3` is a live 512-entry level-3 table frame in HHDM
+                // and `first_slot + offset < 512`.
+                let entry_ptr = unsafe { l3.add(first_slot + offset) };
+                // SAFETY: `entry_ptr` is an aligned 64-bit descriptor under `state`.
+                let descriptor = unsafe { AtomicU64::from_ptr(entry_ptr) };
+                let existing = descriptor.load(Ordering::Acquire);
+                if existing != 0 {
+                    self.rollback_partial_demand_zero(start, marked_pages);
+                    return Err(AddressSpaceError::Overlap);
+                }
+                descriptor.store(marker, Ordering::Release);
+                marked_pages += 1;
+            }
+            cursor = block_end;
         }
         Ok(())
     }
 
-    fn unmap_4k(&self, virt: usize) -> Result<u64, AddressSpaceError> {
-        let entry = self.unmap_4k_no_flush(virt)?;
-        // SAFETY: barriers and an inner-shareable TLB invalidation for the
-        // newly unmapped page.
-        unsafe {
-            flush_tlb_pages(virt, 1);
+    fn rollback_partial_demand_zero(&self, start: usize, marked_pages: usize) {
+        if marked_pages == 0 {
+            return;
         }
-        Ok(entry)
+        self.unmap_demand_pages(VirtRange::new(VirtAddr::new(start), marked_pages * PAGE));
     }
 
-    fn unmap_4k_no_flush(&self, virt: usize) -> Result<u64, AddressSpaceError> {
+    fn count_present_private_bytes(&self, virt: VirtRange) -> u64 {
+        let mut pages = 0u64;
+        for offset in (0..virt.byte_len).step_by(PAGE) {
+            if let Some(entry) = self.leaf_entry(virt.start.raw() + offset)
+                && entry & VALID != 0
+                && entry & COW_BIT == 0
+            {
+                pages += 1;
+            }
+        }
+        pages * PAGE as u64
+    }
+
+    /// Lock-free resolution of a translation fault on a demand-zero leaf.
+    pub fn resolve_demand_zero_fault(
+        &self,
+        addr: VirtAddr,
+        is_write: bool,
+        is_exec: bool,
+    ) -> Result<bool, AddressSpaceError> {
+        let page_va = addr.page_floor();
+        if !(USER_VA_BASE..USER_VA_END).contains(&page_va.raw()) {
+            return Ok(false);
+        }
+        let Some(entry_ptr) = self.leaf_ptr(page_va.raw()) else {
+            return Ok(false);
+        };
+        // SAFETY: `leaf_ptr` walked live tables that are never freed while the
+        // address space lives to an aligned 64-bit descriptor.
+        let descriptor = unsafe { AtomicU64::from_ptr(entry_ptr) };
+        let mut raw = descriptor.load(Ordering::Acquire);
+        if !is_demand_zero_descriptor(raw) {
+            return Ok(false);
+        }
+        if (is_write && raw & AP_MASK != AP_KERNEL_RW) || (is_exec && raw & PXN != 0) {
+            return Ok(false);
+        }
+
+        let phys = self.alloc_user_frame()?;
+        let mut icache_synced = false;
+        if raw & PXN == 0 {
+            crate::make_instructions_coherent(self.hhdm_ptr(phys), PAGE);
+            icache_synced = true;
+        }
+        // SAFETY: orders the zeroed frame bytes before publishing the valid descriptor.
+        unsafe {
+            asm!("dmb ishst", options(nostack, preserves_flags));
+        }
+
+        loop {
+            let pte_flags = raw & !DEMAND_ZERO_BIT;
+            let valid = (phys as u64) | pte_flags | PAGE_DESCRIPTOR | AF | SH_INNER;
+            match descriptor.compare_exchange(raw, valid, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    // SAFETY: orders the valid descriptor before retrying the
+                    // faulting instruction; invalid descriptors are never cached
+                    // in ARMv8-A TLBs so no TLBI is needed.
+                    unsafe {
+                        asm!("dsb ishst", "isb", options(nostack, preserves_flags));
+                    }
+                    return Ok(true);
+                }
+                Err(observed) => {
+                    if is_demand_zero_descriptor(observed) {
+                        if (is_write && observed & AP_MASK != AP_KERNEL_RW)
+                            || (is_exec && observed & PXN != 0)
+                        {
+                            self.dealloc_user_phys(phys);
+                            return Ok(false);
+                        }
+                        if observed & PXN == 0 && !icache_synced {
+                            crate::make_instructions_coherent(self.hhdm_ptr(phys), PAGE);
+                            icache_synced = true;
+                            // SAFETY: orders icache maintenance before descriptor publish.
+                            unsafe {
+                                asm!("dmb ishst", options(nostack, preserves_flags));
+                            }
+                        }
+                        raw = observed;
+                        continue;
+                    }
+                    self.dealloc_user_phys(phys);
+                    if observed & VALID != 0 {
+                        // SAFETY: synchronizes with the valid descriptor published
+                        // concurrently by another processor.
+                        unsafe {
+                            flush_tlb_pages(page_va.raw(), 1);
+                        }
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    fn unmap_4k_no_flush(&self, virt: usize) -> Result<UnmapLeaf, AddressSpaceError> {
         let entry_ptr = self.leaf_ptr(virt).ok_or(AddressSpaceError::NotCommitted)?;
         // SAFETY: `leaf_ptr` walked live tables to an aligned level-3
         // descriptor, and the caller holds `self.state`.
-        let entry = unsafe { entry_ptr.read_volatile() };
-        if entry & VALID == 0 {
-            return Err(AddressSpaceError::NotCommitted);
+        let descriptor = unsafe { AtomicU64::from_ptr(entry_ptr) };
+        let mut entry = descriptor.load(Ordering::Acquire);
+        loop {
+            if is_demand_zero_descriptor(entry) {
+                match descriptor.compare_exchange_weak(
+                    entry,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return Ok(UnmapLeaf::DemandZero),
+                    Err(observed) => {
+                        entry = observed;
+                        continue;
+                    }
+                }
+            }
+            if entry & VALID == 0 {
+                return Err(AddressSpaceError::NotCommitted);
+            }
+            let prev = descriptor.swap(0, Ordering::AcqRel);
+            return Ok(UnmapLeaf::Present(prev));
         }
-        // SAFETY: `entry_ptr` is a valid level-3 descriptor slot in a live
-        // table and the caller holds `self.state` across the unmap.
-        unsafe {
-            entry_ptr.write_volatile(0);
-        }
-        Ok(entry)
     }
 
-    /// Rewrites the permissions of the leaf at `virt`, returning the entry
-    /// it replaced, or `None` when the leaf is a swap entry.
+    /// Rewrites the permissions of the leaf at `virt`, returning what kind of
+    /// leaf it replaced so callers flush only present leaves and can roll back
+    /// partial passes accurately.
     ///
     /// A swap leaf carries only its token: the page's flags live in the
     /// reservation tracker's swap entry, which a protect updates, and
@@ -643,36 +825,56 @@ impl Aarch64UserAddressSpace {
         &self,
         virt: usize,
         flags: u64,
-    ) -> Result<Option<u64>, AddressSpaceError> {
+    ) -> Result<ProtectLeaf, AddressSpaceError> {
         let entry_ptr = self.leaf_ptr(virt).ok_or(AddressSpaceError::NotCommitted)?;
         // SAFETY: `leaf_ptr` walked live tables to an aligned level-3
         // descriptor, and the caller holds `self.state`.
-        let entry = unsafe { entry_ptr.read_volatile() };
-        if entry & VALID == 0 {
-            return if swap_descriptor_token(entry).is_some() {
-                Ok(None)
+        let descriptor = unsafe { AtomicU64::from_ptr(entry_ptr) };
+        let new_dz = demand_zero_descriptor(flags);
+        let mut entry = descriptor.load(Ordering::Acquire);
+        loop {
+            if entry & VALID == 0 {
+                if swap_descriptor_token(entry).is_some() {
+                    return Ok(ProtectLeaf::Swapped);
+                }
+                if is_demand_zero_descriptor(entry) {
+                    match descriptor.compare_exchange_weak(
+                        entry,
+                        new_dz,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return Ok(ProtectLeaf::DemandZero(entry)),
+                        Err(observed) => {
+                            entry = observed;
+                            continue;
+                        }
+                    }
+                }
+                return Err(AddressSpaceError::NotCommitted);
+            }
+            let phys = entry & PT_ADDR_MASK;
+            // The memory type is not a permission: a substituted device
+            // region keeps the attribute index it was mapped with. A
+            // copy-on-write leaf must remain hardware read-only until a store
+            // breaks it.
+            let effective_flags = (flags & !ATTR_INDEX_MASK) | (entry & ATTR_INDEX_MASK);
+            let effective_flags = if entry & COW_BIT != 0 {
+                (effective_flags & !AP_MASK) | AP_KERNEL_RO | COW_BIT
             } else {
-                Err(AddressSpaceError::NotCommitted)
+                effective_flags
             };
+            let new_descriptor = phys | effective_flags | PAGE_DESCRIPTOR | AF | SH_INNER;
+            match descriptor.compare_exchange_weak(
+                entry,
+                new_descriptor,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(ProtectLeaf::Present(entry)),
+                Err(observed) => entry = observed,
+            }
         }
-        let phys = entry & PT_ADDR_MASK;
-        // The memory type is not a permission: a substituted device
-        // region keeps the attribute index it was mapped with. A
-        // copy-on-write leaf must remain hardware read-only until a store
-        // breaks it.
-        let flags = (flags & !ATTR_INDEX_MASK) | (entry & ATTR_INDEX_MASK);
-        let flags = if entry & COW_BIT != 0 {
-            (flags & !AP_MASK) | AP_KERNEL_RO | COW_BIT
-        } else {
-            flags
-        };
-        let new_descriptor = phys | flags | PAGE_DESCRIPTOR | AF | SH_INNER;
-        // SAFETY: `entry_ptr` is a valid level-3 descriptor slot in a live
-        // table and the caller holds `self.state` across the update.
-        unsafe {
-            entry_ptr.write_volatile(new_descriptor);
-        }
-        Ok(Some(entry))
     }
 
     fn translate_4k(&self, virt: usize) -> Option<u64> {
@@ -768,15 +970,21 @@ impl Aarch64UserAddressSpace {
         let mut pages: Vec<RelocationPage> = Vec::new();
         for offset in (0..virt.byte_len).step_by(PAGE) {
             let virt_addr = virt.start.raw() + offset;
-            let old_entry = match self.translate_4k(virt_addr) {
-                Some(entry) => entry,
-                None => {
-                    for page in pages {
-                        self.dealloc_user_phys(page.new_phys);
-                    }
-                    return Err(AddressSpaceError::NotCommitted);
+            let Some(old_entry) = self.leaf_entry(virt_addr) else {
+                for page in pages {
+                    self.dealloc_user_phys(page.new_phys);
                 }
+                return Err(AddressSpaceError::NotCommitted);
             };
+            if is_demand_zero_descriptor(old_entry) {
+                continue;
+            }
+            if old_entry & VALID == 0 {
+                for page in pages {
+                    self.dealloc_user_phys(page.new_phys);
+                }
+                return Err(AddressSpaceError::NotCommitted);
+            }
             if old_entry & COW_BIT != 0 {
                 continue;
             }
@@ -825,82 +1033,148 @@ impl Aarch64UserAddressSpace {
     }
 
     fn rollback_partial_commit(&self, start: usize, mapped_pages: usize) {
-        let mut batch_entries = [0u64; TLB_DECOMMIT_BATCH_PAGES];
+        let mut batch = [(0usize, 0u64); TLB_DECOMMIT_BATCH_PAGES];
         let mut batch_count = 0;
-        let mut batch_start = start;
         for page in 0..mapped_pages {
             let virt = start + page * PAGE;
-            if batch_count == 0 {
-                batch_start = virt;
-            }
-            batch_entries[batch_count] = self.unmap_4k_no_flush(virt).unwrap_or_else(|error| {
-                panic!("Aarch64 AddressSpace::commit rollback failed at {virt:#x}: {error}")
-            });
+            let entry = match self.unmap_4k_no_flush(virt) {
+                Ok(UnmapLeaf::Present(entry)) => entry,
+                Ok(UnmapLeaf::DemandZero) => continue,
+                Err(error) => {
+                    panic!("Aarch64 AddressSpace::commit rollback failed at {virt:#x}: {error}")
+                }
+            };
+            batch[batch_count] = (virt, entry);
             batch_count += 1;
             if batch_count == TLB_DECOMMIT_BATCH_PAGES {
-                self.flush_and_dealloc_entries(batch_start, &batch_entries[..batch_count]);
+                self.flush_and_dealloc_sparse(&batch[..batch_count]);
                 batch_count = 0;
             }
         }
         if batch_count != 0 {
-            self.flush_and_dealloc_entries(batch_start, &batch_entries[..batch_count]);
+            self.flush_and_dealloc_sparse(&batch[..batch_count]);
         }
     }
 
     /// Puts back the leaves the forward pass rewrote. `old_entries` holds
-    /// one slot per page from `start`; a swap leaf the pass left alone is
-    /// `None` and is not touched.
-    fn rollback_partial_protect(&self, start: usize, old_entries: &[Option<u64>]) {
-        for (page, entry) in old_entries.iter().copied().enumerate().rev() {
-            let Some(entry) = entry else {
-                continue;
-            };
+    /// one slot per page from `start`; swap leaves are untouched and
+    /// demand-zero leaves are restored atomically.
+    fn rollback_partial_protect(&self, start: usize, old_entries: &[ProtectLeaf]) {
+        for (page, leaf_kind) in old_entries.iter().copied().enumerate().rev() {
             let virt = start + page * PAGE;
-            self.replace_4k(virt, entry).unwrap_or_else(|error| {
-                panic!("Aarch64 AddressSpace::protect rollback failed at {virt:#x}: {error}")
-            });
+            match leaf_kind {
+                ProtectLeaf::Swapped => continue,
+                ProtectLeaf::DemandZero(old_dz) => {
+                    let Some(entry_ptr) = self.leaf_ptr(virt) else {
+                        continue;
+                    };
+                    // SAFETY: `leaf_ptr` walked live tables under `state`.
+                    let descriptor = unsafe { AtomicU64::from_ptr(entry_ptr) };
+                    let mut raw = descriptor.load(Ordering::Acquire);
+                    loop {
+                        if is_demand_zero_descriptor(raw) {
+                            match descriptor.compare_exchange_weak(
+                                raw,
+                                old_dz,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ) {
+                                Ok(_) => break,
+                                Err(observed) => {
+                                    raw = observed;
+                                    continue;
+                                }
+                            }
+                        }
+                        if raw & VALID != 0 {
+                            let phys = raw & PT_ADDR_MASK;
+                            let restored = phys
+                                | (old_dz & !DEMAND_ZERO_BIT)
+                                | PAGE_DESCRIPTOR
+                                | AF
+                                | SH_INNER;
+                            match descriptor.compare_exchange_weak(
+                                raw,
+                                restored,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ) {
+                                Ok(_) => {
+                                    // SAFETY: barriers and TLB invalidation only.
+                                    unsafe {
+                                        flush_tlb_pages(virt, 1);
+                                    }
+                                    break;
+                                }
+                                Err(observed) => raw = observed,
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                ProtectLeaf::Present(entry) => {
+                    self.replace_4k(virt, entry).unwrap_or_else(|error| {
+                        panic!(
+                            "Aarch64 AddressSpace::protect rollback failed at {virt:#x}: {error}"
+                        )
+                    });
+                }
+            }
         }
     }
 
     fn decommit_mapped_range(&self, virt: VirtRange) -> Result<(), AddressSpaceError> {
-        let mut batch_entries = [0u64; TLB_DECOMMIT_BATCH_PAGES];
+        let mut batch = [(0usize, 0u64); TLB_DECOMMIT_BATCH_PAGES];
         let mut batch_count = 0;
-        let mut batch_start = virt.start.raw();
         for offset in (0..virt.byte_len).step_by(PAGE) {
             let page = virt.start.raw() + offset;
-            if batch_count == 0 {
-                batch_start = page;
-            }
-            batch_entries[batch_count] = match self.unmap_4k_no_flush(page) {
-                Ok(entry) => entry,
+            match self.unmap_4k_no_flush(page) {
+                Ok(UnmapLeaf::DemandZero) => continue,
+                Ok(UnmapLeaf::Present(entry)) => {
+                    batch[batch_count] = (page, entry);
+                    batch_count += 1;
+                    if batch_count == TLB_DECOMMIT_BATCH_PAGES {
+                        self.flush_and_dealloc_sparse(&batch[..batch_count]);
+                        batch_count = 0;
+                    }
+                }
                 Err(error) => {
                     if batch_count != 0 {
-                        self.flush_and_dealloc_entries(batch_start, &batch_entries[..batch_count]);
+                        self.flush_and_dealloc_sparse(&batch[..batch_count]);
                     }
                     return Err(error);
                 }
-            };
-            batch_count += 1;
-            if batch_count == TLB_DECOMMIT_BATCH_PAGES {
-                self.flush_and_dealloc_entries(batch_start, &batch_entries[..batch_count]);
-                batch_count = 0;
             }
         }
         if batch_count != 0 {
-            self.flush_and_dealloc_entries(batch_start, &batch_entries[..batch_count]);
+            self.flush_and_dealloc_sparse(&batch[..batch_count]);
         }
         Ok(())
     }
 
-    fn flush_and_dealloc_entries(&self, start: usize, entries: &[u64]) {
-        // SAFETY: barriers and inner-shareable TLB invalidations for the
-        // unmapped pages before their physical frames are returned to the pool.
-        unsafe {
-            flush_tlb_pages(start, entries.len());
+    fn flush_and_dealloc_sparse(&self, batch: &[(usize, u64)]) {
+        if batch.is_empty() {
+            return;
         }
-        for entry in entries {
-            if *entry & COW_BIT == 0 {
-                self.dealloc_user_frame(*entry);
+        // SAFETY: orders prior descriptor clears before TLB invalidations.
+        unsafe {
+            asm!("dsb ishst", options(nostack, preserves_flags));
+        }
+        for &(page, _) in batch {
+            // SAFETY: bracketed by `dsb ishst` above and `dsb ish; isb` below.
+            unsafe {
+                invalidate_tlb_one(page);
+            }
+        }
+        // SAFETY: waits for inner-shareable TLB invalidations before returning
+        // physical frames to the pool.
+        unsafe {
+            asm!("dsb ish", "isb", options(nostack, preserves_flags));
+        }
+        for &(_, entry) in batch {
+            if entry & COW_BIT == 0 {
+                self.dealloc_user_frame(entry);
             }
         }
     }
@@ -948,9 +1222,8 @@ impl Aarch64UserAddressSpace {
     }
 
     /// The leaf pointer of every page of `virt`, when every one of them
-    /// is a valid descriptor or a swap descriptor: a page the swap
-    /// policy evicted has no frame, and substitution takes it like a
-    /// resident one. Nothing is changed.
+    /// is a valid descriptor, a swap descriptor, or a demand-zero marker.
+    /// Nothing is changed.
     fn substitutable_leaf_ptrs(&self, virt: VirtRange) -> Result<Vec<*mut u64>, AddressSpaceError> {
         let mut leaves = Vec::with_capacity(virt.byte_len / PAGE);
         for offset in (0..virt.byte_len).step_by(PAGE) {
@@ -959,7 +1232,10 @@ impl Aarch64UserAddressSpace {
                 .ok_or(AddressSpaceError::NotCommitted)?;
             // SAFETY: as in `present_leaf_ptrs`.
             let entry = unsafe { leaf.read_volatile() };
-            if entry & VALID == 0 && swap_descriptor_token(entry).is_none() {
+            if entry & VALID == 0
+                && swap_descriptor_token(entry).is_none()
+                && !is_demand_zero_descriptor(entry)
+            {
                 return Err(AddressSpaceError::NotCommitted);
             }
             leaves.push(leaf);
@@ -975,7 +1251,10 @@ impl Aarch64UserAddressSpace {
     fn drop_substituted_leaves(&self, virt: VirtRange) {
         let mut dropped = false;
         for offset in (0..virt.byte_len).step_by(PAGE) {
-            dropped |= self.unmap_4k_no_flush(virt.start.raw() + offset).is_ok();
+            dropped |= matches!(
+                self.unmap_4k_no_flush(virt.start.raw() + offset),
+                Ok(UnmapLeaf::Present(_))
+            );
         }
         if dropped {
             // SAFETY: barriers and an inner-shareable invalidation only.
@@ -1026,27 +1305,27 @@ impl Aarch64UserAddressSpace {
         state.reservations.check_substitutable(virt)?;
         let leaves = self.substitutable_leaf_ptrs(virt)?;
         let mut replaced = Vec::with_capacity(leaves.len());
+        let mut had_valid = false;
         // Break before make: the output address and the memory type both
         // change, which the architecture does not allow in place. Each
-        // leaf is invalidated, every processor is shot down, and only
-        // then are the new entries written. A swapped-out page's leaf is
-        // already invalid and holds no frame.
+        // leaf is invalidated atomically (so a racing demand-zero fault cannot
+        // slip a frame in between), every processor is shot down if any valid
+        // descriptor existed, and only then are the new entries written.
         for leaf in &leaves {
-            // SAFETY: as in `present_leaf_ptrs`, and the lock is held, so
-            // nothing else rewrites this leaf.
-            let entry = unsafe { leaf.read_volatile() };
-            if entry & VALID != 0 && entry & COW_BIT == 0 {
-                replaced.push(entry);
-            }
-            // SAFETY: as in `present_leaf_ptrs`, and the lock is held across
-            // the break-before-make invalidation.
-            unsafe {
-                leaf.write_volatile(0);
+            // SAFETY: as in `present_leaf_ptrs`, and the lock is held.
+            let entry = unsafe { AtomicU64::from_ptr(*leaf) }.swap(0, Ordering::AcqRel);
+            if entry & VALID != 0 {
+                had_valid = true;
+                if entry & COW_BIT == 0 {
+                    replaced.push(entry);
+                }
             }
         }
-        // SAFETY: barriers and an inner-shareable invalidation only.
-        unsafe {
-            flush_tlb_pages(virt.start.raw(), virt.byte_len / PAGE);
+        if had_valid {
+            // SAFETY: barriers and an inner-shareable invalidation only.
+            unsafe {
+                flush_tlb_pages(virt.start.raw(), virt.byte_len / PAGE);
+            }
         }
         for (index, leaf) in leaves.into_iter().enumerate() {
             // SAFETY: as above.
@@ -1093,6 +1372,39 @@ impl Aarch64UserAddressSpace {
         for subrange in plan.commit {
             self.commit_locked(&mut state.reservations, subrange, flags)?;
         }
+        Ok(())
+    }
+
+    fn ensure_demand_zero_subranges(
+        &self,
+        range: VirtRange,
+        flags: PageFlags,
+    ) -> Result<(), AddressSpaceError> {
+        validate_range(range)?;
+        let mut state = self.state.lock();
+        let plan = state.reservations.accessibility_plan(range)?;
+        for subrange in plan.protect {
+            self.protect_locked(&mut state.reservations, subrange, flags)?;
+        }
+        for subrange in plan.commit {
+            self.commit_demand_zero_locked(&mut state.reservations, subrange, flags)?;
+        }
+        Ok(())
+    }
+
+    fn commit_demand_zero_locked(
+        &self,
+        state: &mut ReservationTracker,
+        virt: VirtRange,
+        flags: PageFlags,
+    ) -> Result<(), AddressSpaceError> {
+        let pte_flags = page_flags_to_pte(flags)?;
+        state.precheck_commit(virt)?;
+        self.swap.discard(self, state.take_swap_entries_in(virt));
+        self.map_demand_zero_pages(virt, pte_flags)?;
+        let owner = current_user_memory_owner(crate::current_processor_runtime().logical_id());
+        self.swap
+            .discard(self, state.record_demand_zero_commit(virt, flags, owner)?);
         Ok(())
     }
 
@@ -1184,35 +1496,33 @@ impl Aarch64UserAddressSpace {
     ) -> Result<(), AddressSpaceError> {
         let pte_flags = page_flags_to_pte(flags)?;
         state.ensure_committed(virt)?;
-        // Pages the pass walked, a swap leaf it skipped included: the
-        // flush covers the whole walked run, and an invalidation of a page
-        // whose leaf did not change is harmless.
-        let mut protected_pages = 0;
-        // One slot per walked page: the entry the pass replaced, `None`
-        // for a swap leaf it left alone.
-        let mut old_entries: Vec<Option<u64>> = Vec::new();
+        let mut first_present: Option<usize> = None;
+        let mut last_present = 0usize;
+        let mut old_entries: Vec<ProtectLeaf> = Vec::new();
         for offset in (0..virt.byte_len).step_by(PAGE) {
-            match self.protect_4k_no_flush(virt.start.raw() + offset, pte_flags) {
-                Ok(entry) => old_entries.push(entry),
+            let page = virt.start.raw() + offset;
+            match self.protect_4k_no_flush(page, pte_flags) {
+                Ok(entry) => {
+                    if matches!(entry, ProtectLeaf::Present(_)) {
+                        if first_present.is_none() {
+                            first_present = Some(page);
+                        }
+                        last_present = page;
+                    }
+                    old_entries.push(entry);
+                }
                 Err(error) => {
                     self.rollback_partial_protect(virt.start.raw(), &old_entries);
-                    if protected_pages != 0 {
-                        // SAFETY: barriers and inner-shareable TLB
-                        // invalidations for the rolled-back range.
-                        unsafe {
-                            flush_tlb_pages(virt.start.raw(), protected_pages);
-                        }
-                    }
                     return Err(error);
                 }
             }
-            protected_pages += 1;
         }
-        if protected_pages != 0 {
+        if let Some(first) = first_present {
+            let pages = (last_present - first) / PAGE + 1;
             // SAFETY: barriers and inner-shareable TLB invalidations for the
-            // newly protected pages.
+            // newly protected present pages.
             unsafe {
-                flush_tlb_pages(virt.start.raw(), protected_pages);
+                flush_tlb_pages(first, pages);
             }
         }
         state.record_protect(virt, flags)?;
@@ -1366,6 +1676,14 @@ impl InstalledAddressSpace for Aarch64UserAddressSpace {
     ) -> Result<(), AddressSpaceError> {
         Aarch64UserAddressSpace::ensure_accessible_subranges(self, range, flags)
     }
+
+    fn ensure_demand_zero_subranges(
+        &self,
+        range: VirtRange,
+        flags: PageFlags,
+    ) -> Result<(), AddressSpaceError> {
+        Aarch64UserAddressSpace::ensure_demand_zero_subranges(self, range, flags)
+    }
 }
 
 impl AddressSpace for Aarch64UserAddressSpace {
@@ -1392,13 +1710,7 @@ impl AddressSpace for Aarch64UserAddressSpace {
                 self.drop_substituted_leaves(region.range);
                 continue;
             }
-            for offset in (0..region.range.byte_len).step_by(PAGE) {
-                if let Ok(entry) = self.unmap_4k(region.range.start.raw() + offset)
-                    && entry & COW_BIT == 0
-                {
-                    self.dealloc_user_frame(entry);
-                }
-            }
+            self.unmap_demand_pages(region.range);
         }
         self.swap.discard(self, released.swapped);
         state.reservations.push_free_range(virt);
@@ -1777,7 +2089,9 @@ impl AddressSpace for Aarch64UserAddressSpace {
         self.state
             .lock()
             .reservations
-            .owned_resident_bytes(MemoryOwner::new(owner))
+            .owned_resident_bytes_with(MemoryOwner::new(owner), |range| {
+                self.count_present_private_bytes(range)
+            })
     }
 
     fn visit_owned_resident_bytes<Visit>(&self, mut visit: Visit)
@@ -1787,7 +2101,10 @@ impl AddressSpace for Aarch64UserAddressSpace {
         self.state
             .lock()
             .reservations
-            .visit_owned_resident_bytes(|owner, bytes| visit(owner.raw(), bytes));
+            .visit_owned_resident_bytes_with(
+                |range| self.count_present_private_bytes(range),
+                |owner, bytes| visit(owner.raw(), bytes),
+            );
     }
 
     fn drain_orphaned_swap_tokens<Visit>(&self, visit: Visit) -> usize
@@ -1902,19 +2219,16 @@ impl AddressSpace for Aarch64UserAddressSpace {
             let leaf = self
                 .leaf_ptr(virt.start.raw() + offset)
                 .expect("leaf table was just ensured");
+            // Atomically clear the leaf first (break-before-make, and prevents
+            // a concurrent demand-zero fault from slipping a frame into a slot
+            // we are replacing with a CoW leaf).
             // SAFETY: `leaf` is an aligned level-3 descriptor in a live table
             // and `state` is held.
-            let old = unsafe { leaf.read_volatile() };
+            let old = unsafe { AtomicU64::from_ptr(leaf) }.swap(0, Ordering::AcqRel);
             if old & VALID != 0 {
                 had_valid = true;
                 if old & COW_BIT == 0 {
                     old_private.push(old);
-                }
-                // Break before make: invalidate valid descriptors before
-                // changing their output address to the image frames.
-                // SAFETY: as above.
-                unsafe {
-                    leaf.write_volatile(0);
                 }
             }
             leaves.push(leaf);
@@ -2397,4 +2711,16 @@ pub fn resolve_cow_fault(addr: usize) -> Result<bool, AddressSpaceError> {
         return Ok(false);
     };
     address_space.resolve_cow_fault(VirtAddr::new(addr))
+}
+
+/// Lock-free resolution of a translation fault on a demand-zero page.
+pub fn resolve_demand_zero_fault(
+    addr: usize,
+    is_write: bool,
+    is_exec: bool,
+) -> Result<bool, AddressSpaceError> {
+    let Some(address_space) = USER_AS.get() else {
+        return Ok(false);
+    };
+    address_space.resolve_demand_zero_fault(VirtAddr::new(addr), is_write, is_exec)
 }
