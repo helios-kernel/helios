@@ -7,16 +7,15 @@
 use alloc::alloc::{Layout, alloc_zeroed};
 use std::sync::{Mutex, MutexGuard, Once};
 
-use helios_hal::pmm::PhysFrame;
-
+use super::store::SLAB_BYTES;
 use crate::memory::{
     UserMemoryPool, install_user_memory_pool, installed_user_memory_pool, user_heap_stats,
 };
 
-const PAGE: usize = PhysFrame::SIZE;
-/// 4 MiB (1024 frames): large enough for batch-detach, compaction, writeback,
-/// and balloon-interaction tests while keeping host test RSS tiny.
-pub(super) const POOL_BYTES: usize = 4 * 1024 * 1024;
+/// 8 MiB (2048 frames, 2 MiB-aligned): large enough for multi-slab 2 MiB store
+/// tests, batch-detach, compaction, writeback, and balloon free-page reporting
+/// tests while keeping host test RSS small.
+pub(super) const POOL_BYTES: usize = 8 * 1024 * 1024;
 
 /// Takes a turn on the shared test user-memory pool, installing it on first
 /// use.
@@ -26,7 +25,7 @@ pub(super) fn serialise() -> MutexGuard<'static, ()> {
     let guard = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     POOL.call_once(|| {
         if installed_user_memory_pool().is_none() {
-            let layout = Layout::from_size_align(POOL_BYTES, PAGE).expect("pool layout");
+            let layout = Layout::from_size_align(POOL_BYTES, SLAB_BYTES).expect("pool layout");
             // SAFETY: `layout` has non-zero size and page alignment; leaked
             // for the life of the test process so `&'static UserMemoryPool`
             // remains valid.
