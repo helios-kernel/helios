@@ -694,11 +694,16 @@ fn compression_frees_user_pool_frames_for_balloon_while_zpool_frames_stay_protec
         let store_frames = stats.store.frames as usize;
         assert!((2..8).contains(&store_frames));
 
-        // User pool accounts for every live store frame as allocated: balloon
-        // inflation draining every free frame from the user pool cannot touch
-        // any compressed data!
+        // User pool accounts for every live 2 MiB store slab as allocated:
+        // balloon inflation draining every free frame from the user pool
+        // cannot touch any compressed data!
         let pool = installed_user_memory_pool().expect("test pool installed");
-        assert_eq!(pool.stats().allocated_bytes, before + store_frames * PAGE);
+        let store_slabs = h.service.store.slab_count();
+        assert_eq!(store_slabs, 1);
+        assert_eq!(
+            pool.stats().allocated_bytes,
+            before + store_slabs * super::store::SLAB_BYTES
+        );
 
         let mut balloon_held = Vec::new();
         while let Ok(frame) = allocate_user_frame_uninit_on(current_processor()) {
