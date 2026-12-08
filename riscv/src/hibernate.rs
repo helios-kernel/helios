@@ -48,6 +48,7 @@ use limine::mp::MpInfo;
 use crate::RiscvCpu;
 use crate::balloon::RiscvVirtioBalloonDevice;
 use crate::block::RiscvVirtioBlockDevice;
+use crate::console::RiscvVirtioConsoleDevice;
 use crate::entropy::RiscvVirtioRngDevice;
 use crate::gpu::RiscvVirtioGpuDevice;
 use crate::host_fs::HostFsTransportService;
@@ -122,6 +123,7 @@ pub(crate) struct RiscvHibernateDevices {
     pub(crate) host_fs: Option<HostFsTransportService>,
     pub(crate) network: Option<Arc<RiscvVirtioNetDevice>>,
     pub(crate) entropy: Option<Arc<RiscvVirtioRngDevice>>,
+    pub(crate) console: Option<Arc<RiscvVirtioConsoleDevice>>,
     pub(crate) balloon: Option<Arc<RiscvVirtioBalloonDevice>>,
     pub(crate) vsock: Option<Arc<RiscvVirtioVsockDevice>>,
     pub(crate) display: Option<Arc<RiscvVirtioGpuDevice>>,
@@ -140,6 +142,7 @@ impl RiscvHibernateDevices {
             host_fs: None,
             network: None,
             entropy: None,
+            console: None,
             balloon: None,
             vsock: None,
             display: None,
@@ -180,6 +183,13 @@ impl RiscvHibernateDevices {
                 device_kind: DeviceType::Entropy as u32,
                 instance_index: 0,
                 features: entropy.features().bits(),
+            });
+        }
+        if let Some(console) = &self.console {
+            records.push(DeviceFeatureRecord {
+                device_kind: DeviceType::Console as u32,
+                instance_index: 0,
+                features: console.features().bits(),
             });
         }
         if let Some(balloon) = &self.balloon {
@@ -264,6 +274,14 @@ impl HibernateDeviceController for RiscvHibernateDevices {
             entropy.quiesce(self.expired_fn(deadline)).map_err(|_| {
                 HibernateDeviceError::Quiesce {
                     device: "virtio-rng",
+                    detail: "quiesce failed",
+                }
+            })?;
+        }
+        if let Some(console) = &self.console {
+            console.quiesce(self.expired_fn(deadline)).map_err(|_| {
+                HibernateDeviceError::Quiesce {
+                    device: "virtio-console",
                     detail: "quiesce failed",
                 }
             })?;
@@ -370,6 +388,15 @@ impl HibernateDeviceController for RiscvHibernateDevices {
                     .reinitialize()
                     .map_err(|_| HibernateDeviceError::Reinitialize {
                         device: "virtio-rng",
+                        detail: "reinitialize failed",
+                    })?;
+        }
+        if let Some(console) = &self.console {
+            let _reset =
+                console
+                    .reinitialize()
+                    .map_err(|_| HibernateDeviceError::Reinitialize {
+                        device: "virtio-console",
                         detail: "reinitialize failed",
                     })?;
         }
@@ -578,6 +605,7 @@ pub(crate) fn probe_and_resume_if_present<WatchdogImpl, MeasuredBootImpl>(
         host_fs: devices.host_fs.as_ref().map(HostFsTransportService::device),
         network: devices.network.as_deref(),
         entropy: devices.entropy.as_deref(),
+        console: devices.console.as_deref(),
         balloon: devices.balloon.as_deref(),
         vsock: devices.vsock.as_deref(),
         display: devices.display.as_deref(),
@@ -666,7 +694,7 @@ pub(crate) async fn serve_hibernate_requests<WatchdogImpl>(
             Ok(HibernateOutcome::Resumed) => {
                 if !mirror_to_uart {
                     let generation = debug_state.machine_generation().current().get();
-                    debug_serial.emit_fmt(format_args!(
+                    debug_serial.emit_fmt_uart(format_args!(
                         "\nINFO helios_kernel::hibernate::storage: resumed from hibernate image generation={generation}\n"
                     ));
                 }
@@ -675,9 +703,15 @@ pub(crate) async fn serve_hibernate_requests<WatchdogImpl>(
                 } else {
                     debug_serial.emit_stage_marker("resume:ok");
                 }
+                if let Some(console) = &devices.console {
+                    console.activate();
+                }
                 request.respond(Ok(HibernateOutcome::Resumed));
             }
             other => {
+                if let Some(console) = &devices.console {
+                    console.activate();
+                }
                 request.respond(other.map_err(HibernateRequestError::from));
             }
         }

@@ -29,6 +29,7 @@ use crate::block::{QueueAffinity, VirtioBlockDevice, VirtioBlockResource};
 use helios_hal::dma::DmaMemory;
 
 use crate::bus::DeviceBus;
+use crate::console::VirtioConsoleDevice;
 use crate::gpu::{VirtioGpuDevice, report_gpu_online};
 use crate::iommu::VirtioIommuDevice;
 use crate::net::{QueuePairBudget, VirtioNetDevice};
@@ -1075,6 +1076,23 @@ where
 {
     let transport = VirtioPciTransport::new(access, address, mapper, dma, msix)?;
     VirtioIommuDevice::new(transport)
+}
+
+/// Builds a virtio-console driver on top of a modern virtio-PCI function.
+pub fn console_from_pci<A, M, P>(
+    access: &A,
+    address: PciAddress,
+    mapper: &M,
+    dma: P,
+    msix: Option<MsixBinding>,
+) -> IoResult<VirtioConsoleDevice<VirtioPciTransport<P>>>
+where
+    A: ConfigRegionAccess,
+    M: PciMmioMapper,
+    P: DmaMemory,
+{
+    let transport = VirtioPciTransport::new(access, address, mapper, dma, msix)?;
+    VirtioConsoleDevice::new(transport)
 }
 
 /// Builds a virtio-entropy driver on top of a modern virtio-PCI function.

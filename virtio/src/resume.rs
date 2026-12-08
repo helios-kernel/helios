@@ -66,9 +66,9 @@ use crate::features::RenegotiateError;
 use crate::queue::VirtQueue;
 use crate::transport::{DeviceStatus, DeviceType, VirtioTransport};
 use crate::{
-    QueueAffinity, Virtio9pDevice, VirtioBalloonDevice, VirtioBlockResource, VirtioGpuDevice,
-    VirtioInputDevice, VirtioIommuDevice, VirtioNetDevice, VirtioRngDevice, VirtioSndDevice,
-    VirtioVsockDevice,
+    QueueAffinity, Virtio9pDevice, VirtioBalloonDevice, VirtioBlockResource, VirtioConsoleDevice,
+    VirtioGpuDevice, VirtioInputDevice, VirtioIommuDevice, VirtioNetDevice, VirtioRngDevice,
+    VirtioSndDevice, VirtioVsockDevice,
 };
 
 /// The boot kernel's live devices, borrowed only for the final RAM handoff.
@@ -76,6 +76,7 @@ use crate::{
 pub struct BootDmaDevices<'a, T: VirtioTransport, I: VirtioTransport, C: QueueAffinity, B> {
     pub host_fs: Option<&'a Virtio9pDevice<T>>,
     pub network: Option<&'a VirtioNetDevice<T>>,
+    pub console: Option<&'a VirtioConsoleDevice<T>>,
     pub entropy: Option<&'a VirtioRngDevice<T>>,
     pub balloon: Option<&'a VirtioBalloonDevice<T>>,
     pub vsock: Option<&'a VirtioVsockDevice<T>>,
@@ -99,6 +100,7 @@ impl<T: VirtioTransport, I: VirtioTransport, C: QueueAffinity, B> BootDmaDevices
         for transport in [
             self.host_fs.map(|d| &d.transport),
             self.network.map(|d| &d.transport),
+            self.console.map(|d| &d.transport),
             self.entropy.map(|d| &d.transport),
             self.balloon.map(|d| &d.transport),
             self.vsock.map(|d| &d.transport),

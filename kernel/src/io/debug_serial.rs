@@ -165,6 +165,18 @@ pub trait DebugSerialAccess {
     /// make two ports share a role and a queue, and a record handed
     /// over for one of them could then be written to the other.
     fn console() -> &'static DebugConsole;
+
+    /// Writes one runtime kernel console record over a faster secondary
+    /// console transport (such as `virtio-console`) when one is online,
+    /// returning `true` if transmitted or `false` to fall back to
+    /// [`Self::port`].
+    ///
+    /// Early boot (until [`DebugSerialWriter::activate_fast_console`]), panic
+    /// output, `[KDBG …]` stage/error markers, and guest serial RPC frames
+    /// always use [`Self::port`].
+    fn try_write_fast_console(_record: &[u8]) -> bool {
+        false
+    }
 }
 
 /// Drains what the debug UART has, up to `max_bytes`, into caller-owned
@@ -189,11 +201,13 @@ pub fn read_debug_serial<Access: DebugSerialAccess>(buffer: &mut Vec<u8>, max_by
 pub struct DebugSerialWriter {
     emit: fn(&[u8]),
     emit_arguments: fn(fmt::Arguments<'_>),
+    emit_arguments_uart: fn(fmt::Arguments<'_>),
     try_write: fn(&[u8]) -> bool,
     wait_for_input: fn() -> Notified<'static>,
     input_waiter: fn() -> NotifyWaiter,
     poll_input: fn(&mut Context<'_>, &mut NotifyWaiter) -> Poll<()>,
     transmit_signal: fn() -> &'static Notify,
+    activate_fast_console: fn(),
 }
 
 impl DebugSerialWriter {
@@ -204,11 +218,13 @@ impl DebugSerialWriter {
         Self {
             emit: emit_segment::<Access>,
             emit_arguments: emit_arguments_segment::<Access>,
+            emit_arguments_uart: emit_arguments_uart_segment::<Access>,
             try_write: try_write_segment::<Access>,
             wait_for_input: wait_for_input::<Access>,
             input_waiter: input_waiter::<Access>,
             poll_input: poll_input::<Access>,
             transmit_signal: transmit_signal::<Access>,
+            activate_fast_console: activate_fast_console::<Access>,
         }
     }
 
@@ -227,6 +243,20 @@ impl DebugSerialWriter {
     /// a single segment.
     pub fn emit_fmt(&self, arguments: fmt::Arguments<'_>) {
         (self.emit_arguments)(arguments);
+    }
+
+    /// Hands one whole formatted kernel record directly to the platform UART
+    /// (bypassing any runtime fast console transport), draining queued records
+    /// first to preserve causal ordering.
+    pub fn emit_fmt_uart(&self, arguments: fmt::Arguments<'_>) {
+        (self.emit_arguments_uart)(arguments);
+    }
+
+    /// Enables the backend's secondary runtime fast console transport (such as
+    /// `virtio-console`) for subsequent [`Self::emit`] and [`Self::emit_fmt`]
+    /// calls once boot markers have reached the platform UART.
+    pub fn activate_fast_console(&self) {
+        (self.activate_fast_console)();
     }
 
     /// Writes one whole guest segment, reporting `false` when another
@@ -334,20 +364,22 @@ impl DebugSerialWriter {
         (self.transmit_signal)().poll_notified(cx, waiter)
     }
 
-    /// Writes one `[KDBG …]` stage marker as a single segment.
+    /// Writes one `[KDBG …]` stage marker as a single segment on the platform
+    /// UART.
     ///
     /// The marker owns its line — it opens and closes with a newline —
     /// and the inspector's boot reader parses a whole line as one
-    /// marker, so it has to reach the wire indivisibly.
+    /// marker from the platform serial link, so it has to reach the UART
+    /// indivisibly.
     pub fn emit_stage_marker(&self, stage: &str) {
-        self.emit_fmt(format_args!("\n[KDBG {stage}]\n"));
+        self.emit_fmt_uart(format_args!("\n[KDBG {stage}]\n"));
     }
 
     /// Writes one `[KDBG <label>: <message>]` error marker as a single
-    /// segment, with the characters that would end the marker early
-    /// replaced.
+    /// segment on the platform UART, with the characters that would end the
+    /// marker early replaced.
     pub fn emit_error_marker(&self, label: &str, message: impl fmt::Display) {
-        self.emit_fmt(format_args!(
+        self.emit_fmt_uart(format_args!(
             "\n[KDBG {label}: {message}]\n",
             message = MarkerText(message)
         ));
@@ -386,7 +418,7 @@ impl Write for MarkerEscape<'_, '_> {
 }
 
 fn emit_segment<Access: DebugSerialAccess>(record: &[u8]) {
-    Access::console().emit(&Access::port(), record);
+    Access::console().emit_with_fast(&Access::port(), record, Access::try_write_fast_console);
 }
 
 fn emit_arguments_segment<Access: DebugSerialAccess>(arguments: fmt::Arguments<'_>) {
@@ -396,12 +428,23 @@ fn emit_arguments_segment<Access: DebugSerialAccess>(arguments: fmt::Arguments<'
         record
             .write_fmt(arguments)
             .expect("a segment buffer never fails to take a formatted record");
-        console.emit(&Access::port(), buffer);
+        console.emit_with_fast(&Access::port(), buffer, Access::try_write_fast_console);
+    });
+}
+
+fn emit_arguments_uart_segment<Access: DebugSerialAccess>(arguments: fmt::Arguments<'_>) {
+    let console = Access::console();
+    console.with_segment_buffer(|buffer| {
+        let mut record = SegmentWriter { buffer };
+        record
+            .write_fmt(arguments)
+            .expect("a segment buffer never fails to take a formatted record");
+        console.emit_uart(&Access::port(), buffer, Access::try_write_fast_console);
     });
 }
 
 fn try_write_segment<Access: DebugSerialAccess>(segment: &[u8]) -> bool {
-    Access::console().try_write(&Access::port(), segment)
+    Access::console().try_write_with_fast(&Access::port(), segment, Access::try_write_fast_console)
 }
 
 fn wait_for_input<Access: DebugSerialAccess>() -> Notified<'static> {
@@ -421,6 +464,10 @@ fn poll_input<Access: DebugSerialAccess>(
 
 fn transmit_signal<Access: DebugSerialAccess>() -> &'static Notify {
     Access::console().transmit_signal()
+}
+
+fn activate_fast_console<Access: DebugSerialAccess>() {
+    Access::console().activate_fast_console();
 }
 
 /// The piece of a guest byte stream the console takes as one segment.
@@ -445,6 +492,9 @@ fn stream_segment(bytes: &[u8]) -> &[u8] {
 pub struct DebugConsole {
     /// Set by the processor that owns the port right now.
     transmitting: AtomicBool,
+    /// Enabled once `[KDBG run:begin]` has reached the platform UART so runtime
+    /// kernel records may route through a faster secondary console transport.
+    fast_console_enabled: AtomicBool,
     /// Built the first time a processor loses the race for the port; a
     /// machine whose console is never contended never allocates it.
     handoff: Once<Handoff>,
@@ -488,11 +538,24 @@ impl DebugConsole {
     pub const fn new() -> Self {
         Self {
             transmitting: AtomicBool::new(false),
+            fast_console_enabled: AtomicBool::new(false),
             handoff: Once::new(),
             rx_irq_lock: crate::memory::IrqSafeMutex::new(()),
             receive: Notify::new(),
             transmit: Notify::new(),
         }
+    }
+
+    /// Enables routing runtime kernel console records through the backend's
+    /// fast console transport once boot markers have reached the platform UART.
+    pub fn activate_fast_console(&self) {
+        self.fast_console_enabled.store(true, Ordering::Release);
+    }
+
+    /// Returns whether runtime fast-console routing has been activated.
+    #[must_use]
+    pub fn is_fast_console_enabled(&self) -> bool {
+        self.fast_console_enabled.load(Ordering::Acquire)
     }
 
     /// The signal raised when the debug UART's receive path may hold a
@@ -575,31 +638,77 @@ impl DebugConsole {
 
     /// Hands one whole kernel record to the port without ever waiting.
     pub fn emit(&self, port: &impl ByteSerial, record: &[u8]) {
+        self.emit_with_fast(port, record, |_| false);
+    }
+
+    /// Hands one whole kernel record to the active console transport (`fast`
+    /// once [`Self::activate_fast_console`] has been called, else `port`)
+    /// without ever waiting on another processor.
+    pub fn emit_with_fast(&self, port: &impl ByteSerial, record: &[u8], fast: fn(&[u8]) -> bool) {
         if self.take_port() {
             // Anything queued before this record goes first, so a
             // record never overtakes one that was already waiting.
-            self.drain(port);
-            port.write_bytes(record);
-            self.drain(port);
+            self.drain_with_fast(port, fast);
+            self.write_record(port, record, fast);
+            self.drain_with_fast(port, fast);
             self.release_port();
         } else {
             self.hand_over(record);
         }
-        self.pump(port);
+        self.pump_with_fast(port, fast);
     }
 
-    /// Writes one whole guest segment, or reports that the port is
+    /// Writes one whole kernel record directly to `port` (bypassing `fast`),
+    /// draining any earlier queued records first to preserve causal ordering.
+    pub fn emit_uart(&self, port: &impl ByteSerial, record: &[u8], fast: fn(&[u8]) -> bool) {
+        if self.take_port() {
+            self.drain_with_fast(port, fast);
+            port.write_bytes(record);
+            self.drain_with_fast(port, fast);
+            self.release_port();
+            self.pump_with_fast(port, fast);
+            return;
+        }
+        // Another processor owns the console role; spin briefly until it
+        // releases so a stage/error marker never gets redirected to `fast` via
+        // the hand-off queue.
+        loop {
+            if self.take_port() {
+                self.drain_with_fast(port, fast);
+                port.write_bytes(record);
+                self.drain_with_fast(port, fast);
+                self.release_port();
+                self.pump_with_fast(port, fast);
+                return;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Writes one whole guest segment to `port`, or reports that the port is
     /// busy.
     #[must_use]
     pub fn try_write(&self, port: &impl ByteSerial, segment: &[u8]) -> bool {
+        self.try_write_with_fast(port, segment, |_| false)
+    }
+
+    /// Writes one whole guest segment to `port` while draining queued kernel
+    /// records through `fast` when active, or reports that the port is busy.
+    #[must_use]
+    pub fn try_write_with_fast(
+        &self,
+        port: &impl ByteSerial,
+        segment: &[u8],
+        fast: fn(&[u8]) -> bool,
+    ) -> bool {
         if !self.take_port() {
             return false;
         }
-        self.drain(port);
+        self.drain_with_fast(port, fast);
         port.write_bytes(segment);
-        self.drain(port);
+        self.drain_with_fast(port, fast);
         self.release_port();
-        self.pump(port);
+        self.pump_with_fast(port, fast);
         true
     }
 
@@ -640,13 +749,20 @@ impl DebugConsole {
         }
     }
 
+    fn write_record(&self, port: &impl ByteSerial, record: &[u8], fast: fn(&[u8]) -> bool) {
+        if self.fast_console_enabled.load(Ordering::Acquire) && fast(record) {
+            return;
+        }
+        port.write_bytes(record);
+    }
+
     /// Takes the port and writes whatever is queued, until the queue is
     /// empty or another processor owns the port.
     ///
     /// This is what closes the race between a processor that queued a
     /// segment and one that released the port a moment earlier without
     /// having seen it.
-    fn pump(&self, port: &impl ByteSerial) {
+    fn pump_with_fast(&self, port: &impl ByteSerial, fast: fn(&[u8]) -> bool) {
         loop {
             if self.handoff_is_empty() {
                 return;
@@ -656,7 +772,7 @@ impl DebugConsole {
                 // releases, and comes back through here afterwards.
                 return;
             }
-            self.drain(port);
+            self.drain_with_fast(port, fast);
             self.release_port();
         }
     }
@@ -668,13 +784,13 @@ impl DebugConsole {
     }
 
     /// Writes every queued segment. The caller owns the port.
-    fn drain(&self, port: &impl ByteSerial) {
+    fn drain_with_fast(&self, port: &impl ByteSerial, fast: fn(&[u8]) -> bool) {
         let Some(handoff) = self.handoff.get() else {
             return;
         };
         loop {
             match handoff.queue.pop() {
-                Ok(segment) => port.write_bytes(&segment),
+                Ok(segment) => self.write_record(port, &segment, fast),
                 Err(PopError::Empty | PopError::Closed) => return,
             }
         }
@@ -1201,5 +1317,82 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         irq_thread.join().expect("interrupt thread panicked");
+    }
+
+    #[test]
+    fn fast_console_routes_runtime_emit_after_activation_and_keeps_markers_and_rpc_on_uart() {
+        static FAST_CONSOLE: DebugConsole = DebugConsole::new();
+        static UART_SEGMENTS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+        static FAST_SEGMENTS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+        static FAST_ONLINE: AtomicBool = AtomicBool::new(true);
+
+        struct SplitPort;
+        impl ByteSerial for SplitPort {
+            fn try_read_byte(&self) -> Option<u8> {
+                None
+            }
+
+            fn write_bytes(&self, bytes: &[u8]) {
+                UART_SEGMENTS.lock().unwrap().push(bytes.to_vec());
+            }
+
+            fn enable_receive_interrupt(&self) {}
+
+            fn disable_receive_interrupt(&self) {}
+        }
+
+        struct SplitAccess;
+        impl super::DebugSerialAccess for SplitAccess {
+            type Port = SplitPort;
+
+            fn port() -> SplitPort {
+                SplitPort
+            }
+
+            fn console() -> &'static DebugConsole {
+                &FAST_CONSOLE
+            }
+
+            fn try_write_fast_console(record: &[u8]) -> bool {
+                if !FAST_ONLINE.load(Ordering::Acquire) {
+                    return false;
+                }
+                FAST_SEGMENTS.lock().unwrap().push(record.to_vec());
+                true
+            }
+        }
+
+        let writer = super::DebugSerialWriter::of::<SplitAccess>();
+
+        // Before `activate_fast_console`, everything stays on the platform UART.
+        writer.emit(b"early-boot\n");
+        writer.emit_stage_marker("run:begin");
+        assert!(FAST_SEGMENTS.lock().unwrap().is_empty());
+        assert_eq!(
+            *UART_SEGMENTS.lock().unwrap(),
+            vec![b"early-boot\n".to_vec(), b"\n[KDBG run:begin]\n".to_vec()]
+        );
+
+        // After activation, runtime `emit` routes to fast console while stage
+        // markers and guest `try_write` RPC frames stay on the platform UART.
+        writer.activate_fast_console();
+        assert!(FAST_CONSOLE.is_fast_console_enabled());
+        writer.emit(b"audit-1\n");
+        writer.emit_stage_marker("resume:ok");
+        assert!(writer.try_write(b"rpc-frame"));
+        assert_eq!(*FAST_SEGMENTS.lock().unwrap(), vec![b"audit-1\n".to_vec()]);
+        assert_eq!(
+            UART_SEGMENTS.lock().unwrap()[2..],
+            [b"\n[KDBG resume:ok]\n".to_vec(), b"rpc-frame".to_vec()]
+        );
+
+        // When the fast console goes offline (e.g. hibernate quiesce), `emit`
+        // falls back transparently to the platform UART.
+        FAST_ONLINE.store(false, Ordering::Release);
+        writer.emit(b"hibernate-resume\n");
+        assert_eq!(
+            UART_SEGMENTS.lock().unwrap().last().map(Vec::as_slice),
+            Some(b"hibernate-resume\n".as_slice())
+        );
     }
 }
