@@ -112,6 +112,7 @@ where
             readable,
             writable: true,
             hangup: false,
+            error: false,
         })
     }
 

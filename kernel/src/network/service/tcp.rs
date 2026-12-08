@@ -694,25 +694,39 @@ where
                 kind: TcpErrorKind::Unavailable,
                 detail: NetworkErrorDetail::TcpReceiveFailed,
             })?;
-            let (readable, hangup) = match read {
-                TcpReadState::Data(_) => (true, false),
-                // A reset reads as ready-and-hung-up just as a clean
-                // close does: the read that follows completes at once,
-                // with the connection error instead of end-of-stream.
-                TcpReadState::Closed(_) => (true, true),
-                TcpReadState::Pending => (false, false),
+            let (readable, read_hangup, read_error) = match read {
+                TcpReadState::Data(_) => (true, false, false),
+                // A reset reads as ready, hung up, and errored: the read that
+                // follows completes at once with the connection error, and
+                // `poll`/`epoll` report `POLLERR | POLLHUP` matching Linux's
+                // `tcp_poll` (`net/ipv4/tcp.c`).
+                TcpReadState::Closed(close_kind) => {
+                    (true, true, !matches!(close_kind, TcpCloseKind::Graceful))
+                }
+                TcpReadState::Pending => (false, false, false),
             };
             // Writability follows the send side, which outlives the read
             // side: a peer that half-closed still accepts our data. A full
-            // transmit queue clears it until ACKs free capacity.
-            let writable = state.stack.tcp_send_ready(socket).map_err(|_| TcpError {
+            // transmit queue clears it until ACKs free capacity. Reading the
+            // send-side close kind also surfaces an abnormal close while
+            // received bytes are still buffered.
+            let send = state.stack.tcp_send_room(socket).map_err(|_| TcpError {
                 kind: TcpErrorKind::Unavailable,
                 detail: NetworkErrorDetail::UnknownTcpStream,
             })?;
+            let (writable, send_error) = match send {
+                TcpSendState::Room(_) => (true, false),
+                TcpSendState::Pending => (false, false),
+                TcpSendState::Closed(close_kind) => {
+                    (false, !matches!(close_kind, TcpCloseKind::Graceful))
+                }
+            };
+            let error = read_error || send_error;
             Ok(SocketReadiness {
-                readable,
+                readable: readable || error,
                 writable,
-                hangup,
+                hangup: read_hangup || error,
+                error,
             })
         })
     }
@@ -876,6 +890,7 @@ where
             readable,
             writable: false,
             hangup: false,
+            error: false,
         })
     }
 

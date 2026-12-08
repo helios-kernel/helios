@@ -1393,6 +1393,7 @@ jobs:
           # also holds are deliberately not collected.
           path: |
             smoke-runtime/*/*.log
+            smoke-runtime/*/*/*.log
             smoke-runtime-measured/*/*.log
           if-no-files-found: warn
           retention-days: 7
@@ -2208,6 +2209,7 @@ jobs:
           name: smoke-aarch64-runtime
           path: |
             smoke-runtime/*/*.log
+            smoke-runtime/*/*/*.log
             smoke-runtime-measured/*/*.log
           if-no-files-found: warn
           retention-days: 7
@@ -2904,7 +2906,7 @@ jobs:
           test -n "$e0"
           test -s "$snap_dir/state"
           test -s "$snap_dir/data.img"
-          test -s "$snap_dir/edk2-x86-64-vars.fd"
+          test -s "$snap_dir/edk2-x86_64-vars.fd"
           test -s "$snap_dir/snapshot-vm.json"
 
           # Add a post-snapshot file on the host share and advance wall clock
@@ -3837,6 +3839,7 @@ jobs:
           # rather than as console output.
           path: |
             smoke-runtime/*/*.log
+            smoke-runtime/*/*/*.log
             smoke-runtime-measured/*/*.log
           if-no-files-found: warn
           retention-days: 7

@@ -358,6 +358,7 @@ impl Network<MockNet> for MockPlatform {
             readable: !st.rx_frames.is_empty(),
             writable: true,
             hangup: false,
+            error: false,
         })
     }
 }

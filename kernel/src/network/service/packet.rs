@@ -192,6 +192,7 @@ impl PacketTapRegistry {
                 readable: !tap.queue.is_empty(),
                 writable: true,
                 hangup: false,
+                error: false,
             },
             None => SocketReadiness::default(),
         }

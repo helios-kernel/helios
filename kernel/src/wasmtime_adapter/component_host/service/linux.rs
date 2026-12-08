@@ -5167,6 +5167,7 @@ where
             readable: r.readable,
             writable: r.writable,
             hangup: r.hangup,
+            error: r.error,
         })
     }
 
@@ -5187,6 +5188,7 @@ where
             readable: r.readable,
             writable: r.writable,
             hangup: r.hangup,
+            error: r.error,
         })
     }
 
@@ -5323,6 +5325,7 @@ where
             readable: r.readable,
             writable: r.writable,
             hangup: r.hangup,
+            error: r.error,
         })
     }
 
@@ -5592,6 +5595,7 @@ where
             readable: ready.readable,
             writable: ready.writable,
             hangup: ready.hangup,
+            error: ready.error,
         })
     }
 
@@ -5712,6 +5716,7 @@ where
             readable: ready.readable,
             writable: ready.writable,
             hangup: ready.hangup,
+            error: ready.error,
         })
     }
 
@@ -5831,6 +5836,7 @@ where
             readable,
             writable: false,
             hangup: false,
+            error: false,
         })
     }
 
@@ -5847,6 +5853,7 @@ where
             readable: ready.readable,
             writable: ready.writable,
             hangup: ready.hangup,
+            error: ready.error,
         })
     }
 }

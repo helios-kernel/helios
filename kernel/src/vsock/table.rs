@@ -496,6 +496,7 @@ impl VsockTable {
             readable,
             writable,
             hangup,
+            error: false,
         })
     }
 
