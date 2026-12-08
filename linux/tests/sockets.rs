@@ -167,7 +167,9 @@ struct MockNet {
     allow_udp: bool,
     allow_priv_bind: bool,
     allow_multicast: bool,
+    tcp_writable: bool,
     tcp_hangup: bool,
+    tcp_error: bool,
     connect_state: Arc<Mutex<ConnectProgress>>,
     multicast_joins: Arc<Mutex<Vec<MulticastJoin>>>,
     udp_queue: Arc<Mutex<Vec<(Bytes, SocketAddr, usize)>>>,
@@ -184,7 +186,9 @@ impl Default for MockNet {
             allow_udp: false,
             allow_priv_bind: false,
             allow_multicast: false,
+            tcp_writable: true,
             tcp_hangup: false,
+            tcp_error: false,
             connect_state: Arc::new(Mutex::new(ConnectProgress::Pending)),
             multicast_joins: Arc::new(Mutex::new(Vec::new())),
             udp_queue: Arc::new(Mutex::new(Vec::new())),
@@ -364,8 +368,9 @@ impl Network<MockNet> for Platform {
     async fn tcp_readiness(&self, _: u64) -> Result<SocketReady, u64> {
         Ok(SocketReady {
             readable: true,
-            writable: true,
+            writable: self.net.tcp_writable,
             hangup: self.net.tcp_hangup,
+            error: self.net.tcp_error,
         })
     }
     async fn udp_bind(
@@ -1293,6 +1298,81 @@ fn poll_reports_pollrdhup_on_peer_close() {
                 &mut plat,
             ),
             (1, POLLIN | POLLRDHUP)
+        );
+    }
+}
+
+#[test]
+fn poll_reports_pollhup_and_pollerr_on_connected_tcp_reset() {
+    const POLLERR: u16 = 0x0008;
+    const POLLHUP: u16 = 0x0010;
+
+    for abi in [Abi::X86_64, Abi::Aarch64] {
+        // 1. Connected TCP socket that receives a peer RST reports POLLHUP | POLLERR
+        // even when `events == 0` (matching Linux `tcp_poll`).
+        let mut proc = new_process(abi);
+        let mut mem = Memory::new(4096);
+        let mut plat = Platform {
+            net: MockNet {
+                allow_tcp: true,
+                tcp_writable: false,
+                tcp_hangup: true,
+                tcp_error: true,
+                connect_state: Arc::new(Mutex::new(ConnectProgress::Connected)),
+                ..Default::default()
+            },
+            now: 0,
+        };
+        let tcp_fd = call_op(
+            &mut proc,
+            abi,
+            Operation::Socket,
+            [2, 1 | 0x0800, 0, 0, 0, 0],
+            &mut mem,
+            &mut plat,
+        ) as i32;
+        let mut sa = [0u8; 16];
+        sa[0..2].copy_from_slice(&2u16.to_le_bytes());
+        sa[2..4].copy_from_slice(&8080u16.to_be_bytes());
+        sa[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        mem.write(64, &sa).unwrap();
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Connect,
+                [tcp_fd as u64, 64, 16, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        assert_eq!(
+            poll_socket_events(
+                &mut proc,
+                abi,
+                abi == Abi::X86_64,
+                tcp_fd,
+                0,
+                &mut mem,
+                &mut plat
+            ),
+            (1, POLLHUP | POLLERR)
+        );
+
+        // 2. A graceful bidirectional close reports POLLHUP without POLLERR.
+        plat.net.tcp_error = false;
+        assert_eq!(
+            poll_socket_events(
+                &mut proc,
+                abi,
+                abi == Abi::X86_64,
+                tcp_fd,
+                0,
+                &mut mem,
+                &mut plat
+            ),
+            (1, POLLHUP)
         );
     }
 }

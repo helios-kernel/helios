@@ -9815,6 +9815,103 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tcp_readiness_reports_error_on_listener_close_reset_and_not_graceful_close() {
+        fn poll_ready<F: core::future::Future>(
+            mut fut: core::pin::Pin<&mut F>,
+            cx: &mut core::task::Context<'_>,
+        ) -> F::Output {
+            for _ in 0..16 {
+                if let core::task::Poll::Ready(out) = fut.as_mut().poll(cx) {
+                    return out;
+                }
+            }
+            panic!("loopback future did not complete within 16 polls");
+        }
+
+        let device = RecordingNetworkInterface::accepting_transmissions(1);
+        let service = test_network_service_on(device);
+        let waker = core::task::Waker::noop();
+        let mut cx = core::task::Context::from_waker(waker);
+
+        for loopback in [
+            NetworkIpAddress::Ipv4(crate::Ipv4Address::new([127, 0, 0, 1])),
+            NetworkIpAddress::Ipv6(Ipv6Address::LOOPBACK),
+        ] {
+            // 1. Listener closed with an established unaccepted connection resets
+            // the client; `tcp_readiness` must report both `hangup` and `error`.
+            let listener = {
+                let fut = core::pin::pin!(service.tcp_listen(loopback, 0, 1, 64));
+                poll_ready(fut, &mut cx).expect("loopback tcp listen must succeed")
+            };
+            let (client, progress) = {
+                let fut = core::pin::pin!(service.tcp_connect_start(
+                    loopback,
+                    listener.local_port,
+                    0,
+                    64,
+                ));
+                poll_ready(fut, &mut cx).expect("non-blocking connect start must succeed")
+            };
+            assert_eq!(progress, crate::TcpConnectPoll::Pending);
+            let polled = {
+                let fut = core::pin::pin!(service.tcp_connect_poll(client));
+                poll_ready(fut, &mut cx).expect("loopback connect must complete")
+            };
+            assert_eq!(polled, crate::TcpConnectPoll::Connected);
+
+            service.tcp_listener_close(listener.listener);
+
+            let readiness = {
+                let fut = core::pin::pin!(service.tcp_readiness(client));
+                poll_ready(fut, &mut cx).expect("tcp_readiness after peer RST must succeed")
+            };
+            assert_eq!(
+                readiness,
+                crate::SocketReadiness {
+                    readable: true,
+                    writable: false,
+                    hangup: true,
+                    error: true,
+                }
+            );
+            service.tcp_close(client);
+
+            // 2. Graceful close (peer FIN after accept) must report `hangup`
+            // without `error`.
+            let listener = {
+                let fut = core::pin::pin!(service.tcp_listen(loopback, 0, 4, 64));
+                poll_ready(fut, &mut cx).expect("loopback tcp listen must succeed")
+            };
+            let client = {
+                let fut = core::pin::pin!(service.tcp_connect_address(
+                    loopback,
+                    listener.local_port,
+                    0,
+                    64,
+                    helios_hal::cpu::current_processor(),
+                    SECOND,
+                ));
+                poll_ready(fut, &mut cx).expect("loopback tcp connect must succeed")
+            };
+            let accepted = {
+                let fut = core::pin::pin!(service.tcp_accept(listener.listener, SECOND));
+                poll_ready(fut, &mut cx).expect("loopback tcp accept must succeed")
+            };
+            service.tcp_close(accepted.stream);
+            let readiness = {
+                let fut = core::pin::pin!(service.tcp_readiness(client));
+                poll_ready(fut, &mut cx).expect("tcp_readiness after graceful FIN must succeed")
+            };
+            assert!(readiness.readable);
+            assert!(readiness.hangup);
+            assert!(!readiness.error);
+
+            service.tcp_close(client);
+            service.tcp_listener_close(listener.listener);
+        }
+    }
+
     fn configure_ipv4_manual_clock_service() -> (
         super::NetworkService<ManualClockCpu, RecordingNetworkInterface>,
         ManualClockCpu,

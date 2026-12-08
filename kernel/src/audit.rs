@@ -11,8 +11,9 @@ use crate::{InstanceId, KillOutcome, KillReason};
 /// Tracing target for non-suppressible kernel audit events.
 pub const TARGET: &str = "helios_kernel::audit";
 
-/// Emits an audit event for a spawned child that received non-empty
-/// [`crate::ProcessAuthority`] or capability-channel endpoint grants.
+/// Emits an audit event for a spawned child that received privileged
+/// [`crate::ProcessAuthority`] (per
+/// [`crate::ProcessAuthority::has_privileged_authority`]).
 pub fn privileged_spawn(
     parent: Option<InstanceId>,
     child: InstanceId,

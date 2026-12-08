@@ -2703,7 +2703,7 @@ where
         });
         let instance_id = launched_instance.id();
         let ipc_grant_count = ipc_grants.len();
-        if !authority.is_empty() || ipc_grant_count > 0 {
+        if authority.has_privileged_authority() {
             crate::audit::privileged_spawn(
                 exec_context.parent_instance_id,
                 instance_id,

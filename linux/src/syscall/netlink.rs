@@ -296,6 +296,7 @@ pub(crate) fn readiness<N: SocketNetwork>(sock: &Socket<N>) -> SocketReady {
         readable,
         writable: true,
         hangup: false,
+        error: false,
     }
 }
 
