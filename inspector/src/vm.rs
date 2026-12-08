@@ -1028,6 +1028,8 @@ const DEFAULT_HIBERNATE_POWER_OFF_TIMEOUT_SECS: u64 = 60;
 const DEFAULT_GDB_ENDPOINT: &str = "tcp:127.0.0.1:1234";
 /// The QEMU chardev the guest's debug serial line is bound to.
 const DEBUG_SERIAL_CHARDEV: &str = "helios-debug-serial";
+/// The QEMU chardev the guest's runtime `virtio-console` port is bound to.
+const VIRTIO_CONSOLE_CHARDEV: &str = "helios-virtio-console";
 /// The runtime-directory file holding a raw copy of the debug serial
 /// line, host side. `--debug-serial-log` puts it elsewhere.
 const DEBUG_SERIAL_LOG_NAME: &str = "debug-serial.log";
@@ -1042,6 +1044,7 @@ const UNIX_SOCKET_PATH_MAX: usize = 103;
 /// that VM actually live in.
 const SOCKET_DIR_LINK_NAME: &str = "sockets";
 const DEBUG_SOCKET_NAME: &str = "debug.sock";
+const VIRTIO_CONSOLE_SOCKET_NAME: &str = "console.sock";
 const MONITOR_SOCKET_NAME: &str = "monitor.sock";
 const QMP_SOCKET_NAME: &str = "qmp.sock";
 const VNC_SOCKET_NAME: &str = "vnc.sock";
@@ -1104,6 +1107,13 @@ enum VmBootArtifactKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VmConsoleProfile {
     SerialUnixSocket,
+}
+
+/// How a profile attaches the guest's runtime `virtio-console` device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VmVirtioConsoleProfile {
+    VirtioSerialMmio,
+    VirtioSerialPci,
 }
 
 /// How a profile attaches the image the guest firmware boots from.
@@ -1448,6 +1458,7 @@ struct VmProfile {
     default_cpu: Option<&'static str>,
     boot_artifact: VmBootArtifactKind,
     console: VmConsoleProfile,
+    virtio_console: VmVirtioConsoleProfile,
     network: Option<VmNetworkProfile>,
     boot_disk: Option<VmBootDiskProfile>,
     data_disk: VmDataDiskProfile,
@@ -1513,6 +1524,10 @@ impl VmProfile {
             return self;
         }
         Self {
+            virtio_console: match self.virtio_console {
+                VmVirtioConsoleProfile::VirtioSerialMmio => VmVirtioConsoleProfile::VirtioSerialPci,
+                VmVirtioConsoleProfile::VirtioSerialPci => VmVirtioConsoleProfile::VirtioSerialPci,
+            },
             network: match self.network {
                 Some(VmNetworkProfile::VirtioMmio) => Some(VmNetworkProfile::VirtioPci),
                 other => other,
@@ -1581,6 +1596,7 @@ const AARCH64_VIRT_HVF_PROFILE: VmProfile = VmProfile {
     default_cpu: Some("host"),
     boot_artifact: VmBootArtifactKind::LimineUefiDiskImage,
     console: VmConsoleProfile::SerialUnixSocket,
+    virtio_console: VmVirtioConsoleProfile::VirtioSerialMmio,
     network: Some(VmNetworkProfile::VirtioMmio),
     boot_disk: Some(VmBootDiskProfile::VirtioPci),
     data_disk: VmDataDiskProfile::VirtioMmio,
@@ -1614,6 +1630,7 @@ const AARCH64_VIRT_TCG_PROFILE: VmProfile = VmProfile {
     default_cpu: Some("max"),
     boot_artifact: VmBootArtifactKind::LimineUefiDiskImage,
     console: VmConsoleProfile::SerialUnixSocket,
+    virtio_console: VmVirtioConsoleProfile::VirtioSerialMmio,
     network: Some(VmNetworkProfile::VirtioMmio),
     boot_disk: Some(VmBootDiskProfile::VirtioPci),
     data_disk: VmDataDiskProfile::VirtioMmio,
@@ -1646,6 +1663,7 @@ const RISCV64_VM_PROFILE: VmProfile = VmProfile {
     default_cpu: None,
     boot_artifact: VmBootArtifactKind::LimineUefiDiskImage,
     console: VmConsoleProfile::SerialUnixSocket,
+    virtio_console: VmVirtioConsoleProfile::VirtioSerialMmio,
     network: Some(VmNetworkProfile::VirtioMmio),
     boot_disk: Some(VmBootDiskProfile::VirtioPci),
     data_disk: VmDataDiskProfile::VirtioMmio,
@@ -1678,6 +1696,7 @@ const X86_64_VM_PROFILE: VmProfile = VmProfile {
     default_cpu: Some("host"),
     boot_artifact: VmBootArtifactKind::LimineUefiDiskImage,
     console: VmConsoleProfile::SerialUnixSocket,
+    virtio_console: VmVirtioConsoleProfile::VirtioSerialPci,
     network: Some(VmNetworkProfile::VirtioPci),
     boot_disk: Some(VmBootDiskProfile::VirtioPci),
     data_disk: VmDataDiskProfile::VirtioPci,
@@ -8340,10 +8359,21 @@ impl VmRuntime {
             None
         };
         let mut debug_serial_log = None;
+        let use_virtio_console = !command.serial_stdio
+            && serial_pty.is_none()
+            && command.profile.console == VmConsoleProfile::SerialUnixSocket;
 
         if !command.serial_stdio && serial_pty.is_none() {
             prepare_socket_path(&socket_path)?;
         }
+        let virtio_console_socket = if use_virtio_console {
+            let path = socket_dir.path().join(VIRTIO_CONSOLE_SOCKET_NAME);
+            check_socket_path(&path)?;
+            prepare_socket_path(&path)?;
+            Some(path)
+        } else {
+            None
+        };
         if command.resume {
             rotate_resume_log(&qemu_log)?;
             if !command.serial_stdio && serial_pty.is_none() {
@@ -8446,14 +8476,39 @@ impl VmRuntime {
                 .clone()
                 .unwrap_or_else(|| runtime_dir.path().join(DEBUG_SERIAL_LOG_NAME));
             prepare_log_path(&log)?;
+            // Truncate once up front and let both chardevs open `log` with
+            // `logappend=on` (`O_APPEND`), so writes from UART (early boot,
+            // markers, panics) and `virtio-console` (runtime diagnostics)
+            // share one `debug-serial.log` without clobbering each other's
+            // file offset.
+            fs::File::create(&log).map_err(|source| VmRuntimeError::QemuLog {
+                step: "create",
+                path: log.display().to_string(),
+                source,
+            })?;
+            let log_opt = qemu_option_path(&log)?;
+            if let Some(console_socket) = &virtio_console_socket {
+                // Create the `wait=off` chardev BEFORE `helios-debug-serial`
+                // (`wait=on`), because QEMU blocks option parsing in
+                // `accept()` on `wait=on` before creating later chardevs.
+                let mut console_chardev = QemuOptions::new("socket");
+                console_chardev
+                    .set("id", VIRTIO_CONSOLE_CHARDEV)
+                    .set("path", qemu_option_path(console_socket)?)
+                    .set("server", "on")
+                    .set("wait", "off")
+                    .set("logfile", log_opt)
+                    .set("logappend", "on");
+                qemu.arg("-chardev").arg(console_chardev.to_string());
+            }
             let mut chardev = QemuOptions::new("socket");
             chardev
                 .set("id", DEBUG_SERIAL_CHARDEV)
                 .set("path", qemu_option_path(&socket_path)?)
                 .set("server", "on")
                 .set("wait", "on")
-                .set("logfile", qemu_option_path(&log)?)
-                .set("logappend", "off");
+                .set("logfile", log_opt)
+                .set("logappend", "on");
             qemu.arg("-chardev").arg(chardev.to_string());
             debug_serial_log = Some(log);
             qemu.arg("-serial")
@@ -8538,6 +8593,13 @@ impl VmRuntime {
             VmTransport::SerialIo(serial_pty.io)
         } else {
             wait_for_socket(&socket_path, &qemu_log, &mut child)?;
+            if let Some(console_socket) = &virtio_console_socket {
+                wait_for_socket(console_socket, &qemu_log, &mut child)?;
+                let console_path = qemu_option_path(console_socket)?;
+                let io = crate::runtime::block_on(crate::serial::open(console_path, command.baud))?;
+                let (read, _write) = io.into_split();
+                crate::ready::echo_serial_console(read);
+            }
             match command.rpc_transport {
                 VmRpcTransport::Serial => VmTransport::SerialSocket(socket_path),
                 VmRpcTransport::Vsock => VmTransport::VsockAfterSerial {
@@ -9456,6 +9518,32 @@ fn configure_entropy_device(
     qemu.arg("-device").arg(device.to_string());
 }
 
+/// Gives the guest a single-port `virtio-console` device backed by the
+/// runtime console chardev, so runtime kernel diagnostics bypass slow
+/// byte-by-byte legacy UART PIO after `[KDBG run:begin]`.
+fn configure_virtio_console_device(
+    qemu: &mut Command,
+    virtio_console: VmVirtioConsoleProfile,
+    queues: VirtioDeviceProfile,
+) {
+    let mut controller = QemuOptions::new(match virtio_console {
+        VmVirtioConsoleProfile::VirtioSerialMmio => "virtio-serial-device",
+        VmVirtioConsoleProfile::VirtioSerialPci => "virtio-serial-pci",
+    });
+    controller.set("max_ports", 1);
+    apply_transport(
+        virtio_console == VmVirtioConsoleProfile::VirtioSerialPci,
+        queues,
+        &mut controller,
+    );
+    qemu.arg("-device").arg(controller.to_string());
+
+    let mut port = QemuOptions::new("virtconsole");
+    port.set("chardev", VIRTIO_CONSOLE_CHARDEV);
+    port.set("nr", 0);
+    qemu.arg("-device").arg(port.to_string());
+}
+
 /// The `-machine` option list this session boots, which is the ACPI
 /// variant only when `--acpi` asked for it and the profile has one, with
 /// `mte=on` when the session resolved to allocation-tag storage.
@@ -9588,6 +9676,12 @@ fn configure_machine_devices_with_disks(
         configure_watchdog(qemu, watchdog);
     }
     configure_entropy_device(qemu, effective.entropy, command.virtio_devices);
+    if command.profile.console == VmConsoleProfile::SerialUnixSocket
+        && !command.serial_stdio
+        && !command.serial_pty
+    {
+        configure_virtio_console_device(qemu, effective.virtio_console, command.virtio_devices);
+    }
     if effective.vm_generation_id {
         configure_vm_generation_id(qemu);
     }
@@ -12683,6 +12777,17 @@ mod tests {
             assert!(
                 device_args
                     .iter()
+                    .any(|device| device.starts_with("virtio-serial-pci,")),
+                "expected virtio-serial-pci for {arch:?}: {device_args:?}"
+            );
+            assert!(
+                device_args.iter().any(|device| *device
+                    == format!("virtconsole,chardev={VIRTIO_CONSOLE_CHARDEV},nr=0")),
+                "expected virtconsole port 0 for {arch:?}: {device_args:?}"
+            );
+            assert!(
+                device_args
+                    .iter()
                     .any(|device| device.starts_with("virtio-balloon-pci,")),
                 "expected virtio-balloon-pci for {arch:?}: {device_args:?}"
             );
@@ -12726,6 +12831,67 @@ mod tests {
             assert!(
                 !args.iter().any(|arg| arg == "virtio-iommu-pci"),
                 "non-IOMMU boot must not attach virtio-iommu-pci"
+            );
+            assert!(
+                args.iter()
+                    .any(|arg| arg == "virtio-serial-device,max_ports=1"),
+                "expected default non-IOMMU {arch:?} to attach virtio-serial-device: {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn virtio_console_device_omitted_for_stdio_and_pty_consoles() {
+        let tempdir = tempfile::tempdir().expect("tempdir for virtio-console test must exist");
+        let config = tempdir.path().join("missing-vm.json");
+        let artifact = tempdir.path().join("boot.img");
+        let data_disk = tempdir.path().join("data.img");
+
+        let default_x86 = resolve(VmCommand {
+            arch: VmArch::X86_64,
+            accel: Some("tcg".to_owned()),
+            config: Some(config.clone()),
+            ..minimal_command()
+        })
+        .expect("default x86-64 command resolves");
+        let mut qemu = Command::new("qemu");
+        configure_machine_devices(&mut qemu, &default_x86, &artifact, &data_disk, None);
+        let args: Vec<String> = qemu
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.iter()
+                .any(|arg| arg == "virtio-serial-pci,max_ports=1"),
+            "expected virtio-serial-pci on default x86-64 boot: {args:?}"
+        );
+        assert!(
+            args.iter()
+                .any(|arg| arg == &format!("virtconsole,chardev={VIRTIO_CONSOLE_CHARDEV},nr=0")),
+            "expected virtconsole port 0 on default x86-64 boot: {args:?}"
+        );
+
+        for (serial_stdio, serial_pty) in [(true, false), (false, true)] {
+            let resolved = resolve(VmCommand {
+                arch: VmArch::X86_64,
+                accel: Some("tcg".to_owned()),
+                serial_stdio,
+                serial_pty,
+                config: Some(config.clone()),
+                ..minimal_command()
+            })
+            .expect("stdio/pty command resolves");
+            let mut qemu = Command::new("qemu");
+            configure_machine_devices(&mut qemu, &resolved, &artifact, &data_disk, None);
+            let args: Vec<String> = qemu
+                .get_args()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                !args
+                    .iter()
+                    .any(|arg| arg.contains("virtio-serial") || arg.contains("virtconsole")),
+                "stdio/pty console must not attach virtio-console: {args:?}"
             );
         }
     }

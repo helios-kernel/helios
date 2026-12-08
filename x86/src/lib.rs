@@ -6,6 +6,7 @@ extern crate alloc;
 mod balloon;
 mod block;
 mod boot;
+mod console;
 mod device;
 mod entropy;
 mod exceptions;
@@ -353,6 +354,7 @@ fn x86_kernel_main() -> ! {
     let virtio = pci.virtio_functions();
     let network_function = net::discover(&virtio);
     let host_share_function = host_fs::discover(&virtio);
+    let console_function = console::discover(&virtio);
     let entropy_function = entropy::discover(&virtio);
     let balloon_function = balloon::discover(&virtio);
     let vsock_function = vsock::discover(&virtio);
@@ -591,6 +593,7 @@ fn x86_kernel_main() -> ! {
             iommu_topology,
             network_function,
             host_share_function,
+            console_function,
             entropy_function,
             balloon_function,
             vsock_function,
@@ -685,6 +688,7 @@ struct PciDeviceBringUp<'a> {
     iommu_topology: Option<iommu::IommuTopology>,
     network_function: Option<pci_types::PciAddress>,
     host_share_function: Option<pci_types::PciAddress>,
+    console_function: Option<pci_types::PciAddress>,
     entropy_function: Option<pci_types::PciAddress>,
     balloon_function: Option<pci_types::PciAddress>,
     vsock_function: Option<pci_types::PciAddress>,
@@ -713,6 +717,7 @@ where
         iommu_topology,
         network_function,
         host_share_function,
+        console_function,
         entropy_function,
         balloon_function,
         vsock_function,
@@ -733,6 +738,7 @@ where
     let mut confined: alloc::vec::Vec<pci_types::PciAddress> = host_share_function
         .into_iter()
         .chain(network_function)
+        .chain(console_function)
         .chain(entropy_function)
         .chain(balloon_function)
         .chain(vsock_function)
@@ -825,6 +831,18 @@ where
         );
     } else {
         tracing::warn!("virtio network device was not discovered on the PCI bus");
+    }
+    if let Some(address) = console_function {
+        let dma = iommu::dma_pool(
+            &mut dma_arenas,
+            confinement.as_mut(),
+            address,
+            physical_memory_offset,
+            iommu::SMALL_DMA_CHUNK_BYTES,
+            processors,
+        );
+        let device = console::install(pci, address, dma);
+        hibernate_devices.console = Some(device);
     }
     if let Some(address) = entropy_function {
         let dma = iommu::dma_pool(
@@ -1802,6 +1820,7 @@ impl Cpu for X86Cpu {
                 )
             });
 
+        console::deactivate();
         x86_64::instructions::interrupts::disable();
         // SAFETY: `pm1a_cnt_port` is the ACPI FADT PM1a_CNT_BLK I/O port
         // validated during ACPI bring-up; writing `(SLP_TYPa << 10) | SLP_EN`
@@ -1844,6 +1863,7 @@ impl Cpu for X86Cpu {
                 )
             });
 
+        console::deactivate();
         x86_64::instructions::interrupts::disable();
         match action {
             smp::X86ResetAction::SystemIo { port, value } => {
@@ -2353,6 +2373,10 @@ impl DebugSerialAccess for DebugSerial {
 
     fn console() -> &'static helios_kernel::DebugConsole {
         &DEBUG_CONSOLE
+    }
+
+    fn try_write_fast_console(record: &[u8]) -> bool {
+        console::try_write(record)
     }
 }
 

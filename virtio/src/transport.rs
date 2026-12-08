@@ -51,15 +51,17 @@ const MMIO_RESET_MAX_POLLS: usize = 1_000_000;
 /// The virtio device kinds this kernel drives.
 ///
 /// A device id that is absent here is one no Helios driver claims; the
-/// transports reject it rather than mapping it to a placeholder. The
-/// platform console is a UART on every backend — it has to work before
-/// the allocator and on the panic path — so virtio-console is not a
-/// device kind this kernel has a driver for.
+/// transports reject it rather than mapping it to a placeholder. Early
+/// boot and the panic path always stay on the platform UART; `Console`
+/// carries runtime kernel console records over DMA once virtio is up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum DeviceType {
     Network = 1,
     Block = 2,
+    /// virtio-console: single-port DMA console transport carrying runtime
+    /// kernel log and audit records after virtio discovery.
+    Console = 3,
     Entropy = 4,
     MemoryBalloon = 5,
     _9P = 9,
@@ -87,6 +89,7 @@ impl DeviceType {
         match id {
             1 => Some(Self::Network),
             2 => Some(Self::Block),
+            3 => Some(Self::Console),
             4 => Some(Self::Entropy),
             5 => Some(Self::MemoryBalloon),
             9 => Some(Self::_9P),

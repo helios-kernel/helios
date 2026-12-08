@@ -4,6 +4,7 @@
 extern crate alloc;
 mod balloon;
 mod block;
+mod console;
 mod device;
 mod efi;
 mod entropy;
@@ -797,6 +798,7 @@ impl Cpu for RiscvCpu {
     }
 
     fn shutdown(&self) -> ! {
+        console::deactivate();
         mask_interrupts();
         let ret = sbi_rt::system_reset(sbi_rt::Shutdown, sbi_rt::NoReason);
         panic!(
@@ -806,6 +808,7 @@ impl Cpu for RiscvCpu {
     }
 
     fn reboot(&self) -> ! {
+        console::deactivate();
         mask_interrupts();
         let ret = sbi_rt::system_reset(sbi_rt::ColdReboot, sbi_rt::NoReason);
         panic!(
@@ -1349,6 +1352,16 @@ extern "C" fn riscv_kernel_main() -> ! {
     ) {
         hibernate_devices.host_fs = Some(host_fs.transport.clone());
         domains.attach_host_fs(host_fs);
+    }
+    if let Some(console) = console::install(
+        platform_devices.fdt,
+        platform_devices.pci,
+        platform_devices.pci_virtio,
+        platform_devices.arenas,
+        platform_devices.confinement.as_deref_mut(),
+        platform_devices.cpu.processor_count(),
+    ) {
+        hibernate_devices.console = Some(console);
     }
     if let Some(entropy) = entropy_device {
         hibernate_devices.entropy = Some(entropy.device.device().clone());
@@ -1920,6 +1933,10 @@ impl DebugSerialAccess for DebugTransport {
 
     fn console() -> &'static helios_kernel::DebugConsole {
         &DEBUG_CONSOLE
+    }
+
+    fn try_write_fast_console(record: &[u8]) -> bool {
+        console::try_write(record)
     }
 }
 

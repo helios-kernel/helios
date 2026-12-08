@@ -269,6 +269,7 @@ pub use vmm::Aarch64UserAddressSpace;
 mod balloon;
 mod block;
 mod cfi;
+mod console;
 mod device;
 mod entropy;
 mod gic;
@@ -1434,6 +1435,9 @@ extern "C" fn aarch64_kernel_main() -> ! {
         enable_spi(network.interrupt, network.trigger);
         routes.add_network(network.interrupt, network.device);
     }
+    if let Some(console) = console::install(&mut devices) {
+        hibernate_devices.console = Some(console);
+    }
     if let Some(entropy) = entropy_device {
         hibernate_devices.entropy = Some(entropy.device.device().clone());
         entropy::install(&kernel, &entropy, root_entropy.clone());
@@ -1980,6 +1984,7 @@ impl Cpu for Aarch64Cpu {
                  (checked device tree /psci node method and ACPI FADT ARM_BOOT_ARCH PSCI_COMPLIANT)"
             )
         });
+        console::deactivate();
         mask_irq();
         psci.system_off()
     }
@@ -1991,6 +1996,7 @@ impl Cpu for Aarch64Cpu {
                  (checked device tree /psci node method and ACPI FADT ARM_BOOT_ARCH PSCI_COMPLIANT)"
             )
         });
+        console::deactivate();
         mask_irq();
         psci.system_reset()
     }
@@ -3526,6 +3532,10 @@ impl DebugSerialAccess for DebugSerial {
 
     fn console() -> &'static helios_kernel::DebugConsole {
         &DEBUG_CONSOLE
+    }
+
+    fn try_write_fast_console(record: &[u8]) -> bool {
+        console::try_write(record)
     }
 }
 

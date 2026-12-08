@@ -48,6 +48,7 @@ use limine::mp::MpInfo;
 use crate::Aarch64Cpu;
 use crate::balloon::Aarch64VirtioBalloonDevice;
 use crate::block::Aarch64VirtioBlockDevice;
+use crate::console::Aarch64VirtioConsoleDevice;
 use crate::entropy::Aarch64VirtioRngDevice;
 use crate::gpu::Aarch64VirtioGpuDevice;
 use crate::host_fs::HostFsTransportService;
@@ -133,6 +134,7 @@ pub(crate) struct Aarch64HibernateDevices {
     pub(crate) host_fs: Option<HostFsTransportService>,
     pub(crate) network: Option<Arc<Aarch64VirtioNetDevice>>,
     pub(crate) entropy: Option<triomphe::Arc<Aarch64VirtioRngDevice>>,
+    pub(crate) console: Option<triomphe::Arc<Aarch64VirtioConsoleDevice>>,
     pub(crate) balloon: Option<Arc<Aarch64VirtioBalloonDevice>>,
     pub(crate) vsock: Option<Arc<Aarch64VirtioVsockDevice>>,
     pub(crate) display: Option<Arc<Aarch64VirtioGpuDevice>>,
@@ -151,6 +153,7 @@ impl Aarch64HibernateDevices {
             host_fs: None,
             network: None,
             entropy: None,
+            console: None,
             balloon: None,
             vsock: None,
             display: None,
@@ -191,6 +194,13 @@ impl Aarch64HibernateDevices {
                 device_kind: DeviceType::Entropy as u32,
                 instance_index: 0,
                 features: entropy.features().bits(),
+            });
+        }
+        if let Some(console) = &self.console {
+            records.push(DeviceFeatureRecord {
+                device_kind: DeviceType::Console as u32,
+                instance_index: 0,
+                features: console.features().bits(),
             });
         }
         if let Some(balloon) = &self.balloon {
@@ -275,6 +285,14 @@ impl HibernateDeviceController for Aarch64HibernateDevices {
             entropy.quiesce(self.expired_fn(deadline)).map_err(|_| {
                 HibernateDeviceError::Quiesce {
                     device: "virtio-rng",
+                    detail: "quiesce failed",
+                }
+            })?;
+        }
+        if let Some(console) = &self.console {
+            console.quiesce(self.expired_fn(deadline)).map_err(|_| {
+                HibernateDeviceError::Quiesce {
+                    device: "virtio-console",
                     detail: "quiesce failed",
                 }
             })?;
@@ -381,6 +399,15 @@ impl HibernateDeviceController for Aarch64HibernateDevices {
                     .reinitialize()
                     .map_err(|_| HibernateDeviceError::Reinitialize {
                         device: "virtio-rng",
+                        detail: "reinitialize failed",
+                    })?;
+        }
+        if let Some(console) = &self.console {
+            let _reset =
+                console
+                    .reinitialize()
+                    .map_err(|_| HibernateDeviceError::Reinitialize {
+                        device: "virtio-console",
                         detail: "reinitialize failed",
                     })?;
         }
@@ -599,6 +626,7 @@ pub(crate) fn probe_and_resume_if_present<WatchdogImpl, MeasuredBootImpl>(
         host_fs: devices.host_fs.as_ref().map(HostFsTransportService::device),
         network: devices.network.as_deref(),
         entropy: devices.entropy.as_deref(),
+        console: devices.console.as_deref(),
         balloon: devices.balloon.as_deref(),
         vsock: devices.vsock.as_deref(),
         display: devices.display.as_deref(),
@@ -691,9 +719,15 @@ pub(crate) async fn serve_hibernate_requests<WatchdogImpl>(
                 } else {
                     debug_serial.emit_stage_marker("resume:ok");
                 }
+                if let Some(console) = &devices.console {
+                    console.activate();
+                }
                 request.respond(Ok(HibernateOutcome::Resumed));
             }
             other => {
+                if let Some(console) = &devices.console {
+                    console.activate();
+                }
                 request.respond(other.map_err(HibernateRequestError::from));
             }
         }

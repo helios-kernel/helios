@@ -8,6 +8,7 @@ use crate::block::{QueueAffinity, VirtioBlockDevice, VirtioBlockResource};
 use helios_hal::dma::DmaMemory;
 
 use crate::bus::{IdentityDmaPool, MmioBus};
+use crate::console::VirtioConsoleDevice;
 use crate::gpu::{VirtioGpuDevice, report_gpu_online};
 use crate::input::{VirtioInputDevice, report_input_online};
 use crate::net::{QueuePairBudget, VirtioNetDevice};
@@ -20,6 +21,7 @@ use crate::vsock::VirtioVsockDevice;
 pub type VirtioMmioBlockDevice<C, B> = VirtioBlockResource<VirtioMmioTransport<MmioBus>, C, B>;
 pub type VirtioMmioNetDevice = VirtioNetDevice<VirtioMmioTransport<MmioBus>>;
 pub type VirtioMmio9pDevice = Virtio9pDevice<VirtioMmioTransport<MmioBus>>;
+pub type VirtioMmioConsoleDevice = VirtioConsoleDevice<VirtioMmioTransport<MmioBus>>;
 pub type VirtioMmioRngDevice = VirtioRngDevice<VirtioMmioTransport<MmioBus>>;
 pub type VirtioMmioGpuDevice = VirtioGpuDevice<VirtioMmioTransport<MmioBus>>;
 pub type VirtioMmioVsockDevice = VirtioVsockDevice<VirtioMmioTransport<MmioBus>>;
@@ -289,6 +291,46 @@ where
     let device = VirtioGpuDevice::new(transport)?;
     report_gpu_online(&device, "mmio")?;
     Ok(device)
+}
+
+/// Builds a VirtIO console device from a permanently mapped MMIO header.
+///
+/// # Safety
+///
+/// `header..header+mmio_size` must refer to a valid, permanently mapped VirtIO
+/// MMIO register block for a console device, and no other code may violate the
+/// transport's register access invariants while the returned driver is alive.
+pub unsafe fn console_from_mmio(
+    header: NonNull<u8>,
+    mmio_size: usize,
+) -> IoResult<VirtioMmioConsoleDevice> {
+    // SAFETY: the caller guarantees `header..header + mmio_size` is a valid,
+    // permanently mapped MMIO register block with no aliasing violations.
+    let bus = unsafe { MmioBus::new(header, mmio_size, IdentityDmaPool) }?;
+    let transport = VirtioMmioTransport::new(bus)?;
+    VirtioConsoleDevice::new(transport)
+}
+
+/// Builds a VirtIO console device on a bus whose DMA addresses are
+/// translated, such as a backend running behind a physical-memory
+/// offset map.
+///
+/// # Safety
+///
+/// Same as [`console_from_mmio`].
+pub unsafe fn console_from_mmio_with_dma<P>(
+    header: NonNull<u8>,
+    mmio_size: usize,
+    dma: P,
+) -> IoResult<VirtioConsoleDevice<VirtioMmioTransport<MmioBus<P>>>>
+where
+    P: DmaMemory,
+{
+    // SAFETY: the caller guarantees `header..header + mmio_size` is a valid,
+    // permanently mapped MMIO register block with no aliasing violations.
+    let bus = unsafe { MmioBus::new(header, mmio_size, dma) }?;
+    let transport = VirtioMmioTransport::new(bus)?;
+    VirtioConsoleDevice::new(transport)
 }
 
 /// Builds a VirtIO vsock device from a permanently mapped MMIO header.

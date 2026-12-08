@@ -1345,6 +1345,7 @@ where
         };
         namespace.sync_writable_mounts().await;
         write_serial.emit_stage_marker("run:begin");
+        write_serial.activate_fast_console();
         Ok(Ok(()))
     }
 
