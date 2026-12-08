@@ -146,10 +146,37 @@ pub fn enter_user_memory_owner(
     OWNERS.enter(processor, owner)
 }
 
+/// Runs `work` on the executing processor with [`MemoryOwner::NONE`],
+/// restoring the caller's owner when `work` returns.
+///
+/// Used around synchronous runtime allocations that belong to no single
+/// guest instance — deserializing compiled Wasm modules and components into
+/// shared caches, or backing pooled and plugin shared memories — so swap
+/// never attributes shared code, trap tables or recycled memory to whichever
+/// guest happened to trigger the allocation. Taking a synchronous closure
+/// guarantees the scope cannot be held across an `.await` and migrate
+/// processors.
+pub fn with_unowned_user_memory<R>(work: impl FnOnce() -> R) -> R {
+    let _scope = enter_user_memory_owner(helios_hal::cpu::current_processor(), MemoryOwner::NONE);
+    work()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::single_node_pool;
+
+    #[test]
+    fn with_unowned_user_memory_clears_and_restores_caller_owner() {
+        configure_user_memory_owner_processors(single_node_pool(1));
+        let processor = helios_hal::cpu::current_processor();
+        let caller = MemoryOwner::new(42);
+        let _outer = enter_user_memory_owner(processor, caller);
+        assert_eq!(current_user_memory_owner(processor), caller);
+        let observed = with_unowned_user_memory(|| current_user_memory_owner(processor));
+        assert_eq!(observed, MemoryOwner::NONE);
+        assert_eq!(current_user_memory_owner(processor), caller);
+    }
 
     #[test]
     fn scopes_nest_and_restore() {

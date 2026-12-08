@@ -242,6 +242,26 @@ impl<M: Machine> X86UserAddressSpace<M> {
         WriteFaultAction::Unhandled
     }
 
+    /// Returns `true` when `addr` lies in the user window and its leaf
+    /// page-table entry is currently `PRESENT`.
+    ///
+    /// Lock-free and safe to call from page-fault IST context with interrupts
+    /// masked: detects the SMP race where another processor reinstated a
+    /// swapped-out page (`put_back_page` or `swap_in_page`) between the
+    /// hardware not-present fault and the software swap-token read.
+    pub fn is_page_present(&self, addr: VirtAddr) -> bool {
+        let virt = addr.page_floor().raw();
+        if !(USER_VA_BASE..USER_VA_END).contains(&virt) {
+            return false;
+        }
+        let Some(entry_ptr) = self.leaf_entry(virt) else {
+            return false;
+        };
+        // SAFETY: `leaf_entry` walked live tables that are never freed while
+        // the address space lives to an aligned 8-byte leaf slot.
+        unsafe { &*entry_ptr }.load(Ordering::Acquire) & PageTableFlags::PRESENT.bits() != 0
+    }
+
     /// Flushes this processor's local TLB entry for the page containing `addr`.
     pub fn invalidate_local_page(&self, addr: VirtAddr) {
         self.machine

@@ -260,7 +260,7 @@ pub use memory::{
     installed_swap_handle, installed_swap_hooks, kernel_reserve_for, largest_servable_user_bytes,
     ranges_outside, residency_vm_hooks, seed_root_entropy, swap_vm_hooks, swapped_token,
     task_arena_bytes_for, user_frame_node, user_heap_stats, user_mapping_kernel_heap_bytes,
-    user_node_stats, validate_range,
+    user_node_stats, validate_range, with_unowned_user_memory,
 };
 pub use network::{
     HTTP_FORBIDDEN_FIELD_NAMES, HTTP_MAX_FIELD_SECTION_BYTES, HTTP_MAX_FIELD_VALUE_BYTES, HttpBody,

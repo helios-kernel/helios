@@ -952,7 +952,17 @@ extern "C" fn helios_x86_exception_dispatch(frame: &mut ExceptionFrame) {
                     }
                     return;
                 }
-                UserPageFault::Unclaimed(fault) => stack_fault = fault,
+                UserPageFault::Unclaimed(fault) => {
+                    if vmm::is_page_present(faulting_address) {
+                        // Another processor reinstated this page (`put_back_page`
+                        // or `swap_in_page`) between the hardware not-present fault
+                        // and the swap-token read above. Retry the instruction; a
+                        // permission mismatch re-raises `#PF` with `PRESENT` set.
+                        vmm::invalidate_local_page(faulting_address);
+                        return;
+                    }
+                    stack_fault = fault;
+                }
             }
         } else {
             if frame.error_code & PAGE_FAULT_WRITE != 0 {

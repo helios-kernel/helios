@@ -201,6 +201,21 @@ impl Aarch64UserAddressSpace {
         WriteFaultAction::Unhandled
     }
 
+    /// Lock-free check of whether `addr` lies in the user window and its leaf
+    /// descriptor is currently `VALID`.
+    ///
+    /// Detects the SMP race where another processor reinstated a swapped-out
+    /// page (`put_back_page` or `swap_in_page`) between a hardware translation
+    /// fault and the software swap-token read.
+    pub fn is_page_present(&self, addr: VirtAddr) -> bool {
+        let virt = addr.page_floor().raw();
+        if !(USER_VA_BASE..USER_VA_END).contains(&virt) {
+            return false;
+        }
+        self.leaf_entry(virt)
+            .is_some_and(|entry| entry & VALID != 0)
+    }
+
     /// Where `frame` appears in the kernel's own map.
     ///
     /// This backend maps every byte of physical memory at
@@ -2358,6 +2373,14 @@ pub fn classify_write_fault(addr: usize) -> WriteFaultAction {
         return WriteFaultAction::Unhandled;
     };
     address_space.classify_write_fault(VirtAddr::new(addr))
+}
+
+/// Lock-free check of whether `addr`'s user leaf descriptor is currently `VALID`.
+pub fn is_page_present(addr: usize) -> bool {
+    let Some(address_space) = USER_AS.get() else {
+        return false;
+    };
+    address_space.is_page_present(VirtAddr::new(addr))
 }
 
 /// Flushes stale TLB translations for the page containing `addr`.

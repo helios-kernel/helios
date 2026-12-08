@@ -727,3 +727,52 @@ fn batch_detach_shoots_down_per_run_and_put_back_remaps_same_frame() {
     assert_eq!(drain_sorted(&space), [token(1), token(2)]);
     assert_eq!(pool_allocated_bytes(), before);
 }
+
+#[test]
+fn is_page_present_tracks_commit_detach_put_back_and_swap_in() {
+    let _turn = serialise();
+    let (_memory, space) = fresh(12);
+
+    assert!(!space.is_page_present(VirtAddr::new(0)));
+
+    let range = space.reserve(2 * PAGE).expect("reserve");
+    let page0 = range.start;
+    let page1 = VirtAddr::new(range.start.raw() + PAGE);
+    assert!(!space.is_page_present(page0));
+    assert!(!space.is_page_present(page1));
+
+    space
+        .commit(VirtRange::new(page0, PAGE), RW)
+        .expect("commit page0");
+    assert!(space.is_page_present(page0));
+    assert!(space.is_page_present(VirtAddr::new(page0.raw() + 123)));
+    assert!(!space.is_page_present(page1));
+
+    // Detaching replaces the leaf with a swap entry (`PRESENT == 0`).
+    let mut detached = Vec::new();
+    space.detach_pages(&[(page0, token(41))], &mut detached);
+    let d0 = detached.pop().unwrap().expect("detach page0");
+    assert!(!space.is_page_present(page0));
+    assert_eq!(space.swapped_token(page0), Some(token(41)));
+
+    // Putting the page back restores `PRESENT == 1` and clears the swap token,
+    // which is the state a racing not-present fault observes after another
+    // processor reinstates the page.
+    space.put_back_page(d0).expect("put back page0");
+    assert!(space.is_page_present(page0));
+    assert_eq!(space.swapped_token(page0), None);
+
+    // Detaching again and reinstating via `swap_in_page` also restores `PRESENT == 1`.
+    space.detach_pages(&[(page0, token(42))], &mut detached);
+    let d1 = detached.pop().unwrap().expect("detach page0 again");
+    space.free_detached_page(d1);
+    assert!(!space.is_page_present(page0));
+    space
+        .swap_in_page(page0, token(42), |dst| dst.fill(0x5A))
+        .expect("swap in page0");
+    assert!(space.is_page_present(page0));
+    assert_eq!(space.swapped_token(page0), None);
+
+    space.release(range).expect("release");
+    assert!(!space.is_page_present(page0));
+}
