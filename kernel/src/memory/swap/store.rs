@@ -1,13 +1,15 @@
-//! The compressed store: LZ4 objects packed into single user-pool frames.
+//! The compressed store: LZ4 objects packed into 4 KiB frames carved from
+//! dedicated 2 MiB contiguous user-pool slabs.
 //!
 //! # Layout
 //!
-//! Every storage frame is one 4 KiB frame of the user pool, cut into
-//! [`GRANULES_PER_FRAME`] granules of [`GRANULE_BYTES`] bytes and tracked by
-//! a 64-bit occupancy bitmap. An object takes consecutive granules of one
-//! frame, never spanning two, so decompression reads one contiguous slice of
-//! the direct map. It is a 4-byte header, the slot index its page
-//! belongs to, then the LZ4 block. The header is the reverse map that
+//! Every storage frame is one 4 KiB frame carved from a dedicated 2 MiB
+//! contiguous slab ([`SLAB_FRAMES`] = 512 frames) allocated out of the user
+//! pool, cut into [`GRANULES_PER_FRAME`] granules of [`GRANULE_BYTES`] bytes
+//! and tracked by a 64-bit occupancy bitmap. An object takes consecutive
+//! granules of one frame, never spanning two, so decompression reads one
+//! contiguous slice of the direct map. It is a 4-byte header, the slot index
+//! its page belongs to, then the LZ4 block. The header is the reverse map that
 //! writeback and compaction need: from an object, its slot.
 //!
 //! A second bitmap, `starts`, marks the first granule of each object, so the
@@ -15,10 +17,18 @@
 //! after a failed placement owns a whole frame (`occupied` all ones, `starts`
 //! bit 0) and records its slot.
 //!
-//! Frames come from the user pool, not the kernel heap: the balloon and
-//! free-page reporting can only reach frames the pool has free, so a frame
-//! the store holds is neither inflated nor reported, and the pool's pressure
-//! accounting sees compression as net free frames.
+//! Backing frames come from dedicated 2 MiB user-pool slabs rather than
+//! scattered 4 KiB allocations or the kernel heap:
+//! - The balloon and free-page reporting can only reach frames the pool has
+//!   free, so a slab the store holds is neither inflated nor reported, and
+//!   the pool's pressure accounting sees compression as net free frames.
+//! - Packing storage frames into 2 MiB slabs (matching `virtio-balloon`'s
+//!   2 MiB free-page reporting granularity) keeps compressed frames out of
+//!   the buddy blocks freed by evicted instances so those freed blocks
+//!   coalesce into 2 MiB runs that free-page reporting returns to the host.
+//! - New frames prefer the most-filled partial slab so sparse slabs drain to
+//!   empty; when all [`SLAB_FRAMES`] frames of a slab are released, the
+//!   entire 2 MiB slab is returned contiguously to the user pool.
 //!
 //! # Concurrency contract
 //!
@@ -108,6 +118,7 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::alloc::Layout;
 use core::num::NonZeroU32;
 use core::ptr::{self, NonNull};
 use core::slice;
@@ -123,7 +134,20 @@ use super::slot::{
     SlotIndex, SlotState, SlotTable, StoreFrameIndex, StoredObject, object_granules,
 };
 use super::stack::{Chain, Links, ReturnStack};
-use crate::memory::user::{allocate_user_frame_uninit_on, deallocate_user_frame_on};
+use crate::memory::user::{allocate_user_run_uninit_on, deallocate_user_run_on};
+
+/// Frames in one contiguous backing slab (2 MiB, matching `virtio-balloon`'s
+/// `MIN_REPORT_RUN_FRAMES = 512` free-page reporting granularity).
+pub(super) const SLAB_FRAMES: usize = 512;
+
+/// Byte size of one contiguous backing slab (2 MiB).
+pub(super) const SLAB_BYTES: usize = SLAB_FRAMES * PhysFrame::SIZE;
+
+const SLAB_BITMAP_WORDS: usize = SLAB_FRAMES / (u64::BITS as usize);
+
+fn slab_layout() -> Layout {
+    Layout::from_size_align(SLAB_BYTES, SLAB_BYTES).expect("2 MiB swap store slab layout is valid")
+}
 
 /// Frames one chunk of the frame table holds.
 const CHUNK_FRAMES: usize = 128;
@@ -456,11 +480,215 @@ pub(super) struct StoreFull;
 #[error("the user pool has no free frame for the compressed store")]
 pub(super) struct PoolExhausted;
 
+/// One contiguous 2 MiB user-pool backing slab carved into [`SLAB_FRAMES`]
+/// 4 KiB storage frames.
+struct StoreSlab {
+    /// Direct-map base address of the 2 MiB contiguous user-pool run.
+    base: NonNull<u8>,
+    /// Occupancy bitmap across the [`SLAB_FRAMES`] frames of this slab (`1` =
+    /// handed out to [`Store`], `0` = free inside this slab).
+    used: [u64; SLAB_BITMAP_WORDS],
+    /// Number of frames currently handed out (`1..=SLAB_FRAMES` while live).
+    in_use: u16,
+}
+
+// SAFETY: each slab's 2 MiB direct-map run is owned exclusively by `Store`
+// (the single swap owner task) and holds no thread-local state.
+unsafe impl Send for StoreSlab {}
+
+impl StoreSlab {
+    fn new(base: NonNull<u8>) -> Self {
+        let mut used = [0u64; SLAB_BITMAP_WORDS];
+        used[0] = 1;
+        Self {
+            base,
+            used,
+            in_use: 1,
+        }
+    }
+
+    fn frame_ptr(&self, slot: u16) -> NonNull<u8> {
+        let offset = usize::from(slot) * PhysFrame::SIZE;
+        debug_assert!(offset < SLAB_BYTES, "slab slot {slot} out of bounds");
+        // SAFETY: `self.base` points to a live `SLAB_BYTES` contiguous run and
+        // `offset < SLAB_BYTES`.
+        let ptr = unsafe { self.base.as_ptr().add(offset) };
+        // SAFETY: `ptr` is derived from non-null `self.base` within its object.
+        unsafe { NonNull::new_unchecked(ptr) }
+    }
+
+    fn alloc_slot(&mut self) -> Option<(u16, NonNull<u8>)> {
+        for (word_idx, word) in self.used.iter_mut().enumerate() {
+            let free = !*word;
+            if free != 0 {
+                let bit = free.trailing_zeros() as usize;
+                *word |= 1u64 << bit;
+                self.in_use += 1;
+                let slot = (word_idx * (u64::BITS as usize) + bit) as u16;
+                return Some((slot, self.frame_ptr(slot)));
+            }
+        }
+        None
+    }
+
+    fn free_slot(&mut self, slot: u16) {
+        let idx = usize::from(slot);
+        let word = idx / (u64::BITS as usize);
+        let bit = 1u64 << (idx % (u64::BITS as usize));
+        debug_assert!(
+            self.used[word] & bit != 0,
+            "swap store slab double-free of slot {slot}"
+        );
+        self.used[word] &= !bit;
+        self.in_use -= 1;
+    }
+}
+
+/// Owner-private pool of contiguous 2 MiB user-pool slabs backing [`Store`].
+struct SlabPool {
+    slabs: Vec<Option<StoreSlab>>,
+    /// Live slab indices with `0 < in_use < SLAB_FRAMES`.
+    partial: Vec<u32>,
+    /// Recycled `slabs` indices whose 2 MiB backing was returned to the pool.
+    free_ids: Vec<u32>,
+    /// Live 2 MiB slabs currently held from the user pool.
+    live_count: usize,
+}
+
+impl SlabPool {
+    fn new() -> Self {
+        Self {
+            slabs: Vec::new(),
+            partial: Vec::new(),
+            free_ids: Vec::new(),
+            live_count: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn live_count(&self) -> usize {
+        self.live_count
+    }
+
+    fn slab_in_use(&self, slab_id: u32) -> u16 {
+        self.slabs[slab_id as usize]
+            .as_ref()
+            .expect("live store frame references a live slab")
+            .in_use
+    }
+
+    fn frame_ptr(&self, slab_id: u32, slot: u16) -> NonNull<u8> {
+        self.slabs[slab_id as usize]
+            .as_ref()
+            .expect("live store frame references a live slab")
+            .frame_ptr(slot)
+    }
+
+    /// Carves one 4 KiB frame from the most-filled partial slab, or opens a
+    /// fresh 2 MiB contiguous slab from the user pool when every open slab is
+    /// full.
+    fn allocate_frame(&mut self) -> Result<(u32, u16, NonNull<u8>), PoolExhausted> {
+        if let Some(found) = self.allocate_from_partial(None) {
+            return Ok(found);
+        }
+        let (base, size) = allocate_user_run_uninit_on(current_processor(), slab_layout())
+            .map_err(|_| PoolExhausted)?;
+        assert_eq!(
+            size, SLAB_BYTES,
+            "user pool returned a {size}-byte run for a {SLAB_BYTES}-byte swap slab"
+        );
+        let slab = StoreSlab::new(base);
+        let frame_ptr = slab.frame_ptr(0);
+        let slab_id = match self.free_ids.pop() {
+            Some(id) => {
+                debug_assert!(self.slabs[id as usize].is_none());
+                self.slabs[id as usize] = Some(slab);
+                id
+            }
+            None => {
+                let id = u32::try_from(self.slabs.len()).expect("slab count fits in u32");
+                self.slabs.push(Some(slab));
+                id
+            }
+        };
+        self.live_count += 1;
+        self.partial.push(slab_id);
+        Ok((slab_id, 0, frame_ptr))
+    }
+
+    /// Carves one 4 KiB frame from the most-filled partial slab other than
+    /// `excluded`, without opening a new 2 MiB slab.
+    fn allocate_from_partial(&mut self, excluded: Option<u32>) -> Option<(u32, u16, NonNull<u8>)> {
+        let mut best_pos = None;
+        let mut best_in_use = 0u16;
+        let mut best_id = u32::MAX;
+        for (pos, &slab_id) in self.partial.iter().enumerate() {
+            if excluded == Some(slab_id) {
+                continue;
+            }
+            let in_use = self.slabs[slab_id as usize]
+                .as_ref()
+                .expect("partial list contains only live slabs")
+                .in_use;
+            if in_use > best_in_use || (in_use == best_in_use && slab_id < best_id) {
+                best_pos = Some(pos);
+                best_in_use = in_use;
+                best_id = slab_id;
+            }
+        }
+        let pos = best_pos?;
+        let slab_id = self.partial[pos];
+        let slab = self.slabs[slab_id as usize]
+            .as_mut()
+            .expect("partial list contains only live slabs");
+        let (slot, ptr) = slab
+            .alloc_slot()
+            .expect("partial slab must have at least one free frame slot");
+        if usize::from(slab.in_use) == SLAB_FRAMES {
+            self.partial.swap_remove(pos);
+        }
+        Some((slab_id, slot, ptr))
+    }
+
+    /// Returns one 4 KiB frame to its backing slab and returns the entire
+    /// 2 MiB slab contiguously to the user pool if that emptied it.
+    fn deallocate_frame(&mut self, slab_id: u32, slot: u16) {
+        let (was_full, now_empty, base) = {
+            let slab = self.slabs[slab_id as usize]
+                .as_mut()
+                .expect("freeing frame from a live slab");
+            let was_full = usize::from(slab.in_use) == SLAB_FRAMES;
+            slab.free_slot(slot);
+            (was_full, slab.in_use == 0, slab.base)
+        };
+        if now_empty {
+            if !was_full {
+                let pos = self
+                    .partial
+                    .iter()
+                    .position(|&id| id == slab_id)
+                    .expect("non-full slab must be on the partial list");
+                self.partial.swap_remove(pos);
+            }
+            self.slabs[slab_id as usize] = None;
+            self.free_ids.push(slab_id);
+            self.live_count -= 1;
+            deallocate_user_run_on(current_processor(), base, slab_layout());
+        } else if was_full {
+            self.partial.push(slab_id);
+        }
+    }
+}
+
 /// The owner's bookkeeping for one frame index.
 #[derive(Clone, Copy, Default)]
 struct OwnerFrame {
     /// Whether the index names a frame held from the pool.
     live: bool,
+    /// Backing 2 MiB slab index in [`Store::slabs`].
+    slab: u32,
+    /// Frame slot `0..SLAB_FRAMES` inside `slab`.
+    slab_slot: u16,
     /// The bucket the frame is in, by its largest free run, or `None` for
     /// the spare and for an index with no frame.
     bucket: Option<u8>,
@@ -476,6 +704,8 @@ struct OwnerFrame {
 /// The owner's half of the store: where every frame is, by how much room it
 /// has, and the one spare.
 pub(super) struct Store {
+    /// Contiguous 2 MiB backing slabs carved into 4 KiB storage frames.
+    slabs: SlabPool,
     /// By frame index; entry 0 is unused.
     frames: Vec<OwnerFrame>,
     /// Frames by their largest free run, `0..=63`: a frame with no free
@@ -514,6 +744,7 @@ pub(super) struct Compacted {
 impl Store {
     pub(super) fn new() -> Self {
         Self {
+            slabs: SlabPool::new(),
             oldest: 0,
             newest: 0,
             aged: 0,
@@ -526,6 +757,12 @@ impl Store {
             held: 0,
             refusing: false,
         }
+    }
+
+    /// Contiguous 2 MiB backing slabs currently held from the user pool.
+    #[cfg(test)]
+    pub(super) fn slab_count(&self) -> usize {
+        self.slabs.live_count()
     }
 
     /// Frames held from the pool, the spare included.
@@ -557,8 +794,7 @@ impl Store {
         }
         // Not zeroed: nothing reads a frame's bytes before an object or a
         // page is written into it.
-        let bytes =
-            allocate_user_frame_uninit_on(current_processor()).map_err(|_| PoolExhausted)?;
+        let (slab, slab_slot, bytes) = self.slabs.allocate_frame()?;
         let raw = self.free_indices.pop().unwrap_or_else(|| {
             let raw = self.next_index;
             self.next_index += 1;
@@ -575,6 +811,8 @@ impl Store {
         frame.base.store(bytes.as_ptr(), Ordering::Release);
         self.frames[raw as usize] = OwnerFrame {
             live: true,
+            slab,
+            slab_slot,
             ..OwnerFrame::default()
         };
         self.spare = Some(index);
@@ -733,7 +971,36 @@ impl Store {
                 self.rebucket(index, largest_free_run(occupied));
             }
         }
+        if released != 0 {
+            self.consolidate_spare(shared);
+        }
         released
+    }
+
+    /// If the pre-allocated spare is the sole frame pinning a 2 MiB slab open
+    /// while another partial slab has free slots, relocate the spare into that
+    /// partial slab so the emptied 2 MiB slab returns to the user pool.
+    fn consolidate_spare(&mut self, shared: &StoreFrames) {
+        let Some(spare_idx) = self.spare else {
+            return;
+        };
+        let raw = spare_idx.raw() as usize;
+        let old_slab = self.frames[raw].slab;
+        let old_slot = self.frames[raw].slab_slot;
+        if self.slabs.slab_in_use(old_slab) != 1 {
+            return;
+        }
+        let Some((new_slab, new_slot, new_ptr)) = self.slabs.allocate_from_partial(Some(old_slab))
+        else {
+            return;
+        };
+        shared
+            .frame(spare_idx)
+            .base
+            .store(new_ptr.as_ptr(), Ordering::Release);
+        self.frames[raw].slab = new_slab;
+        self.frames[raw].slab_slot = new_slot;
+        self.slabs.deallocate_frame(old_slab, old_slot);
     }
 
     /// The frame with the smallest largest free run that still fits
@@ -983,18 +1250,25 @@ impl Store {
                 break;
             }
         }
+        if done.frames != 0 {
+            self.consolidate_spare(shared);
+        }
         done
     }
 
-    /// The frame to empty next: the one in the highest non-empty bucket, which
-    /// has the most contiguous room and so at most `64 - run` granules of
-    /// objects. A full frame (bucket 0) has nothing to gain.
+    /// The frame to empty next: in the highest non-empty bucket (most
+    /// contiguous free room), preferring the frame whose backing slab has the
+    /// fewest live frames so sparse 2 MiB slabs drain to empty first. A full
+    /// frame (bucket 0) has nothing to gain.
     fn sparsest(&self) -> Option<StoreFrameIndex> {
         let top = self.non_empty.checked_ilog2()? as usize;
         if top == 0 {
             return None;
         }
-        StoreFrameIndex::new(*self.buckets[top].last()?)
+        let raw = *self.buckets[top]
+            .iter()
+            .min_by_key(|&&raw| self.slabs.slab_in_use(self.frames[raw as usize].slab))?;
+        StoreFrameIndex::new(raw)
     }
 
     /// Moves what it can of `source`'s objects, up to `budget` bytes, into
@@ -1103,20 +1377,29 @@ impl Store {
         for index in live_indices {
             self.release(shared, index);
         }
+        debug_assert_eq!(self.slabs.live_count(), 0);
     }
 
-    /// Gives an empty frame back to the pool.
+    /// Gives an empty frame back to its backing slab (and returns the slab to
+    /// the user pool when all of its frames are free).
     fn release(&mut self, shared: &StoreFrames, index: StoreFrameIndex) {
         self.unbucket(index);
         self.age_unlink(index);
         let raw = index.raw();
+        let owner = self.frames[raw as usize];
+        debug_assert!(owner.live, "releasing a store frame that is not live");
         let base = shared
             .frame(index)
             .base
             .swap(ptr::null_mut(), Ordering::AcqRel);
         let base = NonNull::new(base).expect("a live store frame has a base");
-        deallocate_user_frame_on(current_processor(), base);
+        debug_assert_eq!(
+            base,
+            self.slabs.frame_ptr(owner.slab, owner.slab_slot),
+            "store frame base drifted from its backing slab slot"
+        );
         self.frames[raw as usize] = OwnerFrame::default();
+        self.slabs.deallocate_frame(owner.slab, owner.slab_slot);
         self.free_indices.push(raw);
         self.held -= 1;
         shared.held.store(self.held, Ordering::Relaxed);

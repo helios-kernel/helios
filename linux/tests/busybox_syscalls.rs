@@ -971,6 +971,7 @@ impl Network<TestNet> for TestHost {
             readable: !slot.queue.is_empty(),
             writable: true,
             hangup: false,
+            error: false,
         })
     }
 }

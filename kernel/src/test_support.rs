@@ -1563,6 +1563,7 @@ mod network {
                 readable: true,
                 writable: true,
                 hangup: false,
+                error: false,
             }))
         }
 
@@ -1574,6 +1575,7 @@ mod network {
                 readable: true,
                 writable: false,
                 hangup: false,
+                error: false,
             }))
         }
 
@@ -1585,6 +1587,7 @@ mod network {
                 readable: true,
                 writable: true,
                 hangup: false,
+                error: false,
             }))
         }
 

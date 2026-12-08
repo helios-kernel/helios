@@ -1240,6 +1240,7 @@ where
                 readable,
                 writable: false,
                 hangup: false,
+                error: false,
             }
         }
         UnixSocketHandle::<Net, VsockImpl>::VsockStream(stream) => {

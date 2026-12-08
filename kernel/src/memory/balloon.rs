@@ -149,14 +149,15 @@ const ACTUAL_PUBLISH_RUNS: usize = 64;
 /// the OOM killer then acts on.
 const PRESSURE_FLOOR_DIVISOR: usize = 4;
 
-/// The share of the pool free-page reporting and hinting leave free.
-///
-/// This is [`PressureLevel::Yellow`](crate::PressureLevel)'s boundary
-/// (50 % free): a reporting pass holds every run it names out of the
-/// pool until the device returns them, so crossing below half free
-/// would manufacture Yellow pressure and trigger spurious idle swap-out
-/// on an otherwise Green machine.
+/// Free-page reporting and hinting only run while the node is Green
+/// (at least half free, [`PressureLevel::Yellow`](crate::PressureLevel)'s
+/// boundary).
 const REPORT_FLOOR_DIVISOR: usize = 2;
+
+/// Maximum free memory left un-held in the buddy allocator for concurrent
+/// allocations during a free-page reporting pass (16 MiB). Smaller pools cap
+/// this at `total_frames / PRESSURE_FLOOR_DIVISOR` (25 %).
+const REPORT_HEADROOM_FRAMES: usize = 4096;
 
 /// Every node's bit in a per-node word such as
 /// `BalloonShared::reports_forgotten`.
@@ -854,28 +855,41 @@ where
         } else {
             stats.free_frames().saturating_sub(stats.reported_frames)
         };
-        // A pass holds every run it names out of the pool until the device
-        // returns them, so it may only reach for memory above Yellow pressure.
+        // Reporting only runs while the node is Green, and transiently held
+        // runs do not count against `allocated_bytes`. Pass the full scan
+        // budget when any unreported run exists so `unreported_free_runs` can
+        // walk past already-reported blocks at the head of the buddy list to
+        // reach deeper unreported 2 MiB runs.
         let spare = report_node_budget(stats);
-        let runs = (unreported.min(spare) / MIN_REPORT_RUN_FRAMES).min(REPORT_RUNS_PER_PASS);
+        let runs = if node_forgotten || unreported >= MIN_REPORT_RUN_FRAMES {
+            (spare / MIN_REPORT_RUN_FRAMES).min(REPORT_RUNS_PER_PASS)
+        } else {
+            0
+        };
 
         let mut named = 0usize;
         if runs != 0 {
             let reporter = device.clone();
-            pool.free_runs(node, MIN_REPORT_RUN_FRAMES, runs, |run| {
+            let visit = |run: PhysFrameRange| {
                 named += run.frame_count;
                 let device = reporter.clone();
                 async move {
-                    // SAFETY: `free_runs` holds `run` reserved exclusively for
-                    // the duration of this async visit.
+                    // SAFETY: `free_runs` / `unreported_free_runs` holds `run`
+                    // reserved exclusively for the duration of this async visit.
                     let bytes = unsafe { range_bytes(run) };
                     let mut ranges = [bytes];
                     if let Err(error) = device.report_free(&mut ranges).await {
                         tracing::warn!(?error, "memory balloon free-page report failed");
                     }
                 }
-            })
-            .await;
+            };
+            if node_forgotten {
+                pool.free_runs(node, MIN_REPORT_RUN_FRAMES, runs, visit)
+                    .await;
+            } else {
+                pool.unreported_free_runs(node, MIN_REPORT_RUN_FRAMES, runs, visit)
+                    .await;
+            }
         }
         if named == 0 && node_forgotten {
             // Nothing could be named on this node this time; the device
@@ -962,12 +976,20 @@ fn node_budget(stats: FrameAllocStats) -> usize {
 }
 
 /// How many frames of a node a free-page reporting or hinting pass may
-/// temporarily hold out of the pool without pushing the node below the
-/// Yellow pressure boundary (50 % free).
+/// temporarily hold out of the buddy allocator at once.
+///
+/// Reporting only runs while the node is Green (at least half free). Because
+/// transiently held reporting runs are excluded from `allocated_bytes`, a pass
+/// never pushes a Green node into Yellow pressure; it only leaves a bounded
+/// headroom (`min(16 MiB, 25 % of total)`) free in the buddy for concurrent
+/// allocations during the pass.
 fn report_node_budget(stats: FrameAllocStats) -> usize {
-    stats
-        .free_frames()
-        .saturating_sub(stats.total_frames.div_ceil(REPORT_FLOOR_DIVISOR))
+    let free = stats.free_frames();
+    if free < stats.total_frames.div_ceil(REPORT_FLOOR_DIVISOR) {
+        return 0;
+    }
+    let headroom = REPORT_HEADROOM_FRAMES.min(stats.total_frames / PRESSURE_FLOOR_DIVISOR);
+    free.saturating_sub(headroom)
 }
 
 /// Every node's statistics added up.
@@ -1069,6 +1091,9 @@ mod tests {
         report_fill: Mutex<Option<u8>>,
         /// First byte of each range handed to `inflate`, in order.
         inflate_first_bytes: Mutex<Vec<u8>>,
+        /// Optional pool observer sampled on every `report_free` call to
+        /// verify that reporting never inflates `allocated_bytes`.
+        observe_pool_free: Mutex<Option<(&'static UserMemoryPool, Vec<usize>)>>,
     }
 
     impl FakeBalloon {
@@ -1184,6 +1209,9 @@ mod tests {
                 for range in ranges.iter_mut() {
                     range.fill(fill);
                 }
+            }
+            if let Some((pool, observed)) = self.inner.observe_pool_free.lock().as_mut() {
+                observed.push(PhysFrameAllocator::stats(*pool, NodeId::FIRST).free_frames());
             }
             self.inner.reported_frames.lock().push(frames_of(ranges));
             Ok(())
@@ -1755,30 +1783,47 @@ mod tests {
         pool.deallocate_bytes_on(helios_hal::cpu::ProcessorId::new(0), ptr, layout);
     }
 
-    /// Free-page reporting holds every named run out of the pool until the
-    /// pass finishes; it must stay above the 50 % Yellow boundary so a slow
-    /// (polled) balloon device never manufactures Yellow pressure or triggers
-    /// spurious swap-outs on a Green machine.
+    /// Free-page reporting excludes transiently held runs from `allocated_bytes`
+    /// so reporting more than half of a Green node never inflates reported
+    /// allocation or triggers Yellow pressure, and still stops immediately once
+    /// real allocations push the node into Yellow (< 50 % free).
     #[test]
     fn free_page_reporting_never_pushes_node_into_yellow_pressure() {
         let pool = pool(32 * 1024 * 1024);
         let device = FakeBalloon::new(false);
+        *device.inner.observe_pool_free.lock() = Some((pool, Vec::new()));
         let handle = BalloonHandle::new();
 
         let before = PhysFrameAllocator::stats(pool, NodeId::FIRST);
         let expected_max =
             (report_node_budget(before) / MIN_REPORT_RUN_FRAMES) * MIN_REPORT_RUN_FRAMES;
         let named = block_on(report_free_memory_once(pool, &device, &handle));
-        assert!(named > 0, "a Green pool reports free runs above 50 %");
+        assert!(
+            named > before.total_frames / REPORT_FLOOR_DIVISOR,
+            "a Green 32 MiB pool reports past the 50 % mark ({named} of {} frames)",
+            before.total_frames
+        );
         assert!(
             named <= expected_max,
-            "reporting named {named} frames, exceeding Yellow headroom {expected_max}"
+            "reporting named {named} frames, exceeding headroom budget {expected_max}"
         );
-        let min_free_during_pass = before.free_frames().saturating_sub(named);
+        let observed = device
+            .inner
+            .observe_pool_free
+            .lock()
+            .as_ref()
+            .expect("observer attached")
+            .1
+            .clone();
+        assert!(!observed.is_empty());
         assert!(
-            min_free_during_pass >= before.total_frames.div_ceil(REPORT_FLOOR_DIVISOR),
-            "holding {named} reported frames left {min_free_during_pass} of {} free (< 50 %)",
-            before.total_frames
+            observed.iter().all(|&free| free == before.free_frames()),
+            "transiently held reporting runs must not reduce reported free frames (before={}, observed={observed:?})",
+            before.free_frames()
+        );
+        assert_eq!(
+            PhysFrameAllocator::stats(pool, NodeId::FIRST).free_frames(),
+            before.free_frames()
         );
 
         // Drain the pool into Yellow (< 50 % free, still above 25 % Red):
@@ -1807,5 +1852,63 @@ mod tests {
             // never mapped or referenced, and is released once here.
             unsafe { PhysFrameAllocator::deallocate(pool, range) };
         }
+    }
+
+    /// Once every reachable free 2 MiB run is reported, subsequent idle passes
+    /// perform zero `report_free` calls instead of spinning on head-of-list
+    /// blocks, and newly freed runs behind already-reported blocks are reached
+    /// and reported without re-reporting the head blocks.
+    #[test]
+    fn free_page_reporting_skips_already_reported_runs_and_idles_cleanly() {
+        let pool = pool(32 * 1024 * 1024);
+        let device = FakeBalloon::new(false);
+        let handle = BalloonHandle::new();
+
+        // First pass reports all reachable free 2 MiB runs.
+        let first = block_on(report_free_memory_once(pool, &device, &handle));
+        assert!(first >= 8 * MIN_REPORT_RUN_FRAMES);
+        let calls_after_first = device.inner.reported_frames.lock().len();
+
+        // Idle second pass must send zero `report_free` requests even though
+        // un-held headroom frames remain unreported.
+        let second = block_on(report_free_memory_once(pool, &device, &handle));
+        assert_eq!(
+            second, 0,
+            "idle pass must not re-report already-reported runs"
+        );
+        assert_eq!(device.inner.reported_frames.lock().len(), calls_after_first);
+
+        // Allocate 3 runs (clearing their reported marks), keep 1 allocated to
+        // perturb buddy ordering, and release 2 back to the pool: the next
+        // pass must report only the 2 newly dirty runs and skip the rest.
+        let r0 = PhysFrameAllocator::allocate(pool, NodeId::FIRST, MIN_REPORT_RUN_FRAMES, false)
+            .expect("run 0");
+        let r1 = PhysFrameAllocator::allocate(pool, NodeId::FIRST, MIN_REPORT_RUN_FRAMES, false)
+            .expect("run 1");
+        let r2 = PhysFrameAllocator::allocate(pool, NodeId::FIRST, MIN_REPORT_RUN_FRAMES, false)
+            .expect("run 2");
+        // SAFETY: `r0` was allocated above and is released once here.
+        unsafe { PhysFrameAllocator::deallocate(pool, r0) };
+        // SAFETY: `r2` was allocated above and is released once here.
+        unsafe { PhysFrameAllocator::deallocate(pool, r2) };
+
+        let third = block_on(report_free_memory_once(pool, &device, &handle));
+        assert_eq!(
+            third,
+            2 * MIN_REPORT_RUN_FRAMES,
+            "only the 2 newly freed runs should be reported"
+        );
+        assert_eq!(
+            device.inner.reported_frames.lock().len(),
+            calls_after_first + 2
+        );
+
+        // SAFETY: `r1` was allocated above and is released once here.
+        unsafe { PhysFrameAllocator::deallocate(pool, r1) };
+        let fourth = block_on(report_free_memory_once(pool, &device, &handle));
+        assert_eq!(fourth, MIN_REPORT_RUN_FRAMES);
+
+        // Idle again: zero calls.
+        assert_eq!(block_on(report_free_memory_once(pool, &device, &handle)), 0);
     }
 }
