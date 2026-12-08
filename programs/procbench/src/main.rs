@@ -461,6 +461,39 @@ async fn pingpong(rounds: u64, bytes: u64, child: ChildSpec) -> Result<(), Procb
     Ok(())
 }
 
+/// Fills `buf` with `len` bytes of the `(start + index) as u8` ramp without
+/// pre-zeroing or running a per-byte scalar Wasm loop.
+///
+/// The native `procbench.c` counterpart relies on `cc -O2` to auto-vectorize
+/// the byte ramp without zeroing `chunk` first; `wasm32-wasip3` builds without
+/// `simd128` for `riscv64gc` portability, so writing via 4 KiB blocks turns
+/// 65,536 scalar stores and loop-header checks per chunk into 16 bulk copies.
+fn fill_stream_chunk(buf: &mut Vec<u8>, start: u64, len: usize) {
+    const PERIOD: usize = 256;
+    const BLOCK: usize = 4096;
+
+    buf.clear();
+    let base = start as u8;
+    let mut block = [0u8; BLOCK];
+    for (index, byte) in block[..PERIOD].iter_mut().enumerate() {
+        *byte = base.wrapping_add(index as u8);
+    }
+    let mut filled = PERIOD;
+    while filled < BLOCK {
+        block.copy_within(..filled, filled);
+        filled *= 2;
+    }
+
+    let full_blocks = len / BLOCK;
+    for _ in 0..full_blocks {
+        buf.extend_from_slice(&block);
+    }
+    let tail = len % BLOCK;
+    if tail != 0 {
+        buf.extend_from_slice(&block[..tail]);
+    }
+}
+
 async fn stream(total: u64, child: ChildSpec) -> Result<(), ProcbenchError> {
     let handle = child.spawn().await?;
     let (mut writer, reader) = helios_api::bindings::wit_stream::new::<u8>();
@@ -478,10 +511,7 @@ async fn stream(total: u64, child: ChildSpec) -> Result<(), ProcbenchError> {
             }
             let len = usize::try_from((total - written).min(STREAM_CHUNK_BYTES as u64))
                 .expect("chunk fits usize");
-            chunk.resize(len, 0);
-            for (index, byte) in chunk.iter_mut().enumerate() {
-                *byte = (written as usize + index) as u8;
-            }
+            fill_stream_chunk(&mut chunk, written, len);
             chunk = writer.write_all(chunk).await;
             if !chunk.is_empty() {
                 break Err(ProcbenchError::StdinClosed { written, total });
@@ -517,4 +547,21 @@ async fn stream(total: u64, child: ChildSpec) -> Result<(), ProcbenchError> {
     println!("pipe-stream:{total}");
     report_metric("mib_per_s", mib_per_second(total, elapsed));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fill_stream_chunk;
+
+    #[test]
+    fn fill_stream_chunk_matches_byte_ramp() {
+        let mut buf = Vec::with_capacity(65536);
+        for (start, len) in [(0u64, 65536usize), (13, 4109), (255, 17), (1024, 0)] {
+            fill_stream_chunk(&mut buf, start, len);
+            assert_eq!(buf.len(), len);
+            for (index, &byte) in buf.iter().enumerate() {
+                assert_eq!(byte, (start as usize + index) as u8);
+            }
+        }
+    }
 }
