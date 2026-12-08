@@ -937,6 +937,14 @@ extern "C" fn helios_x86_exception_dispatch(frame: &mut ExceptionFrame) {
         // inside `classify_user_page_fault`, and a not-present fault on a
         // swapped-out page redirects onto the faulting fiber's stack.
         if frame.error_code & PAGE_FAULT_PRESENT == 0 {
+            let is_write = frame.error_code & PAGE_FAULT_WRITE != 0;
+            let is_exec = frame.error_code & PAGE_FAULT_INSTRUCTION_FETCH != 0;
+            if matches!(
+                vmm::resolve_demand_zero_fault(faulting_address, is_write, is_exec),
+                Ok(true)
+            ) {
+                return;
+            }
             match helios_kernel::classify_user_page_fault(UserVirtAddr::new(faulting_address)) {
                 UserPageFault::Swapped => {
                     // SAFETY: `frame` is the complete exception frame on this
