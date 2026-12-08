@@ -64,6 +64,9 @@ Measured on one side only, so uncompared: {% for unpaired in result.unpaired_met
 {% if result.headline_regressions %}
 **Blocking**: {% for row in result.headline_regressions %}`{{ row.workload }}`/`{{ row.measurement }}`{% if not loop.last %}, {% endif %}{% endfor %} regressed significantly.
 {% endif %}
+{% if result.headline_rss_reclaim_failures %}
+**Blocking: host RSS did not drop after eviction** — {% for f in result.headline_rss_reclaim_failures %}`{{ f.workload }}` moved from {{ "%.1f"|format(f.before_median / 1048576) }} MiB to {{ "%.1f"|format(f.after_median / 1048576) }} MiB (reclaimed {{ "%+.1f"|format(f.reclaimed_bytes / 1048576) }} MiB, below the {{ "%.0f"|format(f.min_drop_bytes / 1048576) }} MiB floor){% if not loop.last %}, {% endif %}{% endfor %}.
+{% endif %}
 {% elif result.regressions %}
 Significant regressions outside the headline set, or on a comparison that does not block: {% for row in result.regressions %}`{{ row.workload }}`/`{{ row.measurement }}`{% if not loop.last %}, {% endif %}{% endfor %}.
 {% elif result.improvements %}

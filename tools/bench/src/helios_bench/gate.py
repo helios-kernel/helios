@@ -161,15 +161,24 @@ PAGE_BYTES = 4096
 #: median needs twenty.
 MIN_SAMPLES_BEYOND_PERCENTILE = 10
 
-#: Harness-side context measurements reported beside a workload's results
-#: rather than gated as pass/fail regressions:
+#: Harness-side context and cross-tier diagnostic measurements reported beside
+#: a workload's results rather than gated as cross-column regressions:
 #: - `hog_bytes`: pressure-inducer allocation size chosen by `swap-cycle`'s hog loop;
-#: - `host_rss_before_eviction_bytes`: host QEMU RSS sampled before eviction begins,
-#:   paired as context beside `host_rss_after_eviction_bytes`.
+#: - `host_rss_before_eviction_bytes` / `host_rss_after_eviction_bytes`: host QEMU
+#:   RSS sampled before and after eviction; cross-tier comparison against a
+#:   disk-only baseline is diagnostic because disk-only spills 100% of evicted
+#:   pages to disk while the compressed tier retains compressed pages in RAM.
+#:   Within-column post-eviction reclamation (`before - after >= 4 MiB`) is
+#:   enforced separately by `check_rss_reclaim`.
+HOST_RSS_BEFORE_METRIC = "host_rss_before_eviction_bytes"
+HOST_RSS_AFTER_METRIC = "host_rss_after_eviction_bytes"
+MIN_HOST_RSS_RECLAIM_BYTES = 4 * 1024 * 1024
+
 DIAGNOSTIC_METRICS: frozenset[str] = frozenset(
     {
         "hog_bytes",
-        "host_rss_before_eviction_bytes",
+        HOST_RSS_BEFORE_METRIC,
+        HOST_RSS_AFTER_METRIC,
     }
 )
 
@@ -432,6 +441,22 @@ class UnpairedMetric:
 
 
 @dataclass(frozen=True)
+class RssReclaimFailure:
+    """A memory-eviction workload whose candidate host RSS failed to drop
+    materially below its pre-eviction RSS after eviction."""
+
+    workload: str
+    headline: bool
+    before_median: float
+    after_median: float
+    min_drop_bytes: float = float(MIN_HOST_RSS_RECLAIM_BYTES)
+
+    @property
+    def reclaimed_bytes(self) -> float:
+        return self.before_median - self.after_median
+
+
+@dataclass(frozen=True)
 class ControlDrift:
     """The control side that set the floor: how far its median moved between
     the boot before the suite and the boot after, and the larger of the two
@@ -511,6 +536,9 @@ class GateResult:
     #: one CPU and a third from another collapse `|baseline - rebuild|`
     #: while diverging from `candidate` (#906).
     profile_host_mismatch: bool = False
+    #: Memory-eviction workloads whose candidate host RSS did not drop
+    #: materially (`>= MIN_HOST_RSS_RECLAIM_BYTES`) after eviction.
+    rss_reclaim_failures: list[RssReclaimFailure] = field(default_factory=list)
 
     @property
     def inconclusive(self) -> bool:
@@ -551,6 +579,12 @@ class GateResult:
     @property
     def headline_regressions(self) -> list[GateRow]:
         return [row for row in self.regressions if row.headline]
+
+    @property
+    def headline_rss_reclaim_failures(self) -> list[RssReclaimFailure]:
+        if self.inconclusive:
+            return []
+        return [failure for failure in self.rss_reclaim_failures if failure.headline]
 
     @property
     def within_build_drift_rows(self) -> list[GateRow]:
@@ -913,6 +947,27 @@ def kernel_profile_coverage(
     }
 
 
+def check_rss_reclaim(compared_cells: Iterable[ComparedCells]) -> list[RssReclaimFailure]:
+    """Verifies that each candidate cell sampling pre- and post-eviction host
+    RSS drops materially (`>= MIN_HOST_RSS_RECLAIM_BYTES`) after eviction."""
+    failures: list[RssReclaimFailure] = []
+    for compared in compared_cells:
+        before = compared.candidate.metrics.get(HOST_RSS_BEFORE_METRIC)
+        after = compared.candidate.metrics.get(HOST_RSS_AFTER_METRIC)
+        if before is None or after is None:
+            continue
+        if before.median - after.median < MIN_HOST_RSS_RECLAIM_BYTES:
+            failures.append(
+                RssReclaimFailure(
+                    workload=compared.workload.name,
+                    headline=compared.workload.headline,
+                    before_median=before.median,
+                    after_median=after.median,
+                )
+            )
+    return failures
+
+
 def blocks(
     enforced: bool,
     floor: float,
@@ -921,6 +976,7 @@ def blocks(
     rows: list[GateRow],
     underprofiled: list[str],
     profile_host_mismatch: bool = False,
+    rss_reclaim_failures: Iterable[RssReclaimFailure] = (),
 ) -> bool:
     """Whether an enforced comparison fails the check.
 
@@ -934,7 +990,11 @@ def blocks(
         return False
     if floor > bound or underprofiled or profile_host_mismatch:
         return True
-    return bool(incomplete) or any(row.regression and row.headline for row in rows)
+    return (
+        bool(incomplete)
+        or any(row.regression and row.headline for row in rows)
+        or any(failure.headline for failure in rss_reclaim_failures)
+    )
 
 
 def short(sha: str | None) -> str:
@@ -973,6 +1033,7 @@ def evaluate(baseline: Report, candidate: Report) -> GateResult:
         )
     bound = candidate.thresholds.cv_bound
     rows, unpaired = gate_rows(pairs, floor, bound)
+    rss_reclaim_failures = check_rss_reclaim(pairs)
     # Two runs of one lane are two machines as often as they are one
     # machine twice, and the run record is where that is visible.
     enforced = (
@@ -1004,8 +1065,17 @@ def evaluate(baseline: Report, candidate: Report) -> GateResult:
         pgo_uncovered={},
         underprofiled=[],
         sampling_period_nanos=sampling_period(candidate.run.instruction_sampling),
-        blocking=blocks(enforced, floor, bound, [], rows, []),
+        blocking=blocks(
+            enforced,
+            floor,
+            bound,
+            [],
+            rows,
+            [],
+            rss_reclaim_failures=rss_reclaim_failures,
+        ),
         enforced=enforced,
+        rss_reclaim_failures=rss_reclaim_failures,
     )
 
 
@@ -1122,6 +1192,7 @@ def evaluate_paired(candidate: Report) -> GateResult | None:
         )
     bound = candidate.thresholds.cv_bound
     rows, unpaired = gate_rows(compared_cells, floor, bound)
+    rss_reclaim_failures = check_rss_reclaim(compared_cells)
     # What each column's profile covered of its own kernel decides whether
     # the comparison is the one it claims: a column built against a
     # profile collected from another commit is not the profiled image the
@@ -1229,10 +1300,20 @@ def evaluate_paired(candidate: Report) -> GateResult | None:
         pgo_uncovered=pgo_uncovered,
         underprofiled=underprofiled,
         sampling_period_nanos=sampling_period(candidate.run.instruction_sampling),
-        blocking=blocks(True, floor, bound, incomplete_headlines, rows, underprofiled, profile_host_mismatch),
+        blocking=blocks(
+            True,
+            floor,
+            bound,
+            incomplete_headlines,
+            rows,
+            underprofiled,
+            profile_host_mismatch,
+            rss_reclaim_failures=rss_reclaim_failures,
+        ),
         enforced=True,
         profile_hosts=profile_hosts,
         profile_host_mismatch=profile_host_mismatch,
+        rss_reclaim_failures=rss_reclaim_failures,
     )
 
 
