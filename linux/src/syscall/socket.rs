@@ -203,6 +203,7 @@ pub struct SocketReady {
     pub readable: bool,
     pub writable: bool,
     pub hangup: bool,
+    pub error: bool,
 }
 
 /// Process identity and Linux capability flags needed by socket operations.
@@ -3760,6 +3761,12 @@ pub(crate) async fn socket_epoll_ready<N: SocketNetwork, Net: Network<N>>(
                         if sock.is_shutdown_write() || !state.writable {
                             mask |= EPOLLHUP;
                         }
+                    }
+                    // Linux `tcp_poll` (`net/ipv4/tcp.c`) sets `EPOLLERR` when
+                    // `sk->sk_err != 0` (set by `tcp_reset` on peer RST, abort,
+                    // or retransmission timeout).
+                    if state.error {
+                        mask |= EPOLLERR;
                     }
                     mask
                 }

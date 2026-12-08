@@ -303,6 +303,7 @@ impl IcmpSocketRegistry {
                 readable: !entry.queue.is_empty(),
                 writable: true,
                 hangup: false,
+                error: false,
             },
             None => SocketReadiness::default(),
         }
