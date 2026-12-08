@@ -933,6 +933,37 @@ impl ProcessAuthority {
             && !self.root_supervisor
     }
 
+    /// Whether this authority holds any privileged system or cross-instance
+    /// capability that warrants an audit record when granted to a spawned
+    /// child.
+    ///
+    /// Returns `true` for hardware or device ownership (`device_classes`,
+    /// `devices`), kernel diagnostics, settings, machine or root-supervisor
+    /// rights, cross-instance (`Subtree` or `Machine`, excluding `Own`)
+    /// observation or lifecycle control, and global system-state mutation
+    /// (`mount`, `NetworkAuthorityRights::ADMIN | PRIVILEGED_BIND`,
+    /// `ClockAuthorityRights::SET_WALL_CLOCK`).
+    ///
+    /// Ordinary filesystem, terminal, process, link, non-privileged network,
+    /// and `AuthorityScope::Own` grants return `false`.
+    pub fn has_privileged_authority(&self) -> bool {
+        !self.device_classes.is_empty()
+            || !self.devices.is_empty()
+            || !self.diagnostics.is_empty()
+            || !self.settings.is_empty()
+            || !self.machine.is_empty()
+            || self.root_supervisor
+            || is_cross_instance_scope(self.inspect_read)
+            || is_cross_instance_scope(self.trace_read)
+            || is_cross_instance_scope(self.profile_read)
+            || is_cross_instance_scope(self.instance_control)
+            || !self.mount.is_empty()
+            || self
+                .network
+                .intersects(NetworkAuthorityRights::ADMIN | NetworkAuthorityRights::PRIVILEGED_BIND)
+            || self.clock.contains(ClockAuthorityRights::SET_WALL_CLOCK)
+    }
+
     /// Every right except the device, diagnostic, settings and machine ones.
     /// The kernel adds the device classes, named devices, diagnostic, settings
     /// and machine rights a component needs where it starts that component, so
@@ -1996,6 +2027,13 @@ const fn strip_own_scope(scope: Option<AuthorityScope>) -> Option<AuthorityScope
         Some(AuthorityScope::Own) | None => None,
         Some(other) => Some(other),
     }
+}
+
+const fn is_cross_instance_scope(scope: Option<AuthorityScope>) -> bool {
+    matches!(
+        scope,
+        Some(AuthorityScope::Subtree(_) | AuthorityScope::Machine)
+    )
 }
 
 fn scope_contains_without_registry(
@@ -3255,5 +3293,248 @@ mod tests {
             &supervisor,
             &registry,
         ));
+    }
+
+    #[test]
+    fn has_privileged_authority_matches_only_system_and_cross_instance_rights() {
+        use super::{AuthorityScope, DirectoryPreopen};
+        use crate::InstanceId;
+
+        // Verify every flag in every rights bitmask is classified below so a
+        // newly added flag cannot silently escape coverage.
+        assert_eq!(
+            NetworkAuthorityRights::TCP
+                | NetworkAuthorityRights::UDP
+                | NetworkAuthorityRights::DNS
+                | NetworkAuthorityRights::MULTICAST
+                | NetworkAuthorityRights::PRIVILEGED_BIND
+                | NetworkAuthorityRights::ADMIN,
+            NetworkAuthorityRights::all()
+        );
+        assert_eq!(
+            ClockAuthorityRights::SET_WALL_CLOCK,
+            ClockAuthorityRights::all()
+        );
+        assert_eq!(
+            MountAuthorityRights::MOUNT | MountAuthorityRights::UNMOUNT,
+            MountAuthorityRights::all()
+        );
+        assert_eq!(
+            DeviceClassRights::DISPLAY
+                | DeviceClassRights::INPUT
+                | DeviceClassRights::GPU
+                | DeviceClassRights::AUDIO,
+            DeviceClassRights::all()
+        );
+        assert_eq!(
+            DiagnosticAuthorityRights::CONTROL,
+            DiagnosticAuthorityRights::all()
+        );
+        assert_eq!(
+            SettingsAuthorityRights::WRITE,
+            SettingsAuthorityRights::all()
+        );
+        assert_eq!(
+            MachineAuthorityRights::CONTROL
+                | MachineAuthorityRights::IDENTITY
+                | MachineAuthorityRights::VIRTUALIZE,
+            MachineAuthorityRights::all()
+        );
+        assert_eq!(
+            TerminalAuthorityRights::INPUT
+                | TerminalAuthorityRights::OUTPUT
+                | TerminalAuthorityRights::CONTROL,
+            TerminalAuthorityRights::all()
+        );
+        assert_eq!(
+            ProcessAuthorityRights::SPAWN
+                | ProcessAuthorityRights::EXEC
+                | ProcessAuthorityRights::FORK
+                | ProcessAuthorityRights::JOIN
+                | ProcessAuthorityRights::SIGNAL,
+            ProcessAuthorityRights::all()
+        );
+        assert_eq!(
+            LinkAuthorityRights::SOURCE
+                | LinkAuthorityRights::TARGET_DIRECTORY
+                | LinkAuthorityRights::SYMLINK_CREATE
+                | LinkAuthorityRights::SYMLINK_READ,
+            LinkAuthorityRights::all()
+        );
+
+        assert!(!ProcessAuthority::empty().has_privileged_authority());
+        assert!(ProcessAuthority::root().has_privileged_authority());
+
+        // Excluded rights: ordinary filesystem, cwd, link, unprivileged network,
+        // terminal, process, and Own-scoped observation/control return false
+        // both individually and when all combined.
+        let mut combined_ordinary = ProcessAuthority::empty();
+
+        let preopen = DirectoryPreopen::new("/", "/", DirectoryAuthorityRights::all())
+            .expect("root preopen is valid");
+        let mut dir_only = ProcessAuthority::empty();
+        dir_only.insert_directory_preopen(preopen.clone());
+        assert!(!dir_only.has_privileged_authority());
+        combined_ordinary.insert_directory_preopen(preopen);
+
+        let cwd_cap = dir_only
+            .derive_directory_cap("/", "/", DirectoryAuthorityRights::READ)
+            .expect("cwd cap derives from root preopen");
+        let mut cwd_only = ProcessAuthority::empty();
+        cwd_only.chdir(cwd_cap.clone());
+        assert!(!cwd_only.has_privileged_authority());
+        combined_ordinary.chdir(cwd_cap);
+
+        for link in [
+            LinkAuthorityRights::SOURCE,
+            LinkAuthorityRights::TARGET_DIRECTORY,
+            LinkAuthorityRights::SYMLINK_CREATE,
+            LinkAuthorityRights::SYMLINK_READ,
+        ] {
+            let mut auth = ProcessAuthority::empty();
+            auth.grant_link_rights(link);
+            assert!(!auth.has_privileged_authority());
+        }
+        combined_ordinary.grant_link_rights(LinkAuthorityRights::all());
+
+        for net in [
+            NetworkAuthorityRights::TCP,
+            NetworkAuthorityRights::UDP,
+            NetworkAuthorityRights::DNS,
+            NetworkAuthorityRights::MULTICAST,
+        ] {
+            let mut auth = ProcessAuthority::empty();
+            auth.grant_network_rights(net);
+            assert!(!auth.has_privileged_authority());
+            combined_ordinary.grant_network_rights(net);
+        }
+
+        for term in [
+            TerminalAuthorityRights::INPUT,
+            TerminalAuthorityRights::OUTPUT,
+            TerminalAuthorityRights::CONTROL,
+        ] {
+            let mut auth = ProcessAuthority::empty();
+            auth.grant_terminal_rights(term);
+            assert!(!auth.has_privileged_authority());
+        }
+        combined_ordinary.grant_terminal_rights(TerminalAuthorityRights::all());
+
+        for proc_right in [
+            ProcessAuthorityRights::SPAWN,
+            ProcessAuthorityRights::EXEC,
+            ProcessAuthorityRights::FORK,
+            ProcessAuthorityRights::JOIN,
+            ProcessAuthorityRights::SIGNAL,
+        ] {
+            let mut auth = ProcessAuthority::empty();
+            auth.grant_process_rights(proc_right);
+            assert!(!auth.has_privileged_authority());
+        }
+        combined_ordinary.grant_process_rights(ProcessAuthorityRights::all());
+
+        let mut own_inspect = ProcessAuthority::empty();
+        own_inspect.grant_inspect_read(AuthorityScope::Own);
+        assert!(!own_inspect.has_privileged_authority());
+        combined_ordinary.grant_inspect_read(AuthorityScope::Own);
+
+        let mut own_trace = ProcessAuthority::empty();
+        own_trace.grant_trace_read(AuthorityScope::Own);
+        assert!(!own_trace.has_privileged_authority());
+        combined_ordinary.grant_trace_read(AuthorityScope::Own);
+
+        let mut own_profile = ProcessAuthority::empty();
+        own_profile.grant_profile_read(AuthorityScope::Own);
+        assert!(!own_profile.has_privileged_authority());
+        combined_ordinary.grant_profile_read(AuthorityScope::Own);
+
+        let mut own_control = ProcessAuthority::empty();
+        own_control.grant_instance_control(AuthorityScope::Own);
+        assert!(!own_control.has_privileged_authority());
+        combined_ordinary.grant_instance_control(AuthorityScope::Own);
+
+        assert!(!combined_ordinary.is_empty());
+        assert!(!combined_ordinary.has_privileged_authority());
+
+        // Included rights: hardware/device ownership.
+        for class in [
+            DeviceClassRights::DISPLAY,
+            DeviceClassRights::INPUT,
+            DeviceClassRights::GPU,
+            DeviceClassRights::AUDIO,
+        ] {
+            let mut auth = ProcessAuthority::empty();
+            auth.grant_device_classes(class);
+            assert!(auth.has_privileged_authority());
+        }
+
+        let mut named_device = ProcessAuthority::empty();
+        named_device
+            .grant_device(device_name("pci:0000:00:04.0"))
+            .expect("one named device fits");
+        assert!(named_device.has_privileged_authority());
+
+        // Included rights: kernel diagnostics, settings, machine, root supervisor.
+        let mut diag = ProcessAuthority::empty();
+        diag.grant_diagnostic_rights(DiagnosticAuthorityRights::CONTROL);
+        assert!(diag.has_privileged_authority());
+
+        let mut settings = ProcessAuthority::empty();
+        settings.grant_settings_rights(SettingsAuthorityRights::WRITE);
+        assert!(settings.has_privileged_authority());
+
+        for machine_right in [
+            MachineAuthorityRights::CONTROL,
+            MachineAuthorityRights::IDENTITY,
+            MachineAuthorityRights::VIRTUALIZE,
+        ] {
+            let mut auth = ProcessAuthority::empty();
+            auth.grant_machine_rights(machine_right);
+            assert!(auth.has_privileged_authority());
+        }
+
+        let mut supervisor = ProcessAuthority::empty();
+        supervisor.grant_root_supervisor();
+        assert!(supervisor.has_privileged_authority());
+
+        // Included rights: cross-instance observation and lifecycle control.
+        let inst = InstanceId::from_raw(7);
+        for scope in [AuthorityScope::Subtree(inst), AuthorityScope::Machine] {
+            let mut auth = ProcessAuthority::empty();
+            auth.grant_inspect_read(scope);
+            assert!(auth.has_privileged_authority());
+
+            let mut auth = ProcessAuthority::empty();
+            auth.grant_trace_read(scope);
+            assert!(auth.has_privileged_authority());
+
+            let mut auth = ProcessAuthority::empty();
+            auth.grant_profile_read(scope);
+            assert!(auth.has_privileged_authority());
+
+            let mut auth = ProcessAuthority::empty();
+            auth.grant_instance_control(scope);
+            assert!(auth.has_privileged_authority());
+        }
+
+        // Included rights: global system-state mutation.
+        for mount_right in [MountAuthorityRights::MOUNT, MountAuthorityRights::UNMOUNT] {
+            let mut auth = ProcessAuthority::empty();
+            auth.grant_mount_rights(mount_right);
+            assert!(auth.has_privileged_authority());
+        }
+
+        for privileged_net in [
+            NetworkAuthorityRights::ADMIN,
+            NetworkAuthorityRights::PRIVILEGED_BIND,
+        ] {
+            let mut auth = ProcessAuthority::empty();
+            auth.grant_network_rights(privileged_net);
+            assert!(auth.has_privileged_authority());
+        }
+
+        let mut clock = ProcessAuthority::empty();
+        clock.grant_clock_rights(ClockAuthorityRights::SET_WALL_CLOCK);
+        assert!(clock.has_privileged_authority());
     }
 }
