@@ -14498,7 +14498,9 @@ mod tests {
             b"snapshot-data-bytes",
         )
         .unwrap();
-        fs::write(snap_dir.join("edk2-x86-64-vars.fd"), b"snapshot-ovmf-vars").unwrap();
+        let edk2_vars_name = format!("edk2-{}-vars.fd", arch_label(VmArch::X86_64));
+        assert_eq!(edk2_vars_name, "edk2-x86_64-vars.fd");
+        fs::write(snap_dir.join(&edk2_vars_name), b"snapshot-ovmf-vars").unwrap();
 
         let kernel_sha256 = snapshot::sha256_file(&kernel_path).unwrap();
         let bootfs_sha256 = snapshot::sha256_file(&bootfs_path).unwrap();
@@ -14517,7 +14519,7 @@ mod tests {
             bootfs_sha256,
             uefi_image: None,
             data_disk_file: SNAPSHOT_DATA_DISK_FILE.to_owned(),
-            edk2_vars_file: Some("edk2-x86-64-vars.fd".to_owned()),
+            edk2_vars_file: Some(edk2_vars_name),
             hibernate_disk_file: None,
             smp: 2,
             max_processors: None,
