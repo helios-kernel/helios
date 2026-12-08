@@ -251,6 +251,14 @@ pub(crate) fn classify_write_fault(addr: usize) -> WriteFaultAction {
     space.classify_write_fault(VirtAddr::new(addr))
 }
 
+/// Lock-free check of whether `addr`'s user leaf entry is currently `PRESENT`.
+pub(crate) fn is_page_present(addr: usize) -> bool {
+    let Some(space) = USER_AS.get() else {
+        return false;
+    };
+    space.is_page_present(VirtAddr::new(addr))
+}
+
 /// Flushes this processor's local TLB entry for the page containing `addr`.
 pub(crate) fn invalidate_local_page(addr: usize) {
     if let Some(space) = USER_AS.get() {

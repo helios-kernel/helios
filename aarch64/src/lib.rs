@@ -2354,6 +2354,9 @@ fn install_exception_vectors() {
     }
 }
 
+/// Instruction- and data-abort fault status codes for a translation fault at
+/// levels 0 through 3 (ARMv8-A DDI 0487, ESR_EL1 ISS DFSC/IFSC).
+const TRANSLATION_FAULT_STATUS: core::ops::RangeInclusive<usize> = 0b000100..=0b000111;
 /// Instruction- and data-abort fault status codes for an access-flag
 /// fault at translation levels 1 through 3.
 const ACCESS_FLAG_FAULT_STATUS: core::ops::RangeInclusive<usize> = 0b001001..=0b001011;
@@ -2499,8 +2502,18 @@ extern "C" fn aarch64_handle_sync_exception(
                 return;
             }
             // Everything else — guard pages included — still belongs to
-            // the runtime.
-            helios_kernel::UserPageFault::Unclaimed(fault) => stack_fault = fault,
+            // the runtime, except a translation fault whose leaf became valid
+            // on another processor (`put_back_page` or `swap_in_page`) before
+            // the swap-token check above.
+            helios_kernel::UserPageFault::Unclaimed(fault) => {
+                if TRANSLATION_FAULT_STATUS.contains(&(esr_el1 & 0x3f))
+                    && vmm::is_page_present(faulting_address)
+                {
+                    vmm::invalidate_local_page(faulting_address);
+                    return;
+                }
+                stack_fault = fault;
+            }
         }
     }
 
