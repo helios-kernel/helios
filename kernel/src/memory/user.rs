@@ -110,6 +110,11 @@ struct NodePool {
     /// it lent the kernel heap for good. Sizes the node's frame-slab
     /// lists.
     total_bytes: AtomicUsize,
+    /// Bytes transiently held out of `heap` by an in-progress free-page
+    /// reporting or hinting pass. Updated under `heap`'s lock and subtracted
+    /// in [`Self::stats`] so reporting never inflates `allocated_bytes` or
+    /// manufactures Yellow pressure on a Green node.
+    reporting_bytes: AtomicUsize,
 }
 
 impl NodePool {
@@ -122,15 +127,22 @@ impl NodePool {
         }
         Self {
             total_bytes: AtomicUsize::new(heap.total_bytes),
+            reporting_bytes: AtomicUsize::new(0),
             heap: IrqSafeMutex::new(heap),
             reported,
         }
     }
 
     fn stats(&self, cached_bytes: usize) -> UserHeapStats {
-        self.heap.with(|heap| UserHeapStats {
-            total_bytes: heap.total_bytes,
-            allocated_bytes: heap.allocated_bytes.saturating_sub(cached_bytes),
+        self.heap.with(|heap| {
+            let reporting = self.reporting_bytes.load(Ordering::Acquire);
+            UserHeapStats {
+                total_bytes: heap.total_bytes,
+                allocated_bytes: heap
+                    .allocated_bytes
+                    .saturating_sub(cached_bytes)
+                    .saturating_sub(reporting),
+            }
         })
     }
 }
@@ -1031,6 +1043,70 @@ impl UserMemoryPool {
         });
         self.note_returned();
     }
+    async fn visit_node_free_runs<Visit, Visited>(
+        &self,
+        node: NodeId,
+        min_frames: usize,
+        max_runs: usize,
+        skip_reported: bool,
+        visit: Visit,
+    ) -> usize
+    where
+        Visit: FnMut(PhysFrameRange) -> Visited + Send,
+        Visited: Future<Output = ()> + Send,
+    {
+        let Some(pool) = self.node_pool(node) else {
+            return 0;
+        };
+        visit_free_runs(
+            &pool.reported,
+            min_frames,
+            max_runs,
+            skip_reported,
+            |frames| {
+                let size = buddy_allocation_size(frame_layout(frames));
+                let ptr = pool.heap.with(|heap| {
+                    let ptr = heap
+                        .allocate(size)
+                        .or_else(|_| {
+                            self.frame_slab.drain(node, |cached| {
+                                // SAFETY: every cached frame on `node`'s frame slab was
+                                // allocated as a single `PhysFrame::SIZE` block from
+                                // `node`'s buddy and is now exclusively owned by the drain.
+                                unsafe {
+                                    heap.deallocate(cached, PhysFrame::SIZE);
+                                }
+                            });
+                            heap.allocate(size)
+                        })
+                        .ok()?;
+                    pool.reporting_bytes.fetch_add(size, Ordering::Release);
+                    Some(ptr)
+                })?;
+                Some(PhysFrameRange::from_phys_addr(
+                    ptr.as_ptr() as usize,
+                    frames * PhysFrame::SIZE,
+                ))
+            },
+            |range| {
+                let size = buddy_allocation_size(frame_layout(range.frame_count));
+                let ptr = NonNull::new(range.start.phys_addr() as *mut u8)
+                    .unwrap_or_else(|| panic!("reported frame run has null address"));
+                pool.heap.with(|heap| {
+                    // SAFETY: `range` was allocated as a `size`-byte block from
+                    // `node`'s buddy above for this free-page report pass, was
+                    // never mapped or referenced, and is returned once here.
+                    unsafe {
+                        heap.deallocate(ptr, size);
+                    }
+                    pool.reporting_bytes.fetch_sub(size, Ordering::Release);
+                });
+                self.note_returned();
+            },
+            visit,
+        )
+        .await
+    }
 }
 
 /// Free user-memory blocks reserved ahead of freezing the machine to hold
@@ -1214,32 +1290,23 @@ impl PhysFrameAllocator for UserMemoryPool {
         Visit: FnMut(PhysFrameRange) -> Visited + Send,
         Visited: Future<Output = ()> + Send,
     {
-        let Some(pool) = self.node_pool(node) else {
-            return 0;
-        };
-        visit_free_runs(
-            &pool.reported,
-            min_frames,
-            max_runs,
-            |frames| {
-                self.allocate_on_node(current_processor(), node, frame_layout(frames))
-                    .map(|ptr| {
-                        PhysFrameRange::from_phys_addr(
-                            ptr.as_ptr() as usize,
-                            frames * PhysFrame::SIZE,
-                        )
-                    })
-            },
-            |range| {
-                // SAFETY: `range` was just reserved from `self` by
-                // `allocate_on_node` above for this free-page report visit,
-                // was never mapped or referenced, and is returned once after
-                // the visit finishes.
-                unsafe { PhysFrameAllocator::deallocate(self, range) }
-            },
-            visit,
-        )
-        .await
+        self.visit_node_free_runs(node, min_frames, max_runs, false, visit)
+            .await
+    }
+
+    async fn unreported_free_runs<Visit, Visited>(
+        &self,
+        node: NodeId,
+        min_frames: usize,
+        max_runs: usize,
+        visit: Visit,
+    ) -> usize
+    where
+        Visit: FnMut(PhysFrameRange) -> Visited + Send,
+        Visited: Future<Output = ()> + Send,
+    {
+        self.visit_node_free_runs(node, min_frames, max_runs, true, visit)
+            .await
     }
 
     unsafe fn deallocate(&self, range: PhysFrameRange) {

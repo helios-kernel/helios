@@ -41,13 +41,12 @@ use helios_hal::pmm::{PhysFrame, PhysFrameRange};
 
 /// Runs a single [`visit_free_runs`] pass holds at once.
 ///
-/// A pass takes every run it visits out of the pool for the duration of
-/// the visit, so the bound is what keeps a report from emptying the pool
-/// under a concurrent allocator on another processor. It has to be large
-/// enough to cover a meaningful share of an idle pool in one pass: a
-/// pass always gets the same runs off the free list, so what it does not
-/// reach in one go it will not reach in the next one either.
-pub(crate) const MAX_FREE_RUN_BATCH: usize = 256;
+/// A pass takes every run it inspects out of the pool for the duration of
+/// the scan so the buddy allocator hands out distinct runs instead of
+/// repeating the head of the free list. At 2 MiB per run, 4 096 runs covers
+/// up to 8 GiB of free memory in one pass while keeping the held vector
+/// bounded to 64 KiB.
+pub(crate) const MAX_FREE_RUN_BATCH: usize = 4096;
 
 const BITS_PER_WORD: usize = u64::BITS as usize;
 
@@ -206,6 +205,36 @@ impl ReportedFrames {
     pub(crate) fn count(&self) -> usize {
         self.count.load(Ordering::Acquire)
     }
+
+    /// Whether every frame in `range` is already marked reported.
+    pub(crate) fn is_fully_marked(&self, range: PhysFrameRange) -> bool {
+        if range.is_empty() {
+            return true;
+        }
+        if self.frames == 0 || self.count.load(Ordering::Acquire) < range.frame_count {
+            return false;
+        }
+        let first = range.start.index();
+        let last = first.saturating_add(range.frame_count);
+        let pool_end = self.base_frame + self.frames;
+        if first < self.base_frame || last > pool_end {
+            return false;
+        }
+        let rel_start = first - self.base_frame;
+        let rel_end = last - self.base_frame;
+        let mut idx = rel_start;
+        while idx < rel_end {
+            let word_idx = idx / BITS_PER_WORD;
+            let bit_idx = idx % BITS_PER_WORD;
+            let take = (rel_end - idx).min(BITS_PER_WORD - bit_idx);
+            let mask = bit_mask(bit_idx, take);
+            if self.words[word_idx].load(Ordering::Acquire) & mask != mask {
+                return false;
+            }
+            idx += take;
+        }
+        true
+    }
 }
 
 impl Default for ReportedFrames {
@@ -230,8 +259,42 @@ fn bit_mask(bit_idx: usize, count: usize) -> u64 {
     }
 }
 
-/// Shows free runs of `min_frames` frames to `visit`, holding each one
-/// out of the pool while it is visited.
+struct HeldRuns<Free: FnMut(PhysFrameRange)> {
+    runs: Vec<PhysFrameRange>,
+    free: Free,
+}
+
+impl<Free: FnMut(PhysFrameRange)> HeldRuns<Free> {
+    fn new(capacity: usize, free: Free) -> Self {
+        Self {
+            runs: Vec::with_capacity(capacity),
+            free,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.runs.len()
+    }
+
+    fn push(&mut self, range: PhysFrameRange) {
+        self.runs.push(range);
+    }
+}
+
+impl<Free: FnMut(PhysFrameRange)> Drop for HeldRuns<Free> {
+    fn drop(&mut self) {
+        for range in self.runs.drain(..) {
+            (self.free)(range);
+        }
+    }
+}
+
+/// Shows free runs of `min_frames` frames to `visit`, holding each inspected
+/// run out of the pool until the pass finishes (or is cancelled).
+///
+/// When `skip_reported` is `true`, runs whose frames are already 100 % marked
+/// in `reported` are held for the scan so the allocator advances past them to
+/// deeper unreported runs, without invoking `visit`.
 ///
 /// `allocate` and `free` are the pool's own contiguous-run paths, taken
 /// as closures so both kernel frame pools share this loop rather than
@@ -242,8 +305,9 @@ pub(crate) async fn visit_free_runs<Allocate, Free, Visit, Visited>(
     reported: &ReportedFrames,
     min_frames: usize,
     max_runs: usize,
+    skip_reported: bool,
     mut allocate: Allocate,
-    mut free: Free,
+    free: Free,
     mut visit: Visit,
 ) -> usize
 where
@@ -252,24 +316,25 @@ where
     Visit: FnMut(PhysFrameRange) -> Visited,
     Visited: Future<Output = ()>,
 {
-    if min_frames == 0 {
+    if min_frames == 0 || max_runs == 0 {
         return 0;
     }
     let bound = max_runs.min(MAX_FREE_RUN_BATCH);
-    let mut held = [const { None }; MAX_FREE_RUN_BATCH];
+    let mut held = HeldRuns::new(bound.min(64), free);
     let mut visited = 0;
-    while visited < bound {
+    while held.len() < bound {
         let Some(range) = allocate(min_frames) else {
             break;
         };
+        held.push(range);
+        if skip_reported && reported.is_fully_marked(range) {
+            continue;
+        }
         visit(range).await;
         reported.mark(range);
-        held[visited] = Some(range);
         visited += 1;
     }
-    for range in held.into_iter().flatten() {
-        free(range);
-    }
+    drop(held);
     visited
 }
 
@@ -430,6 +495,7 @@ mod tests {
             &reported,
             4,
             3,
+            false,
             |frames| {
                 let run = range(next, frames);
                 next += frames;
@@ -449,6 +515,69 @@ mod tests {
     }
 
     #[test]
+    fn skip_reported_walks_past_marked_runs_to_unreported_ones() {
+        use futures_lite::future::block_on;
+        let mut reported = ReportedFrames::new();
+        reported.cover(0, 64 * PhysFrame::SIZE);
+        reported.mark(range(0, 4));
+        reported.mark(range(4, 4));
+        // Run 2 (frames 8..12) is partially marked (only 2 of 4 frames) so it
+        // still has unreported frames and must be visited.
+        reported.mark(range(8, 2));
+
+        let mut next = 0usize;
+        let mut freed = alloc::vec::Vec::new();
+        let mut seen = alloc::vec::Vec::new();
+        let visited = block_on(visit_free_runs(
+            &reported,
+            4,
+            4,
+            true,
+            |frames| {
+                let run = range(next, frames);
+                next += frames;
+                Some(run)
+            },
+            |run| freed.push(run),
+            |run| {
+                seen.push(run);
+                core::future::ready(())
+            },
+        ));
+
+        assert_eq!(visited, 2);
+        assert_eq!(seen, [range(8, 4), range(12, 4)]);
+        assert_eq!(
+            freed,
+            [range(0, 4), range(4, 4), range(8, 4), range(12, 4)],
+            "both skipped and visited runs return to the pool"
+        );
+        assert_eq!(reported.count(), 16);
+
+        // A second pass with all 4 runs marked visits nothing.
+        let mut next2 = 0usize;
+        let mut seen2 = alloc::vec::Vec::new();
+        let visited2 = block_on(visit_free_runs(
+            &reported,
+            4,
+            4,
+            true,
+            |frames| {
+                let run = range(next2, frames);
+                next2 += frames;
+                Some(run)
+            },
+            |_| (),
+            |run| {
+                seen2.push(run);
+                core::future::ready(())
+            },
+        ));
+        assert_eq!(visited2, 0);
+        assert!(seen2.is_empty());
+    }
+
+    #[test]
     fn a_pool_with_no_run_that_large_visits_nothing() {
         let mut reported = ReportedFrames::new();
         reported.cover(0, 64 * PhysFrame::SIZE);
@@ -456,6 +585,7 @@ mod tests {
             &reported,
             512,
             4,
+            false,
             |_| None,
             |_| (),
             |_| core::future::ready(()),

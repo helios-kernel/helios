@@ -210,6 +210,24 @@ pub trait PhysFrameAllocator: Send + Sync + 'static {
         Visit: FnMut(PhysFrameRange) -> Visited + Send,
         Visited: Future<Output = ()> + Send;
 
+    /// Like [`PhysFrameAllocator::free_runs`], but skips calling `visit` on
+    /// runs whose frames are already marked reported.
+    ///
+    /// Already-reported runs are still held out of the allocator for the
+    /// duration of the pass so the scan walks past them to reach unreported
+    /// runs deeper in the free lists, returning `0` without calling `visit`
+    /// once every reachable free run is already reported.
+    fn unreported_free_runs<Visit, Visited>(
+        &self,
+        node: NodeId,
+        min_frames: usize,
+        max_runs: usize,
+        visit: Visit,
+    ) -> impl Future<Output = usize> + Send
+    where
+        Visit: FnMut(PhysFrameRange) -> Visited + Send,
+        Visited: Future<Output = ()> + Send;
+
     /// Return frames to the node they came from, whichever processor
     /// calls.
     ///
