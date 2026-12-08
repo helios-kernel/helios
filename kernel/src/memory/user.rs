@@ -601,6 +601,28 @@ impl UserMemoryPool {
         self.allocate_uninit(processor, layout)
     }
 
+    /// Allocates one physically contiguous run of user memory without
+    /// zero-filling and without faulting previously reported frames back into
+    /// host RAM.
+    ///
+    /// Clears any free-page reporting marks on the block without writing
+    /// zeroes into it, so unused frames inside a freshly opened slab stay
+    /// untouched until written. Callers must write every byte before reading
+    /// it and release the block with [`Self::deallocate_bytes_on`] using the
+    /// same layout.
+    pub(crate) fn allocate_run_uninit_no_zero_on(
+        &self,
+        processor: ProcessorId,
+        layout: Layout,
+    ) -> Result<(NonNull<u8>, usize), ProgramOutOfMemory> {
+        let (ptr, size, node) = self.allocate_raw(layout, processor)?;
+        let _ = self
+            .owning_pool(node)
+            .reported
+            .take_bytes(ptr.as_ptr() as usize, size);
+        Ok((ptr, size))
+    }
+
     /// One frame from `node` and from no other, without zero-filling,
     /// taken in `processor`'s name.
     ///
@@ -1457,7 +1479,20 @@ pub fn allocate_user_run_zeroed_on(
     user_memory_pool().allocate_zeroed_on(processor, layout)
 }
 
-/// Gives back a run from [`allocate_user_run_zeroed_on`].
+/// Allocates one physically contiguous run of user memory without
+/// zero-filling and without touching previously reported frames.
+///
+/// See [`UserMemoryPool::allocate_run_uninit_no_zero_on`]. Release with
+/// [`deallocate_user_run_on`] using the same `layout`.
+pub(crate) fn allocate_user_run_uninit_on(
+    processor: ProcessorId,
+    layout: Layout,
+) -> Result<(NonNull<u8>, usize), ProgramOutOfMemory> {
+    user_memory_pool().allocate_run_uninit_no_zero_on(processor, layout)
+}
+
+/// Gives back a run from [`allocate_user_run_zeroed_on`] or
+/// [`allocate_user_run_uninit_on`].
 ///
 /// `layout` is the one the run was allocated with. The buddy allocator
 /// derives the block order from it, so a different layout returns the
