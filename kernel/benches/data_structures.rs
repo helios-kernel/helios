@@ -579,6 +579,7 @@ impl ComponentNetworkService for BenchNetworkService {
             readable: true,
             writable: true,
             hangup: false,
+            error: false,
         }))
     }
 
@@ -590,6 +591,7 @@ impl ComponentNetworkService for BenchNetworkService {
             readable: true,
             writable: false,
             hangup: false,
+            error: false,
         }))
     }
 
@@ -601,6 +603,7 @@ impl ComponentNetworkService for BenchNetworkService {
             readable: true,
             writable: true,
             hangup: false,
+            error: false,
         }))
     }
 

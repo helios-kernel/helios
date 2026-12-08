@@ -836,6 +836,9 @@ pub struct SocketReadiness {
     pub writable: bool,
     /// The peer closed its send side, so receives report end-of-stream.
     pub hangup: bool,
+    /// The connection terminated with an error (reset, abort, or timeout), so
+    /// readiness probes report `POLLERR`/`EPOLLERR`.
+    pub error: bool,
 }
 
 /// Current handshake progress of a non-blocking TCP connection attempt.
