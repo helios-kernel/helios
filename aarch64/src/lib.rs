@@ -2471,6 +2471,17 @@ extern "C" fn aarch64_handle_sync_exception(
         {
             return;
         }
+        if TRANSLATION_FAULT_STATUS.contains(&(esr_el1 & 0x3f)) {
+            let is_exec = cause == KernelExceptionCause::InstructionFault;
+            let is_write =
+                cause == KernelExceptionCause::DataFault && esr_el1 & ESR_DATA_ABORT_WNR != 0;
+            if matches!(
+                vmm::resolve_demand_zero_fault(faulting_address, is_write, is_exec),
+                Ok(true)
+            ) {
+                return;
+            }
+        }
         if cause == KernelExceptionCause::DataFault
             && PERMISSION_FAULT_STATUS.contains(&(esr_el1 & 0x3f))
             && esr_el1 & ESR_DATA_ABORT_WNR != 0

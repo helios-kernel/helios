@@ -39,6 +39,16 @@ pub trait InstalledAddressSpace: AddressSpace + 'static {
         range: VirtRange,
         flags: PageFlags,
     ) -> Result<(), AddressSpaceError>;
+
+    /// Makes every page in `range` accessible with `flags`, re-protecting
+    /// already-committed subranges and populating uncommitted ones with
+    /// demand-zero leaf markers that allocate private zeroed frames on first
+    /// access.
+    fn ensure_demand_zero_subranges(
+        &self,
+        range: VirtRange,
+        flags: PageFlags,
+    ) -> Result<(), AddressSpaceError>;
 }
 
 /// The hook table for `S`, whose forwarders reach it through

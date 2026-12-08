@@ -274,6 +274,18 @@ pub(crate) fn resolve_cow_fault(addr: usize) -> Result<bool, AddressSpaceError> 
     space.resolve_cow_fault(VirtAddr::new(addr))
 }
 
+/// Lock-free resolution of a not-present fault on a demand-zero user page.
+pub(crate) fn resolve_demand_zero_fault(
+    addr: usize,
+    is_write: bool,
+    is_exec: bool,
+) -> Result<bool, AddressSpaceError> {
+    let Some(space) = USER_AS.get() else {
+        return Ok(false);
+    };
+    space.resolve_demand_zero_fault(VirtAddr::new(addr), is_write, is_exec)
+}
+
 /// The arena's address-space surface for this backend.
 ///
 /// Separate from [`X86_VMM_HOOKS`] because it is a different contract:
