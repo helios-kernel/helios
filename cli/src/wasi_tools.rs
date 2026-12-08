@@ -196,6 +196,12 @@ pub(crate) const RUST_WASI_TOOLS: &[RustWasiTool] = &[
         target: "wasm32-wasip3",
         name: "tcp-latency",
     },
+    RustWasiTool {
+        crate_dir: "swap-child",
+        artifact: "helios_swap_child_wasi",
+        target: "wasm32-wasip3",
+        name: "swap-child",
+    },
 ];
 
 /// WEBc v3 image header magic (`\0webc003`).

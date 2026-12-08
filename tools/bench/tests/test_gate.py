@@ -1,9 +1,11 @@
 import pytest
 
 from helios_bench.gate import (
+    COUNT,
     DURATION,
     FOOTPRINT,
     RATE,
+    RATIO,
     Column,
     Unit,
     UnpairedMetric,
@@ -470,3 +472,91 @@ def test_a_column_with_no_counts_is_not_underprofiled(paired_flat_report: Report
     assert result.pgo_uncovered == {"candidate": (478, 27615)}
     assert result.underprofiled == []
     assert not result.inconclusive
+
+
+def test_memory_swap_metric_units_and_diagnostic_counters(paired_flat_report: Report) -> None:
+    assert metric_unit("store_compression_ratio") == RATIO
+    assert metric_unit("pages_out_store_pages") == COUNT
+    assert metric_unit("faults_disk_count") == COUNT
+    assert metric_unit("frames_released_pages") == COUNT
+    assert metric_unit("host_rss_after_eviction_bytes") == FOOTPRINT
+    assert metric_unit("faults_store_mean_wait_ns") == DURATION
+    assert metric_unit("resume_ms") == DURATION
+
+    config = StatsConfig(**paired_flat_report.thresholds.model_dump(exclude={"iterations", "warmup_discard"}))
+    workload = paired_flat_report.workload("hostcall-loop")
+    workload.cells[Side.HELIOS_BASELINE].metrics["faults_disk_count"] = series_stats([16384.0] * 10, config)
+    workload.cells[Side.HELIOS].metrics["faults_disk_count"] = series_stats([20000.0] * 10, config)
+    workload.cells[Side.HELIOS_BASELINE].metrics["store_compression_ratio"] = series_stats([2.5] * 10, config)
+    workload.cells[Side.HELIOS].metrics["store_compression_ratio"] = series_stats([3.1] * 10, config)
+    workload.cells[Side.HELIOS_BASELINE].metrics["hog_bytes"] = series_stats([67108864.0] * 10, config)
+    workload.cells[Side.HELIOS].metrics["hog_bytes"] = series_stats([100663296.0] * 10, config)
+    workload.cells[Side.HELIOS_BASELINE].metrics["host_rss_before_eviction_bytes"] = series_stats(
+        [1073741824.0] * 10, config
+    )
+    workload.cells[Side.HELIOS].metrics["host_rss_before_eviction_bytes"] = series_stats(
+        [1107296256.0] * 10, config
+    )
+    # Disk-only baseline spills 100% of evicted pages to disk (reclaiming more host RSS
+    # than the compressed-RAM tier), while compressed-RAM still drops materially below
+    # its own pre-eviction RSS: cross-tier comparison is diagnostic and passes.
+    workload.cells[Side.HELIOS_BASELINE].metrics["host_rss_after_eviction_bytes"] = series_stats(
+        [1015021568.0] * 10, config
+    )
+    workload.cells[Side.HELIOS].metrics["host_rss_after_eviction_bytes"] = series_stats(
+        [1082130432.0] * 10, config
+    )
+
+    result = evaluate_paired(paired_flat_report)
+    assert not result.blocking
+    assert result.rss_reclaim_failures == []
+    by_metric = {(r.workload, r.measurement): r for r in result.rows}
+    disk_row = by_metric["hostcall-loop", "faults_disk_count"]
+    assert disk_row.diagnostic and not disk_row.regression
+    ratio_row = by_metric["hostcall-loop", "store_compression_ratio"]
+    assert ratio_row.improvement and not ratio_row.regression
+    hog_row = by_metric["hostcall-loop", "hog_bytes"]
+    assert hog_row.diagnostic and not hog_row.regression
+    rss_before_row = by_metric["hostcall-loop", "host_rss_before_eviction_bytes"]
+    assert rss_before_row.diagnostic and not rss_before_row.regression
+    rss_after_row = by_metric["hostcall-loop", "host_rss_after_eviction_bytes"]
+    assert rss_after_row.diagnostic and not rss_after_row.regression
+
+
+def test_host_rss_reclaim_blocks_when_post_eviction_rss_fails_to_drop(paired_flat_report: Report) -> None:
+    config = StatsConfig(**paired_flat_report.thresholds.model_dump(exclude={"iterations", "warmup_discard"}))
+    workload = paired_flat_report.workload("hostcall-loop")
+    mib = 1024.0 * 1024.0
+    workload.cells[Side.HELIOS_BASELINE].metrics["host_rss_before_eviction_bytes"] = series_stats(
+        [594.0 * mib] * 10, config
+    )
+    workload.cells[Side.HELIOS_BASELINE].metrics["host_rss_after_eviction_bytes"] = series_stats(
+        [540.0 * mib] * 10, config
+    )
+    workload.cells[Side.HELIOS].metrics["host_rss_before_eviction_bytes"] = series_stats(
+        [1436.0 * mib] * 10, config
+    )
+    workload.cells[Side.HELIOS].metrics["host_rss_after_eviction_bytes"] = series_stats(
+        [1440.0 * mib] * 10, config
+    )
+
+    result = evaluate_paired(paired_flat_report)
+    assert result.blocking
+    assert len(result.headline_rss_reclaim_failures) == 1
+    failure = result.headline_rss_reclaim_failures[0]
+    assert failure.workload == "hostcall-loop"
+    assert failure.reclaimed_bytes == pytest.approx(-4.0 * mib)
+    rendered = render_gate(gate_report(paired_flat_report, None), paired_flat_report.run.lane)
+    assert "host RSS did not drop after eviction" in rendered
+    assert "1436.0 MiB to 1440.0 MiB" in rendered
+
+    # A drop smaller than the 4 MiB floor (two 2 MiB balloon runs) also blocks.
+    workload.cells[Side.HELIOS].metrics["host_rss_before_eviction_bytes"] = series_stats(
+        [594.0 * mib] * 10, config
+    )
+    workload.cells[Side.HELIOS].metrics["host_rss_after_eviction_bytes"] = series_stats(
+        [592.0 * mib] * 10, config
+    )
+    small_drop = evaluate_paired(paired_flat_report)
+    assert small_drop.blocking
+    assert len(small_drop.headline_rss_reclaim_failures) == 1

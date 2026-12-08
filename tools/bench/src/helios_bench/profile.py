@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -74,6 +75,14 @@ def collect_workloads(
     manifest = checkout / "tools/wasi-apps/workloads.json"
     workloads = workload_runner().load_manifest(manifest)["workloads"]
     output.parent.mkdir(parents=True, exist_ok=True)
+    # Group workloads by guest memory size so memory-pressure workloads (which
+    # require a smaller guest to cross Yellow quickly) boot at their own
+    # `vm_memory` while the rest share `lane.memory`.
+    memory_groups: dict[str, list[dict]] = {}
+    for workload in workloads:
+        memory = workload.get("vm_memory") or lane.memory
+        memory_groups.setdefault(memory, []).append(workload)
+    multi_group = len(memory_groups) > 1
     with TemporaryDirectory(prefix="profile-http-", dir=output.parent) as directory:
         http_root = Path(directory)
         driver.write_http_payloads(http_root)
@@ -86,51 +95,66 @@ def collect_workloads(
             tcp_echo=any(workload.get("requires_host_tcp_echo", False) for workload in workloads),
         )
         log = output.with_suffix(".jsonl")
+        part_profiles: list[Path] = []
         with services.serve() as endpoints, log.open("w") as records:
-            command = [
-                str(checkout / "target/release/helios"),
-                "vm",
-                "--arch",
-                lane.helios_arch,
-                "--profile-generate",
-                "--accel",
-                lane.accelerator,
-                "--memory",
-                lane.memory,
-                "--smp",
-                str(lane.vcpus),
-                "--rpc-transport",
-                lane.rpc_transport,
-                "--net-backend",
-                lane.net_backend,
-                "--net-queues",
-                str(queues),
-                "--net-ifname",
-                ifname,
-                "--net-bridge",
-                bridge,
-                "--runtime-dir",
-                str(output.parent / "workload-runtime"),
-                "--keep-runtime-dir",
-                "workload-bench",
-                "--manifest",
-                str(manifest),
-                "--iterations",
-                "1",
-                "--keep-going",
-                "--llvm-raw-profile-output",
-                str(output),
-            ]
-            for flag, value in (
-                ("--host-http-url", endpoints.http_url),
-                ("--host-tcp-host", endpoints.tcp_host),
-                ("--host-tcp-port", endpoints.tcp_port),
-                ("--host-tcp-upload-port", endpoints.tcp_upload_port),
-                ("--host-tcp-echo-port", endpoints.tcp_echo_port),
-            ):
-                if value is not None:
-                    command.extend([flag, str(value)])
-            driver.run_isolated(command, cwd=checkout, timeout_seconds=timeout_seconds, stdout=records)
+            for index, (memory, group) in enumerate(memory_groups.items()):
+                part_output = (
+                    output.with_name(f"{output.stem}-{index}{output.suffix}") if multi_group else output
+                )
+                runtime_name = f"workload-runtime-{index}" if multi_group else "workload-runtime"
+                command = [
+                    str(checkout / "target/release/helios"),
+                    "vm",
+                    "--arch",
+                    lane.helios_arch,
+                    "--profile-generate",
+                    "--accel",
+                    lane.accelerator,
+                    "--memory",
+                    memory,
+                    "--smp",
+                    str(lane.vcpus),
+                    "--rpc-transport",
+                    lane.rpc_transport,
+                    "--net-backend",
+                    lane.net_backend,
+                    "--net-queues",
+                    str(queues),
+                    "--net-ifname",
+                    ifname,
+                    "--net-bridge",
+                    bridge,
+                    "--runtime-dir",
+                    str(output.parent / runtime_name),
+                    "--keep-runtime-dir",
+                    "workload-bench",
+                    "--manifest",
+                    str(manifest),
+                    "--iterations",
+                    "1",
+                    "--keep-going",
+                    "--llvm-raw-profile-output",
+                    str(part_output),
+                ]
+                if multi_group:
+                    for workload in group:
+                        command.extend(["--workload", workload["name"]])
+                for flag, value in (
+                    ("--host-http-url", endpoints.http_url),
+                    ("--host-tcp-host", endpoints.tcp_host),
+                    ("--host-tcp-port", endpoints.tcp_port),
+                    ("--host-tcp-upload-port", endpoints.tcp_upload_port),
+                    ("--host-tcp-echo-port", endpoints.tcp_echo_port),
+                ):
+                    if value is not None:
+                        command.extend([flag, str(value)])
+                driver.run_isolated(command, cwd=checkout, timeout_seconds=timeout_seconds, stdout=records)
+                part_profiles.append(part_output)
+        if multi_group:
+            subprocess.run(
+                ["llvm-profdata", "merge", "--output", str(output), *(str(p) for p in part_profiles)],
+                check=True,
+            )
     with log.open() as records:
         shutil.copyfileobj(records, sys.stdout)
     validate_workloads(log, workloads)

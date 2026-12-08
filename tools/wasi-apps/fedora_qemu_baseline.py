@@ -122,6 +122,8 @@ def virtio_devices(guest_arch: str) -> tuple[str, str, str]:
         return "virtio-blk-pci", "virtio-net-pci", "virtio-rng-pci"
     raise SystemExit(f"unsupported Fedora guest architecture: {guest_arch}")
 DEFAULT_DISK_SIZE = "12G"
+DEFAULT_SWAP_DISK_SIZE = "1G"
+SWAP_DISK_SERIAL = "helios-swap"
 DEFAULT_MEMORY = "2G"
 DEFAULT_SMP = 4
 QUICKJS_SOURCE_URL = "https://github.com/quickjs-ng/quickjs/archive/refs/tags/v0.14.0.tar.gz"
@@ -763,6 +765,48 @@ BOOT_ATTEMPTS = 3
 BOOT_SSH_TIMEOUT_CEILING_SECONDS = 900
 
 
+def needs_zswap(workloads: list[dict]) -> bool:
+    """Whether any selected workload exercises Linux zswap in front of a swap device."""
+    return any(workload.get("class") == "memory" for workload in workloads)
+
+
+def ensure_swap_disk(repo_root: Path, asset_dir: Path, size: str = DEFAULT_SWAP_DISK_SIZE) -> Path:
+    """Creates the raw virtio-blk swap disk backing Linux zswap."""
+    swap_disk = asset_dir / "swap.img"
+    if swap_disk.is_file():
+        return swap_disk
+    run(["qemu-img", "create", "-f", "raw", str(swap_disk), size], repo_root)
+    return swap_disk
+
+
+def ensure_zswap(repo_root: Path, key: Path, port: int, timeout_seconds: int) -> dict:
+    """Disables Fedora's default zram and enables zswap (LZ4, 20% pool) over the virtio-blk swap disk."""
+    device = f"/dev/disk/by-id/virtio-{SWAP_DISK_SERIAL}"
+    setup = " && ".join(
+        [
+            "sudo swapoff /dev/zram0 2>/dev/null || true",
+            f"test -b {shlex.quote(device)}",
+            f"(swapon --show=NAME --noheadings | grep -Fxq \"$(readlink -f {shlex.quote(device)})\") || "
+            f"(sudo mkswap -f {shlex.quote(device)} >/dev/null && sudo swapon {shlex.quote(device)})",
+            "sudo modprobe lz4 2>/dev/null || true",
+            "echo lz4 | sudo tee /sys/module/zswap/parameters/compressor >/dev/null",
+            "echo 20 | sudo tee /sys/module/zswap/parameters/max_pool_percent >/dev/null",
+            "echo 90 | sudo tee /sys/module/zswap/parameters/accept_threshold_percent >/dev/null",
+            "echo 1 | sudo tee /sys/module/zswap/parameters/shrinker_enabled >/dev/null",
+            "echo 1 | sudo tee /sys/module/zswap/parameters/enabled >/dev/null",
+        ]
+    )
+    ssh(repo_root, key, port, setup, timeout=timeout_seconds)
+    return {
+        "device": device,
+        "compressor": "lz4",
+        "max_pool_percent": 20,
+        "accept_threshold_percent": 90,
+        "shrinker_enabled": True,
+        "enabled": True,
+    }
+
+
 def boot_reachable_vm(
     repo_root: Path,
     asset_dir: Path,
@@ -777,6 +821,7 @@ def boot_reachable_vm(
     guest_arch: str,
     accel: str,
     setup_timeout_seconds: int,
+    swap_disk: Path | None = None,
 ) -> tuple[subprocess.Popen, Path]:
     ssh_budget = min(setup_timeout_seconds, BOOT_SSH_TIMEOUT_CEILING_SECONDS)
     last_error = "boot not attempted"
@@ -799,6 +844,7 @@ def boot_reachable_vm(
             guest_arch,
             accel,
             serial_log,
+            swap_disk=swap_disk,
         )
         try:
             wait_for_guest(repo_root, key, port, ssh_budget, process, serial_log)
@@ -871,6 +917,7 @@ def start_vm(
     guest_arch: str,
     accel: str,
     serial_log: Path,
+    swap_disk: Path | None = None,
 ) -> subprocess.Popen:
     machine, cpu = machine_and_cpu(guest_arch, accel)
     blk_device, net_device, rng_device = virtio_devices(guest_arch)
@@ -921,6 +968,16 @@ def start_vm(
         "-device",
         f"{rng_device},rng=rng0",
     ]
+    if swap_disk is not None:
+        balloon = "virtio-balloon-pci" if guest_arch == "x86_64" else "virtio-balloon-device"
+        command += [
+            "-drive",
+            f"if=none,format=raw,file={swap_disk},id=swapdisk",
+            "-device",
+            f"{blk_device},drive=swapdisk,serial={SWAP_DISK_SERIAL}",
+            "-device",
+            f"{balloon},free-page-reporting=on",
+        ]
     return subprocess.Popen(command, cwd=repo_root, start_new_session=True)
 
 
@@ -1430,6 +1487,7 @@ def run_fedora_qemu_linux(
         provenance["wasmtime_linux_archive"] = str(wasmtime_linux_archive)
     if not native_workloads and not wasmtime_workloads:
         return None, None, provenance
+    swap_disk = ensure_swap_disk(repo_root, asset_dir) if needs_zswap(workloads) else None
     port = ssh_port or free_tcp_port()
     process, disk = boot_reachable_vm(
         repo_root,
@@ -1445,6 +1503,7 @@ def run_fedora_qemu_linux(
         guest_arch,
         accel,
         setup_timeout_seconds,
+        swap_disk=swap_disk,
     )
     try:
         copy_guest_files(
@@ -1466,6 +1525,8 @@ def run_fedora_qemu_linux(
             quickjs_policy,
             simd_probe_required,
         )
+        if swap_disk is not None:
+            provenance["zswap"] = ensure_zswap(repo_root, key, port, setup_timeout_seconds)
         provenance.update(
             linux_cpu_features(repo_root, key, port, quickjs_policy, simd_probe_required)
         )

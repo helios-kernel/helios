@@ -101,6 +101,32 @@ def test_the_plain_control_reaches_the_harness_and_the_artifact_lookup(tmp_path)
     )
 
 
+def test_helios_units_preserve_per_workload_vm_memory():
+    module = gap_bench()
+    workloads = [
+        {"name": "quickjs-loop", "class": "compute"},
+        {
+            "name": "swap-cycle",
+            "class": "memory",
+            "vm_memory": "1536M",
+            "iteration_budget_seconds": 90,
+        },
+    ]
+    unpaired = module.helios_units(workloads, paired=False)
+    assert [(u.key, u.names, u.vm_memory, u.min_budget(11)) for u in unpaired] == [
+        ("compute", ["quickjs-loop"], None, 0),
+        ("memory", ["swap-cycle"], "1536M", 1050),
+    ]
+    paired = module.helios_units(workloads, paired=True)
+    assert [(u.key, u.names, u.vm_memory, u.min_budget(11)) for u in paired] == [
+        ("quickjs-loop", ["quickjs-loop"], None, 0),
+        ("swap-cycle", ["swap-cycle"], "1536M", 1050),
+    ]
+    assert module.class_budget(9500, 87, 9000, min_budget=1050) == 1050
+    assert module.class_budget(500, 87, 9000, min_budget=1050) == 500
+    assert module.class_budget(9500, 87, 600, min_budget=1050) == 600
+
+
 def test_the_baselines_own_profile_reaches_the_harness(tmp_path):
     """#384: the baseline image's own collection is handed to its boots
     the way the candidate's is, and the parser takes the flag the plan

@@ -13,6 +13,7 @@ from helios_bench.gate import (
     GATE_TITLES,
     UNDERPROFILED_SHARE,
     Direction,
+    FloorSource,
     GateKind,
     GateReport,
     GateRow,
@@ -60,7 +61,14 @@ def format_percent(value: float) -> str:
 
 def format_floor(row: GateRow) -> str:
     """The floor a row was judged against, in its own unit, and its source."""
-    amount = f"{row.floor * 100:.1f}%" if row.relative_floor else f"{row.floor:,.0f} B"
+    if row.relative_floor:
+        amount = f"{row.floor * 100:.1f}%"
+    elif row.floor_source is FloorSource.RATIO:
+        amount = f"{row.floor:.2f}"
+    elif row.floor_source is FloorSource.COUNT:
+        amount = f"{row.floor:,.0f}"
+    else:
+        amount = f"{row.floor:,.0f} B"
     return f"{amount} {row.floor_source}"
 
 

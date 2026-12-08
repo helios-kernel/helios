@@ -85,7 +85,7 @@ from tcp_throughput_server import (
 
 # Workload classes in the order the report lists them; each names the design
 # claim its workloads isolate (see docs/benchmarks.md).
-WORKLOAD_CLASSES = ["startup", "hostcall", "ipc", "sched", "net", "fs", "compute"]
+WORKLOAD_CLASSES = ["startup", "hostcall", "ipc", "sched", "net", "fs", "compute", "memory"]
 
 HTTP_PAYLOAD_FILE = "payload.txt"
 HTTP_LARGE_PAYLOAD_FILE = "payload-64m.bin"
@@ -165,18 +165,29 @@ class HeliosRunFailed(RuntimeError):
     """
 
 
-def class_budget(remaining_seconds: float, classes_left: int, per_class_cap: int) -> int:
+def class_budget(
+    remaining_seconds: float,
+    classes_left: int,
+    per_class_cap: int,
+    *,
+    min_budget: int = 0,
+) -> int:
     """How long the next workload class may hold the Helios side.
 
     The side's budget is shared out as the classes run rather than split
     up front, so a class that finishes early hands the rest back and a
     class that wedges cannot take more than its share of what is left.
     The per-class cap still applies: it is what a healthy class is
-    allowed, and the share is only ever smaller.
+    allowed, and the share is only ever smaller unless a workload names
+    an explicit `min_budget` floor (such as `swap-cycle`, whose idle
+    eviction cadence exceeds the equal share in a 3-image paired run),
+    which is still bounded by both `per_class_cap` and `remaining_seconds`.
     """
-    if classes_left <= 0:
+    if classes_left <= 0 or remaining_seconds <= 0:
         return 0
-    return max(0, min(per_class_cap, int(remaining_seconds // classes_left)))
+    equal_share = int(remaining_seconds // classes_left)
+    budget = max(equal_share, min_budget)
+    return max(0, min(per_class_cap, int(remaining_seconds), budget))
 
 
 def side_boots(
@@ -638,6 +649,13 @@ class HeliosUnit:
     key: str
     classes: list[str]
     names: list[str]
+    vm_memory: str | None = None
+    iteration_budget_seconds: int = 0
+
+    def min_budget(self, iterations: int) -> int:
+        if self.iteration_budget_seconds <= 0:
+            return 0
+        return 60 + iterations * self.iteration_budget_seconds
 
 
 class ProfileBootFailed(HeliosRunFailed):
@@ -717,13 +735,36 @@ def parse_unit_orders(values: list[str]) -> dict[str, str]:
 def helios_units(workloads: list[dict], paired: bool) -> list[HeliosUnit]:
     if paired:
         return [
-            HeliosUnit(key=workload["name"], classes=[workload["class"]], names=[workload["name"]])
+            HeliosUnit(
+                key=workload["name"],
+                classes=[workload["class"]],
+                names=[workload["name"]],
+                vm_memory=workload.get("vm_memory"),
+                iteration_budget_seconds=int(workload.get("iteration_budget_seconds") or 0),
+            )
             for workload in workloads
         ]
-    by_class: dict[str, list[str]] = {}
+    groups: dict[tuple[str, str | None], list[dict]] = {}
     for workload in workloads:
-        by_class.setdefault(workload["class"], []).append(workload["name"])
-    return [HeliosUnit(key=name, classes=[name], names=names) for name, names in by_class.items()]
+        groups.setdefault((workload["class"], workload.get("vm_memory")), []).append(workload)
+    class_counts: dict[str, int] = {}
+    for cls, _ in groups:
+        class_counts[cls] = class_counts.get(cls, 0) + 1
+    units: list[HeliosUnit] = []
+    for (cls, vm_memory), group in groups.items():
+        key = cls if class_counts[cls] == 1 else f"{cls}-{vm_memory or 'default'}"
+        names = [w["name"] for w in group]
+        iteration_budget_seconds = sum(int(w.get("iteration_budget_seconds") or 0) for w in group)
+        units.append(
+            HeliosUnit(
+                key=key,
+                classes=[cls],
+                names=names,
+                vm_memory=vm_memory,
+                iteration_budget_seconds=iteration_budget_seconds,
+            )
+        )
+    return units
 
 
 def workload_bench_command() -> list[str]:
@@ -1100,9 +1141,9 @@ def run_helios(
     # handed back.
     boots_left = side_boots(len(units), len(images), control_workload, profile_boot)
 
-    def next_budget() -> int:
+    def next_budget(min_budget: int = 0) -> int:
         nonlocal boots_left
-        budget = class_budget(remaining(), boots_left, timeout_seconds)
+        budget = class_budget(remaining(), boots_left, timeout_seconds, min_budget=min_budget)
         boots_left -= 1
         return budget
 
@@ -1113,6 +1154,7 @@ def run_helios(
         names: list[str],
         budget: int,
         profile_for: Path | None = None,
+        vm_memory: str | None = None,
     ) -> None:
         scope = nullcontext(shared_endpoints) if shared_endpoints is not None else host_services.serve()
         with scope as endpoints:
@@ -1134,6 +1176,7 @@ def run_helios(
                 keep_going=keep_going,
                 paired=paired,
                 profile_for=profile_for,
+                vm_memory=vm_memory,
             )
         record_sampled(image, boot)
 
@@ -1171,13 +1214,13 @@ def run_helios(
         ordered = images if forward else list(reversed(images))
         for image in ordered:
             log = image.log(unit.key)
-            budget = next_budget()
+            budget = next_budget(min_budget=unit.min_budget(iterations))
             try:
                 if budget <= 0:
                     raise HeliosRunFailed(
                         "the Helios side's budget was spent before this boot could run"
                     )
-                run_boot(image, log, unit.classes, unit.names, budget)
+                run_boot(image, log, unit.classes, unit.names, budget, vm_memory=unit.vm_memory)
                 measured[image.name] += 1
             except HeliosRunFailed as error:
                 if not keep_going:
@@ -1257,12 +1300,20 @@ def run_helios(
             profile_log = image.out_dir / PROFILE_BOOT_DIR / timed_log.name
             profile_log.parent.mkdir(parents=True, exist_ok=True)
             try:
-                budget = next_budget()
+                budget = next_budget(min_budget=unit.min_budget(iterations))
                 if budget <= 0:
                     raise HeliosRunFailed(
                         "the Helios side's budget was spent before this boot could run"
                     )
-                run_boot(image, profile_log, unit.classes, unit.names, budget, timed_log)
+                run_boot(
+                    image,
+                    profile_log,
+                    unit.classes,
+                    unit.names,
+                    budget,
+                    timed_log,
+                    vm_memory=unit.vm_memory,
+                )
                 profiled[image.name].append(unit.key)
             except HeliosRunFailed as error:
                 print(
@@ -1417,6 +1468,7 @@ def run_helios_once(
     keep_going: bool,
     paired: bool,
     profile_for: Path | None = None,
+    vm_memory: str | None = None,
 ) -> SampledBoot | None:
     """Boots `image` once for `names`; what its sampler captured, if it ran.
 
@@ -1435,6 +1487,8 @@ def run_helios_once(
         for variable in TIMED_BOOT_PROFILE_VARIABLES:
             env[variable] = ""
     env["HELIOS_WORKLOAD_BENCH_ARCH"] = arch
+    if vm_memory is not None:
+        env["HELIOS_WORKLOAD_BENCH_VM_MEMORY"] = vm_memory
     if accel:
         # The inspector requires the profile's native accelerator when
         # nobody names one, so the lane's choice is passed down rather

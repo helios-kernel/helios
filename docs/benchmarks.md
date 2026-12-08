@@ -71,6 +71,7 @@ reason under the table the cell is missing from.
 | compute | `quickjs-loop`, `cpython-json`, `cpython-regex`, `wasm-simd-lanes` | interpreter or SIMD loops | same wasm | native QuickJS/CPython/NEON-or-SSE probe |
 | compute | `cpython-startup`, `cpython-import-json` | the CPython row decomposed — interpreter start-up alone, then start-up plus `import json` over the host share | same wasm | native CPython |
 | compute | `aot-curl` | compiler plugin AOT of `curl.wasm` for the kernel target, performance hint, the kernel's worker count | the same compiler plugin under Wasmtime on Linux (`helios-compiler-host`), the same input, target, ISA level (the one the Helios guest reports), hint and worker count | `wasmtime compile` of the same input (a reference, uncompared) |
+| memory | `swap-cycle` | `procbench swap-cycle --mib 64 --content mixed --phase-handshake` in its own `--memory 1536M` guest so the hog crosses `Yellow` quickly; evicts an idle child carrying 25% zero, 50% real text, and 25% random pages across the zero, LZ4 compressed-RAM store, and virtio-blk disk tiers, then reports resume latency (total `resume_ms`, per-page `resume_p50_us` / `resume_max_us`), per-tier swap deltas (`pages_out_*`, `faults_*`, `faults_store_mean_wait_ns`, `store_compression_ratio`, `frames_released_pages`), and host-side QEMU RSS before and after eviction (cross-tier RSS comparison is diagnostic because disk-only spills all evicted pages to disk while the compressed tier retains compressed pages in RAM; the gate enforces a `>= 4 MiB` within-column post-eviction drop) | `procbench swap-cycle --mib 64 --content mixed` driving `wasmtime run --allow-precompiled swap-child.cwasm` inside the Fedora guest with Linux `zswap` (LZ4, 20% pool limit) in front of a virtio-blk swap device | `procbench swap-cycle --mib 64 --content mixed` driving the native `procbench swap-child` with `zswap` in front of the virtio-blk swap device |
 
 `headline: true` marks the rows the README table and the regression gate
 carry. Every compared row is a parity check, not a claim: Helios running
@@ -222,9 +223,11 @@ Per cell (workload × side), `iterations` executions (11 by default):
     to read a shift. `_us`, `_ms`, `_ns`, `_per_call` and `_per_op` are
     durations and `_per_s`, `_per_second` are rates of them, so a
     positive shift is a regression for the first group and an
-    improvement for the second; `_bytes` is a footprint. A metric whose
-    name ends in no known unit stops the gate by name rather than being
-    guessed at.
+    improvement for the second; `_bytes` is a footprint (lower is better,
+    page floor); `_ratio` is a dimensionless ratio such as compression
+    ratio (higher is better); and `_pages` and `_count` are tier-attribution
+    counters reported as `diagnostic`. A metric whose name ends in no
+    known unit stops the gate by name rather than being guessed at.
   - The noise floor is the control workload's drift, so it bounds how
     far the *machine* moved and applies to durations and rates. A
     footprint is exposed to the page rather than to the clock: memory is

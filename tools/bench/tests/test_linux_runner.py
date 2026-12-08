@@ -145,6 +145,7 @@ def test_precompile_sources_cover_every_wasm_the_wasmtime_side_runs() -> None:
         for path in runner.precompile_sources(REPO_ROOT, load_workloads()["workloads"])
     }
     assert "artifacts/wasi-tools/hello.wasm" in sources
+    assert "artifacts/wasi-tools/swap-child.wasm" in sources
     assert "artifacts/wasi-tools/wasi-curl.wasm" in sources
     assert "artifacts/wasi-tools/wasi-tcp-throughput.wasm" in sources
     assert "artifacts/wasix/coreutils/coreutils-wasi.wasm" in sources

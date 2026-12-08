@@ -6,6 +6,13 @@
  *   spawn-wait <n> <child> [args..]      spawn, drain, wait, n times
  *   pingpong <rounds> <bytes> <child>..  message round trips over pipes
  *   stream <total> <child> [args..]      push total bytes through the child
+ *   swap-cycle [--mib <n>] [--seed <n>] [--content <random|mixed>]
+ *              [--phase-handshake] <child> [args..]
+ *                                        evict an idle child's anonymous
+ *                                        memory into zswap/swap via
+ *                                        process_madvise(MADV_PAGEOUT) and
+ *                                        measure resume latency and swap deltas
+ *   swap-child <mib> <seed> <corrupt|-> [random|mixed]
  *
  * The child is any argv, so the same binary drives native children and
  * `wasmtime run --allow-precompiled <cwasm>` children for the
@@ -14,21 +21,35 @@
 #include <poll.h>
 #include <pthread.h>
 #include <spawn.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include "bench_metrics.h"
 
+#ifndef MADV_PAGEOUT
+#define MADV_PAGEOUT 21
+#endif
+
 extern char **environ;
 
 #define STREAM_CHUNK_BYTES (64 * 1024)
 #define READ_CHUNK_BYTES (64 * 1024)
+#define SWAP_PAGE_BYTES 4096u
+#define SWAP_PAGES_PER_MIB (1024u * 1024u / SWAP_PAGE_BYTES)
+#define SWAP_DEFAULT_MIB 64ull
+#define SWAP_DEFAULT_SEED 0x5eed5eed5eed5eedull
 
 static const char USAGE[] =
     "usage: procbench startup <n> <child> [args..] | spawn-wait <n> <child> [args..] | "
-    "pingpong <rounds> <bytes> <child> [args..] | stream <total-bytes> <child> [args..]";
+    "pingpong <rounds> <bytes> <child> [args..] | stream <total-bytes> <child> [args..] | "
+    "swap-cycle [--mib <n>] [--seed <n>] [--content <random|mixed>] [--phase-handshake] <child> [args..] | "
+    "swap-child <mib> <seed> <corrupt-page|-> [random|mixed]";
 
 struct child {
     pid_t pid;
@@ -298,6 +319,426 @@ static void stream(uint64_t total, char **child_argv) {
     report_mib_per_second("mib_per_s", total, elapsed);
 }
 
+enum swap_content {
+    SWAP_CONTENT_RANDOM = 0,
+    SWAP_CONTENT_MIXED = 1,
+};
+
+/* Real prose and code corpus for compressible pages in `--content mixed`. */
+static const char SWAP_TEXT_CORPUS[] =
+    "Helios separates kernel memory and user memory into distinct ownership domains. "
+    "The user pool serves page-granular allocations for Wasm linear memories and native "
+    "address spaces, while the kernel heap remains bounded and non-swappable. Under "
+    "Yellow pressure (25% to 50% free), idle instances are evicted in 2 MiB batches: "
+    "all-zero pages are deduplicated in the shared radix slot table without touching "
+    "storage, compressible pages are LZ4-compressed and packed into 64-byte granules "
+    "inside user-pool frames, and incompressible or overflow pages spill to the "
+    "virtio-blk scratch disk. Freed frames return to the buddy allocator where the "
+    "virtio-balloon free-page reporter names 2 MiB contiguous runs back to the host "
+    "hypervisor so QEMU drops the backing physical pages via MADV_DONTNEED. "
+    "On Linux, the counterpart configures zswap with LZ4 compression in front of a "
+    "virtio-blk swap device and reclaims the idle child's anonymous pages through "
+    "process_madvise(MADV_PAGEOUT), exercising shrink_folio_list, swap_writepage, "
+    "zswap_store, and swap-device spill on the same mixed page distribution.\n"
+    "static void verify_page(uint64_t seed, uint64_t index, enum swap_content content) {\n"
+    "    /* Deterministic per-page pattern keyed by (seed ^ index) for byte-exact checks. */\n"
+    "    uint64_t state = seed ^ index;\n"
+    "    state += 0x9E3779B97F4A7C15ull;\n"
+    "    state = (state ^ (state >> 30)) * 0xBF58476D1CE4E5B9ull;\n"
+    "    state = (state ^ (state >> 27)) * 0x94D049BB133111EBull;\n"
+    "    return state ^ (state >> 31);\n"
+    "}\n";
+
+static uint64_t splitmix64_next(uint64_t *state) {
+    *state += 0x9E3779B97F4A7C15ull;
+    uint64_t z = *state;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+
+static void fill_swap_page(uint64_t seed, uint64_t index, enum swap_content content, unsigned char *page) {
+    if (content == SWAP_CONTENT_MIXED && (index % 4u) == 0u) {
+        memset(page, 0, SWAP_PAGE_BYTES);
+        return;
+    }
+    if (content == SWAP_CONTENT_MIXED && ((index % 4u) == 1u || (index % 4u) == 2u)) {
+        uint64_t tag = seed ^ index;
+        for (size_t i = 0; i < sizeof(uint64_t); i++) {
+            page[i] = (unsigned char)((tag >> (i * 8u)) & 0xffu);
+        }
+        size_t corpus_len = sizeof(SWAP_TEXT_CORPUS) - 1u;
+        size_t offset = (size_t)((seed + index * 257ull) % corpus_len);
+        size_t written = sizeof(uint64_t);
+        while (written < SWAP_PAGE_BYTES) {
+            size_t avail = corpus_len - offset;
+            size_t take = SWAP_PAGE_BYTES - written;
+            if (avail < take) {
+                take = avail;
+            }
+            memcpy(page + written, SWAP_TEXT_CORPUS + offset, take);
+            written += take;
+            offset = (offset + take) % corpus_len;
+        }
+        return;
+    }
+    uint64_t state = seed ^ index;
+    for (size_t offset = 0; offset < SWAP_PAGE_BYTES; offset += sizeof(uint64_t)) {
+        uint64_t word = splitmix64_next(&state);
+        for (size_t i = 0; i < sizeof(uint64_t); i++) {
+            page[offset + i] = (unsigned char)((word >> (i * 8u)) & 0xffu);
+        }
+    }
+}
+
+static enum swap_content parse_swap_content(const char *raw) {
+    if (strcmp(raw, "random") == 0) {
+        return SWAP_CONTENT_RANDOM;
+    }
+    if (strcmp(raw, "mixed") == 0) {
+        return SWAP_CONTENT_MIXED;
+    }
+    fprintf(stderr, "%s\n", USAGE);
+    exit(2);
+}
+
+static uint64_t parse_u64_any(const char *raw) {
+    char *end = NULL;
+    errno = 0;
+    unsigned long long value = strtoull(raw, &end, 10);
+    if (errno != 0 || end == raw || *end != '\0') {
+        fprintf(stderr, "%s\n", USAGE);
+        exit(2);
+    }
+    return (uint64_t)value;
+}
+
+static void swap_child(int argc, char **argv) {
+    if (argc < 3 || argc > 4) {
+        fprintf(stderr, "%s\n", USAGE);
+        exit(2);
+    }
+    uint64_t mib = parse_count(argv[0], USAGE);
+    uint64_t seed = parse_u64_any(argv[1]);
+    bool has_corrupt = strcmp(argv[2], "-") != 0;
+    uint64_t corrupt_page = has_corrupt ? parse_u64_any(argv[2]) : 0;
+    enum swap_content content = argc == 4 ? parse_swap_content(argv[3]) : SWAP_CONTENT_RANDOM;
+    uint64_t pages = mib * SWAP_PAGES_PER_MIB;
+    if (has_corrupt && corrupt_page >= pages) {
+        errno = 0;
+        die("--corrupt-page out of range");
+    }
+    size_t total_bytes = (size_t)(pages * SWAP_PAGE_BYTES);
+    unsigned char *region = mmap(NULL, total_bytes, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (region == MAP_FAILED) {
+        die("mmap");
+    }
+    for (uint64_t i = 0; i < pages; i++) {
+        fill_swap_page(seed, i, content, region + (size_t)i * SWAP_PAGE_BYTES);
+    }
+    if (has_corrupt) {
+        region[(size_t)corrupt_page * SWAP_PAGE_BYTES] ^= 0xffu;
+    }
+
+    printf("filled=%llu\n", (unsigned long long)pages);
+    fflush(stdout);
+
+    unsigned char wake = 0;
+    ssize_t got = read(STDIN_FILENO, &wake, 1);
+    if (got < 0) {
+        die("read wake byte");
+    }
+    if (got == 0) {
+        errno = 0;
+        die("parent closed stdin without waking child");
+    }
+
+    struct latency_samples samples;
+    samples_init(&samples, (size_t)pages);
+    volatile unsigned char sink = 0;
+    for (uint64_t i = 0; i < pages; i++) {
+        uint64_t started = monotonic_nanos();
+        sink ^= region[(size_t)i * SWAP_PAGE_BYTES];
+        samples_record(&samples, monotonic_nanos() - started);
+    }
+    (void)sink;
+
+    unsigned char expected[SWAP_PAGE_BYTES];
+    for (uint64_t i = 0; i < pages; i++) {
+        fill_swap_page(seed, i, content, expected);
+        const unsigned char *actual = region + (size_t)i * SWAP_PAGE_BYTES;
+        if (memcmp(actual, expected, SWAP_PAGE_BYTES) != 0) {
+            for (size_t off = 0; off < SWAP_PAGE_BYTES; off++) {
+                if (actual[off] != expected[off]) {
+                    fprintf(stderr, "page %llu differs at offset %zu: expected 0x%02x, found 0x%02x\n",
+                            (unsigned long long)i, off, expected[off], actual[off]);
+                    exit(1);
+                }
+            }
+        }
+    }
+
+    samples_report(&samples, "resume");
+    printf("verified=%llu\n", (unsigned long long)pages);
+    fflush(stdout);
+    munmap(region, total_bytes);
+}
+
+struct vmstat_swap {
+    uint64_t pswpin;
+    uint64_t pswpout;
+    uint64_t zswpin;
+    uint64_t zswpout;
+    uint64_t zswpwb;
+};
+
+static struct vmstat_swap read_vmstat_swap(void) {
+    struct vmstat_swap stats;
+    memset(&stats, 0, sizeof stats);
+    FILE *fp = fopen("/proc/vmstat", "r");
+    if (fp == NULL) {
+        die("open /proc/vmstat");
+    }
+    char key[128];
+    unsigned long long val = 0;
+    while (fscanf(fp, "%127s %llu", key, &val) == 2) {
+        if (strcmp(key, "pswpin") == 0) {
+            stats.pswpin = (uint64_t)val;
+        } else if (strcmp(key, "pswpout") == 0) {
+            stats.pswpout = (uint64_t)val;
+        } else if (strcmp(key, "zswpin") == 0) {
+            stats.zswpin = (uint64_t)val;
+        } else if (strcmp(key, "zswpout") == 0) {
+            stats.zswpout = (uint64_t)val;
+        } else if (strcmp(key, "zswpwb") == 0) {
+            stats.zswpwb = (uint64_t)val;
+        }
+    }
+    fclose(fp);
+    return stats;
+}
+
+static uint64_t sat_sub(uint64_t after, uint64_t before) {
+    return after > before ? after - before : 0;
+}
+
+static void evict_child_anonymous_pages(pid_t pid) {
+    int pidfd = (int)syscall(SYS_pidfd_open, pid, 0u);
+    if (pidfd < 0) {
+        die("pidfd_open");
+    }
+    char maps_path[64];
+    snprintf(maps_path, sizeof maps_path, "/proc/%d/maps", (int)pid);
+    FILE *maps = fopen(maps_path, "r");
+    if (maps == NULL) {
+        close(pidfd);
+        die("open /proc/<pid>/maps");
+    }
+    struct iovec iovs[64];
+    size_t count = 0;
+    char line[512];
+    while (fgets(line, sizeof line, maps) != NULL) {
+        unsigned long long start = 0;
+        unsigned long long end = 0;
+        char perms[8] = {0};
+        unsigned long long offset = 0;
+        char dev[16] = {0};
+        unsigned long long inode = 0;
+        int matched = sscanf(line, "%llx-%llx %7s %llx %15s %llu",
+                             &start, &end, perms, &offset, dev, &inode);
+        if (matched < 6 || inode != 0 || perms[0] != 'r' || perms[1] != 'w' || perms[3] != 'p') {
+            continue;
+        }
+        if (end <= start) {
+            continue;
+        }
+        iovs[count].iov_base = (void *)(uintptr_t)start;
+        iovs[count].iov_len = (size_t)(end - start);
+        count++;
+        if (count == 64) {
+            if (syscall(SYS_process_madvise, pidfd, iovs, count, MADV_PAGEOUT, 0u) < 0) {
+                fclose(maps);
+                close(pidfd);
+                die("process_madvise(MADV_PAGEOUT)");
+            }
+            count = 0;
+        }
+    }
+    if (count > 0) {
+        if (syscall(SYS_process_madvise, pidfd, iovs, count, MADV_PAGEOUT, 0u) < 0) {
+            fclose(maps);
+            close(pidfd);
+            die("process_madvise(MADV_PAGEOUT)");
+        }
+    }
+    fclose(maps);
+    close(pidfd);
+}
+
+static char *read_line_fd(int fd) {
+    size_t cap = 256;
+    size_t len = 0;
+    char *buf = malloc(cap);
+    if (buf == NULL) {
+        die("malloc");
+    }
+    for (;;) {
+        unsigned char ch = 0;
+        ssize_t got = read(fd, &ch, 1);
+        if (got < 0) {
+            die("read from child");
+        }
+        if (got == 0) {
+            if (len == 0) {
+                free(buf);
+                return NULL;
+            }
+            break;
+        }
+        if (len + 1 >= cap) {
+            cap *= 2;
+            char *grown = realloc(buf, cap);
+            if (grown == NULL) {
+                die("realloc");
+            }
+            buf = grown;
+        }
+        buf[len++] = (char)ch;
+        if (ch == '\n') {
+            break;
+        }
+    }
+    buf[len] = '\0';
+    return buf;
+}
+
+static void phase_handshake(const char *phase) {
+    printf("phase:%s\n", phase);
+    fflush(stdout);
+    unsigned char ack = 0;
+    ssize_t got = read(STDIN_FILENO, &ack, 1);
+    if (got <= 0) {
+        errno = got < 0 ? errno : 0;
+        die("phase handshake stdin closed");
+    }
+}
+
+static void swap_cycle(int argc, char **argv) {
+    uint64_t mib = SWAP_DEFAULT_MIB;
+    uint64_t seed = SWAP_DEFAULT_SEED;
+    enum swap_content content = SWAP_CONTENT_RANDOM;
+    bool handshake = false;
+    int idx = 0;
+    while (idx < argc && strncmp(argv[idx], "--", 2) == 0) {
+        if (strcmp(argv[idx], "--mib") == 0 && idx + 1 < argc) {
+            mib = parse_count(argv[idx + 1], USAGE);
+            idx += 2;
+        } else if (strcmp(argv[idx], "--seed") == 0 && idx + 1 < argc) {
+            seed = parse_u64_any(argv[idx + 1]);
+            idx += 2;
+        } else if (strcmp(argv[idx], "--content") == 0 && idx + 1 < argc) {
+            content = parse_swap_content(argv[idx + 1]);
+            idx += 2;
+        } else if (strcmp(argv[idx], "--phase-handshake") == 0) {
+            handshake = true;
+            idx += 1;
+        } else {
+            fprintf(stderr, "%s\n", USAGE);
+            exit(2);
+        }
+    }
+    if (idx >= argc) {
+        fprintf(stderr, "%s\n", USAGE);
+        exit(2);
+    }
+
+    int child_base_argc = argc - idx;
+    char **child_argv = calloc((size_t)(child_base_argc + 5), sizeof *child_argv);
+    if (child_argv == NULL) {
+        die("calloc");
+    }
+    for (int i = 0; i < child_base_argc; i++) {
+        child_argv[i] = argv[idx + i];
+    }
+    char mib_str[32];
+    char seed_str[32];
+    snprintf(mib_str, sizeof mib_str, "%llu", (unsigned long long)mib);
+    snprintf(seed_str, sizeof seed_str, "%llu", (unsigned long long)seed);
+    child_argv[child_base_argc] = mib_str;
+    child_argv[child_base_argc + 1] = seed_str;
+    child_argv[child_base_argc + 2] = "-";
+    child_argv[child_base_argc + 3] = content == SWAP_CONTENT_MIXED ? "mixed" : "random";
+    child_argv[child_base_argc + 4] = NULL;
+
+    uint64_t child_pages = mib * SWAP_PAGES_PER_MIB;
+    struct vmstat_swap before = read_vmstat_swap();
+    struct child child = spawn_child(child_argv);
+    free(child_argv);
+
+    char *filled = read_line_fd(child.stdout_fd);
+    char expected_filled[64];
+    snprintf(expected_filled, sizeof expected_filled, "filled=%llu", (unsigned long long)child_pages);
+    if (filled == NULL || strncmp(filled, expected_filled, strlen(expected_filled)) != 0) {
+        errno = 0;
+        fprintf(stderr, "expected %s, got %s\n", expected_filled, filled ? filled : "<eof>");
+        exit(1);
+    }
+    free(filled);
+
+    if (handshake) {
+        phase_handshake("before-eviction");
+    }
+
+    evict_child_anonymous_pages(child.pid);
+
+    if (handshake) {
+        phase_handshake("after-eviction");
+    }
+
+    uint64_t resume_started = monotonic_nanos();
+    unsigned char wake = '\n';
+    write_exact(child.stdin_fd, &wake, 1);
+    close(child.stdin_fd);
+
+    char expected_verified[64];
+    snprintf(expected_verified, sizeof expected_verified, "verified=%llu", (unsigned long long)child_pages);
+    bool verified_ok = false;
+    char *line = NULL;
+    while ((line = read_line_fd(child.stdout_fd)) != NULL) {
+        if (strncmp(line, "bench.", 6) == 0) {
+            fputs(line, stdout);
+        } else if (strncmp(line, expected_verified, strlen(expected_verified)) == 0) {
+            verified_ok = true;
+        }
+        free(line);
+    }
+    close(child.stdout_fd);
+    wait_child(child.pid);
+    uint64_t resume_elapsed = monotonic_nanos() - resume_started;
+
+    if (!verified_ok) {
+        errno = 0;
+        fprintf(stderr, "child did not report %s\n", expected_verified);
+        exit(1);
+    }
+
+    struct vmstat_swap after = read_vmstat_swap();
+    uint64_t pages_out_disk = sat_sub(after.pswpout, before.pswpout);
+    uint64_t pages_out_store = sat_sub(after.zswpout, before.zswpout);
+    uint64_t pages_in_disk = sat_sub(after.pswpin, before.pswpin);
+    uint64_t pages_in_store = sat_sub(after.zswpin, before.zswpin);
+
+    printf("swap-cycle:%llu\n", (unsigned long long)child_pages);
+    printf("bench.resume_ms=%.3f\n", (double)resume_elapsed / 1e6);
+    printf("bench.pages_out_pages=%llu\n", (unsigned long long)(pages_out_disk + pages_out_store));
+    printf("bench.pages_out_store_pages=%llu\n", (unsigned long long)pages_out_store);
+    printf("bench.pages_out_disk_raw_pages=%llu\n", (unsigned long long)pages_out_disk);
+    printf("bench.pages_in_pages=%llu\n", (unsigned long long)(pages_in_disk + pages_in_store));
+    printf("bench.faults_store_count=%llu\n", (unsigned long long)pages_in_store);
+    printf("bench.faults_disk_count=%llu\n", (unsigned long long)pages_in_disk);
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "%s\n", USAGE);
@@ -312,6 +753,10 @@ int main(int argc, char **argv) {
         pingpong(parse_count(argv[2], USAGE), parse_count(argv[3], USAGE), argv + 4);
     } else if (strcmp(command, "stream") == 0 && argc >= 4) {
         stream(parse_count(argv[2], USAGE), argv + 3);
+    } else if (strcmp(command, "swap-cycle") == 0 && argc >= 3) {
+        swap_cycle(argc - 2, argv + 2);
+    } else if (strcmp(command, "swap-child") == 0 && argc >= 5) {
+        swap_child(argc - 2, argv + 2);
     } else {
         fprintf(stderr, "%s\n", USAGE);
         return 2;

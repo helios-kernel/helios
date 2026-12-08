@@ -19,17 +19,26 @@ from helios_bench.workloads import load_workloads
 
 
 def test_profile_serves_network_endpoints_and_validates_all_workloads(tmp_path, monkeypatch):
+    import helios_bench.profile as profile_mod
+
     driver = gap_bench()
     lane = load_manifest().lane("x86-64-kvm").model_copy(update={"net_host": "127.0.0.1"})
     workloads = load_workloads()["workloads"]
+    seen_groups: list[tuple[str, list[str]]] = []
+    merged: list[list[str]] = []
 
     def inspect(command, *, cwd, timeout_seconds, stdout):
         def option(name):
             return command[command.index(name) + 1]
 
+        def options(name):
+            return [command[i + 1] for i, token in enumerate(command) if token == name]
+
         assert cwd == REPO_ROOT
         assert Path(command[0]) == REPO_ROOT / "target/release/helios"
-        assert option("--memory") == lane.memory
+        memory = option("--memory")
+        selected = options("--workload")
+        seen_groups.append((memory, selected))
         assert int(option("--smp")) == lane.vcpus
         assert option("--rpc-transport") == lane.rpc_transport
         assert timeout_seconds == 60
@@ -42,14 +51,20 @@ def test_profile_serves_network_endpoints_and_validates_all_workloads(tmp_path, 
             stream.sendall(b"profile-echo")
             with stream.makefile("rb") as response:
                 assert response.read(12) == b"profile-echo"
-        for workload in workloads:
-            stdout.write(
-                json.dumps({"type": "summary", "workload": workload["name"], "validation": {"ok": True}})
-                + "\n"
-            )
+        for name in selected or [w["name"] for w in workloads]:
+            stdout.write(json.dumps({"type": "summary", "workload": name, "validation": {"ok": True}}) + "\n")
+
+    def fake_merge(cmd, *, check):
+        assert check is True
+        merged.append(cmd)
 
     monkeypatch.setattr(driver, "run_isolated", inspect)
+    monkeypatch.setattr(profile_mod.subprocess, "run", fake_merge)
     collect_workloads(lane, REPO_ROOT, tmp_path / "workloads.profraw", "helios0", "helios-br0", 4, 60)
+    assert [memory for memory, _ in seen_groups] == [lane.memory, "1536M"]
+    assert seen_groups[1][1] == ["swap-cycle"]
+    assert len(merged) == 1
+    assert merged[0][:4] == ["llvm-profdata", "merge", "--output", str(tmp_path / "workloads.profraw")]
 
 
 @pytest.mark.parametrize(

@@ -3,12 +3,12 @@ use std::path::{Component, Path};
 use helios_wit_rpc::RpcError;
 use helios_wit_rpc::inspector::helios::system::ipc::Endpoint;
 use helios_wit_rpc::inspector::helios::system::programs::{
-    self as rpc_programs, AuthorityScope, CapabilityGrant, ContainerConfig, ContainerCredentials,
-    ContainerExecRequest, ContainerIdentity, ContainerMount, ContainerMountSharing, DeviceClass,
-    DeviceGrant, DiagnosticsGrant, DirectoryGrant, ExecError, ExecErrorKind, ExecRequest,
-    ExecResult, FilesystemRight, LinkGrant, LinkRight, MachineGrant, MachineRight, MountGrant,
-    MountRight, NetworkGrant, NetworkRight, ProcessGrant, ProcessRight, SettingsGrant,
-    SettingsRight, TerminalGrant, TerminalRight,
+    self as rpc_programs, AuthorityScope, CapabilityGrant, Child, ContainerConfig,
+    ContainerCredentials, ContainerExecRequest, ContainerIdentity, ContainerMount,
+    ContainerMountSharing, DeviceClass, DeviceGrant, DiagnosticsGrant, DirectoryGrant, ExecError,
+    ExecErrorKind, ExecRequest, ExecResult, FilesystemRight, LinkGrant, LinkRight, MachineGrant,
+    MachineRight, MountGrant, MountRight, NetworkGrant, NetworkRight, ProcessGrant, ProcessRight,
+    SettingsGrant, SettingsRight, SpawnRequest, TerminalGrant, TerminalRight,
 };
 
 use crate::serial::RpcClient;
@@ -236,6 +236,25 @@ pub async fn exec(
     };
     let outcome = rpc_programs::RpcClient::new(client.peer())
         .exec(request)
+        .await
+        .map_err(|source| ProgramError::Invoke { source })?;
+    outcome.map_err(ProgramError::from)
+}
+
+/// Spawns a guest program with live streaming stdin/stdout/stderr handles.
+pub async fn spawn(client: &RpcClient, path: &str, args: &[String]) -> Result<Child, ProgramError> {
+    let path = normalize_absolute(path)?;
+    let request = SpawnRequest {
+        name: path.clone(),
+        args: args.to_vec(),
+        env: Vec::new(),
+        path,
+        cwd: None,
+        sockets: Vec::new(),
+        capability_grants: default_operator_grants(),
+    };
+    let outcome = rpc_programs::RpcClient::new(client.peer())
+        .spawn(request)
         .await
         .map_err(|source| ProgramError::Invoke { source })?;
     outcome.map_err(ProgramError::from)

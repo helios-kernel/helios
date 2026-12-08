@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use clap::{Args as ClapArgs, ValueEnum};
 use helios_wit_rpc::RpcError;
 use helios_wit_rpc::inspector::helios::system::programs::{
-    self as system_programs, ExecErrorKind, ExecResult,
+    self as system_programs, ChildTermination, ExecErrorKind, ExecResult,
 };
 use helios_wit_rpc::inspector_fs::{self, FsRpcError};
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,12 @@ const METRIC_LINE_PREFIX: &str = "bench.";
 /// The metric an AOT iteration records the compiler plugin's worker count
 /// under; `helios-compiler-host` reports the Linux side's under the same name.
 const COMPILER_WORKERS_METRIC: &str = "compiler_workers";
+/// Phase markers printed by a workload with `sample_host_rss: true` so the
+/// inspector samples the QEMU process's host-side RSS at exact phase boundaries.
+const PHASE_BEFORE_EVICTION: &str = "phase:before-eviction";
+const PHASE_AFTER_EVICTION: &str = "phase:after-eviction";
+const HOST_RSS_BEFORE_METRIC: &str = "host_rss_before_eviction_bytes";
+const HOST_RSS_AFTER_METRIC: &str = "host_rss_after_eviction_bytes";
 
 /// How long one workload iteration may take before the run gives up on
 /// it.
@@ -183,6 +189,24 @@ pub(crate) enum WorkloadBenchError {
         #[from]
         source: GitShaError,
     },
+    #[error("failed to read host RSS for QEMU pid {pid}: {source}")]
+    HostRss {
+        pid: u32,
+        #[source]
+        source: ProcessRssError,
+    },
+    #[error("workload {workload} did not emit host RSS phase marker `{phase}`")]
+    MissingHostRssPhase {
+        workload: String,
+        phase: &'static str,
+    },
+    #[error("workload {workload} stream RPC failed during {step}: {source}")]
+    StreamRpc {
+        workload: String,
+        step: &'static str,
+        #[source]
+        source: RpcError,
+    },
 }
 
 impl WorkloadBenchError {
@@ -199,6 +223,7 @@ impl WorkloadBenchError {
             Self::RunWorkload { source, .. } => source.guest_panic(),
             Self::UploadAotWasm { source, .. } => source.guest_panic(),
             Self::AotCompile { source, .. } => source.guest_panic(),
+            Self::StreamRpc { source, .. } => source.guest_panic(),
             Self::Guest { source } => source.guest_panic(),
             Self::WorkloadTimedOut { .. }
             | Self::GuestStepTimedOut { .. }
@@ -214,7 +239,9 @@ impl WorkloadBenchError {
             | Self::WriteRecord { .. }
             | Self::EncodeRecord { .. }
             | Self::HostCpu { .. }
-            | Self::GitSha { .. } => None,
+            | Self::GitSha { .. }
+            | Self::HostRss { .. }
+            | Self::MissingHostRssPhase { .. } => None,
         }
     }
 }
@@ -485,6 +512,68 @@ pub(crate) struct WorkloadBenchCommand {
     pub(crate) workload_timeout_seconds: u32,
 }
 
+/// Why the run could not read the host-side RSS of the QEMU process.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ProcessRssError {
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            dead_code,
+            reason = "only a Linux host reads VmRSS out of /proc/<pid>/status"
+        )
+    )]
+    #[error("failed to read /proc/{pid}/status: {source}")]
+    ReadProcStatus {
+        pid: u32,
+        #[source]
+        source: std::io::Error,
+    },
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            dead_code,
+            reason = "only a Linux host reads VmRSS out of /proc/<pid>/status"
+        )
+    )]
+    #[error("/proc/pid/status has no valid `VmRSS:` kB line")]
+    MissingVmRss,
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(dead_code, reason = "only a macOS host reads RSS via ps")
+    )]
+    #[error("failed to spawn ps for pid {pid}: {source}")]
+    SpawnPs {
+        pid: u32,
+        #[source]
+        source: std::io::Error,
+    },
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(dead_code, reason = "only a macOS host reads RSS via ps")
+    )]
+    #[error("ps exited with status {status}")]
+    PsExited { status: std::process::ExitStatus },
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(dead_code, reason = "only a macOS host reads RSS via ps")
+    )]
+    #[error("ps reported a non-numeric RSS {raw:?}: {source}")]
+    InvalidPsRss {
+        raw: String,
+        #[source]
+        source: core::num::ParseIntError,
+    },
+    #[cfg_attr(
+        any(target_os = "linux", target_os = "macos"),
+        expect(
+            dead_code,
+            reason = "this host has one of the two RSS sources this reader supports"
+        )
+    )]
+    #[error("host-side QEMU RSS sampling requires Linux (/proc) or macOS (ps)")]
+    UnsupportedPlatform,
+}
+
 /// The design claim a workload isolates; `docs/benchmarks.md` describes
 /// each class and the Linux counterpart it is compared against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
@@ -497,6 +586,7 @@ pub(crate) enum WorkloadClass {
     Net,
     Fs,
     Compute,
+    Memory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -549,6 +639,14 @@ struct Workload {
     destination_path: Option<String>,
     #[serde(default)]
     throughput_bytes: Option<u64>,
+    #[serde(default)]
+    #[serde(rename = "vm_memory")]
+    _vm_memory: Option<String>,
+    #[serde(default)]
+    #[serde(rename = "iteration_budget_seconds")]
+    _iteration_budget_seconds: Option<u64>,
+    #[serde(default)]
+    sample_host_rss: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -688,6 +786,7 @@ pub(crate) async fn run_inner(
     provenance: &VmProvenance,
     boot_timing: Option<&crate::ready::BootTiming>,
     vcpus: &VcpuStateCapture,
+    qemu_pid: u32,
 ) -> Result<(), WorkloadBenchError> {
     if command.iterations == 0 {
         return Err(WorkloadBenchError::ZeroIterations);
@@ -726,7 +825,7 @@ pub(crate) async fn run_inner(
     let mut failed = Vec::new();
     let mut remaining = workloads.into_iter();
     while let Some(workload) = remaining.next() {
-        let elapsed_ms = match measure_workload(client, &workload, command, vcpus).await {
+        let elapsed_ms = match measure_workload(client, &workload, command, vcpus, qemu_pid).await {
             Ok(elapsed_ms) => elapsed_ms,
             Err(error) if error.guest_panic().is_some() => {
                 // The guest kernel is gone: every further workload would
@@ -812,6 +911,7 @@ async fn measure_workload(
     workload: &Workload,
     command: &WorkloadBenchCommand,
     vcpus: &VcpuStateCapture,
+    qemu_pid: u32,
 ) -> Result<Vec<f64>, WorkloadBenchError> {
     let mut elapsed_ms = Vec::new();
     // Untimed: both samples sit outside every iteration's interval.
@@ -836,7 +936,7 @@ async fn measure_workload(
                     iteration,
                     command,
                     vcpus,
-                    run_program_workload(client, workload, command),
+                    run_program_workload(client, workload, command, qemu_pid),
                 )
                 .await
             }
@@ -1050,6 +1150,7 @@ async fn run_program_workload(
     client: &mut crate::serial::RpcClient,
     workload: &Workload,
     command: &WorkloadBenchCommand,
+    qemu_pid: u32,
 ) -> Result<WorkloadOutput, WorkloadBenchError> {
     let program = render_helios_template(
         workload
@@ -1068,6 +1169,9 @@ async fn run_program_workload(
         .iter()
         .map(|arg| render_helios_template(arg, workload, command))
         .collect::<Result<Vec<_>, WorkloadInputError>>()?;
+    if workload.sample_host_rss {
+        return run_program_with_host_rss(client, workload, &program, &args, qemu_pid).await;
+    }
     let started = Instant::now();
     let output = crate::programs::exec(client, &program, &args)
         .await
@@ -1077,6 +1181,186 @@ async fn run_program_workload(
         })?;
     let elapsed_ms = elapsed_millis(started);
     launched_output(workload, elapsed_ms, output)
+}
+
+/// Runs a program with streaming stdio so the inspector can sample the QEMU
+/// process's host-side RSS at `phase:before-eviction` and `phase:after-eviction`
+/// and acknowledge each phase on stdin.
+async fn run_program_with_host_rss(
+    client: &crate::serial::RpcClient,
+    workload: &Workload,
+    program: &str,
+    args: &[String],
+    qemu_pid: u32,
+) -> Result<WorkloadOutput, WorkloadBenchError> {
+    let started = Instant::now();
+    let child = crate::programs::spawn(client, program, args)
+        .await
+        .map_err(|source| WorkloadBenchError::RunWorkload {
+            workload: workload.name.clone(),
+            source,
+        })?;
+    let (mut stdout_stream, stdout_done) =
+        child
+            .stdout()
+            .await
+            .map_err(|source| WorkloadBenchError::StreamRpc {
+                workload: workload.name.clone(),
+                step: "child.stdout",
+                source,
+            })?;
+    let (mut stderr_stream, stderr_done) =
+        child
+            .stderr()
+            .await
+            .map_err(|source| WorkloadBenchError::StreamRpc {
+                workload: workload.name.clone(),
+                step: "child.stderr",
+                source,
+            })?;
+    let (mut stdin_writer, stdin_reader) = helios_wit_rpc::stream::<u8>();
+    let stdin_done =
+        child
+            .stdin(stdin_reader)
+            .await
+            .map_err(|source| WorkloadBenchError::StreamRpc {
+                workload: workload.name.clone(),
+                step: "child.stdin",
+                source,
+            })?;
+
+    let stdout_fut = async {
+        let mut stdout = Vec::new();
+        let mut scanned = 0usize;
+        let mut rss_before = None;
+        let mut rss_after = None;
+        loop {
+            match stdout_stream.next_batch().await {
+                Ok(Some(chunk)) => {
+                    stdout.extend_from_slice(&chunk);
+                    while let Some(rel) = stdout[scanned..].iter().position(|&b| b == b'\n') {
+                        let line_end = scanned + rel;
+                        let line = String::from_utf8_lossy(&stdout[scanned..line_end]);
+                        let trimmed = line.trim_end_matches('\r');
+                        if trimmed == PHASE_BEFORE_EVICTION {
+                            let rss = read_process_rss_bytes(qemu_pid).map_err(|source| {
+                                WorkloadBenchError::HostRss {
+                                    pid: qemu_pid,
+                                    source,
+                                }
+                            })?;
+                            rss_before = Some(rss);
+                            stdin_writer
+                                .send_batch(vec![b'\n'])
+                                .await
+                                .map_err(|source| WorkloadBenchError::StreamRpc {
+                                    workload: workload.name.clone(),
+                                    step: "child.stdin.ack(before-eviction)",
+                                    source,
+                                })?;
+                        } else if trimmed == PHASE_AFTER_EVICTION {
+                            let rss = read_process_rss_bytes(qemu_pid).map_err(|source| {
+                                WorkloadBenchError::HostRss {
+                                    pid: qemu_pid,
+                                    source,
+                                }
+                            })?;
+                            rss_after = Some(rss);
+                            stdin_writer
+                                .send_batch(vec![b'\n'])
+                                .await
+                                .map_err(|source| WorkloadBenchError::StreamRpc {
+                                    workload: workload.name.clone(),
+                                    step: "child.stdin.ack(after-eviction)",
+                                    source,
+                                })?;
+                        }
+                        scanned = line_end + 1;
+                    }
+                }
+                Ok(None) => break,
+                Err(source) => {
+                    return Err(WorkloadBenchError::StreamRpc {
+                        workload: workload.name.clone(),
+                        step: "child.stdout.read",
+                        source,
+                    });
+                }
+            }
+        }
+        drop(stdin_writer);
+        let _ = stdout_done.await;
+        Ok((stdout, rss_before, rss_after))
+    };
+
+    let stderr_fut = async {
+        let mut stderr = Vec::new();
+        loop {
+            match stderr_stream.next_batch().await {
+                Ok(Some(chunk)) => stderr.extend_from_slice(&chunk),
+                Ok(None) => break,
+                Err(source) => {
+                    return Err(WorkloadBenchError::StreamRpc {
+                        workload: workload.name.clone(),
+                        step: "child.stderr.read",
+                        source,
+                    });
+                }
+            }
+        }
+        let _ = stderr_done.await;
+        Ok(stderr)
+    };
+
+    let (stdout_res, stderr_res, _stdin_res) = tokio::join!(stdout_fut, stderr_fut, stdin_done);
+    let (stdout, rss_before, rss_after) = stdout_res?;
+    let stderr = stderr_res?;
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|source| WorkloadBenchError::StreamRpc {
+            workload: workload.name.clone(),
+            step: "child.wait",
+            source,
+        })?
+        .map_err(|error| WorkloadBenchError::RunWorkload {
+            workload: workload.name.clone(),
+            source: ProgramError::from(error),
+        })?;
+    let elapsed_ms = elapsed_millis(started);
+    let exit_code = match status.termination {
+        ChildTermination::Exited(code) => code,
+        ChildTermination::Signaled(sig) => 128 + u32::from(sig.signal),
+        ChildTermination::Trapped => 134,
+        ChildTermination::Killed => 137,
+    };
+    if exit_code != 0 {
+        write_guest_output(workload, &stdout, &stderr)?;
+        return Err(WorkloadBenchError::WorkloadExited {
+            workload: workload.name.clone(),
+            exit_code,
+            stderr: quoted_stderr(&stderr),
+        });
+    }
+    let rss_before = rss_before.ok_or_else(|| WorkloadBenchError::MissingHostRssPhase {
+        workload: workload.name.clone(),
+        phase: PHASE_BEFORE_EVICTION,
+    })?;
+    let rss_after = rss_after.ok_or_else(|| WorkloadBenchError::MissingHostRssPhase {
+        workload: workload.name.clone(),
+        phase: PHASE_AFTER_EVICTION,
+    })?;
+    Ok(WorkloadOutput {
+        elapsed_ms,
+        launch_elapsed_ms: None,
+        stdout,
+        stderr,
+        reported: BTreeMap::from([
+            (HOST_RSS_BEFORE_METRIC.to_owned(), rss_before as f64),
+            (HOST_RSS_AFTER_METRIC.to_owned(), rss_after as f64),
+        ]),
+    })
 }
 
 async fn run_aot_workload(
@@ -1688,6 +1972,61 @@ fn host_cpu() -> Result<String, HostCpuError> {
     }
 }
 
+/// Reads the host-side resident set size of process `pid`, in bytes.
+fn read_process_rss_bytes(pid: u32) -> Result<u64, ProcessRssError> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = fs::read_to_string(format!("/proc/{pid}/status"))
+            .map_err(|source| ProcessRssError::ReadProcStatus { pid, source })?;
+        parse_proc_status_vm_rss_bytes(&status).ok_or(ProcessRssError::MissingVmRss)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid.to_string()])
+            .output()
+            .map_err(|source| ProcessRssError::SpawnPs { pid, source })?;
+        if !output.status.success() {
+            return Err(ProcessRssError::PsExited {
+                status: output.status,
+            });
+        }
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let kib = raw
+            .parse::<u64>()
+            .map_err(|source| ProcessRssError::InvalidPsRss { raw, source })?;
+        Ok(kib.saturating_mul(1024))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        Err(ProcessRssError::UnsupportedPlatform)
+    }
+}
+
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        dead_code,
+        reason = "only Linux hosts parse /proc/<pid>/status; tested on every platform"
+    )
+)]
+fn parse_proc_status_vm_rss_bytes(status: &str) -> Option<u64> {
+    for line in status.lines() {
+        let Some(rest) = line.strip_prefix("VmRSS:") else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let kib = fields.next()?.parse::<u64>().ok()?;
+        let unit = fields.next()?;
+        if unit != "kB" {
+            return None;
+        }
+        return Some(kib.saturating_mul(1024));
+    }
+    None
+}
+
 fn git_sha() -> Result<String, GitShaError> {
     git_sha_in(None)
 }
@@ -1940,6 +2279,7 @@ mod tests {
             WorkloadClass::Net,
             WorkloadClass::Fs,
             WorkloadClass::Compute,
+            WorkloadClass::Memory,
         ] {
             assert!(
                 workloads
@@ -2051,6 +2391,9 @@ mod tests {
             remote_path: None,
             destination_path: None,
             throughput_bytes: None,
+            _vm_memory: None,
+            _iteration_budget_seconds: None,
+            sample_host_rss: false,
         }
     }
 
@@ -2412,5 +2755,13 @@ mod tests {
         // Missing expected stdout substring fails stdout contains_ok.
         let stdout_missing = stream_validation(b"other output", &workload.stdout_contains, false);
         assert!(!stdout_missing.contains_ok);
+    }
+
+    #[test]
+    fn proc_status_vm_rss_parses_kib_to_bytes() {
+        let status = "Name:\tqemu-system-x86\nVmSize:\t1048576 kB\nVmRSS:\t  262144 kB\n";
+        assert_eq!(parse_proc_status_vm_rss_bytes(status), Some(262_144 * 1024));
+        assert_eq!(parse_proc_status_vm_rss_bytes("Name:\tqemu\n"), None);
+        assert_eq!(parse_proc_status_vm_rss_bytes("VmRSS:\t128 MB\n"), None);
     }
 }

@@ -1,5 +1,5 @@
 //! `procbench swap-cycle`: proves that swap returns every byte of an
-//! evicted instance.
+//! evicted instance, and measures resume latency and per-tier swap deltas.
 //!
 //! The parent spawns a child of the same program in the `swap-child`
 //! role. The child fills a region with a per-page pattern and blocks on
@@ -8,9 +8,11 @@
 //! eviction candidate, until the child reports no resident bytes of its
 //! own (`child.resident-bytes`; the machine-wide swap-out counter also
 //! counts other instances' pages and the child's pages outside the
-//! region, so it only feeds the deadline and the metrics). It then wakes
-//! the child, which verifies every byte, and requires the swap-in
-//! counter to cover the region's pages as well.
+//! region, so it only feeds the deadline and the metrics). It then drops
+//! the hog, optionally synchronises with the host inspector to sample
+//! host-side QEMU RSS, wakes the child, which times per-page fault-in
+//! latency and verifies every byte, and requires the swap-in counter to
+//! cover the region's pages as well.
 
 use std::hint::black_box;
 use std::io::{self, Read as _, Write as _};
@@ -18,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use helios_api::wit_bindgen::StreamReader;
 use helios_api::{inspect, task};
-use helios_bench_metrics::report_metric;
+use helios_bench_metrics::{LatencySamples, METRIC_LINE_PREFIX, report_metric};
 
 use crate::{ChildSpec, ProcbenchError, READ_CHUNK_BYTES, wait_child};
 
@@ -27,15 +29,15 @@ const PAGE_BYTES: usize = 4096;
 const PAGES_PER_MIB: u64 = (1024 * 1024 / PAGE_BYTES) as u64;
 
 /// How long an instance has to have been off every processor before the
-/// swap policy evicts it: `IDLE_SWAP_AFTER` in `kernel/src/memory/swap.rs`.
+/// swap policy evicts it: `IDLE_SWAP_AFTER` in `kernel/src/memory/swap/policy.rs`.
 const IDLE_SWAP_AFTER: Duration = Duration::from_secs(10);
 
 /// How often the swap policy runs: `SWAP_TICK` in
-/// `kernel/src/memory/swap.rs`. The hog loop runs once per tick.
+/// `kernel/src/memory/swap/mod.rs`. The hog loop runs once per tick.
 const SWAP_TICK: Duration = Duration::from_millis(500);
 
 /// Bytes one swap pass moves: `SWAP_BATCH_BYTES` in
-/// `kernel/src/memory/swap.rs`.
+/// `kernel/src/memory/swap/mod.rs`.
 const SWAP_BATCH_BYTES: u64 = 2 * 1024 * 1024;
 
 /// The overall eviction deadline allows this many times the nominal
@@ -57,7 +59,14 @@ const STALL_DEADLINE: Duration = Duration::from_secs(30);
 /// `PressureLevel::from_free_fraction` in `kernel/src/exec/compaction.rs`
 /// (free fraction 25 % to 50 %), so a step this size cannot cross it
 /// within one tick.
-const HOG_STEP_BYTES: usize = 8 * 1024 * 1024;
+const HOG_STEP_BYTES: usize = 16 * 1024 * 1024;
+
+/// How long to wait after dropping the hog for `virtio-balloon` free-page
+/// reporting (`FREE_PAGE_REPORT_INTERVAL = 2s` in `kernel/src/memory/balloon.rs`)
+/// to report the freed frames to QEMU before host-side RSS is sampled.
+const BALLOON_SETTLE_MAX: Duration = Duration::from_millis(3000);
+const BALLOON_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const BALLOON_POST_REPORT_SETTLE: Duration = Duration::from_millis(100);
 
 /// Defaults of the options the usage line documents.
 const DEFAULT_MIB: u64 = 64;
@@ -68,17 +77,52 @@ const DEFAULT_SEED: u64 = 0x5eed_5eed_5eed_5eed;
 const FILLED_PREFIX: &str = "filled=";
 const VERIFIED_PREFIX: &str = "verified=";
 
+/// Real repository text embedded for compressible pages in `--content mixed`.
+const TEXT_CORPUS: &[u8] = include_str!("main.rs").as_bytes();
+
+/// Page content distribution for `swap-cycle`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ContentKind {
+    /// Every page is filled with incompressible `SplitMix64` output.
+    #[default]
+    Random,
+    /// Mixed workload exercising all three swap tiers:
+    /// 25% all-zero pages (`index % 4 == 0`),
+    /// 50% real compressible text (`index % 4 == 1 | 2`),
+    /// 25% incompressible `SplitMix64` pages (`index % 4 == 3`).
+    Mixed,
+}
+
+impl ContentKind {
+    fn parse(raw: Option<String>) -> Result<Self, ProcbenchError> {
+        match raw.as_deref() {
+            Some("random") => Ok(Self::Random),
+            Some("mixed") => Ok(Self::Mixed),
+            _ => Err(ProcbenchError::Usage),
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Random => "random",
+            Self::Mixed => "mixed",
+        }
+    }
+}
+
 /// The parent's options.
 #[derive(Debug)]
 pub(crate) struct Options {
     mib: u64,
     seed: u64,
     corrupt_page: Option<u64>,
+    content: ContentKind,
+    phase_handshake: bool,
 }
 
 impl Options {
-    /// Parses `[--mib <n>] [--seed <n>] [--corrupt-page <index>]`, and
-    /// leaves the iterator at the first argument that is not an option.
+    /// Parses `[--mib <n>] [--seed <n>] [--corrupt-page <index>] [--content <random|mixed>] [--phase-handshake]`,
+    /// and leaves the iterator at the first argument that is not an option.
     pub(crate) fn parse(
         args: &mut std::iter::Peekable<impl Iterator<Item = String>>,
     ) -> Result<Self, ProcbenchError> {
@@ -86,13 +130,22 @@ impl Options {
             mib: DEFAULT_MIB,
             seed: DEFAULT_SEED,
             corrupt_page: None,
+            content: ContentKind::Random,
+            phase_handshake: false,
         };
         while let Some(flag) = args.next_if(|argument| argument.starts_with("--")) {
-            let value = parse_u64(args.next())?;
             match flag.as_str() {
-                "--mib" if value > 0 => options.mib = value,
-                "--seed" => options.seed = value,
-                "--corrupt-page" => options.corrupt_page = Some(value),
+                "--mib" => {
+                    let value = parse_u64(args.next())?;
+                    if value == 0 {
+                        return Err(ProcbenchError::Usage);
+                    }
+                    options.mib = value;
+                }
+                "--seed" => options.seed = parse_u64(args.next())?,
+                "--corrupt-page" => options.corrupt_page = Some(parse_u64(args.next())?),
+                "--content" => options.content = ContentKind::parse(args.next())?,
+                "--phase-handshake" => options.phase_handshake = true,
                 _ => return Err(ProcbenchError::Usage),
             }
         }
@@ -112,7 +165,7 @@ fn parse_u64(raw: Option<String>) -> Result<u64, ProcbenchError> {
         .map_err(|source| ProcbenchError::InvalidNumber { raw, source })
 }
 
-/// SplitMix64, the generator the per-page pattern is expanded from.
+/// SplitMix64, the generator the incompressible page pattern is expanded from.
 struct SplitMix64(u64);
 
 impl SplitMix64 {
@@ -125,22 +178,54 @@ impl SplitMix64 {
     }
 }
 
-/// Writes page `index`'s pattern: SplitMix64 seeded with `seed ^ index`,
-/// laid out as little-endian words.
-fn fill_page(seed: u64, index: u64, page: &mut [u8]) {
+/// Writes page `index`'s pattern for `content`:
+/// - `Random`: SplitMix64 seeded with `seed ^ index`.
+/// - `Mixed`:
+///   - `index % 4 == 0`: all zeros (zero-page deduplication tier),
+///   - `index % 4 == 1 | 2`: 8-byte `(seed ^ index)` header followed by real
+///     text from `TEXT_CORPUS` starting at a deterministic page offset
+///     (compressed-RAM store tier),
+///   - `index % 4 == 3`: SplitMix64 seeded with `seed ^ index` (disk spill tier).
+fn fill_page(seed: u64, index: u64, content: ContentKind, page: &mut [u8]) {
+    match content {
+        ContentKind::Random => fill_random_page(seed, index, page),
+        ContentKind::Mixed => match index % 4 {
+            0 => page.fill(0),
+            1 | 2 => fill_text_page(seed, index, page),
+            _ => fill_random_page(seed, index, page),
+        },
+    }
+}
+
+fn fill_random_page(seed: u64, index: u64, page: &mut [u8]) {
     let mut generator = SplitMix64(seed ^ index);
     for word in page.as_chunks_mut::<{ size_of::<u64>() }>().0 {
         word.copy_from_slice(&generator.next().to_le_bytes());
     }
 }
 
+fn fill_text_page(seed: u64, index: u64, page: &mut [u8]) {
+    let tag = (seed ^ index).to_le_bytes();
+    page[..tag.len()].copy_from_slice(&tag);
+    let mut offset = usize::try_from(seed.wrapping_add(index.wrapping_mul(257))).unwrap_or(0)
+        % TEXT_CORPUS.len();
+    let mut written = tag.len();
+    while written < page.len() {
+        let available = TEXT_CORPUS.len() - offset;
+        let take = available.min(page.len() - written);
+        page[written..written + take].copy_from_slice(&TEXT_CORPUS[offset..offset + take]);
+        written += take;
+        offset = (offset + take) % TEXT_CORPUS.len();
+    }
+}
+
 /// Fills every page in `region` with its per-page pattern and, when
 /// `corrupt_page` is set, flips the first byte of that page.
-fn fill_region(seed: u64, region: &mut [u8], corrupt_page: Option<u64>) {
+fn fill_region(seed: u64, content: ContentKind, region: &mut [u8], corrupt_page: Option<u64>) {
     let (pages, remainder) = region.as_chunks_mut::<PAGE_BYTES>();
     debug_assert!(remainder.is_empty());
     for (index, page) in pages.iter_mut().enumerate() {
-        fill_page(seed, index as u64, page);
+        fill_page(seed, index as u64, content, page);
     }
     if let Some(page) = corrupt_page {
         // `Options::parse` bounds the index by the page count.
@@ -151,12 +236,12 @@ fn fill_region(seed: u64, region: &mut [u8], corrupt_page: Option<u64>) {
 
 /// Checks every page in `region` against its expected pattern, returning the
 /// first mismatching page and byte offset.
-fn verify_region(seed: u64, region: &[u8]) -> Result<(), ProcbenchError> {
+fn verify_region(seed: u64, content: ContentKind, region: &[u8]) -> Result<(), ProcbenchError> {
     let (pages, remainder) = region.as_chunks::<PAGE_BYTES>();
     debug_assert!(remainder.is_empty());
     let mut expected = [0u8; PAGE_BYTES];
     for (index, page) in pages.iter().enumerate() {
-        fill_page(seed, index as u64, &mut expected);
+        fill_page(seed, index as u64, content, &mut expected);
         if let Some(offset) = page.iter().zip(&expected).position(|(a, e)| a != e) {
             return Err(ProcbenchError::PageMismatch {
                 page: index as u64,
@@ -174,19 +259,26 @@ fn verify_region(seed: u64, region: &[u8]) -> Result<(), ProcbenchError> {
 struct Counters {
     pages_out: u64,
     pages_in: u64,
+    frames_released: u64,
     pages_out_zero: u64,
     pages_out_store: u64,
     pages_out_disk_raw: u64,
     pages_out_disk_compressed: u64,
+    store_pages: u64,
+    store_payload_bytes: u64,
     faults_zero: u64,
+    faults_zero_mean_wait_ns: u64,
     faults_store: u64,
+    faults_store_mean_wait_ns: u64,
     faults_disk: u64,
+    faults_disk_mean_wait_ns: u64,
 }
 
 struct SwapMemorySample {
     counters: Counters,
     memory_total_bytes: u64,
     memory_available_bytes: u64,
+    balloon_reported_bytes_total: Option<u64>,
 }
 
 fn read_u64(entries: &[inspect::Entry], path: &str) -> Option<u64> {
@@ -203,8 +295,9 @@ fn read_u64(entries: &[inspect::Entry], path: &str) -> Option<u64> {
 }
 
 fn swap_memory_sample() -> Result<SwapMemorySample, ProcbenchError> {
-    let snap = inspect::snapshot_prefixes(&["/kernel/swap", "/kernel/memory"], 256)
-        .map_err(|_| ProcbenchError::SwapUnavailable)?;
+    let snap =
+        inspect::snapshot_prefixes(&["/kernel/swap", "/kernel/memory", "/kernel/balloon"], 256)
+            .map_err(|_| ProcbenchError::SwapUnavailable)?;
     let pages_out =
         read_u64(&snap.entries, "/kernel/swap/pages-out").ok_or(ProcbenchError::SwapUnavailable)?;
     let pages_in =
@@ -212,30 +305,128 @@ fn swap_memory_sample() -> Result<SwapMemorySample, ProcbenchError> {
     let memory_total_bytes = read_u64(&snap.entries, "/kernel/memory/total-bytes").unwrap_or(0);
     let memory_available_bytes =
         read_u64(&snap.entries, "/kernel/memory/available-bytes").unwrap_or(0);
+    let balloon_reported_bytes_total =
+        read_u64(&snap.entries, "/kernel/balloon/reported-bytes-total")
+            .or_else(|| read_u64(&snap.entries, "/kernel/balloon/reported-bytes"));
+
+    // Tiered kernels publish `/kernel/swap/faults/disk/count` and
+    // `/kernel/swap/disk/pages-out-raw`. Disk-only kernels predating #1426
+    // publish only `/kernel/swap/faults-served`,
+    // `/kernel/swap/mean-fault-latency-nanos`, and `/kernel/swap/pages-out`.
+    let has_tiered_stats = read_u64(&snap.entries, "/kernel/swap/faults/disk/count").is_some();
+    let pages_out_disk_raw = if has_tiered_stats {
+        read_u64(&snap.entries, "/kernel/swap/disk/pages-out-raw").unwrap_or(0)
+    } else {
+        pages_out
+    };
+    let faults_disk = if has_tiered_stats {
+        read_u64(&snap.entries, "/kernel/swap/faults/disk/count").unwrap_or(0)
+    } else {
+        read_u64(&snap.entries, "/kernel/swap/faults-served").unwrap_or(0)
+    };
+    let faults_disk_mean_wait_ns = if has_tiered_stats {
+        read_u64(&snap.entries, "/kernel/swap/faults/disk/mean-wait-nanos").unwrap_or(0)
+    } else {
+        read_u64(&snap.entries, "/kernel/swap/mean-fault-latency-nanos").unwrap_or(0)
+    };
+
     Ok(SwapMemorySample {
         counters: Counters {
             pages_out,
             pages_in,
+            frames_released: read_u64(&snap.entries, "/kernel/swap/frames-released").unwrap_or(0),
             pages_out_zero: read_u64(&snap.entries, "/kernel/swap/zero/pages-out").unwrap_or(0),
             pages_out_store: read_u64(&snap.entries, "/kernel/swap/store/pages-out").unwrap_or(0),
-            pages_out_disk_raw: read_u64(&snap.entries, "/kernel/swap/disk/pages-out-raw")
-                .unwrap_or(0),
+            pages_out_disk_raw,
             pages_out_disk_compressed: read_u64(
                 &snap.entries,
                 "/kernel/swap/disk/pages-out-compressed",
             )
             .unwrap_or(0),
+            store_pages: read_u64(&snap.entries, "/kernel/swap/store/pages").unwrap_or(0),
+            store_payload_bytes: read_u64(&snap.entries, "/kernel/swap/store/payload-bytes")
+                .unwrap_or(0),
             faults_zero: read_u64(&snap.entries, "/kernel/swap/faults/zero/count").unwrap_or(0),
+            faults_zero_mean_wait_ns: read_u64(
+                &snap.entries,
+                "/kernel/swap/faults/zero/mean-wait-nanos",
+            )
+            .unwrap_or(0),
             faults_store: read_u64(&snap.entries, "/kernel/swap/faults/store/count").unwrap_or(0),
-            faults_disk: read_u64(&snap.entries, "/kernel/swap/faults/disk/count").unwrap_or(0),
+            faults_store_mean_wait_ns: read_u64(
+                &snap.entries,
+                "/kernel/swap/faults/store/mean-wait-nanos",
+            )
+            .unwrap_or(0),
+            faults_disk,
+            faults_disk_mean_wait_ns,
         },
         memory_total_bytes,
         memory_available_bytes,
+        balloon_reported_bytes_total,
     })
 }
 
 fn swap_counters() -> Result<Counters, ProcbenchError> {
     Ok(swap_memory_sample()?.counters)
+}
+
+/// Computes the per-iteration mean fault wait from cumulative `(count, mean)`
+/// pairs sampled before and after the iteration.
+fn delta_mean_wait_ns(
+    before_count: u64,
+    before_mean_ns: u64,
+    after_count: u64,
+    after_mean_ns: u64,
+) -> u64 {
+    let delta_count = after_count.saturating_sub(before_count);
+    if delta_count == 0 {
+        return 0;
+    }
+    let before_total = u128::from(before_count) * u128::from(before_mean_ns);
+    let after_total = u128::from(after_count) * u128::from(after_mean_ns);
+    let delta_total = after_total.saturating_sub(before_total);
+    u64::try_from(delta_total / u128::from(delta_count)).unwrap_or(u64::MAX)
+}
+
+/// Signals a named phase to the host harness and waits for a 1-byte
+/// acknowledgement on stdin so host-side QEMU RSS is sampled while the guest
+/// is paused at that exact phase boundary.
+fn phase_handshake(phase: &'static str) -> Result<(), ProcbenchError> {
+    println!("phase:{phase}");
+    io::stdout()
+        .flush()
+        .map_err(|source| ProcbenchError::ChildIo { source })?;
+    let mut ack = [0u8; 1];
+    let read = io::stdin()
+        .lock()
+        .read(&mut ack)
+        .map_err(|source| ProcbenchError::ChildIo { source })?;
+    if read == 0 {
+        return Err(ProcbenchError::PhaseHandshakeClosed { phase });
+    }
+    Ok(())
+}
+
+/// Waits briefly after dropping the hog for the balloon's periodic free-page
+/// reporter to report the newly freed 2 MiB runs to QEMU before host-side RSS
+/// is sampled.
+async fn wait_for_balloon_report(initial_reported: Option<u64>) {
+    let Some(before) = initial_reported else {
+        return;
+    };
+    let started = Instant::now();
+    while started.elapsed() < BALLOON_SETTLE_MAX {
+        task::sleep(BALLOON_POLL_INTERVAL).await;
+        if let Ok(sample) = swap_memory_sample()
+            && sample
+                .balloon_reported_bytes_total
+                .is_some_and(|after| after > before)
+        {
+            task::sleep(BALLOON_POST_REPORT_SETTLE).await;
+            return;
+        }
+    }
 }
 
 /// A buffer the parent holds and keeps touching, so it is never idle.
@@ -338,6 +529,7 @@ pub(crate) async fn swap_cycle(options: Options, child: ChildSpec) -> Result<(),
             options
                 .corrupt_page
                 .map_or_else(|| "-".to_owned(), |page| page.to_string()),
+            options.content.as_str().to_owned(),
         ],
     };
     let handle = child.spawn().await?;
@@ -356,6 +548,14 @@ pub(crate) async fn swap_cycle(options: Options, child: ChildSpec) -> Result<(),
         });
     }
 
+    // Wait for a balloon free-page reporting pass before sampling pre-eviction
+    // RSS so any frames freed by a prior iteration are already returned to QEMU.
+    if options.phase_handshake {
+        let before_sample = swap_memory_sample()?;
+        wait_for_balloon_report(before_sample.balloon_reported_bytes_total).await;
+        phase_handshake("before-eviction")?;
+    }
+
     // Counted from the first page that leaves memory, with a shorter stall
     // deadline when neither `pages_out` nor the child's resident bytes move.
     // How long the hog takes to reach Yellow pressure depends on the size of
@@ -367,13 +567,20 @@ pub(crate) async fn swap_cycle(options: Options, child: ChildSpec) -> Result<(),
     let mut lowest_resident = u64::MAX;
     task::sleep(IDLE_SWAP_AFTER).await;
 
-    let mut hog = Hog {
-        chunks: Vec::new(),
-        epoch: 0,
+    // Run the memory hog in a dedicated child instance so terminating it after
+    // eviction returns its Wasm linear memory frames to the kernel user pool
+    // immediately (Wasm linear memory never shrinks inside a live instance).
+    let hog_spec = ChildSpec {
+        path: child.path.clone(),
+        args: vec!["swap-hog".to_owned()],
     };
+    let hog_handle = hog_spec.spawn().await?;
+    let (mut hog_stdin, hog_stdin_reader) = helios_api::bindings::wit_stream::new::<u8>();
+    let hog_stdin_done = hog_handle.pipe_stdin(hog_stdin_reader);
+    let (mut hog_stdout, _hog_completion) = hog_handle.stdout();
+    let mut hog_chunks: usize = 0;
     let mut previous = baseline.pages_out;
     loop {
-        hog.touch().await;
         let sample = swap_memory_sample()?;
         // The machine-wide counter also moves for the parent's and other
         // instances' pages, so only the child's own figure ends the wait.
@@ -414,26 +621,78 @@ pub(crate) async fn swap_cycle(options: Options, child: ChildSpec) -> Result<(),
                     pages_out: sample.counters.pages_out,
                     baseline_pages_out: baseline.pages_out,
                     child_pages,
-                    hog_bytes: hog.chunks.len() * HOG_STEP_BYTES,
+                    hog_bytes: hog_chunks * HOG_STEP_BYTES,
                 });
             }
         }
-        if should_grow_hog(
+        let grow = should_grow_hog(
             sample.counters.pages_out,
             previous,
             eviction_started.is_some(),
             sample.memory_available_bytes,
             sample.memory_total_bytes,
-        ) {
-            hog.grow()?;
+        );
+        let cmd = if grow { b'g' } else { b't' };
+        let leftover = hog_stdin.write_all(vec![cmd]).await;
+        if !leftover.is_empty() {
+            drop(hog_stdin);
+            let _ = hog_stdin_done.await;
+            wait_child(hog_handle, &hog_spec.path).await?;
+            return Err(ProcbenchError::HogAllocation {
+                bytes: HOG_STEP_BYTES,
+            });
+        }
+        let mut ack = Vec::new();
+        if !read_stdout(&mut hog_stdout, &mut ack, |buf| !buf.is_empty()).await {
+            drop(hog_stdin);
+            let _ = hog_stdin_done.await;
+            wait_child(hog_handle, &hog_spec.path).await?;
+            return Err(ProcbenchError::HogAllocation {
+                bytes: HOG_STEP_BYTES,
+            });
+        }
+        if grow {
+            hog_chunks += 1;
         }
         previous = sample.counters.pages_out;
         task::sleep(SWAP_TICK).await;
     }
 
+    // Snapshot the compressed store while the child's pages are still evicted
+    // in it; faulting them back in below drains the live store gauges.
+    let after_eviction = swap_memory_sample()?;
+    let store_pages_evicted = after_eviction
+        .counters
+        .store_pages
+        .saturating_sub(baseline.store_pages);
+    let store_payload_bytes_evicted = after_eviction
+        .counters
+        .store_payload_bytes
+        .saturating_sub(baseline.store_payload_bytes);
+    let store_compression_ratio = if store_payload_bytes_evicted > 0 {
+        (store_pages_evicted * PAGE_BYTES as u64) as f64 / store_payload_bytes_evicted as f64
+    } else {
+        0.0
+    };
+
+    // Terminate the hog child before sampling post-eviction RSS and waking the
+    // child so its frames return to the kernel user pool, the balloon reports
+    // them to QEMU, and faulting the child back in has full headroom.
+    let hog_bytes = hog_chunks * HOG_STEP_BYTES;
+    let _ = hog_stdin.write_all(vec![b'q']).await;
+    drop(hog_stdin);
+    let _ = hog_stdin_done.await;
+    wait_child(hog_handle, &hog_spec.path).await?;
+    if options.phase_handshake {
+        wait_for_balloon_report(after_eviction.balloon_reported_bytes_total).await;
+        phase_handshake("after-eviction")?;
+    }
+
+    let resume_started = Instant::now();
     handle.write_stdin(vec![b'\n']).await?;
     read_stdout(&mut stdout, &mut output, |_| false).await;
     wait_child(handle, &child.path).await?;
+    let resume_elapsed = resume_started.elapsed();
 
     let text = String::from_utf8_lossy(&output);
     let reported = text
@@ -456,50 +715,96 @@ pub(crate) async fn swap_cycle(options: Options, child: ChildSpec) -> Result<(),
     }
 
     println!("swap-cycle:{child_pages}");
+    for line in text.lines() {
+        if line.starts_with(METRIC_LINE_PREFIX) {
+            println!("{line}");
+        }
+    }
     report_metric(
-        "pages_out",
+        "resume_ms",
+        format!("{:.3}", resume_elapsed.as_secs_f64() * 1_000.0),
+    );
+    report_metric(
+        "pages_out_pages",
         after.pages_out.saturating_sub(baseline.pages_out),
     );
     report_metric(
-        "pages_out_zero",
+        "pages_out_zero_pages",
         after.pages_out_zero.saturating_sub(baseline.pages_out_zero),
     );
     report_metric(
-        "pages_out_store",
+        "pages_out_store_pages",
         after
             .pages_out_store
             .saturating_sub(baseline.pages_out_store),
     );
     report_metric(
-        "pages_out_disk_raw",
+        "pages_out_disk_raw_pages",
         after
             .pages_out_disk_raw
             .saturating_sub(baseline.pages_out_disk_raw),
     );
     report_metric(
-        "pages_out_disk_compressed",
+        "pages_out_disk_compressed_pages",
         after
             .pages_out_disk_compressed
             .saturating_sub(baseline.pages_out_disk_compressed),
     );
-    report_metric("pages_in", pages_in);
+    report_metric("pages_in_pages", pages_in);
     report_metric(
-        "faults_zero",
+        "faults_zero_count",
         after.faults_zero.saturating_sub(baseline.faults_zero),
     );
     report_metric(
-        "faults_store",
+        "faults_store_count",
         after.faults_store.saturating_sub(baseline.faults_store),
     );
     report_metric(
-        "faults_disk",
+        "faults_disk_count",
         after.faults_disk.saturating_sub(baseline.faults_disk),
     );
-    report_metric("hog_bytes", hog.chunks.len() * HOG_STEP_BYTES);
+    report_metric(
+        "faults_zero_mean_wait_ns",
+        delta_mean_wait_ns(
+            baseline.faults_zero,
+            baseline.faults_zero_mean_wait_ns,
+            after.faults_zero,
+            after.faults_zero_mean_wait_ns,
+        ),
+    );
+    report_metric(
+        "faults_store_mean_wait_ns",
+        delta_mean_wait_ns(
+            baseline.faults_store,
+            baseline.faults_store_mean_wait_ns,
+            after.faults_store,
+            after.faults_store_mean_wait_ns,
+        ),
+    );
+    report_metric(
+        "faults_disk_mean_wait_ns",
+        delta_mean_wait_ns(
+            baseline.faults_disk,
+            baseline.faults_disk_mean_wait_ns,
+            after.faults_disk,
+            after.faults_disk_mean_wait_ns,
+        ),
+    );
+    report_metric(
+        "store_compression_ratio",
+        format!("{store_compression_ratio:.3}"),
+    );
+    report_metric(
+        "frames_released_pages",
+        after
+            .frames_released
+            .saturating_sub(baseline.frames_released),
+    );
+    report_metric("hog_bytes", hog_bytes);
     Ok(())
 }
 
-/// The `swap-child` role: `swap-child <mib> <seed> <corrupt-page|->`.
+/// The `swap-child` role: `swap-child <mib> <seed> <corrupt-page|-> [random|mixed]`.
 pub(crate) async fn swap_child(args: impl Iterator<Item = String>) -> Result<(), ProcbenchError> {
     let mut args = args;
     let mib = parse_u64(args.next())?;
@@ -508,15 +813,26 @@ pub(crate) async fn swap_child(args: impl Iterator<Item = String>) -> Result<(),
         "-" => None,
         raw => Some(parse_u64(Some(raw.to_owned()))?),
     };
+    let content = match args.next() {
+        None => ContentKind::Random,
+        raw => ContentKind::parse(raw)?,
+    };
     let pages = mib * PAGES_PER_MIB;
     let bytes = usize::try_from(pages * PAGE_BYTES as u64).expect("region fits usize");
 
-    let mut region = Vec::new();
-    region
-        .try_reserve_exact(bytes)
-        .map_err(|_| ProcbenchError::HogAllocation { bytes })?;
-    region.resize(bytes, 0);
-    fill_region(seed, &mut region, corrupt_page);
+    let backing_bytes = bytes
+        .checked_add(PAGE_BYTES)
+        .expect("aligned region fits usize");
+    let mut backing = Vec::new();
+    backing
+        .try_reserve_exact(backing_bytes)
+        .map_err(|_| ProcbenchError::HogAllocation {
+            bytes: backing_bytes,
+        })?;
+    backing.resize(backing_bytes, 0);
+    let align_offset = (PAGE_BYTES - (backing.as_ptr() as usize % PAGE_BYTES)) % PAGE_BYTES;
+    let region = &mut backing[align_offset..align_offset + bytes];
+    fill_region(seed, content, region, corrupt_page);
 
     // Blocking here is what leaves the child idle: nothing runs in it
     // until the parent writes to its stdin.
@@ -533,11 +849,54 @@ pub(crate) async fn swap_child(args: impl Iterator<Item = String>) -> Result<(),
         return Err(ProcbenchError::NeverWoken);
     }
 
-    verify_region(seed, &region)?;
+    // Time each page's first touch (the swap-in fault) before verifying every
+    // byte of the region.
+    let mut samples =
+        LatencySamples::with_capacity(usize::try_from(pages).expect("pages fit usize"));
+    for page in region.as_chunks::<PAGE_BYTES>().0 {
+        let started = Instant::now();
+        black_box(page[0]);
+        samples.record(started.elapsed());
+    }
+
+    verify_region(seed, content, region)?;
+    samples.report("resume");
     println!("{VERIFIED_PREFIX}{pages}");
     io::stdout()
         .flush()
         .map_err(|source| ProcbenchError::ChildIo { source })
+}
+
+/// The `swap-hog` role: holds a growing allocation in a separate Wasm instance
+/// so exiting returns its linear memory frames to the kernel pool immediately.
+///
+/// Protocol on stdin:
+/// - `b'g'`: grow by `HOG_STEP_BYTES` and touch every page, then write `b'.'`.
+/// - `b't'`: touch every page, then write `b'.'`.
+/// - `b'q'` or EOF: exit cleanly.
+pub(crate) async fn swap_hog() -> Result<(), ProcbenchError> {
+    let mut hog = Hog {
+        chunks: Vec::new(),
+        epoch: 0,
+    };
+    let mut cmd = [0u8; 1];
+    loop {
+        let read = io::stdin()
+            .lock()
+            .read(&mut cmd)
+            .map_err(|source| ProcbenchError::ChildIo { source })?;
+        if read == 0 || cmd[0] == b'q' {
+            return Ok(());
+        }
+        if cmd[0] == b'g' {
+            hog.grow()?;
+        }
+        hog.touch().await;
+        io::stdout()
+            .write_all(b".")
+            .and_then(|()| io::stdout().flush())
+            .map_err(|source| ProcbenchError::ChildIo { source })?;
+    }
 }
 
 #[cfg(test)]
@@ -546,44 +905,81 @@ mod tests {
 
     #[test]
     fn fill_and_verify_round_trip() {
-        let mut region = vec![0u8; 8 * PAGE_BYTES];
-        fill_region(DEFAULT_SEED, &mut region, None);
-        verify_region(DEFAULT_SEED, &region).expect("uncorrupted region should verify");
+        for content in [ContentKind::Random, ContentKind::Mixed] {
+            let mut region = vec![0u8; 8 * PAGE_BYTES];
+            fill_region(DEFAULT_SEED, content, &mut region, None);
+            verify_region(DEFAULT_SEED, content, &region)
+                .expect("uncorrupted region should verify");
 
-        let mismatch = verify_region(DEFAULT_SEED ^ 1, &region)
-            .expect_err("wrong seed should report page 0 mismatch");
+            let mismatch = verify_region(DEFAULT_SEED ^ 1, content, &region)
+                .expect_err("wrong seed should report a page mismatch");
+            let expected_page = match content {
+                // Page 0 in mixed mode is all zeros (seed-independent); page 1 carries the tag.
+                ContentKind::Random => 0,
+                ContentKind::Mixed => 1,
+            };
+            assert!(
+                matches!(mismatch, ProcbenchError::PageMismatch { page, .. } if page == expected_page),
+                "expected page {expected_page} mismatch for {content:?}, got {mismatch:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_content_covers_zero_text_and_random_pages() {
+        let mut region = vec![0u8; 8 * PAGE_BYTES];
+        fill_region(DEFAULT_SEED, ContentKind::Mixed, &mut region, None);
+        let (pages, _) = region.as_chunks::<PAGE_BYTES>();
+        assert!(pages[0].iter().all(|&b| b == 0), "page 0 must be all zeros");
+        assert!(pages[4].iter().all(|&b| b == 0), "page 4 must be all zeros");
         assert!(
-            matches!(mismatch, ProcbenchError::PageMismatch { page: 0, .. }),
-            "expected page 0 mismatch, got {mismatch:?}"
+            pages[1][8..].iter().all(|&b| b.is_ascii()),
+            "text pages must carry ASCII corpus text"
+        );
+        assert_ne!(
+            &pages[1][..8],
+            &pages[2][..8],
+            "distinct text pages must carry distinct page tags"
+        );
+        assert!(
+            pages[3].iter().any(|&b| !b.is_ascii()),
+            "random page must carry incompressible non-ASCII bytes"
         );
     }
 
     #[test]
     fn corrupt_page_reports_exact_page_and_byte() {
-        let mut region = vec![0u8; 16 * PAGE_BYTES];
-        fill_region(DEFAULT_SEED, &mut region, Some(7));
+        for (content, target_page) in [
+            (ContentKind::Random, 7),
+            (ContentKind::Mixed, 0),
+            (ContentKind::Mixed, 5),
+            (ContentKind::Mixed, 7),
+        ] {
+            let mut region = vec![0u8; 16 * PAGE_BYTES];
+            fill_region(DEFAULT_SEED, content, &mut region, Some(target_page));
 
-        let err = verify_region(DEFAULT_SEED, &region)
-            .expect_err("corrupted page should fail verification");
-        match err {
-            ProcbenchError::PageMismatch {
-                page,
-                offset,
-                expected,
-                actual,
-            } => {
-                assert_eq!(page, 7);
-                assert_eq!(offset, 0);
-                assert_eq!(actual, expected ^ 0xFF);
+            let err = verify_region(DEFAULT_SEED, content, &region)
+                .expect_err("corrupted page should fail verification");
+            match err {
+                ProcbenchError::PageMismatch {
+                    page,
+                    offset,
+                    expected,
+                    actual,
+                } => {
+                    assert_eq!(page, target_page);
+                    assert_eq!(offset, 0);
+                    assert_eq!(actual, expected ^ 0xFF);
+                }
+                other => panic!("expected PageMismatch, got {other:?}"),
             }
-            other => panic!("expected PageMismatch, got {other:?}"),
         }
     }
 
     #[test]
     fn verify_reports_first_mismatching_page_and_offset() {
         let mut region = vec![0u8; 8 * PAGE_BYTES];
-        fill_region(DEFAULT_SEED, &mut region, None);
+        fill_region(DEFAULT_SEED, ContentKind::Random, &mut region, None);
 
         // Corrupt a later page and two offsets in an earlier page; verify
         // must report the lowest page index and lowest offset within it.
@@ -592,7 +988,7 @@ mod tests {
         let expected_byte = region[2 * PAGE_BYTES + 317];
         region[2 * PAGE_BYTES + 317] ^= 0x5A;
 
-        let err = verify_region(DEFAULT_SEED, &region)
+        let err = verify_region(DEFAULT_SEED, ContentKind::Random, &region)
             .expect_err("multi-page corruption should report first mismatch");
         match err {
             ProcbenchError::PageMismatch {
@@ -611,7 +1007,7 @@ mod tests {
     }
 
     #[test]
-    fn options_parse_validates_corrupt_page_bounds() {
+    fn options_parse_validates_corrupt_page_bounds_and_content() {
         let mut args = [
             "--mib",
             "4",
@@ -619,6 +1015,9 @@ mod tests {
             "42",
             "--corrupt-page",
             "1023",
+            "--content",
+            "mixed",
+            "--phase-handshake",
             "/bin/procbench",
         ]
         .into_iter()
@@ -628,6 +1027,8 @@ mod tests {
         assert_eq!(options.mib, 4);
         assert_eq!(options.seed, 42);
         assert_eq!(options.corrupt_page, Some(1023));
+        assert_eq!(options.content, ContentKind::Mixed);
+        assert!(options.phase_handshake);
         assert_eq!(args.next().as_deref(), Some("/bin/procbench"));
 
         let mut oob = ["--mib", "1", "--corrupt-page", "256", "/bin/procbench"]
@@ -655,6 +1056,23 @@ mod tests {
             matches!(err, ProcbenchError::Usage),
             "expected Usage, got {err:?}"
         );
+
+        let mut bad_content = ["--content", "zeros", "/bin/procbench"]
+            .into_iter()
+            .map(str::to_owned)
+            .peekable();
+        let err = Options::parse(&mut bad_content).expect_err("unknown --content must fail");
+        assert!(
+            matches!(err, ProcbenchError::Usage),
+            "expected Usage, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn delta_mean_wait_recovers_per_iteration_average() {
+        assert_eq!(delta_mean_wait_ns(100, 1_000, 100, 1_000), 0);
+        // 100 faults at 1000ns, then 100 new faults at 3000ns -> cumulative mean 2000ns.
+        assert_eq!(delta_mean_wait_ns(100, 1_000, 200, 2_000), 3_000);
     }
 
     #[test]

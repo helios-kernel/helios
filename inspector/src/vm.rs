@@ -5410,6 +5410,7 @@ fn connect_and_run(
             boot_timing,
             vcpus,
             command.kernel.clone(),
+            runtime.child.id(),
         ),
         Some(ResolvedVmSessionCommand::Balloon(balloon)) => {
             let socket = qmp_socket.ok_or(VmSessionError::NeedsQmp { action: "balloon" })?;
@@ -6613,6 +6614,7 @@ fn run_workload_bench(
     boot_timing: Option<crate::ready::BootTiming>,
     vcpus: VcpuStateCapture,
     kernel: PathBuf,
+    qemu_pid: u32,
 ) -> Result<(), VmSessionError> {
     crate::run_interruptible(async move {
         let profile_filter = system_profiling::Filter {
@@ -6683,6 +6685,7 @@ fn run_workload_bench(
             &provenance,
             boot_timing.as_ref(),
             &vcpus,
+            qemu_pid,
         )
         .await
         {
