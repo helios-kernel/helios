@@ -201,24 +201,24 @@ machine, accelerator, and virtio devices, with the same wasm precompiled by the
 same Wasmtime revision. Methodology, pins, and full tables live in
 [docs/benchmarks.md](docs/benchmarks.md).
 
-<!-- helios-bench:begin run=48180567747 -->
-Numbers below are from CI run [48180567747](https://github.com/helios-kernel/helios/actions/runs/48180567747) on GitHub's shared runners in advisory mode: they show the shape of the comparison, not a publishable result, until the dedicated runners described in [docs/benchmarks.md](docs/benchmarks.md) exist.
+<!-- helios-bench:begin run=48218983615 -->
+Numbers below are from CI run [48218983615](https://github.com/helios-kernel/helios/actions/runs/48218983615) on GitHub's shared runners in advisory mode: they show the shape of the comparison, not a publishable result, until the dedicated runners described in [docs/benchmarks.md](docs/benchmarks.md) exist.
 Each cell is the median warm wall time in milliseconds with its 95% bootstrap interval; the "vs" columns divide the other side's median by Helios's, so above 1x Helios is faster. Same QEMU, accelerator, vCPUs, memory and virtio devices on every side; Linux + Wasmtime runs the same wasm precompiled by the same Wasmtime revision Helios vendors. Methodology, pins and the full tables: [docs/benchmarks.md](docs/benchmarks.md).
 
-**x86-64-kvm** — AMD EPYC 9V45 96-Core Processor, kvm, noise floor +4.6%
+**x86-64-kvm** — AMD EPYC 7763 64-Core Processor, kvm, noise floor +14.6%
 | Workload | Helios | Linux + Wasmtime | Native Linux | vs Wasmtime | vs native |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `quickjs-loop` (headline) | 9.57 [9.41, 9.77] | 14.5 [14.4, 14.7] | 24.2 [23.9, 24.4] | 1.52x | 2.53x |
-| `cpython-json` (headline) | 45.4 [45.1, 45.6] | 61.4 [61.0, 62.0] | 29.3 [28.9, 29.5] | 1.35x | 0.64x |
-| `instance-startup-100` (headline) | 6.74 [6.62, 7.02] | 268 [267, 271] | 19.4 [18.8, 19.8] | 39.75x | 2.88x |
-| `spawn-wait` (headline) | 9.50 [9.43, 9.66] | 1,024 [1,019, 1,029] | 30.5 [30.2, 31.4] | 107.76x | 3.21x |
-| `hostcall-loop` (headline) | 21.7 [21.6, 21.8] | 349 [348, 351] | 55.2 [54.9, 55.7] | 16.10x | 2.55x |
-| `pipe-pingpong` (headline) | 97.3 [97.0, 97.5] | 768 [755, 781] | 461 [459, 466] | 7.89x | 4.74x |
-| `sched-tasks` (headline) | 33.1 [32.9, 33.2] | uncompared | 121 [119, 125] | n/a | 3.65x |
-| `fs-smallfiles` (headline) | 28.5 [26.7, 33.1] | 419 [415, 425] | 88.7 [87.7, 89.4] | 14.68x | 3.11x |
-| `tcp-throughput` (headline) | 14.8 [13.4, 16.1] | 157 [153, 163] | 172 [167, 179] | 10.60x | 11.61x |
-| `tcp-latency` (headline) | 219 [215, 225] | 618 [601, 653] | 463 [439, 475] | 2.82x | 2.11x |
-| `swap-cycle` (headline) | 38,032 [37,980, 38,118] | **failed** | **failed** | n/a | n/a |
+| `quickjs-loop` (headline) | 18.9 [18.7, 19.1] | 24.9 [24.5, 25.1] | 30.4 [30.3, 30.6] | 1.32x | 1.61x |
+| `cpython-json` (headline) | 76.6 [76.2, 78.5] | 90.9 [90.3, 91.4] | 39.9 [39.4, 40.4] | 1.19x | 0.52x |
+| `instance-startup-100` (headline) | 9.12 [8.90, 9.31] | 289 [286, 290] | 26.6 [25.7, 26.9] | 31.65x | 2.92x |
+| `spawn-wait` (headline) | 14.5 [14.2, 14.7] | 1,123 [1,119, 1,136] | 45.1 [44.0, 46.1] | 77.40x | 3.11x |
+| `hostcall-loop` (headline) | 34.8 [34.6, 35.4] | 476 [473, 477] | 67.6 [67.5, 67.8] | 13.65x | 1.94x |
+| `pipe-pingpong` (headline) | 124 [123, 125] | 1,001 [974, 1,059] | 484 [482, 486] | 8.09x | 3.91x |
+| `sched-tasks` (headline) | 45.7 [45.3, 46.7] | uncompared | 126 [124, 127] | n/a | 2.74x |
+| `fs-smallfiles` (headline) | 51.8 [50.2, 53.0] | 451 [450, 453] | 84.0 [83.6, 84.4] | 8.71x | 1.62x |
+| `tcp-throughput` (headline) | 24.3 [22.3, 25.2] | 221 [215, 225] | 243 [237, 250] | 9.09x | 10.02x |
+| `tcp-latency` (headline) | 355 [343, 366] | 1,091 [1,043, 1,134] | 780 [752, 822] | 3.07x | 2.20x |
+| `swap-cycle` (headline) **parity bug** | 543 [522, 556] | 199 [190, 204] | 183 [175, 192] | 0.37x | 0.34x |
 - `sched-tasks` is not compared on Linux + Wasmtime: Wasmtime's CLI has no cooperative scheduler for a guest's tasks to run against; the native Linux thread row is the only reference.
 <!-- helios-bench:end -->
 

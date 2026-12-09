@@ -926,38 +926,38 @@ left of it Helios is slower, and bars inside the noise floor mean nothing.
 
 ## Results
 
-<!-- helios-bench:begin run=48180567747 -->
-Rendered from CI run [48180567747](https://github.com/helios-kernel/helios/actions/runs/48180567747) by `helios-bench render docs --run 48180567747`; the reports it was rendered from are committed under `docs/benchmarks/runs/48180567747/`.
+<!-- helios-bench:begin run=48218983615 -->
+Rendered from CI run [48218983615](https://github.com/helios-kernel/helios/actions/runs/48218983615) by `helios-bench render docs --run 48218983615`; the reports it was rendered from are committed under `docs/benchmarks/runs/48218983615/`.
 
 ### Lane `x86-64-kvm`
 
-Advisory: this report is from `GitHub Actions 1002749210`, not a dedicated runner. Its numbers show the shape of the comparison, not a publishable result.
+Advisory: this report is from `GitHub Actions 1002750983`, not a dedicated runner. Its numbers show the shape of the comparison, not a publishable result.
 
 | Pin | Value |
 | --- | --- |
-| Helios | `649a628ce8680c6704771555fc6c2acc19b4a58c` |
-| `helios-inspector`/`helios-cli` | `649a628ce8680c6704771555fc6c2acc19b4a58c` |
+| Helios | `c41ff441cb3c4b2b481a399d552a49dd7f269cab` |
+| `helios-inspector`/`helios-cli` | `c41ff441cb3c4b2b481a399d552a49dd7f269cab` |
 | Vendored Wasmtime | `effe8f3fdd127abaceb968941c188cf8ecf23770` |
 | Wasmtime on Linux | `wasmtime-v48.0.0-x86_64-linux` |
 | Fedora image | `28680fe5b371a5a8…` |
 | QEMU | pinned `8.2.2`, ran `8.2.2` |
 | Guest | 4 vCPUs, 6G (Helios) / 4G (Linux), `tap` network, virtio-blk-pci, virtio-net-pci, virtio-rng-pci |
-| Host | AMD EPYC 9V45 96-Core Processor, 4 logical CPUs, kvm |
+| Host | AMD EPYC 7763 64-Core Processor, 4 logical CPUs, kvm |
 | Host gate | not applicable: `kern.memorystatus_vm_pressure_level` is a macOS interface and no equivalent reading is taken on a Linux host |
-| Noise floor | +4.6% from `quickjs-loop` before and after the suite |
+| Noise floor | +14.6% from `quickjs-loop` before and after the suite |
 
 #### Instance start-up
 
-![Instance start-up on x86-64-kvm](benchmarks/runs/48180567747/x86-64-kvm-startup.svg)
+![Instance start-up on x86-64-kvm](benchmarks/runs/48218983615/x86-64-kvm-startup.svg)
 
 | Workload | Helios | Linux + Wasmtime | Native Linux | vs Wasmtime | vs native |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `instance-startup-1` | 1.01 [0.91, 1.07] | 5.89 [5.83, 6.08] | 0.54 [0.51, 0.59] | 5.81x | 0.53x |
-| `instance-startup-100` (headline) | 6.74 [6.62, 7.02] | 268 [267, 271] | 19.4 [18.8, 19.8] | 39.75x | 2.88x |
-| `instance-startup-500` | 45.2 [44.8, 46.0] | uncompared | uncompared | n/a | n/a |
-| `spawn-wait` (headline) | 9.50 [9.43, 9.66] | 1,024 [1,019, 1,029] | 30.5 [30.2, 31.4] | 107.76x | 3.21x |
-| `process-startup` | 10.2 [9.63, 10.8] | 107 [105, 109] | 26.3 [26.2, 26.5] | 10.56x | 2.59x |
-| `boot-to-ready` | 4,048 [3,929, 4,183] | uncompared | uncompared | n/a | n/a |
+| `instance-startup-1` | 1.44 [1.25, 1.63] (rejected) | 6.10 [6.05, 6.19] | 0.77 [0.68, 0.80] | n/a | n/a |
+| `instance-startup-100` (headline) | 9.12 [8.90, 9.31] | 289 [286, 290] | 26.6 [25.7, 26.9] | 31.65x | 2.92x |
+| `instance-startup-500` | 49.4 [48.9, 50.1] | uncompared | uncompared | n/a | n/a |
+| `spawn-wait` (headline) | 14.5 [14.2, 14.7] | 1,123 [1,119, 1,136] | 45.1 [44.0, 46.1] | 77.40x | 3.11x |
+| `process-startup` | 11.9 [11.3, 12.6] | 115 [114, 116] | 24.0 [23.9, 24.2] | 9.72x | 2.02x |
+| `boot-to-ready` | 5,461 [5,363, 5,707] (rejected) | uncompared | uncompared | n/a | n/a |
 - `instance-startup-500` is not compared on Linux + Wasmtime: 500 concurrent instances want about 6.1 GiB of guest memory before the kernel's own baseline and the lane's guests have less, so neither Linux side can run it; the Helios half is still attempted and its failure recorded.
 
 - `instance-startup-500` is not compared on Native Linux: 500 concurrent instances want about 6.1 GiB of guest memory before the kernel's own baseline and the lane's guests have less, so neither Linux side can run it; the Helios half is still attempted and its failure recorded.
@@ -969,76 +969,76 @@ Advisory: this report is from `GitHub Actions 1002749210`, not a dedicated runne
 
 #### Host call vs syscall
 
-![Host call vs syscall on x86-64-kvm](benchmarks/runs/48180567747/x86-64-kvm-hostcall.svg)
+![Host call vs syscall on x86-64-kvm](benchmarks/runs/48218983615/x86-64-kvm-hostcall.svg)
 
 | Workload | Helios | Linux + Wasmtime | Native Linux | vs Wasmtime | vs native |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `hostcall-loop` (headline) | 21.7 [21.6, 21.8] | 349 [348, 351] | 55.2 [54.9, 55.7] | 16.10x | 2.55x |
+| `hostcall-loop` (headline) | 34.8 [34.6, 35.4] | 476 [473, 477] | 67.6 [67.5, 67.8] | 13.65x | 1.94x |
 
 #### IPC
 
-![IPC on x86-64-kvm](benchmarks/runs/48180567747/x86-64-kvm-ipc.svg)
+![IPC on x86-64-kvm](benchmarks/runs/48218983615/x86-64-kvm-ipc.svg)
 
 | Workload | Helios | Linux + Wasmtime | Native Linux | vs Wasmtime | vs native |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `pipe-pingpong` (headline) | 97.3 [97.0, 97.5] | 768 [755, 781] | 461 [459, 466] | 7.89x | 4.74x |
-| `pipe-stream` | 8.20 [8.13, 8.34] | 80.4 [79.1, 82.0] | 26.7 [25.6, 27.6] | 9.81x | 3.26x |
-| `stdio-pipe` | 2.65 [2.47, 2.77] | 24.2 [23.7, 24.4] | 5.96 [5.85, 6.03] | 9.11x | 2.25x |
+| `pipe-pingpong` (headline) | 124 [123, 125] | 1,001 [974, 1,059] | 484 [482, 486] | 8.09x | 3.91x |
+| `pipe-stream` | 14.6 [14.4, 15.1] | 107 [105, 108] | 35.7 [34.5, 37.1] | 7.31x | 2.44x |
+| `stdio-pipe` | 4.56 [4.41, 4.71] | 24.5 [24.0, 25.1] | 5.86 [5.65, 5.92] | 5.37x | 1.29x |
 
 #### Scheduling
 
-![Scheduling on x86-64-kvm](benchmarks/runs/48180567747/x86-64-kvm-sched.svg)
+![Scheduling on x86-64-kvm](benchmarks/runs/48218983615/x86-64-kvm-sched.svg)
 
 | Workload | Helios | Linux + Wasmtime | Native Linux | vs Wasmtime | vs native |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `sched-tasks` (headline) | 33.1 [32.9, 33.2] | uncompared | 121 [119, 125] | n/a | 3.65x |
+| `sched-tasks` (headline) | 45.7 [45.3, 46.7] | uncompared | 126 [124, 127] | n/a | 2.74x |
 - `sched-tasks` is not compared on Linux + Wasmtime: Wasmtime's CLI has no cooperative scheduler for a guest's tasks to run against; the native Linux thread row is the only reference.
 
 
 #### Network
 
-![Network on x86-64-kvm](benchmarks/runs/48180567747/x86-64-kvm-net.svg)
+![Network on x86-64-kvm](benchmarks/runs/48218983615/x86-64-kvm-net.svg)
 
 | Workload | Helios | Linux + Wasmtime | Native Linux | vs Wasmtime | vs native |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `curl-local-http` | 1.52 [1.34, 1.71] | 6.91 [6.82, 7.21] | 6.81 [6.62, 6.92] | 4.55x | 4.49x |
-| `tcp-throughput` (headline) | 14.8 [13.4, 16.1] | 157 [153, 163] | 172 [167, 179] | 10.60x | 11.61x |
-| `tcp-latency` (headline) | 219 [215, 225] | 618 [601, 653] | 463 [439, 475] | 2.82x | 2.11x |
-| `tcp-upload` | 13.4 [11.6, 14.7] (rejected) | 502 [402, 519] | 525 [464, 565] | n/a | n/a |
-| `wasix-tcp-throughput` | 15.1 [14.3, 15.7] | 156 [150, 168] | 173 [169, 175] | 10.38x | 11.51x |
-| `wasi-tcp-throughput` | 17.0 [16.6, 17.3] | 154 [152, 162] | 171 [168, 175] | 9.08x | 10.09x |
-| `curl-http-throughput` | 24.1 [23.7, 25.4] | 166 [161, 171] | 140 [137, 142] | 6.86x | 5.80x |
+| `curl-local-http` | 1.85 [1.65, 2.00] | 7.51 [7.32, 7.57] | 7.48 [7.41, 7.55] | 4.06x | 4.04x |
+| `tcp-throughput` (headline) | 24.3 [22.3, 25.2] | 221 [215, 225] | 243 [237, 250] | 9.09x | 10.02x |
+| `tcp-latency` (headline) | 355 [343, 366] | 1,091 [1,043, 1,134] | 780 [752, 822] | 3.07x | 2.20x |
+| `tcp-upload` | 48.6 [48.1, 48.8] | 803 [505, 812] (rejected) | 543 [489, 659] (rejected) | n/a | n/a |
+| `wasix-tcp-throughput` | 22.6 [19.3, 23.3] | 232 [222, 237] | 234 [226, 242] | 10.27x | 10.35x |
+| `wasi-tcp-throughput` | 22.7 [21.0, 25.3] | 226 [218, 239] | 245 [237, 252] | 9.96x | 10.80x |
+| `curl-http-throughput` | 39.4 [34.8, 46.4] (rejected) | 242 [236, 248] | 184 [181, 197] | n/a | n/a |
 
 #### File I/O
 
-![File I/O on x86-64-kvm](benchmarks/runs/48180567747/x86-64-kvm-fs.svg)
+![File I/O on x86-64-kvm](benchmarks/runs/48218983615/x86-64-kvm-fs.svg)
 
 | Workload | Helios | Linux + Wasmtime | Native Linux | vs Wasmtime | vs native |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `fs-smallfiles` (headline) | 28.5 [26.7, 33.1] | 419 [415, 425] | 88.7 [87.7, 89.4] | 14.68x | 3.11x |
-| `fs-readstream` | 2.74 [2.45, 2.88] | 24.5 [24.3, 24.5] | 6.92 [6.85, 6.98] | 8.94x | 2.53x |
+| `fs-smallfiles` (headline) | 51.8 [50.2, 53.0] | 451 [450, 453] | 84.0 [83.6, 84.4] | 8.71x | 1.62x |
+| `fs-readstream` | 4.16 [3.95, 4.30] | 25.7 [25.6, 26.2] | 6.77 [6.70, 6.84] | 6.19x | 1.63x |
 
 #### Compute parity
 
-![Compute parity on x86-64-kvm](benchmarks/runs/48180567747/x86-64-kvm-compute.svg)
+![Compute parity on x86-64-kvm](benchmarks/runs/48218983615/x86-64-kvm-compute.svg)
 
 | Workload | Helios | Linux + Wasmtime | Native Linux | vs Wasmtime | vs native |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `quickjs-loop` (headline) | 9.57 [9.41, 9.77] | 14.5 [14.4, 14.7] | 24.2 [23.9, 24.4] | 1.52x | 2.53x |
-| `cpython-json` (headline) | 45.4 [45.1, 45.6] | 61.4 [61.0, 62.0] | 29.3 [28.9, 29.5] | 1.35x | 0.64x |
-| `cpython-startup` | 10.8 [10.5, 10.9] | 20.5 [20.3, 20.8] | 10.7 [10.7, 10.9] | 1.91x | 1.00x (within noise) |
-| `cpython-import-json` | 18.3 [18.0, 18.6] | 31.1 [30.9, 31.4] | 17.6 [17.5, 17.8] | 1.70x | 0.96x (within noise) |
-| `cpython-regex` | 123 [122, 124] | 138 [137, 138] | 78.6 [76.3, 81.0] | 1.12x | 0.64x |
-| `aot-curl` | 228 [226, 229] | 256 [255, 261] | 146 [144, 148] | 1.12x | n/a |
-| `wasm-simd-lanes` | 0.64 [0.52, 1.00] (rejected) | 4.96 [4.90, 5.10] | 0.90 [0.85, 0.95] | n/a | n/a |
+| `quickjs-loop` (headline) | 18.9 [18.7, 19.1] | 24.9 [24.5, 25.1] | 30.4 [30.3, 30.6] | 1.32x | 1.61x |
+| `cpython-json` (headline) | 76.6 [76.2, 78.5] | 90.9 [90.3, 91.4] | 39.9 [39.4, 40.4] | 1.19x | 0.52x |
+| `cpython-startup` | 15.2 [15.1, 15.3] | 26.8 [26.4, 27.1] | 13.0 [12.7, 13.0] | 1.76x | 0.85x |
+| `cpython-import-json` | 27.5 [27.3, 27.8] | 41.8 [41.4, 42.3] | 21.6 [21.4, 21.9] | 1.52x | 0.78x |
+| `cpython-regex` | 207 [207, 208] | 208 [207, 209] | 113 [113, 114] | 1.00x (within noise) | 0.55x |
+| `aot-curl` | 354 [352, 358] | 377 [376, 379] | 207 [205, 209] | 1.07x (within noise) | n/a |
+| `wasm-simd-lanes` | 0.82 [0.77, 0.97] (rejected) | 5.29 [5.17, 5.49] | 0.93 [0.92, 1.04] | n/a | n/a |
 - `aot-curl` is not compared on Native Linux (shown as a reference): Native `wasmtime compile` is Cranelift built natively, a different program from the wasm compiler the other two columns run: it is the reference for what compiling curl.wasm costs outside wasm, not a parity check.
 
 
 #### Memory & swap
 
-![Memory & swap on x86-64-kvm](benchmarks/runs/48180567747/x86-64-kvm-memory.svg)
+![Memory & swap on x86-64-kvm](benchmarks/runs/48218983615/x86-64-kvm-memory.svg)
 
 | Workload | Helios | Linux + Wasmtime | Native Linux | vs Wasmtime | vs native |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `swap-cycle` (headline) | 38,032 [37,980, 38,118] | **failed** | **failed** | n/a | n/a |
+| `swap-cycle` (headline) **parity bug** | 543 [522, 556] | 199 [190, 204] | 183 [175, 192] | 0.37x | 0.34x |
 <!-- helios-bench:end -->
