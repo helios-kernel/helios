@@ -172,8 +172,8 @@ turns that platform seed into the kernel entropy source before WASI
 
 ```bash
 cargo run -p helios-inspector -- vm --arch aarch64 --cpu max --smp 1 \
-  --boot-program dash --boot-program debugger --boot-program python3 \
-  --no-compiler-plugin \
+  --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+  --boot-program python3 --no-compiler-plugin \
   shell -c '/bin/python3 -c "print(40+2)"'
 ```
 
@@ -188,8 +188,8 @@ The same AArch64/HVF path is the preferred smoke test for the bootfs
 
 ```bash
 cargo run -p helios-inspector -- vm --arch aarch64 --release \
-  --boot-program dash --boot-program debugger --boot-program curl \
-  --boot-program http-client \
+  --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+  --boot-program curl --boot-program http-client \
   --no-compiler-plugin \
   shell -c '/bin/curl http://neverssl.com/'
 ```
@@ -202,8 +202,8 @@ The same path runs the standard Bash artifact:
 
 ```bash
 cargo run -p helios-inspector -- vm --arch aarch64 --release \
-  --boot-program dash --boot-program debugger --boot-program bash \
-  --no-compiler-plugin \
+  --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+  --boot-program bash --no-compiler-plugin \
   shell -c '/bin/bash -c "echo bash:$((20+22))"'
 ```
 
@@ -217,8 +217,8 @@ QuickJS can execute JavaScript from the boot filesystem:
 
 ```bash
 cargo run -p helios-inspector -- vm --arch aarch64 --release \
-  --boot-program dash --boot-program debugger --boot-program quickjs \
-  --no-compiler-plugin \
+  --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+  --boot-program quickjs --no-compiler-plugin \
   shell -c '/bin/qjs -e "console.log(40+2)"'
 ```
 
@@ -236,8 +236,8 @@ own uptime. The `date` boot program prints what
 
 ```bash
 cargo run -p helios-inspector -- vm --arch aarch64 --smp 1 \
-  --boot-program dash --boot-program debugger --boot-program date \
-  --no-compiler-plugin \
+  --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+  --boot-program date --no-compiler-plugin \
   shell -c '/bin/date'
 ```
 
@@ -258,8 +258,8 @@ WASIX shell smoke tests:
 
 ```bash
 cargo run -p helios-inspector -- vm --arch aarch64 --release \
-  --boot-program dash --boot-program debugger --boot-program bash \
-  --boot-program mkdir --boot-program cat \
+  --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+  --boot-program bash --boot-program mkdir --boot-program cat \
   --no-compiler-plugin \
   shell -c '/bin/bash -c "cd /; /bin/mkdir d; echo ok > /d/f; /bin/cat /d/f"'
 ```
@@ -388,14 +388,14 @@ Wasmtime's cross-platform Firefox-profiler JSON.
 
 Use inspector `vm` mode when checking RISC-V-specific behavior. Use
 `--release` when the VM command should rebuild the guest kernel and the
-`helios-bootfs` payload's user-space programs (`init`, `debugger`) in
-release mode before boot. CPython needs substantial guest memory; pass
-`--memory 2G`.
+`helios-bootfs` payload's user-space programs (`init`, `inspector-host`,
+`inspector-tls`, `inspector-worker`) in release mode before boot. CPython
+needs substantial guest memory; pass `--memory 2G`.
 
 ```bash
 cargo run -p helios-inspector -- vm --arch riscv64 --memory 2G \
-  --boot-program dash --boot-program debugger --boot-program python3 \
-  --no-compiler-plugin \
+  --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+  --boot-program python3 --no-compiler-plugin \
   shell -c '/bin/python3 -c "print(40+2)"'
 ```
 
@@ -407,8 +407,8 @@ Expected output includes:
 
 ```bash
 cargo run -p helios-inspector -- vm --arch riscv64 --memory 2G \
-  --boot-program dash --boot-program debugger --boot-program curl \
-  --boot-program http-client \
+  --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+  --boot-program curl --boot-program http-client \
   --no-compiler-plugin \
   shell -c '/bin/curl http://neverssl.com/'
 ```
@@ -452,17 +452,11 @@ Expected output contains:
   futexes, timed and cancelled atomic waits, a process outliving none of
   its threads, and stack continuations.
 
-## Contract For Future Agents
+## Artifact invariants
 
-- Do not remove `helios-cli wasi-tools build` or rename output paths
-  (`artifacts/python3-root/…`, `artifacts/wasix/dash/…`,
-  `artifacts/wasix/thread-futex/…`, `artifacts/wasix/continuation/…`,
-  `artifacts/wasix/atomic-wait-timeout/…`, `artifacts/wasix/atomic-wait-kill/…`, `artifacts/wasix/orphan-threads/…`, `artifacts/wasix/thread-proc-exit/…`, `artifacts/wasix/thread-exec/…`, `artifacts/wasix/thread-trap/…`, `artifacts/wasi-tools/…`) without updating this document and `README.md`.
-- Keep runtime behavior verified with the inspector `vm` commands above.
-- Do not reintroduce repo-local shell, coreutils, or language stubs. The
-  boot shells, coreutils, and QuickJS are standard Wasmer artifacts
-  declared in
-  `tools/wasi-apps/boot-artifacts.toml`.
-- Do not reintroduce the old `tools/wasi-apps/python` stub — it was a
-  Rust-level evalexpr toy masquerading as Python and caused real
-  regressions to go unnoticed.
+- Keep `helios-cli wasi-tools build` output paths (`artifacts/python3-root/…`,
+  `artifacts/wasix/…`, `artifacts/wasi-tools/…`) in sync with
+  `tools/wasi-apps/boot-artifacts.toml` and `README.md`.
+- Boot shells, coreutils, QuickJS, and CPython are real upstream WASI/WASIX
+  artifacts declared in `tools/wasi-apps/boot-artifacts.toml`, never repo-local
+  stubs.

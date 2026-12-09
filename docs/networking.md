@@ -1,6 +1,6 @@
 # Guest networking under the inspector
 
-`helios-inspector vm` attaches exactly one virtio-net device to the
+`helios vm` attaches exactly one virtio-net device to the
 guest. Which host-side packet path sits behind that device is selected
 with `--net-backend`, and it decides what the guest's virtio-net driver
 can negotiate at all: multiqueue, TCP segmentation offload and checksum
@@ -102,7 +102,7 @@ the busy pair's delay. Without it the same budget is set once for every
 receive queue and once for every transmit queue.
 
 `helios vm` echoes every guest boot line it reads before the
-debugger comes up as `guest serial: …` on stderr, so capturing the
+inspector attaches as `guest serial: …` on stderr, so capturing the
 inspector's stderr is enough to record which offloads a run actually had.
 
 ## Link state
@@ -386,16 +386,11 @@ no `/dev/kvm` at all — `-accel kvm` there fails with "Could not access
 KVM kernel module" — and no readable `/dev/vhost-net`, so a guest there
 runs under TCG behind a userspace tap: no accelerator, and none of the
 multiqueue or offload paths the tap backend exists to exercise. The
-macOS lane that used to stand in for them was no better; its run record
-showed `"accel":["tcg"]`, because those runners report
-`kern.hv_support=0` and the inspector's probe fell through to the
-emulator (#118). Both lanes are gone, and the inspector no longer falls
-back at all: a host that cannot provide the accelerator it was asked
-for fails naming the check that refused.
+inspector never falls back silently to TCG: a host that cannot provide
+the requested accelerator fails naming the check that refused.
 
-The aarch64 lane CI does run, `smoke-aarch64`, is a functional check on
+The aarch64 lane CI runs, `smoke-aarch64`, is a functional check on
 `ubuntu-24.04-arm` under `--accel tcg` and not a performance surface. It
 boots the guest from a device tree and from ACPI against a pinned
-upstream QEMU that the lane builds and caches, because the QEMU Ubuntu
-24.04 ships asserts in its emulated GICv3 CPU interface under
-multi-threaded TCG (#85).
+upstream QEMU that the lane builds and caches, avoiding an emulated
+GICv3 assertion in Ubuntu 24.04's stock QEMU under multi-threaded TCG.

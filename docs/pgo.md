@@ -1,14 +1,17 @@
-# Profile-guided optimisation feed
+# Profile-guided optimisation
 
-Issue #28 asks whether the benchmark suite can feed profile-guided
-optimisation of (a) the bare-metal kernel and (b) the AOT compiler
-plugin. This page records what was checked, on which toolchain, and where
-each path stands. Path (a) is implemented and is described below as it
-works today; path (b) is not, and its blocker is filed as an issue.
+Helios supports profile-guided optimisation along two paths:
+
+- **(a) Bare-metal kernel LLVM PGO (`-C profile-generate` / `-C profile-use`)**
+  — implemented and active on release kernel builds (`kernel-profile.yml`).
+- **(b) Wasm branch-hint feedback (`metadata.code.branch_hint` via
+  `tools/branch-hints`)** — tooling implemented end to end, with staged
+  artifacts currently shipped unhinted until dedicated low-noise runners can
+  resolve single-digit-percent layout gains.
 
 Toolchain examined: `rustc 1.101.0-nightly (1c3a65069 2026-11-02)`,
 LLVM 23.1.5 (`rust-toolchain.toml`), vendored Wasmtime
-`helios-kernel/wasmtime@b83d18c8558b6d32fb0c0727d1c6a32639842c49`.
+`helios-kernel/wasmtime@effe8f3fdd127abaceb968941c188cf8ecf23770`.
 
 ## (a) Profile-guided optimisation of the bare-metal kernel
 
@@ -138,7 +141,7 @@ symbols itself.
 #### Getting it out of the guest
 
 `helios:system/profiling` gained two calls, `raw-profile-size` and
-`raw-profile-read`, and the guest debugger forwards both over the
+`raw-profile-read`, and the guest inspector worker forwards both over the
 existing inspector RPC. The length is fixed by the link rather than by
 what has executed, so a reader asks once and then walks the image while
 the kernel keeps counting — the same property that lets compiler-rt dump
@@ -168,41 +171,24 @@ matches the instrumentation.
 
 #### Collecting in CI
 
-`kernel-profile.yml` is the collection job (#313): it prepares a bench
-host and then runs `.github/actions/collect-kernel-profile`, which builds
+`kernel-profile.yml` is the collection workflow: it prepares a bench
+host and runs `.github/actions/collect-kernel-profile`, which builds
 the instrumented x86-64 kernel, runs the compiler workload and the
-suite's non-network classes on it under KVM and merges every `.profraw`
-into one `helios-kernel.profdata`; the job uploads that as the
-`helios-kernel-profdata` artifact, which is the profile every x86-64
-release build spends (#226). It runs on every push to `main` that touches
-what the image is built from — the kernel crates and the layers below
-them, the backend, the root crate, the guest programs, the workload
-manifest and the WASI apps, the collection sequence, the Wasmtime pin
-(the `paths` list in the workflow) — so the newest collection is at most
-one merge behind the kernel a release build reads it for (#385); a
-burst of merges cancels the in-flight push collection for the newer one,
-so the artifact uploaded last is the last commit's rather than whichever
-run finished last. It also runs on `workflow_dispatch`, and on the first
-of every month so the artifact never ages past GitHub's ninety-day
-retention. `bench-suite.yml`'s `profile-generate` job calls the same
-workflow, so the profile `suite-pgo` measures is collected by the job a
-release build reads from; the collection itself is a composite action
-because the release job below runs the same one on the released tree.
-It boots the lane's own machine, read from
-`tools/bench/manifest.toml`: the collection runs the lane's workloads, and
-a guest smaller than the one the suite times cannot run them — `4G`
-against the lane's `6G` took the x86-64 kernel's memory pool down on
-`process-startup` (run 34011609558, job 101428527454). It runs
-`--keep-going` for the same reason the suite does: `instance-startup-500`
-wants more guest than the lane has, and a workload this machine cannot run
-is a recorded failure rather than the end of the pass — the profile is the
-counts of everything that did run, and stopping there would collect
-nothing for the classes behind it. It reports no numbers and it is not a
-benchmark surface — counter updates in the executor, the virtio queues
-and the netstack's per-packet path change scheduling, so anything timed
-on an instrumented kernel would be measuring the counters. The network
-class is in the profile: the collection provisions the tap backend the
-suite lane times it on and boots the instrumented kernel with it (#315).
+suite's workload classes on it under KVM (including the network class over
+`tap`), and merges every `.profraw` into one `helios-kernel.profdata`. The
+job uploads that as the `helios-kernel-profdata` artifact consumed by x86-64
+release builds. It runs on every push to `main` touching kernel, backend,
+guest-program, workload, or Wasmtime inputs (cancelling superseded in-flight
+pushes), on `workflow_dispatch`, and monthly so the artifact never ages past
+GitHub's ninety-day retention. `bench-suite.yml`'s `profile-generate` job
+calls the same workflow, and `.github/actions/collect-kernel-profile` is a
+composite action shared with `release.yml`.
+
+Collection boots the lane configuration from `tools/bench/manifest.toml` and
+runs with `--keep-going` so a workload failure in one class does not discard
+profiles collected from the rest. Counter updates change scheduling and
+per-packet timings, so the instrumented run is never used as a benchmark
+surface.
 
 ### Spending it: `-C profile-use`
 
@@ -736,29 +722,9 @@ what it was. Re-recording one is a single command, and what would make the
 question answerable is a lane that can resolve a few percent — the
 dedicated runner of docs/benchmarks.md — rather than a different producer.
 
-The paired mode `--baseline-ref` added in #178 is not the instrument for
+The paired mode `--baseline-ref` is not the instrument for
 this: it shares `artifacts/` and the `helios-cli` that compiles them
 between the two columns and varies only the kernel image, so both columns
 would carry the same hinted wasm. Pairing an artifact-level change needs
 the baseline checkout to stage its own artifacts, which it deliberately
 does not.
-
-## Issues filed
-
-- #70: in-kernel `-C profile-generate` runtime with `-Z no-profiler-runtime`,
-  the linker-script sections, the raw-profile writer and the export call.
-  Implemented; described above.
-- #71: branch-hint feedback for the compiler plugin: instrumenting the
-  suite's wasm inputs, writing `metadata.code.branch_hint`, and re-hinting
-  in `helios-cli wasi-tools build`. The producer is implemented and described above; the
-  artifacts ship unhinted, because the effect is below what the lane can
-  resolve.
-- #211: `-C profile-use` for the kernel, the `profile-use` build kind and
-  the paired `suite-pgo` job. Implemented; described above.
-- #327: the two columns of that job built into one directory once a
-  release kernel became a `profile-use` build itself, so both booted one
-  image. A profile named on the command line now keys a target directory
-  of its own; described under "Where each build lands".
-- #329: the missing-function warnings flooded the suite's step log until
-  it truncated. The build now counts them per crate and writes the list
-  beside the kernel; described under "What the warnings become".
