@@ -21,11 +21,13 @@ change (#475). The paired comparison refuses such a report outright, and
 the cross-run one is refused while the paired table still stands.
 
 Either comparison judges every measurement a cell carries, not only its
-wall clock: the host-side `elapsed_ms` of the whole round trip, and each
-`bench.<name>` metric the workload printed from inside the guest. A
-workload that times its own teardown separately (`procbench`, for the
-kernel allocator) did so because the wall clock averages it away; the
-gate would undo that by comparing the wall clock alone.
+compared primary value: the cell's `elapsed_ms` — usually a launch or
+process wall clock, and a workload's own phase timer when the manifest
+makes one primary — and each `bench.<name>` metric the workload printed
+from inside the guest. A workload that times its own teardown separately
+(`procbench`, for the kernel allocator) did so because the process clock
+averages it away; the gate would undo that by comparing the primary value
+alone.
 """
 
 from __future__ import annotations
@@ -59,7 +61,7 @@ class Direction(StrEnum):
     HIGHER_IS_BETTER = "higher_is_better"
 
 
-#: The wall clock of the whole round trip, as a row names it.
+#: The compared primary value of a row, whatever clock it was rooted on.
 ELAPSED = "elapsed_ms"
 
 

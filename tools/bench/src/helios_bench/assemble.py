@@ -63,6 +63,34 @@ def warm_iterations(iterations: list[Iteration], warmup_discard: int) -> list[It
     return warm
 
 
+def primary_metric_iterations(workload: dict, iterations: list[Iteration]) -> list[Iteration]:
+    """Re-roots a workload's compared value onto its declared in-workload timer.
+
+    A workload that declares ``primary_metric_ms`` times the operation the
+    comparison means to measure itself, because the process wall time around
+    it contains policy the two systems deliberately express differently. The
+    original launch and host durations stay on each iteration record beside
+    the compared value.
+    """
+    metric = workload.get("primary_metric_ms")
+    if metric is None:
+        return iterations
+    missing = [
+        f"round {iteration.round} iteration {iteration.index}"
+        for iteration in iterations
+        if metric not in iteration.metrics
+    ]
+    if missing:
+        raise SystemExit(
+            f"workload {workload['name']}: {', '.join(missing)} does not report `{metric}`, "
+            "which the manifest declares as primary_metric_ms"
+        )
+    return [
+        iteration.model_copy(update={"elapsed_ms": iteration.metrics[metric], "clock": Clock.WORKLOAD_METRIC})
+        for iteration in iterations
+    ]
+
+
 def build_cell(
     side: Side, iterations: list[Iteration], thresholds: Thresholds, round_floor: float | None = None
 ) -> Cell:
@@ -383,7 +411,12 @@ def assemble_report(
             if raw_cell.failure is not None:
                 failures[side] = raw_cell.failure
                 continue
-            cells[side] = build_cell(side, raw_cell.iterations, thresholds, round_floor)
+            cells[side] = build_cell(
+                side,
+                primary_metric_iterations(workload, raw_cell.iterations),
+                thresholds,
+                round_floor,
+            )
         if not cells and not failures:
             continue
         check_matched_metrics(workload, cells, thresholds.warmup_discard)
@@ -391,7 +424,11 @@ def assemble_report(
         for side, raw_cells in (first_pass or {}).items():
             raw_cell = raw_cells.get(workload["name"])
             if raw_cell is not None and raw_cell.failure is None:
-                result.first_pass[side] = build_cell(side, raw_cell.iterations, thresholds)
+                result.first_pass[side] = build_cell(
+                    side,
+                    primary_metric_iterations(workload, raw_cell.iterations),
+                    thresholds,
+                )
         results.append(result)
     boot_row = build_boot_to_ready(sides, thresholds)
     if boot_row is not None:

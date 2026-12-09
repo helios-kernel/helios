@@ -63,8 +63,9 @@ HELIOS_SIDES = frozenset({Side.HELIOS, Side.HELIOS_BASELINE, Side.HELIOS_BASELIN
 class Clock(StrEnum):
     """What a row's compared `elapsed_ms` was timed with (#491).
 
-    `helios_bench.sources.compared_clock` is the one place a row's clock
-    is chosen.
+    `helios_bench.sources.compared_clock` chooses the process clock a row
+    starts from; a workload declaring `primary_metric_ms` is re-rooted onto
+    `WORKLOAD_METRIC` during assembly.
     """
 
     #: The inspector's host-side `Instant` around the guest RPC: the
@@ -80,6 +81,10 @@ class Clock(StrEnum):
     #: The inspector's host-side `Instant` from QEMU spawn until the initial
     #: readiness RPC answered (#569).
     HOST_BOOT = "host-boot"
+    #: A phase timer the workload itself emitted as a `bench.<name>` metric,
+    #: re-rooted onto the compared value because the two sides' process wall
+    #: times contain deliberately different policy waits.
+    WORKLOAD_METRIC = "workload-metric"
 
 
 CLOCK_LABELS = {
@@ -87,6 +92,7 @@ CLOCK_LABELS = {
     Clock.KERNEL_LAUNCH: "the kernel's launch duration from the `exec` reply",
     Clock.GUEST_PROCESS: "the in-guest time around the process",
     Clock.HOST_BOOT: "the inspector's host-side clock from QEMU spawn to RPC ready",
+    Clock.WORKLOAD_METRIC: "the workload's own in-guest phase timer",
 }
 
 

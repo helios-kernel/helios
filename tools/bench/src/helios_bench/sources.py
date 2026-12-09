@@ -7,11 +7,12 @@ serves every side. A ``failure`` record names a workload the side could
 not measure and why; the report carries it as a failed cell rather than
 a missing one.
 
-The reader is also where each row's compared value is chosen
+The reader is also where each row's process clock is chosen
 (`compared_clock`): a Helios iteration carries two clocks, the
 inspector's host-side round trip and, for a program launch, the
-kernel's own launch duration, and which one a row is compared on
-depends on the transport the lane's RPC rode (#491).
+kernel's own launch duration, and which one a row starts compared on
+depends on the transport the lane's RPC rode (#491). Assembly may then
+re-root a workload onto its declared in-workload primary metric.
 """
 
 from __future__ import annotations
