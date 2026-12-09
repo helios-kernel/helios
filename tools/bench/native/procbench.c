@@ -7,7 +7,7 @@
  *   pingpong <rounds> <bytes> <child>..  message round trips over pipes
  *   stream <total> <child> [args..]      push total bytes through the child
  *   swap-cycle [--mib <n>] [--seed <n>] [--content <random|mixed>]
- *              [--phase-handshake] <child> [args..]
+ *              [--phase-handshake] [--settle-swapcache] <child> [args..]
  *                                        evict an idle child's anonymous
  *                                        memory into zswap/swap via
  *                                        process_madvise(MADV_PAGEOUT) and
@@ -48,7 +48,8 @@ extern char **environ;
 static const char USAGE[] =
     "usage: procbench startup <n> <child> [args..] | spawn-wait <n> <child> [args..] | "
     "pingpong <rounds> <bytes> <child> [args..] | stream <total-bytes> <child> [args..] | "
-    "swap-cycle [--mib <n>] [--seed <n>] [--content <random|mixed>] [--phase-handshake] <child> [args..] | "
+    "swap-cycle [--mib <n>] [--seed <n>] [--content <random|mixed>] [--phase-handshake] "
+    "[--settle-swapcache] <child> [args..] | "
     "swap-child <mib> <seed> <corrupt-page|-> [random|mixed]";
 
 struct child {
@@ -523,6 +524,134 @@ static uint64_t sat_sub(uint64_t after, uint64_t before) {
     return after > before ? after - before : 0;
 }
 
+static void cgroup_control_path(char *path, size_t size, const char *file) {
+    FILE *fp = fopen("/proc/self/cgroup", "r");
+    if (fp == NULL) {
+        die("open /proc/self/cgroup");
+    }
+    char line[512];
+    char cgroup[256] = {0};
+    while (fgets(line, sizeof line, fp) != NULL) {
+        if (strncmp(line, "0::", 3) == 0) {
+            snprintf(cgroup, sizeof cgroup, "%s", line + 3);
+            cgroup[strcspn(cgroup, "\n")] = '\0';
+            break;
+        }
+    }
+    fclose(fp);
+    if (cgroup[0] != '/') {
+        errno = 0;
+        die("cgroup v2 path missing from /proc/self/cgroup");
+    }
+    snprintf(path, size, "/sys/fs/cgroup%s/%s", cgroup, file);
+}
+
+/* Writes one cgroup control file and returns its errno, restoring errno to
+ * zero on success so a tolerated EAGAIN does not leak into later diagnostics. */
+static int write_cgroup_file(const char *file, const char *value) {
+    char path[512];
+    cgroup_control_path(path, sizeof path, file);
+    FILE *fp = fopen(path, "w");
+    if (fp == NULL) {
+        return errno;
+    }
+    int error = 0;
+    if (fputs(value, fp) == EOF) {
+        error = errno;
+    }
+    if (fclose(fp) != 0 && error == 0) {
+        error = errno;
+    }
+    errno = 0;
+    return error;
+}
+
+static uint64_t swap_devices_inflight(void) {
+    FILE *swaps = fopen("/proc/swaps", "r");
+    if (swaps == NULL) {
+        return 0;
+    }
+    uint64_t inflight = 0;
+    char line[512];
+    if (fgets(line, sizeof line, swaps) != NULL) {
+        while (fgets(line, sizeof line, swaps) != NULL) {
+            char device[256] = {0};
+            if (sscanf(line, "%255s", device) != 1 || strncmp(device, "/dev/", 5) != 0) {
+                continue;
+            }
+            char resolved[512];
+            ssize_t len = readlink(device, resolved, sizeof(resolved) - 1);
+            const char *path = device;
+            if (len >= 0) {
+                resolved[len] = '\0';
+                path = resolved;
+            }
+            const char *name = strrchr(path, '/');
+            name = name == NULL ? path : name + 1;
+            char stat_path[1024];
+            snprintf(stat_path, sizeof stat_path, "/sys/class/block/%s/stat", name);
+            FILE *stat = fopen(stat_path, "r");
+            if (stat == NULL) {
+                continue;
+            }
+            unsigned long long fields[16] = {0};
+            unsigned int count = 0;
+            while (count < 16 && fscanf(stat, "%llu", &fields[count]) == 1) {
+                count++;
+            }
+            fclose(stat);
+            if (count > 8) {
+                inflight += fields[8];
+            }
+        }
+    }
+    fclose(swaps);
+    return inflight;
+}
+
+static void wait_for_swap_device_writes(void) {
+    struct timespec pause = {.tv_sec = 0, .tv_nsec = 1000000};
+    for (int attempt = 0; attempt < 5000; attempt++) {
+        if (swap_devices_inflight() == 0) {
+            return;
+        }
+        nanosleep(&pause, NULL);
+    }
+    errno = 0;
+    die("timed out waiting for swap device writes");
+}
+
+/* `MADV_PAGEOUT` submits virtio-blk writes asynchronously, and even a completed
+ * write leaves a clean copy in swapcache that a later fault can use without
+ * touching the device. Once those writes finish, reclaim exactly the bytes this
+ * eviction wrote. Zswap writeback is suppressed only for the reclaim itself:
+ * proactive reclaim otherwise invokes the zswap shrinker and moves compressed
+ * entries the eviction deliberately left in RAM. */
+static void settle_swapcache(uint64_t bytes) {
+    if (bytes == 0) {
+        return;
+    }
+    int error = write_cgroup_file("memory.zswap.writeback", "0");
+    if (error != 0) {
+        errno = error;
+        die("write memory.zswap.writeback=0");
+    }
+    char request[128];
+    snprintf(request, sizeof request, "%llu swappiness=max", (unsigned long long)bytes);
+    error = write_cgroup_file("memory.reclaim", request);
+    int restore_error = write_cgroup_file("memory.zswap.writeback", "1");
+    if (restore_error != 0) {
+        errno = restore_error;
+        die("restore memory.zswap.writeback=1");
+    }
+    /* memory.reclaim reports EAGAIN when part of the requested bytes had
+     * already been reclaimed; the bytes it could reclaim are still gone. */
+    if (error != 0 && error != EAGAIN) {
+        errno = error;
+        die("write memory.reclaim");
+    }
+}
+
 static void evict_child_anonymous_pages(pid_t pid) {
     int pidfd = (int)syscall(SYS_pidfd_open, pid, 0u);
     if (pidfd < 0) {
@@ -629,6 +758,7 @@ static void swap_cycle(int argc, char **argv) {
     uint64_t seed = SWAP_DEFAULT_SEED;
     enum swap_content content = SWAP_CONTENT_RANDOM;
     bool handshake = false;
+    bool settle = false;
     int idx = 0;
     while (idx < argc && strncmp(argv[idx], "--", 2) == 0) {
         if (strcmp(argv[idx], "--mib") == 0 && idx + 1 < argc) {
@@ -642,6 +772,9 @@ static void swap_cycle(int argc, char **argv) {
             idx += 2;
         } else if (strcmp(argv[idx], "--phase-handshake") == 0) {
             handshake = true;
+            idx += 1;
+        } else if (strcmp(argv[idx], "--settle-swapcache") == 0) {
+            settle = true;
             idx += 1;
         } else {
             fprintf(stderr, "%s\n", USAGE);
@@ -691,6 +824,11 @@ static void swap_cycle(int argc, char **argv) {
     }
 
     evict_child_anonymous_pages(child.pid);
+    if (settle) {
+        struct vmstat_swap evicted = read_vmstat_swap();
+        wait_for_swap_device_writes();
+        settle_swapcache(sat_sub(evicted.pswpout, before.pswpout) * SWAP_PAGE_BYTES);
+    }
 
     if (handshake) {
         phase_handshake("after-eviction");

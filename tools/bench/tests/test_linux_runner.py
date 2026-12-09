@@ -206,7 +206,7 @@ def test_the_guest_runner_parses_the_command_the_host_driver_builds() -> None:
     assert (args.host_tcp_port, args.host_tcp_upload_port, args.host_tcp_echo_port) == (5000, 5002, 5001)
 
 
-def test_a_memory_workload_wraps_the_runner_once_with_ambient_sys_nice() -> None:
+def test_a_memory_workload_wraps_the_runner_once_in_a_capped_zswap_scope() -> None:
     baseline = fedora_baseline()
     command = baseline.runner_command(
         3,
@@ -220,8 +220,23 @@ def test_a_memory_workload_wraps_the_runner_once_with_ambient_sys_nice() -> None
         "linux_native",
     )
     argv, args = parse_runner_command(command)
-    assert argv[:12] == [
+    assert argv[:24] == [
         "sudo",
+        "systemd-run",
+        "--scope",
+        "--quiet",
+        "-p",
+        f"MemoryZSwapMax={baseline.ZSWAP_SCOPE_MAX_BY_SIDE['linux_native']}",
+        "-p",
+        f"MemoryZSwapWriteback={baseline.ZSWAP_SCOPE_WRITEBACK}",
+        "--",
+        "sh",
+        "-c",
+        "cgroup=$(cut -d: -f3 /proc/self/cgroup) && "
+        f'chown {baseline.SSH_USER}:{baseline.SSH_USER} "/sys/fs/cgroup$cgroup/memory.reclaim" '
+        '"/sys/fs/cgroup$cgroup/memory.zswap.writeback" && '
+        'exec "$@"',
+        "sh",
         "setpriv",
         "--reuid",
         baseline.SSH_USER,
@@ -234,10 +249,40 @@ def test_a_memory_workload_wraps_the_runner_once_with_ambient_sys_nice() -> None
         "--",
         "python3",
     ]
+    assert argv.count("systemd-run") == 1
+    assert argv.count("setpriv") == 1
     assert args.command == "run"
     assert args.side == "linux_native"
     assert args.iterations == 3
     assert args.workloads == ["swap-cycle"]
+
+
+def test_the_wasmtime_memory_scope_uses_its_own_measured_zswap_cap() -> None:
+    baseline = fedora_baseline()
+    command = baseline.runner_command(
+        3,
+        [{"name": "swap-cycle", "class": "memory"}],
+        None,
+        None,
+        None,
+        None,
+        None,
+        "linux-wasmtime.jsonl",
+        "linux_wasmtime",
+    )
+    argv, _ = parse_runner_command(command)
+    assert f"MemoryZSwapMax={baseline.ZSWAP_SCOPE_MAX_BY_SIDE['linux_wasmtime']}" in argv
+
+
+def test_the_linux_swap_counterparts_settle_completed_writes_before_resume(context) -> None:
+    runner = workload_runner()
+    workload = runner.selected_workload(load_workloads(), "swap-cycle")
+    for side in ("linux_native", "linux_wasmtime"):
+        argv = runner.counterpart_command(workload, side, context)
+        assert "--settle-swapcache" in argv
+        assert argv.index("--settle-swapcache") < argv.index(
+            "swap-child" if side == "linux_native" else str(GUEST_ROOT / "tools/wasmtime")
+        )
 
 
 def test_a_non_memory_workload_is_not_privilege_wrapped() -> None:

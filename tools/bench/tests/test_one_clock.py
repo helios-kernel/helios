@@ -13,12 +13,12 @@ import pytest
 from conftest import THRESHOLDS
 
 from helios_bench import runner
-from helios_bench.assemble import build_cell
+from helios_bench.assemble import assemble_report, build_cell
 from helios_bench.manifest import load_manifest
 from helios_bench.render import render_pins, render_tables
 from helios_bench.report import Clock, GuestRam, Iteration, Report, Side
 from helios_bench.runner import RunOptions, plan
-from helios_bench.sources import compared_clock, read_side_jsonl
+from helios_bench.sources import RawCell, compared_clock, read_side_jsonl
 from helios_bench.wasi_apps import fedora_baseline
 from helios_bench.workloads import load_workloads
 
@@ -146,6 +146,98 @@ def test_a_vsock_lane_names_the_host_clock_without_excuse(baseline_report: Repor
     tables = render_tables(report)
     assert "Helios compared on the host-side round trip of the inspector RPC: `hostcall-loop`" in tables
     assert "being no program launch" not in tables
+
+
+# A workload's own phase timer as the compared value.
+
+
+SWAP_CYCLE = {
+    "name": "swap-cycle",
+    "class": "memory",
+    "headline": True,
+    "description": "evict and resume a child",
+    "primary_metric_ms": "resume_ms",
+}
+
+
+def swap_cycle_series() -> list[Iteration]:
+    return [
+        Iteration(
+            index=index,
+            elapsed_ms=1_000.0 + index,
+            clock=Clock.GUEST_PROCESS,
+            host_elapsed_ms=2_000.0 + index,
+            launch_elapsed_ms=3_000.0 + index,
+            cold=index == 1,
+            metrics={"resume_ms": 100.0 + index},
+        )
+        for index in range(1, 12)
+    ]
+
+
+def assemble_swap_cycle(first_pass: bool = False) -> Report:
+    from conftest import raw_side
+
+    baseline = swap_cycle_series()
+    sides = {Side.HELIOS: raw_side({"swap-cycle": baseline})}
+    first = {Side.HELIOS: {"swap-cycle": RawCell(iterations=swap_cycle_series())}} if first_pass else None
+    fixture = next_report_fixture()
+    return assemble_report(
+        [SWAP_CYCLE],
+        sides,
+        None,
+        fixture.run,
+        fixture.hardware,
+        fixture.pins,
+        THRESHOLDS,
+        first_pass=first,
+    )
+
+
+def next_report_fixture() -> Report:
+    """The fixture metadata assembly needs, without depending on test order."""
+    from conftest import make_report
+
+    return make_report({"hostcall-loop": 20.0, "quickjs-loop": 100.5, "fs-smallfiles": 25.0})
+
+
+def test_primary_metric_ms_re_roots_the_compared_value_and_preserves_the_process_clocks() -> None:
+    report = assemble_swap_cycle(first_pass=True)
+    cell = report.workload("swap-cycle").cells[Side.HELIOS]
+    assert cell.clock is Clock.WORKLOAD_METRIC
+    assert cell.warm.median == pytest.approx(106.5)
+    iteration = cell.iterations[0]
+    assert iteration.elapsed_ms == 101.0
+    assert iteration.clock is Clock.WORKLOAD_METRIC
+    assert iteration.host_elapsed_ms == 2001.0
+    assert iteration.launch_elapsed_ms == 3001.0
+    first = report.workload("swap-cycle").first_pass[Side.HELIOS]
+    assert first.clock is Clock.WORKLOAD_METRIC
+    assert first.warm.median == pytest.approx(106.5)
+
+
+def test_primary_metric_ms_fails_fast_when_any_iteration_lacks_the_metric() -> None:
+    from conftest import raw_side
+
+    broken = swap_cycle_series()
+    broken[0].metrics = {}
+    sides = {Side.HELIOS: raw_side({"swap-cycle": broken})}
+    fixture = next_report_fixture()
+    with pytest.raises(SystemExit, match="does not report `resume_ms`"):
+        assemble_report(
+            [SWAP_CYCLE],
+            sides,
+            None,
+            fixture.run,
+            fixture.hardware,
+            fixture.pins,
+            THRESHOLDS,
+        )
+
+
+def test_the_tables_name_a_workload_metric_clock() -> None:
+    tables = render_tables(assemble_swap_cycle())
+    assert "Helios compared on the workload's own in-guest phase timer: `swap-cycle`" in tables
 
 
 # Equal guest RAM.

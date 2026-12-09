@@ -121,9 +121,23 @@ def virtio_devices(guest_arch: str) -> tuple[str, str, str]:
     if guest_arch == "x86_64":
         return "virtio-blk-pci", "virtio-net-pci", "virtio-rng-pci"
     raise SystemExit(f"unsupported Fedora guest architecture: {guest_arch}")
+
+
 DEFAULT_DISK_SIZE = "12G"
 DEFAULT_SWAP_DISK_SIZE = "1G"
 SWAP_DISK_SERIAL = "helios-swap"
+# The compressed-zswap bytes a memory workload's cgroup may hold before the
+# kernel spills further pages to the virtio-blk swap device. The global pool
+# stays at Fedora's 20% shape; these caps are what make the mixed workload's
+# incompressible quarter cross onto disk instead of disappearing into RAM.
+# They differ by side because the native and WASI children's text corpora
+# compress differently; the values are the Fedora 44 measurements that leave
+# about 7,000-8,500 pages in zswap and put about 4,000-5,000 on virtio-blk.
+ZSWAP_SCOPE_MAX_BY_SIDE = {
+    "linux_native": "16M",
+    "linux_wasmtime": "24M",
+}
+ZSWAP_SCOPE_WRITEBACK = "yes"
 DEFAULT_MEMORY = "2G"
 DEFAULT_SMP = 4
 QUICKJS_SOURCE_URL = "https://github.com/quickjs-ng/quickjs/archive/refs/tags/v0.14.0.tar.gz"
@@ -1310,9 +1324,30 @@ def runner_command(
         # the runner; the inheritable+ambient pair carries it through the
         # unprivileged execs below. `sudo` first targets root, so reset the
         # environment too: otherwise children see root's HOME and wasmtime
-        # cannot create its cache as the bench user.
+        # cannot create its cache as the bench user. The scope's cgroup cap
+        # is measured in compressed zswap bytes: compressible pages stay in
+        # RAM while the workload's incompressible quarter overflows to the
+        # virtio-blk swap device, without changing Linux's swap I/O policy.
+        # Before dropping privileges, the scope delegates exactly the two
+        # cgroup files the swap workload uses to settle completed direct
+        # writes out of swapcache; it does not delegate the rest of the tree.
         command = [
             "sudo",
+            "systemd-run",
+            "--scope",
+            "--quiet",
+            "-p",
+            f"MemoryZSwapMax={ZSWAP_SCOPE_MAX_BY_SIDE[side]}",
+            "-p",
+            f"MemoryZSwapWriteback={ZSWAP_SCOPE_WRITEBACK}",
+            "--",
+            "sh",
+            "-c",
+            "cgroup=$(cut -d: -f3 /proc/self/cgroup) && "
+            f"chown {SSH_USER}:{SSH_USER} \"/sys/fs/cgroup$cgroup/memory.reclaim\" "
+            "\"/sys/fs/cgroup$cgroup/memory.zswap.writeback\" && "
+            "exec \"$@\"",
+            "sh",
             "setpriv",
             "--reuid",
             SSH_USER,

@@ -22,8 +22,8 @@ SIDE_COLORS = {
 
 
 def plot_class(report: Report, workload_class: WorkloadClass, path: Path) -> None:
-    """Median warm wall time per side with the bootstrap interval as error
-    bars, one row per workload, log scale so start-up and compute fit."""
+    """Median warm compared time per side with the bootstrap interval as
+    error bars, one row per workload, log scale so start-up and compute fit."""
     workloads = [workload for workload in report.workloads if workload.workload_class == workload_class]
     if not workloads:
         raise ValueError(f"report has no {workload_class} workloads")
@@ -58,7 +58,7 @@ def plot_class(report: Report, workload_class: WorkloadClass, path: Path) -> Non
     axis.set_yticklabels([workload.name for workload in workloads])
     axis.invert_yaxis()
     axis.set_xscale("log")
-    axis.set_xlabel("median warm wall time, ms (log scale; bars are 95% bootstrap CI)")
+    axis.set_xlabel("median warm compared time, ms (log scale; bars are 95% bootstrap CI)")
     axis.set_title(f"{CLASS_LABELS[workload_class]} — {report.run.lane}")
     axis.legend(loc="lower right")
     axis.grid(axis="x", which="both", alpha=0.3)
