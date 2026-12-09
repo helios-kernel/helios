@@ -2,191 +2,241 @@
 
 # Helios
 
-An experimental Rust kernel that runs user programs as WebAssembly components.
+An experimental Rust operating system kernel that runs user programs as
+WebAssembly components.
 
-Helios boots on bare metal, exposes system capabilities through WIT interfaces,
-and executes user-space code inside Wasmtime with the WASI Preview 3 component
-model as its only ABI. The kernel itself is architecture-neutral; concrete
-hardware support lives in thin adaptation crates.
+Helios boots on bare metal (or hosted on a desktop OS), exposes system
+capabilities through WIT interfaces, and executes user-space code inside
+Wasmtime. WASI Preview 3 components are the primary ABI, alongside WASIX POSIX
+compatibility (`unix/`) and an optional native Linux ELF compatibility layer
+(`linux/`, behind `--features linux` on x86-64 and aarch64). The core kernel
+is `#![no_std]` and architecture-neutral; hardware support lives in thin
+backend crates.
 
 ## Highlights
 
-- **WASI Preview 3 as the syscall surface.** System services
-  (`helios:system/programs`, `net`, `stats`, `tracing`, `sync`, `serial`,
-  `instances`) are defined as WIT interfaces first, then implemented against
-  Rust traits inside the kernel. Every Phase 3 WASI proposal is served:
-  `wasi:cli`, `clocks`, `filesystem`, `random`, `sockets` in the kernel, and
-  `wasi:http` through the `http-client` kernel plugin.
-- **Architecture-neutral kernel.** `helios-kernel` is `#![no_std]` and generic
-  over a `Cpu` implementation supplied by the backend crate. No `#[cfg(target_arch)]`
-  branches leak into core logic.
-- **Trusted AOT-only program loading.** The kernel loads trusted `cwasm`
-  artifacts whose payload is a native Wasmtime precompiled ELF blob,
-  optionally followed by a Helios signature trailer that ordinary Wasmtime
-  runtimes can ignore.
-- **Async-first runtime.** A small cooperative executor built on `async-task`
-  drives futures across processors without a dedicated compile-worker pool.
-- **Kernel plugins.** Non-core kernel features may depend on `kernel plugins`:
-  ordinary user-mode wasm programs running in Wasmtime, isolated by the normal
-  runtime model, but provisioned and lifecycle-managed by the kernel.
-- **Capability-based resources.** `KernelResource<T, Rights>` carries its own
-  rights set; derived handles can only narrow permissions, never widen them.
+- **WIT-first capability ABI.** System services (`helios:system/programs`,
+  `net`, `inspect`, `tracing`, `sync`, `serial`, `instances`, `display`,
+  `input`, `audio`, `gpu`, `device`, `vsock`) are defined in WIT and backed by
+  typed Rust traits in the kernel. Every Phase 3 WASI interface is implemented
+  (`wasi:cli`, `clocks`, `filesystem`, `random`, `sockets` in the kernel;
+  `wasi:http` via the `http-client` kernel plugin), alongside WASIX (`unix/`)
+  for POSIX tools such as `dash`, `curl`, and CPython.
+- **Architecture-neutral `#![no_std]` kernel.** `helios-kernel` is generic over
+  hardware traits in `helios-hal` (`Cpu`, `AddressSpace`, `FileSystem`,
+  `NetDriver`, `MemoryBalloon`, …). No `#[cfg(target_arch)]` branches leak into
+  core logic.
+- **Trusted AOT loading and signed boot payloads.** Offline builds AOT-compile
+  boot programs and kernel plugins into a single Ed25519-signed `helios-bootfs`
+  payload (`docs/boot.md`). Outside `bootfs`, `cwasm` artifacts carry a Helios
+  signature trailer verified against the kernel's compiler signing key.
+- **Async-first multicore runtime.** A lock-free work-stealing cooperative
+  executor drives kernel tasks and Wasm fibers across processors, backed by
+  per-NUMA-node physical memory pools, demand-zero anonymous Wasm linear memory,
+  three-tier swap (zero dedup, LZ4 compressed RAM slabs, `virtio-blk` spill),
+  `virtio-balloon` free-page reporting, and VM snapshot / hibernate-resume.
+- **User-mode kernel plugins and device grants.** Non-core services run as
+  ordinary sandboxed Wasm components whose lifecycle the kernel manages: the
+  AOT `compiler-plugin`, `http-client`, GUI `compositor`, and PCI device driver
+  plugins (`hda-driver`) bound through capability-gated `device-grants`.
+- **Capability-based authority.** `KernelResource<T, Rights>` and
+  `ProcessAuthority` enforce least-privilege access across processes, devices,
+  network interfaces, and inspector sessions; derived handles can only narrow
+  rights, never widen them.
 - **Four backends.**
-  - `helios-aarch64` — ARM64 (`aarch64-unknown-none`), Limine protocol boot,
-    PL011 UART, virtio-mmio transport; the fastest surface under HVF on
-    Apple Silicon.
-  - `helios-riscv` — RISC-V 64 (`riscv64gc-unknown-none-elf`), SBI-based boot,
-    virtio-mmio transport, ns16550a UART.
-  - `helios-x86` — x86_64 (`x86_64-unknown-none`), Limine protocol boot,
-    COM1 serial, PIT-calibrated timer.
-  - `helios-hosted` — runs the kernel on top of the host OS for fast iteration
-    and testing.
-- **Inspector tooling.** `helios-inspector` is a host-side CLI that speaks the
-  same WIT interfaces over a serial transport, so a guest running in QEMU is
-  observable and controllable through the same contracts the kernel exposes
-  to its own components.
+  - `helios-x86` — x86-64 (`x86_64-unknown-none`), Limine UEFI boot, x2APIC +
+    TSC timers, ACPI, TPM 2.0, `virtio-pci` (net, blk, rng, 9p, balloon, gpu,
+    input, snd, vsock, console, iommu), PCI device grants, VT-x (`x86-vmm`).
+  - `helios-aarch64` — ARM64 (`aarch64-unknown-none`), Limine UEFI boot, GIC,
+    PL011 UART, Devicetree and ACPI, `virtio-mmio` and `virtio-pci` (`--iommu`),
+    HVF-friendly on Apple Silicon.
+  - `helios-riscv` — RISC-V 64 (`riscv64gc-unknown-none-elf`), Limine UEFI
+    boot, PLIC, NS16550A UART, `virtio-mmio` and `virtio-pci` (`--iommu`).
+  - `helios-hosted` — runs the kernel directly on a host OS for fast unit and
+    integration testing.
+- **Privilege-separated inspector.** The host `helios` CLI connects over
+  `helios://` (TLS 1.3 + Ed25519), `vsock://`, or `serial://` to a
+  three-component guest control plane (`inspector-host`, zero-authority
+  `inspector-tls`, and per-session attenuated `inspector-worker`) over the same
+  WIT surface guest programs use.
 
 ## Workspace layout
 
+### Core, HAL & ABIs
+
 | Crate | Role |
 | --- | --- |
-| `hal/` | Architecture-neutral hardware traits (`Cpu`, `FileSystem`, `NetDriver`, …) |
-| `kernel/` | Hardware-independent runtime: executor, timer, component host, trusted artifact loading, capability resources |
-| `artifact/` | Shared `cwasm` trailer parsing, signing, and trust-boundary helpers |
-| `cli/` | CLI workspace member for offline AOT, signing, and kernel bootfs prebuilds |
-| `aarch64/` | ARM64 backend (Limine boot, PL011, virtio-mmio, HVF-friendly) |
-| `riscv/` | RISC-V 64 backend (boot, trap, virtio, UART) |
-| `x86/` | x86_64 backend (bootloader entry, SMP wakeup, serial, timer) |
-| `hosted/` | Hosted backend that runs the same kernel on a normal OS |
-| `netstack/` | In-kernel TCP/UDP/ICMP network stack with BBRv3 congestion control |
-| `compiler-plugin/` | In-kernel wasm compiler, itself a kernel plugin |
-| `compiler-support/` | Shared AOT engine configuration used by the CLI and plugin |
-| `api/` | Async userland SDK for programs built as wasm components |
-| `api-macro/` | `#[helios_api::main]` proc macro |
-| `programs/init/` | Embedded init component |
-| `programs/inspector-host/` | Privilege-separated inspector control plane (Ed25519 + `postcard` auth, `MachineIdentity` signing, worker spawning) |
-| `programs/inspector-tls/` | Zero-authority pure-Rust TLS 1.3 terminator (`ProcessAuthority::empty()`) |
-| `programs/inspector-worker/` | Per-session attenuated `helios-wit-rpc` bridge executing under kernel `ProcessAuthority` |
-| `inspector/` | Host-side CLI (`shell`, `stats`, `tracing`, `repl`, `vm`) |
-| `inspector-protocol/` | Shared authentication, TLS 1.3, and wire-framing primitives for inspector sessions |
-| `virtio/` | virtio device type definitions shared across backends |
+| `hal/` | Architecture-neutral hardware traits (`Cpu`, `AddressSpace`, `FileSystem`, `NetDriver`, `DeviceGrant`, …) |
+| `kernel/` | Core runtime: executor, scheduler, memory/swap/balloon, component host, capabilities, VFS, tracing |
+| `sync/` | Kernel-safe synchronization primitives (`IrqSafeMutex`, wait queues, atomics) |
+| `artifact/` | Signed `helios-bootfs` format and `cwasm` signature trailer verification |
+| `unix/` | WASIX / POSIX compatibility layer (process table, pipes, signals, sockets, tty) |
+| `linux/` | Optional native Linux ELF ABI (`--features linux`, x86-64 & aarch64) |
 | `wit/` | Helios WIT worlds and WASI dependency snapshots |
+| `wit-rpc/`, `wit-rpc-macro/` | Typed RPC framing and code generation shared by kernel, plugins, and inspector |
+
+### Hardware backends, buses & storage
+
+| Crate | Role |
+| --- | --- |
+| `x86/`, `aarch64/`, `riscv/`, `hosted/` | Architecture and hosted kernel backends |
+| `x86-vmm/`, `vmm/` | VT-x hypervisor backend and guest VMM support |
+| `virtio/` | Shared virtio 1.2 split/packed queue engine and device drivers (net, blk, rng, 9p, balloon, gpu, input, snd, vsock, console, iommu) |
+| `acpi/`, `firmware/`, `tpm/`, `i6300esb/` | ACPI tables, UEFI/SMBIOS firmware handoff, TPM 2.0, i6300esb watchdog |
+| `netstack/` | In-kernel TCP/UDP/ICMP/DHCP/TLS-ready network stack with BBRv3 congestion control |
+| `btrfs/` | Btrfs filesystem implementation |
+| `venus/`, `venus-gen/`, `webgpu/` | Virtio-GPU Venus (Vulkan) protocol bindings and WebGPU host integration |
+
+### Userland, plugins & guest runtime
+
+| Crate | Role |
+| --- | --- |
+| `api/`, `api-macro/` | Async userland SDK and `#[helios_api::main]` proc macro |
+| `compiler-plugin/`, `compiler-support/`, `compiler-abi/` | In-kernel Wasmtime AOT compiler plugin and shared compilation settings |
+| `component-manager/` | Service supervision, capability routing, and hardware `device_match` activation |
+| `oci/` | OCI image pull, layer unpacking, and container lifecycle management |
+| `programs/init/` | Embedded init component and root supervisor |
+| `programs/inspector-host/`, `inspector-tls/`, `inspector-worker/` | Privilege-separated guest inspector control plane |
+| `programs/http-client/` | `wasi:http` kernel plugin |
+| `programs/compositor/`, `console-session/` | Display compositor and graphical console session |
+| `programs/hda-driver/` | User-mode Intel HD Audio PCI driver plugin over `helios:system/device` |
+| `programs/vmm/`, `programs/webgpu/` | User-mode VMM and WebGPU guest programs |
+
+### Host tooling & build pipeline
+
+| Crate | Role |
+| --- | --- |
+| `inspector/`, `inspector-shell/`, `inspector-protocol/` | Host `helios` CLI, interactive Nushell/REPL integration, and auth/TLS wire protocol |
+| `cli/` | `helios-cli` offline AOT compiler, `helios-bootfs` signer, Limine UEFI image builder, CI artifact fetcher |
+| `nu-shell/` | Embedded Nushell guest shell (`/bin/nu`) |
+| `ops/`, `profdata/`, `workspace-root/` | Operational helpers, PGO profile tooling, and workspace path discovery |
+| `tools/` | Benchmark harness (`tools/bench`), WASI app staging (`tools/wasi-apps`), branch-hint PGO (`tools/branch-hints`), debug log readers |
 
 ## Building
 
-Helios targets the 2024 edition and a recent nightly toolchain (WASI Preview 3
-and component-model features are still evolving upstream). From the workspace
-root:
+Helios uses Rust edition 2024 and the nightly toolchain pinned in
+`rust-toolchain.toml`. From the workspace root:
 
 ```bash
-# Hosted backend and host kernel artifacts (fastest iteration)
+# Hosted backend and host crates (fastest iteration)
 just check-host
 
-# AArch64 bare-metal backend
-just check-target aarch64-unknown-none helios-aarch64
-
-# RISC-V 64 bare-metal backend
-just check-target riscv64gc-unknown-none-elf helios-riscv
-
-# x86_64 bare-metal backend
+# Bare-metal kernel backends
 just check-target x86_64-unknown-none helios-x86
+just check-target aarch64-unknown-none helios-aarch64
+just check-target riscv64gc-unknown-none-elf helios-riscv
 
 # Full local verification sweep
 just check-all
 ```
 
 Helios depends on the `helios-kernel/wasmtime` fork through Cargo git
-dependencies in the root `Cargo.toml` (branch `helios/sync-main-52-2026-11`,
-exact commit locked in `Cargo.lock`), so no sibling checkout is required to
-build. See `docs/wasmtime.md` for local fork development with `[patch]`.
+dependencies in `Cargo.toml` (branch `helios/sync-main-52-2026-11`, pinned in
+`Cargo.lock`), so no sibling checkout is required. See
+[docs/wasmtime.md](docs/wasmtime.md) for local fork development with `[patch]`.
 
-`helios-cli` is part of the build pipeline. `kernel-prebuild` AOT-compiles the
-bootfs-managed kernel plugins and other boot artifacts and writes them as a
-`helios-bootfs` payload that reaches the kernel as a boot module (or a file
-under the hosted backend).
+`helios-cli kernel-prebuild` AOT-compiles the selected boot programs and kernel
+plugins into a signed `helios-bootfs` payload, which `helios-cli limine-uefi-image`
+packages alongside the kernel ELF into a bootable UEFI image (or passes
+directly via `--bootfs` under `helios-hosted`).
 
 ## Running
 
-The inspector launches a guest under QEMU and attaches over the guest's
-debugger component:
+The `inspector` crate builds the `helios` binary (`cargo run -p helios-inspector --`
+or `helios` once installed). It boots a guest under QEMU and attaches to the
+guest inspector stack:
 
 ```bash
-# Boot the arm64 guest with hardware virtualization on Apple Silicon
-cargo run -p helios-inspector -- vm --arch aarch64
+# Boot the latest green CI-built image directly with zero local kernel build
+cargo run -p helios-inspector -- vm --arch x86-64 --prebuilt shell -c 'echo ok'
 
-# Boot the RISC-V guest
+# Build and boot locally (x86-64, aarch64 with HVF on Apple Silicon, or riscv64)
+cargo run -p helios-inspector -- vm --arch x86-64
+cargo run -p helios-inspector -- vm --arch aarch64
 cargo run -p helios-inspector -- vm --arch riscv64
 
-# Boot the x86_64 guest (Limine UEFI entry)
-cargo run -p helios-inspector -- vm --arch x86_64
+# Boot with virtio-gpu display, input, and audio
+cargo run -p helios-inspector -- vm --arch x86-64 --gui
 ```
 
-Once attached, the inspector exposes five commands over the same WIT surface
-that guest components use internally:
+Common subcommands:
 
-- `shell` — execute a command remotely via the guest shell
-- `stats` — live TUI of kernel statistics
-- `tracing` — stream filtered trace events
-- `repl` — combined shell + stats + tracing session
-- `vm` — boot a QEMU guest and drop into a `repl` automatically
+- `vm` — build (or fetch `--prebuilt`), boot a QEMU guest, and drop into an
+  interactive session or run a single subcommand (`shell`, `exec`, `nu`, `stats`,
+  `snapshot`, `workload-bench`, …).
+- `nu` (alias `repl`) — interactive Nushell control session with live `fleet`
+  inspection commands.
+- `shell` / `exec` / `spawn` / `ps` / `kill` — run commands in `/bin/nu` (or
+  `--shell /bin/dash`) and manage guest instances.
+- `stats` / `inspect` / `tracing` / `trace` / `profile` — live TUI telemetry,
+  `/kernel/*` tree queries, filtered trace streaming, and guest profiling.
+- `oci` / `container` / `component` / `bundle` / `image` — pull OCI images,
+  manage containers and Wasm components, and build bootable disk images.
+- `login` / `whoami` / `account` / `target` — manage remote `helios://`
+  targets and Ed25519 credentials.
 
-See `docs/wasi-tools.md` for the reproducible workflow that stages the
-standard WASIX `/bin/dash` boot artifact, boots CPython with its upstream
-stdlib, and runs upstream WASI tools such as Python and curl, and
-`docs/debug-serial.md` for the guest's debug serial line, the raw
-host-side capture every session keeps of it, and how to read one.
-`docs/desktop.md` covers the guest's display, input and sound devices,
-the host display and audio backends, and how a headless session captures
-the scanout and drives the desktop; `docs/display.md` covers
-`helios:system/display`, the interface a guest draws through, and where
-its frame buffers live.
+## Documentation
+
+| Document | Topic |
+| --- | --- |
+| [docs/boot.md](docs/boot.md) | `helios-bootfs` signing, Limine UEFI handoff, splash/panic framebuffer, and `--prebuilt` CI artifacts |
+| [docs/memory.md](docs/memory.md) | Two-domain memory policy, NUMA pools, demand-zero Wasm memory, three-tier swap, and `virtio-balloon` |
+| [docs/virtio.md](docs/virtio.md) | Split/packed virtqueues, virtio device inventory, `virtio-iommu`, and hibernate/resume |
+| [docs/virtio-evaluations.md](docs/virtio-evaluations.md) | Evaluation records for unclaimed virtio devices (`rtc`, `mem`, `fs`, `pmem`) |
+| [docs/device-grants.md](docs/device-grants.md) | Capability-gated user-mode PCI/DT device drivers (`helios:system/device`, `hda-driver`) |
+| [docs/networking.md](docs/networking.md) | In-kernel `netstack`, BBRv3, `virtio-net` queues/offloads, and QEMU tap setup |
+| [docs/desktop.md](docs/desktop.md) | Display, input, audio devices, host GUI backends, and headless screenshot/input capture |
+| [docs/display.md](docs/display.md) | `helios:system/display` protocol and framebuffer ownership |
+| [docs/debug-serial.md](docs/debug-serial.md) | Platform UART vs `virtio-console` runtime debug output, raw captures, and symbol maps |
+| [docs/inspector-vsock.md](docs/inspector-vsock.md) | Running inspector RPC over `vhost-vsock` instead of the serial line |
+| [docs/wasi-tools.md](docs/wasi-tools.md) | Staging and running WASIX `/bin/dash`, CPython, curl, and upstream WASI workloads |
+| [docs/benchmarks.md](docs/benchmarks.md) | Benchmark methodology, pins, statistical gates, and full comparison tables |
+| [docs/pgo.md](docs/pgo.md) | Kernel LLVM PGO (`profile-generate`/`profile-use`) and Wasmtime branch-hint PGO |
+| [docs/wasmtime.md](docs/wasmtime.md) | Vendored Wasmtime fork revision, patch inventory, Cranelift invariants, and memory profile |
 
 ## Performance
 
 Helios is measured against Linux + Wasmtime and native Linux on the same
-machine, accelerator and virtio devices, with the same wasm precompiled by
-the same Wasmtime revision. The suite, its pins and its statistics are
-described in [docs/benchmarks.md](docs/benchmarks.md).
+machine, accelerator, and virtio devices, with the same wasm precompiled by the
+same Wasmtime revision. Methodology, pins, and full tables live in
+[docs/benchmarks.md](docs/benchmarks.md).
 
-<!-- helios-bench:begin run=33959252438 -->
-Numbers below are from CI run [33959252438](https://github.com/helios-kernel/helios/actions/runs/33959252438) on GitHub's shared runners in advisory mode: they show the shape of the comparison, not a publishable result, until the dedicated runners described in [docs/benchmarks.md](docs/benchmarks.md) exist.
+<!-- helios-bench:begin run=48180567747 -->
+Numbers below are from CI run [48180567747](https://github.com/helios-kernel/helios/actions/runs/48180567747) on GitHub's shared runners in advisory mode: they show the shape of the comparison, not a publishable result, until the dedicated runners described in [docs/benchmarks.md](docs/benchmarks.md) exist.
 Each cell is the median warm wall time in milliseconds with its 95% bootstrap interval; the "vs" columns divide the other side's median by Helios's, so above 1x Helios is faster. Same QEMU, accelerator, vCPUs, memory and virtio devices on every side; Linux + Wasmtime runs the same wasm precompiled by the same Wasmtime revision Helios vendors. Methodology, pins and the full tables: [docs/benchmarks.md](docs/benchmarks.md).
 
-**x86-64-kvm** — AMD EPYC 7763 64-Core Processor, kvm, noise floor +15.1%
+**x86-64-kvm** — AMD EPYC 9V45 96-Core Processor, kvm, noise floor +4.6%
 | Workload | Helios | Linux + Wasmtime | Native Linux | vs Wasmtime | vs native |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `quickjs-loop` (headline) **parity bug** | 43.0 [41.0, 45.0] | 26.8 [26.6, 27.1] | 31.1 [31.0, 31.2] | 0.62x | 0.72x |
-| `cpython-json` (headline) **parity bug** | 312 [306, 314] | 95.3 [93.7, 95.8] | 40.8 [40.6, 41.1] | 0.30x | 0.13x |
-| `instance-startup-100` (headline) | **failed** | n/a | n/a | n/a | n/a |
-| `spawn-wait` (headline) | 460 [458, 460] | 1,200 [1,189, 1,207] | 51.6 [50.8, 52.4] | 2.61x | 0.11x |
-| `hostcall-loop` (headline) | 925 [918, 934] | 482 [481, 483] | 68.3 [68.2, 68.7] | 0.52x | 0.07x |
-| `pipe-pingpong` (headline) | 432 [429, 434] | 1,185 [1,153, 1,246] | 555 [551, 562] | 2.75x | 1.29x |
-| `sched-tasks` (headline) | 346 [342, 347] | n/a | 132 [131, 134] | n/a | 0.38x |
-| `fs-smallfiles` (headline) | 108 [104, 112] | n/a | 101 [100.0, 101] | n/a | 0.93x (within noise) |
-| `tcp-throughput` (headline) | **failed** | n/a | 495 [489, 507] | n/a | n/a |
-| `tcp-latency` (headline) | **failed** | **failed** | **failed** | n/a | n/a |
+| `quickjs-loop` (headline) | 9.57 [9.41, 9.77] | 14.5 [14.4, 14.7] | 24.2 [23.9, 24.4] | 1.52x | 2.53x |
+| `cpython-json` (headline) | 45.4 [45.1, 45.6] | 61.4 [61.0, 62.0] | 29.3 [28.9, 29.5] | 1.35x | 0.64x |
+| `instance-startup-100` (headline) | 6.74 [6.62, 7.02] | 268 [267, 271] | 19.4 [18.8, 19.8] | 39.75x | 2.88x |
+| `spawn-wait` (headline) | 9.50 [9.43, 9.66] | 1,024 [1,019, 1,029] | 30.5 [30.2, 31.4] | 107.76x | 3.21x |
+| `hostcall-loop` (headline) | 21.7 [21.6, 21.8] | 349 [348, 351] | 55.2 [54.9, 55.7] | 16.10x | 2.55x |
+| `pipe-pingpong` (headline) | 97.3 [97.0, 97.5] | 768 [755, 781] | 461 [459, 466] | 7.89x | 4.74x |
+| `sched-tasks` (headline) | 33.1 [32.9, 33.2] | uncompared | 121 [119, 125] | n/a | 3.65x |
+| `fs-smallfiles` (headline) | 28.5 [26.7, 33.1] | 419 [415, 425] | 88.7 [87.7, 89.4] | 14.68x | 3.11x |
+| `tcp-throughput` (headline) | 14.8 [13.4, 16.1] | 157 [153, 163] | 172 [167, 179] | 10.60x | 11.61x |
+| `tcp-latency` (headline) | 219 [215, 225] | 618 [601, 653] | 463 [439, 475] | 2.82x | 2.11x |
+| `swap-cycle` (headline) | 38,032 [37,980, 38,118] | **failed** | **failed** | n/a | n/a |
+- `sched-tasks` is not compared on Linux + Wasmtime: Wasmtime's CLI has no cooperative scheduler for a guest's tasks to run against; the native Linux thread row is the only reference.
 <!-- helios-bench:end -->
 
-## Kernel Plugins
+## Kernel plugins
 
-Helios uses `kernel plugin` as an architectural term for a very specific
-execution model:
+A *kernel plugin* in Helios is an ordinary user-mode Wasm component isolated by
+the normal Wasmtime sandbox, whose provisioning, authority grants, and restart
+lifecycle are managed by the kernel:
 
-- A kernel plugin is a normal user-mode wasm program.
-- It runs inside Wasmtime like any other user program.
-- It is isolated by the normal runtime model rather than by a special kernel
-  execution class.
-- The kernel provisions it and controls its lifecycle.
-- Non-core kernel functionality may depend on kernel plugins.
-
-The compiler is one such kernel plugin. It is bootfs-provisioned, loaded early,
-and trusted by the kernel to emit signed `cwasm` artifacts for raw wasm inputs.
+- `compiler-plugin` — compiles raw Wasm modules into signed `cwasm` artifacts.
+- `http-client` — implements outbound `wasi:http` on top of `wasi:sockets`.
+- `compositor` — drives the display and routes input events for GUI sessions.
+- `hda-driver` — user-mode Intel HD Audio PCI driver backed by `device-grants`.
 
 ## Status
 
-Helios is an experimental personal project. Interfaces, worlds, and the
-Wasmtime pin are expected to move frequently. There is no stability promise
-on any public surface at this point.
+Helios is an experimental personal project. Interfaces, WIT worlds, and the
+Wasmtime pin move frequently; there is no API stability promise.
 
 ## License
 

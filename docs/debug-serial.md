@@ -1,56 +1,59 @@
-# The debug serial line
+# Debug console, `virtio-console`, and raw captures
 
-Every Helios guest under `helios vm` gets one 16550 bound to a
-Unix socket in the VM's runtime directory. It carries three things at
-once: the kernel console mirror, the embedded debugger's `[KDBG …]`
-stage markers, and — under `--rpc-transport serial`, the default — the
-inspector RPC itself. `docs/inspector-vsock.md` covers moving the RPC
-off it.
+Every Helios guest booted under `helios vm` (without `--serial-stdio` or
+`--serial-pty`) exposes two host-connected debug channels backed by one shared
+capture file:
+
+1. **Platform UART (`helios-debug-serial`, `debug.sock`).** A 16550 / PL011 /
+   NS16550A serial port that carries early boot output, `[KDBG …]` stage
+   markers, panic reports, fallback logs, and — under `--rpc-transport serial`
+   (the default) — inspector RPC frames (`docs/inspector-vsock.md` covers
+   moving RPC onto `vhost-vsock`).
+2. **Runtime `virtio-console` (`helios-virtio-console`, `console.sock`).** A
+   single-port `virtio-console` device (`virtio/src/console.rs`,
+   `virtio-serial-pci` on x86-64 / `--iommu` or `virtio-serial-device` on
+   MMIO targets). Once virtio discovery brings it online, `DebugConsole`
+   routes runtime kernel console and tracing records over its `transmitq` in up
+   to 1 KiB DMA descriptors instead of byte-by-byte UART PIO exits.
+
+Early boot and panics never depend on `virtio-console`: before virtio is up, on
+a panic, under `--serial-stdio`/`--serial-pty`, during hibernate/resume
+quiesce, or if `try_lock` contends, `DebugConsole` falls straight back to the
+platform UART.
 
 ## The raw capture
 
-The line is bound as a named chardev, and the chardev keeps a log:
+The inspector truncates `<runtime>/debug-serial.log` (or `--debug-serial-log
+<PATH>`) once before launching QEMU and opens both chardevs with
+`logappend=on` (`O_APPEND`) so UART and `virtio-console` writes share one
+capture file without clobbering each other's offsets:
 
-```
+```text
+-chardev socket,id=helios-virtio-console,path=<sockets>/console.sock,\
+         server=on,wait=off,logfile=<runtime>/debug-serial.log,logappend=on
 -chardev socket,id=helios-debug-serial,path=<sockets>/debug.sock,\
-         server=on,wait=on,logfile=<runtime>/debug-serial.log,logappend=off
+         server=on,wait=on,logfile=<runtime>/debug-serial.log,logappend=on
 -serial chardev:helios-debug-serial
 ```
 
-`<sockets>` is not the runtime directory. A unix socket path is bounded
-by `sockaddr_un::sun_path` — 108 bytes on Linux, 104 on macOS — and the
-runtime directory is the caller's, named for a human and nested as
-deeply as the caller likes; the benchmark suite's paired mode nests it
-per image and per workload, which is how run 33993027470 lost a lane to
-a monitor socket QEMU refused at 116 bytes. So the inspector puts
-`debug.sock`, `monitor.sock` and `qmp.sock` in a short directory of its
-own under `$XDG_RUNTIME_DIR` (or the system temporary directory) and
-links it as `<runtime>/sockets`, which is where a retained runtime
-directory says to look. A path that cannot fit even there is refused
-before QEMU starts, naming the path and the limit.
+`helios-virtio-console` is passed before `helios-debug-serial` because QEMU
+blocks option parsing inside `accept()` on `wait=on`.
 
-`debug-serial.log` is a byte-for-byte copy of the line, written by QEMU
-as it accepts each byte, before anything on the host frames it.
-`--debug-serial-log <PATH>` puts it somewhere else; the runtime
-directory is otherwise where it lands, so `--keep-runtime-dir` (and
-every CI lane, which already keeps its runtime directories) collects it
-with the QEMU log and the guest console.
+`<sockets>` is a short directory under `$XDG_RUNTIME_DIR` (or the system temp
+directory), symlinked as `<runtime>/sockets`, keeping `debug.sock`,
+`console.sock`, `monitor.sock`, `qmp.sock`, and `vnc.sock` well under the
+103-byte `sockaddr_un::sun_path` portability limit across Linux and macOS. A
+path that still exceeds that limit is refused before QEMU starts.
 
-The capture exists because a byte can be lost in two places and the
-guest cannot tell them apart — its transmit succeeds either way:
+`debug-serial.log` records every byte QEMU accepts before host framing runs, so
+`--keep-runtime-dir` (and CI lanes) retain ground truth for diagnosing framing
+loss:
 
-- **Below the host.** QEMU's 16550 model hands each byte to the chardev
-  and, when the host socket is not writable, re-arms a writability
-  watch a bounded number of times (`MAX_XMIT_RETRY`) before discarding
-  the byte outright. Nothing is logged and nothing is reported. This is
-  what a host that stops draining the socket costs.
-- **In the reader.** The inspector frames the line into guest lines and
-  parses the stage markers out of them.
-
-A marker already broken in `debug-serial.log` was lost below the host; a
-marker whole there and broken in the inspector's output was lost by the
-reader. That is the whole point of the file: the two failures look
-identical in the inspector's log and nowhere else.
+- **Lost below the host:** QEMU's UART model drops bytes silently when the host
+  socket stays unwritable past `MAX_XMIT_RETRY`. A marker already broken in
+  `debug-serial.log` was lost below the host.
+- **Lost in the reader:** A marker intact in `debug-serial.log` but broken in
+  inspector output was lost in host-side framing.
 
 ## Reading a capture
 
@@ -58,100 +61,68 @@ identical in the inspector's log and nowhere else.
 python3 tools/debug-serial-report.py <runtime-dir-or-capture> ...
 ```
 
-It prints each capture's stage markers in order and exits non-zero when
-one of them is broken. The kernel writes a marker as `\n[KDBG <stage>]\n`
-as one segment through the line's single owner
-(`kernel/src/io/debug_serial.rs`), so in a whole capture every marker
-sits on a line of its own. A marker sharing its line with another, or
-one that never closes before the newline, is bytes the guest wrote and
-the host never received.
-
-Passing a directory walks it, which is how a lane checks every VM it
-booted in one step. `smoke-x86-64` and both `bench` lanes run it.
+The script prints each capture's `[KDBG <stage>]` markers in order and exits
+non-zero if any marker is truncated or interleaved. The kernel emits each
+marker as `\n[KDBG <stage>]\n` as a single atomic segment through
+`DebugConsole`, so every intact marker occupies its own line. Passing a
+directory walks all retained VM captures inside it.
 
 ## One owner
 
-Three producers share the line and two of them are byte streams a host
-reader has to tell apart, so the kernel gives the port exactly one
-owner: `DebugConsole` in `kernel/src/io/debug_serial.rs`. A backend
-supplies only how the port is reached (`DebugSerialAccess`); nothing
-else writes to it.
+Multiple producers share the console path, so the kernel assigns one owner:
+`DebugConsole` in `kernel/src/io/debug_serial.rs`. Each backend provides only
+port access (`DebugSerialAccess`), plus optional registration of an online
+`virtio-console` transmit sink; nothing else writes directly to the console.
 
-The unit the owner keeps indivisible is a **segment**:
+The indivisible unit is a **segment**:
 
-- one complete kernel console record — a tracing event, a `[KDBG …]`
-  marker, a kernel diagnostic;
-- one complete guest write, which for the debugger is exactly one RPC
-  frame, because its transport puts a frame on the wire with a single
-  `serial.write`;
-- one line-sized piece of a guest byte stream (stdout, stderr), cut at
-  a newline so a console record lands between the guest's lines and
-  never inside one.
+- one complete kernel console record (tracing event, `[KDBG …]` marker, or
+  diagnostic line);
+- one complete guest write (a single RPC frame when inspector RPC uses the
+  serial transport);
+- one line-sized piece of guest stdout/stderr cut at a newline so kernel logs
+  never split a guest output line.
 
-Two segments never interleave, which is what lets the host read the
-line by scanning for the RPC frame magic and treating everything else
-as console text. Before that owner existed, a console record emitted on
-one processor could land between a frame's magic and the end of its
-payload, and the reader — already committed to the length it read —
-took whatever was there (#103).
+Because segments never interleave, the host reader can scan the serial stream
+for RPC frame magic and treat all other bytes as console text.
 
-Waiting for the port is never a stall the machine pays for. A kernel
-record that finds the port owned hands its bytes to that owner over a
-lock-free queue and returns, which is what makes an interrupt handler
-safe on the very processor that is transmitting. Guest bytes never
-queue: their host functions yield to the executor and offer the same
-bytes again, so a guest writing faster than the UART drains is
-throttled by the device rather than by kernel memory.
+Waiting for transmit never stalls a processor or an interrupt handler:
 
-The panic report is the one deliberate exception. A panicking processor
-cannot wait for a port another processor may never release, so it
-writes straight at the register, allocation-free and lock-free, and
-accepts that it may cut into whatever was on the wire. It emits the
-`PanicInfo` body before a final `Kernel panic:` line. The host frame
-scanner ends the session at that marker and includes its bounded
-look-back, so putting the marker first would retain the location while
-losing the exception message on the following line. The readiness reader
-still recognizes the body's `panicked at` line and collects its trailer.
+- A kernel record that finds the console busy enqueues its bytes on a lock-free
+  queue for the current owner and returns immediately.
+- Guest writes never buffer unboundedly in kernel memory: their host calls
+  yield to the executor and retry until the transport accepts the bytes.
+- **Panics** bypass locks and DMA entirely, writing straight to the platform
+  UART register (`PanicInfo` body followed by a final `Kernel panic:` line so
+  the host session scanner retains the full exception message within its
+  look-back window).
 
-The benchmark suite retains raw runtime logs even when `--keep-going`
-turns individual workload failures into report cells instead of a failed
-shell step. Those logs are the diagnostic record behind an incomplete
-paired gate. Kernel images contain their build's signing material, so
-neither complete ELFs nor code/data dumps are diagnostic artifacts.
-`helios-bench symbols --root <checkout> --out-dir <directory>` exports only
-defined function names, addresses and sizes, the ELF type and load-segment
-layout, entry point, and the image's SHA-256. Object symbols, code bytes,
-data bytes, and debug sections are not exported. Missing images or
-function symbol tables fail the export rather than produce an empty map.
+## Diagnostic symbol maps
 
-The CI workload lane uploads these JSON snapshots immediately after
-building, before network setup or guest boot, as
-`bench-<lane>-kernel-symbols` with seven-day retention. The paired suite
-retains both images' snapshots with its runtime logs. Match the failed
-boot's image identity, subtract the load slide printed by Limine from the
-reported instruction pointer, and locate that ELF-relative address in
-the function ranges. A map rebuilt from another revision is not that
-run's symbol map.
+Kernel images carry build signing metadata, so raw ELFs are never uploaded as
+diagnostic artifacts. Instead, `helios-bench symbols --root <checkout>
+--out-dir <directory>` exports only defined function names, addresses, sizes,
+ELF load-segment layout, entry point, and the image SHA-256 — no code, data,
+or debug sections.
 
-## Keeping the line drained
+CI workload lanes upload these JSON symbol maps as
+`bench-<lane>-kernel-symbols` (retained alongside paired-suite runtime logs).
+To symbolize a crash address, match the boot's image identity, subtract the
+Limine load slide from the reported instruction pointer, and look up the
+ELF-relative offset in the matching run's exported map.
 
-Byte loss below the host is a host-side defect, so the inspector's side
-of the socket is written to make it impossible:
+## Keeping the sockets drained
 
-- the debug serial is read in whole chunks, never a byte per wakeup
-  (`SerialLines`, `inspector/src/ready.rs`), and framing a line is a
-  scan of bytes already taken;
-- the console echo renders on its own thread, so a write to the
-  inspector's stderr — a pipe in every CI lane — is never time the
-  socket is not being read;
-- the boot-marker reader hands the transport on the moment it frames
-  `[KDBG run:begin]`, with the bytes it had already read past the marker
-  replayed ahead of the transport, so the RPC client's reader starts on
-  the byte after the marker. Nothing waits for the line to go quiet: a
-  guest that keeps printing through the handover (a plugin the kernel
-  starts at boot, say) would lose every one of those lines to such a
-  wait (#343).
+Because the UART has no hardware flow control, anything unconsumed by the host
+is discarded by QEMU. The inspector prevents host-side drops by:
 
-Anything added between one read of this socket and the next has to be
-bounded and non-blocking. The line has no flow control: what the host
-does not take, QEMU throws away.
+- reading the debug serial socket in whole chunks (`SerialLines` in
+  `inspector/src/ready.rs`) and scanning buffered bytes without per-byte
+  wakeups;
+- draining the runtime `virtio-console` socket concurrently on its own reader
+  loop;
+- rendering console echo on a dedicated thread so a slow stderr pipe never
+  stalls socket reads;
+- handing the serial transport to the RPC client immediately upon framing
+  `[KDBG run:begin]`, replaying any bytes already buffered past the marker
+  without waiting for the line to go quiet.

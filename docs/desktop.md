@@ -230,7 +230,8 @@ the interval between starting the program and the first statement:
 ```bash
 ./target/release/helios vm --arch x86-64 --release --accel kvm \
     --desktop --display none \
-    --boot-program dash --boot-program debugger --boot-program input-test \
+    --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+    --boot-program input-test \
     input tools/desktop/input-probe.input \
       --run /bin/input-test --run-arg --seconds --run-arg 12 \
       --settle-seconds 3 --interval-ms 200
@@ -303,7 +304,8 @@ audio-test:done latency-bytes=1920 xruns=0
 ```bash
 ./target/release/helios vm --arch x86-64 --release --accel kvm \
     --audiodev "wav:$PWD/tone.wav" \
-    --boot-program dash --boot-program debugger --boot-program audio-test \
+    --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+    --boot-program audio-test \
     shell -c '/bin/audio-test --seconds 2'
 ```
 
@@ -379,7 +381,8 @@ left.
 ```bash
 ./target/release/helios vm --arch x86-64 --release --accel kvm \
     --desktop --display none \
-    --boot-program dash --boot-program debugger --boot-program display-test \
+    --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+    --boot-program display-test \
     screendump \
       --run /bin/display-test --run-arg --seconds --run-arg 20 \
       --settle-seconds 2 target/probe/drawn.png

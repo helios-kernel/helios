@@ -18,7 +18,7 @@ Three sides, on one machine, in one workflow run:
 
 | Side | What runs | Where |
 | --- | --- | --- |
-| Helios | the kernel under QEMU, programs as signed `cwasm` | `helios-inspector vm … workload-bench` |
+| Helios | the kernel under QEMU, programs as signed `cwasm` | `helios vm … workload-bench` |
 | Linux + Wasmtime | the same wasm, precompiled by `wasmtime compile` from the same Wasmtime release Helios vendors, run by `wasmtime run --allow-precompiled` inside a Fedora guest | `tools/wasi-apps/fedora_qemu_baseline.py` |
 | Native Linux | a C or distribution-native equivalent inside the same Fedora guest | same guest, `tools/bench/native/*.c` |
 
@@ -335,8 +335,8 @@ either on `vm` (before the session action runs) or on `tracing`
 
 ```bash
 helios vm --arch x86-64 --release --accel kvm \
-    --boot-program dash --boot-program debugger --boot-program python3 \
-    --no-compiler-plugin \
+    --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+    --boot-program python3 --no-compiler-plugin \
     --enable-target helios_kernel::exec::phases \
     shell --shell /bin/dash -c 'python3 -c "print(1)"; python3 -c "print(2)"'
 ```
@@ -570,97 +570,35 @@ only render from reports committed under `docs/benchmarks/runs/<id>/`
 own run id differs, and the `tooling` job of the workflow re-renders the
 committed sections and fails when the text no longer matches the report.
 
-## Cells that are known to fail
+## Failed cells and execution bounds
 
-A red cell in a published table is either a bug of ours with an issue
-number or a limit of the runner, and the table says which. The report's
-`failures` map carries the harness's own reason for every one of them, so
-the table is generated from what the run actually saw rather than from
-this page.
-
-These are the cells that failed in run 33959252438, the run the results
-below are rendered from, and why:
-
-| Cell | Sides | Why |
-| --- | --- | --- |
-| `instance-startup-100`, `instance-startup-500` | Helios | The kernel heap was a fixed quarter of the guest and an instance costs it ~8.1 MiB, so the 46th spawn was refused with a typed `SpawnErrorKind::OutOfMemory` while the user pool was untouched (#130, fixed since; see `docs/memory.md`). The next ceiling was the executor's fixed 768 KiB instance task share at about ninety instances (#159, #142, fixed since: the arena is a share of the machine and its bytes are fungible across block classes). `instance-startup-100` gates the lane again; `instance-startup-500` does not, because 500 instances want about 6.1 GiB of guest and the lane's has 2 GiB. `instance-startup-500`'s Linux half is skipped by name, because a cell whose Helios half cannot be measured has nothing to compare against; `instance-startup-100` runs on both sides. |
-| `tcp-throughput`, `wasi-tcp-throughput`, `wasix-tcp-throughput` | Helios | The guest receive path stops answering and the workload's own deadline fails it (#143). |
-| `curl-http-throughput` | Helios | Never reached: the `net` class spent its share of the Helios side's budget on the three cells above and was killed at 589 s, so this one is recorded as unmeasured rather than left out. |
-| `tcp-latency` | all three | The driver bound the host echo server to 127.0.0.1 while every side reaches the host at the lane's `net_host` (10.77.0.1 on this lane), so no side could connect and all three exited non-zero (#150, fixed since). |
-
-The refusal behind #130 was correct for the pool it was asked about and
-wrong about which pool had run out. `docs/memory.md` states the
-relationship between guest memory and the two domains that replaced it:
-all usable memory is user pool and the kernel heap draws on it, so the
-instance ceiling is a property of the guest's memory. With that fixed the
-density workload reached instance 104 and was refused by the executor's
-fixed 768 KiB instance task share instead (#159). That arena is sized
-from the boot memory plan now — 7.25 MiB per processor on this lane's
-2 GiB guest — and buddy-split, so freed bytes serve any block class
-(#142). `instance-startup-100` is back in the gating set;
-`instance-startup-500` stays out against the guest's memory rather than
-against the executor.
-
-The per-processor task arena that #132 records — where the density cells'
-refused spawns cost every later spawn in the same guest — did not recur
-in this run: `spawn-wait` and `process-startup` were both measured after
-them.
+A failed cell in a rendered table is recorded directly from the report's
+`failures` map rather than omitted: every harness runs with `--keep-going`,
+records the failing workload and reason, excludes it from ratios and gates,
+and prints the reason below the class table. Any new failure or `parity_bug`
+flag in a run is a defect to investigate and file with the run's report and
+runtime logs.
 
 ### Nothing in the run is unbounded
 
-A guest that stops answering is the failure mode this suite meets most
-often, and it is bounded three times over, because each bound catches
-what the one below it cannot see.
+A guest that stops answering is bounded at three layers so a hang never stalls
+a runner indefinitely:
 
 - **Per iteration.** Every workload iteration runs under
-  `--workload-timeout-seconds`; the iteration that elapses is a failed
-  cell naming the workload and the iteration.
-- **Per guest step.** The steps around the workloads — the profiler
-  hand-off, the profile and metric reads, the tracing fetch — talk to the
-  same guest, so they run under the same deadline. Without that, a run
-  whose workloads were all recorded still sat on a dead VM: run
-  33952047436 hung there for ninety-five minutes with QEMU alive behind
-  it, until CI cancelled the job.
-- **Per side.** `--helios-side-timeout-seconds` bounds the whole Helios
-  side, and every boot inside it shares it out as the run goes: one boot
-  per class (or, paired, one per workload per image), plus the control
-  workload before and after for each image, plus one profile boot per
-  unit per image (above) unless `--no-profile-boot`. Nothing is reserved off the
-  front — the builds happen before the budget starts, and the control
-  boots are counted among the boots rather than set aside at the
-  per-boot cap, which is what made run 33997256902 refuse all
-  forty-eight of its boots as over budget without booting once. Each
-  boot may take at most its share of what is left, so a boot that
-  finishes early widens the share of every boot behind it and the ones
-  at the end are protected by the same arithmetic as the ones at the
-  start. A boot that never reaches the debugger answers no deadline at
-  all, so this is what keeps a wedged boot costing one boot rather than
-  the lane, and a side that measured nothing fails the run naming why
-  its first boot was refused. The Linux side has had the same bound as
-  `--side-timeout-seconds` since it lost a side to one hung workload.
+  `--workload-timeout-seconds`; an elapsed iteration records a failed cell
+  naming the workload and iteration.
+- **Per guest step.** Surrounding RPC steps (profiler hand-off, metric reads,
+  tracing fetch) share the same deadline so a dead guest cannot stall cleanup.
+- **Per side.** `--helios-side-timeout-seconds` (and `--side-timeout-seconds`
+  on the Linux side) bounds the entire side after builds complete, dividing
+  remaining time across remaining boots so a wedged boot costs only its own
+  slice rather than the whole job.
 
-A bound says that the guest stopped answering, not what it was doing
-instead. So when an iteration or a guest step times out, the inspector
-first asks QEMU — before anything else is sent to the guest — for every
-vCPU's registers (`info registers -a`) and local APIC (`info lapic`,
-per vCPU), and appends the raw text to `<runtime>/vcpu-state.log`. The
-run log then carries one line per vCPU: its RIP, the kernel function
-containing it, whether interrupts were enabled and whether it was
-halted. The RIP is symbolised against the kernel ELF the session booted,
-shifted by the load base the x86 kernel logs at boot (`kernel image
-loaded virtual_base=…` in `debug-serial.log`). Every bench boot gets
-the inspector's QMP socket for this; the capture is x86-64 only, and a
-capture that cannot be taken says why beside the timeout, which is
-still what the cell records.
-
-The bugs the first runs of this suite found are fixed: the x86 kernel
-refusing a multi-queue `vhost` tap (#91), a user-mode spawn storm
-panicking the kernel through the task arena (#94), the OOM killer
-condemning a fresh victim per grow attempt (#100) and then panicking on
-an already-inactive instance (#114), the guest receive path stalling
-around 300 KB (#93), and two guests sharing one runtime directory (#98).
-A cell that fails now is news, and belongs in a new issue quoted from the
-report.
+When an iteration or guest step times out on x86-64, the inspector queries QEMU
+over QMP (`info registers -a` and `info lapic` per vCPU), writes the raw dump
+to `<runtime>/vcpu-state.log`, and logs each vCPU's symbolized RIP (shifted by
+the Limine `virtual_base`), interrupt state, and halt state alongside the
+timeout.
 
 ## One lane, and why
 
@@ -704,16 +642,14 @@ second image has to be built.
 Every Helios row is timed host-side around the inspector's
 `programs.exec` RPC, so the transport that RPC rides is inside the
 number. The lane names it: `rpc_transport = "vsock"` in `manifest.toml`
-puts the RPC on vhost-vsock, the virtio debug transport AGENTS.md
-prescribes, and `.github/actions/vhost-vsock` provisions the device on
-the runner. The inspector's default, the debug serial line, is QEMU's
-16550 on x86-64 — one I/O-port exit per byte in each direction, and a
-guest reader that yields between polls — and cost 10–20 ms inside every
-elapsed before the lane moved (#413: `instance-startup-1` measured
-22 ms around a 1.4 ms batch). `host-check` reports a host whose
+puts the RPC on `vhost-vsock` (provisioned by `.github/actions/vhost-vsock`
+on CI runners), while runtime kernel diagnostics travel over `virtio-console`
+(`docs/debug-serial.md`). The inspector's default, `--rpc-transport serial`,
+uses QEMU's 16550 on x86-64 — one I/O-port exit per byte in each direction —
+adding 10–20 ms to host-side round trips. `host-check` reports a host whose
 `/dev/vhost-vsock` is not usable as a deviation, the run record's `vm`
 provenance and the report's pins name the transport, and a lane on a
-host with no vhost-vsock (macOS) says `serial` and is read as such.
+host with no `vhost-vsock` (macOS) uses `serial`.
 
 On a `serial` lane that reading would put the serial line inside every
 Helios launch and nothing like it inside the Linux column, which is
@@ -990,94 +926,119 @@ left of it Helios is slower, and bars inside the noise floor mean nothing.
 
 ## Results
 
-<!-- helios-bench:begin run=33959252438 -->
-Rendered from CI run [33959252438](https://github.com/helios-kernel/helios/actions/runs/33959252438) by `helios-bench render docs --run 33959252438`; the reports it was rendered from are committed under `docs/benchmarks/runs/33959252438/`.
+<!-- helios-bench:begin run=48180567747 -->
+Rendered from CI run [48180567747](https://github.com/helios-kernel/helios/actions/runs/48180567747) by `helios-bench render docs --run 48180567747`; the reports it was rendered from are committed under `docs/benchmarks/runs/48180567747/`.
 
 ### Lane `x86-64-kvm`
 
-Advisory: this report is from `GitHub Actions 1000006547`, not a dedicated runner. Its numbers show the shape of the comparison, not a publishable result.
+Advisory: this report is from `GitHub Actions 1002749210`, not a dedicated runner. Its numbers show the shape of the comparison, not a publishable result.
 
 | Pin | Value |
 | --- | --- |
-| Helios | `5b9c36c5cf28e2bc51ae3514d23d1b31f2f236c6` |
-| Vendored Wasmtime | `6bbaceda21b3de992508f1c26e45f66bfd175e68` |
+| Helios | `649a628ce8680c6704771555fc6c2acc19b4a58c` |
+| `helios-inspector`/`helios-cli` | `649a628ce8680c6704771555fc6c2acc19b4a58c` |
+| Vendored Wasmtime | `effe8f3fdd127abaceb968941c188cf8ecf23770` |
 | Wasmtime on Linux | `wasmtime-v48.0.0-x86_64-linux` |
 | Fedora image | `28680fe5b371a5a8…` |
 | QEMU | pinned `8.2.2`, ran `8.2.2` |
 | Guest | 4 vCPUs, 6G (Helios) / 4G (Linux), `tap` network, virtio-blk-pci, virtio-net-pci, virtio-rng-pci |
-| Host | AMD EPYC 7763 64-Core Processor, 4 logical CPUs, kvm |
-| Noise floor | +15.1% from `quickjs-loop` before and after the suite |
+| Host | AMD EPYC 9V45 96-Core Processor, 4 logical CPUs, kvm |
+| Host gate | not applicable: `kern.memorystatus_vm_pressure_level` is a macOS interface and no equivalent reading is taken on a Linux host |
+| Noise floor | +4.6% from `quickjs-loop` before and after the suite |
 
 #### Instance start-up
 
-![Instance start-up on x86-64-kvm](benchmarks/runs/33959252438/x86-64-kvm-startup.svg)
+![Instance start-up on x86-64-kvm](benchmarks/runs/48180567747/x86-64-kvm-startup.svg)
 
 | Workload | Helios | Linux + Wasmtime | Native Linux | vs Wasmtime | vs native |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `instance-startup-1` | 16.0 [15.0, 19.0] (rejected) | 6.74 [6.45, 6.83] | 0.76 [0.71, 0.91] | n/a | n/a |
-| `instance-startup-100` (headline) | **failed** | n/a | n/a | n/a | n/a |
-| `instance-startup-500` | **failed** | n/a | n/a | n/a | n/a |
-| `spawn-wait` (headline) | 460 [458, 460] | 1,200 [1,189, 1,207] | 51.6 [50.8, 52.4] | 2.61x | 0.11x |
-| `process-startup` | 374 [334, 414] | n/a | 29.6 [29.4, 29.7] | n/a | 0.08x |
+| `instance-startup-1` | 1.01 [0.91, 1.07] | 5.89 [5.83, 6.08] | 0.54 [0.51, 0.59] | 5.81x | 0.53x |
+| `instance-startup-100` (headline) | 6.74 [6.62, 7.02] | 268 [267, 271] | 19.4 [18.8, 19.8] | 39.75x | 2.88x |
+| `instance-startup-500` | 45.2 [44.8, 46.0] | uncompared | uncompared | n/a | n/a |
+| `spawn-wait` (headline) | 9.50 [9.43, 9.66] | 1,024 [1,019, 1,029] | 30.5 [30.2, 31.4] | 107.76x | 3.21x |
+| `process-startup` | 10.2 [9.63, 10.8] | 107 [105, 109] | 26.3 [26.2, 26.5] | 10.56x | 2.59x |
+| `boot-to-ready` | 4,048 [3,929, 4,183] | uncompared | uncompared | n/a | n/a |
+- `instance-startup-500` is not compared on Linux + Wasmtime: 500 concurrent instances want about 6.1 GiB of guest memory before the kernel's own baseline and the lane's guests have less, so neither Linux side can run it; the Helios half is still attempted and its failure recorded.
+
+- `instance-startup-500` is not compared on Native Linux: 500 concurrent instances want about 6.1 GiB of guest memory before the kernel's own baseline and the lane's guests have less, so neither Linux side can run it; the Helios half is still attempted and its failure recorded.
+
+- `boot-to-ready` is not compared on Linux + Wasmtime: VM boot timing measures Helios bring-up across every suite boot; the Linux guest is booted once up front rather than per workload unit.
+
+- `boot-to-ready` is not compared on Native Linux: VM boot timing measures Helios bring-up across every suite boot; the Linux guest is booted once up front rather than per workload unit.
+
 
 #### Host call vs syscall
 
-![Host call vs syscall on x86-64-kvm](benchmarks/runs/33959252438/x86-64-kvm-hostcall.svg)
+![Host call vs syscall on x86-64-kvm](benchmarks/runs/48180567747/x86-64-kvm-hostcall.svg)
 
 | Workload | Helios | Linux + Wasmtime | Native Linux | vs Wasmtime | vs native |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `hostcall-loop` (headline) | 925 [918, 934] | 482 [481, 483] | 68.3 [68.2, 68.7] | 0.52x | 0.07x |
+| `hostcall-loop` (headline) | 21.7 [21.6, 21.8] | 349 [348, 351] | 55.2 [54.9, 55.7] | 16.10x | 2.55x |
 
 #### IPC
 
-![IPC on x86-64-kvm](benchmarks/runs/33959252438/x86-64-kvm-ipc.svg)
+![IPC on x86-64-kvm](benchmarks/runs/48180567747/x86-64-kvm-ipc.svg)
 
 | Workload | Helios | Linux + Wasmtime | Native Linux | vs Wasmtime | vs native |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `pipe-pingpong` (headline) | 432 [429, 434] | 1,185 [1,153, 1,246] | 555 [551, 562] | 2.75x | 1.29x |
-| `pipe-stream` | 76.0 [74.0, 76.5] | 130 [128, 132] | 39.5 [37.9, 41.6] | 1.71x | 0.52x |
-| `stdio-pipe` | 28.0 [23.0, 28.0] | n/a | 6.76 [6.62, 7.13] | n/a | 0.24x |
+| `pipe-pingpong` (headline) | 97.3 [97.0, 97.5] | 768 [755, 781] | 461 [459, 466] | 7.89x | 4.74x |
+| `pipe-stream` | 8.20 [8.13, 8.34] | 80.4 [79.1, 82.0] | 26.7 [25.6, 27.6] | 9.81x | 3.26x |
+| `stdio-pipe` | 2.65 [2.47, 2.77] | 24.2 [23.7, 24.4] | 5.96 [5.85, 6.03] | 9.11x | 2.25x |
 
 #### Scheduling
 
-![Scheduling on x86-64-kvm](benchmarks/runs/33959252438/x86-64-kvm-sched.svg)
+![Scheduling on x86-64-kvm](benchmarks/runs/48180567747/x86-64-kvm-sched.svg)
 
 | Workload | Helios | Linux + Wasmtime | Native Linux | vs Wasmtime | vs native |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `sched-tasks` (headline) | 346 [342, 347] | n/a | 132 [131, 134] | n/a | 0.38x |
+| `sched-tasks` (headline) | 33.1 [32.9, 33.2] | uncompared | 121 [119, 125] | n/a | 3.65x |
+- `sched-tasks` is not compared on Linux + Wasmtime: Wasmtime's CLI has no cooperative scheduler for a guest's tasks to run against; the native Linux thread row is the only reference.
+
 
 #### Network
 
-![Network on x86-64-kvm](benchmarks/runs/33959252438/x86-64-kvm-net.svg)
+![Network on x86-64-kvm](benchmarks/runs/48180567747/x86-64-kvm-net.svg)
 
 | Workload | Helios | Linux + Wasmtime | Native Linux | vs Wasmtime | vs native |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `curl-local-http` | 14.5 [12.0, 16.0] | n/a | 7.86 [7.76, 8.07] | n/a | 0.54x |
-| `tcp-throughput` (headline) | **failed** | n/a | 495 [489, 507] | n/a | n/a |
-| `tcp-latency` (headline) | **failed** | **failed** | **failed** | n/a | n/a |
-| `tcp-upload` | 1,015 [944, 1,072] | n/a | 573 [547, 696] (rejected) | n/a | n/a |
-| `wasix-tcp-throughput` | **failed** | n/a | 496 [490, 503] | n/a | n/a |
-| `wasi-tcp-throughput` | **failed** | 499 [492, 504] | 493 [492, 505] | n/a | n/a |
-| `curl-http-throughput` | **failed** | n/a | 200 [194, 205] | n/a | n/a |
+| `curl-local-http` | 1.52 [1.34, 1.71] | 6.91 [6.82, 7.21] | 6.81 [6.62, 6.92] | 4.55x | 4.49x |
+| `tcp-throughput` (headline) | 14.8 [13.4, 16.1] | 157 [153, 163] | 172 [167, 179] | 10.60x | 11.61x |
+| `tcp-latency` (headline) | 219 [215, 225] | 618 [601, 653] | 463 [439, 475] | 2.82x | 2.11x |
+| `tcp-upload` | 13.4 [11.6, 14.7] (rejected) | 502 [402, 519] | 525 [464, 565] | n/a | n/a |
+| `wasix-tcp-throughput` | 15.1 [14.3, 15.7] | 156 [150, 168] | 173 [169, 175] | 10.38x | 11.51x |
+| `wasi-tcp-throughput` | 17.0 [16.6, 17.3] | 154 [152, 162] | 171 [168, 175] | 9.08x | 10.09x |
+| `curl-http-throughput` | 24.1 [23.7, 25.4] | 166 [161, 171] | 140 [137, 142] | 6.86x | 5.80x |
 
 #### File I/O
 
-![File I/O on x86-64-kvm](benchmarks/runs/33959252438/x86-64-kvm-fs.svg)
+![File I/O on x86-64-kvm](benchmarks/runs/48180567747/x86-64-kvm-fs.svg)
 
 | Workload | Helios | Linux + Wasmtime | Native Linux | vs Wasmtime | vs native |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `fs-smallfiles` (headline) | 108 [104, 112] | n/a | 101 [100.0, 101] | n/a | 0.93x (within noise) |
-| `fs-readstream` | 26.0 [23.5, 29.0] | n/a | 7.73 [7.69, 7.89] | n/a | 0.30x |
+| `fs-smallfiles` (headline) | 28.5 [26.7, 33.1] | 419 [415, 425] | 88.7 [87.7, 89.4] | 14.68x | 3.11x |
+| `fs-readstream` | 2.74 [2.45, 2.88] | 24.5 [24.3, 24.5] | 6.92 [6.85, 6.98] | 8.94x | 2.53x |
 
 #### Compute parity
 
-![Compute parity on x86-64-kvm](benchmarks/runs/33959252438/x86-64-kvm-compute.svg)
+![Compute parity on x86-64-kvm](benchmarks/runs/48180567747/x86-64-kvm-compute.svg)
 
 | Workload | Helios | Linux + Wasmtime | Native Linux | vs Wasmtime | vs native |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `quickjs-loop` (headline) **parity bug** | 43.0 [41.0, 45.0] | 26.8 [26.6, 27.1] | 31.1 [31.0, 31.2] | 0.62x | 0.72x |
-| `cpython-json` (headline) **parity bug** | 312 [306, 314] | 95.3 [93.7, 95.8] | 40.8 [40.6, 41.1] | 0.30x | 0.13x |
-| `cpython-regex` **parity bug** | 456 [456, 462] | 214 [212, 216] | 117 [116, 118] | 0.47x | 0.26x |
-| `aot-curl` **parity bug** | 370 [348, 371] | 111 [111, 114] | n/a | 0.30x | n/a |
-| `wasm-simd-lanes` **parity bug** | 11.0 [8.50, 11.0] | 5.77 [5.49, 5.91] | 1.00 [0.97, 1.10] | 0.52x | 0.09x |
+| `quickjs-loop` (headline) | 9.57 [9.41, 9.77] | 14.5 [14.4, 14.7] | 24.2 [23.9, 24.4] | 1.52x | 2.53x |
+| `cpython-json` (headline) | 45.4 [45.1, 45.6] | 61.4 [61.0, 62.0] | 29.3 [28.9, 29.5] | 1.35x | 0.64x |
+| `cpython-startup` | 10.8 [10.5, 10.9] | 20.5 [20.3, 20.8] | 10.7 [10.7, 10.9] | 1.91x | 1.00x (within noise) |
+| `cpython-import-json` | 18.3 [18.0, 18.6] | 31.1 [30.9, 31.4] | 17.6 [17.5, 17.8] | 1.70x | 0.96x (within noise) |
+| `cpython-regex` | 123 [122, 124] | 138 [137, 138] | 78.6 [76.3, 81.0] | 1.12x | 0.64x |
+| `aot-curl` | 228 [226, 229] | 256 [255, 261] | 146 [144, 148] | 1.12x | n/a |
+| `wasm-simd-lanes` | 0.64 [0.52, 1.00] (rejected) | 4.96 [4.90, 5.10] | 0.90 [0.85, 0.95] | n/a | n/a |
+- `aot-curl` is not compared on Native Linux (shown as a reference): Native `wasmtime compile` is Cranelift built natively, a different program from the wasm compiler the other two columns run: it is the reference for what compiling curl.wasm costs outside wasm, not a parity check.
+
+
+#### Memory & swap
+
+![Memory & swap on x86-64-kvm](benchmarks/runs/48180567747/x86-64-kvm-memory.svg)
+
+| Workload | Helios | Linux + Wasmtime | Native Linux | vs Wasmtime | vs native |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `swap-cycle` (headline) | 38,032 [37,980, 38,118] | **failed** | **failed** | n/a | n/a |
 <!-- helios-bench:end -->

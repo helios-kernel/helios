@@ -15,10 +15,11 @@ accounting, the same supervisor and restart cost as the compiler and
 `http-client` plugins — and the kernel keeps the ability to take the
 device back.
 
-This page states the contract. Phase 1 of #5 built the kernel side, the
-hosted machine's device, and AArch64/RISC-V/x86-64 discovery; phase 2 added
-the `helios:system/block-driver` provider routing (`PluginBlockDevice`) and
-the experimental user-mode NVMe PCI block driver plugin (`programs/nvme-driver`).
+This page states the contract: the kernel grant/relay/lease machinery,
+hosted/Devicetree/PCI discovery, bus-master and IOMMU lifecycle, and provider
+routing (`helios:system/audio-driver@0.1.0`, `PluginPlaybackDevice`,
+`PluginAudioSlot`, and the user-mode Intel HD Audio driver plugin in
+`programs/hda-driver`).
 
 ## What a driver needs, and how each part is served
 
@@ -50,8 +51,8 @@ The display, the input devices, the 3D engine and audio are separate
 machine-wide resources and are gated by device classes (`display`,
 `input`, `gpu`, `audio`) in the same authority. `ProcessAuthority::root`
 grants none of them. The kernel adds the display and input classes to
-the compositor it starts and every class to the debugger, which can hand
-a child only what it holds; a program a parent spawns receives the
+the compositor it starts and every class to the inspector control plane,
+which can hand a child only what it holds; a program a parent spawns receives the
 classes the parent lists, never more than the parent has. Without a
 class, `display.claim`, `gpu.claim` and `audio.claim` answer
 `unavailable`, `input.available` and `audio.available` list nothing, and
@@ -160,18 +161,17 @@ A driver letting go ends every view of a region or buffer
 (`GrantLease::end_views`) and then drops the lease; a killed instance
 skips the first step, because its view table withdraws every view when
 the store dies, synchronously, before the runtime resets the instance's
-memory slot, so the slot is reusable at once. Dropping the lease then
-masks every source, drops the device's hold on every pinned buffer and
-returns the device to the registry *before* it is offered to anyone
-else. A buffer whose view is somehow still live keeps its run until that
-view ends. What the drop does not do is stop the device's bus mastering:
-a device left running by a killed driver can still write into buffers
-whose frames have gone back to the pool, which is tracked in #635.
-Every mapping change goes through the address
-space, which invalidates the local translation cache and shoots down
-every other processor that has run in the space before it returns, so
-the dead owner has provably lost its last path to the registers by the
-time the replacement starts.
+memory slot, so the slot is reusable at once. Dropping the lease masks
+every interrupt source, invokes `DeviceDmaHooks::quiesce` (clearing PCI
+`BUS_MASTER_ENABLE` flushed with a config read-back and unmapping any
+dynamic `virtio-iommu` mappings), drops the device's hold on every pinned
+buffer, and returns the device to the registry *before* it is offered to
+anyone else. A buffer whose view is somehow still live keeps its run until
+that view ends. Every mapping change goes through the address space, which
+invalidates the local translation cache and shoots down every other
+processor that has run in the space before it returns, so the dead owner
+has provably lost its last path to the registers by the time the
+replacement starts.
 
 If the address space refuses to undo a mapping the kernel panics. It
 cannot then prove the device is unreachable, and continuing would hand
@@ -310,27 +310,29 @@ how much register space the grant covers, how many lines it raises, and
 the forwarded-to-masked counts. A device whose masked count stays equal
 to its line count is a driver that has stopped servicing its hardware.
 
-## Status
+## Implemented components and hardware support
 
-Phase 1 landed the `hal` capability types, `kernel/src/device/`, the
-`helios:system/device@0.1.0` contract and its host implementation, the
-hosted machine's device and tests, AArch64 and RISC-V device-tree discovery,
-x86-64 PCI MSI-X / MSI discovery and bus-master quiescing, and the inspector
-listing.
+The current implementation spans:
 
-Phase 2 landed `helios:system/audio-driver@0.1.0`, `PluginPlaybackDevice` and
-`PluginAudioSlot` (serving the same `PlaybackDevice` and `AudioService`
-contracts as in-kernel `virtio-snd` over a persistent `ProviderSlot` when no
-in-kernel sound device is present, with seamless restart handoff),
-`install-audio-provider` in `helios:system/root-supervisor`, `device_match`
-hardware activation in `component-manager`, and the experimental user-mode
-Intel HD Audio PCI driver plugin (`programs/hda-driver`).
+* **Core contract & isolation:** `hal` capability types, `kernel/src/device/`,
+  `helios:system/device@0.1.0`, the hosted backend's `hosted:device0` test
+  device, and `helios stats` reporting.
+* **Hardware discovery & DMA confinement:** AArch64 and RISC-V Devicetree
+  discovery, x86-64 PCI MSI-X/MSI discovery, bus-master quiescing, and
+  `virtio-iommu` teardown.
+* **Audio driver plugin stack:** `helios:system/audio-driver@0.1.0`,
+  `PluginPlaybackDevice`, and `PluginAudioSlot` (serving the same
+  `PlaybackDevice` and `AudioService` contracts as in-kernel `virtio-snd` over
+  a persistent `ProviderSlot` when no in-kernel sound device is present, with
+  seamless restart handoff), `install-audio-provider` in
+  `helios:system/root-supervisor`, `device_match` hardware activation in
+  `component-manager`, and the Intel HD Audio PCI driver plugin in
+  `programs/hda-driver`.
 
 Placing a mapping inside a component instance's linear memory needs the
-base address of that instance's core memory. The runtime exposed this
-for core modules only, so the vendored fork gained
-`wasmtime::component::Instance::get_default_memory`; `docs/wasmtime.md`
-records the revision.
+base address of that instance's core memory. The vendored Wasmtime fork
+exposes `wasmtime::component::Instance::get_default_memory` for this
+purpose (`docs/wasmtime.md`).
 
 ### RISC-V has no memory type in its page tables
 

@@ -143,7 +143,8 @@ the capture's own dimensions and checks it at the corners and the middle.
 ```bash
 ./target/release/helios vm --arch x86-64 --release --accel kvm \
     --desktop --display none \
-    --boot-program dash --boot-program debugger --boot-program display-test \
+    --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+    --boot-program display-test \
     screendump \
       --run /bin/display-test --run-arg --seconds --run-arg 20 \
       --settle-seconds 2 target/probe/drawn.png

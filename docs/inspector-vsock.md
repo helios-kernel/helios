@@ -1,6 +1,7 @@
 # Inspector RPC over vsock
 
-The inspector talks to the guest debugger through the WIT RPC defined in
+The inspector talks to the guest control plane (`inspector-host` /
+`inspector-worker`) through the WIT RPC defined in
 `helios-inspector-protocol`. That protocol needs a byte stream, and the
 kernel offers two of them.
 
@@ -11,7 +12,7 @@ line. That line also carries the guest console and the kernel boot log,
 so the RPC framing shares a link with everything the kernel prints.
 
 `--rpc-transport vsock` frames RPC on a vsock connection to the guest
-debugger, which binds port 1024 (`helios_inspector_protocol::VSOCK_RPC_PORT`)
+`inspector-host`, which binds port 1024 (`helios_inspector_protocol::VSOCK_RPC_PORT`)
 whenever the machine has a vsock device. The serial line then carries
 only the console and the boot log, and the inspector keeps draining and
 echoing it for the life of the session.
@@ -56,8 +57,8 @@ rather than attaching to the wrong machine.
 sudo modprobe vhost_vsock
 ./target/release/helios vm --arch riscv64 --release --memory 2G \
     --rpc-transport vsock \
-    --boot-program dash --boot-program debugger --no-compiler-plugin \
-    shell --shell /bin/dash -c 'echo ok'
+    --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+    --no-compiler-plugin shell --shell /bin/dash -c 'echo ok'
 ```
 
 The same selection is available in a VM config file as `rpc_transport`

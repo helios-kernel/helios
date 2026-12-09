@@ -71,20 +71,20 @@ device it creates, and they compose:
 
 ```bash
 # Packed ring.
-cargo run -p helios-inspector -- vm --arch aarch64 --virtio-packed \
-    --boot-program dash --boot-program debugger --no-compiler-plugin \
-    shell -c 'echo ok'
+helios vm --arch aarch64 --virtio-packed \
+    --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+    --no-compiler-plugin shell -c 'echo ok'
 
 # Split ring with batched in-order completions.
-cargo run -p helios-inspector -- vm --arch aarch64 --virtio-in-order \
-    --boot-program dash --boot-program debugger --no-compiler-plugin \
-    shell -c 'echo ok'
+helios vm --arch aarch64 --virtio-in-order \
+    --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+    --no-compiler-plugin shell -c 'echo ok'
 
 # Both at once.
-cargo run -p helios-inspector -- vm --arch aarch64 \
+helios vm --arch aarch64 \
     --virtio-packed --virtio-in-order \
-    --boot-program dash --boot-program debugger --no-compiler-plugin \
-    shell -c 'echo ok'
+    --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+    --no-compiler-plugin shell -c 'echo ok'
 ```
 
 The same switches are available in a VM config file as `virtio_packed`
@@ -97,8 +97,8 @@ than under the VM.
 ## Devices
 
 `DeviceType` lists exactly the virtio device kinds a Helios driver
-claims: network (1), block (2), entropy (4), memory balloon (5), 9P (9),
-GPU (16), input (18), vsock (19), IOMMU (23) and sound (25). A transport
+claims: network (1), block (2), console (3), entropy (4), memory balloon (5),
+9P (9), GPU (16), input (18), vsock (19), IOMMU (23) and sound (25). A transport
 that reads any other device id rejects the function rather than mapping
 it to a placeholder driver.
 
@@ -109,12 +109,19 @@ offers with virtio 1.4 spec citations, what QEMU actually exposes on the
 supported host matrix as probed, what building the driver would cost in
 this repository, and the decision.
 
-virtio-console (3) is deliberately absent. Every backend's console is the
-platform UART, which has to work before the allocator exists and on the
-panic path, so a virtio console could only ever be a second port on an
-already-working terminal; structured host↔guest transport belongs to
-vsock instead. The driver that used to sit in `virtio/src/console.rs` had
-no callers and was removed rather than kept as dead weight.
+`virtio-console` (3) (`virtio/src/console.rs`) serves as the runtime DMA
+transport for kernel console and tracing output once virtio discovery
+completes. Early boot, `[KDBG …]` markers, `--rpc-transport serial`, and
+panic output remain on the platform UART (16550 / PL011 / NS16550A) so
+diagnostics work before the allocator or virtio exists and without locks or
+DMA on the panic path. Once online, `VirtioConsoleDevice` runs in single-port
+mode (`receiveq` = queue 0, `transmitq` = queue 1) with interrupts suppressed
+(`VIRTQ_AVAIL_F_NO_INTERRUPT`) and submits each console record in up to 1 KiB
+DMA chunks, avoiding byte-by-byte UART PIO exits on the hot logging path.
+Contended or re-entrant callers use `try_lock` and fall back directly to the
+platform UART, and hibernate/resume deactivates and quiesces the device across
+the freeze window before reinitializing it. See `docs/debug-serial.md` for
+the two-channel capture layout.
 
 virtio-vsock is the machine's link to whatever hosts it. The driver in
 `virtio/src/vsock.rs` drives the three queues the device defines —
@@ -576,15 +583,15 @@ virtio devices onto PCI (`virtio-*-pci` / `vhost-vsock-pci`) with
 on `aarch64`, and Devicetree on `riscv64`).
 
 ```bash
-cargo run -p helios-inspector -- vm --arch x86-64 --iommu \
-    --boot-program dash --boot-program debugger --no-compiler-plugin \
-    shell -c 'echo ok'
-cargo run -p helios-inspector -- vm --arch aarch64 --iommu \
-    --boot-program dash --boot-program debugger --no-compiler-plugin \
-    shell -c 'echo ok'
-cargo run -p helios-inspector -- vm --arch riscv64 --iommu \
-    --boot-program dash --boot-program debugger --no-compiler-plugin \
-    shell -c 'echo ok'
+helios vm --arch x86-64 --iommu \
+    --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+    --no-compiler-plugin shell -c 'echo ok'
+helios vm --arch aarch64 --iommu \
+    --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+    --no-compiler-plugin shell -c 'echo ok'
+helios vm --arch riscv64 --iommu \
+    --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker \
+    --no-compiler-plugin shell -c 'echo ok'
 ```
 
 The flag attaches a `virtio-iommu-pci` unit — realised before the

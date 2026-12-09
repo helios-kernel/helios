@@ -90,7 +90,7 @@ framebuffer, while headless boots with no framebuffer automatically fall
 back to UEFI serial output and `measured_boot: yes` continues extending
 TPM PCR 9.
 
-Both Limine backends advertise the framebuffer and flanterm-init-params
+All three Limine backends advertise the framebuffer and flanterm-init-params
 requests so Limine preserves the rendered splash pixels across kernel
 handoff instead of clearing the screen to black, and maps the framebuffer
 writable in the higher-half direct map (reserved out of usable RAM and
