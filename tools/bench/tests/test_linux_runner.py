@@ -33,6 +33,14 @@ def context():
     )
 
 
+def parse_runner_command(command: str):
+    """Split a driver-rendered command, whether or not privilege setup precedes it."""
+    argv = shlex.split(command)
+    python = argv.index("python3")
+    assert argv[python + 1].endswith("linux_workload_runner.py")
+    return argv, workload_runner().build_parser().parse_args(argv[python + 2 :])
+
+
 def test_inherited_program_uses_the_linux_tool_table(context) -> None:
     runner = workload_runner()
     workload = runner.selected_workload(load_workloads(), "quickjs-loop")
@@ -196,6 +204,59 @@ def test_the_guest_runner_parses_the_command_the_host_driver_builds() -> None:
     assert args.side_timeout_seconds == 5400
     assert args.workloads == ["quickjs-loop", "hostcall-loop"]
     assert (args.host_tcp_port, args.host_tcp_upload_port, args.host_tcp_echo_port) == (5000, 5002, 5001)
+
+
+def test_a_memory_workload_wraps_the_runner_once_with_ambient_sys_nice() -> None:
+    baseline = fedora_baseline()
+    command = baseline.runner_command(
+        3,
+        [{"name": "swap-cycle", "class": "memory"}],
+        None,
+        None,
+        None,
+        None,
+        None,
+        "linux-native.jsonl",
+        "linux_native",
+    )
+    argv, args = parse_runner_command(command)
+    assert argv[:12] == [
+        "sudo",
+        "setpriv",
+        "--reuid",
+        baseline.SSH_USER,
+        "--regid",
+        baseline.SSH_USER,
+        "--init-groups",
+        "--reset-env",
+        "--inh-caps=+sys_nice",
+        "--ambient-caps=+sys_nice",
+        "--",
+        "python3",
+    ]
+    assert args.command == "run"
+    assert args.side == "linux_native"
+    assert args.iterations == 3
+    assert args.workloads == ["swap-cycle"]
+
+
+def test_a_non_memory_workload_is_not_privilege_wrapped() -> None:
+    baseline = fedora_baseline()
+    command = baseline.runner_command(
+        3,
+        [{"name": "quickjs-loop", "class": "compute"}],
+        None,
+        None,
+        None,
+        None,
+        None,
+        "linux-native.jsonl",
+        "linux_native",
+    )
+    argv, args = parse_runner_command(command)
+    assert argv[0] == "python3"
+    assert "setpriv" not in argv
+    assert args.command == "run"
 
 
 def test_a_hung_workload_becomes_a_failed_cell_instead_of_holding_the_side() -> None:

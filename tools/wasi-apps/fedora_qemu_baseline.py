@@ -1305,6 +1305,26 @@ def runner_command(
         ):
             if value is not None:
                 command.extend([flag, str(value)])
+    if needs_zswap(workloads):
+        # `process_madvise` on a child needs CAP_SYS_NICE. Grant it once to
+        # the runner; the inheritable+ambient pair carries it through the
+        # unprivileged execs below. `sudo` first targets root, so reset the
+        # environment too: otherwise children see root's HOME and wasmtime
+        # cannot create its cache as the bench user.
+        command = [
+            "sudo",
+            "setpriv",
+            "--reuid",
+            SSH_USER,
+            "--regid",
+            SSH_USER,
+            "--init-groups",
+            "--reset-env",
+            "--inh-caps=+sys_nice",
+            "--ambient-caps=+sys_nice",
+            "--",
+            *command,
+        ]
     return shlex.join(command)
 
 
