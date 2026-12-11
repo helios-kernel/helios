@@ -110,6 +110,11 @@ three tiers in order:
   slot word, decompresses straight into the target frame, and remaps it.
 - **Disk faults and native-space faults** route through the single swap owner
   task, which owns all disk I/O, eviction, writeback, and store compaction.
+  For sequential ascending Wasm disk faults, the owner ramps an adaptive
+  readahead window (`1 → 2 → 4 → 8 → 16` pages, up to 64 KiB, clamped by the
+  block device's `max_transfer_bytes` and bounded by available user-pool frame
+  headroom), reading contiguous swap extents in a single `virtio-blk` request
+  and reinstating prefetched neighbors directly.
 - **Off-processor detachment invariant.** Wasm pages are detached only while
   their instance is off-processor (`InstanceRegistry::while_off_processor` ->
   `SwapVmHooks::detach_pages`). Kernel and runtime paths access guest memory

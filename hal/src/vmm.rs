@@ -447,6 +447,41 @@ pub trait SwapBackend: Send + Sync + 'static {
     /// page, so an implementation does not check for this and a caller
     /// serialises a fault against a teardown of the same page.
     fn release<'a>(&'a self, token: Self::Token) -> impl Future<Output = ()> + Send + 'a;
+
+    /// Largest byte count a single [`Self::swap_in_contiguous`] read may carry,
+    /// or `0` when this backend does not support multi-extent cluster reads.
+    fn max_cluster_read_bytes(&self) -> usize {
+        0
+    }
+
+    /// Whether `later` occupies storage immediately following `earlier` with no
+    /// gap or padding, so both can be read in one [`Self::swap_in_contiguous`]
+    /// transfer.
+    fn are_contiguous(&self, _earlier: Self::Token, _later: Self::Token) -> bool {
+        false
+    }
+
+    /// Restore a non-empty contiguous run of extents (`tokens`) in a single
+    /// transfer into `buf` and free every extent on success.
+    ///
+    /// Callers pass `tokens` whose consecutive pairs satisfy
+    /// [`Self::are_contiguous`] and a `buf` whose length equals the sum of
+    /// their stored buffer lengths. On failure or drop before completion, none
+    /// of `tokens` are consumed or released.
+    fn swap_in_contiguous<'a>(
+        &'a self,
+        tokens: &'a [Self::Token],
+        buf: Self::Buffer,
+    ) -> impl Future<Output = BufResult<(), Self::Buffer, Self::Error>> + Send + 'a {
+        async move {
+            assert_eq!(
+                tokens.len(),
+                1,
+                "default SwapBackend::swap_in_contiguous only accepts a single token"
+            );
+            self.swap_in(tokens[0], buf).await
+        }
+    }
 }
 
 /// Sentinel `SwapBackend` impl for kernels that do not yet expose a

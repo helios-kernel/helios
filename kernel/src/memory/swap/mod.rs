@@ -113,6 +113,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use core::task::{Context, Poll, ready};
 use core::time::Duration;
 
+use arrayvec::ArrayVec;
 use concurrent_queue::ConcurrentQueue;
 use helios_hal::cpu::{Cpu, Timebase};
 use helios_hal::native::{NativeError, NativeExecution, UserSpace};
@@ -1262,14 +1263,63 @@ impl DiskEncoding {
     }
 }
 
+/// Maximum pages read in one contiguous disk swap-in cluster (64 KiB at 4 KiB
+/// pages), clamped at runtime by `SwapBackend::max_cluster_read_bytes`.
+///
+/// Adaptive sequential detection starts at 1 page for isolated or random faults
+/// and doubles (`1 -> 2 -> 4 -> 8 -> 16`) on consecutive contiguous hits,
+/// keeping speculative overshoot bounded to at most 60 KiB at stream end.
+const MAX_READAHEAD_PAGES: usize = 16;
+const MAX_READAHEAD_BYTES: usize = MAX_READAHEAD_PAGES * PhysFrame::SIZE;
+
 /// What the owner knows about a page on the disk: the backend's token for
-/// its extent, its encoding, and the exact staging-buffer length handed to
-/// `swap_out`.
+/// its extent, its encoding, the exact staging-buffer length handed to
+/// `swap_out`, its owning slot, its Wasm address (when Wasm-backed), and the
+/// next contiguous Wasm disk entry written immediately after it.
 #[derive(Clone, Copy)]
 struct DiskEntry<Token> {
     token: Token,
     encoding: DiskEncoding,
     buf_len: usize,
+    slot: SlotIndex,
+    wasm_addr: Option<VirtAddr>,
+    next_contiguous: Option<DiskKey>,
+}
+
+/// Adaptive sequential readahead state for Wasm disk swap-in faults.
+#[derive(Clone, Copy)]
+struct DiskReadahead {
+    /// Next contiguous disk key expected if the faulting stream continues
+    /// ascending through the swap-out order.
+    expected_next: Option<DiskKey>,
+    /// Current target cluster size in pages (`1..=MAX_READAHEAD_PAGES`).
+    window_pages: usize,
+}
+
+impl DiskReadahead {
+    const fn new() -> Self {
+        Self {
+            expected_next: None,
+            window_pages: 1,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.expected_next = None;
+        self.window_pages = 1;
+    }
+
+    fn target_pages(&mut self, key: DiskKey, cluster_enabled: bool) -> usize {
+        if cluster_enabled && self.expected_next == Some(key) {
+            self.window_pages = self
+                .window_pages
+                .saturating_mul(2)
+                .clamp(2, MAX_READAHEAD_PAGES);
+        } else {
+            self.window_pages = 1;
+        }
+        self.window_pages
+    }
 }
 
 /// The attached swap device, its extent table, and its reusable per-size
@@ -1279,7 +1329,9 @@ struct DiskEntry<Token> {
 /// - compressed disk spill and writeback allocate only the sectors they
 ///   need on block-granularity devices (e.g. 512 B sectors on virtio-blk);
 /// - disk fault-in reuses the cached buffer for `entry.buf_len` with zero
-///   allocations on the fault path.
+///   allocations on the fault path;
+/// - sequential disk readahead reuses `cluster_buffer` for steady-state
+///   multi-page cluster reads.
 struct Disk<Backend: SwapBackend> {
     backend: Backend,
     entries: Slab<DiskEntry<Backend::Token>>,
@@ -1288,6 +1340,11 @@ struct Disk<Backend: SwapBackend> {
     step: usize,
     /// Reusable staging buffers indexed by `bucket_for(len)`.
     buffers: Vec<Option<Backend::Buffer>>,
+    /// Reusable multi-extent staging buffer for clustered disk swap-in reads.
+    cluster_buffer: Option<Backend::Buffer>,
+    /// Most recently written Wasm disk entry, used to link `next_contiguous`
+    /// in O(1) during sequential eviction.
+    last_wasm_written: Option<DiskKey>,
 }
 
 impl<Backend: SwapBackend> Disk<Backend> {
@@ -1308,7 +1365,28 @@ impl<Backend: SwapBackend> Disk<Backend> {
             entries: Slab::new(),
             step,
             buffers,
+            cluster_buffer: None,
+            last_wasm_written: None,
         }
+    }
+
+    fn max_cluster_bytes(&self) -> usize {
+        self.backend
+            .max_cluster_read_bytes()
+            .min(MAX_READAHEAD_BYTES)
+    }
+
+    fn take_cluster_buffer(&mut self, exact_len: usize) -> Result<Backend::Buffer, Backend::Error> {
+        if let Some(buf) = self.cluster_buffer.take()
+            && buf.as_ref().len() == exact_len
+        {
+            return Ok(buf);
+        }
+        self.backend.buffer(exact_len)
+    }
+
+    fn return_cluster_buffer(&mut self, buf: Backend::Buffer) {
+        self.cluster_buffer = Some(buf);
     }
 
     fn bucket_index(step: usize, bucket_count: usize, len: usize) -> usize {
@@ -1357,6 +1435,8 @@ impl<Backend: SwapBackend> Disk<Backend> {
     async fn write_bytes(
         &mut self,
         addr: VirtAddr,
+        slot: SlotIndex,
+        wasm_addr: Option<VirtAddr>,
         bytes: &[u8],
         encoding: DiskEncoding,
     ) -> Result<DiskKey, ()> {
@@ -1380,7 +1460,7 @@ impl<Backend: SwapBackend> Disk<Backend> {
         match self.backend.swap_out(buf).await {
             Ok((token, buf)) => {
                 self.return_buffer(buf);
-                Ok(self.insert(token, encoding, buf_len))
+                Ok(self.insert(token, encoding, buf_len, slot, wasm_addr))
             }
             Err(failure) => {
                 if let Some(buf) = failure.buffers {
@@ -1397,20 +1477,52 @@ impl<Backend: SwapBackend> Disk<Backend> {
         }
     }
 
-    fn insert(&mut self, token: Backend::Token, encoding: DiskEncoding, buf_len: usize) -> DiskKey {
-        let key = self.entries.insert(DiskEntry {
-            token,
-            encoding,
-            buf_len,
-        });
-        DiskKey::new(u32::try_from(key).expect("more disk-resident pages than a slot word keys"))
+    fn insert(
+        &mut self,
+        token: Backend::Token,
+        encoding: DiskEncoding,
+        buf_len: usize,
+        slot: SlotIndex,
+        wasm_addr: Option<VirtAddr>,
+    ) -> DiskKey {
+        let key = DiskKey::new(
+            u32::try_from(self.entries.insert(DiskEntry {
+                token,
+                encoding,
+                buf_len,
+                slot,
+                wasm_addr,
+                next_contiguous: None,
+            }))
+            .expect("more disk-resident pages than a slot word keys"),
+        );
+        if wasm_addr.is_some() {
+            if let Some(prev_key) = self.last_wasm_written
+                && let Some(prev) = self.entries.get_mut(prev_key.raw() as usize)
+                && prev.wasm_addr.is_some()
+                && self.backend.are_contiguous(prev.token, token)
+            {
+                prev.next_contiguous = Some(key);
+            }
+            self.last_wasm_written = Some(key);
+        } else {
+            self.last_wasm_written = None;
+        }
+        key
     }
 
     fn get(&self, key: DiskKey) -> DiskEntry<Backend::Token> {
         self.entries[key.raw() as usize]
     }
 
+    fn try_get(&self, key: DiskKey) -> Option<DiskEntry<Backend::Token>> {
+        self.entries.get(key.raw() as usize).copied()
+    }
+
     fn remove(&mut self, key: DiskKey) -> DiskEntry<Backend::Token> {
+        if self.last_wasm_written == Some(key) {
+            self.last_wasm_written = None;
+        }
         self.entries.remove(key.raw() as usize)
     }
 }
@@ -1464,6 +1576,8 @@ struct SwapService<Backend: SwapBackend, CpuImpl: Cpu> {
     /// What the last summary line reported, so the next one can report
     /// the difference. See [`SWAP_REPORT_INTERVAL`].
     report: SwapReport,
+    /// Adaptive sequential readahead window for contiguous Wasm disk faults.
+    readahead: DiskReadahead,
 }
 
 #[cfg(test)]
@@ -1521,6 +1635,7 @@ where
             decoded: vec![0_u8; PhysFrame::SIZE].into_boxed_slice(),
             table: Box::default(),
             report: SwapReport::default(),
+            readahead: DiskReadahead::new(),
         }
     }
 
@@ -1699,7 +1814,9 @@ where
     }
 
     /// Reads the Wasm page at `addr` back from the disk, given the token its
-    /// entry carried and the key its slot said.
+    /// entry carried and the key its slot said. On sequential ascending disk
+    /// faults, clusters up to `readahead.window_pages` contiguous extents into
+    /// one backend read and reinstates every prefetched neighbor directly.
     async fn swap_in_wasm_disk(
         &mut self,
         addr: VirtAddr,
@@ -1720,13 +1837,66 @@ where
                     index.raw()
                 )
             });
+
+        let max_cluster_bytes = self
+            .disk
+            .as_ref()
+            .expect("a slot reads Disk only while a disk is attached")
+            .max_cluster_bytes();
+        let frame_budget = readahead_frame_budget();
+        let cluster_enabled = max_cluster_bytes >= 2 * PhysFrame::SIZE && frame_budget > 1;
+        let target_pages = self
+            .readahead
+            .target_pages(key, cluster_enabled)
+            .min(frame_budget);
+
+        let claim = if target_pages > 1 {
+            match self
+                .try_swap_in_wasm_disk_cluster(
+                    addr,
+                    key,
+                    claim,
+                    issued_nanos,
+                    target_pages,
+                    max_cluster_bytes,
+                )
+                .await
+            {
+                Ok(outcome) => return outcome,
+                Err(claim) => claim,
+            }
+        } else {
+            claim
+        };
+
+        self.swap_in_wasm_disk_claimed(addr, token, key, claim, issued_nanos)
+            .await
+    }
+
+    async fn swap_in_wasm_disk_claimed(
+        &mut self,
+        addr: VirtAddr,
+        token: SwapToken,
+        key: DiskKey,
+        claim: Claim,
+        issued_nanos: u64,
+    ) -> Result<Landed, SwapFaultError> {
+        let index = claim.index();
+        let next_contiguous = self
+            .disk
+            .as_ref()
+            .expect("a slot reads Disk only while a disk is attached")
+            .get(key)
+            .next_contiguous;
         let encoding = match self.read_disk_entry(addr, key).await {
             Ok(encoding) => encoding,
             Err(error) => {
+                self.readahead.reset();
                 self.handle.shared.restore(claim, SlotState::Disk(key));
                 return Err(error);
             }
         };
+        self.readahead.expected_next = next_contiguous;
         if let DiskEncoding::Lz4(len) = encoding {
             // The device is outside the kernel's integrity boundary: a block
             // that does not decode to one page is a device failure for this
@@ -1743,7 +1913,7 @@ where
                         "a compressed page read back from the swap backend does not decode to \
                          one page"
                     );
-                    let _ = self.rehome(claim, addr, encoding).await;
+                    let _ = self.rehome(claim, addr, Some(addr), encoding).await;
                     return Err(SwapFaultError::Backend);
                 }
             }
@@ -1777,23 +1947,291 @@ where
                     index = index.raw(),
                     "the entry at the faulting address changed under the fault; retrying"
                 );
-                let _ = self.rehome(claim, addr, encoding).await;
+                let _ = self.rehome(claim, addr, Some(addr), encoding).await;
                 Ok(Landed::Stale)
             }
             Err(error) => {
+                self.readahead.reset();
                 tracing::warn!(
                     target: "helios_kernel::swap",
                     addr = addr.raw(),
                     ?error,
                     "the address space refused to reinstate a page; returning it to the swap backend"
                 );
-                let _ = self.rehome(claim, addr, encoding).await;
+                let _ = self.rehome(claim, addr, Some(addr), encoding).await;
                 Err(match error {
                     AddressSpaceError::OutOfFrames => SwapFaultError::OutOfFrames,
                     _ => SwapFaultError::AddressSpace,
                 })
             }
         }
+    }
+
+    /// Attempts a multi-extent contiguous cluster read starting at `(addr, key)`.
+    ///
+    /// Returns `Err(claim)` without releasing the primary claim when fewer than
+    /// two contiguous entries can be clustered or no cluster staging buffer is
+    /// available, letting the caller run the single-page path directly.
+    async fn try_swap_in_wasm_disk_cluster(
+        &mut self,
+        addr: VirtAddr,
+        key: DiskKey,
+        claim: Claim,
+        issued_nanos: u64,
+        target_pages: usize,
+        max_cluster_bytes: usize,
+    ) -> Result<Result<Landed, SwapFaultError>, Claim> {
+        struct ClusterItem<Token> {
+            key: DiskKey,
+            addr: VirtAddr,
+            claim: Claim,
+            entry: DiskEntry<Token>,
+        }
+
+        let mut items: ArrayVec<ClusterItem<Backend::Token>, MAX_READAHEAD_PAGES> = ArrayVec::new();
+        let mut tokens: ArrayVec<Backend::Token, MAX_READAHEAD_PAGES> = ArrayVec::new();
+
+        let (total_bytes, next_after_cluster) = {
+            let disk = self
+                .disk
+                .as_ref()
+                .expect("a slot reads Disk only while a disk is attached");
+            let first = disk.get(key);
+            let mut total_bytes = first.buf_len;
+            let mut cursor_entry = first;
+            tokens.push(first.token);
+            items.push(ClusterItem {
+                key,
+                addr,
+                claim,
+                entry: first,
+            });
+
+            while items.len() < target_pages {
+                let Some(next_key) = cursor_entry.next_contiguous else {
+                    break;
+                };
+                let Some(next_entry) = disk.try_get(next_key) else {
+                    break;
+                };
+                let Some(next_addr) = next_entry.wasm_addr else {
+                    break;
+                };
+                if total_bytes.saturating_add(next_entry.buf_len) > max_cluster_bytes {
+                    break;
+                }
+                if !disk
+                    .backend
+                    .are_contiguous(cursor_entry.token, next_entry.token)
+                {
+                    break;
+                }
+                let Ok(next_claim) = self
+                    .handle
+                    .shared
+                    .slots
+                    .claim(next_entry.slot, SlotState::Disk(next_key))
+                else {
+                    break;
+                };
+                total_bytes += next_entry.buf_len;
+                cursor_entry = next_entry;
+                tokens.push(next_entry.token);
+                items.push(ClusterItem {
+                    key: next_key,
+                    addr: next_addr,
+                    claim: next_claim,
+                    entry: next_entry,
+                });
+            }
+
+            (total_bytes, cursor_entry.next_contiguous)
+        };
+
+        if items.len() < 2 {
+            let primary = items.pop().expect("primary item pushed above");
+            return Err(primary.claim);
+        }
+
+        let buf = {
+            let disk = self
+                .disk
+                .as_mut()
+                .expect("a slot reads Disk only while a disk is attached");
+            match disk.take_cluster_buffer(total_bytes) {
+                Ok(buf) => buf,
+                Err(_) => {
+                    let mut iter = items.into_iter();
+                    let primary = iter.next().expect("primary item pushed above");
+                    for neighbor in iter {
+                        self.handle
+                            .shared
+                            .restore(neighbor.claim, SlotState::Disk(neighbor.key));
+                    }
+                    self.readahead.reset();
+                    return Err(primary.claim);
+                }
+            }
+        };
+
+        let read_result = {
+            let disk = self
+                .disk
+                .as_mut()
+                .expect("a slot reads Disk only while a disk is attached");
+            disk.backend.swap_in_contiguous(&tokens, buf).await
+        };
+
+        let cluster_buf = match read_result {
+            Ok(((), buf)) => buf,
+            Err(failure) => {
+                tracing::warn!(
+                    target: "helios_kernel::swap",
+                    addr = addr.raw(),
+                    pages = items.len(),
+                    error = %failure.error,
+                    "swap backend could not read a contiguous cluster back"
+                );
+                if let Some(buf) = failure.buffers
+                    && let Some(disk) = self.disk.as_mut()
+                {
+                    disk.return_cluster_buffer(buf);
+                }
+                for item in items {
+                    self.handle
+                        .shared
+                        .restore(item.claim, SlotState::Disk(item.key));
+                }
+                self.readahead.reset();
+                return Ok(Err(SwapFaultError::Backend));
+            }
+        };
+
+        self.readahead.expected_next = next_after_cluster;
+
+        {
+            let disk = self
+                .disk
+                .as_mut()
+                .expect("a slot reads Disk only while a disk is attached");
+            let counters = self.handle.shared.counters.here();
+            for item in &items {
+                disk.remove(item.key);
+                counters.unhold(Held::Disk(item.entry.encoding.bytes()));
+            }
+        }
+
+        let mut primary_outcome: Result<Landed, SwapFaultError> = Ok(Landed::Resolved);
+        let mut out_of_frames = false;
+        let mut offset = 0_usize;
+
+        for (position, item) in items.into_iter().enumerate() {
+            let is_primary = position == 0;
+            let raw_slice = &cluster_buf.as_ref()[offset..offset + item.entry.buf_len];
+            offset += item.entry.buf_len;
+
+            if out_of_frames {
+                match item.entry.encoding {
+                    DiskEncoding::Raw => {
+                        self.page.copy_from_slice(&raw_slice[..PhysFrame::SIZE]);
+                    }
+                    DiskEncoding::Lz4(len) => {
+                        self.block[..len.get()].copy_from_slice(&raw_slice[..len.get()]);
+                    }
+                }
+                let _ = self
+                    .rehome(item.claim, item.addr, Some(item.addr), item.entry.encoding)
+                    .await;
+                continue;
+            }
+
+            let source = match item.entry.encoding {
+                DiskEncoding::Raw => &raw_slice[..PhysFrame::SIZE],
+                DiskEncoding::Lz4(len) => {
+                    match decompress_into(&raw_slice[..len.get()], &mut self.decoded) {
+                        Ok(PhysFrame::SIZE) => &self.decoded[..],
+                        outcome => {
+                            tracing::error!(
+                                target: "helios_kernel::swap",
+                                addr = item.addr.raw(),
+                                index = item.claim.index().raw(),
+                                ?outcome,
+                                "a compressed page in a swap cluster did not decode to one page"
+                            );
+                            self.block[..len.get()].copy_from_slice(&raw_slice[..len.get()]);
+                            let _ = self
+                                .rehome(item.claim, item.addr, Some(item.addr), item.entry.encoding)
+                                .await;
+                            if is_primary {
+                                primary_outcome = Err(SwapFaultError::Backend);
+                            }
+                            continue;
+                        }
+                    }
+                }
+            };
+
+            match reinstate(self.hooks, item.addr, item.claim.index().token(), source) {
+                Ok(()) => {
+                    let shared = &self.handle.shared;
+                    shared.release(item.claim);
+                    let wait = if is_primary {
+                        shared.clock.now_nanos().saturating_sub(issued_nanos)
+                    } else {
+                        0
+                    };
+                    shared.counters.here().fault(FaultSource::Disk, wait);
+                }
+                Err(AddressSpaceError::NotSwapped) => {
+                    self.handle.shared.restore(item.claim, SlotState::Vacant);
+                }
+                Err(AddressSpaceError::SwapTokenChanged) => {
+                    match item.entry.encoding {
+                        DiskEncoding::Raw => {
+                            self.page.copy_from_slice(&raw_slice[..PhysFrame::SIZE]);
+                        }
+                        DiskEncoding::Lz4(len) => {
+                            self.block[..len.get()].copy_from_slice(&raw_slice[..len.get()]);
+                        }
+                    }
+                    let _ = self
+                        .rehome(item.claim, item.addr, Some(item.addr), item.entry.encoding)
+                        .await;
+                    if is_primary {
+                        primary_outcome = Ok(Landed::Stale);
+                    }
+                }
+                Err(error) => {
+                    self.readahead.reset();
+                    if matches!(error, AddressSpaceError::OutOfFrames) {
+                        out_of_frames = true;
+                    }
+                    match item.entry.encoding {
+                        DiskEncoding::Raw => {
+                            self.page.copy_from_slice(&raw_slice[..PhysFrame::SIZE]);
+                        }
+                        DiskEncoding::Lz4(len) => {
+                            self.block[..len.get()].copy_from_slice(&raw_slice[..len.get()]);
+                        }
+                    }
+                    let _ = self
+                        .rehome(item.claim, item.addr, Some(item.addr), item.entry.encoding)
+                        .await;
+                    if is_primary {
+                        primary_outcome = Err(match error {
+                            AddressSpaceError::OutOfFrames => SwapFaultError::OutOfFrames,
+                            _ => SwapFaultError::AddressSpace,
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(disk) = self.disk.as_mut() {
+            disk.return_cluster_buffer(cluster_buf);
+        }
+
+        Ok(primary_outcome)
     }
 
     /// Reads disk entry `key` from `self.disk`, copying raw bytes into
@@ -1973,7 +2411,7 @@ where
                                     "a compressed native page read back from the swap backend does \
                                      not decode to one page"
                                 );
-                                let _ = self.rehome(claim, addr, encoding).await;
+                                let _ = self.rehome(claim, addr, None, encoding).await;
                                 return Err(SwapFaultError::Backend);
                             }
                         }
@@ -2014,7 +2452,7 @@ where
                                 "native space refused to reinstate a page; returning it to the \
                                  swap backend"
                             );
-                            let _ = self.rehome(claim, addr, encoding).await;
+                            let _ = self.rehome(claim, addr, None, encoding).await;
                             return Err(match error {
                                 NativeError::OutOfMemory => SwapFaultError::OutOfFrames,
                                 _ => SwapFaultError::AddressSpace,
@@ -2033,6 +2471,7 @@ where
     async fn write_to_disk(
         &mut self,
         addr: VirtAddr,
+        slot: SlotIndex,
         bytes: &[u8],
         encoding: DiskEncoding,
     ) -> Result<DiskKey, ()> {
@@ -2040,7 +2479,8 @@ where
             .disk
             .as_mut()
             .expect("write_to_disk runs only when a disk is attached");
-        disk.write_bytes(addr, bytes, encoding).await
+        disk.write_bytes(addr, slot, Some(addr), bytes, encoding)
+            .await
     }
 
     /// Writes the buffer a disk read left the page in back to the disk under
@@ -2049,6 +2489,7 @@ where
         &mut self,
         claim: Claim,
         addr: VirtAddr,
+        wasm_addr: Option<VirtAddr>,
         encoding: DiskEncoding,
     ) -> Result<(), ()> {
         let disk = self
@@ -2084,7 +2525,7 @@ where
         match disk.backend.swap_out(buf).await {
             Ok((token, buf)) => {
                 disk.return_buffer(buf);
-                let key = disk.insert(token, encoding, buf_len);
+                let key = disk.insert(token, encoding, buf_len, claim.index(), wasm_addr);
                 shared.counters.here().hold(Held::Disk(encoding.bytes()));
                 shared.restore(claim, SlotState::Disk(key));
                 Ok(())
@@ -2373,7 +2814,7 @@ where
                 match disk.backend.swap_out(buf).await {
                     Ok((token, buf)) => {
                         disk.return_buffer(buf);
-                        disk.insert(token, encoding, buf_len)
+                        disk.insert(token, encoding, buf_len, claim.index(), None)
                     }
                     Err(failure) => {
                         if let Some(buf) = failure.buffers {
@@ -2594,7 +3035,10 @@ where
                 DiskEncoding::Raw => &self.page[..],
                 DiskEncoding::Lz4(len) => &self.block[..len.get()],
             };
-            if let Ok(key) = disk.write_bytes(addr, bytes, encoding).await {
+            if let Ok(key) = disk
+                .write_bytes(addr, claim.index(), None, bytes, encoding)
+                .await
+            {
                 let shared = &self.handle.shared;
                 shared.restore(claim, SlotState::Disk(key));
                 let counters = shared.counters.here();
@@ -2856,7 +3300,7 @@ where
             }
         };
         match self
-            .write_to_disk(addr, detached.bytes(), DiskEncoding::Raw)
+            .write_to_disk(addr, claim.index(), detached.bytes(), DiskEncoding::Raw)
             .await
         {
             Ok(key) => {
@@ -2934,7 +3378,10 @@ where
                 DiskEncoding::Raw => detached.bytes(),
                 DiskEncoding::Lz4(len) => &self.block[..len.get()],
             };
-            match disk.write_bytes(addr, bytes, encoding).await {
+            match disk
+                .write_bytes(addr, claim.index(), Some(addr), bytes, encoding)
+                .await
+            {
                 Ok(key) => {
                     let shared = &self.handle.shared;
                     shared.restore(claim, SlotState::Disk(key));
@@ -3108,6 +3555,19 @@ fn current_pressure() -> PressureLevel {
     PressureLevel::from_free_fraction(free)
 }
 
+/// Maximum pages a disk swap-in cluster may reinstate given current user-pool
+/// free frames, keeping [`MAX_READAHEAD_PAGES`] of headroom so speculative
+/// prefetch never exhausts frames needed by primary faults.
+fn readahead_frame_budget() -> usize {
+    let heap = user_heap_stats();
+    if heap.total_bytes == 0 {
+        return MAX_READAHEAD_PAGES;
+    }
+    (heap.available_bytes() / PhysFrame::SIZE)
+        .saturating_sub(MAX_READAHEAD_PAGES)
+        .clamp(1, MAX_READAHEAD_PAGES)
+}
+
 #[cfg(test)]
 mod lz4_tests;
 #[cfg(test)]
@@ -3244,6 +3704,7 @@ pub(crate) mod native_test_harness {
     use core::task::{Context, Poll, Waker};
     use std::sync::Mutex;
 
+    use arrayvec::ArrayVec;
     use concurrent_queue::ConcurrentQueue;
     use helios_hal::cpu::{Cpu, Instant, ProcessorId, Timebase, TimerInterrupt};
     use helios_hal::dma::{BufError, BufResult};
