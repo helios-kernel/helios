@@ -1293,6 +1293,7 @@ fn test_geometry() -> BlockGeometry {
 struct MemoryBlockDevice {
     blocks: SpinMutex<Vec<u8>>,
     block_size: usize,
+    reads: AtomicU64,
     flushes: AtomicU64,
     fail_reads: bool,
     /// Each submission first parks once, as one waiting for room in a
@@ -1345,6 +1346,7 @@ impl MemoryBlockDevice {
         Self {
             blocks: SpinMutex::new(vec![0_u8; block_size * block_count]),
             block_size,
+            reads: AtomicU64::new(0),
             flushes: AtomicU64::new(0),
             fail_reads: false,
             queue_full: AtomicBool::new(false),
@@ -1394,6 +1396,10 @@ impl MemoryBlockDevice {
         }
     }
 
+    fn reads(&self) -> u64 {
+        self.reads.load(Ordering::Relaxed)
+    }
+
     fn flushes(&self) -> u64 {
         self.flushes.load(Ordering::Relaxed)
     }
@@ -1429,6 +1435,7 @@ impl BlockDevice for MemoryBlockDevice {
 
     async fn submit_read(&self, block_id: usize, mut buffer: TestBuffer) -> Self::Waiter<'_> {
         self.wait_for_room().await;
+        self.reads.fetch_add(1, Ordering::Relaxed);
         if self.fail_reads {
             return self.answer(buffer, Err(IoError::DeviceFault));
         }
@@ -1813,6 +1820,119 @@ fn a_swap_in_dropped_mid_read_leaves_the_token_valid() {
         expected
     );
     assert_eq!(backend.state.lock().available_blocks(), 4);
+}
+
+#[test]
+fn swap_in_contiguous_reads_multiple_extents_in_one_io_and_releases_them() {
+    let backend = VirtioBlockSwapBackend::from_entire_device(MemoryBlockDevice::new(512, 32))
+        .expect("swap backend should initialize");
+    assert_eq!(
+        backend.max_cluster_read_bytes(),
+        backend.device.geometry().max_transfer_bytes
+    );
+
+    let first = swapped(&backend, 4096, 0x11).expect("first swap-out");
+    let second = swapped(&backend, 1536, 0x22).expect("second swap-out");
+    let third = swapped(&backend, 4096, 0x33).expect("third swap-out");
+    let fourth = swapped(&backend, 2048, 0x44).expect("fourth swap-out");
+
+    assert!(backend.are_contiguous(first, second));
+    assert!(backend.are_contiguous(second, third));
+    assert!(backend.are_contiguous(third, fourth));
+    assert!(!backend.are_contiguous(first, third));
+    assert!(!backend.are_contiguous(second, first));
+
+    let total_bytes = 4096 + 1536 + 4096 + 2048;
+    let buf = backend.buffer(total_bytes).expect("cluster buffer");
+    let ((), buf) = block_on(backend.swap_in_contiguous(&[first, second, third, fourth], buf))
+        .expect("contiguous cluster swap-in should succeed");
+
+    assert_eq!(
+        backend.device.reads(),
+        1,
+        "four contiguous swap extents must be read in a single block request"
+    );
+    let mut expected = Vec::with_capacity(total_bytes);
+    expected.extend_from_slice(&[0x11_u8; 4096]);
+    expected.extend_from_slice(&[0x22_u8; 1536]);
+    expected.extend_from_slice(&[0x33_u8; 4096]);
+    expected.extend_from_slice(&[0x44_u8; 2048]);
+    assert_eq!(buf.as_ref(), expected.as_slice());
+
+    let mut state = backend.state.lock();
+    assert_eq!(state.available_blocks(), 32);
+    assert_eq!(state.free.len(), 1);
+}
+
+#[test]
+fn swap_in_contiguous_rejects_invalid_clusters_and_preserves_extents_on_failure() {
+    let backend = VirtioBlockSwapBackend::from_entire_device(MemoryBlockDevice::new(512, 16))
+        .expect("swap backend should initialize");
+    let first = swapped(&backend, 1024, 1).expect("first");
+    let second = swapped(&backend, 1024, 2).expect("second");
+    let third = swapped(&backend, 1024, 3).expect("third");
+
+    let empty_err = block_on(backend.swap_in_contiguous(&[], staged(&backend, 1024, 0)))
+        .err()
+        .expect("empty cluster must fail");
+    assert_eq!(empty_err.error, VirtioBlockSwapError::EmptyCluster);
+    assert!(empty_err.buffers.is_some());
+
+    let non_contig_err =
+        block_on(backend.swap_in_contiguous(&[first, third], staged(&backend, 2048, 0)))
+            .err()
+            .expect("non-contiguous tokens must fail");
+    assert_eq!(
+        non_contig_err.error,
+        VirtioBlockSwapError::NonContiguousCluster
+    );
+    assert!(non_contig_err.buffers.is_some());
+
+    let len_err = block_on(backend.swap_in_contiguous(&[first, second], staged(&backend, 1024, 0)))
+        .err()
+        .expect("wrong buffer length must fail");
+    assert_eq!(
+        len_err.error,
+        VirtioBlockSwapError::InvalidDestination {
+            expected: 2048,
+            actual: 1024,
+        }
+    );
+    assert!(len_err.buffers.is_some());
+    assert_eq!(backend.device.reads(), 0);
+    assert_eq!(backend.state.lock().available_blocks(), 10);
+
+    // A failing device read returns the buffer and leaves every extent intact.
+    let failing =
+        VirtioBlockSwapBackend::from_entire_device(MemoryBlockDevice::failing_reads(512, 8))
+            .expect("failing backend should initialize");
+    let a = swapped(&failing, 1024, 5).expect("a");
+    let b = swapped(&failing, 1024, 6).expect("b");
+    let io_err = block_on(failing.swap_in_contiguous(&[a, b], staged(&failing, 2048, 0)))
+        .err()
+        .expect("device fault must propagate");
+    assert_eq!(io_err.error, VirtioBlockSwapError::Io(IoError::DeviceFault));
+    assert!(io_err.buffers.is_some());
+    assert_eq!(failing.state.lock().available_blocks(), 4);
+
+    // Dropping a mid-flight cluster read leaves all extents valid for retry.
+    backend.device.hold_answers(true);
+    {
+        let tokens = [first, second, third];
+        let mut cluster = pin!(backend.swap_in_contiguous(&tokens, staged(&backend, 3072, 0)));
+        assert!(block_on(poll_once(cluster.as_mut())).is_none());
+    }
+    assert_eq!(backend.state.lock().available_blocks(), 10);
+    backend.device.answer_held();
+    backend.device.hold_answers(false);
+
+    let ((), buf) =
+        block_on(backend.swap_in_contiguous(&[first, second, third], staged(&backend, 3072, 0)))
+            .expect("retry after dropped cluster read succeeds");
+    assert_eq!(&buf.as_ref()[0..1024], &[1_u8; 1024]);
+    assert_eq!(&buf.as_ref()[1024..2048], &[2_u8; 1024]);
+    assert_eq!(&buf.as_ref()[2048..3072], &[3_u8; 1024]);
+    assert_eq!(backend.state.lock().available_blocks(), 16);
 }
 
 /// Counts the times a task was woken.

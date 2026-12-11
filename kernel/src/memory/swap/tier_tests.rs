@@ -194,12 +194,20 @@ static TIER_HOOKS: SwapVmHooks = SwapVmHooks {
 #[error("injected disk backend error")]
 struct DiskErr;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MemDiskToken {
+    start_byte: usize,
+    len: usize,
+}
+
 #[derive(Default)]
 struct DiskBackendState {
-    next_token: u64,
-    extents: BTreeMap<u64, Vec<u8>>,
-    released: Vec<u64>,
+    next_offset: usize,
+    extents: BTreeMap<usize, Vec<u8>>,
+    released: Vec<MemDiskToken>,
+    read_calls: u64,
     corrupt_next_read: bool,
+    fail_next_read: bool,
     refuse_writes: u32,
 }
 
@@ -223,13 +231,21 @@ impl MemDiskBackend {
             .collect()
     }
 
+    fn read_calls(&self) -> u64 {
+        self.state.lock().unwrap().read_calls
+    }
+
     fn corrupt_next_read(&self) {
         self.state.lock().unwrap().corrupt_next_read = true;
+    }
+
+    fn fail_next_read(&self) {
+        self.state.lock().unwrap().fail_next_read = true;
     }
 }
 
 impl SwapBackend for MemDiskBackend {
-    type Token = u64;
+    type Token = MemDiskToken;
     type Error = DiskErr;
     type Buffer = Box<[u8]>;
 
@@ -238,6 +254,14 @@ impl SwapBackend for MemDiskBackend {
         // verify sector-rounded buffer reuse!
         let rounded = bytes.next_multiple_of(512);
         Ok(vec![0_u8; rounded].into_boxed_slice())
+    }
+
+    fn max_cluster_read_bytes(&self) -> usize {
+        64 * 1024
+    }
+
+    fn are_contiguous(&self, earlier: Self::Token, later: Self::Token) -> bool {
+        earlier.start_byte.checked_add(earlier.len) == Some(later.start_byte)
     }
 
     async fn swap_out(
@@ -249,9 +273,11 @@ impl SwapBackend for MemDiskBackend {
             st.refuse_writes -= 1;
             return Err(BufError::returned(DiskErr, page));
         }
-        st.next_token += 1;
-        let tok = st.next_token;
-        st.extents.insert(tok, page.to_vec());
+        let start_byte = st.next_offset;
+        let len = page.len();
+        st.next_offset = start_byte + len;
+        let tok = MemDiskToken { start_byte, len };
+        st.extents.insert(start_byte, page.to_vec());
         Ok((tok, page))
     }
 
@@ -261,7 +287,15 @@ impl SwapBackend for MemDiskBackend {
         mut page: Self::Buffer,
     ) -> BufResult<(), Self::Buffer, Self::Error> {
         let mut st = self.state.lock().unwrap();
-        let bytes = st.extents.remove(&token).expect("live disk extent");
+        st.read_calls += 1;
+        if st.fail_next_read {
+            st.fail_next_read = false;
+            return Err(BufError::returned(DiskErr, page));
+        }
+        let bytes = st
+            .extents
+            .remove(&token.start_byte)
+            .expect("live disk extent");
         assert_eq!(page.len(), bytes.len(), "disk buffer length must match");
         page.copy_from_slice(&bytes);
         if st.corrupt_next_read {
@@ -273,10 +307,54 @@ impl SwapBackend for MemDiskBackend {
         Ok(((), page))
     }
 
+    async fn swap_in_contiguous(
+        &self,
+        tokens: &[Self::Token],
+        mut buf: Self::Buffer,
+    ) -> BufResult<(), Self::Buffer, Self::Error> {
+        let mut st = self.state.lock().unwrap();
+        st.read_calls += 1;
+        if st.fail_next_read {
+            st.fail_next_read = false;
+            return Err(BufError::returned(DiskErr, buf));
+        }
+        assert!(!tokens.is_empty(), "contiguous cluster cannot be empty");
+        let mut expected_offset = tokens[0].start_byte;
+        let mut total_len = 0_usize;
+        for &token in tokens {
+            assert_eq!(
+                token.start_byte, expected_offset,
+                "cluster must be contiguous"
+            );
+            expected_offset += token.len;
+            total_len += token.len;
+        }
+        assert_eq!(buf.len(), total_len, "cluster buffer length must match");
+        let mut cursor = 0_usize;
+        for &token in tokens {
+            let bytes = st
+                .extents
+                .remove(&token.start_byte)
+                .expect("live clustered disk extent");
+            assert_eq!(bytes.len(), token.len);
+            buf[cursor..cursor + token.len].copy_from_slice(&bytes);
+            cursor += token.len;
+        }
+        if st.corrupt_next_read {
+            st.corrupt_next_read = false;
+            for b in buf.iter_mut() {
+                *b ^= 0xFF;
+            }
+        }
+        Ok(((), buf))
+    }
+
     async fn release(&self, token: Self::Token) {
         let mut st = self.state.lock().unwrap();
         st.released.push(token);
-        st.extents.remove(&token).expect("unconsumed disk extent");
+        st.extents
+            .remove(&token.start_byte)
+            .expect("unconsumed disk extent");
     }
 }
 
@@ -727,4 +805,179 @@ fn compression_frees_user_pool_frames_for_balloon_while_zpool_frames_stay_protec
         }
     }
     assert_eq!(allocated_bytes(), before);
+}
+
+#[test]
+fn sequential_disk_faults_cluster_readahead_and_preserve_all_bytes() {
+    let _turn = serialise();
+    let mut h = TierHarness::with_disk();
+    let pages: Vec<(VirtAddr, [u8; PAGE])> = (0..32)
+        .map(|i| {
+            let data = noise_page(1000 + i as u64);
+            (h.install_page(i, data), data)
+        })
+        .collect();
+
+    assert_eq!(h.evict_all(32 * PAGE), 32 * PAGE);
+    assert_eq!(h.handle.stats().disk.unwrap().pages, 32);
+    assert_eq!(h.backend.extent_count(), 32);
+
+    // Cold first fault reads only 1 page (no speculative prefetch on isolated faults).
+    h.fault_via_service(pages[0].0).expect("fault page 0");
+    assert_eq!(h.contents(pages[0].0), pages[0].1);
+    assert_eq!(h.backend.read_calls(), 1);
+    assert!(
+        h.is_swapped(pages[1].0),
+        "cold fault must not prefetch neighbor"
+    );
+
+    // Sequential ascending faults ramp the cluster window 1 -> 2 -> 4 -> 8 -> 16:
+    // 1 + 2 + 4 + 8 + 16 + 1 = 32 pages in 6 backend reads total.
+    for &(addr, ref expected) in &pages[1..] {
+        if h.is_swapped(addr) {
+            h.fault_via_service(addr).expect("fault sequential page");
+        }
+        assert_eq!(h.contents(addr), *expected);
+    }
+    assert_eq!(h.backend.read_calls(), 6);
+    assert_eq!(h.handle.stats().faults.disk.count, 32);
+    assert_eq!(h.handle.stats().disk.unwrap().pages, 0);
+    assert_eq!(h.backend.extent_count(), 0);
+
+    // Mixed compressed and raw extents cluster cleanly too (different sector lengths).
+    let mut h = TierHarness::with_disk();
+    h.handle
+        .set_policy(SwapPolicy {
+            store_limit_percent: 0,
+            ..SwapPolicy::default()
+        })
+        .expect("valid policy");
+    let mixed: Vec<(VirtAddr, [u8; PAGE])> = (0..20)
+        .map(|i| {
+            let data = if i % 2 == 0 {
+                cjk_text_page(200 + i)
+            } else {
+                noise_page(2000 + i as u64)
+            };
+            (h.install_page(i, data), data)
+        })
+        .collect();
+    assert_eq!(h.evict_all(20 * PAGE), 20 * PAGE);
+    let disk_before = h.handle.stats().disk.unwrap();
+    assert_eq!(disk_before.pages, 20);
+    assert_eq!(disk_before.pages_out_compressed, 10);
+    assert_eq!(disk_before.pages_out_raw, 10);
+
+    for &(addr, ref expected) in &mixed {
+        if h.is_swapped(addr) {
+            h.fault_via_service(addr).expect("fault mixed page");
+        }
+        assert_eq!(h.contents(addr), *expected);
+    }
+    let mixed_reads = h.backend.read_calls();
+    assert!(
+        (2..=6).contains(&mixed_reads),
+        "20 contiguous mixed compressed/raw pages should cluster into 2..=6 reads (got {mixed_reads})"
+    );
+    assert_eq!(h.handle.stats().faults.disk.count, 20);
+    assert_eq!(h.handle.stats().disk.unwrap().pages, 0);
+    assert_eq!(h.backend.extent_count(), 0);
+}
+
+#[test]
+fn non_sequential_disk_fault_resets_readahead_window() {
+    let _turn = serialise();
+    let mut h = TierHarness::with_disk();
+    let pages: Vec<(VirtAddr, [u8; PAGE])> = (0..20)
+        .map(|i| {
+            let data = noise_page(3000 + i as u64);
+            (h.install_page(i, data), data)
+        })
+        .collect();
+    assert_eq!(h.evict_all(20 * PAGE), 20 * PAGE);
+
+    // Ramp window: 0 (1 page), 1 (2 pages: 1..=2), 3 (4 pages: 3..=6).
+    h.fault_via_service(pages[0].0).expect("fault 0");
+    h.fault_via_service(pages[1].0).expect("fault 1");
+    assert!(!h.is_swapped(pages[2].0), "page 2 prefetched with page 1");
+    h.fault_via_service(pages[3].0).expect("fault 3");
+    assert!(
+        !h.is_swapped(pages[6].0),
+        "pages 4..=6 prefetched with page 3"
+    );
+    assert_eq!(h.backend.read_calls(), 3);
+
+    // Out-of-order jump to page 15 resets window to 1 (no prefetch of page 16).
+    h.fault_via_service(pages[15].0).expect("fault 15");
+    assert_eq!(h.contents(pages[15].0), pages[15].1);
+    assert_eq!(h.backend.read_calls(), 4);
+    assert!(
+        h.is_swapped(pages[16].0),
+        "non-sequential jump must reset readahead window to 1"
+    );
+}
+
+#[test]
+fn cluster_disk_read_error_restores_every_claimed_slot_for_retry() {
+    let _turn = serialise();
+    let mut h = TierHarness::with_disk();
+    let pages: Vec<(VirtAddr, [u8; PAGE])> = (0..8)
+        .map(|i| {
+            let data = noise_page(4000 + i as u64);
+            (h.install_page(i, data), data)
+        })
+        .collect();
+    assert_eq!(h.evict_all(8 * PAGE), 8 * PAGE);
+
+    // Arm sequential hit so page 1 attempts a 2-page cluster read (pages 1 & 2).
+    h.fault_via_service(pages[0].0).expect("fault 0");
+    h.backend.fail_next_read();
+    assert_eq!(
+        h.fault_via_service(pages[1].0),
+        Err(SwapFaultError::Backend)
+    );
+    assert!(h.is_swapped(pages[1].0));
+    assert!(h.is_swapped(pages[2].0));
+    assert_eq!(h.backend.extent_count(), 7);
+
+    // Every remaining page retries cleanly with zero data loss.
+    for &(addr, ref expected) in &pages[1..] {
+        if h.is_swapped(addr) {
+            h.fault_via_service(addr).expect("retry fault");
+        }
+        assert_eq!(h.contents(addr), *expected);
+    }
+    assert_eq!(h.handle.stats().disk.unwrap().pages, 0);
+    assert_eq!(h.backend.extent_count(), 0);
+}
+
+#[test]
+fn cluster_disk_read_skips_unmapped_neighbor_and_serves_primary() {
+    let _turn = serialise();
+    let mut h = TierHarness::with_disk();
+    let pages: Vec<(VirtAddr, [u8; PAGE])> = (0..8)
+        .map(|i| {
+            let data = noise_page(5000 + i as u64);
+            (h.install_page(i, data), data)
+        })
+        .collect();
+    assert_eq!(h.evict_all(8 * PAGE), 8 * PAGE);
+
+    // Arm sequential hit so page 1 clusters pages 1 & 2, then unmap page 2
+    // without draining its orphan token yet.
+    h.fault_via_service(pages[0].0).expect("fault 0");
+    let orphan_tok = with_tier_space(|s| match s.pages.remove(&pages[2].0.raw()) {
+        Some(PageSlot::Swapped(tok)) => tok,
+        _ => panic!("page 2 must be swapped"),
+    });
+
+    h.fault_via_service(pages[1].0)
+        .expect("primary fault succeeds despite unmapped neighbor");
+    assert_eq!(h.contents(pages[1].0), pages[1].1);
+    assert_eq!(h.handle.stats().disk.unwrap().pages, 5);
+    assert_eq!(h.backend.extent_count(), 5);
+
+    // Draining page 2's orphan token frees its now-Vacant slot cleanly.
+    with_tier_space(|s| s.orphans.push(orphan_tok));
+    block_on(h.service.release_orphaned_tokens());
 }

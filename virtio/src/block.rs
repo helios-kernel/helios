@@ -556,6 +556,10 @@ pub enum VirtioBlockSwapError {
     },
     #[error("swap-in destination length {actual} does not match token byte length {expected}")]
     InvalidDestination { expected: usize, actual: usize },
+    #[error("swap-in cluster must carry at least one extent")]
+    EmptyCluster,
+    #[error("swap-in cluster extents are not contiguous on disk")]
+    NonContiguousCluster,
     #[error("swap block I/O failed: {0}")]
     Io(#[from] IoError),
 }
@@ -2790,6 +2794,78 @@ where
 
     async fn release(&self, token: Self::Token) {
         self.release_token(token);
+    }
+
+    fn max_cluster_read_bytes(&self) -> usize {
+        self.device.geometry().max_transfer_bytes
+    }
+
+    fn are_contiguous(&self, earlier: Self::Token, later: Self::Token) -> bool {
+        let block_size = self.device.block_size();
+        if block_size == 0 {
+            return false;
+        }
+        earlier.byte_len == earlier.block_count.saturating_mul(block_size)
+            && later.byte_len == later.block_count.saturating_mul(block_size)
+            && earlier.start_block.checked_add(earlier.block_count) == Some(later.start_block)
+    }
+
+    async fn swap_in_contiguous<'a>(
+        &'a self,
+        tokens: &'a [Self::Token],
+        buf: Self::Buffer,
+    ) -> BufResult<(), Self::Buffer, Self::Error> {
+        let Some(&first) = tokens.first() else {
+            return Err(BufError::returned(VirtioBlockSwapError::EmptyCluster, buf));
+        };
+        if tokens.len() == 1 {
+            return self.swap_in(first, buf).await;
+        }
+        let block_size = self.device.block_size();
+        if block_size == 0 {
+            return Err(BufError::returned(
+                VirtioBlockSwapError::InvalidBlockSize,
+                buf,
+            ));
+        }
+        let mut expected_bytes = first.byte_len;
+        let mut total_blocks = first.block_count;
+        if first.byte_len != first.block_count.saturating_mul(block_size) {
+            return Err(BufError::returned(
+                VirtioBlockSwapError::NonContiguousCluster,
+                buf,
+            ));
+        }
+        for pair in tokens.windows(2) {
+            if !self.are_contiguous(pair[0], pair[1]) {
+                return Err(BufError::returned(
+                    VirtioBlockSwapError::NonContiguousCluster,
+                    buf,
+                ));
+            }
+            expected_bytes = expected_bytes.saturating_add(pair[1].byte_len);
+            total_blocks = total_blocks.saturating_add(pair[1].block_count);
+        }
+        let actual = buf.as_ref().len();
+        if actual != expected_bytes {
+            return Err(BufError::returned(
+                VirtioBlockSwapError::InvalidDestination {
+                    expected: expected_bytes,
+                    actual,
+                },
+                buf,
+            ));
+        }
+        let ((), buf) = self
+            .device
+            .read(first.start_block, buf)
+            .await
+            .map_err(|error| error.map_error(VirtioBlockSwapError::Io))?;
+        self.state.lock().release(SwapExtent {
+            start_block: first.start_block,
+            block_count: total_blocks,
+        });
+        Ok(((), buf))
     }
 }
 
