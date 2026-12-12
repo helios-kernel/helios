@@ -7,7 +7,7 @@
 # 3. Boots Helios x86-64 with `--kernel-feature linux` and the rootfs attached
 #    as a read-only virtio-blk disk (`serial=chromium`).
 # 4. Mounts the disk inside the guest, launches a `LinuxContainer` with an
-#    ephemeral overlay over `/mnt/chromium`, and runs
+#    ephemeral overlay over `/run/chromium`, and runs
 #    `/usr/local/bin/chromium-smoke.sh http://10.0.2.2:<port>/test.html`.
 # 5. Verifies both JS and WebAssembly DOM markers and clean teardown.
 #
@@ -245,27 +245,31 @@ if [[ -n "$prebuilt_dir" ]]; then
 fi
 
 nu_script=$(cat <<NU
-mkdir /mnt/chromium
-mount ${mount_source} /mnt/chromium --ro
-let ctr = (container create --rootfs /mnt/chromium --hostname chromium-smoke --grants ["net:all" "tty:all" "process:all" "link:all"])
-let res = (container exec \$ctr /usr/local/bin/chromium-smoke.sh "${target_url}")
-print -n \$res.stdout
-print -e -n \$res.stderr
+mount ${mount_source} /run/chromium --ro
+let ctr = (container create --rootfs /run/chromium --hostname chromium-smoke --grants ["net:all" "tty:all" "process:all" "link:all"])
+let dom = (container spawn \$ctr /usr/local/bin/chromium-smoke.sh "${target_url}")
+let code = \$env.LAST_EXIT_CODE
 container rm \$ctr
 let remaining = (container ls | where hostname == "chromium-smoke" | length)
 if \$remaining != 0 {
   error make { msg: \$"container leak: (\$remaining) chromium-smoke container(s) remained" }
 }
-if \$res.exit_code != 0 {
-  error make { msg: \$"chromium-smoke exited with (\$res.exit_code)" }
+if \$code != 0 {
+  error make { msg: \$"chromium-smoke exited with (\$code)" }
 }
+\$dom
 NU
 )
 
 echo "check-chromium-headless: booting Helios x86-64 ($vm_accel, $vm_memory, $format) for $target_url"
 set -o pipefail
-"$inspector_bin" "${vm_args[@]}" nu -c "$nu_script" \
-    > "$runtime_dir/dom.html" 2> "$runtime_dir/inspector.log"
+if command -v timeout >/dev/null 2>&1; then
+    timeout -k 10 900 "$inspector_bin" "${vm_args[@]}" nu -c "$nu_script" \
+        > "$runtime_dir/dom.html" 2> "$runtime_dir/inspector.log"
+else
+    "$inspector_bin" "${vm_args[@]}" nu -c "$nu_script" \
+        > "$runtime_dir/dom.html" 2> "$runtime_dir/inspector.log"
+fi
 
 if [[ -f "$runtime_dir/debug-serial.log" ]] && grep -Fq 'Kernel panic' "$runtime_dir/debug-serial.log"; then
     echo "check-chromium-headless: kernel panic detected in debug-serial.log" >&2
