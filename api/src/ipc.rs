@@ -10,8 +10,8 @@
 
 use crate::bindings::helios::system::ipc as raw;
 pub use crate::bindings::helios::system::ipc::{
-    Attachment, BufferError, BufferRights, Connector, Endpoint, IpcError, Listener, Message,
-    SharedBuffer,
+    Attachment, BufferError, BufferRights, Connector, Endpoint, Image, ImageBuffer, IpcError,
+    Listener, Message, SharedBuffer, SignalSource, Timeline,
 };
 
 /// Allocates a new zero-filled [`SharedBuffer`] of `len` bytes with full

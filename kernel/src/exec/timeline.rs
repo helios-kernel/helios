@@ -50,8 +50,27 @@ pub struct SharedTimeline {
     shared: Arc<Shared>,
 }
 
+impl core::fmt::Debug for SharedTimeline {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("SharedTimeline")
+            .field("value", &self.value())
+            .field("closed", &self.is_closed())
+            .finish()
+    }
+}
+
 pub struct TimelineSource {
     shared: Arc<Shared>,
+}
+
+impl core::fmt::Debug for TimelineSource {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("TimelineSource")
+            .field("value", &self.reader().value())
+            .finish()
+    }
 }
 
 impl TimelineSource {
