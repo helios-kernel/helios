@@ -52,6 +52,32 @@ pub struct SysFs {
 const VIRTGPU_PCI_BUS: &str = "pci0000:00";
 const VIRTGPU_PCI_SLOT: &str = "0000:00:02.0";
 
+/// Standard 64-byte PCI type-0 configuration space header for the virtio-gpu
+/// PCI device (`1af4:1050`, rev `0x01`, class `0x038000`, subsys `1af4:1100`),
+/// read by `libdrm` (`drmParsePciDeviceInfo`) from `/sys/.../device/config`.
+const fn virtgpu_pci_config_header() -> [u8; 64] {
+    let mut cfg = [0u8; 64];
+    // Vendor ID: 0x1af4 (Red Hat / virtio)
+    cfg[0x00] = 0xf4;
+    cfg[0x01] = 0x1a;
+    // Device ID: 0x1050 (virtio-gpu)
+    cfg[0x02] = 0x50;
+    cfg[0x03] = 0x10;
+    // Revision ID: 0x01
+    cfg[0x08] = 0x01;
+    // Class code (little-endian 24-bit): 0x038000 (Display controller / Other)
+    cfg[0x09] = 0x00;
+    cfg[0x0a] = 0x80;
+    cfg[0x0b] = 0x03;
+    // Subsystem Vendor ID: 0x1af4
+    cfg[0x2c] = 0xf4;
+    cfg[0x2d] = 0x1a;
+    // Subsystem Device ID: 0x1100
+    cfg[0x2e] = 0x00;
+    cfg[0x2f] = 0x11;
+    cfg
+}
+
 enum SysNode {
     Dir(Vec<(String, NodeKind, u64)>),
     File(Vec<u8>),
@@ -133,11 +159,38 @@ impl SysFs {
                 )]));
             }
             "bus/pci" => {
-                return Ok(SysNode::Dir(alloc::vec![(
+                let mut entries = alloc::vec![(
                     String::from("devices"),
                     NodeKind::Directory,
                     sys_ino("bus/pci/devices"),
+                )];
+                if self.has_drm_render() {
+                    entries.push((
+                        String::from("drivers"),
+                        NodeKind::Directory,
+                        sys_ino("bus/pci/drivers"),
+                    ));
+                }
+                return Ok(SysNode::Dir(entries));
+            }
+            "bus/pci/drivers" if self.has_drm_render() => {
+                return Ok(SysNode::Dir(alloc::vec![(
+                    String::from("virtio-pci"),
+                    NodeKind::Directory,
+                    sys_ino("bus/pci/drivers/virtio-pci"),
                 )]));
+            }
+            "bus/pci/drivers/virtio-pci" if self.has_drm_render() => {
+                return Ok(SysNode::Dir(alloc::vec![(
+                    String::from(VIRTGPU_PCI_SLOT),
+                    NodeKind::Symlink,
+                    sys_ino(&format!("bus/pci/drivers/virtio-pci/{VIRTGPU_PCI_SLOT}")),
+                )]));
+            }
+            "bus/pci/drivers/virtio-pci/0000:00:02.0" if self.has_drm_render() => {
+                return Ok(SysNode::Symlink(format!(
+                    "../../../../devices/{VIRTGPU_PCI_BUS}/{VIRTGPU_PCI_SLOT}"
+                )));
             }
             "bus/pci/devices" => {
                 let mut entries: Vec<(String, NodeKind, u64)> = self
@@ -355,9 +408,19 @@ impl SysFs {
                 let base = format!("devices/{VIRTGPU_PCI_BUS}/{VIRTGPU_PCI_SLOT}");
                 return Ok(SysNode::Dir(alloc::vec![
                     (
+                        String::from("boot_vga"),
+                        NodeKind::File,
+                        sys_ino(&format!("{base}/boot_vga")),
+                    ),
+                    (
                         String::from("class"),
                         NodeKind::File,
                         sys_ino(&format!("{base}/class")),
+                    ),
+                    (
+                        String::from("config"),
+                        NodeKind::File,
+                        sys_ino(&format!("{base}/config")),
                     ),
                     (
                         String::from("device"),
@@ -365,9 +428,19 @@ impl SysFs {
                         sys_ino(&format!("{base}/device")),
                     ),
                     (
+                        String::from("driver"),
+                        NodeKind::Symlink,
+                        sys_ino(&format!("{base}/driver")),
+                    ),
+                    (
                         String::from("drm"),
                         NodeKind::Directory,
                         sys_ino(&format!("{base}/drm")),
+                    ),
+                    (
+                        String::from("modalias"),
+                        NodeKind::File,
+                        sys_ino(&format!("{base}/modalias")),
                     ),
                     (
                         String::from("revision"),
@@ -400,6 +473,22 @@ impl SysFs {
                         sys_ino(&format!("{base}/vendor")),
                     ),
                 ]));
+            }
+            "devices/pci0000:00/0000:00:02.0/boot_vga" if self.has_drm_render() => {
+                return Ok(SysNode::File(b"1\n".to_vec()));
+            }
+            "devices/pci0000:00/0000:00:02.0/config" if self.has_drm_render() => {
+                return Ok(SysNode::File(virtgpu_pci_config_header().to_vec()));
+            }
+            "devices/pci0000:00/0000:00:02.0/driver" if self.has_drm_render() => {
+                return Ok(SysNode::Symlink(String::from(
+                    "../../../bus/pci/drivers/virtio-pci",
+                )));
+            }
+            "devices/pci0000:00/0000:00:02.0/modalias" if self.has_drm_render() => {
+                return Ok(SysNode::File(
+                    b"pci:v00001AF4d00001050sv00001AF4sd00001100bc03sc80i00\n".to_vec(),
+                ));
             }
             "devices/pci0000:00/0000:00:02.0/vendor" if self.has_drm_render() => {
                 return Ok(SysNode::File(b"0x1af4\n".to_vec()));

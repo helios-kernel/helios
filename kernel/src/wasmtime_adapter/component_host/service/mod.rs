@@ -537,6 +537,13 @@ where
         alloc::collections::BTreeMap<crate::ContainerId, Arc<crate::LinuxContainer<StorageImpl>>>,
     >,
     #[cfg(feature = "linux")]
+    unix_sockets: Mutex<
+        alloc::collections::BTreeMap<
+            crate::ContainerId,
+            linux::LinuxUnixSocketRegistry<Net, VsockImpl>,
+        >,
+    >,
+    #[cfg(feature = "linux")]
     retired_containers: Arc<Mutex<Vec<NonZeroU64>>>,
     #[cfg(feature = "linux")]
     native_spaces:
@@ -1349,6 +1356,8 @@ where
             next_container_id: core::sync::atomic::AtomicU64::new(1),
             #[cfg(feature = "linux")]
             containers: Mutex::new(alloc::collections::BTreeMap::new()),
+            #[cfg(feature = "linux")]
+            unix_sockets: Mutex::new(alloc::collections::BTreeMap::new()),
             #[cfg(feature = "linux")]
             retired_containers: Arc::new(Mutex::new(Vec::new())),
             #[cfg(feature = "linux")]
@@ -2174,8 +2183,11 @@ where
             return;
         }
         let mut table = self.inner.containers.lock();
+        let mut unix_table = self.inner.unix_sockets.lock();
         for id in retired {
-            table.remove(&crate::ContainerId::new(id));
+            let cid = crate::ContainerId::new(id);
+            table.remove(&cid);
+            unix_table.remove(&cid);
         }
     }
 
@@ -2211,6 +2223,10 @@ where
         .map_err(map_container_error)?;
         let container = Arc::new(container);
         self.inner.containers.lock().insert(id, container);
+        self.inner
+            .unix_sockets
+            .lock()
+            .insert(id, linux::LinuxUnixSocketRegistry::new());
         Ok(ContainerHandle::new(
             id,
             self.inner.retired_containers.clone(),
@@ -2237,6 +2253,22 @@ where
             })
     }
 
+    /// Looks up the container-scoped `AF_UNIX` socket registry for `id`, or
+    /// creates a fresh isolated registry for an ephemeral single-process
+    /// container not registered in the service table.
+    #[cfg(feature = "linux")]
+    fn container_unix_sockets(
+        &self,
+        id: crate::ContainerId,
+    ) -> linux::LinuxUnixSocketRegistry<Net, VsockImpl> {
+        self.inner
+            .unix_sockets
+            .lock()
+            .get(&id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Immediately removes a dropped container handle from the service so any
     /// private mount claims it held are released right away.
     pub(super) fn remove_container(&self, handle: &mut ContainerHandle) {
@@ -2244,6 +2276,7 @@ where
         {
             let id = handle.disarm();
             self.inner.containers.lock().remove(&id);
+            self.inner.unix_sockets.lock().remove(&id);
             self.drain_retired_containers();
         }
         #[cfg(not(feature = "linux"))]

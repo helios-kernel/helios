@@ -57,10 +57,12 @@ use triomphe::Arc;
 
 use crate::buffer::Buffer;
 use crate::component::{ProviderError, ProviderSender};
-use crate::exec::{Mutex, Notify, NotifyWaiter, SequenceSignal, SignalTimeline, TimelineSource};
+use crate::exec::{
+    Mutex, Notify, NotifyWaiter, SequenceSignal, SharedTimeline, SignalTimeline, TimelineSource,
+};
 use crate::process::GpuOpenCap;
 
-use super::{Gpu3dServiceError, GpuImage, MAX_EXECUTE_BYTES};
+use super::{Gpu3dServiceError, GpuBuffer, GpuImage, MAX_EXECUTE_BYTES};
 
 /// Requests the machine's sessions may have waiting on each queue
 /// before the next one waits for room.
@@ -127,6 +129,8 @@ pub(crate) struct BlobShared {
     /// The control server's wake-up, banked on handle drop, mapping drop
     /// and last scanout release.
     release: Arc<Notify>,
+    /// Latest implicit completion timeline targeting this blob (value 1 = ready).
+    implicit_fence: spin::Mutex<Option<SharedTimeline>>,
 }
 
 impl BlobShared {
@@ -146,7 +150,19 @@ impl BlobShared {
             dropped: AtomicBool::new(false),
             unmap_pending: AtomicBool::new(false),
             release,
+            implicit_fence: spin::Mutex::new(None),
         }
+    }
+
+    /// Record the latest implicit completion timeline for rendering work
+    /// targeting this blob (value 1 = complete).
+    pub(crate) fn set_implicit_fence(&self, timeline: SharedTimeline) {
+        *self.implicit_fence.lock() = Some(timeline);
+    }
+
+    /// Latest implicit completion timeline targeting this blob, if any.
+    pub(crate) fn implicit_fence(&self) -> Option<SharedTimeline> {
+        self.implicit_fence.lock().clone()
     }
 
     /// The virtio resource id the device knows the blob by.
@@ -213,6 +229,10 @@ impl BlobHold {
     /// The blob held.
     pub fn blob(&self) -> BlobId {
         self.blob.id
+    }
+
+    pub(crate) fn shared(&self) -> &Arc<BlobShared> {
+        &self.blob
     }
 }
 
@@ -285,6 +305,24 @@ impl GpuBlob {
     /// Whether an exported [`GpuImage`] or active scanout currently retains the blob.
     pub fn is_retained(&self) -> bool {
         self.lease.shared.is_retained()
+    }
+
+    /// Record the latest implicit completion timeline for rendering work
+    /// targeting this blob (value 1 = complete).
+    pub fn set_implicit_fence(&self, timeline: SharedTimeline) {
+        self.lease.shared.set_implicit_fence(timeline);
+    }
+
+    /// Export a presentation-only [`GpuBuffer`] capability retaining this
+    /// blob's storage independently of the originating session.
+    ///
+    /// Refused with [`Gpu3dServiceError::SessionEnded`] once the creating
+    /// session has ended.
+    pub fn export_buffer(&self) -> Result<GpuBuffer, Gpu3dServiceError> {
+        if self.session.has_ended() {
+            return Err(Gpu3dServiceError::SessionEnded);
+        }
+        Ok(GpuBuffer::new(&self.lease.shared))
     }
 
     /// Export an immutable scanout [`GpuImage`] capability over this blob.

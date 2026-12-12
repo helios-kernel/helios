@@ -1700,6 +1700,22 @@ pub struct Aarch64Cpu {
     state: &'static Aarch64PlatformState,
 }
 
+// SAFETY: `Aarch64Cpu` holds only `&'static Aarch64PlatformState`, whose
+// fields are all `Send + Sync` (enforced by the compile-time assertion below).
+// Explicit `Send`/`Sync` impls break the non-coinductive trait-solver cycle
+// where `Aarch64PlatformState` embeds `RuntimeState<UserProgramService<Aarch64Cpu, ...>>`,
+// whose `UnixSocketRegistry` requires `Net: SocketNetwork` -> `Aarch64Cpu: Cpu`
+// -> `Aarch64Cpu: Send + Sync`.
+unsafe impl Send for Aarch64Cpu {}
+// SAFETY: See the `Send` impl and `assert_send_sync::<Aarch64PlatformState>()`
+// compile-time check directly below.
+unsafe impl Sync for Aarch64Cpu {}
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Aarch64PlatformState>();
+};
+
 impl Aarch64Cpu {
     pub(crate) fn platform_state(&self) -> &'static Aarch64PlatformState {
         self.state

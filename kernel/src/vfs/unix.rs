@@ -110,6 +110,8 @@ bitflags! {
         const NO_SUID = 0x0002;
         /// Device nodes are never opened.
         const NO_DEV = 0x0004;
+        /// Regular files on this mount may not be executed (`MS_NOEXEC` / `ST_NOEXEC`).
+        const NO_EXEC = 0x0008;
     }
 }
 

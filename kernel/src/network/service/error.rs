@@ -99,6 +99,14 @@ pub(super) fn map_udp_socket_error(error: UdpSocketError) -> UdpError {
             kind: UdpErrorKind::Unavailable,
             detail: NetworkErrorDetail::UdpRemoteCommunicationProhibited,
         },
+        UdpSocketError::RemoteMessageTooBig => UdpError {
+            kind: UdpErrorKind::Unavailable,
+            detail: NetworkErrorDetail::UdpDatagramTooLarge,
+        },
+        UdpSocketError::RemoteTimeExceeded => UdpError {
+            kind: UdpErrorKind::Unavailable,
+            detail: NetworkErrorDetail::UdpRemoteHostUnreachable,
+        },
     }
 }
 
@@ -115,6 +123,10 @@ pub(super) fn map_udp_bind_error(error: StackError) -> UdpError {
         StackError::AddressFamilyMismatch | StackError::RemoteAddressMismatch => UdpError {
             kind: UdpErrorKind::Unsupported,
             detail: NetworkErrorDetail::UnsupportedAddressFamily,
+        },
+        StackError::AddressNotAvailable => UdpError {
+            kind: UdpErrorKind::Unavailable,
+            detail: NetworkErrorDetail::AddressNotAvailable,
         },
         StackError::Unroutable => UdpError {
             kind: UdpErrorKind::Unavailable,
@@ -145,6 +157,10 @@ pub(super) fn map_udp_connect_error(error: StackError) -> UdpError {
             kind: UdpErrorKind::Unsupported,
             detail: NetworkErrorDetail::UnsupportedAddressFamily,
         },
+        StackError::AddressNotAvailable => UdpError {
+            kind: UdpErrorKind::Unavailable,
+            detail: NetworkErrorDetail::AddressNotAvailable,
+        },
         StackError::Unroutable => UdpError {
             kind: UdpErrorKind::Unavailable,
             detail: NetworkErrorDetail::NetworkServiceUnavailable,
@@ -174,6 +190,10 @@ pub(super) fn map_udp_disconnect_error(error: StackError) -> UdpError {
             kind: UdpErrorKind::Unsupported,
             detail: NetworkErrorDetail::UnsupportedAddressFamily,
         },
+        StackError::AddressNotAvailable => UdpError {
+            kind: UdpErrorKind::Unavailable,
+            detail: NetworkErrorDetail::AddressNotAvailable,
+        },
         StackError::Unroutable => UdpError {
             kind: UdpErrorKind::Unavailable,
             detail: NetworkErrorDetail::NetworkServiceUnavailable,
@@ -198,6 +218,10 @@ pub(super) fn map_udp_send_error(error: StackError) -> UdpError {
         StackError::AddressFamilyMismatch | StackError::RemoteAddressMismatch => UdpError {
             kind: UdpErrorKind::Unsupported,
             detail: NetworkErrorDetail::UnsupportedAddressFamily,
+        },
+        StackError::AddressNotAvailable => UdpError {
+            kind: UdpErrorKind::Unavailable,
+            detail: NetworkErrorDetail::AddressNotAvailable,
         },
         StackError::Unroutable => UdpError {
             kind: UdpErrorKind::Unavailable,

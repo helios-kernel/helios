@@ -9,9 +9,10 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::num::NonZeroU32;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::futex::FUTEX_TID_MASK;
+use super::namespace::{MAX_PIDNS_DEPTH, UserNamespace};
 use super::process::{
     ChildWaitState, ProcessTreeRecord, TryWaitResult, WaitCloneFilter, WaitEvent, WaitEventKind,
     WaitOptions, WaitTarget,
@@ -31,8 +32,8 @@ pub(super) const CLONE_PIDFD: u64 = 0x0000_1000;
 const CLONE_PTRACE: u64 = 0x0000_2000;
 pub(super) const CLONE_VFORK: u64 = 0x0000_4000;
 pub(super) const CLONE_PARENT: u64 = 0x0000_8000;
-const CLONE_THREAD: u64 = 0x0001_0000;
-const CLONE_NEWNS: u64 = 0x0002_0000;
+pub(super) const CLONE_THREAD: u64 = 0x0001_0000;
+pub(super) const CLONE_NEWNS: u64 = 0x0002_0000;
 pub(super) const CLONE_SYSVSEM: u64 = 0x0004_0000;
 pub(super) const CLONE_SETTLS: u64 = 0x0008_0000;
 pub(super) const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
@@ -41,11 +42,11 @@ pub(super) const CLONE_DETACHED: u64 = 0x0040_0000;
 pub(super) const CLONE_UNTRACED: u64 = 0x0080_0000;
 pub(super) const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
 const CLONE_NEWCGROUP: u64 = 0x0200_0000;
-const CLONE_NEWUTS: u64 = 0x0400_0000;
-const CLONE_NEWIPC: u64 = 0x0800_0000;
-const CLONE_NEWUSER: u64 = 0x1000_0000;
-const CLONE_NEWPID: u64 = 0x2000_0000;
-const CLONE_NEWNET: u64 = 0x4000_0000;
+pub(super) const CLONE_NEWUTS: u64 = 0x0400_0000;
+pub(super) const CLONE_NEWIPC: u64 = 0x0800_0000;
+pub(super) const CLONE_NEWUSER: u64 = 0x1000_0000;
+pub(super) const CLONE_NEWPID: u64 = 0x2000_0000;
+pub(super) const CLONE_NEWNET: u64 = 0x4000_0000;
 pub(super) const CLONE_IO: u64 = 0x8000_0000;
 pub(super) const CLONE_CLEAR_SIGHAND: u64 = 1 << 32;
 const CLONE_INTO_CGROUP: u64 = 1 << 33;
@@ -178,6 +179,7 @@ struct RegisteredThread {
     tgid: NonZeroU32,
     slot: Arc<ThreadSignalSlot>,
     credentials: Arc<spin::Mutex<Credentials>>,
+    user_ns: Arc<spin::Mutex<UserNamespace>>,
     sched: Arc<spin::Mutex<ThreadSchedState>>,
 }
 
@@ -189,10 +191,16 @@ struct PidNamespaceState {
     threads: BTreeMap<u32, RegisteredThread>,
 }
 
-static NEXT_PID_NAMESPACE_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_PID_NAMESPACE_ID: AtomicU64 = AtomicU64::new(0xF100_0001);
 
 struct PidNamespaceInner {
     id: u64,
+    parent: Option<PidNamespace>,
+    level: u32,
+    user_ns: UserNamespace,
+    /// Set once PID 1 of a child PID namespace exits (`kernel/pid_namespace.c`
+    /// `zap_pid_ns_processes`), refusing further process creation with `ENOMEM`.
+    dead: AtomicBool,
     state: spin::Mutex<PidNamespaceState>,
     wait_changed: Notify,
     file_locks: helios_unix::FileLockTable,
@@ -229,6 +237,29 @@ impl PidNamespaceState {
 /// Synchronized by a short synchronous `spin::Mutex`, never held across an
 /// `.await`; child wait state transitions broadcast on lock-free `wait_changed`
 /// after releasing the mutex.
+/// Signal target tuple for one live process resolved from a [`PidNamespace`].
+pub(super) type ProcessSignalTarget = (
+    Arc<ProcessSignals>,
+    Arc<spin::Mutex<Credentials>>,
+    Arc<spin::Mutex<UserNamespace>>,
+);
+
+/// PID-tagged signal target tuple for broadcast / group signaling.
+pub(super) type PidSignalTarget = (
+    NonZeroU32,
+    Arc<ProcessSignals>,
+    Arc<spin::Mutex<Credentials>>,
+    Arc<spin::Mutex<UserNamespace>>,
+);
+
+/// TGID-tagged thread signal target tuple for `tkill` / `tgkill`.
+pub(super) type ThreadSignalTarget = (
+    NonZeroU32,
+    Arc<ThreadSignalSlot>,
+    Arc<spin::Mutex<Credentials>>,
+    Arc<spin::Mutex<UserNamespace>>,
+);
+
 #[derive(Clone)]
 pub struct PidNamespace {
     inner: Arc<PidNamespaceInner>,
@@ -271,11 +302,20 @@ impl PidNamespace {
         }
     }
 
-    /// A fresh PID namespace whose first process receives PID 1.
+    /// A fresh root PID namespace whose first process receives PID 1.
     pub fn new() -> Self {
+        Self::new_with_user_ns(UserNamespace::default())
+    }
+
+    /// A fresh root PID namespace owned by `user_ns`.
+    pub fn new_with_user_ns(user_ns: UserNamespace) -> Self {
         Self {
             inner: Arc::new(PidNamespaceInner {
                 id: NEXT_PID_NAMESPACE_ID.fetch_add(1, Ordering::Relaxed),
+                parent: None,
+                level: 0,
+                user_ns,
+                dead: AtomicBool::new(false),
                 state: spin::Mutex::new(PidNamespaceState {
                     next_pid: 1,
                     allocated: BTreeSet::new(),
@@ -289,10 +329,71 @@ impl PidNamespace {
         }
     }
 
-    /// Unique identifier of this container's PID namespace, used to enforce
-    /// container isolation on `pidfd` handles.
+    /// Creates a child PID namespace under `self` (`kernel/pid_namespace.c`
+    /// `create_pid_namespace`, Linux v6.12).
+    ///
+    /// Enforces `MAX_PIDNS_DEPTH` (`EINVAL`), propagates the parent's shared
+    /// advisory file-lock table, and starts child PID allocation at 1.
+    pub fn create_child(&self, user_ns: UserNamespace) -> Result<Self, u64> {
+        if self.inner.level >= MAX_PIDNS_DEPTH {
+            return Err(EINVAL);
+        }
+        Ok(Self {
+            inner: Arc::new(PidNamespaceInner {
+                id: NEXT_PID_NAMESPACE_ID.fetch_add(1, Ordering::Relaxed),
+                parent: Some(self.clone()),
+                level: self.inner.level + 1,
+                user_ns,
+                dead: AtomicBool::new(false),
+                state: spin::Mutex::new(PidNamespaceState {
+                    next_pid: 1,
+                    allocated: BTreeSet::new(),
+                    live_processes: 0,
+                    processes: BTreeMap::new(),
+                    threads: BTreeMap::new(),
+                }),
+                wait_changed: Notify::new(),
+                file_locks: self.inner.file_locks.clone(),
+            }),
+        })
+    }
+
+    /// Unique identifier of this PID namespace, exposed in `/proc/<pid>/ns/pid`
+    /// and used to enforce container isolation on `pidfd` handles.
     pub fn id(&self) -> u64 {
         self.inner.id
+    }
+
+    /// Immediate parent PID namespace (`None` for the root container PID ns).
+    pub fn parent(&self) -> Option<&PidNamespace> {
+        self.inner.parent.as_ref()
+    }
+
+    /// Nesting level (`0` for root container PID namespace, `1..=32` for children).
+    pub fn level(&self) -> u32 {
+        self.inner.level
+    }
+
+    /// Owning user namespace of this PID namespace.
+    pub fn user_ns(&self) -> &UserNamespace {
+        &self.inner.user_ns
+    }
+
+    /// True if `self` is equal to or an ancestor of `other`.
+    pub fn is_ancestor_or_same(&self, other: &PidNamespace) -> bool {
+        let mut cursor = Some(other);
+        while let Some(ns) = cursor {
+            if ns.inner.id == self.inner.id {
+                return true;
+            }
+            cursor = ns.inner.parent.as_ref();
+        }
+        false
+    }
+
+    /// True once PID 1 of this child PID namespace has exited (`PIDNS_ADDING` cleared).
+    pub fn is_dead(&self) -> bool {
+        self.inner.dead.load(Ordering::Acquire)
     }
 
     /// Container-wide advisory file lock table (`flock(2)` and POSIX `fcntl(2)`
@@ -314,6 +415,10 @@ impl PidNamespace {
         Self {
             inner: Arc::new(PidNamespaceInner {
                 id: NEXT_PID_NAMESPACE_ID.fetch_add(1, Ordering::Relaxed),
+                parent: None,
+                level: 0,
+                user_ns: UserNamespace::default(),
+                dead: AtomicBool::new(false),
                 state: spin::Mutex::new(PidNamespaceState {
                     next_pid,
                     allocated,
@@ -328,18 +433,55 @@ impl PidNamespace {
     }
 
     /// Allocates a new process (thread-group leader) ID starting at 1 and
-    /// increments the container's live process count.
+    /// increments the namespace's live process count.
     pub fn allocate_process(&self) -> Result<NonZeroU32, u64> {
+        if self.inner.dead.load(Ordering::Acquire) {
+            return Err(ENOMEM);
+        }
         let mut state = self.inner.state.lock();
+        if self.inner.dead.load(Ordering::Acquire) {
+            return Err(ENOMEM);
+        }
         let pid = state.allocate_raw()?;
         state.live_processes = state.live_processes.saturating_add(1);
         Ok(pid)
     }
 
+    /// Allocates a process ID in `self` AND in every ancestor PID namespace up
+    /// to the root container PID namespace (`kernel/pid.c` `alloc_pid`),
+    /// returning the chain ordered `[self, parent, ..., root]`.
+    pub fn allocate_process_hierarchy(&self) -> Result<Vec<(PidNamespace, NonZeroU32)>, u64> {
+        let mut chain = Vec::new();
+        let mut cursor = Some(self.clone());
+        while let Some(ns) = cursor {
+            match ns.allocate_process() {
+                Ok(pid) => {
+                    let parent = ns.inner.parent.clone();
+                    chain.push((ns, pid));
+                    cursor = parent;
+                }
+                Err(err) => {
+                    for (alloc_ns, alloc_pid) in chain {
+                        alloc_ns.release_process_local(alloc_pid);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(chain)
+    }
+
     /// Unconditionally releases a process ID (used for root/ephemeral
     /// processes with no container parent and for rollback on failed spawn).
     pub fn release_process(&self, pid: NonZeroU32) {
-        let exited_pidfd = {
+        let ancestor = self.release_process_local(pid);
+        if let Some((anc_ns, anc_pid)) = ancestor {
+            anc_ns.release_process(anc_pid);
+        }
+    }
+
+    fn release_process_local(&self, pid: NonZeroU32) -> Option<(PidNamespace, NonZeroU32)> {
+        let (exited_pidfd, ancestor) = {
             let mut state = self.inner.state.lock();
             let removed = state.processes.remove(&pid.get());
             let was_live = removed.as_ref().is_none_or(ProcessTreeRecord::is_live);
@@ -360,12 +502,16 @@ impl PidNamespace {
                     state.allocated.remove(&child_pid);
                 }
             }
-            removed.map(|record| record.pidfd)
+            match removed {
+                Some(record) => (Some(record.pidfd), record.ancestor),
+                None => (None, None),
+            }
         };
         if let Some(pidfd) = exited_pidfd {
             pidfd.mark_exited();
         }
         self.inner.wait_changed.notify_all();
+        ancestor
     }
 
     /// Allocates a thread ID inside this namespace for a cloned thread.
@@ -385,13 +531,14 @@ impl PidNamespace {
         tgid: NonZeroU32,
         signals: Arc<ProcessSignals>,
         credentials: Arc<spin::Mutex<Credentials>>,
+        user_ns: Arc<spin::Mutex<UserNamespace>>,
         sched: Arc<spin::Mutex<ThreadSchedState>>,
     ) {
         let mut state = self.inner.state.lock();
         state.allocated.insert(tgid.get());
         state.processes.insert(
             tgid.get(),
-            ProcessTreeRecord::new_root(tgid, self.inner.id, signals, credentials, sched),
+            ProcessTreeRecord::new_root(tgid, self.inner.id, signals, credentials, user_ns, sched),
         );
     }
 
@@ -409,8 +556,13 @@ impl PidNamespace {
         exit_signal: Option<Signal>,
         signals: Arc<ProcessSignals>,
         credentials: Arc<spin::Mutex<Credentials>>,
+        user_ns: Arc<spin::Mutex<UserNamespace>>,
         sched: Arc<spin::Mutex<ThreadSchedState>>,
+        ancestor: Option<(PidNamespace, NonZeroU32)>,
     ) -> helios_unix::PidFd {
+        if self.inner.level > 0 && pid.get() == 1 {
+            signals.mark_child_ns_init(self.inner.level);
+        }
         let pidfd = helios_unix::PidFd::new(pid, self.inner.id);
         let mut state = self.inner.state.lock();
         state.allocated.insert(pid.get());
@@ -430,7 +582,9 @@ impl PidNamespace {
                 pidfd: pidfd.clone(),
                 signals,
                 credentials,
+                user_ns,
                 sched,
+                ancestor,
             },
         );
         pidfd
@@ -458,7 +612,7 @@ impl PidNamespace {
     pub(super) fn lookup_process_by_pidfd(
         &self,
         pidfd: &helios_unix::PidFd,
-    ) -> Option<(Arc<ProcessSignals>, Arc<spin::Mutex<Credentials>>)> {
+    ) -> Option<ProcessSignalTarget> {
         if pidfd.namespace_id() != self.inner.id || pidfd.is_exited() {
             return None;
         }
@@ -467,7 +621,11 @@ impl PidNamespace {
         if !record.is_live() || record.pidfd.instance_id() != pidfd.instance_id() {
             return None;
         }
-        Some((record.signals.clone(), record.credentials.clone()))
+        Some((
+            record.signals.clone(),
+            record.credentials.clone(),
+            record.user_ns.clone(),
+        ))
     }
 
     /// Updates `PR_SET_PDEATHSIG` for `pid`.
@@ -634,12 +792,15 @@ impl PidNamespace {
     /// Transitions `pid` to exited/zombie state, delivers `PR_SET_PDEATHSIG` to
     /// children, reparents any surviving children to the nearest live
     /// `PR_SET_CHILD_SUBREAPER` ancestor (or PID 1), auto-reaps if the parent is
-    /// gone or ignores `SIGCHLD` / sets `SA_NOCLDWAIT`, and notifies parent
-    /// (`SIGCHLD` + `wait_changed`).
+    /// gone or ignores `SIGCHLD` / sets `SA_NOCLDWAIT`, notifies parent
+    /// (`SIGCHLD` + `wait_changed`), kills all descendants if a child PID
+    /// namespace's PID 1 exits (`kernel/pid_namespace.c` `zap_pid_ns_processes`),
+    /// and propagates exit up to ancestor PID namespaces.
     pub fn mark_exited(&self, pid: NonZeroU32, termination: ChildTermination) {
         let mut signals_to_send: Vec<(Arc<ProcessSignals>, crate::signal_frame::SigInfo)> =
             Vec::new();
-        let exited_pidfd = {
+        let mut forced_kills: Vec<Arc<ProcessSignals>> = Vec::new();
+        let (exited_pidfd, ancestor) = {
             let mut state = self.inner.state.lock();
             let Some(record) = state.processes.get(&pid.get()) else {
                 return;
@@ -648,6 +809,7 @@ impl PidNamespace {
                 return;
             }
             let exited_pidfd = record.pidfd.clone();
+            let ancestor = record.ancestor.clone();
             let ppid = record.ppid;
             let exit_signal = record.exit_signal;
             let child_uid = record.real_uid();
@@ -656,24 +818,37 @@ impl PidNamespace {
             state.threads.remove(&pid.get());
             state.live_processes = state.live_processes.saturating_sub(1);
 
+            // Linux `kernel/pid_namespace.c` `zap_pid_ns_processes`: when PID 1
+            // of a child PID namespace exits, mark the namespace dead (refusing
+            // further spawns with `ENOMEM`) and send forced `SIGKILL` to every
+            // remaining live process in this namespace and its descendants.
+            if self.inner.level > 0 && pid.get() == 1 {
+                self.inner.dead.store(true, Ordering::Release);
+                for (&other_pid, other) in state.processes.iter() {
+                    if other_pid != 1 && other.is_live() {
+                        forced_kills.push(other.signals.clone());
+                    }
+                }
+            }
+
             // Walk ancestors for the nearest live child subreaper (`kernel/exit.c`
             // `find_child_reaper`), falling back to container init (PID 1).
             let mut reaper_pid: Option<u32> = None;
-            let mut ancestor = ppid;
+            let mut anc_pid = ppid;
             let mut depth = 0usize;
-            while ancestor != 0 && ancestor != pid.get() && depth < 1024 {
+            while anc_pid != 0 && anc_pid != pid.get() && depth < 1024 {
                 depth += 1;
-                let Some(anc) = state.processes.get(&ancestor) else {
+                let Some(anc) = state.processes.get(&anc_pid) else {
                     break;
                 };
                 if anc.is_live() && anc.is_child_subreaper {
-                    reaper_pid = Some(ancestor);
+                    reaper_pid = Some(anc_pid);
                     break;
                 }
-                if anc.ppid == ancestor {
+                if anc.ppid == anc_pid {
                     break;
                 }
-                ancestor = anc.ppid;
+                anc_pid = anc.ppid;
             }
             if reaper_pid.is_none()
                 && pid.get() != 1
@@ -782,18 +957,42 @@ impl PidNamespace {
                     }
                 }
                 None => {
-                    // No live parent inside this container: release PID immediately.
+                    // No live parent inside this namespace: release PID immediately.
                     state.processes.remove(&pid.get());
                     state.allocated.remove(&pid.get());
                 }
             }
-            exited_pidfd
+            (exited_pidfd, ancestor)
         };
         exited_pidfd.mark_exited();
+        for target in forced_kills {
+            target.raise_forced_kill();
+        }
         for (target_signals, info) in signals_to_send {
             let _ = target_signals.raise_process(info);
         }
         self.inner.wait_changed.notify_all();
+        if let Some((anc_ns, anc_pid)) = ancestor {
+            anc_ns.mark_exited(anc_pid, termination);
+        }
+    }
+
+    fn reap_descendant(&self, pid: NonZeroU32) {
+        let ancestor = {
+            let mut state = self.inner.state.lock();
+            if let Some(record) = state.processes.get(&pid.get())
+                && !record.is_live()
+            {
+                let removed = state.processes.remove(&pid.get());
+                state.allocated.remove(&pid.get());
+                removed.and_then(|r| r.ancestor)
+            } else {
+                None
+            }
+        };
+        if let Some((anc_ns, anc_pid)) = ancestor {
+            anc_ns.reap_descendant(anc_pid);
+        }
     }
 
     pub(super) fn wait_waiter(&self) -> NotifyWaiter {
@@ -864,10 +1063,11 @@ impl PidNamespace {
         }
 
         if let Some((pid, event)) = ready_pid {
+            let mut reaped_ancestor = None;
             if !nowait {
                 match event.kind {
                     WaitEventKind::Exited(_) => {
-                        state.processes.remove(&pid);
+                        reaped_ancestor = state.processes.remove(&pid).and_then(|r| r.ancestor);
                         state.allocated.remove(&pid);
                     }
                     WaitEventKind::Stopped(_) => {
@@ -885,6 +1085,10 @@ impl PidNamespace {
                         }
                     }
                 }
+            }
+            drop(state);
+            if let Some((anc_ns, anc_pid)) = reaped_ancestor {
+                anc_ns.reap_descendant(anc_pid);
             }
             return TryWaitResult::Event(event);
         }
@@ -1005,6 +1209,7 @@ impl PidNamespace {
         tgid: NonZeroU32,
         slot: Arc<ThreadSignalSlot>,
         credentials: Arc<spin::Mutex<Credentials>>,
+        user_ns: Arc<spin::Mutex<UserNamespace>>,
         sched: Arc<spin::Mutex<ThreadSchedState>>,
     ) {
         self.inner.state.lock().threads.insert(
@@ -1013,6 +1218,7 @@ impl PidNamespace {
                 tgid,
                 slot,
                 credentials,
+                user_ns,
                 sched,
             },
         );
@@ -1054,57 +1260,68 @@ impl PidNamespace {
         self.inner.state.lock().threads.remove(&tid.get());
     }
 
-    pub(super) fn lookup_process(
-        &self,
-        pid: u32,
-    ) -> Option<(Arc<ProcessSignals>, Arc<spin::Mutex<Credentials>>)> {
+    pub(super) fn lookup_process_with_ns(&self, pid: u32) -> Option<ProcessSignalTarget> {
         let state = self.inner.state.lock();
         state
             .processes
             .get(&pid)
             .filter(|entry| entry.is_live())
-            .map(|entry| (entry.signals.clone(), entry.credentials.clone()))
+            .map(|entry| {
+                (
+                    entry.signals.clone(),
+                    entry.credentials.clone(),
+                    entry.user_ns.clone(),
+                )
+            })
     }
 
-    pub(super) fn processes_in_group(
-        &self,
-        pgid: u32,
-    ) -> alloc::vec::Vec<(Arc<ProcessSignals>, Arc<spin::Mutex<Credentials>>)> {
+    pub(super) fn processes_in_group_with_ns(&self, pgid: u32) -> alloc::vec::Vec<PidSignalTarget> {
         let state = self.inner.state.lock();
         state
             .processes
-            .values()
-            .filter(|entry| entry.is_live() && entry.pgid.get() == pgid)
-            .map(|entry| (entry.signals.clone(), entry.credentials.clone()))
+            .iter()
+            .filter(|(_, entry)| entry.is_live() && entry.pgid.get() == pgid)
+            .filter_map(|(&pid, entry)| {
+                Some((
+                    NonZeroU32::new(pid)?,
+                    entry.signals.clone(),
+                    entry.credentials.clone(),
+                    entry.user_ns.clone(),
+                ))
+            })
             .collect()
     }
 
-    pub(super) fn all_processes_except(
+    pub(super) fn all_processes_except_with_ns(
         &self,
         caller_pid: u32,
-    ) -> alloc::vec::Vec<(Arc<ProcessSignals>, Arc<spin::Mutex<Credentials>>)> {
+    ) -> alloc::vec::Vec<PidSignalTarget> {
         let state = self.inner.state.lock();
         state
             .processes
             .iter()
             .filter(|&(&pid, entry)| entry.is_live() && pid != 1 && pid != caller_pid)
-            .map(|(_, entry)| (entry.signals.clone(), entry.credentials.clone()))
+            .filter_map(|(&pid, entry)| {
+                Some((
+                    NonZeroU32::new(pid)?,
+                    entry.signals.clone(),
+                    entry.credentials.clone(),
+                    entry.user_ns.clone(),
+                ))
+            })
             .collect()
     }
 
-    pub(super) fn lookup_thread(
-        &self,
-        tid: u32,
-    ) -> Option<(
-        NonZeroU32,
-        Arc<ThreadSignalSlot>,
-        Arc<spin::Mutex<Credentials>>,
-    )> {
+    pub(super) fn lookup_thread_with_ns(&self, tid: u32) -> Option<ThreadSignalTarget> {
         let state = self.inner.state.lock();
-        state
-            .threads
-            .get(&tid)
-            .map(|entry| (entry.tgid, entry.slot.clone(), entry.credentials.clone()))
+        state.threads.get(&tid).map(|entry| {
+            (
+                entry.tgid,
+                entry.slot.clone(),
+                entry.credentials.clone(),
+                entry.user_ns.clone(),
+            )
+        })
     }
 
     /// Whether `pid` is currently allocated (live or unreaped zombie) in this namespace.
@@ -1122,6 +1339,8 @@ impl PidNamespace {
 struct LiveThread {
     tid: NonZeroU32,
     robust_list: Arc<AtomicU64>,
+    seccomp: Arc<crate::seccomp::ThreadSeccomp>,
+    credentials: Arc<spin::Mutex<Credentials>>,
 }
 
 /// Shared membership and termination state of one Linux thread group.
@@ -1135,28 +1354,41 @@ pub(super) struct ThreadGroup {
     /// First group-wide termination (`exit_group`, fatal signal, fault or
     /// owner kill).
     group_termination: Option<ChildTermination>,
-    /// Status passed to the most recent single-thread `exit(2)`, reported
-    /// when the last thread exits without `exit_group`.
-    last_thread_exit: u32,
+    /// Termination of the most recent single-thread exit (`exit(2)`,
+    /// `SECCOMP_MODE_STRICT`, or `SECCOMP_RET_KILL_THREAD`), reported when the
+    /// last thread exits without group-wide termination.
+    last_thread_exit: ChildTermination,
 }
 
 impl ThreadGroup {
-    pub(super) fn new(leader: NonZeroU32, pids: PidNamespace, robust_list: Arc<AtomicU64>) -> Self {
+    pub(super) fn new(
+        leader: NonZeroU32,
+        pids: PidNamespace,
+        robust_list: Arc<AtomicU64>,
+        seccomp: Arc<crate::seccomp::ThreadSeccomp>,
+        credentials: Arc<spin::Mutex<Credentials>>,
+    ) -> Self {
         Self {
             leader,
             pids,
             live: vec![LiveThread {
                 tid: leader,
                 robust_list,
+                seccomp,
+                credentials,
             }],
             closed: false,
             group_termination: None,
-            last_thread_exit: 0,
+            last_thread_exit: ChildTermination::Exited(0),
         }
     }
 
     pub(super) fn contains(&self, tid: u32) -> bool {
         self.live.iter().any(|thread| thread.tid.get() == tid)
+    }
+
+    pub(super) fn live_count(&self) -> usize {
+        self.live.len()
     }
 
     pub(super) fn robust_list_of(&self, tid: u32) -> Option<u64> {
@@ -1175,25 +1407,115 @@ impl ThreadGroup {
     }
 
     pub(super) fn termination(&self) -> ChildTermination {
-        self.group_termination
-            .unwrap_or(ChildTermination::Exited(self.last_thread_exit))
+        self.group_termination.unwrap_or(self.last_thread_exit)
     }
 
     /// Admits a new thread into the group, enforcing `max_threads`
-    /// (`RLIMIT_NPROC`) and allocating a unique nonzero TID within
-    /// `FUTEX_TID_MASK` from the container's PID namespace.
+    /// (`RLIMIT_NPROC`), allocating a unique nonzero TID within
+    /// `FUTEX_TID_MASK` from the container's PID namespace, and atomically
+    /// snapshotting `parent_seccomp` so concurrent `SECCOMP_FILTER_FLAG_TSYNC`
+    /// cannot race with `clone(CLONE_THREAD)`.
     pub(super) fn admit(
         &mut self,
         _tgid: NonZeroU32,
         max_threads: u64,
         robust_list: Arc<AtomicU64>,
-    ) -> Result<NonZeroU32, u64> {
+        parent_seccomp: &crate::seccomp::ThreadSeccomp,
+        credentials: Arc<spin::Mutex<Credentials>>,
+    ) -> Result<(NonZeroU32, Arc<crate::seccomp::ThreadSeccomp>), u64> {
         if self.closed || self.live.len() as u64 >= max_threads {
             return Err(EAGAIN);
         }
         let tid = self.pids.allocate_tid()?;
-        self.live.push(LiveThread { tid, robust_list });
-        Ok(tid)
+        let seccomp = parent_seccomp.clone_for_child();
+        self.live.push(LiveThread {
+            tid,
+            robust_list,
+            seccomp: seccomp.clone(),
+            credentials,
+        });
+        Ok((tid, seccomp))
+    }
+
+    /// Transitions `caller` into `SECCOMP_MODE_STRICT` while serialized against
+    /// concurrent `TSYNC` / `clone(CLONE_THREAD)` in this thread group.
+    pub(super) fn set_seccomp_strict(
+        &mut self,
+        caller: &crate::seccomp::ThreadSeccomp,
+    ) -> Result<(), u64> {
+        if caller.set_strict_locked() {
+            Ok(())
+        } else {
+            Err(EINVAL)
+        }
+    }
+
+    /// Attaches a verified seccomp BPF filter to the calling thread and, when
+    /// `SECCOMP_FILTER_FLAG_TSYNC` is set, atomically synchronizes every live
+    /// sibling thread in this thread group (`kernel/seccomp.c`
+    /// `seccomp_attach_filter` + `seccomp_sync_threads`).
+    ///
+    /// Returns `Ok(0)` on success, `Ok(tid)` (> 0) for the first conflicting
+    /// sibling when `TSYNC` fails without `SECCOMP_FILTER_FLAG_TSYNC_ESRCH`,
+    /// or `Err(errno)` (`EACCES`, `EINVAL`, `ENOMEM`, `ESRCH`).
+    pub(super) fn attach_seccomp_filter(
+        &mut self,
+        caller_tid: NonZeroU32,
+        caller_seccomp: &crate::seccomp::ThreadSeccomp,
+        caller_creds: &spin::Mutex<Credentials>,
+        prog: crate::seccomp::VerifiedProgram,
+        flags: u32,
+    ) -> Result<u64, u64> {
+        let (no_new_privs, has_sys_admin) = {
+            let creds = caller_creds.lock();
+            (
+                creds.no_new_privs,
+                creds.capabilities.has_effective(CAP_SYS_ADMIN),
+            )
+        };
+        if !no_new_privs && !has_sys_admin {
+            return Err(EACCES);
+        }
+        let (caller_mode, caller_prev) = caller_seccomp.snapshot();
+        if caller_mode == crate::seccomp::SeccompMode::Strict {
+            return Err(EINVAL);
+        }
+        let log = flags & crate::seccomp::SECCOMP_FILTER_FLAG_LOG != 0;
+        let Some(new_filter) =
+            crate::seccomp::SeccompFilter::try_chain(prog, caller_prev.clone(), log)
+        else {
+            return Err(ENOMEM);
+        };
+
+        if flags & crate::seccomp::SECCOMP_FILTER_FLAG_TSYNC != 0 {
+            for sibling in &self.live {
+                if sibling.tid == caller_tid {
+                    continue;
+                }
+                if !sibling.seccomp.can_sync_from(caller_prev.as_ref()) {
+                    if flags & crate::seccomp::SECCOMP_FILTER_FLAG_TSYNC_ESRCH != 0 {
+                        return Err(ESRCH);
+                    }
+                    return Ok(u64::from(sibling.tid.get()));
+                }
+            }
+            caller_seccomp.install_filter_locked(new_filter.clone());
+            for sibling in &self.live {
+                if sibling.tid == caller_tid {
+                    continue;
+                }
+                sibling.seccomp.install_filter_locked(new_filter.clone());
+                if no_new_privs {
+                    // `kernel/seccomp.c` `seccomp_sync_threads`: propagate
+                    // `no_new_privs` so synced siblings cannot gain privileges
+                    // across `execve` while running the caller's filter.
+                    sibling.credentials.lock().no_new_privs = true;
+                }
+            }
+        } else {
+            caller_seccomp.install_filter_locked(new_filter);
+        }
+        Ok(0)
     }
 
     pub(super) fn withdraw(&mut self, tid: NonZeroU32) -> bool {
@@ -1212,7 +1534,7 @@ impl ThreadGroup {
     pub(super) fn finish(&mut self, tid: NonZeroU32, exit: Exit) -> (bool, bool) {
         let broadcast = match exit {
             Exit::Thread(code) => {
-                self.last_thread_exit = u32::from(code);
+                self.last_thread_exit = ChildTermination::Exited(u32::from(code));
                 false
             }
             Exit::Group(code) => {
@@ -1220,6 +1542,26 @@ impl ThreadGroup {
                 self.closed = true;
                 if self.group_termination.is_none() {
                     self.group_termination = Some(ChildTermination::Exited(u32::from(code)));
+                }
+                first
+            }
+            Exit::KillThread(signal) => {
+                self.last_thread_exit =
+                    ChildTermination::Signaled(helios_unix::SignalTermination {
+                        signal: signal.raw(),
+                        core_dumped: false,
+                    });
+                false
+            }
+            Exit::KillProcess(signal) => {
+                let first = !self.closed;
+                self.closed = true;
+                if self.group_termination.is_none() {
+                    self.group_termination =
+                        Some(ChildTermination::Signaled(helios_unix::SignalTermination {
+                            signal: signal.raw(),
+                            core_dumped: false,
+                        }));
                 }
                 first
             }
@@ -1448,16 +1790,20 @@ async fn spawn_parsed_clone<R: Resources, M: UserMemory, T: Thread<R>>(
     };
     let max_threads = process.limit(Resource::Nproc).current;
     let robust_list = Arc::new(AtomicU64::new(0));
-    let tid =
-        match process
-            .shared
-            .threads
-            .lock()
-            .admit(process.pid(), max_threads, robust_list.clone())
-        {
-            Ok(tid) => tid,
-            Err(err) => return errno(err),
-        };
+    // Child thread inherits a copy of the caller's credentials (`kernel/cred.c`
+    // `copy_creds`) and scheduling state so per-thread syscalls do not mutate
+    // sibling threads.
+    let child_creds = Arc::new(spin::Mutex::new(process.credentials.lock().clone()));
+    let (tid, child_seccomp) = match process.shared.threads.lock().admit(
+        process.pid(),
+        max_threads,
+        robust_list.clone(),
+        &process.seccomp,
+        child_creds.clone(),
+    ) {
+        Ok(pair) => pair,
+        Err(err) => return errno(err),
+    };
     if parsed.flags & CLONE_PARENT_SETTID != 0
         && write_tid(parsed.parent_tid, tid.get(), memory)
             .await
@@ -1475,15 +1821,13 @@ async fn spawn_parsed_clone<R: Resources, M: UserMemory, T: Thread<R>>(
         .shared
         .signals
         .register_thread(tid, process.signals.current_mask());
-    // Child thread inherits a copy of the caller's credentials (`kernel/cred.c`
-    // `copy_creds`) and scheduling state so per-thread syscalls do not mutate
-    // sibling threads.
-    let child_creds = Arc::new(spin::Mutex::new(process.credentials.lock().clone()));
+    let child_user_ns = Arc::new(spin::Mutex::new(process.user_ns()));
     let child_sched = Arc::new(spin::Mutex::new(process.sched.lock().clone()));
     process.shared.pids.register_thread(
         process.pid(),
         thread_signals.clone(),
         child_creds.clone(),
+        child_user_ns.clone(),
         child_sched.clone(),
     );
     let child = Process {
@@ -1491,7 +1835,9 @@ async fn spawn_parsed_clone<R: Resources, M: UserMemory, T: Thread<R>>(
         tid,
         signals: thread_signals,
         credentials: child_creds,
+        user_ns: child_user_ns,
         sched: child_sched,
+        seccomp: child_seccomp,
         clear_child_tid: if parsed.flags & CLONE_CHILD_CLEARTID != 0 {
             parsed.child_tid
         } else {

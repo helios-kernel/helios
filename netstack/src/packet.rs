@@ -191,6 +191,7 @@ pub struct Ipv4Packet<'a> {
     pub hop_limit: u8,
     pub identification: u16,
     pub header_len: usize,
+    pub dont_fragment: bool,
     pub fragment_offset_blocks: u16,
     pub more_fragments: bool,
     pub total_len: usize,
@@ -247,6 +248,7 @@ impl<'a> Ipv4Packet<'a> {
             hop_limit: bytes[8],
             identification: read_u16(bytes, 4)?,
             header_len,
+            dont_fragment: fragment & 0x4000 != 0,
             fragment_offset_blocks: fragment & 0x1fff,
             more_fragments: fragment & 0x2000 != 0,
             total_len,
@@ -267,6 +269,32 @@ impl<'a> Ipv4Packet<'a> {
         identification: u16,
         hop_limit: u8,
     ) -> Option<usize> {
+        Self::encode_header_with_df(
+            output,
+            source,
+            destination,
+            protocol,
+            payload_len,
+            identification,
+            hop_limit,
+            true,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors encode_header with an explicit Don't Fragment bit for IP_MTU_DISCOVER"
+    )]
+    pub fn encode_header_with_df(
+        output: &mut [u8],
+        source: Ipv4Address,
+        destination: Ipv4Address,
+        protocol: IpProtocol,
+        payload_len: usize,
+        identification: u16,
+        hop_limit: u8,
+        dont_fragment: bool,
+    ) -> Option<usize> {
         let total_len = Self::MIN_HEADER_LEN.checked_add(payload_len)?;
         let total_len = u16::try_from(total_len).ok()?;
         if output.len() < Self::MIN_HEADER_LEN {
@@ -276,7 +304,7 @@ impl<'a> Ipv4Packet<'a> {
         output[0] = 0x45;
         write_u16(output, 2, total_len)?;
         write_u16(output, 4, identification)?;
-        write_u16(output, 6, 0x4000)?;
+        write_u16(output, 6, if dont_fragment { 0x4000 } else { 0 })?;
         output[8] = hop_limit;
         output[9] = protocol.number();
         output[12..16].copy_from_slice(&source.octets());
@@ -1045,10 +1073,17 @@ impl Icmpv4DestinationUnreachableCode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Icmpv4TimeExceeded<'a> {
+    pub code: u8,
+    pub original: &'a [u8],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icmpv4Packet<'a> {
     EchoRequest(Icmpv4Echo<'a>),
     EchoReply(Icmpv4Echo<'a>),
     DestinationUnreachable(Icmpv4DestinationUnreachable<'a>),
+    TimeExceeded(Icmpv4TimeExceeded<'a>),
 }
 
 impl<'a> Icmpv4Packet<'a> {
@@ -1070,6 +1105,10 @@ impl<'a> Icmpv4Packet<'a> {
             (0, 0) => Some(Self::EchoReply(echo)),
             (3, code) => Some(Self::DestinationUnreachable(Icmpv4DestinationUnreachable {
                 code: Icmpv4DestinationUnreachableCode::from_raw(code, read_u16(bytes, 6)?)?,
+                original: &bytes[Self::HEADER_LEN..],
+            })),
+            (11, code) => Some(Self::TimeExceeded(Icmpv4TimeExceeded {
+                code,
                 original: &bytes[Self::HEADER_LEN..],
             })),
             _ => None,
@@ -1153,6 +1192,20 @@ impl<'a> Icmpv4Packet<'a> {
         write_u16(output, 2, checksum)?;
         Some(len)
     }
+
+    pub fn encode_time_exceeded(output: &mut [u8], code: u8, original: &[u8]) -> Option<usize> {
+        let len = Self::HEADER_LEN.checked_add(original.len())?;
+        if output.len() < len {
+            return None;
+        }
+        output[..len].fill(0);
+        output[0] = 11;
+        output[1] = code;
+        output[Self::HEADER_LEN..len].copy_from_slice(original);
+        let checksum = internet_checksum(&output[..len]);
+        write_u16(output, 2, checksum)?;
+        Some(len)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1209,6 +1262,12 @@ impl Icmpv6DestinationUnreachableCode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Icmpv6PacketTooBig<'a> {
     pub mtu: u32,
+    pub original: &'a [u8],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Icmpv6TimeExceeded<'a> {
+    pub code: u8,
     pub original: &'a [u8],
 }
 
@@ -1407,6 +1466,7 @@ pub enum Icmpv6Packet<'a> {
     EchoReply(Icmpv6Echo<'a>),
     DestinationUnreachable(Icmpv6DestinationUnreachable<'a>),
     PacketTooBig(Icmpv6PacketTooBig<'a>),
+    TimeExceeded(Icmpv6TimeExceeded<'a>),
     RouterAdvertisement(Icmpv6RouterAdvertisement<'a>),
     NeighborSolicitation {
         target: Ipv6Address,
@@ -1428,6 +1488,7 @@ impl<'a> Icmpv6Packet<'a> {
     pub const DESTINATION_UNREACHABLE_PORT_CODE: Icmpv6DestinationUnreachableCode =
         Icmpv6DestinationUnreachableCode::PortUnreachable;
     pub const PACKET_TOO_BIG_HEADER_LEN: usize = 8;
+    pub const TIME_EXCEEDED_HEADER_LEN: usize = 8;
     pub const NEIGHBOR_MESSAGE_LEN: usize = 32;
     /// Router Advertisement fixed header, before its options.
     pub const ROUTER_ADVERTISEMENT_HEADER_LEN: usize = 16;
@@ -1459,6 +1520,10 @@ impl<'a> Icmpv6Packet<'a> {
             2 => Some(Self::PacketTooBig(Icmpv6PacketTooBig {
                 mtu: read_u32(bytes, 4)?,
                 original: &bytes[Self::PACKET_TOO_BIG_HEADER_LEN..],
+            })),
+            3 => Some(Self::TimeExceeded(Icmpv6TimeExceeded {
+                code: bytes[1],
+                original: &bytes[Self::TIME_EXCEEDED_HEADER_LEN..],
             })),
             134 if bytes.len() >= Self::ROUTER_ADVERTISEMENT_HEADER_LEN => {
                 Some(Self::RouterAdvertisement(Icmpv6RouterAdvertisement {
@@ -1670,6 +1735,26 @@ impl<'a> Icmpv6Packet<'a> {
         output[0] = 2;
         write_u32(output, 4, mtu)?;
         output[Self::PACKET_TOO_BIG_HEADER_LEN..len].copy_from_slice(original);
+        let checksum = icmpv6_checksum(source, destination, &output[..len]);
+        write_u16(output, 2, checksum)?;
+        Some(len)
+    }
+
+    pub fn encode_time_exceeded(
+        output: &mut [u8],
+        source: Ipv6Address,
+        destination: Ipv6Address,
+        code: u8,
+        original: &[u8],
+    ) -> Option<usize> {
+        let len = Self::TIME_EXCEEDED_HEADER_LEN.checked_add(original.len())?;
+        if output.len() < len {
+            return None;
+        }
+        output[..len].fill(0);
+        output[0] = 3;
+        output[1] = code;
+        output[Self::TIME_EXCEEDED_HEADER_LEN..len].copy_from_slice(original);
         let checksum = icmpv6_checksum(source, destination, &output[..len]);
         write_u16(output, 2, checksum)?;
         Some(len)

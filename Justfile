@@ -18,7 +18,7 @@ bare_metal_packages := "helios-aarch64 helios-riscv helios-x86"
 # `helios-api` WIT worlds and cannot share a feature-unified cargo invocation.
 # Excluded from `clippy-host`, linted one by one in `clippy-programs`, and
 # tested one by one in `test-libraries`.
-guest_program_packages := "helios-audio-mixer helios-audio-test helios-compositor helios-console-session helios-cpu helios-date helios-display-test helios-gpu-test helios-hda-driver helios-http-client helios-init helios-input-test helios-inspector-host helios-inspector-tls helios-inspector-worker helios-nu-shell helios-oob-load helios-perf helios-ping helios-pride-flag helios-procbench helios-sched-tasks helios-stack-test helios-surface-test helios-sysctl helios-vmm-program helios-webgpu-provider"
+guest_program_packages := "helios-audio-mixer helios-audio-test helios-compositor helios-console-session helios-cpu helios-date helios-display-test helios-gpu-test helios-hda-driver helios-http-client helios-init helios-input-test helios-inspector-host helios-inspector-tls helios-inspector-worker helios-nu-shell helios-oob-load helios-perf helios-ping helios-pride-flag helios-procbench helios-sched-tasks helios-stack-test helios-surface-test helios-sysctl helios-vmm-program helios-wayland-bridge helios-webgpu-provider"
 
 # The packages whose tests `test-kernel` runs (all targets, including
 # integration tests such as `hal_layering`), and the host tools (plus
@@ -247,6 +247,39 @@ test-libraries-core:
         --features helios-btrfs/write,helios-venus/driver,helios-wit-rpc/inspector-rpc
     python3 "{{ repo_root }}/x86/tests/interrupt_state.py"
     python3 "{{ repo_root }}/x86/tests/mem.py"
+
+# Run `helios-sync` tests under Miri with both Stacked Borrows and Tree Borrows,
+# strict pointer provenance, and aggressive thread preemption.
+miri-sync:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! rustup component list --installed | grep -q '^miri'; then
+        rustup component add miri
+    fi
+    host_triple="$(rustc -vV | sed -n 's/^host: //p')"
+    runner_env="CARGO_TARGET_$(tr '[:lower:]-' '[:upper:]_' <<< "${host_triple}")_RUNNER"
+    cargo_miri="$(rustup which cargo-miri)"
+    export "${runner_env}=${cargo_miri} runner"
+    MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-preemption-rate=0.1" \
+        cargo miri test -p helios-sync --features runtime
+    MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-preemption-rate=0.1" \
+        cargo miri test -p helios-sync --features runtime
+
+# Run `helios-sync` weak-memory-order model checks under Loom.
+loom-sync:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    RUSTFLAGS="--cfg loom" cargo nextest run -p helios-sync --features runtime --test loom
+
+# Run `helios-sync` unit, state-machine, and multi-thread stress tests under
+# ThreadSanitizer with an instrumented `std`.
+tsan-sync:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    host_triple="$(rustc -vV | sed -n 's/^host: //p')"
+    CARGO_PROFILE_DEV_PANIC=unwind CARGO_PROFILE_DEV_DEBUG=1 CARGO_PROFILE_DEV_STRIP=none \
+        RUSTFLAGS="-Z sanitizer=thread --cfg tsan" \
+        cargo nextest run -Z build-std --target "${host_triple}" -p helios-sync --features runtime
 
 test-libraries-user:
     #!/usr/bin/env bash

@@ -1,4 +1,5 @@
 #![no_std]
+#![recursion_limit = "256"]
 #![cfg_attr(target_os = "none", feature(alloc_error_handler))]
 extern crate alloc;
 extern crate self as helios_kernel;
@@ -37,6 +38,8 @@ mod kernel_exception;
 mod limine_tpm_event_log;
 #[cfg(feature = "linux")]
 mod linux_container;
+#[cfg(feature = "linux")]
+mod linux_namespace;
 mod log;
 mod machine;
 mod memory;
@@ -151,8 +154,8 @@ pub use exec::{
 };
 pub use gpu::{
     BlobCreate, BlobHold, BlobMapping, CompletionSignal, Gpu3dOwnership, Gpu3dService,
-    Gpu3dServiceError, GpuBlob, GpuClient, GpuContext, GpuFenceReader, GpuImage, GpuSession,
-    InlineCommands, MAX_EXECUTE_BYTES, MAX_GPU_BLOBS, MAX_GPU_CONTEXTS, MAX_GPU_VIEWS,
+    Gpu3dServiceError, GpuBlob, GpuBuffer, GpuClient, GpuContext, GpuFenceReader, GpuImage,
+    GpuSession, InlineCommands, MAX_EXECUTE_BYTES, MAX_GPU_BLOBS, MAX_GPU_CONTEXTS, MAX_GPU_VIEWS,
     MAX_MACHINE_GPU_BLOBS, MAX_MACHINE_GPU_CONTEXTS, SessionId, SubmitCommands, SubmitCompletion,
     install_gpu3d_device,
 };
@@ -225,6 +228,11 @@ pub use linux_container::{
     ContainerMountSharing, ContainerMountSnapshot, ContainerMountSpec, ContainerNodeInfo,
     ContainerOpenOutcome, ContainerProcessGuard, ContainerResolved, ContainerSocketBridge,
     LinuxContainer, LinuxContainerSnapshot,
+};
+#[cfg(feature = "linux")]
+pub use linux_namespace::{
+    ContainerNamespaceRoot, IpcNamespace, LinuxNamespaceSet, MountNamespace, MountPropagation,
+    NamespaceRegistry, NetNamespace, UtsNamespace,
 };
 pub use machine::{
     AdvanceCause, DeviceResets, GENERATION_PROBE_INTERVAL, Generation, MachineGeneration,
@@ -315,6 +323,7 @@ pub use runtime::{
     RuntimeState, SnapshotHold, SnapshotHoldBusy, SocketReadiness, TcpAccepted, TcpBytesPieces,
     TcpConnectPoll, TcpError, TcpErrorKind, TcpListener, TcpPayloadPieces, TcpReadInto,
     TcpReadProgress, TcpWriteProgress, UdpBinding, UdpDatagram, UdpError, UdpErrorKind,
+    UdpExtendedErrorRecord,
 };
 pub use settings::{
     Holds, SETTING_COUNT, Setting, SettingCell, SettingEntry, SettingUnit, SettingValue,
@@ -351,8 +360,9 @@ pub use vfs::{
 #[cfg(feature = "linux")]
 pub use vfs::{
     ContainerNetSnapshot, DevFs, FifoKey, FifoRegistry, NetIfSnapshot, NetRouteSnapshot,
-    ProcCaller, ProcFdEntry, ProcFs, ProcLimitEntry, ProcMapEntry, ProcMountEntry,
+    ProcCaller, ProcFdEntry, ProcFs, ProcLimitEntry, ProcMapEntry, ProcMountEntry, ProcNsIds,
     ProcProcessRecord, ProcRegistry, ProcThreadRecord, PtyRegistry, SharedUts, SysFs,
+    UserNsProcFile,
 };
 pub use vsock::{
     ComponentVsockService, MAX_VSOCK_BACKLOG, MAX_VSOCK_CONNECTIONS, MAX_VSOCK_LISTENERS, NoVsock,

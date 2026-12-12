@@ -40,6 +40,56 @@ where
         })
     }
 
+    /// Enables or disables `IP_RECVERR` (`ipv6 = false`) or `IPV6_RECVERR`
+    /// (`ipv6 = true`) on every replica of `socket`.
+    pub fn udp_set_recverr(
+        &self,
+        socket: UdpSocketId,
+        ipv6: bool,
+        enabled: bool,
+    ) -> Result<(), UdpError> {
+        self.inner.state.for_each_replica("udp recverr", |state| {
+            state.set_udp_recverr(socket, ipv6, enabled)
+        })
+    }
+
+    /// Retargets a bound datagram socket's PMTU discovery mode across every
+    /// replica.
+    pub fn udp_set_pmtu_discover(
+        &self,
+        socket: UdpSocketId,
+        mode: helios_netstack::PmtuDiscover,
+    ) -> Result<(), UdpError> {
+        self.inner
+            .state
+            .for_each_replica("udp pmtu discover", |state| {
+                state.set_udp_pmtu_discover(socket, mode)
+            })
+    }
+
+    /// Returns the effective path IP MTU for a connected UDP socket (`IP_MTU` /
+    /// `IPV6_MTU`), or `None` if unconnected.
+    pub fn udp_mtu(&self, socket: UdpSocketId) -> Result<Option<u32>, UdpError> {
+        let now = StackInstant::from_nanos(self.now_nanos());
+        let mut min_mtu: Option<u32> = None;
+        self.inner.state.for_each_replica("udp mtu", |state| {
+            let stack_socket = state.udp_socket(socket)?.stack_socket;
+            let mtu = state
+                .stack
+                .udp_path_mtu(stack_socket, now)
+                .map_err(|_| UdpError {
+                    kind: UdpErrorKind::Unavailable,
+                    detail: NetworkErrorDetail::UnknownUdpSocket,
+                })?;
+            if let Some(mtu) = mtu {
+                let mtu = u32::try_from(mtu).unwrap_or(u32::MAX);
+                min_mtu = Some(min_mtu.map_or(mtu, |current| current.min(mtu)));
+            }
+            Ok(())
+        })?;
+        Ok(min_mtu)
+    }
+
     pub async fn udp_send(
         &self,
         socket: UdpSocketId,
@@ -60,8 +110,55 @@ where
         bytes: &[u8],
         timeout_nanos: u64,
     ) -> Result<u64, UdpError> {
-        self.execute_udp_send_address(socket, remote_address, port, bytes, timeout_nanos)
-            .await
+        self.execute_udp_send_address_from(
+            socket,
+            None,
+            None,
+            remote_address,
+            port,
+            bytes,
+            timeout_nanos,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "propagates IP_PKTINFO / IPV6_PKTINFO source address and interface index"
+    )]
+    pub async fn udp_send_address_from(
+        &self,
+        socket: UdpSocketId,
+        source: Option<NetworkIpAddress>,
+        ifindex: Option<u32>,
+        remote_address: NetworkIpAddress,
+        port: u16,
+        bytes: &[u8],
+        timeout_nanos: u64,
+    ) -> Result<u64, UdpError> {
+        self.execute_udp_send_address_from(
+            socket,
+            source,
+            ifindex,
+            remote_address,
+            port,
+            bytes,
+            timeout_nanos,
+        )
+        .await
+    }
+
+    pub async fn udp_take_extended_error(
+        &self,
+        socket: UdpSocketId,
+        max_bytes: u32,
+        peek: bool,
+    ) -> Result<Option<crate::UdpExtendedErrorRecord>, UdpError> {
+        self.drive_udp().await?;
+        let start = self.receiving_shard_idx();
+        self.inner.state.find_in_replicas(start, |state| {
+            state.poll_udp_extended_error(socket, max_bytes as usize, peek)
+        })
     }
 
     pub async fn udp_receive(
@@ -93,26 +190,40 @@ where
         self.drive_udp().await?;
         // Readable means "some replica has a datagram queued", so the
         // probe walks them the same way `receive` does.
-        let readable = self
+        let mut readable = false;
+        let mut error = false;
+        let _ = self
             .inner
             .state
             .find_in_replicas(self.receiving_shard_idx(), |state| {
                 let stack_socket = state.udp_socket(socket)?.stack_socket;
-                state
+                if state
                     .stack
                     .udp_receive_pending(stack_socket)
-                    .map(|pending| pending.then_some(()))
                     .map_err(|_| UdpError {
                         kind: UdpErrorKind::Unavailable,
                         detail: NetworkErrorDetail::UdpReceiveFailed,
-                    })
-            })?
-            .is_some();
+                    })?
+                {
+                    readable = true;
+                }
+                if state
+                    .stack
+                    .udp_error_pending(stack_socket)
+                    .map_err(|_| UdpError {
+                        kind: UdpErrorKind::Unavailable,
+                        detail: NetworkErrorDetail::UdpReceiveFailed,
+                    })?
+                {
+                    error = true;
+                }
+                Ok((readable && error).then_some(()))
+            })?;
         Ok(SocketReadiness {
             readable,
             writable: true,
             hangup: false,
-            error: false,
+            error,
         })
     }
 
@@ -286,19 +397,51 @@ where
         .await
     }
 
-    pub(super) async fn execute_udp_send_address(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "carries optional IP_PKTINFO / IPV6_PKTINFO source and ifindex overrides"
+    )]
+    pub(super) async fn execute_udp_send_address_from(
         &self,
         socket: UdpSocketId,
+        source: Option<NetworkIpAddress>,
+        ifindex: Option<u32>,
         remote_address: NetworkIpAddress,
         port: u16,
         bytes: &[u8],
         timeout_nanos: u64,
     ) -> Result<u64, UdpError> {
         let deadline_nanos = self.now_nanos().saturating_add(timeout_nanos);
+        let remote_is_loopback = match remote_address {
+            NetworkIpAddress::Ipv4(destination) => {
+                map_kernel_ipv4_address(destination).is_loopback()
+            }
+            NetworkIpAddress::Ipv6(destination) => destination.is_loopback(),
+        };
+        if let Some(idx) = ifindex
+            && idx != 0
+        {
+            if idx != helios_netstack::IFINDEX_LO && idx != helios_netstack::IFINDEX_ETH0 {
+                return Err(UdpError {
+                    kind: UdpErrorKind::Unavailable,
+                    detail: NetworkErrorDetail::UdpInterfaceUnavailable,
+                });
+            }
+            if (idx == helios_netstack::IFINDEX_LO) != remote_is_loopback {
+                return Err(UdpError {
+                    kind: UdpErrorKind::Unavailable,
+                    detail: NetworkErrorDetail::UdpRemoteNetworkUnreachable,
+                });
+            }
+        }
+        let source = source
+            .filter(|addr| !addr.is_unspecified())
+            .map(map_network_ip_address);
         match remote_address {
             NetworkIpAddress::Ipv4(destination) => {
-                self.execute_udp_send_ipv4(
+                self.execute_udp_send_ipv4_from(
                     socket,
+                    source,
                     map_kernel_ipv4_address(destination),
                     port,
                     bytes,
@@ -307,8 +450,14 @@ where
                 .await
             }
             NetworkIpAddress::Ipv6(destination) => {
-                self.execute_udp_send_ip(socket, IpAddress::Ipv6(destination), port, bytes)
-                    .await
+                self.execute_udp_send_ip_from(
+                    socket,
+                    source,
+                    IpAddress::Ipv6(destination),
+                    port,
+                    bytes,
+                )
+                .await
             }
         }
     }
@@ -321,10 +470,23 @@ where
         bytes: &[u8],
         deadline_nanos: u64,
     ) -> Result<u64, UdpError> {
+        self.execute_udp_send_ipv4_from(socket, None, destination, port, bytes, deadline_nanos)
+            .await
+    }
+
+    pub(super) async fn execute_udp_send_ipv4_from(
+        &self,
+        socket: UdpSocketId,
+        source: Option<IpAddress>,
+        destination: Ipv4Address,
+        port: u16,
+        bytes: &[u8],
+        deadline_nanos: u64,
+    ) -> Result<u64, UdpError> {
         if !destination.is_loopback() {
             self.wait_for_ipv4_udp(deadline_nanos).await?;
         }
-        self.execute_udp_send_ip(socket, IpAddress::Ipv4(destination), port, bytes)
+        self.execute_udp_send_ip_from(socket, source, IpAddress::Ipv4(destination), port, bytes)
             .await
     }
 
@@ -335,19 +497,30 @@ where
         port: u16,
         bytes: &[u8],
     ) -> Result<u64, UdpError> {
+        self.execute_udp_send_ip_from(socket, None, destination, port, bytes)
+            .await
+    }
+
+    pub(super) async fn execute_udp_send_ip_from(
+        &self,
+        socket: UdpSocketId,
+        source: Option<IpAddress>,
+        destination: IpAddress,
+        port: u16,
+        bytes: &[u8],
+    ) -> Result<u64, UdpError> {
         self.synchronize_control_plane();
         let now = StackInstant::from_nanos(self.now_nanos());
         // Every replica carries the same binding, so the frame this
         // produces is identical whichever one sends it; the caller's own
         // shard is the one that costs no cross-processor traffic.
         let shard_idx = self.receiving_shard_idx();
-        let written = self.inner.state.shard_at(shard_idx).lock().try_send_udp(
-            socket,
-            destination,
-            port,
-            bytes,
-            now,
-        )?;
+        let written = self
+            .inner
+            .state
+            .shard_at(shard_idx)
+            .lock()
+            .try_send_udp_from(socket, source, destination, port, bytes, now)?;
         // Queuing the datagram puts it in the shard's outbound queue and
         // raises no signal, so the sender publishes it to the device on
         // its own task rather than leaving it for the packet pump, whose
@@ -580,6 +753,35 @@ impl NetworkShard {
             })
     }
 
+    pub(super) fn set_udp_recverr(
+        &mut self,
+        socket: UdpSocketId,
+        ipv6: bool,
+        enabled: bool,
+    ) -> Result<(), UdpError> {
+        let stack_socket = self.udp_socket(socket)?.stack_socket;
+        self.stack
+            .set_udp_recverr(stack_socket, ipv6, enabled)
+            .map_err(|_| UdpError {
+                kind: UdpErrorKind::Unavailable,
+                detail: NetworkErrorDetail::UnknownUdpSocket,
+            })
+    }
+
+    pub(super) fn set_udp_pmtu_discover(
+        &mut self,
+        socket: UdpSocketId,
+        mode: helios_netstack::PmtuDiscover,
+    ) -> Result<(), UdpError> {
+        let stack_socket = self.udp_socket(socket)?.stack_socket;
+        self.stack
+            .set_udp_pmtu_discover(stack_socket, mode)
+            .map_err(|_| UdpError {
+                kind: UdpErrorKind::Unavailable,
+                detail: NetworkErrorDetail::UnknownUdpSocket,
+            })
+    }
+
     pub(super) fn disconnect_udp_socket(&mut self, socket: UdpSocketId) -> Result<(), UdpError> {
         let slot = ReplicaHandle::from(socket).slot();
         let state = *self.udp_socket(socket)?;
@@ -605,9 +807,22 @@ impl NetworkShard {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn try_send_udp(
         &mut self,
         socket: UdpSocketId,
+        destination: IpAddress,
+        port: u16,
+        bytes: &[u8],
+        now: StackInstant,
+    ) -> Result<usize, UdpError> {
+        self.try_send_udp_from(socket, None, destination, port, bytes, now)
+    }
+
+    pub(super) fn try_send_udp_from(
+        &mut self,
+        socket: UdpSocketId,
+        source: Option<IpAddress>,
         destination: IpAddress,
         port: u16,
         bytes: &[u8],
@@ -625,8 +840,9 @@ impl NetworkShard {
             return Err(map_udp_socket_error(error));
         }
         self.stack
-            .send_udp(
+            .send_udp_from(
                 stack_socket,
+                source,
                 destination,
                 port,
                 bytes,
@@ -678,6 +894,9 @@ impl NetworkShard {
             return Ok(Some(UdpDatagram {
                 address: map_ip_address(datagram.source),
                 port: datagram.source_port,
+                destination: map_ip_address(datagram.destination),
+                local_address: map_ip_address(datagram.local_address),
+                ifindex: datagram.ifindex,
                 bytes: Bytes::copy_from_slice(&slice[..original_len.min(max_bytes)]),
                 original_len,
             }));
@@ -693,7 +912,70 @@ impl NetworkShard {
         Ok(Some(UdpDatagram {
             address: map_ip_address(datagram.source),
             port: datagram.source_port,
+            destination: map_ip_address(datagram.destination),
+            local_address: map_ip_address(datagram.local_address),
+            ifindex: datagram.ifindex,
             bytes: limit_udp_datagram_bytes(datagram.bytes, max_bytes),
+            original_len,
+        }))
+    }
+
+    pub(super) fn poll_udp_extended_error(
+        &mut self,
+        socket: UdpSocketId,
+        max_bytes: usize,
+        peek: bool,
+    ) -> Result<Option<crate::UdpExtendedErrorRecord>, UdpError> {
+        let stack_socket = self.udp_socket(socket)?.stack_socket;
+        if peek {
+            let Some(err) = self
+                .stack
+                .peek_udp_extended_error(stack_socket)
+                .map_err(|_| UdpError {
+                    kind: UdpErrorKind::Unavailable,
+                    detail: NetworkErrorDetail::UnknownUdpSocket,
+                })?
+            else {
+                return Ok(None);
+            };
+            let slice = err.payload.as_slice();
+            let original_len = slice.len();
+            return Ok(Some(crate::UdpExtendedErrorRecord {
+                origin: err.origin,
+                kind: err.kind,
+                icmp_type: err.icmp_type,
+                icmp_code: err.icmp_code,
+                info: err.info,
+                offender: map_ip_address(err.offender),
+                offender_ifindex: err.offender_ifindex,
+                original_destination: map_ip_address(err.original_destination),
+                original_destination_port: err.original_destination_port,
+                payload: Bytes::copy_from_slice(&slice[..original_len.min(max_bytes)]),
+                original_len,
+            }));
+        }
+        let Some(err) = self
+            .stack
+            .take_udp_extended_error(stack_socket)
+            .map_err(|_| UdpError {
+                kind: UdpErrorKind::Unavailable,
+                detail: NetworkErrorDetail::UnknownUdpSocket,
+            })?
+        else {
+            return Ok(None);
+        };
+        let original_len = err.payload.len();
+        Ok(Some(crate::UdpExtendedErrorRecord {
+            origin: err.origin,
+            kind: err.kind,
+            icmp_type: err.icmp_type,
+            icmp_code: err.icmp_code,
+            info: err.info,
+            offender: map_ip_address(err.offender),
+            offender_ifindex: err.offender_ifindex,
+            original_destination: map_ip_address(err.original_destination),
+            original_destination_port: err.original_destination_port,
+            payload: limit_udp_datagram_bytes(err.payload, max_bytes),
             original_len,
         }))
     }

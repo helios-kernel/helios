@@ -87,6 +87,8 @@ use thiserror::Error;
 use triomphe::Arc;
 
 use crate::SharedPageObject;
+use crate::exec::{SharedTimeline, TimelineSource};
+use crate::gpu::{GpuBuffer, GpuImage};
 use crate::io::{ByteReader, ByteWriter, byte_channel};
 
 /// Largest chunk pushed into one [`ByteWriter`] slot by [`IpcEndpoint::write`].
@@ -434,13 +436,23 @@ impl SharedBuffer {
 
 /// One capability handle carried alongside an IPC message.
 ///
-/// Structured as an enum so additional capability kinds (such as GPU images or
-/// timeline signal sources) extend the same bounded transport without breaking
-/// channel framing or lifecycle semantics.
+/// Structured as an enum so every transferable kernel capability rides the same
+/// bounded, stream-offset-anchored transport with uniform lifecycle semantics.
 #[derive(Clone, Debug)]
 pub enum IpcAttachment {
     /// Capability-scoped `UserMemoryPool`-backed shared memory buffer.
     SharedBuffer(SharedBuffer),
+    /// Presentation-only GPU buffer handle retaining its backing blob until
+    /// dropped, without granting command-submission or CPU-mapping authority.
+    GpuBuffer(GpuBuffer),
+    /// Immutable validated scanout image capability retaining its GPU blob.
+    GpuImage(GpuImage),
+    /// Read-only completion timeline capability (value 1 = signaled for binary
+    /// presentation/release fences).
+    Timeline(SharedTimeline),
+    /// Producer/reader synchronization timeline authority (for explicit
+    /// timeline sync objects and component-to-component completion signals).
+    SignalSource(TimelineSource),
 }
 
 /// One received IPC payload chunk paired with any capability attachments
@@ -2062,7 +2074,9 @@ mod tests {
             let m1a = rx.recv_message(2).await.unwrap().expect("mid1 head");
             assert_eq!(&m1a.bytes[..], b"mi");
             assert_eq!(m1a.attachments.len(), 1);
-            let IpcAttachment::SharedBuffer(got_a) = &m1a.attachments[0];
+            let IpcAttachment::SharedBuffer(got_a) = &m1a.attachments[0] else {
+                panic!("expected SharedBuffer attachment");
+            };
             assert_eq!(got_a.rights(), SharedBufferRights::READ);
             assert_eq!(got_a.read_vec(0, 12).unwrap(), b"keymap-alpha");
 
@@ -2074,14 +2088,18 @@ mod tests {
             let m2 = rx.recv_message(64).await.unwrap().expect("mid2");
             assert_eq!(&m2.bytes[..], b"mid2");
             assert_eq!(m2.attachments.len(), 1);
-            let IpcAttachment::SharedBuffer(got_b) = &m2.attachments[0];
+            let IpcAttachment::SharedBuffer(got_b) = &m2.attachments[0] else {
+                panic!("expected SharedBuffer attachment");
+            };
             assert_eq!(got_b.read_vec(0, 10).unwrap(), b"frame-beta");
 
             // Zero-byte attachment-only message is preserved in stream order.
             let m3 = rx.recv_message(64).await.unwrap().expect("zero-byte mark");
             assert!(m3.bytes.is_empty());
             assert_eq!(m3.attachments.len(), 1);
-            let IpcAttachment::SharedBuffer(got_zero) = &m3.attachments[0];
+            let IpcAttachment::SharedBuffer(got_zero) = &m3.attachments[0] else {
+                panic!("expected SharedBuffer attachment");
+            };
             assert_eq!(got_zero.read_vec(0, 16).unwrap(), b"zero-byte-attach");
 
             // Trailing plain bytes and EOF.
@@ -2089,6 +2107,146 @@ mod tests {
             assert_eq!(&m4.bytes[..], b"tail");
             assert!(m4.attachments.is_empty());
             assert!(rx.recv_message(64).await.unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn ipc_endpoint_transfers_gpu_buffers_images_and_timelines_with_retention() {
+        use crate::exec::{Notify, SignalTimeline as _, Timeline as _, TimelineSource};
+        use crate::gpu::{BlobShared, Gpu3dServiceError, GpuBuffer};
+        use helios_hal::display::{BlobId, DisplayMode, PixelFormat};
+        use triomphe::Arc as TriArc;
+
+        let release = TriArc::new(Notify::new());
+        let blob_a = TriArc::new(BlobShared::for_test(BlobId::new(42), 4096, release.clone()));
+        let blob_b = TriArc::new(BlobShared::for_test(BlobId::new(43), 1024, release));
+
+        let gpu_buf = GpuBuffer::new(&blob_a);
+        let gpu_img = gpu_buf
+            .image(
+                DisplayMode {
+                    width: 8,
+                    height: 8,
+                },
+                PixelFormat::Bgra8888,
+                0,
+                32,
+            )
+            .expect("valid 8x8 BGRA layout fits in 4096 bytes");
+        assert!(blob_a.is_retained());
+
+        let acquire_src = TimelineSource::new(0);
+        let acquire_tl = acquire_src.reader();
+        let release_src = TimelineSource::new(0);
+        let release_tl = release_src.reader();
+
+        futures_lite::future::block_on(async {
+            let (tx, rx) = ipc_channel();
+            tx.send_message(
+                b"present",
+                vec![
+                    IpcAttachment::GpuBuffer(gpu_buf),
+                    IpcAttachment::GpuImage(gpu_img),
+                    IpcAttachment::Timeline(acquire_tl),
+                    IpcAttachment::SignalSource(release_src),
+                ],
+            )
+            .await
+            .unwrap();
+            // While queued in the channel, the blob remains pinned.
+            assert!(blob_a.is_retained());
+
+            let msg = rx.recv_message(64).await.unwrap().expect("message");
+            assert_eq!(&msg.bytes[..], b"present");
+            assert_eq!(msg.attachments.len(), 4);
+
+            let mut it = msg.attachments.into_iter();
+            let IpcAttachment::GpuBuffer(rx_buf) = it.next().unwrap() else {
+                panic!("expected GpuBuffer");
+            };
+            let IpcAttachment::GpuImage(rx_img) = it.next().unwrap() else {
+                panic!("expected GpuImage");
+            };
+            let IpcAttachment::Timeline(rx_tl) = it.next().unwrap() else {
+                panic!("expected Timeline");
+            };
+            let IpcAttachment::SignalSource(rx_src) = it.next().unwrap() else {
+                panic!("expected SignalSource");
+            };
+
+            assert_eq!(rx_buf.blob_id(), BlobId::new(42));
+            assert_eq!(rx_buf.size(), 4096);
+            // Out-of-bounds layout is rejected without taking an extra hold.
+            assert_eq!(
+                rx_buf
+                    .image(
+                        DisplayMode {
+                            width: 64,
+                            height: 64,
+                        },
+                        PixelFormat::Bgra8888,
+                        0,
+                        256,
+                    )
+                    .unwrap_err(),
+                Gpu3dServiceError::InvalidBlob
+            );
+            // Valid layout mints a scanout GpuImage.
+            let minted = rx_buf
+                .image(
+                    DisplayMode {
+                        width: 16,
+                        height: 16,
+                    },
+                    PixelFormat::Xrgb8888,
+                    0,
+                    64,
+                )
+                .expect("16x16 fits in 4096 bytes");
+            assert_eq!(minted.layout().blob, BlobId::new(42));
+            assert_eq!(
+                rx_img.layout().mode,
+                DisplayMode {
+                    width: 8,
+                    height: 8
+                }
+            );
+            assert_eq!(rx_img.layout().format, PixelFormat::Bgra8888);
+
+            // Implicit ready timeline defaults to already signaled (value 1).
+            assert_eq!(rx_buf.ready_timeline().value(), Ok(1));
+
+            // Explicit acquire timeline reflects producer advancement.
+            assert_eq!(rx_tl.value(), Ok(0));
+            acquire_src.signal(1).unwrap();
+            assert_eq!(rx_tl.value(), Ok(1));
+            rx_tl.wait(1).await.unwrap();
+
+            // Receiver signaling the transferred SignalSource wakes the sender's reader.
+            assert_eq!(release_tl.value(), Ok(0));
+            rx_src.signal(7).unwrap();
+            assert_eq!(release_tl.value(), Ok(7));
+            release_tl.wait(7).await.unwrap();
+
+            // Blob stays retained until ALL handles (buffer + images) drop.
+            drop(rx_buf);
+            assert!(blob_a.is_retained());
+            drop(rx_img);
+            assert!(blob_a.is_retained());
+            drop(minted);
+            assert!(!blob_a.is_retained());
+
+            // Dropping the receiver while a GpuBuffer is still queued releases
+            // its hold immediately (no leaked DMA retention).
+            let (tx2, rx2) = ipc_channel();
+            let queued_buf = GpuBuffer::new(&blob_b);
+            assert!(blob_b.is_retained());
+            tx2.send_message(b"queued", vec![IpcAttachment::GpuBuffer(queued_buf)])
+                .await
+                .unwrap();
+            assert!(blob_b.is_retained());
+            drop(rx2);
+            assert!(!blob_b.is_retained());
         });
     }
 

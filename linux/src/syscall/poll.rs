@@ -8,8 +8,8 @@ use core::future::{Future, poll_fn};
 use core::task::{Context, Poll};
 use helios_sync::{ByteReadWait, ByteReader, ByteWriteWait, ByteWriter, NotifyWaiter};
 use helios_unix::{
-    Epoll, EventFd, FifoReadWrite, FifoReader, FifoWriter, InotifyWatcher, PidFd, PseudoDeviceKind,
-    PtyMaster, PtySlave, SignalFd, SignalSet, TimerFd,
+    Epoll, EventFd, FifoReadWrite, FifoReader, FifoWriter, InotifyWatcher, PairReader, PidFd,
+    PseudoDeviceKind, PtyMaster, PtySlave, SignalFd, SignalSet, TimerFd,
 };
 
 // Linux UAPI `include/uapi/asm-generic/poll.h` and `eventpoll.h`.
@@ -38,6 +38,8 @@ pub(super) enum Wait {
     PidFd(PidFd, NotifyWaiter),
     Read(ByteReader, ByteReadWait),
     ReadChanged(ByteReader, ByteReadWait),
+    PairRead(PairReader, ByteReadWait),
+    PairReadChanged(PairReader, ByteReadWait),
     Write(ByteWriter, ByteWriteWait),
     WriteChanged(ByteWriter, ByteWriteWait),
     FifoRead(FifoReader, NotifyWaiter),
@@ -110,6 +112,8 @@ impl Wait {
             Self::PidFd(pidfd, wait) => pidfd.poll_changed(cx, wait),
             Self::Read(reader, wait) => reader.poll_readable(cx, wait),
             Self::ReadChanged(reader, wait) => reader.poll_changed(cx, wait),
+            Self::PairRead(reader, wait) => reader.poll_readable(cx, wait),
+            Self::PairReadChanged(reader, wait) => reader.poll_changed(cx, wait),
             Self::Write(writer, wait) => writer.poll_writable(cx, wait),
             Self::WriteChanged(writer, wait) => writer.poll_changed(cx, wait),
             Self::FifoRead(reader, wait) => reader.poll_changed(cx, wait),
@@ -167,6 +171,7 @@ pub(super) fn ready_mask<R: Resources, O: Stdio + Clock + System + Drm<R>>(
                 0
             }
         }
+        FileDescriptor::NsFd(_) => POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM,
         FileDescriptor::PipeRead { reader, .. } => {
             (if reader.has_buffered_data() {
                 POLLIN | POLLRDNORM
@@ -429,29 +434,54 @@ pub(super) fn arm_entry_wait<R: Resources, O: Stdio + Clock + System + Drm<R>>(
         }
         FileDescriptor::Socket(sock) => {
             if let Some((reader, carry_len)) = sock.pair_read_probe() {
-                if events & (POLLIN | POLLRDNORM | POLLRDHUP) != 0 {
-                    if edge_triggered {
+                let want_data = events & (POLLIN | POLLRDNORM) != 0;
+                let want_rdhup = events & POLLRDHUP != 0;
+                let want_write = events & (POLLOUT | POLLWRNORM) != 0;
+                if want_data || want_rdhup {
+                    if edge_triggered || !want_data {
                         wait_set
                             .waits
-                            .push(Wait::ReadChanged(reader.clone(), reader.wait_state()));
+                            .push(Wait::PairReadChanged(reader.clone(), reader.wait_state()));
                     } else if carry_len == 0 {
                         wait_set
                             .waits
-                            .push(Wait::Read(reader.clone(), reader.wait_state()));
+                            .push(Wait::PairRead(reader.clone(), reader.wait_state()));
                     }
                 }
-                if events & (POLLOUT | POLLWRNORM) != 0
+                if want_write
+                    && (edge_triggered || !sock.pair_is_writable())
                     && let Some(writer) = sock.pair_writer()
                 {
-                    if edge_triggered {
+                    wait_set
+                        .waits
+                        .push(Wait::WriteChanged(writer.clone(), writer.wait_state()));
+                }
+                // Callers watching `events == 0` still wake on `POLLHUP`/`POLLERR`.
+                if !want_data && !want_rdhup && !want_write {
+                    wait_set
+                        .waits
+                        .push(Wait::PairReadChanged(reader.clone(), reader.wait_state()));
+                    if let Some(writer) = sock.pair_writer() {
                         wait_set
                             .waits
                             .push(Wait::WriteChanged(writer.clone(), writer.wait_state()));
-                    } else if !sock.pair_is_writable() {
-                        wait_set
-                            .waits
-                            .push(Wait::Write(writer.clone(), writer.wait_state()));
                     }
+                }
+            } else if let Some(notify) = sock.unix_accept_notify() {
+                if events & (POLLIN | POLLRDNORM) != 0 {
+                    let waiter = notify.waiter();
+                    wait_set.waits.push(Wait::Notify(notify, waiter));
+                }
+            } else if let Some((read_notify, write_notify)) = sock.unix_dgram_notifies() {
+                if events & (POLLIN | POLLRDNORM | POLLRDHUP) != 0 {
+                    let waiter = read_notify.waiter();
+                    wait_set.waits.push(Wait::Notify(read_notify, waiter));
+                }
+                if events & (POLLOUT | POLLWRNORM) != 0
+                    && let Some(write_notify) = write_notify
+                {
+                    let waiter = write_notify.waiter();
+                    wait_set.waits.push(Wait::Notify(write_notify, waiter));
                 }
             } else if let Some(stream) = sock.unix_bridge_stream() {
                 if events & (POLLIN | POLLRDNORM | POLLRDHUP) != 0 {
@@ -709,6 +739,7 @@ async fn poll_common<
                         | FileDescriptor::Timer(_)
                         | FileDescriptor::Signal(_)
                         | FileDescriptor::PidFd(_)
+                        | FileDescriptor::NsFd(_)
                 );
                 if armed_before {
                     arm_entry_wait::<R, O>(
@@ -1028,6 +1059,7 @@ async fn select_common<
                         | FileDescriptor::Timer(_)
                         | FileDescriptor::Signal(_)
                         | FileDescriptor::PidFd(_)
+                        | FileDescriptor::NsFd(_)
                 );
                 if armed_before {
                     arm_entry_wait::<R, O>(

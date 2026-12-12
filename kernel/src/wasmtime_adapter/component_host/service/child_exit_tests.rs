@@ -1386,7 +1386,7 @@ mod linux_tests {
                 (LinuxBehavior::SuspendInRead, RegisterId::X86Gpr(7)) => Ok(0),
                 (LinuxBehavior::SuspendInRead, RegisterId::X86Gpr(6)) => Ok(0x40_1000),
                 (LinuxBehavior::SuspendInRead, RegisterId::X86Gpr(2)) => Ok(1),
-                (_, RegisterId::X86Gpr(_)) => Ok(0),
+                (_, RegisterId::X86Gpr(_) | RegisterId::X86Rip) => Ok(0),
                 _ => Err(NativeError::Register),
             }
         }
@@ -1637,6 +1637,7 @@ mod linux_tests {
                 argv,
                 env: Vec::new(),
                 container,
+                unix_sockets: helios_unix::UnixSocketRegistry::new(),
                 credentials: None,
                 cwd: None,
                 inherited_sockets: crate::InheritedSockets::new(),
@@ -1859,7 +1860,7 @@ mod linux_tests {
                 RegisterId::X86Gpr(10) => Ok(args[3]),
                 RegisterId::X86Gpr(8) => Ok(args[4]),
                 RegisterId::X86Gpr(9) => Ok(args[5]),
-                RegisterId::X86Gpr(_) => Ok(0),
+                RegisterId::X86Gpr(_) | RegisterId::X86Rip => Ok(0),
                 _ => Err(NativeError::Register),
             }
         }
@@ -2101,6 +2102,7 @@ mod linux_tests {
                     argv,
                     env: Vec::new(),
                     container,
+                    unix_sockets: helios_unix::UnixSocketRegistry::new(),
                     credentials: None,
                     cwd: None,
                     inherited_sockets: crate::InheritedSockets::new(),
@@ -2540,6 +2542,7 @@ mod linux_tests {
                 plugin_write_serial: crate::DebugSerialWriter::of::<test_store::DiscardPort>(),
                 next_container_id: core::sync::atomic::AtomicU64::new(1),
                 containers: Mutex::new(alloc::collections::BTreeMap::new()),
+                unix_sockets: Mutex::new(alloc::collections::BTreeMap::new()),
                 retired_containers: Arc::new(Mutex::new(Vec::new())),
                 native_spaces: crate::NativeSpaceRegistry::new(),
                 _marker: core::marker::PhantomData,
@@ -3374,7 +3377,7 @@ mod linux_tests {
                     RegisterId::X86Gpr(8) => Ok(self.regs[5]),
                     RegisterId::X86Gpr(9) => Ok(self.regs[6]),
                     RegisterId::X86Gpr(4) => Ok(self.sp),
-                    RegisterId::X86Gpr(_) => Ok(0),
+                    RegisterId::X86Gpr(_) | RegisterId::X86Rip => Ok(0),
                     _ => Err(NativeError::Register),
                 }
             }
@@ -3897,6 +3900,7 @@ mod linux_tests {
                                 argv: ProgramArgv::launched("exec-test", Vec::new()),
                                 env: Vec::new(),
                                 container,
+                                unix_sockets: helios_unix::UnixSocketRegistry::new(),
                                 credentials: Some(initial_creds),
                                 cwd: None,
                                 inherited_sockets: crate::InheritedSockets::new(),
@@ -4583,6 +4587,7 @@ mod linux_tests {
                 argv: ProgramArgv::launched("interp", Vec::new()),
                 env: Vec::new(),
                 container: container.clone(),
+                unix_sockets: helios_unix::UnixSocketRegistry::new(),
                 credentials: None,
                 cwd: Some(String::from("/app")),
                 inherited_sockets: crate::InheritedSockets::new(),
@@ -5054,6 +5059,7 @@ mod linux_tests {
                 argv: ProgramArgv::launched("vsock-srv", Vec::new()),
                 env: Vec::new(),
                 container,
+                unix_sockets: helios_unix::UnixSocketRegistry::new(),
                 credentials: None,
                 cwd: None,
                 inherited_sockets: crate::InheritedSockets::from_vec(vec![
@@ -5333,6 +5339,7 @@ mod linux_tests {
                     RegisterId::X86Gpr(8) => Ok(self.regs[5]),
                     RegisterId::X86Gpr(9) => Ok(self.regs[6]),
                     RegisterId::X86Gpr(4) => Ok(self.sp),
+                    RegisterId::X86Rip => Ok(self.entry),
                     RegisterId::X86Gpr(_) => Ok(0),
                     _ => Err(NativeError::Register),
                 }
@@ -5657,6 +5664,7 @@ mod linux_tests {
                     argv: ProgramArgv::launched("initial-static", Vec::new()),
                     env: Vec::new(),
                     container,
+                    unix_sockets: helios_unix::UnixSocketRegistry::new(),
                     credentials: Some(Credentials::root()),
                     cwd: None,
                     inherited_sockets: crate::InheritedSockets::new(),

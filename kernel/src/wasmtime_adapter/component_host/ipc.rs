@@ -310,6 +310,19 @@ where
                             crate::IpcAttachment::SharedBuffer(buf) => {
                                 handles.push(ipc_wit::Attachment::SharedBuffer(table.push(buf)?));
                             }
+                            crate::IpcAttachment::GpuBuffer(buf) => {
+                                handles.push(ipc_wit::Attachment::GpuBuffer(table.push(buf)?));
+                            }
+                            crate::IpcAttachment::GpuImage(image) => {
+                                handles.push(ipc_wit::Attachment::GpuImage(table.push(image)?));
+                            }
+                            crate::IpcAttachment::Timeline(timeline) => {
+                                handles.push(ipc_wit::Attachment::Timeline(table.push(timeline)?));
+                            }
+                            crate::IpcAttachment::SignalSource(source) => {
+                                handles
+                                    .push(ipc_wit::Attachment::SignalSource(table.push(source)?));
+                            }
                         }
                     }
                     Ok::<_, wasmtime::Error>(handles)
@@ -337,6 +350,22 @@ where
                     ipc_wit::Attachment::SharedBuffer(handle) => {
                         let buffer = table.delete(handle)?;
                         extracted.push(crate::IpcAttachment::SharedBuffer(buffer));
+                    }
+                    ipc_wit::Attachment::GpuBuffer(handle) => {
+                        let buffer = table.delete(handle)?;
+                        extracted.push(crate::IpcAttachment::GpuBuffer(buffer));
+                    }
+                    ipc_wit::Attachment::GpuImage(handle) => {
+                        let image = table.delete(handle)?;
+                        extracted.push(crate::IpcAttachment::GpuImage(image));
+                    }
+                    ipc_wit::Attachment::Timeline(handle) => {
+                        let timeline = table.delete(handle)?;
+                        extracted.push(crate::IpcAttachment::Timeline(timeline));
+                    }
+                    ipc_wit::Attachment::SignalSource(handle) => {
+                        let source = table.delete(handle)?;
+                        extracted.push(crate::IpcAttachment::SignalSource(source));
                     }
                 }
             }
@@ -672,7 +701,10 @@ mod tests {
         assert_eq!(received.bytes, b"keymap");
         assert_eq!(received.attachments.len(), 1);
         let ipc_wit::Attachment::SharedBuffer(rx_buf) =
-            received.attachments.into_iter().next().unwrap();
+            received.attachments.into_iter().next().unwrap()
+        else {
+            panic!("expected SharedBuffer attachment");
+        };
 
         // Receiver sees READ-only rights and live coherent contents.
         assert_eq!(
@@ -728,6 +760,160 @@ mod tests {
         ipc_wit::HostConnector::drop(store.data_mut(), connector_dup).unwrap();
         ipc_wit::HostListener::close(store.data_mut(), resource_borrow::as_own(&listener)).unwrap();
         ipc_wit::HostListener::drop(store.data_mut(), listener).unwrap();
+    }
+
+    #[test]
+    fn host_ipc_transfers_gpu_buffer_image_and_sync_capabilities() {
+        use crate::exec::{Notify, SignalTimeline as _, Timeline as _, TimelineSource};
+        use crate::gpu::{BlobShared, GpuBuffer};
+        use crate::wasmtime_adapter::bindings::gpu::bindings::helios::system::gpu::{
+            self as gpu_wit, Host as _, HostImageBuffer as _,
+        };
+        use helios_hal::display::{BlobId, DisplayMode, PixelFormat};
+        use triomphe::Arc;
+
+        let engine = build_component_engine_for_platform(&TestCpu::with_entropy(0x55)).unwrap();
+        let data = store_data_authorized(ProcessAuthority::empty(), |_| {});
+        let mut store = Store::new(&engine, data);
+
+        let blob = Arc::new(BlobShared::for_test(
+            BlobId::new(99),
+            4096,
+            Arc::new(Notify::new()),
+        ));
+        let implicit_src = TimelineSource::new(0);
+        blob.set_implicit_fence(implicit_src.reader());
+
+        let gpu_buf = GpuBuffer::new(&blob);
+        let gpu_img = gpu_buf
+            .image(
+                DisplayMode {
+                    width: 4,
+                    height: 4,
+                },
+                PixelFormat::Rgba8888,
+                0,
+                16,
+            )
+            .unwrap();
+        let acquire_src = TimelineSource::new(0);
+        let release_src = TimelineSource::new(0);
+        let release_reader = release_src.reader();
+
+        let (left, right) = store.data_mut().channel().unwrap();
+        let buf_res = store.data_mut().table.push(gpu_buf).unwrap();
+        let img_res = store.data_mut().table.push(gpu_img).unwrap();
+        let tl_res = store.data_mut().table.push(acquire_src.reader()).unwrap();
+        let sig_res = store.data_mut().table.push(release_src).unwrap();
+
+        let received = block_on(store.run_concurrent(async |accessor| {
+            <HasSelf<TestStoreData> as ipc_wit::HostEndpointWithStore<_>>::send_message(
+                accessor,
+                resource_borrow::as_own(&left),
+                b"dmabuf-frame".to_vec(),
+                vec![
+                    ipc_wit::Attachment::GpuBuffer(buf_res),
+                    ipc_wit::Attachment::GpuImage(img_res),
+                    ipc_wit::Attachment::Timeline(tl_res),
+                    ipc_wit::Attachment::SignalSource(sig_res),
+                ],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            <HasSelf<TestStoreData> as ipc_wit::HostEndpointWithStore<_>>::recv_message(
+                accessor,
+                resource_borrow::as_own(&right),
+                64,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("received message")
+        }))
+        .unwrap();
+
+        assert_eq!(received.bytes, b"dmabuf-frame");
+        assert_eq!(received.attachments.len(), 4);
+        let mut it = received.attachments.into_iter();
+        let ipc_wit::Attachment::GpuBuffer(rx_buf) = it.next().unwrap() else {
+            panic!("expected GpuBuffer");
+        };
+        let ipc_wit::Attachment::GpuImage(rx_img) = it.next().unwrap() else {
+            panic!("expected GpuImage");
+        };
+        let ipc_wit::Attachment::Timeline(rx_tl) = it.next().unwrap() else {
+            panic!("expected Timeline");
+        };
+        let ipc_wit::Attachment::SignalSource(rx_sig) = it.next().unwrap() else {
+            panic!("expected SignalSource");
+        };
+
+        // Inspect GpuBuffer size, implicit readiness timeline, and mint a GpuImage via WIT.
+        assert_eq!(
+            store
+                .data_mut()
+                .size(resource_borrow::as_own(&rx_buf))
+                .unwrap(),
+            4096
+        );
+        let ready_tl = store
+            .data_mut()
+            .ready(resource_borrow::as_own(&rx_buf))
+            .unwrap();
+        assert_eq!(store.data().table.get(&ready_tl).unwrap().value(), Ok(0));
+        implicit_src.signal(1).unwrap();
+        assert_eq!(store.data().table.get(&ready_tl).unwrap().value(), Ok(1));
+
+        let minted = store
+            .data_mut()
+            .image(
+                resource_borrow::as_own(&rx_buf),
+                gpu_wit::ImageLayout {
+                    width: 16,
+                    height: 16,
+                    format: gpu_wit::PixelFormat::Bgra8888,
+                    offset: 0,
+                    stride: 64,
+                },
+            )
+            .unwrap()
+            .expect("mint GpuImage from imported GpuBuffer");
+        let desc = store
+            .data_mut()
+            .describe_image(resource_borrow::as_own(&minted))
+            .unwrap();
+        assert_eq!(
+            (desc.width, desc.height, desc.offset, desc.stride),
+            (16, 16, 0, 64)
+        );
+        assert!(matches!(desc.format, gpu_wit::PixelFormat::Bgra8888));
+
+        let img_desc = store
+            .data_mut()
+            .describe_image(resource_borrow::as_own(&rx_img))
+            .unwrap();
+        assert_eq!((img_desc.width, img_desc.height), (4, 4));
+
+        // Verify explicit acquire and release timeline handles round-tripped live.
+        acquire_src.signal(1).unwrap();
+        assert_eq!(store.data().table.get(&rx_tl).unwrap().value(), Ok(1));
+        store.data().table.get(&rx_sig).unwrap().signal(3).unwrap();
+        assert_eq!(release_reader.value(), Ok(3));
+
+        // Releasing all buffer and image handles unpins the blob cleanly.
+        assert!(blob.is_retained());
+        gpu_wit::HostImageBuffer::drop(store.data_mut(), rx_buf).unwrap();
+        gpu_wit::HostImage::drop(store.data_mut(), rx_img).unwrap();
+        assert!(blob.is_retained());
+        gpu_wit::HostImage::drop(store.data_mut(), minted).unwrap();
+        assert!(!blob.is_retained());
+
+        let _ = store.data_mut().table.delete(ready_tl).unwrap();
+        let _ = store.data_mut().table.delete(rx_tl).unwrap();
+        let _ = store.data_mut().table.delete(rx_sig).unwrap();
+        ipc_wit::HostEndpoint::drop(store.data_mut(), left).unwrap();
+        ipc_wit::HostEndpoint::drop(store.data_mut(), right).unwrap();
     }
 
     #[test]

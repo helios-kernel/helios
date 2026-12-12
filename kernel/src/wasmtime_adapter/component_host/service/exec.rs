@@ -579,10 +579,14 @@ where
         #[cfg(feature = "linux")]
         ProgramExecutable::Linux(executable) => {
             let launch = container.expect("every Linux launch carries a container");
-            let native_spaces = exec_context
-                .runtime_state
-                .program_service()
+            let program_service = exec_context.runtime_state.program_service();
+            let native_spaces = program_service
+                .as_ref()
                 .map(|service| service.native_spaces())
+                .unwrap_or_default();
+            let unix_sockets = program_service
+                .as_ref()
+                .map(|service| service.container_unix_sockets(launch.container.id()))
                 .unwrap_or_default();
             let exec_runtime = LinuxExecRuntime {
                 exec_context: exec_context.clone(),
@@ -604,6 +608,7 @@ where
                         argv,
                         env,
                         container: launch.container,
+                        unix_sockets,
                         credentials: launch.credentials,
                         cwd,
                         inherited_sockets,

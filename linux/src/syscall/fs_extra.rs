@@ -170,6 +170,7 @@ pub(super) async fn fstatfs<R: Resources, M: UserMemory, F: Filesystem<R>>(
         | FileDescriptor::PidFd(_)
         | FileDescriptor::Epoll(_)
         | FileDescriptor::Inotify(_) => FsStat::synthetic_virtual(ANON_INODE_FS_MAGIC),
+        FileDescriptor::NsFd(_) => FsStat::synthetic_virtual(super::namespace::NSFS_MAGIC),
         FileDescriptor::NullDevice
         | FileDescriptor::PseudoDevice(_)
         | FileDescriptor::PtyMaster(_)

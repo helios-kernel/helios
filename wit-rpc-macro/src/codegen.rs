@@ -399,18 +399,18 @@ fn collect_resources_in_type(
     }
 }
 
-fn own_resources_in_typedef(resolve: &Resolve, def_id: TypeId) -> Vec<TypeId> {
+fn handle_resources_in_typedef(resolve: &Resolve, def_id: TypeId) -> Vec<(TypeId, bool)> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-    collect_own_handles(resolve, Type::Id(def_id), &mut seen, &mut out);
+    collect_handles(resolve, Type::Id(def_id), &mut seen, &mut out);
     out
 }
 
-fn collect_own_handles(
+fn collect_handles(
     resolve: &Resolve,
     ty: Type,
-    seen: &mut BTreeSet<usize>,
-    out: &mut Vec<TypeId>,
+    seen: &mut BTreeSet<(usize, bool)>,
+    out: &mut Vec<(TypeId, bool)>,
 ) {
     let Type::Id(id) = ty else {
         return;
@@ -418,53 +418,99 @@ fn collect_own_handles(
     match &resolve.types[id].kind {
         TypeDefKind::Handle(Handle::Own(r)) => {
             let canon = canonical_type_id(resolve, *r);
-            if seen.insert(canon.index()) {
-                out.push(canon);
+            if seen.insert((canon.index(), false)) {
+                out.push((canon, false));
+            }
+        }
+        TypeDefKind::Handle(Handle::Borrow(r)) => {
+            let canon = canonical_type_id(resolve, *r);
+            if seen.insert((canon.index(), true)) {
+                out.push((canon, true));
             }
         }
         TypeDefKind::Record(rec) => {
             for f in &rec.fields {
-                collect_own_handles(resolve, f.ty, seen, out);
+                collect_handles(resolve, f.ty, seen, out);
             }
         }
         TypeDefKind::Tuple(tup) => {
             for &inner in &tup.types {
-                collect_own_handles(resolve, inner, seen, out);
+                collect_handles(resolve, inner, seen, out);
             }
         }
         TypeDefKind::Variant(var) => {
             for c in &var.cases {
                 if let Some(inner) = c.ty {
-                    collect_own_handles(resolve, inner, seen, out);
+                    collect_handles(resolve, inner, seen, out);
                 }
             }
         }
         TypeDefKind::Option(inner)
         | TypeDefKind::List(inner)
         | TypeDefKind::FixedLengthList(inner, _)
-        | TypeDefKind::Type(inner) => collect_own_handles(resolve, *inner, seen, out),
+        | TypeDefKind::Type(inner) => collect_handles(resolve, *inner, seen, out),
         TypeDefKind::Map(k, v) => {
-            collect_own_handles(resolve, *k, seen, out);
-            collect_own_handles(resolve, *v, seen, out);
+            collect_handles(resolve, *k, seen, out);
+            collect_handles(resolve, *v, seen, out);
         }
         TypeDefKind::Result(res) => {
             if let Some(ok) = res.ok {
-                collect_own_handles(resolve, ok, seen, out);
+                collect_handles(resolve, ok, seen, out);
             }
             if let Some(err) = res.err {
-                collect_own_handles(resolve, err, seen, out);
+                collect_handles(resolve, err, seen, out);
             }
         }
         TypeDefKind::Future(Some(inner)) | TypeDefKind::Stream(Some(inner)) => {
-            collect_own_handles(resolve, *inner, seen, out);
+            collect_handles(resolve, *inner, seen, out);
         }
         TypeDefKind::Resource
-        | TypeDefKind::Handle(Handle::Borrow(_))
         | TypeDefKind::Flags(_)
         | TypeDefKind::Enum(_)
         | TypeDefKind::Future(None)
         | TypeDefKind::Stream(None)
         | TypeDefKind::Unknown => {}
+    }
+}
+
+fn contains_borrow_handle(resolve: &Resolve, ty: Type) -> bool {
+    let Type::Id(id) = ty else {
+        return false;
+    };
+    match &resolve.types[id].kind {
+        TypeDefKind::Handle(Handle::Borrow(_)) => true,
+        TypeDefKind::Record(rec) => rec
+            .fields
+            .iter()
+            .any(|f| contains_borrow_handle(resolve, f.ty)),
+        TypeDefKind::Tuple(tup) => tup
+            .types
+            .iter()
+            .any(|&inner| contains_borrow_handle(resolve, inner)),
+        TypeDefKind::Variant(var) => var.cases.iter().any(|c| {
+            c.ty.is_some_and(|inner| contains_borrow_handle(resolve, inner))
+        }),
+        TypeDefKind::Option(inner)
+        | TypeDefKind::List(inner)
+        | TypeDefKind::FixedLengthList(inner, _)
+        | TypeDefKind::Type(inner) => contains_borrow_handle(resolve, *inner),
+        TypeDefKind::Map(k, v) => {
+            contains_borrow_handle(resolve, *k) || contains_borrow_handle(resolve, *v)
+        }
+        TypeDefKind::Result(res) => {
+            res.ok.is_some_and(|t| contains_borrow_handle(resolve, t))
+                || res.err.is_some_and(|t| contains_borrow_handle(resolve, t))
+        }
+        TypeDefKind::Future(Some(inner)) | TypeDefKind::Stream(Some(inner)) => {
+            contains_borrow_handle(resolve, *inner)
+        }
+        TypeDefKind::Resource
+        | TypeDefKind::Handle(Handle::Own(_))
+        | TypeDefKind::Flags(_)
+        | TypeDefKind::Enum(_)
+        | TypeDefKind::Future(None)
+        | TypeDefKind::Stream(None)
+        | TypeDefKind::Unknown => false,
     }
 }
 
@@ -571,8 +617,8 @@ fn derive_attr(caps: DeriveCaps) -> TokenStream {
 enum TypeMode<'a> {
     /// Client-facing Rust types (`Counter`, `&Counter`).
     Client,
-    /// Type definition parameters (`__ParamRes0` for owned resources in `def_params`).
-    Def(&'a BTreeMap<usize, Ident>),
+    /// Type definition parameters (`__ResParam0` for owned/borrowed resources in `def_params`).
+    Def(&'a BTreeMap<(usize, bool), Ident>),
     /// Server `Handler` trait signatures (`Self::Counter`, `&Self::Counter`).
     ServerTrait,
     /// Server wire decode/encode adapters (`__OwnRes0<H>`, `__BorrowRes0<H>`).
@@ -625,7 +671,7 @@ fn render_type_id(ctx: &IfaceContext<'_>, id: TypeId, mode: TypeMode<'_>) -> Tok
             return match mode {
                 TypeMode::Client => meta.client_path.clone(),
                 TypeMode::Def(map) => {
-                    let param = &map[&meta.canon_id.index()];
+                    let param = &map[&(meta.canon_id.index(), false)];
                     quote!(#param)
                 }
                 TypeMode::ServerTrait => {
@@ -640,30 +686,50 @@ fn render_type_id(ctx: &IfaceContext<'_>, id: TypeId, mode: TypeMode<'_>) -> Tok
         }
 
         let path = type_ref_from_iface(ctx.resolve, ctx.iface_id, id);
-        let res_params = own_resources_in_typedef(ctx.resolve, id);
+        let res_params = handle_resources_in_typedef(ctx.resolve, id);
         if res_params.is_empty() {
             return path;
         }
+        let has_borrow = res_params.iter().any(|&(_, is_borrow)| is_borrow);
         return match mode {
-            TypeMode::Client => path,
+            TypeMode::Client => {
+                if !has_borrow {
+                    path
+                } else {
+                    let args = res_params.iter().map(|&(cid, is_borrow)| {
+                        let p = &ctx.resource_meta(cid).client_path;
+                        if is_borrow { quote!(&#p) } else { quote!(#p) }
+                    });
+                    quote!(#path<#(#args),*>)
+                }
+            }
             TypeMode::Def(map) => {
-                let args = res_params.iter().map(|cid| {
-                    let ident = &map[&cid.index()];
+                let args = res_params.iter().map(|&(cid, is_borrow)| {
+                    let ident = &map[&(cid.index(), is_borrow)];
                     quote!(#ident)
                 });
                 quote!(#path<#(#args),*>)
             }
             TypeMode::ServerTrait => {
-                let args = res_params.iter().map(|cid| {
-                    let assoc = &ctx.resource_meta(*cid).assoc_ident;
-                    quote!(Self::#assoc)
+                let args = res_params.iter().map(|&(cid, is_borrow)| {
+                    let assoc = &ctx.resource_meta(cid).assoc_ident;
+                    if is_borrow {
+                        quote!(&'a Self::#assoc)
+                    } else {
+                        quote!(Self::#assoc)
+                    }
                 });
                 quote!(#path<#(#args),*>)
             }
             TypeMode::ServerWire => {
-                let args = res_params.iter().map(|cid| {
-                    let wrap = &ctx.resource_meta(*cid).own_wrapper_ident;
-                    quote!(#wrap<__H>)
+                let args = res_params.iter().map(|&(cid, is_borrow)| {
+                    if is_borrow {
+                        let wrap = &ctx.resource_meta(cid).borrow_wrapper_ident;
+                        quote!(#wrap<__H>)
+                    } else {
+                        let wrap = &ctx.resource_meta(cid).own_wrapper_ident;
+                        quote!(#wrap<__H>)
+                    }
                 });
                 quote!(#path<#(#args),*>)
             }
@@ -676,7 +742,7 @@ fn render_type_id(ctx: &IfaceContext<'_>, id: TypeId, mode: TypeMode<'_>) -> Tok
             match mode {
                 TypeMode::Client => meta.client_path.clone(),
                 TypeMode::Def(map) => {
-                    let param = &map[&meta.canon_id.index()];
+                    let param = &map[&(meta.canon_id.index(), false)];
                     quote!(#param)
                 }
                 TypeMode::ServerTrait => {
@@ -696,9 +762,9 @@ fn render_type_id(ctx: &IfaceContext<'_>, id: TypeId, mode: TypeMode<'_>) -> Tok
                     let p = &meta.client_path;
                     quote!(&#p)
                 }
-                TypeMode::Def(_) => {
-                    let p = &meta.client_path;
-                    quote!(&#p)
+                TypeMode::Def(map) => {
+                    let param = &map[&(meta.canon_id.index(), true)];
+                    quote!(#param)
                 }
                 TypeMode::ServerTrait => {
                     let assoc = &meta.assoc_ident;
@@ -843,28 +909,38 @@ fn generate_typedef(ctx: &IfaceContext<'_>, wit_name: &str, ty_id: TypeId) -> To
         };
     }
 
-    let own_res = own_resources_in_typedef(ctx.resolve, ty_id);
+    let handle_res = handle_resources_in_typedef(ctx.resolve, ty_id);
+    let has_borrow = handle_res.iter().any(|&(_, is_borrow)| is_borrow);
     let mut param_map = BTreeMap::new();
     let mut decl_generics = Vec::new();
     let mut impl_encode_bounds = Vec::new();
     let mut impl_decode_bounds = Vec::new();
     let mut ty_param_idents = Vec::new();
 
-    for (idx, &cid) in own_res.iter().enumerate() {
+    for (idx, &(cid, is_borrow)) in handle_res.iter().enumerate() {
         let p_ident = format_ident!("__ResParam{}", idx);
         let default_ty = &ctx.resource_meta(cid).client_path;
-        param_map.insert(cid.index(), p_ident.clone());
-        decl_generics.push(quote!(#p_ident = #default_ty));
-        impl_encode_bounds.push(
-            quote!(#p_ident: #rt::__private::RpcEncode<__R> + #rt::__private::MaybeSend + 'static),
-        );
-        impl_decode_bounds.push(
-            quote!(#p_ident: #rt::__private::RpcDecode<__R> + #rt::__private::MaybeSend + 'static),
-        );
+        param_map.insert((cid.index(), is_borrow), p_ident.clone());
+        if has_borrow {
+            decl_generics.push(quote!(#p_ident));
+        } else {
+            decl_generics.push(quote!(#p_ident = #default_ty));
+        }
+        if is_borrow {
+            impl_encode_bounds.push(quote!(#p_ident: #rt::__private::RpcEncode<__R>));
+            impl_decode_bounds.push(quote!(#p_ident: #rt::__private::RpcDecode<__R>));
+        } else {
+            impl_encode_bounds.push(
+                quote!(#p_ident: #rt::__private::RpcEncode<__R> + #rt::__private::MaybeSend + 'static),
+            );
+            impl_decode_bounds.push(
+                quote!(#p_ident: #rt::__private::RpcDecode<__R> + #rt::__private::MaybeSend + 'static),
+            );
+        }
         ty_param_idents.push(p_ident);
     }
 
-    let contains_resources_const = if own_res.is_empty() {
+    let contains_resources_const = if handle_res.is_empty() {
         quote!()
     } else {
         quote!(
@@ -1346,7 +1422,9 @@ fn generate_client_resource_methods(
         let method_tokens = match func.kind {
             FunctionKind::Constructor(_) => {
                 let (sig_params, encode_expr) = render_client_params(ctx, &func.params, None);
+                let attr = too_many_args_attr(1 + sig_params.len());
                 quote! {
+                    #attr
                     pub async fn new(
                         __peer: &#rt::__private::PeerHandle,
                         #(#sig_params),*
@@ -1364,7 +1442,9 @@ fn generate_client_resource_methods(
             | FunctionKind::StaticSetter(_) => {
                 let fn_ident = client_item_fn_ident(func);
                 let (sig_params, encode_expr) = render_client_params(ctx, &func.params, None);
+                let attr = too_many_args_attr(1 + sig_params.len());
                 quote! {
+                    #attr
                     pub async fn #fn_ident(
                         __peer: &#rt::__private::PeerHandle,
                         #(#sig_params),*
@@ -1383,7 +1463,9 @@ fn generate_client_resource_methods(
                 let fn_ident = client_item_fn_ident(func);
                 let (sig_params, encode_expr) =
                     render_client_params(ctx, &func.params[1..], Some(quote!(self)));
+                let attr = too_many_args_attr(1 + sig_params.len());
                 quote! {
+                    #attr
                     pub async fn #fn_ident(
                         &self,
                         #(#sig_params),*
@@ -1420,6 +1502,14 @@ fn generate_client_resource_methods(
         .collect()
 }
 
+fn too_many_args_attr(param_count: usize) -> TokenStream {
+    if param_count > 7 {
+        quote!(#[allow(clippy::too_many_arguments)])
+    } else {
+        quote!()
+    }
+}
+
 fn generate_client_struct(
     ctx: &IfaceContext<'_>,
     instance_name: &str,
@@ -1442,7 +1532,9 @@ fn generate_client_struct(
             | FunctionKind::Setter => {
                 let fn_ident = client_item_fn_ident(func);
                 let (sig_params, encode_expr) = render_client_params(ctx, &func.params, None);
+                let attr = too_many_args_attr(1 + sig_params.len());
                 methods.push(quote! {
+                    #attr
                     pub async fn #fn_ident(
                         &self,
                         #(#sig_params),*
@@ -1462,7 +1554,9 @@ fn generate_client_struct(
                     .to_snake_case();
                 let fn_ident = to_snake_ident(&format!("{res_snake}_new"));
                 let (sig_params, encode_expr) = render_client_params(ctx, &func.params, None);
+                let attr = too_many_args_attr(1 + sig_params.len());
                 methods.push(quote! {
+                    #attr
                     pub async fn #fn_ident(
                         &self,
                         #(#sig_params),*
@@ -1591,7 +1685,9 @@ fn generate_server_items(
             |t| render_type(ctx, t, TypeMode::ServerTrait),
         );
 
+        let attr = too_many_args_attr(1 + trait_params.len());
         trait_methods.push(quote! {
+            #attr
             fn #handler_fn_ident<'a>(
                 &'a self,
                 #(#trait_params),*
@@ -1958,6 +2054,13 @@ fn wire_to_server_expr(ctx: &IfaceContext<'_>, ty: Type, expr: TokenStream) -> T
     let Type::Id(id) = ty else {
         return expr;
     };
+    if !matches!(
+        ctx.resolve.types[id].kind,
+        TypeDefKind::Handle(Handle::Borrow(_))
+    ) && contains_borrow_handle(ctx.resolve, ty)
+    {
+        return wire_to_server_ref_expr(ctx, ty, quote!(&#expr));
+    }
     match &ctx.resolve.types[id].kind {
         TypeDefKind::Resource | TypeDefKind::Handle(Handle::Own(_)) => quote!(#expr.0),
         TypeDefKind::Handle(Handle::Borrow(_)) => quote!(&*#expr.0),
@@ -2042,6 +2145,66 @@ fn wire_to_server_expr(ctx: &IfaceContext<'_>, ty: Type, expr: TokenStream) -> T
             quote!(#expr.__map_inbound(|__v| #body))
         }
         _ => expr,
+    }
+}
+
+fn wire_to_server_ref_expr(ctx: &IfaceContext<'_>, ty: Type, ref_expr: TokenStream) -> TokenStream {
+    if !contains_any_handle(ctx.resolve, ty) {
+        return quote!((#ref_expr).clone());
+    }
+    let Type::Id(id) = ty else {
+        return quote!((#ref_expr).clone());
+    };
+    match &ctx.resolve.types[id].kind {
+        TypeDefKind::Handle(Handle::Borrow(_)) => quote!(&*(#ref_expr).0),
+        TypeDefKind::Type(inner) => wire_to_server_ref_expr(ctx, *inner, ref_expr),
+        TypeDefKind::Option(inner) => {
+            let body = wire_to_server_ref_expr(ctx, *inner, quote!(__v));
+            quote!((#ref_expr).as_ref().map(|__v| #body))
+        }
+        TypeDefKind::List(inner) => {
+            let body = wire_to_server_ref_expr(ctx, *inner, quote!(__v));
+            quote!((#ref_expr).iter().map(|__v| #body).collect::<::std::vec::Vec<_>>())
+        }
+        TypeDefKind::Tuple(Tuple { types }) => {
+            if types.len() == 1 {
+                let b0 = wire_to_server_ref_expr(ctx, types[0], quote!(&__t.0));
+                quote!({ let __t = #ref_expr; (#b0,) })
+            } else {
+                let elems = types.iter().enumerate().map(|(i, &t)| {
+                    let idx = syn::Index::from(i);
+                    wire_to_server_ref_expr(ctx, t, quote!(&__t.#idx))
+                });
+                quote!({ let __t = #ref_expr; (#(#elems),*) })
+            }
+        }
+        TypeDefKind::Record(Record { fields }) => {
+            let path = type_ref_from_iface(ctx.resolve, ctx.iface_id, id);
+            let field_inits = fields.iter().map(|f| {
+                let f_ident = to_snake_ident(&f.name);
+                let conv = wire_to_server_ref_expr(ctx, f.ty, quote!(&__rec.#f_ident));
+                quote!(#f_ident: #conv)
+            });
+            quote!({
+                let __rec = #ref_expr;
+                #path { #(#field_inits),* }
+            })
+        }
+        TypeDefKind::Variant(Variant { cases }) => {
+            let path = type_ref_from_iface(ctx.resolve, ctx.iface_id, id);
+            let arms = cases.iter().map(|c| {
+                let c_ident = escape_type_ident(&c.name.to_upper_camel_case());
+                match c.ty {
+                    Some(inner) => {
+                        let conv = wire_to_server_ref_expr(ctx, inner, quote!(__val));
+                        quote!(#path::#c_ident(__val) => #path::#c_ident(#conv))
+                    }
+                    None => quote!(#path::#c_ident => #path::#c_ident),
+                }
+            });
+            quote!(match #ref_expr { #(#arms),* })
+        }
+        _ => quote!((#ref_expr).clone()),
     }
 }
 

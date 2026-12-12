@@ -144,12 +144,22 @@ pub const DRM_IOCTL_VIRTGPU_CONTEXT_INIT: u32 =
 
 // `include/uapi/drm/drm.h` capabilities and flags.
 pub const DRM_CAP_DUMB_BUFFER: u64 = 0x1;
+pub const DRM_CAP_VBLANK_HIGH_CRTC: u64 = 0x2;
+pub const DRM_CAP_DUMB_PREFERRED_DEPTH: u64 = 0x3;
+pub const DRM_CAP_DUMB_PREFER_SHADOW: u64 = 0x4;
 pub const DRM_CAP_PRIME: u64 = 0x5;
 pub const DRM_PRIME_CAP_IMPORT: u64 = 0x1;
 pub const DRM_PRIME_CAP_EXPORT: u64 = 0x2;
 pub const DRM_CAP_TIMESTAMP_MONOTONIC: u64 = 0x6;
+pub const DRM_CAP_ASYNC_PAGE_FLIP: u64 = 0x7;
+pub const DRM_CAP_CURSOR_WIDTH: u64 = 0x8;
+pub const DRM_CAP_CURSOR_HEIGHT: u64 = 0x9;
+pub const DRM_CAP_ADDFB2_MODIFIERS: u64 = 0x10;
+pub const DRM_CAP_PAGE_FLIP_TARGET: u64 = 0x11;
+pub const DRM_CAP_CRTC_IN_VBLANK_EVENT: u64 = 0x12;
 pub const DRM_CAP_SYNCOBJ: u64 = 0x13;
 pub const DRM_CAP_SYNCOBJ_TIMELINE: u64 = 0x14;
+pub const DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP: u64 = 0x15;
 
 pub const DRM_RDWR: u32 = 2; // O_RDWR
 pub const DRM_CLOEXEC: u32 = 0x80000; // O_CLOEXEC
@@ -198,6 +208,7 @@ pub const DMA_BUF_BASE: u8 = b'b';
 pub const DMA_BUF_NR_SYNC: u8 = 0;
 pub const DMA_BUF_NR_SET_NAME: u8 = 1;
 pub const DMA_BUF_NR_EXPORT_SYNC_FILE: u8 = 2;
+pub const DMA_BUF_NR_IMPORT_SYNC_FILE: u8 = 3;
 
 pub const DMA_BUF_SYNC_READ: u64 = 1;
 pub const DMA_BUF_SYNC_WRITE: u64 = 2;
@@ -207,6 +218,7 @@ pub const DMA_BUF_SYNC_VALID_FLAGS_MASK: u64 = DMA_BUF_SYNC_RW | DMA_BUF_SYNC_EN
 
 pub const DMA_BUF_IOCTL_SYNC: u32 = iow(DMA_BUF_BASE, DMA_BUF_NR_SYNC, 8);
 pub const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: u32 = iowr(DMA_BUF_BASE, DMA_BUF_NR_EXPORT_SYNC_FILE, 8);
+pub const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: u32 = iow(DMA_BUF_BASE, DMA_BUF_NR_IMPORT_SYNC_FILE, 8);
 
 // `include/uapi/linux/sync_file.h`
 pub const SYNC_IOC_MAGIC: u8 = b'>';
@@ -582,6 +594,15 @@ pub trait Drm<R: Resources> {
         Err(DrmError::NotTty)
     }
 
+    fn dmabuf_import_sync_file(
+        &self,
+        _file: &R::File,
+        _flags: u32,
+        _sync_file: &R::File,
+    ) -> Result<(), DrmError> {
+        Err(DrmError::NotTty)
+    }
+
     fn sync_file_info(&self, _file: &R::File) -> Result<DrmSyncFileInfo, DrmError> {
         Err(DrmError::NotTty)
     }
@@ -880,6 +901,18 @@ async fn dispatch_dmabuf_ioctl<R: Resources, M: UserMemory, D: Drm<R>>(
                 let _ = process.shared.descriptors.lock().close(fd);
                 return Err(err);
             }
+            Ok(0)
+        }
+        DMA_BUF_NR_IMPORT_SYNC_FILE => {
+            let raw = read_ioctl_struct::<_, 8>(memory, arg, size).await?;
+            let flags = read_u32_le(&raw, 0);
+            let fd = read_i32_le(&raw, 4);
+            if flags == 0 || (u64::from(flags) & !DMA_BUF_SYNC_RW) != 0 {
+                return Err(errno(EINVAL));
+            }
+            let sync_file = lookup_file_fd(process, fd)?;
+            drm.dmabuf_import_sync_file(file, flags, &sync_file)
+                .map_err(drm_errno)?;
             Ok(0)
         }
         _ => Err(errno(ENOTTY)),
@@ -1468,7 +1501,9 @@ async fn dispatch_drm_render_ioctl<R: Resources, M: UserMemory, D: Drm<R>>(
             let dst_point = read_u64_le(&raw, 16);
             let flags = read_u32_le(&raw, 24);
             let pad = read_u32_le(&raw, 28);
-            if pad != 0 || flags & !DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE != 0 {
+            let valid_flags =
+                DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE;
+            if pad != 0 || flags & !valid_flags != 0 {
                 return Err(errno(EINVAL));
             }
             drm.drm_syncobj_transfer(file, src_handle, dst_handle, src_point, dst_point, flags)
@@ -1482,7 +1517,9 @@ async fn dispatch_drm_render_ioctl<R: Resources, M: UserMemory, D: Drm<R>>(
             let point = read_u64_le(&raw, 8);
             let fd = read_i32_le(&raw, 16);
             let pad = read_u32_le(&raw, 20);
-            if pad != 0 || flags & !DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE != 0 {
+            let valid_flags =
+                DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE;
+            if pad != 0 || flags & !valid_flags != 0 {
                 return Err(errno(EINVAL));
             }
             let eventfd = {

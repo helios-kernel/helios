@@ -272,12 +272,26 @@ async fn serve_wasi_endpoint(coord: Rc<RefCell<MixerCoordinator>>, endpoint: End
             Ok(Some(msg)) => msg,
             Ok(None) | Err(_) => break,
         };
+        let mut unsupported_attachment = false;
         for attachment in msg.attachments {
-            let Attachment::SharedBuffer(buf) = attachment;
-            if pending_buffers.len() >= 8 {
-                pending_buffers.remove(0);
+            match attachment {
+                Attachment::SharedBuffer(buf) => {
+                    if pending_buffers.len() >= 8 {
+                        pending_buffers.remove(0);
+                    }
+                    pending_buffers.push(buf);
+                }
+                Attachment::GpuBuffer(_)
+                | Attachment::GpuImage(_)
+                | Attachment::Timeline(_)
+                | Attachment::SignalSource(_) => {
+                    unsupported_attachment = true;
+                    break;
+                }
             }
-            pending_buffers.push(buf);
+        }
+        if unsupported_attachment {
+            break;
         }
         if decoder.push(&msg.bytes).is_err() {
             break;

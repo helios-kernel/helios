@@ -1,6 +1,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::fmt;
 use core::hash::Hasher;
@@ -59,6 +60,10 @@ const ADDRESS_RESOLUTION_RETRANSMIT_NANOS: u64 = 1_000_000_000;
 /// 2.3.2.1 asks only for a small bound, and ARP takes the same one.
 const ADDRESS_RESOLUTION_MAX_REQUESTS: u8 = 3;
 pub const MAX_UDP_SOCKETS: usize = 256;
+pub const MAX_UDP_ERROR_QUEUE: usize = 64;
+const MAX_UDP_ERROR_PAYLOAD_BYTES: usize = 1280;
+pub const IFINDEX_LO: u32 = 1;
+pub const IFINDEX_ETH0: u32 = 2;
 pub const MAX_IPV4_MULTICAST_MEMBERSHIPS: usize = 64;
 pub const MAX_PATH_MTU_ENTRIES: usize = 128;
 pub const MAX_IPV4_REASSEMBLY_ENTRIES: usize = 32;
@@ -1012,6 +1017,8 @@ pub struct DhcpLease {
 pub struct UdpReceive {
     pub source: IpAddress,
     pub destination: IpAddress,
+    pub local_address: IpAddress,
+    pub ifindex: u32,
     pub source_port: u16,
     pub destination_port: u16,
     pub bytes: UdpPayload,
@@ -1030,6 +1037,100 @@ pub enum UdpSocketError {
     RemoteHostUnreachable,
     RemoteProtocolUnreachable,
     RemoteCommunicationProhibited,
+    RemoteMessageTooBig,
+    RemoteTimeExceeded,
+}
+
+/// Path MTU discovery policy (`IP_MTU_DISCOVER` / `IPV6_MTU_DISCOVER`,
+/// Linux `include/uapi/linux/in.h` `IP_PMTUDISC_*`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PmtuDiscover {
+    Dont = 0,
+    #[default]
+    Want = 1,
+    Do = 2,
+    Probe = 3,
+    Interface = 4,
+    Omit = 5,
+}
+
+impl PmtuDiscover {
+    pub const fn from_raw(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Dont),
+            1 => Some(Self::Want),
+            2 => Some(Self::Do),
+            3 => Some(Self::Probe),
+            4 => Some(Self::Interface),
+            5 => Some(Self::Omit),
+            _ => None,
+        }
+    }
+
+    pub const fn raw(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn sets_df(self) -> bool {
+        matches!(self, Self::Want | Self::Do | Self::Probe | Self::Interface)
+    }
+
+    pub const fn enforces_path_mtu(self) -> bool {
+        matches!(self, Self::Want | Self::Do)
+    }
+}
+
+/// Origin of a queued UDP extended error (`SO_EE_ORIGIN_*`,
+/// Linux `include/uapi/linux/errqueue.h`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum UdpErrorOrigin {
+    Local = 1,
+    Icmp = 2,
+    Icmp6 = 3,
+}
+
+/// Reason classification for a queued UDP extended error, mapped onto Linux
+/// `ee_errno` in the compatibility layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UdpExtendedErrorKind {
+    NetworkUnreachable,
+    HostUnreachable,
+    ProtocolUnreachable,
+    PortUnreachable,
+    CommunicationProhibited,
+    MessageTooBig,
+    TimeExceeded,
+}
+
+impl UdpExtendedErrorKind {
+    const fn into_udp(self) -> UdpSocketError {
+        match self {
+            Self::NetworkUnreachable => UdpSocketError::RemoteNetworkUnreachable,
+            Self::HostUnreachable => UdpSocketError::RemoteHostUnreachable,
+            Self::ProtocolUnreachable => UdpSocketError::RemoteProtocolUnreachable,
+            Self::PortUnreachable => UdpSocketError::RemotePortUnreachable,
+            Self::CommunicationProhibited => UdpSocketError::RemoteCommunicationProhibited,
+            Self::MessageTooBig => UdpSocketError::RemoteMessageTooBig,
+            Self::TimeExceeded => UdpSocketError::RemoteTimeExceeded,
+        }
+    }
+}
+
+/// One bounded entry on a UDP socket's `MSG_ERRQUEUE`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UdpExtendedError {
+    pub origin: UdpErrorOrigin,
+    pub kind: UdpExtendedErrorKind,
+    pub icmp_type: u8,
+    pub icmp_code: u8,
+    pub info: u32,
+    pub offender: IpAddress,
+    pub offender_ifindex: u32,
+    pub original_destination: IpAddress,
+    pub original_destination_port: u16,
+    pub payload: UdpPayload,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1643,6 +1744,10 @@ struct UdpSocketState {
     pending_error: Option<UdpSocketError>,
     /// IPv4 TTL / IPv6 hop limit stamped on datagrams this socket sends.
     hop_limit: u8,
+    recverr_v4: bool,
+    recverr_v6: bool,
+    pmtu_discover: PmtuDiscover,
+    error_queue: VecDeque<UdpExtendedError>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2600,6 +2705,31 @@ impl UdpSocketState {
             binding,
             pending_error: None,
             hop_limit: crate::DEFAULT_HOP_LIMIT,
+            recverr_v4: false,
+            recverr_v6: false,
+            pmtu_discover: PmtuDiscover::Want,
+            error_queue: VecDeque::new(),
+        }
+    }
+
+    fn push_extended_error(&mut self, error: UdpExtendedError) {
+        if self.error_queue.len() >= MAX_UDP_ERROR_QUEUE {
+            let _ = self.error_queue.pop_front();
+        }
+        self.pending_error = Some(error.kind.into_udp());
+        self.error_queue.push_back(error);
+    }
+
+    fn take_extended_error(&mut self) -> Option<UdpExtendedError> {
+        let entry = self.error_queue.pop_front()?;
+        self.pending_error = self.error_queue.front().map(|next| next.kind.into_udp());
+        Some(entry)
+    }
+
+    fn clear_recverr_origin(&mut self, origin: UdpErrorOrigin) {
+        self.error_queue.retain(|entry| entry.origin != origin);
+        if self.error_queue.is_empty() {
+            self.pending_error = None;
         }
     }
 }
@@ -2658,6 +2788,7 @@ impl UdpSocketSlab {
         self.binding_index.remove(old_binding);
         state.binding = binding;
         state.pending_error = None;
+        state.error_queue.clear();
         self.binding_index.insert(binding, index);
         Ok(())
     }
@@ -4248,6 +4379,116 @@ where
         self.udp.take_pending_error(socket)
     }
 
+    /// Enables or disables `IP_RECVERR` (`ipv6 = false`) or `IPV6_RECVERR`
+    /// (`ipv6 = true`) on a UDP socket. Disabling clears queued errors for
+    /// that origin, matching Linux `net/ipv4/ip_sockglue.c`.
+    pub fn set_udp_recverr(
+        &mut self,
+        socket: UdpSocketId,
+        ipv6: bool,
+        enabled: bool,
+    ) -> Result<(), StackError> {
+        let index = udp_socket_index(socket);
+        self.udp_socket(socket)?;
+        let state = self
+            .udp
+            .get_mut(index)
+            .expect("UDP socket disappeared after a successful lookup");
+        if ipv6 {
+            state.recverr_v6 = enabled;
+            if !enabled {
+                state.clear_recverr_origin(UdpErrorOrigin::Icmp6);
+            }
+        } else {
+            state.recverr_v4 = enabled;
+            if !enabled {
+                state.clear_recverr_origin(UdpErrorOrigin::Icmp);
+                state.clear_recverr_origin(UdpErrorOrigin::Local);
+            }
+        }
+        Ok(())
+    }
+
+    /// Sets the path MTU discovery policy (`IP_MTU_DISCOVER` /
+    /// `IPV6_MTU_DISCOVER`) on a UDP socket.
+    pub fn set_udp_pmtu_discover(
+        &mut self,
+        socket: UdpSocketId,
+        mode: PmtuDiscover,
+    ) -> Result<(), StackError> {
+        let index = udp_socket_index(socket);
+        self.udp_socket(socket)?;
+        self.udp
+            .get_mut(index)
+            .expect("UDP socket disappeared after a successful lookup")
+            .pmtu_discover = mode;
+        Ok(())
+    }
+
+    /// Returns the path MTU discovery policy configured on `socket`.
+    pub fn udp_pmtu_discover(&self, socket: UdpSocketId) -> Result<PmtuDiscover, StackError> {
+        Ok(self.udp_socket(socket)?.pmtu_discover)
+    }
+
+    /// Reports whether `socket` has an error queued for `MSG_ERRQUEUE` or a
+    /// pending socket error (`POLLERR`).
+    pub fn udp_error_pending(&self, socket: UdpSocketId) -> Result<bool, StackError> {
+        let state = self.udp_socket(socket)?;
+        Ok(!state.error_queue.is_empty() || state.pending_error.is_some())
+    }
+
+    /// Dequeues the oldest entry from `socket`'s bounded `MSG_ERRQUEUE`.
+    pub fn take_udp_extended_error(
+        &mut self,
+        socket: UdpSocketId,
+    ) -> Result<Option<UdpExtendedError>, StackError> {
+        let index = udp_socket_index(socket);
+        self.udp_socket(socket)?;
+        Ok(self
+            .udp
+            .get_mut(index)
+            .expect("UDP socket disappeared after a successful lookup")
+            .take_extended_error())
+    }
+
+    /// Peeks the oldest entry on `socket`'s bounded `MSG_ERRQUEUE` without
+    /// consuming it.
+    pub fn peek_udp_extended_error(
+        &self,
+        socket: UdpSocketId,
+    ) -> Result<Option<&UdpExtendedError>, StackError> {
+        Ok(self.udp_socket(socket)?.error_queue.front())
+    }
+
+    /// Returns the effective IP path MTU for a connected UDP socket (`IP_MTU`
+    /// / `IPV6_MTU`), or `None` if `socket` is not connected.
+    pub fn udp_path_mtu(
+        &self,
+        socket: UdpSocketId,
+        now: StackInstant,
+    ) -> Result<Option<usize>, StackError> {
+        let state = self.udp_socket(socket)?;
+        let Some(remote) = state.binding.remote else {
+            return Ok(None);
+        };
+        let local_address = match state.binding.local_address {
+            Some(addr) => addr,
+            None => match remote.address {
+                IpAddress::Ipv4(dst) => self
+                    .source_ipv4_for(dst)
+                    .map(IpAddress::Ipv4)
+                    .ok_or(StackError::Unroutable)?,
+                IpAddress::Ipv6(dst) => self
+                    .source_ipv6_for(dst)
+                    .map(IpAddress::Ipv6)
+                    .ok_or(StackError::Unroutable)?,
+            },
+        };
+        let key = PathMtuKey::new(local_address, remote.address);
+        let frame_mtu = self.effective_path_frame_mtu(key, now);
+        Ok(Some(frame_mtu.saturating_sub(EthernetFrame::HEADER_LEN)))
+    }
+
     /// The initial send sequence number for a connection between `local`
     /// and `remote` opened at `now` (RFC 6528).
     ///
@@ -5019,9 +5260,35 @@ where
         identification: u16,
         now: StackInstant,
     ) -> Result<usize, StackError> {
+        self.send_udp_from(
+            socket,
+            None,
+            destination,
+            destination_port,
+            payload,
+            identification,
+            now,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "supports optional per-packet IP_PKTINFO / IPV6_PKTINFO source override"
+    )]
+    pub fn send_udp_from(
+        &mut self,
+        socket: UdpSocketId,
+        source: Option<IpAddress>,
+        destination: IpAddress,
+        destination_port: u16,
+        payload: &[u8],
+        identification: u16,
+        now: StackInstant,
+    ) -> Result<usize, StackError> {
         let socket_state = self.udp_socket(socket)?;
         let binding = socket_state.binding;
         let hop_limit = socket_state.hop_limit;
+        let pmtu_discover = socket_state.pmtu_discover;
         if binding
             .remote
             .is_some_and(|remote| remote.address != destination || remote.port != destination_port)
@@ -5034,24 +5301,57 @@ where
             payload,
             hop_limit,
         };
-        match (binding.local_address, destination) {
-            (Some(IpAddress::Ipv4(source)), IpAddress::Ipv4(destination)) => {
-                self.send_udp_ipv4_from(source, destination, datagram, identification, now)
+        let effective_source = if let Some(explicit) = source {
+            if !ip_address_families_match(explicit, destination) {
+                return Err(StackError::AddressFamilyMismatch);
             }
-            (Some(IpAddress::Ipv6(source)), IpAddress::Ipv6(destination)) => {
-                self.send_udp_ipv6_from(source, destination, datagram, now)
+            if !self.owns_ip_address(explicit) {
+                return Err(StackError::AddressNotAvailable);
             }
+            Some(explicit)
+        } else {
+            binding.local_address
+        };
+        let dont_fragment = pmtu_discover.sets_df();
+        let enforce_path_mtu = pmtu_discover.enforces_path_mtu();
+        match (effective_source, destination) {
+            (Some(IpAddress::Ipv4(source)), IpAddress::Ipv4(destination)) => self
+                .send_udp_ipv4_from_with_pmtu(
+                    source,
+                    destination,
+                    datagram,
+                    identification,
+                    dont_fragment,
+                    enforce_path_mtu,
+                    now,
+                ),
+            (Some(IpAddress::Ipv6(source)), IpAddress::Ipv6(destination)) => self
+                .send_udp_ipv6_from_with_pmtu(source, destination, datagram, enforce_path_mtu, now),
             (None, IpAddress::Ipv4(destination)) => {
                 let Some(source) = self.source_ipv4_for(destination) else {
                     return Err(StackError::Unroutable);
                 };
-                self.send_udp_ipv4_from(source, destination, datagram, identification, now)
+                self.send_udp_ipv4_from_with_pmtu(
+                    source,
+                    destination,
+                    datagram,
+                    identification,
+                    dont_fragment,
+                    enforce_path_mtu,
+                    now,
+                )
             }
             (None, IpAddress::Ipv6(destination)) => {
                 let Some(source) = self.source_ipv6_for(destination) else {
                     return Err(StackError::Unroutable);
                 };
-                self.send_udp_ipv6_from(source, destination, datagram, now)
+                self.send_udp_ipv6_from_with_pmtu(
+                    source,
+                    destination,
+                    datagram,
+                    enforce_path_mtu,
+                    now,
+                )
             }
             (Some(_), _) => Err(StackError::AddressFamilyMismatch),
         }
@@ -5085,6 +5385,31 @@ where
         identification: u16,
         now: StackInstant,
     ) -> Result<usize, StackError> {
+        self.send_udp_ipv4_from_with_pmtu(
+            source,
+            destination,
+            datagram,
+            identification,
+            true,
+            true,
+            now,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "propagates IP_MTU_DISCOVER Don't Fragment and path-MTU enforcement flags"
+    )]
+    fn send_udp_ipv4_from_with_pmtu(
+        &mut self,
+        source: Ipv4Address,
+        destination: Ipv4Address,
+        datagram: UdpEgress<'_>,
+        identification: u16,
+        dont_fragment: bool,
+        enforce_path_mtu: bool,
+        now: StackInstant,
+    ) -> Result<usize, StackError> {
         let next_hop = self.next_hop(IpAddress::Ipv4(destination));
         let next_hop = match next_hop {
             Some(IpAddress::Ipv4(next_hop)) => next_hop,
@@ -5111,6 +5436,8 @@ where
             },
             datagram,
             identification,
+            dont_fragment,
+            enforce_path_mtu,
             now,
         )
     }
@@ -5389,6 +5716,17 @@ where
         datagram: UdpEgress<'_>,
         now: StackInstant,
     ) -> Result<usize, StackError> {
+        self.send_udp_ipv6_from_with_pmtu(source, destination, datagram, true, now)
+    }
+
+    fn send_udp_ipv6_from_with_pmtu(
+        &mut self,
+        source: Ipv6Address,
+        destination: Ipv6Address,
+        datagram: UdpEgress<'_>,
+        enforce_path_mtu: bool,
+        now: StackInstant,
+    ) -> Result<usize, StackError> {
         let next_hop = self.next_hop(IpAddress::Ipv6(destination));
         let next_hop = match next_hop {
             Some(IpAddress::Ipv6(next_hop)) => next_hop,
@@ -5412,6 +5750,7 @@ where
                 destination,
             },
             datagram,
+            enforce_path_mtu,
             now,
         )
     }
@@ -5421,21 +5760,32 @@ where
         path: FramePath<Ipv4Address>,
         datagram: UdpEgress<'_>,
         identification: u16,
+        dont_fragment: bool,
+        enforce_path_mtu: bool,
         now: StackInstant,
     ) -> Result<usize, StackError> {
         let payload = datagram.payload;
         let udp_len = UdpPacket::HEADER_LEN
             .checked_add(payload.len())
             .ok_or(StackError::PacketTooLarge)?;
-        self.ensure_path_packet_fits(
-            PathMtuKey::new(
-                IpAddress::Ipv4(path.source),
-                IpAddress::Ipv4(path.destination),
-            ),
-            EthernetFrame::HEADER_LEN + Ipv4Packet::MIN_HEADER_LEN,
-            udp_len,
-            now,
-        )?;
+        if enforce_path_mtu {
+            self.ensure_path_packet_fits(
+                PathMtuKey::new(
+                    IpAddress::Ipv4(path.source),
+                    IpAddress::Ipv4(path.destination),
+                ),
+                EthernetFrame::HEADER_LEN + Ipv4Packet::MIN_HEADER_LEN,
+                udp_len,
+                now,
+            )?;
+        } else {
+            let frame_len = (EthernetFrame::HEADER_LEN + Ipv4Packet::MIN_HEADER_LEN)
+                .checked_add(udp_len)
+                .ok_or(StackError::PacketTooLarge)?;
+            if frame_len > self.config.mtu {
+                return Err(StackError::PacketTooLarge);
+            }
+        }
         let checksum = self.transport_checksum();
         self.queue_outbound_frame(|frame| {
             let storage = frame.storage_mut();
@@ -5446,7 +5796,7 @@ where
                 EthernetProtocol::Ipv4,
             )
             .ok_or(StackError::OutputQueueFull)?;
-            offset += Ipv4Packet::encode_header(
+            offset += Ipv4Packet::encode_header_with_df(
                 &mut storage[offset..],
                 path.source,
                 path.destination,
@@ -5454,6 +5804,7 @@ where
                 udp_len,
                 identification,
                 datagram.hop_limit,
+                dont_fragment,
             )
             .ok_or(StackError::OutputQueueFull)?;
             let transport_offset = offset;
@@ -5482,21 +5833,31 @@ where
         &mut self,
         path: FramePath<Ipv6Address>,
         datagram: UdpEgress<'_>,
+        enforce_path_mtu: bool,
         now: StackInstant,
     ) -> Result<usize, StackError> {
         let payload = datagram.payload;
         let udp_len = UdpPacket::HEADER_LEN
             .checked_add(payload.len())
             .ok_or(StackError::PacketTooLarge)?;
-        self.ensure_path_packet_fits(
-            PathMtuKey::new(
-                IpAddress::Ipv6(path.source),
-                IpAddress::Ipv6(path.destination),
-            ),
-            EthernetFrame::HEADER_LEN + Ipv6Packet::HEADER_LEN,
-            udp_len,
-            now,
-        )?;
+        if enforce_path_mtu {
+            self.ensure_path_packet_fits(
+                PathMtuKey::new(
+                    IpAddress::Ipv6(path.source),
+                    IpAddress::Ipv6(path.destination),
+                ),
+                EthernetFrame::HEADER_LEN + Ipv6Packet::HEADER_LEN,
+                udp_len,
+                now,
+            )?;
+        } else {
+            let frame_len = (EthernetFrame::HEADER_LEN + Ipv6Packet::HEADER_LEN)
+                .checked_add(udp_len)
+                .ok_or(StackError::PacketTooLarge)?;
+            if frame_len > self.config.mtu {
+                return Err(StackError::PacketTooLarge);
+            }
+        }
         let checksum = self.transport_checksum();
         self.queue_outbound_frame(|frame| {
             let storage = frame.storage_mut();
@@ -6827,12 +7188,31 @@ where
                 );
             }
             Icmpv6Packet::DestinationUnreachable(unreachable) => {
-                self.receive_icmp_destination_unreachable(IcmpDestinationUnreachable::Ipv6(
-                    unreachable,
-                ));
+                self.receive_icmp_destination_unreachable(
+                    IcmpDestinationUnreachable::Ipv6(unreachable),
+                    IpAddress::Ipv6(packet.source),
+                );
             }
             Icmpv6Packet::PacketTooBig(packet_too_big) => {
                 self.receive_icmpv6_packet_too_big(packet_too_big, now);
+                self.record_udp_icmpv6_error(
+                    packet.source,
+                    2,
+                    0,
+                    UdpExtendedErrorKind::MessageTooBig,
+                    packet_too_big.mtu,
+                    packet_too_big.original,
+                );
+            }
+            Icmpv6Packet::TimeExceeded(time_exceeded) => {
+                self.record_udp_icmpv6_error(
+                    packet.source,
+                    3,
+                    time_exceeded.code,
+                    UdpExtendedErrorKind::TimeExceeded,
+                    0,
+                    time_exceeded.original,
+                );
             }
             Icmpv6Packet::EchoReply(echo) => {
                 self.record_icmp_echo_reply(
@@ -7234,16 +7614,40 @@ where
                 if let Icmpv4DestinationUnreachableCode::FragmentationNeeded { next_hop_mtu } =
                     unreachable.code
                 {
-                    self.receive_icmpv4_fragmentation_needed(
+                    let resolved_mtu = self.receive_icmpv4_fragmentation_needed(
                         unreachable.original,
                         next_hop_mtu,
                         now,
                     );
+                    let info = if next_hop_mtu != 0 {
+                        u32::from(next_hop_mtu)
+                    } else {
+                        u32::try_from(resolved_mtu.unwrap_or(0)).unwrap_or(u32::MAX)
+                    };
+                    self.record_udp_icmpv4_error(
+                        packet.source,
+                        3,
+                        unreachable.code.raw(),
+                        UdpExtendedErrorKind::MessageTooBig,
+                        info,
+                        unreachable.original,
+                    );
                     return Ok(false);
                 }
-                self.receive_icmp_destination_unreachable(IcmpDestinationUnreachable::Ipv4(
-                    unreachable,
-                ));
+                self.receive_icmp_destination_unreachable(
+                    IcmpDestinationUnreachable::Ipv4(unreachable),
+                    IpAddress::Ipv4(packet.source),
+                );
+            }
+            Icmpv4Packet::TimeExceeded(time_exceeded) => {
+                self.record_udp_icmpv4_error(
+                    packet.source,
+                    11,
+                    time_exceeded.code,
+                    UdpExtendedErrorKind::TimeExceeded,
+                    0,
+                    time_exceeded.original,
+                );
             }
             Icmpv4Packet::EchoReply(echo) => {
                 self.record_icmp_echo_reply(
@@ -7265,12 +7669,17 @@ where
     fn receive_icmp_destination_unreachable(
         &mut self,
         unreachable: IcmpDestinationUnreachable<'_>,
+        offender: IpAddress,
     ) {
         let Some(error) = unreachable.transport_error() else {
             return;
         };
         match error.protocol {
-            crate::IpProtocol::Udp => self.record_udp_remote_unreachable(error),
+            crate::IpProtocol::Udp => self.record_udp_remote_unreachable(
+                error,
+                offender,
+                unreachable.type_code_and_original(),
+            ),
             crate::IpProtocol::Tcp => self.record_tcp_remote_unreachable(error),
             crate::IpProtocol::Icmp | crate::IpProtocol::Icmpv6 => {}
         }
@@ -7281,17 +7690,13 @@ where
         original: &[u8],
         next_hop_mtu: u16,
         now: StackInstant,
-    ) {
-        let Some(quoted) = Ipv4Packet::parse_quoted(original) else {
-            return;
-        };
+    ) -> Option<usize> {
+        let quoted = Ipv4Packet::parse_quoted(original)?;
         let key = PathMtuKey::new(
             IpAddress::Ipv4(quoted.source),
             IpAddress::Ipv4(quoted.destination),
         );
-        let Some(flow) = self.quoted_flow(quoted.protocol, key, quoted.payload) else {
-            return;
-        };
+        let flow = self.quoted_flow(quoted.protocol, key, quoted.payload)?;
         let interface_ip_mtu = self.interface_ip_mtu();
         let decreased = if next_hop_mtu == 0 {
             self.path_mtu
@@ -7303,6 +7708,7 @@ where
         if decreased {
             self.mark_tcp_path_mtu_reduced(key, flow, now);
         }
+        self.path_mtu.get(key, now)
     }
 
     fn receive_icmpv6_packet_too_big(
@@ -7422,7 +7828,12 @@ where
         }
     }
 
-    fn record_udp_remote_unreachable(&mut self, error: IcmpTransportError) {
+    fn record_udp_remote_unreachable(
+        &mut self,
+        error: IcmpTransportError,
+        offender: IpAddress,
+        (icmp_type, icmp_code, quoted_udp_payload): (u8, u8, &[u8]),
+    ) {
         let local = UdpEndpoint {
             address: error.endpoint.local,
             port: error.endpoint.local_port,
@@ -7431,9 +7842,144 @@ where
             address: error.endpoint.remote,
             port: error.endpoint.remote_port,
         };
+        if let Some(socket) =
+            self.udp
+                .socket_for_packet(remote.address, remote.port, local.address, local.port)
+        {
+            let is_v6 = matches!(offender, IpAddress::Ipv6(_));
+            let recverr_enabled = self
+                .udp
+                .get(udp_socket_index(socket))
+                .is_some_and(|s| if is_v6 { s.recverr_v6 } else { s.recverr_v4 });
+            if recverr_enabled {
+                let origin = if is_v6 {
+                    UdpErrorOrigin::Icmp6
+                } else {
+                    UdpErrorOrigin::Icmp
+                };
+                let bounded_len = quoted_udp_payload.len().min(MAX_UDP_ERROR_PAYLOAD_BYTES);
+                let extended = UdpExtendedError {
+                    origin,
+                    kind: error.kind.into_extended(),
+                    icmp_type,
+                    icmp_code,
+                    info: 0,
+                    offender,
+                    offender_ifindex: ifindex_for_address(offender),
+                    original_destination: remote.address,
+                    original_destination_port: remote.port,
+                    payload: UdpPayload::copy_from_slice(&quoted_udp_payload[..bounded_len]),
+                };
+                self.udp
+                    .get_mut(udp_socket_index(socket))
+                    .expect("UDP socket id resolved from index should exist")
+                    .push_extended_error(extended);
+                return;
+            }
+        }
         if let Some(socket) = self.udp.socket_for_connected_endpoint(local, remote) {
             self.udp.set_pending_error(socket, error.kind.into_udp());
         }
+    }
+
+    fn record_udp_icmpv4_error(
+        &mut self,
+        offender: Ipv4Address,
+        icmp_type: u8,
+        icmp_code: u8,
+        kind: UdpExtendedErrorKind,
+        info: u32,
+        original: &[u8],
+    ) {
+        let Some(quoted) = Ipv4Packet::parse_quoted(original) else {
+            return;
+        };
+        if quoted.protocol != crate::IpProtocol::Udp {
+            return;
+        }
+        let Some(ports) = UdpPacket::parse_ports(quoted.payload) else {
+            return;
+        };
+        let local = IpAddress::Ipv4(quoted.source);
+        let remote = IpAddress::Ipv4(quoted.destination);
+        let Some(socket) =
+            self.udp
+                .socket_for_packet(remote, ports.destination, local, ports.source)
+        else {
+            return;
+        };
+        let index = udp_socket_index(socket);
+        let Some(state) = self.udp.get_mut(index) else {
+            return;
+        };
+        if !state.recverr_v4 {
+            return;
+        }
+        let quoted_udp_payload = quoted.payload.get(UdpPacket::HEADER_LEN..).unwrap_or(&[]);
+        let bounded_len = quoted_udp_payload.len().min(MAX_UDP_ERROR_PAYLOAD_BYTES);
+        let offender_ip = IpAddress::Ipv4(offender);
+        state.push_extended_error(UdpExtendedError {
+            origin: UdpErrorOrigin::Icmp,
+            kind,
+            icmp_type,
+            icmp_code,
+            info,
+            offender: offender_ip,
+            offender_ifindex: ifindex_for_address(offender_ip),
+            original_destination: remote,
+            original_destination_port: ports.destination,
+            payload: UdpPayload::copy_from_slice(&quoted_udp_payload[..bounded_len]),
+        });
+    }
+
+    fn record_udp_icmpv6_error(
+        &mut self,
+        offender: Ipv6Address,
+        icmp_type: u8,
+        icmp_code: u8,
+        kind: UdpExtendedErrorKind,
+        info: u32,
+        original: &[u8],
+    ) {
+        let Some(quoted) = Ipv6Packet::parse_quoted(original) else {
+            return;
+        };
+        if quoted.next_header != crate::IpProtocol::Udp {
+            return;
+        }
+        let Some(ports) = UdpPacket::parse_ports(quoted.payload) else {
+            return;
+        };
+        let local = IpAddress::Ipv6(quoted.source);
+        let remote = IpAddress::Ipv6(quoted.destination);
+        let Some(socket) =
+            self.udp
+                .socket_for_packet(remote, ports.destination, local, ports.source)
+        else {
+            return;
+        };
+        let index = udp_socket_index(socket);
+        let Some(state) = self.udp.get_mut(index) else {
+            return;
+        };
+        if !state.recverr_v6 {
+            return;
+        }
+        let quoted_udp_payload = quoted.payload.get(UdpPacket::HEADER_LEN..).unwrap_or(&[]);
+        let bounded_len = quoted_udp_payload.len().min(MAX_UDP_ERROR_PAYLOAD_BYTES);
+        let offender_ip = IpAddress::Ipv6(offender);
+        state.push_extended_error(UdpExtendedError {
+            origin: UdpErrorOrigin::Icmp6,
+            kind,
+            icmp_type,
+            icmp_code,
+            info,
+            offender: offender_ip,
+            offender_ifindex: ifindex_for_address(offender_ip),
+            original_destination: remote,
+            original_destination_port: ports.destination,
+            payload: UdpPayload::copy_from_slice(&quoted_udp_payload[..bounded_len]),
+        });
     }
 
     fn record_tcp_remote_unreachable(&mut self, error: IcmpTransportError) {
@@ -7508,9 +8054,13 @@ where
         ) else {
             return Ok(false);
         };
+        let local_address = self.udp_local_address_for(destination);
+        let ifindex = ifindex_for_address(destination);
         let datagram = UdpReceive {
             source,
             destination,
+            local_address,
+            ifindex,
             source_port: packet.source_port,
             destination_port: packet.destination_port,
             bytes: UdpPayload::from_bytes(
@@ -7569,6 +8119,29 @@ where
                 .unwrap_or_else(|_| panic!("UDP receive queue lost capacity during fair eviction"));
         }
         panic!("UDP receive socket count had no matching datagram during fair eviction");
+    }
+
+    fn udp_local_address_for(&self, destination: IpAddress) -> IpAddress {
+        match destination {
+            IpAddress::Ipv4(dst) => {
+                if dst.is_loopback() {
+                    return destination;
+                }
+                let is_broadcast = dst == Ipv4Address::BROADCAST
+                    || self
+                        .ipv4_addresses
+                        .iter()
+                        .copied()
+                        .any(|local| ipv4_directed_broadcast(local) == Some(dst));
+                if !dst.is_multicast() && !is_broadcast && self.owns_ip_address(destination) {
+                    return destination;
+                }
+                self.primary_ipv4_address()
+                    .map(|cidr| IpAddress::Ipv4(cidr.address()))
+                    .unwrap_or(destination)
+            }
+            IpAddress::Ipv6(_) => destination,
+        }
     }
 
     fn insert_tcp(&mut self, socket: TcpSocket<C>) -> SocketId {
@@ -8280,7 +8853,24 @@ enum IcmpDestinationUnreachable<'a> {
     Ipv6(crate::packet::Icmpv6DestinationUnreachable<'a>),
 }
 
-impl IcmpDestinationUnreachable<'_> {
+impl<'a> IcmpDestinationUnreachable<'a> {
+    fn type_code_and_original(self) -> (u8, u8, &'a [u8]) {
+        match self {
+            Self::Ipv4(unreachable) => {
+                let quoted_udp_payload = Ipv4Packet::parse_quoted(unreachable.original)
+                    .and_then(|q| q.payload.get(UdpPacket::HEADER_LEN..))
+                    .unwrap_or(&[]);
+                (3, unreachable.code.raw(), quoted_udp_payload)
+            }
+            Self::Ipv6(unreachable) => {
+                let quoted_udp_payload = Ipv6Packet::parse_quoted(unreachable.original)
+                    .and_then(|q| q.payload.get(UdpPacket::HEADER_LEN..))
+                    .unwrap_or(&[]);
+                (1, unreachable.code.raw(), quoted_udp_payload)
+            }
+        }
+    }
+
     fn transport_error(self) -> Option<IcmpTransportError> {
         match self {
             Self::Ipv4(unreachable) => {
@@ -8390,6 +8980,16 @@ impl IcmpTransportErrorKind {
         }
     }
 
+    const fn into_extended(self) -> UdpExtendedErrorKind {
+        match self {
+            Self::NetworkUnreachable => UdpExtendedErrorKind::NetworkUnreachable,
+            Self::HostUnreachable => UdpExtendedErrorKind::HostUnreachable,
+            Self::ProtocolUnreachable => UdpExtendedErrorKind::ProtocolUnreachable,
+            Self::PortUnreachable => UdpExtendedErrorKind::PortUnreachable,
+            Self::CommunicationProhibited => UdpExtendedErrorKind::CommunicationProhibited,
+        }
+    }
+
     const fn into_tcp(self) -> TcpConnectTerminalError {
         match self {
             Self::NetworkUnreachable => TcpConnectTerminalError::RemoteNetworkUnreachable,
@@ -8413,6 +9013,18 @@ fn transport_ports(protocol: crate::IpProtocol, payload: &[u8]) -> Option<crate:
         crate::IpProtocol::Tcp => TcpPacket::parse_ports(payload),
         crate::IpProtocol::Udp => UdpPacket::parse_ports(payload),
         crate::IpProtocol::Icmp | crate::IpProtocol::Icmpv6 => None,
+    }
+}
+
+fn ifindex_for_address(address: IpAddress) -> u32 {
+    let is_loopback = match address {
+        IpAddress::Ipv4(addr) => addr.is_loopback(),
+        IpAddress::Ipv6(addr) => addr.is_loopback(),
+    };
+    if is_loopback {
+        IFINDEX_LO
+    } else {
+        IFINDEX_ETH0
     }
 }
 
@@ -22783,6 +23395,450 @@ mod tests {
         assert_eq!(events.len(), 2, "{events:?}");
         assert!(events.contains(&StackEvent::TcpClosed { socket: sockets[1] }));
         assert!(events.contains(&StackEvent::TcpClosed { socket: reused }));
+    }
+
+    #[test]
+    fn udp_receive_preserves_destination_local_address_and_ifindex() {
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let peer = Ipv4Address::new([192, 0, 2, 20]);
+        let lo4_addr = Ipv4Address::new([127, 0, 0, 1]);
+        let local_v6 =
+            Ipv6Address::new([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let peer_v6 =
+            Ipv6Address::new([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        let mut stack = Stack::new(StackConfig::new(
+            LOCAL_MAC,
+            crate::ETHERNET_FRAME_BYTES,
+            TEST_SECRET,
+        ));
+        stack.add_ipv4_address(Ipv4Cidr::new(local, 24)).unwrap();
+        stack.add_ipv6_address(Ipv6Cidr::new(local_v6, 64)).unwrap();
+        let sock4 = stack.open_udp(UdpSocketBinding::wildcard(4040)).unwrap();
+        let sock6 = stack.open_udp(UdpSocketBinding::wildcard(4041)).unwrap();
+
+        let (unicast, unicast_len) = ipv4_udp_frame(peer, 5000, local, 4040, b"uni");
+        stack
+            .receive_frame(&unicast[..unicast_len], StackInstant::from_nanos(1))
+            .unwrap();
+        let rx = stack.take_udp(sock4).unwrap().unwrap();
+        assert_eq!(rx.destination, IpAddress::Ipv4(local));
+        assert_eq!(rx.local_address, IpAddress::Ipv4(local));
+        assert_eq!(rx.ifindex, IFINDEX_ETH0);
+
+        let (bcast, bcast_len) = ipv4_udp_frame(peer, 5000, Ipv4Address::BROADCAST, 4040, b"bcast");
+        stack
+            .receive_frame(&bcast[..bcast_len], StackInstant::from_nanos(2))
+            .unwrap();
+        let rx = stack.take_udp(sock4).unwrap().unwrap();
+        assert_eq!(rx.destination, IpAddress::Ipv4(Ipv4Address::BROADCAST));
+        assert_eq!(rx.local_address, IpAddress::Ipv4(local));
+        assert_eq!(rx.ifindex, IFINDEX_ETH0);
+
+        let (lo4, lo4_len) = ipv4_udp_frame(lo4_addr, 5000, lo4_addr, 4040, b"lo4");
+        stack
+            .receive_frame(&lo4[..lo4_len], StackInstant::from_nanos(3))
+            .unwrap();
+        let rx = stack.take_udp(sock4).unwrap().unwrap();
+        assert_eq!(rx.destination, IpAddress::Ipv4(lo4_addr));
+        assert_eq!(rx.local_address, IpAddress::Ipv4(lo4_addr));
+        assert_eq!(rx.ifindex, IFINDEX_LO);
+
+        let (v6, v6_len) = ipv6_udp_frame(peer_v6, 5000, local_v6, 4041, b"v6");
+        stack
+            .receive_frame(&v6[..v6_len], StackInstant::from_nanos(4))
+            .unwrap();
+        let rx = stack.take_udp(sock6).unwrap().unwrap();
+        assert_eq!(rx.destination, IpAddress::Ipv6(local_v6));
+        assert_eq!(rx.ifindex, IFINDEX_ETH0);
+
+        let (lo6, lo6_len) = ipv6_udp_frame(
+            Ipv6Address::LOOPBACK,
+            5000,
+            Ipv6Address::LOOPBACK,
+            4041,
+            b"lo6",
+        );
+        stack
+            .receive_frame(&lo6[..lo6_len], StackInstant::from_nanos(5))
+            .unwrap();
+        let rx = stack.take_udp(sock6).unwrap().unwrap();
+        assert_eq!(rx.destination, IpAddress::Ipv6(Ipv6Address::LOOPBACK));
+        assert_eq!(rx.ifindex, IFINDEX_LO);
+    }
+
+    #[test]
+    fn udp_recverr_queues_icmp_v4_and_v6_errors_and_bounds_queue_at_64() {
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let peer = Ipv4Address::new([192, 0, 2, 20]);
+        let router = Ipv4Address::new([192, 0, 2, 1]);
+        let local_v6 =
+            Ipv6Address::new([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let peer_v6 =
+            Ipv6Address::new([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        let router_v6 =
+            Ipv6Address::new([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3]);
+        let mut stack = Stack::new(StackConfig::new(
+            LOCAL_MAC,
+            crate::ETHERNET_FRAME_BYTES,
+            TEST_SECRET,
+        ));
+        stack.add_ipv4_address(Ipv4Cidr::new(local, 24)).unwrap();
+        stack.add_ipv6_address(Ipv6Cidr::new(local_v6, 64)).unwrap();
+        stack.learn_neighbor(NeighborEntry {
+            ip: IpAddress::Ipv4(peer),
+            mac: PEER_MAC,
+            state: NeighborState::Reachable,
+            updated_at: StackInstant::from_nanos(0),
+        });
+        stack.learn_neighbor(NeighborEntry {
+            ip: IpAddress::Ipv6(peer_v6),
+            mac: PEER_MAC,
+            state: NeighborState::Reachable,
+            updated_at: StackInstant::from_nanos(0),
+        });
+
+        let sock4 = stack.open_udp(UdpSocketBinding::wildcard(41000)).unwrap();
+        stack.set_udp_recverr(sock4, false, true).unwrap();
+        stack
+            .send_udp(
+                sock4,
+                IpAddress::Ipv4(peer),
+                443,
+                b"quic-probe",
+                1,
+                StackInstant::from_nanos(1),
+            )
+            .unwrap();
+        let sent4 = stack.take_outbound().unwrap();
+        let quoted4_ip = EthernetFrame::parse(sent4.as_slice()).unwrap().payload;
+
+        // 1. ICMPv4 Fragmentation Needed -> MessageTooBig with info = 1280 + quoted payload.
+        let (frag, frag_len) = ipv4_icmp_unreachable(
+            router,
+            local,
+            Icmpv4DestinationUnreachableCode::FragmentationNeeded { next_hop_mtu: 1280 },
+            quoted4_ip,
+        );
+        stack
+            .receive_frame(&frag[..frag_len], StackInstant::from_nanos(2))
+            .unwrap();
+        assert!(stack.udp_error_pending(sock4).unwrap());
+
+        // 2. ICMPv4 Time Exceeded -> TimeExceeded (type 11, code 0).
+        let mut te_frame = [0u8; crate::ETHERNET_FRAME_BYTES];
+        let te_icmp_len = Icmpv4Packet::HEADER_LEN + quoted4_ip.len();
+        let mut off = EthernetFrame::encode_header(
+            &mut te_frame,
+            LOCAL_MAC,
+            PEER_MAC,
+            EthernetProtocol::Ipv4,
+        )
+        .unwrap();
+        off += Ipv4Packet::encode_header(
+            &mut te_frame[off..],
+            router,
+            local,
+            crate::IpProtocol::Icmp,
+            te_icmp_len,
+            2,
+            64,
+        )
+        .unwrap();
+        off += Icmpv4Packet::encode_time_exceeded(&mut te_frame[off..], 0, quoted4_ip).unwrap();
+        stack
+            .receive_frame(&te_frame[..off], StackInstant::from_nanos(3))
+            .unwrap();
+
+        let err1 = stack.take_udp_extended_error(sock4).unwrap().unwrap();
+        assert_eq!(err1.origin, UdpErrorOrigin::Icmp);
+        assert_eq!(err1.kind, UdpExtendedErrorKind::MessageTooBig);
+        assert_eq!(err1.icmp_type, 3);
+        assert_eq!(err1.icmp_code, 4);
+        assert_eq!(err1.info, 1280);
+        assert_eq!(err1.offender, IpAddress::Ipv4(router));
+        assert_eq!(err1.original_destination, IpAddress::Ipv4(peer));
+        assert_eq!(err1.original_destination_port, 443);
+        assert_eq!(err1.payload.as_slice(), b"quic-probe");
+
+        let err2 = stack.take_udp_extended_error(sock4).unwrap().unwrap();
+        assert_eq!(err2.kind, UdpExtendedErrorKind::TimeExceeded);
+        assert_eq!(err2.icmp_type, 11);
+        assert_eq!(err2.icmp_code, 0);
+        assert!(!stack.udp_error_pending(sock4).unwrap());
+        assert_eq!(stack.take_udp_extended_error(sock4).unwrap(), None);
+
+        // 3. Overflow: 80 ICMP errors cap cleanly at MAX_UDP_ERROR_QUEUE (64).
+        for seq in 0..80u8 {
+            let (port_unreach, pu_len) = ipv4_icmp_unreachable(
+                Ipv4Address::new([192, 0, 2, 100 + seq]),
+                local,
+                Icmpv4DestinationUnreachableCode::Port,
+                quoted4_ip,
+            );
+            stack
+                .receive_frame(
+                    &port_unreach[..pu_len],
+                    StackInstant::from_nanos(10 + u64::from(seq)),
+                )
+                .unwrap();
+        }
+        let mut drained = 0usize;
+        let mut first_offender = None;
+        while let Some(entry) = stack.take_udp_extended_error(sock4).unwrap() {
+            first_offender.get_or_insert(entry.offender);
+            drained += 1;
+        }
+        assert_eq!(drained, MAX_UDP_ERROR_QUEUE);
+        assert_eq!(
+            first_offender,
+            Some(IpAddress::Ipv4(Ipv4Address::new([192, 0, 2, 100 + 16])))
+        );
+        assert!(!stack.udp_error_pending(sock4).unwrap());
+
+        // 4. Disabling IP_RECVERR purges queued entries.
+        let (port_unreach, pu_len) = ipv4_icmp_unreachable(
+            peer,
+            local,
+            Icmpv4DestinationUnreachableCode::Port,
+            quoted4_ip,
+        );
+        stack
+            .receive_frame(&port_unreach[..pu_len], StackInstant::from_nanos(100))
+            .unwrap();
+        assert!(stack.udp_error_pending(sock4).unwrap());
+        stack.set_udp_recverr(sock4, false, false).unwrap();
+        assert!(!stack.udp_error_pending(sock4).unwrap());
+        assert_eq!(stack.take_udp_extended_error(sock4).unwrap(), None);
+
+        // 5. ICMPv6 Packet Too Big + Time Exceeded.
+        let sock6 = stack.open_udp(UdpSocketBinding::wildcard(41001)).unwrap();
+        stack.set_udp_recverr(sock6, true, true).unwrap();
+        stack
+            .send_udp(
+                sock6,
+                IpAddress::Ipv6(peer_v6),
+                443,
+                b"v6-probe",
+                0,
+                StackInstant::from_nanos(101),
+            )
+            .unwrap();
+        let sent6 = stack.take_outbound().unwrap();
+        let quoted6_ip = EthernetFrame::parse(sent6.as_slice()).unwrap().payload;
+
+        let mut ptb6 = [0u8; crate::ETHERNET_FRAME_BYTES];
+        let ptb6_len = Icmpv6Packet::PACKET_TOO_BIG_HEADER_LEN + quoted6_ip.len();
+        let mut off6 =
+            EthernetFrame::encode_header(&mut ptb6, LOCAL_MAC, PEER_MAC, EthernetProtocol::Ipv6)
+                .unwrap();
+        off6 += Ipv6Packet::encode_header(
+            &mut ptb6[off6..],
+            router_v6,
+            local_v6,
+            crate::IpProtocol::Icmpv6,
+            ptb6_len,
+            64,
+        )
+        .unwrap();
+        off6 += Icmpv6Packet::encode_packet_too_big(
+            &mut ptb6[off6..],
+            router_v6,
+            local_v6,
+            1280,
+            quoted6_ip,
+        )
+        .unwrap();
+        stack
+            .receive_frame(&ptb6[..off6], StackInstant::from_nanos(102))
+            .unwrap();
+
+        let mut te6 = [0u8; crate::ETHERNET_FRAME_BYTES];
+        let te6_len = Icmpv6Packet::TIME_EXCEEDED_HEADER_LEN + quoted6_ip.len();
+        let mut off_te6 =
+            EthernetFrame::encode_header(&mut te6, LOCAL_MAC, PEER_MAC, EthernetProtocol::Ipv6)
+                .unwrap();
+        off_te6 += Ipv6Packet::encode_header(
+            &mut te6[off_te6..],
+            router_v6,
+            local_v6,
+            crate::IpProtocol::Icmpv6,
+            te6_len,
+            64,
+        )
+        .unwrap();
+        off_te6 += Icmpv6Packet::encode_time_exceeded(
+            &mut te6[off_te6..],
+            router_v6,
+            local_v6,
+            0,
+            quoted6_ip,
+        )
+        .unwrap();
+        stack
+            .receive_frame(&te6[..off_te6], StackInstant::from_nanos(103))
+            .unwrap();
+
+        let err6_a = stack.take_udp_extended_error(sock6).unwrap().unwrap();
+        assert_eq!(err6_a.origin, UdpErrorOrigin::Icmp6);
+        assert_eq!(err6_a.kind, UdpExtendedErrorKind::MessageTooBig);
+        assert_eq!(err6_a.icmp_type, 2);
+        assert_eq!(err6_a.info, 1280);
+        assert_eq!(err6_a.offender, IpAddress::Ipv6(router_v6));
+        assert_eq!(err6_a.payload.as_slice(), b"v6-probe");
+
+        let err6_b = stack.take_udp_extended_error(sock6).unwrap().unwrap();
+        assert_eq!(err6_b.origin, UdpErrorOrigin::Icmp6);
+        assert_eq!(err6_b.kind, UdpExtendedErrorKind::TimeExceeded);
+        assert_eq!(err6_b.icmp_type, 3);
+        assert!(!stack.udp_error_pending(sock6).unwrap());
+    }
+
+    #[test]
+    fn udp_pmtu_discover_and_send_from_enforce_df_pmtu_and_source() {
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let peer = Ipv4Address::new([192, 0, 2, 20]);
+        let router = Ipv4Address::new([192, 0, 2, 1]);
+        let unowned = Ipv4Address::new([192, 0, 2, 99]);
+        let mut stack = Stack::new(StackConfig::new(
+            LOCAL_MAC,
+            crate::ETHERNET_FRAME_BYTES,
+            TEST_SECRET,
+        ));
+        stack.add_ipv4_address(Ipv4Cidr::new(local, 24)).unwrap();
+        stack.learn_neighbor(NeighborEntry {
+            ip: IpAddress::Ipv4(peer),
+            mac: PEER_MAC,
+            state: NeighborState::Reachable,
+            updated_at: StackInstant::from_nanos(0),
+        });
+        let sock = stack.open_udp(UdpSocketBinding::wildcard(42000)).unwrap();
+        assert_eq!(
+            stack.udp_path_mtu(sock, StackInstant::from_nanos(1)),
+            Ok(None)
+        );
+
+        // Explicit unowned source is rejected with AddressNotAvailable.
+        assert_eq!(
+            stack.send_udp_from(
+                sock,
+                Some(IpAddress::Ipv4(unowned)),
+                IpAddress::Ipv4(peer),
+                443,
+                b"hi",
+                1,
+                StackInstant::from_nanos(1),
+            ),
+            Err(StackError::AddressNotAvailable)
+        );
+        // Valid explicit source stamps IPv4 header with DF=1 by default.
+        stack
+            .send_udp_from(
+                sock,
+                Some(IpAddress::Ipv4(local)),
+                IpAddress::Ipv4(peer),
+                443,
+                b"probe",
+                2,
+                StackInstant::from_nanos(2),
+            )
+            .unwrap();
+        let frame = stack.take_outbound().unwrap();
+        let eth = EthernetFrame::parse(frame.as_slice()).unwrap();
+        let ip = Ipv4Packet::parse(eth.payload).unwrap();
+        assert!(ip.dont_fragment);
+        assert_eq!(ip.source, local);
+
+        // Connect socket, check initial MTU (1500), lower PMTU to 1280 via ICMP FragNeeded.
+        stack
+            .rebind_udp(
+                sock,
+                UdpSocketBinding::connected(
+                    UdpEndpoint {
+                        address: IpAddress::Ipv4(local),
+                        port: 42000,
+                    },
+                    UdpEndpoint {
+                        address: IpAddress::Ipv4(peer),
+                        port: 443,
+                    },
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            stack.udp_path_mtu(sock, StackInstant::from_nanos(3)),
+            Ok(Some(1500))
+        );
+        let (frag, frag_len) = ipv4_icmp_unreachable(
+            router,
+            local,
+            Icmpv4DestinationUnreachableCode::FragmentationNeeded { next_hop_mtu: 1280 },
+            eth.payload,
+        );
+        stack
+            .receive_frame(&frag[..frag_len], StackInstant::from_nanos(4))
+            .unwrap();
+        assert_eq!(
+            stack.udp_path_mtu(sock, StackInstant::from_nanos(5)),
+            Ok(Some(1280))
+        );
+
+        let large = [0x42u8; 1300];
+        assert_eq!(
+            stack.send_udp(
+                sock,
+                IpAddress::Ipv4(peer),
+                443,
+                &large,
+                3,
+                StackInstant::from_nanos(6)
+            ),
+            Err(StackError::PacketTooLarge)
+        );
+
+        // PROBE ignores cached PMTU and keeps DF=1.
+        stack
+            .set_udp_pmtu_discover(sock, PmtuDiscover::Probe)
+            .unwrap();
+        assert_eq!(
+            stack.send_udp(
+                sock,
+                IpAddress::Ipv4(peer),
+                443,
+                &large,
+                4,
+                StackInstant::from_nanos(7)
+            ),
+            Ok(1300)
+        );
+        let probe_frame = stack.take_outbound().unwrap();
+        let probe_ip = Ipv4Packet::parse(
+            EthernetFrame::parse(probe_frame.as_slice())
+                .unwrap()
+                .payload,
+        )
+        .unwrap();
+        assert!(probe_ip.dont_fragment);
+
+        // DONT clears DF=0 and allows sending up to interface MTU.
+        stack
+            .set_udp_pmtu_discover(sock, PmtuDiscover::Dont)
+            .unwrap();
+        assert_eq!(
+            stack.send_udp(
+                sock,
+                IpAddress::Ipv4(peer),
+                443,
+                &large,
+                5,
+                StackInstant::from_nanos(8)
+            ),
+            Ok(1300)
+        );
+        let dont_frame = stack.take_outbound().unwrap();
+        let dont_ip =
+            Ipv4Packet::parse(EthernetFrame::parse(dont_frame.as_slice()).unwrap().payload)
+                .unwrap();
+        assert!(!dont_ip.dont_fragment);
     }
 }
 

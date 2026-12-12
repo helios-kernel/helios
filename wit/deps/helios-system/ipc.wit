@@ -6,6 +6,9 @@ package helios:system@0.1.0;
 /// Endpoints and connectors carry no global namespace and cross isolation
 /// boundaries solely through explicit grants (`helios:system/programs`).
 interface ipc {
+  use gpu.{image, image-buffer};
+  use sync.{signal-source, timeline};
+
   /// Why an IPC channel or listener operation could not complete.
   enum ipc-error {
     /// This direction of the channel or listener has been closed.
@@ -70,10 +73,14 @@ interface ipc {
 
   /// One capability handle transferred alongside an IPC message.
   ///
-  /// Modelled as a variant so future capability kinds extend `message`
-  /// without changing channel framing or lifecycle semantics.
+  /// Modelled as a variant so every transferable kernel capability rides the
+  /// same bounded transport with uniform framing and lifecycle semantics.
   variant attachment {
     shared-buffer(shared-buffer),
+    gpu-buffer(image-buffer),
+    gpu-image(image),
+    timeline(timeline),
+    signal-source(signal-source),
   }
 
   /// One received IPC payload chunk paired with any capability attachments

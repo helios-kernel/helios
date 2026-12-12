@@ -98,7 +98,7 @@ pub const MAX_MACHINE_GPU_BLOBS: usize = 4 * MAX_GPU_BLOBS;
 /// a command buffer.
 pub const MAX_EXECUTE_BYTES: usize = 256;
 
-pub use image::GpuImage;
+pub use image::{GpuBuffer, GpuImage};
 pub use instance::Gpu3dOwnership;
 pub use owner::install_gpu3d_device;
 #[cfg(all(test, feature = "linux"))]

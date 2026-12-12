@@ -21,4 +21,5 @@ pub use types::{
     PingReply, RegisteredTcpReadBuffer, SocketReadiness, TcpAccepted, TcpBytesPieces,
     TcpConnectPoll, TcpError, TcpErrorKind, TcpListener, TcpPayloadPieces, TcpReadInto,
     TcpReadProgress, TcpWriteProgress, UdpBinding, UdpDatagram, UdpError, UdpErrorKind,
+    UdpExtendedErrorRecord,
 };

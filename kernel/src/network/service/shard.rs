@@ -167,10 +167,12 @@ fn is_dhcp_exchange(protocol: IpProtocol, payload: &[u8]) -> bool {
 /// outgoing direction and has to be reversed to match how the frames of
 /// that flow arrive — which is what the hash is taken over.
 fn icmpv4_quoted_flow(bytes: &[u8]) -> Option<FlowTuple> {
-    let Icmpv4Packet::DestinationUnreachable(unreachable) = Icmpv4Packet::parse(bytes)? else {
-        return None;
+    let original = match Icmpv4Packet::parse(bytes)? {
+        Icmpv4Packet::DestinationUnreachable(unreachable) => unreachable.original,
+        Icmpv4Packet::TimeExceeded(time_exceeded) => time_exceeded.original,
+        _ => return None,
     };
-    let quoted = Ipv4Packet::parse_quoted(unreachable.original)?;
+    let quoted = Ipv4Packet::parse_quoted(original)?;
     let ports = quoted_ports(quoted.protocol, quoted.payload)?;
     Some(FlowTuple::ipv4(quoted.source, ports.0, quoted.destination, ports.1).reversed())
 }
@@ -184,6 +186,7 @@ fn icmpv6_flow(bytes: &[u8]) -> Option<FrameFlow> {
         }
         Icmpv6Packet::DestinationUnreachable(unreachable) => unreachable.original,
         Icmpv6Packet::PacketTooBig(packet_too_big) => packet_too_big.original,
+        Icmpv6Packet::TimeExceeded(time_exceeded) => time_exceeded.original,
         _ => return None,
     };
     let quoted = Ipv6Packet::parse_quoted(original)?;

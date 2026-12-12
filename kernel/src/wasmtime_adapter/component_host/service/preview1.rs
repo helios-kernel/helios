@@ -2637,6 +2637,7 @@ where
             | Preview1Descriptor::Timer(_)
             | Preview1Descriptor::Signal(_)
             | Preview1Descriptor::PidFd(_)
+            | Preview1Descriptor::NsFd(_)
             | Preview1Descriptor::Epoll(_)
             | Preview1Descriptor::Inotify(_) => 2,
             Preview1Descriptor::Preopen { .. } => 3,
