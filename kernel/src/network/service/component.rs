@@ -802,6 +802,27 @@ where
         NetworkService::udp_set_hop_limit(self, socket, hop_limit)
     }
 
+    fn udp_set_recverr(
+        &self,
+        socket: Self::UdpSocket,
+        ipv6: bool,
+        enabled: bool,
+    ) -> Result<(), UdpError> {
+        NetworkService::udp_set_recverr(self, socket, ipv6, enabled)
+    }
+
+    fn udp_set_pmtu_discover(
+        &self,
+        socket: Self::UdpSocket,
+        mode: helios_netstack::PmtuDiscover,
+    ) -> Result<(), UdpError> {
+        NetworkService::udp_set_pmtu_discover(self, socket, mode)
+    }
+
+    fn udp_mtu(&self, socket: Self::UdpSocket) -> Result<Option<u32>, UdpError> {
+        NetworkService::udp_mtu(self, socket)
+    }
+
     async fn udp_send<'a>(
         &'a self,
         socket: Self::UdpSocket,
@@ -823,6 +844,38 @@ where
     ) -> Result<u64, UdpError> {
         NetworkService::udp_send_address(self, socket, remote_address, port, bytes, timeout_nanos)
             .await
+    }
+
+    async fn udp_send_address_from<'a>(
+        &'a self,
+        socket: Self::UdpSocket,
+        source: Option<NetworkIpAddress>,
+        ifindex: Option<u32>,
+        remote_address: NetworkIpAddress,
+        port: u16,
+        bytes: &'a [u8],
+        timeout_nanos: u64,
+    ) -> Result<u64, UdpError> {
+        NetworkService::udp_send_address_from(
+            self,
+            socket,
+            source,
+            ifindex,
+            remote_address,
+            port,
+            bytes,
+            timeout_nanos,
+        )
+        .await
+    }
+
+    async fn udp_take_extended_error(
+        &self,
+        socket: Self::UdpSocket,
+        max_bytes: u32,
+        peek: bool,
+    ) -> Result<Option<crate::UdpExtendedErrorRecord>, UdpError> {
+        NetworkService::udp_take_extended_error(self, socket, max_bytes, peek).await
     }
 
     async fn udp_receive(
