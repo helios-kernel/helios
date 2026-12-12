@@ -207,8 +207,12 @@ pub use io::{
     try_read_serial, wake_queue_owners,
 };
 pub use ipc::{
-    IPC_MAX_CHUNK_BYTES, IpcEndpoint, IpcEndpointGrants, IpcError, IpcGrantError,
-    MAX_IPC_GRANT_NAME_BYTES, MAX_IPC_GRANTS, ipc_channel,
+    DEFAULT_IPC_LISTENER_BACKLOG, IPC_MAX_CHUNK_BYTES, IpcAttachment, IpcConnectError,
+    IpcConnector, IpcEndpoint, IpcEndpointGrants, IpcError, IpcGrantError, IpcListener, IpcMessage,
+    IpcReadiness, IpcRecvError, IpcSendError, MAX_CONTAINER_SOCKET_BRIDGES, MAX_IPC_ATTACHMENTS,
+    MAX_IPC_GRANT_NAME_BYTES, MAX_IPC_GRANTS, MAX_IPC_INFLIGHT_ATTACHMENTS,
+    MAX_IPC_LISTENER_BACKLOG, MAX_IPC_QUEUED_MARKS, MAX_SHARED_BUFFER_BYTES, SharedBuffer,
+    SharedBufferError, SharedBufferRights, UnixBridgeTable, ipc_channel, ipc_listener,
 };
 pub use kernel_exception::{
     KernelException, KernelExceptionCause, KernelExceptionDispatch, KernelNativeTrapHandler,
@@ -219,8 +223,8 @@ pub use limine_tpm_event_log::LimineTpmEventLogRequest;
 pub use linux_container::{
     ContainerConfig, ContainerError, ContainerFilesystem, ContainerId, ContainerMount,
     ContainerMountSharing, ContainerMountSnapshot, ContainerMountSpec, ContainerNodeInfo,
-    ContainerOpenOutcome, ContainerProcessGuard, ContainerResolved, LinuxContainer,
-    LinuxContainerSnapshot,
+    ContainerOpenOutcome, ContainerProcessGuard, ContainerResolved, ContainerSocketBridge,
+    LinuxContainer, LinuxContainerSnapshot,
 };
 pub use machine::{
     AdvanceCause, DeviceResets, GENERATION_PROBE_INTERVAL, Generation, MachineGeneration,

@@ -373,6 +373,7 @@ impl Container {
                     hostname: self.config.hostname.clone(),
                     domainname: self.config.domainname.clone(),
                     capability_grants: self.config.grants.clone().into_capability_grants(),
+                    socket_bridges: Vec::new(),
                 };
                 let client = rpc_programs::RpcClient::new(self.session.protocol_client().clone());
                 self.session
@@ -616,6 +617,7 @@ mod tests {
         impl rpc_programs::RpcHandler for FakePrograms {
             type Child = FakeChild;
             type Container = u64;
+            type Connector = ();
             type Endpoint = ();
             type TcpListener = ();
             type TcpStream = ();
@@ -731,7 +733,7 @@ mod tests {
 
             async fn create_container(
                 &self,
-                _config: WireContainerConfig<Self::Endpoint>,
+                _config: WireContainerConfig<Self::Endpoint, Self::Connector>,
             ) -> Result<Self::Container, SpawnError> {
                 let id = self.create_calls.fetch_add(1, Ordering::AcqRel) + 1;
                 Ok(id as u64)

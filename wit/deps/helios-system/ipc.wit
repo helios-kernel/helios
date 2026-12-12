@@ -1,21 +1,96 @@
 package helios:system@0.1.0;
 
-/// Bounded duplex byte channels whose endpoints travel as capabilities across
-/// `helios:system/programs.spawn`.
+/// Bounded duplex capability channels, shared-memory buffers, and cross-ABI
+/// stream listeners.
+///
+/// Endpoints and connectors carry no global namespace and cross isolation
+/// boundaries solely through explicit grants (`helios:system/programs`).
 interface ipc {
-  /// Why an IPC channel operation could not complete.
+  /// Why an IPC channel or listener operation could not complete.
   enum ipc-error {
-    /// This direction of the channel has been closed by either endpoint.
+    /// This direction of the channel or listener has been closed.
     closed,
+    /// A single message attached more capabilities than the kernel's
+    /// per-message attachment bound.
+    too-many-attachments,
   }
 
-  /// One end of a bounded duplex channel.
+  /// Capability rights held on a `shared-buffer`.
+  ///
+  /// Rights are monotonically attenuated via `shared-buffer.attenuate` and
+  /// can never be widened.
+  flags buffer-rights {
+    read,
+    write,
+  }
+
+  /// Why a `shared-buffer` creation, seal, or access operation failed.
+  enum buffer-error {
+    /// Requested length exceeds the kernel's per-buffer maximum.
+    size-exceeded,
+    /// This handle lacks the `read` or `write` right required by the operation.
+    permission-denied,
+    /// The underlying buffer has been permanently write-sealed.
+    write-sealed,
+    /// The `[offset, offset + len)` range exceeds the buffer length.
+    out-of-bounds,
+    /// User memory pool exhausted while committing backing frames.
+    out-of-memory,
+  }
+
+  /// Capability-scoped shared memory buffer backed by `UserMemoryPool` frames.
+  ///
+  /// Shared coherently across Wasm components and Linux `memfd` mappings
+  /// without exposing raw pointers or kernel addresses.
+  resource shared-buffer {
+    /// Byte length of this buffer.
+    len: func() -> u64;
+
+    /// Effective rights held by this handle (`write` clears once sealed).
+    rights: func() -> buffer-rights;
+
+    /// Whether writes to the underlying buffer are permanently sealed.
+    is-write-sealed: func() -> bool;
+
+    /// Returns a new handle sharing the same backing frames whose rights are
+    /// intersected with `rights` (monotonic attenuation; never widens).
+    attenuate: func(rights: buffer-rights) -> shared-buffer;
+
+    /// Permanently seals future writes to the underlying buffer across all
+    /// handles sharing its backing. Requires the `write` right.
+    seal-write: func() -> result<_, buffer-error>;
+
+    /// Reads `len` bytes starting at `offset`. Requires the `read` right.
+    read-at: func(offset: u64, len: u32) -> result<list<u8>, buffer-error>;
+
+    /// Writes `bytes` starting at `offset`, committing user-pool frames on
+    /// demand. Requires the `write` right and an unsealed buffer.
+    write-at: func(offset: u64, bytes: list<u8>) -> result<_, buffer-error>;
+  }
+
+  /// One capability handle transferred alongside an IPC message.
+  ///
+  /// Modelled as a variant so future capability kinds extend `message`
+  /// without changing channel framing or lifecycle semantics.
+  variant attachment {
+    shared-buffer(shared-buffer),
+  }
+
+  /// One received IPC payload chunk paired with any capability attachments
+  /// anchored at its start offset.
+  record message {
+    bytes: list<u8>,
+    attachments: list<attachment>,
+  }
+
+  /// One end of a bounded duplex capability channel.
   ///
   /// Dropping an endpoint closes both its transmit and receive halves,
   /// delivering end-of-file to a peer reading from it and `ipc-error.closed`
   /// to a peer writing to it.
   resource endpoint {
-    /// Reads up to `max-bytes` octets sent by the peer.
+    /// Reads up to `max-bytes` octets sent by the peer, discarding any
+    /// attachments anchored to those bytes.
     ///
     /// Returns `ok(none)` once the peer has closed its transmit half (or
     /// dropped its endpoint) and all buffered octets have been drained.
@@ -25,13 +100,58 @@ interface ipc {
     /// channel is full.
     write: async func(bytes: list<u8>) -> result<_, ipc-error>;
 
+    /// Receives up to `max-bytes` octets together with any capability
+    /// attachments anchored at the current stream offset.
+    ///
+    /// Returns `ok(none)` once the peer has closed its transmit half and all
+    /// buffered octets and attachments have been drained.
+    recv-message: async func(max-bytes: u32) -> result<option<message>, ipc-error>;
+
+    /// Sends `bytes` together with up to the per-message bound of capability
+    /// attachments anchored at the start of `bytes`.
+    send-message: async func(bytes: list<u8>, attachments: list<attachment>) -> result<_, ipc-error>;
+
     /// Closes the transmit half of this endpoint so the peer observes
     /// orderly end-of-file while this endpoint can still read from the peer.
     close-write: func();
   }
 
+  /// Server-side accept endpoint for incoming Wasm or Linux container
+  /// connections.
+  resource listener {
+    /// Accepts the next incoming connection, or returns `ok(none)` once all
+    /// connectors have been dropped and pending connections are drained.
+    accept: async func() -> result<option<endpoint>, ipc-error>;
+
+    /// Closes this listener, refusing future connects and dropping any
+    /// unaccepted pending connections.
+    close: func();
+  }
+
+  /// Cloneable client-connect capability targeting one `listener`.
+  ///
+  /// Can be used directly by Wasm components via `connect`, or explicitly
+  /// granted to a Linux container at a normalized socket path via
+  /// `helios:system/programs.container-config.socket-bridges`.
+  resource connector {
+    /// Opens a new bidirectional connection to the peer `listener`.
+    connect: async func() -> result<endpoint, ipc-error>;
+
+    /// Clones this connect capability so it can be granted to multiple peers
+    /// or containers.
+    duplicate: func() -> connector;
+  }
+
+  /// Allocates a new zero-filled `shared-buffer` of `len` bytes with full
+  /// `read | write` rights.
+  create-shared-buffer: func(len: u64) -> result<shared-buffer, buffer-error>;
+
   /// Creates a connected pair of bounded duplex endpoints.
   channel: func() -> tuple<endpoint, endpoint>;
+
+  /// Creates a bounded `listener` and its initial client `connector`.
+  /// Passing `backlog == 0` selects the kernel default.
+  listen: func(backlog: u32) -> tuple<listener, connector>;
 
   /// Claims an endpoint granted to this instance at launch under `name`.
   ///

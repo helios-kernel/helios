@@ -164,6 +164,7 @@ impl Network<helios_unix::NoNetwork> for CountingHost {
     }
 }
 impl Drm<NoBacking> for CountingHost {}
+impl helios_linux::syscall::UnixBridge<NoBacking> for CountingHost {}
 
 #[derive(Default)]
 struct CapturingThread {

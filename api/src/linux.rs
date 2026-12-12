@@ -12,8 +12,9 @@ use thiserror::Error;
 
 use crate::programs::{
     Child, Container as RawContainer, ContainerConfig, ContainerCredentials, ContainerExecRequest,
-    ContainerIdentity, ContainerMount, ContainerMountSharing, ContainerSpawnRequest, ExecError,
-    ExecResult, FilesystemRight, InheritedSocket, NonFsGrants, SpawnError,
+    ContainerIdentity, ContainerMount, ContainerMountSharing, ContainerSocketBridge,
+    ContainerSpawnRequest, ExecError, ExecResult, FilesystemRight, InheritedSocket, NonFsGrants,
+    SpawnError,
 };
 
 /// Errors constructing a [`ContainerBuilder`] or resolving a container's default OCI command.
@@ -78,6 +79,7 @@ pub struct ContainerBuilder {
     hostname: String,
     domainname: String,
     grants: NonFsGrants,
+    socket_bridges: Vec<ContainerSocketBridge>,
     default_env: Vec<(String, String)>,
     default_cwd: Option<String>,
     entrypoint: Vec<String>,
@@ -100,6 +102,7 @@ impl ContainerBuilder {
             hostname: "helios".to_owned(),
             domainname: String::new(),
             grants: NonFsGrants::new(),
+            socket_bridges: Vec::new(),
             default_env: Vec::new(),
             default_cwd: None,
             entrypoint: Vec::new(),
@@ -312,6 +315,21 @@ impl ContainerBuilder {
         self
     }
 
+    /// Expose an explicit cross-ABI `AF_UNIX` socket bridge at normalized
+    /// container path `path` (e.g. `"/run/wayland-0"`).
+    #[must_use]
+    pub fn socket_bridge(
+        mut self,
+        path: impl Into<String>,
+        connector: crate::bindings::helios::system::ipc::Connector,
+    ) -> Self {
+        self.socket_bridges.push(ContainerSocketBridge {
+            path: path.into(),
+            connector,
+        });
+        self
+    }
+
     /// Add a container-wide default environment variable (merged underneath per-command `env`).
     #[must_use]
     pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
@@ -373,6 +391,7 @@ impl ContainerBuilder {
             hostname: self.hostname,
             domainname: self.domainname,
             capability_grants: self.grants.into_capability_grants(),
+            socket_bridges: self.socket_bridges,
         };
         ContainerSpec {
             config,

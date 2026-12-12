@@ -516,6 +516,8 @@ fn fake_device_mapping(base: u64, bytes: u64) -> Arc<SharedDeviceMapping> {
     Arc::new(unsafe { SharedDeviceMapping::new(region, None, NonNull::dangling(), noop_drop) })
 }
 
+impl helios_linux::syscall::UnixBridge<MockResources> for MockHost {}
+
 impl Drm<MockResources> for MockHost {
     fn drm_fd_kind(&self, file: &MockFile) -> Option<DrmFdKind> {
         Some(match *file {

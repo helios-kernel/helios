@@ -2092,6 +2092,7 @@ mod tests {
         impl rpc_programs::RpcHandler for FakePrograms {
             type Child = FakeChild;
             type Container = ();
+            type Connector = ();
             type Endpoint = ();
             type TcpListener = ();
             type TcpStream = ();
@@ -2202,7 +2203,7 @@ mod tests {
 
             async fn create_container(
                 &self,
-                _config: ContainerConfig<Self::Endpoint>,
+                _config: ContainerConfig<Self::Endpoint, Self::Connector>,
             ) -> Result<Self::Container, SpawnError> {
                 Ok(())
             }
@@ -2321,6 +2322,7 @@ mod tests {
         impl rpc_programs::RpcHandler for LivePrograms {
             type Child = LiveChild;
             type Container = ();
+            type Connector = ();
             type Endpoint = ();
             type TcpListener = ();
             type TcpStream = ();
@@ -2436,7 +2438,7 @@ mod tests {
 
             async fn create_container(
                 &self,
-                _config: ContainerConfig<Self::Endpoint>,
+                _config: ContainerConfig<Self::Endpoint, Self::Connector>,
             ) -> Result<Self::Container, SpawnError> {
                 Ok(())
             }

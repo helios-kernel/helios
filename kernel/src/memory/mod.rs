@@ -92,6 +92,8 @@ pub use reservations::{
 pub use residency::{ResidencyVmHooks, UserResidency, install_residency_hooks, residency_vm_hooks};
 #[cfg(all(test, feature = "linux"))]
 pub(crate) use swap::native_test_harness::NativeSwapTestHarness;
+#[cfg(test)]
+pub(crate) use swap::test_pool;
 pub use swap::{
     AGE_BATCH_PAGES, GuestResidency, IDLE_SWAP_AFTER, InstalledAddressSpace, NativeSpaceRegistry,
     RegisteredNativeSpace, SWAP_BATCH_BYTES, SWAP_TICK, SwapDisabled, SwapDiskPort, SwapDiskStats,
