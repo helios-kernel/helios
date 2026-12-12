@@ -1316,10 +1316,19 @@ macro_rules! impl_program_bindings {
                         hostname,
                         domainname,
                         capability_grants,
+                        socket_bridges,
                     } = config;
                     let snapshot = accessor.with(|mut access| {
-                        let extracted =
-                            $extract_grants(&mut access.get().table, capability_grants)?;
+                        let table = &mut access.get().table;
+                        let extracted = $extract_grants(table, capability_grants)?;
+                        let mut extracted_bridges = Vec::with_capacity(socket_bridges.len());
+                        for bridge in socket_bridges {
+                            let connector = table.delete(bridge.connector)?;
+                            extracted_bridges.push(crate::ContainerSocketBridge {
+                                path: bridge.path,
+                                connector,
+                            });
+                        }
                         Ok::<_, wasmtime::Error>((
                             access.get().runtime_state.program_service(),
                             access.get().process_authority().clone(),
@@ -1327,6 +1336,7 @@ macro_rules! impl_program_bindings {
                             access.get().instance_registry.clone(),
                             access.get().filesystem().clone(),
                             extracted,
+                            extracted_bridges,
                         ))
                     });
                     async move {
@@ -1337,6 +1347,7 @@ macro_rules! impl_program_bindings {
                             registry,
                             caller_namespace,
                             (non_ipc_grants, ipc_result, had_ipc),
+                            extracted_bridges,
                         ) = snapshot?;
                         let Some(service) = service else {
                             return Ok(Err($bindings::helios::system::programs::SpawnError {
@@ -1369,8 +1380,9 @@ macro_rules! impl_program_bindings {
                             hostname,
                             domainname,
                             capability_grants: non_ipc_grants,
+                            socket_bridges: Vec::new(),
                         };
-                        let (non_fs_authority, container_config) = match $convert_container_config(
+                        let (non_fs_authority, mut container_config) = match $convert_container_config(
                             &caller_authority,
                             caller_id,
                             &registry,
@@ -1379,6 +1391,7 @@ macro_rules! impl_program_bindings {
                             Ok(pair) => pair,
                             Err(error) => return Ok(Err($convert_error(error))),
                         };
+                        container_config.socket_bridges = extracted_bridges;
                         let container = match service
                             .create_container(
                                 &caller_authority,
@@ -2792,6 +2805,7 @@ macro_rules! impl_container_config_conversion {
                 credentials,
                 hostname,
                 domainname,
+                socket_bridges: Vec::new(),
             };
             Ok((non_fs_authority, container_config))
         }

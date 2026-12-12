@@ -14,12 +14,13 @@ use futures_lite::future::zip;
 pub use crate::bindings::helios::system::programs::{
     AotHint, AotRequest, AotResult, AuthorityScope, CapabilityGrant, ChildTermination, ClockGrant,
     ClockRight, ContainerConfig, ContainerCredentials, ContainerExecRequest, ContainerIdentity,
-    ContainerMount, ContainerMountSharing, ContainerSpawnRequest, DefaultLinuxImage, DeviceClass,
-    DeviceGrant, DiagnosticsGrant, DirectoryGrant, ExecError, ExecErrorKind, ExecOutput,
-    ExecRequest, ExecResult, ExitStatus, FilesystemRight, InheritedSocket, IpcGrant, LinkGrant,
-    LinkRight, MachineGrant, MachineRight, MountGrant, MountRight, NetworkGrant, NetworkRight,
-    ProcessGrant, ProcessRight, SettingsGrant, SettingsRight, SignalTermination, SpawnError,
-    SpawnErrorKind, SpawnRequest, TerminalGrant, TerminalRight,
+    ContainerMount, ContainerMountSharing, ContainerSocketBridge, ContainerSpawnRequest,
+    DefaultLinuxImage, DeviceClass, DeviceGrant, DiagnosticsGrant, DirectoryGrant, ExecError,
+    ExecErrorKind, ExecOutput, ExecRequest, ExecResult, ExitStatus, FilesystemRight,
+    InheritedSocket, IpcGrant, LinkGrant, LinkRight, MachineGrant, MachineRight, MountGrant,
+    MountRight, NetworkGrant, NetworkRight, ProcessGrant, ProcessRight, SettingsGrant,
+    SettingsRight, SignalTermination, SpawnError, SpawnErrorKind, SpawnRequest, TerminalGrant,
+    TerminalRight,
 };
 
 impl PartialEq for ChildTermination {

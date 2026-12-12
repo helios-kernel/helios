@@ -306,6 +306,7 @@ pub async fn exec_in_container(
         hostname: "helios-container".to_owned(),
         domainname: String::new(),
         capability_grants: default_container_non_fs_grants(),
+        socket_bridges: Vec::new(),
     };
     let container = rpc_programs::RpcClient::new(client.peer())
         .create_container(config)

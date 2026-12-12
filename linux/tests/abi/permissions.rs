@@ -207,6 +207,7 @@ impl helios_linux::syscall::Network<NoNetwork> for RecordingHost {
     }
 }
 impl helios_linux::syscall::Drm<DummyRes> for RecordingHost {}
+impl helios_linux::syscall::UnixBridge<DummyRes> for RecordingHost {}
 
 impl Filesystem<DummyRes> for RecordingHost {
     fn file_access(&self, _: &()) -> FileAccess {

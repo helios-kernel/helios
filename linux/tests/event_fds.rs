@@ -333,6 +333,7 @@ impl System for TestPlatform {
 impl Filesystem<NoBacking> for TestPlatform {}
 impl Tty for TestPlatform {}
 impl helios_linux::syscall::Drm<NoBacking> for TestPlatform {}
+impl helios_linux::syscall::UnixBridge<NoBacking> for TestPlatform {}
 
 impl helios_linux::syscall::Network<helios_unix::NoNetwork> for TestPlatform {
     fn to_ip(&self, address: Infallible) -> helios_linux::syscall::IpAddr {

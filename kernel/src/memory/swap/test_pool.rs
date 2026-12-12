@@ -19,7 +19,7 @@ pub(super) const POOL_BYTES: usize = 8 * 1024 * 1024;
 
 /// Takes a turn on the shared test user-memory pool, installing it on first
 /// use.
-pub(super) fn serialise() -> MutexGuard<'static, ()> {
+pub(crate) fn serialise() -> MutexGuard<'static, ()> {
     static TURN: Mutex<()> = Mutex::new(());
     static POOL: Once = Once::new();
     let guard = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
