@@ -50,8 +50,8 @@ const RW_READER_MASK: usize = !(RW_WRITER_ACTIVE | RW_HAS_WAITERS);
 /// `RW_HAS_WAITERS` before rolling back.
 const RW_MAX_READERS: usize = RW_READER_MASK >> 1;
 
-const RW_TAG_READER: u64 = 0;
-const RW_TAG_WRITER: u64 = 1;
+const RW_TAG_READER: u8 = 0;
+const RW_TAG_WRITER: u8 = 1;
 
 /// Shared waiter queue for detached [`NotifyWaiter`] registrations.
 ///
@@ -61,7 +61,7 @@ const RW_TAG_WRITER: u64 = 1;
 /// [`Notify`] can still unlink cleanly on drop without touching freed memory.
 struct DetachedQueue {
     notify_dropped: AtomicBool,
-    waiters: IrqSafeMutex<WaitList>,
+    waiters: IrqSafeMutex<WaitList<u64>>,
 }
 
 impl DetachedQueue {
@@ -152,7 +152,7 @@ impl DetachedQueue {
 
 struct DetachedSlot {
     queue: Arc<DetachedQueue>,
-    node: WaitNode,
+    node: WaitNode<u64>,
 }
 
 impl Drop for DetachedSlot {
@@ -261,7 +261,7 @@ pub struct Notify {
     /// [`Notify::notify_all`]; bits `0..=1` carry `NOTIFY_HAS_INLINE_GEN` and
     /// `NOTIFY_HAS_DETACHED_GEN`.
     generation: AtomicU64,
-    waiters: IrqSafeMutex<WaitList>,
+    waiters: IrqSafeMutex<WaitList<u64>>,
     /// Optional refcounted queue for detached [`NotifyWaiter`]s; null until a
     /// [`NotifyWaiter`] first parks on this `Notify`.
     detached: AtomicPtr<DetachedQueue>,
@@ -272,7 +272,7 @@ pub struct Notify {
 pub struct Notified<'a> {
     notify: &'a Notify,
     observed: u64,
-    node: WaitNode,
+    node: WaitNode<u64>,
 }
 
 /// Reusable state for polling a [`Notify`] across `poll_fn` loops or inside
@@ -316,7 +316,7 @@ pub struct ProgressSignal {
     /// Bit 0 (`PROGRESS_HAS_WAITERS`) is set whenever at least one waiter is
     /// linked in `waiters`. Bits `63..1` store the monotonic generation.
     state: AtomicU64,
-    waiters: IrqSafeMutex<WaitList>,
+    waiters: IrqSafeMutex<WaitList<u64>>,
 }
 
 /// A [`ProgressSignal`] generation sampled by a waiter.
@@ -341,7 +341,7 @@ impl ProgressMark {
 pub struct ProgressChanged<'a> {
     signal: &'a ProgressSignal,
     mark: ProgressMark,
-    node: WaitNode,
+    node: WaitNode<u64>,
 }
 
 /// Raw async mutex state without protected payload storage.
@@ -362,7 +362,7 @@ pub struct ProgressChanged<'a> {
 ///   to the next waiter, keeping cancellation deadlock-free.
 pub struct RawMutex {
     state: AtomicU8,
-    waiters: SpinMutex<WaitList>,
+    waiters: SpinMutex<WaitList<()>>,
 }
 
 /// Borrowed raw mutex lease.
@@ -404,7 +404,7 @@ pub struct MutexGuard<'a, T> {
 ///   behind it).
 pub struct RawRwLock {
     state: AtomicUsize,
-    waiters: SpinMutex<WaitList>,
+    waiters: SpinMutex<WaitList<u8>>,
 }
 
 /// Borrowed shared raw rwlock lease.
@@ -492,7 +492,7 @@ impl Notify {
         Notified {
             notify: self,
             observed: self.generation.load(Ordering::Acquire) >> NOTIFY_GEN_SHIFT,
-            node: WaitNode::new(),
+            node: WaitNode::new(0),
         }
     }
 
@@ -525,7 +525,7 @@ impl Notify {
         let slot = waiter.slot.get_or_insert_with(|| {
             Box::pin(DetachedSlot {
                 queue: queue.clone(),
-                node: WaitNode::new(),
+                node: WaitNode::new(0),
             })
         });
         assert!(
@@ -1171,7 +1171,7 @@ impl ProgressSignal {
         ProgressChanged {
             signal: self,
             mark,
-            node: WaitNode::new(),
+            node: WaitNode::new(0),
         }
     }
 
@@ -1319,11 +1319,11 @@ impl Drop for ProgressChanged<'_> {
 
 struct RawMutexLockFuture<'a> {
     mutex: &'a RawMutex,
-    node: WaitNode,
+    node: WaitNode<()>,
 }
 
-impl Future for RawMutexLockFuture<'_> {
-    type Output = ();
+impl<'a> Future for RawMutexLockFuture<'a> {
+    type Output = RawMutexLease<'a>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.into_ref().get_ref();
@@ -1331,13 +1331,13 @@ impl Future for RawMutexLockFuture<'_> {
         match this.node.state.load(Ordering::Acquire) {
             STATE_GRANTED => {
                 this.node.state.store(STATE_DONE, Ordering::Release);
-                return Poll::Ready(());
+                return Poll::Ready(RawMutexLease { mutex: this.mutex });
             }
-            STATE_DONE => return Poll::Ready(()),
+            STATE_DONE => panic!("RawMutexLockFuture polled after completion"),
             STATE_IDLE => {
                 if this.mutex.try_lock_raw() {
                     this.node.state.store(STATE_DONE, Ordering::Release);
-                    return Poll::Ready(());
+                    return Poll::Ready(RawMutexLease { mutex: this.mutex });
                 }
             }
             STATE_PARKED => {}
@@ -1393,7 +1393,7 @@ impl Future for RawMutexLockFuture<'_> {
                             // SAFETY: `this.node` is pinned (`RawMutexLockFuture`
                             // is `!Unpin` and `self` is `Pin`) and `Drop` unlinks
                             // or releases ownership before memory reuse.
-                            old_waker = unsafe { list.push_back(node_ptr, cx.waker().clone(), 0) };
+                            old_waker = unsafe { list.push_back(node_ptr, cx.waker().clone(), ()) };
                             break false;
                         }
                     }
@@ -1405,7 +1405,7 @@ impl Future for RawMutexLockFuture<'_> {
         drop(old_waker);
 
         if acquired {
-            Poll::Ready(())
+            Poll::Ready(RawMutexLease { mutex: this.mutex })
         } else {
             Poll::Pending
         }
@@ -1517,16 +1517,11 @@ impl RawMutex {
         self.try_lock_raw().then(|| RawMutexLease { mutex: self })
     }
 
-    pub async fn lock(&self) -> RawMutexLease<'_> {
-        if let Some(lease) = self.try_lock() {
-            return lease;
-        }
+    pub fn lock(&self) -> impl Future<Output = RawMutexLease<'_>> + '_ {
         RawMutexLockFuture {
             mutex: self,
-            node: WaitNode::new(),
+            node: WaitNode::new(()),
         }
-        .await;
-        RawMutexLease { mutex: self }
     }
 
     pub fn try_lock_owned(self: &Arc<Self>) -> Option<OwnedRawMutexLease> {
@@ -1539,11 +1534,8 @@ impl RawMutex {
         if let Some(lease) = self.try_lock_owned() {
             return lease;
         }
-        RawMutexLockFuture {
-            mutex: self,
-            node: WaitNode::new(),
-        }
-        .await;
+        let lease = self.lock().await;
+        core::mem::forget(lease);
         OwnedRawMutexLease {
             mutex: Arc::clone(self),
         }
@@ -1633,11 +1625,11 @@ impl<T> DerefMut for MutexGuard<'_, T> {
 
 struct RawRwLockReadFuture<'a> {
     lock: &'a RawRwLock,
-    node: WaitNode,
+    node: WaitNode<u8>,
 }
 
-impl Future for RawRwLockReadFuture<'_> {
-    type Output = ();
+impl<'a> Future for RawRwLockReadFuture<'a> {
+    type Output = RawRwLockReadLease<'a>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.into_ref().get_ref();
@@ -1645,13 +1637,13 @@ impl Future for RawRwLockReadFuture<'_> {
         match this.node.state.load(Ordering::Acquire) {
             STATE_GRANTED => {
                 this.node.state.store(STATE_DONE, Ordering::Release);
-                return Poll::Ready(());
+                return Poll::Ready(RawRwLockReadLease { lock: this.lock });
             }
-            STATE_DONE => return Poll::Ready(()),
+            STATE_DONE => panic!("RawRwLockReadFuture polled after completion"),
             STATE_IDLE => {
                 if this.lock.try_read_raw() {
                     this.node.state.store(STATE_DONE, Ordering::Release);
-                    return Poll::Ready(());
+                    return Poll::Ready(RawRwLockReadLease { lock: this.lock });
                 }
             }
             STATE_PARKED => {}
@@ -1726,7 +1718,7 @@ impl Future for RawRwLockReadFuture<'_> {
         drop(old_waker);
 
         if acquired {
-            Poll::Ready(())
+            Poll::Ready(RawRwLockReadLease { lock: this.lock })
         } else {
             Poll::Pending
         }
@@ -1771,11 +1763,11 @@ impl Drop for RawRwLockReadFuture<'_> {
 
 struct RawRwLockWriteFuture<'a> {
     lock: &'a RawRwLock,
-    node: WaitNode,
+    node: WaitNode<u8>,
 }
 
-impl Future for RawRwLockWriteFuture<'_> {
-    type Output = ();
+impl<'a> Future for RawRwLockWriteFuture<'a> {
+    type Output = RawRwLockWriteLease<'a>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.into_ref().get_ref();
@@ -1783,13 +1775,13 @@ impl Future for RawRwLockWriteFuture<'_> {
         match this.node.state.load(Ordering::Acquire) {
             STATE_GRANTED => {
                 this.node.state.store(STATE_DONE, Ordering::Release);
-                return Poll::Ready(());
+                return Poll::Ready(RawRwLockWriteLease { lock: this.lock });
             }
-            STATE_DONE => return Poll::Ready(()),
+            STATE_DONE => panic!("RawRwLockWriteFuture polled after completion"),
             STATE_IDLE => {
                 if this.lock.try_write_raw() {
                     this.node.state.store(STATE_DONE, Ordering::Release);
-                    return Poll::Ready(());
+                    return Poll::Ready(RawRwLockWriteLease { lock: this.lock });
                 }
             }
             STATE_PARKED => {}
@@ -1859,7 +1851,7 @@ impl Future for RawRwLockWriteFuture<'_> {
         drop(old_waker);
 
         if acquired {
-            Poll::Ready(())
+            Poll::Ready(RawRwLockWriteLease { lock: this.lock })
         } else {
             Poll::Pending
         }
@@ -2047,7 +2039,7 @@ impl RawRwLock {
                         count = 1;
                     }
                     Some(_) => {
-                        let mut deferred_batch: [Option<DeferredWake>; WAKE_BATCH] =
+                        let mut deferred_batch: [Option<DeferredWake<u8>>; WAKE_BATCH] =
                             [const { None }; WAKE_BATCH];
                         while count < WAKE_BATCH {
                             // SAFETY: every linked node in `list` is alive.
@@ -2112,16 +2104,11 @@ impl RawRwLock {
             .then(|| RawRwLockReadLease { lock: self })
     }
 
-    pub async fn read(&self) -> RawRwLockReadLease<'_> {
-        if let Some(lease) = self.try_read() {
-            return lease;
-        }
+    pub fn read(&self) -> impl Future<Output = RawRwLockReadLease<'_>> + '_ {
         RawRwLockReadFuture {
             lock: self,
-            node: WaitNode::new(),
+            node: WaitNode::new(RW_TAG_READER),
         }
-        .await;
-        RawRwLockReadLease { lock: self }
     }
 
     pub fn try_read_owned(self: &Arc<Self>) -> Option<OwnedRawRwLockReadLease> {
@@ -2134,11 +2121,8 @@ impl RawRwLock {
         if let Some(lease) = self.try_read_owned() {
             return lease;
         }
-        RawRwLockReadFuture {
-            lock: self,
-            node: WaitNode::new(),
-        }
-        .await;
+        let lease = self.read().await;
+        core::mem::forget(lease);
         OwnedRawRwLockReadLease {
             lock: Arc::clone(self),
         }
@@ -2149,16 +2133,11 @@ impl RawRwLock {
             .then(|| RawRwLockWriteLease { lock: self })
     }
 
-    pub async fn write(&self) -> RawRwLockWriteLease<'_> {
-        if let Some(lease) = self.try_write() {
-            return lease;
-        }
+    pub fn write(&self) -> impl Future<Output = RawRwLockWriteLease<'_>> + '_ {
         RawRwLockWriteFuture {
             lock: self,
-            node: WaitNode::new(),
+            node: WaitNode::new(RW_TAG_WRITER),
         }
-        .await;
-        RawRwLockWriteLease { lock: self }
     }
 
     pub fn try_write_owned(self: &Arc<Self>) -> Option<OwnedRawRwLockWriteLease> {
@@ -2171,11 +2150,8 @@ impl RawRwLock {
         if let Some(lease) = self.try_write_owned() {
             return lease;
         }
-        RawRwLockWriteFuture {
-            lock: self,
-            node: WaitNode::new(),
-        }
-        .await;
+        let lease = self.write().await;
+        core::mem::forget(lease);
         OwnedRawRwLockWriteLease {
             lock: Arc::clone(self),
         }
@@ -3678,5 +3654,34 @@ mod tests {
             t.join().expect("rwlock cancel thread panicked");
             assert!(rw.try_write().is_some());
         }
+    }
+
+    #[cfg(all(target_pointer_width = "64", not(loom)))]
+    #[test]
+    fn wait_node_and_future_sizes_fit_compact_footprints() {
+        use core::mem::{size_of, size_of_val};
+
+        use super::{
+            Notified, ProgressChanged, RawMutexLockFuture, RawRwLockReadFuture,
+            RawRwLockWriteFuture,
+        };
+        use crate::wait_list::WaitNode;
+
+        // `()` and `u8` tags pack into `AtomicU8`'s trailing alignment padding.
+        assert_eq!(size_of::<WaitNode<()>>(), 40);
+        assert_eq!(size_of::<WaitNode<u8>>(), 40);
+        assert_eq!(size_of::<WaitNode<u64>>(), 48);
+
+        assert_eq!(size_of::<RawMutexLockFuture<'_>>(), 48);
+        assert_eq!(size_of::<RawRwLockReadFuture<'_>>(), 48);
+        assert_eq!(size_of::<RawRwLockWriteFuture<'_>>(), 48);
+        assert_eq!(size_of::<Notified<'_>>(), 64);
+        assert_eq!(size_of::<ProgressChanged<'_>>(), 64);
+
+        let mutex = RawMutex::new();
+        let rw = RawRwLock::new();
+        assert_eq!(size_of_val(&mutex.lock()), 48);
+        assert_eq!(size_of_val(&rw.read()), 48);
+        assert_eq!(size_of_val(&rw.write()), 48);
     }
 }
