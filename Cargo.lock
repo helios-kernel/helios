@@ -3070,6 +3070,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "helios-audio-mixer"
+version = "0.1.0"
+dependencies = [
+ "helios-api",
+ "postcard",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "helios-audio-test"
 version = "0.1.0"
 dependencies = [
