@@ -24,7 +24,7 @@ guest_program_packages := "helios-audio-mixer helios-audio-test helios-composito
 # integration tests such as `hal_layering`), and the host tools (plus
 # `helios-compiler-plugin`, which shares their Wasmtime/Cranelift closure)
 # `test-host-tools` tests; each recipe and its `warm-` twin read the one list.
-kernel_unit_packages := "-p helios-hal -p helios-virtio -p helios-netstack -p helios-artifact -p helios-kernel"
+kernel_unit_packages := "-p helios-hal -p helios-chunked-slab -p helios-virtio -p helios-netstack -p helios-artifact -p helios-kernel"
 host_tool_inspector_packages := "-p helios-ops -p helios-inspector-shell -p helios-inspector -p helios-nu"
 host_tool_compiler_packages := "-p helios-artifact -p helios-profdata -p helios-cli -p helios-compiler-support -p helios-compiler-host -p helios-compiler-plugin -p helios-branch-hints"
 host_tool_packages := "-p helios-ops -p helios-inspector-shell -p helios-inspector -p helios-nu -p helios-artifact -p helios-profdata -p helios-cli -p helios-compiler-support -p helios-compiler-host -p helios-compiler-plugin -p helios-branch-hints"
@@ -275,6 +275,23 @@ miri-sync:
         cargo miri test -p helios-sync --features runtime
     MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-preemption-rate=0.1" \
         cargo miri test -p helios-sync --features runtime
+
+# Run `helios-chunked-slab` tests under Miri with both Stacked Borrows and Tree
+# Borrows, and strict pointer provenance.
+miri-chunked-slab:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! rustup component list --installed | grep -q '^miri'; then
+        rustup component add miri
+    fi
+    host_triple="$(rustc -vV | sed -n 's/^host: //p')"
+    runner_env="CARGO_TARGET_$(tr '[:lower:]-' '[:upper:]_' <<< "${host_triple}")_RUNNER"
+    cargo_miri="$(rustup which cargo-miri)"
+    export "${runner_env}=${cargo_miri} runner"
+    MIRIFLAGS="-Zmiri-strict-provenance" \
+        cargo miri test -p helios-chunked-slab
+    MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-strict-provenance" \
+        cargo miri test -p helios-chunked-slab
 
 # Run `helios-sync` weak-memory-order model checks under Loom.
 loom-sync:

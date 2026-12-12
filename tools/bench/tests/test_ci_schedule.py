@@ -342,9 +342,7 @@ def test_sync_surface_selects_miri_sync_without_triggering_on_unrelated_crates(c
     assert "tsan-sync" not in kernel_lanes
 
 
-def test_timer_wheel_surface_selects_miri_and_loom_without_triggering_on_unrelated_crates(
-    ci_jobs, tmp_path
-):
+def test_timer_wheel_surface_selects_miri_and_loom_without_triggering_on_unrelated_crates(ci_jobs, tmp_path):
     tw_changed = changed_surfaces(ci_jobs, ["timer-wheel/src/lib.rs"])
     assert "timer_wheel" in tw_changed
     assert "kernel" in tw_changed
@@ -360,6 +358,21 @@ def test_timer_wheel_surface_selects_miri_and_loom_without_triggering_on_unrelat
     kernel_lanes = json.loads(select_lanes(ci_jobs, tmp_path, kernel_changed)["lanes"])
     assert "miri-timer-wheel" not in kernel_lanes
     assert "loom-timer-wheel" not in kernel_lanes
+
+
+def test_chunked_slab_surface_selects_miri_chunked_slab_without_triggering_on_unrelated_crates(
+    ci_jobs, tmp_path
+):
+    slab_changed = changed_surfaces(ci_jobs, ["chunked-slab/src/lib.rs"])
+    assert "chunked_slab" in slab_changed
+    assert "kernel" in slab_changed
+    slab_lanes = json.loads(select_lanes(ci_jobs, tmp_path, slab_changed)["lanes"])
+    assert "miri-chunked-slab" in slab_lanes
+
+    netstack_changed = changed_surfaces(ci_jobs, ["netstack/src/stack.rs"])
+    assert "chunked_slab" not in netstack_changed
+    netstack_lanes = json.loads(select_lanes(ci_jobs, tmp_path, netstack_changed)["lanes"])
+    assert "miri-chunked-slab" not in netstack_lanes
 
 
 def test_helios_cli_producer_covers_every_selected_consumer_and_consumers_only_download(ci_jobs, tmp_path):

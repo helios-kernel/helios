@@ -104,6 +104,7 @@ jobs:
               - '!kernel/**'
               - '!virtio/**'
               - '!netstack/**'
+              - '!chunked-slab/**'
               - '!linux/**'
               - '!unix/**'
               - '!sync/**'
@@ -147,6 +148,7 @@ jobs:
               - 'virtio/**'
               - 'netstack/**'
               - 'timer-wheel/**'
+              - 'chunked-slab/**'
             # The Linux process host and the libraries beneath it.
             unix:
               - '!**/*.md'
@@ -162,6 +164,10 @@ jobs:
             timer_wheel:
               - '!**/*.md'
               - 'timer-wheel/**'
+            # `helios-chunked-slab`: Miri-checked fixed-capacity slab storage.
+            chunked_slab:
+              - '!**/*.md'
+              - 'chunked-slab/**'
             # The Btrfs library the kernel mounts; `btrfs` below is the
             # surface of its own test lanes.
             btrfs_src:
