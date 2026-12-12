@@ -1,16 +1,22 @@
 //! Advisory file locks shared across processes in one container: BSD whole-file
-//! locks (`flock(2)`) and POSIX byte-range record locks (`fcntl(2)` `F_GETLK`,
-//! `F_SETLK`, `F_SETLKW`).
+//! locks (`flock(2)`), POSIX byte-range record locks (`fcntl(2)` `F_GETLK`,
+//! `F_SETLK`, `F_SETLKW`), and Linux open file description (OFD) byte-range
+//! locks (`fcntl(2)` `F_OFD_GETLK`, `F_OFD_SETLK`, `F_OFD_SETLKW`).
 //!
 //! Semantics follow Linux v6.12 (`fs/locks.c`):
 //! - BSD `flock` locks are associated with an open file description
-//!   ([`OpenFileId`]), inherited across `dup`/`fork`, independent of POSIX
+//!   ([`OpenFileId`]), inherited across `dup`/`fork`, independent of POSIX/OFD
 //!   record locks, and automatically released when the last descriptor for that
 //!   open file description drops.
 //! - POSIX record locks are associated with a process ([`ProcessIdentity`]),
 //!   NOT inherited across `fork`, merged/split atomically per byte range, and
 //!   released for `(process, file)` whenever ANY descriptor referring to that
 //!   file is closed by that process.
+//! - OFD record locks are associated with an open file description
+//!   ([`OpenFileId`]), shared across `dup`/`fork` of the same open file
+//!   description, merged/split atomically per byte range, conflict with other
+//!   OFDs and with POSIX process locks (even within the same process), and are
+//!   released only when the last descriptor for that open file description drops.
 //!
 //! # Concurrency contract
 //!
@@ -81,10 +87,32 @@ impl ByteRange {
     }
 }
 
-/// A conflicting POSIX record lock reported by `F_GETLK`.
+/// Owner of a byte-range record lock (`fcntl(2)`): either a process
+/// ([`ProcessIdentity`], classic POSIX `F_GETLK`/`F_SETLK`/`F_SETLKW`) or an
+/// open file description ([`OpenFileId`], Linux `F_OFD_GETLK`/`F_OFD_SETLK`/
+/// `F_OFD_SETLKW`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordLockOwner {
+    Process(ProcessIdentity),
+    Ofd(OpenFileId),
+}
+
+impl From<ProcessIdentity> for RecordLockOwner {
+    fn from(pid: ProcessIdentity) -> Self {
+        Self::Process(pid)
+    }
+}
+
+impl From<OpenFileId> for RecordLockOwner {
+    fn from(id: OpenFileId) -> Self {
+        Self::Ofd(id)
+    }
+}
+
+/// A conflicting POSIX or OFD record lock reported by `F_GETLK` / `F_OFD_GETLK`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PosixLockConflict {
-    pub owner: ProcessIdentity,
+    pub owner: RecordLockOwner,
     pub kind: PosixLockKind,
     pub range: ByteRange,
 }
@@ -97,7 +125,7 @@ struct FlockEntry {
 
 #[derive(Clone, Copy, Debug)]
 struct PosixLockEntry {
-    owner: ProcessIdentity,
+    owner: RecordLockOwner,
     kind: PosixLockKind,
     range: ByteRange,
 }
@@ -222,8 +250,7 @@ impl FileLockTable {
         }
     }
 
-    /// Releases every BSD `flock` held by `owner` across all files (called when
-    /// the last descriptor referencing an [`crate::OpenFile`] drops).
+    /// Releases every BSD `flock` held by `owner` across all files.
     pub fn release_all_flocks_for(&self, owner: OpenFileId) {
         let removed = {
             let mut files = self.inner.files.lock();
@@ -243,12 +270,37 @@ impl FileLockTable {
         }
     }
 
-    /// Queries the first POSIX record lock conflicting with `(owner, kind, range)`
-    /// on `key` (`fcntl(F_GETLK)`).
-    pub fn test_posix_lock(
+    /// Releases every BSD `flock` and OFD record lock held by `owner` across
+    /// all files (called when the last descriptor referencing an
+    /// [`crate::OpenFile`] drops).
+    pub fn release_all_for_open_file(&self, owner: OpenFileId) {
+        let ofd_owner = RecordLockOwner::Ofd(owner);
+        let removed = {
+            let mut files = self.inner.files.lock();
+            let mut removed = false;
+            files.retain(|_, entry| {
+                let before_flocks = entry.flocks.len();
+                entry.flocks.retain(|held| held.owner != owner);
+                let before_posix = entry.posix.len();
+                entry.posix.retain(|held| held.owner != ofd_owner);
+                if entry.flocks.len() != before_flocks || entry.posix.len() != before_posix {
+                    removed = true;
+                }
+                !entry.is_empty()
+            });
+            removed
+        };
+        if removed {
+            self.inner.changed.notify_all();
+        }
+    }
+
+    /// Queries the first POSIX or OFD record lock conflicting with
+    /// `(owner, kind, range)` on `key` (`fcntl(F_GETLK)` / `fcntl(F_OFD_GETLK)`).
+    pub fn test_record_lock(
         &self,
         key: FileLockKey,
-        owner: ProcessIdentity,
+        owner: RecordLockOwner,
         kind: PosixLockKind,
         range: ByteRange,
     ) -> Option<PosixLockConflict> {
@@ -269,12 +321,25 @@ impl FileLockTable {
             })
     }
 
-    /// Attempts to set a POSIX record lock (`F_RDLCK`/`F_WRLCK`) on `key` for
-    /// `owner` over `range`. Returns `true` on success, `false` on conflict.
-    pub fn try_set_posix_lock(
+    /// Queries the first record lock conflicting with classic POSIX process
+    /// lock `(owner, kind, range)` on `key` (`fcntl(F_GETLK)`).
+    pub fn test_posix_lock(
         &self,
         key: FileLockKey,
         owner: ProcessIdentity,
+        kind: PosixLockKind,
+        range: ByteRange,
+    ) -> Option<PosixLockConflict> {
+        self.test_record_lock(key, RecordLockOwner::Process(owner), kind, range)
+    }
+
+    /// Attempts to set a POSIX or OFD record lock (`F_RDLCK`/`F_WRLCK`) on
+    /// `key` for `owner` over `range`. Returns `true` on success, `false` on
+    /// conflict.
+    pub fn try_set_record_lock(
+        &self,
+        key: FileLockKey,
+        owner: RecordLockOwner,
         kind: PosixLockKind,
         range: ByteRange,
     ) -> bool {
@@ -353,9 +418,21 @@ impl FileLockTable {
         acquired
     }
 
-    /// Unlocks `range` of `key` for `owner` (`F_UNLCK`), splitting any lock that
-    /// extends past either end of `range`.
-    pub fn unlock_posix_range(&self, key: FileLockKey, owner: ProcessIdentity, range: ByteRange) {
+    /// Attempts to set a classic POSIX record lock (`F_RDLCK`/`F_WRLCK`) on
+    /// `key` for `owner` over `range`.
+    pub fn try_set_posix_lock(
+        &self,
+        key: FileLockKey,
+        owner: ProcessIdentity,
+        kind: PosixLockKind,
+        range: ByteRange,
+    ) -> bool {
+        self.try_set_record_lock(key, RecordLockOwner::Process(owner), kind, range)
+    }
+
+    /// Unlocks `range` of `key` for `owner` (`F_UNLCK` under `F_SETLK` or
+    /// `F_OFD_SETLK`), splitting any lock that extends past either end of `range`.
+    pub fn unlock_record_range(&self, key: FileLockKey, owner: RecordLockOwner, range: ByteRange) {
         let removed = {
             let mut files = self.inner.files.lock();
             let Some(entry) = files.get_mut(&key) else {
@@ -395,16 +472,23 @@ impl FileLockTable {
         }
     }
 
-    /// Releases every POSIX record lock held by `owner` on `key` (called when
-    /// `owner` closes ANY file descriptor referring to `key`).
+    /// Unlocks `range` of `key` for classic POSIX process lock `owner` (`F_UNLCK`).
+    pub fn unlock_posix_range(&self, key: FileLockKey, owner: ProcessIdentity, range: ByteRange) {
+        self.unlock_record_range(key, RecordLockOwner::Process(owner), range);
+    }
+
+    /// Releases every classic POSIX record lock held by `owner` on `key` (called
+    /// when `owner` closes ANY file descriptor referring to `key`; leaves OFD
+    /// locks untouched).
     pub fn release_posix_for_file(&self, key: FileLockKey, owner: ProcessIdentity) {
+        let target = RecordLockOwner::Process(owner);
         let removed = {
             let mut files = self.inner.files.lock();
             let Some(entry) = files.get_mut(&key) else {
                 return;
             };
             let before = entry.posix.len();
-            entry.posix.retain(|held| held.owner != owner);
+            entry.posix.retain(|held| held.owner != target);
             let removed = entry.posix.len() != before;
             if entry.is_empty() {
                 files.remove(&key);
@@ -416,15 +500,17 @@ impl FileLockTable {
         }
     }
 
-    /// Releases every POSIX record lock held by `owner` across all files (called
-    /// on process exit).
+    /// Releases every classic POSIX record lock held by `owner` across all files
+    /// (called on process exit; leaves OFD locks held by open file descriptions
+    /// still open elsewhere untouched).
     pub fn release_posix_for_process(&self, owner: ProcessIdentity) {
+        let target = RecordLockOwner::Process(owner);
         let removed = {
             let mut files = self.inner.files.lock();
             let mut removed = false;
             files.retain(|_, entry| {
                 let before = entry.posix.len();
-                entry.posix.retain(|held| held.owner != owner);
+                entry.posix.retain(|held| held.owner != target);
                 if entry.posix.len() != before {
                     removed = true;
                 }
@@ -484,7 +570,7 @@ mod tests {
         let conflict = table
             .test_posix_lock(file, p2, PosixLockKind::Read, ByteRange::new(10, 20))
             .expect("must conflict");
-        assert_eq!(conflict.owner, p1);
+        assert_eq!(conflict.owner, RecordLockOwner::Process(p1));
         assert_eq!(conflict.range, ByteRange::new(0, 99));
 
         // p1 unlocks middle [20, 49], splitting into [0, 19] and [50, 99].
@@ -514,6 +600,72 @@ mod tests {
             table
                 .test_posix_lock(file, p1, PosixLockKind::Read, ByteRange::new(25, 30))
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn ofd_locks_conflict_with_other_ofds_and_posix_and_release_on_open_file_drop() {
+        let table = FileLockTable::new();
+        let file = FileLockKey::new(1, 100);
+        let p1 = pid(1);
+        let ofd1 = OpenFileId::new(10);
+        let ofd2 = OpenFileId::new(20);
+
+        // OFD1 acquires write lock on [0, 49].
+        assert!(table.try_set_record_lock(
+            file,
+            RecordLockOwner::Ofd(ofd1),
+            PosixLockKind::Write,
+            ByteRange::new(0, 49),
+        ));
+        // OFD2 sees conflict with OFD1.
+        let conflict = table
+            .test_record_lock(
+                file,
+                RecordLockOwner::Ofd(ofd2),
+                PosixLockKind::Read,
+                ByteRange::new(10, 20),
+            )
+            .expect("distinct OFD must conflict");
+        assert_eq!(conflict.owner, RecordLockOwner::Ofd(ofd1));
+        // Classic POSIX lock in p1 ALSO conflicts with OFD1.
+        assert!(!table.try_set_posix_lock(file, p1, PosixLockKind::Read, ByteRange::new(0, 10)));
+        // Same OFD1 can split/downgrade its own range.
+        assert!(table.try_set_record_lock(
+            file,
+            RecordLockOwner::Ofd(ofd1),
+            PosixLockKind::Read,
+            ByteRange::new(20, 29),
+        ));
+        assert!(table.try_set_record_lock(
+            file,
+            RecordLockOwner::Ofd(ofd2),
+            PosixLockKind::Read,
+            ByteRange::new(20, 29),
+        ));
+        // Closing an unrelated fd by p1 does NOT drop OFD1 locks.
+        table.release_posix_for_file(file, p1);
+        assert!(
+            table
+                .test_record_lock(
+                    file,
+                    RecordLockOwner::Ofd(ofd2),
+                    PosixLockKind::Write,
+                    ByteRange::new(0, 9),
+                )
+                .is_some()
+        );
+        // Dropping OFD1 releases all OFD1 locks.
+        table.release_all_for_open_file(ofd1);
+        assert!(
+            table
+                .test_record_lock(
+                    file,
+                    RecordLockOwner::Ofd(ofd2),
+                    PosixLockKind::Write,
+                    ByteRange::new(0, 49),
+                )
+                .is_none()
         );
     }
 }

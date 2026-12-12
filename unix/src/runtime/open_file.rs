@@ -68,7 +68,7 @@ struct OpenFileDescription<Node> {
 impl<Node> Drop for OpenFileDescription<Node> {
     fn drop(&mut self) {
         if let Some(table) = self.flock_table.get_mut().take() {
-            table.release_all_flocks_for(self.id);
+            table.release_all_for_open_file(self.id);
         }
     }
 }

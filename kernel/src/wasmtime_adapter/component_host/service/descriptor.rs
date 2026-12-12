@@ -785,7 +785,7 @@ pub(super) type Preview1Descriptor<Net, VsockImpl = crate::NoVsock> =
 /// The shared UNIX socket objects on the machine's network, as every
 /// descriptor table in this host (WASIX's and the Linux host's) holds them.
 pub(super) type UnixSocket<Net, VsockImpl = crate::NoVsock> =
-    helios_unix::Socket<crate::UnixNetwork<Net, VsockImpl>>;
+    helios_unix::Socket<crate::UnixNetwork<Net, VsockImpl>, FsDescriptor, EpollUserData>;
 pub(super) type UnixTcpSocket<Net, VsockImpl = crate::NoVsock> =
     helios_unix::TcpSocket<crate::UnixNetwork<Net, VsockImpl>>;
 pub(super) type UnixUdpSocket<Net, VsockImpl = crate::NoVsock> =
@@ -810,7 +810,7 @@ pub(super) type EpollDescriptor = helios_unix::Epoll<EpollUserData>;
 pub(super) type EpollInterest = helios_unix::Interest<EpollUserData>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct EpollUserData {
+pub(in crate::wasmtime_adapter::component_host) struct EpollUserData {
     pub(super) ptr: u32,
     pub(super) fd: u32,
     pub(super) data1: u32,
@@ -2060,7 +2060,10 @@ fn unbindable_stdio<Net: ComponentHostNetwork, VsockImpl: crate::ComponentVsockS
         },
         Preview1Descriptor::Preopen { .. } => UnbindableStdio::Directory,
         Preview1Descriptor::Socket(_) => UnbindableStdio::Socket,
-        Preview1Descriptor::Event(_) => UnbindableStdio::Event,
+        Preview1Descriptor::Event(_)
+        | Preview1Descriptor::Timer(_)
+        | Preview1Descriptor::Signal(_)
+        | Preview1Descriptor::PidFd(_) => UnbindableStdio::Event,
         Preview1Descriptor::Epoll(_) => UnbindableStdio::Epoll,
     }
 }
@@ -2149,7 +2152,10 @@ pub(super) fn p1_descriptor_rights<
                 | P1_RIGHT_FD_FILESTAT_GET
                 | P1_RIGHT_POLL_FD_READWRITE
         }
-        Preview1Descriptor::Epoll(_) => P1_RIGHT_FD_READ | P1_RIGHT_POLL_FD_READWRITE,
+        Preview1Descriptor::Epoll(_)
+        | Preview1Descriptor::Timer(_)
+        | Preview1Descriptor::Signal(_)
+        | Preview1Descriptor::PidFd(_) => P1_RIGHT_FD_READ | P1_RIGHT_POLL_FD_READWRITE,
         Preview1Descriptor::Socket(_) => {
             P1_RIGHT_FD_READ | P1_RIGHT_FD_WRITE | P1_RIGHT_POLL_FD_READWRITE
         }

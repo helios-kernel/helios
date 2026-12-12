@@ -28,7 +28,7 @@
 //! processor.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr::NonNull;
@@ -1399,6 +1399,9 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
         }
         let state = self.shared.state.lock();
         let (first, _) = state.pages.span(address, 4)?;
+        if state.pages.guards.contains(&first) {
+            return Err(NativeError::NotMapped);
+        }
         let (_, region) = state.pages.region_at(first).ok_or(NativeError::NotMapped)?;
         if !region.flags.contains(PageFlags::READ) {
             return Err(NativeError::NotMapped);
@@ -1424,6 +1427,9 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
         }
         let mut state = self.shared.state.lock();
         let (first, _) = state.pages.span(address, 4)?;
+        if state.pages.guards.contains(&first) {
+            return Err(NativeError::NotMapped);
+        }
         let (_, region) = state.pages.region_at(first).ok_or(NativeError::NotMapped)?;
         if !region.flags.contains(PageFlags::WRITE) {
             return Err(NativeError::NotMapped);
@@ -1463,6 +1469,9 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
         }
         let mut state = self.shared.state.lock();
         let (first, _) = state.pages.span(address, 4)?;
+        if state.pages.guards.contains(&first) {
+            return Err(NativeError::NotMapped);
+        }
         let (_, region) = state.pages.region_at(first).ok_or(NativeError::NotMapped)?;
         if !region.flags.contains(PageFlags::READ | PageFlags::WRITE) {
             return Err(NativeError::NotMapped);
@@ -1610,6 +1619,10 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
         }
         let SpaceState { pages, tables } = &mut *state;
         let mut source = Removed::new();
+        let moved_guards: Vec<u64> = pages.guards.range(from_first..from_last).copied().collect();
+        for base in &moved_guards {
+            pages.guards.remove(base);
+        }
         let moved = pages.remove_range_refs(from_first, from_last);
         pages.insert_region_with_kind(to_first, to_last, flags, kind);
         for (base, frame) in moved {
@@ -1619,6 +1632,9 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
             }
             pages.insert_frame_ref(to_first + (base - from_first), frame);
         }
+        for base in moved_guards {
+            pages.guards.insert(to_first + (base - from_first));
+        }
         self.complete(&state.tables, source);
         Ok(())
     }
@@ -1626,6 +1642,9 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
     fn resolve_fault(&self, address: VirtAddr, access: PageFlags) -> Result<(), NativeError> {
         let base = address.page_floor().raw() as u64;
         let mut state = self.shared.state.lock();
+        if state.pages.guards.contains(&base) {
+            return Err(NativeError::NotMapped);
+        }
         let (_, region) = state.pages.region_at(base).ok_or(NativeError::NotMapped)?;
         if !region.flags.contains(access) {
             return Err(NativeError::NotMapped);
@@ -1693,6 +1712,7 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
         let mut child_pages = NativePages {
             regions: state.pages.regions.clone(),
             frames: BTreeMap::new(),
+            guards: state.pages.guards.clone(),
             orphan_tokens: Vec::new(),
             resident_pages: 0,
             swapped_pages: 0,
@@ -1766,6 +1786,49 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
             .frames
             .get(&base)
             .is_some_and(FrameRef::is_cow)
+    }
+
+    fn set_guard(&self, range: VirtRange, guarded: bool) -> Result<(), NativeError> {
+        let (first, last) = page_span(range)?;
+        let mut state = self.shared.state.lock();
+        state.pages.span(first, last - first)?;
+        if !state.pages.covers(first, last) {
+            return Err(NativeError::NotMapped);
+        }
+        // Refuse device mappings, matching Linux `VM_SPECIAL`.
+        let mut cursor = first;
+        while cursor < last {
+            let (_, region) = state
+                .pages
+                .region_at(cursor)
+                .ok_or(NativeError::NotMapped)?;
+            if region.kind == RegionKind::Device {
+                return Err(NativeError::Address);
+            }
+            cursor = region.end.min(last);
+        }
+        if guarded {
+            let SpaceState { pages, tables } = &mut *state;
+            let mut removed = Removed::new();
+            for (base, frame) in pages.discard_range_refs(first, last) {
+                if let FrameRef::Swapped(token) = frame {
+                    pages.orphan_tokens.push(token);
+                    continue;
+                }
+                tables.uninstall(base);
+                removed.touch(base);
+                removed.frames.push(frame);
+            }
+            for base in (first..last).step_by(PAGE as usize) {
+                pages.guards.insert(base);
+            }
+            self.complete(&state.tables, removed);
+        } else {
+            for base in (first..last).step_by(PAGE as usize) {
+                state.pages.guards.remove(&base);
+            }
+        }
+        Ok(())
     }
 
     fn map_region(
@@ -2295,6 +2358,8 @@ pub struct NativePages {
     regions: BTreeMap<u64, MappedRegion>,
     /// Committed backing frames or swap tokens keyed by page base inside `regions`.
     frames: BTreeMap<u64, FrameRef>,
+    /// Lightweight guard-page markers (`MADV_GUARD_INSTALL`) keyed by page base.
+    guards: BTreeSet<u64>,
     /// Tokens of swapped-out pages unmapped, discarded, or overwritten before
     /// fault-in, awaiting release by `SwapService`.
     orphan_tokens: Vec<SwapToken>,
@@ -2324,6 +2389,7 @@ impl NativePages {
         Self {
             regions: BTreeMap::new(),
             frames: BTreeMap::new(),
+            guards: BTreeSet::new(),
             orphan_tokens: Vec::new(),
             resident_pages: 0,
             swapped_pages: 0,
@@ -2709,6 +2775,12 @@ impl NativePages {
         for key in keys {
             self.regions.remove(&key);
         }
+        if !self.guards.is_empty() {
+            let guarded: Vec<u64> = self.guards.range(first..last).copied().collect();
+            for base in guarded {
+                self.guards.remove(&base);
+            }
+        }
         self.drain_frames_in_range(first, last)
     }
 
@@ -2720,6 +2792,7 @@ impl NativePages {
 
     fn drain_frame_refs(&mut self) -> impl Iterator<Item = FrameRef> + use<> {
         self.regions.clear();
+        self.guards.clear();
         self.resident_pages = 0;
         self.swapped_pages = 0;
         core::mem::take(&mut self.frames).into_values()
@@ -2755,6 +2828,9 @@ impl NativePages {
             return Ok(());
         }
         let (first, last) = self.span(address, length as u64)?;
+        if !self.guards.is_empty() && self.guards.range(first..last).next().is_some() {
+            return Err(NativeError::NotMapped);
+        }
         let Some((_, region)) = self.region_at(first) else {
             return Err(NativeError::NotMapped);
         };

@@ -1556,3 +1556,1080 @@ fn concurrent_udp_lazy_bind_race_uses_winning_socket_handle() {
         ))
     ));
 }
+
+fn write_msghdr(
+    mem: &mut Memory,
+    msg_ptr: u64,
+    iov_ptr: u64,
+    buf_ptr: u64,
+    buf_len: u64,
+    ctl_ptr: u64,
+    ctl_len: u64,
+) {
+    let mut iov = [0u8; 16];
+    iov[0..8].copy_from_slice(&buf_ptr.to_le_bytes());
+    iov[8..16].copy_from_slice(&buf_len.to_le_bytes());
+    mem.write(iov_ptr, &iov).unwrap();
+
+    let mut hdr = [0u8; 56];
+    hdr[16..24].copy_from_slice(&iov_ptr.to_le_bytes());
+    hdr[24..32].copy_from_slice(&1u64.to_le_bytes());
+    hdr[32..40].copy_from_slice(&ctl_ptr.to_le_bytes());
+    hdr[40..48].copy_from_slice(&ctl_len.to_le_bytes());
+    mem.write(msg_ptr, &hdr).unwrap();
+}
+
+fn encode_scm_rights_cmsg(fds: &[i32]) -> Vec<u8> {
+    let cmsg_len = 16usize + fds.len() * 4;
+    let space = (cmsg_len + 7) & !7;
+    let mut buf = vec![0u8; space];
+    buf[0..8].copy_from_slice(&(cmsg_len as u64).to_le_bytes());
+    buf[8..12].copy_from_slice(&1i32.to_le_bytes()); // SOL_SOCKET
+    buf[12..16].copy_from_slice(&1i32.to_le_bytes()); // SCM_RIGHTS
+    for (i, &fd) in fds.iter().enumerate() {
+        buf[16 + i * 4..20 + i * 4].copy_from_slice(&fd.to_le_bytes());
+    }
+    buf
+}
+
+fn encode_scm_creds_cmsg(pid: i32, uid: u32, gid: u32) -> [u8; 32] {
+    let mut buf = [0u8; 32];
+    buf[0..8].copy_from_slice(&28u64.to_le_bytes());
+    buf[8..12].copy_from_slice(&1i32.to_le_bytes()); // SOL_SOCKET
+    buf[12..16].copy_from_slice(&2i32.to_le_bytes()); // SCM_CREDENTIALS
+    buf[16..20].copy_from_slice(&pid.to_le_bytes());
+    buf[20..24].copy_from_slice(&uid.to_le_bytes());
+    buf[24..28].copy_from_slice(&gid.to_le_bytes());
+    buf
+}
+
+#[test]
+fn af_unix_seqpacket_boundaries_truncation_peek_and_eof() {
+    const AF_UNIX: u64 = 1;
+    const AF_INET: u64 = 2;
+    const SOCK_SEQPACKET: u64 = 5;
+    const SOCK_NONBLOCK: u64 = 0x0800;
+    const SOCK_CLOEXEC: u64 = 0x80000;
+    const MSG_PEEK: u64 = 0x02;
+    const MSG_TRUNC: u64 = 0x20;
+    const ESOCKTNOSUPPORT: u64 = 94;
+
+    for abi in [Abi::X86_64, Abi::Aarch64] {
+        let mut proc = new_process(abi);
+        let mut mem = Memory::new(8192);
+        let mut plat = Platform {
+            net: MockNet::default(),
+            now: 0,
+        };
+
+        // AF_INET rejects SOCK_SEQPACKET with ESOCKTNOSUPPORT.
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Socket,
+                [AF_INET, SOCK_SEQPACKET, 0, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            ESOCKTNOSUPPORT.wrapping_neg()
+        );
+
+        // Unbound AF_UNIX SOCK_SEQPACKET reports SO_TYPE == 5 and ENOTCONN on send/recv.
+        let unbound = call_op(
+            &mut proc,
+            abi,
+            Operation::Socket,
+            [AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0, 0, 0, 0],
+            &mut mem,
+            &mut plat,
+        );
+        assert!(unbound < 100);
+        mem.write(64, &4u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Getsockopt,
+                [unbound, 1, 3, 60, 64, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        let mut so_type = [0u8; 4];
+        mem.read(60, &mut so_type).unwrap();
+        assert_eq!(i32::from_le_bytes(so_type), 5);
+        mem.write(80, b"a").unwrap();
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Sendto,
+                [unbound, 80, 1, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            ENOTCONN.wrapping_neg()
+        );
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Recvfrom,
+                [unbound, 80, 1, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            ENOTCONN.wrapping_neg()
+        );
+
+        // Connected SOCK_SEQPACKET socketpair.
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Socketpair,
+                [
+                    AF_UNIX,
+                    SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                    0,
+                    100,
+                    0,
+                    0
+                ],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        let mut sv = [0u8; 8];
+        mem.read(100, &mut sv).unwrap();
+        let s0 = i32::from_le_bytes(sv[0..4].try_into().unwrap()) as u64;
+        let s1 = i32::from_le_bytes(sv[4..8].try_into().unwrap()) as u64;
+
+        // Zero-length packet is delivered distinctly from EAGAIN / EOF.
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Sendto,
+                [s0, 128, 0, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Recvfrom,
+                [s1, 128, 16, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Recvfrom,
+                [s1, 128, 16, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            EAGAIN.wrapping_neg()
+        );
+
+        // Two packets: MSG_PEEK | MSG_TRUNC reports full length; short recvmsg sets MSG_TRUNC
+        // and discards tail so next recv reads packet 2 intact.
+        mem.write(200, b"abcdef").unwrap();
+        mem.write(220, b"xy").unwrap();
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Sendto,
+                [s0, 200, 6, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            6
+        );
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Sendto,
+                [s0, 220, 2, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            2
+        );
+
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Recvfrom,
+                [s1, 300, 3, MSG_PEEK | MSG_TRUNC, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            6
+        );
+        let mut got3 = [0u8; 3];
+        mem.read(300, &mut got3).unwrap();
+        assert_eq!(&got3, b"abc");
+
+        write_msghdr(&mut mem, 400, 480, 320, 3, 0, 0);
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Recvmsg,
+                [s1, 400, 0, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            3
+        );
+        mem.read(320, &mut got3).unwrap();
+        assert_eq!(&got3, b"abc");
+        let mut msg_flags = [0u8; 4];
+        mem.read(448, &mut msg_flags).unwrap();
+        assert_eq!(u32::from_le_bytes(msg_flags) & 0x20, 0x20);
+
+        // Second packet arrives intact without tail "def".
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Recvfrom,
+                [s1, 340, 16, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            2
+        );
+        let mut got2 = [0u8; 2];
+        mem.read(340, &mut got2).unwrap();
+        assert_eq!(&got2, b"xy");
+
+        // Peer shutdown -> EOF (0) and send fails with EPIPE.
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Shutdown,
+                [s0, 1, 0, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Recvfrom,
+                [s1, 340, 16, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Sendto,
+                [s0, 200, 1, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            EPIPE.wrapping_neg()
+        );
+    }
+}
+
+#[test]
+fn af_unix_scm_rights_pipes_cloexec_peek_ctrunc_max_fd_and_rlimit_rollback() {
+    const AF_UNIX: u64 = 1;
+    const SOCK_STREAM: u64 = 1;
+    const SOCK_DGRAM: u64 = 2;
+    const SOCK_SEQPACKET: u64 = 5;
+    const SOCK_NONBLOCK: u64 = 0x0800;
+    const O_CLOEXEC: u64 = 0x80000;
+    const F_GETFD: u64 = 1;
+    const FD_CLOEXEC: u64 = 1;
+    const MSG_PEEK: u64 = 0x02;
+    const MSG_CTRUNC: u32 = 0x08;
+    const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
+    const EBADF: u64 = 9;
+    const EINVAL: u64 = 22;
+    const RLIMIT_NOFILE: u64 = 7;
+
+    for abi in [Abi::X86_64, Abi::Aarch64] {
+        for sock_type in [SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET] {
+            let mut proc = new_process(abi);
+            let mut mem = Memory::new(16_384);
+            let mut plat = Platform {
+                net: MockNet::default(),
+                now: 0,
+            };
+
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Socketpair,
+                    [AF_UNIX, sock_type | SOCK_NONBLOCK, 0, 64, 0, 0],
+                    &mut mem,
+                    &mut plat,
+                ),
+                0
+            );
+            let mut sv = [0u8; 8];
+            mem.read(64, &mut sv).unwrap();
+            let s0 = i32::from_le_bytes(sv[0..4].try_into().unwrap()) as u64;
+            let s1 = i32::from_le_bytes(sv[4..8].try_into().unwrap()) as u64;
+
+            // Create a pipe with O_CLOEXEC on sender so we verify sender CLOEXEC is not copied.
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Pipe2,
+                    [80, O_CLOEXEC | SOCK_NONBLOCK, 0, 0, 0, 0],
+                    &mut mem,
+                    &mut plat,
+                ),
+                0
+            );
+            let mut pfds = [0u8; 8];
+            mem.read(80, &mut pfds).unwrap();
+            let pr = i32::from_le_bytes(pfds[0..4].try_into().unwrap());
+            let pw = i32::from_le_bytes(pfds[4..8].try_into().unwrap());
+
+            // Send both pipe ends in two separate SCM_RIGHTS cmsgs (merged on receive).
+            let mut ctl = encode_scm_rights_cmsg(&[pr]);
+            ctl.extend_from_slice(&encode_scm_rights_cmsg(&[pw]));
+            mem.write(200, b"hi").unwrap();
+            mem.write(300, &ctl).unwrap();
+            write_msghdr(&mut mem, 400, 464, 200, 2, 300, ctl.len() as u64);
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Sendmsg,
+                    [s0, 400, 0, 0, 0, 0],
+                    &mut mem,
+                    &mut plat,
+                ),
+                2
+            );
+
+            // 1. MSG_PEEK | MSG_CMSG_CLOEXEC installs cloexec fds while keeping msg queued.
+            write_msghdr(&mut mem, 500, 564, 600, 16, 700, 64);
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Recvmsg,
+                    [s1, 500, MSG_PEEK | MSG_CMSG_CLOEXEC, 0, 0, 0],
+                    &mut mem,
+                    &mut plat,
+                ),
+                2
+            );
+            let mut rflags = [0u8; 4];
+            mem.read(548, &mut rflags).unwrap();
+            assert_eq!(
+                u32::from_le_bytes(rflags),
+                MSG_CMSG_CLOEXEC as u32,
+                "MSG_CMSG_CLOEXEC preserved in msg_flags"
+            );
+            let mut rctl = [0u8; 24];
+            mem.read(700, &mut rctl).unwrap();
+            assert_eq!(u64::from_le_bytes(rctl[0..8].try_into().unwrap()), 24);
+            assert_eq!(i32::from_le_bytes(rctl[8..12].try_into().unwrap()), 1);
+            assert_eq!(i32::from_le_bytes(rctl[12..16].try_into().unwrap()), 1);
+            let peek_r = i32::from_le_bytes(rctl[16..20].try_into().unwrap());
+            let peek_w = i32::from_le_bytes(rctl[20..24].try_into().unwrap());
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Fcntl,
+                    [peek_r as u64, F_GETFD, 0, 0, 0, 0],
+                    &mut mem,
+                    &mut plat,
+                ),
+                FD_CLOEXEC
+            );
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Fcntl,
+                    [peek_w as u64, F_GETFD, 0, 0, 0, 0],
+                    &mut mem,
+                    &mut plat,
+                ),
+                FD_CLOEXEC
+            );
+
+            // 2. Consuming recvmsg without MSG_CMSG_CLOEXEC installs non-cloexec fds
+            //    and carries data through the transferred pipe.
+            write_msghdr(&mut mem, 500, 564, 620, 16, 764, 64);
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Recvmsg,
+                    [s1, 500, 0, 0, 0, 0],
+                    &mut mem,
+                    &mut plat,
+                ),
+                2
+            );
+            mem.read(764, &mut rctl).unwrap();
+            let got_r = i32::from_le_bytes(rctl[16..20].try_into().unwrap());
+            let got_w = i32::from_le_bytes(rctl[20..24].try_into().unwrap());
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Fcntl,
+                    [got_r as u64, F_GETFD, 0, 0, 0, 0],
+                    &mut mem,
+                    &mut plat,
+                ),
+                0
+            );
+            mem.write(900, b"pipe!").unwrap();
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Write,
+                    [got_w as u64, 900, 5, 0, 0, 0],
+                    &mut mem,
+                    &mut plat,
+                ),
+                5
+            );
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Read,
+                    [got_r as u64, 920, 5, 0, 0, 0],
+                    &mut mem,
+                    &mut plat,
+                ),
+                5
+            );
+            let mut pipe_out = [0u8; 5];
+            mem.read(920, &mut pipe_out).unwrap();
+            assert_eq!(&pipe_out, b"pipe!");
+
+            for fd in [peek_r, peek_w, got_r, got_w] {
+                assert_eq!(
+                    call_op(
+                        &mut proc,
+                        abi,
+                        Operation::Close,
+                        [fd as u64, 0, 0, 0, 0, 0],
+                        &mut mem,
+                        &mut plat,
+                    ),
+                    0
+                );
+            }
+
+            // 3. MSG_CTRUNC partial fit (3 fds into 24-byte buf installs 2 fds + MSG_CTRUNC).
+            let ctl3 = encode_scm_rights_cmsg(&[pr, pw, pr]);
+            mem.write(1000, &ctl3).unwrap();
+            write_msghdr(&mut mem, 400, 464, 200, 1, 1000, ctl3.len() as u64);
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Sendmsg,
+                    [s0, 400, 0, 0, 0, 0],
+                    &mut mem,
+                    &mut plat,
+                ),
+                1
+            );
+            write_msghdr(&mut mem, 500, 564, 620, 16, 1100, 24);
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Recvmsg,
+                    [s1, 500, 0, 0, 0, 0],
+                    &mut mem,
+                    &mut plat,
+                ),
+                1
+            );
+            mem.read(548, &mut rflags).unwrap();
+            assert_eq!(u32::from_le_bytes(rflags) & MSG_CTRUNC, MSG_CTRUNC);
+            let mut ctl_len_out = [0u8; 8];
+            mem.read(540, &mut ctl_len_out).unwrap();
+            assert_eq!(u64::from_le_bytes(ctl_len_out), 24);
+            mem.read(1100, &mut rctl).unwrap();
+            let f0 = i32::from_le_bytes(rctl[16..20].try_into().unwrap());
+            let f1 = i32::from_le_bytes(rctl[20..24].try_into().unwrap());
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Close,
+                    [f0 as u64, 0, 0, 0, 0, 0],
+                    &mut mem,
+                    &mut plat
+                ),
+                0
+            );
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Close,
+                    [f1 as u64, 0, 0, 0, 0, 0],
+                    &mut mem,
+                    &mut plat
+                ),
+                0
+            );
+
+            // 4. Faulting msg_control pointer sets MSG_CTRUNC without leaking fds.
+            let ctl1 = encode_scm_rights_cmsg(&[pr]);
+            mem.write(1000, &ctl1).unwrap();
+            write_msghdr(&mut mem, 400, 464, 200, 1, 1000, ctl1.len() as u64);
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Sendmsg,
+                    [s0, 400, 0, 0, 0, 0],
+                    &mut mem,
+                    &mut plat
+                ),
+                1
+            );
+            write_msghdr(&mut mem, 500, 564, 620, 16, 0x10_0000, 64);
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Recvmsg,
+                    [s1, 500, 0, 0, 0, 0],
+                    &mut mem,
+                    &mut plat
+                ),
+                1
+            );
+            mem.read(548, &mut rflags).unwrap();
+            assert_eq!(u32::from_le_bytes(rflags) & MSG_CTRUNC, MSG_CTRUNC);
+            mem.read(540, &mut ctl_len_out).unwrap();
+            assert_eq!(u64::from_le_bytes(ctl_len_out), 0);
+            // Next free fd must still be `f0` (zero leaks).
+            let probe = call_op(
+                &mut proc,
+                abi,
+                Operation::Dup,
+                [pr as u64, 0, 0, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            );
+            assert_eq!(probe as i32, f0);
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Close,
+                    [probe, 0, 0, 0, 0, 0],
+                    &mut mem,
+                    &mut plat
+                ),
+                0
+            );
+
+            // 5. SCM_MAX_FD enforcement (253 ok, 254 -> EINVAL) and invalid fd -> EBADF.
+            let bad_fd_ctl = encode_scm_rights_cmsg(&[999]);
+            mem.write(2000, &bad_fd_ctl).unwrap();
+            write_msghdr(&mut mem, 400, 464, 200, 1, 2000, bad_fd_ctl.len() as u64);
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Sendmsg,
+                    [s0, 400, 0, 0, 0, 0],
+                    &mut mem,
+                    &mut plat
+                ),
+                EBADF.wrapping_neg()
+            );
+
+            let too_many_fds = vec![pr; 254];
+            let too_many_ctl = encode_scm_rights_cmsg(&too_many_fds);
+            mem.write(2000, &too_many_ctl).unwrap();
+            write_msghdr(&mut mem, 400, 464, 200, 1, 2000, too_many_ctl.len() as u64);
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Sendmsg,
+                    [s0, 400, 0, 0, 0, 0],
+                    &mut mem,
+                    &mut plat
+                ),
+                EINVAL.wrapping_neg()
+            );
+
+            let max_fds = vec![pr; 253];
+            let max_ctl = encode_scm_rights_cmsg(&max_fds);
+            mem.write(2000, &max_ctl).unwrap();
+            write_msghdr(&mut mem, 400, 464, 200, 1, 2000, max_ctl.len() as u64);
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Sendmsg,
+                    [s0, 400, 0, 0, 0, 0],
+                    &mut mem,
+                    &mut plat
+                ),
+                1
+            );
+            // Drop via 0-len cmsg buffer (MSG_CTRUNC).
+            write_msghdr(&mut mem, 500, 564, 620, 16, 0, 0);
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Recvmsg,
+                    [s1, 500, 0, 0, 0, 0],
+                    &mut mem,
+                    &mut plat
+                ),
+                1
+            );
+            mem.read(548, &mut rflags).unwrap();
+            assert_eq!(u32::from_le_bytes(rflags) & MSG_CTRUNC, MSG_CTRUNC);
+
+            // 6. RLIMIT_NOFILE atomic rollback: leave exactly 1 slot free, send 3 fds,
+            //    verify rollback leaves that 1 slot still free and sets MSG_CTRUNC.
+            let next_free = f0 as u64;
+            let mut rl = [0u8; 16];
+            rl[0..8].copy_from_slice(&(next_free + 1).to_le_bytes());
+            rl[8..16].copy_from_slice(&4096u64.to_le_bytes());
+            mem.write(1500, &rl).unwrap();
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Prlimit64,
+                    [0, RLIMIT_NOFILE, 1500, 0, 0, 0],
+                    &mut mem,
+                    &mut plat,
+                ),
+                0
+            );
+            let ctl3 = encode_scm_rights_cmsg(&[pr, pw, pr]);
+            mem.write(1000, &ctl3).unwrap();
+            write_msghdr(&mut mem, 400, 464, 200, 1, 1000, ctl3.len() as u64);
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Sendmsg,
+                    [s0, 400, 0, 0, 0, 0],
+                    &mut mem,
+                    &mut plat
+                ),
+                1
+            );
+            write_msghdr(&mut mem, 500, 564, 620, 16, 1200, 64);
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Recvmsg,
+                    [s1, 500, 0, 0, 0, 0],
+                    &mut mem,
+                    &mut plat
+                ),
+                1
+            );
+            mem.read(548, &mut rflags).unwrap();
+            assert_eq!(u32::from_le_bytes(rflags) & MSG_CTRUNC, MSG_CTRUNC);
+            mem.read(540, &mut ctl_len_out).unwrap();
+            assert_eq!(u64::from_le_bytes(ctl_len_out), 0);
+            // That 1 free slot must still be completely free (no partial fd leak).
+            let slot_check = call_op(
+                &mut proc,
+                abi,
+                Operation::Dup,
+                [pr as u64, 0, 0, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            );
+            assert_eq!(slot_check, next_free);
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Close,
+                    [slot_check, 0, 0, 0, 0, 0],
+                    &mut mem,
+                    &mut plat
+                ),
+                0
+            );
+        }
+    }
+}
+
+#[test]
+fn af_unix_scm_credentials_so_peercred_and_so_passcred() {
+    use helios_linux::syscall::{Credentials, Start, standard_streams};
+
+    const AF_UNIX: u64 = 1;
+    const SOCK_DGRAM: u64 = 2;
+    const SOCK_SEQPACKET: u64 = 5;
+    const SOCK_NONBLOCK: u64 = 0x0800;
+    const SOL_SOCKET: u64 = 1;
+    const SO_PASSCRED: u64 = 16;
+    const SO_PEERCRED: u64 = 17;
+    const EPERM: u64 = 1;
+    const ENOPROTOOPT: u64 = 92;
+
+    for abi in [Abi::X86_64, Abi::Aarch64] {
+        // Start an unprivileged process (pid=77, uid=1000, gid=2000).
+        let start = Start {
+            credentials: Credentials::for_ids(1000, 2000, Vec::new()),
+            ..Start::default()
+        };
+        let mut proc = Process::<MockResources>::with_descriptors(
+            abi,
+            NonZeroU32::new(77).unwrap(),
+            0x10_0000,
+            standard_streams::<MockResources>(),
+            start,
+        );
+        let mut mem = Memory::new(8192);
+        let mut plat = Platform {
+            net: MockNet::default(),
+            now: 0,
+        };
+
+        // Unbound AF_UNIX reports SO_PEERCRED = {0, -1, -1}.
+        let unbound = call_op(
+            &mut proc,
+            abi,
+            Operation::Socket,
+            [AF_UNIX, SOCK_DGRAM, 0, 0, 0, 0],
+            &mut mem,
+            &mut plat,
+        );
+        mem.write(64, &12u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Getsockopt,
+                [unbound, SOL_SOCKET, SO_PEERCRED, 80, 64, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        let mut uc = [0u8; 12];
+        mem.read(80, &mut uc).unwrap();
+        assert_eq!(i32::from_le_bytes(uc[0..4].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(uc[4..8].try_into().unwrap()), u32::MAX);
+        assert_eq!(u32::from_le_bytes(uc[8..12].try_into().unwrap()), u32::MAX);
+
+        // SO_PEERCRED is read-only (ENOPROTOOPT on setsockopt).
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Setsockopt,
+                [unbound, SOL_SOCKET, SO_PEERCRED, 80, 12, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            ENOPROTOOPT.wrapping_neg()
+        );
+
+        // Connected SOCK_SEQPACKET pair records creator's (77, 1000, 2000).
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Socketpair,
+                [AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0, 100, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        let mut sv = [0u8; 8];
+        mem.read(100, &mut sv).unwrap();
+        let s0 = i32::from_le_bytes(sv[0..4].try_into().unwrap()) as u64;
+        let s1 = i32::from_le_bytes(sv[4..8].try_into().unwrap()) as u64;
+
+        mem.write(64, &12u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Getsockopt,
+                [s1, SOL_SOCKET, SO_PEERCRED, 80, 64, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        mem.read(80, &mut uc).unwrap();
+        assert_eq!(i32::from_le_bytes(uc[0..4].try_into().unwrap()), 77);
+        assert_eq!(u32::from_le_bytes(uc[4..8].try_into().unwrap()), 1000);
+        assert_eq!(u32::from_le_bytes(uc[8..12].try_into().unwrap()), 2000);
+
+        // Sending while SO_PASSCRED == 0 suppresses SCM_CREDENTIALS even if explicitly sent.
+        let own_cred = encode_scm_creds_cmsg(77, 1000, 2000);
+        mem.write(200, b"a").unwrap();
+        mem.write(300, &own_cred).unwrap();
+        write_msghdr(&mut mem, 400, 464, 200, 1, 300, 32);
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Sendmsg,
+                [s0, 400, 0, 0, 0, 0],
+                &mut mem,
+                &mut plat
+            ),
+            1
+        );
+        write_msghdr(&mut mem, 500, 564, 600, 16, 700, 64);
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Recvmsg,
+                [s1, 500, 0, 0, 0, 0],
+                &mut mem,
+                &mut plat
+            ),
+            1
+        );
+        let mut ctl_len = [0u8; 8];
+        mem.read(540, &mut ctl_len).unwrap();
+        assert_eq!(u64::from_le_bytes(ctl_len), 0);
+
+        // Spoofing pid/uid/gid without capabilities fails with EPERM.
+        for bad in [
+            encode_scm_creds_cmsg(78, 1000, 2000),
+            encode_scm_creds_cmsg(77, 0, 2000),
+            encode_scm_creds_cmsg(77, 1000, 0),
+        ] {
+            mem.write(300, &bad).unwrap();
+            write_msghdr(&mut mem, 400, 464, 200, 1, 300, 32);
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Sendmsg,
+                    [s0, 400, 0, 0, 0, 0],
+                    &mut mem,
+                    &mut plat
+                ),
+                EPERM.wrapping_neg()
+            );
+        }
+
+        // Send a plain message BEFORE SO_PASSCRED is enabled -> receives overflow creds (0, 65534, 65534).
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Sendto,
+                [s0, 200, 1, 0, 0, 0],
+                &mut mem,
+                &mut plat
+            ),
+            1
+        );
+        mem.write(120, &1i32.to_le_bytes()).unwrap();
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Setsockopt,
+                [s1, SOL_SOCKET, SO_PASSCRED, 120, 4, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        mem.write(124, &4u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Getsockopt,
+                [s1, SOL_SOCKET, SO_PASSCRED, 128, 124, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        let mut pc_out = [0u8; 4];
+        mem.read(128, &mut pc_out).unwrap();
+        assert_eq!(i32::from_le_bytes(pc_out), 1);
+
+        write_msghdr(&mut mem, 500, 564, 600, 16, 700, 64);
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Recvmsg,
+                [s1, 500, 0, 0, 0, 0],
+                &mut mem,
+                &mut plat
+            ),
+            1
+        );
+        let mut rctl = [0u8; 32];
+        mem.read(700, &mut rctl).unwrap();
+        assert_eq!(u64::from_le_bytes(rctl[0..8].try_into().unwrap()), 28);
+        assert_eq!(i32::from_le_bytes(rctl[8..12].try_into().unwrap()), 1);
+        assert_eq!(i32::from_le_bytes(rctl[12..16].try_into().unwrap()), 2);
+        assert_eq!(i32::from_le_bytes(rctl[16..20].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(rctl[20..24].try_into().unwrap()), 65_534);
+        assert_eq!(u32::from_le_bytes(rctl[24..28].try_into().unwrap()), 65_534);
+
+        // Sending AFTER SO_PASSCRED is enabled attaches implicit (77, 1000, 2000) AND
+        // emits SCM_CREDENTIALS before SCM_RIGHTS when both are present.
+        let rights = encode_scm_rights_cmsg(&[unbound as i32]);
+        mem.write(300, &rights).unwrap();
+        write_msghdr(&mut mem, 400, 464, 200, 1, 300, rights.len() as u64);
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Sendmsg,
+                [s0, 400, 0, 0, 0, 0],
+                &mut mem,
+                &mut plat
+            ),
+            1
+        );
+        write_msghdr(&mut mem, 500, 564, 600, 16, 700, 128);
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Recvmsg,
+                [s1, 500, 0, 0, 0, 0],
+                &mut mem,
+                &mut plat
+            ),
+            1
+        );
+        mem.read(540, &mut ctl_len).unwrap();
+        assert_eq!(u64::from_le_bytes(ctl_len), 32 + 24);
+        let mut both = [0u8; 56];
+        mem.read(700, &mut both).unwrap();
+        // First cmsg: SCM_CREDENTIALS (77, 1000, 2000).
+        assert_eq!(i32::from_le_bytes(both[12..16].try_into().unwrap()), 2);
+        assert_eq!(i32::from_le_bytes(both[16..20].try_into().unwrap()), 77);
+        assert_eq!(u32::from_le_bytes(both[20..24].try_into().unwrap()), 1000);
+        assert_eq!(u32::from_le_bytes(both[24..28].try_into().unwrap()), 2000);
+        // Second cmsg: SCM_RIGHTS carrying the received fd.
+        assert_eq!(i32::from_le_bytes(both[44..48].try_into().unwrap()), 1);
+        let rx_fd = i32::from_le_bytes(both[48..52].try_into().unwrap());
+        assert!(rx_fd >= 0);
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Close,
+                [rx_fd as u64, 0, 0, 0, 0, 0],
+                &mut mem,
+                &mut plat
+            ),
+            0
+        );
+
+        // Root process (CAP_SYS_ADMIN | CAP_SETUID | CAP_SETGID) can send explicit credentials.
+        let mut root_proc = new_process(abi);
+        assert_eq!(
+            call_op(
+                &mut root_proc,
+                abi,
+                Operation::Socketpair,
+                [AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, 100, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        mem.read(100, &mut sv).unwrap();
+        let r0 = i32::from_le_bytes(sv[0..4].try_into().unwrap()) as u64;
+        let r1 = i32::from_le_bytes(sv[4..8].try_into().unwrap()) as u64;
+        mem.write(120, &1i32.to_le_bytes()).unwrap();
+        assert_eq!(
+            call_op(
+                &mut root_proc,
+                abi,
+                Operation::Setsockopt,
+                [r1, SOL_SOCKET, SO_PASSCRED, 120, 4, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        let spoof = encode_scm_creds_cmsg(555, 1234, 5678);
+        mem.write(300, &spoof).unwrap();
+        write_msghdr(&mut mem, 400, 464, 200, 1, 300, 32);
+        assert_eq!(
+            call_op(
+                &mut root_proc,
+                abi,
+                Operation::Sendmsg,
+                [r0, 400, 0, 0, 0, 0],
+                &mut mem,
+                &mut plat
+            ),
+            1
+        );
+        write_msghdr(&mut mem, 500, 564, 600, 16, 700, 64);
+        assert_eq!(
+            call_op(
+                &mut root_proc,
+                abi,
+                Operation::Recvmsg,
+                [r1, 500, 0, 0, 0, 0],
+                &mut mem,
+                &mut plat
+            ),
+            1
+        );
+        mem.read(700, &mut rctl).unwrap();
+        assert_eq!(i32::from_le_bytes(rctl[16..20].try_into().unwrap()), 555);
+        assert_eq!(u32::from_le_bytes(rctl[20..24].try_into().unwrap()), 1234);
+        assert_eq!(u32::from_le_bytes(rctl[24..28].try_into().unwrap()), 5678);
+    }
+}

@@ -1,6 +1,6 @@
 use crate::{
-    DescriptorSlots, Epoll, EventFd, FifoReadWrite, FifoReader, FifoWriter, OpenFile, PseudoDevice,
-    PtyMaster, PtySlave, ReadinessEpoch, Socket, SocketNetwork,
+    DescriptorSlots, Epoll, EventFd, FifoReadWrite, FifoReader, FifoWriter, OpenFile, PidFd,
+    PseudoDevice, PtyMaster, PtySlave, ReadinessEpoch, SignalFd, Socket, SocketNetwork, TimerFd,
 };
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -109,6 +109,18 @@ impl core::fmt::Debug for OpenDescriptionToken {
     }
 }
 
+/// One open file description transferred via `AF_UNIX` `SCM_RIGHTS`.
+///
+/// Carries the underlying descriptor and its shared [`OpenDescription`]
+/// (status flags and open-file-description identity), deliberately excluding
+/// the sender's per-slot `close_on_exec` flag so the receiver applies its own
+/// `MSG_CMSG_CLOEXEC` setting without altering access rights or mount bounds.
+#[derive(Clone)]
+pub struct PassedDescriptor<File: Clone, Net: SocketNetwork, Data: Clone> {
+    pub descriptor: FileDescriptor<File, Net, Data>,
+    pub description: OpenDescription,
+}
+
 /// ABI-independent descriptor resources. The file adapter provides the
 /// platform's backing file object and `Net` the network its sockets live
 /// on; UNIX object ownership, sockets included, is common to every ABI.
@@ -200,6 +212,9 @@ pub enum FileDescriptor<File: Clone, Net: SocketNetwork, Data: Clone> {
     FifoWrite(FifoWriter),
     FifoReadWrite(FifoReadWrite),
     Event(EventFd),
+    Timer(TimerFd),
+    Signal(SignalFd),
+    PidFd(PidFd),
     Preopen {
         guest_name: String,
         descriptor: File,
@@ -209,7 +224,7 @@ pub enum FileDescriptor<File: Clone, Net: SocketNetwork, Data: Clone> {
     PseudoDevice(PseudoDevice),
     PtyMaster(PtyMaster),
     PtySlave(PtySlave),
-    Socket(Socket<Net>),
+    Socket(Socket<Net, File, Data>),
     Epoll(Epoll<Data>),
 }
 
@@ -230,6 +245,9 @@ impl<File: Clone, Net: SocketNetwork, Data: Clone> FileDescriptor<File, Net, Dat
             Self::FifoWrite(writer) => writer.readiness_epoch(),
             Self::FifoReadWrite(rw) => rw.readiness_epoch(),
             Self::Event(event) => event.readiness_epoch(),
+            Self::Timer(timer) => timer.readiness_epoch(),
+            Self::Signal(signal) => signal.readiness_epoch(),
+            Self::PidFd(pidfd) => pidfd.readiness_epoch(),
             Self::PtyMaster(master) => master.readiness_epoch(),
             Self::PtySlave(slave) => slave.readiness_epoch(),
             Self::Socket(socket) => socket.readiness_epoch(),
@@ -275,6 +293,23 @@ impl<File: Clone, Net: SocketNetwork, Data: Clone> FileDescriptorEntry<File, Net
     /// True when both slots refer to the same open file description.
     pub fn same_description(&self, other: &Self) -> bool {
         self.description.ptr_eq(&other.description)
+    }
+    /// Clones this entry's open file description for `AF_UNIX` `SCM_RIGHTS`
+    /// transfer, omitting the sender's per-slot `close_on_exec` flag.
+    pub fn to_passed(&self) -> PassedDescriptor<File, Net, Data> {
+        PassedDescriptor {
+            descriptor: self.descriptor.clone(),
+            description: self.description.clone(),
+        }
+    }
+    /// Materializes a received `SCM_RIGHTS` open file description into a new
+    /// descriptor slot with `close_on_exec` set according to `MSG_CMSG_CLOEXEC`.
+    pub fn from_passed(passed: PassedDescriptor<File, Net, Data>, close_on_exec: bool) -> Self {
+        Self {
+            descriptor: passed.descriptor,
+            close_on_exec,
+            description: passed.description,
+        }
     }
 }
 

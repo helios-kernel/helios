@@ -18,6 +18,7 @@ use helios_unix::{
 };
 
 mod drm;
+mod event_fds;
 mod fs;
 mod fs_extra;
 mod futex;
@@ -76,7 +77,7 @@ pub use fs::{
 };
 pub use icmp::{IPPROTO_ICMP, IPPROTO_ICMPV6, IcmpDatagram};
 pub use io::Clock;
-pub use memory::{FileVmaLookup, VmaBacking};
+pub use memory::{FileVmaLookup, ProcMapsSnapshot, ProcVmaSummary, VmaBacking, VmaMeta};
 pub use netlink::{AF_NETLINK, NETLINK_ROUTE};
 pub use packet::AF_PACKET;
 pub use process::{
@@ -444,6 +445,16 @@ pub trait VirtualMemory: UserMemory {
         Ok(())
     }
 
+    /// Installs or removes lightweight guard-page markers over `[address, address + length)`.
+    fn set_guard_pages(
+        &mut self,
+        _address: u64,
+        _length: u64,
+        _guarded: bool,
+    ) -> Result<(), MapError> {
+        Ok(())
+    }
+
     /// Maps `[address, address + length)` directly onto a hardware device
     /// region starting at `device_offset`.
     fn map_device_at(
@@ -733,6 +744,7 @@ struct ProcessShared<R: Resources> {
     cwd: Arc<spin::Mutex<String>>,
     root: Arc<spin::Mutex<String>>,
     shared_mappings: Arc<spin::Mutex<Vec<memory::SharedFileMapping<R::File>>>>,
+    vma_meta: Arc<spin::Mutex<Vec<memory::VmaMeta>>>,
     next_shm_attach_id: AtomicU64,
     stdin_lock: RawMutex,
     stdin_carry: spin::Mutex<Bytes>,
@@ -776,6 +788,53 @@ pub struct Process<R: Resources> {
     clear_child_tid: u64,
     robust_list: Arc<AtomicU64>,
     exited: bool,
+}
+
+/// Shared handle to a process's live VMA metadata, shared mappings, and program
+/// break bounds for rendering `/proc/<pid>/maps` and `smaps`.
+pub struct ProcMapsSource<R: Resources> {
+    shared_mappings: Arc<spin::Mutex<Vec<memory::SharedFileMapping<R::File>>>>,
+    vma_meta: Arc<spin::Mutex<Vec<memory::VmaMeta>>>,
+    program_break: Arc<spin::Mutex<memory::ProgramBreak>>,
+}
+
+impl<R: Resources> Clone for ProcMapsSource<R> {
+    fn clone(&self) -> Self {
+        Self {
+            shared_mappings: self.shared_mappings.clone(),
+            vma_meta: self.vma_meta.clone(),
+            program_break: self.program_break.clone(),
+        }
+    }
+}
+
+impl<R: Resources> ProcMapsSource<R> {
+    pub fn snapshot(&self) -> ProcMapsSnapshot {
+        let shared = self
+            .shared_mappings
+            .lock()
+            .iter()
+            .map(|m| ProcVmaSummary {
+                start: m.start,
+                end: m.start.saturating_add(m.len),
+                is_shared: m.backing.is_shared(),
+                offset: match &m.backing {
+                    memory::MappingBacking::SharedFile { file_offset, .. }
+                    | memory::MappingBacking::PrivateFile { file_offset, .. } => *file_offset,
+                    memory::MappingBacking::SharedAnon { object_offset, .. }
+                    | memory::MappingBacking::SysvShm { object_offset, .. } => *object_offset,
+                },
+            })
+            .collect();
+        let meta = self.vma_meta.lock().clone();
+        let (brk_start, brk_current) = self.program_break.lock().bounds();
+        ProcMapsSnapshot {
+            shared,
+            meta,
+            brk_start,
+            brk_current,
+        }
+    }
 }
 
 impl<R: Resources> Process<R> {
@@ -857,6 +916,7 @@ impl<R: Resources> Process<R> {
                 cwd: Arc::new(spin::Mutex::new(initial_cwd)),
                 root: Arc::new(spin::Mutex::new(String::from("/"))),
                 shared_mappings: Arc::new(spin::Mutex::new(Vec::new())),
+                vma_meta: Arc::new(spin::Mutex::new(Vec::new())),
                 next_shm_attach_id: AtomicU64::new(1),
                 stdin_lock: RawMutex::new(),
                 stdin_carry: spin::Mutex::new(initial_stdin_carry),
@@ -1141,6 +1201,22 @@ impl<R: Resources> Process<R> {
         self.credentials.clone()
     }
 
+    /// Returns a handle for snapshotting VMA metadata, shared mappings, and
+    /// program break bounds into `/proc/<pid>/maps` and `smaps`.
+    pub fn maps_source(&self) -> ProcMapsSource<R> {
+        ProcMapsSource {
+            shared_mappings: self.shared.shared_mappings.clone(),
+            vma_meta: self.shared.vma_meta.clone(),
+            program_break: self.shared.program_break.clone(),
+        }
+    }
+
+    /// Snapshot of tracked VMA metadata (`MADV_DONTFORK`, `MADV_DONTDUMP`,
+    /// `MADV_HUGEPAGE`, `PR_SET_VMA_ANON_NAME`).
+    pub fn vma_meta_snapshot(&self) -> Vec<VmaMeta> {
+        self.shared.vma_meta.lock().clone()
+    }
+
     /// If a non-leader thread called `execve`, transitions its thread ID to
     /// the thread-group leader (`tid == pid`), matching Linux `de_thread`.
     fn normalize_exec_leader(&mut self) {
@@ -1228,6 +1304,7 @@ impl<R: Resources> Process<R> {
             cwd: Arc::new(spin::Mutex::new(self.shared.cwd.lock().clone())),
             root: Arc::new(spin::Mutex::new(self.shared.root.lock().clone())),
             shared_mappings: Arc::new(spin::Mutex::new(Vec::new())),
+            vma_meta: Arc::new(spin::Mutex::new(Vec::new())),
             next_shm_attach_id: AtomicU64::new(1),
             stdin_lock: RawMutex::new(),
             stdin_carry: spin::Mutex::new(self.shared.stdin_carry.lock().clone()),
@@ -1588,12 +1665,17 @@ pub async fn dispatch<
             };
             if let Some(entry) = closed {
                 let is_memfd = matches!(&entry.descriptor, Descriptor::<R>::File(open) if output.memfd_handle(open.node()).is_some());
+                let is_unix_pair =
+                    matches!(&entry.descriptor, Descriptor::<R>::Socket(sock) if sock.is_pair());
                 fs_extra::release_posix_locks_for_entry(process, &entry, output);
                 drop(entry);
                 if is_memfd {
                     output.reap_memfds();
                     shm::sync_process_memfds(process, output);
                 } else {
+                    if is_unix_pair {
+                        output.reap_memfds();
+                    }
                     output.sync_process_fds(process.pid().get());
                 }
             }
@@ -1624,12 +1706,16 @@ pub async fn dispatch<
                 (res, prev, src_memfd)
             };
             let mut touched_memfd = src_is_memfd && result <= i32::MAX as u64;
+            let mut overwritten_unix_pair = false;
             if result <= i32::MAX as u64
                 && let Some(entry) = overwritten
             {
                 if matches!(&entry.descriptor, Descriptor::<R>::File(open) if output.memfd_handle(open.node()).is_some())
                 {
                     touched_memfd = true;
+                } else if matches!(&entry.descriptor, Descriptor::<R>::Socket(sock) if sock.is_pair())
+                {
+                    overwritten_unix_pair = true;
                 }
                 fs_extra::release_posix_locks_for_entry(process, &entry, output);
                 drop(entry);
@@ -1638,13 +1724,20 @@ pub async fn dispatch<
                 output.reap_memfds();
                 shm::sync_process_memfds(process, output);
             } else if result <= i32::MAX as u64 {
+                if overwritten_unix_pair {
+                    output.reap_memfds();
+                }
                 output.sync_process_fds(process.pid().get());
             }
             SyscallOutcome::Return(result)
         }
         Operation::Fcntl => {
             let cmd = arguments[1] as u32;
-            if matches!(cmd, 5..=7) {
+            if matches!(
+                cmd,
+                fs_extra::F_GETLK..=fs_extra::F_SETLKW
+                    | fs_extra::F_OFD_GETLK..=fs_extra::F_OFD_SETLKW
+            ) {
                 dispatch_fs_extra(operation, process, arguments, memory, output).await
             } else if matches!(cmd, shm::F_ADD_SEALS | shm::F_GET_SEALS) {
                 SyscallOutcome::Return(shm::fcntl_seals(
@@ -1691,6 +1784,42 @@ pub async fn dispatch<
             }
             SyscallOutcome::Return(res)
         }
+        Operation::TimerfdCreate => {
+            let res = event_fds::timerfd_create(process, arguments);
+            if res <= i32::MAX as u64 {
+                output.sync_process_fds(process.pid().get());
+            }
+            SyscallOutcome::Return(res)
+        }
+        Operation::TimerfdSettime => SyscallOutcome::Return(
+            event_fds::timerfd_settime(process, arguments, memory, output).await,
+        ),
+        Operation::TimerfdGettime => SyscallOutcome::Return(
+            event_fds::timerfd_gettime(process, arguments, memory, output).await,
+        ),
+        Operation::Signalfd | Operation::Signalfd4 => {
+            let res = event_fds::signalfd(
+                process,
+                arguments,
+                memory,
+                operation == Operation::Signalfd4,
+            )
+            .await;
+            if res <= i32::MAX as u64 {
+                output.sync_process_fds(process.pid().get());
+            }
+            SyscallOutcome::Return(res)
+        }
+        Operation::PidfdOpen => {
+            let res = event_fds::pidfd_open(process, arguments);
+            if res <= i32::MAX as u64 {
+                output.sync_process_fds(process.pid().get());
+            }
+            SyscallOutcome::Return(res)
+        }
+        Operation::PidfdSendSignal => {
+            SyscallOutcome::Return(event_fds::pidfd_send_signal(process, arguments, memory).await)
+        }
         Operation::EpollCreate | Operation::EpollCreate1 => {
             let res = io::epoll_create::<R>(
                 &mut process.shared.descriptors.lock(),
@@ -1705,11 +1834,7 @@ pub async fn dispatch<
         Operation::Mprotect => {
             SyscallOutcome::Return(memory::mprotect(process, abi, arguments, memory))
         }
-        Operation::Brk => SyscallOutcome::Return(process.shared.program_break.lock().set(
-            abi,
-            arguments[0],
-            memory,
-        )),
+        Operation::Brk => SyscallOutcome::Return(memory::brk(process, abi, arguments[0], memory)),
         Operation::Shmget => SyscallOutcome::Return(shm::shmget(process, arguments, output)),
         Operation::Shmdt => SyscallOutcome::Return(shm::shmdt(process, arguments, memory, output)),
         Operation::SchedGetscheduler => {
@@ -1873,8 +1998,10 @@ async fn dispatch_signal_ipc<
             SyscallOutcome::Return(futex::get_robust_list(process, arguments, memory).await)
         }
         Operation::Socketpair => {
+            let ctx = socket_context(process);
             let res =
-                socket::socketpair::<R, _>(&process.shared.descriptors, arguments, memory).await;
+                socket::socketpair::<R, _>(&process.shared.descriptors, arguments, ctx, memory)
+                    .await;
             if res == 0 {
                 output.sync_process_fds(process.pid().get());
             }
@@ -2572,7 +2699,14 @@ async fn dispatch_socket<
                 ))
                 .await
             {
-                signal::WaitOutcome::Ready(res) => SyscallOutcome::Return(res),
+                signal::WaitOutcome::Ready((res, fds_touched)) => {
+                    if fds_touched {
+                        process.sync_memfds(output);
+                        output.reap_memfds();
+                        output.sync_process_fds(process.pid().get());
+                    }
+                    SyscallOutcome::Return(res)
+                }
                 signal::WaitOutcome::Interrupted => SyscallOutcome::RestartSys,
             }
         }
@@ -2586,10 +2720,17 @@ async fn dispatch_socket<
             )
             .await,
         ),
-        Operation::Recvmmsg => SyscallOutcome::Return(
-            socket::recvmmsg::<R, _, _>(&process.shared.descriptors, arguments, memory, output)
-                .await,
-        ),
+        Operation::Recvmmsg => {
+            let (res, fds_touched) =
+                socket::recvmmsg::<R, _, _>(&process.shared.descriptors, arguments, memory, output)
+                    .await;
+            if fds_touched {
+                process.sync_memfds(output);
+                output.reap_memfds();
+                output.sync_process_fds(process.pid().get());
+            }
+            SyscallOutcome::Return(res)
+        }
         Operation::Shutdown => SyscallOutcome::Return(
             socket::shutdown::<R, _>(&process.shared.descriptors, arguments, output).await,
         ),
@@ -2627,7 +2768,7 @@ async fn dispatch_socket<
 async fn read<
     R: Resources,
     M: UserMemory,
-    O: Stdio + System + Filesystem<R> + Network<R::Network>,
+    O: Stdio + Clock + System + Filesystem<R> + Network<R::Network>,
 >(
     process: &Process<R>,
     args: [u64; 6],
@@ -2728,8 +2869,17 @@ fn socket_context<R: Resources>(process: &Process<R>) -> socket::SocketContext {
     let creds = process.credentials.lock();
     socket::SocketContext {
         pid: process.shared.identity.id().get() as u32,
+        ruid: creds.user.real,
+        euid: creds.user.effective,
+        suid: creds.user.saved,
+        rgid: creds.group.real,
+        egid: creds.group.effective,
+        sgid: creds.group.saved,
         cap_net_admin: creds.capabilities.has_effective(CAP_NET_ADMIN),
         cap_net_raw: creds.capabilities.has_effective(CAP_NET_RAW),
+        cap_sys_admin: creds.capabilities.has_effective(CAP_SYS_ADMIN),
+        cap_setuid: creds.capabilities.has_effective(CAP_SETUID),
+        cap_setgid: creds.capabilities.has_effective(CAP_SETGID),
     }
 }
 

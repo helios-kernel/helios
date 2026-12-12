@@ -1765,7 +1765,11 @@ fn synthetic_stat<R: Resources, T: tty::Tty>(entry: &Entry<R>, tty: &T) -> FileS
         }
         FileDescriptor::NullDevice => (NodeKind::CharacterDevice, 0o666, 0, 0),
         FileDescriptor::Socket(_) => (NodeKind::Socket, 0o777, 0, 0),
-        FileDescriptor::Event(_) | FileDescriptor::Epoll(_) => (NodeKind::File, 0o600, 0, 0),
+        FileDescriptor::Event(_)
+        | FileDescriptor::Timer(_)
+        | FileDescriptor::Signal(_)
+        | FileDescriptor::PidFd(_)
+        | FileDescriptor::Epoll(_) => (NodeKind::File, 0o600, 0, 0),
         FileDescriptor::File(_) | FileDescriptor::Preopen { .. } => (NodeKind::File, 0o644, 0, 0),
         FileDescriptor::PseudoDevice(_)
         | FileDescriptor::FifoRead(_)
@@ -3082,7 +3086,11 @@ pub(super) fn prepare_mmap_pseudo_zero<R: Resources>(
     Ok([hint, length, prot, flags | MAP_ANONYMOUS, fd_raw, offset])
 }
 
-pub(super) async fn pread64<R: Resources, M: UserMemory, O: Stdio + System + Filesystem<R>>(
+pub(super) async fn pread64<
+    R: Resources,
+    M: UserMemory,
+    O: Stdio + Clock + System + Filesystem<R>,
+>(
     process: &Process<R>,
     args: [u64; 6],
     memory: &mut M,
@@ -3201,7 +3209,7 @@ async fn read_iovecs<M: UserMemory>(
 pub(super) async fn readv_common<
     R: Resources,
     M: UserMemory,
-    O: Stdio + System + Filesystem<R> + Network<R::Network>,
+    O: Stdio + Clock + System + Filesystem<R> + Network<R::Network>,
 >(
     process: &Process<R>,
     args: [u64; 6],
@@ -3786,11 +3794,14 @@ pub(super) fn close_range<R: Resources, F: Filesystem<R>>(
         }
     }
     let mut closed_memfd = false;
+    let mut closed_unix_pair = false;
     for entry in &closed_entries {
         if let Some(open) = entry_file::<R>(entry)
             && fs.memfd_handle(open.node()).is_some()
         {
             closed_memfd = true;
+        } else if matches!(&entry.descriptor, Descriptor::<R>::Socket(sock) if sock.is_pair()) {
+            closed_unix_pair = true;
         }
         super::fs_extra::release_posix_locks_for_entry(process, entry, fs);
     }
@@ -3800,6 +3811,9 @@ pub(super) fn close_range<R: Resources, F: Filesystem<R>>(
         fs.reap_memfds();
         super::shm::sync_process_memfds(process, fs);
     } else if closed_any {
+        if closed_unix_pair {
+            fs.reap_memfds();
+        }
         fs.sync_process_fds(process.pid().get());
     }
     0

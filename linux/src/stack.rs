@@ -44,6 +44,9 @@ pub struct InitialStack {
     pub base: u64,
     /// The stack pointer at entry: 16-byte aligned, at `argc`.
     pub pointer: u64,
+    /// Binary auxiliary vector (`Elf64_auxv_t` pairs including terminating
+    /// `AT_NULL`) matching the initial stack, for `/proc/<pid>/auxv`.
+    pub auxv: Vec<u8>,
 }
 
 // System V ABI and Linux `include/uapi/linux/auxvec.h` auxiliary tags.
@@ -116,7 +119,7 @@ pub fn build(startup: &Startup<'_>, top: u64) -> Result<InitialStack, Error> {
     vector.push(0);
     vector.extend_from_slice(&environment);
     vector.push(0);
-    vector.extend_from_slice(&[
+    let auxv_words = [
         AT_PHDR,
         startup.headers.address,
         AT_PHENT,
@@ -147,7 +150,12 @@ pub fn build(startup: &Startup<'_>, top: u64) -> Result<InitialStack, Error> {
         executable,
         AT_NULL,
         0,
-    ]);
+    ];
+    let mut auxv = Vec::with_capacity(auxv_words.len() * 8);
+    for &word in &auxv_words {
+        auxv.extend_from_slice(&word.to_le_bytes());
+    }
+    vector.extend_from_slice(&auxv_words);
     debug_assert_eq!(vector.len(), words);
     for (index, word) in vector.into_iter().enumerate() {
         let at = offset(pointer) + index * 8;
@@ -157,5 +165,6 @@ pub fn build(startup: &Startup<'_>, top: u64) -> Result<InitialStack, Error> {
         bytes,
         base,
         pointer,
+        auxv,
     })
 }

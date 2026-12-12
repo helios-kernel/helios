@@ -1543,7 +1543,7 @@ impl<R: Resources> Process<R> {
 
     /// `prctl(option, arg2, arg3, arg4, arg5)` (`kernel/sys.c` `sys_prctl`,
     /// Linux v6.12).
-    pub(super) async fn prctl<M: UserMemory>(&mut self, args: [u64; 6], memory: &mut M) -> u64 {
+    pub(super) async fn prctl<M: VirtualMemory>(&mut self, args: [u64; 6], memory: &mut M) -> u64 {
         // `include/uapi/linux/prctl.h`, Linux v6.12.
         const PR_SET_PDEATHSIG: i32 = 1;
         const PR_GET_PDEATHSIG: i32 = 2;
@@ -1555,16 +1555,24 @@ impl<R: Resources> Process<R> {
         const PR_GET_NAME: i32 = 16;
         const PR_CAPBSET_READ: i32 = 23;
         const PR_CAPBSET_DROP: i32 = 24;
+        const PR_SET_TIMERSLACK: i32 = 29;
+        const PR_GET_TIMERSLACK: i32 = 30;
         const PR_SET_CHILD_SUBREAPER: i32 = 36;
         const PR_GET_CHILD_SUBREAPER: i32 = 37;
         const PR_SET_NO_NEW_PRIVS: i32 = 38;
         const PR_GET_NO_NEW_PRIVS: i32 = 39;
         const PR_CAP_AMBIENT: i32 = 47;
+        const PR_SET_VMA: i32 = 0x5356_4d41;
 
         const PR_CAP_AMBIENT_IS_SET: u64 = 1;
         const PR_CAP_AMBIENT_RAISE: u64 = 2;
         const PR_CAP_AMBIENT_LOWER: u64 = 3;
         const PR_CAP_AMBIENT_CLEAR_ALL: u64 = 4;
+
+        const PR_SET_VMA_ANON_NAME: u64 = 0;
+        /// Maximum buffer length including NUL (`include/linux/mm_types.h`
+        /// `ANON_VMA_NAME_MAX_LEN = 80`: at most 79 name bytes + NUL).
+        const ANON_VMA_NAME_MAX_LEN: usize = 80;
 
         match args[0] as u32 as i32 {
             PR_SET_PDEATHSIG => {
@@ -1647,6 +1655,17 @@ impl<R: Resources> Process<R> {
                 creds.capabilities.bounding &= !(1u64 << cap);
                 0
             }
+            PR_SET_TIMERSLACK => {
+                let slack = args[1];
+                let mut sched = self.sched.lock();
+                sched.timer_slack_ns = if slack == 0 {
+                    sched.default_timer_slack_ns
+                } else {
+                    slack
+                };
+                0
+            }
+            PR_GET_TIMERSLACK => self.sched.lock().timer_slack_ns,
             PR_SET_CHILD_SUBREAPER => {
                 self.shared
                     .pids
@@ -1708,6 +1727,55 @@ impl<R: Resources> Process<R> {
                 }
                 _ => errno(EINVAL),
             },
+            PR_SET_VMA => {
+                if args[1] != PR_SET_VMA_ANON_NAME {
+                    return errno(EINVAL);
+                }
+                let addr = args[2];
+                let len = args[3];
+                let name_ptr = args[4];
+                if addr & 4095 != 0 {
+                    return errno(EINVAL);
+                }
+                let name = if name_ptr == 0 {
+                    None
+                } else {
+                    let mut raw = Vec::new();
+                    let mut found_nul = false;
+                    for i in 0..ANON_VMA_NAME_MAX_LEN {
+                        let mut byte = [0u8; 1];
+                        if memory
+                            .read(name_ptr.wrapping_add(i as u64), &mut byte)
+                            .await
+                            .is_err()
+                        {
+                            return errno(EFAULT);
+                        }
+                        if byte[0] == 0 {
+                            found_nul = true;
+                            break;
+                        }
+                        // `mm/vma.c` / `kernel/sys.c` `is_valid_name_char`:
+                        // printable ASCII (0x20..=0x7e) excluding `\`, `` ` ``,
+                        // `$`, `[`, `]`.
+                        let b = byte[0];
+                        if !(0x20..=0x7e).contains(&b)
+                            || matches!(b, b'\\' | b'`' | b'$' | b'[' | b']')
+                        {
+                            return errno(EINVAL);
+                        }
+                        raw.push(b);
+                    }
+                    if !found_nul {
+                        return errno(EINVAL);
+                    }
+                    let Ok(s) = alloc::string::String::from_utf8(raw) else {
+                        return errno(EINVAL);
+                    };
+                    Some(s)
+                };
+                super::memory::set_anon_vma_name(self, addr, len, name, memory)
+            }
             _ => errno(EINVAL),
         }
     }

@@ -1246,7 +1246,7 @@ fn wasix_socket_kind(socktype: i32) -> Result<SocketKind, i32> {
 /// The WASIX socket type of a socket kind.
 pub(super) const fn wasix_socket_type(kind: SocketKind) -> i32 {
     match kind {
-        SocketKind::Stream => WASIX_SOCK_TYPE_STREAM,
+        SocketKind::Stream | SocketKind::SeqPacket => WASIX_SOCK_TYPE_STREAM,
         SocketKind::Datagram => WASIX_SOCK_TYPE_DGRAM,
         SocketKind::Raw => WASIX_SOCK_TYPE_RAW,
     }
@@ -1291,7 +1291,7 @@ where
     let descriptor = Preview1Descriptor::Socket(match wasix_socket_kind(socktype) {
         Ok(SocketKind::Stream) => UnixSocket::<Net, VsockImpl>::tcp(family),
         Ok(SocketKind::Datagram) => UnixSocket::<Net, VsockImpl>::udp(family),
-        Ok(SocketKind::Raw) => return p1::errno::INVAL,
+        Ok(SocketKind::Raw | SocketKind::SeqPacket) => return p1::errno::INVAL,
         Err(errno) => return errno,
     });
     let fd = match caller.data_mut().descriptors.insert(descriptor) {

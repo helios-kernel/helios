@@ -17,11 +17,13 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static void die(const char *msg) {
@@ -446,9 +448,233 @@ static void test_etc_and_localhost_resolution(void) {
     freeaddrinfo(res);
 }
 
+static void test_af_unix_scm_and_seqpacket(void) {
+    /* SOCK_SEQPACKET boundaries, truncation, MSG_PEEK, 0-byte packet, and SO_PEERCRED. */
+    int sv[2] = {-1, -1};
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv) == 0,
+          "socketpair SOCK_SEQPACKET");
+
+    int opt = 0;
+    socklen_t optlen = sizeof(opt);
+    CHECK(getsockopt(sv[0], SOL_SOCKET, SO_TYPE, &opt, &optlen) == 0 && opt == SOCK_SEQPACKET,
+          "SO_TYPE == SOCK_SEQPACKET");
+
+    struct ucred cred = {0};
+    optlen = sizeof(cred);
+    CHECK(getsockopt(sv[1], SOL_SOCKET, SO_PEERCRED, &cred, &optlen) == 0 &&
+          optlen == sizeof(cred) && cred.pid == getpid() &&
+          cred.uid == geteuid() && cred.gid == getegid(),
+          "SO_PEERCRED on SOCK_SEQPACKET pair");
+
+    /* Zero-length packet is delivered distinctly from EAGAIN / EOF. */
+    CHECK(send(sv[0], "", 0, 0) == 0, "seqpacket 0-byte send");
+    char buf[32] = {0};
+    CHECK(recv(sv[1], buf, sizeof(buf), 0) == 0, "seqpacket 0-byte recv");
+    errno = 0;
+    CHECK(recv(sv[1], buf, sizeof(buf), 0) == -1 && (errno == EAGAIN || errno == EWOULDBLOCK),
+          "seqpacket empty after 0-byte recv -> EAGAIN");
+
+    /* Message boundaries + short recv MSG_TRUNC discards tail. */
+    CHECK(send(sv[0], "abcdef", 6, 0) == 6, "seqpacket send 1");
+    CHECK(send(sv[0], "xy", 2, 0) == 2, "seqpacket send 2");
+    CHECK(recv(sv[1], buf, 3, MSG_PEEK | MSG_TRUNC) == 6 && memcmp(buf, "abc", 3) == 0,
+          "seqpacket MSG_PEEK | MSG_TRUNC");
+
+    struct iovec riov = { .iov_base = buf, .iov_len = 3 };
+    struct msghdr rmsg = {0};
+    rmsg.msg_iov = &riov;
+    rmsg.msg_iovlen = 1;
+    CHECK(recvmsg(sv[1], &rmsg, 0) == 3 && memcmp(buf, "abc", 3) == 0 &&
+          (rmsg.msg_flags & MSG_TRUNC) != 0,
+          "seqpacket short recvmsg sets MSG_TRUNC");
+    CHECK(recv(sv[1], buf, sizeof(buf), 0) == 2 && memcmp(buf, "xy", 2) == 0,
+          "seqpacket next packet intact after truncation");
+
+    /* SO_PASSCRED + SCM_CREDENTIALS + SCM_RIGHTS (pipe + memfd) across fork(). */
+    int one = 1;
+    CHECK(setsockopt(sv[1], SOL_SOCKET, SO_PASSCRED, &one, sizeof(one)) == 0, "SO_PASSCRED");
+    int pc = 0;
+    optlen = sizeof(pc);
+    CHECK(getsockopt(sv[1], SOL_SOCKET, SO_PASSCRED, &pc, &optlen) == 0 && pc == 1,
+          "getsockopt SO_PASSCRED == 1");
+
+    int pfd[2] = {-1, -1};
+    CHECK(pipe2(pfd, O_CLOEXEC) == 0, "pipe2 for SCM_RIGHTS");
+    int mfd = memfd_create("scm-fixture", MFD_CLOEXEC);
+    CHECK(mfd >= 0, "memfd_create for SCM_RIGHTS");
+    CHECK(write(mfd, "memfd-ok", 8) == 8, "write memfd");
+    CHECK(lseek(mfd, 0, SEEK_SET) == 0, "lseek memfd");
+
+    pid_t child = fork();
+    CHECK(child >= 0, "fork for SCM_RIGHTS");
+    if (child == 0) {
+        close(sv[1]);
+        char tag = 'R';
+        struct iovec siov = { .iov_base = &tag, .iov_len = 1 };
+        union {
+            char buf[CMSG_SPACE(sizeof(int) * 2)];
+            struct cmsghdr align;
+        } u;
+        memset(&u, 0, sizeof(u));
+        struct msghdr smsg = {0};
+        smsg.msg_iov = &siov;
+        smsg.msg_iovlen = 1;
+        smsg.msg_control = u.buf;
+        smsg.msg_controllen = CMSG_SPACE(sizeof(int) * 2);
+        struct cmsghdr *cm = CMSG_FIRSTHDR(&smsg);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = CMSG_LEN(sizeof(int) * 2);
+        int send_fds[2] = { pfd[0], mfd };
+        memcpy(CMSG_DATA(cm), send_fds, sizeof(send_fds));
+        if (sendmsg(sv[0], &smsg, 0) != 1) _exit(2);
+        if (write(pfd[1], "pipe-ok", 7) != 7) _exit(3);
+        close(pfd[0]);
+        close(pfd[1]);
+        close(mfd);
+        close(sv[0]);
+        _exit(0);
+    }
+
+    close(pfd[0]);
+    close(pfd[1]);
+    close(mfd);
+
+    /* Wait for child to send and exit. */
+    int wstatus = 0;
+    CHECK(waitpid(child, &wstatus, 0) == child && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0,
+          "child SCM_RIGHTS sender exited 0");
+
+    /* MSG_PEEK with MSG_CMSG_CLOEXEC, then consuming recvmsg without MSG_CMSG_CLOEXEC. */
+    char tag_in = 0;
+    struct iovec ciov = { .iov_base = &tag_in, .iov_len = 1 };
+    union {
+        char buf[CMSG_SPACE(sizeof(struct ucred)) + CMSG_SPACE(sizeof(int) * 2)];
+        struct cmsghdr align;
+    } ru;
+    memset(&ru, 0, sizeof(ru));
+    struct msghdr cmsg_hdr = {0};
+    cmsg_hdr.msg_iov = &ciov;
+    cmsg_hdr.msg_iovlen = 1;
+    cmsg_hdr.msg_control = ru.buf;
+    cmsg_hdr.msg_controllen = sizeof(ru.buf);
+    CHECK(recvmsg(sv[1], &cmsg_hdr, MSG_PEEK | MSG_CMSG_CLOEXEC) == 1 && tag_in == 'R',
+          "parent MSG_PEEK SCM_RIGHTS + SCM_CREDENTIALS");
+    int saw_cred = 0, saw_rights = 0;
+    int peek_fds[2] = {-1, -1};
+    for (struct cmsghdr *cm = CMSG_FIRSTHDR(&cmsg_hdr); cm != NULL; cm = CMSG_NXTHDR(&cmsg_hdr, cm)) {
+        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_CREDENTIALS) {
+            struct ucred got = {0};
+            memcpy(&got, CMSG_DATA(cm), sizeof(got));
+            CHECK(got.pid == child && got.uid == geteuid() && got.gid == getegid(),
+                  "SCM_CREDENTIALS matches child pid/uid/gid");
+            saw_cred = 1;
+        } else if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+            memcpy(peek_fds, CMSG_DATA(cm), sizeof(peek_fds));
+            saw_rights = 1;
+        }
+    }
+    CHECK(saw_cred && saw_rights && peek_fds[0] >= 0 && peek_fds[1] >= 0,
+          "peek saw both SCM_CREDENTIALS and SCM_RIGHTS");
+    CHECK((fcntl(peek_fds[0], F_GETFD, 0) & FD_CLOEXEC) != 0, "MSG_CMSG_CLOEXEC set FD_CLOEXEC");
+    close(peek_fds[0]);
+    close(peek_fds[1]);
+
+    memset(&ru, 0, sizeof(ru));
+    memset(&cmsg_hdr, 0, sizeof(cmsg_hdr));
+    cmsg_hdr.msg_iov = &ciov;
+    cmsg_hdr.msg_iovlen = 1;
+    cmsg_hdr.msg_control = ru.buf;
+    cmsg_hdr.msg_controllen = sizeof(ru.buf);
+    CHECK(recvmsg(sv[1], &cmsg_hdr, 0) == 1 && tag_in == 'R',
+          "parent consuming recvmsg SCM_RIGHTS");
+    int rx_fds[2] = {-1, -1};
+    for (struct cmsghdr *cm = CMSG_FIRSTHDR(&cmsg_hdr); cm != NULL; cm = CMSG_NXTHDR(&cmsg_hdr, cm)) {
+        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+            memcpy(rx_fds, CMSG_DATA(cm), sizeof(rx_fds));
+        }
+    }
+    CHECK(rx_fds[0] >= 0 && rx_fds[1] >= 0, "received pipe + memfd");
+    CHECK((fcntl(rx_fds[0], F_GETFD, 0) & FD_CLOEXEC) == 0,
+          "recvmsg without MSG_CMSG_CLOEXEC clears FD_CLOEXEC");
+    memset(buf, 0, sizeof(buf));
+    CHECK(read(rx_fds[0], buf, 7) == 7 && memcmp(buf, "pipe-ok", 7) == 0,
+          "read from SCM_RIGHTS pipe");
+    memset(buf, 0, sizeof(buf));
+    CHECK(read(rx_fds[1], buf, 8) == 8 && memcmp(buf, "memfd-ok", 8) == 0,
+          "read from SCM_RIGHTS memfd");
+
+    /* MSG_CTRUNC when control buffer is too small for SCM_RIGHTS. */
+    int zero_opt = 0;
+    CHECK(setsockopt(sv[1], SOL_SOCKET, SO_PASSCRED, &zero_opt, sizeof(zero_opt)) == 0,
+          "disable SO_PASSCRED");
+    {
+        char c = 'T';
+        struct iovec siov = { .iov_base = &c, .iov_len = 1 };
+        union {
+            char buf[CMSG_SPACE(sizeof(int))];
+            struct cmsghdr align;
+        } su;
+        memset(&su, 0, sizeof(su));
+        struct msghdr smsg = {0};
+        smsg.msg_iov = &siov;
+        smsg.msg_iovlen = 1;
+        smsg.msg_control = su.buf;
+        smsg.msg_controllen = sizeof(su.buf);
+        struct cmsghdr *cm = CMSG_FIRSTHDR(&smsg);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(cm), &rx_fds[0], sizeof(int));
+        CHECK(sendmsg(sv[0], &smsg, 0) == 1, "sendmsg for MSG_CTRUNC");
+
+        char out_c = 0;
+        struct iovec tiov = { .iov_base = &out_c, .iov_len = 1 };
+        char tiny_ctl[8] = {0};
+        struct msghdr tmsg = {0};
+        tmsg.msg_iov = &tiov;
+        tmsg.msg_iovlen = 1;
+        tmsg.msg_control = tiny_ctl;
+        tmsg.msg_controllen = sizeof(tiny_ctl);
+        CHECK(recvmsg(sv[1], &tmsg, 0) == 1 && out_c == 'T' &&
+              (tmsg.msg_flags & MSG_CTRUNC) != 0 && tmsg.msg_controllen == 0,
+              "tiny msg_control sets MSG_CTRUNC");
+    }
+
+    /* SCM_MAX_FD (254 -> EINVAL). */
+    {
+        char c = 'M';
+        struct iovec siov = { .iov_base = &c, .iov_len = 1 };
+        size_t big_len = CMSG_SPACE(sizeof(int) * 254);
+        char *big_ctl = calloc(1, big_len);
+        CHECK(big_ctl != NULL, "calloc SCM_MAX_FD");
+        struct msghdr smsg = {0};
+        smsg.msg_iov = &siov;
+        smsg.msg_iovlen = 1;
+        smsg.msg_control = big_ctl;
+        smsg.msg_controllen = big_len;
+        struct cmsghdr *cm = CMSG_FIRSTHDR(&smsg);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = CMSG_LEN(sizeof(int) * 254);
+        int *arr = (int *)CMSG_DATA(cm);
+        for (int i = 0; i < 254; i++) arr[i] = rx_fds[0];
+        errno = 0;
+        CHECK(sendmsg(sv[0], &smsg, 0) == -1 && errno == EINVAL,
+              "254 fds in SCM_RIGHTS -> EINVAL");
+        free(big_ctl);
+    }
+
+    close(rx_fds[0]);
+    close(rx_fds[1]);
+    close(sv[0]);
+    close(sv[1]);
+}
+
 int main(void) {
     test_error_cases();
     test_socketpair_and_io();
+    test_af_unix_scm_and_seqpacket();
     test_tcp_loopback();
     test_udp_loopback_and_mmsg();
     test_etc_and_localhost_resolution();
