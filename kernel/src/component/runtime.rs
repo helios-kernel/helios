@@ -956,6 +956,8 @@ where
     /// Delta admitted by the most recent `ResourceLimiter::memory_growing`
     /// call, rolled back if the subsequent backing growth fails.
     pending_memory_growth: Option<u64>,
+    /// Per-instance bounded filesystem watch service for `helios:system/fs-watch`.
+    fs_watch: crate::FsWatchService,
 }
 
 /// Host services and filesystem handle bound into a new [`ComponentStoreData`].
@@ -1064,7 +1066,13 @@ where
             serial_ports_held: 0,
             linear_memory,
             pending_memory_growth: None,
+            fs_watch: crate::FsWatchService::default(),
         }
+    }
+
+    /// Bounded filesystem watch service owned by this component instance.
+    pub fn fs_watch_service(&self) -> &crate::FsWatchService {
+        &self.fs_watch
     }
 
     /// Attaches explicit IPC endpoint capabilities granted to this instance at spawn.

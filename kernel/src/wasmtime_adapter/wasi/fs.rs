@@ -373,6 +373,30 @@ where
         .await
         .map_err(fs_error_code)?;
     let kind = node_kind(opened.metadata.kind);
+    let is_dir = opened.metadata.kind == helios_hal::fs::NodeKind::Directory;
+    let hub = resolved.fs().watch_hub().clone();
+    let parent = if let Some((parent_path, name)) = resolved.path().split_last() {
+        resolved
+            .fs()
+            .stat(parent_path)
+            .await
+            .ok()
+            .map(|md| (md.id, String::from(name)))
+    } else {
+        None
+    };
+    hub.notify_open(
+        parent.as_ref().map(|(id, n)| (*id, n.as_str())),
+        opened.metadata.id,
+        is_dir,
+    );
+    let close_watch = Some(crate::CloseWatchGuard::new(
+        hub,
+        parent,
+        opened.metadata.id,
+        is_dir,
+        flags.contains(FsDescriptorFlags::WRITE),
+    ));
     Ok(FsDescriptor {
         path: String::from(resolved.absolute()),
         kind,
@@ -381,6 +405,7 @@ where
         mount: resolved.hold(),
         open: Some(opened.handle),
         drm: crate::vfs::DrmAttachment::NONE,
+        close_watch,
     })
 }
 
@@ -2285,6 +2310,7 @@ pub(crate) fn preopen_descriptor(preopen: &crate::DirectoryPreopen) -> FsDescrip
         mount: None,
         open: None,
         drm: crate::vfs::DrmAttachment::NONE,
+        close_watch: None,
     }
 }
 
@@ -3391,6 +3417,7 @@ mod borrowed_request_tests {
             mount: None,
             open: None,
             drm: crate::vfs::DrmAttachment::NONE,
+            close_watch: None,
         };
         let payer = crate::StoragePayer::for_test();
         let directory = String::from("中文-日本語-한국어");
@@ -3537,6 +3564,7 @@ mod borrowed_request_tests {
             mount: None,
             open: None,
             drm: crate::vfs::DrmAttachment::NONE,
+            close_watch: None,
         };
         let payer = crate::StoragePayer::for_test();
         drop(
@@ -3612,6 +3640,7 @@ mod borrowed_request_tests {
                 mount: None,
                 open: None,
                 drm: crate::vfs::DrmAttachment::NONE,
+                close_watch: None,
             })
             .unwrap();
         let path = String::from("中文-日本語-한국어");
@@ -3695,6 +3724,7 @@ mod borrowed_request_tests {
                 mount: None,
                 open: None,
                 drm: crate::vfs::DrmAttachment::NONE,
+                close_watch: None,
             })
             .expect("push root descriptor");
 

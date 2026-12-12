@@ -2496,6 +2496,7 @@ pub(super) fn wasix_proc_spawn_resolve_child_cwd(
             mount: None,
             open: None,
             drm: crate::vfs::DrmAttachment::NONE,
+            close_watch: None,
         },
     })
 }
@@ -3464,6 +3465,7 @@ pub(super) fn wasix_spawn_resolve_cwd_target<
             mount: None,
             open: None,
             drm: crate::vfs::DrmAttachment::NONE,
+            close_watch: None,
         },
     })
 }
@@ -4670,6 +4672,7 @@ mod spawn_descriptor_tests {
             mount: None,
             open: None,
             drm: crate::vfs::DrmAttachment::NONE,
+            close_watch: None,
         }))
     }
 

@@ -9,7 +9,7 @@ pub use authority::{
     BtrfsSubvolDeleteCap, BtrfsSubvolReadCap, BtrfsSubvolReadOnlyCap, ClockAuthorityRights,
     CompileAuthority, DeviceClassRights, DeviceGrantClaimCap, DiagnosticAuthorityRights,
     DiagnosticsControlCap, DirectoryAuthorityRights, DirectoryCap, DirectoryPreopen,
-    DisplayClaimCap, DnsCap, ExecAuthority, ForkAuthority, GpuOpenCap, InputClaimCap,
+    DisplayClaimCap, DnsCap, ExecAuthority, ForkAuthority, FsWatchCap, GpuOpenCap, InputClaimCap,
     InspectReadCap, InstanceControlCap, JoinAuthority, LinkAuthorityRights, LinkSourceCap,
     LinkTargetDirectoryCap, MachineAuthorityRights, MachineControlCap, MachineIdentityCap,
     MountAuthorityRights, MountCap, MulticastCap, NetworkAdminCap, NetworkAuthorityRights,

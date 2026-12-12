@@ -42,6 +42,9 @@ pub use pseudo::*;
 mod pty;
 pub use pty::*;
 
+mod inotify;
+pub use inotify::*;
+
 mod socket;
 pub use socket::*;
 

@@ -147,6 +147,7 @@ impl Resources for MockResources {
     type File = MockFile;
     type Network = NoNetwork;
     type Data = u64;
+    type Inotify = helios_unix::NoInotify;
 }
 
 struct MockMemory {

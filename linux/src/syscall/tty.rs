@@ -5,7 +5,7 @@
 //! `termios.h`, and `ioctls.h` (identical on x86-64 and aarch64).
 
 use super::*;
-use helios_unix::{FDFLAG_NONBLOCK, PtyTermios, PtyWinsize};
+use helios_unix::{FDFLAG_NONBLOCK, InotifyWatcher, PtyTermios, PtyWinsize};
 
 // include/uapi/asm-generic/ioctls.h
 pub const TCGETS: u32 = 0x5401;
@@ -350,6 +350,7 @@ pub(super) async fn ioctl<R: Resources, M: UserMemory, T: Tty + Drm<R>>(
             FileDescriptor::PtySlave(slave) => Some(slave.readable_bytes()),
             FileDescriptor::FifoRead(reader) => Some(reader.buffered_bytes()),
             FileDescriptor::FifoReadWrite(rw) => Some(rw.buffered_bytes()),
+            FileDescriptor::Inotify(watch) => Some(watch.readable_bytes()),
             FileDescriptor::PipeRead { .. } => Some(0),
             FileDescriptor::Stdin { .. } => Some(process.shared.stdin_carry.lock().len()),
             _ => None,

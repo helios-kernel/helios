@@ -641,6 +641,27 @@ impl BtrfsDeviceAdminCap {
     }
 }
 
+/// Proof that the calling instance holds directory `READ` authority over
+/// `path`, bounded to symlink resolution within `floor`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FsWatchCap {
+    path: String,
+    floor: String,
+}
+
+impl FsWatchCap {
+    /// Normalized absolute guest path covered by this watch capability.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Deepest granted directory prefix that covers `path`; symlink resolution
+    /// must remain within this floor.
+    pub fn floor(&self) -> &str {
+        &self.floor
+    }
+}
+
 /// Proof that the calling instance is the single root supervisor booted by
 /// the kernel. Non-delegable: never copied across `fork`, `spawn`, `exec`,
 /// or container creation.
@@ -1598,6 +1619,30 @@ impl ProcessAuthority {
             ));
         }
         Ok(rights)
+    }
+
+    /// Authority to watch filesystem mutations at `path`: requires directory
+    /// `READ` authority covering `path` (from a preopen or current working
+    /// directory). Returns the deepest granting directory as the symlink floor.
+    pub fn derive_fs_watch_cap(&self, path: &str) -> Result<FsWatchCap, ProcessAuthorityError> {
+        let path = normalize_authority_path(path)?;
+        let floor = self
+            .directory_preopens
+            .iter()
+            .chain(self.cwd.iter())
+            .filter(|preopen| {
+                directory_contains(preopen.source_path(), &path)
+                    && preopen.rights().contains(DirectoryAuthorityRights::READ)
+            })
+            .map(|preopen| preopen.source_path())
+            .max_by_key(|source| source.len())
+            .ok_or(ProcessAuthorityError::DirectoryGrantExceedsAuthority(
+                DirectoryAuthorityRights::READ,
+            ))?;
+        Ok(FsWatchCap {
+            path,
+            floor: String::from(floor),
+        })
     }
 
     /// Authority to attach a filesystem at `point`: the mount right, and

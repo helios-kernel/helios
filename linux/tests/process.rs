@@ -1083,6 +1083,7 @@ fn fork_cow_map_shared_untouched_child_does_not_clobber_post_fork_writes() {
         type File = u32;
         type Network = helios_unix::NoNetwork;
         type Data = u64;
+        type Inotify = helios_unix::NoInotify;
     }
 
     struct CowMem {

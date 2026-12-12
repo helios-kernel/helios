@@ -1453,6 +1453,7 @@ mod file_stdio_tests {
             mount: None,
             open: None,
             drm: crate::vfs::DrmAttachment::NONE,
+            close_watch: None,
         };
         let open_flags = if initial.is_some() {
             fs_types::OpenFlags::empty()

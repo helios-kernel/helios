@@ -22,6 +22,7 @@ pub mod program {
                 "helios:system/net.tcp-stream": crate::ComponentTcpStreamHandle,
                 "helios:system/inspect.publication": crate::wasmtime_adapter::component_host::InspectPublicationHandle,
                 "helios:system/ipc.endpoint": crate::IpcEndpoint,
+                "helios:system/fs-watch.watcher": crate::FsWatcher,
                 "helios:system/snapshot.snapshot-hold": crate::ComponentSnapshotHold,
                 "helios:system/profiling.sampling-session": crate::ComponentSamplingSession,
                 "helios:system/serial.serial-port": crate::ComponentSerialPort,
@@ -368,6 +369,26 @@ pub mod ipc {
             },
             with: {
                 "helios:system/ipc.endpoint": crate::IpcEndpoint,
+            },
+            require_store_data_send: true,
+        });
+    }
+}
+
+/// Bindings for capability-gated filesystem mutation watches
+/// (`helios:system/fs-watch`).
+pub mod fs_watch {
+    pub mod bindings {
+        use wasmtime;
+
+        wasmtime::component::bindgen!({
+            path: "../wit",
+            world: "fs-watch-host",
+            imports: {
+                default: trappable,
+            },
+            with: {
+                "helios:system/fs-watch.watcher": crate::FsWatcher,
             },
             require_store_data_send: true,
         });

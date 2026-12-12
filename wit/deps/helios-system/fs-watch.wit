@@ -1,0 +1,121 @@
+package helios:system@0.1.0;
+
+/// Filesystem mutation notifications gated by directory read authority.
+///
+/// Every watch attaches to an object resolved inside the caller's namespace
+/// and requires `ProcessAuthority` directory `READ` authority covering the
+/// resolved path. Events are delivered through a bounded per-watcher queue
+/// with explicit overflow reporting (`overflow`) and automatic teardown
+/// (`unmount` followed by `ignored`) when the underlying mount detaches.
+interface fs-watch {
+  /// Event kinds reported on a watched filesystem object or its direct
+  /// children.
+  flags event-mask {
+    /// A file was read or a directory was listed.
+    access,
+    /// A file's contents were written or truncated.
+    modify,
+    /// Metadata changed (permissions, owner, timestamps, xattrs, link count).
+    attrib,
+    /// A file opened for writing was closed.
+    close-write,
+    /// A file or directory not opened for writing was closed.
+    close-nowrite,
+    /// A file or directory was opened.
+    open,
+    /// An entry was moved out of a watched directory.
+    moved-from,
+    /// An entry was moved into a watched directory.
+    moved-to,
+    /// A child entry was created in a watched directory.
+    create,
+    /// A child entry was deleted from a watched directory.
+    delete,
+    /// The watched object itself was deleted.
+    delete-self,
+    /// The watched object itself was moved.
+    move-self,
+    /// The backing mount was unmounted; the watch has been removed.
+    unmount,
+    /// The watcher's bounded queue overflowed and one or more events were dropped.
+    overflow,
+    /// The watch was removed (explicitly, by deletion, unmount, or oneshot).
+    ignored,
+    /// The subject of this event is a directory.
+    is-dir,
+  }
+
+  /// Options controlling how a watch is registered.
+  flags watch-options {
+    /// Fail with `not-directory` if the target is not a directory.
+    only-dir,
+    /// Do not follow a trailing symbolic link on the target path.
+    dont-follow,
+    /// Do not deliver child events after the child has been unlinked.
+    excl-unlink,
+    /// Merge `mask` into an existing watch on the same object instead of replacing it.
+    mask-add,
+    /// Fail with `already-exists` if this watcher already watches the object.
+    mask-create,
+    /// Automatically remove the watch after delivering its first event.
+    oneshot,
+  }
+
+  /// One filesystem notification delivered by a `watcher`.
+  record fs-event {
+    /// Watch descriptor that matched, or `none` for queue-wide events (`overflow`).
+    watch-id: option<u32>,
+    /// Bitmask describing the event that occurred.
+    mask: event-mask,
+    /// Non-zero correlation cookie pairing `moved-from` and `moved-to` events.
+    cookie: u32,
+    /// Entry name relative to a watched directory, empty for self-events.
+    name: string,
+  }
+
+  /// Why creating a watcher or adding/removing a watch was refused.
+  enum watch-error {
+    /// The caller lacks directory `READ` authority over the path.
+    permission-denied,
+    /// The path does not exist.
+    not-found,
+    /// The path is malformed or escapes the caller's authority.
+    invalid-path,
+    /// `only-dir` was requested on a non-directory object.
+    not-directory,
+    /// The event mask or option combination is invalid.
+    invalid-mask,
+    /// `mask-create` was requested on an object already watched by this watcher.
+    already-exists,
+    /// The watch id does not refer to an active watch on this watcher.
+    invalid-watch,
+    /// Per-instance watcher or watch limit reached.
+    limit-reached,
+    /// Underlying filesystem I/O error.
+    io,
+  }
+
+  /// A bounded asynchronous stream of filesystem mutation events.
+  resource watcher {
+    /// Adds or updates a watch on `path` (resolved against the caller's
+    /// namespace and `ProcessAuthority` directory `READ` grants).
+    add-watch: async func(
+      path: string,
+      mask: event-mask,
+      options: watch-options,
+    ) -> result<u32, watch-error>;
+
+    /// Removes an active watch and enqueues an `ignored` event for it.
+    remove-watch: func(watch-id: u32) -> result<_, watch-error>;
+
+    /// Non-blocking drain of up to `max-events` queued events.
+    try-read: func(max-events: u32) -> list<fs-event>;
+
+    /// Waits asynchronously until at least one event is queued, then drains
+    /// up to `max-events` events.
+    read: async func(max-events: u32) -> list<fs-event>;
+  }
+
+  /// Creates a new bounded filesystem watcher for the calling instance.
+  create: func() -> result<watcher, watch-error>;
+}

@@ -180,6 +180,7 @@ struct BootIndex {
     /// Every object but the root, sorted by path bytes, so the objects
     /// below one directory form one contiguous run.
     nodes: Vec<BootNode>,
+    watch: crate::FsWatchHub,
 }
 
 impl BootFs {
@@ -228,12 +229,21 @@ impl BootFs {
             true
         });
         Self {
-            index: Arc::new(BootIndex { device, nodes }),
+            index: Arc::new(BootIndex {
+                device,
+                nodes,
+                watch: crate::FsWatchHub::new(),
+            }),
         }
     }
 
     pub fn device(&self) -> DeviceId {
         self.index.device
+    }
+
+    /// Filesystem watch hub for this boot image.
+    pub fn watch_hub(&self) -> &crate::FsWatchHub {
+        &self.index.watch
     }
 
     /// Describes the object at `path`: [`FileSystem::stat`], answered at

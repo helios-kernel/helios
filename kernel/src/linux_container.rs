@@ -78,11 +78,11 @@ use thiserror::Error;
 use triomphe::Arc as TriompheArc;
 
 use crate::vfs::{
-    DevFs, FifoKey, FifoRegistry, FileContents, Follow, HeldPath, MAX_MOUNTS, MAX_SYMLINK_DEPTH,
-    MemoryFs, MountFlags, MountGrant, MountHold, MountSharing, MountedFs, Namespace, OverlayFs,
-    PinnedLower, PrivateMountClaim, PrivateMountClaimError, ProcCaller, ProcFs, ProcMountEntry,
-    ProcRegistry, PtyRegistry, SharedOwner, SharedUts, Storage, SysFs, UnixAttributes, UnixFsError,
-    XattrSetMode, join_fs_path, within_directory,
+    DevFs, FifoKey, FifoRegistry, FileContents, Follow, FsWatchHub, FsWatchService, HeldPath,
+    MAX_MOUNTS, MAX_SYMLINK_DEPTH, MemoryFs, MountFlags, MountGrant, MountHold, MountSharing,
+    MountedFs, Namespace, OverlayFs, PinnedLower, PrivateMountClaim, PrivateMountClaimError,
+    ProcCaller, ProcFs, ProcMountEntry, ProcRegistry, PtyRegistry, SharedOwner, SharedUts, Storage,
+    SysFs, UnixAttributes, UnixFsError, XattrSetMode, join_fs_path, within_directory,
 };
 use crate::{
     AuthorityDomain, ClockAuthorityRights, DirectoryAuthorityRights, DirectoryPreopen,
@@ -890,7 +890,7 @@ impl<S: Storage> ContainerFilesystem<S> {
                 FsOpError::PermissionDenied => FsError::NotPermitted,
                 FsOpError::NoData => FsError::NoEntry,
                 FsOpError::Range | FsOpError::ArgTooBig => FsError::Overflow,
-                FsOpError::NoDevice => FsError::Invalid,
+                FsOpError::NoDevice | FsOpError::TooManyFiles => FsError::Invalid,
             })
     }
 
@@ -1156,6 +1156,36 @@ impl<S: Storage> ContainerFilesystem<S> {
     }
 
     /// Caller-aware variant of [`Self::access_at`].
+    /// Resolves `raw_path` within this container's mount table for attaching an
+    /// `inotify` watch, enforcing container `ProcessAuthority` directory `READ`
+    /// rights, symlink confinement, and Linux DAC `MAY_READ` permission on
+    /// private mounts (`fs/notify/inotify/inotify_user.c` `inotify_find_inode`).
+    pub async fn resolve_for_watch(
+        &self,
+        cwd: &str,
+        raw_path: &str,
+        follow: bool,
+        creds: &Credentials,
+        caller: Option<ProcCaller>,
+    ) -> Result<(FsWatchHub, helios_hal::fs::NodeId, bool), FsOpError> {
+        let (resolved, _) = self
+            .walk_path_for_caller(cwd, raw_path, follow, creds, caller)
+            .await?;
+        resolved.require_read()?;
+        if resolved.is_private() {
+            resolved
+                .check_permission(creds, permissions::MAY_READ)
+                .await?;
+        }
+        let info = resolved.describe_for(caller).await?;
+        let hub = resolved.fs().watch_hub().clone();
+        Ok((
+            hub,
+            info.metadata.id,
+            info.metadata.kind == NodeKind::Directory,
+        ))
+    }
+
     pub async fn access_at_for(
         &self,
         base_dir: &str,
@@ -3823,6 +3853,8 @@ pub struct LinuxContainer<S: Storage> {
     /// Shared with `DevFs` and `SysFs`: true once the kernel reports a 3D GPU
     /// AND this container's `ProcessAuthority` permits `DeviceClassRights::GPU`.
     drm_render_enabled: TriompheArc<AtomicBool>,
+    /// Container-scoped bounded filesystem watch service (`inotify(7)`).
+    fs_watch: FsWatchService,
 }
 
 fn attach_default_pseudo_mounts<S: Storage>(
@@ -4063,6 +4095,7 @@ impl<S: Storage> LinuxContainer<S> {
             sysv_shm,
             shared_files,
             drm_render_enabled,
+            fs_watch: FsWatchService::default(),
         })
     }
 
@@ -4194,6 +4227,7 @@ impl<S: Storage> LinuxContainer<S> {
             sysv_shm,
             shared_files,
             drm_render_enabled,
+            fs_watch: FsWatchService::default(),
         }
     }
 
@@ -4306,6 +4340,7 @@ impl<S: Storage> LinuxContainer<S> {
             sysv_shm,
             shared_files,
             drm_render_enabled,
+            fs_watch: FsWatchService::default(),
         })
     }
 
@@ -4336,6 +4371,11 @@ impl<S: Storage> LinuxContainer<S> {
     /// Container-isolated SysV shared memory registry.
     pub fn sysv_shm(&self) -> &SysvShmRegistry {
         &self.sysv_shm
+    }
+
+    /// Container-scoped bounded filesystem watch service (`inotify(7)`).
+    pub fn fs_watch(&self) -> &FsWatchService {
+        &self.fs_watch
     }
 
     /// The authority ceiling of every process running in this container.
@@ -5962,6 +6002,7 @@ mod private_btrfs_tests {
         type File = TestFile;
         type Network = NoNetwork;
         type Data = u64;
+        type Inotify = helios_unix::NoInotify;
     }
 
     #[derive(Default)]
@@ -8870,6 +8911,7 @@ mod private_btrfs_tests {
             type File = (String, NodeKind, FileAccess);
             type Network = NoNetwork;
             type Data = u64;
+            type Inotify = helios_unix::NoInotify;
         }
         struct FlatMem {
             bytes: Vec<u8>,
@@ -10593,6 +10635,160 @@ mod private_btrfs_tests {
                     Err(FsOpError::Fs(FsError::NotPermitted))
                 ),
                 "X_OK on regular file /proc/version must be denied"
+            );
+        });
+    }
+
+    #[test]
+    fn container_inotify_enforces_authority_dac_isolation_and_proc_limits() {
+        use super::tests::test_namespace;
+        let host_ns = test_namespace();
+        let lower_mem = MemoryFs::new(host_ns.table().allocate_device());
+        let payer = crate::StoragePayer::for_test();
+        futures_lite::future::block_on(async {
+            lower_mem
+                .create_directory(FsPath::new("app").unwrap(), 1, &payer)
+                .await
+                .expect("mkdir app");
+            lower_mem
+                .open(
+                    FsPath::new("app/secret").unwrap(),
+                    OpenFlags::CREATE,
+                    1,
+                    &payer,
+                )
+                .await
+                .expect("create secret");
+            lower_mem
+                .set_permissions(FsPath::new("app/secret").unwrap(), 0o000, 1)
+                .expect("chmod 000");
+        });
+
+        let held_lower = HeldPath::from_memory(
+            lower_mem,
+            MountGrant {
+                rights: FileSystemRights::READ,
+                sharing: MountSharing::Shared,
+            },
+        );
+        let c1 = LinuxContainer::ephemeral_with_overlay(
+            ContainerId::new(NonZeroU64::new(401).unwrap()),
+            ProcessAuthority::root(),
+            &host_ns,
+            held_lower.clone(),
+            None,
+        )
+        .expect("container 1");
+        let c2 = LinuxContainer::ephemeral_with_overlay(
+            ContainerId::new(NonZeroU64::new(402).unwrap()),
+            ProcessAuthority::root(),
+            &host_ns,
+            held_lower,
+            None,
+        )
+        .expect("container 2");
+
+        // Container with NO directory READ authority on "/".
+        let no_read = LinuxContainer::ephemeral(
+            ContainerId::new(NonZeroU64::new(403).unwrap()),
+            ProcessAuthority::empty(),
+            &host_ns,
+        );
+
+        let root_creds = Credentials::root();
+        let unpriv_creds = Credentials::for_ids(1000, 1000, Vec::new());
+
+        futures_lite::future::block_on(async {
+            // 1. Missing ProcessAuthority READ right on root mount -> denied.
+            assert!(
+                no_read
+                    .filesystem()
+                    .resolve_for_watch("/", "/", true, &root_creds, None)
+                    .await
+                    .is_err()
+            );
+
+            // 2. Private overlay mount enforces Linux DAC MAY_READ on 0o000 file for non-root.
+            assert!(
+                c1.filesystem()
+                    .resolve_for_watch("/", "/app/secret", true, &unpriv_creds, None)
+                    .await
+                    .is_err()
+            );
+            // Root (with CAP_DAC_READ_SEARCH) can watch it.
+            let (_hub_s, _node_s, is_dir_s) = c1
+                .filesystem()
+                .resolve_for_watch("/", "/app/secret", true, &root_creds, None)
+                .await
+                .expect("root watches 000 file");
+            assert!(!is_dir_s);
+
+            // 3. Cross-container isolation: watching /app in c1 sees c1 writes, never c2 writes.
+            let (hub1, node1, is_dir1) = c1
+                .filesystem()
+                .resolve_for_watch("/", "/app", true, &root_creds, None)
+                .await
+                .expect("resolve /app in c1");
+            assert!(is_dir1);
+            let w1 = c1.fs_watch().create_watcher().expect("watcher 1");
+            let _h1 = w1
+                .add_watch(
+                    &hub1,
+                    node1,
+                    true,
+                    crate::FsEventMask::CREATE,
+                    crate::WatchOptions::default(),
+                )
+                .expect("watch /app in c1");
+
+            // Mutate /app inside c2: c1's watcher MUST remain empty.
+            let payer = crate::StoragePayer::for_test();
+            c2.filesystem()
+                .mkdir_at("/", "/app/from_c2", 0o755, 0o022, &root_creds, 2, &payer)
+                .await
+                .expect("mkdir in c2");
+            assert!(w1.drain_events(8).is_empty());
+
+            // Mutate /app inside c1: c1's watcher receives CREATE | ISDIR for "from_c1".
+            c1.filesystem()
+                .mkdir_at("/", "/app/from_c1", 0o755, 0o022, &root_creds, 3, &payer)
+                .await
+                .expect("mkdir in c1");
+            let events = w1.drain_events(8);
+            assert_eq!(events.len(), 1);
+            assert_eq!(
+                events[0].mask,
+                crate::FsEventMask::CREATE | crate::FsEventMask::ISDIR
+            );
+            assert_eq!(events[0].name, "from_c1");
+
+            // 4. `/proc/sys/fs/inotify/*` reports the kernel's configured limits.
+            let max_q = c1
+                .filesystem()
+                .read_at("/proc/sys/fs/inotify/max_queued_events", 0, 64)
+                .await
+                .expect("read max_queued_events");
+            assert_eq!(
+                max_q.as_ref(),
+                alloc::format!("{}\n", crate::DEFAULT_MAX_QUEUED_EVENTS).as_bytes()
+            );
+            let max_w = c1
+                .filesystem()
+                .read_at("/proc/sys/fs/inotify/max_user_watches", 0, 64)
+                .await
+                .expect("read max_user_watches");
+            assert_eq!(
+                max_w.as_ref(),
+                alloc::format!("{}\n", crate::DEFAULT_MAX_WATCHES).as_bytes()
+            );
+            let max_i = c1
+                .filesystem()
+                .read_at("/proc/sys/fs/inotify/max_user_instances", 0, 64)
+                .await
+                .expect("read max_user_instances");
+            assert_eq!(
+                max_i.as_ref(),
+                alloc::format!("{}\n", crate::DEFAULT_MAX_INSTANCES).as_bytes()
             );
         });
     }

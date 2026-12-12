@@ -23,6 +23,7 @@ mod fs;
 mod fs_extra;
 mod futex;
 mod icmp;
+mod inotify;
 mod io;
 mod memory;
 mod netlink;
@@ -76,6 +77,13 @@ pub use fs::{
     ST_NOSUID, ST_RDONLY, ST_VALID, SYSFS_MAGIC, TMPFS_MAGIC, TimeUpdate, V9FS_MAGIC, XattrSetMode,
 };
 pub use icmp::{IPPROTO_ICMP, IPPROTO_ICMPV6, IcmpDatagram};
+pub use inotify::{
+    ALL_INOTIFY_BITS, IN_ACCESS, IN_ALL_EVENTS, IN_ATTRIB, IN_CLOEXEC, IN_CLOSE, IN_CLOSE_NOWRITE,
+    IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_DONT_FOLLOW, IN_EXCL_UNLINK,
+    IN_IGNORED, IN_ISDIR, IN_MASK_ADD, IN_MASK_CREATE, IN_MODIFY, IN_MOVE, IN_MOVE_SELF,
+    IN_MOVED_FROM, IN_MOVED_TO, IN_NONBLOCK, IN_ONESHOT, IN_ONLYDIR, IN_OPEN, IN_Q_OVERFLOW,
+    IN_UNMOUNT,
+};
 pub use io::Clock;
 pub use memory::{FileVmaLookup, ProcMapsSnapshot, ProcVmaSummary, VmaBacking, VmaMeta};
 pub use netlink::{AF_NETLINK, NETLINK_ROUTE};
@@ -119,6 +127,7 @@ pub trait Resources: 'static {
     type File: Clone + Send + Sync;
     type Network: SocketNetwork;
     type Data: EpollData + Send + Sync;
+    type Inotify: helios_unix::InotifyWatcher;
 }
 
 /// User data an epoll interest carries, as Linux's 64-bit `epoll_data`.
@@ -143,12 +152,21 @@ impl Resources for NoBacking {
     type File = Infallible;
     type Network = NoNetwork;
     type Data = u64;
+    type Inotify = helios_unix::NoInotify;
 }
 
-pub type Descriptor<R> =
-    FileDescriptor<<R as Resources>::File, <R as Resources>::Network, <R as Resources>::Data>;
-pub type Entry<R> =
-    FileDescriptorEntry<<R as Resources>::File, <R as Resources>::Network, <R as Resources>::Data>;
+pub type Descriptor<R> = FileDescriptor<
+    <R as Resources>::File,
+    <R as Resources>::Network,
+    <R as Resources>::Data,
+    <R as Resources>::Inotify,
+>;
+pub type Entry<R> = FileDescriptorEntry<
+    <R as Resources>::File,
+    <R as Resources>::Network,
+    <R as Resources>::Data,
+    <R as Resources>::Inotify,
+>;
 pub type Descriptors<R> = DescriptorSlots<Entry<R>>;
 
 /// The descriptor table a process started by no other process holds:
@@ -1810,6 +1828,24 @@ pub async fn dispatch<
             }
             SyscallOutcome::Return(res)
         }
+        Operation::InotifyInit | Operation::InotifyInit1 => {
+            let res = inotify::init::<R, _>(
+                process,
+                arguments,
+                operation == Operation::InotifyInit1,
+                output,
+            );
+            if res <= i32::MAX as u64 {
+                output.sync_process_fds(process.pid().get());
+            }
+            SyscallOutcome::Return(res)
+        }
+        Operation::InotifyAddWatch => SyscallOutcome::Return(
+            inotify::add_watch::<R, _, _>(process, arguments, memory, output).await,
+        ),
+        Operation::InotifyRmWatch => {
+            SyscallOutcome::Return(inotify::rm_watch::<R, _>(process, arguments, output))
+        }
         Operation::Mprotect => {
             SyscallOutcome::Return(memory::mprotect(process, abi, arguments, memory))
         }
@@ -3011,6 +3047,7 @@ mod tests {
         type File = Node;
         type Network = NoNetwork;
         type Data = u64;
+        type Inotify = helios_unix::NoInotify;
     }
 
     struct NoFs;

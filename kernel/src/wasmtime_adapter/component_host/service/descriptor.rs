@@ -778,14 +778,23 @@ pub(super) type Preview1DescriptorEntry<Net, VsockImpl = crate::NoVsock> =
         FsDescriptor,
         crate::UnixNetwork<Net, VsockImpl>,
         EpollUserData,
+        crate::FsWatcher,
     >;
-pub(super) type Preview1Descriptor<Net, VsockImpl = crate::NoVsock> =
-    helios_unix::FileDescriptor<FsDescriptor, crate::UnixNetwork<Net, VsockImpl>, EpollUserData>;
+pub(super) type Preview1Descriptor<Net, VsockImpl = crate::NoVsock> = helios_unix::FileDescriptor<
+    FsDescriptor,
+    crate::UnixNetwork<Net, VsockImpl>,
+    EpollUserData,
+    crate::FsWatcher,
+>;
 
 /// The shared UNIX socket objects on the machine's network, as every
 /// descriptor table in this host (WASIX's and the Linux host's) holds them.
-pub(super) type UnixSocket<Net, VsockImpl = crate::NoVsock> =
-    helios_unix::Socket<crate::UnixNetwork<Net, VsockImpl>, FsDescriptor, EpollUserData>;
+pub(super) type UnixSocket<Net, VsockImpl = crate::NoVsock> = helios_unix::Socket<
+    crate::UnixNetwork<Net, VsockImpl>,
+    FsDescriptor,
+    EpollUserData,
+    crate::FsWatcher,
+>;
 pub(super) type UnixTcpSocket<Net, VsockImpl = crate::NoVsock> =
     helios_unix::TcpSocket<crate::UnixNetwork<Net, VsockImpl>>;
 pub(super) type UnixUdpSocket<Net, VsockImpl = crate::NoVsock> =
@@ -1652,6 +1661,7 @@ pub(super) fn preview1_cwd_from_authority(authority: &ProcessAuthority) -> Optio
             mount: None,
             open: None,
             drm: crate::vfs::DrmAttachment::NONE,
+            close_watch: None,
         },
     })
 }
@@ -1714,6 +1724,7 @@ impl<Net: ComponentHostNetwork, VsockImpl: crate::ComponentVsockService>
                 mount: None,
                 open: None,
                 drm: crate::vfs::DrmAttachment::NONE,
+                close_watch: None,
             };
             table.entries.push(Some(Preview1DescriptorEntry::new(
                 Preview1Descriptor::Preopen {
@@ -2064,7 +2075,7 @@ fn unbindable_stdio<Net: ComponentHostNetwork, VsockImpl: crate::ComponentVsockS
         | Preview1Descriptor::Timer(_)
         | Preview1Descriptor::Signal(_)
         | Preview1Descriptor::PidFd(_) => UnbindableStdio::Event,
-        Preview1Descriptor::Epoll(_) => UnbindableStdio::Epoll,
+        Preview1Descriptor::Epoll(_) | Preview1Descriptor::Inotify(_) => UnbindableStdio::Epoll,
     }
 }
 
@@ -2155,7 +2166,8 @@ pub(super) fn p1_descriptor_rights<
         Preview1Descriptor::Epoll(_)
         | Preview1Descriptor::Timer(_)
         | Preview1Descriptor::Signal(_)
-        | Preview1Descriptor::PidFd(_) => P1_RIGHT_FD_READ | P1_RIGHT_POLL_FD_READWRITE,
+        | Preview1Descriptor::PidFd(_)
+        | Preview1Descriptor::Inotify(_) => P1_RIGHT_FD_READ | P1_RIGHT_POLL_FD_READWRITE,
         Preview1Descriptor::Socket(_) => {
             P1_RIGHT_FD_READ | P1_RIGHT_FD_WRITE | P1_RIGHT_POLL_FD_READWRITE
         }

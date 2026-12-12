@@ -4,7 +4,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 use bytes::Bytes;
-use helios_unix::{Socket, SocketNetwork};
+use helios_unix::{InotifyWatcher, Socket, SocketNetwork};
 
 use super::socket::{
     AF_INET, AF_INET6, AF_UNSPEC, EAGAIN, ENODEV, EOPNOTSUPP, Ipv4InterfaceAddress, Ipv4RouteEntry,
@@ -171,8 +171,8 @@ pub(crate) async fn write_sockaddr_nl<M: UserMemory>(
 }
 
 /// Handles `bind()` on an `AF_NETLINK` socket.
-pub(crate) async fn bind<N: SocketNetwork, F: Clone, D: Clone, M: UserMemory>(
-    sock: &Socket<N, F, D>,
+pub(crate) async fn bind<N: SocketNetwork, F: Clone, D: Clone, W: InotifyWatcher, M: UserMemory>(
+    sock: &Socket<N, F, D, W>,
     addr: u64,
     addrlen: u32,
     ctx: SocketContext,
@@ -188,8 +188,14 @@ pub(crate) async fn bind<N: SocketNetwork, F: Clone, D: Clone, M: UserMemory>(
 }
 
 /// Handles `getsockname()` on an `AF_NETLINK` socket.
-pub(crate) async fn getsockname<N: SocketNetwork, F: Clone, D: Clone, M: UserMemory>(
-    sock: &Socket<N, F, D>,
+pub(crate) async fn getsockname<
+    N: SocketNetwork,
+    F: Clone,
+    D: Clone,
+    W: InotifyWatcher,
+    M: UserMemory,
+>(
+    sock: &Socket<N, F, D, W>,
     addr: u64,
     addrlen_ptr: u64,
     memory: &mut M,
@@ -199,8 +205,14 @@ pub(crate) async fn getsockname<N: SocketNetwork, F: Clone, D: Clone, M: UserMem
 }
 
 /// Processes a `NETLINK_ROUTE` request datagram and queues the reply on `sock`.
-pub(crate) async fn send<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
-    sock: &Socket<N, F, D>,
+pub(crate) async fn send<
+    N: SocketNetwork,
+    F: Clone,
+    D: Clone,
+    W: InotifyWatcher,
+    Net: Network<N>,
+>(
+    sock: &Socket<N, F, D, W>,
     data: &[u8],
     ctx: SocketContext,
     net: &Net,
@@ -253,8 +265,8 @@ pub(crate) async fn send<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
 /// Pops (or peeks) one queued `NETLINK_ROUTE` reply datagram.
 ///
 /// Returns `(copied_bytes, original_len)` so callers can honour `MSG_TRUNC`.
-pub(crate) fn recv<N: SocketNetwork, F: Clone, D: Clone>(
-    sock: &Socket<N, F, D>,
+pub(crate) fn recv<N: SocketNetwork, F: Clone, D: Clone, W: InotifyWatcher>(
+    sock: &Socket<N, F, D, W>,
     max_len: usize,
     flags: u32,
 ) -> Result<(Vec<u8>, usize), u64> {
@@ -288,8 +300,8 @@ pub(crate) fn recv<N: SocketNetwork, F: Clone, D: Clone>(
 }
 
 /// Non-destructive readiness of a netlink socket.
-pub(crate) fn readiness<N: SocketNetwork, F: Clone, D: Clone>(
-    sock: &Socket<N, F, D>,
+pub(crate) fn readiness<N: SocketNetwork, F: Clone, D: Clone, W: InotifyWatcher>(
+    sock: &Socket<N, F, D, W>,
 ) -> SocketReady {
     let readable = sock
         .netlink_state()

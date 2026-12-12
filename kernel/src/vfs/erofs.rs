@@ -115,6 +115,7 @@ struct ErofsInner<Device: BlockDevice<Buffer = BlockPages>> {
     reader: EroFS<DiskImage<Device>>,
     device: DeviceId,
     serial: BlockSerial,
+    watch: super::FsWatchHub,
 }
 
 impl<Device> ErofsFs<Device>
@@ -144,8 +145,14 @@ where
                 reader,
                 device,
                 serial,
+                watch: super::FsWatchHub::new(),
             }),
         })
+    }
+
+    /// Filesystem watch hub for this EROFS image.
+    pub fn watch_hub(&self) -> &super::FsWatchHub {
+        &self.inner.watch
     }
 
     fn reader(&self) -> &EroFS<DiskImage<Device>> {

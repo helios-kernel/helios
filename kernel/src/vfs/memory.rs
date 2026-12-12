@@ -47,7 +47,7 @@ use helios_hal::pmm::PhysFrame;
 use spin::Mutex;
 use triomphe::Arc;
 
-use super::{UnixAttributes, UnixFsError, UnixNodeMetadata, cmp_to_children};
+use super::{FsWatchHub, UnixAttributes, UnixFsError, UnixNodeMetadata, cmp_to_children};
 use crate::memory::{DetachedPages, FrameReservation, PagedBytes, UserMemoryPool};
 use crate::{Setting, SettingUnit, Settings, StorageShare};
 
@@ -472,13 +472,18 @@ impl InodeContents {
     }
 }
 
+struct MemoryInner {
+    state: Mutex<MemoryState>,
+    watch: FsWatchHub,
+}
+
 /// A tree whose metadata lives in kernel memory and whose file bytes live in
 /// user-pool frames. Clones share the tree.
 #[derive(Clone)]
 pub struct MemoryFs {
     device: DeviceId,
     budget: MemoryStorageBudget,
-    state: Arc<Mutex<MemoryState>>,
+    inner: Arc<MemoryInner>,
 }
 
 impl core::fmt::Debug for MemoryFs {
@@ -554,7 +559,7 @@ impl MemoryFs {
     /// Returns a point-in-time snapshot of the inodes, bytes, and overlay
     /// page occupancy held by this memory filesystem.
     pub fn telemetry(&self) -> MemoryFsTelemetry {
-        let state = self.state.lock();
+        let state = self.inner.state.lock();
         let mut file_bytes = 0u64;
         let mut overlay_pages = 0u64;
         for inode in state.inodes.values() {
@@ -597,15 +602,18 @@ impl MemoryFs {
         Self {
             device,
             budget: budget.clone(),
-            state: Arc::new(Mutex::new(MemoryState {
-                budget,
-                metadata_bytes: 0,
-                names: BTreeMap::new(),
-                inodes,
-                next_inode: ROOT_INODE + 1,
-                whiteouts: BTreeSet::new(),
-                opaque: HashSet::new(),
-            })),
+            inner: Arc::new(MemoryInner {
+                state: Mutex::new(MemoryState {
+                    budget,
+                    metadata_bytes: 0,
+                    names: BTreeMap::new(),
+                    inodes,
+                    next_inode: ROOT_INODE + 1,
+                    whiteouts: BTreeSet::new(),
+                    opaque: HashSet::new(),
+                }),
+                watch: FsWatchHub::new(),
+            }),
         }
     }
 
@@ -620,14 +628,19 @@ impl MemoryFs {
         self.device
     }
 
+    /// Filesystem watch hub for this memory tree.
+    pub fn watch_hub(&self) -> &FsWatchHub {
+        &self.inner.watch
+    }
+
     /// Whether `other` is the same tree, not merely an equal one.
     pub fn same_tree(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.state, &other.state)
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     /// What this tree, as an overlay's upper layer, holds at `path`.
     pub(super) fn view(&self, path: FsPath<'_>) -> FsResult<UpperView> {
-        let state = self.state.lock();
+        let state = self.inner.state.lock();
         let object = match state.metadata(self.device, path) {
             Ok(metadata) => Some(metadata),
             Err(FsError::NoEntry) => None,
@@ -679,7 +692,7 @@ impl MemoryFs {
         payer: Option<&crate::StoragePayer>,
     ) -> FsResult<()> {
         let mut _discarded: Option<CopyUpContents> = None;
-        let mut state = self.state.lock();
+        let mut state = self.inner.state.lock();
         if state.inode_of(path).is_ok() {
             _discarded = Some(contents);
             drop(state);
@@ -741,7 +754,7 @@ impl MemoryFs {
     /// The Unix attributes and device number stored on the inode at
     /// `path`.
     pub fn unix_metadata(&self, path: FsPath<'_>) -> FsResult<MemoryUnixMetadata> {
-        let state = self.state.lock();
+        let state = self.inner.state.lock();
         let (_, inode) = state.inode(path)?;
         Ok(MemoryUnixMetadata {
             kind: inode.kind,
@@ -759,7 +772,7 @@ impl MemoryFs {
         now: u64,
     ) -> FsResult<Metadata> {
         validate_permissions(unix.permissions)?;
-        let mut state = self.state.lock();
+        let mut state = self.inner.state.lock();
         state.require_new_name(path)?;
         state.insert(
             path,
@@ -784,16 +797,27 @@ impl MemoryFs {
         now: u64,
     ) -> FsResult<()> {
         validate_permissions(unix.permissions)?;
-        let mut state = self.state.lock();
-        state.require_new_name(path)?;
-        state.insert(
-            path,
-            NodeKind::Directory,
-            unix,
-            DeviceNumber::default(),
-            InodeContents::Empty,
-            now,
-        )?;
+        let parent_id = {
+            let mut state = self.inner.state.lock();
+            state.require_new_name(path)?;
+            state.insert(
+                path,
+                NodeKind::Directory,
+                unix,
+                DeviceNumber::default(),
+                InodeContents::Empty,
+                now,
+            )?;
+            path.split_last().and_then(|(p, _)| {
+                state
+                    .inode_of(p)
+                    .ok()
+                    .map(|ino| NodeId::new(self.device, ino))
+            })
+        };
+        if let (Some(parent_id), Some((_, name))) = (parent_id, path.split_last()) {
+            self.inner.watch.notify_create(parent_id, name, true);
+        }
         Ok(())
     }
 
@@ -807,16 +831,27 @@ impl MemoryFs {
         now: u64,
     ) -> FsResult<()> {
         validate_permissions(unix.permissions)?;
-        let mut state = self.state.lock();
-        state.require_new_name(link)?;
-        state.insert(
-            link,
-            NodeKind::Symlink,
-            unix,
-            DeviceNumber::default(),
-            InodeContents::Symlink(Bytes::copy_from_slice(target.as_bytes())),
-            now,
-        )?;
+        let parent_id = {
+            let mut state = self.inner.state.lock();
+            state.require_new_name(link)?;
+            state.insert(
+                link,
+                NodeKind::Symlink,
+                unix,
+                DeviceNumber::default(),
+                InodeContents::Symlink(Bytes::copy_from_slice(target.as_bytes())),
+                now,
+            )?;
+            link.split_last().and_then(|(p, _)| {
+                state
+                    .inode_of(p)
+                    .ok()
+                    .map(|ino| NodeId::new(self.device, ino))
+            })
+        };
+        if let (Some(parent_id), Some((_, name))) = (parent_id, link.split_last()) {
+            self.inner.watch.notify_create(parent_id, name, false);
+        }
         Ok(())
     }
 
@@ -836,9 +871,20 @@ impl MemoryFs {
             Special::Fifo => (NodeKind::Fifo, DeviceNumber::default()),
             Special::Socket => (NodeKind::Socket, DeviceNumber::default()),
         };
-        let mut state = self.state.lock();
-        state.require_new_name(path)?;
-        state.insert(path, kind, unix, rdev, InodeContents::Empty, now)?;
+        let parent_id = {
+            let mut state = self.inner.state.lock();
+            state.require_new_name(path)?;
+            state.insert(path, kind, unix, rdev, InodeContents::Empty, now)?;
+            path.split_last().and_then(|(p, _)| {
+                state
+                    .inode_of(p)
+                    .ok()
+                    .map(|ino| NodeId::new(self.device, ino))
+            })
+        };
+        if let (Some(parent_id), Some((_, name))) = (parent_id, path.split_last()) {
+            self.inner.watch.notify_create(parent_id, name, false);
+        }
         Ok(())
     }
 
@@ -847,10 +893,29 @@ impl MemoryFs {
     /// storage does (`chmod_common` in `fs/open.c`).
     pub fn set_permissions(&self, path: FsPath<'_>, permissions: u32, now: u64) -> FsResult<()> {
         validate_permissions(permissions)?;
-        let mut state = self.state.lock();
-        let inode = state.inode_mut(path)?;
-        inode.unix.permissions = permissions;
-        inode.status_nanos = now;
+        let (node_id, is_dir, parent_id) = {
+            let mut state = self.inner.state.lock();
+            let number = state.inode_of(path)?;
+            let parent_id = path.split_last().and_then(|(p, _)| {
+                state
+                    .inode_of(p)
+                    .ok()
+                    .map(|ino| NodeId::new(self.device, ino))
+            });
+            let inode = state
+                .inodes
+                .get_mut(&number)
+                .expect("inode looked up under lock");
+            inode.unix.permissions = permissions;
+            inode.status_nanos = now;
+            (
+                NodeId::new(self.device, number),
+                inode.kind == NodeKind::Directory,
+                parent_id,
+            )
+        };
+        let parent = parent_id.and_then(|pid| path.split_last().map(|(_, name)| (pid, name)));
+        self.inner.watch.notify_attrib(parent, node_id, is_dir);
         Ok(())
     }
 
@@ -865,32 +930,48 @@ impl MemoryFs {
         gid: Option<u32>,
         now: u64,
     ) -> FsResult<()> {
-        let mut state = self.state.lock();
-        let inode = state.inode_mut(path)?;
-        if let Some(uid) = uid {
-            inode.unix.uid = uid;
-        }
-        if let Some(gid) = gid {
-            inode.unix.gid = gid;
-        }
-        let mut removed_cap_bytes = 0u64;
-        if inode.kind != NodeKind::Directory {
-            inode.unix.permissions &= !(S_ISUID | S_ISGID);
-            if let Some(removed) = inode.xattrs.remove("security.capability") {
-                removed_cap_bytes = xattr_entry_bytes("security.capability", removed.len());
+        let (node_id, is_dir, parent_id) = {
+            let mut state = self.inner.state.lock();
+            let number = state.inode_of(path)?;
+            let parent_id = path.split_last().and_then(|(p, _)| {
+                state
+                    .inode_of(p)
+                    .ok()
+                    .map(|ino| NodeId::new(self.device, ino))
+            });
+            let inode = state
+                .inodes
+                .get_mut(&number)
+                .expect("inode looked up under lock");
+            if let Some(uid) = uid {
+                inode.unix.uid = uid;
             }
-        }
-        inode.status_nanos = now;
-        if removed_cap_bytes > 0 {
-            state.release_metadata(removed_cap_bytes);
-        }
+            if let Some(gid) = gid {
+                inode.unix.gid = gid;
+            }
+            let is_dir = inode.kind == NodeKind::Directory;
+            let mut removed_cap_bytes = 0u64;
+            if !is_dir {
+                inode.unix.permissions &= !(S_ISUID | S_ISGID);
+                if let Some(removed) = inode.xattrs.remove("security.capability") {
+                    removed_cap_bytes = xattr_entry_bytes("security.capability", removed.len());
+                }
+            }
+            inode.status_nanos = now;
+            if removed_cap_bytes > 0 {
+                state.release_metadata(removed_cap_bytes);
+            }
+            (NodeId::new(self.device, number), is_dir, parent_id)
+        };
+        let parent = parent_id.and_then(|pid| path.split_last().map(|(_, name)| (pid, name)));
+        self.inner.watch.notify_attrib(parent, node_id, is_dir);
         Ok(())
     }
 
     /// Reads the extended attribute `name` on the inode at `path`, or
     /// `Ok(None)` when that attribute is not set.
     pub fn xattr(&self, path: FsPath<'_>, name: &str) -> FsResult<Option<Bytes>> {
-        let state = self.state.lock();
+        let state = self.inner.state.lock();
         let (_, inode) = state.inode(path)?;
         match validate_xattr_name(inode.kind, name, XattrOp::Read) {
             Ok(()) => Ok(inode.xattrs.get(name).cloned()),
@@ -902,7 +983,7 @@ impl MemoryFs {
     /// Lists every extended attribute name stored on the inode at `path`,
     /// in lexicographic order.
     pub fn list_xattrs(&self, path: FsPath<'_>) -> FsResult<Vec<String>> {
-        let state = self.state.lock();
+        let state = self.inner.state.lock();
         let (_, inode) = state.inode(path)?;
         Ok(inode.xattrs.keys().cloned().collect())
     }
@@ -922,55 +1003,84 @@ impl MemoryFs {
         if value.len() > XATTR_SIZE_MAX {
             return Err(FsError::Overflow);
         }
-        let mut state = self.state.lock();
-        let (number, kind, old_bytes) = {
-            let (number, inode) = state.inode(path)?;
-            validate_xattr_name(inode.kind, name, XattrOp::Set)?;
-            let old = inode
-                .xattrs
-                .get(name)
-                .map(|v| xattr_entry_bytes(name, v.len()));
-            match (mode, old.is_some()) {
-                (XattrSetMode::Create, true) => return Err(FsError::Exists),
-                (XattrSetMode::Replace, false) => return Err(FsError::NoEntry),
-                _ => {}
-            }
-            (number, inode.kind, old.unwrap_or(0))
+        let (node_id, is_dir, parent_id) = {
+            let mut state = self.inner.state.lock();
+            let (number, kind, old_bytes) = {
+                let (number, inode) = state.inode(path)?;
+                validate_xattr_name(inode.kind, name, XattrOp::Set)?;
+                let old = inode
+                    .xattrs
+                    .get(name)
+                    .map(|v| xattr_entry_bytes(name, v.len()));
+                match (mode, old.is_some()) {
+                    (XattrSetMode::Create, true) => return Err(FsError::Exists),
+                    (XattrSetMode::Replace, false) => return Err(FsError::NoEntry),
+                    _ => {}
+                }
+                (number, inode.kind, old.unwrap_or(0))
+            };
+            let new_bytes = xattr_entry_bytes(name, value.len());
+            state.adjust_metadata(old_bytes, new_bytes)?;
+            let parent_id = path.split_last().and_then(|(p, _)| {
+                state
+                    .inode_of(p)
+                    .ok()
+                    .map(|ino| NodeId::new(self.device, ino))
+            });
+            let inode = state
+                .inodes
+                .get_mut(&number)
+                .expect("inode looked up under lock");
+            inode.xattrs.insert(String::from(name), value);
+            inode.status_nanos = now;
+            (
+                NodeId::new(self.device, number),
+                kind == NodeKind::Directory,
+                parent_id,
+            )
         };
-        let _ = kind;
-        let new_bytes = xattr_entry_bytes(name, value.len());
-        state.adjust_metadata(old_bytes, new_bytes)?;
-        let inode = state
-            .inodes
-            .get_mut(&number)
-            .expect("inode looked up under lock");
-        inode.xattrs.insert(String::from(name), value);
-        inode.status_nanos = now;
+        let parent = parent_id.and_then(|pid| path.split_last().map(|(_, n)| (pid, n)));
+        self.inner.watch.notify_attrib(parent, node_id, is_dir);
         Ok(())
     }
 
     /// Removes the extended attribute `name` from the inode at `path`,
     /// returning whether it was present.
     pub fn remove_xattr(&self, path: FsPath<'_>, name: &str, now: u64) -> FsResult<bool> {
-        let mut state = self.state.lock();
-        let number = {
-            let (number, inode) = state.inode(path)?;
-            validate_xattr_name(inode.kind, name, XattrOp::Remove)?;
-            number
-        };
-        let removed = state
-            .inodes
-            .get_mut(&number)
-            .expect("inode looked up under lock")
-            .xattrs
-            .remove(name);
-        if let Some(old_val) = removed {
-            state
+        let removed_info = {
+            let mut state = self.inner.state.lock();
+            let (number, is_dir) = {
+                let (number, inode) = state.inode(path)?;
+                validate_xattr_name(inode.kind, name, XattrOp::Remove)?;
+                (number, inode.kind == NodeKind::Directory)
+            };
+            let parent_id = path.split_last().and_then(|(p, _)| {
+                state
+                    .inode_of(p)
+                    .ok()
+                    .map(|ino| NodeId::new(self.device, ino))
+            });
+            let removed = state
                 .inodes
                 .get_mut(&number)
                 .expect("inode looked up under lock")
-                .status_nanos = now;
-            state.release_metadata(xattr_entry_bytes(name, old_val.len()));
+                .xattrs
+                .remove(name);
+            if let Some(old_val) = removed {
+                state
+                    .inodes
+                    .get_mut(&number)
+                    .expect("inode looked up under lock")
+                    .status_nanos = now;
+                state.release_metadata(xattr_entry_bytes(name, old_val.len()));
+                Some((NodeId::new(self.device, number), is_dir, parent_id))
+            } else {
+                None
+            }
+        };
+        if let Some((node_id, is_dir, parent_id)) = removed_info {
+            let parent = parent_id.and_then(|pid| path.split_last().map(|(_, n)| (pid, n)));
+            self.inner.watch.notify_attrib(parent, node_id, is_dir);
             Ok(true)
         } else {
             Ok(false)
@@ -1018,50 +1128,74 @@ impl MemoryFs {
         payer: &crate::StoragePayer,
     ) -> Result<Opened<OwnedFsPath>, UnixFsError> {
         let mut _detached: Option<DetachedPages> = None;
-        let mut state = self.state.lock();
-        let metadata = match state.metadata(self.device, path) {
-            Ok(metadata) => {
-                if flags.contains(OpenFlags::CREATE | OpenFlags::EXCLUSIVE) {
-                    return Err(FsError::Exists.into());
+        let (metadata, parent_id, created, truncated) = {
+            let mut state = self.inner.state.lock();
+            let mut created = false;
+            let metadata = match state.metadata(self.device, path) {
+                Ok(metadata) => {
+                    if flags.contains(OpenFlags::CREATE | OpenFlags::EXCLUSIVE) {
+                        return Err(FsError::Exists.into());
+                    }
+                    metadata
                 }
-                metadata
-            }
-            Err(FsError::NoEntry) if flags.contains(OpenFlags::CREATE) => {
-                if flags.contains(OpenFlags::DIRECTORY) {
-                    return Err(FsError::NotDirectory.into());
+                Err(FsError::NoEntry) if flags.contains(OpenFlags::CREATE) => {
+                    if flags.contains(OpenFlags::DIRECTORY) {
+                        return Err(FsError::NotDirectory.into());
+                    }
+                    let unix = Self::resolve_create_unix(&state, path, NodeKind::File, attributes)?;
+                    state.require_new_name(path)?;
+                    state.insert(
+                        path,
+                        NodeKind::File,
+                        unix,
+                        DeviceNumber::default(),
+                        InodeContents::File(PagedFile::new(
+                            self.budget.clone(),
+                            payer.share().clone(),
+                        )),
+                        now,
+                    )?;
+                    created = true;
+                    state.metadata(self.device, path)?
                 }
-                let unix = Self::resolve_create_unix(&state, path, NodeKind::File, attributes)?;
-                state.require_new_name(path)?;
-                state.insert(
-                    path,
-                    NodeKind::File,
-                    unix,
-                    DeviceNumber::default(),
-                    InodeContents::File(PagedFile::new(self.budget.clone(), payer.share().clone())),
-                    now,
-                )?;
-                state.metadata(self.device, path)?
+                Err(error) => return Err(error.into()),
+            };
+            if let Some(refusal) = metadata.kind.open_refusal() {
+                return Err(refusal.into());
             }
-            Err(error) => return Err(error.into()),
+            if flags.contains(OpenFlags::DIRECTORY) && metadata.kind != NodeKind::Directory {
+                return Err(FsError::NotDirectory.into());
+            }
+            let mut truncated = false;
+            if flags.contains(OpenFlags::TRUNCATE) {
+                let inode = state.inode_mut(path)?;
+                if inode.kind == NodeKind::Directory {
+                    return Err(FsError::IsDirectory.into());
+                }
+                if let InodeContents::File(file) = &mut inode.contents {
+                    _detached = Some(file.set_len(0));
+                }
+                inode.modified_nanos = now;
+                inode.status_nanos = now;
+                truncated = !created;
+            }
+            let metadata = state.metadata(self.device, path)?;
+            let parent_id = path.split_last().and_then(|(p, _)| {
+                state
+                    .inode_of(p)
+                    .ok()
+                    .map(|ino| NodeId::new(self.device, ino))
+            });
+            (metadata, parent_id, created, truncated)
         };
-        if let Some(refusal) = metadata.kind.open_refusal() {
-            return Err(refusal.into());
+        drop(_detached);
+        let parent = parent_id.and_then(|pid| path.split_last().map(|(_, n)| (pid, n)));
+        if created && let Some((pid, name)) = parent {
+            self.inner.watch.notify_create(pid, name, false);
         }
-        if flags.contains(OpenFlags::DIRECTORY) && metadata.kind != NodeKind::Directory {
-            return Err(FsError::NotDirectory.into());
+        if truncated {
+            self.inner.watch.notify_modify(parent, metadata.id);
         }
-        if flags.contains(OpenFlags::TRUNCATE) {
-            let inode = state.inode_mut(path)?;
-            if inode.kind == NodeKind::Directory {
-                return Err(FsError::IsDirectory.into());
-            }
-            if let InodeContents::File(file) = &mut inode.contents {
-                _detached = Some(file.set_len(0));
-            }
-            inode.modified_nanos = now;
-            inode.status_nanos = now;
-        }
-        let metadata = state.metadata(self.device, path)?;
         Ok(Opened {
             metadata,
             handle: path.into(),
@@ -1074,17 +1208,28 @@ impl MemoryFs {
         attributes: Attributes,
         now: u64,
     ) -> Result<(), UnixFsError> {
-        let mut state = self.state.lock();
-        let unix = Self::resolve_create_unix(&state, path, NodeKind::Directory, attributes)?;
-        state.require_new_name(path)?;
-        state.insert(
-            path,
-            NodeKind::Directory,
-            unix,
-            DeviceNumber::default(),
-            InodeContents::Empty,
-            now,
-        )?;
+        let parent_id = {
+            let mut state = self.inner.state.lock();
+            let unix = Self::resolve_create_unix(&state, path, NodeKind::Directory, attributes)?;
+            state.require_new_name(path)?;
+            state.insert(
+                path,
+                NodeKind::Directory,
+                unix,
+                DeviceNumber::default(),
+                InodeContents::Empty,
+                now,
+            )?;
+            path.split_last().and_then(|(p, _)| {
+                state
+                    .inode_of(p)
+                    .ok()
+                    .map(|ino| NodeId::new(self.device, ino))
+            })
+        };
+        if let (Some(pid), Some((_, name))) = (parent_id, path.split_last()) {
+            self.inner.watch.notify_create(pid, name, true);
+        }
         Ok(())
     }
 
@@ -1095,17 +1240,28 @@ impl MemoryFs {
         attributes: Attributes,
         now: u64,
     ) -> Result<(), UnixFsError> {
-        let mut state = self.state.lock();
-        let unix = Self::resolve_create_unix(&state, link, NodeKind::Symlink, attributes)?;
-        state.require_new_name(link)?;
-        state.insert(
-            link,
-            NodeKind::Symlink,
-            unix,
-            DeviceNumber::default(),
-            InodeContents::Symlink(Bytes::copy_from_slice(target.as_bytes())),
-            now,
-        )?;
+        let parent_id = {
+            let mut state = self.inner.state.lock();
+            let unix = Self::resolve_create_unix(&state, link, NodeKind::Symlink, attributes)?;
+            state.require_new_name(link)?;
+            state.insert(
+                link,
+                NodeKind::Symlink,
+                unix,
+                DeviceNumber::default(),
+                InodeContents::Symlink(Bytes::copy_from_slice(target.as_bytes())),
+                now,
+            )?;
+            link.split_last().and_then(|(p, _)| {
+                state
+                    .inode_of(p)
+                    .ok()
+                    .map(|ino| NodeId::new(self.device, ino))
+            })
+        };
+        if let (Some(pid), Some((_, name))) = (parent_id, link.split_last()) {
+            self.inner.watch.notify_create(pid, name, false);
+        }
         Ok(())
     }
 
@@ -1122,10 +1278,21 @@ impl MemoryFs {
             Special::Fifo => (NodeKind::Fifo, DeviceNumber::default()),
             Special::Socket => (NodeKind::Socket, DeviceNumber::default()),
         };
-        let mut state = self.state.lock();
-        let unix = Self::resolve_create_unix(&state, path, kind, attributes)?;
-        state.require_new_name(path)?;
-        state.insert(path, kind, unix, rdev, InodeContents::Empty, now)?;
+        let parent_id = {
+            let mut state = self.inner.state.lock();
+            let unix = Self::resolve_create_unix(&state, path, kind, attributes)?;
+            state.require_new_name(path)?;
+            state.insert(path, kind, unix, rdev, InodeContents::Empty, now)?;
+            path.split_last().and_then(|(p, _)| {
+                state
+                    .inode_of(p)
+                    .ok()
+                    .map(|ino| NodeId::new(self.device, ino))
+            })
+        };
+        if let (Some(pid), Some((_, name))) = (parent_id, path.split_last()) {
+            self.inner.watch.notify_create(pid, name, false);
+        }
         Ok(())
     }
 
@@ -1149,33 +1316,44 @@ impl MemoryFs {
         if value.len() > XATTR_SIZE_MAX {
             return Err(UnixFsError::ArgTooBig);
         }
-        let mut state = self.state.lock();
-        let (number, old_bytes) = {
-            let (number, inode) = state.inode(path)?;
-            validate_xattr_name(inode.kind, name, XattrOp::Set).map_err(|e| match e {
-                FsError::NameTooLong => UnixFsError::Range,
-                FsError::NotPermitted => UnixFsError::PermissionDenied,
-                other => UnixFsError::Fs(other),
-            })?;
-            let old = inode
-                .xattrs
-                .get(name)
-                .map(|v| xattr_entry_bytes(name, v.len()));
-            match (mode, old.is_some()) {
-                (XattrSetMode::Create, true) => return Err(FsError::Exists.into()),
-                (XattrSetMode::Replace, false) => return Err(UnixFsError::NoData),
-                _ => {}
-            }
-            (number, old.unwrap_or(0))
+        let (node_id, is_dir, parent_id) = {
+            let mut state = self.inner.state.lock();
+            let (number, is_dir, old_bytes) = {
+                let (number, inode) = state.inode(path)?;
+                validate_xattr_name(inode.kind, name, XattrOp::Set).map_err(|e| match e {
+                    FsError::NameTooLong => UnixFsError::Range,
+                    FsError::NotPermitted => UnixFsError::PermissionDenied,
+                    other => UnixFsError::Fs(other),
+                })?;
+                let old = inode
+                    .xattrs
+                    .get(name)
+                    .map(|v| xattr_entry_bytes(name, v.len()));
+                match (mode, old.is_some()) {
+                    (XattrSetMode::Create, true) => return Err(FsError::Exists.into()),
+                    (XattrSetMode::Replace, false) => return Err(UnixFsError::NoData),
+                    _ => {}
+                }
+                (number, inode.kind == NodeKind::Directory, old.unwrap_or(0))
+            };
+            let new_bytes = xattr_entry_bytes(name, value.len());
+            state.adjust_metadata(old_bytes, new_bytes)?;
+            let parent_id = path.split_last().and_then(|(p, _)| {
+                state
+                    .inode_of(p)
+                    .ok()
+                    .map(|ino| NodeId::new(self.device, ino))
+            });
+            let inode = state
+                .inodes
+                .get_mut(&number)
+                .expect("inode looked up under lock");
+            inode.xattrs.insert(String::from(name), value);
+            inode.status_nanos = now;
+            (NodeId::new(self.device, number), is_dir, parent_id)
         };
-        let new_bytes = xattr_entry_bytes(name, value.len());
-        state.adjust_metadata(old_bytes, new_bytes)?;
-        let inode = state
-            .inodes
-            .get_mut(&number)
-            .expect("inode looked up under lock");
-        inode.xattrs.insert(String::from(name), value);
-        inode.status_nanos = now;
+        let parent = parent_id.and_then(|pid| path.split_last().map(|(_, n)| (pid, n)));
+        self.inner.watch.notify_attrib(parent, node_id, is_dir);
         Ok(())
     }
 
@@ -1185,31 +1363,42 @@ impl MemoryFs {
         name: &str,
         now: u64,
     ) -> Result<(), UnixFsError> {
-        let mut state = self.state.lock();
-        let number = {
-            let (number, inode) = state.inode(path)?;
-            validate_xattr_name(inode.kind, name, XattrOp::Remove).map_err(|e| match e {
-                FsError::NameTooLong => UnixFsError::Range,
-                FsError::NotPermitted => UnixFsError::PermissionDenied,
-                other => UnixFsError::Fs(other),
-            })?;
-            number
+        let (node_id, is_dir, parent_id) = {
+            let mut state = self.inner.state.lock();
+            let (number, is_dir) = {
+                let (number, inode) = state.inode(path)?;
+                validate_xattr_name(inode.kind, name, XattrOp::Remove).map_err(|e| match e {
+                    FsError::NameTooLong => UnixFsError::Range,
+                    FsError::NotPermitted => UnixFsError::PermissionDenied,
+                    other => UnixFsError::Fs(other),
+                })?;
+                (number, inode.kind == NodeKind::Directory)
+            };
+            let parent_id = path.split_last().and_then(|(p, _)| {
+                state
+                    .inode_of(p)
+                    .ok()
+                    .map(|ino| NodeId::new(self.device, ino))
+            });
+            let Some(old_val) = state
+                .inodes
+                .get_mut(&number)
+                .expect("inode looked up under lock")
+                .xattrs
+                .remove(name)
+            else {
+                return Err(UnixFsError::NoData);
+            };
+            state
+                .inodes
+                .get_mut(&number)
+                .expect("inode looked up under lock")
+                .status_nanos = now;
+            state.release_metadata(xattr_entry_bytes(name, old_val.len()));
+            (NodeId::new(self.device, number), is_dir, parent_id)
         };
-        let Some(old_val) = state
-            .inodes
-            .get_mut(&number)
-            .expect("inode looked up under lock")
-            .xattrs
-            .remove(name)
-        else {
-            return Err(UnixFsError::NoData);
-        };
-        state
-            .inodes
-            .get_mut(&number)
-            .expect("inode looked up under lock")
-            .status_nanos = now;
-        state.release_metadata(xattr_entry_bytes(name, old_val.len()));
+        let parent = parent_id.and_then(|pid| path.split_last().map(|(_, n)| (pid, n)));
+        self.inner.watch.notify_attrib(parent, node_id, is_dir);
         Ok(())
     }
 
@@ -1217,14 +1406,14 @@ impl MemoryFs {
     /// must hold no names) and, when `whiteout`, records a whiteout there
     /// so the layer below stays hidden. With `whiteout`, a path the tree
     /// has no object at is the layer below's alone, and only the whiteout
-    /// is recorded.
+    /// is recorded. Returns `true` when an upper-layer inode was removed.
     pub(super) fn remove(
         &self,
         path: FsPath<'_>,
         directory: bool,
         whiteout: bool,
         now: u64,
-    ) -> FsResult<()> {
+    ) -> FsResult<bool> {
         if path.is_root() {
             return Err(if directory {
                 FsError::NotPermitted
@@ -1233,48 +1422,69 @@ impl MemoryFs {
             });
         }
         let mut _dropped: Option<Inode> = None;
-        let mut state = self.state.lock();
-        let adding_whiteout = whiteout && !state.whiteouts.contains(path.as_str());
-        match state.inode(path) {
-            Ok((_, inode)) => {
-                match (directory, inode.kind == NodeKind::Directory) {
-                    (true, false) => return Err(FsError::NotDirectory),
-                    (false, true) => return Err(FsError::IsDirectory),
-                    (true, true) if state.children(path).next().is_some() => {
-                        return Err(FsError::NotEmpty);
+        let removed_info = {
+            let mut state = self.inner.state.lock();
+            let adding_whiteout = whiteout && !state.whiteouts.contains(path.as_str());
+            let info = match state.inode(path) {
+                Ok((_, inode)) => {
+                    match (directory, inode.kind == NodeKind::Directory) {
+                        (true, false) => return Err(FsError::NotDirectory),
+                        (false, true) => return Err(FsError::IsDirectory),
+                        (true, true) if state.children(path).next().is_some() => {
+                            return Err(FsError::NotEmpty);
+                        }
+                        _ => {}
                     }
-                    _ => {}
+                    let number = state.inode_of(path).expect("removed name exists");
+                    let (parent, _) = path.split_last().expect("root removal was rejected");
+                    let parent_ino = state.inode_of(parent).expect("removed name has a parent");
+                    let target_inode = state.inodes.get_mut(&number).expect("removed inode exists");
+                    let remaining_links = target_inode.link_count.saturating_sub(1);
+                    let is_dir = target_inode.kind == NodeKind::Directory;
+                    target_inode.status_nanos = now;
+                    let parent_inode = state
+                        .inodes
+                        .get_mut(&parent_ino)
+                        .expect("parent inode exists");
+                    parent_inode.modified_nanos = now;
+                    parent_inode.status_nanos = now;
+                    // Transfer the path entry charge directly to the whiteout when
+                    // one is being created in place of the removed upper name.
+                    _dropped = state.remove_name_keeping_charge(path, adding_whiteout);
+                    if adding_whiteout {
+                        state.whiteouts.insert(path.as_str().to_string());
+                    }
+                    Some((
+                        NodeId::new(self.device, parent_ino),
+                        NodeId::new(self.device, number),
+                        is_dir,
+                        remaining_links,
+                    ))
                 }
-                let number = state.inode_of(path).expect("removed name exists");
-                let (parent, _) = path.split_last().expect("root removal was rejected");
-                let parent = state.inode_of(parent).expect("removed name has a parent");
-                state
-                    .inodes
-                    .get_mut(&number)
-                    .expect("removed inode exists")
-                    .status_nanos = now;
-                let parent = state.inodes.get_mut(&parent).expect("parent inode exists");
-                parent.modified_nanos = now;
-                parent.status_nanos = now;
-                // Transfer the path entry charge directly to the whiteout when
-                // one is being created in place of the removed upper name.
-                _dropped = state.remove_name_keeping_charge(path, adding_whiteout);
-                if adding_whiteout {
-                    state.whiteouts.insert(path.as_str().to_string());
+                Err(FsError::NoEntry) if whiteout && state.beneath(path) => {
+                    if adding_whiteout {
+                        state.reserve_metadata(path_entry_bytes(path.as_str()))?;
+                        state.whiteouts.insert(path.as_str().to_string());
+                    }
+                    None
                 }
+                Err(error) => return Err(error),
+            };
+            if directory {
+                state.drop_whiteouts_below(path);
             }
-            Err(FsError::NoEntry) if whiteout && state.beneath(path) => {
-                if adding_whiteout {
-                    state.reserve_metadata(path_entry_bytes(path.as_str()))?;
-                    state.whiteouts.insert(path.as_str().to_string());
-                }
-            }
-            Err(error) => return Err(error),
+            info
+        };
+        drop(_dropped);
+        if let Some((parent_id, node_id, is_dir, remaining_links)) = removed_info {
+            let (_, name) = path.split_last().expect("root removal was rejected");
+            self.inner
+                .watch
+                .notify_delete(parent_id, name, node_id, is_dir, remaining_links);
+            Ok(true)
+        } else {
+            Ok(false)
         }
-        if directory {
-            state.drop_whiteouts_below(path);
-        }
-        Ok(())
     }
 
     /// Renames as [`FileSystem::rename`] does, then records a whiteout at
@@ -1295,105 +1505,207 @@ impl MemoryFs {
             return Err(FsError::NotPermitted);
         }
         let mut _dropped: Option<Inode> = None;
-        let mut state = self.state.lock();
-        let (source_inode, source_kind) = {
-            let (number, inode) = state.inode(source)?;
-            (number, inode.kind)
-        };
-        if mode == RenameMode::Exchange {
-            debug_assert!(!whiteout, "an exchange hides nothing");
-            return state.exchange(source, destination, now);
+        enum RenameEvent {
+            None,
+            Moved {
+                old_parent: NodeId,
+                new_parent: NodeId,
+                moved_node: NodeId,
+                is_dir: bool,
+                replaced: Option<(NodeId, bool, u64)>,
+            },
+            Exchanged {
+                first_parent: NodeId,
+                second_parent: NodeId,
+                first_node: NodeId,
+                first_is_dir: bool,
+                second_node: NodeId,
+                second_is_dir: bool,
+            },
         }
-        if source == destination {
-            return match mode {
-                RenameMode::NoReplace => Err(FsError::Exists),
-                RenameMode::Replace | RenameMode::Exchange => Ok(()),
+        let event = {
+            let mut state = self.inner.state.lock();
+            let (source_inode, source_kind) = {
+                let (number, inode) = state.inode(source)?;
+                (number, inode.kind)
             };
-        }
-        if source_kind == NodeKind::Directory && destination.starts_with(source) {
-            return Err(FsError::NotPermitted);
-        }
-        let Some((dest_parent, _)) = destination.split_last() else {
-            return Err(FsError::NotPermitted);
-        };
-        if state.inode(dest_parent)?.1.kind != NodeKind::Directory {
-            return Err(FsError::NotDirectory);
-        }
-        let dest_replace = if let Ok((dest_inode, dest)) = state.inode(destination) {
-            if mode == RenameMode::NoReplace {
-                return Err(FsError::Exists);
-            }
-            if dest_inode == source_inode {
-                return Ok(());
-            }
-            let dest_is_dir = dest.kind == NodeKind::Directory;
-            match (source_kind == NodeKind::Directory, dest_is_dir) {
-                (true, false) => return Err(FsError::NotDirectory),
-                (false, true) => return Err(FsError::IsDirectory),
-                (true, true) if state.children(destination).next().is_some() => {
-                    return Err(FsError::NotEmpty);
+            if mode == RenameMode::Exchange {
+                debug_assert!(!whiteout, "an exchange hides nothing");
+                let (dest_inode, dest_kind) = {
+                    let (number, inode) = state.inode(destination)?;
+                    (number, inode.kind)
+                };
+                let (first_p, _) = source.split_last().expect("source is non-root");
+                let (second_p, _) = destination.split_last().expect("destination is non-root");
+                let first_parent = NodeId::new(self.device, state.inode_of(first_p)?);
+                let second_parent = NodeId::new(self.device, state.inode_of(second_p)?);
+                state.exchange(source, destination, now)?;
+                if source_inode == dest_inode {
+                    RenameEvent::None
+                } else {
+                    RenameEvent::Exchanged {
+                        first_parent,
+                        second_parent,
+                        first_node: NodeId::new(self.device, source_inode),
+                        first_is_dir: source_kind == NodeKind::Directory,
+                        second_node: NodeId::new(self.device, dest_inode),
+                        second_is_dir: dest_kind == NodeKind::Directory,
+                    }
                 }
-                _ => {}
-            }
-            Some((dest_inode, dest_is_dir))
-        } else {
-            None
-        };
-        let moved: Vec<(String, u64)> =
-            core::iter::once((source.as_str().to_string(), source_inode))
-                .chain(
+            } else {
+                if source == destination {
+                    return match mode {
+                        RenameMode::NoReplace => Err(FsError::Exists),
+                        RenameMode::Replace | RenameMode::Exchange => Ok(()),
+                    };
+                }
+                if source_kind == NodeKind::Directory && destination.starts_with(source) {
+                    return Err(FsError::NotPermitted);
+                }
+                let Some((source_parent, _)) = source.split_last() else {
+                    return Err(FsError::NotPermitted);
+                };
+                let Some((dest_parent, _)) = destination.split_last() else {
+                    return Err(FsError::NotPermitted);
+                };
+                let old_parent = NodeId::new(self.device, state.inode_of(source_parent)?);
+                let new_parent = NodeId::new(self.device, state.inode_of(dest_parent)?);
+                if state.inode(dest_parent)?.1.kind != NodeKind::Directory {
+                    return Err(FsError::NotDirectory);
+                }
+                let dest_replace = if let Ok((dest_inode, dest)) = state.inode(destination) {
+                    if mode == RenameMode::NoReplace {
+                        return Err(FsError::Exists);
+                    }
+                    if dest_inode == source_inode {
+                        return Ok(());
+                    }
+                    let dest_is_dir = dest.kind == NodeKind::Directory;
+                    match (source_kind == NodeKind::Directory, dest_is_dir) {
+                        (true, false) => return Err(FsError::NotDirectory),
+                        (false, true) => return Err(FsError::IsDirectory),
+                        (true, true) if state.children(destination).next().is_some() => {
+                            return Err(FsError::NotEmpty);
+                        }
+                        _ => {}
+                    }
+                    Some((dest_inode, dest_is_dir, dest.link_count.saturating_sub(1)))
+                } else {
+                    None
+                };
+                let moved: Vec<(String, u64)> =
+                    core::iter::once((source.as_str().to_string(), source_inode))
+                        .chain(
+                            state
+                                .descendants(source)
+                                .map(|(name, number)| (name.clone(), *number)),
+                        )
+                        .collect();
+                let moved_whiteouts = state.whiteouts_below(source);
+                let renamed = |name: &str| rebase(name, source, destination);
+                let mut old_bytes = 0u64;
+                let mut new_bytes = 0u64;
+                for (name, _) in &moved {
+                    old_bytes = old_bytes.saturating_add(path_entry_bytes(name));
+                    new_bytes = new_bytes.saturating_add(path_entry_bytes(&renamed(name)));
+                }
+                for name in &moved_whiteouts {
+                    old_bytes = old_bytes.saturating_add(path_entry_bytes(name));
+                    new_bytes = new_bytes.saturating_add(path_entry_bytes(&renamed(name)));
+                }
+                if state.whiteouts.contains(destination.as_str()) {
+                    old_bytes = old_bytes.saturating_add(path_entry_bytes(destination.as_str()));
+                }
+                let add_source_whiteout = whiteout && !state.whiteouts.contains(source.as_str());
+                if add_source_whiteout {
+                    new_bytes = new_bytes.saturating_add(path_entry_bytes(source.as_str()));
+                }
+                state.adjust_metadata(old_bytes, new_bytes)?;
+                let replaced = if let Some((dest_inode, dest_is_dir, remaining)) = dest_replace {
                     state
-                        .descendants(source)
-                        .map(|(name, number)| (name.clone(), *number)),
-                )
-                .collect();
-        let moved_whiteouts = state.whiteouts_below(source);
-        let renamed = |name: &str| rebase(name, source, destination);
-        let mut old_bytes = 0u64;
-        let mut new_bytes = 0u64;
-        for (name, _) in &moved {
-            old_bytes = old_bytes.saturating_add(path_entry_bytes(name));
-            new_bytes = new_bytes.saturating_add(path_entry_bytes(&renamed(name)));
-        }
-        for name in &moved_whiteouts {
-            old_bytes = old_bytes.saturating_add(path_entry_bytes(name));
-            new_bytes = new_bytes.saturating_add(path_entry_bytes(&renamed(name)));
-        }
-        if state.whiteouts.contains(destination.as_str()) {
-            old_bytes = old_bytes.saturating_add(path_entry_bytes(destination.as_str()));
-        }
-        let add_source_whiteout = whiteout && !state.whiteouts.contains(source.as_str());
-        if add_source_whiteout {
-            new_bytes = new_bytes.saturating_add(path_entry_bytes(source.as_str()));
-        }
-        state.adjust_metadata(old_bytes, new_bytes)?;
-        if let Some((dest_inode, dest_is_dir)) = dest_replace {
-            state
-                .inodes
-                .get_mut(&dest_inode)
-                .expect("replaced inode exists")
-                .status_nanos = now;
-            _dropped = state.remove_name(destination);
-            if dest_is_dir {
-                state.drop_whiteouts_below(destination);
+                        .inodes
+                        .get_mut(&dest_inode)
+                        .expect("replaced inode exists")
+                        .status_nanos = now;
+                    _dropped = state.remove_name(destination);
+                    if dest_is_dir {
+                        state.drop_whiteouts_below(destination);
+                    }
+                    Some((NodeId::new(self.device, dest_inode), dest_is_dir, remaining))
+                } else {
+                    None
+                };
+                for (name, number) in moved {
+                    state.names.remove(&name);
+                    state.names.insert(renamed(&name), number);
+                    state
+                        .inodes
+                        .get_mut(&number)
+                        .expect("every name refers to a live inode")
+                        .status_nanos = now;
+                }
+                for name in moved_whiteouts {
+                    state.whiteouts.remove(&name);
+                    state.whiteouts.insert(renamed(&name));
+                }
+                state.take_whiteout_unaccounted(destination, source_inode);
+                if add_source_whiteout {
+                    state.whiteouts.insert(source.as_str().to_string());
+                }
+                RenameEvent::Moved {
+                    old_parent,
+                    new_parent,
+                    moved_node: NodeId::new(self.device, source_inode),
+                    is_dir: source_kind == NodeKind::Directory,
+                    replaced,
+                }
             }
-        }
-        for (name, number) in moved {
-            state.names.remove(&name);
-            state.names.insert(renamed(&name), number);
-            state
-                .inodes
-                .get_mut(&number)
-                .expect("every name refers to a live inode")
-                .status_nanos = now;
-        }
-        for name in moved_whiteouts {
-            state.whiteouts.remove(&name);
-            state.whiteouts.insert(renamed(&name));
-        }
-        state.take_whiteout_unaccounted(destination, source_inode);
-        if add_source_whiteout {
-            state.whiteouts.insert(source.as_str().to_string());
+        };
+        drop(_dropped);
+        match event {
+            RenameEvent::None => {}
+            RenameEvent::Moved {
+                old_parent,
+                new_parent,
+                moved_node,
+                is_dir,
+                replaced,
+            } => {
+                let (_, old_name) = source.split_last().expect("source is non-root");
+                let (_, new_name) = destination.split_last().expect("destination is non-root");
+                self.inner.watch.notify_rename(
+                    old_parent, old_name, new_parent, new_name, moved_node, is_dir, replaced,
+                );
+            }
+            RenameEvent::Exchanged {
+                first_parent,
+                second_parent,
+                first_node,
+                first_is_dir,
+                second_node,
+                second_is_dir,
+            } => {
+                let (_, first_name) = source.split_last().expect("source is non-root");
+                let (_, second_name) = destination.split_last().expect("destination is non-root");
+                self.inner.watch.notify_rename(
+                    first_parent,
+                    first_name,
+                    second_parent,
+                    second_name,
+                    first_node,
+                    first_is_dir,
+                    None,
+                );
+                self.inner.watch.notify_rename(
+                    second_parent,
+                    second_name,
+                    first_parent,
+                    first_name,
+                    second_node,
+                    second_is_dir,
+                    None,
+                );
+            }
         }
         Ok(())
     }
@@ -1885,7 +2197,13 @@ impl MemoryWrite {
         now: u64,
         payer: &crate::StoragePayer,
     ) -> FsResult<Self> {
-        fs.state.lock().inode(path)?.1.kind.require_regular()?;
+        fs.inner
+            .state
+            .lock()
+            .inode(path)?
+            .1
+            .kind
+            .require_regular()?;
         Ok(Self {
             fs: fs.clone(),
             path: path.into(),
@@ -1939,40 +2257,57 @@ impl MemoryFs {
         _payer: &crate::StoragePayer,
         mut fill: impl FnMut(usize, &mut [u8]),
     ) -> FsResult<Landed> {
-        let mut state = self.state.lock();
-        let inode = state.inode_mut(path)?;
-        inode.kind.require_regular()?;
-        let InodeContents::File(file) = &mut inode.contents else {
-            unreachable!("every regular file carries PagedFile contents");
-        };
-        let at = match position {
-            WritePosition::At(offset) => offset,
-            WritePosition::End => file.pages.len(),
-        };
-        let end = at.checked_add(len as u64).ok_or(FsError::Overflow)?;
-        if len > 0 {
-            let needed = file.pages.frames_to_commit(at..end);
-            let needed_bytes = needed
-                .checked_mul(PhysFrame::SIZE as u64)
-                .ok_or(FsError::NoSpace)?;
-            let budget_res = self.budget.try_reserve(needed_bytes)?;
-            let mut frames = FrameReservation::take(self.budget.pool(), needed)
-                .map_err(|_| FsError::OutOfMemory)?;
-            let before_frames = file.pages.frames();
-            let mut done = 0usize;
-            file.pages.write(at, len, &mut frames, |run| {
-                fill(done, run);
-                done += run.len();
+        let (at, node_id, parent_id) = {
+            let mut state = self.inner.state.lock();
+            let number = state.inode_of(path)?;
+            let parent_id = path.split_last().and_then(|(p, _)| {
+                state
+                    .inode_of(p)
+                    .ok()
+                    .map(|ino| NodeId::new(self.device, ino))
             });
-            debug_assert_eq!(done, len, "page runs cover the whole write");
-            let added_bytes = (file.pages.frames() - before_frames) * PhysFrame::SIZE as u64;
-            budget_res.commit(added_bytes);
-            if added_bytes > 0 {
-                file.creator.add(added_bytes);
+            let inode = state
+                .inodes
+                .get_mut(&number)
+                .expect("inode looked up under lock");
+            inode.kind.require_regular()?;
+            let InodeContents::File(file) = &mut inode.contents else {
+                unreachable!("every regular file carries PagedFile contents");
+            };
+            let at = match position {
+                WritePosition::At(offset) => offset,
+                WritePosition::End => file.pages.len(),
+            };
+            let end = at.checked_add(len as u64).ok_or(FsError::Overflow)?;
+            if len > 0 {
+                let needed = file.pages.frames_to_commit(at..end);
+                let needed_bytes = needed
+                    .checked_mul(PhysFrame::SIZE as u64)
+                    .ok_or(FsError::NoSpace)?;
+                let budget_res = self.budget.try_reserve(needed_bytes)?;
+                let mut frames = FrameReservation::take(self.budget.pool(), needed)
+                    .map_err(|_| FsError::OutOfMemory)?;
+                let before_frames = file.pages.frames();
+                let mut done = 0usize;
+                file.pages.write(at, len, &mut frames, |run| {
+                    fill(done, run);
+                    done += run.len();
+                });
+                debug_assert_eq!(done, len, "page runs cover the whole write");
+                let added_bytes = (file.pages.frames() - before_frames) * PhysFrame::SIZE as u64;
+                budget_res.commit(added_bytes);
+                if added_bytes > 0 {
+                    file.creator.add(added_bytes);
+                }
             }
+            inode.modified_nanos = now;
+            inode.status_nanos = now;
+            (at, NodeId::new(self.device, number), parent_id)
+        };
+        if len > 0 {
+            let parent = parent_id.and_then(|pid| path.split_last().map(|(_, n)| (pid, n)));
+            self.inner.watch.notify_modify(parent, node_id);
         }
-        inode.modified_nanos = now;
-        inode.status_nanos = now;
         Ok(Landed { offset: at, len })
     }
 }
@@ -2001,7 +2336,7 @@ impl MemoryFs {
         cookie: DirCookie,
         max_entries: usize,
     ) -> FsResult<Vec<DirEntry>> {
-        let state = self.state.lock();
+        let state = self.inner.state.lock();
         if state.inode(path)?.1.kind != NodeKind::Directory {
             return Err(FsError::NotDirectory);
         }
@@ -2028,7 +2363,7 @@ impl MemoryFs {
         offset: u64,
         dst: &mut [u8],
     ) -> FsResult<usize> {
-        let state = self.state.lock();
+        let state = self.inner.state.lock();
         let (_, inode) = state.inode(path)?;
         inode.kind.require_regular()?;
         let InodeContents::File(file) = &inode.contents else {
@@ -2048,7 +2383,7 @@ impl FileSystem for MemoryFs {
     type Dir = MemoryDir;
 
     async fn stat(&self, path: FsPath<'_>) -> FsResult<Metadata> {
-        self.state.lock().metadata(self.device, path)
+        self.inner.state.lock().metadata(self.device, path)
     }
 
     async fn open(
@@ -2059,40 +2394,64 @@ impl FileSystem for MemoryFs {
         payer: &crate::StoragePayer,
     ) -> FsResult<helios_hal::fs::Opened<OwnedFsPath>> {
         let mut _detached: Option<DetachedPages> = None;
-        let mut state = self.state.lock();
-        match state.inode(path) {
-            Ok((_, inode)) => {
-                if flags.contains(OpenFlags::CREATE | OpenFlags::EXCLUSIVE) {
-                    return Err(FsError::Exists);
+        let (metadata, parent_id, created, truncated) = {
+            let mut state = self.inner.state.lock();
+            let mut created = false;
+            let mut truncated = false;
+            match state.inode(path) {
+                Ok((_, inode)) => {
+                    if flags.contains(OpenFlags::CREATE | OpenFlags::EXCLUSIVE) {
+                        return Err(FsError::Exists);
+                    }
+                    if let Some(refusal) = inode.kind.open_refusal() {
+                        return Err(refusal);
+                    }
+                    if flags.contains(OpenFlags::DIRECTORY) && inode.kind != NodeKind::Directory {
+                        return Err(FsError::NotDirectory);
+                    }
+                    if flags.contains(OpenFlags::TRUNCATE) {
+                        _detached = Some(state.set_file_len(path, 0, now)?);
+                        truncated = true;
+                    }
                 }
-                if let Some(refusal) = inode.kind.open_refusal() {
-                    return Err(refusal);
+                Err(FsError::NoEntry) if flags.contains(OpenFlags::CREATE) => {
+                    if flags.contains(OpenFlags::DIRECTORY) {
+                        return Err(FsError::Invalid);
+                    }
+                    state.require_new_name(path)?;
+                    let unix = state.inherited_unix(path, NodeKind::File)?;
+                    state.insert(
+                        path,
+                        NodeKind::File,
+                        unix,
+                        DeviceNumber::default(),
+                        InodeContents::File(PagedFile::new(
+                            self.budget.clone(),
+                            payer.share().clone(),
+                        )),
+                        now,
+                    )?;
+                    created = true;
                 }
-                if flags.contains(OpenFlags::DIRECTORY) && inode.kind != NodeKind::Directory {
-                    return Err(FsError::NotDirectory);
-                }
-                if flags.contains(OpenFlags::TRUNCATE) {
-                    _detached = Some(state.set_file_len(path, 0, now)?);
-                }
+                Err(error) => return Err(error),
             }
-            Err(FsError::NoEntry) if flags.contains(OpenFlags::CREATE) => {
-                if flags.contains(OpenFlags::DIRECTORY) {
-                    return Err(FsError::Invalid);
-                }
-                state.require_new_name(path)?;
-                let unix = state.inherited_unix(path, NodeKind::File)?;
-                state.insert(
-                    path,
-                    NodeKind::File,
-                    unix,
-                    DeviceNumber::default(),
-                    InodeContents::File(PagedFile::new(self.budget.clone(), payer.share().clone())),
-                    now,
-                )?;
-            }
-            Err(error) => return Err(error),
+            let metadata = state.metadata(self.device, path)?;
+            let parent_id = path.split_last().and_then(|(p, _)| {
+                state
+                    .inode_of(p)
+                    .ok()
+                    .map(|ino| NodeId::new(self.device, ino))
+            });
+            (metadata, parent_id, created, truncated)
+        };
+        drop(_detached);
+        let parent = parent_id.and_then(|pid| path.split_last().map(|(_, n)| (pid, n)));
+        if created && let Some((pid, name)) = parent {
+            self.inner.watch.notify_create(pid, name, false);
         }
-        let metadata = state.metadata(self.device, path)?;
+        if truncated {
+            self.inner.watch.notify_modify(parent, metadata.id);
+        }
         Ok(helios_hal::fs::Opened {
             metadata,
             handle: OwnedFsPath::from(path),
@@ -2100,7 +2459,7 @@ impl FileSystem for MemoryFs {
     }
 
     async fn read_at(&self, path: FsPath<'_>, offset: u64, max_bytes: usize) -> FsResult<Bytes> {
-        let state = self.state.lock();
+        let state = self.inner.state.lock();
         let (_, inode) = state.inode(path)?;
         inode.kind.require_regular()?;
         let InodeContents::File(file) = &inode.contents else {
@@ -2148,8 +2507,21 @@ impl FileSystem for MemoryFs {
         now: u64,
         _payer: &crate::StoragePayer,
     ) -> FsResult<()> {
-        let detached = self.state.lock().set_file_len(path, size, now)?;
+        let (detached, node_id, parent_id) = {
+            let mut state = self.inner.state.lock();
+            let detached = state.set_file_len(path, size, now)?;
+            let number = state.inode_of(path)?;
+            let parent_id = path.split_last().and_then(|(p, _)| {
+                state
+                    .inode_of(p)
+                    .ok()
+                    .map(|ino| NodeId::new(self.device, ino))
+            });
+            (detached, NodeId::new(self.device, number), parent_id)
+        };
         drop(detached);
+        let parent = parent_id.and_then(|pid| path.split_last().map(|(_, n)| (pid, n)));
+        self.inner.watch.notify_modify(parent, node_id);
         Ok(())
     }
 
@@ -2161,22 +2533,45 @@ impl FileSystem for MemoryFs {
         now: u64,
         _payer: &crate::StoragePayer,
     ) -> FsResult<()> {
-        let mut state = self.state.lock();
-        let inode = state.inode_mut(path)?;
-        if let Some(access_nanos) = access_nanos {
-            inode.access_nanos = access_nanos;
-        }
-        if let Some(modified_nanos) = modified_nanos {
-            inode.modified_nanos = modified_nanos;
-        }
-        if access_nanos.is_some() || modified_nanos.is_some() {
-            inode.status_nanos = now;
+        let (node_id, is_dir, parent_id, changed) = {
+            let mut state = self.inner.state.lock();
+            let number = state.inode_of(path)?;
+            let parent_id = path.split_last().and_then(|(p, _)| {
+                state
+                    .inode_of(p)
+                    .ok()
+                    .map(|ino| NodeId::new(self.device, ino))
+            });
+            let inode = state
+                .inodes
+                .get_mut(&number)
+                .expect("inode looked up under lock");
+            if let Some(access_nanos) = access_nanos {
+                inode.access_nanos = access_nanos;
+            }
+            if let Some(modified_nanos) = modified_nanos {
+                inode.modified_nanos = modified_nanos;
+            }
+            let changed = access_nanos.is_some() || modified_nanos.is_some();
+            if changed {
+                inode.status_nanos = now;
+            }
+            (
+                NodeId::new(self.device, number),
+                inode.kind == NodeKind::Directory,
+                parent_id,
+                changed,
+            )
+        };
+        if changed {
+            let parent = parent_id.and_then(|pid| path.split_last().map(|(_, n)| (pid, n)));
+            self.inner.watch.notify_attrib(parent, node_id, is_dir);
         }
         Ok(())
     }
 
     async fn open_dir(&self, path: FsPath<'_>) -> FsResult<MemoryDir> {
-        let state = self.state.lock();
+        let state = self.inner.state.lock();
         if state.inode(path)?.1.kind != NodeKind::Directory {
             return Err(FsError::NotDirectory);
         }
@@ -2192,17 +2587,28 @@ impl FileSystem for MemoryFs {
         now: u64,
         _payer: &crate::StoragePayer,
     ) -> FsResult<()> {
-        let mut state = self.state.lock();
-        state.require_new_name(path)?;
-        let unix = state.inherited_unix(path, NodeKind::Directory)?;
-        state.insert(
-            path,
-            NodeKind::Directory,
-            unix,
-            DeviceNumber::default(),
-            InodeContents::Empty,
-            now,
-        )?;
+        let parent_id = {
+            let mut state = self.inner.state.lock();
+            state.require_new_name(path)?;
+            let unix = state.inherited_unix(path, NodeKind::Directory)?;
+            state.insert(
+                path,
+                NodeKind::Directory,
+                unix,
+                DeviceNumber::default(),
+                InodeContents::Empty,
+                now,
+            )?;
+            path.split_last().and_then(|(p, _)| {
+                state
+                    .inode_of(p)
+                    .ok()
+                    .map(|ino| NodeId::new(self.device, ino))
+            })
+        };
+        if let (Some(pid), Some((_, name))) = (parent_id, path.split_last()) {
+            self.inner.watch.notify_create(pid, name, true);
+        }
         Ok(())
     }
 
@@ -2212,7 +2618,8 @@ impl FileSystem for MemoryFs {
         now: u64,
         _payer: &crate::StoragePayer,
     ) -> FsResult<()> {
-        self.remove(path, true, false, now)
+        let _ = self.remove(path, true, false, now)?;
+        Ok(())
     }
 
     async fn unlink(
@@ -2221,7 +2628,8 @@ impl FileSystem for MemoryFs {
         now: u64,
         _payer: &crate::StoragePayer,
     ) -> FsResult<()> {
-        self.remove(path, false, false, now)
+        let _ = self.remove(path, false, false, now)?;
+        Ok(())
     }
 
     async fn rename(
@@ -2242,30 +2650,43 @@ impl FileSystem for MemoryFs {
         now: u64,
         _payer: &crate::StoragePayer,
     ) -> FsResult<()> {
-        let mut state = self.state.lock();
-        let (number, next_links) = {
-            let (number, inode) = state.inode(existing)?;
-            if inode.kind == NodeKind::Directory {
-                return Err(FsError::NotPermitted);
-            }
-            let next_links = inode.link_count.checked_add(1).ok_or(FsError::Overflow)?;
-            (number, next_links)
+        let (target_id, dest_parent_id) = {
+            let mut state = self.inner.state.lock();
+            let (number, next_links) = {
+                let (number, inode) = state.inode(existing)?;
+                if inode.kind == NodeKind::Directory {
+                    return Err(FsError::NotPermitted);
+                }
+                let next_links = inode.link_count.checked_add(1).ok_or(FsError::Overflow)?;
+                (number, next_links)
+            };
+            state.require_new_name(link)?;
+            let replaced_whiteout = if state.whiteouts.contains(link.as_str()) {
+                path_entry_bytes(link.as_str())
+            } else {
+                0
+            };
+            state.adjust_metadata(replaced_whiteout, path_entry_bytes(link.as_str()))?;
+            state.names.insert(link.as_str().to_string(), number);
+            state.take_whiteout_unaccounted(link, number);
+            let dest_parent_id = link.split_last().and_then(|(p, _)| {
+                state
+                    .inode_of(p)
+                    .ok()
+                    .map(|ino| NodeId::new(self.device, ino))
+            });
+            let inode = state
+                .inodes
+                .get_mut(&number)
+                .expect("every name refers to a live inode");
+            inode.link_count = next_links;
+            inode.status_nanos = now;
+            (NodeId::new(self.device, number), dest_parent_id)
         };
-        state.require_new_name(link)?;
-        let replaced_whiteout = if state.whiteouts.contains(link.as_str()) {
-            path_entry_bytes(link.as_str())
-        } else {
-            0
-        };
-        state.adjust_metadata(replaced_whiteout, path_entry_bytes(link.as_str()))?;
-        state.names.insert(link.as_str().to_string(), number);
-        state.take_whiteout_unaccounted(link, number);
-        let inode = state
-            .inodes
-            .get_mut(&number)
-            .expect("every name refers to a live inode");
-        inode.link_count = next_links;
-        inode.status_nanos = now;
+        if let (Some(pid), Some((_, name))) = (dest_parent_id, link.split_last()) {
+            self.inner.watch.notify_create(pid, name, false);
+        }
+        self.inner.watch.notify_attrib(None, target_id, false);
         Ok(())
     }
 
@@ -2276,22 +2697,33 @@ impl FileSystem for MemoryFs {
         now: u64,
         _payer: &crate::StoragePayer,
     ) -> FsResult<()> {
-        let mut state = self.state.lock();
-        state.require_new_name(link)?;
-        let unix = state.inherited_unix(link, NodeKind::Symlink)?;
-        state.insert(
-            link,
-            NodeKind::Symlink,
-            unix,
-            DeviceNumber::default(),
-            InodeContents::Symlink(Bytes::copy_from_slice(target.as_bytes())),
-            now,
-        )?;
+        let parent_id = {
+            let mut state = self.inner.state.lock();
+            state.require_new_name(link)?;
+            let unix = state.inherited_unix(link, NodeKind::Symlink)?;
+            state.insert(
+                link,
+                NodeKind::Symlink,
+                unix,
+                DeviceNumber::default(),
+                InodeContents::Symlink(Bytes::copy_from_slice(target.as_bytes())),
+                now,
+            )?;
+            link.split_last().and_then(|(p, _)| {
+                state
+                    .inode_of(p)
+                    .ok()
+                    .map(|ino| NodeId::new(self.device, ino))
+            })
+        };
+        if let (Some(pid), Some((_, name))) = (parent_id, link.split_last()) {
+            self.inner.watch.notify_create(pid, name, false);
+        }
         Ok(())
     }
 
     async fn read_link(&self, path: FsPath<'_>) -> FsResult<String> {
-        let state = self.state.lock();
+        let state = self.inner.state.lock();
         let (_, inode) = state.inode(path)?;
         let InodeContents::Symlink(target) = &inode.contents else {
             return Err(FsError::Invalid);
@@ -2304,11 +2736,11 @@ impl FileSystem for MemoryFs {
     async fn sync(&self, path: FsPath<'_>) -> FsResult<()> {
         // Every byte lives here and nowhere else: there is no later stage a
         // sync could push it to.
-        self.state.lock().inode_of(path).map(drop)
+        self.inner.state.lock().inode_of(path).map(drop)
     }
 
     async fn sync_data(&self, path: FsPath<'_>) -> FsResult<()> {
-        self.state.lock().inode_of(path).map(drop)
+        self.inner.state.lock().inode_of(path).map(drop)
     }
 }
 

@@ -452,6 +452,7 @@ impl ProcRegistry {
 pub struct ProcFs {
     device: DeviceId,
     registry: ProcRegistry,
+    watch: super::FsWatchHub,
 }
 
 enum ProcNode {
@@ -491,7 +492,16 @@ fn path_ino(path: &str) -> u64 {
 
 impl ProcFs {
     pub fn new(device: DeviceId, registry: ProcRegistry) -> Self {
-        Self { device, registry }
+        Self {
+            device,
+            registry,
+            watch: super::FsWatchHub::new(),
+        }
+    }
+
+    /// Filesystem watch hub for this `/proc` mount.
+    pub fn watch_hub(&self) -> &super::FsWatchHub {
+        &self.watch
     }
 
     pub fn registry(&self) -> &ProcRegistry {
@@ -716,6 +726,7 @@ impl ProcFs {
                 return Ok(ProcNode::Dir {
                     ino: path_ino(s),
                     entries: alloc::vec![
+                        (String::from("fs"), NodeKind::Directory, path_ino("sys/fs"),),
                         (
                             String::from("kernel"),
                             NodeKind::Directory,
@@ -724,6 +735,55 @@ impl ProcFs {
                         (String::from("vm"), NodeKind::Directory, path_ino("sys/vm")),
                     ],
                 });
+            }
+            "sys/fs" => {
+                return Ok(ProcNode::Dir {
+                    ino: path_ino(s),
+                    entries: alloc::vec![(
+                        String::from("inotify"),
+                        NodeKind::Directory,
+                        path_ino("sys/fs/inotify"),
+                    )],
+                });
+            }
+            "sys/fs/inotify" => {
+                return Ok(ProcNode::Dir {
+                    ino: path_ino(s),
+                    entries: alloc::vec![
+                        (
+                            String::from("max_queued_events"),
+                            NodeKind::File,
+                            path_ino("sys/fs/inotify/max_queued_events"),
+                        ),
+                        (
+                            String::from("max_user_instances"),
+                            NodeKind::File,
+                            path_ino("sys/fs/inotify/max_user_instances"),
+                        ),
+                        (
+                            String::from("max_user_watches"),
+                            NodeKind::File,
+                            path_ino("sys/fs/inotify/max_user_watches"),
+                        ),
+                    ],
+                });
+            }
+            "sys/fs/inotify/max_queued_events" => {
+                return Ok(self.ro_file(
+                    s,
+                    format!("{}\n", super::DEFAULT_MAX_QUEUED_EVENTS).into_bytes(),
+                ));
+            }
+            "sys/fs/inotify/max_user_instances" => {
+                return Ok(self.ro_file(
+                    s,
+                    format!("{}\n", super::DEFAULT_MAX_INSTANCES).into_bytes(),
+                ));
+            }
+            "sys/fs/inotify/max_user_watches" => {
+                return Ok(
+                    self.ro_file(s, format!("{}\n", super::DEFAULT_MAX_WATCHES).into_bytes())
+                );
             }
             "sys/vm" => {
                 return Ok(ProcNode::Dir {

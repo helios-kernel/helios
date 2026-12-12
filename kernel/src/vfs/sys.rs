@@ -46,6 +46,7 @@ pub struct SysFs {
     ptys: PtyRegistry,
     granted_devices: Arc<Vec<String>>,
     drm_render_enabled: Arc<AtomicBool>,
+    watch: super::FsWatchHub,
 }
 
 const VIRTGPU_PCI_BUS: &str = "pci0000:00";
@@ -86,7 +87,13 @@ impl SysFs {
             ptys,
             granted_devices: Arc::new(granted_devices),
             drm_render_enabled,
+            watch: super::FsWatchHub::new(),
         }
+    }
+
+    /// Filesystem watch hub for this `/sys` mount.
+    pub fn watch_hub(&self) -> &super::FsWatchHub {
+        &self.watch
     }
 
     fn has_drm_render(&self) -> bool {

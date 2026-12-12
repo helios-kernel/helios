@@ -3273,3 +3273,111 @@ fn tmpfile_handle_supports_io_linking_exclusive_refusal_and_crash_cleanup() {
         futures::future::join(client, service.run(idle_timer())).await;
     });
 }
+
+#[test]
+fn btrfs_mutations_deliver_fs_watcher_events() {
+    let time = Timestamp::from_secs(1_700_000_000);
+    let tree = TreeBuilder::new().root(Metadata::new(0o755, time));
+    let cache = formatted_writable_image(tree, FormatOptions::new([0x77; 16], time));
+
+    block_on(async {
+        let (fs, service) =
+            BtrfsFs::mount_writable(cache.disk(0), || DeviceId::new(200), write_options(1, None))
+                .await
+                .expect("writable mount");
+
+        let client = async move {
+            let payer = crate::StoragePayer::for_test();
+            let watch_service = crate::FsWatchService::default();
+            let watcher = watch_service.create_watcher().expect("watcher");
+            let root_meta = fs.stat(FsPath::ROOT).await.expect("root stat");
+            let dir_watch = watcher
+                .add_watch(
+                    fs.watch_hub(),
+                    root_meta.id,
+                    true,
+                    crate::FsEventMask::ALL_EVENTS,
+                    crate::WatchOptions::default(),
+                )
+                .expect("watch btrfs root");
+
+            let opened = fs
+                .open(path("item"), OpenFlags::CREATE, 1_000_000_001, &payer)
+                .await
+                .expect("create item");
+            let file_watch = watcher
+                .add_watch(
+                    fs.watch_hub(),
+                    opened.metadata.id,
+                    false,
+                    crate::FsEventMask::ALL_EVENTS,
+                    crate::WatchOptions::default(),
+                )
+                .expect("watch item");
+
+            write_with(
+                &fs,
+                path("item"),
+                WritePosition::At(0),
+                5,
+                1_000_000_002,
+                &payer,
+                |_, dst| dst.copy_from_slice(b"btrfs"),
+            )
+            .await
+            .expect("write");
+            fs.set_permissions(path("item"), 0o600, 1_000_000_003)
+                .await
+                .expect("chmod");
+            fs.rename(
+                path("item"),
+                path("renamed"),
+                RenameMode::Replace,
+                1_000_000_004,
+                &payer,
+            )
+            .await
+            .expect("rename");
+            fs.unlink(path("renamed"), 1_000_000_005, &payer)
+                .await
+                .expect("unlink");
+
+            let events = watcher.drain_events(32);
+            assert!(events.iter().any(|e| {
+                e.watch == Some(dir_watch.id())
+                    && e.mask == crate::FsEventMask::CREATE
+                    && e.name == "item"
+            }));
+            assert!(events.iter().any(|e| {
+                e.watch == Some(file_watch.id()) && e.mask == crate::FsEventMask::MODIFY
+            }));
+            assert!(events.iter().any(|e| {
+                e.watch == Some(file_watch.id()) && e.mask == crate::FsEventMask::ATTRIB
+            }));
+            let from = events
+                .iter()
+                .find(|e| e.mask == crate::FsEventMask::MOVED_FROM && e.name == "item")
+                .expect("MOVED_FROM");
+            let to = events
+                .iter()
+                .find(|e| e.mask == crate::FsEventMask::MOVED_TO && e.name == "renamed")
+                .expect("MOVED_TO");
+            assert_ne!(from.cookie, 0);
+            assert_eq!(from.cookie, to.cookie);
+            assert!(events.iter().any(|e| {
+                e.watch == Some(dir_watch.id())
+                    && e.mask == crate::FsEventMask::DELETE
+                    && e.name == "renamed"
+            }));
+            assert!(events.iter().any(|e| {
+                e.watch == Some(file_watch.id()) && e.mask == crate::FsEventMask::DELETE_SELF
+            }));
+            assert!(events.iter().any(|e| {
+                e.watch == Some(file_watch.id()) && e.mask == crate::FsEventMask::IGNORED
+            }));
+
+            fs.unmount().await;
+        };
+        futures::future::join(client, service.run(idle_timer())).await;
+    });
+}

@@ -12,10 +12,10 @@ use bytes::Bytes;
 use core::future::Future;
 use helios_hal::fs::WritePosition;
 use helios_unix::{
-    OwnedIcmpSocket, OwnedPacketSocket, OwnedTcpListener, OwnedTcpStream, OwnedUdpSocket,
-    OwnedVsockStream, PairRecvError, PairSendError, SCM_MAX_FD, Socket, SocketFamily, SocketFlag,
-    SocketKind, SocketNetwork, SocketOptionError, SocketSize, SocketTime, TcpSocket,
-    TransportProtocol, UdpSocket, UnixAncillary, UnixCredentials, VsockSocket,
+    InotifyWatcher, OwnedIcmpSocket, OwnedPacketSocket, OwnedTcpListener, OwnedTcpStream,
+    OwnedUdpSocket, OwnedVsockStream, PairRecvError, PairSendError, SCM_MAX_FD, Socket,
+    SocketFamily, SocketFlag, SocketKind, SocketNetwork, SocketOptionError, SocketSize, SocketTime,
+    TcpSocket, TransportProtocol, UdpSocket, UnixAncillary, UnixCredentials, VsockSocket,
 };
 
 use super::icmp::{self, IPPROTO_ICMP, IPPROTO_ICMPV6, IcmpDatagram};
@@ -744,10 +744,18 @@ pub trait Network<N: SocketNetwork> {
     }
 }
 
-type ResourceSocket<R> =
-    Socket<<R as Resources>::Network, <R as Resources>::File, <R as Resources>::Data>;
-type ResourceAncillary<R> =
-    UnixAncillary<<R as Resources>::File, <R as Resources>::Network, <R as Resources>::Data>;
+type ResourceSocket<R> = Socket<
+    <R as Resources>::Network,
+    <R as Resources>::File,
+    <R as Resources>::Data,
+    <R as Resources>::Inotify,
+>;
+type ResourceAncillary<R> = UnixAncillary<
+    <R as Resources>::File,
+    <R as Resources>::Network,
+    <R as Resources>::Data,
+    <R as Resources>::Inotify,
+>;
 
 fn get_socket<R: Resources>(
     descriptors: &spin::Mutex<Descriptors<R>>,
@@ -911,8 +919,14 @@ fn effective_timeout_bounded(
 
 /// Polls an in-flight non-blocking TCP connection, transitioning the socket to
 /// `Connected` on success or `Unconnected` (with `SO_ERROR` latched) on error.
-pub(crate) async fn poll_connecting<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
-    socket: &Socket<N, F, D>,
+pub(crate) async fn poll_connecting<
+    N: SocketNetwork,
+    F: Clone,
+    D: Clone,
+    W: InotifyWatcher,
+    Net: Network<N>,
+>(
+    socket: &Socket<N, F, D, W>,
     net: &Net,
 ) -> Option<Result<ConnectProgress, u64>> {
     let Some(TcpSocket::Connecting { stream, .. }) = socket.tcp_state() else {
@@ -1453,8 +1467,8 @@ pub(crate) async fn accept<R: Resources, M: UserMemory, Net: Network<R::Network>
     }
 }
 
-fn install_udp_lazy_bind<N: SocketNetwork, F: Clone, D: Clone>(
-    sock: &Socket<N, F, D>,
+fn install_udp_lazy_bind<N: SocketNetwork, F: Clone, D: Clone, W: InotifyWatcher>(
+    sock: &Socket<N, F, D, W>,
     owned: Arc<OwnedUdpSocket<N>>,
     local_address: N::Address,
     local_port: u16,
@@ -1871,8 +1885,14 @@ pub(crate) enum SendDest {
     Packet(SockaddrLl),
 }
 
-pub(crate) async fn socket_send<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
-    sock: &Socket<N, F, D>,
+pub(crate) async fn socket_send<
+    N: SocketNetwork,
+    F: Clone,
+    D: Clone,
+    W: InotifyWatcher,
+    Net: Network<N>,
+>(
+    sock: &Socket<N, F, D, W>,
     data: Vec<u8>,
     flags: u32,
     dest: Option<SendDest>,
@@ -1882,10 +1902,16 @@ pub(crate) async fn socket_send<N: SocketNetwork, F: Clone, D: Clone, Net: Netwo
     socket_send_with_ancillary(sock, data, UnixAncillary::new(), flags, dest, ctx, net).await
 }
 
-async fn socket_send_with_ancillary<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
-    sock: &Socket<N, F, D>,
+async fn socket_send_with_ancillary<
+    N: SocketNetwork,
+    F: Clone,
+    D: Clone,
+    W: InotifyWatcher,
+    Net: Network<N>,
+>(
+    sock: &Socket<N, F, D, W>,
     data: Vec<u8>,
-    mut ancillary: UnixAncillary<F, N, D>,
+    mut ancillary: UnixAncillary<F, N, D, W>,
     flags: u32,
     dest: Option<SendDest>,
     ctx: SocketContext,
@@ -2064,34 +2090,46 @@ pub(crate) enum RecvPeer {
     Packet(SockaddrLl),
 }
 
-pub(crate) struct RecvResult<F: Clone, N: SocketNetwork, D: Clone> {
+pub(crate) struct RecvResult<F: Clone, N: SocketNetwork, D: Clone, W: InotifyWatcher> {
     pub data: Bytes,
     pub peer: Option<RecvPeer>,
     pub full_len: usize,
     pub truncated: bool,
     pub eof: bool,
     pub icmp_ttl: Option<u8>,
-    pub ancillary: UnixAncillary<F, N, D>,
+    pub ancillary: UnixAncillary<F, N, D, W>,
 }
 
 /// Core receive routine shared by `read`, `recvfrom`, `recvmsg`, `recvmmsg`
 /// and `sendfile`.
-pub(crate) async fn socket_recv<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
-    sock: &Socket<N, F, D>,
+pub(crate) async fn socket_recv<
+    N: SocketNetwork,
+    F: Clone,
+    D: Clone,
+    W: InotifyWatcher,
+    Net: Network<N>,
+>(
+    sock: &Socket<N, F, D, W>,
     max_len: usize,
     flags: u32,
     net: &Net,
-) -> Result<RecvResult<F, N, D>, u64> {
+) -> Result<RecvResult<F, N, D, W>, u64> {
     socket_recv_bounded(sock, max_len, flags, None, net).await
 }
 
-async fn socket_recv_bounded<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
-    sock: &Socket<N, F, D>,
+async fn socket_recv_bounded<
+    N: SocketNetwork,
+    F: Clone,
+    D: Clone,
+    W: InotifyWatcher,
+    Net: Network<N>,
+>(
+    sock: &Socket<N, F, D, W>,
     max_len: usize,
     flags: u32,
     timeout_bound: Option<u64>,
     net: &Net,
-) -> Result<RecvResult<F, N, D>, u64> {
+) -> Result<RecvResult<F, N, D, W>, u64> {
     if flags & MSG_OOB != 0 {
         return Err(EOPNOTSUPP);
     }
@@ -2437,8 +2475,8 @@ async fn socket_recv_bounded<N: SocketNetwork, F: Clone, D: Clone, Net: Network<
     Err(ENOTSOCK)
 }
 
-async fn parse_send_dest<N: SocketNetwork, F: Clone, D: Clone, M: UserMemory>(
-    sock: &Socket<N, F, D>,
+async fn parse_send_dest<N: SocketNetwork, F: Clone, D: Clone, W: InotifyWatcher, M: UserMemory>(
+    sock: &Socket<N, F, D, W>,
     memory: &M,
     addr: u64,
     addrlen: u32,
@@ -3573,8 +3611,8 @@ fn option_error_errno(err: SocketOptionError) -> u64 {
     }
 }
 
-fn apply_hop_limit<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
-    sock: &Socket<N, F, D>,
+fn apply_hop_limit<N: SocketNetwork, F: Clone, D: Clone, W: InotifyWatcher, Net: Network<N>>(
+    sock: &Socket<N, F, D, W>,
     hop_limit: u8,
     net: &Net,
 ) -> Result<(), u64> {
@@ -4121,8 +4159,14 @@ pub(crate) async fn getsockopt<R: Resources, M: UserMemory, Net: Network<R::Netw
 }
 
 /// Computes the Linux `epoll` readiness bitmask for a socket descriptor.
-pub(crate) async fn socket_epoll_ready<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
-    sock: &Socket<N, F, D>,
+pub(crate) async fn socket_epoll_ready<
+    N: SocketNetwork,
+    F: Clone,
+    D: Clone,
+    W: InotifyWatcher,
+    Net: Network<N>,
+>(
+    sock: &Socket<N, F, D, W>,
     interest: u32,
     net: &Net,
 ) -> u32 {

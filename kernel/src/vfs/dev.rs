@@ -106,6 +106,7 @@ pub struct DevFs {
     device: DeviceId,
     ptys: PtyRegistry,
     drm_render_enabled: Arc<AtomicBool>,
+    watch: super::FsWatchHub,
 }
 
 struct DevNode {
@@ -132,7 +133,13 @@ impl DevFs {
             device,
             ptys,
             drm_render_enabled,
+            watch: super::FsWatchHub::new(),
         }
+    }
+
+    /// Filesystem watch hub for this `/dev` mount.
+    pub fn watch_hub(&self) -> &super::FsWatchHub {
+        &self.watch
     }
 
     fn has_drm_render(&self) -> bool {

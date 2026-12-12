@@ -81,6 +81,7 @@ fn lower_bytes_to_vec(bytes: Bytes) -> Vec<u8> {
 
 mod device;
 mod filters;
+pub(crate) mod fs_watch;
 pub(crate) mod inspect;
 pub use inspect::InspectPublicationHandle;
 mod instances_snapshot;
@@ -4091,6 +4092,7 @@ where
     add_serial_to_linker(&mut linker)?;
     add_sync_to_linker(&mut linker)?;
     ipc::add_ipc_to_linker(&mut linker)?;
+    fs_watch::add_fs_watch_to_linker(&mut linker)?;
     machine_identity::add_machine_identity_to_linker(&mut linker)?;
     inspect::add_inspect_to_linker(&mut linker)?;
     instances_snapshot::add_instances_to_linker(&mut linker)?;

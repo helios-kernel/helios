@@ -343,6 +343,7 @@ impl Resources for TestRes {
     type File = TestFile;
     type Network = TestNet;
     type Data = u64;
+    type Inotify = helios_unix::NoInotify;
 }
 
 #[derive(Clone)]
