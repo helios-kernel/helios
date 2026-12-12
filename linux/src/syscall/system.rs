@@ -132,6 +132,15 @@ pub trait System {
     fn set_domainname(&mut self, _name: UtsField) -> Result<(), Denied> {
         Err(Denied)
     }
+
+    /// Issues a synchronous cross-processor memory and instruction-stream
+    /// serializing barrier to every other processor currently executing a
+    /// native slice in this container (backing `MEMBARRIER_CMD_GLOBAL` and
+    /// `MEMBARRIER_CMD_GLOBAL_EXPEDITED` without disturbing parked idle
+    /// processors or unrelated containers).
+    fn serialize_container_slices(&self) {
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// Maximum length of a `struct new_utsname` string field (`__NEW_UTS_LEN` in
@@ -1926,6 +1935,153 @@ pub(super) async fn syslog<R: Resources, M: UserMemory, O: System>(
                 }
                 Err(Denied) => errno(EPERM),
             }
+        }
+        _ => errno(EINVAL),
+    }
+}
+
+/// `membarrier(2)` commands (`include/uapi/linux/membarrier.h`, Linux v6.12).
+pub const MEMBARRIER_CMD_QUERY: i32 = 0;
+pub const MEMBARRIER_CMD_GLOBAL: i32 = 1 << 0;
+pub const MEMBARRIER_CMD_GLOBAL_EXPEDITED: i32 = 1 << 1;
+pub const MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED: i32 = 1 << 2;
+pub const MEMBARRIER_CMD_PRIVATE_EXPEDITED: i32 = 1 << 3;
+pub const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED: i32 = 1 << 4;
+pub const MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE: i32 = 1 << 5;
+pub const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE: i32 = 1 << 6;
+pub const MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ: i32 = 1 << 7;
+pub const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_RSEQ: i32 = 1 << 8;
+pub const MEMBARRIER_CMD_GET_REGISTRATIONS: i32 = 1 << 9;
+
+/// `membarrier(2)` flag requesting a single CPU target for RSEQ commands
+/// (`include/uapi/linux/membarrier.h`, Linux v6.12).
+pub const MEMBARRIER_CMD_FLAG_CPU: u32 = 1 << 0;
+
+// Internal per-mm registration state bits matching `include/linux/sched/mm.h`
+// (Linux v6.12 `enum` under `CONFIG_MEMBARRIER`).
+const MEMBARRIER_STATE_PRIVATE_EXPEDITED_READY: u32 = 1 << 0;
+const MEMBARRIER_STATE_PRIVATE_EXPEDITED: u32 = 1 << 1;
+const MEMBARRIER_STATE_GLOBAL_EXPEDITED_READY: u32 = 1 << 2;
+const MEMBARRIER_STATE_GLOBAL_EXPEDITED: u32 = 1 << 3;
+const MEMBARRIER_STATE_PRIVATE_EXPEDITED_SYNC_CORE_READY: u32 = 1 << 4;
+const MEMBARRIER_STATE_PRIVATE_EXPEDITED_SYNC_CORE: u32 = 1 << 5;
+
+/// Bitmask of supported commands returned by `membarrier(MEMBARRIER_CMD_QUERY, 0)`
+/// (`kernel/sched/membarrier.c` `MEMBARRIER_CMD_BITMASK`, without RSEQ).
+const MEMBARRIER_SUPPORTED_MASK: u64 = (MEMBARRIER_CMD_GLOBAL
+    | MEMBARRIER_CMD_GLOBAL_EXPEDITED
+    | MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED
+    | MEMBARRIER_CMD_PRIVATE_EXPEDITED
+    | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED
+    | MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE
+    | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE
+    | MEMBARRIER_CMD_GET_REGISTRATIONS) as u64;
+
+/// `membarrier(cmd, flags, cpu_id)` (`kernel/sched/membarrier.c`
+/// `SYSCALL_DEFINE3(membarrier)`, Linux v6.12).
+pub(super) fn membarrier<R: Resources, M: VirtualMemory, O: System>(
+    process: &Process<R>,
+    args: [u64; 6],
+    memory: &M,
+    output: &O,
+) -> u64 {
+    use core::sync::atomic::Ordering;
+
+    let cmd = args[0] as u32 as i32;
+    let flags = args[1] as u32;
+
+    // Linux v6.12 `SYSCALL_DEFINE3(membarrier)`: `flags` must be 0 for every
+    // command except `MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ` (which is not
+    // supported here and falls through to `-EINVAL` regardless of `flags`).
+    if flags != 0 {
+        return errno(EINVAL);
+    }
+
+    let state = &process.shared.membarrier_state;
+    match cmd {
+        MEMBARRIER_CMD_QUERY => MEMBARRIER_SUPPORTED_MASK,
+        MEMBARRIER_CMD_GLOBAL | MEMBARRIER_CMD_GLOBAL_EXPEDITED => {
+            // `kernel/sched/membarrier.c`: neither `GLOBAL` nor
+            // `GLOBAL_EXPEDITED` requires prior registration by the caller.
+            output.serialize_container_slices();
+            0
+        }
+        MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED => {
+            if state.load(Ordering::Acquire) & MEMBARRIER_STATE_GLOBAL_EXPEDITED_READY == 0 {
+                state.fetch_or(MEMBARRIER_STATE_GLOBAL_EXPEDITED, Ordering::SeqCst);
+                memory.serialize_active_slices();
+                state.fetch_or(MEMBARRIER_STATE_GLOBAL_EXPEDITED_READY, Ordering::SeqCst);
+            }
+            0
+        }
+        MEMBARRIER_CMD_PRIVATE_EXPEDITED => {
+            if state.load(Ordering::Acquire) & MEMBARRIER_STATE_PRIVATE_EXPEDITED_READY == 0 {
+                return errno(EPERM);
+            }
+            memory.serialize_active_slices();
+            0
+        }
+        MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED => {
+            if state.load(Ordering::Acquire) & MEMBARRIER_STATE_PRIVATE_EXPEDITED_READY == 0 {
+                state.fetch_or(MEMBARRIER_STATE_PRIVATE_EXPEDITED, Ordering::SeqCst);
+                memory.serialize_active_slices();
+                state.fetch_or(MEMBARRIER_STATE_PRIVATE_EXPEDITED_READY, Ordering::SeqCst);
+            }
+            0
+        }
+        MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE => {
+            if state.load(Ordering::Acquire) & MEMBARRIER_STATE_PRIVATE_EXPEDITED_SYNC_CORE_READY
+                == 0
+            {
+                return errno(EPERM);
+            }
+            memory.serialize_active_slices();
+            0
+        }
+        MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE => {
+            if state.load(Ordering::Acquire) & MEMBARRIER_STATE_PRIVATE_EXPEDITED_SYNC_CORE_READY
+                == 0
+            {
+                // Matches Linux v6.12 `membarrier_register_private_expedited`:
+                // sets `PRIVATE_EXPEDITED | PRIVATE_EXPEDITED_SYNC_CORE`,
+                // synchronises active threads, and marks only
+                // `PRIVATE_EXPEDITED_SYNC_CORE_READY` ready.
+                state.fetch_or(
+                    MEMBARRIER_STATE_PRIVATE_EXPEDITED
+                        | MEMBARRIER_STATE_PRIVATE_EXPEDITED_SYNC_CORE,
+                    Ordering::SeqCst,
+                );
+                memory.serialize_active_slices();
+                state.fetch_or(
+                    MEMBARRIER_STATE_PRIVATE_EXPEDITED_SYNC_CORE_READY,
+                    Ordering::SeqCst,
+                );
+            }
+            0
+        }
+        MEMBARRIER_CMD_GET_REGISTRATIONS => {
+            // Matches Linux v6.12 `membarrier_get_registrations()`.
+            let bits = state.load(Ordering::Acquire);
+            let mut registrations = 0i32;
+            if bits & (MEMBARRIER_STATE_GLOBAL_EXPEDITED | MEMBARRIER_STATE_GLOBAL_EXPEDITED_READY)
+                != 0
+            {
+                registrations |= MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED;
+            }
+            if bits
+                & (MEMBARRIER_STATE_PRIVATE_EXPEDITED | MEMBARRIER_STATE_PRIVATE_EXPEDITED_READY)
+                != 0
+            {
+                registrations |= MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED;
+            }
+            if bits
+                & (MEMBARRIER_STATE_PRIVATE_EXPEDITED_SYNC_CORE
+                    | MEMBARRIER_STATE_PRIVATE_EXPEDITED_SYNC_CORE_READY)
+                != 0
+            {
+                registrations |= MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE;
+            }
+            registrations as u64
         }
         _ => errno(EINVAL),
     }

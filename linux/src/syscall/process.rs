@@ -723,6 +723,16 @@ pub(super) async fn clone_process<
             .collect()
     };
 
+    let child_membarrier_state = if share_vm {
+        process.shared.membarrier_state.clone()
+    } else {
+        // Linux v6.12 `kernel/fork.c` `dup_mm`: `memcpy(mm, oldmm, ...)`
+        // inherits the parent's `membarrier_state` into the child's new `mm`.
+        Arc::new(core::sync::atomic::AtomicU32::new(
+            process.shared.membarrier_state.load(Ordering::Acquire),
+        ))
+    };
+
     let child = Process {
         shared: Arc::new(ProcessShared {
             abi: process.shared.abi,
@@ -747,6 +757,7 @@ pub(super) async fn clone_process<
             attributes: spin::Mutex::new(child_attrs),
             children_usage: spin::Mutex::new(super::system::CpuUsage::default()),
             program_break: child_program_break,
+            membarrier_state: child_membarrier_state,
             signals: child_signals,
             threads: lifecycle,
             vfork_done: spin::Mutex::new(vfork_done.clone()),

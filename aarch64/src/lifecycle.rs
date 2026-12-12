@@ -361,7 +361,12 @@ impl ProcessorPower {
         gic: &Gic,
         wake_pending: &AtomicBool,
         isolation: UserIsolation,
+        barrier: &crate::ProcessorBarrier,
     ) {
+        let processor = helios_hal::cpu::current_processor();
+        // Leave the barrier domain with IRQ still enabled so any in-flight
+        // barrier targeting this processor is acknowledged before masking.
+        barrier.leave(processor);
         let daif = crate::read_daif();
         crate::mask_irq();
         let context = self.context.get();
@@ -375,6 +380,7 @@ impl ProcessorPower {
             Ok(_) => {}
             Err(RESTART_PENDING) => {
                 self.state.store(RUNNING, Ordering::Release);
+                barrier.join(processor);
                 // SAFETY: restores the mask state read above.
                 unsafe { crate::write_daif(daif) };
                 return;
@@ -413,6 +419,7 @@ impl ProcessorPower {
         isolation.enable_on_current_processor();
         crate::enable_pmu_for_current_processor();
         gic.attach_current_processor(mpidr);
+        barrier.join(processor);
         wake_pending.store(false, Ordering::Release);
         let previous = self.state.swap(RUNNING, Ordering::AcqRel);
         assert!(

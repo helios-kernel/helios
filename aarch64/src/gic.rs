@@ -50,6 +50,13 @@ pub(crate) fn host_timer_interrupt() -> IntId {
 /// of `wfi`. It carries no payload: taking it is the whole message.
 pub(crate) const WAKE_SGI: IntId = IntId::sgi(0);
 
+/// Software-generated interrupt that issues a targeted cross-processor memory
+/// and instruction-stream serializing barrier to a specific processor. Keeps
+/// the default highest non-secure priority (`0x80`, matching [`WAKE_SGI`]) so
+/// a processor entering wake-only parking still acknowledges an in-flight
+/// barrier SGI without deadlocking.
+pub(crate) const BARRIER_SGI: IntId = IntId::sgi(1);
+
 /// Lowest priority value the CPU interface accepts, so every interrupt
 /// the distributor signals reaches the processor. The driver's default
 /// settings give each interrupt the highest non-secure priority.
@@ -222,7 +229,7 @@ impl Gic {
                          redistributor {index}: {error}"
                     )
                 });
-            for intid in [timer, WAKE_SGI] {
+            for intid in [timer, WAKE_SGI, BARRIER_SGI] {
                 redistributor
                     .enable_interrupt(intid, true)
                     .unwrap_or_else(|error| {
@@ -263,7 +270,7 @@ impl Gic {
             let index = redistributor_index(&state.redistributors, mpidr);
             let redistributor = &mut state.redistributors[index];
             GicCpuInterface::enable_group1(false);
-            for intid in [timer, WAKE_SGI] {
+            for intid in [timer, WAKE_SGI, BARRIER_SGI] {
                 redistributor
                     .enable_interrupt(intid, false)
                     .unwrap_or_else(|error| {
@@ -426,19 +433,22 @@ fn configure_device_interrupt(
         .unwrap_or_else(|error| panic!("AArch64 GIC could not enable {intid:?}: {error}"));
 }
 
-/// Sends the wake SGI to the single processor with `mpidr`.
-///
-/// Unlike the `sev` this replaces, the interrupt reaches only its
-/// target, so waking one task no longer drags every parked processor
-/// out of `wfi`.
-pub(crate) fn send_wake(mpidr: u64) {
+/// Sends software-generated interrupt `intid` to the single processor with
+/// `mpidr`, preceded by `dsb ish` so prior normal-memory stores are visible to
+/// the target PE before the SGI is delivered (Arm GICv3 §12.2.21).
+fn send_sgi_to_mpidr(intid: IntId, mpidr: u64, label: &str) {
     let affinity0 = (mpidr & 0xff) as u8;
     assert!(
         affinity0 < 16,
         "AArch64 processor MPIDR {mpidr:#x} has an affinity 0 outside a single SGI target list"
     );
+    // SAFETY: `dsb ish` orders prior shared-memory writes before the
+    // `ICC_SGI1R_EL1` system-register write below.
+    unsafe {
+        core::arch::asm!("dsb ish", options(nostack, preserves_flags));
+    }
     GicCpuInterface::send_sgi(
-        WAKE_SGI,
+        intid,
         SgiTarget::List {
             affinity3: ((mpidr >> 32) & 0xff) as u8,
             affinity2: ((mpidr >> 16) & 0xff) as u8,
@@ -447,7 +457,23 @@ pub(crate) fn send_wake(mpidr: u64) {
         },
         SgiTargetGroup::CurrentGroup1,
     )
-    .unwrap_or_else(|error| panic!("AArch64 GIC could not send the wake SGI: {error}"));
+    .unwrap_or_else(|error| panic!("AArch64 GIC could not send the {label} SGI: {error}"));
+}
+
+/// Sends the wake SGI to the single processor with `mpidr`.
+///
+/// Unlike the `sev` this replaces, the interrupt reaches only its
+/// target, so waking one task no longer drags every parked processor
+/// out of `wfi`.
+pub(crate) fn send_wake(mpidr: u64) {
+    send_sgi_to_mpidr(WAKE_SGI, mpidr, "wake");
+}
+
+/// Sends the cross-processor serializing barrier SGI to the single processor
+/// with `mpidr`.
+#[cfg(feature = "native-users")]
+pub(crate) fn send_barrier_sgi(mpidr: u64) {
+    send_sgi_to_mpidr(BARRIER_SGI, mpidr, "barrier");
 }
 
 /// Lets only the wake SGI through the calling processor's CPU

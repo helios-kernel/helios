@@ -38,14 +38,22 @@
 //!   free nothing it removed until each of them has acknowledged.
 //! - Every backend's slice exit leaves no translation of the space usable
 //!   on its processor, so the processors that can hold one are exactly
-//!   those running a slice of the space at that moment. A space counts its
-//!   running slices: a slice is counted before it loads the space's root
-//!   and uncounted after its exit has dropped the translations, and a
-//!   removal reads the count after its table writes are visible. A
+//!   those running a slice of the space at that moment. A space tracks its
+//!   running slices per processor: a slice is recorded on its processor
+//!   before it loads the space's root and cleared after its exit has dropped
+//!   the translations, and a removal or cross-processor serializing barrier
+//!   reads those per-processor slots after its prior stores are visible. A
 //!   removal that finds no slice running needs no remote invalidation; one
 //!   that finds any runs the backend's own shootdown (an IPI broadcast and
 //!   its acknowledgements, or a broadcast TLB maintenance instruction and
 //!   the barrier that completes it) before it returns.
+//! - [`UserSpace::serialize_active_slices`] and
+//!   [`UserSpace::serialize_processors`] issue a synchronous cross-processor
+//!   memory and instruction-stream serializing barrier to every targeted
+//!   online processor (excluding the calling processor) and return only once
+//!   every targeted processor has completed it. Processors not in the target
+//!   set — including parked idle processors and processors running unrelated
+//!   address spaces — are never interrupted.
 //! - [`UserSpace::unmap`], [`UserSpace::discard`], a narrowing
 //!   [`UserSpace::protect`] and [`UserSpace::remap`] remove or narrow
 //!   translations. Each holds the space's lock from its first table write
@@ -700,6 +708,26 @@ pub unsafe trait UserSpace: Send + Sync + 'static {
     /// orphaned tokens and currently swapped pages) into `out` so the swap service
     /// can release every backend extent.
     fn drain_all_swap_tokens_for_teardown(&self, _out: &mut Vec<SwapToken>) {}
+
+    /// Issues a synchronous cross-processor memory and instruction-stream
+    /// serializing barrier to every other processor currently executing a slice
+    /// of this address space, returning once each targeted processor has
+    /// completed it.
+    ///
+    /// Processors not executing a slice of this space — including parked idle
+    /// processors and processors running unrelated spaces — are not
+    /// interrupted. Runs in task context with interrupts enabled.
+    fn serialize_active_slices(&self) {}
+
+    /// Issues a synchronous cross-processor memory and instruction-stream
+    /// serializing barrier to every online processor whose bit is set in
+    /// `processor_mask` (bit `i` corresponds to logical
+    /// [`crate::cpu::ProcessorId`] `i`), excluding the calling processor,
+    /// returning once each targeted processor has completed it.
+    ///
+    /// Processors whose bits are clear in `processor_mask` are never
+    /// interrupted. Runs in task context with interrupts enabled.
+    fn serialize_processors(&self, _processor_mask: u64) {}
 }
 
 /// A run of pages mapped with one access, as [`UserSpace::mapping`]
@@ -944,6 +972,14 @@ unsafe impl UserSpace for Infallible {
     }
 
     fn drain_all_swap_tokens_for_teardown(&self, _: &mut Vec<SwapToken>) {
+        match *self {}
+    }
+
+    fn serialize_active_slices(&self) {
+        match *self {}
+    }
+
+    fn serialize_processors(&self, _: u64) {
         match *self {}
     }
 }
