@@ -5,7 +5,7 @@
 //! would otherwise satisfy by injecting compiler-rt, and the section bounds
 //! the linker script defines around the instrumentation
 //! (`aarch64/profile-generate.ld`, `riscv/profile-generate.ld`; the
-//! `x86_64-unknown-none` link uses LLD's own layout and its synthesised
+//! `x86_64-helios-none` link uses LLD's own layout and its synthesised
 //! `__start_`/`__stop_` symbols).
 //!
 //! Value profiling is off in the instrumented build

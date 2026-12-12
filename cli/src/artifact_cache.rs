@@ -929,22 +929,31 @@ pub enum FeatureSet {
 pub fn package_directories(
     cargo: &Path,
     manifest_path: &Path,
-    target_triple: &str,
+    target: &str,
     features: FeatureSet,
 ) -> Result<Vec<PathBuf>, CacheError> {
     let manifest = manifest_path.display().to_string();
+    let is_json_spec = Path::new(target)
+        .extension()
+        .is_some_and(|ext| ext == "json");
+    let resolved_target = if is_json_spec && !Path::new(target).is_absolute() {
+        manifest_path
+            .parent()
+            .map_or_else(|| PathBuf::from(target), |root| root.join(target))
+    } else {
+        PathBuf::from(target)
+    };
     let mut unit_graph = Command::new(cargo);
+    unit_graph.args(["build", "-Z", "unstable-options"]);
+    if is_json_spec {
+        unit_graph.args(["-Z", "json-target-spec"]);
+    }
     unit_graph
-        .args([
-            "build",
-            "-Z",
-            "unstable-options",
-            "--unit-graph",
-            "--manifest-path",
-        ])
+        .arg("--unit-graph")
+        .arg("--manifest-path")
         .arg(manifest_path)
         .arg("--target")
-        .arg(target_triple);
+        .arg(&resolved_target);
     if features == FeatureSet::All {
         unit_graph.arg("--all-features");
     }
@@ -1997,6 +2006,32 @@ source = "git+https://example.org/acpi?branch=helios#0123abcd"
                 "{manifest} enables helios-hal and must include hal/"
             );
         }
+    }
+
+    #[test]
+    fn custom_json_target_spec_package_directories_resolve() {
+        let root = helios_workspace_root::WorkspaceRoot::discover_from(Path::new(env!(
+            "CARGO_MANIFEST_DIR"
+        )))
+        .expect("discover helios workspace root");
+        let cargo = std::env::var_os("CARGO").expect("cargo runs the tests");
+        let cargo = Path::new(&cargo);
+
+        let dirs = package_directories(
+            cargo,
+            &root.join(Path::new("Cargo.toml")),
+            "x86/x86_64-helios-none.json",
+            FeatureSet::All,
+        )
+        .expect("custom JSON target spec closure resolves");
+        assert!(
+            dirs.contains(&root.join(Path::new("x86"))),
+            "x86_64-helios-none kernel closure must include x86/"
+        );
+        assert!(
+            dirs.contains(&root.join(Path::new("kernel"))),
+            "x86_64-helios-none kernel closure must include kernel/"
+        );
     }
 
     const WORKSPACE_ROOT_TOML: &str = r#"[workspace]

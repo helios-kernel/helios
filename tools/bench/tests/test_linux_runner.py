@@ -559,7 +559,7 @@ def test_the_aot_curl_host_renders_the_helios_columns_compile(context) -> None:
         wasmtime_bin=context.wasmtime_bin,
         hosts=context.hosts,
         workdir=context.workdir,
-        compiler=runner.CompilerRequest("x86_64-unknown-none", 3, "x86-64-v4+vbmi+bitalg"),
+        compiler=runner.CompilerRequest("x86_64-helios-none", 3, "x86-64-v4+vbmi+bitalg"),
     )
     assert runner.is_resident(workload, "linux_wasmtime")
     assert not runner.is_resident(workload, "linux_native")
@@ -573,7 +573,7 @@ def test_the_aot_curl_host_renders_the_helios_columns_compile(context) -> None:
         "--output",
         "/tmp/work/aot-curl-output.cwasm",
         "--target",
-        "x86_64-unknown-none",
+        "x86_64-helios-none",
         "--isa-level",
         "x86-64-v4+vbmi+bitalg",
         "--hint",
@@ -596,7 +596,7 @@ def test_a_compile_request_the_run_was_not_given_is_refused(context) -> None:
         wasmtime_bin=context.wasmtime_bin,
         hosts=context.hosts,
         workdir=context.workdir,
-        compiler=runner.CompilerRequest("x86_64-unknown-none", 3, None),
+        compiler=runner.CompilerRequest("x86_64-helios-none", 3, None),
     )
     with pytest.raises(SystemExit) as error:
         runner.counterpart_command(workload, "linux_wasmtime", no_level)
@@ -606,7 +606,7 @@ def test_a_compile_request_the_run_was_not_given_is_refused(context) -> None:
         wasmtime_bin=context.wasmtime_bin,
         hosts=context.hosts,
         workdir=context.workdir,
-        compiler=runner.CompilerRequest("x86_64-unknown-none", None, "x86-64-v3"),
+        compiler=runner.CompilerRequest("x86_64-helios-none", None, "x86-64-v3"),
     )
     with pytest.raises(SystemExit) as error:
         runner.counterpart_command(workload, "linux_wasmtime", no_workers)

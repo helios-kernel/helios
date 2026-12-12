@@ -219,7 +219,7 @@ mod tests {
             "RUSTFLAGS",
             "CARGO_ENCODED_RUSTFLAGS",
             "CARGO_PROFILE_KERNEL_RELEASE_LTO",
-            "CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS",
+            "CARGO_TARGET_X86_64_HELIOS_NONE_RUSTFLAGS",
             "HELIOS_WATCHDOG_SELF_TEST",
             "HELIOS_WATCHDOG_SELF_TEST_DELAY_MS",
         ] {
@@ -245,7 +245,7 @@ mod tests {
             profile: None,
             public_key: PathBuf::from("helios-root-public.key"),
             image: PathBuf::from("helios-kernel"),
-            target: "x86_64-unknown-none",
+            target: "x86/x86_64-helios-none.json",
             target_dir: PathBuf::from("target"),
         })
         .expect("no profile to read");

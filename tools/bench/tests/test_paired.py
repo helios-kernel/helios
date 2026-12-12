@@ -961,7 +961,7 @@ def test_a_profile_use_pairing_plans_two_distinct_kernel_paths(tmp_path, monkeyp
     reads the fetched profile (#226), and one cargo profile is one output
     directory, so until #327 the second build overwrote the first and
     both images resolved to
-    `target/x86_64-unknown-none/profile-use/helios-kernel`: run 34437890235
+    `target/x86_64-helios-none/profile-use/helios-kernel`: run 34437890235
     refused itself on the identical-images guard. The driver asks the
     inspector where each image lives, per image and with that image's
     profile in the question, so the pairing turns on the inspector

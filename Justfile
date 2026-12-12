@@ -29,10 +29,11 @@ host_tool_inspector_packages := "-p helios-ops -p helios-inspector-shell -p heli
 host_tool_compiler_packages := "-p helios-artifact -p helios-profdata -p helios-cli -p helios-compiler-support -p helios-compiler-host -p helios-compiler-plugin -p helios-branch-hints"
 host_tool_packages := "-p helios-ops -p helios-inspector-shell -p helios-inspector -p helios-nu -p helios-artifact -p helios-profdata -p helios-cli -p helios-compiler-support -p helios-compiler-host -p helios-compiler-plugin -p helios-branch-hints"
 
-# The one bare-metal target whose rustflags carry `-Zbranch-protection`, which
-# rustc refuses to mix with a precompiled `core`, `alloc` or
-# `compiler_builtins` (`.cargo/config.toml`). Its builds rebuild them.
-build_std_target := "aarch64-unknown-none"
+# Bare-metal targets that rebuild `core`, `alloc` and `compiler_builtins`:
+# `aarch64-unknown-none` passes `-Zbranch-protection` (a target modifier), and
+# `x86_64-helios-none` is a custom hard-float legacy-SSE2 target spec
+# (`x86/x86_64-helios-none.json`).
+x86_target_spec := "x86/x86_64-helios-none.json"
 build_std_flag := "-Zbuild-std=core,alloc"
 
 # Prepare the trusted root for `target` and check the kernel and backend.
@@ -47,12 +48,21 @@ check-target target package:
     out_dir="{{ repo_root }}/target/kernel-prebuild/{{ target }}/{{ default_profile }}"
     just kernel-keys "${out_dir}"
     export HELIOS_KERNEL_ROOT_PUBLIC_KEY="${out_dir}/helios-root-public.key"
-    build_std="{{ if target == build_std_target { build_std_flag } else { "" } }}"
-    # Unquoted on purpose: an empty value must expand to no argument.
-    cargo check ${build_std} -p helios-kernel \
+    cargo_flags=()
+    target_arg="{{ target }}"
+    case "{{ target }}" in
+        aarch64-unknown-none)
+            cargo_flags+=({{ build_std_flag }})
+            ;;
+        x86_64-helios-none)
+            cargo_flags+=({{ build_std_flag }} -Zjson-target-spec)
+            target_arg="{{ repo_root }}/{{ x86_target_spec }}"
+            ;;
+    esac
+    cargo check "${cargo_flags[@]}" -p helios-kernel \
         --no-default-features --features wasmtime-bare-metal \
-        --target "{{ target }}"
-    cargo check ${build_std} -p "{{ package }}" --target "{{ target }}"
+        --target "${target_arg}"
+    cargo check "${cargo_flags[@]}" -p "{{ package }}" --target "${target_arg}"
 
 # Every clippy and rustfmt gate CI enforces.
 lint:
@@ -63,7 +73,7 @@ lint:
     just clippy-wasi-apps
     just clippy-target aarch64-unknown-none helios-aarch64
     just clippy-target riscv64gc-unknown-none-elf helios-riscv
-    just clippy-target x86_64-unknown-none helios-x86
+    just clippy-target x86_64-helios-none helios-x86
 
 # Check formatting of this workspace's own crates.
 fmt-check:
@@ -667,18 +677,28 @@ clippy-target target package:
     # Two invocations, for the same reason `check-target` uses explicit
     # features: cargo would otherwise unify helios-kernel's host defaults with
     # the backend's `wasmtime-bare-metal` selection.
-    build_std="{{ if target == build_std_target { build_std_flag } else { "" } }}"
-    # Unquoted on purpose: an empty value must expand to no argument.
-    cargo clippy ${build_std} \
+    cargo_flags=()
+    target_arg="{{ target }}"
+    case "{{ target }}" in
+        aarch64-unknown-none)
+            cargo_flags+=({{ build_std_flag }})
+            ;;
+        x86_64-helios-none)
+            cargo_flags+=({{ build_std_flag }} -Zjson-target-spec)
+            target_arg="{{ repo_root }}/{{ x86_target_spec }}"
+            ;;
+    esac
+    cargo clippy "${cargo_flags[@]}" \
         -p helios-kernel --no-default-features \
         --features wasmtime-bare-metal \
-        --target "{{ target }}" -- -D warnings
-    cargo clippy ${build_std} \
-        -p "{{ package }}" --target "{{ target }}" -- -D warnings
-    cargo clippy ${build_std} \
-        -p helios --target "{{ target }}" -- -D warnings
+        --target "${target_arg}" -- -D warnings
+    cargo clippy "${cargo_flags[@]}" \
+        -p "{{ package }}" --target "${target_arg}" -- -D warnings
+    cargo clippy "${cargo_flags[@]}" \
+        -p helios --target "${target_arg}" -- -D warnings
     if [[ "{{ package }}" == helios-x86 ]]; then
-        cargo clippy -p helios --features linux --target "{{ target }}" -- -D warnings
+        cargo clippy "${cargo_flags[@]}" \
+            -p helios --features linux --target "${target_arg}" -- -D warnings
     fi
 
 # Build the instrumented kernel image of docs/pgo.md for `arch` (aarch64,
@@ -715,7 +735,7 @@ check-all:
     just check-host
     just check-target aarch64-unknown-none helios-aarch64
     just check-target riscv64gc-unknown-none-elf helios-riscv
-    just check-target x86_64-unknown-none helios-x86
+    just check-target x86_64-helios-none helios-x86
     just test-embedded-debugger
 
 # Quick host-only check.

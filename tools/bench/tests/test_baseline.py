@@ -167,7 +167,7 @@ def test_a_cached_build_directory_is_reused_by_a_fresh_checkout(tmp_path, monkey
     baseline.ensure_worktree(base, checkout)
     baseline.link_build_dir(base, checkout)
     assert git("rev-parse", "HEAD", cwd=checkout) == base
-    warm = checkout / "target" / "x86_64-unknown-none" / "release" / "helios"
+    warm = checkout / "target" / "x86_64-helios-none" / "release" / "helios"
     warm.parent.mkdir(parents=True)
     warm.write_bytes(b"warm kernel")
 
@@ -178,7 +178,7 @@ def test_a_cached_build_directory_is_reused_by_a_fresh_checkout(tmp_path, monkey
         for entry in sorted(registration.rglob("*"), reverse=True):
             entry.unlink() if entry.is_file() else entry.rmdir()
         registration.rmdir()
-    cached = baseline.build_dir(base) / "x86_64-unknown-none" / "release" / "helios"
+    cached = baseline.build_dir(base) / "x86_64-helios-none" / "release" / "helios"
     assert cached.read_bytes() == b"warm kernel"
 
     again = baseline.ensure_worktree(base, checkout)

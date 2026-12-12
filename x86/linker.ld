@@ -1,4 +1,4 @@
-/* Section boundary symbols for x86_64-unknown-none.
+/* Section boundary symbols for x86_64-helios-none.
  *
  * Intentionally omits a SECTIONS block so LLD keeps its default
  * static-PIE/RELRO layout and orphan section placement (including
