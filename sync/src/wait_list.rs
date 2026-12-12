@@ -18,11 +18,11 @@
 use core::cell::UnsafeCell;
 use core::marker::PhantomPinned;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU8, Ordering};
 use core::task::Waker;
 
 use helios_hal::critical_section::with_local_interrupts_masked;
-use spin::Mutex as SpinMutex;
+
+use crate::sync_prim::{AtomicU8, Ordering, SpinMutex};
 
 /// Maximum wakers popped per lock acquisition into a stack batch so wake paths
 /// never allocate and hold per-object locks for bounded O(1) time.
@@ -54,7 +54,15 @@ pub(crate) struct IrqSafeMutex<T> {
 }
 
 impl<T> IrqSafeMutex<T> {
+    #[cfg(not(loom))]
     pub(crate) const fn new(value: T) -> Self {
+        Self {
+            value: SpinMutex::new(value),
+        }
+    }
+
+    #[cfg(loom)]
+    pub(crate) fn new(value: T) -> Self {
         Self {
             value: SpinMutex::new(value),
         }
@@ -91,6 +99,7 @@ unsafe impl Send for WaitNode {}
 unsafe impl Sync for WaitNode {}
 
 impl WaitNode {
+    #[cfg(not(loom))]
     pub(crate) const fn new() -> Self {
         Self {
             state: AtomicU8::new(STATE_IDLE),
@@ -102,6 +111,29 @@ impl WaitNode {
             }),
             _pinned: PhantomPinned,
         }
+    }
+
+    #[cfg(loom)]
+    pub(crate) fn new() -> Self {
+        Self {
+            state: AtomicU8::new(STATE_IDLE),
+            inner: UnsafeCell::new(WaitNodeInner {
+                prev: None,
+                next: None,
+                waker: None,
+                tag: 0,
+            }),
+            _pinned: PhantomPinned,
+        }
+    }
+
+    /// Returns a non-null pointer to this pinned node while preserving
+    /// interior-mutability provenance over its `UnsafeCell` and atomic fields.
+    #[inline]
+    pub(crate) fn ptr(&self) -> NonNull<WaitNode> {
+        let raw = (&raw const *self).cast_mut();
+        // SAFETY: `self` is a valid reference, so its address is non-null.
+        unsafe { NonNull::new_unchecked(raw) }
     }
 }
 
@@ -192,6 +224,11 @@ impl WaitList {
         self.len += 1;
 
         state.store(STATE_PARKED, Ordering::Release);
+        #[cfg(debug_assertions)]
+        // SAFETY: `self` is locked and every linked node is alive.
+        unsafe {
+            self.assert_invariants();
+        }
         displaced
     }
 
@@ -254,6 +291,11 @@ impl WaitList {
         // SAFETY: `node` is still alive while unlinking under the lock.
         let state = unsafe { node_state(node) };
         state.store(STATE_IDLE, Ordering::Release);
+        #[cfg(debug_assertions)]
+        // SAFETY: `self` is locked and every remaining linked node is alive.
+        unsafe {
+            self.assert_invariants();
+        }
         waker
     }
 
@@ -265,6 +307,27 @@ impl WaitList {
     ///
     /// Every node linked in `self` must be alive.
     pub(crate) unsafe fn pop_front(&mut self, next_state: u8) -> Option<Waker> {
+        // SAFETY: caller guarantees every linked node in `self` is alive.
+        let deferred = unsafe { self.pop_front_deferred() }?;
+        // SAFETY: `deferred` was just popped under the lock and stays alive
+        // until its `Release` state transition completes.
+        unsafe { deferred.commit(next_state) }
+    }
+
+    /// Unlinks the head node while leaving its `state` at [`STATE_PARKED`] so
+    /// the caller can publish lock-ownership state updates before releasing the
+    /// waiter via [`DeferredWake::commit`].
+    ///
+    /// While `state` remains [`STATE_PARKED`], a concurrent `poll` or `Drop`
+    /// on the waiter must acquire the list lock before touching or freeing the
+    /// node, keeping the popped [`WaitNode`] alive until `commit` runs under
+    /// that same lock.
+    ///
+    /// # Safety
+    ///
+    /// Every node linked in `self` must be alive, and the caller must call
+    /// [`DeferredWake::commit`] before releasing the lock owning `self`.
+    pub(crate) unsafe fn pop_front_deferred(&mut self) -> Option<DeferredWake> {
         let head = self.head?;
         // SAFETY: `head` is linked in `self`, hence alive and locked.
         let inner = unsafe { node_inner(head) };
@@ -282,11 +345,84 @@ impl WaitList {
         }
         self.len -= 1;
 
-        // SAFETY: `head` stays alive until this `Release` store publishes that
-        // the list has finished touching it.
-        let state = unsafe { node_state(head) };
+        #[cfg(debug_assertions)]
+        // SAFETY: `self` is locked and every remaining linked node is alive.
+        unsafe {
+            self.assert_invariants();
+        }
+
+        Some(DeferredWake { node: head, waker })
+    }
+
+    /// Verifies structural doubly-linked list invariants in debug builds
+    /// (including Miri and unit test runs).
+    ///
+    /// # Safety
+    ///
+    /// The caller must hold the lock owning `self` and every linked node must
+    /// be alive.
+    #[cfg(debug_assertions)]
+    unsafe fn assert_invariants(&self) {
+        if self.len == 0 {
+            debug_assert!(self.head.is_none(), "empty WaitList has non-null head");
+            debug_assert!(self.tail.is_none(), "empty WaitList has non-null tail");
+            return;
+        }
+        debug_assert!(self.head.is_some(), "non-empty WaitList has null head");
+        debug_assert!(self.tail.is_some(), "non-empty WaitList has null tail");
+
+        let mut count = 0usize;
+        let mut prev = None;
+        let mut cur = self.head;
+        while let Some(node) = cur {
+            count += 1;
+            debug_assert!(
+                count <= self.len,
+                "WaitList cycle or length undercount detected"
+            );
+            // SAFETY: caller holds the owning lock and every linked node is alive.
+            let state = unsafe { node_state(node) };
+            debug_assert_eq!(
+                state.load(Ordering::Relaxed),
+                STATE_PARKED,
+                "linked WaitNode is not in STATE_PARKED"
+            );
+            // SAFETY: caller holds the owning lock and every linked node is alive.
+            let inner = unsafe { node_inner(node) };
+            debug_assert_eq!(
+                inner.prev, prev,
+                "WaitList back-link does not match predecessor"
+            );
+            prev = Some(node);
+            cur = inner.next;
+        }
+        debug_assert_eq!(count, self.len, "WaitList length does not match node count");
+        debug_assert_eq!(prev, self.tail, "WaitList tail does not match last node");
+    }
+}
+
+/// A node unlinked by [`WaitList::pop_front_deferred`] whose terminal state
+/// store is deferred until the caller finishes updating lock ownership state.
+pub(crate) struct DeferredWake {
+    node: NonNull<WaitNode>,
+    waker: Option<Waker>,
+}
+
+impl DeferredWake {
+    /// Publishes `next_state` with `Release` ordering as the final access to
+    /// the popped [`WaitNode`] and returns its stored [`Waker`].
+    ///
+    /// # Safety
+    ///
+    /// The caller must still hold the list lock that popped `self`, so the
+    /// node is guaranteed to remain alive until this `Release` store completes.
+    #[inline]
+    pub(crate) unsafe fn commit(self, next_state: u8) -> Option<Waker> {
+        // SAFETY: `self.node` stays alive until this `Release` store publishes
+        // that the list has finished touching it.
+        let state = unsafe { node_state(self.node) };
         state.store(next_state, Ordering::Release);
-        waker
+        self.waker
     }
 }
 
@@ -296,10 +432,12 @@ impl WaitList {
 /// alive and properly aligned.
 #[inline]
 unsafe fn node_inner<'a>(node: NonNull<WaitNode>) -> &'a mut WaitNodeInner {
-    // SAFETY: caller guarantees `node` is alive and properly aligned.
-    let cell = unsafe { &(*node.as_ptr()).inner };
+    let raw = node.as_ptr();
+    // SAFETY: caller guarantees `node` is alive and properly aligned; projecting
+    // via `&raw const` avoids forming an intermediate reference to the whole `WaitNode`.
+    let cell = unsafe { &raw const (*raw).inner };
     // SAFETY: caller holds the owning list's lock, giving exclusive mutable access.
-    unsafe { &mut *cell.get() }
+    unsafe { &mut *UnsafeCell::raw_get(cell) }
 }
 
 /// # Safety
@@ -307,6 +445,10 @@ unsafe fn node_inner<'a>(node: NonNull<WaitNode>) -> &'a mut WaitNodeInner {
 /// `node` must be alive and properly aligned.
 #[inline]
 unsafe fn node_state<'a>(node: NonNull<WaitNode>) -> &'a AtomicU8 {
-    // SAFETY: caller guarantees `node` is alive and properly aligned.
-    unsafe { &(*node.as_ptr()).state }
+    let raw = node.as_ptr();
+    // SAFETY: caller guarantees `node` is alive and properly aligned; projecting
+    // via `&raw const` avoids forming an intermediate reference to the whole `WaitNode`.
+    let state = unsafe { &raw const (*raw).state };
+    // SAFETY: `state` points to the live `AtomicU8` field of `node`.
+    unsafe { &*state }
 }

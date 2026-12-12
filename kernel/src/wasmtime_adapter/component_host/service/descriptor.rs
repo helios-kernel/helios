@@ -837,6 +837,17 @@ pub(super) enum EpollWaitTarget {
         reader: crate::ByteReader,
         wait: crate::ByteReadWait,
     },
+    /// Level-triggered `AF_UNIX` pair read wait, observing both byte-stream
+    /// data and zero-length packet records.
+    PairReader {
+        reader: helios_unix::PairReader,
+        wait: crate::ByteReadWait,
+    },
+    /// Edge-triggered `AF_UNIX` pair read wait.
+    PairReaderChanged {
+        reader: helios_unix::PairReader,
+        wait: crate::ByteReadWait,
+    },
     /// A pipe/socketpair write end whose channel is at capacity. The
     /// waiter sleeps until the peer drains, exactly like the read side
     /// sleeps until bytes arrive.
@@ -873,6 +884,8 @@ impl EpollWaitTarget {
         match self {
             Self::ByteReader { reader, wait } => reader.poll_readable(cx, wait),
             Self::ByteReaderChanged { reader, wait } => reader.poll_changed(cx, wait),
+            Self::PairReader { reader, wait } => reader.poll_readable(cx, wait),
+            Self::PairReaderChanged { reader, wait } => reader.poll_changed(cx, wait),
             Self::ByteWriter { writer, wait } => writer.poll_writable(cx, wait),
             Self::ByteWriterChanged { writer, wait } => writer.poll_changed(cx, wait),
             Self::Event { event, wait } => event.poll_readable(cx, wait),
@@ -1058,12 +1071,12 @@ pub(super) fn p1_add_epoll_wait_target<CpuImpl, Net, StorageImpl, VsockImpl>(
                 if let Some((reader, carry_len)) = socket.pair_read_probe() {
                     if event_type == P1_EVENTTYPE_FD_READ {
                         if edge_triggered {
-                            wait.notified.push(EpollWaitTarget::ByteReaderChanged {
+                            wait.notified.push(EpollWaitTarget::PairReaderChanged {
                                 reader: reader.clone(),
                                 wait: reader.wait_state(),
                             });
                         } else if carry_len == 0 {
-                            wait.notified.push(EpollWaitTarget::ByteReader {
+                            wait.notified.push(EpollWaitTarget::PairReader {
                                 reader: reader.clone(),
                                 wait: reader.wait_state(),
                             });

@@ -31,6 +31,8 @@
 //! - `pids` and `futex` synchronize internally with short synchronous locks
 //!   never held across an `.await`.
 
+#![cfg_attr(not(test), forbid(unsafe_code))]
+
 extern crate alloc;
 
 use alloc::borrow::ToOwned;
