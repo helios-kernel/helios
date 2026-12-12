@@ -1386,7 +1386,7 @@ mod linux_tests {
                 (LinuxBehavior::SuspendInRead, RegisterId::X86Gpr(7)) => Ok(0),
                 (LinuxBehavior::SuspendInRead, RegisterId::X86Gpr(6)) => Ok(0x40_1000),
                 (LinuxBehavior::SuspendInRead, RegisterId::X86Gpr(2)) => Ok(1),
-                (_, RegisterId::X86Gpr(_)) => Ok(0),
+                (_, RegisterId::X86Gpr(_) | RegisterId::X86Rip) => Ok(0),
                 _ => Err(NativeError::Register),
             }
         }
@@ -1859,7 +1859,7 @@ mod linux_tests {
                 RegisterId::X86Gpr(10) => Ok(args[3]),
                 RegisterId::X86Gpr(8) => Ok(args[4]),
                 RegisterId::X86Gpr(9) => Ok(args[5]),
-                RegisterId::X86Gpr(_) => Ok(0),
+                RegisterId::X86Gpr(_) | RegisterId::X86Rip => Ok(0),
                 _ => Err(NativeError::Register),
             }
         }
@@ -3374,7 +3374,7 @@ mod linux_tests {
                     RegisterId::X86Gpr(8) => Ok(self.regs[5]),
                     RegisterId::X86Gpr(9) => Ok(self.regs[6]),
                     RegisterId::X86Gpr(4) => Ok(self.sp),
-                    RegisterId::X86Gpr(_) => Ok(0),
+                    RegisterId::X86Gpr(_) | RegisterId::X86Rip => Ok(0),
                     _ => Err(NativeError::Register),
                 }
             }
@@ -5333,6 +5333,7 @@ mod linux_tests {
                     RegisterId::X86Gpr(8) => Ok(self.regs[5]),
                     RegisterId::X86Gpr(9) => Ok(self.regs[6]),
                     RegisterId::X86Gpr(4) => Ok(self.sp),
+                    RegisterId::X86Rip => Ok(self.entry),
                     RegisterId::X86Gpr(_) => Ok(0),
                     _ => Err(NativeError::Register),
                 }

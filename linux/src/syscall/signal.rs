@@ -1141,6 +1141,30 @@ pub async fn deliver_bus_fault_signal<C: UserContext, M: UserMemory>(
     .await
 }
 
+/// Delivers a synchronous `SIGSYS` (`SYS_SECCOMP`) signal produced by
+/// `SECCOMP_RET_TRAP` using Linux `force_sig_seccomp` semantics
+/// (`kernel/signal.c` `force_sig_seccomp`).
+pub async fn deliver_seccomp_trap_signal<C: UserContext, M: UserMemory>(
+    abi: Abi,
+    thread: &ThreadSignalSlot,
+    trap: crate::seccomp::SeccompTrap,
+    context: &mut C,
+    memory: &mut M,
+    sigreturn_trampoline: u64,
+) -> SignalDelivery {
+    let info = SigInfo::from_seccomp(trap.call_addr, trap.syscall, trap.arch, trap.data);
+    deliver_forced_siginfo(
+        abi,
+        thread,
+        info,
+        trap.call_addr,
+        context,
+        memory,
+        sigreturn_trampoline,
+    )
+    .await
+}
+
 async fn deliver_forced_siginfo<C: UserContext, M: UserMemory>(
     abi: Abi,
     thread: &ThreadSignalSlot,
