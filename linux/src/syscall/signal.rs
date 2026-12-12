@@ -314,6 +314,8 @@ pub struct ProcessSignals {
     stop_notify: Notify,
     timers: Mutex<IntervalTimers>,
     real_timer_notify: Notify,
+    signalfd_epoch: AtomicU64,
+    signalfd_notify: Notify,
 }
 
 impl ProcessSignals {
@@ -329,6 +331,8 @@ impl ProcessSignals {
             stop_notify: Notify::new(),
             timers: Mutex::new(IntervalTimers::default()),
             real_timer_notify: Notify::new(),
+            signalfd_epoch: AtomicU64::new(0),
+            signalfd_notify: Notify::new(),
         })
     }
 
@@ -378,6 +382,8 @@ impl ProcessSignals {
             stop_notify: Notify::new(),
             timers: Mutex::new(IntervalTimers::default()),
             real_timer_notify: Notify::new(),
+            signalfd_epoch: AtomicU64::new(0),
+            signalfd_notify: Notify::new(),
         })
     }
 
@@ -446,6 +452,18 @@ impl ProcessSignals {
         wait: &mut NotifyWaiter,
     ) -> Poll<()> {
         self.real_timer_notify.poll_notified(cx, wait)
+    }
+
+    pub fn signalfd_epoch(&self) -> u64 {
+        self.signalfd_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn signalfd_waiter(&self) -> NotifyWaiter {
+        self.signalfd_notify.waiter()
+    }
+
+    pub fn poll_signalfd_changed(&self, cx: &mut Context<'_>, wait: &mut NotifyWaiter) -> Poll<()> {
+        self.signalfd_notify.poll_notified(cx, wait)
     }
 
     /// Returns `(deadline_ns, generation)` of the active `ITIMER_REAL` timer,
@@ -581,6 +599,7 @@ impl ProcessSignals {
             pending.push(info);
             self.shared_bits
                 .store(pending.bits().bits(), Ordering::Release);
+            self.signalfd_epoch.fetch_add(1, Ordering::AcqRel);
 
             let mut wake_list: Vec<Arc<ThreadSignalSlot>> = Vec::new();
             if signal == Signal::SIGKILL {
@@ -611,6 +630,7 @@ impl ProcessSignals {
         for slot in to_wake {
             slot.wake_notify.notify_all();
         }
+        self.signalfd_notify.notify_all();
         resumed
     }
 
@@ -633,7 +653,9 @@ impl ProcessSignals {
             target
                 .private_bits
                 .store(pending.bits().bits(), Ordering::Release);
+            self.signalfd_epoch.fetch_add(1, Ordering::AcqRel);
         }
+        self.signalfd_notify.notify_all();
         if signal == Signal::SIGKILL {
             self.stopped.store(false, Ordering::Release);
             self.stop_notify.notify_all();
@@ -716,6 +738,25 @@ pub struct ThreadSignalSlot {
 impl ThreadSignalSlot {
     pub const fn tid(&self) -> NonZeroU32 {
         self.tid
+    }
+
+    /// Dequeues the lowest-numbered pending signal matching `mask` (excluding
+    /// `SIGKILL` and `SIGSTOP`) from this thread's private queue first and
+    /// then the process's shared queue (`fs/signalfd.c` `signalfd_dequeue`).
+    pub fn try_dequeue_for_signalfd(&self, mask: SignalSet) -> Option<SigInfo> {
+        let wanted = mask.without_uncatchable();
+        if wanted.is_empty() {
+            return None;
+        }
+        {
+            let mut private = self.private_pending.lock();
+            if let Some(info) = private.take_matching(wanted) {
+                self.private_bits
+                    .store(private.bits().bits(), Ordering::Release);
+                return Some(info);
+            }
+        }
+        self.process.take_shared_matching(wanted)
     }
 
     pub fn process(&self) -> &Arc<ProcessSignals> {
@@ -1539,7 +1580,7 @@ pub(super) async fn sigaltstack<M: UserMemory>(
 
 /// Checks whether `sender` may signal `target` inside the container
 /// (`kernel/signal.c` `check_kill_permission`).
-fn can_signal(
+pub(super) fn can_signal(
     pids: &PidNamespace,
     sender_tgid: NonZeroU32,
     sender: &Credentials,
@@ -1567,7 +1608,7 @@ fn can_signal(
         && pids.sid(sender_tgid.get()) == pids.sid(target_tgid.get())
 }
 
-fn decode_optional_signal(raw: i32) -> Result<Option<Signal>, u64> {
+pub(super) fn decode_optional_signal(raw: i32) -> Result<Option<Signal>, u64> {
     if raw == 0 {
         Ok(None)
     } else {

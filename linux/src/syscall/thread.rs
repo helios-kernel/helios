@@ -27,7 +27,7 @@ pub(super) const CLONE_VM: u64 = 0x0000_0100;
 pub(super) const CLONE_FS: u64 = 0x0000_0200;
 pub(super) const CLONE_FILES: u64 = 0x0000_0400;
 pub(super) const CLONE_SIGHAND: u64 = 0x0000_0800;
-const CLONE_PIDFD: u64 = 0x0000_1000;
+pub(super) const CLONE_PIDFD: u64 = 0x0000_1000;
 const CLONE_PTRACE: u64 = 0x0000_2000;
 pub(super) const CLONE_VFORK: u64 = 0x0000_4000;
 pub(super) const CLONE_PARENT: u64 = 0x0000_8000;
@@ -176,7 +176,10 @@ struct PidNamespaceState {
     threads: BTreeMap<u32, RegisteredThread>,
 }
 
+static NEXT_PID_NAMESPACE_ID: AtomicU64 = AtomicU64::new(1);
+
 struct PidNamespaceInner {
+    id: u64,
     state: spin::Mutex<PidNamespaceState>,
     wait_changed: Notify,
     file_locks: helios_unix::FileLockTable,
@@ -259,6 +262,7 @@ impl PidNamespace {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(PidNamespaceInner {
+                id: NEXT_PID_NAMESPACE_ID.fetch_add(1, Ordering::Relaxed),
                 state: spin::Mutex::new(PidNamespaceState {
                     next_pid: 1,
                     allocated: BTreeSet::new(),
@@ -270,6 +274,12 @@ impl PidNamespace {
                 file_locks: helios_unix::FileLockTable::new(),
             }),
         }
+    }
+
+    /// Unique identifier of this container's PID namespace, used to enforce
+    /// container isolation on `pidfd` handles.
+    pub fn id(&self) -> u64 {
+        self.inner.id
     }
 
     /// Container-wide advisory file lock table (`flock(2)` and POSIX `fcntl(2)`
@@ -290,6 +300,7 @@ impl PidNamespace {
         allocated.insert(leader.get());
         Self {
             inner: Arc::new(PidNamespaceInner {
+                id: NEXT_PID_NAMESPACE_ID.fetch_add(1, Ordering::Relaxed),
                 state: spin::Mutex::new(PidNamespaceState {
                     next_pid,
                     allocated,
@@ -315,29 +326,32 @@ impl PidNamespace {
     /// Unconditionally releases a process ID (used for root/ephemeral
     /// processes with no container parent and for rollback on failed spawn).
     pub fn release_process(&self, pid: NonZeroU32) {
-        let mut state = self.inner.state.lock();
-        let was_live = state
-            .processes
-            .remove(&pid.get())
-            .is_none_or(|record| record.is_live());
-        state.threads.remove(&pid.get());
-        if state.allocated.remove(&pid.get()) && was_live {
-            state.live_processes = state.live_processes.saturating_sub(1);
-        }
-        // If container PID 1 exits, clean up any orphaned zombies.
-        if pid.get() == 1 {
-            let orphaned: Vec<u32> = state
-                .processes
-                .iter()
-                .filter(|(_, record)| !record.is_live() && record.ppid == 1)
-                .map(|(&child_pid, _)| child_pid)
-                .collect();
-            for child_pid in orphaned {
-                state.processes.remove(&child_pid);
-                state.allocated.remove(&child_pid);
+        let exited_pidfd = {
+            let mut state = self.inner.state.lock();
+            let removed = state.processes.remove(&pid.get());
+            let was_live = removed.as_ref().is_none_or(ProcessTreeRecord::is_live);
+            state.threads.remove(&pid.get());
+            if state.allocated.remove(&pid.get()) && was_live {
+                state.live_processes = state.live_processes.saturating_sub(1);
             }
+            // If container PID 1 exits, clean up any orphaned zombies.
+            if pid.get() == 1 {
+                let orphaned: Vec<u32> = state
+                    .processes
+                    .iter()
+                    .filter(|(_, record)| !record.is_live() && record.ppid == 1)
+                    .map(|(&child_pid, _)| child_pid)
+                    .collect();
+                for child_pid in orphaned {
+                    state.processes.remove(&child_pid);
+                    state.allocated.remove(&child_pid);
+                }
+            }
+            removed.map(|record| record.pidfd)
+        };
+        if let Some(pidfd) = exited_pidfd {
+            pidfd.mark_exited();
         }
-        drop(state);
         self.inner.wait_changed.notify_all();
     }
 
@@ -364,7 +378,7 @@ impl PidNamespace {
         state.allocated.insert(tgid.get());
         state.processes.insert(
             tgid.get(),
-            ProcessTreeRecord::new_root(tgid, signals, credentials, sched),
+            ProcessTreeRecord::new_root(tgid, self.inner.id, signals, credentials, sched),
         );
     }
 
@@ -383,7 +397,8 @@ impl PidNamespace {
         signals: Arc<ProcessSignals>,
         credentials: Arc<spin::Mutex<Credentials>>,
         sched: Arc<spin::Mutex<ThreadSchedState>>,
-    ) {
+    ) -> helios_unix::PidFd {
+        let pidfd = helios_unix::PidFd::new(pid, self.inner.id);
         let mut state = self.inner.state.lock();
         state.allocated.insert(pid.get());
         state.processes.insert(
@@ -399,11 +414,47 @@ impl PidNamespace {
                 pdeathsig: None,
                 usage: super::system::CpuUsage::default(),
                 state: ChildWaitState::Running,
+                pidfd: pidfd.clone(),
                 signals,
                 credentials,
                 sched,
             },
         );
+        pidfd
+    }
+
+    /// Opens a [`helios_unix::PidFd`] for thread-group leader `pid` inside
+    /// this container namespace (`pidfd_open(2)` / `kernel/pid.c`).
+    ///
+    /// Returns `Err(EINVAL)` when `pid` refers to a non-leader thread TID,
+    /// and `Err(ESRCH)` when no such process exists in this namespace.
+    pub(super) fn open_pidfd(&self, pid: u32) -> Result<helios_unix::PidFd, u64> {
+        let state = self.inner.state.lock();
+        if let Some(record) = state.processes.get(&pid) {
+            return Ok(record.pidfd.clone());
+        }
+        if state.threads.contains_key(&pid) {
+            return Err(EINVAL);
+        }
+        Err(super::ESRCH)
+    }
+
+    /// Resolves a live process by exact `(namespace_id, pid, instance_id)`
+    /// match for `pidfd_send_signal(2)`, preventing PID-reuse aliasing and
+    /// cross-container visibility.
+    pub(super) fn lookup_process_by_pidfd(
+        &self,
+        pidfd: &helios_unix::PidFd,
+    ) -> Option<(Arc<ProcessSignals>, Arc<spin::Mutex<Credentials>>)> {
+        if pidfd.namespace_id() != self.inner.id || pidfd.is_exited() {
+            return None;
+        }
+        let state = self.inner.state.lock();
+        let record = state.processes.get(&pidfd.pid().get())?;
+        if !record.is_live() || record.pidfd.instance_id() != pidfd.instance_id() {
+            return None;
+        }
+        Some((record.signals.clone(), record.credentials.clone()))
     }
 
     /// Updates `PR_SET_PDEATHSIG` for `pid`.
@@ -575,7 +626,7 @@ impl PidNamespace {
     pub fn mark_exited(&self, pid: NonZeroU32, termination: ChildTermination) {
         let mut signals_to_send: Vec<(Arc<ProcessSignals>, crate::signal_frame::SigInfo)> =
             Vec::new();
-        {
+        let exited_pidfd = {
             let mut state = self.inner.state.lock();
             let Some(record) = state.processes.get(&pid.get()) else {
                 return;
@@ -583,6 +634,7 @@ impl PidNamespace {
             if !record.is_live() {
                 return;
             }
+            let exited_pidfd = record.pidfd.clone();
             let ppid = record.ppid;
             let exit_signal = record.exit_signal;
             let child_uid = record.real_uid();
@@ -722,7 +774,9 @@ impl PidNamespace {
                     state.allocated.remove(&pid.get());
                 }
             }
-        }
+            exited_pidfd
+        };
+        exited_pidfd.mark_exited();
         for (target_signals, info) in signals_to_send {
             let _ = target_signals.raise_process(info);
         }
@@ -1183,6 +1237,7 @@ impl ThreadGroup {
 pub(super) struct ParsedClone {
     pub(super) flags: u64,
     pub(super) stack: Option<u64>,
+    pub(super) pidfd: u64,
     pub(super) parent_tid: u64,
     pub(super) child_tid: u64,
     pub(super) tls: u64,
@@ -1234,6 +1289,7 @@ pub(super) async fn clone<
     let parsed = ParsedClone {
         flags,
         stack: (decoded.stack != 0).then_some(decoded.stack),
+        pidfd: decoded.parent_tid,
         parent_tid: decoded.parent_tid,
         child_tid: decoded.child_tid,
         tls: decoded.tls,
@@ -1244,11 +1300,11 @@ pub(super) async fn clone<
         }
         spawn_parsed_clone(process, parsed, memory, thread).await
     } else {
-        let exit_signal = match super::process::validate_process_clone_flags(flags, exit_signal_raw)
-        {
-            Ok(sig) => sig,
-            Err(err) => return errno(err),
-        };
+        let exit_signal =
+            match super::process::validate_process_clone_flags(flags, exit_signal_raw, false) {
+                Ok(sig) => sig,
+                Err(err) => return errno(err),
+            };
         super::process::clone_process(process, parsed, exit_signal, memory, thread, fs).await
     }
 }
@@ -1299,6 +1355,7 @@ pub(super) async fn clone3<
     let word =
         |index: usize| u64::from_le_bytes(raw[index * 8..(index + 1) * 8].try_into().unwrap());
     let flags = word(0);
+    let pidfd = word(1);
     let child_tid = word(2);
     let parent_tid = word(3);
     let exit_signal = word(4);
@@ -1330,6 +1387,7 @@ pub(super) async fn clone3<
     let parsed = ParsedClone {
         flags,
         stack,
+        pidfd,
         parent_tid,
         child_tid,
         tls,
@@ -1340,7 +1398,8 @@ pub(super) async fn clone3<
         }
         spawn_parsed_clone(process, parsed, memory, thread).await
     } else {
-        let exit_sig = match super::process::validate_process_clone_flags(flags, exit_signal) {
+        let exit_sig = match super::process::validate_process_clone_flags(flags, exit_signal, true)
+        {
             Ok(sig) => sig,
             Err(err) => return errno(err),
         };
