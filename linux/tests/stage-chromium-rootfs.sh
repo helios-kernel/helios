@@ -340,10 +340,11 @@ srv.serve_forever()
 
     # Prefer a full user-namespace chroot so the binary cannot see host /usr, /lib, or /etc.
     if unshare --user --map-root-user --mount --pid --fork true 2>/dev/null; then
-        timeout 60 unshare --user --map-root-user --mount --pid --fork bash -c '
+        timeout -k 5 60 unshare --user --map-root-user --mount --pid --fork bash -c '
             set -euo pipefail
             rootfs="$1"
             url="$2"
+            (mount --bind "$rootfs" "$rootfs" && mount -o remount,ro,bind "$rootfs") 2>/dev/null || true
             mount -t proc proc "$rootfs/proc"
             mount -t tmpfs tmpfs "$rootfs/tmp"
             mount -t tmpfs tmpfs "$rootfs/dev/shm"
@@ -359,19 +360,23 @@ srv.serve_forever()
         fi
         echo "stage-chromium-rootfs: host isolated chroot smoke passed"
     elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
-        timeout 60 sudo bash -c '
+        timeout -k 5 60 sudo unshare --mount --pid --fork bash -c '
             set -euo pipefail
             rootfs="$1"
             url="$2"
             cleanup() {
                 for dev in tty random urandom zero null; do
-                    umount "$rootfs/dev/$dev" 2>/dev/null || true
+                    umount -l "$rootfs/dev/$dev" 2>/dev/null || true
                 done
-                umount "$rootfs/dev/shm" 2>/dev/null || true
-                umount "$rootfs/tmp" 2>/dev/null || true
-                umount "$rootfs/proc" 2>/dev/null || true
+                umount -l "$rootfs/dev/shm" 2>/dev/null || true
+                umount -l "$rootfs/tmp" 2>/dev/null || true
+                umount -l "$rootfs/proc" 2>/dev/null || true
+                umount -l "$rootfs" 2>/dev/null || true
             }
             trap cleanup EXIT
+            mount --make-rprivate /
+            mount --bind "$rootfs" "$rootfs"
+            mount -o remount,ro,bind "$rootfs"
             mount -t proc proc "$rootfs/proc"
             mount -t tmpfs tmpfs "$rootfs/tmp"
             mount -t tmpfs tmpfs "$rootfs/dev/shm"
@@ -420,6 +425,12 @@ srv.serve_forever()
         return 1
     fi
     echo "stage-chromium-rootfs: verified JS marker (js-ok:1,4,9,16) and Wasm marker (wasm-ok:42)"
+}
+
+normalize_stage_permissions() {
+    local stage="$1"
+    chmod -R u+rwX,go+rX "$stage"
+    chmod 1777 "$stage/tmp" "$stage/var/tmp" "$stage/dev/shm"
 }
 
 stage_tree() {
@@ -489,8 +500,30 @@ stage_tree() {
         fi
     done
 
-    if [[ -d "$chrome_dir/resources" ]]; then
-        cp -RL "$chrome_dir/resources" "$stage/opt/chromium/resources"
+    if [[ -d "$chrome_dir/resources" && -r "$chrome_dir/resources" && -x "$chrome_dir/resources" ]]; then
+        python3 - "$chrome_dir/resources" "$stage/opt/chromium/resources" <<'PY'
+import os, shutil, sys
+
+src_root, dst_root = sys.argv[1], sys.argv[2]
+
+def ignore_unreadable(dirpath, names):
+    ignored = []
+    for name in names:
+        p = os.path.join(dirpath, name)
+        if not os.access(p, os.R_OK):
+            ignored.append(name)
+        elif os.path.isdir(p) and not os.access(p, os.X_OK):
+            ignored.append(name)
+    return ignored
+
+shutil.copytree(
+    src_root,
+    dst_root,
+    symlinks=False,
+    ignore=ignore_unreadable,
+    dirs_exist_ok=True,
+)
+PY
     fi
     if [[ -f "$chrome_dir/locales/en-US.pak" ]]; then
         cp -L "$chrome_dir/locales/en-US.pak" "$stage/opt/chromium/locales/en-US.pak"
@@ -734,6 +767,7 @@ exec /opt/chromium/chrome \
     "$url"
 SH
     chmod 0755 "$stage/usr/local/bin/chromium-smoke.sh"
+    normalize_stage_permissions "$stage"
 
     local lib_count
     lib_count="$(find "$stage/usr/lib/x86_64-linux-gnu" -type f -name '*.so*' | wc -l)"
@@ -829,6 +863,7 @@ stage_tree "$chrome_elf" "$tmp_stage"
 if [[ "$verify" -eq 1 ]]; then
     verify_staged_rootfs "$tmp_stage"
 fi
+normalize_stage_permissions "$tmp_stage"
 
 mkdir -p "$(dirname "$out")"
 if [[ "$format" == "erofs" ]]; then
