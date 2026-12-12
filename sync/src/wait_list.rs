@@ -162,6 +162,7 @@ impl WaitList {
         self.len == 0
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn len(&self) -> usize {
         self.len
