@@ -1552,40 +1552,43 @@ pub async fn dispatch<
     let arguments = call.arguments;
     // Evaluate seccomp before decoding or dispatching any syscall (including
     // `Operation::Unknown`), matching Linux v6.12 `syscall_trace_enter`.
-    match process.seccomp.evaluate_syscall(
-        abi,
-        call.number,
-        arguments,
-        thread.program_counter(),
-        process.pid().get(),
-        process.tid().get(),
-    ) {
-        crate::seccomp::SeccompDecision::Allow => {}
-        crate::seccomp::SeccompDecision::Return(value) => {
-            return ControlFlow::Continue(SyscallOutcome::Return(value));
-        }
-        crate::seccomp::SeccompDecision::Trap(trap) => {
-            return ControlFlow::Continue(SyscallOutcome::SeccompTrap(trap));
-        }
-        crate::seccomp::SeccompDecision::KillThread(signal) => {
-            memory::flush_all_shared_mappings(process, memory, output).await;
-            futex::exit_thread(process, memory).await;
-            let exit = Exit::KillThread(signal);
-            if process.finish_syscall_exit(exit) {
-                let now_secs = (output.realtime_nanos() / 1_000_000_000) as i64;
-                process.cleanup_ipc_on_exit(now_secs, output);
+    // Skip reading `thread.program_counter()` on the lock-free disabled fast path.
+    if !process.seccomp.is_disabled() {
+        match process.seccomp.evaluate_syscall(
+            abi,
+            call.number,
+            arguments,
+            thread.program_counter(),
+            process.pid().get(),
+            process.tid().get(),
+        ) {
+            crate::seccomp::SeccompDecision::Allow => {}
+            crate::seccomp::SeccompDecision::Return(value) => {
+                return ControlFlow::Continue(SyscallOutcome::Return(value));
             }
-            return ControlFlow::Break(exit);
-        }
-        crate::seccomp::SeccompDecision::KillProcess(signal) => {
-            memory::flush_all_shared_mappings(process, memory, output).await;
-            futex::exit_thread(process, memory).await;
-            let exit = Exit::KillProcess(signal);
-            if process.finish_syscall_exit(exit) {
-                let now_secs = (output.realtime_nanos() / 1_000_000_000) as i64;
-                process.cleanup_ipc_on_exit(now_secs, output);
+            crate::seccomp::SeccompDecision::Trap(trap) => {
+                return ControlFlow::Continue(SyscallOutcome::SeccompTrap(trap));
             }
-            return ControlFlow::Break(exit);
+            crate::seccomp::SeccompDecision::KillThread(signal) => {
+                memory::flush_all_shared_mappings(process, memory, output).await;
+                futex::exit_thread(process, memory).await;
+                let exit = Exit::KillThread(signal);
+                if process.finish_syscall_exit(exit) {
+                    let now_secs = (output.realtime_nanos() / 1_000_000_000) as i64;
+                    process.cleanup_ipc_on_exit(now_secs, output);
+                }
+                return ControlFlow::Break(exit);
+            }
+            crate::seccomp::SeccompDecision::KillProcess(signal) => {
+                memory::flush_all_shared_mappings(process, memory, output).await;
+                futex::exit_thread(process, memory).await;
+                let exit = Exit::KillProcess(signal);
+                if process.finish_syscall_exit(exit) {
+                    let now_secs = (output.realtime_nanos() / 1_000_000_000) as i64;
+                    process.cleanup_ipc_on_exit(now_secs, output);
+                }
+                return ControlFlow::Break(exit);
+            }
         }
     }
     let operation = abi.operation(call.number);
