@@ -1553,6 +1553,8 @@ impl<R: Resources> Process<R> {
         const PR_SET_KEEPCAPS: i32 = 8;
         const PR_SET_NAME: i32 = 15;
         const PR_GET_NAME: i32 = 16;
+        const PR_GET_SECCOMP: i32 = 21;
+        const PR_SET_SECCOMP: i32 = 22;
         const PR_CAPBSET_READ: i32 = 23;
         const PR_CAPBSET_DROP: i32 = 24;
         const PR_SET_TIMERSLACK: i32 = 29;
@@ -1635,6 +1637,16 @@ impl<R: Resources> Process<R> {
                 let comm = self.sched.lock().comm;
                 write_result(memory, args[1], &comm).await
             }
+            PR_GET_SECCOMP => u64::from(self.seccomp.mode().as_u32()),
+            PR_SET_SECCOMP => match args[1] {
+                x if x == u64::from(crate::seccomp::SECCOMP_MODE_STRICT) => {
+                    self.set_seccomp_strict()
+                }
+                x if x == u64::from(crate::seccomp::SECCOMP_MODE_FILTER) => {
+                    self.set_seccomp_filter(0, args[2], memory).await
+                }
+                _ => errno(EINVAL),
+            },
             PR_CAPBSET_READ => {
                 let cap = args[1];
                 if cap > u64::from(CAP_LAST_CAP) {
@@ -1798,6 +1810,99 @@ impl<R: Resources> Process<R> {
         }
         attrs.personality = requested;
         u64::from(previous)
+    }
+
+    /// Transitions this thread into `SECCOMP_MODE_STRICT`
+    /// (`kernel/seccomp.c` `seccomp_set_mode_strict`).
+    pub(super) fn set_seccomp_strict(&mut self) -> u64 {
+        match self.shared.threads.lock().set_seccomp_strict(&self.seccomp) {
+            Ok(()) => 0,
+            Err(err) => errno(err),
+        }
+    }
+
+    /// Reads, verifies, and attaches a classic BPF seccomp filter from user
+    /// memory (`kernel/seccomp.c` `seccomp_set_mode_filter`).
+    pub(super) async fn set_seccomp_filter<M: UserMemory>(
+        &mut self,
+        flags: u32,
+        uargs: u64,
+        memory: &M,
+    ) -> u64 {
+        if flags & !crate::seccomp::SECCOMP_FILTER_FLAG_SUPPORTED_MASK != 0 {
+            return errno(EINVAL);
+        }
+        if uargs == 0 {
+            return errno(EFAULT);
+        }
+        let mut fprog_raw = [0u8; crate::seccomp::SOCK_FPROG_SIZE];
+        if memory.read(uargs, &mut fprog_raw).await.is_err() {
+            return errno(EFAULT);
+        }
+        let (len, filter_ptr) = crate::seccomp::decode_sock_fprog(&fprog_raw);
+        let count = usize::from(len);
+        if count == 0 || count > crate::seccomp::BPF_MAXINSNS {
+            return errno(EINVAL);
+        }
+        if filter_ptr == 0 {
+            return errno(EFAULT);
+        }
+        let mut raw_insns = alloc::vec![0u8; count * crate::seccomp::SOCK_FILTER_SIZE];
+        if memory.read(filter_ptr, &mut raw_insns).await.is_err() {
+            return errno(EFAULT);
+        }
+        let insns = crate::seccomp::decode_sock_filters(&raw_insns);
+        let Ok(prog) = crate::seccomp::VerifiedProgram::verify(&insns) else {
+            return errno(EINVAL);
+        };
+        match self.shared.threads.lock().attach_seccomp_filter(
+            self.tid,
+            &self.seccomp,
+            &self.credentials,
+            prog,
+            flags,
+        ) {
+            Ok(val) => val,
+            Err(err) => errno(err),
+        }
+    }
+
+    /// `seccomp(operation, flags, args)` (`kernel/seccomp.c` `do_seccomp`,
+    /// Linux v6.12).
+    pub(super) async fn seccomp<M: UserMemory>(&mut self, args: [u64; 6], memory: &M) -> u64 {
+        let op = args[0] as u32;
+        let flags = args[1] as u32;
+        let uargs = args[2];
+        match op {
+            crate::seccomp::SECCOMP_SET_MODE_STRICT => {
+                if flags != 0 || uargs != 0 {
+                    return errno(EINVAL);
+                }
+                self.set_seccomp_strict()
+            }
+            crate::seccomp::SECCOMP_SET_MODE_FILTER => {
+                self.set_seccomp_filter(flags, uargs, memory).await
+            }
+            crate::seccomp::SECCOMP_GET_ACTION_AVAIL => {
+                if flags != 0 {
+                    return errno(EINVAL);
+                }
+                if uargs == 0 {
+                    return errno(EFAULT);
+                }
+                let mut raw = [0u8; 4];
+                if memory.read(uargs, &mut raw).await.is_err() {
+                    return errno(EFAULT);
+                }
+                let action = u32::from_le_bytes(raw);
+                if crate::seccomp::is_action_available(action) {
+                    0
+                } else {
+                    errno(EOPNOTSUPP)
+                }
+            }
+            _ => errno(EINVAL),
+        }
     }
 }
 

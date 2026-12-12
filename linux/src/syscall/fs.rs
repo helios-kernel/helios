@@ -1054,8 +1054,9 @@ pub trait Filesystem<R: Resources> {
     }
 }
 
-pub(super) fn fs_errno(error: FsOpError) -> u64 {
-    errno(match error {
+/// Translates a [`FsOpError`] into its positive Linux errno number.
+pub fn fs_op_errno(error: FsOpError) -> u64 {
+    match error {
         FsOpError::PermissionDenied => EPERM,
         FsOpError::NoData => ENODATA,
         FsOpError::Range => ERANGE,
@@ -1100,7 +1101,11 @@ pub(super) fn fs_errno(error: FsOpError) -> u64 {
             FsError::OutOfMemory => ENOMEM,
             FsError::Io => EIO,
         },
-    })
+    }
+}
+
+pub(super) fn fs_errno(error: FsOpError) -> u64 {
+    errno(fs_op_errno(error))
 }
 
 /// Converts shared `helios-unix` open-description status flags to Linux `O_*` bits
@@ -3828,7 +3833,7 @@ pub(super) fn close_range<R: Resources, F: Filesystem<R>>(
             && fs.memfd_handle(open.node()).is_some()
         {
             closed_memfd = true;
-        } else if matches!(&entry.descriptor, Descriptor::<R>::Socket(sock) if sock.is_pair()) {
+        } else if matches!(&entry.descriptor, Descriptor::<R>::Socket(sock) if sock.is_unix()) {
             closed_unix_pair = true;
         }
         super::fs_extra::release_posix_locks_for_entry(process, entry, fs);

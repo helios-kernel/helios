@@ -1424,6 +1424,22 @@ pub struct X86Cpu {
     state: Arc<smp::X86PlatformState>,
 }
 
+// SAFETY: `X86Cpu` holds only `Arc<X86PlatformState>`, whose fields are all
+// `Send + Sync` (enforced by the compile-time assertion below). Explicit
+// `Send`/`Sync` impls break the non-coinductive trait-solver cycle where
+// `X86PlatformState` embeds `RuntimeState<UserProgramService<X86Cpu, ...>>`,
+// whose `UnixSocketRegistry` requires `Net: SocketNetwork` -> `X86Cpu: Cpu`
+// -> `X86Cpu: Send + Sync`.
+unsafe impl Send for X86Cpu {}
+// SAFETY: See the `Send` impl and `assert_send_sync::<X86PlatformState>()`
+// compile-time check directly below.
+unsafe impl Sync for X86Cpu {}
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<smp::X86PlatformState>();
+};
+
 impl X86Cpu {
     fn new(state: Arc<smp::X86PlatformState>) -> Self {
         Self { state }

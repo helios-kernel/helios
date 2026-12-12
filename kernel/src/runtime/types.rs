@@ -675,6 +675,8 @@ pub enum NetworkErrorDetail {
     UdpMulticastJoinFailed,
     #[error("UDP multicast group could not be left")]
     UdpMulticastLeaveFailed,
+    #[error("requested network interface does not exist")]
+    UdpInterfaceUnavailable,
     #[error("unknown TCP stream")]
     UnknownTcpStream,
     #[error("unknown UDP socket")]
@@ -743,6 +745,7 @@ impl NetworkErrorDetail {
             Self::UdpMulticastInterfaceUnavailable => "UDP multicast interface is unavailable",
             Self::UdpMulticastJoinFailed => "UDP multicast group could not be joined",
             Self::UdpMulticastLeaveFailed => "UDP multicast group could not be left",
+            Self::UdpInterfaceUnavailable => "requested network interface does not exist",
             Self::UnknownTcpStream => "unknown TCP stream",
             Self::UnknownUdpSocket => "unknown UDP socket",
             Self::InternalInvariant => "internal network invariant failed",
@@ -754,8 +757,27 @@ impl NetworkErrorDetail {
 pub struct UdpDatagram {
     pub address: NetworkIpAddress,
     pub port: u16,
+    pub destination: NetworkIpAddress,
+    pub local_address: NetworkIpAddress,
+    pub ifindex: u32,
     pub bytes: Bytes,
     /// Full payload length of the datagram before truncation to the caller's buffer.
+    pub original_len: usize,
+}
+
+/// One extended error dequeued from a UDP socket's `MSG_ERRQUEUE`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UdpExtendedErrorRecord {
+    pub origin: helios_netstack::UdpErrorOrigin,
+    pub kind: helios_netstack::UdpExtendedErrorKind,
+    pub icmp_type: u8,
+    pub icmp_code: u8,
+    pub info: u32,
+    pub offender: NetworkIpAddress,
+    pub offender_ifindex: u32,
+    pub original_destination: NetworkIpAddress,
+    pub original_destination_port: u16,
+    pub payload: Bytes,
     pub original_len: usize,
 }
 
@@ -1366,6 +1388,68 @@ pub trait ComponentNetworkService: Clone + Send + Sync + 'static {
 
     /// Retargets a bound datagram socket's TTL / hop limit.
     fn udp_set_hop_limit(&self, socket: Self::UdpSocket, hop_limit: u8) -> Result<(), UdpError>;
+
+    /// Enables or disables `IP_RECVERR` (`ipv6 = false`) or `IPV6_RECVERR`
+    /// (`ipv6 = true`) on a bound UDP socket.
+    fn udp_set_recverr(
+        &self,
+        socket: Self::UdpSocket,
+        ipv6: bool,
+        enabled: bool,
+    ) -> Result<(), UdpError> {
+        let _ = (socket, ipv6, enabled);
+        Ok(())
+    }
+
+    /// Configures path MTU discovery policy (`IP_MTU_DISCOVER` /
+    /// `IPV6_MTU_DISCOVER`) on a bound UDP socket.
+    fn udp_set_pmtu_discover(
+        &self,
+        socket: Self::UdpSocket,
+        mode: helios_netstack::PmtuDiscover,
+    ) -> Result<(), UdpError> {
+        let _ = (socket, mode);
+        Ok(())
+    }
+
+    /// Returns the effective path IP MTU for a connected UDP socket (`IP_MTU` /
+    /// `IPV6_MTU`), or `None` if unconnected.
+    fn udp_mtu(&self, socket: Self::UdpSocket) -> Result<Option<u32>, UdpError> {
+        let _ = socket;
+        Ok(None)
+    }
+
+    /// Sends a UDP datagram with optional `IP_PKTINFO` / `IPV6_PKTINFO` source
+    /// IP and interface index overrides.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors udp_send_address with optional IP_PKTINFO source and ifindex"
+    )]
+    fn udp_send_address_from<'a>(
+        &'a self,
+        socket: Self::UdpSocket,
+        source: Option<NetworkIpAddress>,
+        ifindex: Option<u32>,
+        remote_address: NetworkIpAddress,
+        port: u16,
+        bytes: &'a [u8],
+        timeout_nanos: u64,
+    ) -> impl Future<Output = Result<u64, UdpError>> + Send + 'a {
+        let _ = (source, ifindex);
+        self.udp_send_address(socket, remote_address, port, bytes, timeout_nanos)
+    }
+
+    /// Dequeues (or peeks) the oldest extended error from a UDP socket's
+    /// bounded `MSG_ERRQUEUE`.
+    fn udp_take_extended_error<'a>(
+        &'a self,
+        socket: Self::UdpSocket,
+        max_bytes: u32,
+        peek: bool,
+    ) -> impl Future<Output = Result<Option<UdpExtendedErrorRecord>, UdpError>> + Send + 'a {
+        let _ = (socket, max_bytes, peek);
+        core::future::ready(Ok(None))
+    }
 
     fn udp_send<'a>(
         &'a self,

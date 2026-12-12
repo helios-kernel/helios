@@ -253,6 +253,7 @@ pub mod gpu {
                 "helios:system/gpu.command-buffer":
                     crate::wasmtime_adapter::component_host::CommandBufferHandle,
                 "helios:system/gpu.image": crate::gpu::GpuImage,
+                "helios:system/gpu.image-buffer": crate::gpu::GpuBuffer,
                 "helios:system/gpu.blob":
                     crate::wasmtime_adapter::component_host::BlobHandle,
             },
@@ -371,6 +372,8 @@ pub mod ipc {
                 default: trappable,
             },
             with: {
+                "helios:system/gpu": crate::wasmtime_adapter::bindings::gpu::bindings::helios::system::gpu,
+                "helios:system/sync": crate::wasmtime_adapter::bindings::program::bindings::helios::system::sync,
                 "helios:system/ipc.endpoint": crate::IpcEndpoint,
                 "helios:system/ipc.shared-buffer": crate::SharedBuffer,
                 "helios:system/ipc.listener": crate::IpcListener,
